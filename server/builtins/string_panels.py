@@ -25,6 +25,12 @@ Serpentine DC string routing over the intake's closed "Panels"-layer polylines:
                                           * (design_min_temp_c - 25))
          max_modules_per_string = floor(max_system_voltage / worst_voc_per_module)
 
+For the default plan, ``gap_count`` and ``gaps`` identify geometric breaks
+within a bank, using the resulting string IDs and the two bordering panels.
+Panel centres use drawing units. Handles are included when present in the intake.
+An explicit-bound refusal can include the nearest pair across disconnected
+components when the bank's total panel count would otherwise fit the bounds.
+
 ALL electrical inputs are explicit params with defaults. The defaults model the
 "Q.Peak DUO XL-G11.7 / 425" module and are MARKETING-DEMO defaults authored from
 public Q.Peak 425-class datasheet values (Voc ~48.5 V, temp coefficient of Voc
@@ -57,6 +63,7 @@ DEFAULTS: Dict[str, Any] = {
 
 INCHES_PER_FOOT = 12.0
 MAX_STEP_MODULE_LENGTHS = 1.5
+MAX_REPORTED_GAPS = 1000
 METERS_PER_INCH = 0.0254
 MAX_METERS_PER_UNIT = 1000.0
 SCALE_INVALID = "meters_per_unit must be a finite number greater than 0 and at most 1000"
@@ -348,6 +355,16 @@ def run(intake: Dict[str, Any], params: Dict[str, Any]):
     planes = [_panel_plane(pl) for pl in panels]
     banks = _cluster_banks(cents, float(p["cluster_radius_factor"]), planes)
 
+    def describe_panel(index):
+        centre = [coordinate / scale for coordinate in cents[index]]
+        if not all(math.isfinite(coordinate) for coordinate in centre):
+            raise ValueError(SCALE_OVERFLOW)
+        panel = {"centre": centre}
+        handle = panels[index].get("handle")
+        if isinstance(handle, str) and handle:
+            panel["handle"] = handle
+        return panel
+
     constrained = any(key in (params or {}) for key in
                       ("min_modules_per_string", "max_modules_per_string"))
     minimum = 1
@@ -364,6 +381,8 @@ def run(intake: Dict[str, Any], params: Dict[str, Any]):
         effective_maximum = min(max_modules, requested_maximum)
 
     plans = []
+    gaps = []
+    gap_count = 0
     planning = None
     remaining_budget = None
     if constrained:
@@ -393,11 +412,23 @@ def run(intake: Dict[str, Any], params: Dict[str, Any]):
             planning["searched_states"] += outcome["searched_states"]
             planning.update({key: outcome[key] for key in ("status", "reason", "witness")})
             if outcome["status"] != "complete":
+                witness = planning["witness"]
+                if "nearest_disconnected_pair" in witness:
+                    witness["nearest_disconnected_pair"] = [
+                        describe_panel(index) for index in witness["nearest_disconnected_pair"]]
                 plans = []
                 break
             plans.extend(outcome["paths"])
         else:
-            plans.extend(_continuous_chunks(ordered, cents, max_modules, max_step))
+            previous_panel = None
+            for chunk in _continuous_chunks(ordered, cents, max_modules, max_step):
+                if (previous_panel is not None
+                        and math.dist(cents[previous_panel], cents[chunk[0]]) > max_step):
+                    gap_count += 1
+                    if len(gaps) < MAX_REPORTED_GAPS:
+                        gaps.append((len(plans) - 1, previous_panel, chunk[0]))
+                plans.append(chunk)
+                previous_panel = chunk[-1]
 
     strings: List[Dict[str, Any]] = []
     lengths_ft: List[float] = []
@@ -464,6 +495,14 @@ def run(intake: Dict[str, Any], params: Dict[str, Any]):
             "total_wire_ft": round(sum(lengths_ft), 1),
         },
     }
+    if gap_count:
+        result["gap_count"] = gap_count
+        result["gaps"] = [{
+            "before_string_id": strings[offset]["id"],
+            "after_string_id": strings[offset + 1]["id"],
+            "before_panel": describe_panel(before),
+            "after_panel": describe_panel(after),
+        } for offset, before, after in gaps]
     if constrained:
         result["planning"] = planning
         if planning["status"] != "complete":

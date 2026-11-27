@@ -64,9 +64,11 @@ def g(mpu):
     return {"project": {"units": {"drawing_units": "x", "meters_per_unit": mpu}}}
 
 
-def digest(pair):
+def routing_digest(pair):
+    result, overlay = pair
+    routing = {key: value for key, value in result.items() if key not in {"gaps", "gap_count"}}
     return hashlib.sha256(
-        json.dumps(pair, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps((routing, overlay), sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
 
 
@@ -156,7 +158,10 @@ def test_string_panels_units_inch_continuity_result(intake, baseline):
         (with_graph(intake, g(0.0254)), {}),
         (with_graph(intake, None), {}),
     ]:
-        assert digest(run(drawing, params)) == INCH_DIGEST
+        result, overlay = run(drawing, params)
+        assert result["gap_count"] == baseline[0]["gap_count"]
+        assert result["gaps"] == baseline[0]["gaps"]
+        assert routing_digest((result, overlay)) == INCH_DIGEST
     result = baseline[0]
     assert result["stats"]["bank_count"] == 11
     assert result["stats"]["string_count"] == 169
@@ -194,7 +199,7 @@ def test_string_panels_units_graph_scale_used_when_param_absent(
     for params in ({}, {"meters_per_unit": None}):
         pair = run(drawing, params)
         assert_equals_baseline(pair, baseline)
-        assert digest(pair) == digest(explicit)
+        assert pair == explicit
 
 
 @pytest.mark.parametrize("f,mpu", SCALES)
@@ -221,7 +226,7 @@ def test_string_panels_units_bad_param_refused(intake, value):
 def test_string_panels_units_bad_graph_refused(intake, graph):
     drawing = with_graph(intake, graph)
     assert_refused(drawing, {}, GRAPH_ERROR)
-    assert digest(run(drawing, {"meters_per_unit": 0.0254})) == INCH_DIGEST
+    assert routing_digest(run(drawing, {"meters_per_unit": 0.0254})) == INCH_DIGEST
 
 
 def test_string_panels_units_bounds_accepted(intake):
@@ -236,7 +241,7 @@ def test_string_panels_units_bounds_accepted(intake):
     # Not the inch reading: every length collapses and every point returns to the origin.
     assert tiny[0]["stats"]["total_wire_ft"] == 0.0
     assert tiny[0]["strings"][0]["pts"][0] == [0.0, 0.0]
-    assert digest(tiny) != INCH_DIGEST
+    assert routing_digest(tiny) != INCH_DIGEST
     assert run(with_graph(intake, g(1000)), {})[0]["stats"]["string_count"] == 2345
 
 
@@ -529,6 +534,57 @@ def test_constrained_stringing_dynamic_registered_entry(name, filename):
     assert envelope["result"]["planning"]["status"] == "complete"
     assert [item["modules"] for item in envelope["result"]["strings"]] == [10, 10]
     assert drawing == before
+
+
+@pytest.mark.parametrize("left_count,gap,scale,mpu", [
+    (1, 160, 1, 0.0254), (2, 180, 1, 0.0254), (3, 200, 25.4, 0.001),
+])
+def test_registered_stringing_identifies_geometric_gap(left_count, gap, scale, mpu):
+    import tool_loader
+
+    tools = json.loads((REPO_DIR / "engine/registry.json").read_text(encoding="utf-8"))["tools"]
+    record = next(tool for tool in tools if tool["name"] == "string-panels")
+    positions = [i * 80 + (gap - 80 if i >= left_count else 0) for i in range(4)]
+    drawing = {"polylines": [
+        dict(rect(x, 77, 38.5, scale), handle=f"{0xA0 + i:X}") for i, x in enumerate(positions)
+    ]}
+    original = copy.deepcopy(drawing)
+    border = [{"handle": f"{0xA0 + i:X}", "centre": pytest.approx([positions[i] * scale, 0])}
+              for i in (left_count - 1, left_count)]
+
+    planned = tool_loader.run_tool_dynamic(record, drawing, {"meters_per_unit": mpu}, aps_live=False)
+    assert planned["ok"], planned.get("error")
+    result = planned["result"]
+    assert [row["modules"] for row in result["strings"]] == [left_count, 4 - left_count]
+    assert result["gap_count"] == 1
+    assert result["gaps"] == [{
+        "before_string_id": "S001", "after_string_id": "S002",
+        "before_panel": border[0], "after_panel": border[1],
+    }]
+    assert planned["overlay"]["items"] == [
+        {"id": row["id"], "pts": row["pts"]} for row in result["strings"]
+    ]
+
+    refused = tool_loader.run_tool_dynamic(record, drawing,
+        {"meters_per_unit": mpu, "min_modules_per_string": 4, "max_modules_per_string": 4},
+        aps_live=False)
+    assert refused["ok"], refused.get("error")
+    planning = refused["result"]["planning"]
+    assert planning["status"] == "infeasible"
+    assert planning["reason"] == "component_cardinality"
+    assert planning["witness"]["nearest_disconnected_pair"] == border
+    assert refused["result"]["strings"] == refused["overlay"]["items"] == []
+    assert drawing == original
+
+
+def test_contiguous_capacity_split_has_no_geometric_gap():
+    drawing = {"polylines": [rect(i * 80, 77, 38.5) for i in range(4)]}
+    planned, _ = run(drawing, {"max_system_voltage": 120})
+    assert [row["modules"] for row in planned["strings"]] == [2, 2]
+    assert "gaps" not in planned
+    refused, _ = run(drawing, {"min_modules_per_string": 3, "max_modules_per_string": 3})
+    assert refused["planning"]["reason"] == "component_cardinality"
+    assert "nearest_disconnected_pair" not in refused["planning"]["witness"]
 
 
 def test_constrained_stringing_hole_and_reversed_input():
