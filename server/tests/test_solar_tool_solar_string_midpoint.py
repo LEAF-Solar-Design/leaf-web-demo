@@ -2,7 +2,9 @@
 import copy
 from datetime import datetime, timezone
 import hashlib
+from itertools import permutations
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -439,10 +441,14 @@ def test_string_midpoint_registry_and_catalog(monkeypatch):
     actual = copy.deepcopy(declaration)
     description = actual["record"].pop("description")
     assert type(description) is str and description.strip() and len(description) <= 1024
+    membership_schema = actual["record"]["params"]["properties"]["assigned_panel_refs"]
+    assert "both endpoints" in membership_schema.pop("description")
     assert actual == expected_declaration(
         TOOL, "stringing", 73, "INVALID_STRING_MIDPOINT_REQUEST", ["frames"],
         ["string-midpoint-connection"], "add-midpoint-string",
-        {"start_panel_ref": REF, "end_panel_ref": REF}, ["start_panel_ref", "end_panel_ref"])
+        {"start_panel_ref": REF, "end_panel_ref": REF, "assigned_panel_refs": {
+            "type": "array", "minItems": 3, "maxItems": 14, "uniqueItems": True, "items": REF,
+        }}, ["start_panel_ref", "end_panel_ref"])
     assert "default" not in actual["record"]["params"]["properties"]["expected_rev"]
     tools = solar_tools.local_graph_tools()
     assert TOOL in tools and TOOL not in solar_tools.local_graph_read_tools()
@@ -525,6 +531,57 @@ def test_string_midpoint_run_rail_commits_one_job(api_m, graph):
     assert head["strings"][-1]["ordered_panel_refs"] == [P(0, c) for c in range(6)]
     assert pinned(head) == builtin().add_midpoint_string(variant(graph), request())["graph"]
     assert sha(pinned(head)) == "db36535c0133c10d19914e8c118c87aa70cafec4432d192c417de02cc83f0e9c"
+
+
+@pytest.mark.parametrize("columns,start,end", [
+    (range(3), P(0, 0), P(0, 2)),
+    (range(3), P(0, 0), P(1, 2)),
+    (range(3, 6), P(1, 5), P(1, 3)),
+], ids=["top-edge", "diagonal", "reverse-bottom-edge"])
+def test_explicit_membership_commits_minimum_feasible_complete_route(api_m, columns, start, end):
+    before = head_graph(api_m[1])
+    refs = [P(row, col) for row in reversed(range(2)) for col in reversed(columns)]
+    centres = {panel["id"]: panel["centre"] for panel in before["panels"]}
+    interior = set(refs) - {start, end}
+    max_hop = 1.5 * math.hypot(2, 1)
+    feasible = []
+    for order in permutations(interior):
+        path = (start, *order, end)
+        hops = [math.dist(centres[a], centres[b]) for a, b in zip(path, path[1:])]
+        if max(hops) <= max_hop:
+            feasible.append(sum(hops))
+
+    params = dict(request(start, end), operation="add-midpoint-string", assigned_panel_refs=refs)
+    response = post(api_m, params)
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["new_version"] == {"drawing_id": "solar", "version": 2, "parent": 1}
+    head = head_graph(api_m[1])
+    circuit = head["strings"][-1]
+    saved = circuit["ordered_panel_refs"]
+    assert (saved[0], saved[-1]) == (start, end)
+    assert sorted(saved) == sorted(refs)
+    assert circuit["route"] == [centres[ref] for ref in saved]
+    assert circuit["length_ft"] * 0.3048 == pytest.approx(min(feasible))
+    assert circuit["extra"]["midpoint"]["tag_panel_ref"] == saved[len(saved) // 2]
+    assigned = sorted((panel for panel in head["panels"] if panel["assignment"]["string_ref"] == circuit["id"]),
+                      key=lambda panel: panel["assignment"]["seq"])
+    assert [panel["id"] for panel in assigned] == saved
+
+
+@pytest.mark.parametrize("refs,code", [
+    ([P(0, 0), P(0, 1), P(0, 1), P(0, 5)], "INVALID_STRING_MIDPOINT_REQUEST"),
+    ([P(0, 0), P(0, 1), P(0, 2)], "INVALID_STRING_MIDPOINT_REQUEST"),
+    ([P(0, 0), DANGLING, P(0, 5)], "MISSING_PANEL"),
+    ([P(0, 0), P1, P(0, 5)], "DIFFERENT_PANEL_GROUPS"),
+    ([P(0, 0), P(0, 1), P(0, 5)], "MIDPOINT_NO_COMPLETE_PATH"),
+])
+def test_explicit_membership_refuses_atomically(graph, refs, code):
+    g = mid_graph(graph)
+    params = dict(request(), assigned_panel_refs=refs)
+    original = sha((g, params))
+    with pytest.raises(GraphValidationError, match=code):
+        builtin().add_midpoint_string(g, params)
+    assert sha((g, params)) == original
 
 
 @pytest.mark.parametrize("patch", [{"end_panel_ref": DROP}, {"unknown": 1}, {"start_panel_ref": ""}])
