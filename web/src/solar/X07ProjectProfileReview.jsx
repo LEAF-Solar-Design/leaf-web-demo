@@ -45,7 +45,21 @@ function ScopedReview(props) {
       },
       saveProfile: async (customer, roles, options) => {
         if (customer !== b.organization_id) throw new Error('Profile operation unavailable')
-        return checkedProfile(await client.saveRoleProfile(roles, options))
+        const response = await client.saveRoleProfile(roles, options)
+        if (response?.status === 409 && response.reason === 'X07_PROFILE_CONFLICT'
+            && Number.isSafeInteger(options.expected_version) && !options.signal?.aborted && current(isCurrent)) {
+          // The API also uses this refusal for non-version conflicts. Check the scoped version first.
+          let latest
+          try {
+            latest = checkedProfile(await client.readRoleProfile({ signal: options.signal }))
+          } catch {
+            // An unavailable read gives us no evidence that a reload would resolve this refusal.
+          }
+          if (!options.signal?.aborted && latest?.version > options.expected_version) {
+            throw Object.assign(new Error('Profile version advanced'), { code: 'STALE_VERSION' })
+          }
+        }
+        return checkedProfile(response)
       },
       onConfirm: async (selection, options) => unpack(await client.confirmRoleProfile(selection,
         { signal: options.signal, expected_version: view?.expected_version })),
