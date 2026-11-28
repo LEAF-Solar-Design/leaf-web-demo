@@ -7,7 +7,7 @@ export const SOLAR_READ_ADAPTER = 'local-graph-read'
 export const MAX_FIELDS = 200
 export const MAX_TABLE_ROWS = 200
 // Match PAGE_ITEMS in server/solar_solaredge_revision_compare.py.
-const MAX_COMPARISON_PAGE_ROWS = 250
+const MAX_TRACKING_PAGE_ROWS = 250
 export const MAX_COLUMNS = 12
 export const MAX_TEXT = 500
 export const MAX_CELL_TEXT = 200
@@ -120,7 +120,7 @@ const DETAIL_KEYS = [
   ['graph_sha256', 'Graph'], ['output_sha256', 'Output'], ['request_sha256', 'Request'], ['job_id', 'Job'],
 ]
 
-export function readResultView(data, { comparison = false } = {}) {
+export function readResultView(data, { pagedItems = false } = {}) {
   const view = {
     tool: typeof data?.tool === 'string' ? data.tool : null,
     drawingId: typeof data?.drawing_id === 'string' ? data.drawing_id : null,
@@ -146,7 +146,7 @@ export function readResultView(data, { comparison = false } = {}) {
   }
   const addEntry = (target, key, value, allowSection) => {
     if (key === 'artifact') return
-    if (Array.isArray(value) && value.length > 0 && value.every(isPlainObject)) target.tables.push(tableOf(key, value, comparison && key === 'items' ? MAX_COMPARISON_PAGE_ROWS : MAX_TABLE_ROWS))
+    if (Array.isArray(value) && value.length > 0 && value.every(isPlainObject)) target.tables.push(tableOf(key, value, pagedItems && key === 'items' ? MAX_TRACKING_PAGE_ROWS : MAX_TABLE_ROWS))
     else if (allowSection && isPlainObject(value)) {
       const section = { key, label: labelOf(key), fields: [], tables: [] }
       for (const child of Object.keys(value)) addEntry(section, child, value[child], false)
@@ -248,6 +248,21 @@ function projectOutput(value, budget, depth = 0) {
   return result
 }
 
+function frameHistoryItems(items) {
+  const validState = (state) => isPlainObject(state) && typeof state.present === 'boolean' &&
+    (state.frame_ref === null || typeof state.frame_ref === 'string')
+  if (!Array.isArray(items) || !items.every((item) => isPlainObject(item) &&
+    Array.isArray(item.states) && item.states.length === 3 && item.states.every(validState))) return items
+
+  const frameLabel = (state) => state.present ? (state.frame_ref ?? 'No frame') : 'Panel missing'
+  return items.map(({ states: [baseline, intermediate, current], ...item }) => ({
+    ...item,
+    baseline_frame: frameLabel(baseline),
+    intermediate_frame: frameLabel(intermediate),
+    current_frame: frameLabel(current),
+  }))
+}
+
 function comparisonReports(output, binding) {
   return [['before', 'Before'], ['after', 'After']].map(([side, label]) => {
     const revision = output[side]
@@ -292,14 +307,16 @@ export function deriveProjectReadResultState(options) {
     if (meta.current_required !== current) return refused('SIP_R12_RESULT_INVALID')
     const output = projectOutput(meta.output, { nodes: 0, bytes: 0 })
     if (new TextEncoder().encode(JSON.stringify(output)).byteLength > 1_048_576) return refused('SIP_R12_RESULT_INVALID')
-    const comparison = meta.tool === 'solar-solaredge-tracking-read' &&
-      output.schema === 'leaf.solar-project-solaredge-tracking-read.v1' && output.section === 'saved_assignment_changes'
+    const trackingRead = meta.tool === 'solar-solaredge-tracking-read' &&
+      output.schema === 'leaf.solar-project-solaredge-tracking-read.v1'
+    const comparison = trackingRead && output.section === 'saved_assignment_changes'
+    const frameHistory = trackingRead && output.section === 'saved_frame_history'
     if (comparison && output.after?.version_id !== binding.input_version_id) return refused('SIP_R12_RESULT_INVALID')
-    const resultOutput = comparison
-      ? Object.fromEntries(Object.entries(output).filter(([key]) => key !== 'before' && key !== 'after'))
-      : output
+    let resultOutput = output
+    if (comparison) resultOutput = Object.fromEntries(Object.entries(output).filter(([key]) => key !== 'before' && key !== 'after'))
+    if (frameHistory) resultOutput = { ...output, items: frameHistoryItems(output.items) }
     const view = readResultView({ schema_version: SOLAR_READ_RESULT_SCHEMA, adapter: SOLAR_READ_ADAPTER,
-      drawing_id: binding.drawing_id, tool: meta.tool, output: resultOutput }, { comparison })
+      drawing_id: binding.drawing_id, tool: meta.tool, output: resultOutput }, { pagedItems: comparison || frameHistory })
     if (comparison) view.comparisonReports = comparisonReports(meta.output, binding)
     view.details = [['tool', 'Tool'], ['drawing_id', 'Drawing'], ['input_version_id', 'Version'],
       ['graph_sha256', 'Graph'], ['output_sha256', 'Output'], ['request_sha256', 'Request']]
