@@ -41,7 +41,7 @@ from test_solar_artifacts import client  # noqa: F401
 from test_solar_local_read import TENANT, JOB, backend, _publish_head, forbidden  # noqa: F401
 from test_solar_tool_physical_shade import field, document, controlled
 from test_solar_physical_state import PROJECT
-from test_w1_design_graph import graph  # noqa: F401
+from test_w1_design_graph import app_id, graph  # noqa: F401
 from test_w1_local_graph_adapter import held
 from test_w1_local_graph_jobs import isolated_jobs, no_network  # noqa: F401
 
@@ -650,7 +650,7 @@ def test_takeoff_no_physical_state(backend):
     summary = result["output"]["summary"]
     assert summary["head"] is None and summary["complete"] is False
     assert summary["schema"] == "leaf.solar-takeoff.v1" and summary["maturity"] == "preview"
-    assert summary["counts"]["not_computed"] == 14
+    assert summary["counts"]["not_computed"] == 13
     assert sum(summary["counts"].values()) == len(summary["lines"])
     for line in summary["lines"]:
         assert set(line) == {"line_id", "category", "description", "unit", "quantity",
@@ -661,6 +661,9 @@ def test_takeoff_no_physical_state(backend):
             assert line["status"] == "unavailable" and line["reason"] == "PHYSICAL_STATE_ABSENT"
             assert line["quantity"] is None and not line["priceable"]
             assert "physical_state" not in line["source"]
+        elif line["line_id"] == "phase_b.dc_homeruns":
+            assert line["status"] == "unavailable" and not line["priceable"]
+            assert line["reason"] == "DC_HOMERUN_ROUTING_INCOMPLETE" and line["quantity"] is None
         elif line["source"]["kind"] == "graph":
             assert line["status"] == "computed" and line["priceable"] and line["reason"] is None
         else:
@@ -669,8 +672,63 @@ def test_takeoff_no_physical_state(backend):
     assert len(takeoff_physical_lines(result)) == 9
     phase = [line["line_id"] for line in summary["lines"] if line["status"] == "not-computed"]
     assert phase == ["phase_b." + key for key in (
-        "dc_homeruns", "trench", "harness", "roads", "fence", "string_wire", "feeder_conductor_spec",
+        "trench", "harness", "roads", "fence", "string_wire", "feeder_conductor_spec",
         "ac_collection", "transformers_mv", "conduit", "grounding", "terminations", "drainage", "labor")]
+
+
+@pytest.mark.parametrize("variant,total,length_10awg,reason", [
+    ("direct", "65.617", "32.808", None),
+    ("bent", "85.302", "52.493", None),
+    ("absent", None, None, "DC_HOMERUN_ROUTING_ABSENT"),
+    ("partial", None, None, "DC_HOMERUN_ROUTING_INCOMPLETE"),
+    ("duplicate", None, None, "DC_HOMERUN_ROUTING_INCOMPLETE"),
+    ("stale", None, None, "DC_HOMERUN_ROUTING_STALE"),
+])
+def test_takeoff_registered_homerun_lengths(tmp_path, monkeypatch, graph, variant, total, length_10awg, reason):
+    from test_w1_solve_commit import seed
+
+    prototype = graph["routes"][0]
+    routes = []
+    for string_index, string in enumerate(graph["strings"]):
+        for kind in ("start homerun", "end homerun"):
+            route = copy.deepcopy(prototype)
+            route.update(id=app_id("route", len(routes) + 1), route_kind=kind, from_ref=string["id"],
+                         wire_gauge="10 AWG" if string_index == 0 else "12 AWG")
+            routes.append(route)
+    if variant == "bent":
+        routes[0].update(points=[[0, 0], [0, 3], [5, 3], [5, 0]], length_ft=36.08924)
+    elif variant == "absent":
+        routes.clear()
+    elif variant == "partial":
+        routes.pop()
+    elif variant == "duplicate":
+        routes.append({**copy.deepcopy(routes[0]), "id": app_id("route", 5)})
+    elif variant == "stale":
+        routes[0]["validity"] = {"state": "stale", "reasons": ["source_changed"]}
+    graph["routes"] = routes
+    backend, _ = seed(tmp_path, monkeypatch, graph)
+    before = snapshot(backend)
+    result = takeoff_read(backend)
+    lines = takeoff_lines(result)
+    aggregate = lines["phase_b.dc_homeruns"]
+    assert aggregate["unit"] == "ft" and aggregate["quantity"] == total and not aggregate["priceable"]
+    assert aggregate["status"] == ("unavailable" if reason else "computed") and aggregate["reason"] == reason
+
+    gauge_lines = {line["description"]: line for key, line in lines.items()
+                   if key.startswith("dc_homeruns.length.")}
+    if reason:
+        assert gauge_lines == {}
+    else:
+        assert {label: line["quantity"] for label, line in gauge_lines.items()} == {
+            "DC homerun length, gauge 10 AWG": length_10awg,
+            "DC homerun length, gauge 12 AWG": "32.808",
+        }
+        assert all(line["unit"] == "ft" and line["priceable"] for line in gauge_lines.values())
+    assert takeoff_proof(backend, result)
+    assert all(backend.get(key) == body for key, body in before.items())
+    after = snapshot(backend)
+    assert takeoff_read(backend)["output"] == result["output"]
+    assert snapshot(backend) == after
 
 
 def test_takeoff_graph_grouping_and_decimal_totals():
@@ -854,8 +912,10 @@ def test_takeoff_version_follow_and_unbound_guard(backend, monkeypatch):
             assert older["output"]["summary"]["head"] is None
             assert all(line["reason"] == "PHYSICAL_STATE_ABSENT" and line["quantity"] is None
                        for line in takeoff_physical_lines(older))
-            assert all(line["status"] == "computed" for line in takeoff_lines(older).values()
-                       if line["source"]["kind"] == "graph")
+            lines = takeoff_lines(older)
+            assert lines["phase_b.dc_homeruns"]["reason"] == "DC_HOMERUN_ROUTING_INCOMPLETE"
+            assert all(line["status"] == "computed" for key, line in lines.items()
+                       if line["source"]["kind"] == "graph" and key != "phase_b.dc_homeruns")
             assert takeoff_proof(backend, older)
     finally:
         store._physical_memo_clear()
@@ -868,8 +928,10 @@ def test_takeoff_physical_state_ahead_of_version_guard():
     assert takeoff_physical_lines(result)
     assert all(line["reason"] == "PHYSICAL_STATE_AHEAD_OF_VERSION" and line["quantity"] is None
                for line in takeoff_physical_lines(result))
-    assert all(line["status"] == "computed" for line in takeoff_lines(result).values()
-               if line["source"]["kind"] == "graph")
+    lines = takeoff_lines(result)
+    assert lines["phase_b.dc_homeruns"]["reason"] == "DC_HOMERUN_ROUTING_ABSENT"
+    assert all(line["status"] == "computed" for key, line in lines.items()
+               if line["source"]["kind"] == "graph" and key != "phase_b.dc_homeruns")
 
 
 def test_takeoff_tenant_isolation(backend, monkeypatch):
