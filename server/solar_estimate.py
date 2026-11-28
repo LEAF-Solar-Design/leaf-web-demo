@@ -116,11 +116,11 @@ def _tier_schedule(rate):
     return result
 
 
-def _tier_charge(quantity, schedule, mode):
+def _tier_charge(quantity, schedule, mode, *, tier_quantity):
     lower = Fraction(0)
     charge = Fraction(0)
     for upper, rate in schedule:
-        last_band = upper is None or quantity <= upper
+        last_band = upper is None or tier_quantity <= upper
         if mode == "volume":
             if last_band:
                 return quantity * rate
@@ -198,7 +198,8 @@ def price_takeoff(summary, rate_card, *, source_binding):
     increment_fields = {"increment", "increment_semantics"}
     tier_fields = {"tiers", "tier_mode"}
     term_pairs = (minimum_fields, basis_fields, increment_fields, tier_fields)
-    allowed_fields = required_rate_fields | minimum_fields | basis_fields | increment_fields | tier_fields
+    allowed_fields = (required_rate_fields | minimum_fields | basis_fields | increment_fields
+                      | tier_fields | {"tier_quantity_basis"})
     for rate in rate_card["rates"]:
         if (type(rate) is not dict or not required_rate_fields <= rate.keys()
                 or rate.keys() - allowed_fields
@@ -220,6 +221,10 @@ def price_takeoff(summary, rate_card, *, source_binding):
             if increment is None or rate["increment_semantics"] != "ceil_quantity_before_pricing":
                 _fail("ESTIMATE_RATE_CARD_INVALID")
             increments[rate["line_id"]] = increment
+        if "tier_quantity_basis" in rate and (
+                rate["tier_quantity_basis"] not in ("measured", "billed")
+                or rate.get("tier_mode") != "volume" or "increment" not in rate):
+            _fail("ESTIMATE_RATE_CARD_INVALID")
         if "tiers" in rate:
             tier_schedules[rate["line_id"]] = _tier_schedule(rate)
         rates[rate["line_id"]] = rate
@@ -259,7 +264,10 @@ def price_takeoff(summary, rate_card, *, source_binding):
                         billing = math.ceil(billing / increment) * increment
                         billed_quantity = str(billing)
                     basis = Fraction(_decimal(rate["price_basis"])) if "price_basis" in rate else 1
-                    charge = (_tier_charge(billing, schedule, rate["tier_mode"]) if schedule is not None
+                    tier_quantity = (Fraction(quantity) if rate.get("tier_quantity_basis") == "measured"
+                                     else billing)
+                    charge = (_tier_charge(billing, schedule, rate["tier_mode"], tier_quantity=tier_quantity)
+                              if schedule is not None
                               else billing * Fraction(price))
                     charge_cents = charge * 100 / basis
                     amount = Decimal(round(charge_cents)).scaleb(-2)

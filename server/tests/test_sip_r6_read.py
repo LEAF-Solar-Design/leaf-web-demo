@@ -407,6 +407,55 @@ def test_estimate_canonical_save_and_exact_historical_retry(estimate_lane):
     assert s.publications[-1] == first
 
 
+@pytest.mark.parametrize("floor, low_rate, high_rate, measured_total, billed_total", [
+    ("16.20", "12.50", "7.50", "25.00", "16.20"),
+    ("36.50", "25.20", "18.00", "50.40", "36.50"),
+    ("18.00", "16.00", "10.00", "32.00", "20.00"),
+])
+def test_estimate_saves_volume_tier_quantity_basis(
+        estimate_lane, floor, low_rate, high_rate, measured_total, billed_total):
+    from decimal import Decimal
+    import project_estimate_custody as custody
+
+    s = estimate_lane
+    original = custody.material.encode_estimate(s.saved["result"]["estimate"])
+    previous = s.successor
+    card = deepcopy(s.card)
+    rate = card["rates"][0]
+    line_id = rate["line_id"]
+    measured = Decimal(next(row["quantity"] for row in s.saved["result"]["estimate"]["lines"]
+                            if row["line_id"] == line_id))
+    billed = str(int(measured * 2))
+    rate.update(
+        increment=billed, increment_semantics="ceil_quantity_before_pricing",
+        tier_mode="volume", tiers=[{"up_to": str(measured), "rate": low_rate},
+                                   {"up_to": None, "rate": high_rate}],
+        price_basis=str(measured), basis_unit=rate["unit"],
+        minimum_amount=floor, minimum_semantics="per_line_floor_after_rounding",
+    )
+    for sequence, (basis, total) in enumerate(
+            [("measured", measured_total), ("billed", billed_total), (None, billed_total)], 1):
+        if basis is None:
+            rate.pop("tier_quantity_basis")
+        else:
+            rate["tier_quantity_basis"] = basis
+        s.request_id = UUID(int=2000000 + sequence)
+        s.successor_id = UUID(int=2000010 + sequence)
+        s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+        saved = s.save_estimate(card)["result"]["estimate"]
+        row = next(row for row in saved["lines"] if row["line_id"] == line_id)
+        assert (row["quantity"], row["billed_quantity"], row["amount"]) == (str(measured), billed, total)
+        assert saved["rate_card"] == card and saved["priced_subtotal"] == total
+        raw = s.publications[-1][-1]["_restored_intake"]
+        binding = replace(previous.binding, input_version_id=s.successor_id,
+                          version=replace(previous.binding.version, version_id=s.successor_id))
+        s.successor = replace(previous, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                              intake_sha256=sha256(raw).hexdigest())
+        reopened = custody.read_estimate(s.tenant, s.project, s.drawing, s.successor_id)["result"]["estimate"]
+        assert custody.material.encode_estimate(reopened) == custody.material.encode_estimate(saved)
+    assert custody.material.encode_estimate(json.loads(previous.intake[custody.KEY]["estimate"])) == original
+
+
 def test_estimate_reopen_empty_and_changed_source(estimate_lane, monkeypatch):
     import project_estimate_custody as custody
     s = estimate_lane
