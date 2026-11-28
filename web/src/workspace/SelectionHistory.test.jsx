@@ -50,6 +50,41 @@ function readText(blob) {
   })
 }
 
+it('exports completed empty Count jobs and excludes unresolved or inconsistent jobs', async () => {
+  const empty = countJob('job-empty', 'drawing-v1', 'a', 'b', 'c')
+  const result = { selection_required: false, count: 0, selected_sets: [] }
+  Object.assign(empty.result, { result, overlay: null })
+  const unresolved = {
+    ...empty, job_id: 'job-unresolved',
+    result: { ...empty.result, result: { ...result, selection_required: true } },
+  }
+  const inconsistent = {
+    ...empty, job_id: 'job-inconsistent',
+    result: { ...empty.result, result: { ...result, count: 1 } },
+  }
+  const createUrl = vi.fn(() => 'blob:count-selection')
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = createUrl
+    static revokeObjectURL = vi.fn()
+  })
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+  render(<ReportComparison jobs={[empty, unresolved, inconsistent]} projectId={projectId} />)
+  fireEvent.click(screen.getByText('Export or compare Count selections'))
+  const picker = screen.getByRole('combobox', { name: 'Selection to export' })
+  expect(within(picker).getAllByRole('option').map(option => option.value)).toEqual(['', empty.job_id])
+  fireEvent.change(picker, { target: { value: empty.job_id } })
+  fireEvent.click(screen.getByRole('button', { name: 'Download Count selection' }))
+  const exported = JSON.parse(await readText(createUrl.mock.lastCall[0]))
+  expect(exported).toMatchObject({ count: 0, selected_sets: [], highlight_handles: [] })
+
+  const file = fields => new File([JSON.stringify({ ...exported, ...fields })], 'count-selection.json')
+  for (const fields of [{ count: 1 }, { highlight_handles: ['A'] }, { highlight_handles: null }]) {
+    fireEvent.change(screen.getByLabelText('First selection file'), { target: { files: [file(fields)] } })
+    expect(await screen.findByText('Choose a Count selection export for this project.')).toBeVisible()
+  }
+})
+
 it('explains restored, persistent and revert-only Count input changes with an unchanged selection', async () => {
   const original = countJob('job-original', 'drawing-v1', 'a', 'b', 'c')
   const edited = countJob('job-edited', 'drawing-v1', 'a', 'd', 'e')
