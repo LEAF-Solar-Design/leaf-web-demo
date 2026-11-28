@@ -27,6 +27,49 @@ def invoke(source, raw, params=None):
     return tool_loader._run_source_in_sandbox(source, "authored.py", intake, params or {})
 
 
+@pytest.mark.parametrize(("spare", "second_capacity", "saved_points", "expected"), [
+    (2, 2, [(0, 0), (6, 0), (10, 0)], (18, 1)),
+    (1, 2, [(10, 0), (6, 0), (0, 0)], None),
+    (2, 4, [(0, 0), (6, 0), (10, 0)], (18, 1)),
+    (4, 4, [(0, 0), (6, 0), (10, 0)], (14, 2)),
+])
+def test_saved_run_quota_and_compatible_terminals(spare, second_capacity, saved_points, expected):
+    from test_x03_route_author_product import entity
+
+    origin, equipment, destination = (0, 0), (6, 0), (10, 0)
+    shapes = [
+        entity("Tray cap 2", "C1", [origin, equipment]),
+        entity(f"Tray cap {second_capacity}", "C2", [origin, (0, 1), (6, 1), equipment]),
+        entity("Tray cap 2", "C3", [equipment, destination]),
+        entity("Bundle load 2", "B1", [origin, destination]),
+        entity("Bundle load 2", "B2", [origin, destination]),
+        entity("Saved run load 2", "D1", saved_points),
+        entity("Saved run load 2", "D2", saved_points),
+        entity(f"Equipment compatible {spare} spare inputs", "E1", [equipment, (6, -1)]),
+        entity("Equipment incompatible 9 spare inputs", "E2", [equipment, (6, -2)]),
+    ]
+    raw = intake_dxf.intake_to_dxf(dict(layers=sorted({item["layer"] for item in shapes}), polylines=shapes))
+    _, source, _ = tools_fallback.author_tool(
+        "Which saved runs exceed the tray capacity, and can compatible terminals with spare inputs shorten them?"
+    )
+    status, payload = invoke(source, raw)
+    assert status == "ok", payload
+    result, overlay = payload
+    assert result["saved_overages"] == {"C1": 2, "C3": 2}
+    assert result["saved_total_length"] == 20
+    assert overlay["highlight_handles"] == ["C1", "C3"]
+    if expected is None:
+        assert result["status"] == "infeasible"
+        assert not result["routes"]
+    else:
+        assert result["status"] == "optimal"
+        length, reassignments = expected
+        assert result["total_length"] == length
+        replacements = [route["replacement_terminal"] for route in result["routes"].values()
+                        if "replacement_terminal" in route]
+        assert replacements == ["E1"] * reassignments
+
+
 def synthetic_roof():
     # One 2x1 module on North, two on South, and one on a literal layer called active.
     polys = []
