@@ -122,8 +122,8 @@ def replacement_tag_family(tag):
     return None
 
 
-def schedule_verdict_bytes(source, *, placements=False, include_replacements=False):
-    """Read the approved schedule and stored PDF from the framed input."""
+def schedule_verdict_bytes(source, *, placements=False, include_replacements=False, revision=False):
+    """Read the framed schedule, optional length-prefixed baseline PDF, and revised PDF."""
     header = source.read(4)
     size = int.from_bytes(header, "big")
     if len(header) != 4 or not 0 < size <= MAX_SCHEDULE_REQUEST_BYTES:
@@ -135,18 +135,37 @@ def schedule_verdict_bytes(source, *, placements=False, include_replacements=Fal
         approved = json.loads(payload)
         if not valid_approved_schedule(approved):
             return _refusal_bytes(schema=SCHEDULE_SCHEMA)
+        if revision:
+            baseline_header = source.read(4)
+            baseline_size = int.from_bytes(baseline_header, "big")
+            if len(baseline_header) != 4 or not baseline_size:
+                return _refusal_bytes(schema=SCHEDULE_SCHEMA)
+            if baseline_size > MAX_INPUT_BYTES:
+                return _refusal_bytes(RESOURCE_REFUSAL, schema=SCHEDULE_SCHEMA)
+            baseline = source.read(baseline_size)
+            if len(baseline) != baseline_size:
+                return _refusal_bytes(schema=SCHEDULE_SCHEMA)
         content = source.read(MAX_INPUT_BYTES + 1)
         if len(content) > MAX_INPUT_BYTES:
             return _refusal_bytes(RESOURCE_REFUSAL, schema=SCHEDULE_SCHEMA)
         if placements:
             return _placement_verdict_bytes(content, approved, include_replacements)
         from solar_solaredge_pdf import audit_page_schedule
-        observed = [page.observed for page in audit_page_schedule(content, approved)
-                    if page.observed is not None]
-        if not 1 <= len(observed) <= MAX_SCHEDULE_PAGES:
+        verdict = {"schema": SCHEDULE_SCHEMA}
+        if revision:
+            from solar_solaredge_revision import changed_schedule_sheets
+            sheets = changed_schedule_sheets(baseline, content)
+            verdict["sheet_numbers"] = sheets
+            observed = [page.observed for page in audit_page_schedule(
+                content, approved, sheet_numbers=sheets
+            )] if sheets else []
+        else:
+            observed = [page.observed for page in audit_page_schedule(content, approved)
+                        if page.observed is not None]
+        if not (0 if revision else 1) <= len(observed) <= MAX_SCHEDULE_PAGES:
             return _refusal_bytes(RESOURCE_REFUSAL, schema=SCHEDULE_SCHEMA)
-        encoded = json.dumps({"schema": SCHEDULE_SCHEMA, "observed_pages": observed},
-                             separators=(",", ":")).encode("utf-8")
+        verdict["observed_pages"] = observed
+        encoded = json.dumps(verdict, separators=(",", ":")).encode("utf-8")
         if len(encoded) > MAX_SCHEDULE_OUTPUT_BYTES:
             return _refusal_bytes(RESOURCE_REFUSAL, schema=SCHEDULE_SCHEMA)
         return encoded
@@ -285,18 +304,25 @@ def decode_refusal(returncode, out, **protocol):
     return None
 
 
-def decode_schedule(returncode, out, approved, *, placements=False, include_replacements=False):
+def decode_schedule(returncode, out, approved, *, placements=False, include_replacements=False, revision=False):
     key = "placement_pages" if placements else "observed_pages"
     value = _decode_envelope(returncode, out, schema=SCHEDULE_SCHEMA,
                              max_output=MAX_SCHEDULE_OUTPUT_BYTES)
-    if value is None or set(value) != {"schema", key}:
+    keys = {"schema", key, "sheet_numbers"} if revision else {"schema", key}
+    if value is None or set(value) != keys:
         return None
     pages = value[key]
     allowed = {tag for page in approved for tag in page}
     families = ({family for tag in allowed if (family := replacement_tag_family(tag))}
                 if include_replacements else set())
-    if type(pages) is not list or not 1 <= len(pages) <= MAX_SCHEDULE_PAGES:
+    if type(pages) is not list or not (0 if revision else 1) <= len(pages) <= MAX_SCHEDULE_PAGES:
         return None
+    if revision:
+        sheets = value["sheet_numbers"]
+        if (type(sheets) is not list or len(sheets) != len(pages)
+                or any(type(number) is not int or not 1 <= number <= MAX_SCHEDULE_PAGES for number in sheets)
+                or sheets != sorted(set(sheets))):
+            return None
     for page in pages:
         if type(page) is not list:
             return None
@@ -309,13 +335,13 @@ def decode_schedule(returncode, out, approved, *, placements=False, include_repl
                 return None
         elif any(type(tag) is not str or tag not in allowed for tag in page):
             return None
-    return pages
+    return (sheets, pages) if revision else pages
 
 
-def main(*, legacy=False, schedule=False, placements=False, include_replacements=False):
-    if schedule or placements:
+def main(*, legacy=False, schedule=False, placements=False, include_replacements=False, revision=False):
+    if schedule or placements or revision:
         verdict = schedule_verdict_bytes(sys.stdin.buffer, placements=placements,
-                                         include_replacements=include_replacements)
+                                         include_replacements=include_replacements, revision=revision)
     else:
         data = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
         verdict = verdict_bytes(data, legacy=legacy)
@@ -328,4 +354,5 @@ if __name__ == "__main__":
     sys.exit(main(legacy=sys.argv[1:] == ["--legacy-matrices"],
                   schedule=sys.argv[1:] == ["--schedule-audit"],
                   placements=sys.argv[1:] in (["--schedule-placements"], ["--schedule-replacements"]),
-                  include_replacements=sys.argv[1:] == ["--schedule-replacements"]))
+                  include_replacements=sys.argv[1:] == ["--schedule-replacements"],
+                  revision=sys.argv[1:] == ["--schedule-revision"]))

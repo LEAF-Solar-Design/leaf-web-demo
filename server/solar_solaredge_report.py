@@ -413,15 +413,19 @@ def audit_solaredge_schedule(backend, tenant_id, drawing_id, request):
     """Compare the approved schedule with an immutable PDF source without writing a report."""
     if (type(request) is not dict
             or set(request) - {"source_artifact_id", "approved_pages", "project_id",
-                               "include_placements", "position_check"}):
+                               "include_placements", "position_check", "baseline_source_artifact_id"}):
         raise SolarEdgeReportError("REPORT_REQUEST_INVALID")
     artifact_id = request.get("source_artifact_id")
     approved = request.get("approved_pages")
     project_id = request.get("project_id")
     include_placements = request.get("include_placements", False)
     position_check = request.get("position_check")
+    revision = "baseline_source_artifact_id" in request
+    baseline_id = request.get("baseline_source_artifact_id")
     if (type(artifact_id) is not str or not re.fullmatch(r"[0-9a-f]{64}", artifact_id)
             or type(include_placements) is not bool
+            or (revision and (type(baseline_id) is not str or not re.fullmatch(r"[0-9a-f]{64}", baseline_id)
+                              or include_placements or "position_check" in request))
             or not parse_worker.valid_approved_schedule(approved)
             or len(approved) > solar_import_sources.MAX_IMPORT_PAGES
             or ("position_check" in request and not _valid_position_check(position_check, approved))
@@ -440,17 +444,35 @@ def audit_solaredge_schedule(backend, tenant_id, drawing_id, request):
         mode = "--schedule-placements" if needs_placements else "--schedule-audit"
         if include_replacements:
             mode = "--schedule-replacements"
-        returncode, out = _run_parse_worker(content, [mode],
-                                            prefix=len(payload).to_bytes(4, "big") + payload)
+        prefix = len(payload).to_bytes(4, "big") + payload
+        if revision:
+            baseline_meta, baseline = _load_source(
+                backend, tenant_id, drawing_id, baseline_id, context["project_id"])
+            prefix += len(baseline).to_bytes(4, "big") + baseline
+            mode = "--schedule-revision"
+        returncode, out = _run_parse_worker(content, [mode], prefix=prefix)
     finally:
         _PARSE_SLOTS.release()
     if parse_worker.decode_refusal(returncode, out, schema=parse_worker.SCHEDULE_SCHEMA,
                                   max_output=parse_worker.MAX_SCHEDULE_OUTPUT_BYTES) == parse_worker.RESOURCE_REFUSAL:
         raise SolarEdgeReportError(parse_worker.RESOURCE_REFUSAL)
     decoded = parse_worker.decode_schedule(returncode, out, approved, placements=needs_placements,
-                                          include_replacements=include_replacements)
+                                          include_replacements=include_replacements, revision=revision)
     if decoded is None:
         raise SolarEdgeReportError("REPORT_PDF_UNSUPPORTED")
+    result = {"schema": SCHEDULE_RESULT_SCHEMA, "drawing_id": drawing_id,
+              "project_id": context["project_id"], "source_artifact_id": artifact_id,
+              "source_content_sha256": meta["content_sha256"]}
+    if revision:
+        sheets, observed = decoded
+        result.update(baseline_source_artifact_id=baseline_id,
+                      baseline_source_content_sha256=baseline_meta["content_sha256"])
+        expected = [approved[number - 1] if number <= len(approved) else None for number in sheets]
+        result["pages"] = [
+            {"page": number, "expected": tags, "observed": painted, "matches": tags == painted}
+            for number, tags, painted in zip(sheets, expected, observed, strict=True)
+        ]
+        return result
     approved_ids = {tag for tags in approved for tag in tags}
     placement_pages = decoded
     observed = decoded
@@ -476,9 +498,8 @@ def audit_solaredge_schedule(backend, tenant_id, drawing_id, request):
                     candidates = [item for item in all_placements or () if item[0] not in approved_ids]
                     page["position_check"]["replacements"] = _compare_replacement_tags(
                         origins, placements or (), candidates, position_check["tolerance_points"])
-    return {"schema": SCHEDULE_RESULT_SCHEMA, "drawing_id": drawing_id,
-            "project_id": context["project_id"], "source_artifact_id": artifact_id,
-            "source_content_sha256": meta["content_sha256"], "pages": pages}
+    result["pages"] = pages
+    return result
 
 
 def build_solaredge_report(backend, tenant_id, drawing_id, request):

@@ -276,6 +276,40 @@ def test_schedule_audit_reads_only_the_stored_source(tmp_path, monkeypatch, clie
     assert written(backend) == before
 
 
+def test_schedule_audit_incremental_revision(tmp_path, monkeypatch, client):
+    from test_solar_solaredge_pdf import HELVETICA, _pdf
+
+    backend, _ = seed_small(tmp_path, monkeypatch)
+    original = b"BT /F1 10 Tf 5 20 Td (S01) Tj 0 60 Td (S02) Tj ET"
+    changed = b"BT /F1 10 Tf 5 20 Td (S02) Tj 0 60 Td (S01) Tj ET"
+    baseline = _pdf(original, resources=HELVETICA)
+    prev = int(baseline.rsplit(b"startxref\n", 1)[1].splitlines()[0])
+    stream = (f"4 0 obj\n<< /Length {len(changed)} >>\nstream\n".encode()
+              + changed + b"\nendstream\nendobj\n")
+    revision = baseline + stream + (
+        f"xref\n4 1\n{len(baseline):010d} 00000 n \n"
+        f"trailer\n<< /Size 5 /Root 1 0 R /Prev {prev} >>\n"
+        f"startxref\n{len(baseline) + len(stream)}\n%%EOF\n"
+    ).encode()
+    baseline_id = sources.import_solaredge_source(backend, TENANT, "solar", baseline)["source"]["artifact_id"]
+    revision_id = sources.import_solaredge_source(backend, TENANT, "solar", revision)["source"]["artifact_id"]
+    before = written(backend)
+
+    response = post(client, {
+        "source_artifact_id": revision_id,
+        "baseline_source_artifact_id": baseline_id,
+        "approved_pages": [["S02", "S01"]],
+    }, url=SCHEDULE_URL)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["baseline_source_artifact_id"] == baseline_id
+    assert result["baseline_source_content_sha256"] == hashlib.sha256(baseline).hexdigest()
+    assert result["source_content_sha256"] == hashlib.sha256(revision).hexdigest()
+    assert result["pages"] == [{"page": 1, "expected": ["S02", "S01"], "observed": ["S01", "S02"],
+                                "matches": False}]
+    assert written(backend) == before
+
+
 @pytest.mark.parametrize("include_placements", [True, False])
 def test_schedule_audit_opt_in_placements(tmp_path, monkeypatch, client, include_placements):
     from test_solar_solaredge_pdf import HELVETICA, _pdf

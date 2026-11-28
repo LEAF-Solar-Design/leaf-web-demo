@@ -1311,14 +1311,14 @@ def audit_copy_text(pdf_bytes, approved_ids):
     return audit.findings
 
 
-def iter_page_placements(pdf_bytes, approved_pages, *, include_replacements=False):
+def iter_page_placements(pdf_bytes, approved_pages, *, include_replacements=False, sheet_numbers=None):
     """Yield approved painted tag origins in content order, in PDF points from the visible lower left."""
     audit = _PageScheduleAudit(approved_pages, include_replacements=include_replacements)
-    for _ in _iter_primitives(pdf_bytes, first_only=False, schedule_audit=audit):
+    for _ in _iter_primitives(pdf_bytes, first_only=False, schedule_audit=audit, sheet_numbers=sheet_numbers):
         yield audit.finish_page()
 
 
-def audit_page_schedule(pdf_bytes, approved_pages):
+def audit_page_schedule(pdf_bytes, approved_pages, *, sheet_numbers=None):
     """Compare exact scheduled glyph IDs on each physical PDF page.
 
     An ID may span adjacent painting text shows on the same directed baseline.
@@ -1331,8 +1331,13 @@ def audit_page_schedule(pdf_bytes, approved_pages):
     expected = tuple(tuple(page) for page in approved_pages)
     observed = [
         tuple(item.tag for item in sorted(page, key=lambda item: (-item.y, item.x)))
-        for page in iter_page_placements(pdf_bytes, expected)
+        for page in iter_page_placements(pdf_bytes, expected, sheet_numbers=sheet_numbers)
     ]
+    if sheet_numbers is not None:
+        return [
+            PageScheduleMatch(number, expected[number - 1] if number <= len(expected) else None, painted)
+            for number, painted in zip(sheet_numbers, observed, strict=True)
+        ]
     return [
         PageScheduleMatch(page, approved, painted)
         for page, (approved, painted) in enumerate(itertools.zip_longest(expected, observed), start=1)
@@ -1384,7 +1389,7 @@ def _visible_page_transform(media, crop, rotation):
 
 
 def _iter_primitives(pdf_bytes, *, first_only, copy_audit=None, stroke_inks=None, schedule_audit=None,
-                     plot_pens=None):
+                     plot_pens=None, sheet_numbers=None):
     if not isinstance(pdf_bytes, (bytes, bytearray)):
         raise SolarEdgePdfError("NOT_BYTES")
     if len(pdf_bytes) > MAX_PDF_BYTES:
@@ -1406,6 +1411,8 @@ def _iter_primitives(pdf_bytes, *, first_only, copy_audit=None, stroke_inks=None
         counter = [0, 0, 0]  # operators, decoded content bytes, annotation entries
         paths = segments = letters = text_characters = 0
         for page_number, page in enumerate(page_objects, start=1):
+            if sheet_numbers is not None and page_number not in sheet_numbers:
+                continue
             # Raw-coordinate parity is proven only for default units. Never silently scale labels.
             unit = page.attrs.get("UserUnit", 1)
             if type(unit) not in (int, float) or unit != 1:
