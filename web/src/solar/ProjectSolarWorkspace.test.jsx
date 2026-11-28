@@ -286,6 +286,9 @@ const quoteBasis = { price_basis: '1000', basis_unit: 'ea' }
 const quoteMinimum = { minimum_amount: '25.00', minimum_semantics: 'per_line_floor_after_rounding' }
 const quoteIncrement = { increment: '1/3', increment_semantics: 'ceil_quantity_before_pricing' }
 const quoteTiers = [{ up_to: 1000, rate: '40' }, { up_to: null, rate: '30' }]
+const anniversaryPolicy = (base_date, as_of) => ({
+  base_date, as_of, annual_basis_points: 1000, compound: 'anniversary', rounding: 'half_even_final_cent',
+})
 
 it.each([
   ['minimum binds', '2', { ...quoteBasis, ...quoteMinimum }, '25.00', '25.00'],
@@ -296,7 +299,18 @@ it.each([
   ['fractional billing increment', '1000.1', { ...quoteBasis, ...quoteIncrement }, '40.01', '50.02'],
   ['volume tiers', '1000.1', { ...quoteBasis, ...quoteIncrement, tiers: quoteTiers, tier_mode: 'volume' }, '30.01', '30.01'],
   ['marginal tiers', '1000.1', { ...quoteBasis, ...quoteIncrement, tiers: quoteTiers, tier_mode: 'marginal' }, '40.01', '40.01'],
-])('preserves reopened quote terms when editing the rate card (%s)', async (_name, quantity, terms, savedSubtotal, editedSubtotal) => {
+  ['base day', '1000', quoteBasis, '40.00', '50.00', anniversaryPolicy('2024-02-29', '2024-02-29')],
+  ['before leap-day anniversary', '1000', quoteBasis, '40.00', '50.00', anniversaryPolicy('2024-02-29', '2025-02-27')],
+  ['leap-day anniversary', '1000', quoteBasis, '44.00', '55.00', anniversaryPolicy('2024-02-29', '2025-02-28')],
+  ['three anniversaries', '1000', quoteBasis, '53.24', '66.55', anniversaryPolicy('2024-02-29', '2027-02-28')],
+  ['minimum after escalation', '2', { ...quoteBasis, ...quoteMinimum }, '25.00', '25.00',
+    anniversaryPolicy('2024-02-29', '2027-02-28')],
+  ['tier selected before billing and then escalated', '1000.1', { ...quoteBasis, ...quoteIncrement,
+    tiers: [{ up_to: '1000.1', rate: '40' }, quoteTiers[1]], tier_mode: 'volume', tier_quantity_basis: 'measured',
+  }, '44.01', '44.01', anniversaryPolicy('2024-02-29', '2025-02-28')],
+])('preserves reopened quote terms when editing the rate card (%s)', async (
+  name, quantity, terms, savedSubtotal, editedSubtotal, escalation,
+) => {
   const h = estimateControlsFixture()
   const estimate = h.saved.estimate
   estimate.takeoff.lines[0].quantity = quantity
@@ -305,6 +319,9 @@ it.each([
   estimate.lines[0].amount = savedSubtotal
   estimate.priced_subtotal = savedSubtotal
   Object.assign(estimate.rate_card.rates[0], { ...terms, rate: '40' })
+  if (escalation) estimate.rate_card.cost_escalation = escalation
+  const retry = name === 'tier selected before billing and then escalated'
+  if (retry) h.client.saveEstimate.mockResolvedValueOnce({ ok: false, status: null, reason: 'SIP_R7_TIMEOUT' })
 
   h.mountEstimate()
   h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
@@ -317,9 +334,20 @@ it.each([
   expect(screen.getByText(`Priced subtotal (preview): $${editedSubtotal}`)).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Save estimate' }))
   await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(1))
-  expect(h.client.saveEstimate.mock.calls[0][0].rateCard.rates).toEqual([
+  const first = h.client.saveEstimate.mock.calls[0][0]
+  expect(first.rateCard.cost_escalation).toEqual(escalation)
+  expect(first.rateCard.rates).toEqual([
     { line_id: 'panels', unit: 'ea', rate: '50', ...terms },
   ])
+  if (retry) {
+    await screen.findByText('Save outcome unknown. Retry Save estimate with the unchanged card.')
+    fireEvent.click(screen.getByRole('button', { name: 'Save estimate' }))
+    await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
+    const second = h.client.saveEstimate.mock.calls[1][0]
+    expect(second.requestId).toBe(first.requestId)
+    expect(second.rateCard).toBe(first.rateCard)
+    expect(h.key).toHaveBeenCalledTimes(1)
+  }
 })
 
 it('saves through the validated callback boundary, reopens all saved quantities and exports exact Blob bytes', async () => {

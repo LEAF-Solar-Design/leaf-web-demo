@@ -34,7 +34,7 @@ function billingQuantity(quantity, increment) {
   return { value: ((numerator + denominator - 1n) / denominator) * step.value, scale: step.scale }
 }
 
-function quoteCharge(billing, price, terms) {
+function quoteCharge(measured, billing, price, terms) {
   if (terms?.tiers === undefined) return { value: billing.value * price.value, scale: billing.scale * price.scale }
   const { tiers, tier_mode: mode } = terms
   if (!Array.isArray(tiers) || !tiers.length || tiers.length > 128 || !['volume', 'marginal'].includes(mode)) return null
@@ -48,7 +48,9 @@ function quoteCharge(billing, price, terms) {
     if (!rate || open !== (index === tiers.length - 1) || (!open && !bound)) return null
     const upper = open ? quantity : bound.value * (TERM_SCALE / bound.scale) * billing.scale
     if (!open && upper <= lower) return null
-    const last = open || quantity <= upper
+    const last = open || (mode === 'volume' && terms.tier_quantity_basis === 'measured'
+      ? measured.value * bound.scale <= bound.value * measured.scale
+      : quantity <= upper)
     const scaledRate = rate.value * (TERM_SCALE / rate.scale)
     if (mode === 'marginal') charge += ((last ? quantity : upper) - lower) * scaledRate
     if (last) return { value: mode === 'volume' ? quantity * scaledRate : charge, scale: scale * TERM_SCALE }
@@ -57,7 +59,31 @@ function quoteCharge(billing, price, terms) {
   return null
 }
 
-export function estimateLineCents(line, rate, terms) {
+function calendarDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000-')) return null
+  const date = new Date(value)
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
+    ? value.split('-').map(Number)
+    : null
+}
+
+function escalationFactor(policy) {
+  if (policy === undefined) return ONE
+  if (!policy || Object.keys(policy).length !== 5 || policy.compound !== 'anniversary' ||
+      policy.rounding !== 'half_even_final_cent' || !Number.isInteger(policy.annual_basis_points) ||
+      policy.annual_basis_points < 0 || policy.annual_basis_points > 10000) return null
+  const base = calendarDate(policy.base_date), asOf = calendarDate(policy.as_of)
+  if (!base || !asOf || policy.as_of < policy.base_date) return null
+  const [year, month, day] = asOf
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const anniversaryDay = !leap && base[1] === 2 && base[2] === 29 ? 28 : base[2]
+  const beforeAnniversary = month * 100 + day < base[1] * 100 + anniversaryDay
+  const years = year - base[0] - Number(beforeAnniversary)
+  if (years > 100) return null
+  return { value: BigInt(10000 + policy.annual_basis_points) ** BigInt(years), scale: 10000n ** BigInt(years) }
+}
+
+export function estimateLineCents(line, rate, terms, escalation = ONE) {
   if (line?.status !== 'computed' || line.priceable !== true) return null
   const quantity = decimal(line.quantity), price = decimal(rate)
   if (!quantity || !price) return null
@@ -67,10 +93,10 @@ export function estimateLineCents(line, rate, terms) {
   if (!basis?.value || !minimum) return null
   const billing = billingQuantity(quantity, terms?.increment)
   if (!billing) return null
-  const charge = quoteCharge(billing, price, terms)
-  if (!charge) return null
-  const numerator = charge.value * basis.scale * 100n
-  const denominator = charge.scale * basis.value
+  const charge = quoteCharge(quantity, billing, price, terms)
+  if (!charge || !escalation) return null
+  const numerator = charge.value * basis.scale * escalation.value * 100n
+  const denominator = charge.scale * basis.value * escalation.scale
   const cents = numerator / denominator, remainder = numerator % denominator
   const rounded = cents + (remainder * 2n > denominator || (remainder * 2n === denominator && cents % 2n === 1n) ? 1n : 0n)
   const floor = minimum.value * 100n / minimum.scale
@@ -78,6 +104,7 @@ export function estimateLineCents(line, rate, terms) {
 }
 
 const money = (cents) => `$${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
+const DEFAULT_CARD = { schema: 'leaf.solar-estimate-rate-card.v1', label: 'TEST RATES', currency: 'USD' }
 
 const UNPRICED_LABELS = {
   RATE_MISSING: 'Missing rates',
@@ -157,6 +184,7 @@ export default function ProjectGroundEstimatePanel(props) {
   const [state, setState] = useState({ phase: 'idle', generation: 0 })
   const [, refresh] = useState(0)
   const [rates, setRates] = useState({})
+  const [cardFields, setCardFields] = useState(DEFAULT_CARD)
   const [rateVersion, setRateVersion] = useState('TEST-1')
   const [checkpoint, setCheckpoint] = useState(null)
   const [notice, setNotice] = useState('')
@@ -198,7 +226,7 @@ export default function ProjectGroundEstimatePanel(props) {
   }, [props.projectClient])
 
   useLayoutEffect(() => {
-    setRates({}); setRateVersion('TEST-1'); setCheckpoint(null); setDirty(false); setNotice(''); setWorking(false)
+    setRates({}); setCardFields(DEFAULT_CARD); setRateVersion('TEST-1'); setCheckpoint(null); setDirty(false); setNotice(''); setWorking(false)
   }, [sourceKey])
 
   useLayoutEffect(() => {
@@ -240,8 +268,10 @@ export default function ProjectGroundEstimatePanel(props) {
         const result = outcome.data.result
         if (!result.saved) { setCheckpoint(null); setNotice('No saved estimate for this version.'); return }
         const estimate = result.estimate
-        setRates(Object.fromEntries(estimate.rate_card.rates.map((row) => [row.line_id, row])))
-        setRateVersion(estimate.rate_card.version)
+        const { rates: rows, version, ...fields } = estimate.rate_card
+        setRates(Object.fromEntries(rows.map((row) => [row.line_id, row])))
+        setCardFields({ ...DEFAULT_CARD, ...fields })
+        setRateVersion(version)
         retry.current = null
         setDirty(false); setCheckpoint({ ...result, key })
         presented.current = () => mounted.current && draftSource.current === key &&
@@ -254,9 +284,10 @@ export default function ProjectGroundEstimatePanel(props) {
         if (!admitted.projectClient.getSnapshot().ownsCheckout) { setNotice('Check out drawing before saving an estimate.'); return }
         if (!visible.lines && !retry.current) return
         if (!retry.current) {
-          const rateCard = { schema: 'leaf.solar-estimate-rate-card.v1', label: 'TEST RATES', currency: 'USD',
+          const rateCard = { ...cardFields,
             version: rateVersion, rates: visible.lines.map((line) => rates[line.line_id])
               .filter((row) => row?.rate).map((row) => ({ ...row })) }
+          if (rateCard.cost_escalation) rateCard.cost_escalation = Object.freeze({ ...rateCard.cost_escalation })
           const requestId = props.newProjectIntentKey ? props.newProjectIntentKey() : globalThis.crypto.randomUUID()
           rateCard.rates.forEach(Object.freeze)
           Object.freeze(rateCard.rates)
@@ -334,6 +365,7 @@ export default function ProjectGroundEstimatePanel(props) {
     }
   }
   const reasonCounts = new Map()
+  const escalation = escalationFactor(cardFields.cost_escalation)
   const amounts = visible.lines?.map((line) => {
     const terms = rates[line.line_id]
     const rate = terms?.rate ?? ''
@@ -344,7 +376,7 @@ export default function ProjectGroundEstimatePanel(props) {
       cents = typeof amount === 'string' && /^\d+\.\d{2}$/.test(amount) ? BigInt(amount.replace('.', '')) : null
       reason = row?.pricing_reason === 'QUANTITY_INVALID' ? 'QUANTITY_MISSING' : row?.pricing_reason
     } else {
-      cents = estimateLineCents(line, rate, terms)
+      cents = estimateLineCents(line, rate, terms, escalation)
       if (cents === null) reason = draftReason(line, rate, terms)
     }
     if (cents === null) {
