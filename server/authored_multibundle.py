@@ -4,7 +4,7 @@ import re
 
 def matches(description):
     prompt = description.casefold()
-    return quota_review(prompt) or (bool(re.search(r"\bbundles?\b", prompt))
+    return quota_review(prompt) or shared_trunks(prompt) or (bool(re.search(r"\bbundles?\b", prompt))
             and bool(re.search(r"\btrays?\b", prompt))
             and bool(re.search(r"\b(?:rout\w*|rerout\w*|allocat\w*)\b", prompt)))
 
@@ -15,8 +15,17 @@ def quota_review(prompt):
             and bool(re.search(r"\b(?:spare\s+inputs?|compatible\s+(?:equipment\s+)?terminals?)\b", prompt)))
 
 
+def shared_trunks(prompt):
+    return (bool(re.search(r"\b(?:cables?|bundles?|wires?|home[ -]?runs?)\b", prompt))
+            and bool(re.search(r"\b(?:aisles?|trays?)\b", prompt))
+            and bool(re.search(r"\btrunks?\b", prompt))
+            and bool(re.search(r"\b(?:consolidat\w*|combin\w*|merg\w*)\b|\b(?:one|single)\s+trunk\b", prompt)))
+
+
 def build_body(description):
-    return _BODY.replace("__QUOTA_REVIEW__", repr(quota_review(description.casefold())))
+    prompt = description.casefold()
+    return (_BODY.replace("__QUOTA_REVIEW__", repr(quota_review(prompt)))
+            .replace("__CONSOLIDATE__", repr(shared_trunks(prompt))))
 
 
 _BODY = r"""
@@ -24,18 +33,21 @@ import math
 import re
 
 
-def network(intake):
+def network(intake, consolidate):
     # Tray terminals are joined at coincident plan-view endpoints. Interior
     # vertices describe bends. Crossing trays do not imply an electrical joint.
-    graph, limits, bundles = {}, {}, {}
+    graph, limits, bundles, geometry = {}, {}, {}, {}
     handles = set()
     for entity in intake.get("polylines", []):
         if entity.get("space") == "paper":
             continue
         layer = entity.get("layer", "").casefold()
-        if re.search(r"\btrays?\b", layer):
+        if re.search(r"\btrays?\b", layer) or (
+                consolidate and re.search(r"\baisles?\b", layer) and re.search(r"\bcap(?:acity)?\b", layer)):
             kind, quantity = "tray", r"(?:cap|capacity)"
-        elif re.search(r"\bbundles?\b", layer):
+        elif re.search(r"\bbundles?\b", layer) or (
+                consolidate and re.search(r"\b(?:cables?|wires?|home[ -]?runs?)\b", layer)
+                and re.search(r"\b(?:load|demand)\b", layer)):
             kind, quantity = "bundle", r"(?:load|demand)"
         else:
             continue
@@ -57,11 +69,12 @@ def network(intake):
             raise ValueError(f"Tray {handle} must have straight segments.")
         length = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
         limits[handle] = units
+        geometry[handle] = points
         graph.setdefault(points[0], []).append((handle, length, points))
         graph.setdefault(points[-1], []).append((handle, length, points[::-1]))
     if not bundles or not limits:
         raise ValueError("Draw tray centerlines on 'Tray cap N' and requests on 'Bundle load N'.")
-    return graph, limits, bundles
+    return graph, limits, bundles, geometry
 
 
 def paths(graph, limits, start, end, demand, spend):
@@ -190,9 +203,12 @@ def assign_routes(limits, bundles, terminals, options, spend):
 
 def run(intake, params):
     review = __QUOTA_REVIEW__
+    consolidate = __CONSOLIDATE__
     if review and len(intake.get("polylines", [])) > 2048:
         raise ValueError("Routing quota review exceeds the supported drawing size.")
-    graph, limits, bundles = network(intake)
+    graph, limits, bundles, geometry = network(intake, consolidate)
+    if consolidate:
+        bundles = dict(sorted(bundles.items()))
     budget = 20000
 
     def spend():
@@ -218,16 +234,33 @@ def run(intake, params):
     if review:
         overlay["highlight_handles"] = list(audit["saved_overages"])
     if best is None:
-        return {"status": "infeasible", "routes": {}, **audit}, overlay
+        report = {"status": "infeasible", "routes": {}, **audit}
+        if consolidate:
+            report["shared_trunks"] = {}
+        return report, overlay
     loads = dict.fromkeys(limits, 0)
+    members = {}
     result = {}
     for h, (length, terminal, trays, points) in best.items():
         for t in trays:
             loads[t] += bundles[h][2]
+            if consolidate:
+                members.setdefault(t, []).append(h)
         result[h] = {"length": length, "trays": list(trays), "points": [list(p) for p in points]}
         if terminal:
             result[h]["replacement_terminal"] = terminal
-        overlay["polylines"].append({"pts": result[h]["points"]})
-    return ({"status": "optimal", "routes": result, "total_length": best_length,
-             "units": "drawing_units", "tray_loads": loads, "tray_capacities": limits, **audit}, overlay)
+        if not consolidate:
+            overlay["polylines"].append({"pts": result[h]["points"]})
+    report = {"status": "optimal", "routes": result, "total_length": best_length,
+              "units": "drawing_units", "tray_loads": loads, "tray_capacities": limits, **audit}
+    if consolidate:
+        trunks = {}
+        for tray, runs in sorted(members.items()):
+            points = [list(point) for point in geometry[tray]]
+            overlay["polylines"].append({"pts": points})
+            if len(runs) > 1:
+                trunks[tray] = {"member_handles": sorted(runs), "points": points,
+                                "redundant_route_copies": len(runs) - 1}
+        report["shared_trunks"] = trunks
+    return report, overlay
 """
