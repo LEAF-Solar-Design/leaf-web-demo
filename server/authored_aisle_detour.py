@@ -319,18 +319,47 @@ def inside_drawn_aisles(a, b, aisles):
                              for p in intervals(a, b, hit))
 
 
-def certified_straight_aisle_route(a, b, aisles, arrays, radius):
-    # Containment within any one footprint certifies the whole swept segment.
-    # A route that needs a detour or crosses an internal footprint seam needs
-    # an offset-domain solver.
-    for box, edges in nearby(a, b, aisles):
-        if location(a, edges) != 1 or location(b, edges) != 1:
-            continue
-        cuts = set()
-        split_at_edges(a, difference(b, a), edges, cuts)
-        if not cuts and separated_from_edges(a, b, edges, radius**2):
-            return not violates_clearance(a, b, arrays, radius)
-    return False
+def exposed_aisle_edges(aisles):
+    # Orient each ring so its interior lies to the left of its directed edges.
+    rings = [(box, edges if sum(cross(a, b) for a, b in edges) > 0
+              else [(b, a) for a, b in edges]) for box, edges in aisles]
+    input_edges = sorted({tuple(sorted((a, b))) for _, edges in rings for a, b in edges})
+    boundary = set()
+    for a, b in input_edges:
+        direction = difference(b, a)
+        neighbors = nearby(a, b, rings)
+        cuts = {Fraction(0), Fraction(1)}
+        for _, edges in neighbors:
+            split_at_edges(a, direction, edges, cuts)
+        stations = sorted(cuts)
+        for lo, hi in zip(stations, stations[1:]):
+            midpoint = at(a, direction, (lo + hi)/2)
+            interior_sides = set()
+            for _, edges in neighbors:
+                position = location(midpoint, edges)
+                if position == 1:
+                    interior_sides.update((False, True))
+                    break
+                if position == 0:
+                    for p, q in edges:
+                        edge = difference(q, p)
+                        x0, y0, x1, y1 = bounds((p, q))
+                        if (cross(edge, difference(midpoint, p)) == 0
+                                and x0 <= midpoint[0] <= x1 and y0 <= midpoint[1] <= y1):
+                            interior_sides.add(dot(edge, direction) > 0)
+            if len(interior_sides) == 1:
+                boundary.add((at(a, direction, lo), at(a, direction, hi)))
+    return sorted(boundary)
+
+
+def certified_straight_aisle_route(a, b, aisles, aisle_boundary, arrays, radius):
+    if not inside_drawn_aisles(a, b, aisles):
+        return False
+    cuts = set()
+    split_at_edges(a, difference(b, a), aisle_boundary, cuts)
+    return (not cuts
+            and separated_from_edges(a, b, aisle_boundary, radius**2)
+            and not violates_clearance(a, b, arrays, radius))
 
 
 def add_edge(graph, a, b):
@@ -744,6 +773,7 @@ def run(intake, params):
                      "message": "Give located departure and arrival ports for each of two saved cable handles."},
                     {"highlight_handles": [], "markers": [], "polylines": []})
         graph = {} if closed_aisle else build_graph(arrays, aisles, centerlines, endpoints, radius)
+        aisle_boundary = exposed_aisle_edges(aisles) if closed_aisle else []
         if __JOINT_PORTS__:
             return joint_port_report(graph, located_ports, __SHAREABLE_PORTS__)
         findings, unavailable, crossings, tied, choices = {}, {}, {}, {}, {}
@@ -770,7 +800,7 @@ def run(intake, params):
                 bound_ports = {"departure": ports_by_point(ports["departure"], start),
                                "arrival": ports_by_point(ports["arrival"], end)}
             if closed_aisle:
-                if not certified_straight_aisle_route(start, end, aisles, arrays, radius):
+                if not certified_straight_aisle_route(start, end, aisles, aisle_boundary, arrays, radius):
                     unavailable[handle] = "closed_aisle_detour_unresolved"
                     continue
                 graph = {}

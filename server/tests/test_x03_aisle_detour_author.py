@@ -140,6 +140,40 @@ def test_certifies_straight_closed_aisle_route(ask, outline, keepout, expected):
         assert overlay["polylines"] == [{"pts": route["points"]}]
 
 
+@pytest.mark.parametrize("right, expected", [
+    ([(0, -2), (0, 2), (6, 2), (6, -2)], True),
+    ([(-.5, -2), (6, -2), (6, 2), (-.5, 2)], True),
+    ([(0, -.75), (6, -.75), (6, .75), (0, .75)], True),
+    ([(0, -.74), (6, -.74), (6, .75), (0, .75)], False),
+    ([(.01, -2), (6, -2), (6, 2), (.01, 2)], False),
+], ids=["reversed-shared-wall", "overlap", "partial-seam-exact-contact",
+        "partial-seam-too-narrow", "disconnected"])
+def test_certifies_straight_tray_across_closed_aisle_union(right, expected, tmp_path):
+    left = [(-6, -2), (0, -2), (0, 2), (-6, 2)]
+    rows = [entity("Closed Aisle", "C1", left, closed=True),
+            entity("Closed Aisle", "C2", right, closed=True),
+            entity("Cable", "B1", [START, END])]
+    raw = intake_dxf.intake_to_dxf(dict(layers=["Closed Aisle", "Cable"], polylines=rows))
+    drawing = tmp_path / "aisle-union.dxf"
+    drawing.write_bytes(raw.replace(b"9\n$HANDSEED\n", b"9\n$INSUNITS\n70\n6\n9\n$HANDSEED\n", 1))
+    spec, source, _ = tools_fallback.author_tool(
+        "Find the shortest tray path through the closed aisles. Tray width 1 m and side clearance .25 m.")
+    assert spec["engine_op"] == "aisle_detour"
+    state, output = invoke(source, drawing.read_bytes())
+    assert state == "ok", output
+    report, overlay = output
+    if expected:
+        route = report["shortest_legal_routes"]["B1"]
+        assert route["length"] == 10
+        assert route["points"] == [list(START), list(END)]
+        assert report["unavailable"] == {}
+        assert overlay["polylines"] == [{"pts": route["points"]}]
+    else:
+        assert report["shortest_legal_routes"] == {}
+        assert report["unavailable"] == {"B1": "closed_aisle_detour_unresolved"}
+        assert overlay["polylines"] == []
+
+
 def simple_paths(edges, start, end):
     # Exhaust every simple path in the independently enumerated legal graph.
     pending = [([start], 0.0)]
