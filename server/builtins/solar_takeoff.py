@@ -13,6 +13,7 @@ import solar_physical_state as ps
 from solar_ground_conversion import tracker_entities
 from solar_artifacts import ArtifactOutput
 from solar_design_graph import GraphValidationError
+from solar_solve_results import HOMERUN_KINDS, homeruns_follow_topology
 
 READS_PHYSICAL_HEAD = True
 READS_SOURCE_BINDING = True
@@ -45,7 +46,7 @@ _GROUND = (
     ("drives", "Drive Unit", "ea"), ("dc_capacity", "DC Capacity", "kWp"),
 )
 _PHASE_B = (
-    ("dc_homeruns", "ft", "E3a"), ("trench", "ft", "E3a"),
+    ("trench", "ft", "E3a"),
     ("harness", "ea", "E3a"), ("roads", "m", "E3a"), ("fence", "m", "E3a"),
     ("string_wire", "ft", "E2"), ("feeder_conductor_spec", "ft", "E2"),
     ("ac_collection", "ft", "E3b"), ("transformers_mv", "ea", "E3b"),
@@ -191,19 +192,51 @@ def _graph_lines(graph, source, physical):
                           "graph.inverters (is_l2, equipment_type, model)"))
     feeders = [r for r in graph.get("routes", []) if r["route_kind"] == "feeder"]
     lines.append(line("feeders.count", "Feeders", "Feeders", "ea", len(feeders), "graph.routes.feeder"))
+    lines.extend(_gauge_lengths(feeders, "feeders.length", "Feeders", "Feeder",
+                                "graph.routes.feeder", source, physical))
+    return lines
+
+
+def _gauge_lengths(routes, prefix, category, label, basis, source, physical):
     gauges = {}
-    for route in feeders:
+    for route in routes:
         gauge = route["wire_gauge"]
         if type(gauge) is not str:
             _fail("TAKEOFF_INPUT_INVALID")
         gauges[gauge] = gauges.get(gauge, Decimal(0)) + _number(route["length_ft"])
         if len(gauges) > MAX_GAUGE_GROUPS:
             _fail("TAKEOFF_LIMIT_EXCEEDED")
+    lines = []
     for gauge, total in sorted(gauges.items()):
         suffix = "g_" + hashlib.sha256(gauge.encode("utf-8")).hexdigest()[:30] if gauge else "unspecified"
-        lines.append(line("feeders.length." + suffix, "Feeders",
-                          "Feeder length, gauge " + (gauge[:MAX_LABEL] or "unspecified"),
-                          "ft", total, "graph.routes.feeder.length_ft (wire_gauge)"))
+        lines.append(_line(prefix + "." + suffix, category,
+                           f"{label} length, gauge " + (gauge[:MAX_LABEL] or "unspecified"),
+                           "ft", total, "graph", basis + ".length_ft (wire_gauge)", source, physical))
+    return lines
+
+
+def _homerun_lines(graph, source, physical):
+    routes = [route for route in graph.get("routes", []) if route["route_kind"] in HOMERUN_KINDS]
+    reason = None
+    total = None
+    if not routes:
+        reason = "DC_HOMERUN_ROUTING_ABSENT"
+    else:
+        expected = {(string["id"], kind) for string in graph["strings"] for kind in HOMERUN_KINDS}
+        actual = {(route["from_ref"], route["route_kind"]) for route in routes}
+        if actual != expected or len(actual) != len(routes):
+            reason = "DC_HOMERUN_ROUTING_INCOMPLETE"
+        elif (any(route["validity"]["state"] != "valid" for route in routes)
+              or not homeruns_follow_topology(graph)):
+            reason = "DC_HOMERUN_ROUTING_STALE"
+        else:
+            total = sum((_number(route["length_ft"]) for route in routes), Decimal(0))
+    basis = "graph.routes.dc_homeruns"
+    lines = [_line("phase_b.dc_homeruns", "DC Homeruns", "DC homerun length", "ft", total,
+                   "graph", basis + ".length_ft", source, physical, reason=reason, priceable=False)]
+    if reason is None:
+        lines.extend(_gauge_lengths(routes, "dc_homeruns.length", "DC Homeruns", "DC homerun",
+                                    basis, source, physical))
     return lines
 
 
@@ -332,6 +365,7 @@ def run(graph, params, physical_head=None, source_binding=None):
         lines = _graph_lines(graph, source_binding, physical_head)
         lines.extend(_ground_lines(source_binding, physical_head, spacing, reason))
         lines.extend(_earthwork_lines(source_binding, physical_head, reason))
+        lines.extend(_homerun_lines(graph, source_binding, physical_head))
         lines.extend(_line("phase_b." + name, "Phase B", name.replace("_", " "), unit,
                            None, "none", "phase-b:" + phase, source_binding, physical_head,
                            reason="phase-b:" + phase, status="not-computed", priceable=False)
