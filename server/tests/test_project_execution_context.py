@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+import deps
 import project_execution_context as context
 import platform_link
 import session_store
@@ -216,6 +217,9 @@ def test_turn_start_persists_binding_and_emits_only_constant_sidecar(custody, mo
 def assistant_state(custody, monkeypatch):
     import solar_project_graph
     session, calls = custody
+    monkeypatch.setattr(session_store, "active_turn_subject", lambda *_a: "auth0|author")
+    monkeypatch.setattr(session_store, "active_turn_tier", lambda *_a: "hosted_pro")
+    monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority", lambda _s: (ORG, "hosted_pro"))
     monkeypatch.setattr(solar_project_context, "resolve_context", lambda *_a, **_k: SimpleNamespace(
         binding=SimpleNamespace(organization_id=UUID(ORG), project_id=UUID(PROJECT),
             drawing_id=UUID(DRAWING), input_version_id=UUID(VERSION),
@@ -283,3 +287,133 @@ def test_drawing_state_refuses_unbound_inactive_project_turn(custody, monkeypatc
     with pytest.raises(context.ContextError, match="^project_turn_authority_required$") as exc:
         context.drawing_state("session-1", "other-turn", ORG)
     assert exc.value.status_code == 403
+
+
+@pytest.fixture()
+def verified_drawing_state(monkeypatch):
+    from leaf_platform import project_lifecycle
+    import solar_project_graph
+
+    storage = f"project:{ORG}:{PROJECT}"
+    session = {"tenant_id": storage, "org_id": ORG, "project_id": PROJECT,
+               "session_id": "session-1", "active_turn_id": "turn-1",
+               "turn_started_at": time.time()}
+    calls = {"authors": [], "roles": [], "subjects": [], "bindings": []}
+    monkeypatch.setattr(session_store, "get_session", lambda _s: deepcopy(session))
+    monkeypatch.setattr(session_store, "turn_started_data", lambda *args: (
+        {context.KEY: deepcopy(BOUND)} if args == ("session-1", "turn-1", storage) else None))
+    monkeypatch.setattr(session_store, "active_turn_subject", lambda *args: (
+        "auth0|author" if args == ("session-1", "turn-1", storage, turn_runner.turn_max_s()) else None))
+    monkeypatch.setattr(session_store, "active_turn_tier", lambda *args: (
+        "hosted_pro" if args == ("session-1", "turn-1", storage) else None))
+
+    def authority(subject):
+        calls["subjects"].append(subject)
+        return ORG, "hosted_basic"
+
+    def identity_binding(authority, subject):
+        calls["bindings"].append((authority, subject))
+        return SimpleNamespace(platform_tenant_id=UUID(ORG), binding_id=UUID(OTHER))
+
+    monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority", authority)
+    monkeypatch.setattr(platform_link, "_load_platform", lambda: (
+        SimpleNamespace(resolve_active_identity_binding=identity_binding), None, None))
+    monkeypatch.setattr(project_lifecycle, "require_project_role", lambda *args, **kwargs:
+                        calls["roles"].append((args, kwargs)))
+
+    def resolve(author, project, version, **kwargs):
+        calls["authors"].append(author)
+        assert (project, version) == (UUID(PROJECT), UUID(VERSION))
+        assert kwargs["write"] is False
+        return SimpleNamespace(binding=SimpleNamespace(
+            organization_id=UUID(ORG), project_id=UUID(PROJECT), drawing_id=UUID(DRAWING),
+            input_version_id=UUID(VERSION), head_version_id=UUID(VERSION), is_head=True,
+            version=SimpleNamespace(seq=3)), intake_sha256="a" * 64,
+            intake={"polylines": [{"layer": "Panels"}]})
+
+    monkeypatch.setattr(solar_project_context, "resolve_context", resolve)
+    monkeypatch.setattr(solar_project_graph, "_companion", lambda _i: None)
+    monkeypatch.setenv("LEAF_APP_DISPATCH_SECRET", "synthetic")
+    return storage, calls
+
+
+def _verified_drawing_response(storage):
+    from routers import agent
+    return agent.internal_project_drawing_state(agent.ProjectDrawingStateRequest(
+        tenant_id=storage, session_id="session-1", turn_id="turn-1"), "synthetic")
+
+
+def test_project_storage_drawing_state_uses_verified_turn_author(verified_drawing_state):
+    storage, calls = verified_drawing_state
+    response = _verified_drawing_response(storage)
+    assert response.status_code == 200
+    value = json.loads(response.body)
+    assert value["binding"] == BOUND
+    assert value["revision"] == 3
+    assert value["summary"] == {"entity_total": 1, "layers": [{"name": "Panels", "count": 1}]}
+    assert calls["subjects"] == ["auth0|author"]
+    assert calls["bindings"] == [("auth0", "auth0|author")]
+    assert calls["roles"] == [((UUID(ORG), UUID(PROJECT), UUID(OTHER)), {"write": False})]
+    assert len(calls["authors"]) == 2
+    first, second = calls["authors"]
+    assert first is second
+    assert isinstance(first, deps.TenantContext)
+    assert str(first) == first.org_id == ORG
+    assert first.subject == "auth0|author"
+    assert first.authority_resolved is True
+    assert first.tier == "hosted_pro"
+
+
+def test_project_storage_drawing_state_requires_turn_subject(verified_drawing_state, monkeypatch):
+    storage, calls = verified_drawing_state
+    monkeypatch.setattr(session_store, "active_turn_subject", lambda *_a: None)
+    response = _verified_drawing_response(storage)
+    assert response.status_code == 403
+    assert json.loads(response.body)["error"]["error_code"] == "project_turn_authority_required"
+    assert calls["subjects"] == calls["roles"] == calls["authors"] == []
+
+
+def test_project_storage_drawing_state_refuses_cross_org_author(verified_drawing_state, monkeypatch):
+    storage, calls = verified_drawing_state
+    monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority", lambda _s: (OTHER, "hosted_pro"))
+    response = _verified_drawing_response(storage)
+    assert response.status_code == 403
+    assert json.loads(response.body)["error"]["error_code"] == "project_context_forbidden"
+    assert calls["roles"] == calls["authors"] == []
+
+
+def test_project_storage_unbound_drawing_state_skips_author(verified_drawing_state, monkeypatch):
+    storage, calls = verified_drawing_state
+    monkeypatch.setattr(session_store, "turn_started_data", lambda *_a: {})
+    monkeypatch.setattr(session_store, "active_turn_subject", lambda *_a: pytest.fail("unbound author lookup"))
+    response = _verified_drawing_response(storage)
+    assert response.status_code == 200
+    assert json.loads(response.body) == {"binding": None}
+    assert calls["subjects"] == calls["roles"] == calls["authors"] == []
+
+
+def test_project_storage_drawing_state_authority_failure_closes(verified_drawing_state, monkeypatch):
+    storage, calls = verified_drawing_state
+
+    def failed(_subject):
+        raise OSError("private authority diagnostics")
+
+    monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority", failed)
+    response = _verified_drawing_response(storage)
+    assert response.status_code == 403
+    assert "private" not in response.body.decode()
+    assert calls["roles"] == calls["authors"] == []
+
+
+def test_project_storage_drawing_state_refuses_revoked_role(verified_drawing_state, monkeypatch):
+    from leaf_platform import project_lifecycle
+    storage, calls = verified_drawing_state
+
+    def revoked(*_a, **_kw):
+        raise project_lifecycle.LifecycleForbidden("revoked")
+
+    monkeypatch.setattr(project_lifecycle, "require_project_role", revoked)
+    response = _verified_drawing_response(storage)
+    assert response.status_code == 403
+    assert json.loads(response.body)["error"]["error_code"] == "project_context_forbidden"
+    assert calls["authors"] == []
