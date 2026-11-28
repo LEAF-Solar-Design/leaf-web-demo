@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Literal, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -324,7 +324,8 @@ def _job_for_tenant(job_id: str, tenant_id: str) -> Optional[Dict[str, Any]]:
         **({"strict": True} if is_demo_context(tenant_id) else {}))
 
 
-def _capability_access(rec, tenant, *, write=False, binding=None, bound_tenant_id=None):
+def _capability_access(rec, tenant, *, write=False, binding=None, bound_tenant_id=None,
+                       verify_project_read=False):
     """Authorize with the verified caller and stored project on every observation."""
     access_options = {"binding": binding} if binding is not None else {}
     actor = resolve_demo_actor(tenant)
@@ -339,7 +340,10 @@ def _capability_access(rec, tenant, *, write=False, binding=None, bound_tenant_i
     if rec is None:
         return
     context = rec.get("execution_context")
-    if isinstance(context, dict) and context.get("schema") == "leaf.solar-project-graph-job.v1":
+    schema = context.get("schema") if isinstance(context, dict) else None
+    if schema == "leaf.solar-project-graph-job.v1" or (
+        verify_project_read and schema == "leaf.project-read-job.v1"
+    ):
         if (not isinstance(tenant, deps.TenantContext) or not tenant.subject
                 or rec.get("tenant_id") != (bound_tenant_id if bound_tenant_id is not None
                                              else _bound_tenant_id(tenant))
@@ -376,11 +380,13 @@ def _capability_access(rec, tenant, *, write=False, binding=None, bound_tenant_i
         raise LookupError("job unavailable")
 
 
-def _access_error(rec, tenant, job_id, *, write=False, binding=None, bound_tenant_id=None):
+def _access_error(rec, tenant, job_id, *, write=False, binding=None, bound_tenant_id=None,
+                  verify_project_read=False):
     try:
         options = ({"binding": binding, "bound_tenant_id": bound_tenant_id}
                    if binding is not None else {})
-        _capability_access(rec, tenant, write=write, **options)
+        _capability_access(rec, tenant, write=write,
+                           verify_project_read=verify_project_read, **options)
     except DemoActorRefused:
         return _demo_refusal()
     except DemoActorUnavailable:
@@ -1533,35 +1539,88 @@ def _running_split_progress(rec, tenant_id):
         return None
 
 
-@router.get("/api/jobs/{job_id}")
-def get_job(job_id: str, tenant=Depends(deps.require_tenant), *,
-            assembly_input_version: Optional[uuid.UUID] = None,
-            include_solve_progress: bool = False):
-    tenant_id = _bound_tenant_id(tenant)
+def _readable_job(job_id, tenant, tenant_id, *, verify_project_read=False):
     if is_demo_context(tenant):
         rec, denied = _demo_observation(job_id, tenant)
         if denied is not None:
-            return denied
+            return None, denied
     else:
         rec = _job_for_tenant(job_id, tenant_id)
     # 404 (never 403) both when the job is unknown AND when it belongs to another
     # tenant — no cross-tenant existence leak (security-audit F8).
     if rec is None or rec.get("tenant_id") != tenant_id:
-        return error_response(ErrorCode.BAD_PARAMS, f"unknown job_id: {job_id}",
+        return None, error_response(ErrorCode.BAD_PARAMS, f"unknown job_id: {job_id}",
                               retryable=False, status_code=404)
-    denied = _access_error(rec, tenant, job_id)
-    if denied is None and assembly_input_version is not None:
+    return rec, _access_error(rec, tenant, job_id, verify_project_read=verify_project_read)
+
+
+@router.get("/api/jobs/{job_id}")
+def get_job(job_id: str, tenant=Depends(deps.require_tenant), *,
+            assembly_input_version: Optional[uuid.UUID] = None,
+            include_solve_progress: bool = False):
+    tenant_id = _bound_tenant_id(tenant)
+    rec, denied = _readable_job(job_id, tenant, tenant_id)
+    if denied is not None:
+        return denied
+    if assembly_input_version is not None:
         from solar_project_solve import readonly_assembly_attribution
         return with_envelope_fields({"ok": True, "assembly_attribution":
             readonly_assembly_attribution(tenant, rec, assembly_input_version)})
-    if denied is not None:
-        return denied
     body = _record_body(_with_client_delivery(rec))
     if include_solve_progress:
         progress = _running_split_progress(rec, tenant_id)
         if progress is not None:
             body["solve_progress"] = progress
     return body
+
+
+def _saved_job_sample_pins(record):
+    if record["status"] != "complete":
+        return {}
+    context = record.get("execution_context")
+    if isinstance(context, dict) and context.get("schema") == "leaf.project-read-job.v1":
+        return {"tool_manifest_sha256": context.get("catalog_digest"),
+                "drawing_id": context.get("drawing_id"),
+                "drawing_version": context.get("input_version_id")}
+    version = record.get("dwg_version")
+    return {"tool_manifest_sha256": jobs.stored_tool_manifest_digest(record),
+            "drawing_id": record.get("dwg"),
+            "drawing_version": str(version) if version is not None else None}
+
+
+@router.get("/api/jobs/{job_id}/compare")
+def compare_jobs(
+    job_id: str, other_job_id: str, sample_drawing_id: str, sample_drawing_version: str,
+    sample_tool_manifest_sha256: str = Query(pattern=r"^sha256:[0-9a-f]{64}$"),
+    tenant=Depends(deps.require_tenant),
+):
+    """Compare two saved runs with the caller's sample identity."""
+    if job_id == other_job_id:
+        return error_response(ErrorCode.BAD_PARAMS, "comparison requires two distinct job IDs",
+                              retryable=False, status_code=400)
+    tenant_id = _bound_tenant_id(tenant)
+    records = []
+    for candidate in (job_id, other_job_id):
+        record, denied = _readable_job(candidate, tenant, tenant_id, verify_project_read=True)
+        if denied is not None:
+            return denied
+        records.append(record)
+
+    expected = {"tool_manifest_sha256": sample_tool_manifest_sha256,
+                "drawing_id": sample_drawing_id, "drawing_version": sample_drawing_version}
+    comparisons = []
+    for record in records:
+        pins = _saved_job_sample_pins(record)
+        unavailable = [field for field in expected if not pins.get(field)]
+        mismatches = [field for field, value in expected.items()
+                      if field not in unavailable and pins[field] != value]
+        matches = False if mismatches else (None if unavailable else True)
+        comparisons.append({"job_id": record["job_id"], "status": record["status"],
+                            "tool_manifest_sha256": pins.get("tool_manifest_sha256"),
+                            "matches_sample": matches, "mismatched_fields": mismatches,
+                            "unavailable_fields": unavailable})
+    return with_envelope_fields({"ok": True, "jobs": comparisons,
+        "matching_job_ids": [row["job_id"] for row in comparisons if row["matches_sample"] is True]})
 
 
 @router.post("/internal/jobs/{job_id}/callback")
