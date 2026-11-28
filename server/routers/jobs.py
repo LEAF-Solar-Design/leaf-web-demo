@@ -1673,8 +1673,30 @@ def _trim_list_body(body):
     }
 
 
+_COUNT_TYPES = {
+    bool: "boolean",
+    int: "integer",
+    float: "number",
+    str: "string",
+    type(None): "null",
+    list: "array",
+    dict: "object",
+}
+
+
+def _result_count_type(envelope: Any) -> str:
+    result = envelope.get("result") if isinstance(envelope, dict) else None
+    if not isinstance(result, dict) or "count" not in result:
+        return "missing"
+    return _COUNT_TYPES.get(type(result["count"]), "unknown")
+
+
 @router.get("/api/jobs")
-def list_jobs(limit: int = 20, tenant=Depends(deps.require_tenant), summary: bool = False):
+def list_jobs(
+    limit: int = 20, tenant=Depends(deps.require_tenant), summary: bool = False,
+    include_count_type: bool = False,
+):
+    """List visible jobs with optional count types for completed results."""
     if investor_demo.is_investor_context(tenant):
         return with_envelope_fields({"jobs": []})
     # Scope strictly to the RESOLVED caller tenant; a client-supplied tenant_id is
@@ -1725,12 +1747,13 @@ def list_jobs(limit: int = 20, tenant=Depends(deps.require_tenant), summary: boo
                 continue
             visible.append(rec)
             seen.add(rec["job_id"])
-        return with_envelope_fields(
-            {"jobs": [
-                _summary_body(r) if summary else _trim_list_body(_record_body(r))
-                for r in visible[:limit]
-            ]}
-        )
+        rows = []
+        for rec in visible[:limit]:
+            row = _summary_body(rec) if summary else _trim_list_body(_record_body(rec))
+            if include_count_type and rec["status"] == "complete":
+                row["count_type"] = _result_count_type(rec.get("result"))
+            rows.append(row)
+        return with_envelope_fields({"jobs": rows})
     except Exception:
         if actor is None:
             raise
