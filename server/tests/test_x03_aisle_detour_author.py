@@ -100,6 +100,21 @@ def test_corridor_clearance_partitions_by_obstacle(ask, route, obstacles, expect
     assert len(overlay["markers"]) == len(boundaries)
 
 
+def symmetric_detour_length(dx, dy, span):
+    radius = .75
+    reach = math.hypot(dx, dy)
+    sweep = math.asin(radius/reach) - math.atan2(dy, dx)
+    return span + 2*(math.sqrt(reach**2-radius**2) + radius*sweep)
+
+
+def vertex_distance(point, start, end):
+    dx, dy = end[0]-start[0], end[1]-start[1]
+    x, y = point[0]-start[0], point[1]-start[1]
+    squared_length = dx*dx + dy*dy
+    along = min(1, max(0, (x*dx + y*dy)/squared_length)) if squared_length else 0
+    return math.hypot(x-along*dx, y-along*dy)
+
+
 @pytest.mark.parametrize("ask, outline, keepout, expected", [
     ("Find the shortest tray path inside the closed aisle. Tray width 1 m and side clearance .25 m.",
      [(-6, -.75), (6, -.75), (6, 3), (-6, 3)],
@@ -110,13 +125,16 @@ def test_corridor_clearance_partitions_by_obstacle(ask, route, obstacles, expect
      None, 10),
     ("Show the minimum-length tray route in the closed aisle. Tray width 1 m and side clearance .25 m.",
      [(-6, -3), (6, -3), (6, 2), (2, 2), (2, -1), (-2, -1), (-2, 2), (-6, 2)],
-     None, None),
+     None, symmetric_detour_length(3, -1, 4)),
     ("Show the shortest legal tray route inside the closed aisle. "
      "Tray width 1 m and side clearance .25 m.",
      [(-6, -2), (6, -2), (6, 3), (-6, 3)],
-     [(-1, .5), (1, .5), (1, 2), (-1, 2)], None),
-], ids=["exact-contact", "concave-aisle", "boundary-crossing", "keepout-clearance"])
-def test_certifies_straight_closed_aisle_route(ask, outline, keepout, expected):
+     [(-1, .5), (1, .5), (1, 2), (-1, 2)], symmetric_detour_length(4, .5, 2)),
+    ("Find the shortest tray path in the closed aisle with a 1 m tray and .25 m side clearance.",
+     [(-6, -4), (6, -4), (6, 4), (-6, 4)],
+     [(-1, -1), (1, -1), (1, 1), (-1, 1)], symmetric_detour_length(4, -1, 2)),
+], ids=["exact-contact", "concave-aisle", "boundary-crossing", "keepout-clearance", "centered-keepout"])
+def test_certifies_shortest_closed_aisle_route(ask, outline, keepout, expected):
     rows = [entity("Closed Aisle", "C1", outline, closed=True),
             entity("Cable", "B1", [START, (0, -.125), END])]
     if keepout:
@@ -128,16 +146,29 @@ def test_certifies_straight_closed_aisle_route(ask, outline, keepout, expected):
     state, output = invoke(source, raw)
     assert state == "ok", output
     report, overlay = output
-    if expected is None:
-        assert report["shortest_legal_routes"] == {}
-        assert report["unavailable"] == {"B1": "closed_aisle_detour_unresolved"}
-        assert overlay["polylines"] == []
-    else:
-        assert report["unavailable"] == {}
-        route = report["shortest_legal_routes"]["B1"]
-        assert route["length"] == expected
+    assert report["unavailable"] == {}
+    route = report["shortest_legal_routes"]["B1"]
+    assert route["length"] == pytest.approx(expected, abs=1e-9, rel=0)
+    if expected == 10:
         assert route["points"] == [list(START), list(END)]
         assert overlay["polylines"] == [{"pts": route["points"]}]
+    else:
+        pieces = route["segments"]
+        assert pieces[0]["type"] == pieces[-1]["type"] == "line"
+        assert math.fsum(piece["length"] for piece in pieces) == pytest.approx(expected, abs=1e-9, rel=0)
+        assert all(left["end"] == right["start"] for left, right in zip(pieces, pieces[1:]))
+        vertices = outline + (keepout or [])
+        arcs = [piece for piece in pieces if piece["type"] == "arc"]
+        assert len({tuple(piece["center"]) for piece in arcs}) == 2
+        assert all(tuple(piece["center"]) in vertices and piece["radius"] == .75 for piece in arcs)
+        assert route["display_approximation"] == "clearance_preserving_tangent_polyline"
+        assert overlay["polylines"] == [{"pts": route["display_points"]}]
+        assert route["display_points"][0] == list(START)
+        assert route["display_points"][-1] == list(END)
+        assert len(route["display_points"]) > len(route["points"])
+        display = route["display_points"]
+        assert all(vertex_distance(vertex, a, b) >= .75-1e-10
+                   for a, b in zip(display, display[1:]) for vertex in vertices)
 
 
 @pytest.mark.parametrize("right, expected", [

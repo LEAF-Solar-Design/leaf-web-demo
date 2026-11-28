@@ -2,6 +2,7 @@
 import re
 from fractions import Fraction
 
+from authored_closed_aisle import CLOSED_AISLE_BODY
 from authored_route_crossings import PLANAR_GEOMETRY_BODY
 
 
@@ -195,7 +196,8 @@ def build_body(description):
     body = body.replace("__CLEARANCE_SPANS__", str(corridor_check and requests_clearance_spans(prompt)))
     body = body.replace("__CLEARANCE_CAUSES__", str(corridor_check and requests_clearance_causes(prompt)))
     compare = dimensions is not None or fewer_bends or compares_lengths(prompt)
-    return PLANAR_GEOMETRY_BODY + body.replace("__COMPARE_LENGTHS__", str(compare))
+    curved = CLOSED_AISLE_BODY if dimensions is not None and tray_route else ""
+    return PLANAR_GEOMETRY_BODY + curved + body.replace("__COMPARE_LENGTHS__", str(compare))
 
 
 _BODY = r"""
@@ -799,13 +801,18 @@ def run(intake, params):
             if ports and not located:
                 bound_ports = {"departure": ports_by_point(ports["departure"], start),
                                "arrival": ports_by_point(ports["arrival"], end)}
-            if closed_aisle:
-                if not certified_straight_aisle_route(start, end, aisles, aisle_boundary, arrays, radius):
+            if closed_aisle and not certified_straight_aisle_route(
+                    start, end, aisles, aisle_boundary, arrays, radius):
+                route = None if __FEWER_BENDS__ else closed_aisle_route(
+                    start, end, aisles, aisle_boundary, arrays, radius)
+                if route is None:
                     unavailable[handle] = "closed_aisle_detour_unresolved"
                     continue
-                graph = {}
-                add_edge(graph, start, end)
-            route = shortest(graph, start, end, departure, arrival, bound_ports if ports else None)
+            else:
+                if closed_aisle:
+                    graph = {}
+                    add_edge(graph, start, end)
+                route = shortest(graph, start, end, departure, arrival, bound_ports if ports else None)
             if route["status"] != "found":
                 unavailable[handle] = route["status"]
                 continue
@@ -854,7 +861,8 @@ def run(intake, params):
         if closed_aisle:
             alternatives.update(legal)
         return (report, {"highlight_handles": list(alternatives), "markers": markers,
-                         "polylines": [{"pts": row["points"]} for row in alternatives.values()]})
+                         "polylines": [{"pts": row.get("display_points", row["points"])}
+                                       for row in alternatives.values()]})
     crossings = [h for h, edges in cables.items() if any(enters_array(a, b, arrays) for a, b in edges)]
     endpoints = {h: (cables[h][0][0], cables[h][-1][1]) for h in crossings}
     if any(start == end for start, end in endpoints.values()):
