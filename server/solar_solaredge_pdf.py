@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pdfminer.pdfdevice import PDFTextDevice
 from pdfminer.cmapdb import CMapParser, FileUnicodeMap
 from pdfminer.pdfdocument import PDFDocument, PDFStreamParser
-from pdfminer.pdffont import PDFCIDFont, PDFUnicodeNotDefined
+from pdfminer.pdffont import PDFCIDFont, PDFType3Font, PDFUnicodeNotDefined
 from pdfminer.pdfinterp import PDFContentParser, PDFPageInterpreter, PDFResourceManager
 from pdfminer.pdfpage import PDFPage
 from pdfminer.pdfparser import PDFParser
@@ -517,6 +517,28 @@ def _cid_truetype_metrics(font):
     return units_per_em, advances, cid_to_gid
 
 
+_EMPTY_CLIP = (0, 0, 0, 0)
+
+
+def _transformed_bounds(matrix, left, bottom, right, top):
+    points = [apply_matrix_pt(matrix, (x, y)) for x in (left, right) for y in (bottom, top)]
+    xs, ys = zip(*points)
+    if all(math.isfinite(coord) for point in points for coord in point):
+        return min(xs), min(ys), max(xs), max(ys)
+    return None
+
+
+def _intersect_clip(parent, bounds):
+    if bounds is None:
+        return parent
+    if parent is not None:
+        bounds = (max(parent[0], bounds[0]), max(parent[1], bounds[1]),
+                  min(parent[2], bounds[2]), min(parent[3], bounds[3]))
+    if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+        return _EMPTY_CLIP
+    return bounds
+
+
 class _PrimitiveDevice(PDFTextDevice):
     """Collects painted paths (feed B) and letters (feed C)."""
 
@@ -534,6 +556,8 @@ class _PrimitiveDevice(PDFTextDevice):
         self._cid_metrics = {}
         self.text_characters = 0
         self.schedule_geometry = None
+        self.schedule_clip = None
+        self.schedule_run_visible = False
 
     def paint_path(self, graphicstate, stroke, fill, evenodd, path):
         paths = self.out.paths
@@ -626,7 +650,27 @@ class _PrimitiveDevice(PDFTextDevice):
             direction = (dx / length, dy / length) if 0 < length < math.inf else None
             first, _ = self.schedule_geometry
             self.schedule_geometry = first or ((x, y), direction), ((x + dx, y + dy), direction)
+            if not self.schedule_run_visible:
+                self.schedule_run_visible = self._glyph_intersects_clip(
+                    (a, b, c, d, x, y), font, fontsize, scaling)
         return adv
+
+    def _glyph_intersects_clip(self, matrix, font, fontsize, scaling):
+        clip = self.schedule_clip
+        if clip is None:
+            return True
+        if clip == _EMPTY_CLIP:
+            return False
+        # Type 3 glyphs paint arbitrary PDF content in their own font matrix.
+        if isinstance(font, PDFType3Font):
+            return True
+        left, bottom, right, top = font.bbox
+        if left >= right or bottom >= top:
+            return True
+        sx = fontsize * scaling * font.hscale
+        sy = fontsize * font.vscale
+        bounds = _transformed_bounds(matrix, left * sx, bottom * sy, right * sx, top * sy)
+        return _intersect_clip(clip, bounds) != _EMPTY_CLIP
 
     def _glyph_width(self, font, cid):
         """Advance in text space per unit font size. PdfPig takes a CIDFontType2's advance from
@@ -657,6 +701,7 @@ _ARG_COUNTS = {"m": 2, "l": 2, "c": 6, "v": 4, "y": 4, "re": 4, "RG": 3, "rg": 3
                "Tc": 1, "Tw": 1, "Tz": 1, "TL": 1, "Ts": 1, "Tr": 1, "Tj": 1, "TJ": 1, "'": 1,
                '"': 3, "Do": 1, "w": 1, "gs": 1}
 _PAINT_OPS = {"S", "s", "f", "F", "f*", "B", "B*", "b", "b*"}
+_PATH_POINTS_OPS = {"m", "l", "c", "v", "y", "re"}
 
 
 @dataclass(frozen=True)
@@ -812,6 +857,10 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
         self.color = ("DeviceGray", (0.0,), "DeviceGray", (0.0,))
         self.text_alpha = (1.0, 1.0)  # fill, stroke
         self.paint_stack = []
+        self.schedule_clip = None
+        self.clip_path_bounds = None
+        self.clip_path_unknown = False
+        self.clip_pending = False
         self.inherited_plot_width = None
         # Feed A state: never reset by q/Q, S or BT, exactly as the converter keeps it.
         self.raw_stroke = BLACK
@@ -825,6 +874,7 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
                                       copy_audit=self.copy_audit, schedule_audit=self.schedule_audit)
         child.color = self.color
         child.text_alpha = self.text_alpha
+        child.schedule_clip = self.schedule_clip
         child.replacement_span = self.replacement_span
         if self.device.plot_pens is not None:
             child.inherited_plot_width = self.graphicstate.linewidth
@@ -844,6 +894,11 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
         for stream in streams:
             if not isinstance(stream, PDFStream):
                 raise SolarEdgePdfError("BAD_CONTENT_STREAM")
+            if self.schedule_audit is not None and self.depth and stream.get("Subtype") is LIT("Form"):
+                box = resolve1(stream.get("BBox"))
+                if isinstance(box, (list, tuple)) and len(box) == 4:
+                    bounds = _transformed_bounds(self.ctm, *(_num(resolve1(item)) for item in box))
+                    self.schedule_clip = _intersect_clip(self.schedule_clip, bounds)
             total += len(stream.get_data())
             if total > MAX_CONTENT_BYTES:
                 raise SolarEdgePdfError("CONTENT_TOO_LARGE", str(MAX_CONTENT_BYTES))
@@ -882,12 +937,39 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
                 raise SolarEdgePdfError("MISSING_OPERANDS", name)
             if name in _PAINT_OPS:
                 self._set_paint_colors()
+            path_length = len(self.curpath)
             func(*args)
+            if self.schedule_audit is not None:
+                if name in _PATH_POINTS_OPS and not self.clip_path_unknown:
+                    self._extend_clip_path(path_length)
+                elif name in ("W", "W*"):
+                    self.clip_pending = True
+                elif name in _PAINT_OPS or name == "n":
+                    if self.clip_pending and not self.clip_path_unknown:
+                        self.schedule_clip = _intersect_clip(self.schedule_clip, self.clip_path_bounds)
+                    self.clip_path_bounds = None
+                    self.clip_path_unknown = self.clip_pending = False
             if self.raw_pending is not None and (name in _PAINT_OPS or name == "n"):
                 self._finish_raw_path(name)
             self.argstack = []
         if self.marked_content:
             raise SolarEdgePdfError("BAD_OPTIONAL_CONTENT", "unclosed marked content")
+
+    def _extend_clip_path(self, path_length):
+        # A path's control-point bounds contain both fill rules and all its curves.
+        bounds = self.clip_path_bounds
+        for segment in self.curpath[path_length:]:
+            for index in range(1, len(segment), 2):
+                x, y = apply_matrix_pt(self.ctm, (segment[index], segment[index + 1]))
+                if not math.isfinite(x) or not math.isfinite(y):
+                    self.clip_path_unknown = True
+                    return
+                if bounds is None:
+                    bounds = (x, y, x, y)
+                else:
+                    bounds = (min(bounds[0], x), min(bounds[1], y),
+                              max(bounds[2], x), max(bounds[3], y))
+        self.clip_path_bounds = bounds
 
     @property
     def visible(self):
@@ -947,12 +1029,12 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
 
     def do_q(self):
         super().do_q()
-        self.paint_stack.append((self.color, self.text_alpha))
+        self.paint_stack.append((self.color, self.text_alpha, self.schedule_clip))
 
     def do_Q(self):
         super().do_Q()
         if self.paint_stack:
-            self.color, self.text_alpha = self.paint_stack.pop()
+            self.color, self.text_alpha, self.schedule_clip = self.paint_stack.pop()
 
     def do_gs(self, name):
         if ((self.copy_audit is None and self.schedule_audit is None and self.device.plot_pens is None)
@@ -1156,15 +1238,23 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
                   or (mode in (1, 2, 5, 6) and stroke > 0))
         if self.schedule_audit is not None and paints and self.visible:
             self.device.schedule_geometry = (None, None)
+            clip = self.schedule_clip
+            # Stroke joins can extend past font bounds. An empty clip still hides them.
+            if mode in (1, 2, 5, 6) and stroke > 0 and clip != _EMPTY_CLIP:
+                clip = None
+            self.device.schedule_clip = clip
         try:
             super().do_TJ(seq)
             geometry = self.device.schedule_geometry
+            run_visible = self.device.schedule_run_visible
         finally:
             self.device.schedule_geometry = None
+            self.device.schedule_clip = None
+            self.device.schedule_run_visible = False
         if not paints and self.replacement_span is not None and len(self.out.letters) > first_letter:
             self.replacement_span.nonpainting = True
         if self.schedule_audit is not None:
-            if not paints or not self.visible:
+            if not paints or not self.visible or not run_visible:
                 self.schedule_audit.break_run()
             elif len(self.out.letters) > first_letter:
                 self.schedule_audit.observe(self.out.letters, first_letter, geometry)
