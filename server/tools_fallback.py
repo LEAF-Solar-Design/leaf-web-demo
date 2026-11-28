@@ -212,8 +212,12 @@ def op_measure_area_by_layer(intake: Dict[str, Any], params: Dict[str, Any]) -> 
     area_factor = 1.0
     if units == "ft2":
         code = intake.get("insunits")
-        if intake.get("insunits_error") or type(code) is not int or code not in _DXF_AREA_SOURCE_UNITS:
-            raise AreaMeasurementInputError("Square feet requires a supported, unambiguous $INSUNITS value.")
+        if intake.get("insunits_error"):
+            raise AreaMeasurementInputError("Square feet cannot be calculated because the drawing has conflicting $INSUNITS declarations.")
+        if code is None or (type(code) is int and code == 0):
+            raise AreaMeasurementInputError("Square feet cannot be calculated because the drawing has no units specified by $INSUNITS.")
+        if type(code) is not int or code not in _DXF_AREA_SOURCE_UNITS:
+            raise AreaMeasurementInputError("Square feet cannot be calculated because the drawing uses an unsupported $INSUNITS value.")
         source_unit, metres_per_unit = _DXF_AREA_SOURCE_UNITS[code]
         area_factor = (metres_per_unit / _DXF_AREA_SOURCE_UNITS[2][1]) ** 2
         total *= area_factor
