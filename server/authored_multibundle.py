@@ -168,6 +168,7 @@ def assign_routes(limits, bundles, terminals, options, spend):
         h = order[index]
         demand = bundles[h][2]
         for route in options[h]:
+            spend()
             distance, terminal, trays, _ = route
             if length + distance > best_score[0]:
                 break
@@ -188,8 +189,10 @@ def assign_routes(limits, bundles, terminals, options, spend):
 
 
 def run(intake, params):
-    graph, limits, bundles = network(intake)
     review = __QUOTA_REVIEW__
+    if review and len(intake.get("polylines", [])) > 2048:
+        raise ValueError("Routing quota review exceeds the supported drawing size.")
+    graph, limits, bundles = network(intake)
     budget = 20000
 
     def spend():
@@ -202,7 +205,7 @@ def run(intake, params):
     audit = {}
     terminals = {}
     if review:
-        if len(bundles) > 128 or len(limits) > 512 or len(intake.get("polylines", [])) > 2048:
+        if len(bundles) > 128 or len(limits) > 512:
             raise ValueError("Routing quota review exceeds the supported drawing size.")
         saved_loads, saved_length, terminals = audit_inputs(intake, graph, limits, spend)
         audit = {"saved_tray_loads": saved_loads, "tray_capacities": limits,
