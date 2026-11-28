@@ -1,5 +1,7 @@
 """Exact-cent TEST RATES material; no persistence or takeoff computation."""
+from calendar import isleap
 import copy
+from datetime import date
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 import hashlib
@@ -132,6 +134,30 @@ def _tier_charge(quantity, schedule, mode, *, tier_quantity):
         lower = upper
 
 
+def _escalation_factor(policy):
+    if (type(policy) is not dict
+            or policy.keys() != {"base_date", "as_of", "annual_basis_points", "compound", "rounding"}
+            or policy["compound"] != "anniversary" or policy["rounding"] != "half_even_final_cent"
+            or type(policy["annual_basis_points"]) is not int
+            or not 0 <= policy["annual_basis_points"] <= 10000):
+        _fail("ESTIMATE_RATE_CARD_INVALID")
+    try:
+        base = date.fromisoformat(policy["base_date"])
+        as_of = date.fromisoformat(policy["as_of"])
+    except (TypeError, ValueError):
+        _fail("ESTIMATE_RATE_CARD_INVALID")
+    if (base.isoformat() != policy["base_date"] or as_of.isoformat() != policy["as_of"]
+            or as_of < base):
+        _fail("ESTIMATE_RATE_CARD_INVALID")
+    month_day = (base.month, base.day)
+    if month_day == (2, 29) and not isleap(as_of.year):
+        month_day = (2, 28)
+    completed_years = as_of.year - base.year - ((as_of.month, as_of.day) < month_day)
+    if completed_years > 100:
+        _fail("ESTIMATE_RATE_CARD_INVALID")
+    return Fraction(10000 + policy["annual_basis_points"], 10000) ** completed_years
+
+
 def _binding(binding):
     ids = ("organization_id", "project_id", "drawing_id", "input_version_id")
     if type(binding) is not dict or set(binding) != set(ids) | {"intake_sha256", "graph_sha256"}:
@@ -181,14 +207,16 @@ def price_takeoff(summary, rate_card, *, source_binding):
                 or (line["reason"] is not None and type(line["reason"]) is not str)):
             _fail("ESTIMATE_TAKEOFF_INVALID")
         inventory[line["line_id"]] = line
-    if (type(rate_card) is not dict
-            or set(rate_card) != {"schema", "label", "version", "currency", "rates"}
+    card_fields = {"schema", "label", "version", "currency", "rates"}
+    if (type(rate_card) is not dict or not card_fields <= rate_card.keys()
+            or rate_card.keys() - card_fields - {"cost_escalation"}
             or rate_card["schema"] != RATE_SCHEMA or rate_card["label"] != "TEST RATES"
             or rate_card["currency"] != "USD" or not _text(rate_card["version"], 120)
             or type(rate_card["rates"]) is not list):
         _fail("ESTIMATE_RATE_CARD_INVALID")
     if len(rate_card["rates"]) > 128:
         _fail("ESTIMATE_LIMIT_EXCEEDED")
+    escalation = _escalation_factor(rate_card["cost_escalation"]) if "cost_escalation" in rate_card else 1
     rates = {}
     increments = {}
     tier_schedules = {}
@@ -258,7 +286,7 @@ def price_takeoff(summary, rate_card, *, source_binding):
                 increment = increments.get(line["line_id"])
                 schedule = tier_schedules.get(line["line_id"])
                 price = _decimal(rate["rate"])
-                if increment is not None or schedule is not None or "price_basis" in rate:
+                if increment is not None or schedule is not None or "price_basis" in rate or escalation != 1:
                     billing = Fraction(quantity)
                     if increment is not None:
                         billing = math.ceil(billing / increment) * increment
@@ -269,7 +297,7 @@ def price_takeoff(summary, rate_card, *, source_binding):
                     charge = (_tier_charge(billing, schedule, rate["tier_mode"], tier_quantity=tier_quantity)
                               if schedule is not None
                               else billing * Fraction(price))
-                    charge_cents = charge * 100 / basis
+                    charge_cents = charge * escalation * 100 / basis
                     amount = Decimal(round(charge_cents)).scaleb(-2)
                 else:
                     amount = (quantity * price).quantize(Decimal("0.01"))

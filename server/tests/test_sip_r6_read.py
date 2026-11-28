@@ -601,6 +601,106 @@ def test_estimate_parent_router_save_read_export_and_request_guards(estimate_lan
     assert "private authentication detail" not in response.text
 
 
+@pytest.mark.parametrize("overrides, minimum, total", [
+    ({"as_of": "2026-01-01"}, None, "30.00"),
+    ({}, None, "32.02"),
+    ({"as_of": "2029-01-01"}, None, "36.49"),
+    ({"base_date": "2024-02-29", "as_of": "2025-02-27"}, None, "30.00"),
+    ({"base_date": "2024-02-29", "as_of": "2025-02-28"}, None, "32.02"),
+    ({}, "33.00", "33.00"),
+    ({"base_date": "2026-01-02", "as_of": "2026-01-01"}, None, None),
+    ({"base_date": "2026-W01-4"}, None, None),
+    ({"annual_basis_points": True}, None, None),
+    ({"annual_basis_points": 10001}, None, None),
+    ({"as_of": "2127-01-01"}, None, None),
+    ({"rounding": "half_up"}, None, None),
+], ids=["base-date", "one-anniversary-half-even", "three-anniversaries",
+        "leap-anniversary-eve", "leap-anniversary", "fixed-floor", "reversed-dates",
+        "noncanonical-date", "boolean-basis-points", "basis-points-limit", "anniversary-limit",
+        "unsupported-rounding"])
+def test_estimate_anniversary_escalation(estimate_lane, monkeypatch, overrides, minimum, total):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    s = estimate_lane
+    prior_id, prior = s.successor_id, s.successor
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: s.tenant
+    client = TestClient(app)
+    base = f"/api/projects/{s.project}/drawings/{s.drawing}/versions"
+    prior_url = f"{base}/{prior_id}/estimates/export"
+    original = client.get(prior_url)
+    assert original.status_code == 200
+
+    card = deepcopy(s.card)
+    rate = card["rates"][0]
+    rate.update(rate="0.25", increment="120", increment_semantics="ceil_quantity_before_pricing")
+    if minimum is not None:
+        rate.update(minimum_amount=minimum, minimum_semantics="per_line_floor_after_rounding")
+    card["cost_escalation"] = {
+        "base_date": "2026-01-01", "as_of": "2027-01-01", "annual_basis_points": 675,
+        "compound": "anniversary", "rounding": "half_even_final_cent", **overrides,
+    }
+    s.request_id = UUID(int=2200001)
+    s.successor_id = UUID(int=2200002)
+    s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+    resolve = project.resolve_context
+
+    def resolve_both(tenant, proj, version_id, **kwargs):
+        if version_id == prior_id and proj == s.project and kwargs.get("drawing_id") == s.drawing:
+            return prior
+        return resolve(tenant, proj, version_id, **kwargs)
+
+    monkeypatch.setattr(project, "resolve_context", resolve_both)
+    response = client.post(f"{base}/{s.source_id}/estimates",
+        json={"rate_card": card, "catalog_digest": tools_cases.manifest("solar-takeoff")},
+        headers={"Idempotency-Key": str(s.request_id), "X-Checkout-Capability": s.capability})
+    if total is None:
+        assert response.status_code == 400
+        assert response.json()["error"]["reason_code"] == "ESTIMATE_RATE_CARD_INVALID"
+        assert len(s.publications) == 1
+    else:
+        assert response.status_code == 200, response.text
+        assert len(s.publications) == 2
+        saved = response.json()["result"]["estimate"]
+        line = next(row for row in saved["lines"] if row["line_id"] == rate["line_id"])
+        assert (line["billed_quantity"], line["rate"], line["amount"]) == ("120", "0.25", total)
+        assert saved["priced_subtotal"] == total
+        assert saved["rate_card"] == card
+        raw = s.publications[-1][-1]["_restored_intake"]
+        binding = replace(prior.binding, input_version_id=s.successor_id,
+                          version=replace(prior.binding.version, version_id=s.successor_id))
+        s.successor = replace(prior, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                              intake_sha256=sha256(raw).hexdigest())
+        new_url = f"{base}/{s.successor_id}/estimates"
+        reopened, exported = (client.get(url) for url in (new_url, new_url + "/export"))
+        assert reopened.status_code == exported.status_code == 200
+        assert reopened.json()["result"]["estimate"] == exported.json() == saved
+        assert exported.headers["etag"] == '"' + saved["content_sha256"] + '"'
+    again = client.get(prior_url)
+    assert again.status_code == 200
+    assert (again.content, again.headers["etag"]) == (original.content, original.headers["etag"])
+
+
+def test_estimate_anniversary_escalation_on_flat_rate(estimate_lane):
+    from decimal import Decimal
+
+    s = estimate_lane
+    card = deepcopy(s.card)
+    rate = card["rates"][0]
+    rate["rate"] = "0.25"
+    card["cost_escalation"] = {
+        "base_date": "2026-07-01", "as_of": "2027-07-01", "annual_basis_points": 2000,
+        "compound": "anniversary", "rounding": "half_even_final_cent",
+    }
+    s.request_id = UUID(int=2200003)
+    saved = s.save_estimate(card)["result"]["estimate"]
+    line = next(row for row in saved["lines"] if row["line_id"] == rate["line_id"])
+    assert Decimal(line["amount"]) == Decimal(line["quantity"]) * Decimal("0.30")
+    assert "billed_quantity" not in line and line["rate"] == "0.25"
+
+
 @pytest.mark.parametrize("new_rate,expected_sign", [("2.75", 1), ("0.25", -1), (None, -1)],
                          ids=["increase", "decrease", "missing-rate"])
 def test_compare_saved_estimates_attributes_exact_cents(estimate_lane, monkeypatch, new_rate, expected_sign):
