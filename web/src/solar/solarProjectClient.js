@@ -12,6 +12,12 @@ const CONTAINS_CAPABILITY = /lco1\.[0-9a-f]{64}/
 const REASON = /^[A-Za-z][A-Za-z0-9_]{0,127}$/
 const MAX_RESPONSE_DEPTH = 128
 const MAX_BODY = 262144
+const ESTIMATE_CARD_FIELDS = new Set(['schema', 'label', 'currency', 'version', 'rates',
+  'as_of', 'cost_escalation', 'retainage', 'overhead_profit'])
+const ESTIMATE_RATE_FIELDS = new Set(['line_id', 'unit', 'rate', 'start', 'end',
+  'minimum_amount', 'minimum_semantics', 'price_basis', 'basis_unit', 'increment',
+  'increment_semantics', 'tiers', 'tier_mode', 'tier_quantity_basis'])
+const UTC_SECOND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/
 const MAX_ARTIFACT = 16777216
 const REF_KEYS = ['organization_id', 'project_id', 'drawing_id', 'source_version_id',
   'source_intake_sha256', 'graph_sha256', 'artifact_id', 'media_type', 'filename',
@@ -721,13 +727,19 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
       assert(typeof requestId === 'string' && UUID.test(requestId) && typeof catalogDigest === 'string' && DIGEST.test(catalogDigest))
       if (!capability || mutation || !checkout || Date.parse(checkout.expires) <= Date.now()) return local('SIP_R7_CHECKOUT_NOT_HELD')
       const card = copyJson(options.rateCard)
-      assert(plain(card) && Object.keys(card).length === 5 && card.schema === 'leaf.solar-estimate-rate-card.v1' && card.label === 'TEST RATES' &&
+      assert(plain(card) && Object.keys(card).every((key) => ESTIMATE_CARD_FIELDS.has(key)) &&
+        card.schema === 'leaf.solar-estimate-rate-card.v1' && card.label === 'TEST RATES' &&
         card.currency === 'USD' && typeof card.version === 'string' && card.version.trim() && card.version.length <= 120 &&
         Array.isArray(card.rates) && card.rates.length <= 128)
+      const dated = Object.hasOwn(card, 'as_of')
+      assert(!dated || (typeof card.as_of === 'string' && UTC_SECOND.test(card.as_of)))
       const ids = new Set()
       assert(card.rates.every((row) => {
-        const valid = plain(row) && Object.keys(row).length === 3 && typeof row.line_id === 'string' &&
-          row.line_id.trim() && row.line_id.length <= 96 && !ids.has(row.line_id) &&
+        const valid = plain(row) && Object.keys(row).every((key) => ESTIMATE_RATE_FIELDS.has(key)) &&
+          (dated ? typeof row.start === 'string' && UTC_SECOND.test(row.start) &&
+            typeof row.end === 'string' && UTC_SECOND.test(row.end) && row.start < row.end :
+            !Object.hasOwn(row, 'start') && !Object.hasOwn(row, 'end') && !ids.has(row.line_id)) &&
+          typeof row.line_id === 'string' && row.line_id.trim() && row.line_id.length <= 96 &&
           typeof row.unit === 'string' && row.unit.trim() && row.unit.length <= 120 &&
           typeof row.rate === 'string' && row.rate.length <= 40 && /^\d+(\.\d+)?$/.test(row.rate) && Number(row.rate) <= 1000000000000
         ids.add(row.line_id)

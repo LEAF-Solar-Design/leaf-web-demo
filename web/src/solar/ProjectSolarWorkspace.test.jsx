@@ -435,6 +435,62 @@ it.each([
   await waitFor(() => expect(h.published).toHaveBeenCalledTimes(1))
 })
 
+it.each([
+  ['first window', '2026-01-15T12:00', '10', '$20.00', null],
+  ['shared boundary', '2026-02-01T00:00', '20', '$40.00', null],
+  ['gap at exclusive end', '2026-03-01T00:00', '', '$0.00', 'Dates without a rate: 1'],
+  ['overlap', '2026-04-15T00:00', '', '$0.00', 'Overlapping rate windows: 1'],
+])('reopens and reprices dated rate cards at the %s', async (name, date, expectedRate, subtotal, breakdown) => {
+  const h = estimateControlsFixture()
+  const estimate = h.saved.estimate
+  const asOf = '2026-01-15T12:00:00Z'
+  const makeWindow = (rate, start, end, unit = 'ea') =>
+    ({ line_id: 'panels', unit, rate, start: start + 'T00:00:00Z', end: end + 'T00:00:00Z' })
+  const rates = [
+    makeWindow('10', '2026-01-01', '2026-02-01'),
+    makeWindow('20', '2026-02-01', '2026-03-01'),
+    makeWindow('88', '2026-01-01', '2026-06-01', 'ft'),
+    makeWindow('30', '2026-04-01', '2026-05-01'),
+    makeWindow('40', '2026-04-10', '2026-05-10'),
+  ]
+  Object.assign(estimate.rate_card, { as_of: asOf, rates })
+  estimate.lines[0].amount = '20.00'
+  estimate.priced_subtotal = '20.00'
+  h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
+  h.client.saveEstimate.mockResolvedValueOnce({ ok: false, status: null, reason: 'SIP_R7_TIMEOUT' })
+
+  h.mountEstimate()
+  fireEvent.click(screen.getByRole('button', { name: 'Reopen saved estimate' }))
+  await screen.findByText('Saved estimate reopened.')
+  const effectiveDate = screen.getByLabelText('Effective date and time (UTC)')
+  const rate = screen.getByLabelText('TEST rate USD panels')
+  expect(rate.value).toBe('10')
+  fireEvent.change(effectiveDate, { target: { value: date } })
+  expect(rate.value).toBe(expectedRate)
+  expect(screen.getByText('Priced subtotal (preview): ' + subtotal)).toBeTruthy()
+  if (breakdown) expect(screen.getByText(breakdown)).toBeTruthy()
+  if (!expectedRate) expect(rate).toBeDisabled()
+  const save = screen.getByRole('button', { name: 'Save estimate' })
+  if (name === 'overlap') {
+    expect(save).toBeDisabled()
+    fireEvent.click(save)
+    expect(h.client.saveEstimate).not.toHaveBeenCalled()
+    return
+  }
+  if (expectedRate) fireEvent.change(rate, { target: { value: '11' } })
+  fireEvent.click(save)
+  await screen.findByText('Save outcome unknown. Retry Save estimate with the unchanged card.')
+  const first = h.client.saveEstimate.mock.calls[0][0]
+  expect(first.rateCard.as_of).toBe(date + ':00Z')
+  expect(first.rateCard.rates).toEqual(rates.map((row) => row.rate === expectedRate ? { ...row, rate: '11' } : row))
+  expect(effectiveDate).toBeDisabled()
+  fireEvent.click(save)
+  await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
+  const second = h.client.saveEstimate.mock.calls[1][0]
+  expect(second.requestId).toBe(first.requestId)
+  expect(second.rateCard).toBe(first.rateCard)
+})
+
 it('saves through the validated callback boundary, reopens all saved quantities and exports exact Blob bytes', async () => {
   const h = estimateControlsFixture(), blobs = []
   const oldCreate = URL.createObjectURL, oldRevoke = URL.revokeObjectURL

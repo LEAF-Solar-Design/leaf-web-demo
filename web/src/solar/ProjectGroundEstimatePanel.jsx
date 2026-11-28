@@ -124,12 +124,27 @@ const DEFAULT_CARD = { schema: 'leaf.solar-estimate-rate-card.v1', label: 'TEST 
 
 const UNPRICED_LABELS = {
   RATE_MISSING: 'Missing rates',
+  RATE_WINDOW_GAP: 'Dates without a rate',
+  RATE_WINDOW_OVERLAP: 'Overlapping rate windows',
   INVALID_RATE: 'Invalid rates',
   QUANTITY_MISSING: 'Unavailable quantities',
   NONCOMPUTED_LINE: 'Not computed',
   NONPRICEABLE_LINE: 'Nonpriceable',
   UNIT_MISMATCH: 'Rate unit mismatches',
   OTHER: 'Unspecified reason',
+}
+
+function activeRateWindow(rows, line, asOf) {
+  let index = -1
+  let scheduled = false
+  for (const [position, row] of rows.entries()) {
+    if (row.line_id !== line.line_id || row.unit !== line.unit) continue
+    scheduled = true
+    if (!asOf || asOf < row.start || asOf >= row.end) continue
+    if (index !== -1) return { index: -1, reason: 'RATE_WINDOW_OVERLAP' }
+    index = position
+  }
+  return { index, reason: scheduled && index === -1 ? 'RATE_WINDOW_GAP' : 'RATE_MISSING' }
 }
 
 function draftReason(line, rate, terms) {
@@ -200,6 +215,7 @@ export default function ProjectGroundEstimatePanel(props) {
   const [state, setState] = useState({ phase: 'idle', generation: 0 })
   const [, refresh] = useState(0)
   const [rates, setRates] = useState({})
+  const [datedRates, setDatedRates] = useState(null)
   const [cardFields, setCardFields] = useState(DEFAULT_CARD)
   const [rateVersion, setRateVersion] = useState('TEST-1')
   const [checkpoint, setCheckpoint] = useState(null)
@@ -242,7 +258,7 @@ export default function ProjectGroundEstimatePanel(props) {
   }, [props.projectClient])
 
   useLayoutEffect(() => {
-    setRates({}); setCardFields(DEFAULT_CARD); setRateVersion('TEST-1'); setCheckpoint(null); setDirty(false); setNotice(''); setWorking(false)
+    setRates({}); setDatedRates(null); setCardFields(DEFAULT_CARD); setRateVersion('TEST-1'); setCheckpoint(null); setDirty(false); setNotice(''); setWorking(false)
   }, [sourceKey])
 
   useLayoutEffect(() => {
@@ -285,7 +301,9 @@ export default function ProjectGroundEstimatePanel(props) {
         if (!result.saved) { setCheckpoint(null); setNotice('No saved estimate for this version.'); return }
         const estimate = result.estimate
         const { rates: rows, version, ...fields } = estimate.rate_card
-        setRates(Object.fromEntries(rows.map((row) => [row.line_id, row])))
+        const dated = Object.hasOwn(fields, 'as_of')
+        setRates(dated ? {} : Object.fromEntries(rows.map((row) => [row.line_id, row])))
+        setDatedRates(dated ? rows : null)
         setCardFields({ ...DEFAULT_CARD, ...fields })
         setRateVersion(version)
         retry.current = null
@@ -300,9 +318,9 @@ export default function ProjectGroundEstimatePanel(props) {
         if (!admitted.projectClient.getSnapshot().ownsCheckout) { setNotice('Check out drawing before saving an estimate.'); return }
         if (!visible.lines && !retry.current) return
         if (!retry.current) {
-          const rateCard = { ...cardFields,
-            version: rateVersion, rates: visible.lines.map((line) => rates[line.line_id])
-              .filter((row) => row?.rate).map((row) => ({ ...row })) }
+          if (datedSaveBlocked) return
+          const rows = datedRates ?? visible.lines.map((line) => rates[line.line_id]).filter((row) => row?.rate)
+          const rateCard = { ...cardFields, version: rateVersion, rates: rows.map((row) => ({ ...row })) }
           if (rateCard.cost_escalation) rateCard.cost_escalation = Object.freeze({ ...rateCard.cost_escalation })
           if (rateCard.retainage) rateCard.retainage = Object.freeze({ ...rateCard.retainage })
           if (rateCard.overhead_profit) {
@@ -320,7 +338,9 @@ export default function ProjectGroundEstimatePanel(props) {
           const ambiguous = outcome.status >= 500 || (outcome.status == null &&
             ['SIP_R7_TRANSPORT_FAILED', 'SIP_R7_TIMEOUT', 'SIP_R7_ABORTED', 'SIP_R7_RESPONSE_INVALID'].includes(outcome.reason))
           if (!ambiguous) retry.current = null
-          setNotice(ambiguous ? 'Save outcome unknown. Retry Save estimate with the unchanged card.' : 'Estimate save was refused. Your rates are retained.')
+          setNotice(ambiguous ? 'Save outcome unknown. Retry Save estimate with the unchanged card.' :
+            outcome.reason === 'RATE_WINDOW_OVERLAP' ? 'Two or more rate windows apply at the effective date.' :
+              'Estimate save was refused. Your rates are retained.')
           return
         }
         retry.current = null
@@ -388,8 +408,13 @@ export default function ProjectGroundEstimatePanel(props) {
   const reasonCounts = new Map()
   const escalation = escalationFactor(cardFields.cost_escalation)
   const reopened = saved && !dirty && visible.savedDigest === saved.content_sha256
-  const amounts = visible.lines?.map((line) => {
-    const terms = rates[line.line_id]
+  const windows = datedRates && visible.lines?.map((line) => activeRateWindow(datedRates, line, cardFields.as_of))
+  const datedSaveBlocked = datedRates !== null && (!cardFields.as_of ||
+    windows?.some((window) => window.reason === 'RATE_WINDOW_OVERLAP') ||
+    datedRates.some((row) => !decimal(row.rate)))
+  const amounts = visible.lines?.map((line, index) => {
+    const window = windows?.[index]
+    const terms = window ? datedRates[window.index] : rates[line.line_id]
     const rate = terms?.rate ?? ''
     let cents, reason
     if (reopened) {
@@ -398,7 +423,10 @@ export default function ProjectGroundEstimatePanel(props) {
       reason = row?.pricing_reason === 'QUANTITY_INVALID' ? 'QUANTITY_MISSING' : row?.pricing_reason
     } else {
       cents = estimateLineCents(line, rate, terms, escalation)
-      if (cents === null) reason = draftReason(line, rate, terms)
+      if (cents === null) {
+        reason = draftReason(line, rate, terms)
+        if (window && (reason === 'RATE_MISSING' || window.reason === 'RATE_WINDOW_OVERLAP')) reason = window.reason
+      }
     }
     if (cents === null) {
       const key = Object.hasOwn(UNPRICED_LABELS, reason) ? reason : 'OTHER'
@@ -421,7 +449,7 @@ export default function ProjectGroundEstimatePanel(props) {
     <p>Preview quantities and TEST RATES USD. This is an incomplete estimate preview. Full GroundPhysical flow is unavailable.</p>
     <button type="button" disabled={!owner.valid || props.busy || working || !!retry.current || visible.phase === 'reading'} onClick={read}>Read project quantities</button>
     <button type="button" disabled={!owner.valid || working || props.busy} onClick={() => act('checkout')}>Check out drawing</button>
-    <button type="button" disabled={!owner.valid || working || props.busy || (!visible.lines && !retry.current)} onClick={() => act('save')}>Save estimate</button>
+    <button type="button" disabled={!owner.valid || working || props.busy || (!retry.current && (!visible.lines || datedSaveBlocked))} onClick={() => act('save')}>Save estimate</button>
     <button type="button" disabled={!owner.valid || working || props.busy || !!retry.current} onClick={() => act('reopen')}>Reopen saved estimate</button>
     <button type="button" disabled={!saved || dirty || working || props.busy || !!retry.current || !!saved.publication} onClick={() => act('export')}>Export saved estimate</button>
     {!owner.projectClient?.getSnapshot()?.ownsCheckout && <p>Check out drawing before saving. Saved estimates can be reopened and exported without checkout.</p>}
@@ -437,18 +465,36 @@ export default function ProjectGroundEstimatePanel(props) {
         <code style={{ overflowWrap: 'anywhere' }}>{visible.takeoffSource.graphSha256}</code>
       </p>}
       <label>TEST rate card version<input disabled={working || !!retry.current} maxLength={120} value={rateVersion} onChange={(event) => { edit(); setRateVersion(event.target.value.slice(0, 120)) }} /></label>
+      {datedRates !== null && <label>Effective date and time (UTC)
+        <input type="datetime-local" step="1" required disabled={working || !!retry.current}
+          value={cardFields.as_of?.slice(0, -1) ?? ''} onChange={(event) => {
+            const value = event.target.value
+            const asOf = value && (value.length === 16 ? value + ':00Z' : value + 'Z')
+            edit()
+            setCardFields((previous) => ({ ...previous, as_of: asOf }))
+          }} />
+      </label>}
       <table><thead><tr>{['Description', 'Unit', 'Quantity', 'TEST rate USD', 'Amount USD'].map((label) => <th key={label}>{label}</th>)}</tr></thead>
-        <tbody>{visible.lines.map((line, index) => <tr key={line.line_id}>
-          <td>{line.description}</td><td>{line.unit}</td><td>{line.quantity ?? 'Unavailable'}</td>
-          <td><input disabled={working || !!retry.current} aria-label={`TEST rate USD ${line.line_id}`} inputMode="decimal" maxLength={MAX_DECIMAL}
-            value={rates[line.line_id]?.rate ?? ''} onChange={(event) => {
-              const value = event.target.value.slice(0, MAX_DECIMAL)
-              edit()
-              setRates((previous) => ({ ...previous, [line.line_id]: {
-                line_id: line.line_id, unit: line.unit, ...previous[line.line_id], rate: value,
-              } }))
-            }} /></td><td>{amounts[index] === null ? 'Unpriced' : money(amounts[index])}</td>
-        </tr>)}
+        <tbody>{visible.lines.map((line, index) => {
+          const window = windows?.[index]
+          const row = window ? datedRates[window.index] : rates[line.line_id]
+          return <tr key={line.line_id}>
+            <td>{line.description}</td><td>{line.unit}</td><td>{line.quantity ?? 'Unavailable'}</td>
+            <td><input disabled={working || !!retry.current || window?.index === -1} aria-label={`TEST rate USD ${line.line_id}`} inputMode="decimal" maxLength={MAX_DECIMAL}
+              value={row?.rate ?? ''} onChange={(event) => {
+                const value = event.target.value.slice(0, MAX_DECIMAL)
+                edit()
+                if (window) {
+                  setDatedRates((previous) => previous.map((entry, position) =>
+                    position === window.index ? { ...entry, rate: value } : entry))
+                  return
+                }
+                setRates((previous) => ({ ...previous, [line.line_id]: {
+                  line_id: line.line_id, unit: line.unit, ...previous[line.line_id], rate: value,
+                } }))
+              }} /></td><td>{amounts[index] === null ? 'Unpriced' : money(amounts[index])}</td>
+          </tr>
+        })}
         {markup.map((cents, index) => cents === null ? null : <tr key={MARKUP_ROWS[index][0]}>
           <td colSpan={4}>{MARKUP_ROWS[index][1]}</td><td>{money(cents)}</td>
         </tr>)}</tbody></table>
