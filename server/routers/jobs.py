@@ -17,7 +17,7 @@ import os
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Literal, Optional, Tuple
+from typing import Annotated, Any, Dict, Literal, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -1660,15 +1660,36 @@ def terminal_callback(job_id: str, callback: TerminalCallback,
     return _record_body(jobs.get_job(job_id) or rec)
 
 
+def _terminal_count_assertion(rec: Dict[str, Any], expected_count: int) -> Dict[str, Any]:
+    assertion = {"rule": "count", "expected": expected_count}
+    if rec["status"] != "complete":
+        return {**assertion, "verdict": "UNREADABLE", "reason": "job_failed"}
+
+    envelope = rec.get("result")
+    count_type = _result_count_type(envelope)
+    if count_type == "missing":
+        return {**assertion, "verdict": "UNREADABLE", "reason": "count_missing"}
+    if count_type != "integer" or envelope["result"]["count"] < 0:
+        return {**assertion, "verdict": "UNREADABLE", "reason": "count_invalid"}
+    observed = envelope["result"]["count"]
+    return {**assertion, "observed": observed, "verdict": "PASS" if observed == expected_count else "FAIL"}
+
+
 @router.get("/api/jobs/{job_id}/stream")
-async def stream_job(job_id: str, tenant=Depends(deps.require_tenant)):
+async def stream_job(
+    job_id: str,
+    tenant=Depends(deps.require_tenant),
+    *,
+    expected_count: Annotated[int | None, Query(ge=0)] = None,
+):
     """SSE: emit each (status, progress) transition; close after terminal.
 
     Async generator (B1): a sync generator here is consumed via AnyIO's
     threadpool, pinning one of its ~40 worker threads for the stream's whole
     lifetime — N concurrent streams starve every sync endpoint. The 0.5s cadence
     now awaits on the event loop; the per-tick DB read hops to a thread so the
-    loop never blocks on the jobs-module lock. Wire format/timing unchanged."""
+    loop never blocks on the jobs-module lock. If expected_count is supplied,
+    the terminal frame carries the assertion evaluated against the saved result."""
     tenant_id = _bound_tenant_id(tenant)
     if is_demo_context(tenant):
         _rec0, denied = await asyncio.to_thread(_demo_observation, job_id, tenant)
@@ -1679,7 +1700,10 @@ async def stream_job(job_id: str, tenant=Depends(deps.require_tenant)):
     if _rec0 is None or _rec0.get("tenant_id") != tenant_id:
         return error_response(ErrorCode.BAD_PARAMS, f"unknown job_id: {job_id}",
                               retryable=False, status_code=404)
-    denied = await asyncio.to_thread(_access_error, _rec0, tenant, job_id)
+    verify_project_read = expected_count is not None
+    denied = await asyncio.to_thread(
+        _access_error, _rec0, tenant, job_id, verify_project_read=verify_project_read,
+    )
     if denied is not None:
         return denied
 
@@ -1691,13 +1715,16 @@ async def stream_job(job_id: str, tenant=Depends(deps.require_tenant)):
                 rec, denied = await asyncio.to_thread(_demo_observation, job_id, tenant)
             else:
                 rec = await asyncio.to_thread(_job_for_tenant, job_id, tenant_id)
-                denied = await asyncio.to_thread(_access_error, rec, tenant, job_id)
+                denied = await asyncio.to_thread(
+                    _access_error, rec, tenant, job_id, verify_project_read=verify_project_read,
+                )
             if rec is None or denied is not None:
                 payload = (json.loads(denied.body) if denied is not None and is_demo_context(tenant)
                            else {"job_id": job_id, "status": "unknown"})
                 yield "data: " + json.dumps(payload) + "\n\n"
                 return
             key = (rec["status"], rec["progress"])
+            terminal = rec["status"] in jobs.TERMINAL
             if key != last:
                 last = key
                 payload = {
@@ -1707,8 +1734,10 @@ async def stream_job(job_id: str, tenant=Depends(deps.require_tenant)):
                     "elapsed_ms": rec["elapsed_ms"],
                     "error": rec["error"],
                 }
+                if terminal and expected_count is not None:
+                    payload["deciding_assertion"] = _terminal_count_assertion(rec, expected_count)
                 yield "data: " + json.dumps(payload) + "\n\n"
-            if rec["status"] in jobs.TERMINAL:
+            if terminal:
                 return
             await asyncio.sleep(0.5)
 
