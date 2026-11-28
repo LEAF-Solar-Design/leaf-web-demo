@@ -83,6 +83,11 @@ function escalationFactor(policy) {
   return { value: BigInt(10000 + policy.annual_basis_points) ** BigInt(years), scale: 10000n ** BigInt(years) }
 }
 
+function halfEvenCents(numerator, denominator) {
+  const cents = numerator / denominator, remainder = numerator % denominator
+  return cents + (remainder * 2n > denominator || (remainder * 2n === denominator && cents % 2n === 1n) ? 1n : 0n)
+}
+
 export function estimateLineCents(line, rate, terms, escalation = ONE) {
   if (line?.status !== 'computed' || line.priceable !== true) return null
   const quantity = decimal(line.quantity), price = decimal(rate)
@@ -97,10 +102,21 @@ export function estimateLineCents(line, rate, terms, escalation = ONE) {
   if (!charge || !escalation) return null
   const numerator = charge.value * basis.scale * escalation.value * 100n
   const denominator = charge.scale * basis.value * escalation.scale
-  const cents = numerator / denominator, remainder = numerator % denominator
-  const rounded = cents + (remainder * 2n > denominator || (remainder * 2n === denominator && cents % 2n === 1n) ? 1n : 0n)
+  const rounded = halfEvenCents(numerator, denominator)
   const floor = minimum.value * 100n / minimum.scale
   return rounded < floor ? floor : rounded
+}
+
+const MARKUP_ROWS = [['estimate.overhead', 'Overhead'], ['estimate.profit', 'Profit']]
+const amountCents = (amount) => typeof amount === 'string' && /^\d+\.\d{2}$/.test(amount)
+  ? BigInt(amount.replace('.', '')) : null
+
+function previewMarkup(policy, subtotal) {
+  if (!policy || !['additive', 'sequential'].includes(policy.method) ||
+      ![policy.overhead_bps, policy.profit_bps].every((bps) => Number.isInteger(bps) && bps >= 0 && bps <= 10000)) return []
+  const overhead = halfEvenCents(subtotal * BigInt(policy.overhead_bps), 10000n)
+  const profitBasis = policy.method === 'sequential' ? subtotal + overhead : subtotal
+  return [overhead, halfEvenCents(profitBasis * BigInt(policy.profit_bps), 10000n)]
 }
 
 const money = (cents) => `$${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
@@ -289,6 +305,10 @@ export default function ProjectGroundEstimatePanel(props) {
               .filter((row) => row?.rate).map((row) => ({ ...row })) }
           if (rateCard.cost_escalation) rateCard.cost_escalation = Object.freeze({ ...rateCard.cost_escalation })
           if (rateCard.retainage) rateCard.retainage = Object.freeze({ ...rateCard.retainage })
+          if (rateCard.overhead_profit) {
+            rateCard.overhead_profit = Object.freeze({ ...rateCard.overhead_profit,
+              order: Object.freeze([...rateCard.overhead_profit.order]) })
+          }
           const requestId = props.newProjectIntentKey ? props.newProjectIntentKey() : globalThis.crypto.randomUUID()
           rateCard.rates.forEach(Object.freeze)
           Object.freeze(rateCard.rates)
@@ -367,14 +387,14 @@ export default function ProjectGroundEstimatePanel(props) {
   }
   const reasonCounts = new Map()
   const escalation = escalationFactor(cardFields.cost_escalation)
+  const reopened = saved && !dirty && visible.savedDigest === saved.content_sha256
   const amounts = visible.lines?.map((line) => {
     const terms = rates[line.line_id]
     const rate = terms?.rate ?? ''
     let cents, reason
-    if (saved && !dirty && visible.savedDigest === saved.content_sha256) {
+    if (reopened) {
       const row = saved.estimate.lines.find((entry) => entry.line_id === line.line_id)
-      const amount = row?.amount
-      cents = typeof amount === 'string' && /^\d+\.\d{2}$/.test(amount) ? BigInt(amount.replace('.', '')) : null
+      cents = amountCents(row?.amount)
       reason = row?.pricing_reason === 'QUANTITY_INVALID' ? 'QUANTITY_MISSING' : row?.pricing_reason
     } else {
       cents = estimateLineCents(line, rate, terms, escalation)
@@ -386,7 +406,14 @@ export default function ProjectGroundEstimatePanel(props) {
     }
     return cents
   }) || []
-  const subtotal = amounts.reduce((total, cents) => total + (cents ?? 0n), 0n)
+  const directSubtotal = amounts.reduce((total, cents) => total + (cents ?? 0n), 0n)
+  let markup = []
+  if (cardFields.overhead_profit && amounts.some((cents) => cents !== null)) {
+    markup = reopened
+      ? MARKUP_ROWS.map(([id]) => amountCents(saved.estimate.lines.find((row) => row.line_id === id)?.amount))
+      : previewMarkup(cardFields.overhead_profit, directSubtotal)
+  }
+  const subtotal = markup.reduce((total, cents) => total + (cents ?? 0n), directSubtotal)
   const payment = saved?.estimate.payment
   const hasPayment = payment && [payment.withheld_cents, payment.payable_cents]
     .every((cents) => Number.isSafeInteger(cents) && cents >= 0)
@@ -421,6 +448,9 @@ export default function ProjectGroundEstimatePanel(props) {
                 line_id: line.line_id, unit: line.unit, ...previous[line.line_id], rate: value,
               } }))
             }} /></td><td>{amounts[index] === null ? 'Unpriced' : money(amounts[index])}</td>
+        </tr>)}
+        {markup.map((cents, index) => cents === null ? null : <tr key={MARKUP_ROWS[index][0]}>
+          <td colSpan={4}>{MARKUP_ROWS[index][1]}</td><td>{money(cents)}</td>
         </tr>)}</tbody></table>
       <p>Priced subtotal (preview): {money(subtotal)}</p>
       {reasonCounts.size > 0 && <ul aria-label="Unpriced line breakdown">
@@ -428,7 +458,7 @@ export default function ProjectGroundEstimatePanel(props) {
           key === 'RATE_MISSING' || key === 'INVALID_RATE' || reasonCounts.has(key)
         ).map(([key, label]) => <li key={key}>{label}: {reasonCounts.get(key) ?? 0}</li>)}
       </ul>}
-      <p>{amounts.filter((amount) => amount === null).length} unpriced lines. {saved && !dirty && visible.savedDigest === saved.content_sha256 ?
+      <p>{amounts.filter((amount) => amount === null).length} unpriced lines. {reopened ?
         'Saved checkpoint; TEST rates only.' : 'TEST rates only; preview is not saved.'}</p>
     </>}
   </section>

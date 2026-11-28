@@ -724,6 +724,120 @@ def test_estimate_retainage(estimate_lane, bps, released, held):
     assert prior.intake[custody.KEY]["estimate"].encode() == original
 
 
+@pytest.mark.parametrize("overrides,rate,expected", [
+    ({}, "0.25", ("3.75", "2.40", "36.15", "3000")),
+    ({"method": "sequential"}, "0.25", ("3.75", "2.70", "36.45", "3375")),
+    ({"method": "sequential", "overhead_bps": 0, "profit_bps": 0}, "0.25",
+     ("0.00", "0.00", "30.00", "3000")),
+    ({"method": "sequential", "overhead_bps": 15, "profit_bps": 15}, "0.25",
+     ("0.04", "0.05", "30.09", "3004")),
+    ({"overhead_bps": 25, "profit_bps": 15}, "0.25", ("0.08", "0.04", "30.12", "3000")),
+    ({}, "0", ("0.00", "0.00", "0.00", "0")),
+    ({}, None, (None, None, None, None)),
+    ({"order": ["profit", "overhead"]}, "0.25", None),
+    ({"method": "other"}, "0.25", None),
+    ({"profit_bps": True}, "0.25", None),
+    ({"profit_bps": -1}, "0.25", None),
+    ({"overhead_bps": 10001}, "0.25", None),
+    ({"rounding": "half_up"}, "0.25", None),
+    ({"extra": 1}, None, None),
+], ids=["additive", "sequential", "zero-rates", "sequential-rounded-basis", "ties-to-even",
+        "zero-priced-base", "unpriced-base", "reversed-order", "unknown-method", "boolean-bps",
+        "negative-bps", "excess-bps", "unknown-rounding", "invalid-without-prices"])
+def test_estimate_overhead_profit(estimate_lane, monkeypatch, overrides, rate, expected):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    s = estimate_lane
+    prior_id, prior = s.successor_id, s.successor
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: s.tenant
+    client = TestClient(app)
+    base = f"/api/projects/{s.project}/drawings/{s.drawing}/versions"
+    prior_url = f"{base}/{prior_id}/estimates/export"
+    original = client.get(prior_url)
+    assert original.status_code == 200
+
+    card = deepcopy(s.card)
+    if rate is None:
+        card["rates"] = []
+    else:
+        card["rates"][0].update(rate=rate, increment="120", increment_semantics="ceil_quantity_before_pricing")
+    policy = {"method": "additive", "overhead_bps": 1250, "profit_bps": 800,
+              "order": ["overhead", "profit"], "rounding": "half_even_each_charge", **overrides}
+    card["overhead_profit"] = policy
+    if rate is not None:
+        card["retainage"] = {"contract_basis": "priced_subtotal", "withhold_basis_points": 1000, "released_cents": 0}
+    s.request_id = UUID(int=2200006)
+    s.successor_id = UUID(int=2200007)
+    s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+    resolve = project.resolve_context
+
+    def resolve_both(tenant, proj, version_id, **kwargs):
+        if version_id == prior_id and proj == s.project and kwargs.get("drawing_id") == s.drawing:
+            return prior
+        return resolve(tenant, proj, version_id, **kwargs)
+
+    monkeypatch.setattr(project, "resolve_context", resolve_both)
+    response = client.post(f"{base}/{s.source_id}/estimates",
+        json={"rate_card": card, "catalog_digest": tools_cases.manifest("solar-takeoff")},
+        headers={"Idempotency-Key": str(s.request_id), "X-Checkout-Capability": s.capability})
+    if expected is None:
+        assert response.status_code == 400
+        assert response.json()["error"]["reason_code"] == "ESTIMATE_RATE_CARD_INVALID"
+        assert len(s.publications) == 1
+    else:
+        assert response.status_code == 200, response.text
+        assert len(s.publications) == 2
+        saved = response.json()["result"]["estimate"]
+        old = original.json()
+        overhead, profit, subtotal, profit_basis = expected
+        ids = ("estimate.overhead", "estimate.profit")
+        charges = [row for row in saved["lines"] if row["line_id"] in ids]
+        assert saved["takeoff"] == old["takeoff"]
+        assert saved["rate_card"] == card and saved["priced_subtotal"] == subtotal
+        assert saved["unpriced_count"] == old["unpriced_count"] + (rate is None)
+        if subtotal is None:
+            assert charges == []
+            assert "payment" not in saved
+        else:
+            assert [row["line_id"] for row in charges] == list(ids)
+            assert [row["amount"] for row in charges] == [overhead, profit]
+            assert [row["source"] for row in charges] == [
+                {"method": policy["method"], "basis_cents": "0" if rate == "0" else "3000",
+                 "basis_points": policy["overhead_bps"]},
+                {"method": policy["method"], "basis_cents": profit_basis, "basis_points": policy["profit_bps"]},
+            ]
+            total_cents = int(subtotal.replace(".", ""))
+            assert sum(int(row["amount"].replace(".", "")) for row in saved["lines"] if row["amount"] is not None) == total_cents
+            withheld = round(total_cents / 10)
+            assert saved["payment"] == {"withheld_cents": withheld, "payable_cents": total_cents - withheld}
+        raw = s.publications[-1][-1]["_restored_intake"]
+        binding = replace(prior.binding, input_version_id=s.successor_id,
+                          version=replace(prior.binding.version, version_id=s.successor_id))
+        s.successor = replace(prior, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                              intake_sha256=sha256(raw).hexdigest())
+        new_url = f"{base}/{s.successor_id}/estimates"
+        reopened, exported = (client.get(url) for url in (new_url, new_url + "/export"))
+        assert reopened.status_code == exported.status_code == 200
+        assert reopened.json()["result"]["estimate"] == exported.json() == saved
+        assert exported.headers["etag"] == '"' + saved["content_sha256"] + '"'
+
+        for before, after, from_existing in ((prior_id, s.successor_id, False), (s.successor_id, prior_id, True)):
+            response = client.get(f"{base}/{before}/estimates/compare", params={"compare_version_id": str(after)})
+            assert response.status_code == 200, response.text
+            diff = response.json()["result"]
+            assert sum(int(row["subtotal_delta_cents"]) for row in diff["lines"]) == int(diff["subtotal_delta_cents"])
+            diff_charges = [row for row in diff["lines"] if row["line_id"] in ids]
+            existing, absent = ("before", "after") if from_existing else ("after", "before")
+            assert [row[existing]["amount"] for row in diff_charges] == [row["amount"] for row in charges]
+            assert all(row[absent]["amount"] is None for row in diff_charges)
+    again = client.get(prior_url)
+    assert again.status_code == 200
+    assert (again.content, again.headers["etag"]) == (original.content, original.headers["etag"])
+
+
 def test_estimate_anniversary_escalation_on_flat_rate(estimate_lane):
     from decimal import Decimal
 

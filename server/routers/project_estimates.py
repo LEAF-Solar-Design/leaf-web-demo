@@ -173,21 +173,26 @@ def _compare(tenant, project_id, drawing_id, version_id, compare_version_id, org
     lines = []
     billing_quantities = []
     fields = ("rate", "amount", "pricing_reason")
-    for old, new in zip(before["lines"], after["lines"], strict=True):
+    old_rows = {row["line_id"]: row for row in before["lines"]}
+    new_rows = {row["line_id"]: row for row in after["lines"]}
+    for line_id in dict.fromkeys((*old_rows, *new_rows)):
+        old = old_rows.get(line_id, {})
+        new = new_rows.get(line_id, {})
+        row = old or new
         old_billed = old.get("billed_quantity")
         new_billed = new.get("billed_quantity")
         if old_billed is not None or new_billed is not None:
             billing_quantities.append({
-                "line_id": old["line_id"], "unit": old["unit"],
-                "measured_quantity": old["quantity"],
+                "line_id": line_id, "unit": row["unit"],
+                "measured_quantity": row["quantity"],
                 "before_billed_quantity": old_billed, "after_billed_quantity": new_billed,
             })
-        old_price = {key: old[key] for key in fields}
-        new_price = {key: new[key] for key in fields}
+        old_price = {key: old.get(key) for key in fields}
+        new_price = {key: new.get(key) for key in fields}
         if old_price != new_price:
-            lines.append({"line_id": old["line_id"], "unit": old["unit"], "quantity": old["quantity"],
+            lines.append({"line_id": line_id, "unit": row["unit"], "quantity": row["quantity"],
                           "before": old_price, "after": new_price,
-                          "subtotal_delta_cents": str(_cents(new["amount"]) - _cents(old["amount"]))})
+                          "subtotal_delta_cents": str(_cents(new_price["amount"]) - _cents(old_price["amount"]))})
     return with_envelope_fields({"result": {
         "schema": "leaf.project-estimate-comparison.v1",
         "currency": before["currency"], "source_binding": before["source_binding"],

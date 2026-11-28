@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { readFileSync } from 'node:fs'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import ProjectSolarWorkspace, { PROJECT_SOLAR_WORKSPACE_SUBMIT_CODES } from './ProjectSolarWorkspace.jsx'
 import SolarFlowRail from './SolarFlowRail.jsx'
@@ -381,6 +381,52 @@ it.each([
   const first = h.client.saveEstimate.mock.calls[0][0]
   expect(first.rateCard.retainage).toEqual(policy)
   expect(Object.isFrozen(first.rateCard.retainage)).toBe(true)
+  fireEvent.click(save)
+  await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
+  const second = h.client.saveEstimate.mock.calls[1][0]
+  expect(second.requestId).toBe(first.requestId)
+  expect(second.rateCard).toBe(first.rateCard)
+  await waitFor(() => expect(h.published).toHaveBeenCalledTimes(1))
+})
+
+it.each([
+  ['additive', 1250, 800, '3.75', '2.40', '36.15', '$120.50', '$8.00'],
+  ['sequential', 1250, 800, '3.75', '2.70', '36.45', '$121.50', '$9.00'],
+  ['sequential', 0, 0, '0.00', '0.00', '30.00', '$100.00', '$0.00'],
+  ['sequential', 15, 15, '0.04', '0.05', '30.09', '$100.30', '$0.15'],
+])('shows and preserves %s overhead and profit at %i and %i basis points', async (
+  method, overheadBps, profitBps, overhead, profit, savedTotal, editedTotal, editedProfit,
+) => {
+  const h = estimateControlsFixture()
+  const estimate = h.saved.estimate
+  const policy = { method, overhead_bps: overheadBps, profit_bps: profitBps,
+    order: ['overhead', 'profit'], rounding: 'half_even_each_charge' }
+  estimate.rate_card.overhead_profit = policy
+  estimate.rate_card.rates[0].rate = '15'
+  estimate.lines[0].amount = '30.00'
+  estimate.priced_subtotal = savedTotal
+  estimate.lines.push({ line_id: 'estimate.overhead', amount: overhead }, { line_id: 'estimate.profit', amount: profit })
+  h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
+  h.client.saveEstimate.mockResolvedValueOnce({ ok: false, status: null, reason: 'SIP_R7_TIMEOUT' })
+
+  h.mountEstimate()
+  fireEvent.click(screen.getByRole('button', { name: 'Reopen saved estimate' }))
+  await screen.findByText('Saved estimate reopened.')
+  const charge = (name) => within(screen.getByRole('row', { name: new RegExp('^' + name + ' ') })).getAllByRole('cell').at(-1)
+  expect(charge('Overhead')).toHaveTextContent('$' + overhead)
+  expect(charge('Profit')).toHaveTextContent('$' + profit)
+  expect(screen.getByText('Priced subtotal (preview): $' + savedTotal)).toBeTruthy()
+
+  fireEvent.change(screen.getByLabelText('TEST rate USD panels'), { target: { value: '50' } })
+  expect(charge('Profit')).toHaveTextContent(editedProfit)
+  expect(screen.getByText('Priced subtotal (preview): ' + editedTotal)).toBeTruthy()
+  const save = screen.getByRole('button', { name: 'Save estimate' })
+  fireEvent.click(save)
+  await screen.findByText('Save outcome unknown. Retry Save estimate with the unchanged card.')
+  const first = h.client.saveEstimate.mock.calls[0][0]
+  expect(first.rateCard.overhead_profit).toEqual(policy)
+  expect(Object.isFrozen(first.rateCard.overhead_profit.order)).toBe(true)
+  expect(Object.isFrozen(first.rateCard.overhead_profit)).toBe(true)
   fireEvent.click(save)
   await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
   const second = h.client.saveEstimate.mock.calls[1][0]

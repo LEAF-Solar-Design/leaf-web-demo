@@ -16,6 +16,7 @@ from solar_design_graph import GraphValidationError
 MAX_BYTES = 262144
 SCHEMA = "leaf.solar-estimate.v1"
 RATE_SCHEMA = "leaf.solar-estimate-rate-card.v1"
+_MARKUP_IDS = ("estimate.overhead", "estimate.profit")
 
 
 def _fail(code):
@@ -158,6 +159,35 @@ def _escalation_factor(policy):
     return Fraction(10000 + policy["annual_basis_points"], 10000) ** completed_years
 
 
+def _overhead_profit_policy(policy):
+    if (type(policy) is not dict
+            or policy.keys() != {"method", "overhead_bps", "profit_bps", "order", "rounding"}
+            or policy["method"] not in ("additive", "sequential")
+            or policy["order"] != ["overhead", "profit"]
+            or policy["rounding"] != "half_even_each_charge"
+            or not all(type(policy[key]) is int and 0 <= policy[key] <= 10000
+                       for key in ("overhead_bps", "profit_bps"))):
+        _fail("ESTIMATE_RATE_CARD_INVALID")
+    return policy
+
+
+def _markup_rows(policy, subtotal_cents):
+    overhead = round(Fraction(subtotal_cents * policy["overhead_bps"], 10000))
+    profit_basis = subtotal_cents + overhead if policy["method"] == "sequential" else subtotal_cents
+    profit = round(Fraction(profit_basis * policy["profit_bps"], 10000))
+    charges = (
+        (_MARKUP_IDS[0], "Overhead", subtotal_cents, policy["overhead_bps"], overhead),
+        (_MARKUP_IDS[1], "Profit", profit_basis, policy["profit_bps"], profit),
+    )
+    rows = [{
+        "line_id": line_id, "category": "estimate_markup", "description": label,
+        "unit": "ea", "quantity": "1", "status": "computed", "reason": None, "priceable": True,
+        "source": {"method": policy["method"], "basis_cents": str(basis), "basis_points": bps},
+        "rate": None, "amount": format(Decimal(amount).scaleb(-2), ".2f"), "pricing_reason": None,
+    } for line_id, label, basis, bps, amount in charges]
+    return rows, overhead + profit
+
+
 def _retainage_payment(policy, contract_cents):
     if (type(policy) is not dict
             or policy.keys() != {"contract_basis", "withhold_basis_points", "released_cents"}
@@ -228,7 +258,7 @@ def price_takeoff(summary, rate_card, *, source_binding):
         inventory[line["line_id"]] = line
     card_fields = {"schema", "label", "version", "currency", "rates"}
     if (type(rate_card) is not dict or not card_fields <= rate_card.keys()
-            or rate_card.keys() - card_fields - {"cost_escalation", "retainage"}
+            or rate_card.keys() - card_fields - {"cost_escalation", "retainage", "overhead_profit"}
             or rate_card["schema"] != RATE_SCHEMA or rate_card["label"] != "TEST RATES"
             or rate_card["currency"] != "USD" or not _text(rate_card["version"], 120)
             or type(rate_card["rates"]) is not list):
@@ -236,6 +266,9 @@ def price_takeoff(summary, rate_card, *, source_binding):
     if len(rate_card["rates"]) > 128:
         _fail("ESTIMATE_LIMIT_EXCEEDED")
     escalation = _escalation_factor(rate_card["cost_escalation"]) if "cost_escalation" in rate_card else 1
+    markup = _overhead_profit_policy(rate_card["overhead_profit"]) if "overhead_profit" in rate_card else None
+    if markup is not None and any(line_id in inventory for line_id in _MARKUP_IDS):
+        _fail("ESTIMATE_TAKEOFF_INVALID")
     rates = {}
     increments = {}
     tier_schedules = {}
@@ -331,6 +364,10 @@ def price_takeoff(summary, rate_card, *, source_binding):
             if billed_quantity is not None:
                 row["billed_quantity"] = billed_quantity
             output.append(row)
+        if markup is not None and priced:
+            rows, markup_cents = _markup_rows(markup, cents)
+            output.extend(rows)
+            cents += markup_cents
         subtotal = format(Decimal(cents) / 100, ".2f") if priced else None
     estimate = {"schema": SCHEMA, "label": "TEST RATES", "currency": "USD",
                 "rate_version": card["version"], "complete": summary["complete"] and priced == len(lines),
