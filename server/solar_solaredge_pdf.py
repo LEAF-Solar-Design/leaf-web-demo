@@ -726,6 +726,7 @@ class _PageScheduleAudit:
         self.sorted_ids = sorted(self.approved_ids)
         self.placements: list[PageTagPlacement] = []
         self.pending = None
+        self.page_transform = MATRIX_IDENTITY
 
     def _has_longer_id(self, text):
         index = bisect_left(self.sorted_ids, text)
@@ -735,7 +736,8 @@ class _PageScheduleAudit:
 
     def _record(self, tag, position):
         if tag in self.approved_ids:
-            self.placements.append(PageTagPlacement(tag, *position))
+            origin = apply_matrix_pt(self.page_transform, position)
+            self.placements.append(PageTagPlacement(tag, *origin))
 
     def break_run(self):
         if self.pending is not None:
@@ -1296,7 +1298,7 @@ def audit_copy_text(pdf_bytes, approved_ids):
 
 
 def iter_page_placements(pdf_bytes, approved_pages):
-    """Return approved painted tag origins per page, in PDF content order and PDF points."""
+    """Yield approved painted tag origins in content order, in PDF points from the visible lower left."""
     audit = _PageScheduleAudit(approved_pages)
     for _ in _iter_primitives(pdf_bytes, first_only=False, schedule_audit=audit):
         yield audit.finish_page()
@@ -1306,9 +1308,9 @@ def audit_page_schedule(pdf_bytes, approved_pages):
     """Compare exact scheduled glyph IDs on each physical PDF page.
 
     An ID may span adjacent painting text shows on the same directed baseline.
-    Order follows the first glyph baseline, descending Y then ascending X in PDF
-    user space. The audit
-    follows default layers and includes forms in page content. Annotation
+    Order follows the first glyph baseline, descending Y then ascending X in the
+    rotated visible page frame. The audit follows default layers and includes
+    forms in page content. Annotation
     appearances, clipping and OCR are outside its scope. A missing page or
     schedule entry is None, while a present empty sequence is ().
     """
@@ -1350,6 +1352,23 @@ def audit_plot_pen_widths(pdf_bytes, bands):
     return collector.report()
 
 
+def _visible_page_transform(media, crop, rotation):
+    # Clip the page rectangle to the media before applying clockwise page rotation.
+    left, bottom = max(media[0], crop[0]), max(media[1], crop[1])
+    right, top = min(media[2], crop[2]), min(media[3], crop[3])
+    if not (0 < right - left < math.inf and 0 < top - bottom < math.inf):
+        raise SolarEdgePdfError("PAGE_BOX_UNSUPPORTED", f"{media} {crop}")
+    if rotation == 0:
+        return 1, 0, 0, 1, -left, -bottom
+    if rotation == 90:
+        return 0, -1, 1, 0, -bottom, right
+    if rotation == 180:
+        return -1, 0, 0, -1, right, top
+    if rotation == 270:
+        return 0, 1, -1, 0, top, -left
+    raise SolarEdgePdfError("PAGE_ROTATION_UNSUPPORTED", str(rotation))
+
+
 def _iter_primitives(pdf_bytes, *, first_only, copy_audit=None, stroke_inks=None, schedule_audit=None,
                      plot_pens=None):
     if not isinstance(pdf_bytes, (bytes, bytearray)):
@@ -1379,10 +1398,13 @@ def _iter_primitives(pdf_bytes, *, first_only, copy_audit=None, stroke_inks=None
                 raise SolarEdgePdfError("PAGE_UNIT_UNSUPPORTED")
             x0, y0, x1, y1 = (_num(v) for v in page.mediabox)
             crop = tuple(_num(v) for v in page.cropbox)
-            if (x0, y0) != (0.0, 0.0) or crop != (x0, y0, x1, y1):
-                raise SolarEdgePdfError("PAGE_BOX_UNSUPPORTED", f"{page.mediabox} {page.cropbox}")
-            if page.rotate % 360 != 0:
-                raise SolarEdgePdfError("PAGE_ROTATION_UNSUPPORTED", str(page.rotate))
+            if schedule_audit is not None:
+                schedule_audit.page_transform = _visible_page_transform((x0, y0, x1, y1), crop, page.rotate % 360)
+            else:
+                if (x0, y0) != (0.0, 0.0) or crop != (x0, y0, x1, y1):
+                    raise SolarEdgePdfError("PAGE_BOX_UNSUPPORTED", f"{page.mediabox} {page.cropbox}")
+                if page.rotate % 360 != 0:
+                    raise SolarEdgePdfError("PAGE_ROTATION_UNSUPPORTED", str(page.rotate))
             out = PagePrimitives(page_width=x1 - x0, page_height=y1 - y0)
             device = _PrimitiveDevice(rsrcmgr, out, page=page_number, stroke_inks=stroke_inks,
                                       plot_pens=plot_pens)
