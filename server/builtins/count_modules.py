@@ -550,7 +550,7 @@ def _run(intake, params, *, allow_absent_in_window=False):
             and not (auto_shares and window is not None)):
         if window is not None:
             raise InputValidationError("A selected module set has no candidates in this design window. Check the window and list the sets again.")
-        raise InputValidationError("Selected module set is absent from this drawing. List the sets again.")
+        raise InputValidationError("Selected module set is absent from this drawing; list the sets again.")
     selected = selected_sets[0] if len(selected_sets) == 1 else None
     visible_selection_empty = visible_only and not sets and not selected_ids
     breakdown = {}

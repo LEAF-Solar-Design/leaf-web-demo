@@ -29,11 +29,11 @@ def test_malformed_selection_has_actionable_error_without_partial_count(malforme
     "params, cause",
     [
         pytest.param(
-            {"set_id": "stale"}, "Selected module set is absent from this drawing. List the sets again.", id="stale-set"
+            {"set_id": "stale"}, "Selected module set is absent from this drawing; list the sets again.", id="stale-set"
         ),
         pytest.param(
             {"set_ids": ["current", "stale"]},
-            "Selected module set is absent from this drawing. List the sets again.",
+            "Selected module set is absent from this drawing; list the sets again.",
             id="mixed-current-and-stale-sets",
         ),
         pytest.param(
