@@ -92,10 +92,11 @@ def _pdf(content, page_extra=b"", resources=b"", mediabox=b"0 0 200 100", indire
 HELVETICA = b"/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
 
 
-def test_plot_pen_widths_use_physical_scale_and_restore_graphics_state():
+@pytest.mark.parametrize("set_width", [b"/Heavy gs", b"0.75 w"], ids=["extgstate", "operator"])
+def test_plot_pen_widths_use_physical_scale_and_restore_graphics_state(set_width):
     data = _pdf(
         b"1 0 0 RG 0.5 w 5 5 m 25 5 l S "
-        b"q 0 2 -2 0 100 0 cm /Heavy gs 5 10 m 25 10 l S Q "
+        b"q 0 2 -2 0 100 0 cm " + set_width + b" 5 10 m 25 10 l S Q "
         b"5 15 m 25 15 l S "
         b"q /Invisible gs 5 20 m 25 20 l S Q",
         resources=b"/ExtGState << /Heavy << /LW 0.75 >> /Invisible << /CA 0 >> >>",
@@ -113,6 +114,21 @@ def test_plot_pen_widths_use_physical_scale_and_restore_graphics_state():
     assert [s.width_mm for s in result.strokes] == pytest.approx(
         [points * 25.4 / 72 for points in (0.5, 1.5, 0.5)]
     )
+
+
+def test_plot_pen_widths_use_the_paint_transform_for_inherited_form_width():
+    form_content = b"5 5 m 25 5 l S"
+    form = (b"<< /Type /XObject /Subtype /Form /BBox [0 0 30 10] "
+            b"/Matrix [3 0 0 3 0 0] /Length " + str(len(form_content)).encode()
+            + b" >>\nstream\n" + form_content + b"\nendstream")
+    data = _pdf(
+        b"1 0 0 RG 2 0 0 2 0 0 cm 0.5 w /Detail Do 5 20 m 25 20 l S",
+        resources=b"/XObject << /Detail 5 0 R >>",
+        indirect_objects=[form],
+    )
+    result = pdf.audit_plot_pen_widths(data, [pdf.PlotPenBand("module", (1, 0, 0), 0.17, 0.18)])
+    assert [s.bounds for s in result.strokes] == [(30, 30, 150, 30), (10, 40, 50, 40)]
+    assert [s.width_mm for s in result.strokes] == pytest.approx([3 * 25.4 / 72, 25.4 / 72])
 
 
 def test_plot_pen_widths_report_nonscalar_width_and_reject_ambiguous_roles():

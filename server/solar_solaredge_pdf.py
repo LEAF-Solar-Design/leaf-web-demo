@@ -956,9 +956,14 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
         self.text_alpha = (fill, stroke)
 
     def do_w(self, width):
-        if self.device.plot_pens is not None and _num(width) < 0:
+        if self.device.plot_pens is None:
+            super().do_w(width)
+            return
+        width = _num(width)
+        if width < 0:
             raise SolarEdgePdfError("BAD_OPERAND", "negative plot pen width")
-        super().do_w(width)
+        # The audit converts user-space width with the CTM at paint time.
+        self.graphicstate.linewidth = width
 
     def do_RG(self, r, g, b):
         rgb = (_num(r), _num(g), _num(b))
