@@ -288,6 +288,7 @@ export default function ProjectGroundEstimatePanel(props) {
             version: rateVersion, rates: visible.lines.map((line) => rates[line.line_id])
               .filter((row) => row?.rate).map((row) => ({ ...row })) }
           if (rateCard.cost_escalation) rateCard.cost_escalation = Object.freeze({ ...rateCard.cost_escalation })
+          if (rateCard.retainage) rateCard.retainage = Object.freeze({ ...rateCard.retainage })
           const requestId = props.newProjectIntentKey ? props.newProjectIntentKey() : globalThis.crypto.randomUUID()
           rateCard.rates.forEach(Object.freeze)
           Object.freeze(rateCard.rates)
@@ -386,6 +387,9 @@ export default function ProjectGroundEstimatePanel(props) {
     return cents
   }) || []
   const subtotal = amounts.reduce((total, cents) => total + (cents ?? 0n), 0n)
+  const payment = saved?.estimate.payment
+  const hasPayment = payment && [payment.withheld_cents, payment.payable_cents]
+    .every((cents) => Number.isSafeInteger(cents) && cents >= 0)
   return <section aria-label="Ground estimate preview">
     <p>Preview quantities and TEST RATES USD. This is an incomplete estimate preview. Full GroundPhysical flow is unavailable.</p>
     <button type="button" disabled={!owner.valid || props.busy || working || !!retry.current || visible.phase === 'reading'} onClick={read}>Read project quantities</button>
@@ -395,6 +399,7 @@ export default function ProjectGroundEstimatePanel(props) {
     <button type="button" disabled={!saved || dirty || working || props.busy || !!retry.current || !!saved.publication} onClick={() => act('export')}>Export saved estimate</button>
     {!owner.projectClient?.getSnapshot()?.ownsCheckout && <p>Check out drawing before saving. Saved estimates can be reopened and exported without checkout.</p>}
     {saved && <p>Saved content hash: {saved.content_sha256}. Saved subtotal: {saved.estimate.priced_subtotal ?? 'Unpriced'} USD.</p>}
+    {hasPayment && <p>Saved retainage withheld: {money(BigInt(payment.withheld_cents))}. Saved payable: {money(BigInt(payment.payable_cents))}.</p>}
     <p role="status">{!owner.valid ? 'The drawing or catalog changed. Reopen this preview.' :
       visible.phase === 'reading' ? 'Reading project quantities…' : visible.phase === 'refused' ?
         (visible.message ?? 'The project quantity read was refused.') :

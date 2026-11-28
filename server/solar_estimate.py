@@ -158,6 +158,25 @@ def _escalation_factor(policy):
     return Fraction(10000 + policy["annual_basis_points"], 10000) ** completed_years
 
 
+def _retainage_payment(policy, contract_cents):
+    if (type(policy) is not dict
+            or policy.keys() != {"contract_basis", "withhold_basis_points", "released_cents"}
+            or policy["contract_basis"] != "priced_subtotal"
+            or type(policy["withhold_basis_points"]) is not int
+            or not 0 <= policy["withhold_basis_points"] <= 10000
+            or type(policy["released_cents"]) is not int or policy["released_cents"] < 0
+            or contract_cents is None):
+        _fail("ESTIMATE_RATE_CARD_INVALID")
+    # Payment cents cross the JSON boundary into JavaScript.
+    if contract_cents > 2 ** 53 - 1:
+        _fail("ESTIMATE_LIMIT_EXCEEDED")
+    accrued = round(Fraction(contract_cents * policy["withhold_basis_points"], 10000))
+    withheld = accrued - policy["released_cents"]
+    if withheld < 0:
+        _fail("ESTIMATE_RATE_CARD_INVALID")
+    return {"withheld_cents": withheld, "payable_cents": contract_cents - withheld}
+
+
 def _binding(binding):
     ids = ("organization_id", "project_id", "drawing_id", "input_version_id")
     if type(binding) is not dict or set(binding) != set(ids) | {"intake_sha256", "graph_sha256"}:
@@ -209,7 +228,7 @@ def price_takeoff(summary, rate_card, *, source_binding):
         inventory[line["line_id"]] = line
     card_fields = {"schema", "label", "version", "currency", "rates"}
     if (type(rate_card) is not dict or not card_fields <= rate_card.keys()
-            or rate_card.keys() - card_fields - {"cost_escalation"}
+            or rate_card.keys() - card_fields - {"cost_escalation", "retainage"}
             or rate_card["schema"] != RATE_SCHEMA or rate_card["label"] != "TEST RATES"
             or rate_card["currency"] != "USD" or not _text(rate_card["version"], 120)
             or type(rate_card["rates"]) is not list):
@@ -319,6 +338,8 @@ def price_takeoff(summary, rate_card, *, source_binding):
                 "source_binding": copy.deepcopy(source_binding), "takeoff": takeoff,
                 "rate_card": card, "takeoff_sha256": _hash(takeoff),
                 "rate_card_sha256": _hash(card), "lines": output}
+    if "retainage" in card:
+        estimate["payment"] = _retainage_payment(card["retainage"], cents if priced else None)
     estimate["content_sha256"] = _hash(estimate)
     _canonical(estimate)
     return estimate

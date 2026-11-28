@@ -683,6 +683,47 @@ def test_estimate_anniversary_escalation(estimate_lane, monkeypatch, overrides, 
     assert (again.content, again.headers["etag"]) == (original.content, original.headers["etag"])
 
 
+@pytest.mark.parametrize("bps, released, held", [
+    (0, 0, 0), (750, 0, 225), (750, 100, 125), (750, 225, 0),
+    (15, 0, 4), (25, 0, 8), (10000, 0, 3000),
+    (750, 226, None), (True, 0, None), (750, True, None), (10001, 0, None),
+])
+def test_estimate_retainage(estimate_lane, bps, released, held):
+    import project_estimate_custody as custody
+
+    s = estimate_lane
+    prior = s.successor
+    original = custody.material.encode_estimate(s.saved["result"]["estimate"])
+    card = deepcopy(s.card)
+    rate = card["rates"][0]
+    rate.update(rate="0.25", increment="120", increment_semantics="ceil_quantity_before_pricing")
+    card["retainage"] = {
+        "contract_basis": "priced_subtotal", "withhold_basis_points": bps, "released_cents": released,
+    }
+    s.request_id = UUID(int=2200004)
+    s.successor_id = UUID(int=2200005)
+    s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+    if held is None:
+        refused("ESTIMATE_RATE_CARD_INVALID", lambda: s.save_estimate(card))
+        assert len(s.publications) == 1
+        return
+
+    saved = s.save_estimate(card)["result"]["estimate"]
+    assert len(s.publications) == 2
+    line = next(row for row in saved["lines"] if row["line_id"] == rate["line_id"])
+    assert line["amount"] == saved["priced_subtotal"] == "30.00"
+    assert saved["payment"] == {"withheld_cents": held, "payable_cents": 3000 - held}
+    assert saved["rate_card"] == card
+    raw = s.publications[-1][-1]["_restored_intake"]
+    binding = replace(prior.binding, input_version_id=s.successor_id,
+                      version=replace(prior.binding.version, version_id=s.successor_id))
+    s.successor = replace(prior, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                          intake_sha256=sha256(raw).hexdigest())
+    reopened = custody.read_estimate(s.tenant, s.project, s.drawing, s.successor_id)["result"]["estimate"]
+    assert custody.material.encode_estimate(reopened) == custody.material.encode_estimate(saved)
+    assert prior.intake[custody.KEY]["estimate"].encode() == original
+
+
 def test_estimate_anniversary_escalation_on_flat_rate(estimate_lane):
     from decimal import Decimal
 

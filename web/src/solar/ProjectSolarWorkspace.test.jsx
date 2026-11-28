@@ -350,6 +350,45 @@ it.each([
   }
 })
 
+it.each([
+  [0, 0, 0, 3000, '$0.00', '$30.00'],
+  [750, 0, 225, 2775, '$2.25', '$27.75'],
+  [750, 100, 125, 2875, '$1.25', '$28.75'],
+  [750, 225, 0, 3000, '$0.00', '$30.00'],
+])('shows saved retainage at %i basis points with %i cents released', async (
+  basisPoints, released, withheld, payable, heldLabel, payableLabel,
+) => {
+  const h = estimateControlsFixture()
+  const estimate = h.saved.estimate
+  const policy = { contract_basis: 'priced_subtotal', withhold_basis_points: basisPoints, released_cents: released }
+  estimate.rate_card.retainage = policy
+  estimate.priced_subtotal = '30.00'
+  estimate.payment = { withheld_cents: withheld, payable_cents: payable }
+  h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
+  h.client.saveEstimate.mockResolvedValueOnce({ ok: false, status: null, reason: 'SIP_R7_TIMEOUT' })
+
+  h.mountEstimate()
+  fireEvent.click(screen.getByRole('button', { name: 'Reopen saved estimate' }))
+  await screen.findByText('Saved estimate reopened.')
+  const paymentText = `Saved retainage withheld: ${heldLabel}. Saved payable: ${payableLabel}.`
+  expect(screen.getByText(/Saved subtotal: 30.00 USD/)).toBeTruthy()
+  expect(screen.getByText(paymentText)).toBeTruthy()
+  fireEvent.change(screen.getByLabelText('TEST rate USD panels'), { target: { value: '50' } })
+  expect(screen.getByText(paymentText)).toBeTruthy()
+  const save = screen.getByRole('button', { name: 'Save estimate' })
+  fireEvent.click(save)
+  await screen.findByText('Save outcome unknown. Retry Save estimate with the unchanged card.')
+  const first = h.client.saveEstimate.mock.calls[0][0]
+  expect(first.rateCard.retainage).toEqual(policy)
+  expect(Object.isFrozen(first.rateCard.retainage)).toBe(true)
+  fireEvent.click(save)
+  await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
+  const second = h.client.saveEstimate.mock.calls[1][0]
+  expect(second.requestId).toBe(first.requestId)
+  expect(second.rateCard).toBe(first.rateCard)
+  await waitFor(() => expect(h.published).toHaveBeenCalledTimes(1))
+})
+
 it('saves through the validated callback boundary, reopens all saved quantities and exports exact Blob bytes', async () => {
   const h = estimateControlsFixture(), blobs = []
   const oldCreate = URL.createObjectURL, oldRevoke = URL.revokeObjectURL
