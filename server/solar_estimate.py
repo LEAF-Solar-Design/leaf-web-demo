@@ -1,7 +1,7 @@
 """Exact-cent TEST RATES material; no persistence or takeoff computation."""
 from calendar import isleap
 import copy
-from datetime import date
+from datetime import date, datetime
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 import hashlib
@@ -223,6 +223,18 @@ def _binding(binding):
         _fail("ESTIMATE_SOURCE_INVALID")
 
 
+def _rate_timestamp(value):
+    if type(value) is not str or re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value
+    ) is None:
+        _fail("ESTIMATE_RATE_CARD_INVALID")
+    try:
+        datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        _fail("ESTIMATE_RATE_CARD_INVALID")
+    return value
+
+
 def price_takeoff(summary, rate_card, *, source_binding):
     """Price only eligible E1 rows; preserve unavailable quantities as unavailable."""
     for value in (summary, rate_card, source_binding):
@@ -258,13 +270,17 @@ def price_takeoff(summary, rate_card, *, source_binding):
         inventory[line["line_id"]] = line
     card_fields = {"schema", "label", "version", "currency", "rates"}
     if (type(rate_card) is not dict or not card_fields <= rate_card.keys()
-            or rate_card.keys() - card_fields - {"cost_escalation", "retainage", "overhead_profit"}
+            or rate_card.keys() - card_fields - {"as_of", "cost_escalation", "retainage", "overhead_profit"}
             or rate_card["schema"] != RATE_SCHEMA or rate_card["label"] != "TEST RATES"
             or rate_card["currency"] != "USD" or not _text(rate_card["version"], 120)
             or type(rate_card["rates"]) is not list):
         _fail("ESTIMATE_RATE_CARD_INVALID")
     if len(rate_card["rates"]) > 128:
         _fail("ESTIMATE_LIMIT_EXCEEDED")
+    dated = "as_of" in rate_card
+    if dated and rate_card["as_of"] is None:
+        _fail("MISSING_ASOF")
+    as_of = _rate_timestamp(rate_card["as_of"]) if dated else None
     escalation = _escalation_factor(rate_card["cost_escalation"]) if "cost_escalation" in rate_card else 1
     markup = _overhead_profit_policy(rate_card["overhead_profit"]) if "overhead_profit" in rate_card else None
     if markup is not None and any(line_id in inventory for line_id in _MARKUP_IDS):
@@ -272,6 +288,7 @@ def price_takeoff(summary, rate_card, *, source_binding):
     rates = {}
     increments = {}
     tier_schedules = {}
+    scheduled_lines = set()
     required_rate_fields = {"line_id", "unit", "rate"}
     minimum_fields = {"minimum_amount", "minimum_semantics"}
     basis_fields = {"price_basis", "basis_unit"}
@@ -280,12 +297,15 @@ def price_takeoff(summary, rate_card, *, source_binding):
     term_pairs = (minimum_fields, basis_fields, increment_fields, tier_fields)
     allowed_fields = (required_rate_fields | minimum_fields | basis_fields | increment_fields
                       | tier_fields | {"tier_quantity_basis"})
+    if dated:
+        required_rate_fields |= {"start", "end"}
+        allowed_fields |= {"start", "end"}
     for rate in rate_card["rates"]:
         if (type(rate) is not dict or not required_rate_fields <= rate.keys()
                 or rate.keys() - allowed_fields
                 or any(len(rate.keys() & pair) == 1 for pair in term_pairs)
                 or not _text(rate["line_id"], 96) or rate["line_id"] not in inventory
-                or rate["line_id"] in rates or not _text(rate["unit"], 120)
+                or (not dated and rate["line_id"] in rates) or not _text(rate["unit"], 120)
                 or _decimal(rate["rate"]) is None):
             _fail("ESTIMATE_RATE_CARD_INVALID")
         if "minimum_amount" in rate:
@@ -296,22 +316,40 @@ def price_takeoff(summary, rate_card, *, source_binding):
         if "price_basis" in rate and (
                 not _decimal(rate["price_basis"]) or rate["basis_unit"] != rate["unit"]):
             _fail("ESTIMATE_RATE_CARD_INVALID")
+        increment = None
         if "increment" in rate:
             increment = _increment(rate["increment"])
             if increment is None or rate["increment_semantics"] != "ceil_quantity_before_pricing":
                 _fail("ESTIMATE_RATE_CARD_INVALID")
-            increments[rate["line_id"]] = increment
         if "tier_quantity_basis" in rate and (
                 rate["tier_quantity_basis"] not in ("measured", "billed")
                 or rate.get("tier_mode") != "volume" or "increment" not in rate):
             _fail("ESTIMATE_RATE_CARD_INVALID")
-        if "tiers" in rate:
-            tier_schedules[rate["line_id"]] = _tier_schedule(rate)
-        rates[rate["line_id"]] = rate
+        schedule = _tier_schedule(rate) if "tiers" in rate else None
+        line_id = rate["line_id"]
+        if dated:
+            start, end = _rate_timestamp(rate["start"]), _rate_timestamp(rate["end"])
+            if start >= end:
+                _fail("ESTIMATE_RATE_CARD_INVALID")
+            if rate["unit"] != inventory[line_id]["unit"]:
+                continue
+            scheduled_lines.add(line_id)
+            if not start <= as_of < end:
+                continue
+            if line_id in rates:
+                _fail("RATE_WINDOW_OVERLAP")
+        rates[line_id] = rate
+        if increment is not None:
+            increments[line_id] = increment
+        if schedule is not None:
+            tier_schedules[line_id] = schedule
     takeoff = copy.deepcopy(summary)
     takeoff["lines"].sort(key=lambda row: row["line_id"])
     card = copy.deepcopy(rate_card)
-    card["rates"].sort(key=lambda row: row["line_id"])
+    if dated:
+        card["rates"].sort(key=lambda row: (row["line_id"], row["start"], row["end"], _canonical(row)))
+    else:
+        card["rates"].sort(key=lambda row: row["line_id"])
     output = []
     cents = 0
     priced = 0
@@ -327,7 +365,7 @@ def price_takeoff(summary, rate_card, *, source_binding):
             elif quantity is None:
                 reason = "QUANTITY_MISSING" if line.get("quantity") is None else "QUANTITY_INVALID"
             elif rate is None:
-                reason = "RATE_MISSING"
+                reason = "RATE_WINDOW_GAP" if line["line_id"] in scheduled_lines else "RATE_MISSING"
             elif rate["unit"] != line["unit"]:
                 reason = "UNIT_MISMATCH"
             else:

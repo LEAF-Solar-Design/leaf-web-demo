@@ -838,6 +838,94 @@ def test_estimate_overhead_profit(estimate_lane, monkeypatch, overrides, rate, e
     assert (again.content, again.headers["etag"]) == (original.content, original.headers["etag"])
 
 
+@pytest.mark.parametrize("date,expected,reason", [
+    ("2026-01-01", "6.00", None),
+    ("2026-02-01", "16.00", None),
+    ("2026-03-01", None, "RATE_WINDOW_GAP"),
+    ("2026-04-01", None, "RATE_WINDOW_OVERLAP"),
+    ("2026-02-30", None, "ESTIMATE_RATE_CARD_INVALID"),
+    (None, None, "MISSING_ASOF"),
+], ids=["inclusive-start", "shared-boundary", "exclusive-end", "overlap", "invalid-day", "missing-date"])
+def test_dated_estimate_save_reopen_compare_and_export(estimate_lane, monkeypatch, date, expected, reason):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    s = estimate_lane
+    prior_id, prior = s.successor_id, s.successor
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: s.tenant
+    client = TestClient(app)
+    base = f"/api/projects/{s.project}/drawings/{s.drawing}/versions"
+    prior_url = f"{base}/{prior_id}/estimates/export"
+    original = client.get(prior_url)
+    assert original.status_code == 200
+
+    card = deepcopy(s.card)
+    flat = card["rates"][0]
+    line_id = flat["line_id"]
+    january, february, march, april, may, june = (
+        f"2026-{month:02d}-01T00:00:00Z" for month in range(1, 7)
+    )
+    card["as_of"] = f"{date}T00:00:00Z" if date else None
+    card["rates"] = [
+        dict(flat, start=february, end=march, rate="4.00", increment="2",
+             increment_semantics="ceil_quantity_before_pricing"),
+        dict(flat, start=january, end=june, unit="incorrect_unit", rate="900.00"),
+        dict(flat, start=april, end=may, rate="5.00"),
+        dict(flat, start=january, end=february, rate="2.00"),
+        dict(flat, start=april, end=june, rate="6.00"),
+    ]
+    s.request_id = UUID(int=2200010)
+    s.successor_id = UUID(int=2200011)
+    s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+    resolve = project.resolve_context
+
+    def resolve_both(tenant, proj, version_id, **kwargs):
+        if version_id == prior_id and proj == s.project and kwargs.get("drawing_id") == s.drawing:
+            return prior
+        return resolve(tenant, proj, version_id, **kwargs)
+
+    monkeypatch.setattr(project, "resolve_context", resolve_both)
+    response = client.post(f"{base}/{s.source_id}/estimates",
+        json={"rate_card": card, "catalog_digest": tools_cases.manifest("solar-takeoff")},
+        headers={"Idempotency-Key": str(s.request_id), "X-Checkout-Capability": s.capability})
+    if reason and reason != "RATE_WINDOW_GAP":
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["reason_code"] == reason
+        assert len(s.publications) == 1
+    else:
+        assert response.status_code == 200, response.text
+        assert len(s.publications) == 2
+        saved = response.json()["result"]["estimate"]
+        line = next(row for row in saved["lines"] if row["line_id"] == line_id)
+        assert (line["amount"], line["pricing_reason"]) == (expected, reason)
+        assert saved["priced_subtotal"] == expected
+        card["rates"].sort(key=lambda row: (row["start"], row["end"]))
+        assert saved["rate_card"] == card
+        raw = s.publications[-1][-1]["_restored_intake"]
+        binding = replace(prior.binding, input_version_id=s.successor_id,
+                          version=replace(prior.binding.version, version_id=s.successor_id))
+        s.successor = replace(prior, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                              intake_sha256=sha256(raw).hexdigest())
+        new_url = f"{base}/{s.successor_id}/estimates"
+        reopened, exported = (client.get(url) for url in (new_url, new_url + "/export"))
+        assert reopened.status_code == exported.status_code == 200
+        assert reopened.json()["result"]["estimate"] == exported.json() == saved
+        assert exported.headers["etag"] == '"' + saved["content_sha256"] + '"'
+
+        compared = client.get(f"{base}/{prior_id}/estimates/compare",
+                              params={"compare_version_id": str(s.successor_id)})
+        assert compared.status_code == 200, compared.text
+        difference = compared.json()["result"]
+        assert sum(int(row["subtotal_delta_cents"]) for row in difference["lines"]) == int(
+            difference["subtotal_delta_cents"]
+        )
+    again = client.get(prior_url)
+    assert again.status_code == 200
+    assert (again.content, again.headers["etag"]) == (original.content, original.headers["etag"])
+
+
 def test_estimate_anniversary_escalation_on_flat_rate(estimate_lane):
     from decimal import Decimal
 
