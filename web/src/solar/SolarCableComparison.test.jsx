@@ -66,6 +66,25 @@ describe('project Cable Export comparison', () => {
     expect(cells.map((cell) => cell.textContent)).toEqual([before, after, delta, 'Rerouted'])
   })
 
+  it.each([
+    ['Added', null, '55.77', null, ['Unavailable', '55.77', 'Unavailable']],
+    ['Removed', '36.09', null, null, ['36.09', 'Unavailable', 'Unavailable']],
+    ['Rerouted', '36.09', '55.77', 'invalid', ['36.09', '55.77', 'Unavailable']],
+  ])('labels unavailable lengths when the route is %s', (route, before, after, delta, lengths) => {
+    const comparison = show({
+      status: 'ready', before_version_id: previousVersion, after_version_id: binding.input_version_id,
+      changed_circuits: [{
+        string_id: 'string-1',
+        before: before === null ? null : { label: '1', length_ft: before },
+        after: after === null ? null : { label: '1', length_ft: after },
+        delta_ft: delta, geometry_changed: route === 'Rerouted',
+      }],
+    })
+    const rowHeader = comparison.getByRole('rowheader', { name: '1' })
+    const cells = within(rowHeader.closest('tr')).getAllByRole('cell')
+    expect(cells.map((cell) => cell.textContent)).toEqual([...lengths, route])
+  })
+
   it('keeps the workbook available when there is no previous saved version', () => {
     const comparison = show({ status: 'no_previous_version' })
     expect(comparison.getByText('This drawing has no previous saved version.')).toBeVisible()

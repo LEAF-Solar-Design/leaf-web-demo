@@ -131,7 +131,7 @@ function CableCircuitComparison({ comparison, inputVersionId }) {
     comparison.changed_circuits.every((row) => typeof row?.string_id === 'string')
   const rows = ready ? comparison.changed_circuits : []
   function length(value) {
-    return typeof value === 'string' && /^-?\d+\.\d{2}$/.test(value) ? value : '\u2014'
+    return typeof value === 'string' && /^-?\d+\.\d{2}$/.test(value) ? value : 'Unavailable'
   }
   function circuit(row) {
     const before = typeof row.before?.label === 'string' ? row.before.label : ''
