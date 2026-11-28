@@ -1351,7 +1351,11 @@ def test_every_current_dockerfile_surface_is_fully_classified():
     revision = _git(repo, "rev-parse", "HEAD")
     digest = "sha256:" + "1" * 64
     bases = {
-        "app": {"python:3.12-slim": digest},
+        # The app stage copies dwg2dxf from a digest-pinned image (upstream LibreDWG
+        # 0.14.8584 assets were removed on 2026-11-28; see deploy/Dockerfile.app).
+        "app": {"python:3.12-slim": digest,
+                "807034087062.dkr.ecr.us-east-1.amazonaws.com/leaf-platform-app@sha256:"
+                "75927760aa466cf7dd5df3e6295584f7a2fe1b4f962e920eefc48fb635f13abb": digest},
         "broker": {"node:20-slim": digest, "python:3.12-slim": digest},
         "canonical-worker": {"python:3.12-slim": digest},
         "harness": {"node:22-bookworm": digest, "node:22-slim": digest},
