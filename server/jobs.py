@@ -1074,6 +1074,36 @@ def get_job(job_id: str) -> Optional[Dict[str, Any]]:
     return _row_to_record(rows[0]) if rows else None
 
 
+def stored_tool_manifest_digest(record: Dict[str, Any]) -> Optional[str]:
+    """Read the frozen async tool definition for an already authorized job."""
+    job_id, tenant_id = record["job_id"], record["tenant_id"]
+    if job_store_mode() == "postgres":
+        context = _pg_store.durable_context(job_id)
+        if context is None or str(context["tenant_id"]) != tenant_id:
+            return None
+        execution = context["execution"]
+    else:
+        rows = _query("SELECT execution_json FROM jobs WHERE job_id = ? AND tenant_id = ?",
+                      (job_id, tenant_id))
+        try:
+            execution = json.loads(rows[0]["execution_json"]) if rows else None
+        except (ValueError, TypeError):
+            return None
+    tool = execution.get("tool") if isinstance(execution, dict) else None
+    if not isinstance(tool, dict) or tool.get("name") != record.get("tool"):
+        return None
+    pin = tool.get("catalog_digest")
+    if pin is not None:
+        if isinstance(pin, str) and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", pin):
+            return "sha256:" + pin.removeprefix("sha256:")
+        return None
+    from deps import catalog_tool_digest
+    try:
+        return catalog_tool_digest(tool)
+    except (ValueError, TypeError):
+        return None
+
+
 def list_jobs(tenant_id: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
     limit = max(1, min(int(limit), 200))
     if job_store_mode() == "postgres":
