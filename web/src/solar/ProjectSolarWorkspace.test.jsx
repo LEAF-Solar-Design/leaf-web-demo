@@ -436,6 +436,37 @@ it.each([
 })
 
 it.each([
+  [450, '$180.00', '$200.00'], [480, '$192.00', '$212.00'], [510, '$210.00', '$230.00'],
+])('prices %i worked minutes in the estimate editor and saves the shift terms', async (minutes, labor, total) => {
+  const h = estimateControlsFixture()
+  h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
+  h.client.saveEstimate.mockResolvedValueOnce({ ok: false, status: null, reason: 'SIP_R7_TIMEOUT' })
+  h.mountEstimate()
+  fireEvent.click(screen.getByRole('button', { name: 'Reopen saved estimate' }))
+  await screen.findByText('Saved estimate reopened.')
+  fireEvent.click(screen.getByRole('button', { name: 'Add shift labor' }))
+  const save = screen.getByRole('button', { name: 'Save estimate' })
+  const duration = screen.getByLabelText('Worked minutes')
+  fireEvent.change(duration, { target: { value: '' } })
+  expect(save).toBeDisabled()
+  fireEvent.change(duration, { target: { value: String(minutes) } })
+  fireEvent.change(screen.getByLabelText('Ordinary hourly rate (cents)'), { target: { value: '2400' } })
+  fireEvent.change(screen.getByLabelText('TEST rate USD panels'), { target: { value: '10' } })
+  expect(within(screen.getByRole('row', { name: /^Shift labor / })).getAllByRole('cell').at(-1)).toHaveTextContent(labor)
+  expect(screen.getByText('Priced subtotal (preview): ' + total)).toBeTruthy()
+  fireEvent.click(save)
+  await screen.findByText('Save outcome unknown. Retry Save estimate with the unchanged card.')
+  const first = h.client.saveEstimate.mock.calls[0][0]
+  expect(first.rateCard.overtime).toEqual({ worked_minutes: minutes, ordinary_hour_cents: 2400,
+    threshold_minutes: 480, extra_premium_percent: 50 })
+  expect(Object.isFrozen(first.rateCard.overtime)).toBe(true)
+  expect(duration).toBeDisabled()
+  fireEvent.click(save)
+  await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
+  expect(h.client.saveEstimate.mock.calls[1][0].rateCard).toBe(first.rateCard)
+})
+
+it.each([
   ['first window', '2026-01-15T12:00', '10', '$20.00', null],
   ['shared boundary', '2026-02-01T00:00', '20', '$40.00', null],
   ['gap at exclusive end', '2026-03-01T00:00', '', '$0.00', 'Dates without a rate: 1'],

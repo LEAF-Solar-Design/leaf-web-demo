@@ -838,6 +838,113 @@ def test_estimate_overhead_profit(estimate_lane, monkeypatch, overrides, rate, e
     assert (again.content, again.headers["etag"]) == (original.content, original.headers["etag"])
 
 
+@pytest.mark.parametrize("terms,expected,overtime,with_financial_terms", [
+    ({"worked_minutes": 450}, "180.00", 0, False),
+    ({"worked_minutes": 480}, "192.00", 0, False),
+    ({"worked_minutes": 510}, "210.00", 30, False),
+    ({"worked_minutes": 510, "extra_premium_percent": 0}, "204.00", 30, False),
+    ({"worked_minutes": 3, "ordinary_hour_cents": 10}, "0.00", 0, False),
+    ({"worked_minutes": 9, "ordinary_hour_cents": 10}, "0.02", 0, False),
+    ({"worked_minutes": 510}, "252.00", 30, True),
+    ({"worked_minutes": True}, None, None, False),
+    ({"threshold_minutes": -1}, None, None, False),
+    ({"extra_premium_percent": 1001}, None, None, False),
+    ({"ordinary_hour_cents": 12.5}, None, None, False),
+    ({"extra_field": 1}, None, None, False),
+], ids=["below", "at", "above", "no-premium", "even-down", "even-up", "labor-only-with-markups",
+        "boolean-minutes", "negative-threshold", "excess-premium", "fractional-cents", "unknown-field"])
+def test_shift_overtime_save_reopen_compare_and_export(
+    estimate_lane, monkeypatch, terms, expected, overtime, with_financial_terms,
+):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    s = estimate_lane
+    prior_id, prior = s.successor_id, s.successor
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: s.tenant
+    client = TestClient(app)
+    base = f"/api/projects/{s.project}/drawings/{s.drawing}/versions"
+    prior_url = f"{base}/{prior_id}/estimates/export"
+    original = client.get(prior_url)
+    assert original.status_code == 200
+    card = deepcopy(s.card)
+    card["overtime"] = {"worked_minutes": 510, "ordinary_hour_cents": 2400,
+                        "threshold_minutes": 480, "extra_premium_percent": 50, **terms}
+    card["rates"][0].update(rate="0.25", increment="120", increment_semantics="ceil_quantity_before_pricing")
+    if with_financial_terms:
+        card.update(rates=[], cost_escalation={
+            "base_date": "2026-07-01", "as_of": "2027-07-01", "annual_basis_points": 2000,
+            "compound": "anniversary", "rounding": "half_even_final_cent",
+        }, overhead_profit={
+            "method": "additive", "overhead_bps": 1000, "profit_bps": 0,
+            "order": ["overhead", "profit"], "rounding": "half_even_each_charge",
+        }, retainage={"contract_basis": "priced_subtotal", "withhold_basis_points": 1000, "released_cents": 0})
+    s.request_id = UUID(int=2200092)
+    s.successor_id = UUID(int=2200093)
+    s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+    resolve = project.resolve_context
+
+    def resolve_both(tenant, proj, version_id, **kwargs):
+        if version_id == prior_id and proj == s.project and kwargs.get("drawing_id") == s.drawing:
+            return prior
+        return resolve(tenant, proj, version_id, **kwargs)
+
+    monkeypatch.setattr(project, "resolve_context", resolve_both)
+    response = client.post(f"{base}/{s.source_id}/estimates",
+        json={"rate_card": card, "catalog_digest": tools_cases.manifest("solar-takeoff")},
+        headers={"Idempotency-Key": str(s.request_id), "X-Checkout-Capability": s.capability})
+    if expected is None:
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["reason_code"] == "ESTIMATE_RATE_CARD_INVALID"
+        assert len(s.publications) == 1
+    else:
+        assert response.status_code == 200, response.text
+        assert len(s.publications) == 2
+        saved = response.json()["result"]["estimate"]
+        old = original.json()
+        assert saved["takeoff"] == old["takeoff"]
+        assert saved["rate_card"] == card
+        assert saved["unpriced_count"] == old["unpriced_count"] + with_financial_terms
+        labor_id = "estimate.shift_labor"
+        labor = next(row for row in saved["lines"] if row["line_id"] == labor_id)
+        assert (labor["unit"], labor["quantity"], labor["amount"]) == (
+            "min", str(card["overtime"]["worked_minutes"]), expected)
+        assert labor["source"] == {**card["overtime"], "overtime_minutes": overtime}
+        original_labor = next(row for row in saved["lines"] if row["line_id"] == "phase_b.labor")
+        assert original_labor["pricing_reason"] == "NONCOMPUTED_LINE"
+        assert original_labor["quantity"] is None
+        amount_cents = int(expected.replace(".", ""))
+        if with_financial_terms:
+            assert saved["priced_subtotal"] == "277.20"
+            assert saved["payment"] == {"withheld_cents": 2772, "payable_cents": 24948}
+        else:
+            assert int(saved["priced_subtotal"].replace(".", "")) == amount_cents + 3000
+        raw = s.publications[-1][-1]["_restored_intake"]
+        binding = replace(prior.binding, input_version_id=s.successor_id,
+                          version=replace(prior.binding.version, version_id=s.successor_id))
+        s.successor = replace(prior, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                              intake_sha256=sha256(raw).hexdigest())
+        new_url = f"{base}/{s.successor_id}/estimates"
+        reopened, exported = (client.get(url) for url in (new_url, new_url + "/export"))
+        assert reopened.status_code == exported.status_code == 200
+        assert reopened.json()["result"]["estimate"] == exported.json() == saved
+        assert exported.headers["etag"] == '"' + saved["content_sha256"] + '"'
+        compared = client.get(f"{base}/{prior_id}/estimates/compare",
+                              params={"compare_version_id": str(s.successor_id)})
+        assert compared.status_code == 200, compared.text
+        difference = compared.json()["result"]
+        delta = next(row for row in difference["lines"] if row["line_id"] == labor_id)
+        assert delta["before"]["amount"] is None and delta["after"]["amount"] == expected
+        assert int(delta["subtotal_delta_cents"]) == amount_cents
+        assert sum(int(row["subtotal_delta_cents"]) for row in difference["lines"]) == int(
+            difference["subtotal_delta_cents"])
+    again = client.get(prior_url)
+    assert (again.status_code, again.content, again.headers["etag"]) == (
+        200, original.content, original.headers["etag"])
+
+
 @pytest.mark.parametrize("date,expected,reason", [
     ("2026-01-01", "6.00", None),
     ("2026-02-01", "16.00", None),

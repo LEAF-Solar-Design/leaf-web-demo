@@ -107,6 +107,23 @@ export function estimateLineCents(line, rate, terms, escalation = ONE) {
   return rounded < floor ? floor : rounded
 }
 
+const SHIFT_LABOR_ID = 'estimate.shift_labor'
+const OVERTIME_FIELDS = [
+  ['worked_minutes', 'Worked minutes', 1000000],
+  ['ordinary_hour_cents', 'Ordinary hourly rate (cents)', 1000000000],
+  ['threshold_minutes', 'Overtime threshold (minutes)', 1000000],
+  ['extra_premium_percent', 'Extra overtime premium (%)', 1000],
+]
+
+function shiftLaborCents(policy, escalation) {
+  if (!policy || !escalation || !OVERTIME_FIELDS.every(([key, , max]) =>
+    Number.isInteger(policy[key]) && policy[key] >= 0 && policy[key] <= max)) return null
+  const { worked_minutes, ordinary_hour_cents, threshold_minutes, extra_premium_percent } = policy
+  const overtime = Math.max(0, worked_minutes - threshold_minutes)
+  const weightedMinutes = BigInt(worked_minutes) * 100n + BigInt(overtime) * BigInt(extra_premium_percent)
+  return halfEvenCents(weightedMinutes * BigInt(ordinary_hour_cents) * escalation.value, 6000n * escalation.scale)
+}
+
 const MARKUP_ROWS = [['estimate.overhead', 'Overhead'], ['estimate.profit', 'Profit']]
 const amountCents = (amount) => typeof amount === 'string' && /^\d+\.\d{2}$/.test(amount)
   ? BigInt(amount.replace('.', '')) : null
@@ -322,6 +339,7 @@ export default function ProjectGroundEstimatePanel(props) {
           const rows = datedRates ?? visible.lines.map((line) => rates[line.line_id]).filter((row) => row?.rate)
           const rateCard = { ...cardFields, version: rateVersion, rates: rows.map((row) => ({ ...row })) }
           if (rateCard.cost_escalation) rateCard.cost_escalation = Object.freeze({ ...rateCard.cost_escalation })
+          if (rateCard.overtime) rateCard.overtime = Object.freeze({ ...rateCard.overtime })
           if (rateCard.retainage) rateCard.retainage = Object.freeze({ ...rateCard.retainage })
           if (rateCard.overhead_profit) {
             rateCard.overhead_profit = Object.freeze({ ...rateCard.overhead_profit,
@@ -434,9 +452,14 @@ export default function ProjectGroundEstimatePanel(props) {
     }
     return cents
   }) || []
-  const directSubtotal = amounts.reduce((total, cents) => total + (cents ?? 0n), 0n)
+  const overtime = cardFields.overtime
+  const draftLabor = shiftLaborCents(overtime, escalation)
+  const labor = reopened && draftLabor !== null
+    ? amountCents(saved.estimate.lines.find((row) => row.line_id === SHIFT_LABOR_ID)?.amount)
+    : draftLabor
+  const directSubtotal = amounts.reduce((total, cents) => total + (cents ?? 0n), labor ?? 0n)
   let markup = []
-  if (cardFields.overhead_profit && amounts.some((cents) => cents !== null)) {
+  if (cardFields.overhead_profit && (labor !== null || amounts.some((cents) => cents !== null))) {
     markup = reopened
       ? MARKUP_ROWS.map(([id]) => amountCents(saved.estimate.lines.find((row) => row.line_id === id)?.amount))
       : previewMarkup(cardFields.overhead_profit, directSubtotal)
@@ -449,7 +472,7 @@ export default function ProjectGroundEstimatePanel(props) {
     <p>Preview quantities and TEST RATES USD. This is an incomplete estimate preview. Full GroundPhysical flow is unavailable.</p>
     <button type="button" disabled={!owner.valid || props.busy || working || !!retry.current || visible.phase === 'reading'} onClick={read}>Read project quantities</button>
     <button type="button" disabled={!owner.valid || working || props.busy} onClick={() => act('checkout')}>Check out drawing</button>
-    <button type="button" disabled={!owner.valid || working || props.busy || (!retry.current && (!visible.lines || datedSaveBlocked))} onClick={() => act('save')}>Save estimate</button>
+    <button type="button" disabled={!owner.valid || working || props.busy || (!retry.current && (!visible.lines || datedSaveBlocked || (overtime && draftLabor === null)))} onClick={() => act('save')}>Save estimate</button>
     <button type="button" disabled={!owner.valid || working || props.busy || !!retry.current} onClick={() => act('reopen')}>Reopen saved estimate</button>
     <button type="button" disabled={!saved || dirty || working || props.busy || !!retry.current || !!saved.publication} onClick={() => act('export')}>Export saved estimate</button>
     {!owner.projectClient?.getSnapshot()?.ownsCheckout && <p>Check out drawing before saving. Saved estimates can be reopened and exported without checkout.</p>}
@@ -474,6 +497,28 @@ export default function ProjectGroundEstimatePanel(props) {
             setCardFields((previous) => ({ ...previous, as_of: asOf }))
           }} />
       </label>}
+      {overtime ? <fieldset disabled={working || !!retry.current}>
+        <legend>Shift labor</legend>
+        {OVERTIME_FIELDS.map(([key, label, max]) => <label key={key}>{label}
+          <input type="number" step="1" min="0" max={max} value={overtime[key] ?? ''}
+            onChange={(event) => {
+              const value = event.target.valueAsNumber
+              edit()
+              setCardFields((previous) => ({ ...previous, overtime: {
+                ...previous.overtime, [key]: Number.isFinite(value) ? value : null,
+              } }))
+            }} />
+        </label>)}
+        <button type="button" onClick={() => {
+          edit()
+          setCardFields(({ overtime: _overtime, ...fields }) => fields)
+        }}>Remove shift labor</button>
+      </fieldset> : <button type="button" disabled={working || !!retry.current} onClick={() => {
+        edit()
+        setCardFields((previous) => ({ ...previous, overtime: {
+          worked_minutes: 0, ordinary_hour_cents: 0, threshold_minutes: 480, extra_premium_percent: 50,
+        } }))
+      }}>Add shift labor</button>}
       <table><thead><tr>{['Description', 'Unit', 'Quantity', 'TEST rate USD', 'Amount USD'].map((label) => <th key={label}>{label}</th>)}</tr></thead>
         <tbody>{visible.lines.map((line, index) => {
           const window = windows?.[index]
@@ -495,6 +540,8 @@ export default function ProjectGroundEstimatePanel(props) {
               }} /></td><td>{amounts[index] === null ? 'Unpriced' : money(amounts[index])}</td>
           </tr>
         })}
+        {labor !== null && <tr><td>Shift labor</td><td>min</td><td>{overtime.worked_minutes}</td>
+          <td>{money(BigInt(overtime.ordinary_hour_cents))} / hour</td><td>{money(labor)}</td></tr>}
         {markup.map((cents, index) => cents === null ? null : <tr key={MARKUP_ROWS[index][0]}>
           <td colSpan={4}>{MARKUP_ROWS[index][1]}</td><td>{money(cents)}</td>
         </tr>)}</tbody></table>

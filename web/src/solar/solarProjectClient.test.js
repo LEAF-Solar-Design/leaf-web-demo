@@ -227,6 +227,18 @@ function estimateReceipt() {
 
 describe('canonical estimate custody', () => {
   const save = { requestId: J, rateCard: estimateCard, catalogDigest: digest }
+  it('forwards supplied shift terms in the saved rate card', async () => {
+    const h = setup(acquired())
+    await h.client.acquireCheckout()
+    const card = { ...estimateCard, overtime: { worked_minutes: 510, ordinary_hour_cents: 2400,
+      threshold_minutes: 480, extra_premium_percent: 50 } }
+    const receipt = estimateReceipt()
+    receipt.result.estimate.rate_card = card
+    h.fetchImpl.mockResolvedValueOnce(response(receipt))
+    expect((await h.client.saveEstimate({ ...save, rateCard: card })).ok).toBe(true)
+    expect(JSON.parse(init(h.fetchImpl).body).rate_card).toEqual(card)
+  })
+
   it('sends every dated rate window and leaves overlap decisions to the estimate route', async () => {
     const h = setup(acquired())
     await h.client.acquireCheckout()

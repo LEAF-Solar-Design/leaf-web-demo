@@ -17,6 +17,13 @@ MAX_BYTES = 262144
 SCHEMA = "leaf.solar-estimate.v1"
 RATE_SCHEMA = "leaf.solar-estimate-rate-card.v1"
 _MARKUP_IDS = ("estimate.overhead", "estimate.profit")
+_SHIFT_LABOR_ID = "estimate.shift_labor"
+_OVERTIME_LIMITS = {
+    "worked_minutes": 1_000_000,
+    "ordinary_hour_cents": 1_000_000_000,
+    "threshold_minutes": 1_000_000,
+    "extra_premium_percent": 1000,
+}
 
 
 def _fail(code):
@@ -188,6 +195,24 @@ def _markup_rows(policy, subtotal_cents):
     return rows, overhead + profit
 
 
+def _shift_labor(policy, escalation):
+    if (type(policy) is not dict or policy.keys() != _OVERTIME_LIMITS.keys()
+            or not all(type(policy[key]) is int and 0 <= policy[key] <= limit
+                       for key, limit in _OVERTIME_LIMITS.items())):
+        _fail("ESTIMATE_RATE_CARD_INVALID")
+    worked = policy["worked_minutes"]
+    overtime = max(0, worked - policy["threshold_minutes"])
+    premium = policy["extra_premium_percent"]
+    weighted_minutes = worked * 100 + overtime * premium
+    cents = round(Fraction(weighted_minutes * policy["ordinary_hour_cents"], 6000) * escalation)
+    return {
+        "line_id": _SHIFT_LABOR_ID, "category": "estimate_labor", "description": "Shift labor",
+        "unit": "min", "quantity": str(worked), "status": "computed", "reason": None, "priceable": True,
+        "source": {**policy, "overtime_minutes": overtime},
+        "rate": None, "amount": format(Decimal(cents).scaleb(-2), ".2f"), "pricing_reason": None,
+    }, cents
+
+
 def _retainage_payment(policy, contract_cents):
     if (type(policy) is not dict
             or policy.keys() != {"contract_basis", "withhold_basis_points", "released_cents"}
@@ -236,7 +261,7 @@ def _rate_timestamp(value):
 
 
 def price_takeoff(summary, rate_card, *, source_binding):
-    """Price only eligible E1 rows; preserve unavailable quantities as unavailable."""
+    """Price eligible E1 rows and explicit cost inputs while preserving the source takeoff."""
     for value in (summary, rate_card, source_binding):
         _canonical(value)
     _binding(source_binding)
@@ -270,7 +295,7 @@ def price_takeoff(summary, rate_card, *, source_binding):
         inventory[line["line_id"]] = line
     card_fields = {"schema", "label", "version", "currency", "rates"}
     if (type(rate_card) is not dict or not card_fields <= rate_card.keys()
-            or rate_card.keys() - card_fields - {"as_of", "cost_escalation", "retainage", "overhead_profit"}
+            or rate_card.keys() - card_fields - {"as_of", "cost_escalation", "retainage", "overhead_profit", "overtime"}
             or rate_card["schema"] != RATE_SCHEMA or rate_card["label"] != "TEST RATES"
             or rate_card["currency"] != "USD" or not _text(rate_card["version"], 120)
             or type(rate_card["rates"]) is not list):
@@ -402,11 +427,18 @@ def price_takeoff(summary, rate_card, *, source_binding):
             if billed_quantity is not None:
                 row["billed_quantity"] = billed_quantity
             output.append(row)
-        if markup is not None and priced:
+        if "overtime" in card:
+            if _SHIFT_LABOR_ID in inventory:
+                _fail("ESTIMATE_TAKEOFF_INVALID")
+            labor, labor_cents = _shift_labor(card["overtime"], escalation)
+            output.append(labor)
+            cents += labor_cents
+        has_subtotal = priced > 0 or "overtime" in card
+        if markup is not None and has_subtotal:
             rows, markup_cents = _markup_rows(markup, cents)
             output.extend(rows)
             cents += markup_cents
-        subtotal = format(Decimal(cents) / 100, ".2f") if priced else None
+        subtotal = format(Decimal(cents) / 100, ".2f") if has_subtotal else None
     estimate = {"schema": SCHEMA, "label": "TEST RATES", "currency": "USD",
                 "rate_version": card["version"], "complete": summary["complete"] and priced == len(lines),
                 "priced_subtotal": subtotal, "unpriced_count": len(lines) - priced,
@@ -414,7 +446,7 @@ def price_takeoff(summary, rate_card, *, source_binding):
                 "rate_card": card, "takeoff_sha256": _hash(takeoff),
                 "rate_card_sha256": _hash(card), "lines": output}
     if "retainage" in card:
-        estimate["payment"] = _retainage_payment(card["retainage"], cents if priced else None)
+        estimate["payment"] = _retainage_payment(card["retainage"], cents if has_subtotal else None)
     estimate["content_sha256"] = _hash(estimate)
     _canonical(estimate)
     return estimate

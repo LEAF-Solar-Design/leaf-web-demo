@@ -13,7 +13,7 @@ const REASON = /^[A-Za-z][A-Za-z0-9_]{0,127}$/
 const MAX_RESPONSE_DEPTH = 128
 const MAX_BODY = 262144
 const ESTIMATE_CARD_FIELDS = new Set(['schema', 'label', 'currency', 'version', 'rates',
-  'as_of', 'cost_escalation', 'retainage', 'overhead_profit'])
+  'as_of', 'cost_escalation', 'retainage', 'overhead_profit', 'overtime'])
 const ESTIMATE_RATE_FIELDS = new Set(['line_id', 'unit', 'rate', 'start', 'end',
   'minimum_amount', 'minimum_semantics', 'price_basis', 'basis_unit', 'increment',
   'increment_semantics', 'tiers', 'tier_mode', 'tier_quantity_basis'])
