@@ -7,10 +7,11 @@ from math import dist, fsum, isfinite
 
 from solar_design_graph import GraphValidationError
 from solar_joint_homerun_routing import (
-    JointRoutingInfeasible, MAX_AISLE_LEADS, _constraints, _touches_box, _xy,
+    JointRoutingInfeasible, MAX_DRAWING_LEADS, _constraints, _touches_box, _xy,
 )
 
 MAX_SEGMENTS = 256
+MAX_DESTINATIONS = 64
 
 
 def _invalid():
@@ -133,36 +134,41 @@ def _toward_destination(network, target):
 
 
 def route_saved_aisles(routes, intake, layer, scale, drawing_keepouts):
-    if len(routes) > MAX_AISLE_LEADS:
+    if len(routes) > MAX_DRAWING_LEADS:
         raise _invalid()
     segments = _segments(intake, layer, scale)
     boxes = _constraints(None, drawing_keepouts)[0].values() if drawing_keepouts else ()
     terminals = defaultdict(set)
-    for route in routes:
-        for terminal in route["points"]:
-            xy, elevation = _coordinates(terminal)
-            terminals[elevation].add(xy)
+    destinations = defaultdict(list)
+    for index, route in enumerate(routes):
+        (start, z), (target, end_z) = map(_coordinates, route["points"])
+        terminals[z].add(start)
+        terminals[end_z].add(target)
+        if z == end_z and z in segments:
+            destinations[z, target].append((index, start))
+    # Each destination requires a graph search, regardless of how many leads share it.
+    if len(destinations) > MAX_DESTINATIONS:
+        raise _invalid()
     networks = {z: _network(lines, terminals[z], boxes, z) for z, lines in segments.items()
                 if z in terminals}
-    missing, paths, destinations = [], [], {}
-    for route in routes:
-        (start, z), (target, end_z) = map(_coordinates, route["points"])
-        if z == end_z and z in networks and (z, target) not in destinations:
-            destinations[z, target] = _toward_destination(networks[z], target)
-        successors = destinations.get((z, target), {})
-        if z != end_z or start not in successors:
-            missing.append(route)
-            continue
-        points = [route["points"][0]]
-        current = successors[start]
-        while current != target:
-            points.append([float(current[0]), float(current[1]), z])
-            current = successors[current]
-        points.append(route["points"][-1])
-        paths.append((route, points))
+    paths = [None] * len(routes)
+    for (z, target), leads in destinations.items():
+        successors = _toward_destination(networks[z], target)
+        for index, start in leads:
+            if start not in successors:
+                continue
+            start_point, end_point = routes[index]["points"]
+            points = [start_point]
+            current = successors[start]
+            while current != target:
+                points.append([float(current[0]), float(current[1]), z])
+                current = successors[current]
+            points.append(end_point)
+            paths[index] = points
+    missing = [route for route, points in zip(routes, paths) if points is None]
     if missing:
         raise JointRoutingInfeasible(missing)
-    for route, points in paths:
+    for route, points in zip(routes, paths):
         route["points"] = points
         route["length_ft"] = fsum(dist(a, b) for a, b in pairwise(points)) / .3048
         route["extra"].update(routing_policy="saved-aisle-centerline-v1", saved_aisle_layer=layer)
