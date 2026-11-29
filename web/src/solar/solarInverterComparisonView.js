@@ -1,4 +1,4 @@
-const COLD_REASONS = {
+const COLD_REASONS = Object.freeze({
   conventional_direct_string_required: 'conventional direct string required',
   global_module_voltage_required: 'one global module sizing record required',
   invalid_module_voltage: 'module voltage evidence is invalid',
@@ -6,7 +6,7 @@ const COLD_REASONS = {
   inverter_dc_voltage_limit_required: 'saved inverter DC voltage limit required',
   sizing_confirmation_required: 'confirmed module sizing required',
   valid_circuit_and_inverter_required: 'valid circuit and inverter evidence required',
-}
+})
 
 const isRef = (value) => typeof value === 'string' && value.trim().length > 0
 const isCount = (value) => Number.isSafeInteger(value) && value >= 0
