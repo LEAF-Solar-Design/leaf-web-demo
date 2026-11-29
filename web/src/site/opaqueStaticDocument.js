@@ -1,6 +1,6 @@
 // Consumes already verified loader output in the trusted parent. The returned
 // srcDoc requires an iframe sandbox="allow-scripts" (never allow-same-origin).
-const POLICY = "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+const POLICY = "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data:; media-src data:; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
 const fail = () => { throw new Error('private_frame_unavailable') }
 const base = 'https://leaf-static.invalid/'
 function encode(bytes) {
@@ -40,7 +40,8 @@ function bootstrap(registry) {
     if (url.origin !== new URL(root).origin || !Object.hasOwn(registry, url.pathname)) throw new Error('private_asset_missing')
     return registry[url.pathname]
   }
-  for (const [prototype, property] of [[HTMLScriptElement.prototype, 'src'], [HTMLLinkElement.prototype, 'href'], [HTMLImageElement.prototype, 'src'], [HTMLSourceElement.prototype, 'src']]) {
+  for (const [prototype, property] of [[HTMLScriptElement.prototype, 'src'], [HTMLLinkElement.prototype, 'href'], [HTMLImageElement.prototype, 'src'],
+    [HTMLMediaElement.prototype, 'src'], [HTMLSourceElement.prototype, 'src']]) {
     const descriptor = Object.getOwnPropertyDescriptor(prototype, property)
     if (descriptor?.set) Object.defineProperty(prototype, property, { ...descriptor,
       // Next App Router discovers its asset prefix from currentScript.src.
@@ -54,7 +55,7 @@ function bootstrap(registry) {
   const attribute = Element.prototype.setAttribute
   Element.prototype.setAttribute = function (name, value) {
     const field = String(name).toLowerCase()
-    if ((['SCRIPT','IMG','SOURCE'].includes(this.tagName) && field === 'src') || (this.tagName === 'LINK' && field === 'href')) value = resolve(value)
+    if ((['SCRIPT','IMG','SOURCE','VIDEO','AUDIO'].includes(this.tagName) && field === 'src') || (this.tagName === 'LINK' && field === 'href')) value = resolve(value)
     return attribute.call(this, name, value)
   }
   // Static Next data fetches are answered from the immutable registry, never
@@ -94,7 +95,7 @@ export function buildOpaqueStaticDocument(loaded) {
   if (!index || !index.contentType.startsWith('text/html')) fail()
   const doc = new DOMParser().parseFromString(new TextDecoder('utf-8', { fatal: true }).decode(index.bytes), 'text/html')
   for (const node of doc.querySelectorAll('base,meta[http-equiv],iframe,object,embed')) node.remove()
-  for (const node of doc.querySelectorAll('script[src],link[href],img[src],source[src]')) {
+  for (const node of doc.querySelectorAll('script[src],link[href],img[src],source[src],video[src],audio[src]')) {
     const key = node.tagName === 'LINK' ? 'href' : 'src'
     if (node.tagName === 'LINK' && !['stylesheet','preload','modulepreload'].includes(node.rel)) { node.remove(); continue }
     const url = new URL(node.getAttribute(key), base)
