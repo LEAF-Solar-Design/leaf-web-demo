@@ -57,6 +57,7 @@ MAX_REPORT_CANDIDATES = 16
 MAX_REPORT_REQUEST_BYTES = 4096
 SCHEDULE_RESULT_SCHEMA = "leaf.solar-solaredge-schedule-audit-result.v1"
 MAX_SCHEDULE_REQUEST_BYTES = parse_worker.MAX_SCHEDULE_REQUEST_BYTES
+MAX_REPLACEMENT_COMPARISONS = 250_000
 MAX_PAPER_ORIGIN_POINTS = 1_000_000_000
 # Wall time from starting the parse child to its reaped verdict. The 1 MB C14 fixture took 6.9 to
 # 11.1 s through the child on a fully loaded 20-core host (two and four at once); 60 s is more than
@@ -317,7 +318,10 @@ def _paper_point(value):
 
 
 def _valid_position_check(check, approved):
-    if type(check) is not dict or set(check) != {"tolerance_points", "approved_origins"}:
+    required = {"tolerance_points", "approved_origins"}
+    if (type(check) is not dict or not required <= check.keys()
+            or check.keys() - required - {"include_replacements"}
+            or type(check.get("include_replacements", False)) is not bool):
         return False
     tolerance = check["tolerance_points"]
     pages = check["approved_origins"]
@@ -367,19 +371,61 @@ def _compare_tag_origins(approved, painted, tolerance):
     return {"moved": moved, "count_mismatches": count_mismatches}
 
 
+def _compare_replacement_tags(origins, painted, candidates, tolerance):
+    """Pair missing approved IDs with unique same-family observations within tolerance."""
+    expected_counts = Counter(item["tag"] for item in origins)
+    painted_tags = {tag for tag, _, _ in painted}
+    by_family = defaultdict(list)
+    for index, (tag, x, y) in enumerate(candidates):
+        if not _paper_point(x) or not _paper_point(y):
+            raise SolarEdgeReportError("REPORT_PDF_UNSUPPORTED")
+        by_family[parse_worker.replacement_tag_family(tag)].append((index, tag, x, y))
+
+    candidate_counts = Counter()
+    unique_matches = []
+    comparisons = 0
+    for origin in origins:
+        tag = origin["tag"]
+        family = parse_worker.replacement_tag_family(tag)
+        if tag in painted_tags or family is None:
+            continue
+        neighbors = by_family.get(family, ())
+        comparisons += len(neighbors)
+        if comparisons > MAX_REPLACEMENT_COMPARISONS:
+            raise SolarEdgeReportError(parse_worker.RESOURCE_REFUSAL)
+        matches = 0
+        for index, observed, x, y in neighbors:
+            distance = math.dist((origin["x"], origin["y"]), (x, y))
+            if distance <= tolerance:
+                matches += 1
+                candidate_counts[index] += 1
+                match = (index, observed, x, y, distance)
+        if matches == 1 and expected_counts[tag] == 1:
+            unique_matches.append((origin, match))
+
+    return [{"expected": origin, "observed": {"tag": observed, "x": x, "y": y},
+             "distance_points": distance}
+            for origin, (index, observed, x, y, distance) in unique_matches
+            if candidate_counts[index] == 1]
+
+
 def audit_solaredge_schedule(backend, tenant_id, drawing_id, request):
     """Compare the approved schedule with an immutable PDF source without writing a report."""
     if (type(request) is not dict
             or set(request) - {"source_artifact_id", "approved_pages", "project_id",
-                               "include_placements", "position_check"}):
+                               "include_placements", "position_check", "baseline_source_artifact_id"}):
         raise SolarEdgeReportError("REPORT_REQUEST_INVALID")
     artifact_id = request.get("source_artifact_id")
     approved = request.get("approved_pages")
     project_id = request.get("project_id")
     include_placements = request.get("include_placements", False)
     position_check = request.get("position_check")
+    revision = "baseline_source_artifact_id" in request
+    baseline_id = request.get("baseline_source_artifact_id")
     if (type(artifact_id) is not str or not re.fullmatch(r"[0-9a-f]{64}", artifact_id)
             or type(include_placements) is not bool
+            or (revision and (type(baseline_id) is not str or not re.fullmatch(r"[0-9a-f]{64}", baseline_id)
+                              or include_placements or "position_check" in request))
             or not parse_worker.valid_approved_schedule(approved)
             or len(approved) > solar_import_sources.MAX_IMPORT_PAGES
             or ("position_check" in request and not _valid_position_check(position_check, approved))
@@ -391,29 +437,56 @@ def audit_solaredge_schedule(backend, tenant_id, drawing_id, request):
     context = _drawing_context(backend, tenant_id, drawing_id, project_id)
     meta, content = _load_source(backend, tenant_id, drawing_id, artifact_id, context["project_id"])
     needs_placements = include_placements or position_check is not None
+    include_replacements = bool(position_check and position_check.get("include_replacements"))
     if not _PARSE_SLOTS.acquire(blocking=False):
         raise SolarEdgeReportError("REPORT_BUSY")
     try:
         mode = "--schedule-placements" if needs_placements else "--schedule-audit"
-        returncode, out = _run_parse_worker(content, [mode],
-                                            prefix=len(payload).to_bytes(4, "big") + payload)
+        if include_replacements:
+            mode = "--schedule-replacements"
+        prefix = len(payload).to_bytes(4, "big") + payload
+        if revision:
+            baseline_meta, baseline = _load_source(
+                backend, tenant_id, drawing_id, baseline_id, context["project_id"])
+            prefix += len(baseline).to_bytes(4, "big") + baseline
+            mode = "--schedule-revision"
+        returncode, out = _run_parse_worker(content, [mode], prefix=prefix)
     finally:
         _PARSE_SLOTS.release()
     if parse_worker.decode_refusal(returncode, out, schema=parse_worker.SCHEDULE_SCHEMA,
                                   max_output=parse_worker.MAX_SCHEDULE_OUTPUT_BYTES) == parse_worker.RESOURCE_REFUSAL:
         raise SolarEdgeReportError(parse_worker.RESOURCE_REFUSAL)
-    decoded = parse_worker.decode_schedule(returncode, out, approved, placements=needs_placements)
+    decoded = parse_worker.decode_schedule(returncode, out, approved, placements=needs_placements,
+                                          include_replacements=include_replacements, revision=revision)
     if decoded is None:
         raise SolarEdgeReportError("REPORT_PDF_UNSUPPORTED")
+    result = {"schema": SCHEDULE_RESULT_SCHEMA, "drawing_id": drawing_id,
+              "project_id": context["project_id"], "source_artifact_id": artifact_id,
+              "source_content_sha256": meta["content_sha256"]}
+    if revision:
+        sheets, observed = decoded
+        result.update(baseline_source_artifact_id=baseline_id,
+                      baseline_source_content_sha256=baseline_meta["content_sha256"])
+        expected = [approved[number - 1] if number <= len(approved) else None for number in sheets]
+        result["pages"] = [
+            {"page": number, "expected": tags, "observed": painted, "matches": tags == painted}
+            for number, tags, painted in zip(sheets, expected, observed, strict=True)
+        ]
+        return result
+    approved_ids = {tag for tags in approved for tag in tags}
+    placement_pages = decoded
     observed = decoded
     if needs_placements:
+        if include_replacements:
+            placement_pages = [[item for item in page if item[0] in approved_ids] for page in decoded]
         observed = [[tag for tag, _, _ in sorted(page, key=lambda item: (-item[2], item[1]))]
-                    for page in decoded]
+                    for page in placement_pages]
     pages = [{"page": number, "expected": expected, "observed": painted, "matches": expected == painted}
              for number, (expected, painted) in enumerate(zip_longest(approved, observed), 1)]
     if needs_placements:
         expectations = position_check["approved_origins"] if position_check else ()
-        for page, placements, origins in zip_longest(pages, decoded, expectations):
+        for page, placements, origins, all_placements in zip_longest(
+                pages, placement_pages, expectations, decoded):
             if include_placements:
                 page["placements"] = (None if placements is None else
                                       [{"tag": tag, "x": x, "y": y} for tag, x, y in placements])
@@ -421,9 +494,12 @@ def audit_solaredge_schedule(backend, tenant_id, drawing_id, request):
                 page["position_check"] = (None if origins is None else
                                           _compare_tag_origins(origins, placements or (),
                                                                position_check["tolerance_points"]))
-    return {"schema": SCHEDULE_RESULT_SCHEMA, "drawing_id": drawing_id,
-            "project_id": context["project_id"], "source_artifact_id": artifact_id,
-            "source_content_sha256": meta["content_sha256"], "pages": pages}
+                if include_replacements and origins is not None:
+                    candidates = [item for item in all_placements or () if item[0] not in approved_ids]
+                    page["position_check"]["replacements"] = _compare_replacement_tags(
+                        origins, placements or (), candidates, position_check["tolerance_points"])
+    result["pages"] = pages
+    return result
 
 
 def build_solaredge_report(backend, tenant_id, drawing_id, request):

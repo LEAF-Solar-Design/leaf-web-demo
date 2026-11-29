@@ -32,6 +32,7 @@ import io
 import itertools
 import math
 import os
+import re
 import zlib
 from bisect import bisect_left
 from dataclasses import dataclass, field
@@ -46,6 +47,7 @@ from pdfminer.pdfparser import PDFParser
 from pdfminer.pdftypes import PDFObjRef, PDFStream, resolve1, stream_value
 from pdfminer.psparser import LIT, PSEOF, PSKeyword, PSLiteral, keyword_name, literal_name
 from pdfminer.utils import MATRIX_IDENTITY, apply_matrix_pt, decode_text, mult_matrix
+from solar_solaredge_parse_worker import MAX_REPLACEMENT_TAG_LENGTH, replacement_tag_family
 
 
 MAX_PDF_BYTES = 64 * 1024 * 1024
@@ -721,11 +723,16 @@ class PageScheduleMatch:
 
 
 class _PageScheduleAudit:
-    def __init__(self, approved_pages):
+    def __init__(self, approved_pages, *, include_replacements=False):
         self.approved_ids = frozenset(itertools.chain.from_iterable(approved_pages))
         self.sorted_ids = sorted(self.approved_ids)
+        self.replacement_families = (
+            {family for tag in self.approved_ids if (family := replacement_tag_family(tag))}
+            if include_replacements else set()
+        )
         self.placements: list[PageTagPlacement] = []
         self.pending = None
+        self.page_transform = MATRIX_IDENTITY
 
     def _has_longer_id(self, text):
         index = bisect_left(self.sorted_ids, text)
@@ -734,8 +741,10 @@ class _PageScheduleAudit:
         return index < len(self.sorted_ids) and self.sorted_ids[index].startswith(text)
 
     def _record(self, tag, position):
-        if tag in self.approved_ids:
-            self.placements.append(PageTagPlacement(tag, *position))
+        if tag in self.approved_ids or (
+                self.replacement_families and replacement_tag_family(tag) in self.replacement_families):
+            origin = apply_matrix_pt(self.page_transform, position)
+            self.placements.append(PageTagPlacement(tag, *origin))
 
     def break_run(self):
         if self.pending is not None:
@@ -745,6 +754,7 @@ class _PageScheduleAudit:
 
     def observe(self, letters, start, geometry):
         tag = "".join(letters[index][0] for index in range(start, len(letters)))
+        replacement_fragment = bool(self.replacement_families and re.fullmatch(r"[A-Za-z0-9_.-]+", tag))
         (position, direction), end = geometry
         if self.pending is not None:
             prefix, origin, (previous_end, previous_direction) = self.pending
@@ -754,14 +764,20 @@ class _PageScheduleAudit:
                           and math.dist(previous_end, position) <= 0.01)
             combined = prefix + tag
             separate_ids = prefix in self.approved_ids and tag in self.approved_ids
+            replacement_run = replacement_fragment and bool(
+                re.fullmatch(r"[A-Za-z0-9_.-]+", prefix))
             if continuous and not separate_ids and (
-                    combined in self.approved_ids or self._has_longer_id(combined)):
+                    combined in self.approved_ids or self._has_longer_id(combined) or replacement_run):
                 tag, position = combined, origin
                 self.pending = None
             else:
                 self.break_run()
         if self._has_longer_id(tag):
             self.pending = tag, position, end
+        elif replacement_fragment:
+            # Keep an invalid marker until the baseline breaks so an overlong
+            # run cannot be misread as a replacement starting midway through.
+            self.pending = tag[:MAX_REPLACEMENT_TAG_LENGTH + 1], position, end
         else:
             self._record(tag, position)
 
@@ -1295,28 +1311,33 @@ def audit_copy_text(pdf_bytes, approved_ids):
     return audit.findings
 
 
-def iter_page_placements(pdf_bytes, approved_pages):
-    """Return approved painted tag origins per page, in PDF content order and PDF points."""
-    audit = _PageScheduleAudit(approved_pages)
-    for _ in _iter_primitives(pdf_bytes, first_only=False, schedule_audit=audit):
+def iter_page_placements(pdf_bytes, approved_pages, *, include_replacements=False, sheet_numbers=None):
+    """Yield approved painted tag origins in content order, in PDF points from the visible lower left."""
+    audit = _PageScheduleAudit(approved_pages, include_replacements=include_replacements)
+    for _ in _iter_primitives(pdf_bytes, first_only=False, schedule_audit=audit, sheet_numbers=sheet_numbers):
         yield audit.finish_page()
 
 
-def audit_page_schedule(pdf_bytes, approved_pages):
+def audit_page_schedule(pdf_bytes, approved_pages, *, sheet_numbers=None):
     """Compare exact scheduled glyph IDs on each physical PDF page.
 
     An ID may span adjacent painting text shows on the same directed baseline.
-    Order follows the first glyph baseline, descending Y then ascending X in PDF
-    user space. The audit
-    follows default layers and includes forms in page content. Annotation
+    Order follows the first glyph baseline, descending Y then ascending X in the
+    rotated visible page frame. The audit follows default layers and includes
+    forms in page content. Annotation
     appearances, clipping and OCR are outside its scope. A missing page or
     schedule entry is None, while a present empty sequence is ().
     """
     expected = tuple(tuple(page) for page in approved_pages)
     observed = [
         tuple(item.tag for item in sorted(page, key=lambda item: (-item.y, item.x)))
-        for page in iter_page_placements(pdf_bytes, expected)
+        for page in iter_page_placements(pdf_bytes, expected, sheet_numbers=sheet_numbers)
     ]
+    if sheet_numbers is not None:
+        return [
+            PageScheduleMatch(number, expected[number - 1] if number <= len(expected) else None, painted)
+            for number, painted in zip(sheet_numbers, observed, strict=True)
+        ]
     return [
         PageScheduleMatch(page, approved, painted)
         for page, (approved, painted) in enumerate(itertools.zip_longest(expected, observed), start=1)
@@ -1350,8 +1371,25 @@ def audit_plot_pen_widths(pdf_bytes, bands):
     return collector.report()
 
 
+def _visible_page_transform(media, crop, rotation):
+    # Clip the page rectangle to the media before applying clockwise page rotation.
+    left, bottom = max(media[0], crop[0]), max(media[1], crop[1])
+    right, top = min(media[2], crop[2]), min(media[3], crop[3])
+    if not (0 < right - left < math.inf and 0 < top - bottom < math.inf):
+        raise SolarEdgePdfError("PAGE_BOX_UNSUPPORTED", f"{media} {crop}")
+    if rotation == 0:
+        return 1, 0, 0, 1, -left, -bottom
+    if rotation == 90:
+        return 0, -1, 1, 0, -bottom, right
+    if rotation == 180:
+        return -1, 0, 0, -1, right, top
+    if rotation == 270:
+        return 0, 1, -1, 0, top, -left
+    raise SolarEdgePdfError("PAGE_ROTATION_UNSUPPORTED", str(rotation))
+
+
 def _iter_primitives(pdf_bytes, *, first_only, copy_audit=None, stroke_inks=None, schedule_audit=None,
-                     plot_pens=None):
+                     plot_pens=None, sheet_numbers=None):
     if not isinstance(pdf_bytes, (bytes, bytearray)):
         raise SolarEdgePdfError("NOT_BYTES")
     if len(pdf_bytes) > MAX_PDF_BYTES:
@@ -1373,16 +1411,21 @@ def _iter_primitives(pdf_bytes, *, first_only, copy_audit=None, stroke_inks=None
         counter = [0, 0, 0]  # operators, decoded content bytes, annotation entries
         paths = segments = letters = text_characters = 0
         for page_number, page in enumerate(page_objects, start=1):
+            if sheet_numbers is not None and page_number not in sheet_numbers:
+                continue
             # Raw-coordinate parity is proven only for default units. Never silently scale labels.
             unit = page.attrs.get("UserUnit", 1)
             if type(unit) not in (int, float) or unit != 1:
                 raise SolarEdgePdfError("PAGE_UNIT_UNSUPPORTED")
             x0, y0, x1, y1 = (_num(v) for v in page.mediabox)
             crop = tuple(_num(v) for v in page.cropbox)
-            if (x0, y0) != (0.0, 0.0) or crop != (x0, y0, x1, y1):
-                raise SolarEdgePdfError("PAGE_BOX_UNSUPPORTED", f"{page.mediabox} {page.cropbox}")
-            if page.rotate % 360 != 0:
-                raise SolarEdgePdfError("PAGE_ROTATION_UNSUPPORTED", str(page.rotate))
+            if schedule_audit is not None:
+                schedule_audit.page_transform = _visible_page_transform((x0, y0, x1, y1), crop, page.rotate % 360)
+            else:
+                if (x0, y0) != (0.0, 0.0) or crop != (x0, y0, x1, y1):
+                    raise SolarEdgePdfError("PAGE_BOX_UNSUPPORTED", f"{page.mediabox} {page.cropbox}")
+                if page.rotate % 360 != 0:
+                    raise SolarEdgePdfError("PAGE_ROTATION_UNSUPPORTED", str(page.rotate))
             out = PagePrimitives(page_width=x1 - x0, page_height=y1 - y0)
             device = _PrimitiveDevice(rsrcmgr, out, page=page_number, stroke_inks=stroke_inks,
                                       plot_pens=plot_pens)
