@@ -282,6 +282,46 @@ function estimateControlsFixture() {
   return h
 }
 
+const quoteBasis = { price_basis: '1000', basis_unit: 'ea' }
+const quoteMinimum = { minimum_amount: '25.00', minimum_semantics: 'per_line_floor_after_rounding' }
+const quoteIncrement = { increment: '1/3', increment_semantics: 'ceil_quantity_before_pricing' }
+const quoteTiers = [{ up_to: 1000, rate: '40' }, { up_to: null, rate: '30' }]
+
+it.each([
+  ['minimum binds', '2', { ...quoteBasis, ...quoteMinimum }, '25.00', '25.00'],
+  ['one basis', '1000', { ...quoteBasis, ...quoteMinimum }, '40.00', '50.00'],
+  ['fractional basis', '1500', { ...quoteBasis, ...quoteMinimum }, '60.00', '75.00'],
+  ['half-cent rounds down to even', '0.1', quoteBasis, '0.00', '0.00'],
+  ['half-cent rounds up to even', '0.3', quoteBasis, '0.01', '0.02'],
+  ['fractional billing increment', '1000.1', { ...quoteBasis, ...quoteIncrement }, '40.01', '50.02'],
+  ['volume tiers', '1000.1', { ...quoteBasis, ...quoteIncrement, tiers: quoteTiers, tier_mode: 'volume' }, '30.01', '30.01'],
+  ['marginal tiers', '1000.1', { ...quoteBasis, ...quoteIncrement, tiers: quoteTiers, tier_mode: 'marginal' }, '40.01', '40.01'],
+])('preserves reopened quote terms when editing the rate card (%s)', async (_name, quantity, terms, savedSubtotal, editedSubtotal) => {
+  const h = estimateControlsFixture()
+  const estimate = h.saved.estimate
+  estimate.takeoff.lines[0].quantity = quantity
+  estimate.lines[0].quantity = quantity
+  estimate.lines[0].rate = '40'
+  estimate.lines[0].amount = savedSubtotal
+  estimate.priced_subtotal = savedSubtotal
+  Object.assign(estimate.rate_card.rates[0], { ...terms, rate: '40' })
+
+  h.mountEstimate()
+  h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
+  fireEvent.click(screen.getByRole('button', { name: 'Reopen saved estimate' }))
+  await screen.findByText('Saved estimate reopened.')
+  expect(screen.getByText(`Priced subtotal (preview): $${savedSubtotal}`)).toBeTruthy()
+  const rate = screen.getByLabelText('TEST rate USD panels')
+  expect(rate.value).toBe('40')
+  fireEvent.change(rate, { target: { value: '50' } })
+  expect(screen.getByText(`Priced subtotal (preview): $${editedSubtotal}`)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Save estimate' }))
+  await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(1))
+  expect(h.client.saveEstimate.mock.calls[0][0].rateCard.rates).toEqual([
+    { line_id: 'panels', unit: 'ea', rate: '50', ...terms },
+  ])
+})
+
 it('saves through the validated callback boundary, reopens all saved quantities and exports exact Blob bytes', async () => {
   const h = estimateControlsFixture(), blobs = []
   const oldCreate = URL.createObjectURL, oldRevoke = URL.revokeObjectURL

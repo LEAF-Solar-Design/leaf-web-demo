@@ -18,14 +18,63 @@ function decimal(token) {
   return value <= 1000000000000n * scale ? { value, scale } : null
 }
 
-export function estimateLineCents(line, rate) {
+const ONE = { value: 1n, scale: 1n }
+const TERM_SCALE = 10n ** BigInt(MAX_DECIMAL)
+
+function billingQuantity(quantity, increment) {
+  if (increment === undefined) return quantity
+  let step = decimal(increment)
+  if (!step && typeof increment === 'string' && increment.length <= MAX_DECIMAL && /^\d+\/\d+$/.test(increment)) {
+    const [value, scale] = increment.split('/').map(BigInt)
+    if (scale > 0n && value <= 1000000000000n * scale) step = { value, scale }
+  }
+  if (!step?.value) return null
+  const numerator = quantity.value * step.scale
+  const denominator = quantity.scale * step.value
+  return { value: ((numerator + denominator - 1n) / denominator) * step.value, scale: step.scale }
+}
+
+function quoteCharge(billing, price, terms) {
+  if (terms?.tiers === undefined) return { value: billing.value * price.value, scale: billing.scale * price.scale }
+  const { tiers, tier_mode: mode } = terms
+  if (!Array.isArray(tiers) || !tiers.length || tiers.length > 128 || !['volume', 'marginal'].includes(mode)) return null
+  // Tier thresholds and prices are decimal. Scale both once to sum the bands exactly.
+  const quantity = billing.value * TERM_SCALE, scale = billing.scale * TERM_SCALE
+  let lower = 0n, charge = 0n
+  for (const [index, band] of tiers.entries()) {
+    const rate = decimal(band?.rate)
+    const open = band?.up_to === null
+    const bound = open ? null : decimal(typeof band?.up_to === 'number' ? String(band.up_to) : band?.up_to)
+    if (!rate || open !== (index === tiers.length - 1) || (!open && !bound)) return null
+    const upper = open ? quantity : bound.value * (TERM_SCALE / bound.scale) * billing.scale
+    if (!open && upper <= lower) return null
+    const last = open || quantity <= upper
+    const scaledRate = rate.value * (TERM_SCALE / rate.scale)
+    if (mode === 'marginal') charge += ((last ? quantity : upper) - lower) * scaledRate
+    if (last) return { value: mode === 'volume' ? quantity * scaledRate : charge, scale: scale * TERM_SCALE }
+    lower = upper
+  }
+  return null
+}
+
+export function estimateLineCents(line, rate, terms) {
   if (line?.status !== 'computed' || line.priceable !== true) return null
   const quantity = decimal(line.quantity), price = decimal(rate)
   if (!quantity || !price) return null
-  const numerator = quantity.value * price.value * 100n
-  const denominator = quantity.scale * price.scale
+  if (terms && terms.unit !== line.unit) return null
+  const basis = terms?.price_basis === undefined ? ONE : decimal(terms.price_basis)
+  const minimum = terms?.minimum_amount === undefined ? { value: 0n, scale: 1n } : decimal(terms.minimum_amount)
+  if (!basis?.value || !minimum) return null
+  const billing = billingQuantity(quantity, terms?.increment)
+  if (!billing) return null
+  const charge = quoteCharge(billing, price, terms)
+  if (!charge) return null
+  const numerator = charge.value * basis.scale * 100n
+  const denominator = charge.scale * basis.value
   const cents = numerator / denominator, remainder = numerator % denominator
-  return cents + (remainder * 2n > denominator || (remainder * 2n === denominator && cents % 2n === 1n) ? 1n : 0n)
+  const rounded = cents + (remainder * 2n > denominator || (remainder * 2n === denominator && cents % 2n === 1n) ? 1n : 0n)
+  const floor = minimum.value * 100n / minimum.scale
+  return rounded < floor ? floor : rounded
 }
 
 const money = (cents) => `$${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
@@ -40,10 +89,11 @@ const UNPRICED_LABELS = {
   OTHER: 'Unspecified reason',
 }
 
-function draftReason(line, rate) {
+function draftReason(line, rate, terms) {
   if (line.status !== 'computed') return 'NONCOMPUTED_LINE'
   if (line.priceable !== true) return 'NONPRICEABLE_LINE'
   if (!decimal(line.quantity)) return 'QUANTITY_MISSING'
+  if (rate && terms.unit !== line.unit) return 'UNIT_MISMATCH'
   return rate ? 'INVALID_RATE' : 'RATE_MISSING'
 }
 
@@ -190,7 +240,7 @@ export default function ProjectGroundEstimatePanel(props) {
         const result = outcome.data.result
         if (!result.saved) { setCheckpoint(null); setNotice('No saved estimate for this version.'); return }
         const estimate = result.estimate
-        setRates(Object.fromEntries(estimate.rate_card.rates.map((row) => [row.line_id, row.rate])))
+        setRates(Object.fromEntries(estimate.rate_card.rates.map((row) => [row.line_id, row])))
         setRateVersion(estimate.rate_card.version)
         retry.current = null
         setDirty(false); setCheckpoint({ ...result, key })
@@ -205,8 +255,8 @@ export default function ProjectGroundEstimatePanel(props) {
         if (!visible.lines && !retry.current) return
         if (!retry.current) {
           const rateCard = { schema: 'leaf.solar-estimate-rate-card.v1', label: 'TEST RATES', currency: 'USD',
-            version: rateVersion, rates: visible.lines.filter((line) => (rates[line.line_id] ?? '') !== '').map((line) =>
-              ({ line_id: line.line_id, unit: line.unit, rate: rates[line.line_id] })) }
+            version: rateVersion, rates: visible.lines.map((line) => rates[line.line_id])
+              .filter((row) => row?.rate).map((row) => ({ ...row })) }
           const requestId = props.newProjectIntentKey ? props.newProjectIntentKey() : globalThis.crypto.randomUUID()
           rateCard.rates.forEach(Object.freeze)
           Object.freeze(rateCard.rates)
@@ -285,7 +335,8 @@ export default function ProjectGroundEstimatePanel(props) {
   }
   const reasonCounts = new Map()
   const amounts = visible.lines?.map((line) => {
-    const rate = rates[line.line_id] ?? ''
+    const terms = rates[line.line_id]
+    const rate = terms?.rate ?? ''
     let cents, reason
     if (saved && !dirty && visible.savedDigest === saved.content_sha256) {
       const row = saved.estimate.lines.find((entry) => entry.line_id === line.line_id)
@@ -293,8 +344,8 @@ export default function ProjectGroundEstimatePanel(props) {
       cents = typeof amount === 'string' && /^\d+\.\d{2}$/.test(amount) ? BigInt(amount.replace('.', '')) : null
       reason = row?.pricing_reason === 'QUANTITY_INVALID' ? 'QUANTITY_MISSING' : row?.pricing_reason
     } else {
-      cents = estimateLineCents(line, rate)
-      if (cents === null) reason = draftReason(line, rate)
+      cents = estimateLineCents(line, rate, terms)
+      if (cents === null) reason = draftReason(line, rate, terms)
     }
     if (cents === null) {
       const key = Object.hasOwn(UNPRICED_LABELS, reason) ? reason : 'OTHER'
@@ -326,10 +377,12 @@ export default function ProjectGroundEstimatePanel(props) {
         <tbody>{visible.lines.map((line, index) => <tr key={line.line_id}>
           <td>{line.description}</td><td>{line.unit}</td><td>{line.quantity ?? 'Unavailable'}</td>
           <td><input disabled={working || !!retry.current} aria-label={`TEST rate USD ${line.line_id}`} inputMode="decimal" maxLength={MAX_DECIMAL}
-            value={rates[line.line_id] ?? ''} onChange={(event) => {
+            value={rates[line.line_id]?.rate ?? ''} onChange={(event) => {
               const value = event.target.value.slice(0, MAX_DECIMAL)
               edit()
-              setRates((previous) => ({ ...previous, [line.line_id]: value }))
+              setRates((previous) => ({ ...previous, [line.line_id]: {
+                line_id: line.line_id, unit: line.unit, ...previous[line.line_id], rate: value,
+              } }))
             }} /></td><td>{amounts[index] === null ? 'Unpriced' : money(amounts[index])}</td>
         </tr>)}</tbody></table>
       <p>Priced subtotal (preview): {money(subtotal)}</p>
