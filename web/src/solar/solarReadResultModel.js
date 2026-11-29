@@ -1,5 +1,6 @@
 import { validateSolarArtifactRef } from './solarImportClient.js'
 import { createSolarDrawingBinding } from './solarDrawingBinding.js'
+import { inverterComparisonView } from './solarInverterComparisonView.js'
 import { validateSolarProjectArtifactRef } from './solarProjectArtifactClient.js'
 
 export const SOLAR_READ_RESULT_SCHEMA = 'leaf.solar-graph-read.v1'
@@ -295,9 +296,14 @@ export function deriveProjectReadResultState(options) {
     const comparison = meta.tool === 'solar-solaredge-tracking-read' &&
       output.schema === 'leaf.solar-project-solaredge-tracking-read.v1' && output.section === 'saved_assignment_changes'
     if (comparison && output.after?.version_id !== binding.input_version_id) return refused('SIP_R12_RESULT_INVALID')
-    const resultOutput = comparison
+    let resultOutput = comparison
       ? Object.fromEntries(Object.entries(output).filter(([key]) => key !== 'before' && key !== 'after'))
       : output
+    if (meta.tool === 'solar-assignment-report' && output.schema === 'leaf.solar-assignment-report.v1' &&
+        output.status === 'saved' && output.committed === false && Object.hasOwn(output, 'inverter_comparison')) {
+      const { inverter_comparison: inverterComparison, ...savedReport } = output
+      resultOutput = { ...inverterComparisonView(inverterComparison), ...savedReport }
+    }
     const view = readResultView({ schema_version: SOLAR_READ_RESULT_SCHEMA, adapter: SOLAR_READ_ADAPTER,
       drawing_id: binding.drawing_id, tool: meta.tool, output: resultOutput }, { comparison })
     if (comparison) view.comparisonReports = comparisonReports(meta.output, binding)
