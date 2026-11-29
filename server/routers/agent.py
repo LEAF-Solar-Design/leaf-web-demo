@@ -78,8 +78,13 @@ SAMPLE_DRAWING_BRANCH_REFUSAL = (
 )
 
 
-def sample_drawing_plan_refusal(action, args, session) -> Optional[str]:
-    """Refuse to plan a Branch tool against the built-in sample drawing; fails closed on a sample alias, never on a missing session."""
+def sample_drawing_plan_refusal(action, args, session, *, project_bound: bool = False) -> Optional[str]:
+    """Refuse to plan a Branch tool against the built-in sample drawing; fails closed on a sample alias, never on a missing session.
+
+    A turn bound to the user's own project drawing (project_bound) is never the sample,
+    even when the session still carries the sample's app-level drawing_id."""
+    if project_bound:
+        return None
     if (
         action == "propose_build_plan"
         and isinstance(args, dict)
@@ -90,6 +95,16 @@ def sample_drawing_plan_refusal(action, args, session) -> Optional[str]:
     ):
         return SAMPLE_DRAWING_BRANCH_REFUSAL
     return None
+
+
+def _turn_has_project_binding(session_id, turn_id, tenant_id) -> bool:
+    """True only when the turn stored a valid project drawing binding; any read or validation error is False (fails closed to the sample refusal)."""
+    try:
+        import project_execution_context
+        data = session_store.turn_started_data(session_id, turn_id, tenant_id)
+        return project_execution_context.stored_binding(data) is not None
+    except Exception:
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -187,7 +202,12 @@ def internal_gate(req: GateRequest,
         if req.action in entity_scope.SCOPE_REFUSED_ACTIONS else None
     )
     if scope_refusal is None:
-        scope_refusal = sample_drawing_plan_refusal(req.action, req.args, session)
+        scope_refusal = sample_drawing_plan_refusal(
+            req.action, req.args, session,
+            # Only a plan proposal can be refused here, so only it pays the binding read.
+            project_bound=req.action == "propose_build_plan" and _turn_has_project_binding(
+                authority_session_id, authority_turn_id, req.tenant_id),
+        )
     result = agent_gate.gate(req.tenant_id, req.session_id, req.turn_id,
                              req.action, req.args, tier_caps, tier=tier,
                              subject=turn_subject,
