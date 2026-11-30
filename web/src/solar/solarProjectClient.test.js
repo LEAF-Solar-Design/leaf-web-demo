@@ -1015,6 +1015,22 @@ describe('project Solar transport and lifecycle', () => {
     expect(init(fetchImpl).method).toBe('POST')
     expect(init(fetchImpl).headers).not.toHaveProperty('X-Checkout-Capability')
   })
+  it('R7-13b an explicit takeover posts takeover true and refuses any other value locally', async () => {
+    const { client, fetchImpl } = setup(acquired())
+    const before = fetchImpl.mock.calls.length
+    for (const takeover of ['x', false, 1, null]) {
+      expect((await client.acquireCheckout({ takeover })).reason).toBe('SIP_R7_REQUEST_INVALID')
+    }
+    expect(fetchImpl.mock.calls.length).toBe(before)
+    const result = await client.acquireCheckout({ takeover: true })
+    expect(result.ok).toBe(true)
+    expect(fetchImpl.mock.calls.length).toBe(before + 1)
+    expect(url(fetchImpl)).toBe(`https://api.test/api/projects/${P}/drawings/${D}/checkout`)
+    expect(init(fetchImpl).method).toBe('POST')
+    expect(init(fetchImpl).body).toBe('{"ttl_s":3600,"takeover":true}')
+    expect(init(fetchImpl).headers).not.toHaveProperty('X-Checkout-Capability')
+    expect(client.getSnapshot().ownsCheckout).toBe(true)
+  })
   it('R7-14 renewal sends current proof replaces it and invalidates pending preview', async () => {
     const { client, fetchImpl, intent } = setup(acquired())
     await client.acquireCheckout()

@@ -10,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from psycopg import Error as PostgresError
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 
 import deps
 from demo_actor import DemoActorRefused, is_demo_context, resolve_demo_actor, require_demo_project
@@ -57,6 +57,7 @@ class CheckoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     holder: Optional[StrictStr] = Field(default=None, min_length=1, max_length=200)
     ttl_s: float = Field(default=3600, gt=0, le=86400, allow_inf_nan=False)
+    takeover: StrictBool = False
 
     @field_validator("ttl_s", mode="before")
     @classmethod
@@ -198,7 +199,8 @@ def acquire_route(project_id: UUID, drawing_id: UUID, req: Optional[CheckoutRequ
         _headers(tenant, project_id, x_org_id, x_project_id)
         request = req or CheckoutRequest()
         lease, token = service.acquire_project_checkout(tenant, project_id, drawing_id,
-            holder=request.holder, ttl_s=request.ttl_s, checkout_capability_token=x_checkout_capability)
+            holder=request.holder, ttl_s=request.ttl_s, checkout_capability_token=x_checkout_capability,
+            takeover=request.takeover)
         return {**_identity(lease.organization_id, project_id, drawing_id), "acquired": True,
                 "checkout": service.public_checkout(lease), "checkout_capability": token}
     return _dispatch(operation)
