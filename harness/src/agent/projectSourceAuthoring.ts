@@ -1,7 +1,7 @@
 /** Source producer; publication remains a separate confirmed transaction. */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { OAuthGrantProvider } from "../ports/index.js";
 import type { RepoEditor, RepoEditResult } from "../vendor/mushy-author/ports/impl/repoEditRunner.js";
@@ -70,7 +70,8 @@ function git(dir: string, args: string[]): Buffer {
   for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key];
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
     GIT_NO_REPLACE_OBJECTS: "1", GIT_LITERAL_PATHSPECS: "1", LC_ALL: "C" });
-  return execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.quotePath=true", "-c", "diff.algorithm=myers",
+  // Trust exactly this checkout (never "*"): the tenant EFS access point owns it as another uid.
+  return execFileSync("git", ["-c", "safe.directory=", "-c", `safe.directory=${realpathSync(dir).replaceAll("\\", "/")}`, "-c", "core.autocrlf=false", "-c", "core.quotePath=true", "-c", "diff.algorithm=myers",
     "-c", "diff.indentHeuristic=false", ...args], { cwd: dir, env, maxBuffer: 33554432, timeout: 20000, stdio: ["ignore", "pipe", "ignore"] });
 }
 function inventory(dir: string, prefix = "", result = new Map<string, Buffer>()): Map<string, Buffer> {
