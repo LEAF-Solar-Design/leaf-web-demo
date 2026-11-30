@@ -417,3 +417,111 @@ def test_scope_live_build_entitlement_is_rechecked(lane, monkeypatch, change_kin
         }))
     _denied(lane, token)
     assert bsa.mint(lane.service, change) is None
+
+
+# Follow-up from the #3940 critic: a stored human approval whose identity names a
+# build authority is replayed through execute_human_approval. The replay must
+# re-resolve that authority before it mints anything.
+
+APPROVAL = {"approval_id": "approval_12345678", "argument_digest": "a" * 64}
+
+
+def replay(lane, monkeypatch, token, status="pending"):
+    lane.client.app.dependency_overrides[deps.require_tenant] = lambda: deps.TenantContext(
+        TENANT, tier="hosted_pro", subject=SUBJECT, authority_resolved=True)
+    harness_calls, mints = [], []
+
+    def approval_call(path, payload):
+        harness_calls.append(path)
+        if path == "review":
+            return {"status": status, "identity": {
+                "tenant_id": TENANT, "subject_id": SAFE_SUBJECT, "session_id": lane.session_id,
+                "authority_turn_id": token, "subscription_mount_id": MOUNT,
+                "runner_profile_id": "author",
+            }, **({"receipt_id": "b" * 64} if status == "completed" else {})}
+        return {"status": "completed", "receipt_id": "b" * 64}
+
+    real_human, real_attachment = mcp_gateway._mint_human_approval_token, mcp_gateway._mint_attachment
+    monkeypatch.setattr(mcp_gateway, "_harness_approval_call", approval_call)
+    monkeypatch.setattr(mcp_gateway, "_mint_human_approval_token",
+                        lambda **kw: mints.append("human") or real_human(**kw))
+    monkeypatch.setattr(mcp_gateway, "_mint_attachment",
+                        lambda **kw: mints.append("attachment") or real_attachment(**kw))
+    response = lane.client.post("/api/mcp/gateway/approvals/execute", json=APPROVAL,
+                                headers={"Authorization": "Bearer test-human"})
+    return response, harness_calls, mints
+
+
+def _replay_denied(lane, monkeypatch, token):
+    response, harness_calls, mints = replay(lane, monkeypatch, token)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "the named build authority is not valid"
+    assert harness_calls == ["review"]
+    assert mints == []
+
+
+@pytest.mark.parametrize("status", ["pending", "approved", "uncertain"])
+def test_human_approval_replay_with_valid_build_authority_mints(lane, monkeypatch, status):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    end_turn(lane)
+    token = bsa.authority_id_for(change)
+    response, harness_calls, mints = replay(lane, monkeypatch, token, status=status)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "completed"
+    assert harness_calls == ["review", "execute"]
+    assert mints == ["human", "attachment"]
+
+
+def test_human_approval_replay_after_cancel_mints_nothing(lane, monkeypatch):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    end_turn(lane)
+    current = lane.store.get_change_set(tenant_id=TENANT, change_set_id=change.change_set_id)
+    lane.store.transition(
+        tenant_id=TENANT, change_set_id=change.change_set_id, next_state=ChangeState.FAILED,
+        expected_version=current.version, idempotency_key="failed:cancel-a",
+        expected_state=ChangeState.STAGING, reason_code="cancelled",
+    )
+    _replay_denied(lane, monkeypatch, bsa.authority_id_for(change))
+
+
+def test_human_approval_replay_after_deadline_mints_nothing(lane, monkeypatch):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    end_turn(lane)
+    token = bsa.authority_id_for(change)
+    fresh = lane.store.get_change_set(tenant_id=TENANT, change_set_id=change.change_set_id)
+    passed = bsa.deadline_ms(fresh)
+    real_check = bsa.check
+    # Hold the lease past the deadline so only the deadline can refuse.
+    monkeypatch.setattr(bsa, "check", lambda change, *, service, now_ms=None: real_check(
+        replace(change, stage_lease_expires_at=passed + 60_000), service=service, now_ms=passed))
+    _replay_denied(lane, monkeypatch, token)
+
+
+def test_human_approval_replay_after_lease_lost_mints_nothing(lane, monkeypatch):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    end_turn(lane)
+    assert lane.store.defer_stage_claim(
+        tenant_id=TENANT, change_set_id=change.change_set_id, owner="worker-a",
+        reason_code="retry", delay_seconds=0,
+    )
+    _replay_denied(lane, monkeypatch, bsa.authority_id_for(change))
+
+
+def test_completed_human_approval_with_build_authority_returns_receipt_without_mint(lane, monkeypatch):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    end_turn(lane)
+    lane.store.defer_stage_claim(
+        tenant_id=TENANT, change_set_id=change.change_set_id, owner="worker-a",
+        reason_code="retry", delay_seconds=0,
+    )
+    response, harness_calls, mints = replay(lane, monkeypatch, bsa.authority_id_for(change),
+                                            status="completed")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "completed", "receipt_id": "b" * 64}
+    assert harness_calls == ["review"]
+    assert mints == []

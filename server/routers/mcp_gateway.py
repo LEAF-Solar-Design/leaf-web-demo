@@ -754,6 +754,19 @@ def execute_human_approval(
             # stored identity and sends one execute; the host replays only a harness-uncertain
             # row and never an executing one, and the broker journal never runs the adapter twice.
             if approval_status in {"pending", "approved", "uncertain"}:
+                if build_stage_authority.is_build_authority_id(identity["authority_turn_id"]):
+                    # A stored build-scoped authority is re-resolved before any
+                    # mint: a cancelled build, a lost lease or a passed deadline
+                    # refuses with 409 build_authority_invalid and mints nothing.
+                    build_subject, _build_tier = _build_authority(
+                        tenant_id, identity["session_id"], identity["session_id"],
+                        identity["authority_turn_id"],
+                    )
+                    if not secrets.compare_digest(build_subject, tenant.subject):
+                        raise _deny(
+                            409, "the named build authority is not valid",
+                            "build_authority_invalid",
+                        )
                 mcp_authority.verify_subscription_mount(
                     tenant_id, identity["subscription_mount_id"]
                 )
