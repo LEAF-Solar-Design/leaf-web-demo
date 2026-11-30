@@ -300,6 +300,7 @@
     "server-customization-adversarial",
     "server-customization-async-stage",
     "server-customization-stage-grants",
+    "server-build-stage-authority",
     "server-author-stage-status",
     "server-customization-authority",
     "server-customization-contract",
