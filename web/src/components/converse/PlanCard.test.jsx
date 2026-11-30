@@ -137,3 +137,36 @@ it('checks freeform feedback before recording a denial', async () => {
   expect(fetch).not.toHaveBeenCalled()
   expect(button('Cancel')).toBeEnabled()
 })
+
+const refuseConfirm = async (second) => {
+  const fetch = vi.fn().mockResolvedValueOnce(response(200, { resolved: true }))
+  if (second instanceof Error) fetch.mockRejectedValueOnce(second)
+  else fetch.mockResolvedValueOnce(second)
+  vi.stubGlobal('fetch', fetch)
+  render(<PlanCard {...props} />)
+  await act(async () => fireEvent.click(button('Approve and build')))
+  return screen.getByRole('alert')
+}
+
+it('shows the server reason when the confirm turn is refused', async () => {
+  const alert = await refuseConfirm(response(409, { error: { error_code: 'BAD_PARAMS',
+    message: "confirmation_id 'plan' was already consumed", retryable: false } }))
+  expect(alert).toHaveTextContent(
+    "Could not complete the plan decision: confirmation_id 'plan' was already consumed (HTTP 409).")
+})
+
+it('shows the status when a refusal has no reason', async () => {
+  const alert = await refuseConfirm(response(409, null))
+  expect(alert).toHaveTextContent('Could not complete the plan decision (HTTP 409). Try again.')
+})
+
+it('keeps the generic text for a network failure', async () => {
+  const alert = await refuseConfirm(new Error('offline'))
+  expect(alert).toHaveTextContent('Could not complete the plan decision. Try again.')
+})
+
+it('cuts a long reason', async () => {
+  const alert = await refuseConfirm(response(409, { error: { error_code: 'BAD_PARAMS', message: 'a'.repeat(300), retryable: false } }))
+  expect(alert.textContent).toContain('a'.repeat(200) + '...')
+  expect(alert.textContent).not.toContain('a'.repeat(201))
+})
