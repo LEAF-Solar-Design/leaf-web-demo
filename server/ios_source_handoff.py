@@ -257,14 +257,15 @@ def reconcile(org_id, project_id, provider_sync):
         sources = {item["source_revision"] for item in provider_sync.get("sources", [])}
         refused = {item["source_revision"]: item["reason"] for item in provider_sync.get("refused", [])
                    if item.get("reason") in REASONS}
-        for row in store.list_importing_source_handoffs(org_id, project_id)[:5]:
+        for row in store.list_reconcilable_source_handoffs(org_id, project_id)[:5]:
             try:
                 revision = row["source_revision"]
                 if revision in sources:
                     _transition(store, org_id, project_id, row, state="imported", reason=None)
                 elif revision in refused:
                     _transition(store, org_id, project_id, row, state="refused", reason=refused[revision])
-                elif _now() - _time(row["updated_at"]) >= timedelta(minutes=10):
+                elif (row["state"] == "importing"
+                      and _now() - _time(row["updated_at"]) >= timedelta(minutes=10)):
                     _transition(store, org_id, project_id, row, state="stalled", reason="transient")
             except Exception:
                 continue

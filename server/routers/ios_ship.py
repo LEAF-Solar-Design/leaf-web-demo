@@ -151,7 +151,8 @@ def project_sources(project_id: str,
             if getattr(exc, "code", None) == "project_unavailable":
                 return _failure(404, "project_unavailable", "project is unavailable")
             raise
-        ios_source_handoff.reconcile(org_id, project_id, provider_sync or sync)
+        if provider_sync:
+            ios_source_handoff.reconcile(org_id, project_id, provider_sync)
         ios_source_handoff.advance_due(tenant, org_id, project_id)
         subject = getattr(tenant, "subject", None)
         can_approve = bool(getattr(tenant, "org_id", None) and subject

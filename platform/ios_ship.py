@@ -250,6 +250,16 @@ def list_importing_source_handoffs(org_id: Any, project_id: Any) -> list[dict]:
         return [_row_dict(row) for row in cur.fetchall()]
 
 
+def list_reconcilable_source_handoffs(org_id: Any, project_id: Any) -> list[dict]:
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM ios_ship_source_handoffs WHERE org_id=%(org)s "
+                    "AND project_id=%(project)s AND state IN ('importing', 'stalled') "
+                    "ORDER BY updated_at LIMIT 5",
+                    {"org": _as_uuid(org_id, "org_id"),
+                     "project": _as_uuid(project_id, "project_id")})
+        return [_row_dict(row) for row in cur.fetchall()]
+
+
 def approve_catalog_revision(
     org_id: Any, project_id: Any, *, revision: str, source_revision: str,
     source_sha256: str, bundle_identifier: str, marketing_version: str,

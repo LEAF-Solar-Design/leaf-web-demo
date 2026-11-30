@@ -447,8 +447,9 @@ class HandoffStore(FakeStore):
                 if row["state"] in {"exporting", "uploaded"} and
                 (row["next_attempt_at"] is None or row["next_attempt_at"] <= handoff._now())][:5]
 
-    def list_importing_source_handoffs(self, org, project):
-        return [row for row in self.list_source_handoffs(org, project) if row["state"] == "importing"][:5]
+    def list_reconcilable_source_handoffs(self, org, project):
+        return [row for row in self.list_source_handoffs(org, project)
+                if row["state"] in {"importing", "stalled"}][:5]
 
 
 class PreconditionFailed(Exception):
@@ -706,9 +707,12 @@ def test_handoff_retry_integrity_unknown_and_foreign_org(handoff_lane):
     assert handoff.imports(other_org, PROJECT) == []
 
 
-def test_handoff_get_reconciles_existing_provider_fetch(handoff_lane, monkeypatch):
+@pytest.mark.parametrize("state", ["importing", "stalled"])
+def test_handoff_get_reconciles_existing_provider_fetch(handoff_lane, monkeypatch, state):
     lane = handoff_lane
     handoff.start(None, ORG, PROJECT, PUBLISHED)
+    if state == "stalled":
+        lane.store.handoffs[(ORG, PROJECT, REVISION)].update(state=state, reason="transient")
     projection = _b4a_projection()
     projection["sources"][0]["source_revision"] = REVISION
     calls = []
@@ -718,6 +722,45 @@ def test_handoff_get_reconciles_existing_provider_fetch(handoff_lane, monkeypatc
     assert response.json()["imports"] == [{"source_revision": REVISION, "state": "imported", "reason": None}]
     assert calls == [PROJECT]
     assert all(private not in response.text for private in ("private-bucket", "private-queue", "sources/studio/"))
+
+
+@pytest.mark.parametrize("provider", ["missing", "unavailable", "invalid", "auth_off"])
+def test_handoff_unreadable_provider_keeps_old_importing_row(handoff_lane, monkeypatch, provider):
+    lane = handoff_lane
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    before = lane.read()
+    lane.store.clock += timedelta(minutes=11)
+
+    def unavailable(project):
+        raise RuntimeError("private provider body")
+
+    if provider == "unavailable":
+        monkeypatch.setattr(router, "_PROVIDER_CATALOG", unavailable)
+    elif provider == "invalid":
+        monkeypatch.setattr(router, "_PROVIDER_CATALOG", lambda project: {})
+    elif provider == "auth_off":
+        monkeypatch.setattr(router, "_PROVIDER_CATALOG", unavailable)
+    response = _client(None if provider == "auth_off" else "owner").get(BASE + "/sources")
+    assert response.status_code == 200
+    assert lane.read() == before
+    assert response.json()["imports"] == [{"source_revision": REVISION, "state": "importing", "reason": None}]
+
+
+@pytest.mark.parametrize("reason", [None, "tree_digest_mismatch"])
+def test_handoff_stalled_row_reconciles_refusal_without_restalling(handoff_lane, reason):
+    lane = handoff_lane
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    lane.store.handoffs[(ORG, PROJECT, REVISION)].update(state="stalled", reason="bundle_unavailable")
+    before = lane.read()
+    lane.store.clock += timedelta(minutes=11)
+    sync = {"sources": [], "refused": []}
+    if reason:
+        sync["refused"] = [{"source_revision": REVISION, "reason": reason}]
+    handoff.reconcile(ORG, PROJECT, sync)
+    if reason:
+        assert (lane.read()["state"], lane.read()["reason"]) == ("refused", reason)
+    else:
+        assert lane.read() == before
 
 
 def test_handoff_list_bounds_order_and_due_work(handoff_lane, monkeypatch):
