@@ -206,6 +206,20 @@ const CAD_REFUSALS = Object.freeze({
   mleader_style_catalogue_projection_failed: 'Callout styles could not be read. Reopen the drawing and retry.',
 })
 
+const NATIVE_LAYOUT_RESHAPE = 'Generated tracker frames can be moved or rotated, not reshaped.'
+const NATIVE_LAYOUT_PROPERTIES = 'Generated tracker frames keep their properties. Move or rotate the frame instead.'
+const NATIVE_LAYOUT_FALLBACK = 'The generated layout could not be updated. Reopen the drawing and retry.'
+const NATIVE_LAYOUT_REFUSALS = Object.freeze({
+  owned_entity_missing: 'Generated tracker frames cannot be erased here. Change the layout inputs and generate again, or move the frame.',
+  managed_entity_added: 'New objects cannot go on the generated tracker or piling layers. Draw on another layer.',
+  frame_shape: NATIVE_LAYOUT_RESHAPE,
+  frame_winding: NATIVE_LAYOUT_RESHAPE,
+  frame_vertices: NATIVE_LAYOUT_RESHAPE,
+  owned_fields: NATIVE_LAYOUT_PROPERTIES,
+  owned_codes: NATIVE_LAYOUT_PROPERTIES,
+  owned_attribute: NATIVE_LAYOUT_PROPERTIES,
+})
+
 export function cadMessage(reason, op) {
   let text = String(reason ?? '')
   const wrapped = text.match(/^(?:Edit|Draw) refused \(([^)]+)\): (.*)$/)
@@ -216,6 +230,11 @@ export function cadMessage(reason, op) {
   // must correct. Preserve the specific underlying reason.
   const step = text.match(/^step_\d+_([^:]+)(?::(.*))?$/)
   if (step) { if (!op || op === 'batch') op = step[1]; text = step[2] || step[1] }
+  // A generated solar layout owns its frames and piles; the worker refuses any
+  // edit that breaks that contract. Name the rule, never the raw code, and
+  // never suggest a retry that cannot succeed.
+  const nativeLayout = text.match(/^(?:native_export_failed:)?native_layout:([a-z_]+)/)
+  if (nativeLayout) return humanizeError(Object.hasOwn(NATIVE_LAYOUT_REFUSALS, nativeLayout[1]) ? NATIVE_LAYOUT_REFUSALS[nativeLayout[1]] : NATIVE_LAYOUT_FALLBACK)
   const code = text.split(':')[0]
   if (Object.hasOwn(CAD_REFUSALS, code)) return humanizeError(CAD_REFUSALS[code])
   if (code === 'linetype_not_loaded') {

@@ -68,6 +68,20 @@ describe('w3 CAD editing regressions', () => {
     expect(cadMessage('linetype_not_loaded:Roof_West', 'setLinetype')).toBe('Property refused: linetype Roof_West is not loaded in this drawing')
   })
 
+  it('names the generated layout rule when a native layout edit is refused', () => {
+    const erase = 'Generated tracker frames cannot be erased here. Change the layout inputs and generate again, or move the frame.'
+    const raw = cadMessage('native_export_failed:native_layout:owned_entity_missing', 'delete')
+    expect(raw).toBe(erase)
+    expect(raw).not.toContain('could not be applied')
+    const wrapped = cadMessage('Edit refused (delete): native_export_failed:native_layout:owned_entity_missing')
+    expect(wrapped).toBe(erase)
+    expect(wrapped).not.toContain('could not be applied')
+    expect(cadMessage('native_export_failed:native_layout:managed_entity_added', 'create')).toBe('New objects cannot go on the generated tracker or piling layers. Draw on another layer.')
+    expect(cadMessage('native_export_failed:native_layout:frame_shape', 'setVertices')).toBe('Generated tracker frames can be moved or rotated, not reshaped.')
+    expect(cadMessage('native_export_failed:native_layout:owned_attribute', 'setColor')).toBe('Generated tracker frames keep their properties. Move or rotate the frame instead.')
+    expect(cadMessage('native_export_failed:native_layout:unheard_of_reason', 'move')).toBe('The generated layout could not be updated. Reopen the drawing and retry.')
+  })
+
   it('preserves readable geometry, point syntax and names supplied by the user', () => {
     const point = 'LINE refused: "10,5,6" is not a point: use x,y, @dx,dy, dist<angle or @dist<angle.'
     expect(cadMessage(point)).toBe(point)
