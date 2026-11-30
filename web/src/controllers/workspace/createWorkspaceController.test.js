@@ -157,6 +157,97 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
+describe('tab-local project pointer (W1)', () => {
+  const key = 'leaf.project_id:o1'
+  const projects = [{ project_id: 'p1', name: 'Maple' }, { project_id: 'p2', name: 'Birch' }]
+  function tab(storage, tabStorage) {
+    const result = setup({ storage, tabStorage })
+    result.services.listProjects.mockResolvedValue(projects)
+    return result
+  }
+
+  it('a storage event from another tab does not change the open project', async () => {
+    const storage = mapStorage([[WORKSPACE_ORG_KEY, 'o1']])
+    const first = tab(storage, mapStorage())
+    const second = tab(storage, mapStorage())
+    try {
+      await first.controller.openProject('p1')
+      await second.controller.openProject('p2')
+      expect(storage.getItem(key)).toBe('p2')
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'p2' }))
+      await first.controller.loadProjects()
+      expect(first.controller.getSnapshot().openProjectId).toBe('p1')
+      expect(first.services.openProject).not.toHaveBeenCalledWith('p2', 'o1')
+    } finally { first.controller.dispose(); second.controller.dispose() }
+  })
+
+  it("reload restores the tab's own project, not another tab's", async () => {
+    const storage = mapStorage([[WORKSPACE_ORG_KEY, 'o1']])
+    const tabStorage = mapStorage()
+    const first = tab(storage, tabStorage)
+    const second = tab(storage, mapStorage())
+    const fresh = tab(storage, mapStorage())
+    let reloaded
+    try {
+      await first.controller.openProject('p1')
+      await second.controller.openProject('p2')
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'p2' }))
+      await fresh.controller.loadProjects()
+      expect(fresh.services.openProject).toHaveBeenCalledExactlyOnceWith('p2', 'o1')
+      first.controller.dispose()
+      reloaded = tab(storage, tabStorage)
+      await reloaded.controller.loadProjects()
+      expect(reloaded.services.openProject).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+      expect(reloaded.controller.getSnapshot().openProjectId).toBe('p1')
+    } finally {
+      first.controller.dispose(); second.controller.dispose(); fresh.controller.dispose()
+      reloaded?.controller.dispose()
+    }
+  })
+
+  it("an explicit close in this tab is not undone by another tab's default", async () => {
+    const storage = mapStorage([[WORKSPACE_ORG_KEY, 'o1']])
+    const tabStorage = mapStorage()
+    const first = tab(storage, tabStorage)
+    const second = tab(storage, mapStorage())
+    let reloaded
+    try {
+      await first.controller.openProject('p1')
+      first.controller.closeProject()
+      expect(tabStorage.getItem(key)).toBe('')
+      expect(storage.getItem(key)).toBeNull()
+      await second.controller.openProject('p2')
+      expect(storage.getItem(key)).toBe('p2')
+      first.controller.dispose()
+      reloaded = tab(storage, tabStorage)
+      await reloaded.controller.loadProjects()
+      expect(reloaded.services.openProject).not.toHaveBeenCalled()
+      expect(reloaded.controller.getSnapshot().openProjectId).toBeNull()
+    } finally {
+      first.controller.dispose(); second.controller.dispose(); reloaded?.controller.dispose()
+    }
+  })
+
+  it('default browser tab store', async () => {
+    let controller
+    try {
+      localStorage.setItem(WORKSPACE_ORG_KEY, 'o1')
+      sessionStorage.removeItem(key)
+      const result = setup({ storage: undefined })
+      controller = result.controller
+      result.services.listProjects.mockResolvedValue(projects)
+      await controller.openProject('p1')
+      expect(sessionStorage.getItem(key)).toBe('p1')
+      expect(localStorage.getItem(key)).toBe('p1')
+    } finally {
+      controller?.dispose()
+      sessionStorage.removeItem(key)
+      localStorage.removeItem(key)
+      localStorage.removeItem(WORKSPACE_ORG_KEY)
+    }
+  })
+})
+
 describe('remembered project selection', () => {
   const selectionKey = (orgId) => `leaf.project_id:${orgId}`
   const rememberedStorage = () => mapStorage([
