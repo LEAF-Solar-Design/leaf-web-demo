@@ -567,6 +567,19 @@ export function boardDrawingFacts({ projectMode, shown, standaloneName, selected
     : { ...facts, pending: true }
 }
 
+// The header's drawing summary. In a project it reports only the project's own intake and
+// never reads the standalone drawing.
+export function headerDrawingMetadata({ projectMode, sourceSummary, projectIntake, shown }) {
+  if (sourceSummary) {
+    return `${sourceSummary.entityCount} entities · ${Object.keys(sourceSummary.countsByLayer).length} layers`
+  }
+  if (projectMode) {
+    return Array.isArray(projectIntake?.polylines) && Array.isArray(projectIntake?.layers)
+      ? `${projectIntake.polylines.length} polylines · ${projectIntake.layers.length} layers` : ''
+  }
+  return shown ? `${shown.polylines.length} polylines · ${shown.layers.length} layers` : ''
+}
+
 // The version buttons' first gate. In a project it is the selected project drawing version;
 // the standalone drawing's version state says nothing about a project.
 export function versionsAvailable({ projectMode, projectVersion, drawingState }) {
@@ -5341,9 +5354,7 @@ export default function App() {
   mountedDrawingRef.current = { drawingState, requestedDrawingId: REQUESTED_DRAWING_ID,
     name: activeDrawingName, mounted: Boolean(shown) && !projectMode }
   const sourceDrawingSummary = drawingIntake?.sourceSummary
-  const drawingMetadata = sourceDrawingSummary
-    ? `${sourceDrawingSummary.entityCount} entities · ${Object.keys(sourceDrawingSummary.countsByLayer).length} layers`
-    : shown ? `${shown.polylines.length} polylines · ${shown.layers.length} layers` : ''
+  const drawingMetadata = headerDrawingMetadata({ projectMode, sourceSummary: sourceDrawingSummary, projectIntake: drawingIntake, shown })
   const paneDrawingFacts = useMemo(() => {
     if (!(studioGround && drafting && drawingIntake)) return null
     const source = drawingIntake.sourceSummary
@@ -6457,8 +6468,8 @@ export default function App() {
               {drawingMetadata && (
                 <span className="dim">
                   {' · '}{drawingMetadata}
-                  {!sourceDrawingSummary && shown?.inserts?.length ? ` · ${shown.inserts.length} inserts` : ''}
-                  {!sourceDrawingSummary && shown?.faces3d?.length ? ` · ${shown.faces3d.length} faces` : ''}
+                  {!projectMode && !sourceDrawingSummary && shown?.inserts?.length ? ` · ${shown.inserts.length} inserts` : ''}
+                  {!projectMode && !sourceDrawingSummary && shown?.faces3d?.length ? ` · ${shown.faces3d.length} faces` : ''}
                 </span>
               )}
               </>}

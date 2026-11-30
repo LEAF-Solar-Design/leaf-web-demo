@@ -6257,7 +6257,21 @@ it('BSP5 imported drawing labels and counts follow source objects', () => {
   assert.equal(label({ ...head('demo-v1.dxf'), projectMode: true }), 'project.dwg')
   const countsByLayer = Object.fromEntries(['Roof', 'Zones', 'Obstructions', 'Panels', 'Strings', 'Inverters', 'StringLabels', 'InverterLabels'].map(layer => [layer, 1]))
   const summary = { entityCount: 80, countsByType: { LWPOLYLINE: 74, TEXT: 6 }, countsByLayer }
-  assert.equal(r13Evaluate(init('drawingMetadata'), { sourceDrawingSummary: summary, shown: null }), '80 entities · 8 layers')
+  // The header summary is the exported pure headerDrawingMetadata (unit-tested in
+  // appProjectDrawingSummary.test.jsx); pin its call shape and mirror its rules here.
+  const metadataCall = init('drawingMetadata')
+  assert.equal(metadataCall.type, 'CallExpression')
+  assert.equal(metadataCall.callee.name, 'headerDrawingMetadata')
+  assert.deepEqual(Object.fromEntries(metadataCall.arguments[0].properties.map(prop => [prop.key.name, prop.value.name])),
+    { projectMode: 'projectMode', sourceSummary: 'sourceDrawingSummary', projectIntake: 'drawingIntake', shown: 'shown' })
+  const headerDrawingMetadata = ({ projectMode, sourceSummary, projectIntake, shown }) => sourceSummary
+    ? `${sourceSummary.entityCount} entities · ${Object.keys(sourceSummary.countsByLayer).length} layers`
+    : projectMode ? (Array.isArray(projectIntake?.polylines) && Array.isArray(projectIntake?.layers)
+      ? `${projectIntake.polylines.length} polylines · ${projectIntake.layers.length} layers` : '')
+      : shown ? `${shown.polylines.length} polylines · ${shown.layers.length} layers` : ''
+  const metadata = env => r13Evaluate(metadataCall, { headerDrawingMetadata, projectMode: false, drawingIntake: null, shown: null, ...env })
+  assert.equal(metadata({ sourceDrawingSummary: summary }), '80 entities · 8 layers')
+  assert.equal(metadata({ projectMode: true, sourceDrawingSummary: undefined, shown: { polylines: Array(2), layers: ['a', 'b'] } }), '')
   const drawingIntake = { sourceSummary: summary, polylines: Array(96), layers: Object.keys(countsByLayer) }
   const facts = r13Evaluate(init('paneDrawingFacts').arguments[0], {
     studioGround: true, drafting: true, drawingIntake, activeDrawingName: 'rooftop.dxf',
