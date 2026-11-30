@@ -18,6 +18,7 @@ from .ios_ship_provider import _authorized
 import deps
 import entitlements
 import telemetry_sink
+import ios_source_handoff
 from ios_ship_provider import _validate_source_catalog
 
 router = APIRouter()
@@ -144,20 +145,42 @@ def project_sources(project_id: str,
         if org_id is None:
             return _failure(404, "project_unavailable", "project is unavailable")
         try:
-            sync = _reconcile_catalog(store, tenant, org_id, project_id)
+            provider_sync = {}
+            sync = _reconcile_catalog(store, tenant, org_id, project_id, provider_sync)
         except Exception as exc:
             if getattr(exc, "code", None) == "project_unavailable":
                 return _failure(404, "project_unavailable", "project is unavailable")
             raise
+        ios_source_handoff.reconcile(org_id, project_id, provider_sync or sync)
+        ios_source_handoff.advance_due(tenant, org_id, project_id)
         subject = getattr(tenant, "subject", None)
         can_approve = bool(getattr(tenant, "org_id", None) and subject
                            and store.resolve_ship_owner(org_id, project_id, subject) is not None)
         return JSONResponse(status_code=200, content={
             "ok": True, "sources": store.list_source_catalog(org_id, project_id),
             "approvals": store.list_revision_approvals(org_id, project_id),
-            "sync": sync, "can_approve": can_approve})
+            "sync": sync, "can_approve": can_approve,
+            "imports": ios_source_handoff.imports(org_id, project_id)})
     except Exception:
         return _failure(503, "catalog_unavailable", "source catalog is unavailable")
+
+
+@router.post("/api/projects/{project_id}/ios/sources/{source_revision}/retry-import")
+def retry_project_import(project_id: str, source_revision: str,
+                          tenant: Any = Depends(deps.require_tenant)) -> JSONResponse:
+    try:
+        store = _store()
+        org_id = _caller_org(store, tenant, project_id)
+        if org_id is None:
+            return _failure(404, "project_unavailable", "project is unavailable")
+        result = ios_source_handoff.retry(org_id, project_id, source_revision)
+        if result["ok"]:
+            return JSONResponse(status_code=200, content=result)
+        code = result["error_code"]
+        status = 404 if code == "import_unavailable" else 409 if code == "retry_not_allowed" else 503
+        return _failure(status, code, "source import retry is unavailable")
+    except Exception:
+        return _failure(503, "handoff_unavailable", "source import retry is unavailable")
 
 
 @router.post("/api/projects/{project_id}/ios/approvals")
@@ -245,7 +268,8 @@ def _caller_org(store: Any, tenant: Any, project_id: str) -> Any:
     return store.project_org(project_id)
 
 
-def _reconcile_catalog(store: Any, tenant: Any, org_id: Any, project_id: str) -> dict:
+def _reconcile_catalog(store: Any, tenant: Any, org_id: Any, project_id: str,
+                       provider_sync: Optional[dict] = None) -> dict:
     result = {"status": "auth_off", "registered": 0, "conflicts": [],
               "unpinned": [], "refused": []}
     if not getattr(tenant, "org_id", None):
@@ -256,6 +280,8 @@ def _reconcile_catalog(store: Any, tenant: Any, org_id: Any, project_id: str) ->
         projection = _validate_source_catalog(_PROVIDER_CATALOG(project_id), project_id)
     except Exception:
         return {**result, "status": "unavailable"}
+    if provider_sync is not None:
+        provider_sync.update(projection)
     tid = _tenant_id(tenant)
     kind = "guest" if tid.startswith("guest-") else "account"
     _ship_event(tid, kind, "catalog.reconciled", projection["status"], None)

@@ -169,6 +169,87 @@ def get_source_catalog_entry(org_id: Any, project_id: Any,
         return _row_dict(cur.fetchone())
 
 
+def create_source_handoff(org_id: Any, project_id: Any, source_request_id: Any,
+                          source_revision: str) -> dict:
+    if not isinstance(source_revision, str) or not re.fullmatch(r"[0-9a-f]{40}", source_revision):
+        raise IosShipError("invalid_revision", "source revision is invalid")
+    scope = {"org": _as_uuid(org_id, "org_id"),
+             "project": _as_uuid(project_id, "project_id"), "revision": source_revision,
+             "request": _as_uuid(source_request_id, "source_request_id")}
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM projects WHERE org_id=%(org)s AND project_id=%(project)s "
+                    "AND deleted_at IS NULL AND status='active' FOR SHARE", scope)
+        if cur.fetchone() is None:
+            raise ProjectUnavailable("project_unavailable", "project is unavailable")
+        cur.execute(
+            "INSERT INTO ios_ship_source_handoffs "
+            "(org_id, project_id, source_request_id, source_revision, state, next_attempt_at) "
+            "VALUES (%(org)s, %(project)s, %(request)s, %(revision)s, 'exporting', NOW()) "
+            "ON CONFLICT (org_id, project_id, source_revision) DO NOTHING RETURNING *", scope)
+        row = cur.fetchone()
+        if row is None:
+            cur.execute("SELECT * FROM ios_ship_source_handoffs WHERE org_id=%(org)s "
+                        "AND project_id=%(project)s AND source_revision=%(revision)s", scope)
+            row = cur.fetchone()
+        return _row_dict(row)
+
+
+def get_source_handoff(org_id: Any, project_id: Any, source_revision: str) -> Optional[dict]:
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM ios_ship_source_handoffs WHERE org_id=%(org)s "
+                    "AND project_id=%(project)s AND source_revision=%(revision)s",
+                    {"org": _as_uuid(org_id, "org_id"),
+                     "project": _as_uuid(project_id, "project_id"), "revision": source_revision})
+        return _row_dict(cur.fetchone())
+
+
+def transition_source_handoff(org_id: Any, project_id: Any, source_revision: str, *,
+                              expected_state: str, expected_updated_at: Any, **changes) -> Optional[dict]:
+    allowed = {"state", "reason", "attempts", "last_error_code", "next_attempt_at",
+               "bundle_sha256", "receipt_digest"}
+    if not changes or not set(changes) <= allowed:
+        raise ValueError("invalid handoff transition")
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE ios_ship_source_handoffs SET "
+                    + ", ".join(f"{key}=%({key})s" for key in changes) + ", updated_at=NOW() "
+                    "WHERE org_id=%(org)s AND project_id=%(project)s "
+                    "AND source_revision=%(revision)s AND state=%(expected)s "
+                    "AND updated_at=%(updated)s RETURNING *",
+                    {**changes, "org": _as_uuid(org_id, "org_id"),
+                     "project": _as_uuid(project_id, "project_id"), "revision": source_revision,
+                     "expected": expected_state, "updated": expected_updated_at})
+        return _row_dict(cur.fetchone())
+
+
+def list_source_handoffs(org_id: Any, project_id: Any) -> list[dict]:
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM ios_ship_source_handoffs WHERE org_id=%(org)s "
+                    "AND project_id=%(project)s ORDER BY created_at DESC, source_revision DESC LIMIT 20",
+                    {"org": _as_uuid(org_id, "org_id"),
+                     "project": _as_uuid(project_id, "project_id")})
+        return [_row_dict(row) for row in cur.fetchall()]
+
+
+def list_due_source_handoffs(org_id: Any, project_id: Any) -> list[dict]:
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM ios_ship_source_handoffs WHERE org_id=%(org)s "
+                    "AND project_id=%(project)s AND state IN ('exporting', 'uploaded') "
+                    "AND (next_attempt_at IS NULL OR next_attempt_at <= NOW()) "
+                    "ORDER BY next_attempt_at NULLS FIRST, created_at LIMIT 5",
+                    {"org": _as_uuid(org_id, "org_id"),
+                     "project": _as_uuid(project_id, "project_id")})
+        return [_row_dict(row) for row in cur.fetchall()]
+
+
+def list_importing_source_handoffs(org_id: Any, project_id: Any) -> list[dict]:
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM ios_ship_source_handoffs WHERE org_id=%(org)s "
+                    "AND project_id=%(project)s AND state='importing' ORDER BY updated_at LIMIT 5",
+                    {"org": _as_uuid(org_id, "org_id"),
+                     "project": _as_uuid(project_id, "project_id")})
+        return [_row_dict(row) for row in cur.fetchall()]
+
+
 def approve_catalog_revision(
     org_id: Any, project_id: Any, *, revision: str, source_revision: str,
     source_sha256: str, bundle_identifier: str, marketing_version: str,

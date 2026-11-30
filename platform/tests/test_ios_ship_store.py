@@ -14,6 +14,64 @@ UTC = timezone.utc
 SOURCE_SHA = "a" * 64
 
 
+def test_source_handoff_create_replay_and_scoped_reads(make_org):
+    org_a, org_b = make_org(), make_org()
+    project_a = store.create_project(org_a.org_id, "handoff a")
+    project_b = store.create_project(org_b.org_id, "handoff b")
+    request, revision = uuid.uuid4(), "a" * 40
+    row = ios_ship.create_source_handoff(org_a.org_id, project_a.project_id, request, revision)
+    assert row["state"] == "exporting" and row["attempts"] == 0
+    replay = ios_ship.create_source_handoff(org_a.org_id, project_a.project_id, uuid.uuid4(), revision)
+    assert replay == row and replay["source_request_id"] == str(request)
+    assert ios_ship.get_source_handoff(org_b.org_id, project_a.project_id, revision) is None
+    assert ios_ship.list_source_handoffs(org_b.org_id, project_a.project_id) == []
+    assert ios_ship.list_due_source_handoffs(org_b.org_id, project_a.project_id) == []
+    assert ios_ship.list_importing_source_handoffs(org_b.org_id, project_a.project_id) == []
+    with pytest.raises(ios_ship.ProjectUnavailable):
+        ios_ship.create_source_handoff(org_b.org_id, project_a.project_id, request, revision)
+    ios_ship.create_source_handoff(org_b.org_id, project_b.project_id, request, revision)
+    assert len(ios_ship.list_source_handoffs(org_a.org_id, project_a.project_id)) == 1
+
+
+def test_source_handoff_transition_cas_and_due_bounds(make_org):
+    org = make_org()
+    project = store.create_project(org.org_id, "handoff cas")
+    for number in range(25):
+        ios_ship.create_source_handoff(org.org_id, project.project_id, uuid.uuid4(), f"{number:040x}")
+    recent = ios_ship.list_source_handoffs(org.org_id, project.project_id)
+    assert len(recent) == 20
+    assert recent == sorted(recent, key=lambda row: (row["created_at"], row["source_revision"]), reverse=True)
+    assert len(ios_ship.list_due_source_handoffs(org.org_id, project.project_id)) == 5
+    revision = recent[0]["source_revision"]
+    original = ios_ship.get_source_handoff(org.org_id, project.project_id, revision)
+    changes = dict(expected_state="exporting", expected_updated_at=original["updated_at"],
+                   state="uploaded", bundle_sha256="b" * 64, receipt_digest="sha256:" + "c" * 64,
+                   next_attempt_at=datetime.now(UTC) + timedelta(minutes=5))
+    uploaded = ios_ship.transition_source_handoff(org.org_id, project.project_id, revision, **changes)
+    assert uploaded["state"] == "uploaded"
+    assert ios_ship.transition_source_handoff(org.org_id, project.project_id, revision, **changes) is None
+    assert ios_ship.transition_source_handoff(uuid.uuid4(), project.project_id, revision,
+        expected_state="uploaded", expected_updated_at=uploaded["updated_at"], state="importing") is None
+    assert revision not in {row["source_revision"] for row in
+                            ios_ship.list_due_source_handoffs(org.org_id, project.project_id)}
+    importing = ios_ship.transition_source_handoff(org.org_id, project.project_id, revision,
+        expected_state="uploaded", expected_updated_at=uploaded["updated_at"], state="importing",
+        next_attempt_at=None)
+    assert ios_ship.list_importing_source_handoffs(org.org_id, project.project_id) == [importing]
+
+
+@pytest.mark.parametrize("changes", [{"state": "unknown"}, {"reason": "private AWS body"},
+                                      {"last_error_code": "unknown"}, {"attempts": -1}])
+def test_source_handoff_database_rejects_open_state_and_error_values(make_org, changes):
+    from psycopg.errors import CheckViolation
+    org = make_org()
+    project = store.create_project(org.org_id, "handoff constraints")
+    row = ios_ship.create_source_handoff(org.org_id, project.project_id, uuid.uuid4(), "f" * 40)
+    with pytest.raises(CheckViolation):
+        ios_ship.transition_source_handoff(org.org_id, project.project_id, "f" * 40,
+            expected_state="exporting", expected_updated_at=row["updated_at"], **changes)
+
+
 def _readiness(org, project, tenant="tenant-a", **overrides):
     record = {
         "record_kind": ios_ship.READINESS_KIND,

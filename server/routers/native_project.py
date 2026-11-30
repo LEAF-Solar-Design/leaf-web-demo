@@ -8,11 +8,13 @@ from copy import deepcopy
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
+from starlette.background import BackgroundTask
 
 import native_project_authoring as flow
 import browser_project_flow as project_flow
 import browser_project_source_export as source_export
 import project_repository_source as source
+import ios_source_handoff
 import deps
 
 router = APIRouter(prefix='/api/projects/{project_id}/native/source')
@@ -201,6 +203,14 @@ async def export_request(project_id: str, source_request_id: str, request: Reque
         return _failure(flow.FlowError(503))
 
 
+def _start_handoff(tenant, org_id, project_id, published_row):
+    try:
+        ios_source_handoff.start(tenant, org_id, project_id, published_row)
+    except Exception:
+        # Even an unexpected producer failure cannot affect publication.
+        pass
+
+
 async def _post(project_id, request, tenant, action, edit_id=None):
     try:
         # Deny revoked/project-foreign callers before reading even one body chunk.
@@ -220,7 +230,11 @@ async def _post(project_id, request, tenant, action, edit_id=None):
         # still be current before its private result leaves the server.
         if await run_in_threadpool(flow.scope, tenant, project_id, write=True) != current:
             raise flow.FlowError(403)
-        return _response(value)
+        response = _response(value)
+        if action == 'confirm' and value.get('state') == 'published':
+            response.background = BackgroundTask(_start_handoff, tenant, current[0],
+                                                 project_id, deepcopy(value))
+        return response
     except flow.inspection.InspectionError:
         return _failure(flow.FlowError(403))
     except flow.FlowError as exc:

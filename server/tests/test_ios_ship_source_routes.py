@@ -1,10 +1,19 @@
 """W4h S1 provider import and member source discovery HTTP contracts."""
 from types import SimpleNamespace
+import base64
+import copy
+import hashlib
+import json
+import subprocess
+from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import deps
+import ios_source_handoff as handoff
 from routers import ios_ship as router
 from routers import ios_ship_provider as provider_router
 
@@ -145,7 +154,7 @@ def test_sources_allow_members_and_auth_off_but_hide_foreign_projects(monkeypatc
                                    "approvals": [{"approval_id": "approval-1", **APPROVAL}],
                                    "sync": {"status": "provider_unavailable" if subject else "auth_off",
                                             "registered": 0, "conflicts": [], "unpinned": [], "refused": []},
-                                   "can_approve": subject == "owner"}
+                                   "can_approve": subject == "owner", "imports": []}
     response = _client("outsider").get(BASE + "/sources", headers={"X-Org-Id": ORG})
     assert response.status_code == 404 and _code(response) == "project_unavailable"
 
@@ -389,3 +398,411 @@ def test_b4a_store_outage_stops_without_conflict(monkeypatch):
     assert len(store.registrations) == 1
     assert response.json()["sync"]["status"] == "unavailable"
     assert response.json()["sync"]["conflicts"] == []
+
+
+REVISION = "c" * 40
+REQUEST_ID = "11111111-1111-4111-8111-111111111111"
+PUBLISHED = {"state": "published", "project_id": PROJECT, "source_request_id": REQUEST_ID,
+             "source_commit": REVISION, "source_tree": "d" * 40,
+             "version": 4, "receipt_digest": "stored-digest"}
+FIELDS = {"bundle_identifier": "private.leaf.project.p" + PROJECT.replace("-", ""),
+          "marketing_version": "1.0", "build_number": "1"}
+
+
+class HandoffStore(FakeStore):
+    def __init__(self):
+        super().__init__()
+        self.handoffs = {}
+        self.transitions = []
+        self.clock = datetime(2026, 11, 30, tzinfo=timezone.utc)
+
+    def create_source_handoff(self, org, project, request, revision):
+        key = (org, project, revision)
+        if key not in self.handoffs:
+            self.handoffs[key] = dict(org_id=org, project_id=project,
+                source_request_id=request, source_revision=revision, state="exporting", reason=None,
+                attempts=0, last_error_code=None, bundle_sha256=None, receipt_digest=None,
+                next_attempt_at=None, created_at=self.clock, updated_at=self.clock)
+        return copy.deepcopy(self.handoffs[key])
+
+    def get_source_handoff(self, org, project, revision):
+        return copy.deepcopy(self.handoffs.get((org, project, revision)))
+
+    def transition_source_handoff(self, org, project, revision, *, expected_state,
+                                  expected_updated_at, **changes):
+        row = self.handoffs.get((org, project, revision))
+        if row is None or row["state"] != expected_state or row["updated_at"] != expected_updated_at:
+            return None
+        self.clock += timedelta(microseconds=1)
+        row.update(changes, updated_at=self.clock)
+        self.transitions.append(copy.deepcopy(row))
+        return copy.deepcopy(row)
+
+    def list_source_handoffs(self, org, project):
+        return sorted([copy.deepcopy(row) for key, row in self.handoffs.items() if key[:2] == (org, project)],
+                      key=lambda row: (row["created_at"], row["source_revision"]), reverse=True)[:20]
+
+    def list_due_source_handoffs(self, org, project):
+        return [row for row in self.list_source_handoffs(org, project)
+                if row["state"] in {"exporting", "uploaded"} and
+                (row["next_attempt_at"] is None or row["next_attempt_at"] <= handoff._now())][:5]
+
+    def list_importing_source_handoffs(self, org, project):
+        return [row for row in self.list_source_handoffs(org, project) if row["state"] == "importing"][:5]
+
+
+class PreconditionFailed(Exception):
+    response = {"ResponseMetadata": {"HTTPStatusCode": 412}}
+
+
+class FakeS3:
+    def __init__(self):
+        self.objects = {}
+        self.puts = []
+        self.fail = False
+
+    def put_object(self, **kw):
+        assert kw["IfNoneMatch"] == "*" and kw["ChecksumAlgorithm"] == "SHA256"
+        assert not any(key.startswith("SSE") or key == "ServerSideEncryption" for key in kw)
+        self.puts.append(kw["Key"])
+        if self.fail:
+            raise RuntimeError("private AWS body")
+        if kw["Key"] in self.objects:
+            raise PreconditionFailed()
+        self.objects[kw["Key"]] = kw["Body"]
+
+    def head_object(self, **kw):
+        assert kw["ChecksumMode"] == "ENABLED"
+        body = self.objects[kw["Key"]]
+        return {"ContentLength": len(body),
+                "ChecksumSHA256": base64.b64encode(hashlib.sha256(body).digest()).decode()}
+
+
+class FakeSQS:
+    def __init__(self):
+        self.messages = []
+        self.fail = False
+
+    def send_message(self, **kw):
+        if self.fail:
+            raise RuntimeError("private queue URL and AWS body")
+        self.messages.append(json.loads(kw["MessageBody"]))
+
+
+@pytest.fixture
+def handoff_lane(monkeypatch):
+    store, s3, sqs = HandoffStore(), FakeS3(), FakeSQS()
+    monkeypatch.setenv("LEAF_IOS_STUDIO_IMPORT_BUCKET", "private-bucket")
+    monkeypatch.setenv("LEAF_IOS_STUDIO_IMPORT_QUEUE_URL", "private-queue")
+    monkeypatch.setattr(router, "_store", lambda: store)
+    monkeypatch.setattr(handoff, "_store", lambda: store)
+    monkeypatch.setattr(handoff, "_client", lambda service: s3 if service == "s3" else sqs)
+    monkeypatch.setattr(handoff, "_now", lambda: store.clock)
+    monkeypatch.setattr(handoff, "_published", lambda org, project, row: dict(PUBLISHED))
+    monkeypatch.setattr(handoff.source, "export_project_source_bundle", lambda *args: {
+        "bundle": b"bundle", "source_commit": REVISION, "source_tree": PUBLISHED["source_tree"],
+        "bundle_sha256": hashlib.sha256(b"bundle").hexdigest()})
+    monkeypatch.setattr(handoff, "bundle_metadata", lambda *args: ("e" * 64, dict(FIELDS)))
+    monkeypatch.setattr(router, "_PROVIDER_CATALOG", None)
+    return SimpleNamespace(store=store, s3=s3, sqs=sqs,
+                           read=lambda: store.get_source_handoff(ORG, PROJECT, REVISION))
+
+
+def test_handoff_receipt_v2_golden_bytes_and_digest(handoff_lane):
+    expected = (
+        b'{"build_number":"1","bundle_identifier":"private.leaf.project.pb8c20a0e21d540829ecbb76852662e52",'
+        b'"bundle_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
+        b'"marketing_version":"1.0","org_id":"8f964070-76e9-485f-b960-009a9f318872",'
+        b'"project_id":"b8c20a0e-21d5-4082-9ecb-b76852662e52",'
+        b'"repository":"leaf-studio://8f964070-76e9-485f-b960-009a9f318872/b8c20a0e-21d5-4082-9ecb-b76852662e52",'
+        b'"schema":"leaf.ios-ship-producer-receipt.v2","source_sha":"cccccccccccccccccccccccccccccccccccccccc",'
+        b'"source_tree_sha256":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",'
+        b'"studio_receipt_digest":"stored-digest","studio_source_request_id":"11111111-1111-4111-8111-111111111111",'
+        b'"studio_version":4,"tenant_id":"8f964070-76e9-485f-b960-009a9f318872"}')
+    assert handoff.receipt_bytes(ORG, ORG, PROJECT, PUBLISHED, "b" * 64, "e" * 64, FIELDS) == expected
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    receipt = next(body for key, body in handoff_lane.s3.objects.items() if key.endswith(".json"))
+    assert handoff_lane.read()["receipt_digest"] == "sha256:" + hashlib.sha256(receipt).hexdigest()
+
+
+def test_handoff_tree_digest_real_bundle(tmp_path):
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True, timeout=30,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+    git("init")
+    (tmp_path / "project.yml").write_text(
+        'settings:\n  PRODUCT_BUNDLE_IDENTIFIER: "com.example.app"\n'
+        '  MARKETING_VERSION: "1.0"\n  CURRENT_PROJECT_VERSION: "7"\n', encoding="utf-8")
+    (tmp_path / "file with space.txt").write_bytes(b"source\n")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
+        "commit", "-m", "test")
+    revision = git("rev-parse", "HEAD").decode().strip()
+    expected = hashlib.sha256(git("ls-tree", "-r", "--full-tree", "-z", revision)).hexdigest()
+    git("bundle", "create", str(tmp_path / "source.bundle"), "HEAD")
+    digest, fields = handoff.bundle_metadata((tmp_path / "source.bundle").read_bytes(), revision)
+    assert digest == expected
+    assert fields == {"bundle_identifier": "com.example.app", "marketing_version": "1.0", "build_number": "7"}
+    with (tmp_path / "project.yml").open("a", encoding="utf-8") as stream:
+        stream.write("  CURRENT_PROJECT_VERSION: 8\n")
+    git("add", "project.yml")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
+        "commit", "-m", "duplicate")
+    revision = git("rev-parse", "HEAD").decode().strip()
+    git("bundle", "create", str(tmp_path / "duplicate.bundle"), "HEAD")
+    with pytest.raises(handoff._Refused) as refused:
+        handoff.bundle_metadata((tmp_path / "duplicate.bundle").read_bytes(), revision)
+    assert refused.value.reason == "bundle_identity_mismatch"
+
+
+def test_handoff_create_only_put_checks_length_and_checksum():
+    s3 = FakeS3()
+    handoff._put_create_only(s3, "bucket", "key", b"same")
+    handoff._put_create_only(s3, "bucket", "key", b"same")
+    for wrong in (b"diff", b"different length"):
+        s3.objects["key"] = wrong
+        with pytest.raises(handoff._Refused) as refused:
+            handoff._put_create_only(s3, "bucket", "key", b"same")
+        assert refused.value.reason == "catalog_conflict"
+
+
+def test_handoff_exports_uploads_then_sends_one_pointer(handoff_lane):
+    lane = handoff_lane
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    assert lane.read()["state"] == "importing"
+    states = [row["state"] for row in lane.store.transitions]
+    assert states == ["exporting", "uploaded", "importing"]
+    prefix = f"sources/studio/{ORG}/{PROJECT}/{REVISION}/"
+    assert lane.s3.puts == [prefix + "source.bundle", prefix + "producer-receipt.json"]
+    assert lane.sqs.messages == [{"receipt_key": prefix + "producer-receipt.json",
+                                  "receipt_digest": lane.read()["receipt_digest"]}]
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    assert len(lane.sqs.messages) == 1
+
+
+def test_handoff_conflicting_object_refuses_without_send(handoff_lane):
+    lane = handoff_lane
+    key = f"sources/studio/{ORG}/{PROJECT}/{REVISION}/source.bundle"
+    lane.s3.objects[key] = b"wrong!"
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    assert lane.read()["state"] == "refused" and lane.read()["reason"] == "catalog_conflict"
+    assert lane.read()["last_error_code"] == "object_conflict" and lane.sqs.messages == []
+
+
+def test_handoff_partial_upload_retries_matching_bundle_then_receipt(handoff_lane, monkeypatch):
+    lane = handoff_lane
+    put = lane.s3.put_object
+    fail_receipt = [True]
+
+    def interrupted(**kw):
+        if kw["Key"].endswith(".json") and fail_receipt[0]:
+            fail_receipt[0] = False
+            raise RuntimeError("private AWS body")
+        return put(**kw)
+
+    monkeypatch.setattr(lane.s3, "put_object", interrupted)
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    assert lane.read()["state"] == "exporting" and lane.sqs.messages == []
+    lane.store.clock = lane.read()["next_attempt_at"]
+    handoff.advance_due(None, ORG, PROJECT)
+    assert lane.read()["state"] == "importing" and len(lane.sqs.messages) == 1
+    assert len(lane.s3.objects) == 2
+
+
+def test_handoff_stalled_before_upload_retries_export(handoff_lane):
+    lane = handoff_lane
+    lane.s3.fail = True
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    lane.store.handoffs[(ORG, PROJECT, REVISION)].update(state="stalled", attempts=8)
+    lane.s3.fail = False
+    response = _client().post(BASE + f"/sources/{REVISION}/retry-import")
+    assert response.status_code == 200 and response.json()["import"]["state"] == "importing"
+    assert lane.read()["attempts"] == 0 and len(lane.sqs.messages) == 1
+
+
+def test_handoff_lease_cas_loser_does_no_external_work(handoff_lane, monkeypatch):
+    lane = handoff_lane
+    lane.store.create_source_handoff(ORG, PROJECT, REQUEST_ID, REVISION)
+    monkeypatch.setattr(lane.store, "transition_source_handoff", lambda *args, **kw: None)
+    handoff.advance(None, ORG, PROJECT, REVISION)
+    assert lane.s3.puts == [] and lane.sqs.messages == []
+
+
+@pytest.mark.parametrize("failure, code, state", [("send", "send_failed", "uploaded"),
+                                                 ("put", "put_failed", "exporting"),
+                                                 ("export", "export_unavailable", "exporting")])
+def test_handoff_backoff_and_eight_failure_limit(handoff_lane, monkeypatch, failure, code, state):
+    lane = handoff_lane
+    if failure == "send":
+        lane.sqs.fail = True
+    elif failure == "put":
+        lane.s3.fail = True
+    else:
+        monkeypatch.setattr(handoff, "_published", lambda *args: (_ for _ in ()).throw(RuntimeError("private")))
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    row = lane.read()
+    assert row["state"] == state and row["attempts"] == 1 and row["last_error_code"] == code
+    assert timedelta(seconds=29) < row["next_attempt_at"] - lane.store.clock <= timedelta(seconds=30)
+    # Reads before the backoff expires do no external work and do not count.
+    handoff.advance_due(None, ORG, PROJECT)
+    assert lane.read()["attempts"] == 1
+    for attempts in range(2, 9):
+        lane.store.clock = lane.read()["next_attempt_at"]
+        handoff.advance_due(None, ORG, PROJECT)
+        assert lane.read()["attempts"] == attempts
+    assert lane.read()["state"] == "stalled" and lane.read()["next_attempt_at"] is None
+
+
+@pytest.mark.parametrize("outcome, reason", [("imported", None), ("refused", "tree_digest_mismatch"),
+                                            ("stalled", "transient")])
+def test_handoff_reconcile_provider_state_and_timeout(handoff_lane, outcome, reason):
+    lane = handoff_lane
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    sync = {"sources": [], "refused": []}
+    if outcome == "imported":
+        sync["sources"] = [{"source_revision": REVISION}]
+    elif outcome == "refused":
+        sync["refused"] = [{"source_revision": REVISION, "reason": reason}]
+    else:
+        handoff.reconcile(ORG, PROJECT, sync)
+        assert lane.read()["state"] == "importing"
+        lane.store.clock += timedelta(minutes=10)
+    handoff.reconcile(ORG, PROJECT, sync)
+    assert (lane.read()["state"], lane.read()["reason"]) == (outcome, reason)
+
+
+@pytest.mark.parametrize("state, reason", [("refused", "transient"), ("refused", "bundle_unavailable"),
+                                          ("stalled", "transient"), ("importing", None)])
+def test_handoff_retry_transient_and_stalled(handoff_lane, state, reason):
+    lane = handoff_lane
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    lane.store.handoffs[(ORG, PROJECT, REVISION)].update(state=state, reason=reason, attempts=8)
+    response = _client().post(BASE + f"/sources/{REVISION}/retry-import")
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "import": {"source_revision": REVISION,
+                                                       "state": "importing", "reason": None}}
+    assert lane.read()["attempts"] == 0 and len(lane.sqs.messages) == 2
+    assert len(lane.s3.puts) == 2
+
+
+def test_handoff_retry_integrity_unknown_and_foreign_org(handoff_lane):
+    lane = handoff_lane
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    lane.store.handoffs[(ORG, PROJECT, REVISION)].update(state="refused", reason="catalog_conflict")
+    response = _client().post(BASE + f"/sources/{REVISION}/retry-import")
+    assert response.status_code == 409 and _code(response) == "retry_not_allowed"
+    response = _client().post(BASE + f"/sources/{'f' * 40}/retry-import")
+    assert response.status_code == 404 and _code(response) == "import_unavailable"
+    app = FastAPI()
+    app.include_router(router.router)
+    other_org = "22222222-2222-4222-8222-222222222222"
+    app.dependency_overrides[deps.require_tenant] = lambda: SimpleNamespace(
+        tenant_id=other_org, org_id=other_org, subject="owner")
+    with TestClient(app) as client:
+        for response in (client.get(BASE + "/sources"),
+                         client.post(BASE + f"/sources/{REVISION}/retry-import")):
+            assert response.status_code == 404 and _code(response) == "project_unavailable"
+            assert REVISION not in response.text
+    assert handoff.imports(other_org, PROJECT) == []
+
+
+def test_handoff_get_reconciles_existing_provider_fetch(handoff_lane, monkeypatch):
+    lane = handoff_lane
+    handoff.start(None, ORG, PROJECT, PUBLISHED)
+    projection = _b4a_projection()
+    projection["sources"][0]["source_revision"] = REVISION
+    calls = []
+    monkeypatch.setattr(router, "_PROVIDER_CATALOG", lambda project: (calls.append(project) or projection))
+    response = _client().get(BASE + "/sources")
+    assert response.status_code == 200
+    assert response.json()["imports"] == [{"source_revision": REVISION, "state": "imported", "reason": None}]
+    assert calls == [PROJECT]
+    assert all(private not in response.text for private in ("private-bucket", "private-queue", "sources/studio/"))
+
+
+def test_handoff_list_bounds_order_and_due_work(handoff_lane, monkeypatch):
+    lane = handoff_lane
+    for number in range(25):
+        lane.store.clock += timedelta(seconds=1)
+        lane.store.create_source_handoff(ORG, PROJECT, REQUEST_ID, f"{number:040x}")
+    body = _client().get(BASE + "/sources").json()
+    assert len(body["imports"]) == 20
+    assert body["imports"][0]["source_revision"] == f"{24:040x}"
+    # Source failures were recorded only for the five due rows selected.
+    assert sum(row["attempts"] for row in lane.store.handoffs.values()) == 5
+
+
+def test_handoff_unconfigured_entry_points_do_not_write(handoff_lane, monkeypatch):
+    lane = handoff_lane
+    for name in ("LEAF_IOS_STUDIO_IMPORT_BUCKET", "LEAF_IOS_STUDIO_IMPORT_QUEUE_URL"):
+        monkeypatch.delenv(name, raising=False)
+        assert not handoff.configured()
+        handoff.start(None, ORG, PROJECT, PUBLISHED)
+        handoff.advance(None, ORG, PROJECT, REVISION)
+        handoff.advance_due(None, ORG, PROJECT)
+        handoff.reconcile(ORG, PROJECT, {})
+        handoff.retry(ORG, PROJECT, REVISION)
+        assert _client().get(BASE + "/sources").json()["imports"] == []
+        assert lane.store.handoffs == {} and lane.s3.puts == [] and lane.sqs.messages == []
+        monkeypatch.setenv(name, "configured")
+    monkeypatch.setenv("LEAF_IOS_STUDIO_IMPORT_QUEUE_URL", "  ")
+    assert not handoff.configured()
+
+
+def test_handoff_confirm_response_bytes_and_background_failure(monkeypatch):
+    from routers import native_project as native
+    from starlette.requests import Request
+
+    tenant = SimpleNamespace(tenant_id=ORG, org_id=ORG, subject="owner")
+    current = (ORG, PROJECT, REQUEST_ID)
+    monkeypatch.setattr(native.flow, "scope", lambda *args, **kw: current)
+    monkeypatch.setattr(native.flow.inspection, "authority", lambda *args: (*current, "owner"))
+    monkeypatch.setattr(native.flow, "parse_request", lambda *args: {})
+    monkeypatch.setattr(native.flow, "mutate", lambda *args: dict(PUBLISHED))
+    monkeypatch.setattr(native.flow, "read", lambda *args: dict(PUBLISHED))
+    app = FastAPI()
+    app.include_router(native.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: tenant
+    url = f"/api/projects/{PROJECT}/native/source/requests/{REQUEST_ID}/confirm"
+    monkeypatch.delenv("LEAF_IOS_STUDIO_IMPORT_BUCKET", raising=False)
+    monkeypatch.delenv("LEAF_IOS_STUDIO_IMPORT_QUEUE_URL", raising=False)
+    writes = []
+    monkeypatch.setattr(handoff, "_store", lambda: writes.append(True))
+    with TestClient(app) as client:
+        baseline = client.post(url, json={})
+    assert baseline.status_code == 200 and writes == []
+    monkeypatch.setenv("LEAF_IOS_STUDIO_IMPORT_BUCKET", "private-bucket")
+    monkeypatch.setenv("LEAF_IOS_STUDIO_IMPORT_QUEUE_URL", "private-queue")
+    called = []
+
+    def broken(*args):
+        called.append(args)
+        raise RuntimeError("private AWS body")
+
+    monkeypatch.setattr(handoff, "start", broken)
+    with TestClient(app) as client:
+        response = client.post(url, json={})
+    assert response.status_code == baseline.status_code == 200
+    assert response.content == baseline.content and len(called) == 1
+    assert called[0][1:] == (ORG, PROJECT, PUBLISHED)
+    # Inspect ASGI event order: the callback starts after the body is sent.
+    import asyncio
+    events = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}"}
+
+    async def send(message):
+        events.append(message["type"])
+
+    monkeypatch.setattr(handoff, "start", lambda *args: events.append("handoff"))
+
+    async def dispatch():
+        scope = {"type": "http", "method": "POST", "path": url,
+                 "headers": [(b"content-type", b"application/json")]}
+        request = Request(scope, receive)
+        result = await native._post(PROJECT, request, tenant, "confirm", REQUEST_ID)
+        await result(scope, receive, send)
+
+    asyncio.run(dispatch())
+    assert events == ["http.response.start", "http.response.body", "handoff"]
