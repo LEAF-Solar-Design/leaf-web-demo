@@ -966,10 +966,18 @@ def _submit_job(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any], dw
         execution = {"operation": native.OPERATION, "native_preview": native_preview}
     if lab_corpus is not None:
         execution = {'operation': corpus_adapter.OPERATION, 'lab_corpus': lab_corpus}
+    # Unbound keyed reads have no unique index; dedupe them on (tenant, NULL project, key).
+    keyed_unbound_read = bool(
+        idempotency_key and project_id is None
+        and native_preview is None and lab_corpus is None and plan is None
+        and capability_provenance is None and completion_provenance is None
+        and "drawing.read" in ((tool or {}).get("capabilities") or [])
+    )
     max_inflight = tenant_max_inflight()
     created = True
     if job_store_mode() == "postgres":
-        submit = (_submit_bound_postgres if solve_scope is not None or proposal_candidate is not None
+        submit = (_submit_bound_postgres
+                  if solve_scope is not None or proposal_candidate is not None or keyed_unbound_read
                   else _pg_store.submit)
         job_id, created = submit({
             "job_id": job_id,
@@ -989,11 +997,13 @@ def _submit_job(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any], dw
     else:
         with _lock:
             conn = _db()
-            bound_transaction = (solve_scope is not None or proposal_candidate is not None) and bool(idempotency_key)
+            bound_transaction = (((solve_scope is not None or proposal_candidate is not None)
+                                  and bool(idempotency_key)) or keyed_unbound_read)
             if bound_transaction:
                 # Null-project keys have no unique index; serialize across processes too.
                 conn.execute("BEGIN IMMEDIATE")
-            if idempotency_key and (project_id or solve_scope is not None or proposal_candidate is not None):
+            if idempotency_key and (project_id or solve_scope is not None
+                                    or proposal_candidate is not None or keyed_unbound_read):
                 existing = conn.execute(
                     "SELECT job_id, submission_fingerprint FROM jobs "
                     "WHERE tenant_id = ? AND project_id IS ? AND idempotency_key = ?",
@@ -1224,7 +1234,7 @@ def heartbeat_lease(job_id: str, worker_id: str, progress: Optional[str] = None)
 
 
 def _submit_bound_postgres(row, *, max_inflight):
-    """Serialize bound key reuse even without a project-scoped unique index.
+    """Serialize bound or unbound-read key reuse even without a project-scoped unique index.
 
     Use the store's tenant admission lock and existing execution JSON column.
     Ordinary submissions retain their original store path.

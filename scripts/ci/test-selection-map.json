@@ -524,6 +524,7 @@
     "server-publication-requests",
     "server-question-required",
     "server-quota-shape",
+    "server-rc-c02-unbound-read-idem",
     "server-receipts-endpoint",
     "server-reconcile-authority-incremental",
     "server-reconcile-authority-source-schema",
