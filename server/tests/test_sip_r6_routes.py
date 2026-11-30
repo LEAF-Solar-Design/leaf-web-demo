@@ -1,5 +1,6 @@
 """Authenticated Solar output HTTP contracts and neighboring response preservation."""
 from copy import deepcopy
+from dataclasses import replace
 from hashlib import sha256
 from itertools import combinations
 import json
@@ -535,6 +536,108 @@ def test_sip_r6_download_and_etag(http):
             "SIP_R1_PROJECT_FORBIDDEN", 403)
 
 
+@pytest.mark.parametrize("damage", ["missing", "truncated", "wrong_source", "valid_unequal", "exact_winner", "unequal_winner"])
+def test_sip_r6_historical_reexport_repairs_metadata(http, monkeypatch, tmp_path, damage):
+    s = http.s
+    files.string_source(s)
+    backend = standalone.store.FilesystemBackend(str(tmp_path))
+    monkeypatch.setattr(artifacts, "_backend", lambda org: backend)
+    source = s.head
+    request = body("solar-string-data", {})
+    historical_path = read_path(http, source)
+
+    first = http.client.post(historical_path, json=request)
+    assert first.status_code == 200, first.text
+    initial = first.json()["result"]
+    artifact = initial["output"]["artifact"]
+    path = file_path(http, artifact["artifact_id"])
+    refusal(http.client.post(historical_path, json={**request, "repair_damaged_metadata": True}),
+            "SIP_R6_INVALID_REQUEST", 400)
+    context = s.ctx
+    _, _, s.ctx = reads.tools_cases.commit(s, "solar-settings", {
+        "expected_rev": context.graph["rev"], "project_changes": {"name": "Edited roof"},
+    }, context)
+    head = s.head
+    writes = list(s.writes)
+    peer_response = http.client.post(read_path(http), json=request)
+    assert peer_response.status_code == 200, peer_response.text
+    peer = peer_response.json()["result"]["output"]["artifact"]
+    assert peer["artifact_id"] != artifact["artifact_id"]
+    assert peer["content_sha256"] == artifact["content_sha256"]
+    key = artifacts._key(artifact, artifact["artifact_id"])
+    peer_key = artifacts._key(peer, peer["artifact_id"])
+    blob = artifacts._key(artifact, artifact["content_sha256"], blob=True)
+    metadata, peer_metadata, shared_bytes = (backend.get(item) for item in (key, peer_key, blob))
+
+    unequal = canonical_bytes({**json.loads(metadata), "filename": "OtherStringData.json"})
+    if damage == "missing":
+        backend.delete(key)
+        refusal(http.client.get(path), "ARTIFACT_NOT_FOUND", 404)
+    else:
+        values = {"wrong_source": canonical_bytes({**json.loads(metadata), "source_version_id": str(head)}),
+                  "valid_unequal": unequal}
+        damaged = values.get(damage, metadata[:-1])
+        backend.put(key, damaged)
+        refusal(http.client.post(historical_path, json=request), "ARTIFACT_CONFLICT", 409)
+        assert backend.get(key) == damaged
+
+    if damage in {"exact_winner", "unequal_winner"}:
+        concurrent = standalone.store.FilesystemBackend(str(tmp_path))
+        replace_metadata = backend.replace_immutable_if_matches
+
+        def replace_after_winner(key, expected, payload):
+            winner = metadata if damage == "exact_winner" else unequal
+            assert concurrent.replace_immutable_if_matches(key, expected, winner)
+            return replace_metadata(key, expected, payload)
+
+        monkeypatch.setattr(backend, "replace_immutable_if_matches", replace_after_winner)
+
+    peer_path = file_path(http, peer["artifact_id"])
+    assert http.client.get(peer_path).content == shared_bytes
+    repaired = http.client.post(historical_path, json={**request, "repair_damaged_metadata": True})
+    if damage in {"valid_unequal", "unequal_winner"}:
+        refusal(repaired, "ARTIFACT_CONFLICT", 409)
+        assert backend.get(key) == unequal
+    else:
+        assert repaired.status_code == 200, repaired.text
+        result = repaired.json()["result"]
+        assert result == {**initial, "is_head": False, "head_version_id": str(head)}
+        assert backend.get(key) == metadata
+        download = http.client.get(path)
+        assert download.status_code == 200 and download.content == shared_bytes
+    assert backend.get(peer_key) == peer_metadata and backend.get(blob) == shared_bytes
+    assert http.client.get(peer_path).content == shared_bytes
+    assert s.head == head and s.writes == writes
+
+
+@pytest.mark.parametrize("change", ["head", "intake"])
+def test_sip_r6_historical_reexport_rechecks_source(http, monkeypatch, change):
+    s = http.s
+    files.string_source(s)
+    source = s.head
+    s.head = next(version.version_id for version in s.versions.values() if version.version_id != source)
+    original = project.resolve_context
+
+    calls = []
+
+    def change_after_read(*args, **kwargs):
+        context = original(*args, **kwargs)
+        calls.append(context)
+        if change == "head":
+            s.head = source
+        elif len(calls) == 2:
+            return replace(context, intake_sha256="0" * 64)
+        return context
+
+    monkeypatch.setattr(project, "resolve_context", change_after_read)
+    before = dict(s.blobs)
+    request = body("solar-string-data", {}, repair_damaged_metadata=True)
+    status, reason = ((400, "SIP_R6_INVALID_REQUEST") if change == "head"
+                      else (500, "SIP_R1_INTAKE_DIGEST_MISMATCH"))
+    refusal(http.client.post(read_path(http, source), json=request), reason, status)
+    assert len(calls) == 2 and s.blobs == before
+
+
 def test_sip_r6_download_refusals(http, monkeypatch):
     assert routes._OUTPUT_FAILURES["IMPORT_STORE_UNAVAILABLE"] == (503, "Project source storage is unavailable.")
     assert routes._OUTPUT_FAILURES["ARTIFACT_STORE_UNAVAILABLE"] == (503, "Project artifact storage is unavailable.")
@@ -787,7 +890,8 @@ def test_sip_r6_route_refuses_before_service(http, monkeypatch):
     sentence = "Project Solar read request is invalid."
     for change in ({"params": []}, {"params": None}, {"params": "value"}, {"tool": ""}, {"tool": 1},
                    {"catalog_digest": ""}, {"catalog_digest": 1}, {"current": 1},
-                   {"current": "true"}):
+                   {"current": "true"}, {"repair_damaged_metadata": 1}, {"repair_damaged_metadata": "true"},
+                   {"repair_damaged_metadata": None}, {"repair_damaged_metadata": True, "current": True}):
         refusal(http.client.post(read_path(http), json={**body(), **change}),
                 "SIP_R6_INVALID_REQUEST", 400, sentence)
     assert calls == []
@@ -796,7 +900,8 @@ def test_sip_r6_route_refuses_before_service(http, monkeypatch):
     args, kwargs = calls[0]
     assert args[1:] == (UUID(str(http.s.project)), UUID(str(http.s.drawing)), UUID(str(http.s.head)),
                         reads.CALC, reads.NEC[reads.CALC])
-    assert kwargs == {"catalog_digest": body()["catalog_digest"], "current": False}
+    assert kwargs == {"catalog_digest": body()["catalog_digest"], "current": False,
+                      "repair_damaged_metadata": False}
 
 
 # R6 follow-up rows (#345): the three coverage gaps R6's last read named, plus the full-header

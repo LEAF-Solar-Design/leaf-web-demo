@@ -533,11 +533,14 @@ async def _solar_read_body(request: Request):
             raw.extend(chunk)
         body = json.loads(bytes(raw).decode("utf-8"), object_pairs_hook=service._object_pairs,
                           parse_constant=service._nonfinite, parse_float=service._json_float)
-        if (type(body) is not dict or set(body) - {"tool", "params", "catalog_digest", "current"}
+        if (type(body) is not dict
+                or set(body) - {"tool", "params", "catalog_digest", "current", "repair_damaged_metadata"}
                 or type(body.get("tool")) is not str or not body["tool"]
                 or type(body.get("catalog_digest")) is not str or not body["catalog_digest"]
                 or type(body.get("params", {})) is not dict
-                or type(body.get("current", False)) is not bool):
+                or type(body.get("current", False)) is not bool
+                or type(body.get("repair_damaged_metadata", False)) is not bool
+                or (body.get("current", False) and body.get("repair_damaged_metadata", False))):
             raise ValueError()
         return body
     except (ValueError, TypeError, UnicodeError, RecursionError):
@@ -557,7 +560,8 @@ def solar_read_route(project_id: str, drawing_id: str, input_version_id: str,
         proj, drawing, version = _output_scope(tenant, project_id, drawing_id,
             x_org_id, x_project_id, input_version_id)
         return output_reads.run_project_read(tenant, proj, drawing, version, body["tool"],
-            body.get("params", {}), catalog_digest=body["catalog_digest"], current=body.get("current", False))
+            body.get("params", {}), catalog_digest=body["catalog_digest"], current=body.get("current", False),
+            repair_damaged_metadata=body.get("repair_damaged_metadata", False))
     return _output_dispatch(operation)
 
 

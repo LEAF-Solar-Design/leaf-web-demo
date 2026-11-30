@@ -250,6 +250,81 @@ def test_sip_r6_artifact_integrity(lane):
     assert download(lane, prepared.meta["artifact_id"])[1] == prepared.content
 
 
+@pytest.mark.parametrize("case", ["missing", "truncated", "wrong_source", "valid_unequal",
+                                  "missing_blob", "exact_winner", "unequal_winner"])
+def test_sip_r6_historical_artifact_metadata_repair(lane, monkeypatch, tmp_path, case):
+    string_source(lane)
+    backend = standalone.store.FilesystemBackend(str(tmp_path))
+    monkeypatch.setattr(artifacts, "_backend", lambda org: backend)
+    version = lane.head
+    context = lane.ctx
+    first = reads.output(lane, "solar-string-data", {}, version=version)["artifact"]
+    _, _, lane.ctx = reads.tools_cases.commit(lane, "solar-settings", {
+        "expected_rev": context.graph["rev"], "project_changes": {"name": "Edited roof"},
+    }, context)
+    head = lane.head
+    peer = reads.output(lane, "solar-string-data", {}, version=head)["artifact"]
+    assert first["artifact_id"] != peer["artifact_id"]
+    assert first["content_sha256"] == peer["content_sha256"]
+
+    key = artifacts._key(first, first["artifact_id"])
+    peer_key = artifacts._key(peer, peer["artifact_id"])
+    blob = artifacts._key(first, first["content_sha256"], blob=True)
+    original = backend.get(key)
+    peer_metadata = backend.get(peer_key)
+    content = backend.get(blob)
+    meta = json.loads(original)
+    binding = {name: meta[name] for name in artifacts._BINDING_KEYS}
+    binding["schema"] = artifacts.BINDING_SCHEMA
+    repair = artifacts.ProjectArtifactSink(backend, binding)
+    output = reads.local._load_builtin("solar-string-data").run(deepcopy(context.graph), {})
+    prepared = repair.prepare(output)
+    assert prepared.meta_bytes == original and prepared.content == content
+    repair.finish(prepared)
+    unequal = canonical_bytes({**meta, "filename": "OtherStringData.json"})
+
+    if case == "missing":
+        backend.delete(key)
+    else:
+        observed = {
+            "wrong_source": canonical_bytes({**meta, "source_version_id": str(head)}),
+            "valid_unequal": unequal,
+        }.get(case, original[:-1])
+        backend.put(key, observed)
+        reads.refused("ARTIFACT_CONFLICT", repair.commit)
+        assert backend.get(key) == observed
+    assert download(lane, peer["artifact_id"])[1] == content
+    if case == "missing_blob":
+        backend.delete(blob)
+    if case in {"exact_winner", "unequal_winner"}:
+        concurrent = standalone.store.FilesystemBackend(str(tmp_path))
+        replace = backend.replace_immutable_if_matches
+
+        def replace_after_winner(key, expected, payload):
+            winner = original if case == "exact_winner" else unequal
+            assert concurrent.replace_immutable_if_matches(key, expected, winner)
+            return replace(key, expected, payload)
+
+        monkeypatch.setattr(backend, "replace_immutable_if_matches", replace_after_winner)
+
+    commit = lambda: repair.commit(repair_damaged_metadata=True)
+    if case in {"valid_unequal", "unequal_winner", "missing_blob"}:
+        reads.refused("ARTIFACT_CONFLICT", commit)
+        assert backend.get(key) == (observed if case == "missing_blob" else unequal)
+    else:
+        assert commit() == first
+        assert commit() == first
+        assert backend.get(key) == original
+        assert download(lane, first["artifact_id"])[1] == content
+    assert backend.get(peer_key) == peer_metadata
+    if case == "missing_blob":
+        assert not backend.exists(blob)
+    else:
+        assert backend.get(blob) == content
+        assert download(lane, peer["artifact_id"])[1] == content
+    assert lane.head == head
+
+
 def test_sip_r6_artifact_historical_and_current(lane, monkeypatch):
     prepared = save(lane)
     assert download(lane, prepared.meta["artifact_id"], current=True)[1] == prepared.content
