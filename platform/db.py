@@ -488,6 +488,11 @@ _REQUIRED_COLUMNS = {
         "source_revision", "source_sha256", "bundle_identifier",
         "marketing_version", "build_number", "producer_receipt_digest", "imported_at",
     },
+    "ios_ship_source_handoffs": {
+        "org_id", "project_id", "source_request_id", "source_revision",
+        "bundle_sha256", "receipt_digest", "state", "reason", "attempts",
+        "last_error_code", "next_attempt_at", "created_at", "updated_at",
+    },
 }
 
 # Each selector adds the tables its PostgreSQL implementation reads or writes.
