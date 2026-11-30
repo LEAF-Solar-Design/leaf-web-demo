@@ -2071,6 +2071,8 @@ export async function startReal(port = 8130): Promise<Server> {
   const upstreamSink = upstreamSinkFromEnv();
 
   const basePorts = {
+    // R2-G: trust only the bundled runner's provider auth refusals for grant routing.
+    trustRunnerAuthRefusals: true,
     agentRunner: new AuthorStandardServicesRunner(
       new AgentSdkRunner({
         ...(standardServicesResolver ? { standardServicesResolver } : {}),

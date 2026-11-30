@@ -325,6 +325,9 @@ function buildPorts(standardServicesResolver: StandardServicesResolver | undefin
     tenantRepo,
     ...(labDocuments ? { labDocuments } : {}),
     broker,
+    // R2-G: the bundled AgentSdkRunner's provider auth refusals mark the grant account
+    // refused (operator 2026-11-30). Every other runner category stays untrusted.
+    trustRunnerAuthRefusals: authorRunnerMode() !== "fake",
     agentRunner: authorRunnerMode() === "fake"
       ? new FakeAgentRunner()
       : new AuthorStandardServicesRunner(

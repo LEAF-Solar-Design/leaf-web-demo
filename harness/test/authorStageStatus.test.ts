@@ -4,7 +4,8 @@ import { ConverseLoop } from "../src/agent/converseLoop.js";
 import { SPINE_SYSTEM_PROMPT } from "../src/agent/spineSystemPrompt.js";
 import { AuthorStageStatusInput, SPINE_TOOL_NAMES } from "../src/ports/index.js";
 import type { AppRunClient, ConverseRunInput } from "../src/ports/index.js";
-import { HttpAppRunClient } from "../src/ports/impl/appRunClient.js";
+import { HttpAppRunClient, projectAuthorStageStatus } from "../src/ports/impl/appRunClient.js";
+import { AUTHOR_STAGE_MODEL_GUIDANCE } from "../src/agent/converseLoop.js";
 import { ConverseSdkRunner, SPINE_MCP_TOOL_NAMES } from "../src/ports/impl/converseSdkRunner.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
@@ -116,6 +117,7 @@ describe("author_stage_status joined read capability", () => {
     expect(projected).toEqual({
       contract: raw.contract, change_set_id: ID, status, change_kind: "revise",
       target_tool_name: "panel-gap-checker", attempt: raw.attempt, phase: raw.phase, updated_at: raw.updated_at,
+      in_flight: status === "queued" || status === "running",
       ...(status === "failed" ? { error: { reason_code: "author_job_failed", retryable: false, message: "Author worker unavailable." } } : {}),
     });
     expect(JSON.stringify(result.events)).not.toMatch(/generated-source|receipt-secret|nested-secret|dispatch-private-secret/);
@@ -274,5 +276,42 @@ describe("author_stage_status joined read capability", () => {
     expect(publication).toBeGreaterThanOrEqual(0);
     expect(entitlement).toBeGreaterThan(publication);
     expect(stageStatus).toBeGreaterThan(entitlement);
+  });
+});
+
+// R2-I: a build whose publish lost (branch_version_conflict) is SUPERSEDED. It must read as
+// finished so the assistant re-proposes instead of saying the build is already running.
+describe("author stage in_flight (R2-I)", () => {
+  const staged = (publication?: Record<string, unknown>) => ({
+    ...producer("staged"), ...(publication ? { publication } : {}),
+  });
+
+  it.each([
+    ["queued", producer("queued"), true],
+    ["running", producer("running"), true],
+    ["failed", producer("failed"), false],
+    ["staged, unpublished", staged(), false],
+    ["publishing", staged({ state: "publishing" }), true],
+    ["superseded", staged({ state: "superseded", reason_code: "branch_branch_version_conflict" }), false],
+    ["rolled back", staged({ state: "rolled_back" }), false],
+    ["published", staged({ state: "published", published_at: "2026-11-30T06:10:00Z", package_digest: "f".repeat(64) }), false],
+  ] as const)("%s -> in_flight %s", (_label, value, expected) => {
+    const projected = projectAuthorStageStatus(ID, value);
+    expect(projected.in_flight).toBe(expected);
+  });
+
+  it("keeps only the publication state and reason, never digests or timestamps", () => {
+    const projected = projectAuthorStageStatus(ID, staged({
+      state: "superseded", reason_code: "branch_branch_version_conflict",
+      published_at: "2026-11-30T06:10:00Z", package_digest: "f".repeat(64),
+    }));
+    expect(projected.publication).toEqual({ state: "superseded", reason_code: "branch_branch_version_conflict" });
+    expect(projected).not.toHaveProperty("receipt");
+  });
+
+  it("tells the model a stale build snapshot never blocks a new propose", () => {
+    expect(SPINE_SYSTEM_PROMPT).toContain("unless author_stage_status reports in_flight true");
+    expect(SPINE_SYSTEM_PROMPT).toMatch(/superseded, rolled_back or published, is finished/);
+    expect(AUTHOR_STAGE_MODEL_GUIDANCE).toContain("never means the build is still running on a later turn");
   });
 });

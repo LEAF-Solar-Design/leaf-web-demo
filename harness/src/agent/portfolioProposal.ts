@@ -27,6 +27,8 @@ type FailureStage = "lease_support" | "acquisition" | "grant" | "sdk_import" | "
 type SdkFailureCode = "rate_limit" | "authentication_failed" | "oauth_org_not_allowed" | "billing_error" | "assistant_error" |
   "output_token_limit" | "turn_limit" | "result_failed" | "result_shape_invalid" | "missing_result" | "event_after_result" |
   "sdk_exception_before_event" | "sdk_exception_after_event";
+/** Mirrors TERMINAL_AUTH_ERROR_CODES in the grant store: these mark the account refused. */
+const TERMINAL_AUTH_CODES: ReadonlySet<SdkFailureCode> = new Set(["oauth_org_not_allowed", "authentication_failed"]);
 type FailureCode = "lease_methods_missing" | "acquisition_rejected" | "grant_unusable" | "sdk_import_failed" | "sdk_query_failed" | "invalid_output" | "settlement_failed" | "timeout" | "aborted" | SdkFailureCode;
 export interface PortfolioProposalFailure {
   event: "portfolio_proposal_failure";
@@ -175,6 +177,10 @@ export class PortfolioProposalService {
         await oauth.settleGrant!(request.tenant_id, selected.lease_id, {
           usage: usage.cost_tokens === undefined ? {} : { cost_tokens: usage.cost_tokens },
           stop_reason: cancellation?.code === "timeout" ? "timeout" : cancellation ? "error" : reason,
+          // R2-G: a terminal provider refusal must reach the grant store, or the refused
+          // account (near-zero usage) keeps sorting first and is chosen again.
+          ...(!cancellation && sdkFailure && TERMINAL_AUTH_CODES.has(sdkFailure.code)
+            ? { error_code: sdkFailure.code } : {}),
         });
       } catch { return fail("settlement_failure"); }
     };

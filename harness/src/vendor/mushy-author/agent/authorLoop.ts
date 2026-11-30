@@ -50,11 +50,13 @@ import { scrubSecrets } from "../ports/impl/envScrub.js";
 import { redactCredentialShaped, redactSecrets, stripSecrets } from "../redact.js";
 import { upstreamDedupeKey } from "../ports/impl/httpUpstreamSink.js";
 import {
+  carriedFailureCategory,
   failureCategory,
   heldSecretsAreVerifiable,
   intrinsics,
   invocationTaintReason,
   markUntrustedOrigin,
+  safeErrorMessage,
   snapshotUntrusted,
   stringValues,
   stripPrototypes,
@@ -230,9 +232,27 @@ function statusFailureCategory(status: number): FailureCategory {
   return "unknown";
 }
 
+/** The provider refusals that make a grant account ineligible (oauthGrantProvider TERMINAL_AUTH_ERROR_CODES). */
+const RUNNER_AUTH_REFUSAL = /^Agent SDK auth failure: (oauth_org_not_allowed|authentication_failed)$/;
+
+/**
+ * R2-G (operator 2026-11-30: "yes, trust the runner's refusal error"). Read a runner
+ * throw's provider auth refusal BEFORE the loop marks it untrusted. Only the exact
+ * refusal message plus the runner's own auth_failure brand qualify, read without
+ * running thrower code; every other category stays untrusted. The only effect is
+ * grant routing: the tenant's own refused account stops being selected.
+ */
+export function runnerAuthRefusalCode(failure: unknown): "oauth_org_not_allowed" | "authentication_failed" | undefined {
+  if (carriedFailureCategory(failure) !== "auth_failure") return undefined;
+  const match = RUNNER_AUTH_REFUSAL.exec(safeErrorMessage(failure));
+  return match ? match[1] as "oauth_org_not_allowed" | "authentication_failed" : undefined;
+}
+
 export function authorGrantSettlement(
   run: Pick<AgentRunResult, "telemetry"> | undefined,
   failure: unknown,
+  /** A refusal read by runnerAuthRefusalCode before the untrusted mark (trustRunnerAuthRefusals). */
+  trustedAuthRefusal?: "oauth_org_not_allowed" | "authentication_failed",
 ): GrantSettlement {
   const inputTokens = Math.max(0, Math.trunc(run?.telemetry?.input_tokens ?? 0));
   const outputTokens = Math.max(0, Math.trunc(run?.telemetry?.output_tokens ?? 0));
@@ -255,6 +275,9 @@ export function authorGrantSettlement(
   const authFailure = /^Agent SDK auth failure: (oauth_org_not_allowed|authentication_failed)$/.exec(message);
   if (authFailure && failureCategory(failure) === "auth_failure") {
     return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "error", error_code: authFailure[1]! };
+  }
+  if (trustedAuthRefusal === "oauth_org_not_allowed" || trustedAuthRefusal === "authentication_failed") {
+    return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "error", error_code: trustedAuthRefusal };
   }
   return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "error" };
 }
@@ -1188,6 +1211,7 @@ export class AuthorLoop {
     }
     let run: AgentRunResult | undefined;
     let failure: unknown;
+    let trustedAuthRefusal: ReturnType<typeof runnerAuthRefusalCode>;
     try {
       const { toolset, verifyRevision } =
         this.toolsetFor(repoDir, tenantId, targetToolName, toolName);
@@ -1218,6 +1242,9 @@ export class AuthorLoop {
         // auth, quota and rate-limit categories -- the exact signals this
         // contract exists to carry -- which is the same mistake as round 12,
         // where a safety tightening quietly downgraded real signal.
+        // R2-G: the auth-refusal reading alone is taken before the mark, and only when
+        // the composition declared the bundled runner's refusals trusted.
+        if (this.ports.trustRunnerAuthRefusals === true) trustedAuthRefusal = runnerAuthRefusalCode(error);
         if (!this.ports.trustRunnerFailureCategories) markUntrustedOrigin(error);
         throw error;
       }
@@ -1274,7 +1301,7 @@ export class AuthorLoop {
           await this.ports.oauth.settleGrant(
             tenantId,
             lease.lease_id,
-            authorGrantSettlement(run, failure),
+            authorGrantSettlement(run, failure, trustedAuthRefusal),
           );
         } catch {
           // Routing telemetry must never replace the author result or root error.
