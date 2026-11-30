@@ -200,10 +200,12 @@ def _trusted_fence(value, *, optional=False):
 
 
 def acquire_checkout(org_id, project_id, drawing_id, *, actor_binding_id, holder,
-                     ttl_s, expected_fence, conn):
+                     ttl_s, expected_fence, conn, takeover=False):
     _ids(org_id, project_id, drawing_id, actor_binding_id)
     holder, ttl_s = validate_checkout_params(holder, ttl_s)
     _trusted_fence(expected_fence, optional=True)
+    if type(takeover) is not bool:
+        refuse("CHECKOUT_PARAMS_INVALID")
     with conn.cursor() as cur:
         _scope(cur, org_id, project_id, drawing_id, actor_binding_id=actor_binding_id)
         args = {"org_id": org_id, "project_id": project_id, "drawing_id": drawing_id}
@@ -225,7 +227,12 @@ def acquire_checkout(org_id, project_id, drawing_id, *, actor_binding_id, holder
         if expected_fence is not None and (lease is None or lease.fence != expected_fence):
             refuse("CHECKOUT_STALE")
         if lease is not None and lease.expires_at > prior.observed_at:
-            if expected_fence is None or lease.holder_binding_id != actor_binding_id:
+            # Another user's live lease is never taken over. The same user may take
+            # back a lease whose capability was lost (closed tab) only by explicit
+            # takeover; the new fence invalidates the lost capability.
+            if lease.holder_binding_id != actor_binding_id:
+                refuse("CHECKOUT_CONFLICT", checkout=lease)
+            if expected_fence is None and not takeover:
                 refuse("CHECKOUT_CONFLICT", checkout=lease)
         if prior.last_fence == 9223372036854775807:
             refuse("FENCE_EXHAUSTED")

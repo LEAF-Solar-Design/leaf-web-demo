@@ -90,12 +90,16 @@ class Memory:
         return self.original_store.validate_checkout_params(holder, ttl_s)
 
     def acquire_checkout(self, org_id, project_id, drawing_id, *, actor_binding_id,
-                         holder, ttl_s, expected_fence, conn):
+                         holder, ttl_s, expected_fence, conn, takeover=False):
+        if type(takeover) is not bool:
+            service.refuse("CHECKOUT_PARAMS_INVALID")
         prior = self.checkout
         if expected_fence is not None and (prior is None or prior.fence != expected_fence):
             service.refuse("CHECKOUT_STALE")
         if prior and prior.expires_at > self.now:
-            if expected_fence is None or actor_binding_id != prior.holder_binding_id:
+            if actor_binding_id != prior.holder_binding_id:
+                service.refuse("CHECKOUT_CONFLICT", checkout=prior)
+            if expected_fence is None and not takeover:
                 service.refuse("CHECKOUT_CONFLICT", checkout=prior)
         self.last_fence += 1
         self.checkout = service.CheckoutLease(org_id, project_id, drawing_id, holder,
@@ -456,6 +460,76 @@ def test_sip_r1_admission_nonascii_proof(memory):
     assert_reason("CHECKOUT_DENIED", lambda: service.verify_at_admission(
         memory.tenant, P1, D1, V2, checkout_capability="lco1." + "a" * 63 + "\u00e9"))
     assert (memory.checkout, memory.last_fence, memory.mutations) == before
+
+
+@pytest.fixture
+def checkout_http(memory):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import envelopes
+    from routers import project_drawings as routes
+    app = FastAPI()
+    envelopes.install_error_handlers(app)
+    app.include_router(routes.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: memory.tenant
+    with TestClient(app) as client:
+        yield client
+
+
+CHECKOUT_PATH = f"/api/projects/{P1}/drawings/{D1}/checkout"
+
+
+def _take(client, body=None, capability=None):
+    headers = {} if capability is None else {"X-Checkout-Capability": capability}
+    return client.post(CHECKOUT_PATH, json=body, headers=headers)
+
+
+def test_sip_r1_same_user_takeover_replaces_lost_capability(memory, checkout_http):
+    first = _take(checkout_http)
+    assert first.status_code == 200
+    old_token, old_fence = first.json()["checkout_capability"], int(first.json()["checkout"]["fence"])
+    taken = _take(checkout_http, {"takeover": True})
+    assert taken.status_code == 200, taken.text
+    new_fence = int(taken.json()["checkout"]["fence"])
+    assert new_fence > old_fence
+    assert taken.json()["checkout_capability"] != old_token
+    assert memory.checkout.holder_binding_id == A and memory.checkout.fence == new_fence
+    assert_reason("CHECKOUT_DENIED", lambda: service.verify_at_admission(
+        memory.tenant, P1, D1, V2, checkout_capability=old_token))
+    assert service.verify_at_admission(memory.tenant, P1, D1, V2,
+        checkout_capability=taken.json()["checkout_capability"]).checkout.fence == new_fence
+
+
+def test_sip_r1_same_user_without_takeover_still_conflicts(memory, checkout_http):
+    assert _take(checkout_http).status_code == 200
+    before = memory.checkout, memory.last_fence
+    refused = _take(checkout_http, {"ttl_s": 3600})
+    assert refused.status_code == 409
+    assert refused.json()["error"]["reason_code"] == "SIP_R1_CHECKOUT_CONFLICT"
+    assert (memory.checkout, memory.last_fence) == before
+
+
+def test_sip_r1_other_user_takeover_conflicts(memory, checkout_http):
+    assert _take(checkout_http).status_code == 200
+    before = memory.checkout, memory.last_fence
+    memory.binding = SimpleNamespace(platform_tenant_id=O1, binding_id=B)
+    refused = _take(checkout_http, {"takeover": True})
+    assert refused.status_code == 409
+    assert refused.json()["error"]["reason_code"] == "SIP_R1_CHECKOUT_CONFLICT"
+    assert (memory.checkout, memory.last_fence) == before
+    assert memory.checkout.holder_binding_id == A
+
+
+def test_sip_r1_takeover_must_be_boolean(memory, checkout_http):
+    for value in ("yes", 1, None):
+        response = _take(checkout_http, {"takeover": value})
+        assert response.status_code == 422, value
+    assert memory.checkout is None and memory.mutations == []
+    assert_reason("CHECKOUT_PARAMS_INVALID", lambda: service.acquire_project_checkout(
+        memory.tenant, P1, D1, takeover="yes"))
+    assert_reason("CHECKOUT_PARAMS_INVALID", lambda: memory.original_store.acquire_checkout(
+        O1, P1, D1, actor_binding_id=A, holder="Editor", ttl_s=60, expected_fence=None,
+        conn=None, takeover="yes"))
 
 
 def test_sip_r1_admission_wrong_ascii_proof(memory):

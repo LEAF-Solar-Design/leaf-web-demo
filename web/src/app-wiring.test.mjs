@@ -1405,12 +1405,19 @@ describe('project checkout toolbar row', () => {
     assert.equal(prop(root, 'role').value, 'group')
     assert.equal(prop(root, 'aria-label').value, 'Project checkout')
     assert.equal(prop(root, 'className').value, 'checkout-controls project-checkout')
-    const [status, ...buttons] = root.arguments.slice(2)
+    const [status, ...children] = root.arguments.slice(2)
+    // The Take over button renders only for a live lease this tab cannot prove.
+    const buttons = children.map((child) => {
+      if (child.type !== 'LogicalExpression') return child
+      assert.equal(child.operator, '&&')
+      assert.equal(r13Text(child.left), 'checkout.canTakeOver')
+      return child.right
+    })
     assert.equal(status.arguments[0].value, 'p')
     assert.equal(prop(status, 'role').value, 'status')
     assert.equal(r13Text(prop(status, 'title')), r13Text(status.arguments[2]))
     assert.equal(r13Text(prop(status, 'title')), 'projectSolarAppReason(checkout.reason)')
-    assert.deepEqual(buttons.map((button) => button.arguments[2].value), ['Take', 'Release', 'Retry'])
+    assert.deepEqual(buttons.map((button) => button.arguments[2].value), ['Take', 'Take over', 'Release', 'Retry'])
     for (const button of buttons) {
       assert.equal(button.arguments[0].value, 'button')
       assert.equal(prop(button, 'className').value, 'btn ghost')

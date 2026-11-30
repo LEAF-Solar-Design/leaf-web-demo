@@ -327,7 +327,9 @@ def checkout_status(tenant, project_id, drawing_id):
 
 
 def acquire_project_checkout(tenant, project_id, drawing_id, *, holder=None,
-                             ttl_s=3600, checkout_capability_token=None):
+                             ttl_s=3600, checkout_capability_token=None, takeover=False):
+    if type(takeover) is not bool:
+        refuse("CHECKOUT_PARAMS_INVALID")
     org_id, actor = _access(tenant, project_id, write=True)
     scope = checkout_scope(project_id, drawing_id)
     selected_holder = "Project editor" if holder is None else holder
@@ -342,7 +344,8 @@ def acquire_project_checkout(tenant, project_id, drawing_id, *, holder=None,
         expected = _expected_capability(tenant, scope, prior, checkout_capability_token, acquiring=True)
         granted = graph_store().acquire_checkout(
             org_id, project_id, drawing_id, actor_binding_id=actor, holder=selected_holder,
-            ttl_s=ttl_s, expected_fence=expected, conn=conn)
+            ttl_s=ttl_s, expected_fence=expected, conn=conn,
+            **({"takeover": True} if takeover else {}))
         try:
             token = checkout_capability.mint(tenant, scope, granted.fence)
         except Exception:

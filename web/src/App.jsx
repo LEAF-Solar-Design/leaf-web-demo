@@ -378,6 +378,16 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
         return actions.take()
       },
     }, 'Take'),
+    // A live lease this tab cannot prove, e.g. one left by a closed tab. The server
+    // grants the takeover only to the same signed-in user.
+    checkout.canTakeOver && React.createElement('button', {
+      type: 'button',
+      className: 'btn ghost',
+      onClick: () => {
+        if (!isCurrent() || !checkout.canTakeOver) return
+        return actions.take({ takeover: true })
+      },
+    }, 'Take over'),
     React.createElement('button', {
       type: 'button',
       className: 'btn ghost',

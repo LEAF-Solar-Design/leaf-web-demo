@@ -364,10 +364,13 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
     let body
     try {
       if (kind === 'take') {
-        const { holder, ttlS = 3600 } = options
+        const { holder, ttlS = 3600, takeover } = options
         assert(typeof ttlS === 'number' && Number.isFinite(ttlS) && ttlS > 0 && ttlS <= 86400)
         assert(holder === undefined || (typeof holder === 'string' && Array.from(holder).length >= 1 && Array.from(holder).length <= 200 && !CONTAINS_CAPABILITY.test(holder)))
-        body = JSON.stringify({ ...(holder !== undefined ? { holder } : {}), ttl_s: ttlS })
+        // An explicit same-user takeover of a lease whose capability was lost (closed tab).
+        assert(takeover === undefined || takeover === true)
+        body = JSON.stringify({ ...(holder !== undefined ? { holder } : {}), ttl_s: ttlS,
+          ...(takeover === true ? { takeover: true } : {}) })
       }
     } catch { return local('SIP_R7_REQUEST_INVALID') }
     revokeDelegations()
