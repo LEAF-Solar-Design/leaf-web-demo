@@ -341,7 +341,7 @@ export class SpineTurnAdapter implements ConverseRunner {
     }
     const contextPacket: Record<string, unknown> = {
       ...basePacket,
-      drawing_id: drawingId,
+      drawing_id: !projectState && basePacket.project_drawing === "none" ? null : drawingId,
       ...(projectState ? { project_execution_context: projectState.binding } : {}),
       ...priorMessages,
     };

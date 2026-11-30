@@ -289,7 +289,8 @@ def read_turn_project_materials(tenant: Any, session_id: str, turn_id: str,
 
     scope = authority()
     _ensure_platform_package()
-    from leaf_platform import project_materials, project_web_page, project_page_proposal
+    from leaf_platform import (project_materials, project_web_page, project_page_proposal,
+                               project_reference_materials)
 
     page = project_web_page.read(*scope)
     if page is not None:
@@ -314,6 +315,18 @@ def read_turn_project_materials(tenant: Any, session_id: str, turn_id: str,
               "materials": {"observed_count": len(rows),
                             "count_complete": batch.get("next_cursor") is None,
                             "samples": samples, "omitted_count": len(rows) - len(samples)}}
+    reference_batch = project_reference_materials.list_materials(*scope, limit=200)
+    reference_rows = reference_batch["materials"]
+    reference_allowed = ("material_id", "name", "media_type", "byte_size", "sha256")
+    reference_samples = [{key: row[key] for key in reference_allowed
+                          if key in row and type(row[key]) in (str, int, type(None))}
+                         for row in reference_rows[:5]]
+    result["reference_materials"] = {
+        "observed_count": len(reference_rows),
+        "count_complete": reference_batch.get("next_cursor") is None,
+        "samples": reference_samples,
+        "omitted_count": len(reference_rows) - len(reference_samples),
+    }
     if authority() != scope:
         raise ProjectSessionForbidden("project context unavailable")
     return result
