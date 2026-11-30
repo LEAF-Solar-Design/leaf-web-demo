@@ -59,6 +59,45 @@ it('offers sign-in without entering and hides and inerts it after entering', () 
   expect(signIn.tabIndex).toBe(-1)
 })
 
+const STAGING_ESTIMATOR = 'https://estimator-studio-staging-973968415611.us-central1.run.app/3d/'
+
+it('shows the hosted Estimator as a new-tab link on /app, never a profile choice', () => {
+  const originalUrl = window.location.href
+  window.history.replaceState({}, '', '/app')
+  try {
+    const onSelect = vi.fn()
+    render(<WorkspaceEnvironment scopeKey="scope" profile="cad" profiles={profiles} onSelect={onSelect} onPanel={vi.fn()} />)
+    const link = screen.getByRole('link', { name: /Estimator/ })
+    expect(link.getAttribute('href')).toBe(STAGING_ESTIMATOR)
+    expect(link.getAttribute('target')).toBe('_blank')
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+    const profileSelect = screen.getByLabelText('Workspace profile')
+    link.addEventListener('click', event => event.preventDefault(), { once: true })
+    fireEvent.click(link)
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(profileSelect.value).toBe('cad')
+  } finally {
+    window.history.replaceState({}, '', originalUrl)
+  }
+})
+
+it('renders no Estimator link off the console route', () => {
+  render(<WorkspaceEnvironment scopeKey="scope" profile="cad" profiles={profiles} onPanel={vi.fn()} />)
+  expect(screen.queryByRole('link', { name: /Estimator/ })).toBeNull()
+})
+
+it('keeps the Profile select options exactly the profiles prop, even with the link shown', () => {
+  const originalUrl = window.location.href
+  window.history.replaceState({}, '', '/app')
+  try {
+    render(<WorkspaceEnvironment scopeKey="scope" profile="cad" profiles={profiles} onPanel={vi.fn()} />)
+    const options = [...screen.getByLabelText('Workspace profile').querySelectorAll('option')].map(option => option.value)
+    expect(options).toEqual(profiles.map(item => item.id))
+  } finally {
+    window.history.replaceState({}, '', originalUrl)
+  }
+})
+
 it('omits sign-in unless a handler is provided', () => {
   const { rerender } = render(<WorkspaceEnvironment scopeKey="scope" onPanel={vi.fn()} />)
   expect(screen.queryByText('Sign in')).toBeNull()

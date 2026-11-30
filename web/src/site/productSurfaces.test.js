@@ -92,6 +92,13 @@ describe('product surface contract', () => {
       expect(groundShowsDrawing('estimator')).toBe(false)
     } finally { setEstimatorSurfaceStatus(null) }
   })
+  it('the Studio profile list can never offer an external-link surface', () => {
+    const app = readFileSync(`${process.cwd()}/src/App.jsx`, 'utf8')
+    const start = app.indexOf('environmentProfiles=')
+    expect(start).toBeGreaterThan(-1)
+    const expression = app.slice(start, app.indexOf('\n', start))
+    expect(expression).toContain('!Object.hasOwn(EXTERNAL_SURFACE_LINKS, item.id)')
+  })
   it('C-04C row1 signed out still reads sign-in / Sign in', () => {
     expect(productSurfaceStates({ sessionActive: false, solarReady: true }).solar)
       .toEqual({ state: 'sign-in', label: 'Sign in' })

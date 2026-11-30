@@ -4,6 +4,7 @@ import { STUDIO_DRAWING_OCCLUDERS } from './drawingOccluders.js'
 import WorkspaceLayoutAsk from '../components/WorkspaceLayoutAsk.jsx'
 import { useSurfaceContract } from './useSurfaceContract.js'
 import { headerPosition, layoutProfile } from './workspaceLayout.js'
+import { PRODUCT_SURFACES, externalSurfaceHref, surfaceRailState } from './productSurfaces.js'
 import './workspaceEnvironment.css'
 import './workspaceLayout.css'
 
@@ -21,6 +22,10 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
   panel = 'none', onPanel, hasContent = false, activation = 0, sampleEntry, chooseRequest = 0, onEnter, onDescribe, onSignIn,
   mock = true, canApplyLayout = false, children }) {
   const contract = useSurfaceContract(profile, mock)
+  const externalLinks = PRODUCT_SURFACES.flatMap(item => {
+    const href = externalSurfaceHref(item.id)
+    return typeof href === 'string' && href && surfaceRailState(item.id) ? [{ id: item.id, label: item.label, href }] : []
+  })
   const committedHeader = headerPosition(contract?.toolbar?.workspaceHeader)
   const layoutScope = JSON.stringify([scopeKey, profile])
   const [layout, setLayout] = useState(() => ({ scope: layoutScope, open: false, preview: null }))
@@ -110,6 +115,11 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
         <label>Profile<select aria-label="Workspace profile" value={profile} onChange={event => onSelect?.(event.target.value)}>
           {profiles.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select></label>
+        {externalLinks.map(link => <a key={link.id} className="environment-external-link" data-surface={link.id}
+          href={link.href} target="_blank" rel="noopener noreferrer"
+          title={`Opens the ${link.label} in a new tab`} aria-label={`${link.label} (opens in a new tab)`}>
+          {link.label} <span aria-hidden="true">&#8599;</span>
+        </a>)}
         <button type="button" onClick={() => {
           setMemory(current => ({ ...current, entered: { ...current.entered, [profile]: false } }))
           onPanel('none')
