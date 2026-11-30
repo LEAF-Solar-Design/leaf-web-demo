@@ -447,8 +447,8 @@ def replay(lane, monkeypatch, token, status="pending"):
                         lambda **kw: mints.append("human") or real_human(**kw))
     monkeypatch.setattr(mcp_gateway, "_mint_attachment",
                         lambda **kw: mints.append("attachment") or real_attachment(**kw))
-    response = lane.client.post("/api/mcp/gateway/approvals/execute", json=APPROVAL,
-                                headers={"Authorization": "Bearer test-human"})
+    # The dependency override above supplies the verified human.
+    response = lane.client.post("/api/mcp/gateway/approvals/execute", json=APPROVAL)
     return response, harness_calls, mints
 
 
