@@ -174,6 +174,10 @@ export interface ConverseMessageInput {
   onEvent?: (ev: ConverseEvent) => void;
 }
 
+export function projectWithoutDrawing(contextPacket: Record<string, unknown>): boolean {
+  return contextPacket.project_drawing === "none" && contextPacket.drawing_id === null;
+}
+
 export interface HandleMessageResult {
   turnId: string;
   /** Resolves when the turn fully completes (turn_complete persisted). */
@@ -652,6 +656,7 @@ export class ConverseLoop {
 
       const tools = this.buildExecutor(session, turnId, state, emit, {
         planMode,
+        projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
         instantAssignment: input.instantAssignment,
         instantDrawingContext: input.instantDrawingContext,
         projectExecution: input.projectExecution,
@@ -823,6 +828,7 @@ export class ConverseLoop {
     emit: (type: ConverseEventType, data: Record<string, unknown>) => Promise<void>,
     instant: {
       planMode: boolean;
+      projectWithoutDrawing: boolean;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
       projectExecution?: "canonical-read";
@@ -1171,6 +1177,24 @@ export class ConverseLoop {
       let viewRequest: ({ contract: "leaf.view-request.v1" } & ViewControlInput) | undefined;
       let ownsProposal = false;
       try {
+        let guarded: SpineToolResult | undefined;
+        if (instant.projectWithoutDrawing) {
+          if (tool === "drawing_state") {
+            guarded = ok(JSON.stringify({ project_drawing: "none", drawing: null,
+              message: "This project has no drawing. Nothing was read. Use the project's materials and reference materials instead." }));
+          } else if (tool === "run_capability") {
+            const entry = (await catalogFor()).find(c => c.name === String(args.tool ?? ""));
+            if (!entry || (entry.kind !== "view" && entry.capabilities.some(capability =>
+              capability === "drawing.read" || capability === "drawing.write" || capability === "solve"))) {
+              guarded = err(JSON.stringify({ project_drawing: "none", error_code: "project_has_no_drawing",
+                message: "This project has no drawing, so drawing tools cannot run. Nothing was read or changed." }));
+            }
+          }
+        }
+        if (guarded) {
+          await emit("tool_result", { tool, ok: !guarded.isError, summary: resultSummary(tool, guarded) });
+          return guarded;
+        }
         if (tool === "propose_project_photo_assignments") {
           args = ProjectPhotoAssignmentRequest.parse(args);
           const source = instant.pageProposalSource;
