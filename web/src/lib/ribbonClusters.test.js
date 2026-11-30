@@ -880,6 +880,22 @@ describe('profileRibbonTabs', () => {
     expect(receipts.onClick).toBeUndefined()
   })
 
+  it('R2-K disables New conversation while a project is open, with the project reason', () => {
+    const onNew = vi.fn()
+    const newTool = (conversation) => profileRibbonTabs('project', { conversation, families: [] })[0].clusters
+      .flatMap((cluster) => cluster.tools).find((tool) => tool.id === 'conversation:new')
+    const open = newTool({ onNew, projectOpen: true })
+    expect(open).toMatchObject({ disabled: true, reason: 'Project chats are one continuous conversation' })
+    expect(open.reason).toBe(PROFILE_REASONS.projectConversation)
+    expect(open.onClick).toBeUndefined()
+    expect(onNew).not.toHaveBeenCalled()
+    const standalone = newTool({ onNew, projectOpen: false })
+    expect(standalone.disabled).toBe(false)
+    standalone.onClick()
+    expect(onNew).toHaveBeenCalledTimes(1)
+    expect(newTool({ onNew: null, projectOpen: 'yes' }).reason).toBe(PROFILE_REASONS.newConversation)
+  })
+
   it('freezes one plain sentence per profile tool', () => {
     expect(Object.isFrozen(PROFILE_REASONS)).toBe(true)
     for (const sentence of Object.values(PROFILE_REASONS)) {

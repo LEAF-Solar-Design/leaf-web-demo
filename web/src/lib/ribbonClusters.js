@@ -236,6 +236,7 @@ export const PROFILE_REASONS = Object.freeze({
   createProject: 'Project creation is unavailable in this session',
   uploadDrawing: 'Drawing upload is unavailable in this session',
   newConversation: 'Starting a conversation is unavailable right now',
+  projectConversation: 'Project chats are one continuous conversation',
   openJobs: 'The job monitor is unavailable in this session',
   openReceipts: 'Receipts are unavailable in this session',
   approvedRevision: 'No approved revision for this project yet',
@@ -555,7 +556,10 @@ export function profileRibbonTabs(profile, ctx = {}) {
     const onChange = profileHandler(project.onChange)
     const onCreate = profileHandler(project.onCreate)
     const onUpload = profileHandler(profileRecord(context.files).onUpload)
-    const onNew = profileHandler(profileRecord(context.conversation).onNew)
+    // R2-K: an open project keeps one continuous conversation, so New conversation
+    // is disabled there with its own reason, whatever handler is supplied.
+    const projectConversation = profileRecord(context.conversation).projectOpen === true
+    const onNew = projectConversation ? null : profileHandler(profileRecord(context.conversation).onNew)
     const activity = profileRecord(context.activity)
     const onJobs = profileHandler(activity.onJobs)
     const onReceipts = profileHandler(activity.onReceipts)
@@ -570,7 +574,7 @@ export function profileRibbonTabs(profile, ctx = {}) {
           { ...profileBase('files:upload', 'Upload drawing'), disabled: !onUpload, reason: PROFILE_REASONS.uploadDrawing, onClick: onUpload ?? undefined },
         ]),
         profileGroup('conversation', 'Conversation', [
-          { ...profileBase('conversation:new', 'New conversation'), disabled: !onNew, reason: PROFILE_REASONS.newConversation, onClick: onNew ?? undefined },
+          { ...profileBase('conversation:new', 'New conversation'), disabled: !onNew, reason: projectConversation ? PROFILE_REASONS.projectConversation : PROFILE_REASONS.newConversation, onClick: onNew ?? undefined },
         ]),
       ] },
       { ...profileRibbonTabData('project')[1], clusters: catalogClusters(families, catalogOptions) },
