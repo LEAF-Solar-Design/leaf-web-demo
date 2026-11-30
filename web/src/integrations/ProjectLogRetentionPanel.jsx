@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { RETENTION_SETTINGS_LIMITS } from './projectLogRetentionClient.js'
 import './ProjectLogRetentionPanel.css'
 
 const initialForm = () => ({ preparedRef: '', slug: '', version: '1', title: '', batchSize: '5000', maxBatches: '200',
@@ -121,8 +122,11 @@ function ScopedRetention({ client, projectId, signal, guard, onForbidden, mode =
     if (key === 'scheduleSlug' || key === 'scheduleVersion') { scope.current?.reads.get('schedule')?.abort(); setSchedule(null) }
     if (key === 'execution') clearRun()
   }
-  const input = (key, label, type = 'text') => <label htmlFor={`${prefix}-${key}`}>{label}<input id={`${prefix}-${key}`} type={type}
-    value={form[key]} disabled={pending || availability !== 'ready'} onChange={event => edit(key, event.target.value)} /></label>
+  const batchSize = Number(form.batchSize), maxBatches = Number(form.maxBatches)
+  const batchSizeInvalid = !form.batchSize.trim() || !Number.isSafeInteger(batchSize) || batchSize < RETENTION_SETTINGS_LIMITS.batchSize.min || batchSize > RETENTION_SETTINGS_LIMITS.batchSize.max
+  const maxBatchesInvalid = !form.maxBatches.trim() || !Number.isSafeInteger(maxBatches) || maxBatches < RETENTION_SETTINGS_LIMITS.maxBatchesPerClass.min || maxBatches > RETENTION_SETTINGS_LIMITS.maxBatchesPerClass.max
+  const input = (key, label, type = 'text', extraProps = {}) => <label htmlFor={`${prefix}-${key}`}>{label}<input id={`${prefix}-${key}`} type={type}
+    value={form[key]} disabled={pending || availability !== 'ready'} onChange={event => edit(key, event.target.value)} {...extraProps} /></label>
   async function rows(ctx, id, targetView, after, requestSignal = ctx.controller.signal) {
     const result = await invoke(ctx, 'retentionRows', [id], requestSignal, { view: targetView, limit: 25, ...(after ? { after } : {}) })
     setPage(result)
@@ -247,11 +251,24 @@ function ScopedRetention({ client, projectId, signal, guard, onForbidden, mode =
     {availability === 'ready' && error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}{pending && <p role="status">Waiting for the current operation…</p>}
     <fieldset disabled={disabled}><legend>Reusable definition</legend><div className="retention-grid">
       {input('slug', 'Definition slug')}{input('version', 'Definition version', 'number')}{input('title', 'Definition title')}
-      {input('batchSize', 'Batch size', 'number')}{input('maxBatches', 'Maximum batches per class', 'number')}</div>
+      {input('batchSize', 'Batch size', 'number', { ...RETENTION_SETTINGS_LIMITS.batchSize, step: '1', onFocus: event => event.target.select(), 'aria-invalid': batchSizeInvalid })}
+      {input('maxBatches', 'Maximum batches per class', 'number', { ...RETENTION_SETTINGS_LIMITS.maxBatchesPerClass, step: '1', onFocus: event => event.target.select(), 'aria-invalid': maxBatchesInvalid })}</div>
       <div className="retention-actions"><button type="button" onClick={() => action(async ctx => {
+        if (batchSizeInvalid) {
+          const { min, max } = RETENTION_SETTINGS_LIMITS.batchSize
+          setError(`Batch size must be a whole number from ${min} to ${max}.`); return
+        }
+        if (maxBatchesInvalid) {
+          const { min, max } = RETENTION_SETTINGS_LIMITS.maxBatchesPerClass
+          setError(`Maximum batches per class must be a whole number from ${min} to ${max}.`); return
+        }
         const value = await invoke(ctx, 'retentionRegisterDefinition', [{ id: form.slug.trim(), version: number(form.version), title: form.title,
-          settings: { batchSize: number(form.batchSize), maxBatchesPerClass: number(form.maxBatches) } }])
-        setDefinition(value); setNotice('Definition saved as an immutable version.')
+          settings: { batchSize, maxBatchesPerClass: maxBatches } }])
+        const b = value.definition.settings?.batchSize ?? 5000, m = value.definition.settings?.maxBatchesPerClass ?? 200
+        setDefinition(value); setForm(previous => ({ ...previous, title: value.definition.title ?? '', batchSize: String(b), maxBatches: String(m) }))
+        setNotice(b !== batchSize || m !== maxBatches
+          ? `Definition saved as an immutable version. The server stored batch size ${b} and maximum batches per class ${m}.`
+          : 'Definition saved as an immutable version.')
       })}>Save definition</button><button type="button" onClick={() => { clearRun(); setExported(null); read('definition', async (ctx, requestSignal) => {
         const value = await invoke(ctx, 'retentionGetDefinition', [form.slug.trim(), number(form.version)], requestSignal)
         setDefinition(value); setForm(previous => ({ ...previous, title: value.definition.title ?? '', batchSize: String(value.definition.settings?.batchSize ?? 5000), maxBatches: String(value.definition.settings?.maxBatchesPerClass ?? 200) }))
