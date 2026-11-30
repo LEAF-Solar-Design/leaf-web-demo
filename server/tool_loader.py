@@ -1360,10 +1360,16 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
     # must cost nothing), so running it here is the contract, not a fallback.
     degraded = bool(aps_live) and not bool(tool.get("local_only"))
     if artifact is None and local is None and test_source is None:
+        # Name the real cause; never echo entry/script paths into the message.
+        declared = ("its declared local Python body is missing"
+                    if _declares_local_python(tool) else "it declares no local Python body")
+        path = ("APS was requested but is unavailable for this run" if aps_live
+                else "this run uses the local executor only")
+        message = (f"no local implementation resolvable for tool {name!r} "
+                   f"(engine_op={tool.get('engine_op')!r}): {declared}; {path}")
         return err_envelope(
             ErrorCode.BAD_PARAMS,
-            f"no local implementation resolvable for tool {name!r} "
-            f"(engine_op={tool.get('engine_op')!r}) at APS_LIVE=0",
+            message,
             retryable=False, tool=name, version=version, timing_ms=_ms())
     # F2 / lane 2B: when a sandbox tier is ENABLED (LEAF_SANDBOX=e2b -> subprocess tier;
     # LEAF_SANDBOX=e2b-microvm -> real E2B micro-VM tier), the tenant tool BODY runs OUT of
