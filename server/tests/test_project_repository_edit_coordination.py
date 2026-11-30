@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,11 @@ import pytest
 SERVER_DIR = Path(__file__).resolve().parent.parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
+
+import platform_link  # noqa: E402
+
+# The coordination module imports leaf_platform at import time.
+platform_link._ensure_platform_package()
 
 import project_repository_edit_contract as contract  # noqa: E402
 import project_repository_edit_coordination as coordination  # noqa: E402
@@ -187,3 +193,67 @@ def test_module_has_no_private_state_machine_or_git_mutation_surface():
     for forbidden in ("self._rows", "self._confirmations", "threading.Lock", "subprocess", "git update-ref"):
         assert forbidden not in source
     assert "repository_edit_store" in source and "resolve_project_repository_authority" in source
+
+
+@pytest.mark.parametrize("action, expected_state, expected_version", [
+    ("record_staged", "staged", 1),
+    ("settle_publish", "published", 4),
+    ("recover_publish", "published", 4),
+])
+def test_transition_handlers_project_full_database_rows(action, expected_state, expected_version):
+    receipt = _receipt()
+    digest = contract.staged_receipt_digest(receipt)
+    now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    row = {
+        "edit_id": EDIT, "operation": "edit", "source_edit_id": None,
+        "tenant_id": TENANT, "organization_id": ORG, "project_id": PROJECT,
+        "repo_key": REPO, "actor_binding_id": ACTOR, "writer_lease_id": STAGE_LEASE,
+        "writer_lease_generation": 7, "base_commit": BASE,
+        "staged_head_commit": HEAD, "staged_tree": TREE, "expected_main_commit": BASE,
+        "receipt_json": receipt.to_mapping(), "receipt_digest": digest,
+        "changed_paths_digest": "6" * 64, "diff_digest": "4" * 64,
+        "instruction_digest": "5" * 64, "state": expected_state,
+        "version": expected_version, "idempotency_key": "stage-key",
+        "confirmation_id": None, "created_at": now, "updated_at": now,
+    }
+
+    class FullRowBackend:
+        def record_staged(self, *args, **kwargs):
+            return row
+
+        def settle_publish(self, *args, **kwargs):
+            return row
+
+        def recover_publish(self, *args, **kwargs):
+            return row
+
+    state = coordination.RepositoryEditCoordinationState(
+        actor_roles=lambda actor, authority: "owner" if actor == ACTOR and authority == AUTHORITY else None,
+        backend=FullRowBackend(),
+    )
+    body = {"contract": coordination.CONTRACT, "action": action}
+    if action == "record_staged":
+        body.update({
+            "receipt": receipt.to_mapping(), "receipt_digest": digest,
+            "expected_version": 0, "transition_key": "stage-one",
+        })
+    else:
+        body.update({
+            "tenant_id": TENANT, "organization_id": ORG, "project_id": PROJECT,
+            "repo_key": REPO, "edit_id": EDIT, "actor_binding_id": ACTOR,
+            "private_ref_commit": HEAD, "main_commit": HEAD, "main_tree": TREE,
+            "expected_version": 3, "transition_key": "settle-one",
+        })
+        if action == "settle_publish":
+            body.update({"publish_lease_id": PUBLISH_LEASE, "publish_lease_generation": 8})
+        else:
+            body.update({
+                "recovery_lease_id": RECOVERY_LEASE, "recovery_lease_generation": 9,
+                "reason_code": "transport_failure", "transition_key": "recover-one",
+            })
+    result = getattr(coordination, f"handle_{action}")(state, body)
+    assert set(result) == {"contract", "action", "edit_id", "state", "version"}
+    assert result == {
+        "contract": coordination.CONTRACT, "action": action, "edit_id": EDIT,
+        "state": expected_state, "version": expected_version,
+    }
