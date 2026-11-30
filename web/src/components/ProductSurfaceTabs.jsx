@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import ServiceSessionRenew from './ServiceSessionRenew.jsx'
 import { formatAccountLine, useAccountIdentity } from '../auth/accountIdentity.js'
-import { PRODUCT_SURFACES, SHARED_WORKSPACE_CAPABILITIES, productSurface, productSurfaceStates, surfaceContract, surfaceRailState } from '../site/productSurfaces.js'
+import { PRODUCT_SURFACES, SHARED_WORKSPACE_CAPABILITIES, externalSurfaceHref, productSurface, productSurfaceStates, surfaceContract, surfaceRailState } from '../site/productSurfaces.js'
 import { useLabSurfaceStatus } from '../lab/useLabSurfaceStatus.js'
 import { useEstimatorSurfaceStatus } from '../estimator/useEstimatorSurfaceStatus.js'
 import { isLabEmbedded, parseLabRoute } from '../lab/labRoute.js'
@@ -133,6 +133,28 @@ export default function ProductSurfaceTabs({ activeSurface, states, onSelect, mo
         {PRODUCT_SURFACES
           .filter((surface) => mergeSurfaceContract(surface.id, overlay).chrome.tab && surfaceRailState(surface.id, labStatus, scene))
           .map((surface) => {
+            // A hosted-app surface (the Estimator) is a plain link that opens
+            // in a new browser tab: no role="tab", so the roving arrow-key
+            // handler never focuses or clicks it, and no onSelect.
+            const href = externalSurfaceHref(surface.id)
+            if (typeof href === 'string' && href) {
+              return (
+                <a
+                  key={surface.id}
+                  id={`product-surface-link-${surface.id}`}
+                  className="tc-product-tab-link"
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-surface={surface.id}
+                  title={`Opens the ${surface.label} in a new tab`}
+                  aria-label={`${surface.label} (opens in a new tab)`}
+                >
+                  <span>{surface.label} <span aria-hidden="true">↗</span></span>
+                  <small data-state="available">Opens in new tab</small>
+                </a>
+              )
+            }
             const contract = mergeSurfaceContract(surface.id, overlay)
             const selected = surface.id === activeSurface
             const status = surface.contract.chrome.rail ? productSurfaceStates({ labStatus })[surface.id] : states[surface.id]

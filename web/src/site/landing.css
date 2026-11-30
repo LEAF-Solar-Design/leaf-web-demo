@@ -2035,3 +2035,26 @@
   .stage-root .bar-scope, .stage-root .tc-run { min-height: 44px; box-sizing: border-box; }
   .stage-root .session-gate button, .stage-root .drawing-upload button { min-height: 44px; box-sizing: border-box; }
 }
+
+/* External-link tab (the Estimator opens its hosted app in a new browser tab).
+   Same look as the tab buttons above; appended so no pinned rule body moves. */
+.tc-product-tabs .tc-product-tab-link {
+  min-width: 112px; border: 0; border-radius: var(--leaf-radius-control); padding: 4px 9px;
+  display: grid; gap: 1px; text-align: left; cursor: pointer; text-decoration: none;
+  color: var(--leaf-ink-muted); background: transparent;
+  transition: color .18s ease, background-color .18s ease, transform .18s ease;
+}
+.tc-product-tabs .tc-product-tab-link > span { font: 600 var(--leaf-size-dense) 'Inter Tight', sans-serif; }
+@media (hover: hover) and (pointer: fine) {
+  .tc-product-tabs .tc-product-tab-link:hover { color: var(--leaf-ink); background: color-mix(in srgb, var(--leaf-ink) 4%, transparent); transform: translateY(-1px); }
+  .studio-shell .app .tc-product-tabs .tc-product-tab-link:hover { color: color-mix(in srgb, var(--leaf-ink) 98%, transparent); background: color-mix(in srgb, var(--leaf-ink) 8%, transparent); }
+}
+.studio-shell .app .tc-product-tabs .tc-product-tab-link { color: color-mix(in srgb, var(--leaf-ink) 74%, transparent); }
+.studio-shell .app .tc-product-tabs .tc-product-tab-link small { color: color-mix(in srgb, var(--leaf-ink) 62%, transparent); }
+.studio-shell .app .tc-product-tabs .tc-product-tab-link small[data-state="available"] { color: var(--studio-accent); }
+@media (max-width: 599px) {
+  .tc-product-tabs .tc-product-tab-link { min-width: 94px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tc-product-tabs .tc-product-tab-link { transition: none; transform: none; }
+}

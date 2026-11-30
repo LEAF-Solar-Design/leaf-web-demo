@@ -248,6 +248,13 @@
     background: var(--ck-title); border-color: var(--leaf-line); color: var(--leaf-ink); box-shadow: none;
   }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .tc-product-tabs [role="tab"] small { font: 400 var(--leaf-size-caption) var(--ck-font); letter-spacing: 0; text-transform: none; color: var(--ck-label); }
+  /* The external-link tab (Estimator, opens in a new browser tab) matches the tabs above. */
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .tc-product-tabs .tc-product-tab-link {
+    height: 22px; padding: 0 8px; gap: 5px; border-radius: var(--leaf-radius-key); border: 1px solid transparent;
+    font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--leaf-ink-muted); background: transparent; box-shadow: none; align-items: center;
+  }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .tc-product-tabs .tc-product-tab-link:hover { background: var(--ck-hover); color: var(--leaf-ink); }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .tc-product-tabs .tc-product-tab-link small { font: 400 var(--leaf-size-caption) var(--ck-font); letter-spacing: 0; text-transform: none; color: var(--ck-label); }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .tc-product-nav .tc-account-signout { display: none; }
 }
 
@@ -1324,6 +1331,7 @@
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .tc-product-tabs [role="tab"] { min-width: 0; padding: 4px 10px 3px; }
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .tc-product-tabs [role="tab"],
   .studio-shell .app[data-studio-shell="cockpit"][data-surface] .tc-product-tabs [role="tab"] { min-height: 44px; min-width: 44px; }
+  .studio-shell .app[data-studio-shell="cockpit"][data-surface] .tc-product-tabs .tc-product-tab-link { min-width: 0; padding: 4px 10px 3px; min-height: 44px; box-sizing: border-box; }
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] header.top :is(.chip-act, .chip-neutral, .claude-trigger, .link-svc-trigger, .tc-account-signout),
   .studio-shell .app[data-studio-shell="cockpit"][data-surface] header.top :is(.chip-act, .chip-neutral, .claude-trigger, .link-svc-trigger, .tc-account-signout) { min-height: 44px; min-width: 44px; box-sizing: border-box; }
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] :is(.ribbon-more, .doc-tab-start),

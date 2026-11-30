@@ -12,5 +12,20 @@ export function estimatorOriginAllowed(origin, studioOrigin = globalThis.window?
   return local && Boolean(match && match[0] === origin && Number(match[1]) <= 65535)
 }
 
+// Studio origin -> hosted estimator entry page. Only environments with a configured
+// estimator are listed; production Studio has none yet, so its tab is hidden.
+export const ESTIMATOR_LAUNCH_URLS = Object.freeze({
+  'https://platform-staging.leafdesign.ai': 'https://estimator-studio-staging-973968415611.us-central1.run.app/3d/',
+  'http://localhost:3000': 'https://estimator-studio-staging-973968415611.us-central1.run.app/3d/',
+})
+
+// No argument reads the current window origin; an explicit argument (even
+// undefined) is judged as given, so a missing origin never borrows the window's.
+export function estimatorLaunchUrl(...args) {
+  const studioOrigin = args.length ? args[0] : globalThis.window?.location?.origin
+  return typeof studioOrigin === 'string' && Object.hasOwn(ESTIMATOR_LAUNCH_URLS, studioOrigin)
+    ? ESTIMATOR_LAUNCH_URLS[studioOrigin] : null
+}
+
 export const canonicalProject = value => typeof value === 'string' && value.length === 36
   && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)
