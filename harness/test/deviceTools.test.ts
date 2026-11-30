@@ -241,6 +241,20 @@ describe("device tools are host gated", () => {
       "Never blink bulbs to identify them unless the user asks",
     ]) expect(DEVICE_TOOL_GUIDANCE).toContain(rule);
   });
+
+  it("states every Home Assistant op's args shape and forbids user_input", () => {
+    for (const rule of [
+      "ha.flow.start {handler: \"hue\" | \"wiz\" | \"group\", data?: {...}}",
+      "ha.flow.step {flow_id, data: {...}}", "ha.flow.list {}", "ha.onboard {}",
+      "There is no user_input key", "never an option marked off_limits",
+    ]) expect(DEVICE_TOOL_GUIDANCE).toContain(rule);
+  });
+
+  it("describes the ha_step args shapes on the op field", () => {
+    const description = DEVICE_TOOL_INPUTS.device_ha_step.shape.op.description;
+    expect(description).toContain("ha.flow.step args {flow_id, data: {...}}");
+    expect(description).toContain("pkg.health");
+  });
 });
 
 describe("host-only device SDK tools", () => {
