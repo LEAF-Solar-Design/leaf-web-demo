@@ -320,8 +320,11 @@ def test_roles_file_gained_no_operator_role():
 # Removing that member restores the preceding a90f8637 policy digest.
 # F3 appends only a build-card status sentence to author_tool's description; reverting
 # that sentence restores the preceding 46cb1b1e pin. Actions, routes and policies unchanged.
+# CAD X1 adds the harness's three project pins (project_execution_context, input_version_id,
+# intake_sha256) to the five run-action args schemas; policies, routes and actions are unchanged.
+# Removing those properties restores the preceding 89a24b84 pin.
 FROZEN_TENANT_POLICY_SHA256 = (
-    "89a24b84c47a6c8c0de7a955fd44b6075b0808f4d88ce6323935deaaa0a39c79")
+    "fb2e01e37a63e6ffa4e110f12267ce6dd2d0e5292b65d44344a2f6ccf42d6d44")
 
 FROZEN_TENANT_ACTIONS = {
     "request_confirmation": "always-confirm",

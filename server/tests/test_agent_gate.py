@@ -26,6 +26,7 @@ _stdlib_platform.python_implementation()
 import json  # noqa: E402
 import sys  # noqa: E402
 from pathlib import Path  # noqa: E402
+from uuid import uuid4  # noqa: E402
 
 import pytest  # noqa: E402
 
@@ -1220,3 +1221,62 @@ def test_canonical_hash_excludes_confirmation_id():
     assert agent_gate.canonical_args_hash(args) == agent_gate.canonical_args_hash(with_id)
     assert agent_gate.canonical_args_hash(args) != agent_gate.canonical_args_hash(
         {"tool": "add-panel", "params": {"n": 3}})
+
+
+# --- CAD X1: run actions accept the harness's project pins ------------------
+
+_RUN_PIN_ACTIONS = ("run_read_tool", "run_write_tool", "run_drawing_edit_tool",
+                    "run_solve_tool", "submit_live_solve")
+
+_PIN_POLICIES = {
+    "shipped_json": lambda: agent_policy.load_policy(SERVER_DIR / "agent_policy.json"),
+    "hardcoded": lambda: agent_policy._parse(agent_policy._HARDCODED_DEFAULTS),
+}
+
+
+def _project_binding():
+    return {"schema": "leaf.project-execution-context.v1",
+            "organization_id": str(uuid4()), "project_id": str(uuid4()),
+            "drawing_id": str(uuid4()), "input_version_id": str(uuid4()),
+            "intake_sha256": "a" * 64}
+
+
+def _pinned_run_args(name):
+    binding = _project_binding()
+    args = {"tool": "solar-solve-proposal" if name == "run_solve_tool" else "measure-panel-area",
+            "params": {}, "dwg": "d1", "catalog_digest": "c", "catalog_commit": "a" * 40,
+            "effective_catalog_digest": "e", "tool_manifest_sha256": "f" * 64,
+            "drawing_version": 2, "expected_drawing_head": 2,
+            "project_execution_context": binding,
+            "input_version_id": binding["input_version_id"],
+            "intake_sha256": binding["intake_sha256"]}
+    if name == "run_solve_tool":
+        args["solve_context"] = {"frame_ref": "frame-1", "expected_rev": 0, "phase": "initial"}
+    return args
+
+
+@pytest.mark.parametrize("policy_name", sorted(_PIN_POLICIES))
+@pytest.mark.parametrize("name", _RUN_PIN_ACTIONS)
+def test_run_actions_accept_project_pins(name, policy_name):
+    policy = _PIN_POLICIES[policy_name]()
+    args = _pinned_run_args(name)
+    assert agent_gate._validate_args(policy.actions[name], args) is None
+
+
+def test_unknown_extra_key_still_denied():
+    pytest.importorskip("jsonschema")
+    policy = agent_policy.load_policy(SERVER_DIR / "agent_policy.json")
+    args = dict(_pinned_run_args("run_read_tool"), bogus=1)
+    assert agent_gate._validate_args(policy.actions["run_read_tool"], args) == \
+        "<root>: additionalProperties"
+
+
+def test_malformed_binding_denied():
+    pytest.importorskip("jsonschema")
+    policy = agent_policy.load_policy(SERVER_DIR / "agent_policy.json")
+    action = policy.actions["run_read_tool"]
+    extra = _pinned_run_args("run_read_tool")
+    extra["project_execution_context"] = dict(extra["project_execution_context"], x=1)
+    assert agent_gate._validate_args(action, extra) is not None
+    bad_sha = dict(_pinned_run_args("run_read_tool"), intake_sha256="XYZ")
+    assert agent_gate._validate_args(action, bad_sha) is not None
