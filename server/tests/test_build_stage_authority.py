@@ -78,6 +78,7 @@ def lane(tmp_path, monkeypatch):
     monkeypatch.setenv("LEAF_CUSTOMIZATION_TENANT_BINDINGS", json.dumps({
         TENANT: {"subject": SUBJECT, "role": "owner"},
     }))
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_CONFIRMATION_KEY", "k" * 64)
     monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", "http://harness.internal")
     monkeypatch.setenv("LEAF_HARNESS_SECRET", "test-secret")
     monkeypatch.setenv("TURN_MAX_S", "300")
@@ -260,7 +261,7 @@ def test_dedicated_stage_authority_origin_turn_is_not_reused(lane):
     session_store.append_event(lane.session_id, TURN, "turn_started", {"stage_authority": True})
     change = claimed_plan_build(lane)
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
-        bsa.check(change)
+        bsa.check(change, service=lane.service)
     assert caught.value.code == "origin_turn_not_clean"
 
 
@@ -316,16 +317,16 @@ def test_scope_expired_lease_and_build_deadline(lane, monkeypatch):
     end_turn(lane)
     fresh = lane.store.get_change_set(tenant_id=TENANT, change_set_id=change.change_set_id)
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
-        bsa.check(fresh, now_ms=fresh.stage_lease_expires_at)
+        bsa.check(fresh, service=lane.service, now_ms=fresh.stage_lease_expires_at)
     assert caught.value.code == "lease_not_held"
     deadline = bsa.deadline_ms(fresh)
     long_lease = replace(fresh, stage_lease_expires_at=deadline + 10_000)
-    bsa.check(long_lease, now_ms=deadline - 1)
+    bsa.check(long_lease, service=lane.service, now_ms=deadline - 1)
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
-        bsa.check(long_lease, now_ms=deadline)
+        bsa.check(long_lease, service=lane.service, now_ms=deadline)
     assert caught.value.code == "expired"
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
-        bsa.check(replace(long_lease, created_at="not-a-time"), now_ms=deadline - 1)
+        bsa.check(replace(long_lease, created_at="not-a-time"), service=lane.service, now_ms=deadline - 1)
     assert caught.value.code == "expired"
 
 
@@ -334,25 +335,25 @@ def test_scope_plan_approval_and_digest_bindings(lane):
     change = claimed_plan_build(lane)
     end_turn(lane)
     fresh = lane.store.get_change_set(tenant_id=TENANT, change_set_id=change.change_set_id)
-    bsa.check(fresh)
+    bsa.check(fresh, service=lane.service)
     lane.approvals["granted"] = False
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
-        bsa.check(fresh)
+        bsa.check(fresh, service=lane.service)
     assert caught.value.code == "plan_not_approved"
     lane.approvals["granted"] = True
     lane.approvals["digest"] = "0" * 64
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
-        bsa.check(fresh)
+        bsa.check(fresh, service=lane.service)
     assert caught.value.code == "plan_not_approved"
     lane.approvals["digest"] = build_plan.plan_digest(PLAN)
     for mutated in (replace(fresh, plan_confirmation_id="plan-confirmation-b"),
                     replace(fresh, author_subject="auth0|other"),
                     replace(fresh, authority_turn_id="turn-other")):
         with pytest.raises(bsa.BuildAuthorityDenied):
-            bsa.check(mutated)
+            bsa.check(mutated, service=lane.service)
     tampered = dict(PLAN, title="Tampered")
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
-        bsa.check(replace(fresh, plan_json=json.dumps(tampered)))
+        bsa.check(replace(fresh, plan_json=json.dumps(tampered)), service=lane.service)
     assert caught.value.code == "plan_digest_mismatch"
 
 
@@ -361,8 +362,8 @@ def test_scope_tenant_move_and_tier_comes_from_current_binding(lane):
     change = claimed_plan_build(lane)
     end_turn(lane)
     token = bsa.authority_id_for(change)
-    lane.authority["value"] = (TENANT, "hosted_starter")
-    assert bsa.resolve(TENANT, lane.session_id, token) == (SUBJECT, "hosted_starter")
+    lane.authority["value"] = (TENANT, "hosted_free")
+    assert bsa.resolve(TENANT, lane.session_id, token) == (SUBJECT, "hosted_free")
     lane.authority["value"] = ("tenant-b", "hosted_pro")
     _denied(lane, token)
 
@@ -397,3 +398,22 @@ def test_branch_grant_path_uses_services_when_build_authority_holds(lane, monkey
     headers = calls[0]["headers"]
     assert "X-Author-Services" not in headers
     assert headers["X-Authority-Turn-Id"] == bsa.authority_id_for(change)
+
+
+@pytest.mark.parametrize("change_kind", ["tier_without_build", "rollout_off", "viewer_role"])
+def test_scope_live_build_entitlement_is_rechecked(lane, monkeypatch, change_kind):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    end_turn(lane)
+    token = bsa.authority_id_for(change)
+    assert exchange(lane, token).status_code == 200
+    if change_kind == "tier_without_build":
+        lane.authority["value"] = (TENANT, "restricted")
+    elif change_kind == "rollout_off":
+        monkeypatch.setattr(service_module, "enabled", lambda *_: False)
+    else:
+        monkeypatch.setenv("LEAF_CUSTOMIZATION_TENANT_BINDINGS", json.dumps({
+            TENANT: {"subject": SUBJECT, "role": "viewer"},
+        }))
+    _denied(lane, token)
+    assert bsa.mint(lane.service, change) is None

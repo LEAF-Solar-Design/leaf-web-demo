@@ -21,8 +21,10 @@ only while all of these hold:
   for the author or ended cleanly with ``end_turn`` (a Stop refuses);
 - the absolute deadline ``created_at + turn_max_s + harness stage timeout``
   has not passed;
-- the author still resolves to the same platform tenant (the CURRENT tier is
-  returned, so a downgrade applies at once).
+- the author still resolves to the same platform tenant, and the live stage
+  checks the queued-grant path uses (rollout on, ``authorize_stage``, the
+  ``build`` entitlement of the CURRENT tier, project write access) still pass,
+  so a downgrade or role change applies at once.
 
 It never widens an ended turn: the turn id itself stays inactive everywhere,
 and only the internal attachment exchange accepts a build id.
@@ -111,10 +113,11 @@ def _origin_turn_ok(change: Any) -> bool:
     return customization_stage_grants.turn_ended_cleanly(session_id, turn_id, tenant_id)
 
 
-def check(change: Any, *, now_ms: Optional[int] = None) -> tuple[str, str]:
+def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[str, str]:
     """Return (author_subject, current tier) or raise BuildAuthorityDenied."""
     import agent_gate
     import build_plan
+    import customization_stage_grants
     import deps
     from customization_models import ChangeState
 
@@ -146,6 +149,8 @@ def check(change: Any, *, now_ms: Optional[int] = None) -> tuple[str, str]:
         tenant_id, tier = deps.resolve_active_platform_tenant_authority(change.author_subject)
         if tenant_id != change.tenant_id or not isinstance(tier, str) or not tier:
             raise BuildAuthorityDenied("tenant_changed")
+        if customization_stage_grants.live_check(service, change) != tier:
+            raise BuildAuthorityDenied("entitlement_changed")
         return change.author_subject, tier
     except BuildAuthorityDenied:
         raise
@@ -165,7 +170,7 @@ def mint(service: Any, change: Any) -> Optional[str]:
         if (fresh.stage_attempt != change.stage_attempt
                 or fresh.stage_lease_owner != change.stage_lease_owner):
             raise BuildAuthorityDenied("attempt_changed")
-        check(fresh)
+        check(fresh, service=service)
     except BuildAuthorityDenied as exc:
         _LOG.info("build_stage_authority_not_minted change_set=%s code=%s",
                   change.change_set_id, exc.code)
@@ -200,4 +205,4 @@ def resolve(tenant_id: str, authority_session_id: str, authority_id: str,
         raise BuildAuthorityDenied("attempt_changed")
     if change.authority_session_id != authority_session_id:
         raise BuildAuthorityDenied("session_mismatch")
-    return check(change)
+    return check(change, service=service)
