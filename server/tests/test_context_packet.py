@@ -740,6 +740,55 @@ def test_project_bound_packet_names_bound_drawing_never_app_store(monkeypatch):
     assert "rooftop_demo" not in json.dumps(packet)
 
 
+def test_project_without_drawing_packet_never_reads_sample_store(monkeypatch):
+    import guest_uploads
+    import write_loop
+
+    write_loop.ensure_demo_drawing(write_loop.default_backend(), TENANT, "rooftop_demo")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("project without drawing read the sample store")
+
+    monkeypatch.setattr(write_loop, "backend_for_tenant", forbidden)
+    monkeypatch.setattr(write_loop, "read_intake", forbidden)
+    monkeypatch.setattr(guest_uploads, "read_marker", forbidden)
+    monkeypatch.setattr(context_packet, "_drawing_sections", forbidden)
+    monkeypatch.setattr(context_packet, "_drawing_source", forbidden)
+    monkeypatch.setattr(deps, "all_tools", lambda tid=None: [])
+    packet = context_packet.build_packet(TENANT, "rooftop_demo", project_without_drawing=True)
+    assert packet["drawing"] is None
+    assert packet["project_drawing"] == "none"
+    assert packet["versions"] == []
+    assert packet["checkout"] == {"held_by": None, "expires_at": None}
+    assert "drawing_source" not in packet
+    assert "rooftop_demo" not in json.dumps(packet)
+
+
+def test_project_section_trims_reference_samples_after_photos(monkeypatch):
+    import copy
+    import platform_link
+
+    source = {"schema": "leaf.project-material-context.v1", "page": None,
+              "materials": {"observed_count": 5, "count_complete": True,
+                            "samples": [{"name": "photo" + "p" * 600} for _ in range(5)],
+                            "omitted_count": 0},
+              "reference_materials": {"observed_count": 5, "count_complete": True,
+                                      "samples": [{"name": "original" + "r" * 600}
+                                                  for _ in range(5)],
+                                      "omitted_count": 0}}
+    assert len(context_packet._serialize(source)) > 2400
+    monkeypatch.setattr(platform_link, "read_turn_project_materials",
+                        lambda *args: copy.deepcopy(source))
+    section = context_packet._project_material_context(TENANT, "s", "t", 300)
+    assert section is not None
+    assert len(context_packet._serialize(section)) <= 2400
+    assert section["materials"]["samples"] == []
+    assert 0 < len(section["reference_materials"]["samples"]) < 5
+    for key in ("materials", "reference_materials"):
+        group = section[key]
+        assert group["omitted_count"] + len(group["samples"]) == group["observed_count"]
+
+
 def test_unbound_sample_packet_still_names_the_sample(monkeypatch):
     import write_loop
 

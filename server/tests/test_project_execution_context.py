@@ -497,7 +497,7 @@ def _start_project_turn(monkeypatch, *, binding):
 
     monkeypatch.setattr(turn_runner.requests, "post", post)
     turn_runner.start_turn(ORG, "session-1", text="what drawing is open?",
-                           project_execution_context=binding)
+                           **({"project_execution_context": binding} if binding is not None else {}))
     return calls, json.loads(posted[0]["data"])
 
 
@@ -514,6 +514,22 @@ def test_project_bound_turn_context_names_bound_drawing_not_session_sample(
     assert packet["drawing"] == {"id": DRAWING, "head_version": None, "layers": [], "entity_total": 0}
     assert "rooftop_demo" not in json.dumps(packet)
     assert payload["drawing_id"] == DRAWING
+
+
+def test_project_turn_without_drawing_never_names_the_session_sample(
+        custody, monkeypatch, tmp_path):
+    monkeypatch.setenv("LEAF_STORE_DIR", str(tmp_path / "store"))
+    import write_loop
+    write_loop.ensure_demo_drawing(write_loop.default_backend(), ORG, "rooftop_demo")
+    calls, payload = _start_project_turn(monkeypatch, binding=None)
+    _, kwargs = calls[0]
+    assert kwargs["project_without_drawing"] is True
+    assert kwargs["project_bound"] is False
+    packet = payload["context_packet"]
+    assert packet["drawing"] is None
+    assert packet["project_drawing"] == "none"
+    assert "rooftop_demo" not in json.dumps(packet)
+    assert payload["drawing_id"] == "rooftop_demo"
 
 
 def test_sample_session_turn_context_still_names_the_sample(custody, monkeypatch, tmp_path):

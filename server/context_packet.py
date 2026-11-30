@@ -80,10 +80,14 @@ def _project_material_context(tenant: Any, session_id: str, turn_id: str,
             page["omitted_field_count"] = 0
             page["text_truncated"] = text_truncated
         materials = section["materials"]
+        reference_materials = section.get("reference_materials")
         while len(_serialize(section)) > PROJECT_MATERIAL_CONTEXT_CHARS:
             if materials["samples"]:
                 materials["samples"].pop()
                 materials["omitted_count"] += 1
+            elif reference_materials is not None and reference_materials["samples"]:
+                reference_materials["samples"].pop()
+                reference_materials["omitted_count"] += 1
             elif fields:
                 fields.pop()
                 page["omitted_field_count"] += 1
@@ -392,7 +396,8 @@ def build_packet(tenant_id: Any, drawing_id: str,
                  session_id: Optional[str] = None,
                  turn_id: Optional[str] = None,
                  turn_max_age_s: float = 300.0,
-                 project_bound: bool = False) -> Dict[str, Any]:
+                 project_bound: bool = False,
+                 project_without_drawing: bool = False) -> Dict[str, Any]:
     """Assemble the §4 ContextPacket for one turn. Pure reads; no writes.
 
     `tenant_id` may be the plain str or the TenantContext (it IS its tenant_id
@@ -404,6 +409,8 @@ def build_packet(tenant_id: Any, drawing_id: str,
     revalidated project-drawing-state back-edge, so this packet names only the
     bound id and never reads the app-level drawing store or its upload marker
     (that store holds the session's sample drawing, not the project's).
+    `project_without_drawing` omits drawing grounding and app-store reads unless
+    `project_bound` is True, which takes precedence.
     """
     tools = _visible_tools(str(tenant_id))
     entries = _catalog_entries(tools)
@@ -425,6 +432,10 @@ def build_packet(tenant_id: Any, drawing_id: str,
     if project_bound:
         packet.update({"drawing": _empty_drawing(drawing_id), "versions": [],
                        "checkout": {"held_by": None, "expires_at": None}})
+    elif project_without_drawing:
+        packet.update({"drawing": None, "versions": [],
+                       "checkout": {"held_by": None, "expires_at": None},
+                       "project_drawing": "none"})
     else:
         packet.update(_drawing_sections(str(tenant_id), drawing_id))
         source = _drawing_source(str(tenant_id), drawing_id, packet["drawing"].get("head_version"))
@@ -464,7 +475,7 @@ def build_packet(tenant_id: Any, drawing_id: str,
     if len(raw) >= MAX_PACKET_CHARS and "project_material_context" in packet:
         del packet["project_material_context"]
         raw = _serialize(packet)
-    layers = packet["drawing"]["layers"]
+    layers = packet["drawing"]["layers"] if packet["drawing"] is not None else []
     omitted = 0
     if layers and "more" in layers[-1]:
         omitted = layers[-1]["more"]

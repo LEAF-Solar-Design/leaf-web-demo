@@ -228,3 +228,12 @@ it("unbound sample session still names the sample drawing", async () => {
   expect(prompt).toContain("Panels");
   expect(prompt).toContain("rooftop_demo.dwg");
 });
+it("project without a drawing gets a null drawing_id, never the session sample", async () => {
+  const prompt = await capturePrompt({ binding: null }, { drawing: null, project_drawing: "none",
+    versions: [], checkout: { held_by: null, expires_at: null } });
+  const packet = packetOf(prompt);
+  expect(packet.drawing_id).toBeNull();
+  expect(packet.drawing).toBeNull();
+  expect(packet.project_drawing).toBe("none");
+  expect(JSON.stringify(packet)).not.toContain("rooftop_demo");
+});
