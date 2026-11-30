@@ -50,25 +50,42 @@ describe('account identity next to Sign out', () => {
 
 afterEach(cleanup)
 
-it('ignores Estimator overlays and cannot grant its rail or expose it on the stage', () => {
+it('ignores Estimator overlays and renders it as a new-tab link on the console only', () => {
   const originalUrl = window.location.href
   window.history.replaceState({}, '', '/app')
   const probe = vi.spyOn(estimatorSurfaceStatus, 'useEstimatorSurfaceStatus').mockReturnValue(null)
   const overlay = vi.spyOn(surfaceOverlay, 'useSurfaceConfigOverlay').mockReturnValue({ estimator: { chrome: { tab: true, rail: null } } })
+  const onSelect = vi.fn()
+  const expectLink = () => {
+    const link = screen.getByRole('link', { name: /Estimator/ })
+    expect(link).toBeVisible()
+    expect(link).toHaveAttribute('href', 'https://estimator-studio-staging-973968415611.us-central1.run.app/3d/')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(link).not.toHaveAttribute('role')
+    expect(screen.queryByRole('tab', { name: /Estimator/ })).toBeNull()
+    return link
+  }
   setEstimatorSurfaceStatus(null)
   try {
-    const { rerender } = render(<ProductSurfaceTabs activeSurface="cad" states={states} onSelect={() => {}} />)
-    expect(screen.queryByRole('tab', { name: 'Estimator' })).toBeNull()
+    const { rerender } = render(<ProductSurfaceTabs activeSurface="cad" states={states} onSelect={onSelect} />)
+    expectLink()
     setEstimatorSurfaceStatus({ state: 'on', bindings: [{ project_id: 'bound' }] })
-    rerender(<ProductSurfaceTabs activeSurface="cad" states={states} onSelect={() => {}} />)
-    expect(screen.getByRole('tab', { name: 'Estimator' })).toBeVisible()
+    rerender(<ProductSurfaceTabs activeSurface="cad" states={states} onSelect={onSelect} />)
+    expectLink()
     overlay.mockReturnValue({ estimator: { chrome: { tab: false } } })
-    rerender(<ProductSurfaceTabs activeSurface="cad" states={states} onSelect={() => {}} />)
-    expect(screen.getByRole('tab', { name: 'Estimator' })).toBeVisible()
+    rerender(<ProductSurfaceTabs activeSurface="cad" states={states} onSelect={onSelect} />)
+    const link = expectLink()
+    // The click must never select a surface. Default is cancelled only so
+    // jsdom does not log its unimplemented-navigation notice.
+    link.addEventListener('click', (event) => event.preventDefault(), { once: true })
+    fireEvent.click(link)
+    expect(onSelect).not.toHaveBeenCalled()
     overlay.mockReturnValue({ estimator: { chrome: { tab: true } } })
     window.history.replaceState({}, '', '/try')
-    rerender(<ProductSurfaceTabs activeSurface="cad" states={states} onSelect={() => {}} />)
-    expect(screen.queryByRole('tab', { name: 'Estimator' })).toBeNull()
+    rerender(<ProductSurfaceTabs activeSurface="cad" states={states} onSelect={onSelect} />)
+    expect(screen.queryByRole('link', { name: /Estimator/ })).toBeNull()
+    expect(screen.queryByRole('tab', { name: /Estimator/ })).toBeNull()
     expect(productSurfaceFromSearch('?surface=estimator')).toBe(DEFAULT_PRODUCT_SURFACE)
   } finally {
     probe.mockRestore(); overlay.mockRestore(); setEstimatorSurfaceStatus(null)

@@ -1,4 +1,5 @@
 import { sceneForPath } from './routeScene.js'
+import { estimatorLaunchUrl } from '../estimator/estimatorOrigins.js'
 
 export const DEFAULT_PRODUCT_SURFACE = 'cad'
 
@@ -568,8 +569,8 @@ export const PRODUCT_SURFACES = Object.freeze([
     id: 'estimator',
     label: 'Estimator',
     eyebrow: 'Project estimate',
-    title: 'Work in the linked estimator',
-    description: 'Open the estimator linked to this project.',
+    title: 'Open the hosted estimator',
+    description: 'Opens the Estimator in a new browser tab.',
     familyIds: Object.freeze([]),
     contract: deepFreeze({
       ground: 'embedded-app',
@@ -740,9 +741,23 @@ export const SURFACE_RAIL_PROBES = Object.freeze({
     const labDeepLink = typeof window !== 'undefined' && /^\/app\/lab(?:\/(?:graph|widgets|history|runs|deploys))?\/?$/.test(window.location.pathname)
     return status?.state === 'on' || labDeepLink
   },
-  estimator: () => estimatorSurfaceStatus?.state === 'on'
-    && Array.isArray(estimatorSurfaceStatus.bindings) && estimatorSurfaceStatus.bindings.length > 0,
+  // The Estimator tab is an external link to the hosted app (operator: link,
+  // never port), so its rail is "this Studio origin has a configured estimator".
+  // estimatorSurfaceStatus stays settable for the embedded code but gates nothing.
+  estimator: () => estimatorLaunchUrl() !== null,
 })
+
+// Surfaces whose tab is a plain link to a hosted app in a new browser tab.
+// A lookup keyed by surface id, never an id comparison (surfaceGates scans
+// shell files for those). Each entry returns the href, or null when this
+// origin has none.
+export const EXTERNAL_SURFACE_LINKS = Object.freeze({
+  estimator: () => estimatorLaunchUrl(),
+})
+
+export function externalSurfaceHref(id) {
+  return Object.hasOwn(EXTERNAL_SURFACE_LINKS, id) ? EXTERNAL_SURFACE_LINKS[id]() : null
+}
 
 export function setLabSurfaceStatus(status) {
   labSurfaceStatus = status
@@ -759,7 +774,10 @@ export function surfaceRailState(id, status = labSurfaceStatus,
     && SURFACE_RAIL_PROBES[rail](status) : true
 }
 
+// An external-link surface is never selectable: `?surface=estimator` must not
+// mount the embedded ground the tab no longer opens.
 export function normalizeProductSurface(value, status = labSurfaceStatus) {
+  if (typeof value === 'string' && Object.hasOwn(EXTERNAL_SURFACE_LINKS, value)) return DEFAULT_PRODUCT_SURFACE
   return SELECTABLE_SURFACE_IDS.has(value) && surfaceRailState(value, status) ? value : DEFAULT_PRODUCT_SURFACE
 }
 
@@ -781,8 +799,8 @@ export function searchForProductSurface(search, surfaceId) {
 export function productSurfaceStates({ sessionActive, hasDrawing, apsLive, iosReady = false, solarReady = false, labStatus = labSurfaceStatus } = {}) {
   return {
     estimator: surfaceRailState('estimator')
-      ? { state: 'available', label: 'Ready' }
-      : { state: 'hidden', label: 'Estimator is unavailable right now.' },
+      ? { state: 'available', label: 'Opens in new tab' }
+      : { state: 'hidden', label: 'Estimator is unavailable here.' },
     lab: surfaceRailState('lab', labStatus)
       ? labStatus?.state === 'on' ? { state: 'available', label: 'Ready' } : { state: 'unavailable', label: 'Lab is unavailable right now.' }
       : { state: 'hidden', label: 'Lab is unavailable right now.' },

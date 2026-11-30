@@ -214,7 +214,8 @@ it.each([subscribeBeforeLogout, subscribeUnauthorized])('sign-out fences a pendi
   act(() => { subscribe.mock.calls[0][0]() })
   await act(async () => { complete({ state: 'on', bindings: [{ project_id: 'bound' }] }) })
   expect(hook.result.current.state).toBe('signed-out')
-  expect(surfaceRailState('estimator', null, 'app')).toBe(false)
+  // The rail follows the configured launch URL, not the status probe or sign-in.
+  expect(surfaceRailState('estimator', null, 'app')).toBe(true)
   act(() => { authState.authority = 'human-b'; subscribeTokenStored.mock.calls[0][0]() })
   await act(async () => {})
   expect(hook.result.current.state).toBe('on')
