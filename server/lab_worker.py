@@ -228,7 +228,9 @@ class LabWorker:
                 self._suspend(run, off)
             if run.lost or run.suspended or run.terminal:
                 return
-            if state != "finished" and not self._append(run, [{
+            # Every terminal state, including finished, appends its run-level
+            # event first: the live stream only forwards events, never the row.
+            if not self._append(run, [{
                     "kind": state, "payload": dict(
                         {"reason": reason} if reason else {},
                         **({"cleanup_confirmed": False} if not cleanup_confirmed else {}))}]):

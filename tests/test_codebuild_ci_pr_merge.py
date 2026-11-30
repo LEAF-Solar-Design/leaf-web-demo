@@ -143,5 +143,28 @@ class TestPrMerge(unittest.TestCase):
         self.assertIn(f"LEAF_PR_MERGE state=conflict head={self.head} "
                       f"base={self.trusted}", result.stdout)
         self.assertIn("does not merge cleanly with main", result.stderr)
+        self.assertEqual(result.stdout.count("LEAF_PR_MERGE state=conflict"), 1)
+        self.assertIn("LEAF_PR_MERGE_GIT ", result.stdout)
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+
+    def test_git_error_is_reported_as_ci_fault_not_conflict(self):
+        self.trusted = "0123456789abcdef0123456789abcdef01234567"
+        result = self.run_block()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("LEAF_PR_MERGE state=error "), 2)
+        self.assertIn("LEAF_PR_MERGE_GIT ", result.stdout)
+        self.assertNotIn("state=conflict", result.stdout)
+        self.assertIn("CI fault, not a PR conflict", result.stderr)
+        self.assertNotIn("does not merge cleanly", result.stderr)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+
+    def test_timeout_is_retried_with_the_longer_bound(self):
+        result = self.run_block(LEAF_PR_MERGE_TIMEOUT="0.001",
+                                LEAF_PR_MERGE_RETRY_TIMEOUT="60")
+        self.assertIn("LEAF_PR_MERGE state=timeout ", result.stdout)
+        self.assertNotIn("state=conflict", result.stdout)
+        self.assert_receipt(result, "merged")
+        self.assertEqual(self.git("show", "-s", "--format=%P", "HEAD").split(),
+                         [self.head, self.trusted])

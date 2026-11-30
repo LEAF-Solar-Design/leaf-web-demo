@@ -12,6 +12,19 @@ function Items({ title, items, ordered, note }) {
     ? <List>{items.map((item, i) => <li key={i}>{item}</li>)}</List> : <p>None</p>}</div>
 }
 
+// The server's refusal reason (bounded to 200 chars, whitespace collapsed) and
+// HTTP status, rendered as plain text; a failure with no status stays generic.
+const REASON_MAX = 200
+function decisionErrorText(e) {
+  if (typeof e?.status !== 'number') return 'Could not complete the plan decision. Try again.'
+  const raw = e.body?.error?.message
+  let reason = typeof raw === 'string' ? raw.trim().replace(/\s+/g, ' ') : ''
+  if (reason.length > REASON_MAX) reason = reason.slice(0, REASON_MAX) + '...'
+  return reason
+    ? `Could not complete the plan decision: ${reason} (HTTP ${e.status}).`
+    : `Could not complete the plan decision (HTTP ${e.status}). Try again.`
+}
+
 export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, resolved, pending, disabled, onResumed }) {
   const { confirmation_id: id, revision, plan } = proposal
   const [editing, setEditing] = useState(false)
@@ -58,7 +71,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       else track(result.planRevised ? 'plan.revised' : 'plan.cancelled')
     } catch (e) {
       if (e.status === 410) setExpired(true)
-      else setError(e.secretRefused ? e.message : 'Could not complete the plan decision. Try again.')
+      else setError(e.secretRefused ? e.message : decisionErrorText(e))
     } finally {
       setBusy(false)
     }

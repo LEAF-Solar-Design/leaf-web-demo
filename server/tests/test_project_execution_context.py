@@ -185,6 +185,54 @@ def test_old_unbound_project_drawing_approval_requires_new_proposal(router, monk
     assert calls == []
 
 
+def test_plan_approval_confirm_rebuilds_project_binding(router, monkeypatch):
+    """R2-F: the plan card's Approve turn rebuilds project context from the
+    plan row's payload, so the harness resolves the same project session."""
+    _session, calls = router
+    monkeypatch.setattr(session_store, "consume_approval", lambda *_a, **_k: {
+        "tool": None, "capability": None, "params": None, "kind": "propose_build_plan",
+        "payload": {context.KEY: deepcopy(BOUND)}, "approved": True})
+    response = sessions.post_message("session-1", sessions.MessageRequest(
+        confirm={"confirmationId": "plan-1", "approved": True}), object(), ORG)
+    assert response.status_code == 202
+    assert calls[0][context.KEY] == BOUND
+    assert calls[0]["confirm"]["confirmation_id"] == "plan-1"
+    assert calls[0]["confirm"]["approved"] is True
+    assert "dwg" not in calls[0]["confirm"]["proposal"]
+
+
+def test_unbound_project_plan_approval_requires_new_proposal(router, monkeypatch):
+    """A project-scoped plan approval without a stored binding fails closed,
+    the same as a run approval, instead of running against the wrong session."""
+    _session, calls = router
+    monkeypatch.setattr(session_store, "consume_approval", lambda *_a, **_k: {
+        "tool": None, "capability": None, "params": None, "kind": "propose_build_plan",
+        "payload": None, "approved": True})
+    response = sessions.post_message("session-1", sessions.MessageRequest(
+        confirm={"confirmationId": "old-plan", "approved": True}), object(), ORG)
+    assert response.status_code == 409
+    assert b"project_execution_context_required" in response.body
+    assert calls == []
+
+
+def test_unbound_plan_approval_outside_a_project_still_confirms(router, monkeypatch):
+    session, calls = router
+    legacy = {**session, "project_id": None, "org_id": None}
+    monkeypatch.setattr(sessions, "_require_owned_session", lambda *_a: deepcopy(legacy))
+    monkeypatch.setattr(session_store, "consume_approval", lambda *_a, **_k: {
+        "tool": None, "capability": None, "params": None, "kind": "propose_build_plan",
+        "payload": None, "approved": True})
+    response = sessions.post_message("session-1", sessions.MessageRequest(
+        confirm={"confirmationId": "plan-legacy", "approved": True}), object(), ORG)
+    assert response.status_code == 202
+    assert context.KEY not in calls[0]
+
+
+def test_approval_payload_without_any_binding_stays_none():
+    import entity_scope
+    assert context.approval_payload(entity_scope.approval_payload(None, None), None) is None
+
+
 def test_turn_start_persists_binding_and_emits_only_constant_sidecar(custody, monkeypatch):
     session, _calls = custody
     events, posted, relays = [], [], []
@@ -417,3 +465,67 @@ def test_project_storage_drawing_state_refuses_revoked_role(verified_drawing_sta
     assert response.status_code == 403
     assert json.loads(response.body)["error"]["error_code"] == "project_context_forbidden"
     assert calls["authors"] == []
+
+
+def _start_project_turn(monkeypatch, *, binding):
+    posted = []
+    monkeypatch.delenv("LEAF_AUTHOR_HARNESS_URL", raising=False)
+    monkeypatch.delenv("LEAF_CONVERSE_HARNESS_URL", raising=False)
+    monkeypatch.setattr(turn_runner.entitlements, "resolve_tier", lambda _t: "hosted_pro")
+    monkeypatch.setattr(turn_runner.entitlements, "resolve_roles", lambda _t: ((), False))
+    monkeypatch.setattr(turn_runner.request_journal, "enabled", lambda: False)
+    monkeypatch.setattr(session_store, "try_begin_turn", lambda *_a, **_k: True)
+    monkeypatch.setattr(session_store, "append_event", lambda *_a: None)
+    monkeypatch.setattr(turn_runner, "_harness_url", lambda: "http://synthetic-harness")
+    monkeypatch.setattr(turn_runner.instant_execution, "assignment_for_session", lambda *_a: None)
+    monkeypatch.setattr(turn_runner.instant_execution, "project_assignment", lambda *_a: None)
+    monkeypatch.setattr(turn_runner.broker_client, "harness_headers", lambda: {})
+    monkeypatch.setattr(deps, "all_tools", lambda tid=None: [])
+    monkeypatch.setattr(turn_runner, "_spawn_relay", lambda *_a, **_k: None)
+    build = turn_runner.context_packet.build_packet
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append((args, kwargs))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(turn_runner.context_packet, "build_packet", record)
+
+    def post(_url, **kwargs):
+        posted.append(deepcopy(kwargs))
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(turn_runner.requests, "post", post)
+    turn_runner.start_turn(ORG, "session-1", text="what drawing is open?",
+                           project_execution_context=binding)
+    return calls, json.loads(posted[0]["data"])
+
+
+def test_project_bound_turn_context_names_bound_drawing_not_session_sample(
+        custody, monkeypatch, tmp_path):
+    monkeypatch.setenv("LEAF_STORE_DIR", str(tmp_path / "store"))
+    import write_loop
+    write_loop.ensure_demo_drawing(write_loop.default_backend(), ORG, "rooftop_demo")
+    calls, payload = _start_project_turn(monkeypatch, binding=BOUND)
+    args, kwargs = calls[0]
+    assert args == (ORG, DRAWING)
+    assert kwargs["project_bound"] is True
+    packet = payload["context_packet"]
+    assert packet["drawing"] == {"id": DRAWING, "head_version": None, "layers": [], "entity_total": 0}
+    assert "rooftop_demo" not in json.dumps(packet)
+    assert payload["drawing_id"] == DRAWING
+
+
+def test_sample_session_turn_context_still_names_the_sample(custody, monkeypatch, tmp_path):
+    session, _calls = custody
+    session.update(project_id=None, org_id=None)
+    monkeypatch.setenv("LEAF_STORE_DIR", str(tmp_path / "store"))
+    import write_loop
+    write_loop.ensure_demo_drawing(write_loop.default_backend(), ORG, "rooftop_demo")
+    calls, payload = _start_project_turn(monkeypatch, binding=None)
+    args, kwargs = calls[0]
+    assert args == (ORG, "rooftop_demo")
+    assert kwargs["project_bound"] is False
+    packet = payload["context_packet"]
+    assert packet["drawing"]["id"] == "rooftop_demo"
+    assert packet["drawing"]["layers"] and packet["drawing"]["entity_total"] > 0

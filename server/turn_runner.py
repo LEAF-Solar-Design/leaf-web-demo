@@ -33,6 +33,8 @@ Semantics (frozen order):
          stream=True, timeout=(5, TURN_MAX_S)   (converse var preferred)
            immediate 401              -> TurnRejected(401, GRANT_REQUIRED, extra={grant_required:True})
            immediate 429              -> TurnRejected(429, llm_quota_exhausted|llm_rate_limited)
+           immediate 409/410          -> TurnRejected(409 BAD_PARAMS | 410 CONFIRMATION_EXPIRED,
+                                         approval_unredeemed=True)
            immediate connection error -> TurnRejected(502, BROKER_UNREACHABLE)
            (all of the above release the CAS via end_turn before raising)
       -> else return turn_id immediately; a detached daemon thread drains the
@@ -1024,8 +1026,11 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         harness_headers["x-leaf-instant-assignment"] = header
 
     try:
+        # A project-bound turn grounds on the server-owned binding's drawing,
+        # never the session's app-level sample drawing (e.g. `rooftop_demo`).
         payload["context_packet"] = context_packet.build_packet(
-            tenant_id, sess["drawing_id"], classifier_hint=classifier_hint,
+            tenant_id, payload["drawing_id"], classifier_hint=classifier_hint,
+            project_bound=project_execution_context is not None,
             entitlements_override=entitlements.entitlements_for(
                 entitlement_tier, entitlement_roles, entitlement_elevated),
             grant_timeout_s=CONTEXT_PACKET_GRANT_TIMEOUT_S,
@@ -1157,6 +1162,21 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
             or f"harness rejected the request (HTTP {resp.status_code})"
         resp.close()
         raise _rejected(400, ErrorCode.BAD_PARAMS, msg, approval_unredeemed=True)
+
+    if resp.status_code in (409, 410):
+        # ConverseLoop refused the confirm before acting on it (unknown,
+        # already decided, or expired: harness server.ts ConfirmationInvalidError).
+        # The harness decided nothing, so the approval is given back. 410 is the
+        # expired case; 409 keeps the (409, BAD_PARAMS) shape converse.js reads as
+        # 'approval_stale', instead of folding into "broker unreachable".
+        _release_cas()
+        body = _safe_json(resp) or {}
+        msg = body.get("message") or (body.get("error") or {}).get("message")             or f"harness refused the confirmation (HTTP {resp.status_code})"
+        status = resp.status_code
+        resp.close()
+        if status == 410:
+            raise _rejected(410, ErrorCode.CONFIRMATION_EXPIRED, msg, approval_unredeemed=True)
+        raise _rejected(409, ErrorCode.BAD_PARAMS, msg, approval_unredeemed=True)
 
     if resp.status_code >= 400:
         # Everything left is AMBIGUOUS and must stay that way. A 500 can be
@@ -2463,7 +2483,14 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                                 confirmation_id=cid, session_id=session_id, tenant_id=tenant_id,
                                 turn_id=turn_id, tool=None, params=None,
                                 capability=None, rationale=None, kind="propose_build_plan",
-                                payload=None,
+                                # Same server-owned bindings as run_capability. The
+                                # approve turn rebuilds project context ONLY from this
+                                # payload; without it the harness resolves a different
+                                # session and refuses the confirmation (R2-F). Both
+                                # helpers return None when there is no binding.
+                                payload=project_context_binding.approval_payload(
+                                    entity_scope_binding.approval_payload(None, entity_scope),
+                                    project_execution_context),
                                 ttl_s=agent_gate.session_card_ttl_s(tenant_id, cid, approval_ttl_s()),
                             )
                         except sqlite3.IntegrityError:

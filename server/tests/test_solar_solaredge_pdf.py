@@ -166,6 +166,31 @@ def test_page_schedule_uses_painted_glyph_order_and_preserves_repeats():
     )]
 
 
+@pytest.mark.parametrize(("media", "page_extra", "origin"), [
+    (b"0 0 200 100", b"/CropBox [10 20 180 90]", (20, 25)),
+    (b"0 0 200 100", b"/Rotate 90", (45, 170)),
+    (b"0 0 200 100", b"/Rotate 180", (170, 55)),
+    (b"0 0 200 100", b"/Rotate -90", (55, 30)),
+    (b"0 0 200 100", b"/CropBox [10 20 180 90] /Rotate 90", (25, 150)),
+    (b"10 15 200 100", b"/CropBox [0 0 180 90]", (20, 30)),
+])
+def test_page_schedule_measures_origins_from_visible_edges(media, page_extra, origin):
+    data = _pdf(b"BT /F1 10 Tf 30 45 Td (S01) Tj ET", resources=HELVETICA,
+                mediabox=media, page_extra=page_extra)
+    assert list(pdf.iter_page_placements(data, [("S01",)])) == [(
+        pdf.PageTagPlacement("S01", *origin),
+    )]
+
+
+@pytest.mark.parametrize(("page_extra", "code"), [
+    (b"/CropBox [210 0 300 80]", "PAGE_BOX_UNSUPPORTED"),
+    (b"/Rotate 45", "PAGE_ROTATION_UNSUPPORTED"),
+])
+def test_page_schedule_rejects_invalid_visible_frame(page_extra, code):
+    with pytest.raises(SolarEdgePdfError, match=code):
+        pdf.audit_page_schedule(_pdf(b"", page_extra=page_extra), [()])
+
+
 @pytest.mark.parametrize(("first_matrix", "second_matrix", "between", "observed"), [
     (b"1 0 0 1 5 80", b"1 0 0 1 11.67 80", b"", ("S01",)),
     (b"0 1 -1 0 5 50", b"0 1 -1 0 5 56.67", b"", ("S01",)),

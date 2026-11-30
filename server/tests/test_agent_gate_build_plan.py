@@ -233,6 +233,73 @@ def test_sample_drawing_plan_refusal_never_raises():
     ) == agent_router.SAMPLE_DRAWING_BRANCH_REFUSAL
 
 
+def test_sample_drawing_plan_refusal_skips_a_project_bound_turn():
+    branch_args = {"plan": {"target": "branch"}}
+    sample = {"drawing_id": "rooftop_demo"}
+    assert agent_router.sample_drawing_plan_refusal(
+        "propose_build_plan", branch_args, sample, project_bound=True,
+    ) is None
+    assert agent_router.sample_drawing_plan_refusal(
+        "propose_build_plan", branch_args, sample, project_bound=False,
+    ) == agent_router.SAMPLE_DRAWING_BRANCH_REFUSAL
+
+
+PROJECT_BINDING = {
+    "schema": "leaf.project-execution-context.v1",
+    "organization_id": "11111111-1111-4111-8111-111111111111",
+    "project_id": "22222222-2222-4222-8222-222222222222",
+    "drawing_id": "33333333-3333-4333-8333-333333333333",
+    "input_version_id": "44444444-4444-4444-8444-444444444444",
+    "intake_sha256": "a" * 64,
+}
+PROJECT_SESSION = {
+    "tenant_id": TENANT, "org_id": TENANT,
+    "project_id": PROJECT_BINDING["project_id"], "drawing_id": "rooftop_demo",
+}
+
+
+@pytest.fixture
+def project_plan_gate(drawing_plan_gate, monkeypatch):
+    monkeypatch.setattr(agent_router.platform_link, "require_project_session_access",
+                        lambda *_a, **_kw: TENANT)
+    sessions = agent_router.session_store
+
+    def gate(turn_started_data):
+        monkeypatch.setattr(sessions, "turn_started_data", turn_started_data)
+        return drawing_plan_gate(dict(create_plan(), target="branch"), dict(PROJECT_SESSION))
+
+    return gate
+
+
+def test_branch_plan_in_a_project_bound_turn_is_allowed(project_plan_gate):
+    seen = []
+
+    def started(*ids):
+        seen.append(ids)
+        return {"project_execution_context": dict(PROJECT_BINDING)}
+
+    result = project_plan_gate(started)
+    assert result["decision"] == "awaiting_approval"
+    assert seen == [(SESSION, "app-proposal-turn", TENANT)]
+
+
+def _binding_read_fails(*_a):
+    raise ValueError("ambiguous turn_started events")
+
+
+@pytest.mark.parametrize("started", [
+    _binding_read_fails,
+    lambda *_a: None,
+    lambda *_a: {},
+    lambda *_a: {"project_execution_context": {"schema": "bogus"}},
+])
+def test_branch_plan_without_a_valid_project_binding_is_still_refused(project_plan_gate, started):
+    result = project_plan_gate(started)
+    assert result["decision"] == "deny"
+    assert result["reason"] == agent_router.SAMPLE_DRAWING_BRANCH_REFUSAL
+    assert agent_gate.list_pending() == []
+
+
 def test_plan_registers_the_app_authority_tuple(monkeypatch):
     monkeypatch.setenv("LEAF_APP_DISPATCH_SECRET", "test-secret")
     sessions = agent_router.session_store

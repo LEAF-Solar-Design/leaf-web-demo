@@ -966,10 +966,18 @@ def _submit_job(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any], dw
         execution = {"operation": native.OPERATION, "native_preview": native_preview}
     if lab_corpus is not None:
         execution = {'operation': corpus_adapter.OPERATION, 'lab_corpus': lab_corpus}
+    # Unbound keyed reads have no unique index; dedupe them on (tenant, NULL project, key).
+    keyed_unbound_read = bool(
+        idempotency_key and project_id is None
+        and native_preview is None and lab_corpus is None and plan is None
+        and capability_provenance is None and completion_provenance is None
+        and "drawing.read" in ((tool or {}).get("capabilities") or [])
+    )
     max_inflight = tenant_max_inflight()
     created = True
     if job_store_mode() == "postgres":
-        submit = (_submit_bound_postgres if solve_scope is not None or proposal_candidate is not None
+        submit = (_submit_bound_postgres
+                  if solve_scope is not None or proposal_candidate is not None or keyed_unbound_read
                   else _pg_store.submit)
         job_id, created = submit({
             "job_id": job_id,
@@ -989,11 +997,13 @@ def _submit_job(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any], dw
     else:
         with _lock:
             conn = _db()
-            bound_transaction = (solve_scope is not None or proposal_candidate is not None) and bool(idempotency_key)
+            bound_transaction = (((solve_scope is not None or proposal_candidate is not None)
+                                  and bool(idempotency_key)) or keyed_unbound_read)
             if bound_transaction:
                 # Null-project keys have no unique index; serialize across processes too.
                 conn.execute("BEGIN IMMEDIATE")
-            if idempotency_key and (project_id or solve_scope is not None or proposal_candidate is not None):
+            if idempotency_key and (project_id or solve_scope is not None
+                                    or proposal_candidate is not None or keyed_unbound_read):
                 existing = conn.execute(
                     "SELECT job_id, submission_fingerprint FROM jobs "
                     "WHERE tenant_id = ? AND project_id IS ? AND idempotency_key = ?",
@@ -1072,6 +1082,36 @@ def get_job(job_id: str) -> Optional[Dict[str, Any]]:
         return _pg_store.get(job_id)
     rows = _query("SELECT * FROM jobs WHERE job_id = ?", (job_id,))
     return _row_to_record(rows[0]) if rows else None
+
+
+def stored_tool_manifest_digest(record: Dict[str, Any]) -> Optional[str]:
+    """Read the frozen async tool definition for an already authorized job."""
+    job_id, tenant_id = record["job_id"], record["tenant_id"]
+    if job_store_mode() == "postgres":
+        context = _pg_store.durable_context(job_id)
+        if context is None or str(context["tenant_id"]) != tenant_id:
+            return None
+        execution = context["execution"]
+    else:
+        rows = _query("SELECT execution_json FROM jobs WHERE job_id = ? AND tenant_id = ?",
+                      (job_id, tenant_id))
+        try:
+            execution = json.loads(rows[0]["execution_json"]) if rows else None
+        except (ValueError, TypeError):
+            return None
+    tool = execution.get("tool") if isinstance(execution, dict) else None
+    if not isinstance(tool, dict) or tool.get("name") != record.get("tool"):
+        return None
+    pin = tool.get("catalog_digest")
+    if pin is not None:
+        if isinstance(pin, str) and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", pin):
+            return "sha256:" + pin.removeprefix("sha256:")
+        return None
+    from deps import catalog_tool_digest
+    try:
+        return catalog_tool_digest(tool)
+    except (ValueError, TypeError):
+        return None
 
 
 def list_jobs(tenant_id: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
@@ -1194,7 +1234,7 @@ def heartbeat_lease(job_id: str, worker_id: str, progress: Optional[str] = None)
 
 
 def _submit_bound_postgres(row, *, max_inflight):
-    """Serialize bound key reuse even without a project-scoped unique index.
+    """Serialize bound or unbound-read key reuse even without a project-scoped unique index.
 
     Use the store's tenant admission lock and existing execution JSON column.
     Ordinary submissions retain their original store path.

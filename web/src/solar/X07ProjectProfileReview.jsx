@@ -14,6 +14,21 @@ const validRoles = roles => roles && typeof roles === 'object' && !Array.isArray
 const profile = (value, customer) => value?.customer_key === customer && label(value.profile_id)
   && Number.isSafeInteger(value.version) && value.version > 0 && validRoles(value.roles)
 
+const matchesBinding = (data, binding) => data?.customer_key === binding.organization_id
+  && data.project_key === binding.project_id && data.drawing_key === binding.drawing_id
+  && data.input_version_id === binding.input_version_id
+
+function roofPreview(data) {
+  const candidates = Array.isArray(data.roof_inheritance_candidates)
+    ? data.roof_inheritance_candidates.slice(0, 64).filter(row =>
+      typeof row?.handle === 'string' && /^[0-9A-F]{1,32}$/.test(row.handle)
+      && label(row.role?.layer) && (row.kind === 'outline' ? row.role.block === undefined
+        : row.kind === 'insert' && label(row.role.block))
+      && Array.isArray(row.bounds) && row.bounds.length === 4 && row.bounds.every(Number.isFinite))
+    : []
+  return { profile: data.profile, candidates }
+}
+
 export default function X07ProjectProfileReview(props) {
   const { solarBinding: b, projectClient: client, authorityKey, isCurrent } = props
   const epoch = useRef({ client, predicate: isCurrent, value: 0 })
@@ -28,6 +43,7 @@ export default function X07ProjectProfileReview(props) {
 function ScopedReview(props) {
   const { solarBinding: b, projectClient: client, isCurrent } = props
   const [view, setView] = useState(null), [attempt, setAttempt] = useState(0)
+  const [reloadedPreview, setReloadedPreview] = useState(null)
   const callbacks = useMemo(() => {
     const unpack = response => {
       if (!current(isCurrent) || response?.ok !== true) throw new Error('Profile operation unavailable')
@@ -41,7 +57,12 @@ function ScopedReview(props) {
     return {
       loadProfile: async (customer, options) => {
         if (customer !== b.organization_id) throw new Error('Profile operation unavailable')
-        return checkedProfile(await client.readRoleProfile(options))
+        const response = await client.readRoleProfile(options)
+        const value = checkedProfile(response)
+        if (!options?.signal?.aborted) {
+          setReloadedPreview(matchesBinding(response.data, b) ? roofPreview(response.data) : null)
+        }
+        return value
       },
       saveProfile: async (customer, roles, options) => {
         if (customer !== b.organization_id) throw new Error('Profile operation unavailable')
@@ -72,8 +93,7 @@ function ScopedReview(props) {
     Promise.resolve().then(() => client.readRoleProfile({ signal: controller.signal })).then(response => {
       if (!active || controller.signal.aborted || !current(isCurrent)) return
       const data = response?.data
-      if (response?.ok !== true || data?.customer_key !== b.organization_id || data?.project_key !== b.project_id
-          || data?.drawing_key !== b.drawing_id || data?.input_version_id !== b.input_version_id
+      if (response?.ok !== true || !matchesBinding(data, b)
           || !Number.isSafeInteger(data.expected_version) || data.expected_version < 0) throw new Error('Invalid profile')
       const pin = data.application_record
       if (pin !== null && (!profile(pin, b.organization_id) || pin.project_key !== b.project_id)) throw new Error('Invalid pin')
@@ -89,7 +109,8 @@ function ScopedReview(props) {
   if (view.application_record) return <section aria-label="Confirmed drawing profile">
     <p role="status">Saved drawing roles loaded.</p>
     <X07CustomerProfileEditor customerKey={b.organization_id} drawingKey={b.drawing_id}
-      applicationRecord={view.application_record} pinnedRoles={view.application_record.roles} {...callbacks} />
+      applicationRecord={view.application_record} pinnedRoles={view.application_record.roles}
+      roofPreview={reloadedPreview} {...callbacks} />
   </section>
   return <X07DrawingRoleProfileReview {...props} customerKey={b.organization_id} drawingKey={b.drawing_id} {...callbacks} />
 }

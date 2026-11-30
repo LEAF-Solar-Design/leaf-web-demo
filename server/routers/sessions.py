@@ -1599,7 +1599,7 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
                 frozen_project_context = project_execution_context.revalidate(tenant, session, frozen_project_context)
             elif (session.get("project_id") is not None
                   and (approval.get("capability") in ("drawing.read", "drawing.write")
-                       or approval.get("kind") == "run_capability")):
+                       or approval.get("kind") in ("run_capability", "propose_build_plan"))):
                 raise project_execution_context.ContextError("project_execution_context_required")
         except project_execution_context.ContextError as exc:
             return error_response(ErrorCode.BAD_PARAMS, str(exc), retryable=False,

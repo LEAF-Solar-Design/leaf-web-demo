@@ -1283,6 +1283,7 @@ class CustomizationService:
         if not enabled(5, tenant_id):
             raise CustomizationServiceError("customization_stage_disabled", 404)
         plan_fields = {}
+        planned_tool_name = None
         change_kind = "revise" if target_tool_name else "create"
         if customization_flags.plan_mode_enabled(tenant_id):
             record = agent_gate.consumed_build_plan(
@@ -1299,6 +1300,7 @@ class CustomizationService:
             target = plan["target"]
             change_kind = plan["change_kind"]
             target_tool_name = plan.get("target_tool_name")
+            planned_tool_name = plan["tool_name"]
             description = build_plan.render_description(plan)
             plan_fields = {
                 "plan_confirmation_id": record["confirmation_id"],
@@ -1359,6 +1361,15 @@ class CustomizationService:
         )
         if target == "branch" and target_tool_name:
             self._branch_revision_base(tenant_id, base, target_tool_name)
+        elif (target == "branch" and change_kind == "create" and planned_tool_name is not None
+              and self._planned_create_is_published(tenant_id, base, planned_tool_name, idempotency_key)):
+            # R2-H: a planned create whose name is already published for this tenant
+            # would stage the model's own version (usually 1.0.0) and lose to the
+            # existing name/version at publish (branch_version_conflict). Build it as a
+            # revision of the latest published version instead: the revision path
+            # seeds that version and requires a strictly greater one, so the staged,
+            # reviewed and published identities stay the same bytes.
+            change_kind, target_tool_name = "revise", planned_tool_name
         limit = _stage_queue_limit()
         if limit > 0:
             # The cap is soft: concurrent admissions between this check and the
@@ -2097,6 +2108,10 @@ class CustomizationService:
                         _LOG.warning("publication_digest_unavailable: change_set=%s", change.change_set_id)
             elif change.state in (ChangeState.PUBLISHING, ChangeState.SUPERSEDED, ChangeState.ROLLED_BACK):
                 result["publication"] = {"state": change.state.value}
+                if change.state is ChangeState.SUPERSEDED:
+                    reason = self._superseded_reason(change)
+                    if reason is not None:
+                        result["publication"]["reason_code"] = reason
             else:
                 publication = self.store.get_publication_request(**key)
                 if publication is not None:
@@ -2532,6 +2547,35 @@ class CustomizationService:
             raise missing
         raise missing
 
+    def _planned_create_is_published(self, tenant_id: str, base: str, name: str, idempotency_key: str) -> bool:
+        """Whether a planned branch create names a tool already published for the tenant.
+
+        Reads only, before any reservation or charge, and never refuses a stage: any
+        failure to run the lookup (an unconfigured or unavailable tenant repository,
+        store or catalog) reads as "not published", so the create stays a create exactly
+        as before R2-H. A replay keeps the kind it was first reserved with, so publishing
+        the same name in between cannot turn an idempotent retry into a replay mismatch.
+        """
+        try:
+            try:
+                reserved = self.store.get_change_set_by_idempotency(
+                    tenant_id=tenant_id, idempotency_key=idempotency_key,
+                )
+            except ChangeSetNotFoundError:
+                reserved = None
+            if reserved is not None:
+                return reserved.change_kind == "revise" and reserved.target_tool_name == name
+            # None means the base catalog already holds the package: branch_tool_exists applies.
+            return self._branch_revision_base(tenant_id, base, name) is not None
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if code != "revision_target_missing":
+                _LOG.warning(
+                    "planned_create_lookup_unavailable: code=%s exception=%s",
+                    code if isinstance(code, str) else "-", type(exc).__name__,
+                )
+            return False
+
     def _published_branch_seed(self, change: ChangeSet, bare: Path, package_path: str) -> str:
         missing = CustomizationServiceError("branch_revise_target_missing", 404)
         try:
@@ -2858,6 +2902,24 @@ class CustomizationService:
         if record is None:
             raise CustomizationServiceError("independent_approval_pending", 409)
         return {"confirmation_id": record["confirmation_id"]}
+
+    def _superseded_reason(self, change: ChangeSet) -> str | None:
+        """The server reason code that ended this publish, or None when unreadable.
+
+        Read only for a terminal SUPERSEDED row, so the polling path pays nothing.
+        Codes are server constants (for example branch_branch_version_conflict).
+        """
+        try:
+            events = self.store.audit_events(tenant_id=change.tenant_id, change_set_id=change.change_set_id)
+        except Exception as exc:
+            _LOG.warning("superseded_reason_unavailable: change_set=%s exception=%s",
+                         change.change_set_id, type(exc).__name__)
+            return None
+        for event in reversed(events):
+            if event.next_state is ChangeState.SUPERSEDED:
+                reason = event.reason_code
+                return reason if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_]{1,200}", reason) else None
+        return None
 
     @staticmethod
     def _publication_status(change: ChangeSet, status: str) -> dict[str, Any]:

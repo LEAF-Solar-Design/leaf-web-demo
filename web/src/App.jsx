@@ -5041,6 +5041,8 @@ export default function App() {
       files: { onUpload: !mock && (openProjectId ? signedIn : standalonePolicyReady) ? () => setProjectPane('material') : null },
       conversation: {
         onNew: startNewConversation,
+        // R2-K: a project's chat is one continuous conversation.
+        projectOpen: !!openProjectId,
       },
       activity: { onJobs: openJobs, onReceipts: jobs.length ? openJobs : null },
       ship,

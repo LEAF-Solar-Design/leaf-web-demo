@@ -23,7 +23,8 @@ import store
 import write_loop
 from solar_design_graph import GraphValidationError
 from solar_graph_context import resolve_graph_context
-from solar_joint_homerun_routing import route_together
+from solar_joint_homerun_routing import JointRoutingInfeasible, MAX_DRAWING_LEADS, route_together
+from solar_saved_aisle_routing import MAX_DESTINATIONS, route_saved_aisles
 from solar_sizing_client import SizingRequest, digest, parse_response_bytes, sizing_basis, sizing_record
 from test_w1_design_graph import app_id, graph  # noqa: F401
 from test_w1_equipment import case, equipment, licensed  # noqa: F401
@@ -934,3 +935,72 @@ def test_selected_saved_aisle_geometry_errors(
         assert response.status_code == 400, response.text
         assert response.json()["reason_code"] == reason
     assert store.load_manifest(backend, TENANT, "solar")["head"] == 1
+
+
+def _scale_aisle_route(ref, start, end):
+    return {"from_ref": ref, "route_kind": "start", "points": [start, end], "extra": {}}
+
+
+def _scale_aisle_intake(*lines):
+    return {"polylines": [{"layer": "Aisles", "pts": points} for points in lines]}
+
+
+@pytest.mark.parametrize("count", [65, 346, MAX_DRAWING_LEADS])
+def test_drawing_scale_leads_share_destination_searches(count):
+    routes = [
+        _scale_aisle_route(str(i), [1 + i % 8, i % 2, i % 2], [10, i % 2, i % 2])
+        for i in range(count)
+    ]
+    endpoints = copy.deepcopy([route["points"] for route in routes])
+    intake = _scale_aisle_intake([[0, 0, 0], [10, 0, 0]], [[0, 1, 1], [10, 1, 1]])
+
+    assert route_saved_aisles(routes, intake, "aisles", 1, ()) is routes
+
+    for i, route in enumerate(routes):
+        start, end = endpoints[i]
+        assert route["from_ref"] == str(i)
+        assert route["points"][0] == start
+        assert route["points"][-1] == end
+        assert all(point[1:] == start[1:] for point in route["points"])
+        assert route["length_ft"] == pytest.approx((end[0] - start[0]) / .3048)
+        assert route["extra"] == {
+            "routing_policy": "saved-aisle-centerline-v1", "saved_aisle_layer": "aisles",
+        }
+
+
+def test_disconnected_leads_keep_input_order_and_routes_are_unchanged():
+    routes = [
+        _scale_aisle_route("first", [1, 2, 0], [4, 0, 0]),
+        _scale_aisle_route("second", [1, 3, 0], [5, 0, 0]),
+        _scale_aisle_route("third", [1, 4, 0], [4, 0, 0]),
+        _scale_aisle_route("connected", [1, 0, 0], [4, 0, 0]),
+    ]
+    before = copy.deepcopy(routes)
+
+    with pytest.raises(JointRoutingInfeasible) as error:
+        route_saved_aisles(routes, _scale_aisle_intake([[0, 0], [5, 0]]), "aisles", 1, ())
+
+    assert [lead["string_ref"] for lead in error.value.unassigned_leads] == [
+        "first", "second", "third",
+    ]
+    assert routes == before
+
+
+@pytest.mark.parametrize(("leads", "destinations"), [
+    (MAX_DRAWING_LEADS + 1, 1),
+    (MAX_DESTINATIONS + 1, MAX_DESTINATIONS + 1),
+])
+def test_saved_aisle_work_limits_leave_leads_unchanged(leads, destinations):
+    routes = [
+        _scale_aisle_route(str(i), [0, 0, 0], [1 + i % destinations, 0, 0])
+        for i in range(leads)
+    ]
+    before = copy.deepcopy(routes)
+
+    with pytest.raises(GraphValidationError) as error:
+        route_saved_aisles(
+            routes, _scale_aisle_intake([[0, 0], [destinations, 0]]), "aisles", 1, (),
+        )
+
+    assert error.value.code == "INVALID_SAVED_AISLE_GEOMETRY"
+    assert routes == before

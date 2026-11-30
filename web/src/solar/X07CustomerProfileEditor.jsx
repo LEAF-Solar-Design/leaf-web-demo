@@ -78,7 +78,7 @@ function LeaveBoundary(props) {
   return <>{message && <p role="status">{message}</p>}<Editor key={held.key} {...active} onDirtyChange={value => { dirty.current = value }} /></>
 }
 
-function Editor({ customerKey, initialProfile, loadProfile, saveProfile, applicationRecord, pinnedRoles, onDirtyChange }) {
+function Editor({ customerKey, initialProfile, loadProfile, saveProfile, applicationRecord, pinnedRoles, onDirtyChange, roofPreview }) {
   const [profile, setProfile] = useState(() => valid(initialProfile, customerKey) ? initialProfile : null)
   const [draft, setDraft] = useState(() => profile ? clone(profile.roles) : null)
   const latestDraft = useRef(draft)
@@ -236,6 +236,17 @@ function Editor({ customerKey, initialProfile, loadProfile, saveProfile, applica
     setMessage('Last restore undone in draft. Save to keep changes.')
   }
   const changedRoles = profile && draft ? roleNames.filter(role => roleDiffers(profile.roles, draft, role)) : []
+  const roofCandidates = profile && profile.roles.roof && roofPreview?.profile?.profile_id === profile.profile_id
+    && roofPreview.profile.version === profile.version ? (roofPreview.candidates ?? []) : []
+  const chooseRoof = roof => {
+    setUndo(null)
+    draftRevision.current++
+    focusRole.current = 'roof'
+    setDraft(previous => ({ ...previous, roof }))
+    onDirtyChange?.(true)
+    setError(null)
+    setMessage('Roof candidate selected in draft. Save to keep changes.')
+  }
   const pin = profile && applicationRecord?.customer_key === customerKey && applicationRecord.profile_id === profile.profile_id
     && Number.isSafeInteger(applicationRecord.version) && applicationRecord.version > 0 ? applicationRecord : null
   return <section aria-label="Customer role profile">
@@ -254,6 +265,17 @@ function Editor({ customerKey, initialProfile, loadProfile, saveProfile, applica
         Restore loaded {role} value
       </button>)}
       {undo && <button type="button" onClick={undoRestore}>Undo last restore</button>}
+      {!!roofCandidates.length && <fieldset><legend>Roof role candidates</legend>
+        <ul>{roofCandidates.map(({ handle, role, kind, bounds }) => <li key={handle}>
+          <span>{role.layer}{role.block ? ` · ${role.block}` : ''} · {handle}</span>
+          <p>{kind === 'outline' ? 'Outline bounds' : 'Insertion point'}: {(
+            kind === 'outline' ? bounds : bounds.slice(0, 2)
+          ).join(', ')}</p>
+          <button type="button" onClick={() => chooseRoof(role)}>
+            Use {role.layer}{role.block ? ` · ${role.block}` : ''} in draft
+          </button>
+        </li>)}</ul>
+      </fieldset>}
       <fieldset><legend>Drawing roles</legend>
         {Object.keys(draft).filter(role => ['module', 'roof', 'obstruction'].includes(role)).map(role => {
           const label = role[0].toUpperCase() + role.slice(1)

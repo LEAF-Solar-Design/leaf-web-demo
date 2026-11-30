@@ -9,10 +9,18 @@ import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
 import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
-import { FileTenantGrantStore, GrantPoolUnavailableError, GrantRequiredError, type TenantGrantStore } from "../src/ports/impl/oauthGrantProvider.js";
+import { EnvelopeTenantGrantStore, FileTenantGrantStore, GrantPoolUnavailableError, GrantRequiredError, type TenantGrantStore } from "../src/ports/impl/oauthGrantProvider.js";
 import type { AgentGrant, ConverseRunnerEvent, GrantSettlement, OAuthGrantProvider, SpineConverseRunner } from "../src/ports/index.js";
-import { authorGrantSettlement } from "../src/vendor/mushy-author/agent/authorLoop.js";
+import { AuthorLoop, authorGrantSettlement, runnerAuthRefusalCode } from "../src/vendor/mushy-author/agent/authorLoop.js";
+import { FakeBrokerApsClient } from "../src/ports/fakes/fakeBrokerApsClient.js";
+import { FakeTenantRepoProvider } from "../src/ports/fakes/fakeTenantRepo.js";
+import { OAuthGrantProviderImpl } from "../src/ports/impl/oauthGrantProvider.js";
+import type { HarnessPorts } from "../src/ports/index.js";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { markUntrustedOrigin, withFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
+import { randomBytes } from "node:crypto";
+import { LocalKeyProvider } from "../src/security/grantEnvelope/keyProvider.js";
 
 class ScriptedEnvFallback implements TenantGrantStore {
   async get(): Promise<AgentGrant | null> {
@@ -225,7 +233,14 @@ it("classifies author auth refusals and keeps billing errors on the quota path",
     expect(authorGrantSettlement(undefined, error)).toEqual({
       usage: { cost_tokens: 0 }, stop_reason: "error", error_code: code,
     });
+    // Untrusted origin still erases the brand; only a refusal read BEFORE the mark by
+    // runnerAuthRefusalCode (trustRunnerAuthRefusals) reaches settlement (R2-G, operator 2026-11-30).
+    const trusted = runnerAuthRefusalCode(error);
+    expect(trusted).toBe(code);
     expect(authorGrantSettlement(undefined, markUntrustedOrigin(error))).toEqual(plainError);
+    expect(authorGrantSettlement(undefined, error, trusted)).toEqual({
+      usage: { cost_tokens: 0 }, stop_reason: "error", error_code: code,
+    });
   }
   expect(authorGrantSettlement(undefined, new Error("Agent SDK auth failure: billing_error"))).toEqual({
     usage: { cost_tokens: 0 }, stop_reason: "llm_quota_exhausted",
@@ -297,4 +312,101 @@ it.each([7, "", "a".repeat(65)])("omits malformed runner error code %j", async c
   expect(settlements).toHaveLength(1);
   expect(settlements[0]).toMatchObject({ stop_reason: "error" });
   expect(settlements[0]).not.toHaveProperty("error_code");
+});
+
+// R2-G: a staging redeploy must not make a refused account selectable again. A fresh store
+// instance on the same directory is exactly what a restarted harness constructs.
+describe.each([
+  ["file", (dir: string) => new FileTenantGrantStore({ dir, envFallback: new ScriptedEnvFallback() })],
+  ["vault", (() => {
+    const key = randomBytes(32);
+    return (dir: string) => new EnvelopeTenantGrantStore({ dir, keyProvider: new LocalKeyProvider(key, "r2g-restart") });
+  })()],
+] as const)("refusal mark across a harness restart (%s store)", (_name, open) => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "grant-refusal-restart-")); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it("keeps the refused account ineligible after a restart until it is relinked", async () => {
+    const before = open(dir);
+    const healthy = (await before.put("acme", "FAKE-acct-healthy-token", "oauth", "Healthy", "max")).active_account_id!;
+    const first = await before.acquire("acme");
+    await before.settle("acme", first.lease_id, { usage: { cost_tokens: 50_000 }, stop_reason: "end_turn" });
+    const contact = (await before.put("acme", "FAKE-acct-contact-token", "oauth", "Contact", "max")).active_account_id!;
+    const refusedLease = await before.acquire("acme");
+    expect(refusedLease.account_id).toBe(contact);
+    await before.settle("acme", refusedLease.lease_id, refused);
+
+    const after = open(dir); // restart: nothing survives but the persisted record
+    for (let i = 0; i < 3; i++) {
+      const lease = await after.acquire("acme");
+      expect(lease.account_id).toBe(healthy);
+      await after.settle("acme", lease.lease_id, { usage: { cost_tokens: 1 }, stop_reason: "end_turn" });
+    }
+    expect((await after.status("acme")).accounts!.find(a => a.id === contact)).toMatchObject({
+      eligible: false, auth_refused_code: "oauth_org_not_allowed",
+    });
+
+    // Recovery paths still clear it: reactivating the same account, or linking a new one.
+    await after.activate("acme", contact);
+    const restarted = open(dir);
+    expect((await restarted.acquire("acme")).account_id).toBe(contact);
+  });
+});
+
+// R2-G: a Studio-target build runs through the pluggable runner port, whose throws are
+// marked untrusted. Only its provider auth refusal may reach grant settlement.
+describe("Studio author build refusals (trustRunnerAuthRefusals)", () => {
+  const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "tenant-repo");
+  let dir: string;
+  let store: FileTenantGrantStore;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "grant-studio-refusal-"));
+    store = new FileTenantGrantStore({ dir, envFallback: new ScriptedEnvFallback() });
+  });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  function loop(error: Error, trust = true) {
+    const ports: HarnessPorts = {
+      oauth: new OAuthGrantProviderImpl({ store }),
+      tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(),
+      agentRunner: { async run() { throw error; } },
+      ...(trust ? { trustRunnerAuthRefusals: true } : {}),
+    };
+    return new AuthorLoop(ports);
+  }
+
+  it("marks the account refused when the bundled runner reports oauth_org_not_allowed", async () => {
+    const id = (await store.put("acme", "FAKE-acct-contact-token", "oauth", "Contact", "max")).active_account_id!;
+    const refusal = withFailureCategory(new Error("Agent SDK auth failure: oauth_org_not_allowed"), "auth_failure");
+    await expect(loop(refusal).buildLegacyAuthOff("acme", "count entities per layer")).rejects.toBeDefined();
+    expect((await store.status("acme")).accounts!.find(a => a.id === id)).toMatchObject({
+      eligible: false, auth_refused_code: "oauth_org_not_allowed",
+    });
+    await expect(store.acquire("acme")).rejects.toBeInstanceOf(GrantRequiredError);
+  });
+
+  it("does not mark without the composition's trust declaration", async () => {
+    const id = (await store.put("acme", "FAKE-acct-contact-token", "oauth", "Contact", "max")).active_account_id!;
+    const refusal = withFailureCategory(new Error("Agent SDK auth failure: oauth_org_not_allowed"), "auth_failure");
+    await expect(loop(refusal, false).buildLegacyAuthOff("acme", "count entities per layer")).rejects.toBeDefined();
+    expect((await store.status("acme")).accounts!.find(a => a.id === id)).toMatchObject({ eligible: true });
+  });
+
+  it.each([
+    ["an unbranded refusal message", new Error("Agent SDK auth failure: oauth_org_not_allowed")],
+    ["a refusal branded with another category", withFailureCategory(new Error("Agent SDK auth failure: oauth_org_not_allowed"), "quota_exhausted")],
+    ["a billing error", withFailureCategory(new Error("Agent SDK auth failure: billing_error"), "auth_failure")],
+    ["a branded rate limit", withFailureCategory(new Error("Agent SDK rate limited (retry after ~30s)"), "rate_limited")],
+    ["an auth brand on free text", withFailureCategory(new Error("oauth_org_not_allowed and more"), "auth_failure")],
+  ])("keeps %s untrusted: no refusal mark", async (_label, error) => {
+    const id = (await store.put("acme", "FAKE-acct-a-token", "oauth", "A", "max")).active_account_id!;
+    await expect(loop(error).buildLegacyAuthOff("acme", "count entities per layer")).rejects.toBeDefined();
+    expect((await store.status("acme")).accounts!.find(a => a.id === id)).toMatchObject({
+      // A billing error keeps its existing message-based quota cooldown; it is never a refusal.
+      eligible: true, auth_refused_code: null, auth_refused_at: null,
+    });
+    expect(runnerAuthRefusalCode(markUntrustedOrigin(error))).toBeUndefined();
+  });
 });

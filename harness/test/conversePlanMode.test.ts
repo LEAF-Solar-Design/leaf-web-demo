@@ -73,9 +73,10 @@ describe("converse inline authoring", () => {
     await turn({ text: "Build a tool", contextPacket: {} }, async input => {
       expect(createHash("sha256").update(JSON.stringify(input.tools.list())).digest("hex"))
         .toBe("b3d8b2fd552a673bf12c70e3988f39ab4d8d2ee7b91295acf3f4b5f85a0ebb1a");
+      // Pin moved with the R2-I in_flight rule (a finished build never blocks a new propose).
       // Pin moved with the drawing_source data rule (M3 S2), the publish-refused rule (M3 S2b) and the build card narration rule (F3b).
       expect(createHash("sha256").update(input.systemPrompt).digest("hex"))
-        .toBe("91f725600f84f687953c0b7be6951681085ba022b24a3510dc9bede4002f094b");
+        .toBe("6412dbfc84392a6e163dd8532745636f7a8ac5b5a45d45d34ef6f04d01375265");
       const off = await input.tools.execute("propose_plan", { plan });
       expect(off).toMatchObject({ isError: true, content: expect.stringContaining("plan mode is off") });
       expect(check).not.toHaveBeenCalled();

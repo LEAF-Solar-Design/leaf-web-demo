@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { getAuthorStage, getAuthorStageSource, postReview, reviewContext, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
-import AuthoringCard from './AuthoringCard.jsx'
+import AuthoringCard, { publishLabel } from './AuthoringCard.jsx'
 
 vi.mock('../../api.js', () => ({
   getAuthorStage: vi.fn(), getAuthorStageSource: vi.fn(), postReview: vi.fn(), reviewContext: vi.fn(),
@@ -226,6 +226,28 @@ it.each([
   expect(screen.getByText(publish)).toBeVisible()
   expect(screen.queryByRole('button', { name: 'Deploy to AutoCAD' })).toBeNull()
   expect(getAuthorStageSource).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['branch_branch_version_conflict', 'Not published: this tool name and version is already published'],
+  ['harness_stale_base', 'Not published: another change was published first'],
+  [undefined, 'Not published: another change was published first'],
+])('names the superseded reason %s truthfully', async (reason, label) => {
+  getAuthorStage.mockResolvedValue({ ...staged, review: selfReview,
+    publication: { state: 'superseded', ...(reason ? { reason_code: reason } : {}) } })
+  await mount()
+  expect(screen.getByText('Not deployed')).toBeVisible()
+  expect(screen.getByText(label)).toBeVisible()
+})
+
+it('maps a version-conflict reason only on a superseded publication', () => {
+  expect(publishLabel('superseded', 'branch_branch_version_conflict'))
+    .toBe('Not published: this tool name and version is already published')
+  expect(publishLabel('denied', 'branch_branch_version_conflict')).toBe('Not published: changes were requested')
+  expect(publishLabel('rolled_back', 'branch_branch_version_conflict')).toBe('Rolled back from your plugin catalog')
+  expect(publishLabel('superseded', { code: 'branch_branch_version_conflict' }))
+    .toBe('Not published: another change was published first')
+  expect(publishLabel('superseded', 'constructor')).toBe('Not published: another change was published first')
 })
 
 it.each(['published', 'denied', 'superseded', 'rolled_back', 'publishing'])(

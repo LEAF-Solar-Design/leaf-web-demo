@@ -112,6 +112,10 @@ app itself, ask ONE ask_user question offering those two choices.
   conversation. Never state queue position, wait time, or that the build is queued, not yet
   built or not yet published: chat text is written once and goes stale while the card updates.
 - A queued or running/authoring stage is still being built; it is not staged or published.
+- Never refuse a new build, or a new propose_plan, because an earlier build "is already running"
+  unless author_stage_status reports in_flight true for it in this turn. A failed stage, or a
+  staged one whose publication is superseded, rolled_back or published, is finished: a new
+  request for that tool gets a new propose_plan as usual.
   A staged result is built but still requires the existing publication and approval flow.
   For a status-only question, read author_stage_status once and relay the observed state
   or bounded failure reason. Do not call author_tool or request_publication, poll in a loop,

@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ import entitlements
 import jobs
 import product_capability_availability as availability
 import solar_artifacts
+import solar_ground_graph_codec as ground_codec
 import solar_local_read as local
 import solar_rooftop_chain as chain_module
 import solar_tools
@@ -23,7 +25,9 @@ from leaf_cloud_client import canonical_bytes
 from solar_design_graph import GraphValidationError, validate_graph
 from solar_sizing_client import digest
 from solar_solve_results import sync_assignments
-from test_w1_design_graph import app_id, graph  # noqa: F401
+from test_solar_ground_graph_codec import b18, ground_graph  # noqa: F401
+from test_solar_tool_solar_string_edits import variant as edit_variant
+from test_w1_design_graph import app_id, entity, graph  # noqa: F401
 from test_w1_local_graph_jobs import isolated_jobs, no_network  # noqa: F401
 from test_w1_solve_commit import seed
 
@@ -402,12 +406,28 @@ def test_string_report_readiness(graph, tool):
         "input_ready": False, "input_reason": "unresolved_units"}
 
 
+def saved_string_gap_graph(graph, positions, angle):
+    saved = edit_variant(graph, "C2")
+    frame = saved["frames"][0]
+    centres = [[x, 0] if angle == 0 else [0, x] for x in positions]
+    for panel, cell, centre in zip(saved["panels"], frame["matrix"][0], centres):
+        panel.update(centre=centre, angle=angle)
+        cell.update(x=centre[0], y=centre[1], angle=angle)
+    saved["strings"][0]["route"] = centres
+    return validate_graph(saved)
+
+
 @pytest.fixture
-def api(isolated_jobs, no_network, graph, tmp_path, monkeypatch):
+def api(isolated_jobs, no_network, graph, tmp_path, monkeypatch, request):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from routers import jobs as route
 
+    case = getattr(request, "param", None)
+    if isinstance(case, str):
+        graph = request.getfixturevalue(case)
+    elif case is not None:
+        graph = saved_string_gap_graph(graph, *case)
     backend, _ = seed(tmp_path, monkeypatch, graph)
     monkeypatch.setenv("BROKER_LEDGER", str(tmp_path / "ledger.jsonl"))
     monkeypatch.setenv("BROKER_TENANTS", str(tmp_path / "tenants.json"))
@@ -495,6 +515,62 @@ def test_string_report_api_rebuild(api):
     assert result["output_bytes"] == 95
     assert len(api[4]) == 1
     assert store.load_manifest(api[1], TENANT, "solar")["head"] == 1
+    assert keys(api[1]) == before
+
+
+@pytest.mark.parametrize("api,expected", [
+    pytest.param(([1, 2, 3], 0), [], id="contiguous"),
+    pytest.param(([1, 4, 5], 0), [(P1, P2)], id="first-gap"),
+    pytest.param(([1, 2, 5], 90), [(P2, P3)], id="rotated-last-gap"),
+    pytest.param(([1, 4, 7], 0), [(P1, P2), (P2, P3)], id="two-gaps"),
+], indirect=["api"])
+def test_string_report_api_rebuild_saved_gaps(api, expected):
+    before = keys(api[1])
+    saved = store.load_manifest(api[1], TENANT, "solar")
+    result = run(api, REBUILD, {})
+    output = result["output"]
+    assert result["source_version"] == 1
+    assert result["drawing_changed"] is False
+    assert output["rebuilt_strings"] == 1
+    if expected:
+        assert output["gap_count"] == len(expected)
+        assert output["gaps"] == [
+            {"string_ref": S1, "before_panel_ref": left, "after_panel_ref": right}
+            for left, right in expected
+        ]
+    else:
+        assert output == {"status": "rebuilt", "rebuilt_strings": 1,
+                          "message": "Rebuilt panel associations for 1 string(s)"}
+    assert store.load_manifest(api[1], TENANT, "solar") == saved
+    assert keys(api[1]) == before
+
+
+@pytest.fixture
+def compact_gap_graph(graph, b18):
+    saved = ground_graph(graph, b18, 1)
+    frame = saved["frames"][0]
+    slots = ground_codec.decode_slots(frame["ground_slots"])
+    centres = [[0.0, 2.1 * i] for i in range(len(slots.ids))]
+    refs = [slots.ids[i] for i in (0, 1, 3)]
+    frame.update(module_width_along_row=2, module_height_across_row=1,
+                 ground_slots=ground_codec.encode_slots(slots.ids, centres, math.pi / 2, slots.panel))
+    saved["strings"].append(entity(
+        "string", 1, circuit_tag="S1", circuit_kind="String", ordered_panel_refs=refs,
+        module_count=len(refs), from_ref=refs[0], to_ref=refs[-1], tag_text_ref=None,
+        wire_gauge="10 AWG", length_ft=10, route=[centres[i] for i in (0, 1, 3)], inverter_ref=None))
+    return validate_graph(saved)
+
+
+@pytest.mark.parametrize("api", ["compact_gap_graph"], indirect=True)
+def test_string_report_api_rebuild_compact_slot_gap(api, compact_gap_graph):
+    refs = compact_gap_graph["strings"][0]["ordered_panel_refs"]
+    before = keys(api[1])
+    result = run(api, REBUILD, {})
+    assert result["drawing_changed"] is False
+    assert result["output"]["gap_count"] == 1
+    assert result["output"]["gaps"] == [
+        {"string_ref": S1, "before_panel_ref": refs[1], "after_panel_ref": refs[2]}
+    ]
     assert keys(api[1]) == before
 
 

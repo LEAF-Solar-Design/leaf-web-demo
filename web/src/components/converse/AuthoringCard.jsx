@@ -18,6 +18,15 @@ const publishLabels = {
   publishing: 'Publishing...',
   awaiting_approval: 'Waiting for approval',
 }
+// A superseded publish names its server reason; only reasons listed here replace the generic label.
+const supersededReasonLabels = {
+  branch_branch_version_conflict: 'Not published: this tool name and version is already published',
+}
+export function publishLabel(state, reasonCode) {
+  const code = string(reasonCode)
+  return (state === 'superseded' && Object.hasOwn(supersededReasonLabels, code) && supersededReasonLabels[code])
+    || publishLabels[state]
+}
 
 function useCardVisibility(ref) {
   const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined')
@@ -426,7 +435,8 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
             <button type="button" className="chip-neutral" aria-label="Copy package digest" title={packageDigest}
               onClick={() => navigator.clipboard?.writeText(packageDigest)?.catch(() => {})}>Copy</button>
           </span>}</>
-        : publishLabels[publicationState] || (['queued', 'running', 'staged'].includes(stage?.status) ? 'Not yet' : notReported)}</dd>
+        : publishLabel(publicationState, stage?.publication?.reason_code)
+          || (['queued', 'running', 'staged'].includes(stage?.status) ? 'Not yet' : notReported)}</dd>
       <dt>AutoCAD</dt><dd><AutoCADStatus report={stage?.branch} published={published}
         publishedAt={publication?.published_at ?? stage?.updated_at} /></dd>
       {published && <DeployTarget />}

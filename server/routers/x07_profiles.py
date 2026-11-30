@@ -16,7 +16,7 @@ from x07_customer_profile_store import TrackerRole, validate_trackers
 from x07_postgres_profile_store import PostgresProfileStore
 from x07_profile_compatibility import check_compatibility
 from x07_profile_workflow import ProfileWorkflow
-from x07_role_selection import select_modules
+from x07_role_selection import roof_inheritance_candidates, select_modules
 
 router = APIRouter()
 RECOVERY_PATH = '/api/role-profiles/recovery-report'
@@ -87,7 +87,10 @@ def _operate(tenant, project_id, drawing_id, input_version_id, org_header, proje
             plan = workflow.inspect(context.intake, customer_key=customer,
                                     project_key=project, drawing_key=drawing)
             if action == 'read':
-                return {**plan, **identity, 'profile': store.latest(customer)}
+                profile = store.latest(customer)
+                roof = profile['roles'].get('roof') if profile else None
+                return {**plan, **identity, 'profile': profile,
+                        'roof_inheritance_candidates': roof_inheritance_candidates(context.intake, roof)}
             if action == 'edit':
                 roles = payload.model_dump(exclude_none=True)['roles']
                 candidate = {'customer_key': customer, 'profile_id': 'explicit-edit',

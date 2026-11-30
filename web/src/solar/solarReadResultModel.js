@@ -1,5 +1,6 @@
 import { validateSolarArtifactRef } from './solarImportClient.js'
 import { createSolarDrawingBinding } from './solarDrawingBinding.js'
+import { inverterComparisonView } from './solarInverterComparisonView.js'
 import { validateSolarProjectArtifactRef } from './solarProjectArtifactClient.js'
 
 export const SOLAR_READ_RESULT_SCHEMA = 'leaf.solar-graph-read.v1'
@@ -315,6 +316,11 @@ export function deriveProjectReadResultState(options) {
     let resultOutput = output
     if (comparison) resultOutput = Object.fromEntries(Object.entries(output).filter(([key]) => key !== 'before' && key !== 'after'))
     if (frameHistory) resultOutput = { ...output, items: frameHistoryItems(output.items) }
+    if (meta.tool === 'solar-assignment-report' && output.schema === 'leaf.solar-assignment-report.v1' &&
+        output.status === 'saved' && output.committed === false && Object.hasOwn(output, 'inverter_comparison')) {
+      const { inverter_comparison: inverterComparison, ...savedReport } = output
+      resultOutput = { ...inverterComparisonView(inverterComparison), ...savedReport }
+    }
     const view = readResultView({ schema_version: SOLAR_READ_RESULT_SCHEMA, adapter: SOLAR_READ_ADAPTER,
       drawing_id: binding.drawing_id, tool: meta.tool, output: resultOutput }, { pagedItems: comparison || frameHistory })
     if (comparison) view.comparisonReports = comparisonReports(meta.output, binding)

@@ -17,9 +17,9 @@ import os
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Literal, Optional, Tuple
+from typing import Annotated, Any, Dict, Literal, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -324,7 +324,8 @@ def _job_for_tenant(job_id: str, tenant_id: str) -> Optional[Dict[str, Any]]:
         **({"strict": True} if is_demo_context(tenant_id) else {}))
 
 
-def _capability_access(rec, tenant, *, write=False, binding=None, bound_tenant_id=None):
+def _capability_access(rec, tenant, *, write=False, binding=None, bound_tenant_id=None,
+                       verify_project_read=False):
     """Authorize with the verified caller and stored project on every observation."""
     access_options = {"binding": binding} if binding is not None else {}
     actor = resolve_demo_actor(tenant)
@@ -339,7 +340,10 @@ def _capability_access(rec, tenant, *, write=False, binding=None, bound_tenant_i
     if rec is None:
         return
     context = rec.get("execution_context")
-    if isinstance(context, dict) and context.get("schema") == "leaf.solar-project-graph-job.v1":
+    schema = context.get("schema") if isinstance(context, dict) else None
+    if schema == "leaf.solar-project-graph-job.v1" or (
+        verify_project_read and schema == "leaf.project-read-job.v1"
+    ):
         if (not isinstance(tenant, deps.TenantContext) or not tenant.subject
                 or rec.get("tenant_id") != (bound_tenant_id if bound_tenant_id is not None
                                              else _bound_tenant_id(tenant))
@@ -376,11 +380,13 @@ def _capability_access(rec, tenant, *, write=False, binding=None, bound_tenant_i
         raise LookupError("job unavailable")
 
 
-def _access_error(rec, tenant, job_id, *, write=False, binding=None, bound_tenant_id=None):
+def _access_error(rec, tenant, job_id, *, write=False, binding=None, bound_tenant_id=None,
+                  verify_project_read=False):
     try:
         options = ({"binding": binding, "bound_tenant_id": bound_tenant_id}
                    if binding is not None else {})
-        _capability_access(rec, tenant, write=write, **options)
+        _capability_access(rec, tenant, write=write,
+                           verify_project_read=verify_project_read, **options)
     except DemoActorRefused:
         return _demo_refusal()
     except DemoActorUnavailable:
@@ -1533,35 +1539,88 @@ def _running_split_progress(rec, tenant_id):
         return None
 
 
-@router.get("/api/jobs/{job_id}")
-def get_job(job_id: str, tenant=Depends(deps.require_tenant), *,
-            assembly_input_version: Optional[uuid.UUID] = None,
-            include_solve_progress: bool = False):
-    tenant_id = _bound_tenant_id(tenant)
+def _readable_job(job_id, tenant, tenant_id, *, verify_project_read=False):
     if is_demo_context(tenant):
         rec, denied = _demo_observation(job_id, tenant)
         if denied is not None:
-            return denied
+            return None, denied
     else:
         rec = _job_for_tenant(job_id, tenant_id)
     # 404 (never 403) both when the job is unknown AND when it belongs to another
     # tenant — no cross-tenant existence leak (security-audit F8).
     if rec is None or rec.get("tenant_id") != tenant_id:
-        return error_response(ErrorCode.BAD_PARAMS, f"unknown job_id: {job_id}",
+        return None, error_response(ErrorCode.BAD_PARAMS, f"unknown job_id: {job_id}",
                               retryable=False, status_code=404)
-    denied = _access_error(rec, tenant, job_id)
-    if denied is None and assembly_input_version is not None:
+    return rec, _access_error(rec, tenant, job_id, verify_project_read=verify_project_read)
+
+
+@router.get("/api/jobs/{job_id}")
+def get_job(job_id: str, tenant=Depends(deps.require_tenant), *,
+            assembly_input_version: Optional[uuid.UUID] = None,
+            include_solve_progress: bool = False):
+    tenant_id = _bound_tenant_id(tenant)
+    rec, denied = _readable_job(job_id, tenant, tenant_id)
+    if denied is not None:
+        return denied
+    if assembly_input_version is not None:
         from solar_project_solve import readonly_assembly_attribution
         return with_envelope_fields({"ok": True, "assembly_attribution":
             readonly_assembly_attribution(tenant, rec, assembly_input_version)})
-    if denied is not None:
-        return denied
     body = _record_body(_with_client_delivery(rec))
     if include_solve_progress:
         progress = _running_split_progress(rec, tenant_id)
         if progress is not None:
             body["solve_progress"] = progress
     return body
+
+
+def _saved_job_sample_pins(record):
+    if record["status"] != "complete":
+        return {}
+    context = record.get("execution_context")
+    if isinstance(context, dict) and context.get("schema") == "leaf.project-read-job.v1":
+        return {"tool_manifest_sha256": context.get("catalog_digest"),
+                "drawing_id": context.get("drawing_id"),
+                "drawing_version": context.get("input_version_id")}
+    version = record.get("dwg_version")
+    return {"tool_manifest_sha256": jobs.stored_tool_manifest_digest(record),
+            "drawing_id": record.get("dwg"),
+            "drawing_version": str(version) if version is not None else None}
+
+
+@router.get("/api/jobs/{job_id}/compare")
+def compare_jobs(
+    job_id: str, other_job_id: str, sample_drawing_id: str, sample_drawing_version: str,
+    sample_tool_manifest_sha256: str = Query(pattern=r"^sha256:[0-9a-f]{64}$"),
+    tenant=Depends(deps.require_tenant),
+):
+    """Compare two saved runs with the caller's sample identity."""
+    if job_id == other_job_id:
+        return error_response(ErrorCode.BAD_PARAMS, "comparison requires two distinct job IDs",
+                              retryable=False, status_code=400)
+    tenant_id = _bound_tenant_id(tenant)
+    records = []
+    for candidate in (job_id, other_job_id):
+        record, denied = _readable_job(candidate, tenant, tenant_id, verify_project_read=True)
+        if denied is not None:
+            return denied
+        records.append(record)
+
+    expected = {"tool_manifest_sha256": sample_tool_manifest_sha256,
+                "drawing_id": sample_drawing_id, "drawing_version": sample_drawing_version}
+    comparisons = []
+    for record in records:
+        pins = _saved_job_sample_pins(record)
+        unavailable = [field for field in expected if not pins.get(field)]
+        mismatches = [field for field, value in expected.items()
+                      if field not in unavailable and pins[field] != value]
+        matches = False if mismatches else (None if unavailable else True)
+        comparisons.append({"job_id": record["job_id"], "status": record["status"],
+                            "tool_manifest_sha256": pins.get("tool_manifest_sha256"),
+                            "matches_sample": matches, "mismatched_fields": mismatches,
+                            "unavailable_fields": unavailable})
+    return with_envelope_fields({"ok": True, "jobs": comparisons,
+        "matching_job_ids": [row["job_id"] for row in comparisons if row["matches_sample"] is True]})
 
 
 @router.post("/internal/jobs/{job_id}/callback")
@@ -1601,15 +1660,36 @@ def terminal_callback(job_id: str, callback: TerminalCallback,
     return _record_body(jobs.get_job(job_id) or rec)
 
 
+def _terminal_count_assertion(rec: Dict[str, Any], expected_count: int) -> Dict[str, Any]:
+    assertion = {"rule": "count", "expected": expected_count}
+    if rec["status"] != "complete":
+        return {**assertion, "verdict": "UNREADABLE", "reason": "job_failed"}
+
+    envelope = rec.get("result")
+    count_type = _result_count_type(envelope)
+    if count_type == "missing":
+        return {**assertion, "verdict": "UNREADABLE", "reason": "count_missing"}
+    if count_type != "integer" or envelope["result"]["count"] < 0:
+        return {**assertion, "verdict": "UNREADABLE", "reason": "count_invalid"}
+    observed = envelope["result"]["count"]
+    return {**assertion, "observed": observed, "verdict": "PASS" if observed == expected_count else "FAIL"}
+
+
 @router.get("/api/jobs/{job_id}/stream")
-async def stream_job(job_id: str, tenant=Depends(deps.require_tenant)):
+async def stream_job(
+    job_id: str,
+    tenant=Depends(deps.require_tenant),
+    *,
+    expected_count: Annotated[int | None, Query(ge=0)] = None,
+):
     """SSE: emit each (status, progress) transition; close after terminal.
 
     Async generator (B1): a sync generator here is consumed via AnyIO's
     threadpool, pinning one of its ~40 worker threads for the stream's whole
     lifetime — N concurrent streams starve every sync endpoint. The 0.5s cadence
     now awaits on the event loop; the per-tick DB read hops to a thread so the
-    loop never blocks on the jobs-module lock. Wire format/timing unchanged."""
+    loop never blocks on the jobs-module lock. If expected_count is supplied,
+    the terminal frame carries the assertion evaluated against the saved result."""
     tenant_id = _bound_tenant_id(tenant)
     if is_demo_context(tenant):
         _rec0, denied = await asyncio.to_thread(_demo_observation, job_id, tenant)
@@ -1620,7 +1700,10 @@ async def stream_job(job_id: str, tenant=Depends(deps.require_tenant)):
     if _rec0 is None or _rec0.get("tenant_id") != tenant_id:
         return error_response(ErrorCode.BAD_PARAMS, f"unknown job_id: {job_id}",
                               retryable=False, status_code=404)
-    denied = await asyncio.to_thread(_access_error, _rec0, tenant, job_id)
+    verify_project_read = expected_count is not None
+    denied = await asyncio.to_thread(
+        _access_error, _rec0, tenant, job_id, verify_project_read=verify_project_read,
+    )
     if denied is not None:
         return denied
 
@@ -1632,13 +1715,16 @@ async def stream_job(job_id: str, tenant=Depends(deps.require_tenant)):
                 rec, denied = await asyncio.to_thread(_demo_observation, job_id, tenant)
             else:
                 rec = await asyncio.to_thread(_job_for_tenant, job_id, tenant_id)
-                denied = await asyncio.to_thread(_access_error, rec, tenant, job_id)
+                denied = await asyncio.to_thread(
+                    _access_error, rec, tenant, job_id, verify_project_read=verify_project_read,
+                )
             if rec is None or denied is not None:
                 payload = (json.loads(denied.body) if denied is not None and is_demo_context(tenant)
                            else {"job_id": job_id, "status": "unknown"})
                 yield "data: " + json.dumps(payload) + "\n\n"
                 return
             key = (rec["status"], rec["progress"])
+            terminal = rec["status"] in jobs.TERMINAL
             if key != last:
                 last = key
                 payload = {
@@ -1648,8 +1734,10 @@ async def stream_job(job_id: str, tenant=Depends(deps.require_tenant)):
                     "elapsed_ms": rec["elapsed_ms"],
                     "error": rec["error"],
                 }
+                if terminal and expected_count is not None:
+                    payload["deciding_assertion"] = _terminal_count_assertion(rec, expected_count)
                 yield "data: " + json.dumps(payload) + "\n\n"
-            if rec["status"] in jobs.TERMINAL:
+            if terminal:
                 return
             await asyncio.sleep(0.5)
 
@@ -1673,8 +1761,30 @@ def _trim_list_body(body):
     }
 
 
+_COUNT_TYPES = {
+    bool: "boolean",
+    int: "integer",
+    float: "number",
+    str: "string",
+    type(None): "null",
+    list: "array",
+    dict: "object",
+}
+
+
+def _result_count_type(envelope: Any) -> str:
+    result = envelope.get("result") if isinstance(envelope, dict) else None
+    if not isinstance(result, dict) or "count" not in result:
+        return "missing"
+    return _COUNT_TYPES.get(type(result["count"]), "unknown")
+
+
 @router.get("/api/jobs")
-def list_jobs(limit: int = 20, tenant=Depends(deps.require_tenant), summary: bool = False):
+def list_jobs(
+    limit: int = 20, tenant=Depends(deps.require_tenant), summary: bool = False,
+    include_count_type: bool = False,
+):
+    """List visible jobs with optional count types for completed results."""
     if investor_demo.is_investor_context(tenant):
         return with_envelope_fields({"jobs": []})
     # Scope strictly to the RESOLVED caller tenant; a client-supplied tenant_id is
@@ -1725,12 +1835,13 @@ def list_jobs(limit: int = 20, tenant=Depends(deps.require_tenant), summary: boo
                 continue
             visible.append(rec)
             seen.add(rec["job_id"])
-        return with_envelope_fields(
-            {"jobs": [
-                _summary_body(r) if summary else _trim_list_body(_record_body(r))
-                for r in visible[:limit]
-            ]}
-        )
+        rows = []
+        for rec in visible[:limit]:
+            row = _summary_body(rec) if summary else _trim_list_body(_record_body(rec))
+            if include_count_type and rec["status"] == "complete":
+                row["count_type"] = _result_count_type(rec.get("result"))
+            rows.append(row)
+        return with_envelope_fields({"jobs": rows})
     except Exception:
         if actor is None:
             raise

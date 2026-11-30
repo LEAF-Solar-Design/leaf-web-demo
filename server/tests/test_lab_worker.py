@@ -87,6 +87,22 @@ def test_finishes_values_pins_and_status(rig):
     assert any(kind == "age" for kind, value in rig.metrics)
 
 
+def test_successful_run_appends_run_level_finished_event_last(rig):
+    rig.create()
+    rig.make().tick()
+    terminal(rig)
+    eventually(lambda: ("terminal", "finished") in rig.metrics)
+    rows = events(rig)
+    assert rows, "a finished run must have events"
+    last = rows[-1]
+    assert last["kind"] == "finished" and last["block_id"] is None, rows
+    assert last["payload"] == {}
+    values = [event for event in rows if event["kind"] == "value"]
+    assert values and all(event["seq"] < last["seq"] for event in values)
+    assert sum(event["kind"] == "finished" for event in rows) == 1
+    assert store.get(rig.tenant, "run")["state"] == "finished"
+
+
 def test_projected_tool_registry_and_execution(rig, monkeypatch):
     from test_lab_tool_nodes import projected_graph
     projected = projected_graph(monkeypatch)
