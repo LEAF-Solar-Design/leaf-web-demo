@@ -152,7 +152,24 @@ _RUN_TOOL_SCHEMA: Dict[str, Any] = {
                    "catalog_commit": {"type": "string"},
                    "effective_catalog_digest": {"type": "string"},
                    "tool_manifest_sha256": {"type": "string"},
-                   "confirmation_id": {"type": "string"}},
+                   "confirmation_id": {"type": "string"},
+                   # CAD X1: the harness's project pins on a project-bound turn.
+                   "project_execution_context": {
+                       "type": "object",
+                       "properties": {
+                           "schema": {"type": "string",
+                                      "const": "leaf.project-execution-context.v1"},
+                           "organization_id": {"type": "string"},
+                           "project_id": {"type": "string"},
+                           "drawing_id": {"type": "string"},
+                           "input_version_id": {"type": "string"},
+                           "intake_sha256": {"type": "string",
+                                             "pattern": "^[0-9a-f]{64}$"}},
+                       "required": ["schema", "organization_id", "project_id",
+                                    "drawing_id", "input_version_id", "intake_sha256"],
+                       "additionalProperties": False},
+                   "input_version_id": {"type": "string"},
+                   "intake_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
     "required": ["tool"],
     "additionalProperties": False,
 }
