@@ -1,1 +1,1 @@
-Plugin Builder follow-up release, base main d1c07576 (Nov 29 2026): includes #3918 R2-H a planned create of a published tool name builds as a revision, #3919 a project-bound turn is grounded on the bound drawing, #3911 active layer preserved and invalid DXF names reported by field.
+Plugin Builder release, base main 07813e64 (Nov 30 2026): includes #3921 R2-G org refusals recorded on all paths (trusted runner auth-refusal), R2-I true build in-flight state, R2-K one conversation per project.
