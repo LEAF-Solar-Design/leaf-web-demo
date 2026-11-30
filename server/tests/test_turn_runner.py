@@ -548,8 +548,60 @@ def test_plan_proposed_creates_plan_approval_row(monkeypatch, turn_stub):
     assert approval["tool"] is None
     assert approval["kind"] == "propose_build_plan"
     assert approval["decided"] is False
+    # A non-project turn carries no binding, so the payload stays None.
+    assert approval["payload"] is None
 
     _wait_until(lambda: session_store.get_session(session_id)["active_turn_id"] is None)
+
+
+def test_plan_proposed_in_project_turn_binds_project_context(monkeypatch, turn_stub):
+    """R2-F (staging 2026-11-29): the plan row was created with payload=None, so
+    the approve turn ran without project context, the harness resolved a
+    different session and refused the confirmation as unknown. The plan row
+    must carry the same project binding as a run_capability row."""
+    import project_execution_context as project_context
+
+    url, stub = turn_stub
+    monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", url)
+    monkeypatch.setenv("TURN_MAX_S", "30")
+    org = "11111111-1111-4111-8111-111111111111"
+    project = "22222222-2222-4222-8222-222222222222"
+    bound = {"schema": project_context.SCHEMA, "organization_id": org, "project_id": project,
+             "drawing_id": "33333333-3333-4333-8333-333333333333",
+             "input_version_id": "44444444-4444-4444-8444-444444444444",
+             "intake_sha256": "a" * 64}
+
+    sess = _new_session("tenant-plan-project")
+    session_id = sess["session_id"]
+    real_get = session_store.get_session
+
+    def project_session(sid):
+        row = real_get(sid)
+        if row is not None and sid == session_id:
+            row = {**row, "project_id": project, "org_id": org}
+        return row
+
+    monkeypatch.setattr(session_store, "get_session", project_session)
+    monkeypatch.setattr(turn_runner.instant_execution, "project_assignment", lambda *_a: None)
+
+    stub.SCRIPT = [
+        {"type": "plan_proposed", "data": {"confirmation_id": "cid-plan-project",
+                                           "plan": {"title": "spiral"},
+                                           "plan_digest": "d", "revision": 1}},
+        {"type": "turn_complete", "data": {"stop_reason": "awaiting_approval"}},
+    ]
+    turn_runner.start_turn("tenant-plan-project", session_id, text="make a tool",
+                           project_execution_context=bound)
+
+    ok = _wait_until(lambda: session_store.get_approval("cid-plan-project") is not None)
+    assert ok, "plan approval row was never created"
+    approval = session_store.get_approval("cid-plan-project")
+    assert approval["kind"] == "propose_build_plan"
+    assert approval["tool"] is None
+    assert approval["payload"] == {project_context.KEY: bound}
+    assert project_context.stored_binding(approval["payload"]) == bound
+
+    _wait_until(lambda: real_get(session_id)["active_turn_id"] is None)
 
 
 def test_spine_proposed_run_creates_approval_row_at_awaiting_approval_end(monkeypatch, turn_stub):
@@ -2103,6 +2155,37 @@ def test_pre_runner_request_rejections_give_the_approval_back(monkeypatch, turn_
     assert exc.status_code == 400
     assert exc.error_code == ErrorCode.BAD_PARAMS
     assert exc.approval_unredeemed is True
+
+
+@pytest.mark.parametrize("status,reason,expected_status,expected_code", [
+    (409, "missing", 409, ErrorCode.BAD_PARAMS),
+    (409, "already_decided", 409, ErrorCode.BAD_PARAMS),
+    (410, "expired", 410, ErrorCode.CONFIRMATION_EXPIRED),
+])
+def test_harness_confirmation_refusal_is_not_broker_unreachable(
+        monkeypatch, turn_stub, status, reason, expected_status, expected_code):
+    """R2-F: harness server.ts answers a ConfirmationInvalidError with 409
+    (410 when expired). ConverseLoop refused the confirm before acting, so it
+    is a caller-visible approval conflict that gives the approval back, never
+    the catch-all 502 BROKER_UNREACHABLE."""
+    url, stub = turn_stub
+    monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", url)
+    monkeypatch.setenv("TURN_MAX_S", "30")
+    stub.IMMEDIATE_STATUS = status
+    stub.IMMEDIATE_BODY = {"error": {"message": "unknown confirmation: c-1",
+                                     "code": "confirmation_invalid", "reason": reason}}
+
+    sess = _new_session(f"tenant-confirm-{status}-{reason}")
+    with pytest.raises(turn_runner.TurnRejected) as ei:
+        turn_runner.start_turn(f"tenant-confirm-{status}-{reason}", sess["session_id"],
+                               confirm={"confirmationId": "c-1", "approved": True})
+    exc = ei.value
+    assert exc.status_code == expected_status
+    assert exc.error_code == expected_code
+    assert exc.error_code != ErrorCode.BROKER_UNREACHABLE
+    assert "unknown confirmation" in exc.message
+    assert exc.approval_unredeemed is True
+    assert session_store.get_session(sess["session_id"])["active_turn_id"] is None
 
 
 def test_a_harness_500_stays_ambiguous(monkeypatch, turn_stub):

@@ -185,6 +185,54 @@ def test_old_unbound_project_drawing_approval_requires_new_proposal(router, monk
     assert calls == []
 
 
+def test_plan_approval_confirm_rebuilds_project_binding(router, monkeypatch):
+    """R2-F: the plan card's Approve turn rebuilds project context from the
+    plan row's payload, so the harness resolves the same project session."""
+    _session, calls = router
+    monkeypatch.setattr(session_store, "consume_approval", lambda *_a, **_k: {
+        "tool": None, "capability": None, "params": None, "kind": "propose_build_plan",
+        "payload": {context.KEY: deepcopy(BOUND)}, "approved": True})
+    response = sessions.post_message("session-1", sessions.MessageRequest(
+        confirm={"confirmationId": "plan-1", "approved": True}), object(), ORG)
+    assert response.status_code == 202
+    assert calls[0][context.KEY] == BOUND
+    assert calls[0]["confirm"]["confirmation_id"] == "plan-1"
+    assert calls[0]["confirm"]["approved"] is True
+    assert "dwg" not in calls[0]["confirm"]["proposal"]
+
+
+def test_unbound_project_plan_approval_requires_new_proposal(router, monkeypatch):
+    """A project-scoped plan approval without a stored binding fails closed,
+    the same as a run approval, instead of running against the wrong session."""
+    _session, calls = router
+    monkeypatch.setattr(session_store, "consume_approval", lambda *_a, **_k: {
+        "tool": None, "capability": None, "params": None, "kind": "propose_build_plan",
+        "payload": None, "approved": True})
+    response = sessions.post_message("session-1", sessions.MessageRequest(
+        confirm={"confirmationId": "old-plan", "approved": True}), object(), ORG)
+    assert response.status_code == 409
+    assert b"project_execution_context_required" in response.body
+    assert calls == []
+
+
+def test_unbound_plan_approval_outside_a_project_still_confirms(router, monkeypatch):
+    session, calls = router
+    legacy = {**session, "project_id": None, "org_id": None}
+    monkeypatch.setattr(sessions, "_require_owned_session", lambda *_a: deepcopy(legacy))
+    monkeypatch.setattr(session_store, "consume_approval", lambda *_a, **_k: {
+        "tool": None, "capability": None, "params": None, "kind": "propose_build_plan",
+        "payload": None, "approved": True})
+    response = sessions.post_message("session-1", sessions.MessageRequest(
+        confirm={"confirmationId": "plan-legacy", "approved": True}), object(), ORG)
+    assert response.status_code == 202
+    assert context.KEY not in calls[0]
+
+
+def test_approval_payload_without_any_binding_stays_none():
+    import entity_scope
+    assert context.approval_payload(entity_scope.approval_payload(None, None), None) is None
+
+
 def test_turn_start_persists_binding_and_emits_only_constant_sidecar(custody, monkeypatch):
     session, _calls = custody
     events, posted, relays = [], [], []
