@@ -711,3 +711,41 @@ def test_size_trimming_discards_catalog_then_project_before_layers(monkeypatch):
     assert rows[-1] == {"more": 20 - len(rows) + 1}
     assert packet["drawing"]["entity_total"] == 20
     assert len(context_packet._serialize(packet)) < 8000
+
+
+BOUND_DRAWING = "33333333-3333-4333-8333-333333333333"
+
+
+def test_project_bound_packet_names_bound_drawing_never_app_store(monkeypatch):
+    """A project-bound turn's digest is the bound id only: the app-level store
+    holds the session's sample drawing, so it is never read for this packet."""
+    import guest_uploads
+    import write_loop
+
+    write_loop.ensure_demo_drawing(write_loop.default_backend(), TENANT, "rooftop_demo")
+    monkeypatch.setattr(deps, "all_tools", lambda tid=None: [])
+
+    def forbidden(*_a, **_k):
+        pytest.fail("project-bound packet read the app-level drawing store")
+
+    monkeypatch.setattr(write_loop, "backend_for_tenant", forbidden)
+    monkeypatch.setattr(write_loop, "read_intake", forbidden)
+    monkeypatch.setattr(guest_uploads, "read_marker", forbidden)
+    packet = context_packet.build_packet(TENANT, BOUND_DRAWING, project_bound=True)
+    assert packet["drawing"] == {"id": BOUND_DRAWING, "head_version": None,
+                                 "layers": [], "entity_total": 0}
+    assert packet["versions"] == []
+    assert packet["checkout"] == {"held_by": None, "expires_at": None}
+    assert "drawing_source" not in packet
+    assert "rooftop_demo" not in json.dumps(packet)
+
+
+def test_unbound_sample_packet_still_names_the_sample(monkeypatch):
+    import write_loop
+
+    write_loop.ensure_demo_drawing(write_loop.default_backend(), TENANT, "rooftop_demo")
+    monkeypatch.setattr(deps, "all_tools", lambda tid=None: [])
+    packet = context_packet.build_packet(TENANT, "rooftop_demo")
+    assert packet["drawing"]["id"] == "rooftop_demo"
+    assert packet["drawing"]["head_version"] == 1
+    assert packet["drawing"]["layers"] and packet["drawing"]["entity_total"] > 0

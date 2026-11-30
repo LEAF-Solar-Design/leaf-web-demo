@@ -1026,8 +1026,11 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         harness_headers["x-leaf-instant-assignment"] = header
 
     try:
+        # A project-bound turn grounds on the server-owned binding's drawing,
+        # never the session's app-level sample drawing (e.g. `rooftop_demo`).
         payload["context_packet"] = context_packet.build_packet(
-            tenant_id, sess["drawing_id"], classifier_hint=classifier_hint,
+            tenant_id, payload["drawing_id"], classifier_hint=classifier_hint,
+            project_bound=project_execution_context is not None,
             entitlements_override=entitlements.entitlements_for(
                 entitlement_tier, entitlement_roles, entitlement_elevated),
             grant_timeout_s=CONTEXT_PACKET_GRANT_TIMEOUT_S,
