@@ -153,6 +153,7 @@ import {
   surfaceContract,
   surfaceGround,
   surfaceRailState,
+  EXTERNAL_SURFACE_LINKS,
 } from './site/productSurfaces.js'
 import { useSurfaceContract } from './site/useSurfaceContract.js'
 import { fetchIosSurfaceStatus } from './ios/iosSurfaceStatus.js'
@@ -5943,7 +5944,7 @@ export default function App() {
             browserPanel={browserPanel}
             onBrowserPanel={setBrowserPanel}
             onSelectSurface={onSelectSurface}
-            environmentProfiles={PRODUCT_SURFACES.filter(item => item.contract.scene === 'app' && item.contract.chrome.shell === 'cockpit' && item.contract.chrome.tab && surfaceRailState(item.id, labStatus, 'app'))}
+            environmentProfiles={PRODUCT_SURFACES.filter(item => item.contract.scene === 'app' && item.contract.chrome.shell === 'cockpit' && item.contract.chrome.tab && surfaceRailState(item.id, labStatus, 'app') && !Object.hasOwn(EXTERNAL_SURFACE_LINKS, item.id))}
             onDescribe={() => { setTimeout(() => barInputRef.current?.focus(), 0) }}
             onEnterWorkspace={returnToDrawing}
             sampleEntry={sampleEntry}
