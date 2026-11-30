@@ -1845,6 +1845,8 @@ def build_suites() -> List[Suite]:
         # --- gate entries; every count below measured one-process-per-file)   --- #
         Suite("server-catalog-version-pin", "server tests/test_catalog_and_version_pin.py",
               "pytest", SERVER, _py_pytest("tests/test_catalog_and_version_pin.py"), 23),
+        Suite("server-rc-c02-unbound-read-idem", "server tests/test_unbound_read_idempotency.py",
+              "pytest", SERVER, _py_pytest("tests/test_unbound_read_idempotency.py"), 7),
         Suite("server-live-lsp-resolution", "server tests/test_live_lsp_resolution.py",
               "pytest", SERVER, _py_pytest("tests/test_live_lsp_resolution.py"), 2),
         Suite("server-job-dwg-version", "server tests/test_job_dwg_version_persist.py",
