@@ -400,11 +400,12 @@ describe("Studio author build refusals (trustRunnerAuthRefusals)", () => {
     ["a billing error", withFailureCategory(new Error("Agent SDK auth failure: billing_error"), "auth_failure")],
     ["a branded rate limit", withFailureCategory(new Error("Agent SDK rate limited (retry after ~30s)"), "rate_limited")],
     ["an auth brand on free text", withFailureCategory(new Error("oauth_org_not_allowed and more"), "auth_failure")],
-  ])("keeps %s untrusted: no refusal mark, no cooldown", async (_label, error) => {
+  ])("keeps %s untrusted: no refusal mark", async (_label, error) => {
     const id = (await store.put("acme", "FAKE-acct-a-token", "oauth", "A", "max")).active_account_id!;
     await expect(loop(error).buildLegacyAuthOff("acme", "count entities per layer")).rejects.toBeDefined();
     expect((await store.status("acme")).accounts!.find(a => a.id === id)).toMatchObject({
-      eligible: true, auth_refused_code: null, cooldown_until: null,
+      // A billing error keeps its existing message-based quota cooldown; it is never a refusal.
+      eligible: true, auth_refused_code: null, auth_refused_at: null,
     });
     expect(runnerAuthRefusalCode(markUntrustedOrigin(error))).toBeUndefined();
   });
