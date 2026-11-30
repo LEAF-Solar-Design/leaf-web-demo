@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -693,3 +694,57 @@ def test_superseded_reason_is_omitted_when_the_audit_read_fails(lane, monkeypatc
     change = _change(lane, response["receipt"])
     monkeypatch.setattr(lane.store, "audit_events", lambda **_: (_ for _ in ()).throw(OSError("down")))
     assert lane.service._superseded_reason(change) is None
+
+
+def _in_planned_lookup():
+    frame = sys._getframe(2)
+    while frame is not None:
+        if frame.f_code.co_name == "_planned_create_is_published":
+            return True
+        frame = frame.f_back
+    return False
+
+
+@pytest.mark.parametrize("failure", ["git-dir-unset", "store-down", "listing-down"])
+def test_planned_create_lookup_that_cannot_run_stays_a_create(lane, monkeypatch, failure):
+    # The R2-H lookup never refuses a stage: an unconfigured or unavailable tenant
+    # repository, store or catalog reads as "not published".
+    _plan_mode(lane, monkeypatch)
+    _stored_branch(lane, "1.0.0")
+    calls = []
+    if failure == "git-dir-unset":
+        real = customization_service._bare_repo
+
+        def unset(tenant_id):
+            if _in_planned_lookup():
+                calls.append(tenant_id)
+                raise CustomizationServiceError("tenant_repository_unavailable", 503,
+                                                diagnostic_code="git_dir_unset")
+            return real(tenant_id)
+
+        monkeypatch.setattr(customization_service, "_bare_repo", unset)
+    elif failure == "store-down":
+        real_get = lane.store.get_change_set_by_idempotency
+
+        def down(**kwargs):
+            # Only the R2-H lookup sees the outage; admission's own reads stay healthy.
+            if _in_planned_lookup():
+                calls.append(kwargs)
+                raise OSError("store unavailable")
+            return real_get(**kwargs)
+
+        monkeypatch.setattr(lane.store, "get_change_set_by_idempotency", down)
+    else:
+        real_list = lane.store.list_published_branch_change_sets
+
+        def listing(**kwargs):
+            if _in_planned_lookup():
+                calls.append(kwargs)
+                raise RuntimeError("catalog unavailable")
+            return real_list(**kwargs)
+
+        monkeypatch.setattr(lane.store, "list_published_branch_change_sets", listing)
+    job = lane.service.enqueue_stage(**_request(lane))
+    assert calls
+    change = _change(lane, job)
+    assert (change.change_kind, change.target_tool_name) == ("create", None)

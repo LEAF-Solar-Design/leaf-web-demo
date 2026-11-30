@@ -2550,28 +2550,31 @@ class CustomizationService:
     def _planned_create_is_published(self, tenant_id: str, base: str, name: str, idempotency_key: str) -> bool:
         """Whether a planned branch create names a tool already published for the tenant.
 
-        Reads only, before any reservation or charge. A replay keeps the kind it was
-        first reserved with, so publishing the same name in between cannot turn an
-        idempotent retry into a replay mismatch. A latest publication the revision path
-        cannot seed leaves the create unchanged (fails open to the old behaviour).
+        Reads only, before any reservation or charge, and never refuses a stage: any
+        failure to run the lookup (an unconfigured or unavailable tenant repository,
+        store or catalog) reads as "not published", so the create stays a create exactly
+        as before R2-H. A replay keeps the kind it was first reserved with, so publishing
+        the same name in between cannot turn an idempotent retry into a replay mismatch.
         """
         try:
-            reserved = self.store.get_change_set_by_idempotency(
-                tenant_id=tenant_id, idempotency_key=idempotency_key,
-            )
-        except ChangeSetNotFoundError:
-            reserved = None
-        except (ToolRecordFieldError, sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
-            raise CustomizationServiceError("record_fields_read_failed", 503) from exc
-        if reserved is not None:
-            return reserved.change_kind == "revise" and reserved.target_tool_name == name
-        try:
+            try:
+                reserved = self.store.get_change_set_by_idempotency(
+                    tenant_id=tenant_id, idempotency_key=idempotency_key,
+                )
+            except ChangeSetNotFoundError:
+                reserved = None
+            if reserved is not None:
+                return reserved.change_kind == "revise" and reserved.target_tool_name == name
             # None means the base catalog already holds the package: branch_tool_exists applies.
             return self._branch_revision_base(tenant_id, base, name) is not None
-        except CustomizationServiceError as exc:
-            if exc.code == "revision_target_missing":
-                return False
-            raise
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if code != "revision_target_missing":
+                _LOG.warning(
+                    "planned_create_lookup_unavailable: code=%s exception=%s",
+                    code if isinstance(code, str) else "-", type(exc).__name__,
+                )
+            return False
 
     def _published_branch_seed(self, change: ChangeSet, bare: Path, package_path: str) -> str:
         missing = CustomizationServiceError("branch_revise_target_missing", 404)
