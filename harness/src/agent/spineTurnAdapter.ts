@@ -59,6 +59,7 @@ import type {
   GateClient,
   HarnessTurnEvent,
   OAuthGrantProvider,
+  ProjectDrawingState,
   SessionStore,
   SpineConverseRunner,
   InstantExecutorClient,
@@ -116,6 +117,38 @@ export interface SpineTurnAdapterOptions {
   model?: string;
   /** Confirmation TTL seconds for loop mirror rows (wire contract section 7: 300). */
   confirmationTtlS?: number;
+}
+
+// Mirrors LAYERS_CAP in server/context_packet.py.
+const PROJECT_DRAWING_LAYERS_CAP = 20;
+
+/**
+ * The packet's frozen `drawing` digest ({id, head_version, layers, entity_total})
+ * for a project-bound turn, built from the revalidated project drawing state the
+ * app returned for THIS turn. The app-level session keeps its sample drawing id,
+ * so a digest keyed by anything else would ground the model on the sample.
+ * Bounded: at most PROJECT_DRAWING_LAYERS_CAP rows plus one {more: N} marker;
+ * malformed rows are dropped, never echoed.
+ */
+export function projectDrawingDigest(state: ProjectDrawingState): Record<string, unknown> {
+  const summary = state.summary;
+  const rawLayers = Array.isArray(summary.layers) ? summary.layers : [];
+  const rows: Array<Record<string, unknown>> = [];
+  for (const row of rawLayers) {
+    if (row === null || typeof row !== "object") continue;
+    const { name, count } = row as Record<string, unknown>;
+    if (typeof name !== "string" || typeof count !== "number" || !Number.isSafeInteger(count)) continue;
+    rows.push({ name: name.slice(0, 64), count });
+  }
+  const layers: Array<Record<string, unknown>> = rows.slice(0, PROJECT_DRAWING_LAYERS_CAP);
+  if (rows.length > PROJECT_DRAWING_LAYERS_CAP) layers.push({ more: rows.length - PROJECT_DRAWING_LAYERS_CAP });
+  const total = summary.entity_total;
+  return {
+    id: state.binding.drawing_id,
+    head_version: state.revision,
+    layers,
+    entity_total: typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : 0,
+  };
 }
 
 // Mirrors MAX_CONTEXT_PACKET_DEPTH in harness/src/server.ts: the packet object
@@ -296,8 +329,18 @@ export class SpineTurnAdapter implements ConverseRunner {
       !session.sdk_session_id && input.messages.length
         ? { prior_messages: input.messages }
         : {};
+    const basePacket: Record<string, unknown> = { ...input.context_packet };
+    if (projectState) {
+      // The app-store sections (upload marker, version tail, checkout) are keyed
+      // by the session's sample drawing, never the bound project drawing, so
+      // they must not reach the model beside it.
+      delete basePacket.drawing_source;
+      basePacket.versions = [];
+      basePacket.checkout = { held_by: null, expires_at: null };
+      basePacket.drawing = projectDrawingDigest(projectState);
+    }
     const contextPacket: Record<string, unknown> = {
-      ...input.context_packet,
+      ...basePacket,
       drawing_id: drawingId,
       ...(projectState ? { project_execution_context: projectState.binding } : {}),
       ...priorMessages,

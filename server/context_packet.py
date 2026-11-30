@@ -391,12 +391,19 @@ def build_packet(tenant_id: Any, drawing_id: str,
                  project_principal: Any = None,
                  session_id: Optional[str] = None,
                  turn_id: Optional[str] = None,
-                 turn_max_age_s: float = 300.0) -> Dict[str, Any]:
+                 turn_max_age_s: float = 300.0,
+                 project_bound: bool = False) -> Dict[str, Any]:
     """Assemble the §4 ContextPacket for one turn. Pure reads; no writes.
 
     `tenant_id` may be the plain str or the TenantContext (it IS its tenant_id
     string) — the tier resolution needs the object when auth is live, unless
     `entitlements_override` carries the turn's already-resolved snapshot.
+
+    `project_bound`: `drawing_id` is the server-owned project binding's drawing.
+    Its digest lives in project storage, which the harness reads through the
+    revalidated project-drawing-state back-edge, so this packet names only the
+    bound id and never reads the app-level drawing store or its upload marker
+    (that store holds the session's sample drawing, not the project's).
     """
     tools = _visible_tools(str(tenant_id))
     entries = _catalog_entries(tools)
@@ -415,10 +422,14 @@ def build_packet(tenant_id: Any, drawing_id: str,
         "grant": _grant_status(str(tenant_id), grant_timeout_s=grant_timeout_s),
         "classifier_hint": classifier_hint,
     }
-    packet.update(_drawing_sections(str(tenant_id), drawing_id))
-    source = _drawing_source(str(tenant_id), drawing_id, packet["drawing"].get("head_version"))
-    if source is not None:
-        packet["drawing_source"] = source
+    if project_bound:
+        packet.update({"drawing": _empty_drawing(drawing_id), "versions": [],
+                       "checkout": {"held_by": None, "expires_at": None}})
+    else:
+        packet.update(_drawing_sections(str(tenant_id), drawing_id))
+        source = _drawing_source(str(tenant_id), drawing_id, packet["drawing"].get("head_version"))
+        if source is not None:
+            packet["drawing_source"] = source
     inline: Dict[str, Any] = {}
     if customization_flags.plan_mode_enabled(str(tenant_id)):
         inline["plan_mode"] = True
