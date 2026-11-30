@@ -169,6 +169,7 @@ describe("invariant v2 — dynamic: submitRun is the only side-effecting surface
       "catalogCommit",
       "effectiveCatalogDigest",
       "toolManifestSha256",
+      "idempotencyKey",
       "wait",
       "waitTimeoutS",
     ]);
