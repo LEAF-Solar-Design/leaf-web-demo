@@ -23,6 +23,7 @@ import agent_gate
 import author_quota
 import build_plan
 import build_stage_authority as bsa
+import customization_stage_grants
 import customization_service as service_module
 import deps
 import entitlements
@@ -262,7 +263,7 @@ def test_dedicated_stage_authority_origin_turn_is_not_reused(lane):
     change = claimed_plan_build(lane)
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
         bsa.check(change, service=lane.service)
-    assert caught.value.code == "origin_turn_not_clean"
+    assert caught.value.code == "origin_turn_stage_authority"
 
 
 def _denied(lane, token, **kwargs):
@@ -344,7 +345,7 @@ def test_scope_plan_approval_and_digest_bindings(lane):
     lane.approvals["digest"] = "0" * 64
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
         bsa.check(fresh, service=lane.service)
-    assert caught.value.code == "plan_not_approved"
+    assert caught.value.code == "plan_approval_mismatch"
     lane.approvals["digest"] = build_plan.plan_digest(PLAN)
     for mutated in (replace(fresh, plan_confirmation_id="plan-confirmation-b"),
                     replace(fresh, author_subject="auth0|other"),
@@ -525,3 +526,47 @@ def test_completed_human_approval_with_build_authority_returns_receipt_without_m
     assert response.json() == {"status": "completed", "receipt_id": "b" * 64}
     assert harness_calls == ["review"]
     assert mints == []
+
+def test_refusals_log_warning_with_code_change_set_and_attempt(lane, caplog):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    end_turn(lane, reason="interrupted")
+    token = bsa.authority_id_for(change)
+    with caplog.at_level("WARNING"):
+        assert bsa.mint(lane.service, change) is None
+        _denied(lane, token)
+    lines = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert (f"build_stage_authority_not_minted change_set={change.change_set_id} "
+            f"attempt={change.stage_attempt} code=origin_turn_not_clean") in lines
+    assert (f"build_authority_denied change_set={change.change_set_id} "
+            f"attempt={change.stage_attempt} code=origin_turn_not_clean") in lines
+    assert all(SUBJECT not in line and lane.session_id not in line for line in lines)
+
+
+def test_unavailable_refusal_names_only_the_cause_type(lane, monkeypatch, caplog):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    monkeypatch.setattr(agent_gate, "consumed_build_plan",
+                        Mock(side_effect=RuntimeError("secret detail must not leak")))
+    with caplog.at_level("WARNING"):
+        assert bsa.mint(lane.service, change) is None
+    text = " | ".join(r.getMessage() for r in caplog.records)
+    assert "code=unavailable cause=RuntimeError" in text
+    assert "secret detail" not in text
+
+
+@pytest.mark.parametrize("case", ["build", "without_services", "live_turn"])
+def test_each_dispatch_prints_its_authority_path(lane, monkeypatch, capsys, case):
+    begin_turn(lane)
+    change = claimed_plan_build(lane, plan=case == "build")
+    if case == "without_services":
+        monkeypatch.setenv("LEAF_STAGE_GRANT_TTL_S", "300")
+        monkeypatch.setattr(customization_stage_grants, "admit", lambda *_: None)
+        end_turn(lane)
+    fake_harness(monkeypatch, lambda headers: None)
+    capsys.readouterr()
+    lane.service._harness_stage(TENANT, DESCRIPTION, change)
+    err = capsys.readouterr().err
+    assert (f"[leaf-author] stage_authority_path={case} change_set={change.change_set_id} "
+            f"attempt={change.stage_attempt}") in err
+    assert SUBJECT not in err

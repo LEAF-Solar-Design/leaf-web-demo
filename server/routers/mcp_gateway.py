@@ -375,7 +375,12 @@ def _build_authority(
             raise build_stage_authority.BuildAuthorityDenied("session_mismatch")
         return build_stage_authority.resolve(tenant_id, authority_session_id, authority_id)
     except build_stage_authority.BuildAuthorityDenied as exc:
-        _LOG.info("build_authority_denied code=%s", exc.code)
+        match = re.fullmatch(r"bsa\.([0-9a-f-]{36})\.([0-9]{1,6})", authority_id or "")
+        _LOG.warning(
+            "build_authority_denied change_set=%s attempt=%s %s",
+            match.group(1) if match else "unparsed", match.group(2) if match else "unparsed",
+            build_stage_authority.refusal_detail(exc),
+        )
         raise _deny(
             409, "the named build authority is not valid", "build_authority_invalid",
         ) from exc

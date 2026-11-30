@@ -2351,6 +2351,10 @@ class CustomizationService:
                 raise refusal
         if without_services:
             customization_stage_grants.admit(self, change, change.stage_lease_owner)
+        if build_authority is None:
+            import build_stage_authority
+            build_stage_authority.path_line(
+                "without_services" if without_services else "live_turn", change)
         try:
             import requests
             response = requests.post(
