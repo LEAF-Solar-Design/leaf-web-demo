@@ -39,6 +39,7 @@ import type {
   HarnessTurnEvent,
 } from "../src/ports/index.js";
 import { GrantPoolUnavailableError, GrantRequiredError } from "../src/ports/impl/oauthGrantProvider.js";
+import { ConfirmationInvalidError } from "../src/agent/converseLoop.js";
 import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
 import { FakeTenantRepoProvider } from "../src/ports/fakes/fakeTenantRepo.js";
 import { FakeBrokerApsClient } from "../src/ports/fakes/fakeBrokerApsClient.js";
@@ -588,6 +589,33 @@ describe("POST /turn - grant error resolved before streaming", () => {
     expect(res.status).toBe(401);
     const body = (await res.json()) as { grant_required?: boolean };
     expect(body.grant_required).toBe(true);
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// A refused confirm (R2-F) -> 409, or 410 when expired; never the catch-all 500.
+// --------------------------------------------------------------------------- //
+
+describe("POST /turn - confirmation refused before streaming", () => {
+  it.each([
+    ["missing", 409],
+    ["already_decided", 409],
+    ["expired", 410],
+  ] as const)("ConfirmationInvalidError(%s) -> %i with the reason", async (reason, status) => {
+    const runner: ConverseRunner = {
+      async *runTurn(): AsyncGenerator<HarnessTurnEvent> {
+        throw new ConfirmationInvalidError("unknown confirmation: c-1", reason);
+      },
+    };
+    const { server: s, baseUrl } = listen(basePorts(runner));
+    server = s;
+
+    const res = await postTurn(baseUrl, validBody());
+    expect(res.status).toBe(status);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    expect(await res.json()).toEqual({
+      error: { message: "unknown confirmation: c-1", code: "confirmation_invalid", reason },
+    });
   });
 });
 
