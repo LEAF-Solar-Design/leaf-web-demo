@@ -12,17 +12,100 @@
  * no invented state/detail/progress fields exist anywhere in this suite.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 
 import IosSurface from './IosSurface.jsx'
 import { DeviceGround } from './DeviceGround.jsx'
+import { useIosShipController } from './useIosShipController.js'
 
-afterEach(cleanup)
+afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 const importedSources = ['a', 'b'].map((letter) => ({ source_revision: letter.repeat(40), source_sha256: 'c'.repeat(64),
   bundle_identifier: 'com.example.app', marketing_version: '1.0', build_number: '12' }))
 const importedShip = (overrides = {}) => ({ phase: 'setup-required', readiness: { setupState: 'no-approved-revision' },
   revision: 'r1', sources: importedSources, approvals: [], canApprove: false, ...overrides })
+
+it.each([
+  ['exporting', null, 'Sending to build service', false],
+  ['uploaded', null, 'Sending to build service', false],
+  ['importing', null, 'Importing', false],
+  ['imported', null, 'Ready to approve', false],
+  ['stalled', null, 'Import failed: the build service did not respond', true],
+  ['refused', 'bundle_unavailable', 'Import failed: the build service could not read this revision', true],
+  ['refused', 'transient', 'Import failed: the build service could not read this revision', true],
+  ...['receipt_digest_mismatch', 'path_binding_mismatch', 'tree_digest_mismatch', 'bundle_identity_mismatch', 'catalog_conflict', null]
+    .map((reason) => ['refused', reason, 'Import failed: this revision cannot be imported', false]),
+  ['future_state', null, 'Import status unavailable', false],
+])('W2 renders the exact import label and Retry for %s %s', (state, reason, label, canRetry) => {
+  const source_revision = importedSources[0].source_revision
+  const retryImport = vi.fn()
+  const refreshSources = vi.fn()
+  render(<IosSurface enabled ship={importedShip({ sources: [], imports: [{ source_revision, state, reason }], retryImport, refreshSources })} />)
+  const row = screen.getByTestId('ios-ship-import')
+  expect(screen.getByRole('heading', { name: 'iOS project source' })).toBeInTheDocument()
+  expect(within(row).getByText(label, { exact: true })).toBeInTheDocument()
+  expect(row).toHaveTextContent(source_revision.slice(0, 12))
+  expect(row).not.toHaveTextContent(source_revision)
+  const retry = within(row).queryByRole('button', { name: `Retry import ${source_revision.slice(0, 12)}` })
+  if (canRetry) {
+    expect(retry).toBeEnabled()
+    fireEvent.click(retry)
+    expect(retryImport).toHaveBeenCalledWith(source_revision)
+  } else expect(retry).not.toBeInTheDocument()
+  expect(screen.queryByTestId('ios-ship-approve')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh imported sources' }))
+  expect(refreshSources).toHaveBeenCalledTimes(1)
+})
+
+function ImportSurface() {
+  const ship = useIosShipController({ projectId: 'p1', tenantKey: 'import-test', revision: null, sessionActive: true })
+  return <IosSurface enabled ship={ship} />
+}
+
+it('W2 disables only the pending revision Retry and refreshes imports after the exact POST', async () => {
+  const imports = importedSources.map((source) => ({ source_revision: source.source_revision, state: 'stalled', reason: null }))
+  const catalog = { ok: true, sources: [], approvals: [], imports, can_approve: false }
+  let resolveRetry
+  const fetch = vi.fn(async (url, init) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (init.method === 'POST') return new Promise((resolve) => { resolveRetry = resolve })
+    expect(path).toBe('/api/projects/p1/ios/sources')
+    return { ok: true, json: async () => catalog }
+  })
+  vi.stubGlobal('fetch', fetch)
+  render(<ImportSurface />)
+  const retry = await screen.findByRole('button', { name: 'Retry import aaaaaaaaaaaa' })
+  fireEvent.click(retry)
+  expect(retry).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Retry import bbbbbbbbbbbb' })).toBeEnabled()
+  expect(new URL(fetch.mock.calls[1][0], 'http://localhost').pathname).toBe(`/api/projects/p1/ios/sources/${imports[0].source_revision}/retry-import`)
+  expect(fetch.mock.calls[1][1].method).toBe('POST')
+  await act(async () => { resolveRetry({ ok: true, json: async () => ({ ok: true, import: imports[0] }) }) })
+  expect(fetch).toHaveBeenCalledTimes(3)
+  expect(retry).toBeEnabled()
+})
+
+it('W2 keeps the import row and shows a plain message after a retry conflict', async () => {
+  const entry = { source_revision: importedSources[0].source_revision, state: 'stalled', reason: null }
+  const fetch = vi.fn(async (url, init) => init.method === 'POST'
+    ? { ok: false, status: 409, json: async () => ({ error: { code: 'retry_not_allowed', message: 'private provider detail' } }) }
+    : { ok: true, json: async () => ({ ok: true, sources: [], approvals: [], imports: [entry] }) })
+  vi.stubGlobal('fetch', fetch)
+  render(<ImportSurface />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry import aaaaaaaaaaaa' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('This revision cannot be retried. Refresh imported sources.')
+  expect(screen.getByTestId('ios-ship-import')).toHaveTextContent('Import failed: the build service did not respond')
+  expect(screen.getByRole('button', { name: 'Retry import aaaaaaaaaaaa' })).toBeEnabled()
+  expect(document.body).not.toHaveTextContent('private provider detail')
+})
+
+it('W2 renders no import rows or error for an older sources response', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ ok: true, sources: [], approvals: [] }) })))
+  await act(async () => { render(<ImportSurface />) })
+  expect(screen.getByRole('button', { name: 'Refresh imported sources' })).toBeInTheDocument()
+  expect(screen.queryByTestId('ios-ship-import')).not.toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
 
 it('F15 visibly selects a native source before offering approval without a drawing', () => {
   const selectSource = vi.fn()

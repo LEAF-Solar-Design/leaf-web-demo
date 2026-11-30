@@ -24,7 +24,7 @@
 
 import ShipReceipts from './ShipReceipts.jsx'
 import { humanizeError } from '../errorHumanize.js'
-import { iosSourceApprovalState } from '../site/iosShipReadiness.js'
+import { iosSourceApprovalState, iosImportState } from '../site/iosShipReadiness.js'
 
 const SHIP_APPROVE_REASONS = Object.freeze({
   owner: 'Only the project owner can approve a source revision',
@@ -85,6 +85,7 @@ export function ShipStage({ ship, onLaunch }) {
       {setupSentence(readiness) && <p>{setupSentence(readiness)}</p>}
       {Array.isArray(ship.sources) && (
         <section className="ios-ship-sources" data-testid="ios-ship-sources" aria-label="Imported source revisions">
+          <h3>iOS project source</h3>
           {ship.selectedSourceRevision && <p data-testid="ios-selected-source">Selected native source: {ship.selectedSourceRevision}
             {ship.selectedSourceAvailable === false && '. No longer available. Select an imported source again.'}</p>}
           {ship.sync && ship.sync.status !== 'ok' && <p data-testid="ios-ship-sync">Source updates are unavailable. Showing saved versions. Check again shortly.</p>}
@@ -112,6 +113,18 @@ export function ShipStage({ ship, onLaunch }) {
               })}
             </ul>
           )}
+          {ship.imports?.length > 0 && <ul aria-label="Studio revision imports">
+            {ship.imports.map((entry) => {
+              const state = iosImportState(entry)
+              const shortRevision = entry.source_revision.slice(0, 12)
+              return <li key={entry.source_revision} data-testid="ios-ship-import" data-revision={entry.source_revision} data-state={entry.state}>
+                {shortRevision} <span>{state.label}</span>
+                {state.canRetry && typeof ship.retryImport === 'function' && <button type="button"
+                  aria-label={`Retry import ${shortRevision}`} disabled={ship.retryingImports?.includes(entry.source_revision) === true}
+                  onClick={() => ship.retryImport(entry.source_revision)}>Retry</button>}
+              </li>
+            })}
+          </ul>}
           {ship.sourcesError && <p role="alert" data-testid="ios-ship-sources-error">{humanizeError(ship.sourcesError)}</p>}
           {ship.refreshSources && <button type="button" disabled={ship.approving === true} onClick={ship.refreshSources}>Refresh imported sources</button>}
         </section>
