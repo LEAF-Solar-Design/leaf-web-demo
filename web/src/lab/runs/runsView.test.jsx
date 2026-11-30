@@ -98,6 +98,9 @@ const recoveryStore = plan => {
   store.upsertRun(plan.source.run_id, { state: plan.source.state, graph_revision: plan.source.graph_revision })
   return store
 }
+// Empty-store renders without mock discover server runs; this client has none.
+const offlineClient = () => ({ currentDocId: () => 'doc-a', head: vi.fn(async () => ({ ok: false })),
+  revision: vi.fn(async () => ({ ok: false })) })
 const deferred = () => {
   let resolve
   const promise = new Promise(done => { resolve = done })
@@ -628,7 +631,7 @@ describe('Runs view', () => {
   })
   it('says the worker status is unavailable instead of offline when the store read failed', () => {
     surface.current = { worker: { state: 'unavailable', reason: 'lab_store_unavailable' } }
-    render(<RunsView store={createValueStore()} />)
+    render(<RunsView store={createValueStore()} client={offlineClient()} />)
     expect(screen.getByText('Lab worker status is unavailable right now.')).toBeVisible()
     expect(screen.queryByText('Worker offline')).toBeNull()
     expect(screen.queryByText('Worker paused')).toBeNull()
@@ -702,7 +705,7 @@ describe('Runs view', () => {
   it('reads worker details when the shared hook supplies only posture', async () => {
     surface.current = { state: 'on', posture: 'local' }
     const fetchImpl = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ worker: { paused: true, workers: [] } }) })
-    render(<RunsView store={createValueStore()} fetchImpl={fetchImpl} />)
+    render(<RunsView store={createValueStore()} fetchImpl={fetchImpl} client={offlineClient()} />)
     await screen.findByText('Worker paused')
     expect(fetchImpl.mock.calls[0][0]).toBe(`${config.apiBase}/api/lab/status`)
   })
@@ -780,5 +783,62 @@ describe('corpus job lineage', () => {
     await act(async () => complete(respond(lineage())))
     expect(panel().queryByText('job-0')).toBeNull()
     expect(panel().getByRole('button', { name: 'Show corpus jobs' }).disabled).toBe(false)
+  })
+})
+
+describe('server run discovery after a reload', () => {
+  const json = (value, status = 200) => new Response(JSON.stringify(value),
+    { status, headers: { 'content-type': 'application/json' } })
+  const discoveryClient = () => ({ currentDocId: () => 'doc-a', head: vi.fn(async () => ({ ok: true, revision: 3 })),
+    revision: vi.fn(async () => ({ ok: true, graph: { blocks: [] } })) })
+  const discoveryFetch = (listStatus = 200) => vi.fn(async url => {
+    const path = String(url).slice(config.apiBase.length)
+    if (path === '/api/lab/runs?doc_id=doc-a&project_id=') {
+      return listStatus === 200 ? json({ runs: [{ run_id: 'run-1', state: 'finished', graph_revision: 3, doc_id: 'doc-a',
+        project_id: '', submission_id: 'v1.1234567890123.' + 'a'.repeat(32) }] }) : json({ detail: 'unavailable' }, listStatus)
+    }
+    if (path === '/api/lab/runs/run-1') return json({ run_id: 'run-1', state: 'finished', graph_revision: 3 })
+    if (path === '/api/lab/runs/run-1/events?after_seq=-1&limit=500') {
+      return json({ events: [{ seq: 0, kind: 'value', block_id: 'add', payload: { result: { data: 42 } }, at: new Date().toISOString() },
+        { seq: 1, kind: 'finished', payload: {} }] })
+    }
+    if (path === '/api/lab/status') return json({ worker: null })
+    return json({ detail: 'unexpected' }, 404)
+  })
+
+  it('shows the server runs for the current document after a reload', async () => {
+    const store = createValueStore(), client = discoveryClient(), fetchImpl = discoveryFetch()
+    render(<RunsView store={store} client={client} fetchImpl={fetchImpl} />)
+    const run = await screen.findByRole('article', { name: 'Run run-1' })
+    expect(within(run).getByText(/^finished/)).toBeVisible()
+    await waitFor(() => expect(store.getRun('run-1')?.transport.status).toBe('finished'))
+    expect(within(run).getByText(/result:.*42/)).toBeVisible()
+    expect(screen.queryByText('No runs yet. Run a saved revision from the graph.')).toBeNull()
+    expect(client.head).toHaveBeenCalledTimes(1)
+    expect(client.head).toHaveBeenCalledWith('doc-a')
+    expect(client.revision).toHaveBeenCalledWith('doc-a', 3)
+  })
+
+  it('does not discover when the store already holds a run', async () => {
+    const client = discoveryClient(), fetchImpl = discoveryFetch()
+    render(<RunsView store={seed()} client={client} fetchImpl={fetchImpl} />)
+    expect(await screen.findByRole('article', { name: 'Run r' })).toBeTruthy()
+    expect(client.head).not.toHaveBeenCalled()
+  })
+
+  it('does not discover while hidden or in mock mode', () => {
+    const hiddenClient = discoveryClient(), mockClient = discoveryClient()
+    render(<RunsView store={createValueStore()} client={hiddenClient} fetchImpl={discoveryFetch()} hidden />)
+    render(<RunsView store={createValueStore()} client={mockClient} fetchImpl={discoveryFetch()} mock />)
+    expect(hiddenClient.head).not.toHaveBeenCalled()
+    expect(mockClient.head).not.toHaveBeenCalled()
+  })
+
+  it('says previous runs could not be loaded when discovery fails', async () => {
+    const client = discoveryClient()
+    render(<RunsView store={createValueStore()} client={client} fetchImpl={discoveryFetch(500)} />)
+    expect(await screen.findByText('Previous runs could not be loaded.')).toBeVisible()
+    expect(screen.getByText('No runs yet. Run a saved revision from the graph.')).toBeVisible()
+    expect(screen.queryByRole('article')).toBeNull()
   })
 })

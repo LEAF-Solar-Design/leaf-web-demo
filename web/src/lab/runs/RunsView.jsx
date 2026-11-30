@@ -6,7 +6,8 @@ import { canonicalJSON } from '../contract.js'
 import { sha256Hex } from '../runtime/sha256.js'
 import { useLabSurfaceStatus } from '../useLabSurfaceStatus.js'
 import { labValueStore, useBlockValue, useRun, useRuns } from './valueStore.js'
-import { cancelRun, readCorpusJobs } from './runStream.js'
+import { cancelRun, discoverRuns, openRunStream, readCorpusJobs } from './runStream.js'
+import { labArtifactsClient } from '../history/labArtifactsClient.js'
 import './corpusEvidence.css'
 import { corpusReportDiagnostics } from './corpusReportDiagnostics.js'
 
@@ -565,10 +566,84 @@ function WorkerStatus({ mock, fetchImpl }) {
     <p>Queue age: {health?.queue_age_max_s == null ? 'unknown' : `${health.queue_age_max_s}s`}</p>
   </>
 }
-export default function RunsView({ hidden = false, store = labValueStore, mock = false, fetchImpl = globalThis.fetch }) {
+// Completed read-only discoveries per store, keyed by API base, tenant, account
+// and document. A failed attempt is never recorded, so a later visit retries.
+const completedDiscoveries = new WeakMap()
+const discoveryKey = client => canonicalJSON([config.apiBase, config.tenant, readActiveScope(), client.currentDocId()])
+// Same rule as projectFor in canvas/GraphView.jsx.
+const discoveryProject = graph => (Array.isArray(graph?.blocks) ? graph.blocks : [])
+  .map(block => block?.settings?.project_id || block?.settings?.drawing?.project_id).find(Boolean) || ''
+// After a reload the graph view never opens, so read past runs for the
+// current document here, once per discovery key. Read-only: no submission.
+function useRunDiscovery({ enabled, store, client, fetchImpl }) {
+  const [, rescope] = useState(0)
+  const [status, setStatus] = useState({ key: null, state: 'idle' })
+  const task = useRef(null)
+  useEffect(() => subscribeActiveScope(() => rescope(value => value + 1)), [])
+  const key = discoveryKey(client)
+  useEffect(() => {
+    if (!enabled || completedDiscoveries.get(store)?.has(key)) return
+    if (task.current?.key === key && task.current.store === store) return
+    const current = { key, store, streams: [], stopped: false }
+    task.current = current
+    const live = () => !current.stopped && task.current === current && discoveryKey(client) === key
+    const finish = state => {
+      if (task.current === current) task.current = null
+      if (state === 'done') {
+        let keys = completedDiscoveries.get(store)
+        if (!keys) completedDiscoveries.set(store, keys = new Set())
+        keys.add(key)
+      }
+      setStatus({ key, state })
+    }
+    setStatus({ key, state: 'loading' })
+    void (async () => {
+      try {
+        const docId = client.currentDocId()
+        const head = await client.head(docId)
+        if (!live()) return
+        // A document that was never saved has no runs to recover.
+        if (!head?.ok && head?.status === 404) return finish('done')
+        if (!head?.ok) return finish('failed')
+        if (head.revision == null) return finish('done')
+        let projectId = ''
+        try {
+          const row = await client.revision(docId, head.revision)
+          if (row?.ok) projectId = discoveryProject(row.graph)
+        } catch { /* An unreadable revision discovers runs without a project. */ }
+        if (!live()) return
+        const result = await discoverRuns({ docId, projectId, fetchImpl })
+        if (!live()) return
+        if (!result.ok) return finish('failed')
+        const runIds = []
+        for (const row of [...result.runs].reverse().slice(0, 20)) {
+          if (!store.canAddRun()) break
+          store.upsertRun(row.run_id, { state: row.state, graph_revision: row.graph_revision, doc_id: docId })
+          runIds.push(row.run_id)
+        }
+        for (let index = 0; index < runIds.length; index += 8) {
+          current.streams.push(openRunStream({ runIds: runIds.slice(index, index + 8), store, fetchImpl }))
+        }
+        finish('done')
+      } catch { if (live()) finish('failed') }
+    })()
+  }, [enabled, key, store, client, fetchImpl])
+  useEffect(() => () => {
+    const current = task.current
+    task.current = null
+    if (!current) return
+    current.stopped = true
+    current.streams.forEach(stream => stream.stop())
+  }, [])
+  return status.key === key ? status.state : 'idle'
+}
+export default function RunsView({ hidden = false, store = labValueStore, mock = false, fetchImpl = globalThis.fetch,
+  client = labArtifactsClient }) {
   const [now, setNow] = useState(Date.now)
   const allRuns = useRuns(store)
   const runs = allRuns.filter(run => run.id !== 'local')
+  const discovery = useRunDiscovery({ store, client, fetchImpl,
+    enabled: !hidden && !mock && allRuns.every(run => run.id === 'local') && !!readActiveScope() })
   useEffect(() => {
     if (hidden) return undefined
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -577,7 +652,9 @@ export default function RunsView({ hidden = false, store = labValueStore, mock =
   return <div hidden={hidden}>
     <h2>Runs</h2>
     {!hidden && <WorkerStatus mock={mock} fetchImpl={fetchImpl} />}
-    {!runs.length && <p>No runs yet. Run a saved revision from the graph.</p>}
+    {!runs.length && (discovery === 'loading' ? <p>Loading previous runs</p>
+      : <p>No runs yet. Run a saved revision from the graph.</p>)}
+    {!runs.length && discovery === 'failed' && <p role="status">Previous runs could not be loaded.</p>}
     {!!runs.length && <CorpusComparison runs={allRuns} />}
     {runs.map(run => <RunResult key={run.id} store={store} runId={run.id} fetchImpl={fetchImpl} now={now} showCorpusJobs={!hidden && !mock} />)}
   </div>
