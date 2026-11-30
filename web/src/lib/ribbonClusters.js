@@ -574,7 +574,9 @@ export function profileRibbonTabs(profile, ctx = {}) {
           { ...profileBase('files:upload', 'Upload drawing'), disabled: !onUpload, reason: PROFILE_REASONS.uploadDrawing, onClick: onUpload ?? undefined },
         ]),
         profileGroup('conversation', 'Conversation', [
-          { ...profileBase('conversation:new', 'New conversation'), disabled: !onNew, reason: projectConversation ? PROFILE_REASONS.projectConversation : PROFILE_REASONS.newConversation, onClick: onNew ?? undefined },
+          projectConversation
+            ? { ...profileBase('conversation:new', 'New conversation'), disabled: true, reason: PROFILE_REASONS.projectConversation, onClick: undefined }
+            : { ...profileBase('conversation:new', 'New conversation'), disabled: !onNew, reason: PROFILE_REASONS.newConversation, onClick: onNew ?? undefined },
         ]),
       ] },
       { ...profileRibbonTabData('project')[1], clusters: catalogClusters(families, catalogOptions) },
