@@ -9,10 +9,12 @@ import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
 import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
-import { FileTenantGrantStore, GrantPoolUnavailableError, GrantRequiredError, type TenantGrantStore } from "../src/ports/impl/oauthGrantProvider.js";
+import { EnvelopeTenantGrantStore, FileTenantGrantStore, GrantPoolUnavailableError, GrantRequiredError, type TenantGrantStore } from "../src/ports/impl/oauthGrantProvider.js";
 import type { AgentGrant, ConverseRunnerEvent, GrantSettlement, OAuthGrantProvider, SpineConverseRunner } from "../src/ports/index.js";
 import { authorGrantSettlement } from "../src/vendor/mushy-author/agent/authorLoop.js";
 import { markUntrustedOrigin, withFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
+import { randomBytes } from "node:crypto";
+import { LocalKeyProvider } from "../src/security/grantEnvelope/keyProvider.js";
 
 class ScriptedEnvFallback implements TenantGrantStore {
   async get(): Promise<AgentGrant | null> {
@@ -297,4 +299,44 @@ it.each([7, "", "a".repeat(65)])("omits malformed runner error code %j", async c
   expect(settlements).toHaveLength(1);
   expect(settlements[0]).toMatchObject({ stop_reason: "error" });
   expect(settlements[0]).not.toHaveProperty("error_code");
+});
+
+// R2-G: a staging redeploy must not make a refused account selectable again. A fresh store
+// instance on the same directory is exactly what a restarted harness constructs.
+describe.each([
+  ["file", (dir: string) => new FileTenantGrantStore({ dir, envFallback: new ScriptedEnvFallback() })],
+  ["vault", (() => {
+    const key = randomBytes(32);
+    return (dir: string) => new EnvelopeTenantGrantStore({ dir, keyProvider: new LocalKeyProvider(key, "r2g-restart") });
+  })()],
+] as const)("refusal mark across a harness restart (%s store)", (_name, open) => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "grant-refusal-restart-")); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it("keeps the refused account ineligible after a restart until it is relinked", async () => {
+    const before = open(dir);
+    const healthy = (await before.put("acme", "FAKE-acct-healthy-token", "oauth", "Healthy", "max")).active_account_id!;
+    const first = await before.acquire("acme");
+    await before.settle("acme", first.lease_id, { usage: { cost_tokens: 50_000 }, stop_reason: "end_turn" });
+    const contact = (await before.put("acme", "FAKE-acct-contact-token", "oauth", "Contact", "max")).active_account_id!;
+    const refusedLease = await before.acquire("acme");
+    expect(refusedLease.account_id).toBe(contact);
+    await before.settle("acme", refusedLease.lease_id, refused);
+
+    const after = open(dir); // restart: nothing survives but the persisted record
+    for (let i = 0; i < 3; i++) {
+      const lease = await after.acquire("acme");
+      expect(lease.account_id).toBe(healthy);
+      await after.settle("acme", lease.lease_id, { usage: { cost_tokens: 1 }, stop_reason: "end_turn" });
+    }
+    expect((await after.status("acme")).accounts!.find(a => a.id === contact)).toMatchObject({
+      eligible: false, auth_refused_code: "oauth_org_not_allowed",
+    });
+
+    // Recovery paths still clear it: reactivating the same account, or linking a new one.
+    await after.activate("acme", contact);
+    const restarted = open(dir);
+    expect((await restarted.acquire("acme")).account_id).toBe(contact);
+  });
 });

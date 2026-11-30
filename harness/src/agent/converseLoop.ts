@@ -2449,7 +2449,9 @@ function validatePageProposal(value: unknown, source: PageProposalSource): Recor
 /** What the model reads after author_tool returns an async stage job (F3b). */
 export const AUTHOR_STAGE_MODEL_GUIDANCE =
   "The build card in this conversation shows build, compile and publish progress live. " +
-  "Do not state queue position, wait time, or build, compile or publish status, and do not promise to check later.";
+  "Do not state queue position, wait time, or build, compile or publish status, and do not promise to check later. " +
+  "This result is a snapshot: it never means the build is still running on a later turn. " +
+  "Before declining a new build because of this one, read author_stage_status for this change_set_id.";
 
 /**
  * The job answer is a snapshot taken at enqueue time. Queue position and a
