@@ -80,6 +80,15 @@ def _fail(code: str):
     raise CoordinationError(code)
 
 
+def _transition_result(row: Mapping[str, object]) -> dict:
+    # The harness client closes the transition wire to these three fields.
+    if (not isinstance(row, Mapping) or "edit_id" not in row
+            or not isinstance(row.get("state"), str)
+            or type(row.get("version")) is not int):
+        _fail("coordination_result_invalid")
+    return {"edit_id": str(row["edit_id"]), "state": row["state"], "version": row["version"]}
+
+
 def _closed(value: object, fields: frozenset, label: str) -> Mapping[str, object]:
     if type(value) is not dict or set(value) != fields:
         _fail(f"{label}_fields_invalid")
@@ -214,9 +223,10 @@ class RepositoryEditCoordinationState:
         self._require_writer(receipt.actor_binding_id, receipt.authority_key)
         if not receipt_digest_matches(receipt, receipt_digest):
             _fail("receipt_digest_mismatch")
-        return self._call("record_staged",
+        row = self._call("record_staged",
             receipt.to_mapping(), receipt_digest, expected_version=expected_version,
             transition_key=transition_key)
+        return _transition_result(row)
 
     def authorize_publish(self, *, authority: RepositoryAuthorityKey, edit_id: str,
                            actor_binding_id: str, confirmation_id: str, receipt_digest: str,
@@ -246,12 +256,13 @@ class RepositoryEditCoordinationState:
                         main_commit: str, main_tree: str, expected_version: int,
                         transition_key: str) -> dict:
         self._require_writer(actor_binding_id, authority)
-        return self._call("settle_publish",
+        row = self._call("settle_publish",
             authority, edit_id, private_ref_commit=private_ref_commit,
             main_commit=main_commit, main_tree=main_tree, expected_version=expected_version,
             transition_key=transition_key,
             publish_lease_id=publish_lease_id,
             publish_lease_generation=publish_lease_generation)
+        return _transition_result(row)
 
     def recover_publish(self, *, authority: RepositoryAuthorityKey, edit_id: str,
                          actor_binding_id: str, recovery_lease_id: str,
@@ -259,12 +270,13 @@ class RepositoryEditCoordinationState:
                          main_commit: str, main_tree: str, expected_version: int,
                          reason_code: str, transition_key: str) -> dict:
         self._require_writer(actor_binding_id, authority)
-        return self._call("recover_publish",
+        row = self._call("recover_publish",
             authority, edit_id, private_ref_commit=private_ref_commit,
             main_commit=main_commit, main_tree=main_tree, expected_version=expected_version,
             transition_key=transition_key,
             reason_code=reason_code, recovery_lease_id=recovery_lease_id,
             recovery_lease_generation=recovery_lease_generation)
+        return _transition_result(row)
 
 
 def handle_record_staged(state: RepositoryEditCoordinationState, body: object) -> dict:
