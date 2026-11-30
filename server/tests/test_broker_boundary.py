@@ -1305,3 +1305,35 @@ def test_broker_run_allows_read_tool_for_restricted_tier(monkeypatch, tmp_path):
     resp = broker.broker_run(req)
     assert resp.status_code == 200
     assert resp.body is not None
+
+
+def test_missing_local_message_declared_body(monkeypatch):
+    monkeypatch.delenv("LEAF_TENANT_REPO", raising=False)
+    monkeypatch.delenv("LEAF_TENANTS_DIR", raising=False)
+    tool = {"name": "count-by-layer", "engine_op": "count_by_layer",
+            "entry": "tools/count-by-layer/tool.py", "params_schema": {"type": "object"}}
+    env = tool_loader.run_tool_dynamic(tool, {}, {}, aps_live=False, da=None)
+    assert env["ok"] is False
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    message = env["error"]["message"]
+    assert "its declared local Python body is missing" in message
+    assert "this run uses the local executor only" in message
+    assert "APS_LIVE" not in message
+    assert "tools/count-by-layer" not in message
+
+
+def test_missing_local_message_undeclared():
+    tool = {"name": "mystery", "engine_op": "no_such_op",
+            "script": "engine/tools/x.lsp", "params_schema": {"type": "object"}}
+    env = tool_loader.run_tool_dynamic(tool, {}, {}, aps_live=True, da=None)
+    assert env["ok"] is False
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    message = env["error"]["message"]
+    assert "it declares no local Python body" in message
+    assert "APS was requested but is unavailable for this run" in message
+
+
+def test_shipped_count_by_layer_resolves_locally():
+    tool = {"name": "count-by-layer", "engine_op": "count_by_layer",
+            "script": "engine/tools/count_by_layer.lsp"}
+    assert str(tool_loader.resolve_local_file(tool)).endswith("count_by_layer.py")
