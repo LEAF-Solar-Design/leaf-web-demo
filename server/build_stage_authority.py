@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -96,7 +97,8 @@ def deadline_ms(change: Any) -> Optional[int]:
     return created + int((turn_runner.turn_max_s() + _harness_stage_timeout_s()) * 1000)
 
 
-def _origin_turn_ok(change: Any) -> bool:
+def _origin_turn_refusal(change: Any) -> Optional[str]:
+    """None when the origin turn may back this build, else a closed code."""
     import customization_stage_grants
     import session_store
     import turn_runner
@@ -104,13 +106,17 @@ def _origin_turn_ok(change: Any) -> bool:
     session_id, turn_id, tenant_id = (
         change.authority_session_id, change.authority_turn_id, change.tenant_id)
     started = session_store.turn_started_data(session_id, turn_id, tenant_id)
-    if not isinstance(started, dict) or started.get("stage_authority") is True:
-        return False
+    if not isinstance(started, dict):
+        return "origin_turn_missing"
+    if started.get("stage_authority") is True:
+        return "origin_turn_stage_authority"
     active = session_store.active_turn_subject(
         session_id, turn_id, tenant_id, turn_runner.turn_max_s())
     if active is not None:
-        return active == change.author_subject
-    return customization_stage_grants.turn_ended_cleanly(session_id, turn_id, tenant_id)
+        return None if active == change.author_subject else "origin_turn_other_subject"
+    if customization_stage_grants.turn_ended_cleanly(session_id, turn_id, tenant_id):
+        return None
+    return "origin_turn_not_clean"
 
 
 def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[str, str]:
@@ -141,11 +147,14 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
             change.tenant_id, change.authority_session_id, change.authority_turn_id,
             change.author_subject, change.plan_confirmation_id,
         )
-        if (record is None or record.get("confirmation_id") != change.plan_confirmation_id
-                or build_plan.plan_digest(record["args"]["plan"]) != change.plan_digest):
+        if record is None:
             raise BuildAuthorityDenied("plan_not_approved")
-        if not _origin_turn_ok(change):
-            raise BuildAuthorityDenied("origin_turn_not_clean")
+        if (record.get("confirmation_id") != change.plan_confirmation_id
+                or build_plan.plan_digest(record["args"]["plan"]) != change.plan_digest):
+            raise BuildAuthorityDenied("plan_approval_mismatch")
+        origin = _origin_turn_refusal(change)
+        if origin is not None:
+            raise BuildAuthorityDenied(origin)
         tenant_id, tier = deps.resolve_active_platform_tenant_authority(change.author_subject)
         if tenant_id != change.tenant_id or not isinstance(tier, str) or not tier:
             raise BuildAuthorityDenied("tenant_changed")
@@ -156,6 +165,23 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
         raise
     except Exception as exc:  # noqa: BLE001 - any read failure grants nothing
         raise BuildAuthorityDenied("unavailable") from exc
+
+
+def refusal_detail(exc: BuildAuthorityDenied) -> str:
+    """The closed code, plus the exception TYPE (never its message) for unavailable."""
+    cause = exc.__cause__
+    if exc.code == "unavailable" and cause is not None:
+        return f"code=unavailable cause={type(cause).__name__}"
+    return f"code={exc.code}"
+
+
+def path_line(path: str, change: Any) -> None:
+    """One shipped stderr line naming the authority path a build dispatch took."""
+    try:
+        print(f"[leaf-author] stage_authority_path={path} change_set={change.change_set_id} "
+              f"attempt={int(change.stage_attempt)}", file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001 - observability never changes the path
+        pass
 
 
 def mint(service: Any, change: Any) -> Optional[str]:
@@ -172,15 +198,14 @@ def mint(service: Any, change: Any) -> Optional[str]:
             raise BuildAuthorityDenied("attempt_changed")
         check(fresh, service=service)
     except BuildAuthorityDenied as exc:
-        _LOG.info("build_stage_authority_not_minted change_set=%s code=%s",
-                  change.change_set_id, exc.code)
+        _LOG.warning("build_stage_authority_not_minted change_set=%s attempt=%s %s",
+                     change.change_set_id, change.stage_attempt, refusal_detail(exc))
         return None
     except Exception as exc:  # noqa: BLE001 - fail closed to today's path
-        _LOG.warning("build_stage_authority_not_minted change_set=%s code=unavailable exception=%s",
-                     change.change_set_id, type(exc).__name__)
+        _LOG.warning("build_stage_authority_not_minted change_set=%s attempt=%s code=unavailable cause=%s",
+                     change.change_set_id, change.stage_attempt, type(exc).__name__)
         return None
-    _LOG.info("build_stage_authority_minted change_set=%s attempt=%s",
-              fresh.change_set_id, fresh.stage_attempt)
+    path_line("build", fresh)
     return authority_id_for(fresh)
 
 
