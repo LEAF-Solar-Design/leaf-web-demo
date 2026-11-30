@@ -2300,13 +2300,21 @@ class CustomizationService:
         return None
 
     def _harness_stage(self, tenant_id: str, description: str, change: ChangeSet) -> Mapping[str, Any]:
+        # C1: an approved plan build carries its own authority, scoped to this
+        # change set's leased attempt, so the harness's later service attach
+        # never races the end of the conversation turn that approved it.
+        build_authority = None
+        if (self is not None and tenant_id == change.tenant_id
+                and getattr(change, "plan_confirmation_id", None)):
+            import build_stage_authority
+            build_authority = build_stage_authority.mint(self, change)
         active_subject = deps.active_stage_author_subject(
             tenant_id,
             change.authority_session_id,
             change.authority_turn_id,
         )
         without_services = False
-        if (
+        if build_authority is None and (
             tenant_id != change.tenant_id
             or not active_subject
             or active_subject != change.author_subject
@@ -2351,7 +2359,7 @@ class CustomizationService:
                     "X-Harness-Secret": secret,
                     **({"X-Author-Services": "none"} if without_services else {
                         "X-Authority-Session-Id": change.authority_session_id,
-                        "X-Authority-Turn-Id": change.authority_turn_id,
+                        "X-Authority-Turn-Id": build_authority or change.authority_turn_id,
                     } if change.authority_session_id and change.authority_turn_id else {}),
                 },
                 json={"tenant_id": tenant_id, "description": description, "changeSetId": change.change_set_id,

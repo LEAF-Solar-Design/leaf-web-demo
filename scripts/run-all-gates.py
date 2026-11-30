@@ -2971,6 +2971,8 @@ def build_suites() -> List[Suite]:
               SERVER, _py_pytest("tests/test_customization_async_stage.py"), 82),
         Suite("server-customization-stage-grants", "server customization stage grants", "pytest",
               SERVER, _py_pytest("tests/test_customization_stage_grants.py"), None),
+        Suite("server-build-stage-authority", "server build-scoped stage authority", "pytest",
+              SERVER, _py_pytest("tests/test_build_stage_authority.py"), None),
         Suite("server-author-stage-status", "server author stage status", "pytest",
               SERVER, _py_pytest("tests/test_author_stage_status.py"), 41),
         Suite("server-customization-stage-recovery",
