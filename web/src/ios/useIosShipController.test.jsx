@@ -11,6 +11,7 @@ const getIosShipReceipt = vi.fn()
 const requestIosShipLaunch = vi.fn()
 const fetchIosShipSources = vi.fn()
 const requestIosShipApproval = vi.fn()
+const requestIosImportRetry = vi.fn()
 
 const sourceOne = { source_revision: 'a'.repeat(40), source_sha256: 'b'.repeat(64),
   bundle_identifier: 'com.example.app', marketing_version: '1.0', build_number: '12', catalog_key: 'catalog-one' }
@@ -35,6 +36,9 @@ const transport = async (url, init) => {
   let data
   if (path.pathname.endsWith('/ios/sources')) {
     data = await fetchIosShipSources({ projectId: decodeURIComponent(path.pathname.split('/')[3]) })
+  } else if (path.pathname.endsWith('/retry-import')) {
+    data = await requestIosImportRetry(path.pathname, init)
+    if (data?.error) return { ok: false, status: data.status || 409, json: async () => data }
   } else if (path.pathname.endsWith('/ios/approvals')) {
     data = await requestIosShipApproval(JSON.parse(init.body))
     if (data?.error) return { ok: false, status: data.status || 409, json: async () => data }
@@ -290,8 +294,82 @@ beforeEach(() => {
   getIosShipReceipt.mockResolvedValue({ receipt })
   fetchIosShipSources.mockResolvedValue(sourceCatalog())
   requestIosShipApproval.mockResolvedValue({ ok: true, approval: sourceApproval() })
+  requestIosImportRetry.mockResolvedValue({ ok: true, import: { source_revision: sourceOne.source_revision, state: 'uploaded', reason: null } })
 })
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); sessionStorage.clear() })
+
+it('W2 exposes imports and defaults an older sources response to an empty list', async () => {
+  const imports = [{ source_revision: sourceOne.source_revision, state: 'exporting', reason: null }]
+  fetchIosShipSources.mockResolvedValueOnce(sourceCatalog({ imports }))
+  const { result } = mount()
+  await flush()
+  expect(result.current.imports).toEqual(imports)
+  await act(async () => { await result.current.refreshSources() })
+  expect(result.current.imports).toEqual([])
+  expect(result.current.sourcesError).toBeNull()
+})
+
+it('W2 posts the exact retry route once and stays pending through the sources refresh', async () => {
+  const entry = { source_revision: sourceOne.source_revision, state: 'stalled', reason: null }
+  fetchIosShipSources.mockResolvedValue(sourceCatalog({ imports: [entry] }))
+  let resolveRetry
+  requestIosImportRetry.mockReturnValueOnce(new Promise((resolve) => { resolveRetry = resolve }))
+  const { result } = mount()
+  await flush()
+  let first
+  let second
+  act(() => { first = result.current.retryImport(entry.source_revision); second = result.current.retryImport(entry.source_revision) })
+  expect(await second).toBeNull()
+  expect(requestIosImportRetry).toHaveBeenCalledTimes(1)
+  expect(requestIosImportRetry).toHaveBeenCalledWith(`/api/projects/p1/ios/sources/${entry.source_revision}/retry-import`,
+    expect.objectContaining({ method: 'POST' }))
+  expect(result.current.retryingImports).toEqual([entry.source_revision])
+  expect(fetchIosShipSources).toHaveBeenCalledTimes(1)
+  let resolveSources
+  fetchIosShipSources.mockReturnValueOnce(new Promise((resolve) => { resolveSources = resolve }))
+  await act(async () => { resolveRetry({ ok: true, import: { ...entry, state: 'uploaded' } }) })
+  expect(fetchIosShipSources).toHaveBeenCalledTimes(2)
+  expect(result.current.retryingImports).toEqual([entry.source_revision])
+  await act(async () => { resolveSources(sourceCatalog({ imports: [{ ...entry, state: 'importing' }] })); await first })
+  expect(result.current.imports[0].state).toBe('importing')
+  expect(result.current.retryingImports).toEqual([])
+})
+
+it.each([
+  [409, 'This revision cannot be retried. Refresh imported sources.'],
+  [404, 'This revision is unavailable. Refresh imported sources.'],
+  [503, 'Could not retry this import. Try again.'],
+])('W2 maps retry failure %s to plain text and preserves the row', async (status, expected) => {
+  const entry = { source_revision: sourceOne.source_revision, state: 'refused', reason: 'transient' }
+  fetchIosShipSources.mockResolvedValue(sourceCatalog({ imports: [entry] }))
+  requestIosImportRetry.mockResolvedValueOnce({ status, error: { code: 'retry_not_allowed', message: 'private provider detail' } })
+  const { result } = mount()
+  await flush()
+  await act(async () => { await result.current.retryImport(entry.source_revision) })
+  expect(result.current.sourcesError).toBe(expected)
+  expect(result.current.imports).toEqual([entry])
+  expect(result.current.retryingImports).toEqual([])
+  expect(fetchIosShipSources).toHaveBeenCalledTimes(1)
+})
+
+it('W2 ignores a retry reply after switching projects', async () => {
+  const entry = { source_revision: sourceOne.source_revision, state: 'stalled', reason: null }
+  fetchIosShipSources.mockResolvedValueOnce(sourceCatalog({ imports: [entry] }))
+  let resolveRetry
+  requestIosImportRetry.mockReturnValueOnce(new Promise((resolve) => { resolveRetry = resolve }))
+  const { result, rerender } = mount()
+  await flush()
+  let pending
+  act(() => { pending = result.current.retryImport(entry.source_revision) })
+  rerender({ ...props, projectId: 'p2' })
+  await flush()
+  expect(result.current.imports).toEqual([])
+  expect(result.current.retryingImports).toEqual([])
+  await act(async () => { resolveRetry({ ok: true, import: entry }); await pending })
+  expect(fetchIosShipSources).toHaveBeenCalledTimes(2)
+  expect(result.current.imports).toEqual([])
+  expect(result.current.sourcesError).toBeNull()
+})
 
 it('B4D row1 reads the project catalog once across drawing version changes', async () => {
   const { result, rerender } = mount()
