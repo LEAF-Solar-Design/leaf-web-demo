@@ -9,6 +9,7 @@ import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xbench_core
+import xbench_studio
 
 
 class _Parser(argparse.ArgumentParser):
@@ -87,10 +88,16 @@ def main(argv=None, *, opener=None):
             raise TypeError("LIMITS must be a string")
         ctx = xbench_core.BenchContext(args.bench, manifest, base, Path(args.out), source_sha, fixtures,
                                        options=options)
+        refusal_mark = len(getattr(xbench_studio, "CLEANUP_REFUSALS", ()))
         steps = module.run(ctx)
         if not isinstance(steps, list) or not all(isinstance(step, xbench_core.Step) for step in steps):
             raise TypeError("run(ctx) must return a list of Step")
         verdict = xbench_core.aggregate(steps)
+        refused = list(getattr(xbench_studio, "CLEANUP_REFUSALS", ()))[refusal_mark:]
+        if refused:
+            note = "disposable project cleanup refused: " + ", ".join(
+                f"{row['project_id']} HTTP {row['status']}" for row in refused)
+            limits = f"{limits}; {note}" if limits else note
     except Exception as exc:
         steps = [xbench_core.Step(1, "UNREADABLE", type(exc).__name__ + ": " + str(exc))]
         receipt("UNREADABLE", steps, limits if isinstance(limits, str) else "")

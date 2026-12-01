@@ -38,6 +38,13 @@ Timestamps are UTC with a `Z` suffix. The source SHA comes from `/api/health` an
 must be 40 lowercase hexadecimal characters; it can be null only for UNREADABLE.
 The manifest digest covers the exact raw manifest bytes.
 
+`xbench_studio.disposable_project` deletes its project when the bench body
+finishes. When the server deterministically refuses that DELETE (HTTP 403, the
+session is not the project owner, or 409, the project must be archived first),
+the project stays active, one stderr line names it, and `limits` in `grade.json`
+ends with `disposable project cleanup refused: <project_id> HTTP <status>`. The
+verdict is unchanged. Any other cleanup failure still makes the grade UNREADABLE.
+
 A manifest uses schema `leaf.xbench.manifest.v1`, an X01 through X10 `bench`,
 and a list of at most 200 fixtures. Each fixture needs a unique string `id`, a
 string `path`, a nonnegative integer `bytes`, and a 64-character lowercase SHA256.

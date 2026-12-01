@@ -454,3 +454,46 @@ def test_disposable_create_failure_does_not_delete():
         with studio.disposable_project(client, "bench"):
             pytest.fail("must not yield an existing project")
     assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize("status", [403, 409])
+def test_disposable_cleanup_refusal_is_recorded_not_raised(status, capsys, monkeypatch):
+    monkeypatch.setattr(studio, "CLEANUP_REFUSALS", [])
+    client, transport = make(
+        (201, {"created": True, "project": {"project_id": "p"}}),
+        (status, {"error": {"error_code": "FORBIDDEN", "message": "project access denied"}}))
+    with studio.disposable_project(client, "bench") as project:
+        assert project == {"project_id": "p"}
+    assert transport.calls[1]["method"] == "DELETE"
+    assert transport.calls[1]["path"] == "/api/projects/p"
+    error = f"{status} FORBIDDEN: project access denied"
+    assert studio.CLEANUP_REFUSALS == [{"project_id": "p", "status": status, "error": error}]
+    assert capsys.readouterr().err == (
+        f"xbench: disposable project p left active: cleanup refused: {error}\n")
+
+
+@pytest.mark.parametrize("status", [401, 404, 500, 503])
+def test_disposable_cleanup_other_failures_still_raise(status, monkeypatch):
+    monkeypatch.setattr(studio, "CLEANUP_REFUSALS", [])
+    client, _ = make((201, {"created": True, "project": {"project_id": "p"}}),
+                     (status, {"detail": "down"}))
+    with pytest.raises(studio.StudioError) as caught:
+        with studio.disposable_project(client, "bench"):
+            pass
+    assert caught.value.status == status
+    assert studio.CLEANUP_REFUSALS == []
+
+
+def test_disposable_body_exception_with_refused_cleanup_keeps_note_only(monkeypatch):
+    monkeypatch.setattr(studio, "CLEANUP_REFUSALS", [])
+    client, _ = make((201, {"created": True, "project": {"project_id": "p"}}),
+                     (403, {"error": {"error_code": "FORBIDDEN", "message": "project access denied"}}))
+    original = ValueError("grader failed")
+    with pytest.raises(ValueError) as caught:
+        with studio.disposable_project(client, "bench"):
+            raise original
+    assert caught.value is original
+    assert len(original.__notes__) == 1
+    assert "cleanup failed" in original.__notes__[0]
+    assert "403" in original.__notes__[0]
+    assert studio.CLEANUP_REFUSALS == []
