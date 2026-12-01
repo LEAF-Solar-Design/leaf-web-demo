@@ -479,17 +479,18 @@ def audit_solaredge_schedule(backend, tenant_id, drawing_id, request):
     if needs_placements:
         if include_replacements:
             placement_pages = [[item for item in page if item[0] in approved_ids] for page in decoded]
-        observed = [[tag for tag, _, _ in sorted(page, key=lambda item: (-item[2], item[1]))]
-                    for page in placement_pages]
+        ordered_placements = [sorted(page, key=lambda item: (-item[2], item[1]))
+                              for page in placement_pages]
+        observed = [[tag for tag, _, _ in page] for page in ordered_placements]
     pages = [{"page": number, "expected": expected, "observed": painted, "matches": expected == painted}
              for number, (expected, painted) in enumerate(zip_longest(approved, observed), 1)]
     if needs_placements:
         expectations = position_check["approved_origins"] if position_check else ()
-        for page, placements, origins, all_placements in zip_longest(
-                pages, placement_pages, expectations, decoded):
+        for page, placements, ordered, origins, all_placements in zip_longest(
+                pages, placement_pages, ordered_placements, expectations, decoded):
             if include_placements:
-                page["placements"] = (None if placements is None else
-                                      [{"tag": tag, "x": x, "y": y} for tag, x, y in placements])
+                page["placements"] = (None if ordered is None else
+                                      [{"tag": tag, "x": x, "y": y} for tag, x, y in ordered])
             if position_check is not None:
                 page["position_check"] = (None if origins is None else
                                           _compare_tag_origins(origins, placements or (),

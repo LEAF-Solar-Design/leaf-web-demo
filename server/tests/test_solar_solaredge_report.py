@@ -326,7 +326,7 @@ def test_schedule_audit_opt_in_placements(tmp_path, monkeypatch, client, include
     assert first["observed"] == ["S01", "S02"] and first["matches"]
     assert missing["observed"] is None and not missing["matches"]
     if include_placements:
-        assert first["placements"] == [{"tag": "S02", "x": 5, "y": 20}, {"tag": "S01", "x": 5, "y": 80}]
+        assert first["placements"] == [{"tag": "S01", "x": 5, "y": 80}, {"tag": "S02", "x": 5, "y": 20}]
         assert missing["placements"] is None
     else:
         assert "placements" not in first and "placements" not in missing

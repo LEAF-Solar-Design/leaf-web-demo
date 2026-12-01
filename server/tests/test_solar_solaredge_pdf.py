@@ -231,6 +231,21 @@ def test_page_schedule_does_not_join_parent_and_form_text():
     assert result.observed == ()
 
 
+@pytest.mark.parametrize("clip_operator", [b"W n", b"W* S"])
+def test_page_schedule_excludes_clipped_text_and_restores_clip(clip_operator):
+    data = _pdf(
+        b"q 0 0 30 100 re " + clip_operator
+        + b" BT /F1 10 Tf 80 80 Td (S01) Tj ET "
+        b"BT /F1 10 Tf 5 60 Td (S02) Tj ET "
+        b"BT /F1 10 Tf 29 40 Td (S03) Tj ET Q "
+        b"BT /F1 10 Tf 80 20 Td (S04) Tj ET",
+        resources=HELVETICA,
+    )
+    result, = pdf.audit_page_schedule(data, [("S01", "S02", "S03", "S04")])
+    assert result.observed == ("S02", "S03", "S04")
+    assert len(pdf.extract_primitives(data).letters) == 12
+
+
 def test_page_schedule_tracks_fill_stroke_and_partial_opacity():
     data = _pdf(
         b"q /NoFill gs BT /F1 10 Tf 5 80 Td (S01) Tj "
