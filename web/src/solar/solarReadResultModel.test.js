@@ -482,6 +482,46 @@ const projectState = (data = projectResult(), options = {}) => deriveProjectRead
 })
 
 describe('canonical project read presentation', () => {
+  it('shows complete saved frame history for each transition in the server page', () => {
+    const frames = ['a', 'b', 'c'].map((value) => `frame:${value.repeat(64)}`)
+    const [a, b, c] = frames
+    const item = (panel, moveCount, returned, states) => ({
+      panel_ref: panel,
+      move_count: moveCount,
+      returned_to_original_frame: returned,
+      states: states.map((frame) => ({ present: frame !== undefined, frame_ref: frame ?? null })),
+    })
+    const items = [
+      item('returned', 2, true, [a, b, a]),
+      item('moved-twice', 2, false, [a, b, c]),
+      item('moved-once', 1, false, [a, b, b]),
+      item('presence-changed', 0, false, [undefined, null, a]),
+      ...Array.from({ length: 246 }, (_, index) => item(`panel-${index}`, 1, false, [a, a, c])),
+    ]
+    const data = projectResult({
+      tool: 'solar-solaredge-tracking-read',
+      output: {
+        schema: 'leaf.solar-project-solaredge-tracking-read.v1',
+        section: 'saved_frame_history',
+        page: { offset: 0, total: 251, returned: 250, next_offset: 250 },
+        items,
+      },
+    })
+    const [table] = projectState(data).view.tables
+    expect(table.columns.map(({ key }) => key)).toEqual([
+      'panel_ref', 'move_count', 'returned_to_original_frame', 'baseline_frame', 'intermediate_frame', 'current_frame',
+    ])
+    expect(table.rows.slice(0, 4)).toEqual([
+      ['returned', '2', 'yes', a, b, a],
+      ['moved-twice', '2', 'no', a, b, c],
+      ['moved-once', '1', 'no', a, b, b],
+      ['presence-changed', '0', 'no', 'Panel missing', 'No frame', a],
+    ])
+    expect(table.rows.at(-1)).toEqual(['panel-245', '1', 'no', a, a, c])
+    expect(table.omittedRows).toBe(0)
+    expect(items[0].states).toHaveLength(3)
+  })
+
   it('R12-01 presents a completed result for the exact project version', () => {
     const data = projectResult()
     const state = projectState(data)
