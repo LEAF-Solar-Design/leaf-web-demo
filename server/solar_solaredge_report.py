@@ -63,6 +63,8 @@ MAX_PAPER_ORIGIN_POINTS = 1_000_000_000
 # 11.1 s through the child on a fully loaded 20-core host (two and four at once); 60 s is more than
 # five times the worst case and leaves half of the 120 s load balancer idle timeout for the rest.
 PARSE_DEADLINE_S = 60.0
+# Intake checks only the page tree. Leave time for authorization and storage.
+SOURCE_INSPECTION_DEADLINE_S = 25.0
 _REQUEST_KEYS = frozenset(("source_artifact_id", "alignment_tolerance", "selection_order", "project_id"))
 _PARSE_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_PARSES)
 
@@ -244,7 +246,7 @@ def _worker_argv():
     return [sys.executable, "-B", os.path.abspath(parse_worker.__file__)]
 
 
-def _run_parse_worker(content, flags, *, prefix=b""):
+def _run_parse_worker(content, flags, *, prefix=b"", deadline_s=None):
     """The PDF's matrices, parsed in a child process under a hard wall-time deadline.
 
     Returns only after the child has exited and been reaped, on every path, so a caller holding a
@@ -268,7 +270,7 @@ def _run_parse_worker(content, flags, *, prefix=b""):
             raise SolarEdgeReportError("REPORT_PARSE_UNAVAILABLE") from None
         timed_out = False
         try:
-            out, _ = child.communicate(timeout=PARSE_DEADLINE_S)
+            out, _ = child.communicate(timeout=PARSE_DEADLINE_S if deadline_s is None else deadline_s)
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:
@@ -281,6 +283,25 @@ def _run_parse_worker(content, flags, *, prefix=b""):
     if timed_out:
         raise SolarEdgeReportError("REPORT_PARSE_TIMEOUT")
     return child.returncode, out
+
+
+def inspect_import_source(content):
+    if type(content) is not bytes or not content:
+        raise SolarEdgeReportError("IMPORT_PDF_EMPTY")
+    if len(content) > solar_import_sources.MAX_IMPORT_PDF_BYTES:
+        raise SolarEdgeReportError("IMPORT_PDF_TOO_LARGE")
+    if not _PARSE_SLOTS.acquire(blocking=False):
+        raise SolarEdgeReportError("REPORT_BUSY")
+    try:
+        returncode, out = _run_parse_worker(
+            content, ["--inspect-source"], deadline_s=SOURCE_INSPECTION_DEADLINE_S)
+        page_count, refusal = parse_worker.decode_inspection(
+            returncode, out, solar_import_sources.MAX_IMPORT_PAGES)
+        if refusal is not None:
+            raise SolarEdgeReportError(refusal)
+        return page_count
+    finally:
+        _PARSE_SLOTS.release()
 
 
 def parse_source(content, *, legacy=False):

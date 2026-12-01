@@ -39,6 +39,12 @@ RESOURCE_REFUSAL = "REPORT_RESOURCE_LIMIT"
 MAX_INPUT_BYTES = 16_777_216
 # The 1 MB C14 fixture encodes to 422,852 bytes; 64 MiB leaves two orders of magnitude.
 MAX_OUTPUT_BYTES = 67_108_864
+INSPECTION_SCHEMA = "leaf.solar-solaredge-intake-inspection.v1"
+INSPECTION_REFUSALS = frozenset({
+    "IMPORT_PDF_EMPTY", "IMPORT_PDF_TOO_LARGE", "IMPORT_NOT_A_PDF",
+    "IMPORT_PDF_ENCRYPTED", "IMPORT_PDF_NO_PAGES", "IMPORT_PDF_MALFORMED",
+    "IMPORT_PDF_TOO_MANY_PAGES",
+})
 SCHEDULE_SCHEMA = "leaf.solar-solaredge-schedule-audit-verdict.v1"
 MAX_SCHEDULE_REQUEST_BYTES = 65_536
 MAX_SCHEDULE_OUTPUT_BYTES = 1_048_576
@@ -338,8 +344,34 @@ def decode_schedule(returncode, out, approved, *, placements=False, include_repl
     return (sheets, pages) if revision else pages
 
 
-def main(*, legacy=False, schedule=False, placements=False, include_replacements=False, revision=False):
-    if schedule or placements or revision:
+def _inspection_verdict(data):
+    from solar_import_sources import ImportSourceError, inspect_solaredge_pdf
+
+    try:
+        page_count = inspect_solaredge_pdf(data)
+    except ImportSourceError as exc:
+        return _refusal_bytes(exc.code, schema=INSPECTION_SCHEMA)
+    return json.dumps({"schema": INSPECTION_SCHEMA, "page_count": page_count},
+                      separators=(",", ":")).encode("utf-8")
+
+
+def decode_inspection(returncode, out, max_pages):
+    value = _decode_envelope(returncode, out, schema=INSPECTION_SCHEMA, max_output=256)
+    if value is not None:
+        if (set(value) == {"schema", "page_count"} and type(value["page_count"]) is int
+                and 1 <= value["page_count"] <= max_pages):
+            return value["page_count"], None
+        if (set(value) == {"schema", "refusal"} and type(value["refusal"]) is str
+                and value["refusal"] in INSPECTION_REFUSALS):
+            return None, value["refusal"]
+    return None, "IMPORT_PDF_MALFORMED"
+
+
+def main(*, legacy=False, schedule=False, placements=False, include_replacements=False,
+         revision=False, inspect_source=False):
+    if inspect_source:
+        verdict = _inspection_verdict(sys.stdin.buffer.read(MAX_INPUT_BYTES + 1))
+    elif schedule or placements or revision:
         verdict = schedule_verdict_bytes(sys.stdin.buffer, placements=placements,
                                          include_replacements=include_replacements, revision=revision)
     else:
@@ -353,6 +385,7 @@ def main(*, legacy=False, schedule=False, placements=False, include_replacements
 if __name__ == "__main__":
     sys.exit(main(legacy=sys.argv[1:] == ["--legacy-matrices"],
                   schedule=sys.argv[1:] == ["--schedule-audit"],
+                  inspect_source=sys.argv[1:] == ["--inspect-source"],
                   placements=sys.argv[1:] in (["--schedule-placements"], ["--schedule-replacements"]),
                   include_replacements=sys.argv[1:] == ["--schedule-replacements"],
                   revision=sys.argv[1:] == ["--schedule-revision"]))
