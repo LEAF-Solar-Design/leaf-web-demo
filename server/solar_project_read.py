@@ -134,9 +134,11 @@ def _cable_comparison(tenant, verified):
 
 
 def run_project_read(tenant, project_id, drawing_id, input_version_id, tool_name, params, *,
-                     catalog_digest, current=False):
+                     catalog_digest, current=False, repair_damaged_metadata=False):
     if not policy.project_runs_enabled():
         _fail("project_execution_disabled")
+    if type(repair_damaged_metadata) is not bool or (repair_damaged_metadata and current):
+        _fail("SIP_R6_INVALID_REQUEST")
     copied = _parameters(project_id, drawing_id, input_version_id, tool_name, params,
                          catalog_digest, current)
     trusted = _trusted(tenant, tool_name, catalog_digest)
@@ -156,6 +158,8 @@ def run_project_read(tenant, project_id, drawing_id, input_version_id, tool_name
     denial, _org = stored.stored_job_entitlement_verdict(context.organization_id, "extract")
     if denial is not None:
         return denial
+    if repair_damaged_metadata and verified.binding.is_head:
+        _fail("SIP_R6_INVALID_REQUEST")
     normalized = deepcopy(trusted.get("default_params", {}))
     normalized.update(copied)
     if validate_params(trusted, normalized):
@@ -221,6 +225,8 @@ def run_project_read(tenant, project_id, drawing_id, input_version_id, tool_name
         _fail("SIP_R6_ARTIFACT_SOURCE_MISMATCH")
     if current and not final.binding.is_head:
         _fail("SIP_R6_STALE_CURRENT")
+    if repair_damaged_metadata and final.binding.is_head:
+        _fail("SIP_R6_INVALID_REQUEST")
     result.update(head_version_id=str(final.binding.head_version_id), is_head=final.binding.is_head)
     if ("circuit_comparison" in result
             and final.binding.version.provenance != verified.binding.version.provenance):
@@ -235,5 +241,5 @@ def run_project_read(tenant, project_id, drawing_id, input_version_id, tool_name
             body = with_envelope_fields({"result": result})
     if len(JSONResponse(content=body).body) > MAX_OUTPUT_BYTES:
         _fail("READ_OUTPUT_LIMIT_EXCEEDED")
-    sink.commit()
+    sink.commit(repair_damaged_metadata=repair_damaged_metadata)
     return body
