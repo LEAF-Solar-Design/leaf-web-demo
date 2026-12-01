@@ -2475,7 +2475,7 @@ describe('project board live pane wiring', () => {
     assert.ok(slot('authoring').includes('setAuthorDestination'))
     const panels = elements('AuthorPanel')
     assert.equal(panels.length, 1)
-    for (const [name, value] of Object.entries({ onAuthor: 'onAuthor', onPublish: 'onPublishAuthor',
+    for (const [name, value] of Object.entries({ onAuthor: 'onAuthor', onPublish: 'onPublishAuthor', planHandoff: 'authorPlanHandoff',
       onUseAuthored: 'onUseAuthored', seed: 'authorSeed', seedSignal: 'authorSignal', seedAutoSubmit: 'tourOn',
       targetToolName: 'authorTargetTool', onCancelRevision: 'onCancelAuthorRevision', stageActivity: 'authorStage',
       onResumeAuthor: 'authorStage.resume', notLinked: 'claudeNotLinked', buildEntitled: 'canBuild' })) {

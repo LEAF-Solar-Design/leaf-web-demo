@@ -228,7 +228,7 @@ function lifecycleMessage(error) {
   return 'Publish did not complete. The staged tool is not runnable.'
 }
 
-export default function AuthorPanel({ onAuthor, onPublish, onUseAuthored, onStageSettled, seed, seedSignal, seedAutoSubmit = false, targetToolName = null, onCancelRevision, stageActivity = null, onResumeAuthor, notLinked, onLinkClaude, buildEntitled: buildEntitledByPolicy = true }) {
+export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAuthored, onStageSettled, seed, seedSignal, seedAutoSubmit = false, targetToolName = null, onCancelRevision, stageActivity = null, onResumeAuthor, notLinked, onLinkClaude, buildEntitled: buildEntitledByPolicy = true }) {
   // Availability manifest (site/studioAvailability.js): where the staging walk
   // proved authoring fails, the panel says so and takes Generate away, on the
   // same rung the entitlement gate already uses. Recovery of an existing
@@ -236,6 +236,7 @@ export default function AuthorPanel({ onAuthor, onPublish, onUseAuthored, onStag
   const authorNotYet = notYetAvailable('shared.author-tool')
   const buildEntitled = buildEntitledByPolicy && !authorNotYet
   const [desc, setDesc] = useState('')
+  const [planSent, setPlanSent] = useState(false)
   const [recoveryId, setRecoveryId] = useState('')
   const [busy, setBusy] = useState(false)
   const [elapsedMs, setElapsedMs] = useState(0)
@@ -363,6 +364,12 @@ export default function AuthorPanel({ onAuthor, onPublish, onUseAuthored, onStag
   async function submit(override, { allowSecretOnce = false, newAttempt = false } = {}) {
     const d = (typeof override === 'string' ? override : desc).trim()
     if (!d || !buildEntitled) return
+    if (typeof planHandoff === 'function') {
+      const text = targetToolName ? `Revise the ${targetToolName} tool: ${d}` : d
+      setErr(null); setPublishErr(null); setGrantGate(false); setBuildGate(false); setSvcGate(false); setQuotaGate(null); setSecretNotice(null); setDraftMessage(null)
+      if (planHandoff(text, allowSecretOnce ? { allowSecretOnce: true } : undefined) !== false) setPlanSent(true)
+      return
+    }
     reportedSettledSignal.current = null
     setSettledSignal(null)
     setDraftMessage(null)
@@ -576,6 +583,9 @@ export default function AuthorPanel({ onAuthor, onPublish, onUseAuthored, onStag
         </div>
       )}
       {/* F1 anatomy: 12px muted label above the field */}
+      {typeof planHandoff === 'function' && buildEntitled && (
+        <p className="panel-sub" data-testid="author-plan-note">Plan is on for this workspace. Generate sends your description to the command bar, where you review and approve a plan before the tool is built.</p>
+      )}
       <label className="field-label" htmlFor="author-desc">What should the tool do?</label>
       <textarea
         id="author-desc"
@@ -583,7 +593,7 @@ export default function AuthorPanel({ onAuthor, onPublish, onUseAuthored, onStag
         value={desc}
         // An edit retires the refusal, which was about the text that WAS
         // there; a notice outliving its text reads as a stuck error.
-        onChange={(e) => { setDesc(e.target.value); setSecretNotice(null) }}
+        onChange={(e) => { setDesc(e.target.value); setSecretNotice(null); setPlanSent(false) }}
         placeholder={targetToolName ? 'Describe the repair to make to this tool' : 'e.g. count panels within 24in of the roof edge'}
         rows={3}
         disabled={authorLocked}
@@ -596,6 +606,9 @@ export default function AuthorPanel({ onAuthor, onPublish, onUseAuthored, onStag
       <button className="btn primary" disabled={authorLocked || !desc.trim() || !buildEntitled} onClick={submit}>
         {busyNow ? 'Authoring…' : targetToolName ? 'Generate revision' : 'Generate tool'}
       </button>
+      {planSent && (
+        <div role="status" data-testid="author-plan-sent">Sent to the command bar with Plan on. Approve the plan in the conversation to build the tool.</div>
+      )}
       {busyNow && (
         <div className="authoring">
           {stageActivity?.phase === 'reconnecting' ? 'Reconnecting to authoring' : 'Authoring with the agent'} · {shownSecs}s

@@ -52,15 +52,16 @@ describe('the availability manifest on the staging host', () => {
     expect(screen.getByRole('button', { name: /^(Open workspace|Sign in \/ Create account)$/ }).getAttribute('aria-disabled')).toBeNull()
   })
 
-  it('takes Generate away in the author panel and says authoring is not yet available', () => {
+  it('leaves Generate on in the author panel on staging and hands off to Plan', () => {
     const onAuthor = vi.fn()
-    const { container } = render(<AuthorPanel onAuthor={onAuthor} buildEntitled />)
-    const gate = container.querySelector('.author-gate[data-availability="unavailable"]')
-    expect(gate.textContent).toBe(sentence('shared.author-tool'))
+    const handoff = vi.fn(() => true)
+    const { container } = render(<AuthorPanel onAuthor={onAuthor} planHandoff={handoff} buildEntitled />)
+    expect(container.querySelector('.author-gate[data-availability="unavailable"]')).toBeNull()
     fireEvent.change(container.querySelector('textarea'), { target: { value: 'Count the panels on the roof.' } })
     const generate = screen.getByRole('button', { name: 'Generate tool' })
-    expect(generate.disabled).toBe(true)
+    expect(generate.disabled).toBe(false)
     fireEvent.click(generate)
+    expect(handoff).toHaveBeenCalledExactlyOnceWith('Count the panels on the roof.', undefined)
     expect(onAuthor).not.toHaveBeenCalled()
   })
 
@@ -118,10 +119,10 @@ describe('the availability manifest on the staging host', () => {
 
   it('lifts every disable for a verification walk', () => {
     window.localStorage.setItem('leaf.availability.walk', '1')
-    const { container } = render(<AuthorPanel onAuthor={() => {}} buildEntitled />)
-    expect(container.querySelector('.author-gate[data-availability="unavailable"]')).toBeNull()
-    fireEvent.change(container.querySelector('textarea'), { target: { value: 'Count the panels on the roof.' } })
-    expect(screen.getByRole('button', { name: 'Generate tool' }).disabled).toBe(false)
+    const tools = [{ name: 'arlo-design', description: 'Feeder proposals.', params: { type: 'object', properties: {}, required: [] } }]
+    render(<ToolsPanel tools={tools} running={false} onRequestRun={vi.fn()} runDisabled={false} />)
+    fireEvent.click(screen.getByText('arlo-design'))
+    expect(screen.getByRole('button', { name: 'Review & run' }).disabled).toBe(false)
   })
 
   it('says what Connect AutoCAD needs before the click and leaves it enabled', () => {

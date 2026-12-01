@@ -18,6 +18,7 @@ import { runMock } from './mock/mockEngine.js'
 import { authorMock } from './mock/mockAuthor.js'
 import { matchPrompt, MIN_RUN_MATCH_CONF } from './mock/mockNlPrompt.js'
 import { humanizeError } from './errorHumanize.js'
+import { PLAN_REQUIRED_MESSAGE } from './errorPresentation.js'
 import { groupToolsByFamily } from './mock/mockCapabilities.js'
 import { listMockCatalogTools, registerMockCatalogTool } from './mock/mockCatalog.js'
 import { fetchWithBudget } from './fetchBudget.js'
@@ -2105,6 +2106,7 @@ function customizationError(method, path, status, body) {
   const err = new Error(humanizeError(
     (body && body.error && (body.error.message || body.error.code)) || `${method} ${path} -> ${status}`,
   ))
+  if (body?.reason_code === 'plan_required') err.message = PLAN_REQUIRED_MESSAGE
   err.status = status
   err.body = body
   err.grantRequired = isGrantRequired(body)

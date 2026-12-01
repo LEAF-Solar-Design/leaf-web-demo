@@ -182,9 +182,12 @@ describe('reading the manifest', () => {
   it('applies a row only on the hosts its evidence speaks for', () => {
     // Staging evidence disables on staging and nowhere else: a later
     // production promotion must not inherit a staging-only finding.
-    expect(notYetAvailable('shared.author-tool', STAGING)).toBe(STUDIO_AVAILABILITY['shared.author-tool'].disclaimer)
-    expect(notYetAvailable('shared.author-tool', PRODUCTION)).toBeNull()
-    expect(notYetAvailable('shared.author-tool', LOCAL)).toBeNull()
+    expect(notYetAvailable('solar.arlo-design', STAGING)).toBe(STUDIO_AVAILABILITY['solar.arlo-design'].disclaimer)
+    expect(notYetAvailable('solar.arlo-design', PRODUCTION)).toBeNull()
+    expect(notYetAvailable('solar.arlo-design', LOCAL)).toBeNull()
+    for (const env of [STAGING, PRODUCTION, LOCAL]) {
+      expect(notYetAvailable('shared.author-tool', env)).toBeNull()
+    }
     // The sheets hub leaves every app host, so that row covers all of them.
     expect(notYetAvailable('site.sheets', PRODUCTION)).toBe(STUDIO_AVAILABILITY['site.sheets'].disclaimer)
     expect(notYetAvailable('site.sheets', LOCAL)).toBeNull()
@@ -194,7 +197,7 @@ describe('reading the manifest', () => {
         .toBe(STUDIO_AVAILABILITY['project.create-from-sample-drawing'].disclaimer)
     }
     // Host matching ignores case.
-    expect(notYetAvailable('shared.author-tool', { hostname: 'PLATFORM-STAGING.LEAFDESIGN.AI', walk: false })).not.toBeNull()
+    expect(notYetAvailable('solar.arlo-design', { hostname: 'PLATFORM-STAGING.LEAFDESIGN.AI', walk: false })).not.toBeNull()
   })
 
   it('lifts every disable for a verification walk, and for nothing else', () => {

@@ -210,6 +210,7 @@ import { entitlementAllowed } from './controllers/platform/index.js'
 import useBuildQueue from './controllers/useBuildQueue.js'
 import useJobController from './controllers/useJobController.js'
 import useAuthorStageController from './controllers/useAuthorStageController.js'
+import useAuthorPlanHandoff from './lib/useAuthorPlanHandoff.js'
 import useDrawingVersionController from './controllers/useDrawingVersionController.js'
 import usePlatformTrustController from './controllers/platform/usePlatformTrustController.js'
 import useWorkspaceController from './controllers/workspace/useWorkspaceController.js'
@@ -890,6 +891,8 @@ export function useComposerPlanMode(sessionId, live, catalogController, startAge
   }, [catalogController, planMode])
   return {
     planMode,
+    planAvailable: visible,
+    enterPlanMode: visible ? () => setChoice({ sessionId, on: true }) : undefined,
     onTogglePlanMode: visible ? () => setChoice({ sessionId, on: !planMode }) : undefined,
     startComposerTurn: !sessionId && planMode ? async (...args) => {
       const turn = await startAgentTurn(...args)
@@ -1793,7 +1796,7 @@ export default function App() {
       } : {}),
     },
   })
-  const { planMode, onTogglePlanMode, startComposerTurn } = useComposerPlanMode(
+  const { planMode, planAvailable, enterPlanMode, onTogglePlanMode, startComposerTurn } = useComposerPlanMode(
     agentSessionId, !mock && !knownGuest, catalogController, startAgentTurn,
   )
   const {
@@ -3968,6 +3971,10 @@ export default function App() {
     setAuthorOpen(true)
     setTimeout(() => authorSectionRef.current?.scrollIntoView({ block: 'nearest' }), 0)
   }, [prompt])
+
+  const authorPlanHandoff = useAuthorPlanHandoff({
+    available: planAvailable, planMode, enterPlanMode, setPrompt: onPromptChange, dispatch: onDispatch,
+  })
 
   // --- M5 guided tour: canned prompts ride the REAL handlers ----------------
   // The tour types its beat into the real command bar, dispatches it through the
@@ -6968,6 +6975,7 @@ export default function App() {
           <PersistentSeat destination={paneSeats.authorTarget}>
             <AuthorPanel
               onAuthor={onAuthor}
+              planHandoff={authorPlanHandoff}
               onStageSettled={onTourAuthorSettled}
               onPublish={onPublishAuthor}
               onUseAuthored={onUseAuthored}
