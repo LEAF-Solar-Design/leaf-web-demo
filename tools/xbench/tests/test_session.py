@@ -213,9 +213,10 @@ def test_session_error_redacts():
 
 
 class WorkspacePage:
-    def __init__(self, body="", loading_timeout=False):
+    def __init__(self, body="", loading_timeout=False, networkidle_timeout=False):
         self.body = body
         self.loading_timeout = loading_timeout
+        self.networkidle_timeout = networkidle_timeout
         self.calls = []
 
     def wait_for_url(self, pattern, **kw):
@@ -223,6 +224,8 @@ class WorkspacePage:
 
     def wait_for_load_state(self, state, **kw):
         self.calls.append(("load", state, kw))
+        if state == "networkidle" and self.networkidle_timeout:
+            raise TimeoutError("network still busy")
 
     def get_by_role(self, role, *, name):
         self.calls.append(("role", role, name))
@@ -257,13 +260,18 @@ class WorkspacePage:
 
 def test_open_workspace_waits_and_build():
     page = WorkspacePage("Studio Build " + SOURCE)
-    assert session.open_workspace(page) == {"web_build": SOURCE, "projects_loading_timeout": False}
+    assert session.open_workspace(page) == {
+        "web_build": SOURCE, "projects_loading_timeout": False, "landing_networkidle_timeout": False
+    }
     urls = [call for call in page.calls if call[0] == "url"]
     assert urls[0][1].fullmatch(session.STAGING_ORIGIN + "/?signed_in=1")
     assert not urls[0][1].fullmatch("https://evil.example/")
     assert urls[1][1].search(session.STAGING_ORIGIN + "/app")
     assert all(call[2] == {"timeout": 60_000} for call in urls)
-    assert ("load", "networkidle", {"timeout": 30_000}) in page.calls
+    assert [call for call in page.calls if call[0] == "load"] == [
+        ("load", "load", {"timeout": 30_000}),
+        ("load", "networkidle", {"timeout": session.LANDING_NETWORKIDLE_BEST_EFFORT_MS}),
+    ]
     assert ("click", {"timeout": 20_000}) in page.calls
     assert ("wait", {"state": "visible", "timeout": 30_000}) in page.calls
     assert ("wait", {"state": "detached", "timeout": 45_000}) in page.calls
@@ -272,8 +280,31 @@ def test_open_workspace_waits_and_build():
 
 def test_open_workspace_loading_timeout_and_absent_build():
     assert session.open_workspace(WorkspacePage(loading_timeout=True)) == {
-        "web_build": None, "projects_loading_timeout": True
+        "web_build": None, "projects_loading_timeout": True, "landing_networkidle_timeout": False
     }
+
+
+def test_open_workspace_networkidle_timeout_is_best_effort():
+    assert session.LANDING_NETWORKIDLE_BEST_EFFORT_MS == 5_000
+    page = WorkspacePage("Studio Build " + SOURCE, networkidle_timeout=True)
+    assert session.open_workspace(page) == {
+        "web_build": SOURCE, "projects_loading_timeout": False, "landing_networkidle_timeout": True
+    }
+    assert ("click", {"timeout": 20_000}) in page.calls
+    assert ("wait", {"state": "visible", "timeout": 30_000}) in page.calls
+
+
+def test_open_workspace_load_timeout_still_fails():
+    class LoadTimeoutPage(WorkspacePage):
+        def wait_for_load_state(self, state, **kw):
+            super().wait_for_load_state(state, **kw)
+            if state == "load":
+                raise TimeoutError("load")
+
+    page = LoadTimeoutPage()
+    with pytest.raises(TimeoutError, match="load"):
+        session.open_workspace(page)
+    assert not any(call[0] == "click" for call in page.calls)
 
 
 @pytest.mark.parametrize("failure", [None, "launch", "login", "workspace", "consumer", "close"])
