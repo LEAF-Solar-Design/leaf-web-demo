@@ -82,28 +82,29 @@ const points = n => G({ routes: [
   R(2, 'feeder', Array.from({ length: n - 50000 }, () => [1, 1])),
 ] })
 const L = (pts, color) => ({ pts, color })
+const LS = (pts, id = 1) => ({ pts, color: green, route: { id: U('string', id), kind: 'string' } })
 const LR = (pts, color, id, kind = 'feeder') => ({ pts, color, route: { id: U('route', id), kind } })
 const OK = polylines => ({ polylines, refusal: null })
 const NO = refusal => ({ polylines: [], refusal })
 const green = '#22c55e', amber = '#f59e0b', purple = '#a855f7', blue = '#38bdf8', pink = '#f472b6'
 const empty = OK([])
 const metreLines = [
-  L([[0, 0], [1, 0], [2, 0]], green),
-  L([[2, 1], [1, 1], [0, 1]], green),
+  LS([[0, 0], [1, 0], [2, 0]]),
+  LS([[2, 1], [1, 1], [0, 1]], 2),
   L([[2.75, 1.75], [3.25, 1.75], [3.25, 2.25], [2.75, 2.25], [2.75, 1.75]], amber),
   LR([[2, 0], [3, 0], [3, 2]], blue, 1, 'start homerun'),
 ]
 const inchLines = [
-  L([[0, 0], [39.37007874015748, 0], [78.74015748031496, 0]], green),
-  L([[78.74015748031496, 39.37007874015748], [39.37007874015748, 39.37007874015748], [0, 39.37007874015748]], green),
+  LS([[0, 0], [39.37007874015748, 0], [78.74015748031496, 0]]),
+  LS([[78.74015748031496, 39.37007874015748], [39.37007874015748, 39.37007874015748], [0, 39.37007874015748]], 2),
   L([[108.26771653543308, 68.8976377952756], [127.95275590551182, 68.8976377952756],
     [127.95275590551182, 88.58267716535434], [108.26771653543308, 88.58267716535434],
     [108.26771653543308, 68.8976377952756]], amber),
   LR([[78.74015748031496, 0], [118.11023622047244, 0], [118.11023622047244, 78.74015748031496]], blue, 1, 'start homerun'),
 ]
 const footLines = [
-  L([[0, 0], [3.280839895013123, 0], [6.561679790026246, 0]], green),
-  L([[6.561679790026246, 3.280839895013123], [3.280839895013123, 3.280839895013123], [0, 3.280839895013123]], green),
+  LS([[0, 0], [3.280839895013123, 0], [6.561679790026246, 0]]),
+  LS([[6.561679790026246, 3.280839895013123], [3.280839895013123, 3.280839895013123], [0, 3.280839895013123]], 2),
   L([[9.02230971128609, 5.741469816272965], [10.662729658792651, 5.741469816272965],
     [10.662729658792651, 7.381889763779527], [9.02230971128609, 7.381889763779527],
     [9.02230971128609, 5.741469816272965]], amber),
@@ -143,7 +144,8 @@ describe('solarGraphOverlay', () => {
     const result = solarGraphOverlay(freeze(graph), { metersPerUnit: .0254 })
     expect(result.refusal).toBeNull()
     expect(result.polylines).toHaveLength(1)
-    const [{ pts, color }] = result.polylines
+    const [{ pts, color, route }] = result.polylines
+    expect(route).toBeUndefined()
     expect(color).toBe(green)
     expect(pts).toHaveLength(5)
     expect(pts[0]).toEqual(pts[4])
@@ -162,7 +164,7 @@ describe('solarGraphOverlay', () => {
     graph.inverters = []
     graph.routes = []
     expect(solarGraphOverlay(freeze(graph), { metersPerUnit: .3048 }))
-      .toEqual(OK([L([[20, -10], [-2, 4], [-5, 8]], green)]))
+      .toEqual(OK([LS([[20, -10], [-2, 4], [-5, 8]])]))
   })
   it.each([
     ['an authored route', S(1, [1, 2], [[1, 2], [3, 4]])],
@@ -174,11 +176,11 @@ describe('solarGraphOverlay', () => {
     })
     graph.project.units = units(.3048)
     expect(solarGraphOverlay(freeze(graph), { metersPerUnit: .3048 }))
-      .toEqual(OK([L([[1 / .3048, 2 / .3048], [3 / .3048, 4 / .3048]], green)]))
+      .toEqual(OK([LS([[1 / .3048, 2 / .3048], [3 / .3048, 4 / .3048]])]))
   })
   it('SGO04 prefers stored string routes and drops validated Z', () => {
     const g = roof(); g.strings[0].route = [[9, 8, 7], [10, 8, 6]]
-    expect(run(g)).toEqual(OK([L([[9, 8], [10, 8]], green), ...metreLines.slice(1)]))
+    expect(run(g)).toEqual(OK([LS([[9, 8], [10, 8]]), ...metreLines.slice(1)]))
   })
   it('SGO05 uses the real decoded absolute Ground centres in reference order', () => {
     const g = ground()
@@ -186,7 +188,7 @@ describe('solarGraphOverlay', () => {
       { panelId: U('panel', 1), slotNumber: 1, centre: { x: 1, y: -1 } },
       { panelId: U('panel', 2), slotNumber: 2, centre: { x: 2, y: -2 } },
     ])
-    expect(solarGraphOverlay(g, { metersPerUnit: 2 })).toEqual(OK([L([[1, -1], [.5, -.5]], green)]))
+    expect(solarGraphOverlay(g, { metersPerUnit: 2 })).toEqual(OK([LS([[1, -1], [.5, -.5]])]))
   })
   it('SGO06 permits absent and empty graphs without options', () => {
     for (const g of [undefined, null, {}, G()]) expect(solarGraphOverlay(g)).toEqual(empty)
@@ -243,7 +245,7 @@ describe('solarGraphOverlay', () => {
   })
   it('SGO35 draws the panel-centre line when a multi-panel string stores one route point', () => {
     expect(run(G({ panels: [P(1, [0, 0]), P(2, [1, 0])], strings: [S(1, [1, 2], [[9, 9]])] })))
-      .toEqual(OK([L([[0, 0], [1, 0]], green)]))
+      .toEqual(OK([LS([[0, 0], [1, 0]])]))
   })
   it('SGO36 draws nothing for a one-point conductor route and keeps the others', () => {
     expect(run(G({ routes: [R(1, 'feeder', [[3, 3]]), R(2, 'feeder', [[0, 0], [1, 1]]),

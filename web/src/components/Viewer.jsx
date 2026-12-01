@@ -1816,8 +1816,10 @@ const Viewer = forwardRef(function Viewer(
     >
       {inspectorLayer && (
         <div className="selection-readout" style={{
-          left: (safeRect?.left ?? 0) + 14, top: (safeRect?.top ?? 0) + 14,
-          bottom: 'auto', minWidth: 0, width: 'max-content', cursor: 'auto',
+          position: 'absolute', left: (safeRect?.left ?? 0) + 14, top: 'auto',
+          bottom: safeRect ? `calc(100% - ${safeRect.top + safeRect.height - 14}px)` : 14,
+          minWidth: 0, width: 'max-content', maxWidth: safeRect ? Math.max(0, safeRect.width - 28) : 'calc(100% - 28px)',
+          cursor: 'auto',
         }}>
           <SolarRouteInspector overlay={inspectorLayer.overlay} selectedRouteId={inspectorLayer.id}
             onRouteSelect={id => selectSolarRoute(inspectorLayer.layer, id)} />

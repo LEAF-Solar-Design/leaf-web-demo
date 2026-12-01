@@ -427,12 +427,17 @@ describe('stored Solar graph in real Viewer', () => {
     for (const object of retained) expect(reaches(object, scene())).toBe(true)
   })
 
-  it('A1B2-V12 Solar lines without cable metadata are never pick inputs', () => {
+  it('A1B2-V12 Solar lines without route metadata are never pick inputs', () => {
     vi.stubGlobal('PointerEvent', MouseEvent)
-    const shown = intakeOf(roof())
-    shown.solar_design_graph.routes = []
+    const graph = roof()
+    graph.routes = []
+    graph.strings = []
+    const shown = intakeOf(graph), overlay = overlayOf(shown)
     const snapshot = JSON.stringify(shown)
-    const view = mountViewer(shown, { solarOverlay: overlayOf(shown) })
+    expect(overlay.polylines).toEqual([
+      { color: '#f59e0b', pts: [[2.75, 1.75], [3.25, 1.75], [3.25, 2.25], [2.75, 2.25], [2.75, 1.75]] },
+    ])
+    const view = mountViewer(shown, { solarOverlay: overlay })
     const solar = attached()[0].group, outer = solar.parent
     expect(outer).toBeTruthy()
     expect(outer).not.toBe(scene())

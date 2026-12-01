@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 
 const routeNames = {
+  string: 'String',
   'start homerun': 'Start home run',
   'end homerun': 'End home run',
   feeder: 'Feeder',
@@ -22,6 +23,7 @@ export default function SolarRouteInspector({ overlay, selectedRouteId, onRouteS
   if (!routes.length) return null
 
   const routeId = selectedRouteId === undefined ? selection.id : selectedRouteId
+  const hasStrings = routes.some(line => line.route.kind === 'string')
   const activeRoute = routes.find(line => line.route.id === routeId)
   const index = selection.index
   const point = activeRoute?.pts[index]
@@ -29,7 +31,7 @@ export default function SolarRouteInspector({ overlay, selectedRouteId, onRouteS
 
   return (
     <details>
-      <summary>Cable routes</summary>
+      <summary>{hasStrings ? 'String and cable routes' : 'Cable routes'}</summary>
       <label>
         Route{' '}
         <select value={activeRoute?.route.id ?? ''} onChange={event => {

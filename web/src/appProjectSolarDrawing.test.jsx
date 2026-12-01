@@ -140,7 +140,7 @@ it('R13G2A-01 E1 receives the actual Viewer scene readiness', () => {
   const intake = graphIntake(), good = { intake, drawingKey: keyOf(B), ready: true }
   const view = projection(environment(intake, good)).projectDrawing
   expect(view.reason).toBe('READY')
-  expect(view.overlay.polylines).toEqual([{ pts: [[1, 2], [3, 4]], color: '#22c55e' }])
+  expect(view.overlay.polylines).toEqual([{ pts: [[1, 2], [3, 4]], color: '#22c55e', route: { id: 'string', kind: 'string' } }])
   for (const scene of [{ ...good, intake: { ...intake } }, { ...good, drawingKey: 'wrong' },
     { ...good, ready: false }, { ...good, ready: 1 }, { ...good, ready: false, current: true }]) {
     const result = projection(environment(intake, scene)).projectDrawing

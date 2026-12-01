@@ -24,6 +24,22 @@ const route = (id, route_kind, points) => ({ id, route_kind, points })
 
 describe('SolarRouteInspector', () => {
   it.each([
+    ['explicit', [[0, 0], [1, 0], [1, 2]], 'X 1, Y 0'],
+    ['panel centres', [[3, 6], [8, 6], [8, 9]], 'X 8, Y 6'],
+    ['drawing units', [[-7, 2], [-7, 11], [-2, 11]], 'X -7, Y 11'],
+  ])('inspects %s string geometry alongside cables', (_variant, pts, middle) => {
+    const overlay = project([route('cable', 'feeder', [[0, 0], [4, 0]])])
+    const string = { pts, color: '#22c55e', route: { id: 'string-path', kind: 'string' } }
+    render(<SolarRouteInspector overlay={{ ...overlay, polylines: [...overlay.polylines, string] }} />)
+    fireEvent.click(screen.getByText('String and cable routes'))
+    expect(screen.getByRole('option', { name: 'Feeder 1' }).value).toBe('cable')
+    expect(screen.getByRole('option', { name: 'String 2' }).value).toBe('string-path')
+    fireEvent.change(screen.getByLabelText('Route'), { target: { value: 'string-path' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Next point' }))
+    expect(screen.getByRole('status').textContent).toContain(middle)
+  })
+
+  it.each([
     ['start homerun', 'Start home run', 1, [[0, 0], [0, 3], [2, 3]], 'X 0, Y 3', 'X 2, Y 3'],
     ['end homerun', 'End home run', 1, [[-4, 1], [-2, 1], [-2, -3]], 'X -2, Y 1', 'X -2, Y -3'],
     ['feeder', 'Feeder', .0254, [[0, 0], [.0254, .0508], [.0508, .0508]], 'X 1, Y 2', 'X 2, Y 2'],
