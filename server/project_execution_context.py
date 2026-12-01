@@ -51,6 +51,19 @@ def stored_binding(payload):
     return validate_binding(payload[KEY])
 
 
+def proposal_turn_was_unbound(session_id, turn_id, tenant):
+    """True only when the proposing turn provably ran with no project binding."""
+    if not isinstance(turn_id, str) or not turn_id:
+        return False
+    try:
+        import session_store
+
+        data = session_store.turn_started_data(session_id, turn_id, str(tenant))
+        return isinstance(data, dict) and KEY not in data
+    except Exception:
+        return False
+
+
 def freeze(tenant, session, requested, *, author=None):
     if requested is None:
         return None
