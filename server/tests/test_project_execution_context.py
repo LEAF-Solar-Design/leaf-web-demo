@@ -233,6 +233,106 @@ def test_approval_payload_without_any_binding_stays_none():
     assert context.approval_payload(entity_scope.approval_payload(None, None), None) is None
 
 
+def test_plan_proposed_without_a_drawing_approves_unbound(router, monkeypatch):
+    _session, calls = router
+    approval = {"tool": None, "capability": None, "params": None, "kind": "propose_build_plan",
+                "turn_id": "turn-propose", "payload": None, "approved": True}
+    monkeypatch.setattr(session_store, "consume_approval", lambda *_a, **_k: approval)
+    lookups = []
+
+    def started(*args):
+        lookups.append(args)
+        return {"text": "make a tool"} if args == ("session-1", "turn-propose", ORG) else None
+
+    monkeypatch.setattr(session_store, "turn_started_data", started)
+    response = sessions.post_message("session-1", sessions.MessageRequest(
+        confirm={"confirmationId": "plan-nodwg", "approved": True}), object(), ORG)
+    assert response.status_code == 202
+    assert lookups == [("session-1", "turn-propose", ORG)]
+    assert context.KEY not in calls[0]
+    assert calls[0]["confirm"]["approved"] is True
+    assert calls[0]["confirm"]["confirmation_id"] == "plan-nodwg"
+
+
+def test_plan_proposed_in_a_bound_turn_still_requires_its_binding(router, monkeypatch):
+    _session, calls = router
+    monkeypatch.setattr(session_store, "consume_approval", lambda *_a, **_k: {
+        "tool": None, "capability": None, "params": None, "kind": "propose_build_plan",
+        "turn_id": "turn-propose", "payload": None, "approved": True})
+    monkeypatch.setattr(session_store, "turn_started_data", lambda *_a: {context.KEY: deepcopy(BOUND)})
+    response = sessions.post_message("session-1", sessions.MessageRequest(
+        confirm={"confirmationId": "plan-bound", "approved": True}), object(), ORG)
+    assert response.status_code == 409
+    assert b"project_execution_context_required" in response.body
+    assert calls == []
+
+
+@pytest.mark.parametrize("turn_id,data", [
+    (None, {}), ("", {}), ("turn-propose", None), ("turn-propose", []),
+    ("turn-propose", OSError("private diag")),
+])
+def test_unreadable_proposal_turn_fails_closed(router, monkeypatch, turn_id, data):
+    _session, calls = router
+    monkeypatch.setattr(session_store, "consume_approval", lambda *_a, **_k: {
+        "tool": None, "capability": None, "params": None, "kind": "propose_build_plan",
+        "turn_id": turn_id, "payload": None, "approved": True})
+
+    def started(*_args):
+        if isinstance(data, Exception):
+            raise data
+        return data
+
+    monkeypatch.setattr(session_store, "turn_started_data", started)
+    response = sessions.post_message("session-1", sessions.MessageRequest(
+        confirm={"confirmationId": "plan-unreadable", "approved": True}), object(), ORG)
+    assert response.status_code == 409
+    assert b"project_execution_context_required" in response.body
+    assert calls == []
+    assert b"private" not in response.body
+
+
+def test_unbound_run_approval_stays_refused_even_after_unbound_turn(router, monkeypatch):
+    _session, calls = router
+    monkeypatch.setattr(session_store, "consume_approval", lambda *_a, **_k: {
+        "tool": "read-layers", "capability": "drawing.read", "kind": "run_capability",
+        "turn_id": "turn-propose", "payload": {"dwg": "rooftop_demo"}, "approved": True})
+    monkeypatch.setattr(session_store, "turn_started_data", lambda *_a: {})
+    response = sessions.post_message("session-1", sessions.MessageRequest(
+        confirm={"confirmationId": "run-unbound", "approved": True}), object(), ORG)
+    assert response.status_code == 409
+    assert b"project_execution_context_required" in response.body
+    assert calls == []
+
+
+def test_proposal_turn_was_unbound_accepts_empty_started_data(monkeypatch):
+    lookups = []
+
+    def started(*args):
+        lookups.append(args)
+        return {}
+
+    monkeypatch.setattr(session_store, "turn_started_data", started)
+    assert context.proposal_turn_was_unbound("session-1", "turn-propose", UUID(ORG)) is True
+    assert lookups == [("session-1", "turn-propose", ORG)]
+
+
+@pytest.mark.parametrize("turn_id,data", [
+    (None, {}), ("", {}), (123, {}), (False, {}),
+    ("turn-propose", None), ("turn-propose", []),
+    ("turn-propose", {context.KEY: deepcopy(BOUND)}),
+    ("turn-propose", {context.KEY: None}), ("turn-propose", {context.KEY: {}}),
+    ("turn-propose", OSError("private diag")),
+])
+def test_proposal_turn_was_unbound_fails_closed(monkeypatch, turn_id, data):
+    def started(*_args):
+        if isinstance(data, Exception):
+            raise data
+        return data
+
+    monkeypatch.setattr(session_store, "turn_started_data", started)
+    assert context.proposal_turn_was_unbound("session-1", turn_id, ORG) is False
+
+
 def test_turn_start_persists_binding_and_emits_only_constant_sidecar(custody, monkeypatch):
     session, _calls = custody
     events, posted, relays = [], [], []
