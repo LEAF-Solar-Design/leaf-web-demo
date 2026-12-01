@@ -77,11 +77,13 @@ describe('AutoCAD palette scene in Studio', () => {
       getSessionIdentity.mockResolvedValue({ org: orgId })
       mountUnbound()
       expect(await screen.findByRole('option', { name: 'Roof project' })).toBeTruthy()
-      expect(setStoredOrgId).toHaveBeenCalledTimes(1)
-      expect(setStoredOrgId).toHaveBeenCalledWith(orgId)
-      expect(listProjects).toHaveBeenLastCalledWith(orgId)
-      expect(getSessionIdentity).toHaveBeenCalledTimes(1)
-      expect(getSessionIdentity).toHaveBeenCalledWith(false)
+      await waitFor(() => {
+        expect(setStoredOrgId).toHaveBeenCalledTimes(1)
+        expect(setStoredOrgId).toHaveBeenCalledWith(orgId)
+        expect(listProjects).toHaveBeenLastCalledWith(orgId)
+        expect(getSessionIdentity).toHaveBeenCalledTimes(1)
+        expect(getSessionIdentity).toHaveBeenCalledWith(false)
+      })
     })
 
   it.each(['null', 'invalid', 'rejected'])('keeps the Studio message for %s identity', async kind => {
