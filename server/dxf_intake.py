@@ -496,11 +496,35 @@ def parse_dxf_bytes(
         out["active_layer"] = active_layer
     if hidden_layers:
         out["hidden_layers"] = hidden_layers
+    def dictionary_entries(record):
+        key = None
+        for code, value in record:
+            if code == 3:
+                key = value
+            elif code in (350, 360) and key is not None:
+                yield key, value.upper()
+                key = None
+
+    # AutoCAD stores the style name in the named-object dictionary. Group 3
+    # on the style record is a description in these drawings.
+    mleader_style_names = {}
+    for kind, record in objects.values():
+        if kind != "DICTIONARY" or next((v for c, v in record if c == 330), "0") != "0":
+            continue
+        for key, dictionary in dictionary_entries(record):
+            if key.upper() != "ACAD_MLEADERSTYLE":
+                continue
+            dictionary_kind, style_dictionary = objects.get(dictionary, (None, []))
+            if dictionary_kind == "DICTIONARY":
+                for name, handle in dictionary_entries(style_dictionary):
+                    if name:
+                        mleader_style_names.setdefault(handle, name)
+
     mlstyles = {}
     for handle, (kind, record) in objects.items():
         if kind == "MLEADERSTYLE":
             groups = dict(record)
-            style = {"name": groups.get(3, ""),
+            style = {"name": mleader_style_names.get(handle, groups.get(3, "")),
                      "textstyle": textstyles.get(groups.get(342, "").upper(), ""),
                      **{field: round(_mleader_number(groups.get(code, "0")), 5)
                         for field, code in (("height", 45), ("arrow", 44),
@@ -522,15 +546,6 @@ def parse_dxf_bytes(
             if entity["layer"] not in seen_layers:
                 seen_layers.add(entity["layer"])
                 layers.append(entity["layer"])
-    def dictionary_entries(record):
-        key = None
-        for code, value in record:
-            if code == 3:
-                key = value
-            elif code in (350, 360) and key is not None:
-                yield key, value.upper()
-                key = None
-
     envelope_only = set()
     envelope_item_count = 0
     for kind, record in objects.values():
