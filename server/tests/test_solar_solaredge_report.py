@@ -340,7 +340,9 @@ def _paper_origin(tag, x, y):
 @pytest.mark.parametrize("second_origin, expected_movement", [(18, []), (17, [
     {"tag": "S01", "occurrence": 2, "expected": [17, 20], "observed": [20, 20], "distance_points": 3},
 ])])
-def test_schedule_position_tolerance(tmp_path, monkeypatch, client, second_origin, expected_movement):
+@pytest.mark.parametrize("include_distance_mm", [False, True])
+def test_schedule_position_tolerance(
+        tmp_path, monkeypatch, client, second_origin, expected_movement, include_distance_mm):
     from test_solar_solaredge_pdf import HELVETICA, _pdf
 
     backend, _ = seed_small(tmp_path, monkeypatch)
@@ -356,6 +358,12 @@ def test_schedule_position_tolerance(tmp_path, monkeypatch, client, second_origi
             "approved_origins": [[_paper_origin("S01", 5, 20), _paper_origin("S01", second_origin, 20)]],
         },
     }
+    if include_distance_mm:
+        payload["position_check"]["include_distance_mm"] = True
+        expected_movement = [
+            item | {"distance_mm": pytest.approx(item["distance_points"] * 25.4 / 72)}
+            for item in expected_movement
+        ]
     response = post(client, payload, url=SCHEDULE_URL)
     assert response.status_code == 200, response.text
     page, = response.json()["pages"]

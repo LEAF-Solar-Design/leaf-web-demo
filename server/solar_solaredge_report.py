@@ -16,7 +16,7 @@ reuse took under 1 s (budget 1.5 s).
 """
 
 from collections import Counter, defaultdict
-from itertools import zip_longest
+from itertools import chain, zip_longest
 import json
 import math
 import os
@@ -59,6 +59,7 @@ SCHEDULE_RESULT_SCHEMA = "leaf.solar-solaredge-schedule-audit-result.v1"
 MAX_SCHEDULE_REQUEST_BYTES = parse_worker.MAX_SCHEDULE_REQUEST_BYTES
 MAX_REPLACEMENT_COMPARISONS = 250_000
 MAX_PAPER_ORIGIN_POINTS = 1_000_000_000
+MM_PER_PDF_POINT = 25.4 / 72
 # Wall time from starting the parse child to its reaped verdict. The 1 MB C14 fixture took 6.9 to
 # 11.1 s through the child on a fully loaded 20-core host (two and four at once); 60 s is more than
 # five times the worst case and leaves half of the 120 s load balancer idle timeout for the rest.
@@ -320,8 +321,9 @@ def _paper_point(value):
 def _valid_position_check(check, approved):
     required = {"tolerance_points", "approved_origins"}
     if (type(check) is not dict or not required <= check.keys()
-            or check.keys() - required - {"include_replacements"}
-            or type(check.get("include_replacements", False)) is not bool):
+            or check.keys() - required - {"include_replacements", "include_distance_mm"}
+            or type(check.get("include_replacements", False)) is not bool
+            or type(check.get("include_distance_mm", False)) is not bool):
         return False
     tolerance = check["tolerance_points"]
     pages = check["approved_origins"]
@@ -342,7 +344,7 @@ def _valid_position_check(check, approved):
 
 
 def _compare_tag_origins(approved, painted, tolerance):
-    """Compare occurrence order within each tag using PDF user space points."""
+    """Compare occurrence order within each tag in physical PDF points."""
     expected_by_tag = defaultdict(list)
     actual_by_tag = defaultdict(list)
     for item in approved:
@@ -499,6 +501,10 @@ def audit_solaredge_schedule(backend, tenant_id, drawing_id, request):
                     candidates = [item for item in all_placements or () if item[0] not in approved_ids]
                     page["position_check"]["replacements"] = _compare_replacement_tags(
                         origins, placements or (), candidates, position_check["tolerance_points"])
+                if origins is not None and position_check.get("include_distance_mm"):
+                    checks = page["position_check"]
+                    for finding in chain(checks["moved"], checks.get("replacements", ())):
+                        finding["distance_mm"] = finding["distance_points"] * MM_PER_PDF_POINT
     result["pages"] = pages
     return result
 
