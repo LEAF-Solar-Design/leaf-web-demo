@@ -227,6 +227,44 @@ function estimateReceipt() {
 
 describe('canonical estimate custody', () => {
   const save = { requestId: J, rateCard: estimateCard, catalogDigest: digest }
+  it('forwards supplied shift terms in the saved rate card', async () => {
+    const h = setup(acquired())
+    await h.client.acquireCheckout()
+    const card = { ...estimateCard, overtime: { worked_minutes: 510, ordinary_hour_cents: 2400,
+      threshold_minutes: 480, extra_premium_percent: 50 } }
+    const receipt = estimateReceipt()
+    receipt.result.estimate.rate_card = card
+    h.fetchImpl.mockResolvedValueOnce(response(receipt))
+    expect((await h.client.saveEstimate({ ...save, rateCard: card })).ok).toBe(true)
+    expect(JSON.parse(init(h.fetchImpl).body).rate_card).toEqual(card)
+  })
+
+  it('sends every dated rate window and leaves overlap decisions to the estimate route', async () => {
+    const h = setup(acquired())
+    await h.client.acquireCheckout()
+    const as_of = '2026-02-01T00:00:00Z'
+    const rates = [
+      { ...estimateCard.rates[0], start: '2026-01-01T00:00:00Z', end: as_of },
+      { ...estimateCard.rates[0], rate: '3', start: as_of, end: '2026-03-01T00:00:00Z' },
+    ]
+    const card = { ...estimateCard, as_of, rates }
+    const receipt = estimateReceipt()
+    receipt.result.estimate.rate_card = card
+    h.fetchImpl.mockResolvedValueOnce(response(receipt))
+    expect((await h.client.saveEstimate({ ...save, rateCard: card })).ok).toBe(true)
+    expect(JSON.parse(init(h.fetchImpl).body).rate_card).toEqual(card)
+    const overlapping = { ...card, rates: [...rates, { ...rates[1], rate: '4' }] }
+    h.fetchImpl.mockResolvedValueOnce(new Response(JSON.stringify({ error: { reason_code: 'RATE_WINDOW_OVERLAP' } }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } }))
+    expect(await h.client.saveEstimate({ ...save, rateCard: overlapping }))
+      .toMatchObject({ ok: false, status: 400, reason: 'RATE_WINDOW_OVERLAP' })
+    expect(JSON.parse(init(h.fetchImpl).body).rate_card).toEqual(overlapping)
+    const calls = h.fetchImpl.mock.calls.length
+    expect((await h.client.saveEstimate({ ...save, rateCard: { ...estimateCard, rates } })).ok).toBe(false)
+    expect((await h.client.saveEstimate({ ...save, rateCard: { ...card, rates: estimateCard.rates } })).ok).toBe(false)
+    expect(h.fetchImpl).toHaveBeenCalledTimes(calls)
+  })
+
   it('requires a held checkout, then forwards only the copied rate card and catalog with private proof', async () => {
     const h = setup(acquired())
     expect(await h.client.saveEstimate(save)).toMatchObject({ ok: false, reason: 'SIP_R7_CHECKOUT_NOT_HELD' })
