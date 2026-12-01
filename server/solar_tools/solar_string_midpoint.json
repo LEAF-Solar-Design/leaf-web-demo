@@ -15,7 +15,7 @@
   "record": {
     "name": "solar-string-midpoint",
     "version": "1.0.0",
-    "description": "Add one string along the shortest panel path between two picked panels of one group, tagged MID at its middle panel.",
+    "description": "Add one MID-tagged string between two picked panels of one group. Supply assigned panel references to minimize drawing-plane travel through every assigned panel exactly once.",
     "kind": "script",
     "family_id": "stringing",
     "engine_op": "solar_string_midpoint",
@@ -27,7 +27,15 @@
         "operation": {"type": "string", "enum": ["add-midpoint-string"], "default": "add-midpoint-string"},
         "expected_rev": {"type": "integer", "minimum": 0, "maximum": 2147483647},
         "start_panel_ref": {"type": "string", "minLength": 1, "maxLength": 128},
-        "end_panel_ref": {"type": "string", "minLength": 1, "maxLength": 128}
+        "end_panel_ref": {"type": "string", "minLength": 1, "maxLength": 128},
+        "assigned_panel_refs": {
+          "description": "Optional unordered membership, including both endpoints. Every member must be in the endpoints' panel group, and consecutive panels must be within 1.5 module diagonals.",
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 14,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1, "maxLength": 128}
+        }
       },
       "required": ["operation", "expected_rev", "start_panel_ref", "end_panel_ref"],
       "additionalProperties": false

@@ -28,13 +28,13 @@ design graph to that kernel's intake and commits the polyline as one new circuit
   PANEL_ALREADY_ASSIGNED, and the drawing's own committed sizing bounds the circuit as
   SINGLESTRING's counterpart does (STRING_LENGTH_NOT_SIZED, STRING_TOO_LONG).
 
-Fails closed: every check runs before the private copy is written; the caller's graph and
-params are never mutated; a kernel refusal never escapes as a generic error. Bounded: one pass
-over the panels to build the intake, the kernel's band and bucketed adjacency, one pass over
-the strings for the wired set.
+Explicit membership uses up to 14 panels from the same group and minimizes drawing-plane
+travel through all of them, retaining the proximity rule and fixed endpoints.
+The caller's graph and params are never mutated.
 """
 import copy
 from datetime import datetime, timezone
+from functools import lru_cache
 import importlib.util
 import math
 from pathlib import Path
@@ -49,6 +49,8 @@ INVALID = "INVALID_STRING_MIDPOINT_REQUEST"
 MAX_REF = 128
 MAX_REV = 2147483647
 REQUEST_KEYS = frozenset({"expected_rev", "start_panel_ref", "end_panel_ref"})
+ASSIGNED_KEY = "assigned_panel_refs"
+MAX_ASSIGNED_PANELS = 14
 TAG_RULE = "leafstringmid-floor-half"
 # The kernel's own refusal texts (solar_batch2_simple.string_midpoint_path) mapped to codes.
 KERNEL_REFUSALS = {
@@ -69,10 +71,19 @@ single = _load_single_add()
 
 
 def _valid_request(request):
-    return (type(request) is dict and set(request) == REQUEST_KEYS
-            and type(request["expected_rev"]) is int and 0 <= request["expected_rev"] <= MAX_REV
-            and all(type(request[key]) is str and 1 <= len(request[key]) <= MAX_REF
-                    for key in ("start_panel_ref", "end_panel_ref")))
+    if type(request) is not dict or set(request) - {ASSIGNED_KEY} != REQUEST_KEYS:
+        return False
+    start, end = request["start_panel_ref"], request["end_panel_ref"]
+    rev = request["expected_rev"]
+    if (type(rev) is not int or not 0 <= rev <= MAX_REV
+            or not all(type(ref) is str and 1 <= len(ref) <= MAX_REF for ref in (start, end))):
+        return False
+    if ASSIGNED_KEY not in request:
+        return True
+    refs = request[ASSIGNED_KEY]
+    return (type(refs) is list and kernel.MID_MIN_TRAVERSAL <= len(refs) <= MAX_ASSIGNED_PANELS
+            and all(type(ref) is str and 1 <= len(ref) <= MAX_REF for ref in refs)
+            and len(set(refs)) == len(refs) and start in refs and end in refs)
 
 
 def extents(frame, panel):
@@ -101,24 +112,29 @@ def _frame_views(graph, frame_ref, tables):
     return found
 
 
+def _group_geometry(graph, panels, start_ref, refs):
+    if any(ref not in panels for ref in refs):
+        raise GraphValidationError("MISSING_PANEL")
+    start = panels[start_ref]
+    frame_ref = start["frame_ref"]
+    frame = next((f for f in graph["frames"] if f["id"] == frame_ref), None) if frame_ref else None
+    if frame is None:
+        raise GraphValidationError("PANEL_GROUP_REQUIRED")
+    if any(panel["frame_ref"] != frame_ref for panel in panels.values()):
+        raise GraphValidationError("DIFFERENT_PANEL_GROUPS")
+    return frame_ref, extents(frame, start)
+
+
 def midpoint_intake(graph, start_ref, end_ref, tables):
     """(intake, surrogate -> panel id, diagonal in metres) for the kernel, in drawing units.
 
     Surrogates are the panel's position in graph["panels"] as eight hex digits, so the
     kernel's handle-order tie break is graph order.
     """
-    panels = single.find_panels(graph, (start_ref, end_ref), tables)
-    if start_ref not in panels or end_ref not in panels:
-        raise GraphValidationError("MISSING_PANEL")
-    start, end = panels[start_ref], panels[end_ref]
-    frame_ref = start["frame_ref"]
-    frame = next((f for f in graph["frames"] if f["id"] == frame_ref), None) if frame_ref else None
-    if frame is None:
-        raise GraphValidationError("PANEL_GROUP_REQUIRED")
-    if end["frame_ref"] != frame_ref:
-        raise GraphValidationError("DIFFERENT_PANEL_GROUPS")
+    refs = (start_ref, end_ref)
+    panels = single.find_panels(graph, refs, tables)
+    frame_ref, (ex, ey) = _group_geometry(graph, panels, start_ref, refs)
     scale = graph["project"]["units"]["meters_per_unit"]
-    ex, ey = extents(frame, start)
     diagonal = math.hypot(ex, ey)
     names, rows = {}, []
     for index, panel in _frame_views(graph, frame_ref, tables):
@@ -128,6 +144,55 @@ def midpoint_intake(graph, start_ref, end_ref, tables):
     surrogate = {panel_id: name for name, panel_id in names.items()}
     intake = {"panels": rows, "half_extents": [ex / 2 / scale, ey / 2 / scale], "diagonal": diagonal / scale}
     return intake, surrogate[start_ref], surrogate[end_ref], names, diagonal
+
+
+def _complete_midpoint(graph, refs, start, end, tables):
+    panels = single.find_panels(graph, refs, tables)
+    _, (ex, ey) = _group_geometry(graph, panels, start, refs)
+    diagonal = math.hypot(ex, ey)
+    scale = graph["project"]["units"]["meters_per_unit"]
+    interior = sorted(set(refs) - {start, end})
+    ordered_refs = [*interior, start, end]
+    points = [tuple(axis / scale for axis in panels[ref]["centre"][:2]) for ref in ordered_refs]
+    limit = diagonal / scale * kernel.MID_ADJACENCY_DIAGONALS
+    if not math.isfinite(limit) or limit <= 0 or any(
+        not all(math.isfinite(axis) for axis in point) for point in points
+    ):
+        raise GraphValidationError("STRING_MIDPOINT_GEOMETRY_OUT_OF_RANGE")
+    distances = [[math.dist(a, b) for b in points] for a in points]
+    end_index = len(points) - 1
+
+    @lru_cache(maxsize=None)
+    def shortest_tail(current, unseen):
+        if not unseen:
+            hop = distances[current][end_index]
+            return (hop, (end_index,)) if hop <= limit else None
+        best = None
+        for next_index, hop in enumerate(distances[current][:len(interior)]):
+            bit = 1 << next_index
+            if not unseen & bit or hop > limit:
+                continue
+            tail = shortest_tail(next_index, unseen ^ bit)
+            if tail is not None:
+                # Panel-reference order breaks equal-length ties independently of input order.
+                candidate = (hop + tail[0], (next_index, *tail[1]))
+                if best is None or candidate < best:
+                    best = candidate
+        return best
+
+    start_index = end_index - 1
+    tail = shortest_tail(start_index, (1 << len(interior)) - 1)
+    if tail is None:
+        raise GraphValidationError("MIDPOINT_NO_COMPLETE_PATH")
+    path = (start_index, *tail[1])
+    vertices = [[kernel._mid_round(axis) for axis in points[index]] for index in path]
+    label_index = len(path) // 2
+    fields = {"panels": [ordered_refs[index] for index in path], "vertices": vertices,
+              "label_index": label_index, "label_text": kernel.MID_LABEL,
+              "label_position": list(vertices[label_index]),
+              "label_height": kernel._mid_round(diagonal / scale * kernel.MID_LABEL_HEIGHT_DIAGONALS),
+              "on_string_layer": True}
+    return fields, diagonal
 
 
 def _new_string(graph, path, tag_index, label_height_m, tables):
@@ -176,7 +241,7 @@ def _new_string(graph, path, tag_index, label_height_m, tables):
 
 
 def add_midpoint_string(graph, request):
-    """Create exactly one circuit along LEAFSTRINGMID's shortest path between two panels."""
+    """Create one midpoint circuit with inferred or explicit panel membership."""
     _bounded_json(request)
     if not _valid_request(request):
         raise GraphValidationError(INVALID)
@@ -185,17 +250,24 @@ def add_midpoint_string(graph, request):
         raise GraphValidationError("MIDPOINT_ENDPOINTS_IDENTICAL")
     before = checked_graph(graph, request["expected_rev"])
     longest = single.max_string_length(before)
+    refs = request.get(ASSIGNED_KEY)
     try:
         tables = single.slot_tables(before)
-        intake, start, end, names, diagonal_m = midpoint_intake(before, start_ref, end_ref, tables)
-        (_, fields), = kernel.string_midpoint_rows(intake, start, end)
+        if refs is None:
+            intake, start, end, names, diagonal_m = midpoint_intake(before, start_ref, end_ref, tables)
+            (_, fields), = kernel.string_midpoint_rows(intake, start, end)
+            path = [names[name] for name in fields["panels"]]
+        else:
+            if len(refs) > longest:
+                raise GraphValidationError("STRING_TOO_LONG")
+            fields, diagonal_m = _complete_midpoint(before, refs, start_ref, end_ref, tables)
+            path = fields["panels"]
     except kernel.BatchTwoError as exc:
         raise GraphValidationError(KERNEL_REFUSALS.get(str(exc), "STRING_MIDPOINT_MAPPING_FAILED")) from None
     except GraphValidationError:
         raise
     except (OverflowError, ArithmeticError, ValueError):
         raise GraphValidationError("STRING_MIDPOINT_GEOMETRY_OUT_OF_RANGE") from None
-    path = [names[name] for name in fields["panels"]]
     if len(path) > longest:
         raise GraphValidationError("STRING_TOO_LONG")
     wired = {ref for string in before["strings"] for ref in string["ordered_panel_refs"]}
