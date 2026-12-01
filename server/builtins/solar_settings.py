@@ -31,7 +31,8 @@ EDITABLE = {"panel_layer_contains", "panel_group_layer", "string_layer", "home_r
 def _prior_manual_sizing(before, params, changes):
     maximum = changes.get("panels_in_sequence")
     if (set(changes) != {"panels_in_sequence"} or "project_changes" in params
-            or before["project"]["installation_design"] != "Roof" or before["electrical_zones"]
+            or before["project"]["installation_design"] not in ("Roof", "Ground")
+            or before["electrical_zones"]
             or type(maximum) is not int or not 1 <= maximum <= 4096
             or maximum == before["settings"]["panels_in_sequence"]):
         return None
