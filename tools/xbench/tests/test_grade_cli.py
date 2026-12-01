@@ -248,3 +248,51 @@ def test_empty_steps(cli):
     assert value["verdict"] == "UNREADABLE" and value["steps"] == []
     assert value["limits"] == ""
     assert not cli["ready"].exists()
+
+
+REFUSED_CLEANUP_MODULE = """from xbench_core import Step
+import xbench_studio
+LIMITS = 'synthetic only'
+class Client:
+    def create_project(self, name):
+        return {'project_id': 'p-refused', 'name': name}
+    def delete_project(self, project_id):
+        raise xbench_studio.StudioError(403, 'FORBIDDEN', 'project access denied')
+def run(ctx):
+    with xbench_studio.disposable_project(Client(), 'bench'):
+        pass
+    return [Step(1, 'PASS', 'graded before cleanup')]
+"""
+
+
+def test_cleanup_refusal_keeps_verdict_and_names_project(cli, capsys, monkeypatch):
+    import xbench_studio
+    monkeypatch.setattr(xbench_studio, "CLEANUP_REFUSALS", [])
+    cli["module"].write_text(REFUSED_CLEANUP_MODULE, encoding="utf-8")
+    assert grade.main(cli["args"], opener=healthy) == 0
+    value = json.loads(cli["receipt"].read_text(encoding="utf-8"))
+    assert value["verdict"] == "PASS"
+    assert value["steps"][0]["evidence"] == "graded before cleanup"
+    assert value["limits"] == (
+        "synthetic only; disposable project cleanup refused: p-refused HTTP 403")
+    assert cli["ready"].exists()
+    assert "p-refused left active" in capsys.readouterr().err
+
+
+def test_cleanup_refusal_without_module_limits(cli, monkeypatch):
+    import xbench_studio
+    monkeypatch.setattr(xbench_studio, "CLEANUP_REFUSALS", [])
+    cli["module"].write_text(REFUSED_CLEANUP_MODULE.replace(
+        "LIMITS = 'synthetic only'\n", ""), encoding="utf-8")
+    assert grade.main(cli["args"], opener=healthy) == 0
+    value = json.loads(cli["receipt"].read_text(encoding="utf-8"))
+    assert value["limits"] == "disposable project cleanup refused: p-refused HTTP 403"
+
+
+def test_cleanup_refusals_from_earlier_runs_are_not_reported(cli, monkeypatch):
+    import xbench_studio
+    monkeypatch.setattr(xbench_studio, "CLEANUP_REFUSALS",
+                        [{"project_id": "stale", "status": 403, "error": "old"}])
+    assert grade.main(cli["args"], opener=healthy) == 0
+    value = json.loads(cli["receipt"].read_text(encoding="utf-8"))
+    assert value["limits"] == "synthetic only"
