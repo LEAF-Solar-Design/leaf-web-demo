@@ -1819,6 +1819,12 @@ def build_suites() -> List[Suite]:
                   r"needs the real app image: dwg2dxf, prlimit/setpriv, AND the "
                   r"compiled seccomp filter deploy/Dockerfile.app bakes in",
               )),
+        # 37 total, 4 Linux cage cases, floor 33 on hosts without util-linux.
+        Suite("server-dxf-extract-child", "server tests/test_dxf_extract_child.py", "pytest",
+              SERVER, _py_pytest("tests/test_dxf_extract_child.py"), 33,
+              allowed_skip_reasons=(
+                  r"util-linux prlimit/setpriv are not available on this non-Linux host",
+              )),
         # The cross-process fence probe uses POSIX fcntl and therefore skips on
         # Windows operator boxes. Linux CI executes it. Keep the Windows run
         # honest with the exact measured floor for every portable test and an

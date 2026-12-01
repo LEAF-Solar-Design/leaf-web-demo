@@ -28,6 +28,7 @@ from fastapi.testclient import TestClient
 import app as app_module
 import deps
 import entitlements
+import dxf_extract_child
 import guest_uploads
 import platform_link
 import write_loop
@@ -1154,7 +1155,7 @@ def test_guest_failed_upload_retry_replaces_failure(client, monkeypatch):
                                               retryable=True)
         return real_parse(*args, **kwargs)
 
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", flaky_parse)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", flaky_parse)
 
     first = _upload(client)
     assert first.status_code == 202
@@ -1193,7 +1194,7 @@ def test_guest_failed_retry_wipes_partial_ingest_residue(client, monkeypatch):
             raise guest_uploads._ExtractError("INTERNAL", "boom", retryable=True)
         return real_parse(*args, **kwargs)
 
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", flaky_parse)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", flaky_parse)
     first = _upload(client)
     tenant, did = first.json()["tenant_id"], first.json()["drawing_id"]
     backend = write_loop.backend_for_tenant(tenant, aps_live=False, da=None)
@@ -1244,7 +1245,7 @@ def test_stale_worker_cannot_overwrite_replaced_attempt(client, monkeypatch):
     # First upload: capture ids BEFORE extraction runs, so run the thread
     # manually instead of inline.
     monkeypatch.setattr(guest_uploads, "start_extraction_thread", lambda *a, **k: None)
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", parse_with_midflight_replacement)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", parse_with_midflight_replacement)
     first = _upload(client)
     tenant, did = first.json()["tenant_id"], first.json()["drawing_id"]
     state["tenant"], state["did"] = tenant, did
@@ -1305,7 +1306,7 @@ def test_failed_retry_wipe_failure_is_honest_and_recoverable(client, monkeypatch
             raise guest_uploads._ExtractError("INTERNAL", "boom", retryable=True)
         return real_parse(*args, **kwargs)
 
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", flaky_parse)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", flaky_parse)
     first = _upload(client)
     tenant, did = first.json()["tenant_id"], first.json()["drawing_id"]
     backend = write_loop.backend_for_tenant(tenant, aps_live=False, da=None)
@@ -1320,7 +1321,7 @@ def test_failed_retry_wipe_failure_is_honest_and_recoverable(client, monkeypatch
     assert guest_uploads.read_marker(backend, tenant, did)["status"] == "failed"
 
     monkeypatch.setattr(guest_uploads, "wipe_failed_attempt_residue", real_wipe)
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", real_parse)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", real_parse)
     retry = _upload(client, headers={"X-Tenant-Id": tenant})
     assert retry.status_code == 202
     assert retry.json()["drawing_id"] == did

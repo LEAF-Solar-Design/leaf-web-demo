@@ -165,8 +165,9 @@ def _int_env(name: str, default: int) -> int:
 def convert_mem_limit_bytes() -> int:
     """RLIMIT_AS for the parser child — the load-bearing one. Bounds the address
     space a memory-corruption defect can groom. 0 disables ONLY this limit (the
-    CPU/FSIZE/CORE/NOFILE/NPROC caps still apply)."""
-    return _int_env("LEAF_DWG_CONVERT_MEM_BYTES", 2 * 1024 * 1024 * 1024)
+    CPU/FSIZE/CORE/NOFILE/NPROC caps still apply). The measured conversion
+    floor is 384 MiB; the default leaves headroom at 1 GiB."""
+    return _int_env("LEAF_DWG_CONVERT_MEM_BYTES", 1024 * 1024 * 1024)
 
 
 def convert_nofile_limit() -> int:
