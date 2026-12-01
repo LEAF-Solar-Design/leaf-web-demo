@@ -28,6 +28,22 @@ def _dxf(entities: str) -> bytes:
             "0\nSECTION\n2\nENTITIES\n" + entities + "0\nENDSEC\n0\nEOF\n").encode()
 
 
+def test_mleader_styles_use_dictionary_names_for_their_handles():
+    raw = (
+        "0\nSECTION\n2\nOBJECTS\n"
+        "0\nDICTIONARY\n5\nC\n330\n0\n3\nACAD_MLEADERSTYLE\n350\nD\n"
+        "0\nDICTIONARY\n5\nD\n330\nC\n3\nDetail\n350\nA2\n3\nPlan\n360\nA1\n"
+        "0\nMLEADERSTYLE\n5\nA1\n3\nShared description\n45\n1\n"
+        "0\nMLEADERSTYLE\n5\nA2\n3\nShared description\n45\n2\n"
+        "0\nMLEADERSTYLE\n5\nA3\n3\nLegacy\n45\n3\n"
+        "0\nENDSEC\n0\nEOF\n"
+    ).encode()
+    styles = dxf_intake.parse_dxf_bytes(raw, source_name="styles.dxf")["mlstyles"]
+    assert [(style["name"], style["height"]) for style in styles] == [
+        ("Plan", 1), ("Detail", 2), ("Legacy", 3),
+    ]
+
+
 def test_line_becomes_two_point_open_polyline():
     raw = _dxf("0\nLINE\n5\nA1\n8\nRAFTER_45X145\n10\n0\n20\n0\n30\n0\n11\n3000\n21\n0\n31\n0\n")
     intake = dxf_intake.parse_dxf_bytes(raw, source_name="t.dxf")
