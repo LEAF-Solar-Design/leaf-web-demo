@@ -1229,3 +1229,147 @@ def test_the_legacy_response_catch_also_hides_exception_text(caplog, capsys, mon
     assert "author_harness_error" in emitted, "the response catch must be reached"
     assert "hunter2-should-never-be-logged" not in emitted
     assert SENTINEL not in emitted
+
+
+def _assert_plan_refusal(response, caplog, *, tenant_id="tenant-a", project_id="none"):
+    assert response.status_code == 409
+    assert json.loads(response.body)["reason_code"] == "plan_required"
+    records = [record for record in caplog.records if record.name == author_router._LOG.name]
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    message = records[0].getMessage()
+    assert "code=plan_required" in message
+    assert f"tenant_id={tenant_id} project_id={project_id}" in message
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    return message
+
+
+def test_plan_required_is_an_info_signal_without_changing_the_response(caplog):
+    caplog.set_level(logging.DEBUG, logger=author_router._LOG.name)
+    response = author_router._customization_error(
+        CustomizationServiceError("plan_required", 409), tenant="tenant-a",
+    )
+    _assert_plan_refusal(response, caplog)
+
+
+@pytest.mark.parametrize("session,project_id", [
+    ({"tenant_id": "tenant-a", "project_id": "11111111-1111-4111-8111-111111111111"},
+     "11111111-1111-4111-8111-111111111111"),
+    ({"tenant_id": "tenant-b", "project_id": "private-project"}, "none"),
+    (None, "none"),
+    ({"tenant_id": "tenant-a", "project_id": 42}, "none"),
+    ({"tenant_id": "tenant-a", "project_id": "private\nproject"}, "invalid"),
+])
+def test_plan_required_only_logs_a_sanitized_same_tenant_project(
+    session, project_id, monkeypatch, caplog
+):
+    import session_store
+
+    seen = []
+    def get_session(session_id):
+        seen.append(session_id)
+        return session
+    monkeypatch.setattr(session_store, "get_session", get_session)
+    caplog.set_level(logging.DEBUG, logger=author_router._LOG.name)
+    response = author_router._customization_error(
+        CustomizationServiceError("plan_required", 409), tenant="tenant-a",
+        authority_session_id="private-session-marker",
+    )
+    message = _assert_plan_refusal(response, caplog, project_id=project_id)
+    assert seen == ["private-session-marker"]
+    assert "private" not in message
+
+
+def test_plan_required_session_lookup_failure_cannot_break_the_refusal(monkeypatch, caplog):
+    import session_store
+
+    def fail(session_id):
+        raise RuntimeError(SENTINEL)
+    monkeypatch.setattr(session_store, "get_session", fail)
+    caplog.set_level(logging.DEBUG, logger=author_router._LOG.name)
+    response = author_router._customization_error(
+        CustomizationServiceError("plan_required", 409), tenant="tenant-a",
+        authority_session_id="private-session-marker",
+    )
+    _assert_plan_refusal(response, caplog, project_id="unknown")
+    assert SENTINEL not in caplog.text
+    assert "private-session-marker" not in caplog.text
+
+
+@pytest.mark.parametrize("tenant,tenant_id", [
+    ("tenant a", "invalid"), ("tenant-a\nforged-log-line", "invalid"),
+    ("tenant-a\n", "invalid"), ("a" * 129, "invalid"),
+    ("", "invalid"), (None, "none"), ("org:user@host.example-1", "org:user@host.example-1"),
+])
+def test_plan_required_sanitizes_tenant_ids(tenant, tenant_id, caplog):
+    caplog.set_level(logging.DEBUG, logger=author_router._LOG.name)
+    response = author_router._customization_error(
+        CustomizationServiceError("plan_required", 409), tenant=tenant,
+    )
+    message = _assert_plan_refusal(response, caplog, tenant_id=tenant_id)
+    assert "\n" not in message
+
+
+@pytest.mark.parametrize("refusal_site", [
+    "missing_authority", "rejected_identity", "author_service", "stage_service",
+])
+def test_plan_required_routes_log_the_request_tenant(monkeypatch, caplog, refusal_site):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import session_store
+
+    monkeypatch.setattr(author_router.customization_flags, "plan_mode_enabled", lambda tenant: True)
+    monkeypatch.setattr(author_router, "customization_enabled", lambda *args: True)
+    monkeypatch.setattr(author_router, "_customization_gate", lambda *args: None)
+    monkeypatch.setattr(author_router, "_emit_author_event", lambda *args: None)
+    monkeypatch.setattr(author_router.deps, "auth_live", lambda: True)
+    monkeypatch.setattr(
+        author_router.deps, "stage_author_identity",
+        lambda tenant, *args: None if refusal_site == "rejected_identity" else tenant,
+    )
+    project_id = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setattr(session_store, "get_session", lambda session_id: {
+        "tenant_id": "tenant-a", "project_id": project_id,
+    })
+    service_calls = []
+    def configured(cls):
+        service_calls.append(True)
+        raise CustomizationServiceError("plan_required", 409)
+    monkeypatch.setattr(author_router.CustomizationService, "configured", classmethod(configured))
+    route_app = FastAPI()
+    route_app.include_router(author_router.router)
+    route_app.dependency_overrides[author_router.deps.require_tenant] = lambda: "tenant-a"
+    headers = {} if refusal_site == "missing_authority" else {
+        "X-Authority-Session-Id": "private-session-marker",
+        "X-Authority-Turn-Id": "private-turn-marker",
+    }
+    caplog.set_level(logging.DEBUG, logger=author_router._LOG.name)
+    with TestClient(route_app) as client:
+        result = client.post(
+            "/api/author/stage" if refusal_site == "stage_service" else "/api/author",
+            json={"description": "count panels", "mode": "build", "idempotency_key": "plan-test"},
+            headers={**headers, "Idempotency-Key": "plan-test"},
+        )
+    response = SimpleNamespace(status_code=result.status_code, body=result.content)
+    message = _assert_plan_refusal(
+        response, caplog, project_id="none" if refusal_site == "missing_authority" else project_id,
+    )
+    assert service_calls == ([True] if refusal_site.endswith("_service") else [])
+    assert "private-session-marker" not in message
+    assert "private-turn-marker" not in message
+    assert "count panels" not in message
+
+
+def test_other_plan_refusals_keep_their_debug_level_and_format(caplog):
+    caplog.set_level(logging.DEBUG, logger=author_router._LOG.name)
+    author_router._customization_error(
+        CustomizationServiceError("plan_binding_mismatch", 422), tenant="tenant-a",
+        authority_session_id="not-looked-up",
+    )
+    records = [record for record in caplog.records if record.name == author_router._LOG.name]
+    assert len(records) == 1
+    assert records[0].levelno == logging.DEBUG
+    assert records[0].getMessage() == (
+        "customization_refused: code=plan_binding_mismatch "
+        "detail=customization_refused exception_type=None"
+    )

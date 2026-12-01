@@ -624,9 +624,30 @@ def _is_caller_driven(exc: CustomizationServiceError, *, from_authority: bool) -
     return exc.code in _CALLER_DRIVEN_CODES
 
 
+def _plan_refusal_ids(tenant, authority_session_id) -> tuple[str, str]:
+    tenant_id = str(tenant) if tenant is not None else "none"
+    project_id = "none"
+    if authority_session_id:
+        try:
+            import session_store
+
+            session = session_store.get_session(authority_session_id)
+            if (session and session.get("tenant_id") == tenant_id
+                    and isinstance(session.get("project_id"), str)):
+                project_id = session["project_id"]
+        except Exception:  # noqa: BLE001 - diagnostics must never break a refusal
+            project_id = "unknown"
+
+    def sanitized(value: str) -> str:
+        return value if re.fullmatch(r"[A-Za-z0-9_.:@-]{1,128}", value) else "invalid"
+
+    return sanitized(tenant_id), sanitized(project_id)
+
+
 def _customization_error(
     exc: CustomizationServiceError, *, cause: BaseException | None = None,
     from_authority: bool = False,
+    tenant: Any = None, authority_session_id: str | None = None,
 ) -> JSONResponse:
     """Answer with the opaque reason code, and record why in the log.
 
@@ -655,10 +676,20 @@ def _customization_error(
         level = logging.DEBUG
     else:
         level = logging.WARNING
-    _LOG.log(
-        level, "customization_refused: code=%s detail=%s exception_type=%s",
-        exc.code, diagnostic.diagnostic_code, exception_type,
-    )
+    if exc.code == "plan_required" and cause is None:
+        # A build without an approved plan is the staging operator's signal;
+        # INFO makes it visible and never pages.
+        tenant_id, project_id = _plan_refusal_ids(tenant, authority_session_id)
+        _LOG.log(
+            logging.INFO,
+            "customization_refused: code=plan_required detail=%s exception_type=%s tenant_id=%s project_id=%s",
+            diagnostic.diagnostic_code, exception_type, tenant_id, project_id,
+        )
+    else:
+        _LOG.log(
+            level, "customization_refused: code=%s detail=%s exception_type=%s",
+            exc.code, diagnostic.diagnostic_code, exception_type,
+        )
     message = _CUSTOMIZATION_ERROR_MESSAGES.get(
         exc.code,
         "Protected tool authoring could not complete. The approved request was not executed.",
@@ -809,7 +840,10 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     if not plan_mode and "description" not in req.model_fields_set:
         return _customization_error(CustomizationServiceError("description_required", 422))
     if plan_mode and not (authority_session_id and authority_turn_id):
-        return _customization_error(CustomizationServiceError("plan_required", 409))
+        return _customization_error(
+            CustomizationServiceError("plan_required", 409),
+            tenant=tenant, authority_session_id=authority_session_id,
+        )
     if bool(authority_session_id) != bool(authority_turn_id):
         return _customization_error(
             CustomizationServiceError("invalid_stage_authority", 422)
@@ -842,11 +876,15 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     # A harness back-edge call authenticates as a tenant and carries no user.
     # Resolve the author from the app's own record of the turn that authorized
     # it; a direct user call is returned unchanged and keeps its own subject.
+    request_tenant = tenant
     tenant = deps.stage_author_identity(
         tenant, authority_session_id, authority_turn_id)
     if tenant is None:
         if plan_mode:
-            return _customization_error(CustomizationServiceError("plan_required", 409))
+            return _customization_error(
+                CustomizationServiceError("plan_required", 409),
+                tenant=request_tenant, authority_session_id=authority_session_id,
+            )
         return _customization_error(
             CustomizationServiceError(
                 "stage_authority_invalid", 409,
@@ -894,7 +932,7 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
             return _customization_error(
                 CustomizationServiceError(exc.reason_code, 403), from_authority=True
             )
-        return _customization_error(exc)
+        return _customization_error(exc, tenant=tenant, authority_session_id=authority_session_id)
     except Exception as exc:
         return _customization_error(
             CustomizationServiceError("customization_stage_failed", 503), cause=exc
@@ -968,7 +1006,7 @@ def stage(
             return _customization_error(
                 CustomizationServiceError(exc.reason_code, 403), from_authority=True
             )
-        return _customization_error(exc)
+        return _customization_error(exc, tenant=tenant, authority_session_id=authority_session_id)
     except Exception as exc:
         return _customization_error(
             CustomizationServiceError("customization_stage_failed", 503), cause=exc

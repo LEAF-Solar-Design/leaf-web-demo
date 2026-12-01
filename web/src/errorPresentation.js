@@ -1,3 +1,5 @@
+export const PLAN_REQUIRED_MESSAGE = 'Turn on Plan in the command bar, describe the tool, then approve the plan.'
+
 export const ERROR_ACTOR_LABELS = {
   user: 'You',
   workspace_admin: 'Workspace admin',
@@ -20,9 +22,10 @@ export function errorPresentation(input, fallback = 'Something went wrong.', rea
   const opaqueReasonCode = [reasonCode, envelope?.reason_code].find(
     (value) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,127}$/.test(value),
   ) || ''
+  const planRequired = [reasonCode, input?.body?.reason_code, envelope?.reason_code].includes('plan_required')
   return {
-    message: envelope?.message || input?.message || fallback,
-    code: opaqueReasonCode || envelope?.error_code || envelope?.code || input?.errorCode || '',
+    message: planRequired ? PLAN_REQUIRED_MESSAGE : (envelope?.message || input?.message || fallback),
+    code: opaqueReasonCode || (planRequired ? 'plan_required' : '') || envelope?.error_code || envelope?.code || input?.errorCode || '',
     nextAction: envelope?.next_action || input?.nextAction || '',
     actor: envelope?.actor || input?.actor || '',
     retryable: Boolean(envelope?.retryable ?? input?.retryable),
