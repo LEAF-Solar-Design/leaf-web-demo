@@ -687,6 +687,60 @@ describe('Studio AutoCAD host bridge', () => {
     expect(channel.postMessage).toHaveBeenCalledTimes(2)
   })
 
+  it.each([true, false])('negotiates snapshot support with a legacy fallback (%s)', (supported) => {
+    vi.useFakeTimers()
+    bridge = createLeafHostBridge({ channel, location, negotiateSnapshotOpen: true })
+    bridge.start()
+    const legacyHello = { kind: 'host_bridge_hello', contractVersion: LEAF_PLATFORM_CONTRACT_VERSION }
+    expect(channel.postMessage.mock.calls[0][0]).toEqual({ ...legacyHello, snapshotOpen: true })
+    if (supported) channel.emit({ ...ready(), snapshotOpen: true })
+    vi.advanceTimersByTime(350)
+    if (!supported) {
+      expect(channel.postMessage.mock.calls[1][0]).toEqual(legacyHello)
+      channel.emit(ready())
+    } else expect(channel.postMessage).toHaveBeenCalledTimes(1)
+    expect(bridge.state.status).toBe('connected')
+    expect(bridge.state.ready.snapshotOpen).toBe(supported ? true : undefined)
+  })
+
+  it.each([true, false])('verifies a snapshot receipt before the next ready (%s)', async (valid) => {
+    bridge.start()
+    const current = { ...ready(), snapshotOpen: true }
+    channel.emit(current)
+    let posted
+    const sent = new Promise(resolve => { posted = resolve })
+    channel.postMessage.mockImplementationOnce(posted)
+    const bytes = new Uint8Array([97, 98, 99])
+    const digest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+    const result = bridge.openSnapshot({ bytes, source_sha256: digest, versionId: current.drawingVersionId }, current)
+    const command = await sent
+    expect(command.verb).toBe('drawing.open_snapshot')
+    expect(command.payload.allowedMutation).toBe('leaf.open_snapshot.v1')
+    expect(command.payload.payload).toEqual({ byteLength: 3, sha256: digest, dxfBase64: 'YWJj' })
+    const receipt = callback(command.payload.commandId)
+    if (!valid) receipt.signature = '0'.repeat(64)
+    channel.emit(receipt)
+    const replacement = { ...ready(), sessionId: 'new-document-session-id' }
+    channel.emit(replacement)
+    await expect(result).resolves.toMatchObject({ status: valid ? 'applied' : 'superseded' })
+    await vi.waitFor(() => expect(bridge.state.ready).toBe(replacement))
+  })
+
+  it('does not send snapshot bytes after auth changes during signing', async () => {
+    bridge.start()
+    const current = { ...ready(), snapshotOpen: true }
+    channel.emit(current)
+    let authorized = true
+    const result = bridge.openSnapshot({
+      bytes: new Uint8Array([97, 98, 99]),
+      source_sha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      versionId: current.drawingVersionId,
+    }, current, () => authorized)
+    authorized = false
+    await expect(result).rejects.toThrow('AutoCAD connection changed')
+    expect(channel.postMessage).toHaveBeenCalledTimes(1)
+  })
+
   it('stays unavailable without a WebView channel', () => {
     const absent = createLeafHostBridge({ channel: null, location })
     expect(absent.start().status).toBe('unavailable')

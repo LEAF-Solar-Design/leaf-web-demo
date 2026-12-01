@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { getSessionIdentity, getStoredOrgId, setStoredOrgId, listProjects, openProject, requestBindingGrant } from '../api.js'
+import { createProjectDrawingEditorTransport, getSessionIdentity, getStoredOrgId, setStoredOrgId, listProjects, openProject, requestBindingGrant } from '../api.js'
 import * as drawingApi from '../api.js'
 import { resolveDrawingStore, pull, publish } from './drawingSync.js'
-import { isSignedIn, login, subscribeTokenStored } from '../auth.js'
+import { isSignedIn, login, subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import useSessionOrgAdoption from '../controllers/workspace/useSessionOrgAdoption.js'
 import { getLeafHostBridge } from './hostBridge.js'
+import { createProjectDrawingEditor } from '../cadedit/projectDrawingEditor.js'
 import DiagnosticsDetails from './DiagnosticsDetails.jsx'
 import BranchToolsPanel from './BranchToolsPanel.jsx'
 import OpenInStudioPanel from './OpenInStudioPanel.jsx'
@@ -44,6 +45,14 @@ function commandMessage(outcome) {
     ? 'AutoCAD could not find those objects. Select them again in AutoCAD.'
     : `AutoCAD did not run that request (${(outcome.reason || 'unknown reason').replaceAll('_', ' ')}).`
   return null
+}
+
+function snapshotMessage(status) {
+  if (status === 'applied') return 'Opened the saved version in AutoCAD.'
+  if (status === 'unknown' || status === 'superseded') {
+    return 'AutoCAD did not confirm the open. Check the drawing tabs before retrying.'
+  }
+  return 'AutoCAD could not open the saved version.'
 }
 
 function syncStatus({ cursor, head }) {
@@ -151,6 +160,7 @@ export default function LeafPlatformScene() {
   const [helloAttempt, setHelloAttempt] = useState(0)
   const [helloTimedOut, setHelloTimedOut] = useState(false)
   const [actionMessage, setActionMessage] = useState('')
+  const [snapshotOutcome, setSnapshotOutcome] = useState(null)
   const [binding, setBinding] = useState(false)
   const [grantFailed, setGrantFailed] = useState(false)
   const [awaitingReady, setAwaitingReady] = useState(false)
@@ -168,6 +178,7 @@ export default function LeafPlatformScene() {
   const bindingPending = useRef(false)
   const boundRequests = useRef(new Map())
   const actionInFlight = useRef(false)
+  const authGeneration = useRef(0)
   const previousConnection = useRef(initial)
   const signedIn = isSignedIn()
   const orgId = getStoredOrgId()
@@ -185,17 +196,31 @@ export default function LeafPlatformScene() {
   }, [bridge])
 
   useEffect(() => {
+    const invalidateSnapshot = () => {
+      authGeneration.current += 1
+      setSnapshotOutcome(null)
+    }
     const tokenChanged = () => {
+      invalidateSnapshot()
       setTokenGeneration((value) => value + 1)
       refreshAuth((value) => value + 1)
     }
     const changed = (event) => {
       if (event.key === null || event.key === 'leaf.jwt') tokenChanged()
-      else if (event.key === 'leaf.org_id') refreshAuth((value) => value + 1)
+      else if (event.key === 'leaf.org_id') {
+        invalidateSnapshot()
+        refreshAuth((value) => value + 1)
+      }
     }
     const unsubscribe = subscribeTokenStored(tokenChanged)
+    const offLogout = subscribeBeforeLogout(invalidateSnapshot)
     window.addEventListener('storage', changed)
-    return () => { unsubscribe(); window.removeEventListener('storage', changed) }
+    return () => {
+      authGeneration.current += 1
+      offLogout()
+      unsubscribe()
+      window.removeEventListener('storage', changed)
+    }
   }, [])
 
   useEffect(() => {
@@ -455,6 +480,27 @@ export default function LeafPlatformScene() {
     }
   }
 
+  function openBoundSnapshot() {
+    const ready = state.ready
+    if (!boundIdentity || ready?.snapshotOpen !== true) return
+    const scope = { organization_id: orgId, project_id: ready.projectId,
+      drawing_id: ready.drawingId, input_version_id: ready.drawingVersionId }
+    const generation = authGeneration.current
+    const stillSignedIn = () => authGeneration.current === generation &&
+      isSignedIn() && sameId(getStoredOrgId(), scope.organization_id)
+    return runAction(async () => {
+      setSnapshotOutcome(null)
+      const editor = createProjectDrawingEditor({
+        transport: createProjectDrawingEditorTransport(),
+        getScope: () => stillSignedIn() && bridge.state.ready === ready ? scope : null,
+      })
+      const snapshot = await editor.readVersion(scope.input_version_id)
+      if (!stillSignedIn()) return
+      const outcome = await bridge.openSnapshot(snapshot, ready, stillSignedIn)
+      if (stillSignedIn()) setSnapshotOutcome({ org: scope.organization_id, status: outcome.status })
+    }, 'open_snapshot')
+  }
+
   const selectedTarget = state.selectedObjectId || (state.selectedHandles?.length ? { objectHandles: state.selectedHandles } : null)
   const selectedLabel = state.selectedObjectId || (state.selectedHandles?.length === 1 ? state.selectedHandles[0] : null)
   const selectionMessage = selectedLabel ? `Selected object: ${selectedLabel}` : state.selectedHandles?.length
@@ -468,6 +514,8 @@ export default function LeafPlatformScene() {
         <h1 id="leaf-platform-title" ref={headingRef} tabIndex={-1}>Drawing connection</h1>
       </header>
       <p role="status" aria-live="polite" className="leaf-platform-status">{actionMessage}</p>
+      {signedIn && sameId(snapshotOutcome?.org, orgId) &&
+        <p role="status">{snapshotMessage(snapshotOutcome.status)}</p>}
       {readyTimedOut && <section>
         <button type="button" onClick={() => {
           setReadyTimedOut(false)
@@ -535,6 +583,10 @@ export default function LeafPlatformScene() {
             ? selectionMessage
             : 'Select objects in your AutoCAD drawing to use these buttons.'}</p>
           <div className="leaf-platform-actions">
+            {state.ready?.snapshotOpen === true &&
+              <button type="button" disabled={!!working} onClick={openBoundSnapshot}>
+                {working === 'open_snapshot' ? 'Opening...' : 'Open in AutoCAD'}
+              </button>}
             <button type="button" disabled={!selectedTarget || !!working} onClick={() => runAction(() => bridge.focusObject(selectedTarget, 'select'), 'select')}>{working === 'select' ? 'Selecting...' : 'Select'}</button>
             <button type="button" disabled={!selectedTarget || !!working} onClick={() => runAction(() => bridge.focusObject(selectedTarget, 'focus'), 'focus')}>{working === 'focus' ? 'Zooming...' : 'Zoom to'}</button>
           </div>
