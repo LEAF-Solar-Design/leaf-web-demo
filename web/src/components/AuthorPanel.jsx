@@ -233,10 +233,12 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
   // proved authoring fails, the panel says so and takes Generate away, on the
   // same rung the entitlement gate already uses. Recovery of an existing
   // request stays disabled with it, exactly as it is for an unentitled account.
-  const authorNotYet = notYetAvailable('shared.author-tool')
+  // The row records direct staging failure on this host; a Plan handoff does not stage, so it stays available.
+  const authorNotYet = typeof planHandoff === 'function' ? null : notYetAvailable('shared.author-tool')
   const buildEntitled = buildEntitledByPolicy && !authorNotYet
   const [desc, setDesc] = useState('')
-  const [planSent, setPlanSent] = useState(false)
+  const [planState, setPlanState] = useState(null)
+  const planRequestSeq = useRef(0)
   const [recoveryId, setRecoveryId] = useState('')
   const [busy, setBusy] = useState(false)
   const [elapsedMs, setElapsedMs] = useState(0)
@@ -273,6 +275,8 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
     if (previousTargetToolName.current !== targetToolName) {
       previousTargetToolName.current = targetToolName
       setDesc('')
+      planRequestSeq.current += 1
+      setPlanState(null)
     }
     setErr(null)
     setAuthored(null)
@@ -362,12 +366,22 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
   // PARAMETER of this one staging call. Nothing here remembers it, so a click
   // that cannot submit (locked, unentitled, empty) authorises nothing at all.
   async function submit(override, { allowSecretOnce = false, newAttempt = false } = {}) {
+    const requestSeq = ++planRequestSeq.current
+    setPlanState(null)
     const d = (typeof override === 'string' ? override : desc).trim()
     if (!d || !buildEntitled) return
     if (typeof planHandoff === 'function') {
-      const text = targetToolName ? `Revise the ${targetToolName} tool: ${d}` : d
+      const text = targetToolName ? `Revise the ${targetToolName} tool: ${d}` : `Build a new tool: ${d}`
       setErr(null); setPublishErr(null); setGrantGate(false); setBuildGate(false); setSvcGate(false); setQuotaGate(null); setSecretNotice(null); setDraftMessage(null)
-      if (planHandoff(text, allowSecretOnce ? { allowSecretOnce: true } : undefined) !== false) setPlanSent(true)
+      try {
+        const receipt = planHandoff(text, allowSecretOnce ? { allowSecretOnce: true } : undefined)
+        if (receipt === false) return
+        setPlanState('sending')
+        const accepted = await receipt
+        if (planRequestSeq.current === requestSeq) setPlanState(accepted === true ? 'sent' : 'blocked')
+      } catch {
+        if (planRequestSeq.current === requestSeq) setPlanState('blocked')
+      }
       return
     }
     reportedSettledSignal.current = null
@@ -593,21 +607,24 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
         value={desc}
         // An edit retires the refusal, which was about the text that WAS
         // there; a notice outliving its text reads as a stuck error.
-        onChange={(e) => { setDesc(e.target.value); setSecretNotice(null); setPlanSent(false) }}
+        onChange={(e) => { setDesc(e.target.value); setSecretNotice(null); planRequestSeq.current += 1; setPlanState(null) }}
         placeholder={targetToolName ? 'Describe the repair to make to this tool' : 'e.g. count panels within 24in of the roof edge'}
         rows={3}
         disabled={authorLocked}
       />
       <div className="examples">
         {EXAMPLES.map((ex) => (
-          <button key={ex} className="chip" onClick={() => setDesc(ex)} disabled={authorLocked}>{ex}</button>
+          <button key={ex} className="chip" onClick={() => { setDesc(ex); planRequestSeq.current += 1; setPlanState(null) }} disabled={authorLocked}>{ex}</button>
         ))}
       </div>
-      <button className="btn primary" disabled={authorLocked || !desc.trim() || !buildEntitled} onClick={submit}>
+      <button className="btn primary" disabled={authorLocked || planState === 'sending' || !desc.trim() || !buildEntitled} onClick={submit}>
         {busyNow ? 'Authoring…' : targetToolName ? 'Generate revision' : 'Generate tool'}
       </button>
-      {planSent && (
+      {planState === 'sent' && (
         <div role="status" data-testid="author-plan-sent">Sent to the command bar with Plan on. Approve the plan in the conversation to build the tool.</div>
+      )}
+      {planState === 'blocked' && (
+        <div role="status" data-testid="author-plan-blocked">The command bar did not start a plan. Check the command bar, then press Enter there to try again.</div>
       )}
       {busyNow && (
         <div className="authoring">

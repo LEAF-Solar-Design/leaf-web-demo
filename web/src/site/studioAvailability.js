@@ -182,9 +182,10 @@ export const STUDIO_AVAILABILITY = freezeDeep({
   'shared.author-tool': {
     workspace: 'shared',
     label: 'Author a tool',
-    status: 'enabled',
-    disclaimer: null,
-    evidence: 'capability:authoring-from-sentence',
+    status: 'unavailable',
+    disclaimer: 'Not yet available. Authoring will build a new CAD tool from your plain English description.',
+    hosts: STAGING_ONLY,
+    evidence: 'audit:before/journeys/author-from-sentence.desktop1440.json',
   },
   'shared.account-panels': {
     workspace: 'shared',
