@@ -52,6 +52,7 @@ from solar_solaredge_parse_worker import MAX_REPLACEMENT_TAG_LENGTH, replacement
 
 MAX_PDF_BYTES = 64 * 1024 * 1024
 MAX_PAGES = 1000
+MAX_SCHEDULE_USER_UNIT = 75_000
 MAX_ANNOTATIONS = 10_000
 MAX_CONTENT_BYTES = 256 * 1024 * 1024
 MAX_OPERATORS = 5_000_000
@@ -1503,14 +1504,17 @@ def _iter_primitives(pdf_bytes, *, first_only, copy_audit=None, stroke_inks=None
         for page_number, page in enumerate(page_objects, start=1):
             if sheet_numbers is not None and page_number not in sheet_numbers:
                 continue
-            # Raw-coordinate parity is proven only for default units. Never silently scale labels.
             unit = page.attrs.get("UserUnit", 1)
-            if type(unit) not in (int, float) or unit != 1:
+            if (type(unit) not in (int, float) or not 0 < unit <= MAX_SCHEDULE_USER_UNIT
+                    or (schedule_audit is None and unit != 1)):
                 raise SolarEdgePdfError("PAGE_UNIT_UNSUPPORTED")
             x0, y0, x1, y1 = (_num(v) for v in page.mediabox)
             crop = tuple(_num(v) for v in page.cropbox)
             if schedule_audit is not None:
-                schedule_audit.page_transform = _visible_page_transform((x0, y0, x1, y1), crop, page.rotate % 360)
+                transform = _visible_page_transform((x0, y0, x1, y1), crop, page.rotate % 360)
+                # Scale the visible origin and axes together. All raw primitives,
+                # clip regions and text-run thresholds stay in page user space.
+                schedule_audit.page_transform = tuple(unit * value for value in transform)
             else:
                 if (x0, y0) != (0.0, 0.0) or crop != (x0, y0, x1, y1):
                     raise SolarEdgePdfError("PAGE_BOX_UNSUPPORTED", f"{page.mediabox} {page.cropbox}")

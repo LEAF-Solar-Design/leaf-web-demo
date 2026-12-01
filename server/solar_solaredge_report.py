@@ -16,7 +16,7 @@ reuse took under 1 s (budget 1.5 s).
 """
 
 from collections import Counter, defaultdict
-from itertools import zip_longest
+from itertools import chain, zip_longest
 import json
 import math
 import os
@@ -58,7 +58,9 @@ MAX_REPORT_REQUEST_BYTES = 4096
 SCHEDULE_RESULT_SCHEMA = "leaf.solar-solaredge-schedule-audit-result.v1"
 MAX_SCHEDULE_REQUEST_BYTES = parse_worker.MAX_SCHEDULE_REQUEST_BYTES
 MAX_REPLACEMENT_COMPARISONS = 250_000
+MAX_AMBIGUOUS_CANDIDATE_SAMPLE = 3
 MAX_PAPER_ORIGIN_POINTS = 1_000_000_000
+MM_PER_PDF_POINT = 25.4 / 72
 # Wall time from starting the parse child to its reaped verdict. The 1 MB C14 fixture took 6.9 to
 # 11.1 s through the child on a fully loaded 20-core host (two and four at once); 60 s is more than
 # five times the worst case and leaves half of the 120 s load balancer idle timeout for the rest.
@@ -320,8 +322,12 @@ def _paper_point(value):
 def _valid_position_check(check, approved):
     required = {"tolerance_points", "approved_origins"}
     if (type(check) is not dict or not required <= check.keys()
-            or check.keys() - required - {"include_replacements"}
-            or type(check.get("include_replacements", False)) is not bool):
+            or check.keys() - required - {
+                "include_replacements", "include_distance_mm", "include_replacement_ambiguity"}
+            or type(check.get("include_replacements", False)) is not bool
+            or type(check.get("include_distance_mm", False)) is not bool
+            or type(check.get("include_replacement_ambiguity", False)) is not bool
+            or (check.get("include_replacement_ambiguity") and not check.get("include_replacements"))):
         return False
     tolerance = check["tolerance_points"]
     pages = check["approved_origins"]
@@ -342,7 +348,7 @@ def _valid_position_check(check, approved):
 
 
 def _compare_tag_origins(approved, painted, tolerance):
-    """Compare occurrence order within each tag using PDF user space points."""
+    """Compare occurrence order within each tag in physical PDF points."""
     expected_by_tag = defaultdict(list)
     actual_by_tag = defaultdict(list)
     for item in approved:
@@ -371,8 +377,8 @@ def _compare_tag_origins(approved, painted, tolerance):
     return {"moved": moved, "count_mismatches": count_mismatches}
 
 
-def _compare_replacement_tags(origins, painted, candidates, tolerance):
-    """Pair missing approved IDs with unique same-family observations within tolerance."""
+def _compare_replacement_tags(origins, painted, candidates, tolerance, *, include_ambiguity=False):
+    """Pair unique same-family observations and optionally explain withheld matches."""
     expected_counts = Counter(item["tag"] for item in origins)
     painted_tags = {tag for tag, _, _ in painted}
     by_family = defaultdict(list)
@@ -382,7 +388,7 @@ def _compare_replacement_tags(origins, painted, candidates, tolerance):
         by_family[parse_worker.replacement_tag_family(tag)].append((index, tag, x, y))
 
     candidate_counts = Counter()
-    unique_matches = []
+    origin_matches = []
     comparisons = 0
     for origin in origins:
         tag = origin["tag"]
@@ -394,19 +400,34 @@ def _compare_replacement_tags(origins, painted, candidates, tolerance):
         if comparisons > MAX_REPLACEMENT_COMPARISONS:
             raise SolarEdgeReportError(parse_worker.RESOURCE_REFUSAL)
         matches = 0
+        sample = []
         for index, observed, x, y in neighbors:
             distance = math.dist((origin["x"], origin["y"]), (x, y))
             if distance <= tolerance:
                 matches += 1
                 candidate_counts[index] += 1
                 match = (index, observed, x, y, distance)
-        if matches == 1 and expected_counts[tag] == 1:
-            unique_matches.append((origin, match))
+                if include_ambiguity and len(sample) < MAX_AMBIGUOUS_CANDIDATE_SAMPLE:
+                    sample.append({"tag": observed, "x": x, "y": y, "distance_points": distance})
+        if matches and (include_ambiguity or matches == expected_counts[tag] == 1):
+            origin_matches.append((origin, matches, match, sample))
 
-    return [{"expected": origin, "observed": {"tag": observed, "x": x, "y": y},
-             "distance_points": distance}
-            for origin, (index, observed, x, y, distance) in unique_matches
-            if candidate_counts[index] == 1]
+    replacements = []
+    ambiguities = []
+    for origin, count, (index, observed, x, y, distance), sample in origin_matches:
+        if count == expected_counts[origin["tag"]] == candidate_counts[index] == 1:
+            replacements.append({"expected": origin, "observed": {"tag": observed, "x": x, "y": y},
+                                 "distance_points": distance})
+        elif include_ambiguity:
+            if expected_counts[origin["tag"]] > 1:
+                reason = "duplicate_approved_id"
+            elif count > 1:
+                reason = "multiple_candidates"
+            else:
+                reason = "shared_candidate"
+            ambiguities.append({"expected": origin, "reason": reason, "candidate_count": count,
+                                "candidates": sample})
+    return replacements, ambiguities
 
 
 def audit_solaredge_schedule(backend, tenant_id, drawing_id, request):
@@ -497,8 +518,17 @@ def audit_solaredge_schedule(backend, tenant_id, drawing_id, request):
                                                                position_check["tolerance_points"]))
                 if include_replacements and origins is not None:
                     candidates = [item for item in all_placements or () if item[0] not in approved_ids]
-                    page["position_check"]["replacements"] = _compare_replacement_tags(
-                        origins, placements or (), candidates, position_check["tolerance_points"])
+                    include_ambiguity = position_check.get("include_replacement_ambiguity", False)
+                    replacements, ambiguities = _compare_replacement_tags(
+                        origins, placements or (), candidates, position_check["tolerance_points"],
+                        include_ambiguity=include_ambiguity)
+                    page["position_check"]["replacements"] = replacements
+                    if include_ambiguity:
+                        page["position_check"]["replacement_ambiguities"] = ambiguities
+                if origins is not None and position_check.get("include_distance_mm"):
+                    checks = page["position_check"]
+                    for finding in chain(checks["moved"], checks.get("replacements", ())):
+                        finding["distance_mm"] = finding["distance_points"] * MM_PER_PDF_POINT
     result["pages"] = pages
     return result
 

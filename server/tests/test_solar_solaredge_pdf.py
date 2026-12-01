@@ -173,6 +173,9 @@ def test_page_schedule_uses_painted_glyph_order_and_preserves_repeats():
     (b"0 0 200 100", b"/Rotate -90", (55, 30)),
     (b"0 0 200 100", b"/CropBox [10 20 180 90] /Rotate 90", (25, 150)),
     (b"10 15 200 100", b"/CropBox [0 0 180 90]", (20, 30)),
+    (b"0 0 200 100", b"/CropBox [10 20 180 90] /Rotate 90 /UserUnit 2", (50, 300)),
+    (b"0 0 200 100", b"/CropBox [10 20 180 90] /Rotate 180 /UserUnit 0.5", (75, 22.5)),
+    (b"10 15 200 100", b"/CropBox [0 0 180 90] /UserUnit 3", (60, 90)),
 ])
 def test_page_schedule_measures_origins_from_visible_edges(media, page_extra, origin):
     data = _pdf(b"BT /F1 10 Tf 30 45 Td (S01) Tj ET", resources=HELVETICA,
@@ -185,6 +188,10 @@ def test_page_schedule_measures_origins_from_visible_edges(media, page_extra, or
 @pytest.mark.parametrize(("page_extra", "code"), [
     (b"/CropBox [210 0 300 80]", "PAGE_BOX_UNSUPPORTED"),
     (b"/Rotate 45", "PAGE_ROTATION_UNSUPPORTED"),
+    (b"/UserUnit 0", "PAGE_UNIT_UNSUPPORTED"),
+    (b"/UserUnit -1", "PAGE_UNIT_UNSUPPORTED"),
+    (b"/UserUnit 75001", "PAGE_UNIT_UNSUPPORTED"),
+    (b"/UserUnit true", "PAGE_UNIT_UNSUPPORTED"),
 ])
 def test_page_schedule_rejects_invalid_visible_frame(page_extra, code):
     with pytest.raises(SolarEdgePdfError, match=code):

@@ -340,7 +340,9 @@ def _paper_origin(tag, x, y):
 @pytest.mark.parametrize("second_origin, expected_movement", [(18, []), (17, [
     {"tag": "S01", "occurrence": 2, "expected": [17, 20], "observed": [20, 20], "distance_points": 3},
 ])])
-def test_schedule_position_tolerance(tmp_path, monkeypatch, client, second_origin, expected_movement):
+@pytest.mark.parametrize("include_distance_mm", [False, True])
+def test_schedule_position_tolerance(
+        tmp_path, monkeypatch, client, second_origin, expected_movement, include_distance_mm):
     from test_solar_solaredge_pdf import HELVETICA, _pdf
 
     backend, _ = seed_small(tmp_path, monkeypatch)
@@ -356,6 +358,12 @@ def test_schedule_position_tolerance(tmp_path, monkeypatch, client, second_origi
             "approved_origins": [[_paper_origin("S01", 5, 20), _paper_origin("S01", second_origin, 20)]],
         },
     }
+    if include_distance_mm:
+        payload["position_check"]["include_distance_mm"] = True
+        expected_movement = [
+            item | {"distance_mm": pytest.approx(item["distance_points"] * 25.4 / 72)}
+            for item in expected_movement
+        ]
     response = post(client, payload, url=SCHEDULE_URL)
     assert response.status_code == 200, response.text
     page, = response.json()["pages"]
@@ -486,6 +494,46 @@ def test_schedule_rejects_invalid_position_check_before_parse(
     assert response.status_code == 400, response.text
     assert response.json()["error"]["reason_code"] == "REPORT_REQUEST_INVALID"
     assert written(backend) == before
+
+@pytest.mark.parametrize("origins, observed, expected_replacements, expected_ambiguity", [
+    ([("S01", 20), ("S02", 70)], [("s03A", 20), ("s0.4", 70), ("X01", 22)],
+     ["s03A", "s0.4"], []),
+    ([("S01", 21), ("S02", 23)], [("s03A", 20), ("s0.4", 22)],
+     [], [("multiple_candidates", 2, ["s03A", "s0.4"])] * 2),
+    ([("S01", 20), ("S02", 24)], [("s0-3", 22)],
+     [], [("shared_candidate", 1, ["s0-3"])] * 2),
+    ([("S01", 20)], [("S03", 18), ("s04", 19), ("s05A", 21), ("s0.6", 22)],
+     [], [("multiple_candidates", 4, ["S03", "s04", "s05A"])]),
+])
+def test_schedule_reports_opt_in_replacement_ambiguity(
+        tmp_path, monkeypatch, client, origins, observed, expected_replacements, expected_ambiguity):
+    from test_solar_solaredge_pdf import HELVETICA, _pdf
+
+    backend, _ = seed_small(tmp_path, monkeypatch)
+    operators = " ".join(f"1 0 0 1 {x} 30 Tm ({tag}) Tj" for tag, x in observed)
+    data = _pdf(f"BT /F1 5 Tf {operators} ET".encode(), resources=HELVETICA)
+    source = sources.import_solaredge_source(backend, TENANT, "solar", data)["source"]
+    before = written(backend)
+    payload = {
+        "source_artifact_id": source["artifact_id"],
+        "approved_pages": [[tag for tag, _ in origins]],
+        "position_check": {
+            "tolerance_points": 3,
+            "approved_origins": [[_paper_origin(tag, x, 30) for tag, x in origins]],
+            "include_replacements": True,
+            "include_replacement_ambiguity": True,
+        },
+    }
+    response = post(client, payload, url=SCHEDULE_URL)
+    assert response.status_code == 200, response.text
+    checks = response.json()["pages"][0]["position_check"]
+    assert [row["observed"]["tag"] for row in checks["replacements"]] == expected_replacements
+    assert [
+        (row["reason"], row["candidate_count"], [item["tag"] for item in row["candidates"]])
+        for row in checks["replacement_ambiguities"]
+    ] == expected_ambiguity
+    assert written(backend) == before
+
 
 @pytest.mark.parametrize("changes, status, reason", [
     ({"include_placements": 1}, 400, "REPORT_REQUEST_INVALID"),
