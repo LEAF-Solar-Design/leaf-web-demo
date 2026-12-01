@@ -333,6 +333,7 @@
     "server-drawings-bootstrap",
     "server-drawings-bootstrap-scope-callers",
     "server-dwg-local-extract",
+    "server-dxf-extract-child",
     "server-dxf-intake-lines-text",
     "server-dynamic-loader",
     "server-e2e-golden",

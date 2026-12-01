@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 import app as app_module
 import broker_client
+import dxf_extract_child
 import guest_uploads
 import write_loop
 
@@ -561,8 +562,8 @@ def test_shared_fence_blocks_extraction_commit_without_marker_write(
     monkeypatch.setattr(guest_uploads, "upload_store_mode", lambda: "legacy")
     monkeypatch.setattr(write_loop, "fence_refusal", lambda: None)
     monkeypatch.setattr(
-        dxf_intake,
-        "parse_dxf_file",
+        dxf_extract_child,
+        "parse_file",
         lambda *_args, **_kwargs: {"layers": [], "polylines": []},
     )
 
@@ -1413,7 +1414,7 @@ def test_purge_landing_mid_extraction_cannot_resurrect(client, monkeypatch):
         receipts["purge"] = gu.purge_expired()
         return intake
 
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", parse_then_purge)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", parse_then_purge)
     gu.run_extraction(tenant, did, ".dxf")
 
     assert receipts["purge"]["count"] == 1  # deleted + receipted mid-flight
