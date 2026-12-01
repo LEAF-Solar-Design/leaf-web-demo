@@ -1314,7 +1314,7 @@ printf '%s\\n' "$gate_status"
                            'selection_bootstrap_reason=trusted_load_failed\n'
                            + guard + warning
                            + '\nprintf "%s\\n" "$TRUSTED_SHA" "$trusted_sha_override" "$loader_check"\n')
-                result = subprocess.run([BASH, "-c", command, "proof-trust", main_sha, head_sha],
+                result = subprocess.run([BASH, "-s", "--", main_sha, head_sha], input=command,
                                         cwd=ROOT, env=case_env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), [expected_sha, expected_flag, expected_loader])
