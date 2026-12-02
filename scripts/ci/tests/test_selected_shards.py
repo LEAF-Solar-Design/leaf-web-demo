@@ -249,11 +249,11 @@ class SelectedShardsTests(unittest.TestCase):
         self.assertEqual(plan["algorithm"], "lpt")
 
     def assert_tier_size(self, tier, manifest):
-        # The pre-C1 tier contained 119 suites. Adding a reason to an existing
-        # member does not increase membership.
+        # The pre-C1 tier contained 119 suites (+3 when web-vitest split 3->6 = 122).
+        # Adding a reason to an existing member does not increase membership.
         promotions = sum(record["reason"] == "main-broke" and tier["reasons"][record["id"]] == ["main-broke"]
                          for record in manifest["suites"])
-        self.assertEqual(len(tier["suite_ids"]), 119 + promotions)
+        self.assertEqual(len(tier["suite_ids"]), 122 + promotions)
 
     def test_tier_size_detects_loss_of_unrelated_base_member(self):
         path = Path(helper.__file__).with_name("pr-tier.json")

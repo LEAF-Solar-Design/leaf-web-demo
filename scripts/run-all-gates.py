@@ -379,6 +379,32 @@ PLATFORM_SINGLE_OWNER_FILES = {
 JUSTIFIED_DUPLICATE_NODES: dict[str, str] = {}
 
 
+_WEB_VITEST_SHARDS = 6
+_WEB_VITEST_IDS = frozenset(f"web-vitest-{shard}" for shard in range(1, _WEB_VITEST_SHARDS + 1))
+_VITEST_MAX_WORKERS_CAP = 4
+
+
+def resolve_vitest_max_workers(
+        cpus: float, mem_bytes: Optional[int], override: Optional[str] = None) -> int:
+    """Container-quota-capped Vitest worker count (2..4; LEAF_VITEST_MAX_WORKERS overrides 1..4)."""
+    raw = os.environ.get("LEAF_VITEST_MAX_WORKERS") if override is None else override
+    if isinstance(raw, str) and raw.strip().isdigit():
+        parsed = int(raw.strip())
+        if 1 <= parsed <= _VITEST_MAX_WORKERS_CAP:
+            return parsed
+    cpu_workers = max(2, min(_VITEST_MAX_WORKERS_CAP, int(cpus // 2)))
+    if mem_bytes is not None:
+        if mem_bytes < 8 * 2 ** 30:
+            return 2
+        if mem_bytes < 10 * 2 ** 30:
+            return min(cpu_workers, 3)
+    return cpu_workers
+
+
+def _apply_vitest_max_workers(argv: List[str], workers: int) -> List[str]:
+    return [f"--maxWorkers={workers}" if arg.startswith("--maxWorkers=") else arg for arg in argv]
+
+
 def build_suites() -> List[Suite]:
     repo_name = REPO.name  # "leaf-web-demo"
     platform_argv = _py_pytest(f"{repo_name}/platform/tests")
@@ -3935,8 +3961,8 @@ def build_suites() -> List[Suite]:
         Suite("web-stage-source-contracts", "web stage and surface source contracts", "vitest", WEB,
               [_npm(), "run", "test:unit", "--", "src/site/surfaceGates.test.js",
                "src/site/toolCastStageBar.test.js", "--maxWorkers=1"], 1),
-        *(Suite(f"web-vitest-{shard}", f"web npm run test:unit (vitest {shard}/3)", "vitest", WEB,
-              [_npm(), "run", "test:unit", "--", f"--shard={shard}/3",
+        *(Suite(f"web-vitest-{shard}", f"web npm run test:unit (vitest {shard}/{_WEB_VITEST_SHARDS})", "vitest", WEB,
+              [_npm(), "run", "test:unit", "--", f"--shard={shard}/{_WEB_VITEST_SHARDS}",
                "--exclude=src/site/surfaceGates.test.js",
                "--exclude=src/site/toolCastStageBar.test.js", "--maxWorkers=2"], 1,
               allowed_vitest_skips=(
@@ -3960,7 +3986,7 @@ def build_suites() -> List[Suite]:
                   # S01 lifecycle replay: four cases require the same optional
                   # compiled Node WASM package; executed proof retained separately.
                   ("src/cad/solarLifecycleReplay.test.jsx", 4),
-              )) for shard in range(1, 4)),
+              )) for shard in range(1, _WEB_VITEST_SHARDS + 1)),
         Suite("harness-tsc-noemit", "harness npx tsc --noEmit", "tsc", HARNESS,
               [_npx(), "tsc", "--noEmit"], None),
         Suite("harness-tsc-build", "harness npx tsc -p tsconfig.build.json", "tsc", HARNESS,
@@ -6106,8 +6132,9 @@ def _run_suite_attempt(suite: Suite, log_dir: Path, attempt: int = 1,
     t0 = time.perf_counter()
     argv = [os.fsdecode(a) for a in suite.argv]
     vitest_selection = {}
-    if (suite.id in {"web-vitest-1", "web-vitest-2", "web-vitest-3"}
-            and suite.kind == "vitest" and suite.cwd == WEB):
+    if suite.id in _WEB_VITEST_IDS and suite.kind == "vitest" and suite.cwd == WEB:
+        argv = _apply_vitest_max_workers(
+            argv, resolve_vitest_max_workers(_effective_cpus(), _effective_mem_bytes()))
         policy = load_vitest_related_selection()
         if os.environ.get("LEAF_CI_FULL") == "1" or policy is None:
             decision = {"base": None, "mode": "full",
@@ -6754,7 +6781,7 @@ def pr_tier_outside_web_closure(changed) -> bool:
 
 def pr_tier_web_catchers(suite: Suite, tier: dict) -> Suite:
     """Resolve normalized fail30 identities exactly; never guess shard ownership."""
-    if (suite.id not in {"web-vitest-1", "web-vitest-2", "web-vitest-3"}
+    if (suite.id not in _WEB_VITEST_IDS
             or suite.id not in tier["suite_ids"] or suite.kind != "vitest"
             or suite.cwd != WEB):
         return suite
@@ -6968,9 +6995,12 @@ _MEASURED_EST_S = {
     "scripts-solar-w1-studio-string-multi-add": 38.0,
     "scripts-solar-w1-studio-solve": 28.5,
     # Refreshed 2026-09-23 from build leaf-ci-leaf-web-demo:ab6b3982 (BUILD_GENERAL1_XLARGE, jobs auto=8).
-    "web-vitest-1": 140.0,
-    "web-vitest-2": 140.0,
-    "web-vitest-3": 140.0,
+    "web-vitest-1": 210.0,
+    "web-vitest-2": 210.0,
+    "web-vitest-3": 210.0,
+    "web-vitest-4": 210.0,
+    "web-vitest-5": 210.0,
+    "web-vitest-6": 210.0,
     "web-link-service-flow": 17.0,
     "harness-vitest": 23.5,
     "server-sessions-e2e": 16.3,
@@ -7391,9 +7421,7 @@ _CONFLICT_RESOURCES_OVERRIDE = {
     # suites: shard 3 took 597 s with 5,000 and 30,000 ms timeouts. PR job 18879
     # spent 886 s of a 976 s gate on the web chain, 360 s of it in these shards.
     "web-stage-source-contracts": frozenset({"web-tree", "web-vitest"}),
-    "web-vitest-1": frozenset({"web-vitest"}),
-    "web-vitest-2": frozenset({"web-vitest"}),
-    "web-vitest-3": frozenset({"web-vitest"}),
+    **{sid: frozenset({"web-vitest"}) for sid in _WEB_VITEST_IDS},
 }
 
 # Suites that rewrite build outputs (web/dist, harness/dist) other suites may
@@ -8514,7 +8542,7 @@ def verify_shard_results(results_dir: Path, *,
                     # corrupt `executed: true` would satisfy isinstance and
                     # clear a floor of 1 (sol-critic #436 round 4). Negative
                     # counts are equally meaningless and refused.
-                    related = (suite.id in {"web-vitest-1", "web-vitest-2", "web-vitest-3"}
+                    related = (suite.id in _WEB_VITEST_IDS
                                and suite.kind == "vitest" and suite.cwd == WEB
                                and load_vitest_related_selection() is not None
                                and vitest_related_selection.valid_related_result(

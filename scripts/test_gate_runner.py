@@ -91,7 +91,8 @@ def test_web_vitest_missing_helper_or_full_override_keeps_full_command(
     monkeypatch.setattr(g.subprocess, "run", child)
     result = g.run_suite(suite, tmp_path, reporting_disabled=True)
     assert result.status == "PASS"
-    assert captured[0][0] == suite.argv
+    expected_workers = g.resolve_vitest_max_workers(g._effective_cpus(), g._effective_mem_bytes())
+    assert captured[0][0] == g._apply_vitest_max_workers(suite.argv, expected_workers)
     assert captured[0][1]["LEAF_VITEST_VERIFIED_RELATED"] == "0"
     assert result.vitest_selection["mode"] == "full"
     assert result.vitest_selection["reason"] == (
@@ -134,12 +135,14 @@ def test_web_related_execution_empty_errors_and_full_floors(
     assert result.status == status
     assert result.vitest_selection["mode"] == mode
     assert suite.argv == original and g.catalog_fingerprint([suite]) == fingerprint
+    expected_workers = g.resolve_vitest_max_workers(g._effective_cpus(), g._effective_mem_bytes())
+    expected_argv = g._apply_vitest_max_workers(original, expected_workers)
     if mode == "related":
         assert captured[0][:3] == ["npx.cmd" if os.name == "nt" else "npx", "vitest", "related"]
-        assert all(word in captured[0] for word in original[4:])
+        assert all(word in captured[0] for word in expected_argv[4:])
         assert "--run" in captured[0] and "--passWithNoTests" in captured[0]
     else:
-        assert captured[0] == original
+        assert captured[0] == expected_argv
     assert "LEAF_VITEST_SELECTION " in result.log_path.read_text(encoding="utf-8")
     assert g.executed_count(result) == g.parse_vitest(output)["got"] - g.parse_vitest(output)["skipped"]
 
@@ -2394,16 +2397,19 @@ def test_postgres_proof_files_are_registered_with_exact_counts():
         "web-vitest-1": 1,
         "web-vitest-2": 1,
         "web-vitest-3": 1,
+        "web-vitest-4": 1,
+        "web-vitest-5": 1,
+        "web-vitest-6": 1,
     }
     assert {
         suite_id: suites[suite_id].expected
         for suite_id in measured_residual_floors
     } == measured_residual_floors
 
-    for shard in range(1, 4):
+    for shard in range(1, 7):
         suite = suites[f"web-vitest-{shard}"]
         assert suite.argv == [
-            g._npm(), "run", "test:unit", "--", f"--shard={shard}/3",
+            g._npm(), "run", "test:unit", "--", f"--shard={shard}/6",
             "--exclude=src/site/surfaceGates.test.js",
             "--exclude=src/site/toolCastStageBar.test.js",
             "--maxWorkers=2",
@@ -4809,14 +4815,40 @@ def test_pr_tier_three_shard_memory_rebalance():
                    g.partition_suites(selection, count)
 
 
-def test_partition_separates_all_three_web_vitest_suites():
+def test_partition_separates_all_six_web_vitest_suites():
     g = _load_runner()
     suites = g.build_suites()
-    web_ids = {f"web-vitest-{shard}" for shard in range(1, 4)}
+    web_ids = {f"web-vitest-{shard}" for shard in range(1, 7)}
     assert {s.id for s in suites if s.id.startswith("web-vitest")} == web_ids
-    assert all(g._MEASURED_EST_S[sid] == 140.0 for sid in web_ids)
-    partitions = g.partition_suites(suites, 3)
-    assert all(len(web_ids & {s.id for s in shard}) == 1 for shard in partitions)
+    assert all(g._MEASURED_EST_S[sid] == 210.0 for sid in web_ids)
+    partitions_3 = g.partition_suites(suites, 3)
+    counts_3 = [len(web_ids & {s.id for s in shard}) for shard in partitions_3]
+    assert sum(counts_3) == 6 and all(c >= 1 for c in counts_3)
+    partitions_6 = g.partition_suites(suites, 6)
+    counts_6 = [len(web_ids & {s.id for s in shard}) for shard in partitions_6]
+    assert sum(counts_6) == 6 and max(counts_6) <= 2 and sum(c > 0 for c in counts_6) >= 5
+
+
+@pytest.mark.parametrize("cpus, mem_bytes, override, expected", [
+    (2, 4 * 2 ** 30, None, 2),
+    (4, 8 * 2 ** 30, None, 2),
+    (6, 8 * 2 ** 30, None, 3),
+    (8, 8 * 2 ** 30, None, 3),
+    (8, 10 * 2 ** 30, None, 4),
+    (8, 15 * 2 ** 30, None, 4),
+    (36, 72 * 2 ** 30, None, 4),
+    (8, 6 * 2 ** 30, None, 2),
+    (8, 15 * 2 ** 30, "2", 2),
+    (8, 15 * 2 ** 30, "1", 1),
+    (8, 15 * 2 ** 30, "5", 4),
+    (8, 15 * 2 ** 30, "bad", 4),
+])
+def test_resolve_vitest_max_workers_respects_quota_memory_and_override(cpus, mem_bytes, override, expected):
+    g = _load_runner()
+    assert g.resolve_vitest_max_workers(cpus, mem_bytes, override=override) == expected
+    rewritten = g._apply_vitest_max_workers(
+        ["npm", "run", "test:unit", "--", "--shard=1/6", "--maxWorkers=2"], expected)
+    assert rewritten[-1] == f"--maxWorkers={expected}"
 
 
 def test_partition_separates_the_two_heaviest_suites():
@@ -6388,7 +6420,7 @@ def test_jobs_conflicts_are_classified_into_resource_lanes():
     assert g.conflict_resources(by_id["studio-walk-regressions"]) == frozenset({"web-tree", "harness-tree"})
     assert "studio-walk-regressions" in {s.id for s in prelude}
     assert g.conflict_resources(by_id["server-backbone"]) == frozenset({"authored-store"})
-    for shard in range(1, 4):
+    for shard in range(1, 7):
         suite = by_id[f"web-vitest-{shard}"]
         resources = g.conflict_resources(suite)
         assert suite.id not in g._WEB_SOURCE_READERS
@@ -7771,7 +7803,7 @@ def test_web_stage_contracts_have_one_early_owner():
     import json
     selection = json.loads((g.REPO / "scripts/ci/test-selection-map.json").read_text())
     assert selection["mandatory_suite_ids"].count(row.id) == 1
-    for shard in range(1, 4):
+    for shard in range(1, 7):
         heavy = next(s for s in suites if s.id == f"web-vitest-{shard}")
         for file in files:
             assert heavy.argv.count(f"--exclude={file}") == 1

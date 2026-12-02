@@ -839,7 +839,7 @@ def test_non_web_pr_bounds_all_real_web_shards_without_changing_catalog(
     bounded = []
     for suite in observed:
         original = originals[suite.id]
-        if suite.id in {"web-vitest-1", "web-vitest-2", "web-vitest-3"}:
+        if suite.id in runner._WEB_VITEST_IDS:
             identities = [reason.removeprefix("fail30:") for reason in document["reasons"][suite.id]
                           if reason.startswith("fail30:")]
             paths = suite.argv[len(original.argv):]
@@ -852,7 +852,7 @@ def test_non_web_pr_bounds_all_real_web_shards_without_changing_catalog(
             bounded.append(suite.id)
         else:
             assert suite is original
-    assert len(bounded) == 3
+    assert len(bounded) == 6
     assert fingerprint == runner.catalog_fingerprint(suites)
 
 
