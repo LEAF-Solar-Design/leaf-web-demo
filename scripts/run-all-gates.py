@@ -7299,6 +7299,7 @@ _SERIAL_SUITE_REASONS = {
     "web-demo-gate": "nested runner rebuilds web/dist and may unpack node_modules",
     "studio-walk-regressions": "nested stack boots services and rebuilds shared production bundle",
     "harness-container-smoke": "fixed compose project and container ports 8130/8150",
+    "scripts-proof-project": "inspects harness/dist/scripts/serve.js",
 }
 
 
@@ -7422,6 +7423,8 @@ def serial_suite_reason(suite: Suite) -> str:
 _CONFLICT_RESOURCES_OVERRIDE = {
     # Runs `npm --prefix harness run build` and clears ports 5275/8230/8240/8250.
     "web-link-service-flow": frozenset({"web-tree", "harness-tree", "link-flow-ports"}),
+    # Checks harness/dist/scripts/serve.js existence, so serialize against harness-tree builders.
+    "scripts-proof-project": frozenset({"harness-tree"}),
     # Its fixture rebuilds harness/dist with npm before starting Node.
     "server-sessions-e2e": frozenset({"harness-tree"}),
     # The nested runner rebuilds web/dist and may unpack web/node_modules.
@@ -7445,9 +7448,11 @@ _CONFLICT_RESOURCES_OVERRIDE = {
 # Suites that rewrite build outputs (web/dist, harness/dist) other suites may
 # read without declaring it. They run first, as their own lane-scheduled
 # phase, and every one finishes before any other suite starts.
+# web-link-service-flow stays out of prelude (it only builds harness/dist under
+# its harness-tree lock and never deletes web/.next or web/dist); studio-walk-regressions
+# remains in prelude because sameOriginProxy.mjs clears web/.next and rebuilds web/dist.
 _PRELUDE_WRITERS = frozenset({
     "web-build", "harness-tsc-build", "web-demo-gate", "server-sessions-e2e",
-    "web-link-service-flow",
     "studio-walk-regressions",
 })
 
@@ -7455,18 +7460,20 @@ _PRELUDE_WRITERS = frozenset({
 # These checks consume source/runtime dependencies, not the build outputs
 # produced by _PRELUDE_WRITERS. Their observed failures cost seconds while
 # browser/native suites cost minutes. Unknown suites remain in the full phase.
+# Slow suites (server-sip-r6-routes ~88s, gate-runner-selftest ~77s, web-app-wiring ~48s)
+# run in the parallel pool so the early-feedback barrier stays <=16s.
 _EARLY_FEEDBACK_SUITES = frozenset({
     # Existing inert framework/registration checks run once, before expensive
     # prerequisites, so stale catalog contracts cannot consume a full run.
-    "gate-runner-selftest", "web-stage-source-contracts",
+    "web-stage-source-contracts",
     "harness-tsc-noemit", "server-campaign-dxf-inventory",
     "server-campaign-release-service", "server-entity-scope-admission",
-    "server-entity-scope-transport", "server-sip-r5-routes", "web-app-wiring",
+    "server-entity-scope-transport", "server-sip-r5-routes",
     # Existing deterministic Solar authority/registry contracts use patched
     # in-memory graph/blob/transaction fixtures; launcher processes are doubles.
     # They require installed Python dependencies, not writer/build/browser output.
     "server-sip-r3b-chain", "server-sip-r4-jobs", "server-sip-r5-policy",
-    "server-sip-r6-routes", "server-sip-r3c-multi-add",
+    "server-sip-r3c-multi-add",
     "server-sip-r3d-conductors", "server-sip-r3e-groups",
     "server-start-leaf-harness-config",
 })

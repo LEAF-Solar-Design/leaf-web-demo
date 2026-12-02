@@ -6438,6 +6438,8 @@ def test_jobs_conflicts_are_classified_into_resource_lanes():
     for suite in suites:
         assert bool(g.conflict_resources(suite)) == bool(g.serial_suite_reason(suite)), suite.id
     assert {"web-tree", "harness-tree"} <= g.conflict_resources(by_id["web-link-service-flow"])
+    assert "web-link-service-flow" not in g._PRELUDE_WRITERS
+    assert "harness-tree" in g.conflict_resources(by_id["scripts-proof-project"])
     assert g.conflict_resources(by_id["studio-walk-regressions"]) == frozenset({"web-tree", "harness-tree"})
     assert "studio-walk-regressions" in {s.id for s in prelude}
     assert g.conflict_resources(by_id["server-backbone"]) == frozenset({"authored-store"})
@@ -7834,7 +7836,7 @@ def test_web_stage_contracts_have_one_early_owner():
 def test_early_feedback_collects_all_reds_and_never_starts_heavy(tmp_path, monkeypatch, capsys):
     g = _load_runner()
     suites = [g.Suite(name, name, "script", tmp_path, ["fixture"], None)
-              for name in ["web-build", "harness-tsc-noemit", "server-campaign-dxf-inventory", "gate-runner-selftest",
+              for name in ["web-build", "harness-tsc-noemit", "server-campaign-dxf-inventory", "server-sip-r5-routes",
                            "web-stage-source-contracts", "web-studio-panels-proof"]]
     seen = []
     def run(suite, *_args, **_kwargs):
@@ -7846,21 +7848,21 @@ def test_early_feedback_collects_all_reds_and_never_starts_heavy(tmp_path, monke
     results, attempts = g.run_suites_parallel(suites, tmp_path, 2, 3, True,
                                              early_feedback=True,
                                              before_heavy_command=["trusted-ci", "--heavy-prerequisites"])
-    assert set(seen) == {"harness-tsc-noemit", "server-campaign-dxf-inventory", "gate-runner-selftest", "web-stage-source-contracts"}
+    assert set(seen) == {"harness-tsc-noemit", "server-campaign-dxf-inventory", "server-sip-r5-routes", "web-stage-source-contracts"}
     assert len(seen) == 4 and all(n == 1 for n in attempts.values())
     assert all(r.status == "FAIL" for r in results)
     output = capsys.readouterr().out
     assert "GATE_RESULT id=harness-tsc-noemit status=FAIL" in output
     assert "GATE_RESULT id=server-campaign-dxf-inventory status=FAIL" in output
     assert "GATE_RESULT id=web-stage-source-contracts status=FAIL" in output
-    assert "GATE_RESULT id=gate-runner-selftest status=FAIL" in output
+    assert "GATE_RESULT id=server-sip-r5-routes status=FAIL" in output
     assert "heavy_started=0" in output
 
 
 def test_early_feedback_healthy_catalog_parity_and_dependency_barrier(tmp_path, monkeypatch):
     g = _load_runner()
     names = ["web-studio-panels-proof", "harness-tsc-noemit", "web-build",
-             "server-campaign-dxf-inventory", "gate-runner-selftest", "web-stage-source-contracts", "other-full-control"]
+             "server-campaign-dxf-inventory", "server-sip-r5-routes", "web-stage-source-contracts", "other-full-control"]
     suites = [g.Suite(name, name, "script", tmp_path, ["fixture"], None) for name in names]
     seen = []
     def run(suite, *_args, **_kwargs):
@@ -8168,7 +8170,7 @@ def test_early_feedback_actual_trusted_heavy_entry_preserves_producers(tmp_path)
 
 _SIP_EARLY_POLICY_IDS = (
     "server-sip-r3b-chain", "server-sip-r4-jobs", "server-sip-r5-policy",
-    "server-sip-r6-routes", "server-sip-r3c-multi-add",
+    "server-sip-r3c-multi-add",
     "server-sip-r3d-conductors", "server-sip-r3e-groups",
     "server-start-leaf-harness-config",
 )
@@ -8254,8 +8256,9 @@ def test_service_smoke_row_registration_is_unique_and_mandatory():
     assert row.cwd == g.WEB and row.timeout_s == 600
     assert row.uses_database and row.db_gated and row.requires_linux
     assert not row.opt_in_env and not row.db_deferred
-    assert row.id not in g._EARLY_FEEDBACK_SUITES and len(g._EARLY_FEEDBACK_SUITES) == 17
-    assert "gate-runner-selftest" in g._EARLY_FEEDBACK_SUITES
+    assert row.id not in g._EARLY_FEEDBACK_SUITES and len(g._EARLY_FEEDBACK_SUITES) == 14
+    assert "web-stage-source-contracts" in g._EARLY_FEEDBACK_SUITES
+    assert not ({"server-sip-r6-routes", "gate-runner-selftest", "web-app-wiring"} & g._EARLY_FEEDBACK_SUITES)
     assert row.argv[1:] == ["--no-install", "playwright", "test", "--config", "playwright.page-service.config.mjs", "--workers=1"]
     assert all(not any("page-service.config" in arg or "project-page.service" in arg for arg in s.argv)
                for s in suites if s.id != row.id)
