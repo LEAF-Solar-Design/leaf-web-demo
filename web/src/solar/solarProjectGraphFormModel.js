@@ -32,6 +32,7 @@ export const PROJECT_SOLAR_GRAPH_REASONS = Object.freeze({
   group_gap_measurement_invalid: 'Choose outline separation or panel center distance for the gap measurement.',
   group_geometry_invalid: 'Panel positions could not be read. Re-import the panels before grouping by gap.',
   group_discovery_invalid: 'Use a Roof or Ground project and enter an outline offset and alignment tolerance greater than 0 and at most 1000000.',
+  sizing_confirmation_required: 'Confirm the saved string length before creating panel groups.',
   tool_unsupported: 'This tool has no project form in this view.',
   submit_unavailable: 'Project Solar submission is unavailable in this view.',
   run_in_progress: 'A Solar run is in progress. Wait for it to finish.',
@@ -109,6 +110,9 @@ export function projectSolarGraphReason(code, tool) {
     case 'group_geometry_invalid':
       if (tool !== 'solar-panel-groups') return PROJECT_SOLAR_GRAPH_REASONS.request_refused
       return PROJECT_SOLAR_GRAPH_REASONS.group_geometry_invalid
+    case 'sizing_confirmation_required':
+      if (tool !== 'solar-panel-groups') return PROJECT_SOLAR_GRAPH_REASONS.request_refused
+      return PROJECT_SOLAR_GRAPH_REASONS.sizing_confirmation_required
     case 'sip_r7_binding_invalid':
     case 'binding_invalid': return PROJECT_SOLAR_GRAPH_REASONS.binding_invalid
     case 'context_unreadable': return PROJECT_SOLAR_GRAPH_REASONS.context_unreadable

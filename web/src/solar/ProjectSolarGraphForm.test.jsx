@@ -581,7 +581,7 @@ it('W1C-26b keeps submission disabled when the panel-groups preview refuses sizi
   await screen.findByRole('textbox', { name: 'Group 1 name' })
   fillGroupNumbers()
   await waitFor(() => expect(feedback()).toContain('sizing_confirmation_required'))
-  expect(feedback()).toContain(generic)
+  expect(feedback()).toContain('Confirm the saved string length before creating panel groups.')
   expect(screen.getByTestId('project-solar-graph-feedback').getAttribute('role')).toBe('status')
   expect(h.client.catalog).toHaveBeenCalledTimes(1)
   expect(h.client.catalog.mock.calls[0][0].intents[0]).toMatchObject({ tool: 'solar-panel-groups',
@@ -1383,4 +1383,97 @@ it('R13C-47 prepares a fresh candidate for a changed intake digest', async () =>
   expect(h.submit.mock.calls[0][0]).toBe(secondIntent)
   expect(feedback()).toContain('The Solar request was submitted.')
   expect(mounted.container.textContent).not.toContain('The drawing or session changed. Refresh before continuing.')
+})
+
+it('shows one plain next step and confirms manual string sizing in place on SIZING_CONFIRMATION_REQUIRED', async () => {
+  const h = harness('solar-panel-groups', 'SIZING_CONFIRMATION_REQUIRED')
+  const sizingDigest = 'sha256:' + 'e'.repeat(64)
+  const confirmSizing = vi.fn(() => Promise.resolve(accepted()))
+  const openSizing = vi.fn()
+  let sizingConfirmed = false
+  const graphContext = () => {
+    const data = context(h.snapshot.binding, h.rev)
+    data.intake.solar_design_graph.project.installation_design = 'Roof'
+    data.intake.solar_design_graph.settings = {
+      ...SEED_SETTINGS, id: 'leaf:settings:1', panels_in_sequence: 18,
+      global_string_sizing_confirmed: sizingConfirmed, extra: {},
+    }
+    data.intake.solar_design_graph.panels = [{ id: 'leaf:panel:1' }, { id: 'leaf:panel:2' }]
+    data.intake.solar_design_graph.electrical_zones = []
+    data.intake.solar_design_graph.frames = []
+    return data
+  }
+  h.client.readContext.mockImplementation(() => Promise.resolve({ ok: true, status: 200, data: graphContext() }))
+  h.client.catalog.mockImplementation(({ intents }) => {
+    const tool = intents[0]?.tool
+    if (tool === 'solar-size-strings') {
+      return Promise.resolve({ ok: true, status: 200, data: { families: [{ capabilities: [{ name: 'solar-size-strings',
+        catalog_digest: sizingDigest,
+        availability: { admission_checked: true, admission: { status_code: 200, error: null },
+          entitled: true, engine_ready: true, implemented: true, input_ready: true, runnable: true,
+          refusal_reasons: [] } }] }] } })
+    }
+    return Promise.resolve(catalog('solar-panel-groups', sizingConfirmed ? null : 'SIZING_CONFIRMATION_REQUIRED'))
+  })
+
+  const mounted = render(<ProjectSolarGraphForm {...h.props} sizingCatalogDigest={sizingDigest}
+    onConfirmSizing={confirmSizing} onOpenSizing={openSizing} />)
+  fireEvent.change(await screen.findByLabelText('Membership source'), { target: { value: 'discover' } })
+  fireEvent.change(screen.getByLabelText('Maximum outline offset'), { target: { value: '0.75' } })
+  fireEvent.change(screen.getByLabelText('Discovery alignment tolerance'), { target: { value: '0.05' } })
+
+  const recovery = await screen.findByTestId('panel-groups-sizing-recovery')
+  expect(recovery.textContent).toContain('Confirm the saved global string length (18 panels) to continue creating panel groups.')
+  expect(feedback()).toContain('Confirm the saved string length before creating panel groups.')
+  expect(screen.queryByText('This Solar request could not be checked. Refresh before continuing.')).toBeNull()
+  expect(action().disabled).toBe(true)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm string sizing' }))
+  await waitFor(() => expect(confirmSizing).toHaveBeenCalledTimes(1))
+  expect(confirmSizing.mock.calls[0][0]).toMatchObject({
+    tool: 'solar-size-strings',
+    catalogDigest: sizingDigest,
+    params: { drawing_id: binding.drawing_id, expected_rev: 6, mode: 'manual-global', confirm: true },
+  })
+  expect(h.submit).not.toHaveBeenCalled()
+
+  sizingConfirmed = true
+  h.rev = 7
+  const handoff = confirmSizing.mock.calls[0][1]
+  mounted.rerender(<ProjectSolarGraphForm {...h.props} sizingCatalogDigest={sizingDigest}
+    onConfirmSizing={confirmSizing} onOpenSizing={openSizing}
+    projectOutcome={{
+      meta: { binding: handoff.binding, authorityKey: handoff.authorityKey, tool: 'solar-size-strings',
+        isCurrent: handoff.isCurrent, signal: handoff.signal },
+      outcome: { jobId: job, state: 'succeeded', outputVersionId: output },
+    }} />)
+  await waitFor(() => expect(action().disabled).toBe(false))
+  expect(screen.queryByTestId('panel-groups-sizing-recovery')).toBeNull()
+})
+
+it('offers Open string sizing when saved global string length is missing on SIZING_CONFIRMATION_REQUIRED', async () => {
+  const h = harness('solar-panel-groups', 'SIZING_CONFIRMATION_REQUIRED')
+  const openSizing = vi.fn()
+  const graphContext = () => {
+    const data = context(h.snapshot.binding, h.rev)
+    data.intake.solar_design_graph.project.installation_design = 'Roof'
+    data.intake.solar_design_graph.settings = {
+      ...SEED_SETTINGS, id: 'leaf:settings:1', panels_in_sequence: 0, global_string_sizing_confirmed: false, extra: {},
+    }
+    data.intake.solar_design_graph.panels = [{ id: 'leaf:panel:1' }]
+    data.intake.solar_design_graph.electrical_zones = []
+    return data
+  }
+  h.client.readContext.mockImplementation(() => Promise.resolve({ ok: true, status: 200, data: graphContext() }))
+
+  render(<ProjectSolarGraphForm {...h.props} sizingCatalogDigest={'sha256:' + 'e'.repeat(64)}
+    onConfirmSizing={vi.fn()} onOpenSizing={openSizing} />)
+  fireEvent.change(await screen.findByLabelText('Membership source'), { target: { value: 'discover' } })
+  fireEvent.change(screen.getByLabelText('Maximum outline offset'), { target: { value: '0.75' } })
+  fireEvent.change(screen.getByLabelText('Discovery alignment tolerance'), { target: { value: '0.05' } })
+
+  const openButton = await screen.findByRole('button', { name: 'Open string sizing' })
+  expect(screen.queryByRole('button', { name: 'Confirm string sizing' })).toBeNull()
+  fireEvent.click(openButton)
+  expect(openSizing).toHaveBeenCalledTimes(1)
 })
