@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createSolarProjectClient } from './solarProjectClient.js'
 import { createRunSubmissionRequest } from '../runIntent.js'
+import {
+  PROJECT_CHECKOUT_AUTH_RECLAIM_KEY,
+  clearCheckoutAuthReturn,
+  completeCheckoutAuthReturn,
+  consumeProjectCheckoutAuthReclaim,
+  stageCheckoutAuthReturn,
+} from '../checkoutIdentity.js'
+import { projectSolarCheckoutState } from './solarProjectAppModel.js'
 import { webcrypto } from 'node:crypto'
 import { engineeringTotalsPath, createEngineeringTotalsRecord } from './projectReconciliation.js'
 
@@ -1468,5 +1476,120 @@ describe('persisted project catalog reads', () => {
     change(job)
     const { client, intent } = setup(job, 202)
     expect(await client.submitRun(intent({ tool }))).toMatchObject({ ok: false, reason: 'SIP_R7_RESPONSE_INVALID' })
+  })
+})
+
+describe('project checkout auto-reclaim after session renewal', () => {
+  const makeStorage = () => {
+    const map = new Map()
+    return {
+      getItem: (key) => (map.has(key) ? map.get(key) : null),
+      setItem: (key, value) => { map.set(key, String(value)) },
+      removeItem: (key) => { map.delete(key) },
+    }
+  }
+  const projectScope = { mode: 'project', binding, authorityKey: 'session-1', reason: null }
+
+  it('reclaims the same user lease automatically after verified session renewal without a prompt', async () => {
+    const storage = makeStorage()
+    stageCheckoutAuthReturn({ storage })
+    expect(completeCheckoutAuthReturn({ storage })).toBe(true)
+    const renewedLease = { ...lease, fence: '9007199254740994' }
+    const renewedToken = 'lco1.' + 'c'.repeat(64)
+    const { client, fetchImpl } = setup({ ...identity, checkout: lease }, 200, {
+      consumeAuthReclaim: () => consumeProjectCheckoutAuthReclaim({ storage }),
+    })
+    fetchImpl.mockResolvedValueOnce(response({ ...identity, checkout: lease }))
+    fetchImpl.mockResolvedValueOnce(response({
+      ...identity, acquired: true, checkout: renewedLease, checkout_capability: renewedToken,
+    }))
+
+    const outcome = await client.readCheckout()
+    expect(outcome.ok).toBe(true)
+    expect(outcome.data).not.toHaveProperty('checkout_capability')
+    expect(fetchImpl.mock.calls.map(([, req]) => req.method)).toEqual(['GET', 'POST'])
+    expect(JSON.parse(fetchImpl.mock.calls[1][1].body)).toEqual({ ttl_s: 3600, takeover: true })
+    expect(client.getSnapshot()).toMatchObject({
+      ownsCheckout: true, checkout: renewedLease, pending: false, error: null,
+    })
+    expect(JSON.stringify(client.getSnapshot())).not.toContain(renewedToken)
+    expect(projectSolarCheckoutState({ scope: projectScope, snapshot: client.getSnapshot() })).toMatchObject({
+      ownsCheckout: true, canTake: false, canTakeOver: false, canRelease: true, reason: null,
+    })
+    // Marker was consumed once; a later refresh does not replay takeover.
+    expect(storage.getItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY)).toBeNull()
+    fetchImpl.mockResolvedValueOnce(response({ ...identity, checkout: renewedLease }))
+    await client.readCheckout()
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
+    expect(fetchImpl.mock.calls[2][1].method).toBe('GET')
+  })
+
+  it('keeps the held-checkout prompt when another user holds the lease and server refuses takeover with 409', async () => {
+    const storage = makeStorage()
+    stageCheckoutAuthReturn({ storage })
+    expect(completeCheckoutAuthReturn({ storage })).toBe(true)
+    const { client, fetchImpl } = setup({ ...identity, checkout: lease }, 200, {
+      consumeAuthReclaim: () => consumeProjectCheckoutAuthReclaim({ storage }),
+    })
+    fetchImpl.mockResolvedValueOnce(response({ ...identity, checkout: lease }))
+    fetchImpl.mockResolvedValueOnce(response(refusal('SIP_R1_CHECKOUT_CONFLICT'), 409))
+
+    const outcome = await client.readCheckout()
+    expect(outcome.ok).toBe(true)
+    expect(fetchImpl.mock.calls.map(([, req]) => req.method)).toEqual(['GET', 'POST'])
+    expect(client.getSnapshot()).toMatchObject({
+      ownsCheckout: false, checkout: lease, pending: false, error: null,
+    })
+    expect(projectSolarCheckoutState({ scope: projectScope, snapshot: client.getSnapshot() })).toMatchObject({
+      ownsCheckout: false, canTake: false, canTakeOver: true, canRelease: false, reason: 'checkout_held',
+    })
+    expect(storage.getItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY)).toBeNull()
+  })
+
+  it('never attempts takeover when auth return was cleared for a different principal', async () => {
+    const storage = makeStorage()
+    stageCheckoutAuthReturn({ storage })
+    clearCheckoutAuthReturn(storage)
+    const { client, fetchImpl } = setup({ ...identity, checkout: lease }, 200, {
+      consumeAuthReclaim: () => consumeProjectCheckoutAuthReclaim({ storage }),
+    })
+
+    const outcome = await client.readCheckout()
+    expect(outcome.ok).toBe(true)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(fetchImpl.mock.calls[0][1].method).toBe('GET')
+    expect(projectSolarCheckoutState({ scope: projectScope, snapshot: client.getSnapshot() })).toMatchObject({
+      ownsCheckout: false, canTakeOver: true, reason: 'checkout_held',
+    })
+  })
+
+  it('consumes the one-use renewal marker on an unheld drawing and ignores a stale overlapping read', async () => {
+    const storage = makeStorage()
+    stageCheckoutAuthReturn({ storage })
+    expect(completeCheckoutAuthReturn({ storage })).toBe(true)
+    const { client, fetchImpl } = setup({ ...identity, checkout: null }, 200, {
+      consumeAuthReclaim: () => consumeProjectCheckoutAuthReclaim({ storage }),
+    })
+    await client.readCheckout()
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(storage.getItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY)).toBeNull()
+
+    // Overlapping StrictMode refresh returning old fence after reclaim must not drop ownership.
+    stageCheckoutAuthReturn({ storage })
+    expect(completeCheckoutAuthReturn({ storage })).toBe(true)
+    const secondRead = deferred()
+    const renewedLease = { ...lease, fence: '9007199254740994' }
+    fetchImpl.mockResolvedValueOnce(response({ ...identity, checkout: lease }))
+    fetchImpl.mockReturnValueOnce(secondRead.promise)
+    fetchImpl.mockResolvedValueOnce(response({
+      ...identity, acquired: true, checkout: renewedLease, checkout_capability: 'lco1.' + 'd'.repeat(64),
+    }))
+    const first = client.readCheckout()
+    const overlapping = client.readCheckout()
+    expect((await first).ok).toBe(true)
+    expect(client.getSnapshot().ownsCheckout).toBe(true)
+    secondRead.resolve(response({ ...identity, checkout: lease }))
+    expect((await overlapping).reason).toBe('SIP_R7_SCOPE_STALE')
+    expect(client.getSnapshot()).toMatchObject({ ownsCheckout: true, checkout: renewedLease })
   })
 })
