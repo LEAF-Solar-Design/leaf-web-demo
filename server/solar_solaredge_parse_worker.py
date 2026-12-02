@@ -345,10 +345,10 @@ def decode_schedule(returncode, out, approved, *, placements=False, include_repl
 
 
 def _inspection_verdict(data):
-    from solar_import_sources import ImportSourceError, inspect_solaredge_pdf
+    from solar_import_sources import ImportSourceError, _inspect_solaredge_pdf_inprocess
 
     try:
-        page_count = inspect_solaredge_pdf(data)
+        page_count = _inspect_solaredge_pdf_inprocess(data)
     except ImportSourceError as exc:
         return _refusal_bytes(exc.code, schema=INSPECTION_SCHEMA)
     return json.dumps({"schema": INSPECTION_SCHEMA, "page_count": page_count},

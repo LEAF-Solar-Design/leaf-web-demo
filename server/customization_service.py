@@ -62,7 +62,7 @@ from customization_models import (
     IdempotencyReplayError, InvalidTransitionError, RetryTargetInvalidError, require_uuid,
 )
 from customization_postgres_store import PostgresCustomizationStore
-from customization_store import CustomizationRepository, SQLiteCustomizationStore
+from customization_store import CustomizationRepository, SQLiteCustomizationStore, clean_model_id
 from platform_release_policy import PlatformReleasePolicyError, classify_path, load_policy
 from tool_record_fields import (
     ToolRecordFieldError, validate_graph_input,
@@ -1654,6 +1654,7 @@ class CustomizationService:
         return self._receipt(
             change, changed=changed,
             tool=body.get("tool"), preview=body.get("preview"),
+            model_id=self._telemetry_model_id(body),
         )
 
     def _complete_stage(
@@ -1711,8 +1712,10 @@ class CustomizationService:
                 raise CustomizationServiceError("record_fields_read_failed", 503) from exc
             raise
         snapshot = self._derive_catalog_record_fields(proposed)
+        model_id = self._telemetry_model_id(body)
         if durable.state is ChangeState.STAGED:
             agreement(durable, snapshot)
+            self._record_stage_model(durable, model_id, staged_commit=receipt["staged_commit"])
             finish_stage_authority_for_change(durable)
             return durable, changed
         if durable.state is not ChangeState.STAGING:
@@ -1728,11 +1731,13 @@ class CustomizationService:
                 stage_lease_owner=lease_owner, stage_attempt=lease_attempt,
                 catalog_record_fields_json=snapshot,
                 compile_summary_json=compile_summary_json,
+                **({"author_model": model_id} if model_id is not None else {}),
             )
         except (ChangeSetConflictError, InvalidTransitionError, IdempotencyReplayError) as exc:
             winner = self._record_fields_change(durable.tenant_id, durable.change_set_id)
             if winner.state is ChangeState.STAGED:
                 agreement(winner, snapshot)
+                self._record_stage_model(winner, model_id, staged_commit=receipt["staged_commit"])
                 finish_stage_authority_for_change(winner)
                 return winner, changed
             code = "idempotency_replay" if isinstance(exc, IdempotencyReplayError) else "record_fields_stage_conflict"
@@ -2136,6 +2141,9 @@ class CustomizationService:
                     result["publication"] = {"state": publication["status"]}
             receipt = self._raw_receipt(change)
             result["receipt"] = receipt
+            model_id = self._stage_model(change)
+            if model_id is not None:
+                result["model_id"] = model_id
             if change.tool_target == "branch":
                 self._verified_record_fields(change, set())
                 result["package_path"] = receipt["package_path"]
@@ -2161,9 +2169,16 @@ class CustomizationService:
                         result["branch"] = branch
                 else:
                     manifest = self._staged_tool(change)
-                result["result"] = {"branch_package": manifest}
+                branch_result: dict[str, Any] = {"branch_package": manifest}
+                if model_id is not None:
+                    branch_result["model_id"] = model_id
+                result["result"] = branch_result
             else:
-                result["result"] = {"tool": self._decorate_stage_tool(change, self._staged_tool(change))}
+                tool = self._decorate_stage_tool(change, self._staged_tool(change))
+                studio_result: dict[str, Any] = {"tool": self._with_tool_model(tool, model_id)}
+                if model_id is not None:
+                    studio_result["model_id"] = model_id
+                result["result"] = studio_result
         elif status == "failed":
             reason_code = change.stage_error_code or "customization_stage_failed"
             message = change.stage_error_message
@@ -2439,12 +2454,66 @@ class CustomizationService:
                 "invalid_staged_receipt", 502,
                 diagnostic_code="staged_receipt_not_a_mapping",
             )
-        if getattr(change, "tool_target", None) == "branch" and "compile_attempts" in body:
-            receipt = body.get("receipt")
-            if isinstance(receipt, Mapping):
-                staged_commit = self._validate_receipt(receipt, change)["staged_commit"]
-                self._record_compile_attempts(change, body, staged_commit=staged_commit)
+        receipt = body.get("receipt")
+        if isinstance(receipt, Mapping):
+            validated_commit = None
+            if getattr(change, "tool_target", None) == "branch" and "compile_attempts" in body:
+                validated_commit = self._validate_receipt(receipt, change)["staged_commit"]
+                self._record_compile_attempts(change, body, staged_commit=validated_commit)
+            model_id = self._telemetry_model_id(body)
+            if model_id is not None:
+                if validated_commit is None:
+                    validated_commit = self._validate_receipt(receipt, change)["staged_commit"]
+                self._record_stage_model(change, model_id, staged_commit=validated_commit)
         return body
+
+    @staticmethod
+    def _telemetry_model_id(body: Any) -> str | None:
+        if not isinstance(body, Mapping):
+            return None
+        telemetry = body.get("telemetry")
+        if not isinstance(telemetry, Mapping):
+            return None
+        models = telemetry.get("models")
+        if isinstance(models, list):
+            for item in models:
+                cleaned = clean_model_id(item)
+                if cleaned is not None:
+                    return cleaned
+        for key in ("model_id", "model"):
+            cleaned = clean_model_id(telemetry.get(key))
+            if cleaned is not None:
+                return cleaned
+        return None
+
+    @staticmethod
+    def _with_tool_model(tool: Mapping[str, Any], model_id: str | None) -> dict[str, Any]:
+        decorated = dict(tool)
+        if model_id is None:
+            return decorated
+        provenance = dict(decorated["provenance"]) if isinstance(decorated.get("provenance"), Mapping) else {}
+        provenance.setdefault("model_id", model_id)
+        decorated["provenance"] = provenance
+        return decorated
+
+    def _stage_model(self, change: ChangeSet) -> str | None:
+        getter = getattr(self.store, "get_stage_model", None)
+        if not callable(getter) or not change.staged_commit:
+            return None
+        return getter(
+            tenant_id=change.tenant_id,
+            change_set_id=change.change_set_id,
+            staged_commit=change.staged_commit,
+        )
+
+    def _record_stage_model(
+        self, change: ChangeSet, model_id: str | None, *, staged_commit: str,
+    ) -> None:
+        if model_id is None:
+            return
+        recorder = getattr(self.store, "record_stage_model", None)
+        if callable(recorder):
+            recorder(change, model_id, staged_commit=staged_commit)
 
     def _record_compile_attempts(
         self, change: ChangeSet, body: Any, *, staged_commit: str | None,
@@ -3848,6 +3917,11 @@ class CustomizationService:
                 if tool is None:
                     tool = self._staged_tool(change)
                 extra["tool"] = self._decorate_stage_tool(change, tool)
+        model_id = clean_model_id(extra.pop("model_id", None)) or self._stage_model(change)
+        if model_id is not None:
+            extra["model_id"] = model_id
+            if isinstance(extra.get("tool"), Mapping):
+                extra["tool"] = self._with_tool_model(extra["tool"], model_id)
         body = {"receipt": self._raw_receipt(change),
                 **{k: v for k, v in extra.items() if v is not None}}
         if change.tool_target == "branch":
