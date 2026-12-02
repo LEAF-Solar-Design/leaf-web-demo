@@ -26,6 +26,7 @@ import write_loop
 from solar_graph_seed import new_empty_graph
 from solar_sizing_client import digest
 from test_solar_registry import package, load_package  # noqa: F401
+from test_w1_panel_group_kernel import captured_panel_block_intake
 from test_w1_local_graph_seed import (
     ORDINARY_KEYS, held, refused, rewrite_intake, request as seed_request,
     no_network,  # noqa: F401
@@ -269,6 +270,36 @@ def test_mixed_layer_discovery_preserves_panel_identity_and_geometry(builtin, g1
         expected_panel(g1, "00000002", [4, .5], 0),
     ]
     assert (g1, intake) == original
+
+
+def test_captured_panel_import_keeps_rectangle_footprint_and_source_identity(builtin, g1):
+    intake = captured_panel_block_intake()
+    graph = copy.deepcopy(g1)
+    graph["settings"]["panel_layer_contains"] = "0"
+    before = copy.deepcopy((graph, intake))
+    result = builtin.run(graph, {"expected_rev": 1}, source_intake=intake)
+    assert result["panels"] == [expected_panel(graph, "88A6", [3, 0], 270)]
+    assert (graph, intake) == before
+
+
+@pytest.mark.parametrize("damage", ["unknown", "two_rectangles"])
+def test_captured_panel_import_refuses_without_partial_graph(builtin, g1, damage):
+    intake = captured_panel_block_intake()
+    graph = copy.deepcopy(g1)
+    graph["settings"]["panel_layer_contains"] = "0"
+    definition = intake["blocks"]["EQMT-PANEL"]
+    if damage == "unknown":
+        definition["children"][0]["type"] = "3DSOLID"
+    else:
+        definition["children"].append(copy.deepcopy(definition["children"][1]))
+        definition["count"] += 1
+    before = copy.deepcopy((graph, intake))
+    with pytest.raises(builtin.GraphValidationError) as caught:
+        builtin.run(graph, {"expected_rev": 1}, source_intake=intake)
+    assert caught.value.code == "INVALID_SOURCE_INTAKE"
+    assert "88A6" in caught.value.path and "EQMT-PANEL" in caught.value.path
+    assert "unresolved panel block" in caught.value.path
+    assert (graph, intake) == before
 
 
 def test_unsupported_module_keeps_refusal_and_saved_graph(seeded, builtin, g1):

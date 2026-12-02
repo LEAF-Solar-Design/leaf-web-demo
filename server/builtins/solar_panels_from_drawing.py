@@ -76,7 +76,7 @@ def run(graph, params, *, source_intake=None):
         kind, polyline = matches[0]
         if kind == "inserts":
             try:
-                polyline = kernel.panel_outline_from_insert(polyline, source_intake.get("blocks"))
+                polyline = kernel.panel_outline_from_discovery(polyline, source_intake.get("blocks"))
             except kernel.PanelGroupKernelError:
                 raise GraphValidationError("INVALID_SOURCE_INTAKE") from None
         points = [(float(q[0]), float(q[1])) for q in polyline["pts"]]

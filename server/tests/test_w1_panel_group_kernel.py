@@ -334,6 +334,83 @@ def test_automatic_discovery_excludes_captured_non_panel_inserts():
         kernel.panel_outline_from_insert(intake["inserts"][0], intake["blocks"])
 
 
+def captured_panel_block_intake():
+    # Entity lists from usml-intake-block-details.json. Base and INSERT transform
+    # are supplied separately because that readout contains block children only.
+    blocks = {
+        "EQMT-PANEL": {"complete": False, "count": 4, "base": [0, 0, 0], "children": [
+            {"kind": "OTHER", "type": "HATCH"},
+            {"kind": "LWPOLYLINE", "closed": True,
+             "pts": [[6.0, 10.0], [0.0, 10.0], [-0.0, -10.0], [6.0, -10.0]]},
+            {"kind": "LINE", "pts": [[6.0, -10.0, 0.0], [16.0, 7.321, 0.0]]},
+            {"kind": "OTHER", "type": "ATTDEF"},
+        ]},
+        "Titleblk-Info": {"complete": False, "count": 48,
+                          "children": [{"kind": "OTHER", "type": "ATTDEF"} for _ in range(48)]},
+    }
+    for name, end in (("*U62", 5.004), ("*U63", 3.542)):
+        blocks[name] = {"complete": False, "count": 5, "children": [
+            {"kind": "CIRCLE"},
+            {"kind": "LINE", "pts": [[.5, 0.0, 0.0], [end, 0.0, 0.0]]},
+            {"kind": "OTHER", "type": "ATTDEF"},
+            {"kind": "OTHER", "type": "ATTDEF"},
+            {"kind": "OTHER", "type": "ATTDEF"},
+        ]}
+    return {"blocks": blocks, "inserts": [
+        {"handle": handle, "name": name, "layer": "0", "x": 0, "y": 0,
+         "z": 0, "rot": 0, "scale": [1, 1, 1], "nrm": [0, 0, 1]}
+        for handle, name in (("88A6", "EQMT-PANEL"), ("5A09", "Titleblk-Info"),
+                             ("59EE", "*U62"), ("5A43", "*U63"))]}
+
+
+def test_captured_panel_discovery_uses_only_the_six_by_twenty_rectangle():
+    intake = captured_panel_block_intake()
+    before = copy.deepcopy(intake)
+    panels = kernel.panels_from_intake(intake, layer_contains="0")
+    assert panels == [{"handle": "88A6", "centre": (3, 0), "angle": 3 * math.pi / 2,
+                       "column_dim": 20, "row_dim": 6}]
+    outline = kernel.panel_outline_from_discovery(intake["inserts"][0], intake["blocks"])
+    assert outline["pts"] == [[6, 10], [0, 10], [0, -10], [6, -10]]
+    assert intake == before
+    with pytest.raises(kernel.PanelGroupKernelError, match="^unsupported panel block$"):
+        kernel.panel_outline_from_insert(intake["inserts"][0], intake["blocks"])
+
+
+@pytest.mark.parametrize("name", ["Titleblk-Info", "*U62", "*U63"])
+def test_captured_annotation_blocks_are_excluded(name):
+    intake = captured_panel_block_intake()
+    intake["inserts"] = [insert for insert in intake["inserts"] if insert["name"] == name]
+    assert kernel.panels_from_intake(intake, layer_contains="0") == []
+
+
+@pytest.mark.parametrize("damage", ["unknown", "two_rectangles", "truncated", "open", "nonrectangular"])
+def test_captured_panel_discovery_refuses_ambiguous_or_unknown_children(damage):
+    intake = captured_panel_block_intake()
+    intake["polylines"] = [{"handle": "A1", "layer": "0", "closed": True,
+                            "pts": [[0, 0], [2, 0], [2, 1], [0, 1]]}]
+    definition = intake["blocks"]["EQMT-PANEL"]
+    if damage == "unknown":
+        definition["children"][0]["type"] = "3DSOLID"
+    elif damage == "two_rectangles":
+        definition["children"].append({"kind": "LWPOLYLINE", "closed": True,
+                                       "pts": [[1, 1], [2, 1], [2, 2], [1, 2]]})
+        definition["count"] += 1
+    elif damage == "truncated":
+        definition["count"] += 1
+    elif damage == "open":
+        definition["children"][1]["closed"] = False
+    else:
+        definition["children"][1]["pts"][0] = [7, 10]
+    before = copy.deepcopy(intake)
+    with pytest.raises(kernel.PanelDiscoveryError) as caught:
+        kernel.panels_from_intake(intake, layer_contains="0")
+    error = caught.value
+    assert (error.handle, error.block_name, error.reason) == (
+        "88A6", "EQMT-PANEL", "unresolved panel block")
+    assert (error.discovered_count, error.unresolved_count) == (1, 1)
+    assert intake == before
+
+
 def test_module_insert_beside_annotation_keeps_its_exact_outline():
     intake = mixed_layer_intake()
     intake["polylines"] = []
