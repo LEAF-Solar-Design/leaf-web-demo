@@ -1090,6 +1090,55 @@ def test_worker_independent_corpus_budgets_attach_and_recover(monkeypatch, label
                 block['settings']['corpus'] for block in rig.graph['blocks'] if block['id'] == event['block_id'])
 
 
+@pytest.mark.parametrize('cleanup', ['cancel_error', 'receipt_error', 'later_receipt_error', 'reaped'])
+def test_corpus_expiry_cleanup_controls_next_sibling(monkeypatch, cleanup):
+    from test_lab_tool_nodes import independent_corpus_rig, TENANT
+    import jobs
+
+    labels = ('evaluation-83', 'evaluation-19')
+    rig = independent_corpus_rig(monkeypatch, labels)
+    rig.durations.update(zip(labels, (1000, 0)))
+    adapter = worker.CorpusNodeAdapter(TENANT, 'run', **rig.options)
+    cancel = adapter.corpus_cancel
+    receipt_reads = []
+
+    def cancel_job(block, job, deadline):
+        if cleanup == 'cancel_error':
+            rig.cancels.append((block, job, deadline))
+            raise RuntimeError('transient cancel failure')
+        return cancel(block, job, deadline)
+
+    def receipt(job, tenant):
+        receipt_reads.append((job, tenant))
+        if cleanup == 'later_receipt_error' and len(receipt_reads) == 1:
+            return None
+        if cleanup != 'reaped':
+            raise RuntimeError('transient receipt failure')
+        return {'cancel': rig.receipts[job]['cancel'], 'reaped': True}
+
+    adapter.corpus_cancel = cancel_job
+    monkeypatch.setattr(jobs, 'corpus_cleanup', receipt)
+    first, second = rig.graph['blocks']
+    manifest = rig.registry['corpus-evaluator@1.0.0']
+    result = adapter(first['id'], rig.trusted, manifest, {}, first['settings'], deadline_s=1)
+    assert result == {'error': 'lab_corpus_job_timeout'}
+    assert adapter.cleanup_blocked is (cleanup != 'reaped')
+    assert rig.cancels == [(first['id'], 'job-' + first['id'], True)]
+    reads = 0 if cleanup == 'cancel_error' else (2 if cleanup == 'later_receipt_error' else 1)
+    assert receipt_reads == [('job-' + first['id'], TENANT)] * reads
+    assert rig.now == (1.25 if cleanup == 'later_receipt_error' else 1)
+    next_result = adapter(second['id'], rig.trusted, manifest, {}, second['settings'], deadline_s=1)
+    if cleanup == 'reaped':
+        assert 'outputs' in next_result
+        assert not adapter._corpus_jobs
+        assert rig.creates == [f'lab:run:{label}:corpus:v1' for label in labels]
+    else:
+        assert next_result == {'error': 'lab_corpus_cleanup_unconfirmed'}
+        assert rig.creates == [f"lab:run:{first['id']}:corpus:v1"]
+        assert first['id'] in adapter._corpus_jobs
+    assert sum(kind == 'submit' for kind, _ in rig.trace) == len(rig.creates)
+
+
 @pytest.mark.parametrize('completed', [False, True])
 def test_corpus_redelivery_uses_original_job_deadline(monkeypatch, completed):
     from datetime import datetime, timezone

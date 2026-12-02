@@ -75,7 +75,11 @@ class CorpusNodeAdapter(lab_tool_nodes.ToolNodeAdapter):
             if created is not None:
                 expired = expired or self.now().timestamp() >= float(created) + jobs.job_max_s()
             if expired:
-                tag = self.corpus_cancel(block_id, job_id, True)
+                try:
+                    tag = self.corpus_cancel(block_id, job_id, True)
+                except Exception:
+                    self.cleanup_blocked = True
+                    return {'error': 'lab_corpus_job_timeout'}
                 row = jobs.get_job(job_id)
                 if row is not None and row['tenant_id'] == self.tenant and row['status'] == 'complete':
                     return super()._corpus(block_id, settings, None)
@@ -84,7 +88,11 @@ class CorpusNodeAdapter(lab_tool_nodes.ToolNodeAdapter):
                 until = self.monotonic() + 10
                 while tag is not None:
                     self._corpus_running(None)
-                    receipt = jobs.corpus_cleanup(job_id, self.tenant)
+                    try:
+                        receipt = jobs.corpus_cleanup(job_id, self.tenant)
+                    except Exception:
+                        self.cleanup_blocked = True
+                        return {'error': 'lab_corpus_job_timeout'}
                     if (receipt and receipt.get('cancel') == tag
                             and (receipt.get('reaped') is True or receipt.get('not_started') is True)):
                         del self._corpus_jobs[block_id]
