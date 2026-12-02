@@ -866,8 +866,8 @@ describe('CockpitStatus', () => {
       const board = ground.querySelector('.studio-ground-board')
       move(board, 100, 50)
       await nextFrame()
-      expect(x.textContent).toBe('·')
-      expect(y.textContent).toBe('·')
+      expect(x.textContent).toBe('—')
+      expect(y.textContent).toBe('—')
       expect(viewer.unproject).not.toHaveBeenCalled()
       move(canvas, 200, 80)
       await nextFrame()
@@ -877,8 +877,8 @@ describe('CockpitStatus', () => {
       move(board, 100, 50)
       move(board, 110, 60)
       await nextFrame()
-      expect(x.textContent).toBe('·')
-      expect(y.textContent).toBe('·')
+      expect(x.textContent).toBe('—')
+      expect(y.textContent).toBe('—')
       expect(viewer.unproject).toHaveBeenCalledTimes(1)
     } finally {
       unmount()
@@ -901,7 +901,7 @@ describe('CockpitStatus', () => {
     )
     const status = screen.getByTestId('cockpit-status')
     const [x, y] = status.querySelectorAll('.cockpit-coord b')
-    expect(x.textContent).toBe('N/A')
+    expect(x.textContent).toBe('—')
     expect(status.querySelector('.cockpit-count').textContent).toBe('1 layer')
     expect(status.textContent).toContain('sel A1')
 
@@ -916,8 +916,8 @@ describe('CockpitStatus', () => {
     expect(status.querySelector('.cockpit-scale b').textContent).toBe('1px = 0.25u')
 
     leave(ground)
-    expect(x.textContent).toBe('·')
-    expect(y.textContent).toBe('·')
+    expect(x.textContent).toBe('—')
+    expect(y.textContent).toBe('—')
 
     unmount()
     move(ground, 1, 1)
@@ -967,14 +967,16 @@ describe('CockpitStatus', () => {
     expect(screen.getByTestId('cockpit-status').querySelector('.cockpit-count').textContent).toBe('1 layer')
   })
 
-  it('reads "no selection" with nothing selected and holds "N/A" without a viewer', async () => {
+  it('reads "no selection" with nothing selected and holds coordinate/scale placeholders without a viewer', async () => {
     const ground = document.createElement('div')
     document.body.appendChild(ground)
     render(<CockpitStatus ground={ground} viewerRef={{ current: null }} />)
     move(ground, 5, 5)
     await nextFrame()
     const status = screen.getByTestId('cockpit-status')
-    expect(status.querySelector('.cockpit-coord b').textContent).toBe('N/A')
+    expect(status.querySelector('.cockpit-coord b').textContent).toBe('—')
+    expect(status.querySelectorAll('.cockpit-coord b')[1].textContent).toBe('—')
+    expect(status.querySelector('.cockpit-scale b').textContent).toBe('—')
     expect(status.textContent).toContain('no selection')
     ground.remove()
   })
