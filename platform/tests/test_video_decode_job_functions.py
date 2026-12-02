@@ -12,7 +12,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 import pytest
 
-from leaf_platform import db, store
+from leaf_platform import canonical_jobs, db, store
 
 
 pytestmark = pytest.mark.skipif(
@@ -67,6 +67,19 @@ def jobs(make_org):
         # Decoder rows and temporary roles never survive the test, including failed tests.
         with conn.transaction(force_rollback=True):
             yield Jobs(conn, org, project)
+
+
+def test_reserved_video_decode_job_is_claimable(jobs):
+    jobs.execute('DELETE FROM jobs WHERE job_id=%s', (jobs.job_id,))
+    row = canonical_jobs.reserve_video_decode_job(
+        jobs.org.org_id, jobs.project.project_id, 'decoder-tenant',
+        execution_context=jobs.context, conn=jobs.conn)
+    assert row['tool_name'] == 'video-decode' and row['kind'] == 'run'
+    assert row['status'] == 'queued' and row['attempt'] == 0 and row['max_attempts'] == 1
+    assert row['deleted_at'] is None and row['request_tenant_id'] == 'decoder-tenant'
+    claimed = jobs.claim()
+    assert str(claimed['job_id']) == row['job_id'] and claimed['attempt'] == 1
+    assert claimed['execution_context'] == jobs.context
 
 
 def test_positive_claim_heartbeat_complete_and_replay(jobs):

@@ -18,6 +18,7 @@ import platform_link
 import project_author_diagnostics as author_diagnostics
 import project_reference_materials as originals
 import project_video_materials as videos
+import video_decode_client
 import project_repository_source as source
 from project_repository_edit_contract import parse_staged_receipt, receipt_digest_matches
 
@@ -263,7 +264,8 @@ def _materials(request, scope, recheck, source_profile, *, consume_video=False, 
         transcripts = [dict(material_id=entry['material_id'], sha256=entry['sha256'], size_bytes=entry['byte_size'])
                        for entry in materials if entry['media_type'] in ('text/plain', 'application/json')]
         try:
-            visual = videos.decode(raw, row, identity=dict(tenant_id=scope[0], organization_id=scope[0],
+            decoder = video_decode_client if video_decode_client.available() else videos
+            visual = decoder.decode(raw, row, identity=dict(tenant_id=scope[0], organization_id=scope[0],
                 project_id=scope[1], actor_binding_id=scope[2], edit_id=request['edit_id']),
                 transcripts=transcripts, recheck=recheck, deadline=deadline)
         except videos.VideoError as exc:
@@ -338,13 +340,8 @@ def author(tenant, project_id, request, *, cancelled=None, source_profile=WEB_PR
         raise AuthoringError('source_changed')
     response = None
     try:
-        remaining = deadline - time.monotonic() if visual is not None else 240
-        if remaining <= 0:
-            raise AuthoringError('video_timeout')
-        connect = min(10, remaining / 2) if visual is not None else 10
-        read = remaining - connect if visual is not None else 240
         response = requests.post(url + '/internal/project-repository-source/author', data=encoded,
-                                 headers=headers, timeout=(connect, read), allow_redirects=False)
+                                 headers=headers, timeout=(10, 240), allow_redirects=False)
         recheck()
         if _repo(scope) != authority:
             raise AuthoringError('source_changed')

@@ -113,6 +113,27 @@ def reserve_project_read_job(org_id, project_id, request_tenant_id, tool_name, p
     return _record(row), False
 
 
+def reserve_video_decode_job(org_id, project_id, request_tenant_id, *, execution_context, conn=None):
+    """Commit a fresh, single-attempt decoder handoff in a short transaction."""
+    if conn is None:
+        with connection() as owned:
+            return reserve_video_decode_job(org_id, project_id, request_tenant_id,
+                                            execution_context=execution_context, conn=owned)
+    if (execution_context.get("schema") != "leaf.video-decode-job.v1"
+            or execution_context.get("identity", {}).get("tenant_id") != str(request_tenant_id)
+            or execution_context["identity"].get("project_id") != str(project_id)):
+        raise ValueError("invalid video decode submission")
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO jobs (job_id, org_id, project_id, request_tenant_id, kind, "
+            "tool_name, status, attempt, max_attempts, execution_context) "
+            "VALUES (%(job)s, %(org)s, %(project)s, %(tenant)s, 'run', 'video-decode', "
+            "'queued', 0, 1, %(context)s) RETURNING *",
+            {"job": new_uuid(), "org": org_id, "project": project_id,
+             "tenant": str(request_tenant_id), "context": Jsonb(execution_context)})
+        return _record(cur.fetchone())
+
+
 def finish_project_read_job(job, result, *, conn):
     """Complete the actual reserved row before the enclosing transaction can commit."""
     context = job["execution_context"]
