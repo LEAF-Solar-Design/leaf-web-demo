@@ -14,6 +14,7 @@ MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 _MAX_EXPANDED_BYTES = 128 * 1024 * 1024
 _MAX_DRAWING_BYTES = 4 * 1024 * 1024
 _MAX_TOTAL_DRAWING_BYTES = 12 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
 _MAX_MEMBERS = 1024
 _MAX_MEMBER_PATH = 512
 _MAX_DRAWINGS = 64
@@ -107,11 +108,27 @@ def _has_complete_sections(raw: bytes) -> bool:
     return False
 
 
-def _read_dependencies(archive: ZipFile, path: str, item: ZipInfo) -> list[dict]:
+def _read_member_bounded(archive: ZipFile, path: str, item: ZipInfo, limit: int) -> bytes:
+    """Inflate one member in fixed chunks; fail closed past the actual byte limit."""
+    chunks = []
+    actual_bytes = 0
+    with archive.open(item) as member:
+        while True:
+            chunk = member.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            actual_bytes += len(chunk)
+            if actual_bytes > limit:
+                raise BundlePreflightError(f"ZIP member {path!r} exceeds its declared expanded size")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_dependencies(archive: ZipFile, path: str, item: ZipInfo, limit: int) -> tuple[list[dict], int]:
     if item.compress_type not in (ZIP_STORED, ZIP_DEFLATED):
         raise BundlePreflightError(f"unsupported compression for drawing {path}")
     try:
-        raw = archive.read(item)
+        raw = _read_member_bounded(archive, path, item, limit)
         _, reason = validate_upload(path, raw)
         if reason is not None:
             raise BundlePreflightError(f"invalid drawing {path}: {reason}")
@@ -120,7 +137,7 @@ def _read_dependencies(archive: ZipFile, path: str, item: ZipInfo) -> list[dict]
         intake = parse_dxf_bytes(raw, source_name=path, include_measurement_evidence=False)
     except (BadZipFile, DxfParseError, OSError, EOFError, zlib.error) as exc:
         raise BundlePreflightError(f"cannot read drawing {path}") from exc
-    return intake["dependency_report"]["dependencies"]
+    return intake["dependency_report"]["dependencies"], len(raw)
 
 
 def _resolve(archive: ZipFile, primary_member: str) -> dict:
@@ -137,12 +154,17 @@ def _resolve(archive: ZipFile, primary_member: str) -> dict:
     drawing_bytes = 0
     for key in pending:
         path, item = files[key]
-        drawing_bytes += item.file_size
-        if drawing_bytes > _MAX_TOTAL_DRAWING_BYTES:
+        remaining = min(_MAX_TOTAL_DRAWING_BYTES, _MAX_EXPANDED_BYTES) - drawing_bytes
+        if item.file_size > remaining:
+            raise BundlePreflightError("ZIP exceeds the preflight drawing size limits")
+        limit = min(max_upload_bytes(), _MAX_DRAWING_BYTES, item.file_size, remaining)
+        records, actual_len = _read_dependencies(archive, path, item, limit)
+        drawing_bytes += actual_len
+        if drawing_bytes > min(_MAX_TOTAL_DRAWING_BYTES, _MAX_EXPANDED_BYTES):
             raise BundlePreflightError("ZIP exceeds the preflight drawing size limits")
         drawings.append(path)
         parent = tuple(path.split("/")[:-1])
-        for record in _read_dependencies(archive, path, item):
+        for record in records:
             kind, declared = record["kind"], record["name"]
             if kind not in _FILE_KINDS:
                 continue
