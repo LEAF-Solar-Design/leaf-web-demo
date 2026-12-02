@@ -178,10 +178,10 @@ def core_validates(env: dict) -> None:
     jsonschema.validate(core, ENGINE_SCHEMA)  # raises on failure
 
 
-def test_tenant_repo_fixture_python_entries_resolve(monkeypatch):
+def test_tenant_starter_python_entries_resolve(monkeypatch):
     import tool_loader
 
-    repo = PROJECT_ROOT / "harness" / "test" / "fixtures" / "tenant-repo"
+    repo = PROJECT_ROOT / "harness" / "tenant-starter"
     registry = json.loads((repo / "registry.json").read_text(encoding="utf-8"))
     monkeypatch.setattr(tool_loader, "_tenant_repo_root", lambda tid=None: repo)
     for tool in registry["tools"]:
@@ -210,13 +210,18 @@ def test_tenant_repo_fixture_python_entries_resolve(monkeypatch):
     None, {}, {"layer": "Panels"}, {"layer": "Empty"}, {"layer": ""},
     {"layer": "Missing\n\x00" + "x" * 220},
 ])
-def test_tenant_repo_fixture_count_by_layer_matches_fallback(intake, params):
+def test_tenant_starter_count_by_layer_matches_fallback(intake, params):
     import runpy
     import tools_fallback
 
-    path = PROJECT_ROOT / "harness" / "test" / "fixtures" / "tenant-repo" / "tools" / "count-by-layer" / "tool.py"
+    path = PROJECT_ROOT / "harness" / "tenant-starter" / "tools" / "count-by-layer" / "tool.py"
     run = runpy.run_path(str(path))["run"]
     assert run(intake, params) == tools_fallback.op_count_by_layer(intake, params or {})
+
+
+def test_tenant_repo_fixture_has_no_tools_directory():
+    repo = PROJECT_ROOT / "harness" / "test" / "fixtures" / "tenant-repo"
+    assert not (repo / "tools").exists()
 
 
 # --------------------------------------------------------------------------- #
