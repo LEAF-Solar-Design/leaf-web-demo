@@ -765,6 +765,9 @@
     "server-write-loop",
     "server-write-path-telemetry",
     "server-x04-intake-selection",
+    "server-x04-intake-selection-2",
+    "server-x04-intake-selection-3",
+    "server-x04-intake-selection-4",
     "server-x07-offline",
     "studio-walk-regressions",
     "tools-x12-offline",
@@ -818,7 +821,7 @@
   ],
   "enabled": true,
   "generated_from": {
-    "catalog_sha256": "2a93ca10f65eb5102ee6dfbb40251295084d78c6c88239bf2d40e94bc541f3b4",
+    "catalog_sha256": "9f4af3a492d078c148dbbba76da990e94297844eca9f95f876c11a85ba75b538",
     "input_sha256s": {
       "fail30": "1d12f16a43d821eed38c6c411a1639d2e0af5241db8ae50e372bfa2c02443d4a",
       "proposal": "b7ee7af28e7da38b36ec81821a9ad977d7100b40a2047318603ac8c6b7929f87",
@@ -1076,6 +1079,27 @@
       "server/routers/investor_demo.py"
     ],
     "server-x04-intake-selection": [
+      "scripts/*x04*.py",
+      "server/dxf_intake*.py",
+      "server/intake_dxf*.py",
+      "server/x04_*.py",
+      "tools/xbench/*x04*.py"
+    ],
+    "server-x04-intake-selection-2": [
+      "scripts/*x04*.py",
+      "server/dxf_intake*.py",
+      "server/intake_dxf*.py",
+      "server/x04_*.py",
+      "tools/xbench/*x04*.py"
+    ],
+    "server-x04-intake-selection-3": [
+      "scripts/*x04*.py",
+      "server/dxf_intake*.py",
+      "server/intake_dxf*.py",
+      "server/x04_*.py",
+      "tools/xbench/*x04*.py"
+    ],
+    "server-x04-intake-selection-4": [
       "scripts/*x04*.py",
       "server/dxf_intake*.py",
       "server/intake_dxf*.py",

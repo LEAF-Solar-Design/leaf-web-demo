@@ -1226,6 +1226,9 @@ def test_committed_pr_tier_covers_full_live_catalog_and_normalizes_owned_paths(r
 
 @pytest.mark.parametrize("changed_path,expected_sid", [
     ("server/x04_intake.py", "server-x04-intake-selection"),
+    ("server/x04_intake.py", "server-x04-intake-selection-2"),
+    ("server/x04_intake.py", "server-x04-intake-selection-3"),
+    ("server/x04_intake.py", "server-x04-intake-selection-4"),
     ("server/dxf_intake.py", "server-x04-intake-selection"),
     ("tools/xbench/x07_profile_workflow.py", "server-x07-offline"),
     ("tools/xbench/tests/x07_role_diff_adapter_dom.cjs", "server-x07-offline"),

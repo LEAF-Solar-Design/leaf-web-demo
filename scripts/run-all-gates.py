@@ -405,6 +405,19 @@ def _apply_vitest_max_workers(argv: List[str], workers: int) -> List[str]:
     return [f"--maxWorkers={workers}" if arg.startswith("--maxWorkers=") else arg for arg in argv]
 
 
+def _x04_intake_selection_suites(files: tuple[str, ...]) -> List[Suite]:
+    # Floors measured on Linux via pytest --collect-only (585/523/432/577 = 2,117 total).
+    floors = (580, 520, 430, 570)
+    suites = []
+    for idx, floor in enumerate(floors):
+        sid = "server-x04-intake-selection" if idx == 0 else f"server-x04-intake-selection-{idx + 1}"
+        slice_files = list(files[idx::4])
+        suites.append(Suite(
+            sid, f"server X04 module and dependency replay ({idx + 1}/4)", "pytest",
+            SERVER, _py_pytest(slice_files[0]) + slice_files[1:], floor))
+    return suites
+
+
 def build_suites() -> List[Suite]:
     repo_name = REPO.name  # "leaf-web-demo"
     platform_argv = _py_pytest(f"{repo_name}/platform/tests")
@@ -2005,10 +2018,11 @@ def build_suites() -> List[Suite]:
         # capabilities, dependency-free.
         Suite("server-appbundle-activity-spec", "server tests/test_appbundle_activity_spec.py",
               "pytest", SERVER, _py_pytest("tests/test_appbundle_activity_spec.py"), 7),
-        # X04 generic module counting and dependency replay, synthetic and offline.
-        Suite("server-x04-intake-selection", "server X04 module and dependency replay", "pytest", SERVER,
-              _py_pytest("tests/test_count_modules.py") + [
-                  "tests/test_drawing_dependency_report.py",
+        # X04 generic module counting and dependency replay, synthetic and offline
+        # (242 files, 407.6s single-threaded -> 4 interleaved slices ~102s each).
+        *(_x04_intake_selection_suites((
+            "tests/test_count_modules.py",
+            "tests/test_drawing_dependency_report.py",
                   "tests/test_x04_candidate_metadata_types.py",
                   "tests/test_x04_count_differential.py",
                   "tests/test_x04_count_json_roundtrip.py",
@@ -2249,7 +2263,7 @@ def build_suites() -> List[Suite]:
                   "tests/test_x04_operand_binding_arguments.py",
                   "tests/test_x04_operand_binding_substitution.py",
                   "tests/test_x04_operand_binding_precedence.py",
-              ], 1934),
+        ))),
         Suite("server-dxf-intake-lines-text", "server DXF intake and offline drawing authoring",
               "pytest", SERVER, _py_pytest("tests/test_dxf_intake_lines_text.py") + [
                   "tests/test_x03_offline_drawing_author.py", "tests/test_x03_beam_author_product.py", "tests/test_x06_layer_subtotals.py",
@@ -7001,6 +7015,10 @@ _MEASURED_EST_S = {
     "web-vitest-4": 210.0,
     "web-vitest-5": 210.0,
     "web-vitest-6": 210.0,
+    "server-x04-intake-selection": 102.0,
+    "server-x04-intake-selection-2": 102.0,
+    "server-x04-intake-selection-3": 102.0,
+    "server-x04-intake-selection-4": 102.0,
     "web-link-service-flow": 17.0,
     "harness-vitest": 23.5,
     "server-sessions-e2e": 16.3,

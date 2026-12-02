@@ -4851,6 +4851,27 @@ def test_resolve_vitest_max_workers_respects_quota_memory_and_override(cpus, mem
     assert rewritten[-1] == f"--maxWorkers={expected}"
 
 
+def test_x04_intake_selection_four_way_split_preserves_files_and_floor():
+    g = _load_runner()
+    by_id = {s.id: s for s in g.build_suites()}
+    ids = [
+        "server-x04-intake-selection",
+        "server-x04-intake-selection-2",
+        "server-x04-intake-selection-3",
+        "server-x04-intake-selection-4",
+    ]
+    all_files = []
+    for sid in ids:
+        suite = by_id[sid]
+        files = [a for a in suite.argv if str(a).startswith("tests/")]
+        assert 55 <= len(files) <= 65, (sid, len(files))
+        assert suite.kind == "pytest" and suite.cwd == g.SERVER
+        assert g.conflict_resources(suite) == frozenset()
+        all_files.extend(files)
+    assert len(all_files) == 242 and len(set(all_files)) == 242
+    assert sum(by_id[sid].expected for sid in ids) >= 1934
+
+
 def test_partition_separates_the_two_heaviest_suites():
     """LPT sanity: the top two weights must never share a shard at n=8 —
     if they do, the weights or the assignment loop regressed and the critical
