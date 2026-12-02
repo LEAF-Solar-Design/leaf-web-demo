@@ -21,6 +21,7 @@ RAW = b'{"recipe":"complete original","steps":[1,2,3],"tail":"kept"}\n'
 
 @pytest.fixture
 def lane(monkeypatch):
+    monkeypatch.delenv('LEAF_AUTHOR_TIMEOUT_S', raising=False)
     tenant = authoring.deps.TenantContext(ORG, subject='verified-subject')
     state = SimpleNamespace(revoked=False, cancelled=False, reads=[], posts=[], initializations=[],
                             raws={}, rows={}, response_status=200, response_mutation=lambda value: value)
@@ -85,7 +86,7 @@ def lane(monkeypatch):
             expected_headers.update({'X-Source-Author-Attempt': attempt,
                                      'X-Source-Author-Wire-SHA256': hashlib.sha256(data).hexdigest()})
         assert headers == expected_headers
-        assert timeout == (10, 240) and allow_redirects is False
+        assert timeout == (10, getattr(state, 'expected_read_timeout', 240)) and allow_redirects is False
         state.posts.append(body)
         receipt = dict(contract='leaf.project-repository-edit.v2', edit_id=EDIT, state='staged',
             operation='edit', source_edit_id=None, actor_binding_id=ACTOR, **authority,
@@ -443,3 +444,11 @@ def test_default_web_and_explicit_web_transport_bytes_match(lane):
     assert lane.posts[1] == expected
     assert expected['commit_message'] == 'Author browser project'
     assert expected['source_profile'] == 'web-next-static-v1'
+
+
+@pytest.mark.parametrize(('setting', 'expected'), [('900', 900), ('45', 45), ('NaN', 240), ('901', 240)])
+def test_browser_author_uses_configured_read_timeout(lane, monkeypatch, setting, expected):
+    monkeypatch.setenv('LEAF_AUTHOR_TIMEOUT_S', setting)
+    lane.expected_read_timeout = expected
+    call(lane)
+    assert len(lane.posts) == 1

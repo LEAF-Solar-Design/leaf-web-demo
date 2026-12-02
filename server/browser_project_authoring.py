@@ -280,6 +280,15 @@ def _materials(request, scope, recheck, source_profile, *, consume_video=False, 
     return wire_material, visual
 
 
+def _browser_read_timeout():
+    # Preserve the existing transport budget when the deployment has no override.
+    try:
+        seconds = float(os.environ.get('LEAF_AUTHOR_TIMEOUT_S', '240'))
+    except ValueError:
+        return 240
+    return seconds if 5 <= seconds <= 900 else 240
+
+
 def author(tenant, project_id, request, *, cancelled=None, source_profile=WEB_PROFILE):
     """Stage complete immutable text/JSON assets; publication stays caller-owned."""
     deadline = time.monotonic() + 240
@@ -342,7 +351,8 @@ def author(tenant, project_id, request, *, cancelled=None, source_profile=WEB_PR
         if remaining <= 0:
             raise AuthoringError('video_timeout')
         connect = min(10, remaining / 2) if visual is not None else 10
-        read = remaining - connect if visual is not None else 240
+        read = remaining - connect if visual is not None else (
+            _browser_read_timeout() if source_profile == WEB_PROFILE else 240)
         response = requests.post(url + '/internal/project-repository-source/author', data=encoded,
                                  headers=headers, timeout=(connect, read), allow_redirects=False)
         recheck()
