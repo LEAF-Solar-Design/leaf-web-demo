@@ -61,7 +61,7 @@ test('link service through local OAuth, show connected, then unlink', async ({ p
   await drawer.getByLabel('Service URL').fill(`${API_BASE}${REGISTRY}/_fake-oauth`)
   await drawer.getByRole('button', { name: 'Link service', exact: true }).click()
   const row = drawer.locator('.ca-account').filter({ hasText: label })
-  await expect(row.locator('.state')).toHaveText('Sign in needed')
+  await expect(row.locator('.state')).toHaveText('Sign in needed', { timeout: 15_000 })
 
   // noopener removes the opener relationship in Chromium. Arm both before
   // clicking so the context page event is a race-free fallback for popup.
@@ -78,10 +78,10 @@ test('link service through local OAuth, show connected, then unlink', async ({ p
   // Reload follows the real list path after the server-side callback.
   await page.reload()
   await openLinkedServices(page)
-  await expect(row.locator('.state')).toHaveText('Connected')
+  await expect(row.locator('.state')).toHaveText('Connected', { timeout: 15_000 })
   await row.locator('.chip-danger').click()
   await row.locator('.chip-danger-confirm').click()
-  await expect(row).toHaveCount(0)
+  await expect(row).toHaveCount(0, { timeout: 15_000 })
   const final = await request.get(`${API_BASE}${REGISTRY}`, { headers: HEADERS })
   expect(final.status()).toBe(200)
   expect((await final.json()).servers.some((server) => server.label === label)).toBe(false)

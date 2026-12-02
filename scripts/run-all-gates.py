@@ -94,11 +94,13 @@ emit per-test skip reasons.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import importlib.util
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -6585,9 +6587,30 @@ def pr_tier_owned_paths(row: dict) -> List[str]:
         if target.startswith("<REPO>/"):
             target = target[len("<REPO>/"):]
         elif row["cwd"] not in (".", ".."):
-            target = row["cwd"].rstrip("/") + "/" + target
+            target = posixpath.normpath(row["cwd"].rstrip("/") + "/" + target)
+        else:
+            target = posixpath.normpath(target)
         paths.append(pr_tier_path(target))
     return paths
+
+
+def pr_tier_path_rule_matches(pattern: str, path: str) -> bool:
+    """Match a repo-relative path against an exact path, prefix/, or glob pattern."""
+    if not isinstance(pattern, str) or not pattern or not isinstance(path, str) or not path:
+        return False
+    norm_path = path.replace("\\", "/")
+    while norm_path.startswith("./"):
+        norm_path = norm_path[2:]
+    if pattern.endswith("/"):
+        return norm_path.startswith(pattern)
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3]
+        return norm_path == prefix or norm_path.startswith(prefix + "/")
+    if "/**/" in pattern:
+        head, tail = pattern.split("/**/", 1)
+        if fnmatch.fnmatchcase(norm_path, head + "/" + tail):
+            return True
+    return fnmatch.fnmatchcase(norm_path, pattern)
 
 
 def pr_tier_owns(row: dict, path: str) -> bool:
@@ -6644,6 +6667,14 @@ def load_pr_tier(path: str, *, quiet: bool = False):
                        or any(not isinstance(d, str) or not d for d in v)
                        for k, v in dependencies.items())):
             raise ValueError("invalid prerequisites")
+        path_rules = data.get("path_rules", {})
+        if (not isinstance(path_rules, dict)
+                or not set(path_rules) <= set(data["catalog_suite_ids"])
+                or any(not isinstance(k, str) or not isinstance(v, list) or not v
+                       or any(not isinstance(p, str) or not p or p.startswith("/")
+                              or "\\" in p or ".." in p.split("/") for p in v)
+                       for k, v in path_rules.items())):
+            raise ValueError("invalid path_rules")
         return data
     except (OSError, ValueError, UnicodeError) as exc:
         if not quiet:
@@ -6815,13 +6846,17 @@ def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
             raise ValueError("invalid LEAF_PRIORITY_SUITES")
         selected.update(ids & set(priority))
         rows = web_family_rows(suites)
+        path_rules = tier.get("path_rules") or {}
         for suite in suites:
             row = {"id": suite.id, "command": _fingerprint_argv(suite.argv, cwd=suite.cwd),
                    "cwd": _fingerprint_cwd(suite.cwd), "kind": suite.kind}
             if ((not pr_tier_owned_paths(row) and row["kind"] != "vitest")
                     or (suite.id == "web-async-author-stage"
                         and not pr_tier_outside_web_closure(changed))
-                    or any(pr_tier_owns(row, path) for path in changed)):
+                    or any(pr_tier_owns(row, path) for path in changed)
+                    or any(pr_tier_path_rule_matches(pattern, path)
+                           for pattern in path_rules.get(suite.id, ())
+                           for path in changed)):
                 selected.add(suite.id)
         event = os.environ.get("CODEBUILD_WEBHOOK_EVENT")
         deferred = set(PR_TIER_DEFERRED_SCOPES) & ids
