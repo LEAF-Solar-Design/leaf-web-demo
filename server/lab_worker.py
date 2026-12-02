@@ -1,5 +1,5 @@
 """In-process Lab executor: 2 runs per process, 4 active per tenant, queue 16
-per tenant, 600 s per worker attempt, per-block budgets from lab_evaluate; host graphs are
+per tenant, 600 s of non-corpus work per attempt, independent corpus job budgets; host graphs are
 refused, and tool nodes require explicit admission; claims only on the adopted revision unless idle
 claims are explicitly enabled and labelled.
 """
@@ -29,6 +29,74 @@ from routers.lab_surface import lab_surface_enabled
 OPS_REVISION = "lab-ops.v1"
 ATTEMPT_WALL_CAP_SECONDS = 600
 _LOG = logging.getLogger(__name__)
+
+
+class CorpusNodeAdapter(lab_tool_nodes.ToolNodeAdapter):
+    """Serial corpus dispatch with independent, restart-stable job deadlines."""
+    elapsed_s = 0
+    cleanup_blocked = False
+
+    def prime_corpus(self, graph, registry, *, deadline):
+        # Dispatch in dependency order, after worker-side source verification.
+        return False
+
+    def __call__(self, block_id, trusted, manifest, inputs, settings, *, deadline_s=None):
+        if manifest['id'] != 'corpus-evaluator':
+            return super().__call__(block_id, trusted, manifest, inputs, settings, deadline_s=deadline_s)
+        started = self.monotonic()
+        try:
+            return super().__call__(block_id, trusted, manifest, inputs, settings, deadline_s=deadline_s)
+        finally:
+            self.elapsed_s += max(0, self.monotonic() - started)
+
+    def _corpus(self, block_id, settings, deadline):
+        import jobs
+        import lab_corpus_executor as corpus
+        import lab_corpus_failures
+        self._corpus_running(None)
+        if self.cleanup_blocked:
+            return {'error': 'lab_corpus_cleanup_unconfirmed'}
+        context = self._corpus_context(block_id, settings)
+        job_id = corpus.submit_policy(context, idempotency_key=f'lab:{self.run_id}:{block_id}:corpus:v1')
+        self._corpus_jobs[block_id] = (context, job_id)
+        # Durable creation time prevents redelivery from granting a fresh budget.
+        # Read completion before expiry so a finished result always attaches.
+        while True:
+            self._corpus_running(None)
+            row = jobs.get_job(job_id)
+            if row is None or row['tenant_id'] != self.tenant:
+                return {'error': 'lab_corpus_job_unavailable'}
+            if row['status'] == 'complete':
+                return super()._corpus(block_id, settings, None)
+            if row['status'] == 'failed':
+                return {'error': lab_corpus_failures.failure_code(row.get('error'))}
+            created = row.get('created_at')
+            expired = deadline is not None and self.monotonic() >= deadline
+            if created is not None:
+                expired = expired or self.now().timestamp() >= float(created) + jobs.job_max_s()
+            if expired:
+                tag = self.corpus_cancel(block_id, job_id, True)
+                row = jobs.get_job(job_id)
+                if row is not None and row['tenant_id'] == self.tenant and row['status'] == 'complete':
+                    return super()._corpus(block_id, settings, None)
+                # Do not start a sibling while the expired child's resources
+                # might still be live. Receipt waits remain bounded and fenced.
+                until = self.monotonic() + 10
+                while tag is not None:
+                    self._corpus_running(None)
+                    receipt = jobs.corpus_cleanup(job_id, self.tenant)
+                    if (receipt and receipt.get('cancel') == tag
+                            and (receipt.get('reaped') is True or receipt.get('not_started') is True)):
+                        del self._corpus_jobs[block_id]
+                        break
+                    if self.monotonic() >= until:
+                        self.cleanup_blocked = True
+                        break
+                    self.sleep(min(0.25, max(0, until - self.monotonic())))
+                if tag is None and (row is None or row['status'] not in jobs.TERMINAL):
+                    self.cleanup_blocked = True
+                return {'error': 'lab_corpus_job_timeout'}
+            self.sleep(0.25)
 
 
 @dataclass
@@ -247,6 +315,9 @@ class LabWorker:
         adapter = None
         corpus_adapter = None
 
+        def noncorpus_elapsed():
+            return max(0, self.clock() - started - (corpus_adapter.elapsed_s if corpus_adapter else 0))
+
         def finish(state, reason=None):
             confirmed = True
             if corpus_adapter is not None:
@@ -296,7 +367,7 @@ class LabWorker:
                 with run.lock:
                     if self._cancelled(run):
                         raise RunCancelled()
-                    if self.clock() - started > ATTEMPT_WALL_CAP_SECONDS:
+                    if noncorpus_elapsed() > ATTEMPT_WALL_CAP_SECONDS:
                         raise RunBudgetExceeded()
                     if block_id not in committed:
                         if not self._append(run, [{"kind": "value", "block_id": block_id,
@@ -325,7 +396,8 @@ class LabWorker:
                         'corpus_cancel': lambda block, job, deadline: self.store.cancel_corpus_job(
                             *self._args(run), block, job, deadline=deadline),
                     }
-                adapter = lab_tool_nodes.ToolNodeAdapter(
+                adapter_class = CorpusNodeAdapter if corpus_options else lab_tool_nodes.ToolNodeAdapter
+                adapter = adapter_class(
                     row["tenant_id"], row["run_id"], cancelled=lambda: self._cancelled(run),
                     **effects, **corpus_options)
                 tool_options['tool_adapter'] = adapter
@@ -345,7 +417,7 @@ class LabWorker:
                 run.checked_at = float("-inf")
                 if self._cancelled(run):
                     raise RunCancelled()
-            if self.clock() - started > ATTEMPT_WALL_CAP_SECONDS:
+            if noncorpus_elapsed() > ATTEMPT_WALL_CAP_SECONDS:
                 raise RunBudgetExceeded()
             finish("finished")
         except RunCancelled:

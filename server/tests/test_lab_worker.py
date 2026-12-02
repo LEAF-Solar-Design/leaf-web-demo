@@ -896,8 +896,8 @@ def test_worker_fences_all_primed_intents_and_retains_terminal_cause(monkeypatch
 
     rig = independent_corpus_rig(monkeypatch, ('a', 'b', 'c'))
     rig.durations.update(a=0, b=1000, c=1000)
-    adapter_class = worker.lab_tool_nodes.ToolNodeAdapter
-    monkeypatch.setattr(worker.lab_tool_nodes, 'ToolNodeAdapter',
+    adapter_class = worker.CorpusNodeAdapter
+    monkeypatch.setattr(worker, 'CorpusNodeAdapter',
         lambda *args, **kwargs: adapter_class(*args, sleep=rig.options['sleep'], **kwargs))
     recorded = []
     finished = []
@@ -928,7 +928,13 @@ def test_worker_fences_all_primed_intents_and_retains_terminal_cause(monkeypatch
     real_evaluate = worker.evaluate_graph
 
     def evaluate(graph, registry, *, tool_adapter, on_block, **kwargs):
-        assert len(rig.creates) == 3  # Worker admission precedes evaluator observation.
+        import lab_corpus_executor as corpus
+        assert not rig.creates  # Dispatch now follows graph dependency order.
+        # Model pending intents left by an older worker, which must still close.
+        for block in graph['blocks']:
+            context = tool_adapter._corpus_context(block['id'], block['settings'])
+            job = corpus.submit_policy(context, idempotency_key=f"lab:run:{block['id']}:corpus:v1")
+            tool_adapter._corpus_jobs[block['id']] = (context, job)
         if failed_native:
             # This intent is never observed, but its cancellation still needs
             # the matching factual receipt even after a native failure.
@@ -974,7 +980,7 @@ def test_worker_fences_all_primed_intents_and_retains_terminal_cause(monkeypatch
 
 
 @pytest.mark.parametrize('cancel_after_first', [False, True])
-def test_worker_priming_preserves_shared_budget_and_fresh_cancellation(monkeypatch, cancel_after_first):
+def test_worker_serial_dispatch_preserves_fresh_cancellation(monkeypatch, cancel_after_first):
     from test_lab_tool_nodes import independent_corpus_rig, TENANT
     import lab_corpus_executor as corpus
 
@@ -1011,6 +1017,101 @@ def test_worker_priming_preserves_shared_budget_and_fresh_cancellation(monkeypat
         instance._execute(worker._Run(row, {'fence': 1}))
     finally:
         instance.stop()
-    assert observed == ([] if cancel_after_first else [(590, 600)])
+    assert observed == [(600, None)]
     assert finished == (['cancelled'] if cancel_after_first else ['finished'])
     assert not rig.cancels and len(rig.creates) == (1 if cancel_after_first else 2)
+
+
+@pytest.mark.parametrize('labels,durations', [
+    (('single-evaluation',), (600,)),
+    (('alpha-17', 'beta-29', 'gamma-43'), (310, 320, 330)),
+    (('item-z', 'item-a', 'item-k'), (600, 601, 450)),
+])
+def test_worker_independent_corpus_budgets_attach_and_recover(monkeypatch, labels, durations):
+    from test_lab_tool_nodes import independent_corpus_rig, TENANT
+    rig = independent_corpus_rig(monkeypatch, labels)
+    rig.durations.update(zip(labels, durations))
+    # Exercise arbitrary material identities rather than labels used by the job fake.
+    for block in rig.graph['blocks']:
+        block['settings']['corpus']['material_id'] = str(uuid.uuid4())
+        block['settings']['suite']['material_id'] = str(uuid.uuid4())
+    cls = worker.CorpusNodeAdapter
+    monkeypatch.setattr(worker, 'CorpusNodeAdapter',
+        lambda *args, **kwargs: cls(*args, sleep=rig.options['sleep'], **kwargs))
+    monkeypatch.setattr(worker, 'lab_surface_enabled', lambda: True)
+    monkeypatch.setattr(worker.lab_tool_manifests, 'registry_for', lambda tenant: rig.registry)
+    recorded, finished = [], []
+    row = {'tenant_id': TENANT, 'run_id': 'run', 'doc_id': 'doc', 'graph_revision': 2,
+           'graph_sha256': 'a' * 64, 'registry_digest': 'registry',
+           'adapter_revision': 'lab-worker.v1', 'corpus_authority_json': 'authority'}
+    interrupt = [len(labels) > 1]
+
+    def append(*args):
+        for event in args[-1]:
+            recorded.append(dict(event, seq=len(recorded)))
+            if event['kind'] == 'value' and interrupt[0]:
+                rig.owned = False
+                interrupt[0] = False
+        return True
+
+    fake_store = SimpleNamespace(paused=lambda: False, registry_digest=lambda: 'registry',
+        corpus_authority=lambda row: rig.authority, owns_corpus_run=lambda *args: rig.owned,
+        cancel_requested=lambda *args: False, append_events=append,
+        list_events=lambda *args, **kwargs: recorded[:],
+        cancel_corpus_job=lambda *args, deadline: rig.options['corpus_cancel'](args[-2], args[-1], deadline),
+        finish=lambda *args, **kwargs: finished.append(args[-1]) or True)
+    instance = worker.LabWorker(store=fake_store,
+        artifacts=SimpleNamespace(get=lambda *args: {'graph': rig.graph, 'sha256': 'a' * 64}),
+        clock=lambda: rig.now, lease_s=10000, env={},
+        emit=SimpleNamespace(emit_lab_run_terminal=lambda *args: None))
+    try:
+        instance._execute(worker._Run(row, {'fence': 1}))
+        if len(labels) > 1:
+            assert not finished
+            rig.owned = True
+            instance._execute(worker._Run(row, {'fence': 2, 'takeover': True, 'committed_seq': 0}))
+    finally:
+        instance.stop()
+    values = [event for event in recorded if event['kind'] == 'value']
+    assert [event['block_id'] for event in values] == list(labels)
+    assert len(rig.creates) == len(labels)
+    assert finished == ['finished']
+    for event, duration in zip(values, durations):
+        value = event['payload']['result']
+        if duration > 600:
+            assert value['error'] == {'code': 'lab_corpus_job_timeout'}
+        else:
+            import json
+            evidence = json.loads(value['data'])
+            assert evidence['run_id'] == 'run'
+            assert evidence['block_id'] == event['block_id']
+            assert evidence['graph_revision'] == 2
+            assert evidence['context']['corpus'] == next(
+                block['settings']['corpus'] for block in rig.graph['blocks'] if block['id'] == event['block_id'])
+
+
+@pytest.mark.parametrize('completed', [False, True])
+def test_corpus_redelivery_uses_original_job_deadline(monkeypatch, completed):
+    from datetime import datetime, timezone
+    from test_lab_tool_nodes import independent_corpus_rig, TENANT
+    import lab_corpus_executor as corpus
+
+    rig = independent_corpus_rig(monkeypatch, ('arbitrary-evaluation',))
+    rig.durations['arbitrary-evaluation'] = 0 if completed else 10000
+    adapter = worker.CorpusNodeAdapter(TENANT, 'run', now=lambda: datetime.fromtimestamp(1000, timezone.utc),
+                                       **rig.options)
+    block = rig.graph['blocks'][0]
+    context = adapter._corpus_context(block['id'], block['settings'])
+    key = f"lab:run:{block['id']}:corpus:v1"
+    corpus.submit_policy(context, idempotency_key=key)
+    rig.durable[key]['created_at'] = 0
+    result = adapter(block['id'], rig.trusted, rig.registry['corpus-evaluator@1.0.0'], {},
+                     block['settings'], deadline_s=600)
+    assert len(rig.creates) == 1
+    assert rig.now == 0
+    if completed:
+        assert 'outputs' in result
+        assert not rig.cancels
+    else:
+        assert result == {'error': 'lab_corpus_job_timeout'}
+        assert rig.cancels == [(block['id'], 'job-' + block['id'], True)]
