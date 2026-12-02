@@ -4797,7 +4797,7 @@ def test_pr_tier_three_shard_memory_rebalance(monkeypatch):
     monkeypatch.delenv("TRUSTED_SHA", raising=False)
     monkeypatch.delenv("LEAF_PRIORITY_SUITES", raising=False)
 
-    # Full-vitest web PR: exact membership, catalog order, balanced counts, <=1 massive browser per shard.
+    # Full-vitest web PR: exact membership, catalog order, balanced counts and massive browsers.
     monkeypatch.setenv("LEAF_CHANGED_PATHS", '["web/src/App.jsx"]')
     web_sel = g.select_pr_tier(suites, tier)
     web_parts = g.partition_pr_tier_suites(web_sel, 3)
@@ -4807,8 +4807,19 @@ def test_pr_tier_three_shard_memory_rebalance(monkeypatch):
         assert [order[s.id] for s in sh] == sorted(order[s.id] for s in sh)
     counts = [len(sh) for sh in web_parts]
     assert min(counts) >= 30 and max(counts) <= 65, f"unbalanced k=3 web PR shard counts: {counts}"
-    massive = {"web-studio-panels-proof", "web-version-restore-proof", "web-async-author-stage"}
-    assert max(len(massive & {s.id for s in sh}) for sh in web_parts) <= 1
+    massive = {
+        s.id for s in web_sel
+        if g.isolated_browser_suite(s) and g.suite_weight(s) >= g._PACKER_MASSIVE_BROWSER_MIN_S
+    }
+    assert len(massive) >= 4
+    assert max(len(massive & {s.id for s in sh}) for sh in web_parts) <= (len(massive) + 2) // 3
+    for first, second in (
+        ("web-studio-panels-proof", "web-studio-panels-proof-2"),
+        ("web-version-restore-proof", "web-version-restore-proof-2"),
+    ):
+        for sh in web_parts:
+            shard_ids = {s.id for s in sh}
+            assert not {first, second} <= shard_ids, (first, second, sorted(shard_ids))
     assert [len(g._WEB_VITEST_IDS & {s.id for s in sh}) for sh in web_parts] == [2, 2, 2]
 
     # Bounded-vitest server PR: catcher vitest uses bounded weight (not 211.2 s) and balances postgres locks.
