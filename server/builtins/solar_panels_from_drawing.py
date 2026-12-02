@@ -48,6 +48,8 @@ def run(graph, params, *, source_intake=None):
     except kernel.PanelGroupKernelError as exc:
         code = ("AMBIGUOUS_PANEL_HANDLE" if str(exc).startswith("duplicate panel handle ")
                 else "INVALID_SOURCE_INTAKE")
+        if isinstance(exc, kernel.PanelDiscoveryError):
+            raise GraphValidationError(code, str(exc)) from None
         raise GraphValidationError(code) from None
     if not recognised:
         raise GraphValidationError("NO_PANELS_RECOGNISED")

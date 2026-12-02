@@ -307,6 +307,88 @@ def test_duplicate_handles_and_bad_settings_fail_closed():
                             installation_design="Carport")
 
 
+def mixed_layer_intake():
+    return {
+        "polylines": [{"layer": "0", "closed": True, "handle": "A1",
+                       "pts": [[0, 0], [2, 0], [2, 1], [0, 1]]}],
+        "inserts": [{"handle": "88A6", "layer": "0", "name": "EQMT-PANEL"}],
+        "blocks": {"EQMT-PANEL": {
+            "complete": False, "count": 1, "base": [0, 0, 0],
+            "children": [{"kind": "OTHER", "type": "MTEXT", "layer": "0"}],
+        }},
+    }
+
+
+def test_automatic_discovery_excludes_captured_non_panel_inserts():
+    intake = mixed_layer_intake()
+    for handle, name in (("59EE", "*U62"), ("5A09", "Titleblk-Info"), ("5A43", "*U63")):
+        intake["inserts"].append({"handle": handle, "layer": "0", "name": name})
+        intake["blocks"][name] = copy.deepcopy(intake["blocks"]["EQMT-PANEL"])
+    before = copy.deepcopy(intake)
+    panels = kernel.panels_from_intake(intake, layer_contains="0")
+    assert panels == [{"handle": "A1", "centre": (1, .5), "angle": 0,
+                       "column_dim": 2, "row_dim": 1}]
+    assert intake == before
+    # An explicit outline request retains the original strict refusal.
+    with pytest.raises(kernel.PanelGroupKernelError, match="^unsupported panel block$"):
+        kernel.panel_outline_from_insert(intake["inserts"][0], intake["blocks"])
+
+
+def test_module_insert_beside_annotation_keeps_its_exact_outline():
+    intake = mixed_layer_intake()
+    intake["polylines"] = []
+    intake["blocks"]["Module"] = {
+        "base": [1, 2, 0], "complete": True, "count": 1,
+        "children": [{"kind": "LWPOLYLINE", "closed": True, "nrm": [0, 0, 1],
+                      "elev": 0, "pts": [[1, 2], [3, 2], [3, 3], [1, 3]]}],
+    }
+    module = {"handle": "B1", "name": "Module", "layer": "0", "x": 10, "y": 20,
+              "z": 0, "rot": 0, "scale": [-2, 3, 1], "nrm": [0, 0, 1]}
+    intake["inserts"].append(module)
+    outline = kernel.panel_outline_from_insert(module, intake["blocks"])
+    assert outline == {"handle": "B1", "layer": "0", "closed": True,
+                       "pts": [[10, 20], [6, 20], [6, 23], [10, 23]]}
+    assert kernel.panels_from_intake(intake, layer_contains="0") == [
+        {"handle": "B1", "centre": (8, 21.5), "angle": math.pi,
+         "column_dim": 4, "row_dim": 3}]
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated", "unknown", "rectangle"])
+def test_unresolved_discovery_names_the_entity_and_never_returns_partial_panels(damage):
+    intake = mixed_layer_intake()
+    definition = intake["blocks"]["EQMT-PANEL"]
+    if damage == "missing":
+        intake["blocks"] = {}
+    elif damage == "truncated":
+        definition["count"] = 2
+    elif damage == "unknown":
+        definition["children"] = [{"kind": "OTHER", "type": "INSERT"}]
+    else:
+        definition["children"] = [{"kind": "LWPOLYLINE", "closed": True,
+                                   "pts": [[0, 0], [2, 0], [2, 1], [0, 1]]}]
+    with pytest.raises(kernel.PanelDiscoveryError) as caught:
+        kernel.panels_from_intake(intake, layer_contains="0")
+    error = caught.value
+    assert (error.handle, error.block_name, error.reason) == (
+        "88A6", "EQMT-PANEL", "unresolved panel block")
+    assert (error.discovered_count, error.unresolved_count) == (1, 1)
+    assert "88A6" in str(error) and "EQMT-PANEL" in str(error)
+
+
+@pytest.mark.parametrize("key", ["polylines", "inserts"])
+@pytest.mark.parametrize("value", [None, {}, "", 0])
+def test_discovery_rejects_malformed_entity_containers(key, value):
+    with pytest.raises(kernel.PanelGroupKernelError, match=f"intake.{key} must be a list"):
+        kernel.panels_from_intake({key: value})
+
+
+def test_mixed_layer_discovery_still_rejects_duplicate_panel_handles():
+    intake = mixed_layer_intake()
+    intake["polylines"].append(dict(intake["polylines"][0], handle="a1"))
+    with pytest.raises(kernel.PanelGroupKernelError, match="^duplicate panel handle a1$"):
+        kernel.panels_from_intake(intake, layer_contains="0")
+
+
 # --------------------------------------------------------- zone-aware grouping
 
 

@@ -250,6 +250,61 @@ def test_large_panel_import_over_bound(builtin, g1, kind):
     assert (g1, params, intake) == before
 
 
+@pytest.mark.parametrize("kind", ["polylines", "inserts"])
+def test_mixed_layer_discovery_preserves_panel_identity_and_geometry(builtin, g1, kind):
+    intake = large_panel_intake(kind, 2)
+    intake.setdefault("blocks", {})["EQMT-PANEL"] = {
+        "complete": False, "count": 1, "base": [0, 0, 0],
+        "children": [{"kind": "OTHER", "type": "MTEXT", "layer": "0"}],
+    }
+    intake.setdefault("inserts", []).extend([
+        {"handle": "88A6", "layer": "Panels", "name": "EQMT-PANEL"},
+        {"handle": "5A09", "layer": "Panels", "name": "Titleblk-Info"},
+    ])
+    intake["blocks"]["Titleblk-Info"] = copy.deepcopy(intake["blocks"]["EQMT-PANEL"])
+    original = copy.deepcopy((g1, intake))
+    after = builtin.run(g1, {"expected_rev": 1}, source_intake=intake)
+    assert after["panels"] == [
+        expected_panel(g1, "00000001", [1, .5], 0),
+        expected_panel(g1, "00000002", [4, .5], 0),
+    ]
+    assert (g1, intake) == original
+
+
+def test_unsupported_module_keeps_refusal_and_saved_graph(seeded, builtin, g1):
+    intake = large_panel_intake("inserts", 1)
+    intake["inserts"][0]["scale"] = [0, 1, 1]
+    original = copy.deepcopy((g1, intake))
+    # Explicit requests to the outline validator never use automatic exclusion.
+    with pytest.raises(kernel.PanelGroupKernelError, match="^unsupported panel block$"):
+        kernel.panel_outline_from_insert(intake["inserts"][0], intake["blocks"])
+    with pytest.raises(builtin.GraphValidationError) as caught:
+        builtin.run(g1, {"expected_rev": 1}, source_intake=intake)
+    assert caught.value.code == "INVALID_SOURCE_INTAKE"
+    assert "00000001" in caught.value.path and "module" in caught.value.path
+    assert "unsupported panel block" in caught.value.path
+    assert (g1, intake) == original
+    parent = stored(seeded, 2)
+    parent.update(intake)
+    rewrite_intake(seeded, 2, parent)
+    with refused("INVALID_SOURCE_INTAKE"):
+        run(seeded)
+    version_count(seeded, 2)
+    assert stored(seeded, 2) == parent
+
+
+def test_unresolved_insert_reports_identity_without_importing_valid_panels(builtin, g1):
+    intake = {"polylines": [copy.deepcopy(P1)], "inserts": [
+        {"handle": "88A6", "layer": "Panels", "name": "Missing"}]}
+    original = copy.deepcopy((g1, intake))
+    with pytest.raises(builtin.GraphValidationError) as caught:
+        builtin.run(g1, {"expected_rev": 1}, source_intake=intake)
+    assert caught.value.code == "INVALID_SOURCE_INTAKE"
+    assert "88A6" in caught.value.path and "Missing" in caught.value.path
+    assert "unresolved panel block" in caught.value.path
+    assert (g1, intake) == original
+
+
 @pytest.mark.parametrize("adapter,seedable", [
     ("local-graph-commit", True), (None, False),
     ("cloud-proposal", False), ("local-graph-read", False),
