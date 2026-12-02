@@ -46,6 +46,7 @@ def agent_env(tmp_path, monkeypatch):
     """Point every agent state file into tmp_path (shipped policy file stays
     the default catalog — it is read-only here)."""
     monkeypatch.delenv("LEAF_AGENT_POLICY_FILE", raising=False)
+    monkeypatch.delenv("LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS", raising=False)
     monkeypatch.setenv("LEAF_AGENT_KILL_FILE", str(tmp_path / "agent.disabled"))
     monkeypatch.setenv("LEAF_AGENT_APPROVALS_DIR", str(tmp_path / "approvals"))
     monkeypatch.setenv("LEAF_AGENT_GRANTS_FILE", str(tmp_path / "grants.json"))
@@ -1280,3 +1281,73 @@ def test_malformed_binding_denied():
     assert agent_gate._validate_args(action, extra) is not None
     bad_sha = dict(_pinned_run_args("run_read_tool"), intake_sha256="XYZ")
     assert agent_gate._validate_args(action, bad_sha) is not None
+
+
+def test_high_rate_limit_exempt_tenant_passes_eleventh_call_and_non_exempt_refused_at_ten(
+    monkeypatch,
+):
+    monkeypatch.setenv("LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS", "t-exempt")
+    monkeypatch.setenv("LEAF_AUTHOR_QUOTA_EXEMPT_TENANTS", "t-other")
+    args = {"description": "count all panels by layer"}
+
+    for index in range(11):
+        res = _gate("author_tool", args, tenant="t-exempt", turn=f"turn-{index}")
+        assert res["decision"] == "awaiting_approval", (index, res)
+
+    for index in range(10):
+        res = _gate("author_tool", args, tenant="t-other", turn=f"turn-{index}")
+        assert res["decision"] == "awaiting_approval", (index, res)
+    refused = _gate("author_tool", args, tenant="t-other", turn="turn-10")
+    assert refused["decision"] == "deny"
+    assert refused["reason"] == "rate_limit_exceeded: high (10/10)"
+
+
+def test_high_rate_limit_exemption_skips_only_high_and_keeps_other_gates(
+    tmp_path, monkeypatch,
+):
+    _custom_policy(tmp_path, monkeypatch,
+                   lambda raw: raw["rate_limits"].update({"medium_per_hour": 1}))
+    monkeypatch.setenv("LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS", "t-exempt")
+
+    assert _gate("run_read_tool", {"tool": "x"}, tenant="t-exempt")["decision"] == "allow"
+    med_denied = _gate("run_read_tool", {"tool": "x"}, tenant="t-exempt")
+    assert med_denied["decision"] == "deny"
+    assert med_denied["reason"] == "rate_limit_exceeded: medium (1/1)"
+
+    # Every other gate still applies to an exempt tenant on a high action.
+    no_cap = _gate("author_tool", {"description": "build tool"},
+                   tenant="t-exempt", caps={"run_read": True})
+    assert no_cap["decision"] == "deny"
+    assert "entitlement_required" in no_cap["reason"]
+
+    bad_args = _gate("author_tool", {}, tenant="t-exempt")
+    assert bad_args["decision"] == "deny"
+    assert bad_args["reason"].startswith("invalid_args:")
+
+    agent_gate.kill_file().write_text("paused", encoding="utf-8")
+    killed = _gate("author_tool", {"description": "build tool"}, tenant="t-exempt")
+    assert killed["decision"] == "deny"
+    assert "kill_switch" in killed["reason"]
+
+
+def test_high_rate_limit_exemption_empty_unset_and_malformed_values(monkeypatch):
+    monkeypatch.delenv("LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS", raising=False)
+    assert agent_gate.high_rate_limit_exempt_tenants() == frozenset()
+    for raw in ("", "   ", ",,,", "*", "bad tenant", "a\nb", "../escape"):
+        monkeypatch.setenv("LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS", raw)
+        assert agent_gate.high_rate_limit_exempt_tenants() == frozenset()
+
+    monkeypatch.setenv(
+        "LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS",
+        " , t-good , * , bad id , ../x , t-two , ",
+    )
+    assert agent_gate.high_rate_limit_exempt_tenants() == frozenset({"t-good", "t-two"})
+
+    # With empty/unset variable, nobody is exempt (11th high call is denied).
+    monkeypatch.setenv("LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS", "")
+    args = {"description": "count panels"}
+    for index in range(10):
+        assert _gate("author_tool", args, tenant="t-good", turn=f"t-{index}")["decision"] == "awaiting_approval"
+    denied = _gate("author_tool", args, tenant="t-good", turn="t-10")
+    assert denied["decision"] == "deny"
+    assert denied["reason"] == "rate_limit_exceeded: high (10/10)"

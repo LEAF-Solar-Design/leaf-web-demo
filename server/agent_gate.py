@@ -241,19 +241,47 @@ def _pg_approval_record(row):
     return record
 
 
-def _pg_plan_decision(tenant_id, category, limit, rate_denied_event, operation):
+_EXEMPT_TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+
+def high_rate_limit_exempt_tenants() -> frozenset[str]:
+    """Staging-only tenant allowlist exempt from the ``high`` per-hour rate cap.
+
+    Reads ``LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS`` (comma-separated tenant IDs).
+    Empty or unset exempts nobody; malformed entries are ignored safely.
+    """
+    raw = os.environ.get("LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS", "")
+    if not raw:
+        return frozenset()
+    tenants = []
+    for entry in raw.split(","):
+        token = entry.strip()
+        if token and _EXEMPT_TENANT_RE.fullmatch(token):
+            tenants.append(token)
+    return frozenset(tenants[:32])
+
+
+def _is_high_rate_limit_exempt(tenant_id: Any, category: str) -> bool:
+    return category == "high" and str(tenant_id) in high_rate_limit_exempt_tenants()
+
+
+def _pg_plan_decision(tenant_id, category, limit, rate_denied_event, operation, *,
+                      rate_exempt: bool = False):
     """Commit the rate charge, approval mutation and audit together."""
     store = _pg_store()
     db, _ = store._load_platform()
 
     def decide(conn):
-        rate = store._consume_rate_in_transaction(conn, tenant_id, category, limit)
-        if rate.accepted:
+        if rate_exempt:
             result, event = operation(conn)
         else:
-            reason = f"rate_limit_exceeded: {category} ({rate.value}/{limit})"
-            event = dict(rate_denied_event, reason=reason)
-            result = _result("deny", reason=reason, policy=event["policy"], rung=event["rung"])
+            rate = store._consume_rate_in_transaction(conn, tenant_id, category, limit)
+            if rate.accepted:
+                result, event = operation(conn)
+            else:
+                reason = f"rate_limit_exceeded: {category} ({rate.value}/{limit})"
+                event = dict(rate_denied_event, reason=reason)
+                result = _result("deny", reason=reason, policy=event["policy"], rung=event["rung"])
         store._append_audit_in_transaction(conn, event)
         return result
 
@@ -789,6 +817,9 @@ def _rate_check_and_record(tenant_id: str, category: str,
         # policy always carries all three, so this only fires on a bad edit.
         return False, {"category": category, "count": 0, "limit": 0,
                        "reason": f"rate_limit_exceeded: {category} (0/0)"}
+    if _is_high_rate_limit_exempt(tenant_id, category):
+        return True, {"category": category, "count": 0, "limit": limit,
+                      "exempt": True, "reason": f"rate_limit_exempt: {category}"}
     if _using_postgres():
         return _pg_store().consume_rate(tenant_id, category, limit)
     now = time.time()
@@ -1081,11 +1112,12 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
     postgres_store = _using_postgres()
     rate_category = act.rate_limit_category
     rate_limit = int(pol.rate_limits.get(rate_category, 0) or 0)
+    rate_exempt = _is_high_rate_limit_exempt(tenant_id, rate_category)
     if rate_limit <= 0:
         return _deny(
             f"rate_limit_exceeded: {rate_category} (0/0)",
             act=act, extra={"gate": "rate_limit"})
-    if not postgres_store:
+    if not postgres_store and not rate_exempt:
         allowed, info = _rate_check_and_record(
             tenant_id, rate_category, pol.rate_limits)
         if not allowed:
@@ -1114,13 +1146,16 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
             event["confirmation_id"] = confirmation_id
         if audit:
             if postgres_store:
-                accepted, info = _pg_store().consume_rate_and_audit(
-                    tenant_id, rate_category, rate_limit,
-                    accepted_event=event,
-                    rejected_event=_rate_rejected_event(),
-                )
-                if not accepted:
-                    return _deny_result(info["reason"])
+                if rate_exempt:
+                    _pg_store().append_audit(event)
+                else:
+                    accepted, info = _pg_store().consume_rate_and_audit(
+                        tenant_id, rate_category, rate_limit,
+                        accepted_event=event,
+                        rejected_event=_rate_rejected_event(),
+                    )
+                    if not accepted:
+                        return _deny_result(info["reason"])
             else:
                 _audit_append(event)
         return _result("allow", reason=policy_outcome, policy=act.policy, rung=act.rung,
@@ -1131,13 +1166,16 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
             "approval_requested", confirmation_id=record["confirmation_id"])
         if audit:
             if postgres_store:
-                accepted, info = _pg_store().consume_rate_and_audit(
-                    tenant_id, rate_category, rate_limit,
-                    accepted_event=event,
-                    rejected_event=_rate_rejected_event(),
-                )
-                if not accepted:
-                    return _deny_result(info["reason"])
+                if rate_exempt:
+                    _pg_store().append_audit(event)
+                else:
+                    accepted, info = _pg_store().consume_rate_and_audit(
+                        tenant_id, rate_category, rate_limit,
+                        accepted_event=event,
+                        rejected_event=_rate_rejected_event(),
+                    )
+                    if not accepted:
+                        return _deny_result(info["reason"])
             else:
                 _audit_append(event)
         return _result("awaiting_approval", reason=f"action requires {act.policy} approval",
@@ -1164,7 +1202,16 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
                 return _awaiting(record, audit=False), event
 
             return _pg_plan_decision(tenant_id, rate_category, rate_limit,
-                                     _rate_rejected_event(), insert)
+                                     _rate_rejected_event(), insert,
+                                     rate_exempt=rate_exempt)
+        if rate_exempt:
+            def insert_pending(conn):
+                _pg_store()._insert_pending_in_transaction(conn, record)
+                return _awaiting(record, audit=False), event
+
+            return _pg_plan_decision(tenant_id, rate_category, rate_limit,
+                                     _rate_rejected_event(), insert_pending,
+                                     rate_exempt=True)
         accepted, stored, info = _pg_store().create_pending_with_rate(
             record, category=rate_category, limit=rate_limit,
             accepted_event=event,
@@ -1224,7 +1271,8 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
 
         if postgres_store:
             return _pg_plan_decision(tenant_id, rate_category, rate_limit,
-                                     _rate_rejected_event(), redeem)
+                                     _rate_rejected_event(), redeem,
+                                     rate_exempt=rate_exempt)
         with _state_lock, _snapshot_lock(approvals_dir() / "plan-redemption"):
             decision, event = redeem()
             _audit_append(event)
@@ -1274,6 +1322,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
                 rate_limit=rate_limit,
                 rate_rejected_event=_rate_rejected_event(),
                 outcome_events=outcome_events,
+                **({"skip_rate": True} if rate_exempt else {}),
             )
             if redeemed:
                 return _allow(
@@ -1391,6 +1440,9 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
     if postgres_store:
         reason = f"unknown_policy: {act.policy}"
         event = _decision_event("denied", reason=reason, gate="policy")
+        if rate_exempt:
+            _pg_store().append_audit(event)
+            return _deny_result(reason)
         accepted, info = _pg_store().consume_rate_and_audit(
             tenant_id, rate_category, rate_limit,
             accepted_event=event, rejected_event=_rate_rejected_event())
