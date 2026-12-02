@@ -1,6 +1,7 @@
 """Dependency-free contract tests plus an optional PostgreSQL integration proof."""
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import time
@@ -57,15 +58,86 @@ def test_pool_starts_empty_checks_connections_and_retires_idle_connections(
     )
     monkeypatch.setattr(db, "_pool", None)
     monkeypatch.setattr(db, "ConnectionPool", CapturingPool)
+    monkeypatch.delenv("LEAF_DB_POOL_MAX_SIZE", raising=False)
 
     pool = db.get_pool()
 
     assert isinstance(pool, CapturingPool)
     assert captured["min_size"] == 0
-    assert captured["max_size"] == 5
+    assert captured["max_size"] == 15
     assert captured["check"] is CapturingPool.check_connection
     assert captured["max_idle"] == 600
     assert captured["max_idle"] < 900
+
+
+def test_pool_max_size_unset_uses_default_without_warning(caplog):
+    with caplog.at_level(logging.WARNING):
+        assert db.pool_max_size_from_env({}) == 15
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("value", ["", " \t\n "])
+def test_pool_max_size_blank_uses_default_without_warning(value, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert db.pool_max_size_from_env({"LEAF_DB_POOL_MAX_SIZE": value}) == 15
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("value, expected", [("1", 1), ("20", 20), (" 30 ", 30), ("50", 50)])
+def test_pool_max_size_valid_values(value, expected, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert db.pool_max_size_from_env({"LEAF_DB_POOL_MAX_SIZE": value}) == expected
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("value", ["0", "51", "-3", "abc", "7.5", "1e1"])
+def test_pool_max_size_invalid_values_warn_once_without_value(value, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert db.pool_max_size_from_env({"LEAF_DB_POOL_MAX_SIZE": value}) == 15
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.WARNING
+    message = caplog.records[0].getMessage()
+    assert "LEAF_DB_POOL_MAX_SIZE" in message
+    assert "1 to 50" in message
+    assert "default 15" in message
+    if value in {"abc", "7.5", "1e1", "51", "-3"}:
+        assert value not in caplog.text
+
+
+def test_pool_max_size_warning_does_not_leak_other_environment_values(caplog):
+    with caplog.at_level(logging.WARNING):
+        assert db.pool_max_size_from_env({
+            "LEAF_DB_POOL_MAX_SIZE": "abc",
+            "DATABASE_URL": "postgresql://u:s3cretpw@h/db",
+        }) == 15
+    assert len(caplog.records) == 1
+    assert "s3cretpw" not in caplog.text
+
+
+@pytest.mark.parametrize("value, expected", [("22", 22), ("0", 15)])
+def test_get_pool_uses_configured_max_size(monkeypatch, value, expected):
+    captured = {}
+
+    class CapturingPool:
+        @staticmethod
+        def check_connection(conn):
+            return conn
+
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setenv("LEAF_DB_POOL_MAX_SIZE", value)
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql://user:password@db.example.test/platform",
+    )
+    monkeypatch.setattr(db, "_pool", None)
+    monkeypatch.setattr(db, "ConnectionPool", CapturingPool)
+
+    db.get_pool()
+
+    assert captured["max_size"] == expected
+    assert captured["min_size"] == 0
+    assert captured["max_idle"] == 600
 
 
 def test_reset_pool_closes_and_clears_the_shared_pool(monkeypatch):
