@@ -323,6 +323,9 @@ def policy_view() -> Dict[str, Any]:
     import dwg_convert  # lazy: same reason
     return {
         "enabled": enabled(),
+        "guest_enabled": enabled(),
+        # Account uploads require this deployment switch plus the per-tier upload entitlement checked by the route.
+        "account_enabled": write_loop.upload_import_mutations_enabled(),
         "retention_hours": retention_hours(),
         "max_bytes": max_upload_bytes(),
         "accepted": list(ACCEPTED_EXTENSIONS),

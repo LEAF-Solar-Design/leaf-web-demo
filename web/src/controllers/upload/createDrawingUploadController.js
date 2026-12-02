@@ -3,6 +3,14 @@ import { humanizeError } from '../../errorHumanize.js'
 const DEFAULT_POLICY = { enabled: false, accepted: ['.dwg', '.dxf'], max_bytes: 25 * 1024 * 1024 }
 const POLICY_RETRY_MS = [2000, 5000]
 
+function effectivePolicy(raw, signedIn) {
+  const guest_enabled = (raw.guest_enabled ?? raw.enabled) === true
+  const account_enabled = raw.account_enabled === true
+  const enabled = guest_enabled || (account_enabled && signedIn === true)
+  const sign_in_required = !enabled && account_enabled && signedIn !== true
+  return { ...raw, guest_enabled, account_enabled, enabled, sign_in_required }
+}
+
 function message(error) {
   const raw = String(error?.message || error || 'Drawing upload failed.')
   return humanizeError(/did not respond within \d+ ms\./i.test(raw) ? 'The connection timed out.' : error)
@@ -35,6 +43,10 @@ export function createDrawingUploadController({ services, onReady, pollMs = 500,
     listeners.forEach((listener) => listener())
   }
 
+  const isSignedIn = () => {
+    try { return services.signedIn?.() === true } catch { return false }
+  }
+
   const loadPolicy = async () => {
     if (disposed) return null
     clearTimeout(policyTimer)
@@ -52,7 +64,7 @@ export function createDrawingUploadController({ services, onReady, pollMs = 500,
         // Seed the DWG engine toggle from the server default once; a choice
         // the user already made survives policy refreshes.
         const engine = state.engine || merged.dwg_engine_default || null
-        publish({ policy: merged, policyLoading: false, engine })
+        publish({ policy: effectivePolicy(merged, isSignedIn()), policyLoading: false, engine })
       }
       return policy
     } catch (error) {
@@ -63,7 +75,7 @@ export function createDrawingUploadController({ services, onReady, pollMs = 500,
             if (run === policySequence && !disposed) void readPolicy(run, retry + 1)
           }, POLICY_RETRY_MS[retry])
         } else {
-          publish({ policy: DEFAULT_POLICY, policyLoading: false, error })
+          publish({ policy: effectivePolicy(DEFAULT_POLICY, isSignedIn()), policyLoading: false, error })
         }
       }
       return null
@@ -72,9 +84,9 @@ export function createDrawingUploadController({ services, onReady, pollMs = 500,
 
   const upload = async (file) => {
     if (!file || state.busy) return null
-    const policy = state.policy || DEFAULT_POLICY
+    const policy = effectivePolicy(state.policy || DEFAULT_POLICY, isSignedIn())
     const ext = `.${String(file.name || '').split('.').pop().toLowerCase()}`
-    if (!policy.enabled) { publish({ error: 'Drawing uploads are not available on this deployment.' }); return null }
+    if (!policy.enabled) { publish({ error: policy.sign_in_required ? 'Sign in to upload drawings.' : 'Drawing uploads are not available on this deployment.' }); return null }
     if (!(policy.accepted || []).map((item) => item.toLowerCase()).includes(ext)) {
       publish({ error: `Choose ${policy.accepted.join(' or ')}.` }); return null
     }
@@ -130,6 +142,9 @@ export function createDrawingUploadController({ services, onReady, pollMs = 500,
     start() { disposed = false },
     dispose() { disposed = true; sequence += 1; policySequence += 1; clearTimeout(policyTimer); policyTimer = null; readyListeners.clear() },
     loadPolicy,
+    refreshAccess() {
+      if (state.policy && !disposed) publish({ policy: effectivePolicy(state.policy, isSignedIn()) })
+    },
     upload,
     setEngine(engine) {
       if (engine === 'local' || engine === 'aps') publish({ engine })
