@@ -262,7 +262,7 @@ def get_owner_write_org_id(
 ) -> uuid.UUID:
     """Require a workspace owner for live add-on writes; preserve the dev seam."""
     actor = get_write_actor(
-        x_org_id=x_org_id, x_actor_binding_id=None, authorization=authorization,
+        x_org_id=x_org_id, x_actor_binding_id=None, **{"authorization": authorization},
         x_demo_session=x_demo_session, request=request,
     )
     if auth_live():
