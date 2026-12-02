@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import * as auth from '../../auth.js'
-import { getDrawingUploadStatus, getGuestUploadPolicy, getUploadedDrawingIntake, uploadDrawing } from '../../api.js'
+import { getDrawingUploadStatus, getGuestUploadPolicy, getUploadedDrawingIntake, subscribeUnauthorized, uploadDrawing } from '../../api.js'
 import createDrawingUploadController from './createDrawingUploadController.js'
 
 const services = {
@@ -29,6 +29,11 @@ export default function useDrawingUploadController({ onReady } = {}) {
   useEffect(() => {
     let unsubscribe = () => {}
     try { unsubscribe = auth.subscribeTokenStored(() => controller.refreshAccess()) || unsubscribe } catch {}
+    return unsubscribe
+  }, [controller])
+  useEffect(() => {
+    let unsubscribe = () => {}
+    try { unsubscribe = subscribeUnauthorized(() => controller.refreshAccess()) || unsubscribe } catch {}
     return unsubscribe
   }, [controller])
   const actions = useMemo(

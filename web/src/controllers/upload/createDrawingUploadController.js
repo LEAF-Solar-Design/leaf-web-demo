@@ -86,7 +86,7 @@ export function createDrawingUploadController({ services, onReady, pollMs = 500,
     if (!file || state.busy) return null
     const policy = effectivePolicy(state.policy || DEFAULT_POLICY, isSignedIn())
     const ext = `.${String(file.name || '').split('.').pop().toLowerCase()}`
-    if (!policy.enabled) { publish({ error: policy.sign_in_required ? 'Sign in to upload drawings.' : 'Drawing uploads are not available on this deployment.' }); return null }
+    if (!policy.enabled) { publish({ policy, error: policy.sign_in_required ? 'Sign in to upload drawings.' : 'Drawing uploads are not available on this deployment.' }); return null }
     if (!(policy.accepted || []).map((item) => item.toLowerCase()).includes(ext)) {
       publish({ error: `Choose ${policy.accepted.join(' or ')}.` }); return null
     }
