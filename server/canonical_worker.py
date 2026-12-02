@@ -70,6 +70,7 @@ GRAPH_WORKER_MANIFEST = (
     "solar_sizing_power.py",
     "solar_solve_results.py",
     "solar_tools/__init__.py",
+    "string_sizer_egress.py",
     "tenant_id_validator.py",
     "tool_validate.py",
     "write_loop.py",

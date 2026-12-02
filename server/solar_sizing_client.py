@@ -22,6 +22,8 @@ from typing import Annotated, Literal, Optional
 import requests
 from pydantic import Field, field_validator, model_validator
 
+import string_sizer_egress
+
 from leaf_cloud_client import StrictModel, canonical_bytes
 from leaf_cloud_grants import CloudError, resolve_grant
 from solar_design_graph import GraphValidationError, _bounded_json, require_revision, validate_graph
@@ -203,7 +205,7 @@ def validate_params(params):
 def post_string_length(request, grant, *, preserve_uncertainty=False):
     try:
         deadline = time.monotonic() + 50
-        with requests.post(
+        with string_sizer_egress.string_sizer_egress(SIZING_URL), requests.post(
             SIZING_URL, data=wire_bytes(request),
             headers={"Authorization": "Bearer " + grant.access_token,
                      "Content-Type": "application/json"},

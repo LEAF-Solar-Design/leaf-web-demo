@@ -779,7 +779,7 @@ def test_graph_worker_descriptor(monkeypatch, tmp_path):
         "solar_project_context.py", "solar_project_graph.py", "solar_project_jobs.py",
         "solar_project_sizing.py", "solar_project_solve.py", "solar_project_tools.py", "solar_proposal_candidate.py", "solar_settings_invalidation.py",
         "solar_sizing_client.py", "solar_sizing_power.py", "solar_solve_results.py",
-        "solar_tools/__init__.py", "tenant_id_validator.py", "tool_validate.py", "write_loop.py",
+        "solar_tools/__init__.py", "string_sizer_egress.py", "tenant_id_validator.py", "tool_validate.py", "write_loop.py",
     )
     assert canonical_worker.GRAPH_WORKER_MANIFEST == manifest
     assert canonical_worker.SUPPORTED_TOOLS == solar_project_graph.SUPPORTED_TOOLS
