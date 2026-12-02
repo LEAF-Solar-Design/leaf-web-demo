@@ -35,6 +35,7 @@ export const SEED_SETTINGS = Object.freeze({
 });
 
 export const DRAWING_UNITS = Object.freeze(['m', 'mm', 'cm', 'km', 'in', 'ft', 'yd']);
+export const INSTALLATION_DESIGNS = Object.freeze(['Roof', 'Ground']);
 export const IDENTITY_WCS_TO_UCS = Object.freeze([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
 export const SOLAR_SETTINGS_REASONS = Object.freeze({
@@ -82,6 +83,7 @@ const PYTHON_STRIP = new RegExp(`^${PYTHON_WHITESPACE}+|${PYTHON_WHITESPACE}+$`,
 // server's decision (DESIGN_PRESET_L2_EQUIPMENT_PRESENT, DUPLICATE_EQUIPMENT_NUMBER); the form shows that
 // answer through its run message.
 export const L2_COLLECTORS_NOTE = 'Turning L2 collectors off is refused while the design has a combiner box, a central inverter or an inverter linked to an L2 collector.';
+export const INSTALLATION_DESIGN_NOTE = 'Changing installation design is refused once the drawing has panel groups.';
 
 export function pyStrip(text) {
   return text.replace(PYTHON_STRIP, '');
@@ -104,7 +106,7 @@ function validValue(kind, value) {
   return kind === 'boolean' && typeof value === 'boolean';
 }
 
-const EMPTY_PROJECT = Object.freeze({ name: '', zip_code: '', latitude: null, longitude: null });
+const EMPTY_PROJECT = Object.freeze({ name: '', zip_code: '', latitude: null, longitude: null, installation_design: 'Roof' });
 const PROJECT_KEYS = Object.keys(EMPTY_PROJECT);
 const validCoordinate = (value, limit) => value === null
   || (typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= limit);
@@ -113,7 +115,15 @@ function validProject(project) {
   return plainObject(project) && validString(project.name) && validString(project.zip_code)
     && [...project.zip_code].length <= 10
     && validCoordinate(project.latitude, 90) && validCoordinate(project.longitude, 180)
-    && (project.latitude === null) === (project.longitude === null);
+    && (project.latitude === null) === (project.longitude === null)
+    && (!owns(project, 'installation_design') || INSTALLATION_DESIGNS.includes(project.installation_design));
+}
+
+function projectSnapshot(project) {
+  return Object.fromEntries(PROJECT_KEYS.map((key) => [
+    key,
+    key === 'installation_design' && !owns(project, key) ? 'Roof' : project[key],
+  ]));
 }
 
 function projectChanges(saved, drafts) {
@@ -147,6 +157,14 @@ function projectChanges(saved, drafts) {
     }
     if ((values.latitude === null) !== (values.longitude === null)) return fail('invalid_project_coordinates');
     if (values.latitude !== saved.latitude || values.longitude !== saved.longitude) Object.assign(changes, values);
+  }
+  if (owns(drafts, 'installation_design')) {
+    const design = drafts.installation_design;
+    if (typeof design !== 'string' || !INSTALLATION_DESIGNS.includes(design)) {
+      return fail('invalid_project_request');
+    }
+    const current = owns(saved, 'installation_design') ? saved.installation_design : 'Roof';
+    if (design !== current) changes.installation_design = design;
   }
   return { ok: true, changes };
 }
@@ -194,7 +212,7 @@ export function deriveFormState({ context, intakeView, versionsView }) {
       return refuse('graph_unreadable');
     }
     const settings = Object.fromEntries(SETTINGS_FIELDS.map(({ key }) => [key, graph.settings[key]]));
-    const project = Object.fromEntries(PROJECT_KEYS.map((key) => [key, graph.project[key]]));
+    const project = projectSnapshot(graph.project);
     return { mode: 'edit', ...identity, rev: graph.rev, settings, project };
   }
   if (typeof row.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(row.sha256)) return refuse('version_digest_unavailable');
@@ -277,7 +295,7 @@ export function deriveProjectSettingsState({ binding, contextView }) {
   }
   return { mode: 'edit', ...identity, rev: graph.rev,
     settings: Object.fromEntries(SETTINGS_FIELDS.map(({ key }) => [key, graph.settings[key]])),
-    project: Object.fromEntries(PROJECT_KEYS.map((key) => [key, graph.project[key]])) };
+    project: projectSnapshot(graph.project) };
 }
 
 export function buildProjectSettingsRequest({ binding, state, drafts = {}, units = {}, projectDrafts = {},

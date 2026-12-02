@@ -1,8 +1,8 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { readProjectSolarWorkerRefusal, projectSolarWorkerRefusal } from './solarProjectCompletion.js';
 import {
-  SETTINGS_FIELDS, DRAWING_UNITS, SOLAR_SETTINGS_REASONS, L2_COLLECTORS_NOTE,
-  parseField, deriveFormState, buildSettingsParams, pyStrip,
+  SETTINGS_FIELDS, DRAWING_UNITS, INSTALLATION_DESIGNS, SOLAR_SETTINGS_REASONS, L2_COLLECTORS_NOTE,
+  INSTALLATION_DESIGN_NOTE, parseField, deriveFormState, buildSettingsParams, pyStrip,
   PROJECT_SETTINGS_REASONS, deriveProjectSettingsState, buildProjectSettingsRequest,
 } from './solarSettingsModel.js';
 import { createSolarDrawingBinding, sameSolarDrawingBinding, solarDrawingBindingKey } from './solarDrawingBinding.js';
@@ -36,6 +36,7 @@ function exactSettingsPreview(outcome, digest) {
 function ProjectSettingsForContext(props) {
   const { solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey, onProjectSubmit, busy, onClose } = props;
   const panelsInSequenceHelpId = useId();
+  const installationDesignHelpId = useId();
   let binding = null;
   let bindingKey = null;
   try { binding = createSolarDrawingBinding(solarBinding); bindingKey = solarDrawingBindingKey(binding); } catch { /* local refusal */ }
@@ -382,6 +383,20 @@ function ProjectSettingsForContext(props) {
             </label>
           ))}
           <button type="button" onClick={() => change(setProjectDrafts, (previous) => ({ ...previous, latitude: '', longitude: '' }))}>Clear coordinates</button>
+          <label className="param">
+            <span>Installation design</span>
+            <select
+              value={projectDrafts.installation_design ?? state.project.installation_design ?? 'Roof'}
+              aria-describedby={installationDesignHelpId}
+              onChange={(event) => {
+                const value = event.target.value;
+                change(setProjectDrafts, (previous) => ({ ...previous, installation_design: value }));
+              }}
+            >
+              {INSTALLATION_DESIGNS.map((design) => <option key={design} value={design}>{design}</option>)}
+            </select>
+          </label>
+          <p id={installationDesignHelpId}>{INSTALLATION_DESIGN_NOTE}</p>
           {!effectiveZip && <p>ZIP code is blank. You can save setup. Cloud string sizing needs a saved ZIP code.</p>}
           {zipChanged && coordinatesUnchanged && <p>Changing the ZIP code clears saved coordinates unless you enter both coordinates again.</p>}
           {hasChanges && <p>{settingsSizingNotice}</p>}
@@ -485,6 +500,7 @@ export default function SolarSettingsForm(props) {
 
 function SettingsForContext({ context, readIntake, readVersions, checkoutHeld, busy, onSubmit, onClose, runMessage }) {
   const panelsInSequenceHelpId = useId();
+  const installationDesignHelpId = useId();
   const [views, setViews] = useState(null);
   const [drafts, setDrafts] = useState({});
   const [projectDrafts, setProjectDrafts] = useState({});
@@ -567,6 +583,20 @@ function SettingsForContext({ context, readIntake, readVersions, checkoutHeld, b
             </label>
           ))}
           <button type="button" onClick={() => setProjectDrafts((previous) => ({ ...previous, latitude: '', longitude: '' }))}>Clear coordinates</button>
+          <label className="param">
+            <span>Installation design</span>
+            <select
+              value={projectDrafts.installation_design ?? state.project.installation_design ?? 'Roof'}
+              aria-describedby={installationDesignHelpId}
+              onChange={(event) => {
+                const value = event.target.value;
+                setProjectDrafts((previous) => ({ ...previous, installation_design: value }));
+              }}
+            >
+              {INSTALLATION_DESIGNS.map((design) => <option key={design} value={design}>{design}</option>)}
+            </select>
+          </label>
+          <p id={installationDesignHelpId}>{INSTALLATION_DESIGN_NOTE}</p>
           {!effectiveZip && <p>ZIP code is blank. You can save setup. Cloud string sizing needs a saved ZIP code.</p>}
           {zipChanged && coordinatesUnchanged && <p>Changing the ZIP code clears saved coordinates unless you enter both coordinates again.</p>}
           {hasChanges && <p>{settingsSizingNotice}</p>}
