@@ -3,6 +3,9 @@ import { createSolarDrawingBinding, sameSolarDrawingBinding, solarDrawingBinding
 import { PROJECT_SOLAR_GRAPH_TOOLS, projectSolarGraphReason, parseProjectSolarInsertionPoint,
   deriveProjectSolarGraphFormState, buildProjectSolarGraphRequest, exactProjectSolarGraphPreview,
   projectSolarGraphFeedback, proposePanelGroups, validatePanelGroups, validatePanelGroupDiscovery } from './solarProjectGraphFormModel.js'
+import { deriveProjectSizingState, buildProjectSizingRequest, exactProjectSizingConductorPreview } from './solarSizingModel.js'
+
+const SIZING_DIGEST = new RegExp('^sha256:[0-9a-f]{64}$')
 
 function labelFor(tool) {
   switch (tool) {
@@ -17,12 +20,13 @@ function labelFor(tool) {
 
 export default function ProjectSolarGraphForm({ tool, solarBinding, authorityKey, projectClient,
   catalogDigest, newProjectIntentKey, onProjectSubmit, isCurrent, busy = false,
-  projectOutcome = null, submissionSignal, onClose }) {
+  projectOutcome = null, submissionSignal, onClose,
+  sizingCatalogDigest = null, onConfirmSizing = null, onOpenSizing = null }) {
   const name = tool?.name
   const aisleLayerHelp = useId()
   const latest = useRef(null)
   latest.current = { name, solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey,
-    onProjectSubmit, isCurrent, busy, submissionSignal }
+    onProjectSubmit, isCurrent, busy, submissionSignal, sizingCatalogDigest, onConfirmSizing, onOpenSizing }
   let binding = null
   let bindingKey = null
   try { binding = createSolarDrawingBinding(solarBinding); bindingKey = solarDrawingBindingKey(binding) }
@@ -245,7 +249,7 @@ export default function ProjectSolarGraphForm({ tool, solarBinding, authorityKey
       const jobId = raw.jobId
       if (jobId !== accepted.jobId
           || !sameSolarDrawingBinding(meta.binding, binding) || meta.authorityKey !== authorityKey
-          || meta.tool !== name || typeof meta.isCurrent !== 'function' || meta.signal?.aborted) return
+          || meta.tool !== (accepted.tool ?? name) || typeof meta.isCurrent !== 'function' || meta.signal?.aborted) return
       if (meta.isCurrent() !== true || accepted.isCurrent() !== true) return
       // Every other completion field is read once into plain data; an unreadable field is an unknown outcome.
       const completion = { jobId }
@@ -256,6 +260,20 @@ export default function ProjectSolarGraphForm({ tool, solarBinding, authorityKey
       const feedback = projectSolarGraphFeedback({ tool: name,
         completion: readable ? completion : { jobId, state: 'outcome_unknown' } })
       scope.armed = null
+      if (accepted.tool === 'solar-size-strings') {
+        if (feedback.state === 'succeeded') {
+          scope.blocked = false
+          scope.accepted = null
+          scope.keptContext = null
+          scope.candidate = null
+          setCurrent({ reason: null, feedback, receipt: { meta, accepted } })
+          setRefresh((value) => value + 1)
+          return
+        }
+        if (['refused', 'failed'].includes(feedback.state)) {
+          scope.blocked = false
+        }
+      }
       // The receipt keeps the meta object, so every render asks its current predicate.
       setCurrent({ reason: feedback.state === 'stale' ? 'scope_stale' : null, feedback,
         receipt: { meta, accepted } })
@@ -349,6 +367,91 @@ export default function ProjectSolarGraphForm({ tool, solarBinding, authorityKey
     }
   }
 
+  async function confirmSizingInPlace() {
+    const props = latest.current
+    if (!available || props.busy || scope.lock || scope.blocked || !scopeCurrent()
+        || typeof props.onConfirmSizing !== 'function'
+        || typeof props.sizingCatalogDigest !== 'string'
+        || !SIZING_DIGEST.test(props.sizingCatalogDigest)) return
+    const lock = {}
+    scope.lock = lock
+    repaint((value) => value + 1)
+    const pending = operation()
+    let handedOff = false
+    let submittedScopeCurrent = null
+    try {
+      const outcome = await projectClient.readContext({ signal: pending.signal })
+      if (!pending.current() || latest.current.busy) return
+      const sizingState = outcome?.ok === true
+        ? deriveProjectSizingState({ binding, contextView: outcome.data })
+        : { mode: 'refused', reason: 'context_unreadable' }
+      if (sizingState.mode !== 'edit') {
+        setCurrent({ reason: sizingState.reason }, pending.generation)
+        return
+      }
+      const built = buildProjectSizingRequest({
+        binding, state: sizingState, mode: 'manual-global',
+        catalogDigest: latest.current.sizingCatalogDigest,
+        idempotencyKey: latest.current.newProjectIntentKey(),
+      })
+      if (!built.ok) {
+        setCurrent({ reason: 'request_invalid', feedback: projectSolarGraphFeedback({
+          tool: name, submission: { ok: false, status: 409, reason: 'SIZING_CONFIRMATION_REQUIRED' } }) }, pending.generation)
+        return
+      }
+      const intent = projectClient.prepareRun(built.request)
+      const preview = await projectClient.catalog({ intents: [intent], signal: pending.signal })
+      if (!pending.current() || latest.current.busy) return
+      const checked = exactProjectSizingConductorPreview(preview, 'solar-size-strings', latest.current.sizingCatalogDigest)
+      if (!checked.accepted) {
+        const refusalCode = checked.admission?.error?.reason_code ?? preview?.reason ?? 'SIZING_CONFIRMATION_REQUIRED'
+        setCurrent({ reason: 'preview_refused', feedback: projectSolarGraphFeedback({
+          tool: name, submission: { ok: false, status: checked.admission?.status_code ?? 409, reason: refusalCode } }) }, pending.generation)
+        return
+      }
+      if (typeof latest.current.onConfirmSizing !== 'function') return
+      const guard = latest.current.isCurrent
+      const clientGuard = projectClient.captureCatalogScope()
+      submittedScopeCurrent = () => {
+        try {
+          const snapshot = projectClient.getSnapshot()
+          return guard() === true && clientGuard() === true && sameSolarDrawingBinding(snapshot?.binding, binding)
+            && snapshot?.authorityKey === authorityKey
+        } catch { return false }
+      }
+      handedOff = true
+      scope.blocked = true
+      scope.armed = null
+      const submission = await latest.current.onConfirmSizing(intent,
+        { binding, authorityKey, signal: latest.current.submissionSignal, isCurrent: submittedScopeCurrent })
+      if (!scopeCurrent() || !submittedScopeCurrent()) return
+      const feedback = projectSolarGraphFeedback({ tool: name, submission })
+      if (feedback.state === 'submitted') {
+        scope.accepted = { jobId: feedback.jobId, tool: 'solar-size-strings', isCurrent: submittedScopeCurrent }
+      }
+      if (feedback.state === 'refused') {
+        scope.blocked = false
+        if (feedback.reasonCode === 'sip_r4_worker_unavailable') scope.workerRefusalHold = true
+      }
+      setCurrent({ reason: null, feedback })
+    } catch {
+      if (scopeCurrent()) {
+        if (handedOff) {
+          if (typeof submittedScopeCurrent !== 'function' || !submittedScopeCurrent()) return
+          scope.blocked = true
+          scope.armed = null
+          setCurrent({ reason: null, feedback: projectSolarGraphFeedback({ tool: name, submission: null }) })
+        } else {
+          setCurrent({ reason: 'context_unreadable' })
+        }
+      }
+    } finally {
+      pending.finish()
+      if (scope.lock === lock) scope.lock = null
+      if (scope.alive && owner.current === scope) repaint((value) => value + 1)
+    }
+  }
+
   const currentView = currentScope && view?.scope === scope && view.generation === scope.generation ? view : null
   let receiptLive = true
   if (currentView?.receipt) {
@@ -363,6 +466,17 @@ export default function ProjectSolarGraphForm({ tool, solarBinding, authorityKey
       : !available ? 'submit_unavailable' : !currentScope ? 'scope_stale'
         : !receiptLive ? 'scope_stale'
           : currentView?.reason ?? (!armed && !scope.blocked ? 'preview_required' : null)
+  const needsSizingConfirmation = name === 'solar-panel-groups' && receiptLive
+    && currentView?.feedback?.reasonCode?.toLowerCase() === 'sizing_confirmation_required'
+  const rawSavedLength = panelGraph?.settings?.panels_in_sequence
+  const savedStringLength = Number.isInteger(rawSavedLength) && rawSavedLength >= 1 && rawSavedLength <= 4096
+    ? rawSavedLength : null
+  const canConfirmSizingInPlace = Boolean(
+    needsSizingConfirmation && savedStringLength && available && currentScope
+    && !busy && !scope.lock && !scope.blocked
+    && typeof sizingCatalogDigest === 'string' && SIZING_DIGEST.test(sizingCatalogDigest)
+    && typeof onConfirmSizing === 'function'
+  )
   function close() {
     invalidate()
     scope.alive = false
@@ -477,11 +591,22 @@ export default function ProjectSolarGraphForm({ tool, solarBinding, authorityKey
           setDraft({ scope, text })
         }} />
     </label>}
-    {reason && <p role="status">{projectSolarGraphReason(reason, name)}</p>}
+    {reason && !(needsSizingConfirmation && reason === 'preview_refused')
+      && <p role="status">{projectSolarGraphReason(reason, name)}</p>}
     {receiptLive && currentView?.feedback && <p role="status" data-testid="project-solar-graph-feedback">
       {currentView.feedback.text}
       {currentView.feedback.reasonCode && <span> ({currentView.feedback.reasonCode})</span>}
     </p>}
+    {needsSizingConfirmation && <div data-testid="panel-groups-sizing-recovery">
+      {canConfirmSizingInPlace ? <>
+        <p>Confirm the saved global string length ({savedStringLength} panels) to continue creating panel groups.</p>
+        <button type="button" onClick={confirmSizingInPlace}>Confirm string sizing</button>
+        {typeof onOpenSizing === 'function' && <button type="button" onClick={() => onOpenSizing()}>Open string sizing</button>}
+      </> : typeof onOpenSizing === 'function' ? <>
+        <p>Open string sizing to confirm the string length before creating panel groups.</p>
+        <button type="button" disabled={busy || Boolean(scope.lock) || scope.blocked} onClick={() => onOpenSizing()}>Open string sizing</button>
+      </> : <p>Confirm string sizing in the String sizing step before creating panel groups.</p>}
+    </div>}
     <button type="button" disabled={Boolean(reason) || !armed || scope.blocked} onClick={submit}>Review &amp; run</button>
     <button type="button" disabled={!available || busy || Boolean(scope.lock) || scope.blocked} onClick={() => {
       if (latest.current.busy || scope.lock || scope.blocked || !scopeCurrent()) return

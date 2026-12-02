@@ -611,6 +611,7 @@
     "server-solar-solaredge-parse-deadline",
     "server-solar-solaredge-pdf",
     "server-solar-solaredge-report",
+    "server-solar-solve-failure-metric",
     "server-solar-string-tags",
     "server-solar-terrain",
     "server-solar-terrain-route",
@@ -821,7 +822,7 @@
   ],
   "enabled": true,
   "generated_from": {
-    "catalog_sha256": "9f4af3a492d078c148dbbba76da990e94297844eca9f95f876c11a85ba75b538",
+    "catalog_sha256": "e2b55d4d21d939e67b8676726ebbb0b7321a82fa86ddb281580601757af3be60",
     "input_sha256s": {
       "fail30": "1d12f16a43d821eed38c6c411a1639d2e0af5241db8ae50e372bfa2c02443d4a",
       "proposal": "b7ee7af28e7da38b36ec81821a9ad977d7100b40a2047318603ac8c6b7929f87",

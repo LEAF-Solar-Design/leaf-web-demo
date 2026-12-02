@@ -1289,20 +1289,25 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
     def _ms() -> int:
         return int((time.perf_counter() - t0) * 1000)
 
+    def _bad_params(message: str, reason_code: str) -> Dict[str, Any]:
+        env = err_envelope(ErrorCode.BAD_PARAMS, message, retryable=False,
+                           tool=name, version=version, timing_ms=_ms())
+        if isinstance(env.get("error"), dict):
+            env["error"]["reason_code"] = reason_code
+        return env
+
     # 1) PRE-VALIDATE params — fail => body NEVER runs (§8.4 step 1)
     perrs = validate_params(tool, params)
     if perrs:
-        return err_envelope(ErrorCode.BAD_PARAMS, "params schema: " + "; ".join(perrs),
-                            retryable=False, tool=name, version=version, timing_ms=_ms())
+        return _bad_params("params schema: " + "; ".join(perrs), "TOOL_PARAMS_SCHEMA_INVALID")
 
     # Instant artifacts with no batch fallback must never resolve onto a
     # same-named compatibility body in this batch executor.
     instant = tool.get("execution_class") == "instant"
     if instant and (tool.get("batch_fallback") is not True or test_source is not None):
-        return err_envelope(
-            ErrorCode.BAD_PARAMS,
+        return _bad_params(
             "tool requires the instant executor (batch_fallback=false); batch execution is unavailable",
-            retryable=False, tool=name, version=version, timing_ms=_ms())
+            "TOOL_INSTANT_EXECUTOR_REQUIRED")
 
     artifact = None
     test_filename = None
@@ -1316,26 +1321,22 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
                 raise ValueError("instant fallback differs from published platform definition")
             artifact = ARTIFACT_REGISTRY.resolve(definition, catalog_commit=deps.base_catalog_pin(seed)["catalog_commit"])
         except (ValueError, OSError):
-            return err_envelope(ErrorCode.BAD_PARAMS, "unverified instant fallback artifact",
-                                retryable=False, tool=name, version=version, timing_ms=_ms())
+            return _bad_params("unverified instant fallback artifact", "TOOL_INSTANT_FALLBACK_UNVERIFIED")
         local = None
     elif test_source is not None:
         if aps_live:
-            return err_envelope(
-                ErrorCode.BAD_PARAMS,
+            return _bad_params(
                 "staged test source is forbidden for APS_LIVE=1",
-                retryable=False, tool=name, version=version, timing_ms=_ms())
+                "TOOL_STAGED_TEST_APS_FORBIDDEN")
         test_filename = _test_source_filename(tool)
         if test_filename is None:
-            return err_envelope(
-                ErrorCode.BAD_PARAMS,
+            return _bad_params(
                 "staged test source requires a safe repo-relative Python entry",
-                retryable=False, tool=name, version=version, timing_ms=_ms())
+                "TOOL_STAGED_TEST_ENTRY_INVALID")
         if len(test_source.encode("utf-8")) > _SANDBOX_LIMITS["source_bytes"]:
-            return err_envelope(
-                ErrorCode.BAD_PARAMS,
+            return _bad_params(
                 "staged test source exceeds fixed sandbox limit",
-                retryable=False, tool=name, version=version, timing_ms=_ms())
+                "TOOL_STAGED_TEST_SOURCE_TOO_LARGE")
         local = None
     else:
         local = resolve_local_file(tool, tenant_id)
@@ -1367,10 +1368,7 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
                 else "this run uses the local executor only")
         message = (f"no local implementation resolvable for tool {name!r} "
                    f"(engine_op={tool.get('engine_op')!r}): {declared}; {path}")
-        return err_envelope(
-            ErrorCode.BAD_PARAMS,
-            message,
-            retryable=False, tool=name, version=version, timing_ms=_ms())
+        return _bad_params(message, "TOOL_LOCAL_IMPL_MISSING")
     # F2 / lane 2B: when a sandbox tier is ENABLED (LEAF_SANDBOX=e2b -> subprocess tier;
     # LEAF_SANDBOX=e2b-microvm -> real E2B micro-VM tier), the tenant tool BODY runs OUT of
     # this credential-holding process — no `_load_module`/`exec_module` of tenant code in
@@ -1460,8 +1458,9 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
         except Exception as exc:  # noqa: BLE001
             # Only a platform-owned reader may declare a user-facing validation error.
             if trusted_read_builtin and isinstance(exc, getattr(mod, "InputValidationError", ())):
-                envelope = err_envelope(ErrorCode.BAD_PARAMS, str(exc), retryable=False,
-                                        tool=name, version=version, timing_ms=_ms())
+                reason = getattr(exc, "reason_code", None)
+                reason_code = reason.strip() if isinstance(reason, str) and reason.strip() else "TOOL_EXECUTION_BAD_PARAMS"
+                envelope = _bad_params(str(exc), reason_code)
                 action = getattr(exc, "next_action", None)
                 if isinstance(action, str) and action.strip():
                     envelope["error"]["next_action"] = action

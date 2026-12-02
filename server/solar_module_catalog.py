@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import leaf_cloud_grants as cloud
 import solar_sizing_client
+import string_sizer_egress
 
 CATALOG_URL = solar_sizing_client.SIZER_BASE_URL + "/string-length/modules"
 MAX_RESPONSE_BYTES = 262144
@@ -87,7 +88,7 @@ def _fetch(q, limit, grant, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise requests.Timeout()
-    with requests.get(CATALOG_URL, params={"q": q, "limit": limit},
+    with string_sizer_egress.string_sizer_egress(CATALOG_URL), requests.get(CATALOG_URL, params={"q": q, "limit": limit},
                       headers={"Authorization": "Bearer " + grant.access_token},
                       timeout=(min(5, remaining), min(10, remaining)),
                       allow_redirects=False, stream=True) as response:

@@ -1,4 +1,5 @@
 import { createRunSubmissionRequest, projectSolarIntentExtras, projectSolarRequestExtras } from '../runIntent.js'
+import { consumeProjectCheckoutAuthReclaim } from '../checkoutIdentity.js'
 import { createSolarDrawingBinding, sameSolarDrawingBinding, sameSolarCheckoutBinding } from './solarDrawingBinding.js'
 import { engineeringTotalsPath, createEngineeringTotalsRecord, parseEngineeringTotalsRecord } from './projectReconciliation.js'
 
@@ -193,9 +194,11 @@ function publicData(value) {
 }
 
 export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.fetch(...args),
-  apiBase = '', authHeaders = () => ({}), onUnauthorized, timeoutMs = 30000 } = {}) {
+  apiBase = '', authHeaders = () => ({}), onUnauthorized, timeoutMs = 30000,
+  consumeAuthReclaim = consumeProjectCheckoutAuthReclaim } = {}) {
   assert(typeof fetchImpl === 'function' && typeof authHeaders === 'function' && typeof apiBase === 'string' &&
-    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0)
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 &&
+    typeof consumeAuthReclaim === 'function')
   let binding = null
   let authorityKey = null
   let bindingGeneration = 0
@@ -363,7 +366,7 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
       typeof idempotencyKey === 'string' && idempotencyKey.trim().length > 0 && utf8(idempotencyKey) <= 256 && !CONTAINS_CAPABILITY.test(idempotencyKey))
     return Object.freeze({ binding, authorityKey, tool, params: parameters(params, binding), catalogDigest, idempotencyKey, ...extras })
   }
-  async function mutate(kind, options, scope) {
+  async function mutate(kind, options, scope, { silentRefusal = false } = {}) {
     if (!binding || disposed) return local('SIP_R7_BINDING_INVALID')
     if (mutation) return local('SIP_R7_CHECKOUT_BUSY')
     if (!plain(options)) return local('SIP_R7_REQUEST_INVALID')
@@ -399,7 +402,7 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
       if (outcome.ok) {
         rotate(kind === 'take' ? outcome.data.checkout_capability : null, outcome.data.checkout)
         outcome.data = publicData(outcome.data)
-      } else error = outcome.reason
+      } else if (!silentRefusal) error = outcome.reason
     }
     if (mutation === lock) { mutation = null; pending = false; publish() }
     return current(scope) ? outcome : local('SIP_R7_SCOPE_STALE')
@@ -582,8 +585,21 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
       const { signal } = options
       const outcome = await request(checkoutPath(scope.binding), { scope, signal, validate: validCheckout })
       if (outcome.ok && current(scope)) {
+        // Ignore a status read that began before a newer checkout mutation completed.
+        if (scope.revision !== leaseRevision) return local('SIP_R7_SCOPE_STALE')
         error = null
         const lease = outcome.data.checkout
+        const shouldReclaim = Boolean(consumeAuthReclaim())
+        if (shouldReclaim && !capability && !mutation && lease !== null && Date.parse(lease.expires) > Date.now()) {
+          checkout = lease
+          const reclaimed = await mutate('take',
+            { takeover: true, ...(signal !== undefined ? { signal } : {}) },
+            scope, { silentRefusal: true })
+          if (!current(scope)) return local('SIP_R7_SCOPE_STALE')
+          if (reclaimed.ok) return reclaimed
+          publish()
+          return outcome
+        }
         if (capability && (!lease || lease.fence !== checkout?.fence || Date.parse(lease.expires) <= Date.now())) rotate(null, lease)
         else { checkout = lease; publish() }
       }
@@ -826,7 +842,7 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
         typeof alignmentTolerance === 'number' && Number.isFinite(alignmentTolerance) &&
         alignmentTolerance >= 0.000001 && alignmentTolerance <= 1000000 &&
         ['unknown', 'recorded'].includes(selectionOrder))
-      assert(matchingPolicy === undefined || ['atomic-v1', 'whole-matrix-v1'].includes(matchingPolicy))
+      assert(matchingPolicy === undefined || ['atomic-v1', 'whole-matrix-v1', 'ranked-review-v1'].includes(matchingPolicy))
       if (associations !== undefined) {
         assert(plain(associations) && Object.keys(associations).length <= 10_000 &&
           Object.entries(associations).every(([ref, grid]) => ref.length > 0 && ref.length <= 100 &&

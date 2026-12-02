@@ -574,6 +574,7 @@ it('R13C-14 freezes local and status sentences', () => {
     group_gap_measurement_invalid: 'Choose outline separation or panel center distance for the gap measurement.',
     group_geometry_invalid: 'Panel positions could not be read. Re-import the panels before grouping by gap.',
     group_discovery_invalid: 'Use a Roof or Ground project and enter an outline offset and alignment tolerance greater than 0 and at most 1000000.',
+    sizing_confirmation_required: 'Confirm the saved string length before creating panel groups.',
     tool_unsupported: 'This tool has no project form in this view.',
     submit_unavailable: 'Project Solar submission is unavailable in this view.',
     run_in_progress: 'A Solar run is in progress. Wait for it to finish.',
@@ -605,7 +606,8 @@ it('R13C-14 freezes local and status sentences', () => {
     expect(sentence.length).toBeGreaterThanOrEqual(12)
     if (['panel_groups_setup_required', 'no_panel_groups', 'too_many_groups', 'group_too_large', 'ambiguous_panel_handle',
       'panel_groups_stale', 'group_name_invalid', 'group_name_collision', 'group_numbers_invalid',
-      'group_gap_invalid', 'group_gap_measurement_invalid', 'group_geometry_invalid', 'group_discovery_invalid'].includes(code)) {
+      'group_gap_invalid', 'group_gap_measurement_invalid', 'group_geometry_invalid', 'group_discovery_invalid',
+      'sizing_confirmation_required'].includes(code)) {
       expect(projectSolarGraphReason(code, 'solar-panel-groups')).toBe(sentence)
       expect(projectSolarGraphReason(code, 'solar-feeders')).toBe(expected.request_refused)
       expect(projectSolarGraphReason(code, 'solar-panels-from-drawing')).toBe(expected.request_refused)

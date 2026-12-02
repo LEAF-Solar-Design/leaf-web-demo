@@ -1566,3 +1566,46 @@ def test_saved_job_comparison_rechecks_canonical_membership(lane, read_job_store
     response = lane.client.get(path, params=params)
     assert response.status_code == 403, response.text
     assert "jobs" not in response.json()
+
+
+def test_project_read_failure_logs_reason_code_without_leaking_inputs(lane, read_job_store, caplog):
+    import logging
+
+    bad_tool = {
+        **deps.find_tool(BATCH_LAYER_TOOL, str(lane.memory.tenant)),
+        "params": {"type": "object", "properties": {"layer": {"type": "string"}}, "required": ["layer"]},
+    }
+    with caplog.at_level(logging.WARNING, logger="platform_link"):
+        failed = _real_read_job(
+            lane, key="bad-params-log", tool=bad_tool,
+            params={"layer": 123, "secret_note": "SECRET_USER_INPUT_42"},
+        )
+    assert failed["status"] == "failed"
+    assert failed["error"]["error_code"] == "BAD_PARAMS"
+    assert failed["error"]["reason_code"] == "TOOL_PARAMS_SCHEMA_INVALID"
+    bad_logs = [r.getMessage() for r in caplog.records if "project_read_failed" in r.getMessage()]
+    assert len(bad_logs) == 1
+    assert str(failed["job_id"]) in bad_logs[0]
+    assert BATCH_LAYER_TOOL in bad_logs[0]
+    assert "error_code=BAD_PARAMS" in bad_logs[0]
+    assert "reason_code=TOOL_PARAMS_SCHEMA_INVALID" in bad_logs[0]
+    assert "SECRET_USER_INPUT_42" not in bad_logs[0]
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="platform_link"):
+        crashed = _real_read_job(
+            lane, key="callback-crash-log",
+            params={"secret_note": "SENSITIVE_PARAM_77"},
+            callback=lambda: (_ for _ in ()).throw(RuntimeError("SENSITIVE_TOKEN_LEAK_99")),
+        )
+    assert crashed["status"] == "failed"
+    assert crashed["error"]["error_code"] == "INTERNAL"
+    assert crashed["error"]["reason_code"] == "PROJECT_READ_CALLBACK_EXCEPTION"
+    crash_logs = [r.getMessage() for r in caplog.records if "project_read_failed" in r.getMessage()]
+    assert len(crash_logs) == 1
+    assert str(crashed["job_id"]) in crash_logs[0]
+    assert BATCH_LAYER_TOOL in crash_logs[0]
+    assert "error_code=INTERNAL" in crash_logs[0]
+    assert "reason_code=PROJECT_READ_CALLBACK_EXCEPTION" in crash_logs[0]
+    assert "SENSITIVE_TOKEN_LEAK_99" not in crash_logs[0]
+    assert "SENSITIVE_PARAM_77" not in crash_logs[0]

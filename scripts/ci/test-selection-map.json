@@ -706,6 +706,7 @@
     "server-template-write",
     "server-tenant-mcp-fake-oauth",
     "server-tenant-mcp-egress",
+    "server-solar-solve-failure-metric",
     "server-tool-publication-policy",
     "server-tool-record-fields",
     "server-tool-envelopes",

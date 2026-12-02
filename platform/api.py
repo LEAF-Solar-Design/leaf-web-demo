@@ -401,7 +401,7 @@ def get_org_addons(org_id: uuid.UUID, caller_org: uuid.UUID = Depends(get_org_id
 
 @router.put("/orgs/{org_id}/addons/{addon}")
 def put_org_addon(org_id: uuid.UUID, addon: str, body: SetAddonModeBody,
-                  caller_org: uuid.UUID = Depends(get_write_org_id),
+                  caller_org: uuid.UUID = Depends(platform_deps.get_owner_write_org_id),
                   _auth: Any = Depends(require_auth_when_live)):
     if org_id != caller_org or store.get_org(org_id) is None:
         raise HTTPException(status_code=404, detail="org not found")

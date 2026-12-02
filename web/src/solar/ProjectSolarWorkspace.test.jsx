@@ -2084,3 +2084,19 @@ it('does not describe denied read permission as lost write access', () => {
   expect(screen.queryByText(/You do not have write access for this Solar step/)).toBeNull()
   expect(h.submit).not.toHaveBeenCalled()
 })
+
+it('authorizes in-place solar-size-strings confirmation from solar-panel-groups and exposes Open string sizing', async () => {
+  const groups = Row('solar-panel-groups'), sizing = Row('solar-size-strings')
+  const h = fixture(groups.name, { rows: [groups, sizing] })
+  h.mount({ openTool: groups })
+  const editor = last(h.graphs)
+  expect(editor.sizingCatalogDigest).toBe(D)
+  expect(typeof editor.onConfirmSizing).toBe('function')
+  expect(typeof editor.onOpenSizing).toBe('function')
+  const sizingIntent = { ...h.intent(), tool: sizing.name, catalogDigest: D }
+  expect(await editor.onConfirmSizing(sizingIntent, optionsFor(h))).toBe(h.outcome)
+  expect(h.submit).toHaveBeenCalledTimes(1)
+  expect(h.submit.mock.calls[0][0].tool).toBe('solar-size-strings')
+  editor.onOpenSizing()
+  expect(h.props.onOpenTool).toHaveBeenCalledWith(sizing)
+})

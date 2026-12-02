@@ -302,3 +302,56 @@ def test_contract_string_limits_are_enforced(store):
             next_state=ChangeState.STAGING, expected_version=change.version,
             idempotency_key="i" * 201,
         )
+
+
+def test_stage_model_roundtrips_without_schema_migration(store):
+    first = store.transition(
+        tenant_id="tenant-a", change_set_id=create(store, key="m-1").change_set_id,
+        next_state=ChangeState.STAGING, expected_version=0, idempotency_key="m-1-staging",
+    )
+    staged_first = store.record_staged(
+        tenant_id="tenant-a", change_set_id=first.change_set_id,
+        expected_version=first.version, idempotency_key="m-1-staged",
+        staged_commit=STAGED, catalog_digest=DIGEST,
+        platform_release=first.desired_platform_release, workspace_contract_digest=WORKSPACE,
+        author_model="claude-sonnet-4-6",
+    )
+    assert store.get_stage_model(
+        tenant_id="tenant-a", change_set_id=staged_first.change_set_id,
+        staged_commit=STAGED,
+    ) == "claude-sonnet-4-6"
+    assert store.get_stage_model(
+        tenant_id="tenant-a", change_set_id=staged_first.change_set_id,
+        staged_commit="0" * 40,
+    ) is None
+
+    # Callback-first order: record_staged runs before harness HTTP telemetry returns.
+    second = store.transition(
+        tenant_id="tenant-a", change_set_id=create(store, key="m-2").change_set_id,
+        next_state=ChangeState.STAGING, expected_version=0, idempotency_key="m-2-staging",
+    )
+    staged_second = store.record_staged(
+        tenant_id="tenant-a", change_set_id=second.change_set_id,
+        expected_version=second.version, idempotency_key="m-2-staged",
+        staged_commit=STAGED, catalog_digest=DIGEST,
+        platform_release=second.desired_platform_release, workspace_contract_digest=WORKSPACE,
+    )
+    assert store.get_stage_model(
+        tenant_id="tenant-a", change_set_id=staged_second.change_set_id,
+        staged_commit=STAGED,
+    ) is None
+    # Malformed values are ignored safely without writing.
+    store.record_stage_model(staged_second, "bad model\n", staged_commit=STAGED)
+    assert store.get_stage_model(
+        tenant_id="tenant-a", change_set_id=staged_second.change_set_id,
+        staged_commit=STAGED,
+    ) is None
+    store.record_stage_model(
+        staged_second, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", staged_commit=STAGED,
+    )
+    # Write-once: subsequent calls cannot overwrite the recorded model_id.
+    store.record_stage_model(staged_second, "other-model", staged_commit=STAGED)
+    assert store.get_stage_model(
+        tenant_id="tenant-a", change_set_id=staged_second.change_set_id,
+        staged_commit=STAGED,
+    ) == "us.anthropic.claude-sonnet-4-5-20250929-v1:0"

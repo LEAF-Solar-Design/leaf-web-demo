@@ -823,3 +823,152 @@ def test_x02_worker_records_async_rejection_as_definitive(monkeypatch, x02_reque
     assert caught.value.classification == "CLOUD_REQUEST_REJECTED"
     assert refusals == ["CLOUD_REQUEST_REJECTED"]
     assert exchange["state"] == "refused"
+
+
+class _SyncRetryReply(AsyncReply):
+    def __init__(self, status=503, body=b"", headers=None):
+        super().__init__(status, body, headers)
+        self.closed = False
+
+    def __exit__(self, *args):
+        self.closed = True
+        return False
+
+
+class _SyncRetryTransport:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = []
+
+    def post(self, url, **kwargs):
+        assert url == cloud.SOLVER_URL
+        self.calls.append(kwargs)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+def test_sync_retry_alb_503_then_success(monkeypatch, x02_request):
+    busy = _SyncRetryReply(headers={"Server": "awselb/2.0"})
+    transport = _SyncRetryTransport([busy, _SyncRetryReply(200, b"solver body")])
+    sleeps = []
+
+    def sleep(seconds):
+        assert busy.closed
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(cloud.time, "sleep", sleep)
+    assert cloud.post_stringer(x02_request, CloudGrant("tenant", "token"),
+                               _transport=transport) == b"solver body"
+    assert len(transport.calls) == 2
+    assert sleeps == [1.0]
+    assert transport.calls[0]["data"] == transport.calls[1]["data"]
+    assert isinstance(transport.calls[0]["data"], bytes)
+    assert transport.calls[0]["timeout"] == (5, 45)
+    assert all(call["headers"] == {"Authorization": "Bearer token",
+        "Content-Type": "application/json"} for call in transport.calls)
+    assert all(call["allow_redirects"] is False and call["stream"] is True
+               for call in transport.calls)
+
+
+@pytest.mark.parametrize("preserve_uncertainty", [False, True])
+def test_sync_retry_alb_503_exhaustion(monkeypatch, x02_request, preserve_uncertainty):
+    replies = [_SyncRetryReply(headers={"Server": "awselb/2.0"}) for _ in range(3)]
+    transport = _SyncRetryTransport(replies)
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    with pytest.raises(CloudError) as caught:
+        cloud.post_stringer(x02_request, CloudGrant("tenant", "token"),
+                            preserve_uncertainty=preserve_uncertainty, _transport=transport)
+    assert (caught.value.classification, caught.value.status) == ("cloud_upstream_failure", 502)
+    assert len(transport.calls) == 3
+    assert sleeps == [1.0, 2.0]
+    assert all(reply.closed for reply in replies)
+
+
+@pytest.mark.parametrize("status,headers,classification,error_status", [
+    (400, {}, "CLOUD_REQUEST_REJECTED", 400),
+    (502, {"Server": "awselb/2.0"}, "cloud_upstream_failure", 502),
+    (504, {"Server": "awselb/2.0"}, "cloud_upstream_failure", 502),
+    (503, {}, "cloud_upstream_failure", 502),
+    (503, {"Server": "solver"}, "cloud_upstream_failure", 502),
+])
+def test_sync_retry_does_not_retry_other_statuses(monkeypatch, x02_request, status,
+                                                headers, classification, error_status):
+    transport = _SyncRetryTransport([_SyncRetryReply(status, headers=headers)])
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    with pytest.raises(CloudError) as caught:
+        cloud.post_stringer(x02_request, CloudGrant("tenant", "token"), _transport=transport)
+    assert (caught.value.classification, caught.value.status) == (classification, error_status)
+    assert len(transport.calls) == 1
+    assert sleeps == []
+
+
+def test_sync_retry_connect_timeout_then_success(monkeypatch, x02_request):
+    transport = _SyncRetryTransport([requests.ConnectTimeout(), _SyncRetryReply(200, b"ok")])
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    assert cloud.post_stringer(x02_request, CloudGrant("tenant", "token"),
+                               _transport=transport) == b"ok"
+    assert len(transport.calls) == 2
+    assert sleeps == [1.0]
+
+
+def test_sync_retry_connection_refused_exhaustion(monkeypatch, x02_request):
+    transport = _SyncRetryTransport([
+        requests.ConnectionError(ConnectionRefusedError()) for _ in range(3)])
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    with pytest.raises(CloudError) as caught:
+        cloud.post_stringer(x02_request, CloudGrant("tenant", "token"),
+                            preserve_uncertainty=True, _transport=transport)
+    assert (caught.value.classification, caught.value.status) == ("cloud_upstream_failure", 502)
+    assert len(transport.calls) == 3
+    assert sleeps == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("failure", [
+    requests.ReadTimeout(), requests.Timeout(),
+    requests.ConnectionError(ConnectionResetError()),
+])
+@pytest.mark.parametrize("preserve_uncertainty,classification", [
+    (True, "solve_outcome_unknown"), (False, "cloud_upstream_failure"),
+])
+def test_sync_retry_does_not_retry_uncertain_transport(monkeypatch, x02_request, failure,
+                                                      preserve_uncertainty, classification):
+    transport = _SyncRetryTransport([failure])
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    with pytest.raises(CloudError) as caught:
+        cloud.post_stringer(x02_request, CloudGrant("tenant", "token"),
+                            preserve_uncertainty=preserve_uncertainty, _transport=transport)
+    assert (caught.value.classification, caught.value.status) == (classification, 502)
+    assert len(transport.calls) == 1
+    assert sleeps == []
+
+
+def test_sync_retry_stops_after_postwrite_failure(monkeypatch, x02_request):
+    transport = _SyncRetryTransport([requests.ConnectTimeout(), requests.ReadTimeout()])
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    with pytest.raises(CloudError) as caught:
+        cloud.post_stringer(x02_request, CloudGrant("tenant", "token"),
+                            preserve_uncertainty=True, _transport=transport)
+    assert (caught.value.classification, caught.value.status) == ("solve_outcome_unknown", 502)
+    assert len(transport.calls) == 2
+    assert sleeps == [1.0]
+
+
+def test_sync_retry_requires_time_for_next_attempt(monkeypatch, x02_request):
+    transport = _SyncRetryTransport([_SyncRetryReply(headers={"Server": "awselb/2.0"})])
+    ticks = iter([0.0, 0.0, 47.0])
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    with pytest.raises(CloudError) as caught:
+        cloud.post_stringer(x02_request, CloudGrant("tenant", "token"), _transport=transport)
+    assert (caught.value.classification, caught.value.status) == ("cloud_upstream_failure", 502)
+    assert len(transport.calls) == 1
+    assert sleeps == []

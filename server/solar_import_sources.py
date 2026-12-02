@@ -43,7 +43,7 @@ def _artifact_refusal(code):
     }.get(code, "IMPORT_SOURCE_INVALID")
 
 
-def inspect_solaredge_pdf(data) -> int:
+def _inspect_solaredge_pdf_inprocess(data) -> int:
     if type(data) is not bytes or not data:
         raise ImportSourceError("IMPORT_PDF_EMPTY")
     if len(data) > MAX_IMPORT_PDF_BYTES:
@@ -72,6 +72,25 @@ def inspect_solaredge_pdf(data) -> int:
     if pages > MAX_IMPORT_PAGES:
         raise ImportSourceError("IMPORT_PDF_TOO_MANY_PAGES")
     return pages
+
+
+def inspect_solaredge_pdf(data) -> int:
+    if type(data) is not bytes or not data:
+        raise ImportSourceError("IMPORT_PDF_EMPTY")
+    if len(data) > MAX_IMPORT_PDF_BYTES:
+        raise ImportSourceError("IMPORT_PDF_TOO_LARGE")
+    if not data[:1024].lstrip().startswith(b"%PDF-"):
+        raise ImportSourceError("IMPORT_NOT_A_PDF")
+    import solar_solaredge_report
+
+    try:
+        return solar_solaredge_report.inspect_import_source(data)
+    except solar_solaredge_report.SolarEdgeReportError as exc:
+        if exc.code == "REPORT_PARSE_TIMEOUT":
+            raise ImportSourceError("IMPORT_PDF_INSPECTION_TIMEOUT") from None
+        if exc.code == "REPORT_PDF_UNSUPPORTED":
+            raise ImportSourceError("IMPORT_PDF_MALFORMED") from None
+        raise ImportSourceError(exc.code) from None
 
 
 def _slot_key(tenant_id, drawing_id, n):

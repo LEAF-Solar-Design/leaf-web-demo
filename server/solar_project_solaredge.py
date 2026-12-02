@@ -521,7 +521,12 @@ def _validated_record(context, meta, report, *, review=False):
     matched, seen, frame_rows = set(), set(), []
     for match in matches:
         _check(type(match) is dict)
-        unresolved = review and set(match) == tracking._MATCH_KEYS | {"status"}
+        ranked = "candidate_overlap_permille" in match
+        unresolved_keys = tracking._MATCH_KEYS | {"status"}
+        if ranked:
+            unresolved_keys |= {"candidate_overlap_permille"}
+        unresolved = review and set(match) == unresolved_keys
+        _check(not ranked or (unresolved and req.get("matching_policy") == reports.RANKED_REVIEW_POLICY))
         _check(set(match) == tracking._MATCH_KEYS or unresolved)
         ref, candidates = match["frame_ref"], match["candidates"]
         _check(tracking._text(ref, 100) and ref in frame_ids and ref not in seen)
@@ -536,6 +541,13 @@ def _validated_record(context, meta, report, *, review=False):
                 and type(match["candidate_count"]) is int and match["candidate_count"] == len(candidates))
             _check((match["status"] == "unmatched" and not candidates)
                 or (match["status"] == "ambiguous" and bool(candidates)))
+            if ranked:
+                overlap = match["candidate_overlap_permille"]
+                _check(match["status"] == "ambiguous" and type(overlap) is list
+                    and len(overlap) == len(candidates) <= reports.si._REVIEW_MAX_CANDIDATES
+                    and all(tracking._int(score, reports.si._REVIEW_MIN_OVERLAP, 1000) for score in overlap)
+                    and list(zip(overlap, candidates)) == sorted(zip(overlap, candidates),
+                        key=lambda pair: (-pair[0], pair[1])))
             continue
         _check(tracking._int(match["pdf_grid"], 0, tracking.MAX_INDEX)
             and tracking._int(match["pdf_matrix"], 0, tracking.MAX_INDEX)
@@ -602,10 +614,10 @@ def _accepted_record(context, meta, report, matched_only=False):
             # Bind diagnostics only after the report's source and references validate.
             _record(context, meta, report, review=True)
             row = unresolved[0]
-            unmatched = row["status"] == "unmatched"
+            unmatched = row["status"] == "unmatched" or "candidate_overlap_permille" in row
             raise SolarEdgeGridRefusal(
                 "SOLAREDGE_GRID_UNMATCHED" if unmatched else "SOLAREDGE_GRID_AMBIGUOUS",
-                row["frame_ref"], row["candidates"],
+                row["frame_ref"], [] if unmatched else row["candidates"],
                 "redraw_frame" if unmatched else "pick_candidate")
         return _record(context, meta, report)
     record = _record(context, meta, report, review=True)

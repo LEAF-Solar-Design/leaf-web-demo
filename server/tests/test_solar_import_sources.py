@@ -202,7 +202,7 @@ def test_import_sources_encryption_property_guard(monkeypatch):
         encryption = ("encrypted", {})
     monkeypatch.setattr(pdfminer.pdfdocument, "PDFDocument", lambda parser: EncryptedDocument())
     with pytest.raises(sources.ImportSourceError) as exc:
-        sources.inspect_solaredge_pdf(pdf(1))
+        sources._inspect_solaredge_pdf_inprocess(pdf(1))
     assert exc.value.code == "IMPORT_PDF_ENCRYPTED"
 
 
@@ -601,3 +601,58 @@ def test_import_sources_route_entitlement(backend, client, monkeypatch, unavaila
         assert response.json()["entitlement_required"] is True
         assert response.json()["required"] == "upload"
     assert written(backend) == set()
+
+
+def test_import_sources_inspection_timeout_reaps_child_and_restores_slot(monkeypatch):
+    import sys
+    import solar_solaredge_report as reports
+
+    spawn = reports.subprocess.Popen
+    children = []
+
+    def record_child(*args, **kwargs):
+        child = spawn(*args, **kwargs)
+        children.append(child)
+        return child
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, "SOURCE_INSPECTION_DEADLINE_S", 0.2)
+        patch.setattr(reports, "_worker_argv",
+                      lambda: [sys.executable, "-c", "import time; time.sleep(30)"])
+        patch.setattr(reports.subprocess, "Popen", record_child)
+        with pytest.raises(sources.ImportSourceError) as exc:
+            sources.inspect_solaredge_pdf(pdf(1))
+    assert exc.value.code == "IMPORT_PDF_INSPECTION_TIMEOUT"
+    assert len(children) == 1 and children[0].returncode is not None
+    assert sources.inspect_solaredge_pdf(pdf(1)) == 1
+
+
+def test_import_sources_route_inspection_timeout_and_busy(backend, client, monkeypatch):
+    import sys
+    import solar_solaredge_report as reports
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, "SOURCE_INSPECTION_DEADLINE_S", 0.2)
+        patch.setattr(reports, "_worker_argv",
+                      lambda: [sys.executable, "-c", "import time; time.sleep(30)"])
+        response = post(client, pdf(1))
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"]["error_code"] == "BAD_PARAMS"
+    assert body["error"]["reason_code"] == "IMPORT_PDF_INSPECTION_TIMEOUT"
+    assert body["error"]["retryable"] is False
+    assert written(backend) == set()
+
+    for _ in range(reports.MAX_CONCURRENT_PARSES):
+        assert reports._PARSE_SLOTS.acquire(blocking=False)
+    try:
+        busy = post(client, pdf(1))
+        assert busy.status_code == 503
+        busy_body = busy.json()
+        assert busy_body["error"]["error_code"] == "INTERNAL"
+        assert busy_body["error"]["reason_code"] == "REPORT_BUSY"
+        assert busy_body["error"]["retryable"] is True
+        assert written(backend) == set()
+    finally:
+        for _ in range(reports.MAX_CONCURRENT_PARSES):
+            reports._PARSE_SLOTS.release()

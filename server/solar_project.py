@@ -1,8 +1,9 @@
 """Pure project edits, readiness and invalidation for the Solar graph.
 
-Two writers change graph["project"]: solar-settings (apply_project_changes: name, zip code and
-coordinates) and a design preset commit (set_installation_design, through solar_preset_sync.sync).
-Both run the one project invalidation rule (invalidate_project_dependents) on a material change.
+Two writers change graph["project"]: solar-settings (apply_project_changes: name, zip code,
+coordinates and installation_design when the drawing has no frames) and a design preset commit
+(set_installation_design, through solar_preset_sync.sync). Both run the one project invalidation
+rule (invalidate_project_dependents) on a material change.
 """
 import copy
 import math
@@ -31,8 +32,8 @@ def _coordinates_valid(latitude, longitude):
 
 
 def normalize_project_changes(patch):
-    if (type(patch) is not dict or not 1 <= len(patch) <= 4
-            or set(patch) - {"name", "zip_code", "latitude", "longitude"}):
+    if (type(patch) is not dict or not 1 <= len(patch) <= 5
+            or set(patch) - {"name", "zip_code", "latitude", "longitude", "installation_design"}):
         raise GraphValidationError("INVALID_PROJECT_REQUEST")
     result = dict(patch)
     for key, limit in (("name", 4096), ("zip_code", 10)):
@@ -52,6 +53,10 @@ def normalize_project_changes(patch):
     if (("latitude" in result) != ("longitude" in result)
             or not _coordinates_valid(result.get("latitude"), result.get("longitude"))):
         raise GraphValidationError("INVALID_PROJECT_COORDINATES")
+    if "installation_design" in result:
+        design = result["installation_design"]
+        if type(design) is not str or design not in INSTALLATION_DESIGNS:
+            raise GraphValidationError("INVALID_PROJECT_REQUEST")
     return result
 
 
@@ -76,6 +81,9 @@ def project_validity(project):
 def apply_project_changes(graph, patch):
     changes = normalize_project_changes(patch)
     project = graph["project"]
+    design = changes.get("installation_design")
+    if design is not None and design != project["installation_design"] and graph["frames"]:
+        raise GraphValidationError("INSTALLATION_DESIGN_MISMATCH")
     before = canonical_bytes(project)
     if ("zip_code" in changes and changes["zip_code"] != project.get("zip_code")
             and "latitude" not in changes):

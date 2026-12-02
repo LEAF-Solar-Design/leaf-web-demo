@@ -65,7 +65,7 @@ export default function DrawingUploadControl({ policy, policyLoading, busy, phas
       </button>
       {busy && <button type="button" className="tc-bar-chip" onClick={onCancel}>Cancel</button>}
       <span className="drawing-upload-note">
-        {policyLoading ? 'Checking upload policy' : policy?.enabled === false ? 'Uploads unavailable' : maxMb ? `${maxMb} MB max` : ''}
+        {policyLoading ? 'Checking upload policy' : policy?.sign_in_required === true ? 'Sign in to upload' : policy?.enabled === false ? 'Uploads unavailable' : maxMb ? `${maxMb} MB max` : ''}
       </span>
       {shownError && <span className="drawing-upload-error" role="alert" title={shownError.title}>{shownError.text}</span>}
       {phase === 'ready' && <span className="drawing-upload-ready" role="status">Drawing ready</span>}

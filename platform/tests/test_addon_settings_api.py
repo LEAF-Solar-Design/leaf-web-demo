@@ -225,7 +225,7 @@ def test_runner_put(route):
     assert state["writes"] == [(addon, "byo", ref, SUBJECT)]
     assert state["settings"][addon] == setting
     assert state["connections"] == connections
-    state["role"] = "editor"
+    state["role"] = "owner"
     response = put(client, {"mode": "off"}, addon=addon)
     assert response.status_code == 200
     assert response.json() == {"mode": "off", "byo_ref": None}
@@ -281,9 +281,18 @@ def test_put_reuses_mutating_role_refusal(route, role):
     assert state["writes"] == state["connections"] == []
 
 
-def test_put_editor_is_allowed(route):
+def test_put_editor_is_refused(route):
     client, state = route
     state["role"] = "editor"
+    response = put(client, {"mode": "off"})
+    assert response.status_code == 403
+    assert response.json()["detail"] == "only a workspace owner may change add-ons"
+    assert state["writes"] == state["connections"] == []
+
+
+def test_put_owner_is_allowed(route):
+    client, state = route
+    state["role"] = "owner"
     assert put(client, {"mode": "off"}).status_code == 200
 
 

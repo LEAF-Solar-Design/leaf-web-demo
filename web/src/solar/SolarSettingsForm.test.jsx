@@ -5,7 +5,10 @@ import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import SolarSettingsForm from './SolarSettingsForm.jsx';
-import { L2_COLLECTORS_NOTE, SOLAR_SETTINGS_REASONS, PROJECT_SETTINGS_REASONS, deriveProjectSettingsState } from './solarSettingsModel.js';
+import {
+  INSTALLATION_DESIGNS, INSTALLATION_DESIGN_NOTE, L2_COLLECTORS_NOTE,
+  SOLAR_SETTINGS_REASONS, PROJECT_SETTINGS_REASONS, deriveProjectSettingsState,
+} from './solarSettingsModel.js';
 import { solarSettingsRunFeedback } from './solarSettingsWire.js';
 import { createSolarProjectClient } from './solarProjectClient.js';
 import workerUnavailable from './__fixtures__/workerUnavailable.json';
@@ -652,6 +655,37 @@ describe('Canonical Solar settings form through the merged project client', () =
       cleanup();
     }
   });
+  it('refreshes a checkout-refused Start Solar design preview automatically after Take over without reopening', async () => {
+    const h = projectHarness({
+      intake: IG.intake,
+      previewResponses: [
+        projectResponse(previewData([previewRow({}, {
+          admission: { status_code: 409, error: { reason_code: 'SIP_R1_CHECKOUT_REQUIRED' } },
+          input_ready: false, runnable: false, refusal_reasons: ['SIP_R1_CHECKOUT_REQUIRED'],
+        })])),
+        projectResponse(previewData()),
+      ],
+    });
+    await editProject(h, 'Panels in sequence', '3');
+    changeInput('Drawing units', 'ft');
+    await waitFor(() => expect(screen.getByTestId('solar-settings-run').textContent)
+      .toContain('SIP_R1_CHECKOUT_REQUIRED'));
+    const startButton = screen.getByRole('button', { name: 'Start Solar design' });
+    expect(startButton.disabled).toBe(true);
+    expect(h.client.catalog).toHaveBeenCalledTimes(1);
+    const intent = h.client.catalog.mock.calls[0][0].intents[0];
+
+    await act(async () => { await h.real.acquireCheckout({ takeover: true }); });
+    await readyProject('Start Solar design');
+    expect(screen.getByRole('button', { name: 'Start Solar design' }).disabled).toBe(false);
+    expect(screen.queryByTestId('solar-settings-run')).toBeNull();
+    expect(h.client.catalog).toHaveBeenCalledTimes(2);
+    expect(h.client.catalog.mock.calls[1][0].intents[0]).toBe(intent);
+    expect(h.props.newProjectIntentKey).toHaveBeenCalledTimes(1);
+    const calls = previewCalls(h);
+    expect(calls[0][1].headers).not.toHaveProperty('X-Checkout-Capability');
+    expect(calls[1][1].headers['X-Checkout-Capability']).toBe('lco1.' + 'c'.repeat(64));
+  });
   it('R8-23 rereads head digest mode and revision before handoff without retargeting', async () => {
     const moved = { head_version_id: '66666666-6666-6666-6666-666666666666', is_head: false };
     for (const [view, reason] of [
@@ -927,6 +961,107 @@ describe('Solar project settings', () => {
     expect(screen.queryByText(consequence)).toBeNull();
     fireEvent.change(field, { target: { value: '9' } });
     expect(screen.getByText(consequence)).toBeTruthy();
+  });
+
+  it.each([
+    ['project', 'Roof', 'Ground'],
+    ['project', 'Ground', 'Roof'],
+    ['drawing', 'Roof', 'Ground'],
+    ['drawing', 'Ground', 'Roof'],
+  ])('renders saved %s installation_design (%s) and submits %s via project_changes', async (form, saved, next) => {
+    const graphIntake = {
+      ...IE.intake,
+      solar_design_graph: { rev: 2, settings: S, project: { ...P, installation_design: saved } },
+    };
+    const harness = form === 'project' ? projectHarness({ intake: graphIntake }) : null;
+    const supplied = form === 'project'
+      ? harness.props
+      : props({ readIntake: vi.fn().mockResolvedValue({ ...IE, intake: graphIntake }) });
+    render(<SolarSettingsForm {...supplied} />);
+    await waitForMode('edit');
+    const select = screen.getByRole('combobox', {
+      name: 'Installation design',
+      description: INSTALLATION_DESIGN_NOTE,
+    });
+    expect([...select.options].map((option) => option.value)).toEqual(INSTALLATION_DESIGNS);
+    expect(select.value).toBe(saved);
+    expect(applyButton().disabled).toBe(true);
+
+    fireEvent.change(select, { target: { value: next } });
+    expect(select.value).toBe(next);
+    expect(screen.getByText(consequence)).toBeTruthy();
+    if (form === 'project') {
+      await readyProject();
+      fireEvent.click(applyButton());
+      await waitFor(() => expect(harness.props.onProjectSubmit).toHaveBeenCalledTimes(1));
+      expect(harness.props.onProjectSubmit.mock.calls[0][0].params).toEqual({
+        drawing_id: projectBinding.drawing_id,
+        expected_rev: 2,
+        project_changes: { installation_design: next },
+      });
+    } else {
+      expect(applyButton().disabled).toBe(false);
+      fireEvent.click(applyButton());
+      expect(supplied.onSubmit).toHaveBeenCalledExactlyOnceWith({
+        expected_rev: 2,
+        project_changes: { installation_design: next },
+      });
+    }
+
+    fireEvent.change(select, { target: { value: saved } });
+    expect(applyButton().disabled).toBe(true);
+    expect(screen.getByTestId('solar-settings-reason').textContent).toBe(SOLAR_SETTINGS_REASONS.no_changes);
+  });
+
+  it('defaults installation_design to Roof on a graphless drawing and submits Ground on initialize', async () => {
+    const supplied = props({ readIntake: vi.fn().mockResolvedValue(IG) });
+    render(<SolarSettingsForm {...supplied} />);
+    await waitForMode('initialize');
+    const select = screen.getByLabelText('Installation design');
+    expect(select.value).toBe('Roof');
+    fireEvent.change(select, { target: { value: 'Ground' } });
+    changeInput('Drawing units', 'ft');
+    fireEvent.click(screen.getByRole('button', { name: 'Start Solar design' }));
+    expect(supplied.onSubmit).toHaveBeenCalledExactlyOnceWith({
+      expected_rev: 0,
+      initialize: {
+        schema_version: 1, source_intake_sha256: SHA,
+        units: {
+          drawing_units: 'ft', wcs_to_ucs: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+          elevation_datum: 'unknown', crs: null,
+        },
+      },
+      project_changes: { installation_design: 'Ground' },
+    });
+  });
+
+  it('surfaces INSTALLATION_DESIGN_MISMATCH preview refusal and blocks submit in the project form', async () => {
+    const admission = {
+      status_code: 409,
+      error: { reason_code: 'INSTALLATION_DESIGN_MISMATCH', error_code: 'BAD_PARAMS',
+        message: 'Installation design cannot change once panel groups exist.' },
+    };
+    const h = projectHarness({ preview: previewData([previewRow({}, { admission, runnable: false })]) });
+    render(<SolarSettingsForm {...h.props} />);
+    await waitForMode('edit');
+    changeInput('Installation design', 'Ground');
+    await waitFor(() => expect(screen.getByTestId('solar-settings-run').textContent)
+      .toBe(`${PROJECT_SETTINGS_REASONS.preview_refused} (INSTALLATION_DESIGN_MISMATCH)`));
+    expect(applyButton().disabled).toBe(true);
+    expect(h.props.onProjectSubmit).not.toHaveBeenCalled();
+  });
+
+  it.each(['Carport', null, 123])('refuses an invalid served installation_design %j as graph_unreadable', async (value) => {
+    const badIntake = {
+      ...IE,
+      intake: { ...IE.intake, solar_design_graph: { rev: 2, settings: S, project: { ...P, installation_design: value } } },
+    };
+    const supplied = props({ readIntake: vi.fn().mockResolvedValue(badIntake) });
+    render(<SolarSettingsForm {...supplied} />);
+    await waitForMode('refused');
+    expect(screen.getByTestId('solar-settings-reason').textContent).toBe(SOLAR_SETTINGS_REASONS.graph_unreadable);
+    expect(screen.queryByLabelText('Installation design')).toBeNull();
+    expect(supplied.onSubmit).not.toHaveBeenCalled();
   });
 
   it('PJ17 omits the ZIP clearing warning for an untouched normalized blank ZIP', async () => {

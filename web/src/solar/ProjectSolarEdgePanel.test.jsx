@@ -240,8 +240,28 @@ it.each([
   fireEvent.change(screen.getByLabelText('Alignment tolerance'), { target: { value: '0.25' } })
   fireEvent.click(screen.getByRole('button', { name: 'Build report' }))
   await waitFor(() => expect(calls()).toHaveLength(4))
-  expect(JSON.parse(calls().at(-1)[1].body)).not.toHaveProperty('matching_policy')
+  expect(JSON.parse(calls().at(-1)[1].body).matching_policy).toBe('ranked-review-v1')
   expect(JSON.parse(calls().at(-1)[1].body)).not.toHaveProperty('associations')
+})
+
+it('shows ranked footprint confidence without offering an association choice', async () => {
+  const bytes = matchReport({ request: { matching_policy: 'ranked-review-v1' },
+    matches: [{ frame_ref: 'roof-east', pdf_grid: null, pdf_matrix: null, pdf_sub_grid: null,
+      candidates: [2, 1], candidate_count: 2, status: 'ambiguous',
+      candidate_overlap_permille: [881, 755] }] })
+  const { fetchImpl } = setup({ reportBytes: bytes })
+  await upload(); await report()
+  fireEvent.click(screen.getByRole('button', { name: 'Inspect group matches' }))
+  const choice = await screen.findByLabelText('PDF choice for roof-east')
+  expect(choice.disabled).toBe(true)
+  expect(screen.getByText('PDF grid 2 (88.1% footprint overlap), PDF grid 1 (75.5% footprint overlap)')).toBeTruthy()
+  fireEvent.change(choice, { target: { value: '2' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Build report' }))
+  const calls = () => fetchImpl.mock.calls.filter(([url]) => url.endsWith('/report'))
+  await waitFor(() => expect(calls()).toHaveLength(2))
+  const body = JSON.parse(calls().at(-1)[1].body)
+  expect(body.matching_policy).toBe('ranked-review-v1')
+  expect(body).not.toHaveProperty('associations')
 })
 
 it('S02 correction builds a new immutable report, accepts its identity separately and resets to automatic review', async () => {

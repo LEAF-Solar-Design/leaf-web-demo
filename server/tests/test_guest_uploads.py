@@ -15,7 +15,9 @@ from __future__ import annotations
 import io
 import json
 import random
+import struct
 import uuid
+import zipfile
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ from fastapi.testclient import TestClient
 
 import app as app_module
 import deps
+import drawing_bundle_preflight
 import entitlements
 import dxf_extract_child
 import guest_uploads
@@ -155,6 +158,108 @@ def test_bundle_preflight_requires_account_and_explicit_primary(client):
     members = {"A101.dxf": DXF_BYTES}
     assert _bundle_request(client, members, account=False).status_code == 403
     assert _bundle_request(client, members, primary="").status_code == 400
+
+
+@pytest.fixture()
+def inflation_meter(monkeypatch):
+    counter = {"bytes": 0}
+    original_get_decompressor = zipfile._get_decompressor
+
+    class MeteredDecompressor:
+        def __init__(self):
+            self._inner = zlib.decompressobj(-15)
+
+        def decompress(self, *args, **kwargs):
+            result = self._inner.decompress(*args, **kwargs)
+            counter["bytes"] += len(result)
+            return result
+
+        def flush(self, *args, **kwargs):
+            result = self._inner.flush(*args, **kwargs)
+            counter["bytes"] += len(result)
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def get_decompressor(compress_type):
+        if compress_type == zipfile.ZIP_DEFLATED:
+            return MeteredDecompressor()
+        return original_get_decompressor(compress_type)
+
+    monkeypatch.setattr(zipfile, "_get_decompressor", get_decompressor)
+    return counter
+
+
+def test_member_declaring_one_byte_but_inflating_mib_is_refused_without_full_inflate(inflation_meter):
+    data = io.BytesIO()
+    with ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("A101.dxf", DXF_BYTES + b" " * (4 * 1024 * 1024))
+    raw = bytearray(data.getvalue())
+    struct.pack_into("<I", raw, raw.index(b"PK\x03\x04") + 22, 1)
+    struct.pack_into("<I", raw, raw.index(b"PK\x01\x02") + 24, 1)
+
+    with pytest.raises(
+        drawing_bundle_preflight.BundlePreflightError,
+        match=r"exceeds its declared expanded size|cannot read drawing A101\.dxf",
+    ):
+        drawing_bundle_preflight.inspect_drawing_bundle(bytes(raw), primary_member="A101.dxf")
+    assert inflation_meter["bytes"] <= 1 + drawing_bundle_preflight._READ_CHUNK_BYTES
+
+
+def test_honest_sizes_over_total_limit_are_refused(monkeypatch, inflation_meter):
+    primary_bytes = _with_external_block("roof.dxf")
+    roof_bytes = DXF_BYTES + b" " * 1000
+    data = io.BytesIO()
+    with ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("A101.dxf", primary_bytes)
+        archive.writestr("roof.dxf", roof_bytes)
+    monkeypatch.setattr(
+        drawing_bundle_preflight, "_MAX_TOTAL_DRAWING_BYTES",
+        len(primary_bytes) + len(roof_bytes) - 1,
+    )
+
+    with pytest.raises(
+        drawing_bundle_preflight.BundlePreflightError,
+        match="ZIP exceeds the preflight drawing size limits",
+    ):
+        drawing_bundle_preflight.inspect_drawing_bundle(data.getvalue(), primary_member="A101.dxf")
+    assert inflation_meter["bytes"] <= (
+        len(primary_bytes) + len(roof_bytes) + drawing_bundle_preflight._READ_CHUNK_BYTES
+    )
+
+
+def test_reader_never_inflates_past_limit_plus_one_chunk(inflation_meter):
+    data = io.BytesIO()
+    with ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("A101.dxf", b" " * (1024 * 1024))
+    with ZipFile(io.BytesIO(data.getvalue())) as archive:
+        with pytest.raises(
+            drawing_bundle_preflight.BundlePreflightError,
+            match="exceeds its declared expanded size",
+        ):
+            drawing_bundle_preflight._read_member_bounded(
+                archive, "A101.dxf", archive.getinfo("A101.dxf"), limit=1000,
+            )
+    assert inflation_meter["bytes"] <= 1000 + drawing_bundle_preflight._READ_CHUNK_BYTES
+
+
+def test_valid_bundle_still_passes():
+    data = io.BytesIO()
+    with ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("A101.dxf", _with_external_block("refs/roof.dxf"))
+        archive.writestr("refs/roof.dxf", DXF_BYTES)
+
+    report = drawing_bundle_preflight.inspect_drawing_bundle(data.getvalue(), primary_member="A101.dxf")
+    assert report["schema"] == "leaf.drawing-bundle-preflight.v1"
+    assert report["drawings_inspected"] == ["A101.dxf", "refs/roof.dxf"]
+    assert report["dependencies"] == [{
+        "drawing": "A101.dxf",
+        "kind": "xref",
+        "declared_path": "refs/roof.dxf",
+        "resolution": "present",
+        "member": "refs/roof.dxf",
+    }]
 
 
 def test_live_account_upload_uses_active_binding_not_stale_org_claim(monkeypatch):
@@ -658,6 +763,27 @@ def test_policy_endpoint_reads_the_one_constant(client, monkeypatch):
     assert body["accepted"] == [".dwg", ".dxf"]
     assert body["enabled"] is True
     assert body["extract_live"] is False
+
+
+def test_policy_reports_account_uploads_separately_from_guest(client, monkeypatch):
+    monkeypatch.setenv("LEAF_GUEST_UPLOADS_ENABLED", "0")
+    monkeypatch.setenv("LEAF_UPLOAD_IMPORT_MUTATIONS_ENABLED", "1")
+    response = client.get("/api/site/guest-upload-policy")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["enabled"] is False
+    assert body["guest_enabled"] is False
+    assert body["account_enabled"] is True
+
+    monkeypatch.setenv("LEAF_UPLOAD_IMPORT_MUTATIONS_ENABLED", "0")
+    body = client.get("/api/site/guest-upload-policy").json()
+    assert body["account_enabled"] is False
+    assert body["guest_enabled"] is False
+
+    monkeypatch.setenv("LEAF_GUEST_UPLOADS_ENABLED", "1")
+    body = client.get("/api/site/guest-upload-policy").json()
+    assert body["guest_enabled"] is True
+    assert body["enabled"] is True
 
 
 def test_disabled_flag_503_and_policy_reports_it(client, monkeypatch):

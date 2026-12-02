@@ -25,6 +25,11 @@ TWO LAYERS, because a single context-scoped check is escapable:
   ALIASED / string-composed / environment-provided target on the innocent
   (same-context) path, which Layer 1's denylist would miss.
 
+The scoped String Sizer exemption is entered by
+solar_sizing_client.post_string_length and solar_module_catalog._fetch. It checks
+the host plus the /string-length path prefix before granting calling-context
+access to api.leafdesign.ai through Layer 1, never while an operator is armed.
+
 IRREDUCIBLE in-process residual (bounded, named, not waived): a handler that
 DELIBERATELY runs a helper in a fresh context (contextvars.Context().run) AND
 targets a host that is neither a known deploy route (Layer 1) nor caught while
@@ -45,6 +50,8 @@ import re
 import sys
 import urllib.parse
 from typing import Iterable, Iterator
+
+import string_sizer_egress
 
 _operator_armed: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "leaf_operator_egress_armed", default=False)
@@ -182,6 +189,7 @@ def _deny(target: str, kind: str, *, armed: bool) -> OperatorEgressDenied:
 # production; `staging-api.leafdesign.ai` is staging and is deliberately absent,
 # so an exact/suffix match here never denies a staging host.
 _DEPLOY_HOST_EXACT = frozenset({
+    # api.leafdesign.ai has a scoped String Sizer exemption (never while armed).
     "api.leafdesign.ai", "leafdesign.ai", "www.leafdesign.ai",  # production surface
     "api.vercel.com", "vercel.com",   # Vercel deploy API
     "169.254.169.254",                # cloud metadata (IMDS)
@@ -228,6 +236,14 @@ def _is_deploy_control_plane(host: str) -> bool:
     if host in _DEPLOY_HOST_EXACT:
         return True
     return any(p.search(host) for p in _DEPLOY_HOST_PATTERNS)
+
+
+def _string_sizer_exempt(host: str, armed: bool) -> bool:
+    try:
+        exempt = string_sizer_egress.exempt_host()
+        return not armed and exempt is not None and exempt == (host or "").strip().lower().rstrip(".")
+    except Exception:
+        return False
 
 
 # --- Layer 2: operator-context deny-by-default allowlist ---------------------
@@ -358,7 +374,7 @@ def _audit_hook(event: str, args: tuple) -> None:
 
     # Layer 1: the known production deploy control plane is denied unconditionally
     # (no context to escape via a fresh context / raw thread / executor).
-    if _is_deploy_control_plane(host):
+    if _is_deploy_control_plane(host) and not _string_sizer_exempt(host, armed):
         raise _deny(host, f"deploy-route/{kind}", armed=armed)
     # Layer 2: while an operator handler runs, deny-by-default (closes aliased /
     # env-provided targets on the innocent same-context path).

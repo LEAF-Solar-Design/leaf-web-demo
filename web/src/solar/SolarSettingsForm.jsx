@@ -1,8 +1,8 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { readProjectSolarWorkerRefusal, projectSolarWorkerRefusal } from './solarProjectCompletion.js';
 import {
-  SETTINGS_FIELDS, DRAWING_UNITS, SOLAR_SETTINGS_REASONS, L2_COLLECTORS_NOTE,
-  parseField, deriveFormState, buildSettingsParams, pyStrip,
+  SETTINGS_FIELDS, DRAWING_UNITS, INSTALLATION_DESIGNS, SOLAR_SETTINGS_REASONS, L2_COLLECTORS_NOTE,
+  INSTALLATION_DESIGN_NOTE, parseField, deriveFormState, buildSettingsParams, pyStrip,
   PROJECT_SETTINGS_REASONS, deriveProjectSettingsState, buildProjectSettingsRequest,
 } from './solarSettingsModel.js';
 import { createSolarDrawingBinding, sameSolarDrawingBinding, solarDrawingBindingKey } from './solarDrawingBinding.js';
@@ -36,6 +36,7 @@ function exactSettingsPreview(outcome, digest) {
 function ProjectSettingsForContext(props) {
   const { solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey, onProjectSubmit, busy, onClose } = props;
   const panelsInSequenceHelpId = useId();
+  const installationDesignHelpId = useId();
   let binding = null;
   let bindingKey = null;
   try { binding = createSolarDrawingBinding(solarBinding); bindingKey = solarDrawingBindingKey(binding); } catch { /* local refusal */ }
@@ -49,13 +50,14 @@ function ProjectSettingsForContext(props) {
       for (const controller of owner.current.controllers) controller.abort();
     }
     owner.current = { bindingKey, binding, authorityKey, client: projectClient, alive: true, generation: 0,
-      controllers: new Set(), candidateControllers: new Set(), predicates: new Set(), candidate: null, armed: null, lock: null,
-      digest: catalogDigest };
+      controllers: new Set(), candidateControllers: new Set(), predicates: new Set(), candidate: null, armed: null,
+      previewCurrent: null, lock: null, digest: catalogDigest };
   }
   const scope = owner.current;
   if (scope.digest !== catalogDigest) {
     scope.generation += 1;
     scope.armed = null;
+    scope.previewCurrent = null;
     scope.digest = catalogDigest;
     for (const controller of scope.candidateControllers) controller.abort();
   }
@@ -87,8 +89,9 @@ function ProjectSettingsForContext(props) {
     scope.controllers.add(controller);
     if (candidate) scope.candidateControllers.add(controller);
     scope.predicates.add(predicate);
-    return { signal: controller.signal, isCurrent: () => isScopeCurrent() && !controller.signal.aborted && predicate()
-      && (!candidate || (scope.generation === generation && latest.current.catalogDigest === digest)),
+    return { signal: controller.signal, checkoutCurrent: predicate,
+      isCurrent: () => isScopeCurrent() && !controller.signal.aborted && predicate()
+        && (!candidate || (scope.generation === generation && latest.current.catalogDigest === digest)),
     abort: () => controller.abort(),
     finish: () => {
       scope.controllers.delete(controller);
@@ -137,8 +140,11 @@ function ProjectSettingsForContext(props) {
     };
     const unsubscribe = projectClient.subscribe(() => {
       if (!isScopeCurrent()) return;
-      if ((scope.armed && !scope.armed.isCurrent()) || [...scope.predicates].some((predicate) => !predicate())) {
+      if ((scope.previewCurrent && !scope.previewCurrent())
+          || (scope.armed && !scope.armed.isCurrent())
+          || [...scope.predicates].some((predicate) => !predicate())) {
         scope.armed = null;
+        scope.previewCurrent = null;
         scope.generation += 1;
         for (const controller of scope.controllers) controller.abort();
         setPublication(null);
@@ -151,6 +157,7 @@ function ProjectSettingsForContext(props) {
       scope.alive = false;
       scope.generation += 1;
       scope.armed = null;
+      scope.previewCurrent = null;
       read.abort();
       for (const controller of scope.controllers) controller.abort();
       unsubscribe();
@@ -166,6 +173,7 @@ function ProjectSettingsForContext(props) {
   const fingerprint = result?.ok ? JSON.stringify(result.request) : null;
   useEffect(() => {
     scope.armed = null;
+    scope.previewCurrent = null;
     setPublication(null);
     if (!fingerprint || !available || !isScopeCurrent()) return undefined;
     const preview = operation();
@@ -183,7 +191,10 @@ function ProjectSettingsForContext(props) {
           return undefined;
         }
         const intent = projectClient.prepareRun(built.request);
-        candidate = { fingerprint, intent };
+        const { changes, project_changes: projectChanges } = built.request.params;
+        const maximumOnly = state.mode === 'edit' && !projectChanges
+          && Object.keys(changes ?? {}).length === 1 && Object.hasOwn(changes, 'panels_in_sequence');
+        candidate = { fingerprint, intent, maximumOnly };
         scope.candidate = candidate;
       }
     } catch {
@@ -191,6 +202,7 @@ function ProjectSettingsForContext(props) {
       preview.finish();
       return undefined;
     }
+    scope.previewCurrent = preview.checkoutCurrent;
     (async () => {
       try {
         const outcome = await projectClient.catalog({ intents: [candidate.intent], signal: preview.signal });
@@ -218,6 +230,7 @@ function ProjectSettingsForContext(props) {
   function change(setter, update) {
     scope.generation += 1;
     scope.armed = null;
+    scope.previewCurrent = null;
     for (const controller of scope.candidateControllers) controller.abort();
     setPublication(null);
     setFeedback(null);
@@ -323,6 +336,9 @@ function ProjectSettingsForContext(props) {
           && typeof result.data.job_id === 'string' && projectJobId.test(result.data.job_id)) {
         setFeedback({ scope, generation: scope.generation, outcome: result, text: 'Solar settings submitted.', code: null });
         traceExit('submitted');
+        if (accepted.candidate.maximumOnly) {
+          latest.current.onMaximumSubmitted?.(result.data.job_id);
+        }
       } else {
         setFeedback({ scope, generation: scope.generation, ...projectFeedback(result) });
         traceExit('refused');
@@ -367,6 +383,20 @@ function ProjectSettingsForContext(props) {
             </label>
           ))}
           <button type="button" onClick={() => change(setProjectDrafts, (previous) => ({ ...previous, latitude: '', longitude: '' }))}>Clear coordinates</button>
+          <label className="param">
+            <span>Installation design</span>
+            <select
+              value={projectDrafts.installation_design ?? state.project.installation_design ?? 'Roof'}
+              aria-describedby={installationDesignHelpId}
+              onChange={(event) => {
+                const value = event.target.value;
+                change(setProjectDrafts, (previous) => ({ ...previous, installation_design: value }));
+              }}
+            >
+              {INSTALLATION_DESIGNS.map((design) => <option key={design} value={design}>{design}</option>)}
+            </select>
+          </label>
+          <p id={installationDesignHelpId}>{INSTALLATION_DESIGN_NOTE}</p>
           {!effectiveZip && <p>ZIP code is blank. You can save setup. Cloud string sizing needs a saved ZIP code.</p>}
           {zipChanged && coordinatesUnchanged && <p>Changing the ZIP code clears saved coordinates unless you enter both coordinates again.</p>}
           {hasChanges && <p>{settingsSizingNotice}</p>}
@@ -435,6 +465,7 @@ function ProjectSettingsForContext(props) {
       {editable && <button type="button" disabled={submitting} onClick={() => {
         scope.generation += 1;
         scope.armed = null;
+        scope.previewCurrent = null;
         setPublication(null);
         setRefresh((value) => value + 1);
       }}>Refresh preview</button>}
@@ -446,11 +477,11 @@ function ProjectSettingsForContext(props) {
 
 export default function SolarSettingsForm(props) {
   const { context, readIntake, readVersions, checkoutHeld, busy, onSubmit, onClose, runMessage,
-    solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey, onProjectSubmit } = props;
+    solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey, onProjectSubmit, onMaximumSubmitted } = props;
   if (Object.prototype.hasOwnProperty.call(props, 'solarBinding') || context?.projectId != null || context?.project_id != null) {
     return <ProjectSettingsForContext solarBinding={solarBinding} authorityKey={authorityKey}
       projectClient={projectClient} catalogDigest={catalogDigest} newProjectIntentKey={newProjectIntentKey}
-      onProjectSubmit={onProjectSubmit} busy={busy} onClose={onClose} />;
+      onProjectSubmit={onProjectSubmit} onMaximumSubmitted={onMaximumSubmitted} busy={busy} onClose={onClose} />;
   }
   return (
     <SettingsForContext
@@ -469,6 +500,7 @@ export default function SolarSettingsForm(props) {
 
 function SettingsForContext({ context, readIntake, readVersions, checkoutHeld, busy, onSubmit, onClose, runMessage }) {
   const panelsInSequenceHelpId = useId();
+  const installationDesignHelpId = useId();
   const [views, setViews] = useState(null);
   const [drafts, setDrafts] = useState({});
   const [projectDrafts, setProjectDrafts] = useState({});
@@ -551,6 +583,20 @@ function SettingsForContext({ context, readIntake, readVersions, checkoutHeld, b
             </label>
           ))}
           <button type="button" onClick={() => setProjectDrafts((previous) => ({ ...previous, latitude: '', longitude: '' }))}>Clear coordinates</button>
+          <label className="param">
+            <span>Installation design</span>
+            <select
+              value={projectDrafts.installation_design ?? state.project.installation_design ?? 'Roof'}
+              aria-describedby={installationDesignHelpId}
+              onChange={(event) => {
+                const value = event.target.value;
+                setProjectDrafts((previous) => ({ ...previous, installation_design: value }));
+              }}
+            >
+              {INSTALLATION_DESIGNS.map((design) => <option key={design} value={design}>{design}</option>)}
+            </select>
+          </label>
+          <p id={installationDesignHelpId}>{INSTALLATION_DESIGN_NOTE}</p>
           {!effectiveZip && <p>ZIP code is blank. You can save setup. Cloud string sizing needs a saved ZIP code.</p>}
           {zipChanged && coordinatesUnchanged && <p>Changing the ZIP code clears saved coordinates unless you enter both coordinates again.</p>}
           {hasChanges && <p>{settingsSizingNotice}</p>}
