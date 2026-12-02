@@ -652,6 +652,37 @@ describe('Canonical Solar settings form through the merged project client', () =
       cleanup();
     }
   });
+  it('refreshes a checkout-refused Start Solar design preview automatically after Take over without reopening', async () => {
+    const h = projectHarness({
+      intake: IG.intake,
+      previewResponses: [
+        projectResponse(previewData([previewRow({}, {
+          admission: { status_code: 409, error: { reason_code: 'SIP_R1_CHECKOUT_REQUIRED' } },
+          input_ready: false, runnable: false, refusal_reasons: ['SIP_R1_CHECKOUT_REQUIRED'],
+        })])),
+        projectResponse(previewData()),
+      ],
+    });
+    await editProject(h, 'Panels in sequence', '3');
+    changeInput('Drawing units', 'ft');
+    await waitFor(() => expect(screen.getByTestId('solar-settings-run').textContent)
+      .toContain('SIP_R1_CHECKOUT_REQUIRED'));
+    const startButton = screen.getByRole('button', { name: 'Start Solar design' });
+    expect(startButton.disabled).toBe(true);
+    expect(h.client.catalog).toHaveBeenCalledTimes(1);
+    const intent = h.client.catalog.mock.calls[0][0].intents[0];
+
+    await act(async () => { await h.real.acquireCheckout({ takeover: true }); });
+    await readyProject('Start Solar design');
+    expect(screen.getByRole('button', { name: 'Start Solar design' }).disabled).toBe(false);
+    expect(screen.queryByTestId('solar-settings-run')).toBeNull();
+    expect(h.client.catalog).toHaveBeenCalledTimes(2);
+    expect(h.client.catalog.mock.calls[1][0].intents[0]).toBe(intent);
+    expect(h.props.newProjectIntentKey).toHaveBeenCalledTimes(1);
+    const calls = previewCalls(h);
+    expect(calls[0][1].headers).not.toHaveProperty('X-Checkout-Capability');
+    expect(calls[1][1].headers['X-Checkout-Capability']).toBe('lco1.' + 'c'.repeat(64));
+  });
   it('R8-23 rereads head digest mode and revision before handoff without retargeting', async () => {
     const moved = { head_version_id: '66666666-6666-6666-6666-666666666666', is_head: false };
     for (const [view, reason] of [

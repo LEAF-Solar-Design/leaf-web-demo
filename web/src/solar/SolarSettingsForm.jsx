@@ -49,13 +49,14 @@ function ProjectSettingsForContext(props) {
       for (const controller of owner.current.controllers) controller.abort();
     }
     owner.current = { bindingKey, binding, authorityKey, client: projectClient, alive: true, generation: 0,
-      controllers: new Set(), candidateControllers: new Set(), predicates: new Set(), candidate: null, armed: null, lock: null,
-      digest: catalogDigest };
+      controllers: new Set(), candidateControllers: new Set(), predicates: new Set(), candidate: null, armed: null,
+      previewCurrent: null, lock: null, digest: catalogDigest };
   }
   const scope = owner.current;
   if (scope.digest !== catalogDigest) {
     scope.generation += 1;
     scope.armed = null;
+    scope.previewCurrent = null;
     scope.digest = catalogDigest;
     for (const controller of scope.candidateControllers) controller.abort();
   }
@@ -87,8 +88,9 @@ function ProjectSettingsForContext(props) {
     scope.controllers.add(controller);
     if (candidate) scope.candidateControllers.add(controller);
     scope.predicates.add(predicate);
-    return { signal: controller.signal, isCurrent: () => isScopeCurrent() && !controller.signal.aborted && predicate()
-      && (!candidate || (scope.generation === generation && latest.current.catalogDigest === digest)),
+    return { signal: controller.signal, checkoutCurrent: predicate,
+      isCurrent: () => isScopeCurrent() && !controller.signal.aborted && predicate()
+        && (!candidate || (scope.generation === generation && latest.current.catalogDigest === digest)),
     abort: () => controller.abort(),
     finish: () => {
       scope.controllers.delete(controller);
@@ -137,8 +139,11 @@ function ProjectSettingsForContext(props) {
     };
     const unsubscribe = projectClient.subscribe(() => {
       if (!isScopeCurrent()) return;
-      if ((scope.armed && !scope.armed.isCurrent()) || [...scope.predicates].some((predicate) => !predicate())) {
+      if ((scope.previewCurrent && !scope.previewCurrent())
+          || (scope.armed && !scope.armed.isCurrent())
+          || [...scope.predicates].some((predicate) => !predicate())) {
         scope.armed = null;
+        scope.previewCurrent = null;
         scope.generation += 1;
         for (const controller of scope.controllers) controller.abort();
         setPublication(null);
@@ -151,6 +156,7 @@ function ProjectSettingsForContext(props) {
       scope.alive = false;
       scope.generation += 1;
       scope.armed = null;
+      scope.previewCurrent = null;
       read.abort();
       for (const controller of scope.controllers) controller.abort();
       unsubscribe();
@@ -166,6 +172,7 @@ function ProjectSettingsForContext(props) {
   const fingerprint = result?.ok ? JSON.stringify(result.request) : null;
   useEffect(() => {
     scope.armed = null;
+    scope.previewCurrent = null;
     setPublication(null);
     if (!fingerprint || !available || !isScopeCurrent()) return undefined;
     const preview = operation();
@@ -194,6 +201,7 @@ function ProjectSettingsForContext(props) {
       preview.finish();
       return undefined;
     }
+    scope.previewCurrent = preview.checkoutCurrent;
     (async () => {
       try {
         const outcome = await projectClient.catalog({ intents: [candidate.intent], signal: preview.signal });
@@ -221,6 +229,7 @@ function ProjectSettingsForContext(props) {
   function change(setter, update) {
     scope.generation += 1;
     scope.armed = null;
+    scope.previewCurrent = null;
     for (const controller of scope.candidateControllers) controller.abort();
     setPublication(null);
     setFeedback(null);
@@ -441,6 +450,7 @@ function ProjectSettingsForContext(props) {
       {editable && <button type="button" disabled={submitting} onClick={() => {
         scope.generation += 1;
         scope.armed = null;
+        scope.previewCurrent = null;
         setPublication(null);
         setRefresh((value) => value + 1);
       }}>Refresh preview</button>}

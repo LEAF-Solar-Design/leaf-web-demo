@@ -328,7 +328,9 @@ export default function ProjectSolarWorkspace(props) {
       if (!next.reason && (!liveSelected || !liveRow)) return workspaceRefusal('ROW_NOT_ADMITTED')
       if (!admitted(liveSelected) || schemaDeclaration(liveSelected) !== view.schemaKey) return workspaceRefusal('NOT_ADMITTED')
       if (!admitted(liveRow)) return workspaceRefusal('ROW_NOT_ADMITTED')
-      if (liveRow.name !== selected.name && !(liveRow.name === 'solar-commit-solve' && selected?.name === 'solar-solve-proposal')) return workspaceRefusal('ROW_MISMATCH')
+      const crossToolAllowed = (liveRow.name === 'solar-commit-solve' && selected?.name === 'solar-solve-proposal')
+        || (liveRow.name === 'solar-size-strings' && selected?.name === 'solar-panel-groups')
+      if (liveRow.name !== selected.name && !crossToolAllowed) return workspaceRefusal('ROW_MISMATCH')
       if (runRow.name === 'solar-commit-solve' && (!proposal || !validProposal(proposalReceipt) ||
           prepared?.proposalJobId !== proposal.jobId)) return workspaceRefusal('PROPOSAL_REQUIRED')
       const fields = ['binding', 'authorityKey', 'tool', 'catalogDigest']
@@ -362,6 +364,13 @@ export default function ProjectSolarWorkspace(props) {
   const shared = { solarBinding: owner.binding, authorityKey: owner.authorityKey, projectClient: owner.projectClient,
     catalogDigest: editorRow?.catalog_digest, newProjectIntentKey, onProjectSubmit: canWrite ? submit : undefined,
     busy, onClose: () => retire() }
+  const sizingRow = owner.rows.find((row) => row.name === 'solar-size-strings')
+  const opening = !owner.reason && !!FlowRail && typeof props.onOpenTool === 'function'
+  const panelGroupSizingProps = editorRow?.name === 'solar-panel-groups' ? {
+    sizingCatalogDigest: sizingRow?.catalog_digest,
+    onConfirmSizing: canWrite && sizingRow ? (prepared, options) => submit(prepared, options, sizingRow) : undefined,
+    onOpenSizing: opening && sizingRow ? () => open(sizingRow) : undefined,
+  } : {}
   let editor = null
   if (host === 'settings') editor = <SolarSettingsForm {...shared}
     onMaximumSubmitted={jobId => {
@@ -370,7 +379,7 @@ export default function ProjectSolarWorkspace(props) {
       }
     }} />
   if (host === 'step') editor = <StepEditor {...shared} row={editorRow} />
-  if (host === 'graph') editor = <GraphForm {...shared} tool={editorRow} isCurrent={scope.isCurrent}
+  if (host === 'graph') editor = <GraphForm {...shared} {...panelGroupSizingProps} tool={editorRow} isCurrent={scope.isCurrent}
     projectOutcome={projectOutcome} submissionSignal={submissionSignal} />
   if (host === 'solaredge') editor = <ProjectSolarEdgePanel {...shared} isCurrent={scope.isCurrent}
     submissionSignal={submissionSignal} />
@@ -425,7 +434,6 @@ export default function ProjectSolarWorkspace(props) {
     } else editor = <div><p role="status">{projectSolarWorkspaceReason('proposal_required')}</p>
       {solveRow && <button type="button" disabled={busy} onClick={() => open(solveRow)}>{PROJECT_SOLAR_WORKSPACE_LABELS.run_solve_action}</button>}</div>
   }
-  const opening = !owner.reason && !!FlowRail && typeof props.onOpenTool === 'function'
   const inspectionRows = owner.rows.filter((row, index, rows) =>
     (GRAPH_TOOLS.includes(row.name) || READ_TOOLS.includes(row.name) || row.name === 'solar-solaredge-accept') &&
       rows.findIndex((item) => item.name === row.name) === index)
