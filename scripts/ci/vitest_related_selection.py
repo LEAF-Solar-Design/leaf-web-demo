@@ -51,16 +51,18 @@ def force_full(path):
             or p.suffix.lower() not in SOURCE_SUFFIXES)
 
 
-def select(base, changed, sources, *, error=None):
+def select(base, changed, sources, *, error=None, reader_scope=True):
     """sources maps EVERY tracked web source path to readable text.
 
     Missing inventory or deleted/unsafe inputs must never become a partial
     graph. Non-importable outside-web changes are covered by source readers.
+    reader_scope=False restores the unfiltered reader inputs.
     """
     decision = {"base": base if isinstance(base, str) and SHA.fullmatch(base) else None,
                 "mode": "full", "reason": error or "missing_base",
                 "changed_count": len(changed) if changed is not None else 0,
-                "reader_count": 0, "inputs": []}
+                "reader_count": 0, "reader_always_count": 0,
+                "reader_fixed_count": 0, "reader_fixed_selected": 0, "inputs": []}
     if error or decision["base"] is None:
         return decision
     if changed is None or not sources:
@@ -74,7 +76,76 @@ def select(base, changed, sources, *, error=None):
     readers = {p[4:] for p, text in sources.items()
                if p not in SETUP_FILES and IO_MARKERS.search(text)}
     decision["reader_count"] = len(readers)
-    inputs = set(readers)
+    scan_or_process = re.compile(
+        r"\b(?:readdir\w*|opendir\w*|glob\w*|walk\w*|exec\w*|spawn\w*|"
+        r"child_process|worker_threads|Worker)\b|import\.meta\.glob")
+    filesystem_name = re.compile(
+        r"(?:readFile\w*|readlink\w*|read(?:Sync|v|vSync)?|writeFile\w*|"
+        r"write(?:Sync|v|vSync)?|exists\w*|(?:[fl]?stat|f?statfs|access|open|close|realpath|"
+        r"mkdir|mkdtemp|rm|rmdir|unlink|rename|copyFile|cp|link|symlink|truncate|"
+        r"[fl]?utimes|[fl]?chmod|[fl]?chown|ftruncate|watch|watchFile|unwatchFile|"
+        r"appendFile)(?:Sync)?|create(?:Read|Write)Stream|fileURLToPath)")
+    lexical_token = re.compile(
+        r"//[^\n]*|/\*[\s\S]*?\*/|'(?:\\[\s\S]|[^'\\])*'|"
+        r'"(?:\\[\s\S]|[^"\\])*"|`(?:\\[\s\S]|[^`\\])*`|'
+        r"[A-Za-z_$][\w$]*|[^\s]")
+
+    def literal_basenames(text):
+        # Only prove simple direct calls. Aliases, escaped paths, computed
+        # methods, regex literals and other uncertain syntax remain always-on.
+        if scan_or_process.search(text) or "${" in text:
+            return None
+        tokens = [m.group() for m in lexical_token.finditer(text)
+                  if not m.group().startswith(("//", "/*"))]
+        names = set()
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            if token in {"/", "\\"} or token == "[" and i > 0 and (
+                    tokens[i - 1].isidentifier() or tokens[i - 1] in {".", "]", ")"}):
+                return None
+            if token == "import" and i + 1 < len(tokens) and tokens[i + 1] not in {"(", "."}:
+                end = i + 1
+                while end < len(tokens) and tokens[end][0] not in "'\"`":
+                    end += 1
+                if end == len(tokens):
+                    return None
+                if any(tokens[j] == "as" and tokens[j - 1] != "*"
+                       for j in range(i + 1, end)):
+                    return None
+                i = end + 1
+                continue
+            if filesystem_name.fullmatch(token):
+                if i + 1 >= len(tokens) or tokens[i + 1] != "(":
+                    return None
+                path_count = 2 if token in {
+                    "rename", "renameSync", "copyFile", "copyFileSync",
+                    "cp", "cpSync", "link", "linkSync", "symlink", "symlinkSync"} else 1
+                for arg in range(path_count):
+                    pos = i + 2 + arg * 2
+                    if pos + 1 >= len(tokens):
+                        return None
+                    literal = tokens[pos]
+                    if (literal[0] not in "'\"`" or literal[-1] != literal[0]
+                            or "\\" in literal or tokens[pos + 1] not in {",", ")"}
+                            or arg < path_count - 1 and tokens[pos + 1] != ","):
+                        return None
+                    name = PurePosixPath(literal[1:-1]).name
+                    if not name or name in {".", ".."}:
+                        return None
+                    names.add(name)
+            i += 1
+        return names or None
+
+    fixed = {}
+    for path in readers:
+        if re.search(r"\.(?:test|spec)\.[^/]+$", path) or "__tests__" in PurePosixPath(path).parts:
+            names = literal_basenames(sources["web/" + path])
+            if names:
+                fixed[path] = names
+    decision["reader_fixed_count"] = len(fixed)
+    decision["reader_always_count"] = len(readers) - len(fixed)
+    inputs = readers - fixed.keys()
     outside_web_ignored = 0
     for path in changed:
         if not safe_path(path):
@@ -96,6 +167,13 @@ def select(base, changed, sources, *, error=None):
                 decision["reason"] = "outside_web"
                 return decision
             outside_web_ignored += 1
+    # A basename match deliberately suffices, including for relative or absolute
+    # literals with directories and for permitted changes outside web/.
+    changed_names = {PurePosixPath(path).name for path in changed}
+    selected_fixed = {path for path, names in fixed.items()
+                      if not reader_scope or path in inputs or names & changed_names}
+    inputs.update(selected_fixed)
+    decision["reader_fixed_selected"] = len(selected_fixed)
     if not inputs:
         decision["reason"] = "no_inputs"
         return decision
@@ -177,7 +255,8 @@ def collect(repo, env, *, run=None):
                 sources[path] = target.read_text(encoding="utf-8")
         if not sources:
             raise ValueError("empty source inventory")
-        return select(base, changed, sources)
+        return select(base, changed, sources,
+                      reader_scope=env.get("LEAF_VITEST_READER_SCOPE") != "0")
     except (OSError, ValueError, UnicodeError, RuntimeError, subprocess.SubprocessError):
         return select(base, changed, None, error="comparison_or_inventory_unavailable")
 

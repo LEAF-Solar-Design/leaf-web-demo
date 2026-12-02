@@ -48,6 +48,133 @@ def test_reader_trigger_paths_remain_inputs_but_setup_is_not_artificial_input():
         assert policy.select(BASE, [path], sources)["mode"] == "full"
 
 
+@pytest.mark.parametrize("reader", ["web/src/reader.test.js", "web/src/reader.spec.ts",
+                                   "web/src/__tests__/reader.js"])
+@pytest.mark.parametrize("literal,changed", [
+    ("view.jsx", "web/src/view.jsx"),
+    ("../src/view.jsx", "web/src/view.jsx"),
+    ("/checkout/web/src/../src/view.jsx", "web/src/view.jsx"),
+    ("../server/app.py", "server/app.py"),
+    ("elsewhere/app.py", "server/app.py"),
+])
+def test_fixed_path_reader_matches_changed_basename_and_relative_path(reader, literal, changed):
+    sources = {**SOURCES, reader: f"import fs from 'node:fs'; fs.readFileSync('{literal}', 'utf8')"}
+    selected = policy.select(BASE, [changed], sources)
+    assert selected["mode"] == "related"
+    assert reader[4:] in selected["inputs"]
+    assert selected["reader_fixed_selected"] == 1
+    unrelated = policy.select(BASE, ["web/src/plain.js"], sources)
+    assert unrelated["inputs"] == ["src/plain.js"]
+    assert unrelated["reader_fixed_selected"] == 0
+    no_inputs = policy.select(BASE, ["docs/unrelated.md"], sources)
+    assert no_inputs["mode"] == "full" and no_inputs["reason"] == "no_inputs"
+    assert no_inputs["inputs"] == []
+
+
+@pytest.mark.parametrize("body", [
+    "fs.readdirSync('src')",
+    "fs.readFileSync('view.jsx'); glob('src/*.js')",
+    "fs.opendir('src')", "fs.readFileSync('view.jsx'); walk('src')",
+    "fs.readFileSync('view.jsx'); import.meta.glob('src/*.js')",
+    "fs.readFileSync('view.jsx'); exec('tool')",
+    "fs.readFileSync('view.jsx'); spawn('tool')",
+    "fs.readFileSync('view.jsx'); require('child_process')",
+    "fs.readFileSync('view.jsx'); require('worker_threads')",
+    "fs.readFileSync(path.join(dir, name), 'utf8')",
+    "fs.readFileSync(`src/${name}.js`, 'utf8')",
+    "fs.readFileSync(file)", "// no extractable path",
+    "fs.readFileSync('view.jsx'); fs.readFileSync(file)",
+    "fs.readFileSync('src/' + name)",
+    "fs.readFileSync(new URL('./view.jsx', import.meta.url))",
+    "fs.readFileSync('view.jsx'); fs.renameSync('old.js', destination)",
+    "fs.readFileSync('view.jsx'); const load = fs.readFileSync; load(file)",
+    "fs.readFileSync('view.jsx'); import { readFileSync as load } from 'node:fs'; load(file)",
+    "fs.readFileSync('view.jsx'); import { readFileSync as load } from 'graceful-fs'; load(file)",
+    "fs.readFileSync('view.jsx'); fs[method](file)",
+    "fs.readFileSync('view.jsx'); fs['readFileSync'](file)",
+])
+def test_dynamic_and_uncertain_test_readers_are_always_inputs(body):
+    sources = {**SOURCES, "web/src/reader.test.js": "import fs from 'node:fs'; " + body}
+    decision = policy.select(BASE, ["web/src/plain.js"], sources)
+    assert decision["inputs"] == ["src/plain.js", "src/reader.test.js"]
+    assert decision["reader_always_count"] == 1
+    assert decision["reader_fixed_count"] == decision["reader_fixed_selected"] == 0
+
+
+def test_non_test_fixed_path_reader_remains_an_input():
+    sources = {**SOURCES, "web/src/reader.js": "readFileSync('view.jsx', 'utf8')"}
+    decision = policy.select(BASE, ["web/src/plain.js"], sources)
+    assert decision["inputs"] == ["src/plain.js", "src/reader.js"]
+    assert decision["reader_always_count"] == 1
+    assert decision["reader_fixed_count"] == 0
+
+
+def test_reader_scope_kill_switch_restores_all_inputs_and_collect_passes_flag(tmp_path):
+    sources = {**SOURCES,
+               "web/src/fixed.test.js": "readFileSync('view.jsx')",
+               "web/src/dynamic.test.js": "readFileSync(file)",
+               "web/src/reader.js": "readFileSync('view.jsx')",
+               "web/vitest.setup.js": "require('fs')"}
+    expected = ["src/dynamic.test.js", "src/fixed.test.js", "src/plain.js", "src/reader.js"]
+    assert policy.select(BASE, ["web/src/plain.js"], sources, reader_scope=False)["inputs"] == expected
+    assert "src/fixed.test.js" not in policy.select(BASE, ["web/src/plain.js"], sources)["inputs"]
+    for path, text in sources.items():
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def git(argv, **kwargs):
+        if "rev-parse" in argv:
+            out = BASE + "\n"
+        elif "merge-base" in argv:
+            out = HEAD + "\n"
+        elif "diff" in argv:
+            out = "web/src/plain.js\0"
+        else:
+            assert "ls-files" in argv
+            out = "\0".join(sources) + "\0"
+        return SimpleNamespace(returncode=0, stdout=out)
+
+    disabled = policy.collect(tmp_path, {"TRUSTED_SHA": BASE, "LEAF_VITEST_READER_SCOPE": "0"}, run=git)
+    assert disabled["inputs"] == expected
+    assert disabled["reader_fixed_selected"] == disabled["reader_fixed_count"] == 1
+    enabled = policy.collect(tmp_path, {"TRUSTED_SHA": BASE, "LEAF_VITEST_READER_SCOPE": "1"}, run=git)
+    assert enabled["inputs"] == [path for path in expected if path != "src/fixed.test.js"]
+
+
+def test_reader_decision_counts_partition_all_readers():
+    sources = {**SOURCES,
+               "web/src/matched.test.js": "import { readFileSync } from 'node:fs'; readFileSync('view.jsx')",
+               "web/src/unmatched.spec.js": 'fs.existsSync("other.js")',
+               "web/src/dynamic.test.js": "readFileSync(file)",
+               "web/src/reader.js": "readFileSync('other.js')",
+               "web/vitest.setup.js": "require('fs')"}
+    decision = policy.select(BASE, ["web/src/view.jsx"], sources)
+    assert decision["reader_count"] == 4
+    assert decision["reader_always_count"] == 2
+    assert decision["reader_fixed_count"] == 2
+    assert decision["reader_fixed_selected"] == 1
+    assert decision["reader_count"] == decision["reader_always_count"] + decision["reader_fixed_count"]
+    assert decision["inputs"] == ["src/dynamic.test.js", "src/matched.test.js", "src/reader.js", "src/view.jsx"]
+    changed_reader = policy.select(BASE, ["web/src/unmatched.spec.js"], sources)
+    assert changed_reader["reader_fixed_selected"] == 1
+    assert "src/unmatched.spec.js" in changed_reader["inputs"]
+    for key in ("reader_count", "reader_always_count", "reader_fixed_count", "reader_fixed_selected"):
+        assert policy.select(None, None, None)[key] == 0
+
+
+def test_unrelated_change_selects_only_ten_dynamic_readers_in_synthetic_tree():
+    fixed = {f"web/src/fixed{i}.test.js": f"readFileSync('target{i}.js')" for i in range(10)}
+    dynamic = {f"web/src/dynamic{i}.test.js": "readFileSync(path.join(dir, name))" for i in range(10)}
+    decision = policy.select(BASE, ["web/src/plain.js"], {**SOURCES, **fixed, **dynamic})
+    assert decision["mode"] == "related"
+    assert decision["inputs"] == sorted(["src/plain.js", *(path[4:] for path in dynamic)])
+    assert len(decision["inputs"]) == 11
+    assert decision["reader_count"] == 20
+    assert decision["reader_always_count"] == decision["reader_fixed_count"] == 10
+    assert decision["reader_fixed_selected"] == 0
+
+
 def test_config_only_suppresses_triggers_for_verified_related_execution():
     config = (Path(__file__).resolve().parents[2] / "web/vitest.config.js").read_text(encoding="utf-8")
     assert "process.env.LEAF_VITEST_VERIFIED_RELATED === '1'" in config
