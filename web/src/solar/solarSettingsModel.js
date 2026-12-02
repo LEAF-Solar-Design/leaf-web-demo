@@ -295,7 +295,10 @@ export function deriveProjectSettingsState({ binding, contextView }) {
   }
   return { mode: 'edit', ...identity, rev: graph.rev,
     settings: Object.fromEntries(SETTINGS_FIELDS.map(({ key }) => [key, graph.settings[key]])),
-    project: projectSnapshot(graph.project) };
+    project: projectSnapshot(graph.project),
+    units: plainObject(graph.project.units) && DRAWING_UNITS.includes(graph.project.units.drawing_units)
+      ? { drawing_units: graph.project.units.drawing_units, elevation_datum: graph.project.units.elevation_datum,
+        crs: graph.project.units.crs } : null };
 }
 
 export function buildProjectSettingsRequest({ binding, state, drafts = {}, units = {}, projectDrafts = {},
