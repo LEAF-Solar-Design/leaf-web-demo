@@ -30,7 +30,7 @@ describe('Canonical Solar settings model', () => {
     const view = projectView();
     const before = JSON.stringify(view);
     const state = projectState(view);
-    expect(state).toEqual({ mode: 'edit', binding: PB, intakeSha256: SHA, rev: 2, settings, project });
+    expect(state).toEqual({ mode: 'edit', binding: PB, intakeSha256: SHA, rev: 2, settings, project, units: null });
     expect(Object.isFrozen(state.binding)).toBe(true);
     expect(state.binding).not.toBe(PB);
     expect(state.settings).not.toBe(view.intake.solar_design_graph.settings);
@@ -47,7 +47,46 @@ describe('Canonical Solar settings model', () => {
       sourceIntakeSha256: 'e'.repeat(64), settings: SEED_SETTINGS,
       project: { name: '', zip_code: '', latitude: null, longitude: null, installation_design: 'Roof' } });
     expect(projectState(view).settings).not.toBe(SEED_SETTINGS);
+    expect(projectState(view)).not.toHaveProperty('units');
   });
+  it('reads saved coordinates without changing edit submit params', () => {
+    const units = { drawing_units: 'in', elevation_datum: 'local', crs: 'EPSG:2227' };
+    const state = projectState(projectView({ ...IE.intake,
+      solar_design_graph: { ...G, project: { ...project, units } } }));
+    expect(state.mode).toBe('edit');
+    expect(state.units).toEqual(units);
+    expect(state.units).not.toBe(units);
+    expect(JSON.stringify(projectRequest({ state, units }).request.params))
+      .toBe(JSON.stringify(projectRequest().request.params));
+    expect(projectRequest({ state, units }).request.params).not.toHaveProperty('units');
+  });
+  it('keeps projects with missing units editable', () => {
+    expect(projectState().mode).toBe('edit');
+    expect(projectState().units).toBeNull();
+  });
+  it.each([{ elevation_datum: {} }, { elevation_datum: 5 }, { elevation_datum: '' },
+    { crs: {} }, { crs: 5 }])('omits malformed saved coordinate readouts: %j', (changes) => {
+    const units = { drawing_units: 'in', elevation_datum: 'local', crs: 'EPSG:2227', ...changes };
+    const state = projectState(projectView({ ...IE.intake,
+      solar_design_graph: { ...G, project: { ...project, units } } }));
+    expect(state.mode).toBe('edit');
+    expect(state.units).toBeNull();
+  });
+  it('reads saved coordinates with a null CRS', () => {
+    const units = { drawing_units: 'in', elevation_datum: 'local', crs: null };
+    const state = projectState(projectView({ ...IE.intake,
+      solar_design_graph: { ...G, project: { ...project, units } } }));
+    expect(state.mode).toBe('edit');
+    expect(state.units).toEqual(units);
+  });
+  it.each([null, [], 'in', {}, { drawing_units: 'inches' }, { drawing_units: 1 }])(
+    'keeps projects with malformed units editable: %j', (units) => {
+      const state = projectState(projectView({ ...IE.intake,
+        solar_design_graph: { ...G, project: { ...project, units } } }));
+      expect(state.mode).toBe('edit');
+      expect(state.units).toBeNull();
+    },
+  );
   it('R8-03 composes ordinary canonical request arguments with drawing identity once', () => {
     expect(projectRequest()).toEqual({ ok: true, request: { tool: 'solar-settings',
       params: { drawing_id: PB.drawing_id, expected_rev: 2, changes: { num_mppt: 4 } },
