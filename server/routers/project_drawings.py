@@ -165,6 +165,10 @@ def context_route(project_id: UUID, input_version_id: UUID, drawing_id: Optional
             from solar_project_solve_preparation import prepare_solve as prepare
             preparation = prepare(context.intake, solve_frame, is_head=binding.is_head)
             if preparation["available"] and solve_frame is None:
+                from leaf_cloud_grants import solver_connection_refs
+                references = solver_connection_refs(str(binding.organization_id))
+                if references is not None:
+                    preparation["solver_connection_refs"] = references
                 _add_solve_history(context, preparation)
             result["solve_preparation"] = preparation
         return result
