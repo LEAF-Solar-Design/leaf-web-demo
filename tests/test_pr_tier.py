@@ -679,9 +679,8 @@ def test_full_mode_keeps_async_proof(runner, monkeypatch, tmp_path, async_author
 
 
 DEFERRED_SUITES = {
-    "web-studio-panels-proof", "web-studio-panels-proof-2",
-    "web-version-restore-proof", "web-version-restore-proof-2",
-    "studio-walk-regressions",
+    "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+    "web-version-restore-proof-2", "web-author-quota-gate", "studio-walk-regressions",
     "harness-vitest", "server-lab-runs",
 }
 
@@ -720,10 +719,12 @@ def test_unrelated_pr_defers_only_five_suites(runner, monkeypatch, deferred_case
     ("web-studio-panels-proof-2", "web/next.config.js"),
     ("web-version-restore-proof", "web/e2e/local/version-restore.spec.mjs"),
     ("web-version-restore-proof", "web/fixtures/version.json"),
-    ("web-version-restore-proof", "platform/migrations/0084_lab_runs.sql"),
+    ("web-version-restore-proof", "contract/version_restore.json"),
     ("web-version-restore-proof-2", "web/e2e/local/version-restore-2.spec.mjs"),
     ("web-version-restore-proof-2", "web/fixtures/version.json"),
-    ("web-version-restore-proof-2", "platform/migrations/0084_lab_runs.sql"),
+    ("web-version-restore-proof-2", "contract/version_restore.json"),
+    ("web-author-quota-gate", "web/e2e/author-quota-gate.spec.mjs"),
+    ("web-author-quota-gate", "contract/author_quota.json"),
     ("studio-walk-regressions", "web/e2e/regressions/runGate.mjs"),
     ("studio-walk-regressions", "dispatch/worker.py"),
     ("harness-vitest", "harness/test/operatorLoop.test.ts"),
@@ -745,7 +746,8 @@ def test_mixed_pr_paths_retain_only_affected_deferred_suites(runner, monkeypatch
     monkeypatch.setenv("LEAF_CHANGED_PATHS", '["docs/ci.md", "platform/migrations/0084_lab_runs.sql"]')
     selected = {s.id for s in runner.select_pr_tier(suites, document)}
     assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {
-        "web-studio-panels-proof", "web-studio-panels-proof-2",
+        "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+        "web-version-restore-proof-2", "web-author-quota-gate",
     }
 
 
@@ -777,7 +779,8 @@ def test_mixed_pr_paths_keep_only_related_deferred_suites(runner, monkeypatch, d
     ]))
     selected = {s.id for s in runner.select_pr_tier(suites, document)}
     assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {
-        "web-studio-panels-proof", "web-studio-panels-proof-2",
+        "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+        "web-version-restore-proof-2", "web-author-quota-gate",
     }
 
 
