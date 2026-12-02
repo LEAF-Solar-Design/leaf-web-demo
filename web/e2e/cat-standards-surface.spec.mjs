@@ -14,6 +14,9 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const PROOF_DIR = join(HERE, '..', '..', 'artifacts', 'cat-operator-proof')
 const UNIFIED_PROOF_DIR = join(HERE, '..', '..', 'artifacts', 'unified-surface-proof', 'wave0-route')
 
+// Receipt artifact list includes video.webm; retain unconditional recording here.
+test.use({ video: 'on' })
+
 test('standards surface keeps the complete cat operator flow in one scene', async ({ page }, testInfo) => {
   test.setTimeout(360_000)
   const walkStartedAt = Date.now()
