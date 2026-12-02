@@ -91,7 +91,8 @@ def test_web_vitest_missing_helper_or_full_override_keeps_full_command(
     monkeypatch.setattr(g.subprocess, "run", child)
     result = g.run_suite(suite, tmp_path, reporting_disabled=True)
     assert result.status == "PASS"
-    assert captured[0][0] == suite.argv
+    expected_workers = g.resolve_vitest_max_workers(g._effective_cpus(), g._effective_mem_bytes())
+    assert captured[0][0] == g._apply_vitest_max_workers(suite.argv, expected_workers)
     assert captured[0][1]["LEAF_VITEST_VERIFIED_RELATED"] == "0"
     assert result.vitest_selection["mode"] == "full"
     assert result.vitest_selection["reason"] == (
@@ -134,12 +135,14 @@ def test_web_related_execution_empty_errors_and_full_floors(
     assert result.status == status
     assert result.vitest_selection["mode"] == mode
     assert suite.argv == original and g.catalog_fingerprint([suite]) == fingerprint
+    expected_workers = g.resolve_vitest_max_workers(g._effective_cpus(), g._effective_mem_bytes())
+    expected_argv = g._apply_vitest_max_workers(original, expected_workers)
     if mode == "related":
         assert captured[0][:3] == ["npx.cmd" if os.name == "nt" else "npx", "vitest", "related"]
-        assert all(word in captured[0] for word in original[4:])
+        assert all(word in captured[0] for word in expected_argv[4:])
         assert "--run" in captured[0] and "--passWithNoTests" in captured[0]
     else:
-        assert captured[0] == original
+        assert captured[0] == expected_argv
     assert "LEAF_VITEST_SELECTION " in result.log_path.read_text(encoding="utf-8")
     assert g.executed_count(result) == g.parse_vitest(output)["got"] - g.parse_vitest(output)["skipped"]
 
@@ -2394,16 +2397,19 @@ def test_postgres_proof_files_are_registered_with_exact_counts():
         "web-vitest-1": 1,
         "web-vitest-2": 1,
         "web-vitest-3": 1,
+        "web-vitest-4": 1,
+        "web-vitest-5": 1,
+        "web-vitest-6": 1,
     }
     assert {
         suite_id: suites[suite_id].expected
         for suite_id in measured_residual_floors
     } == measured_residual_floors
 
-    for shard in range(1, 4):
+    for shard in range(1, 7):
         suite = suites[f"web-vitest-{shard}"]
         assert suite.argv == [
-            g._npm(), "run", "test:unit", "--", f"--shard={shard}/3",
+            g._npm(), "run", "test:unit", "--", f"--shard={shard}/6",
             "--exclude=src/site/surfaceGates.test.js",
             "--exclude=src/site/toolCastStageBar.test.js",
             "--maxWorkers=2",
@@ -4742,9 +4748,9 @@ def test_measured_weights_name_only_registered_suites():
 
 
 @pytest.mark.parametrize("suite_id, seconds", [
-    ("device-agent-tests", 59.6),
-    ("platform", 66.6),
-    ("server-reconcile-sessions-authority", 59.1),
+    ("device-agent-tests", 65.3),
+    ("platform", 175.3),
+    ("server-reconcile-sessions-authority", 64.0),
 ])
 def test_full_mode_measured_weights_replace_default(suite_id, seconds):
     g = _load_runner()
@@ -4809,14 +4815,91 @@ def test_pr_tier_three_shard_memory_rebalance():
                    g.partition_suites(selection, count)
 
 
-def test_partition_separates_all_three_web_vitest_suites():
+def test_partition_separates_all_six_web_vitest_suites():
     g = _load_runner()
     suites = g.build_suites()
-    web_ids = {f"web-vitest-{shard}" for shard in range(1, 4)}
+    web_ids = {f"web-vitest-{shard}" for shard in range(1, 7)}
     assert {s.id for s in suites if s.id.startswith("web-vitest")} == web_ids
-    assert all(g._MEASURED_EST_S[sid] == 140.0 for sid in web_ids)
-    partitions = g.partition_suites(suites, 3)
-    assert all(len(web_ids & {s.id for s in shard}) == 1 for shard in partitions)
+    assert all(g._MEASURED_EST_S[sid] == 211.2 for sid in web_ids)
+    partitions_3 = g.partition_suites(suites, 3)
+    counts_3 = [len(web_ids & {s.id for s in shard}) for shard in partitions_3]
+    assert counts_3 == [2, 2, 2]
+    partitions_6 = g.partition_suites(suites, 6)
+    counts_6 = [len(web_ids & {s.id for s in shard}) for shard in partitions_6]
+    assert counts_6 == [1, 1, 1, 1, 1, 1]
+
+
+def test_partition_separates_massive_browsers_barriers_and_is_host_independent(monkeypatch):
+    g = _load_runner()
+    suites = g.build_suites()
+    massive = {
+        "web-studio-panels-proof",
+        "web-version-restore-proof",
+        "web-ios-ship-surface-proof",
+        "web-async-author-stage",
+    }
+    barriers = g._PRELUDE_WRITERS | g._SERVICE_SMOKE_SUITES
+    for shard_count in (6, 7):
+        parts = g.partition_suites(suites, shard_count)
+        massive_counts = [len(massive & {s.id for s in sh}) for sh in parts]
+        assert sum(massive_counts) == 4 and max(massive_counts) == 1, (shard_count, massive_counts)
+        barrier_counts = [len(barriers & {s.id for s in sh}) for sh in parts]
+        assert sum(barrier_counts) == len(barriers) and max(barrier_counts) == 1, (shard_count, barrier_counts)
+    # Partition must be identical regardless of host RAM (fan-in determinism).
+    monkeypatch.setattr(g, "_effective_mem_bytes", lambda: 4 * 2 ** 30)
+    low_ram = [[s.id for s in sh] for sh in g.partition_suites(suites, 6)]
+    monkeypatch.setattr(g, "_effective_mem_bytes", lambda: 64 * 2 ** 30)
+    high_ram = [[s.id for s in sh] for sh in g.partition_suites(suites, 6)]
+    monkeypatch.setattr(g, "_effective_mem_bytes", lambda: None)
+    unknown_ram = [[s.id for s in sh] for sh in g.partition_suites(suites, 6)]
+    assert low_ram == high_ram == unknown_ram
+    # Synthetic suites with empty argv must pack cleanly.
+    stubs = [g.Suite(f"stub-{i}", f"stub {i}", "pytest", g.REPO, [], 1) for i in range(4)]
+    stub_parts = g.partition_suites(stubs, 2)
+    assert sorted(s.id for sh in stub_parts for s in sh) == [s.id for s in stubs]
+
+
+@pytest.mark.parametrize("cpus, mem_bytes, override, expected", [
+    (2, 4 * 2 ** 30, None, 2),
+    (4, 8 * 2 ** 30, None, 2),
+    (6, 8 * 2 ** 30, None, 3),
+    (8, 8 * 2 ** 30, None, 3),
+    (8, 10 * 2 ** 30, None, 4),
+    (8, 15 * 2 ** 30, None, 4),
+    (36, 72 * 2 ** 30, None, 4),
+    (8, 6 * 2 ** 30, None, 2),
+    (8, 15 * 2 ** 30, "2", 2),
+    (8, 15 * 2 ** 30, "1", 1),
+    (8, 15 * 2 ** 30, "5", 4),
+    (8, 15 * 2 ** 30, "bad", 4),
+])
+def test_resolve_vitest_max_workers_respects_quota_memory_and_override(cpus, mem_bytes, override, expected):
+    g = _load_runner()
+    assert g.resolve_vitest_max_workers(cpus, mem_bytes, override=override) == expected
+    rewritten = g._apply_vitest_max_workers(
+        ["npm", "run", "test:unit", "--", "--shard=1/6", "--maxWorkers=2"], expected)
+    assert rewritten[-1] == f"--maxWorkers={expected}"
+
+
+def test_x04_intake_selection_four_way_split_preserves_files_and_floor():
+    g = _load_runner()
+    by_id = {s.id: s for s in g.build_suites()}
+    ids = [
+        "server-x04-intake-selection",
+        "server-x04-intake-selection-2",
+        "server-x04-intake-selection-3",
+        "server-x04-intake-selection-4",
+    ]
+    all_files = []
+    for sid in ids:
+        suite = by_id[sid]
+        files = [a for a in suite.argv if str(a).startswith("tests/")]
+        assert 55 <= len(files) <= 65, (sid, len(files))
+        assert suite.kind == "pytest" and suite.cwd == g.SERVER
+        assert g.conflict_resources(suite) == frozenset()
+        all_files.extend(files)
+    assert len(all_files) == 242 and len(set(all_files)) == 242
+    assert sum(by_id[sid].expected for sid in ids) >= 1934
 
 
 def test_partition_separates_the_two_heaviest_suites():
@@ -6385,10 +6468,12 @@ def test_jobs_conflicts_are_classified_into_resource_lanes():
     for suite in suites:
         assert bool(g.conflict_resources(suite)) == bool(g.serial_suite_reason(suite)), suite.id
     assert {"web-tree", "harness-tree"} <= g.conflict_resources(by_id["web-link-service-flow"])
+    assert "web-link-service-flow" not in g._PRELUDE_WRITERS
+    assert "harness-tree" in g.conflict_resources(by_id["scripts-proof-project"])
     assert g.conflict_resources(by_id["studio-walk-regressions"]) == frozenset({"web-tree", "harness-tree"})
     assert "studio-walk-regressions" in {s.id for s in prelude}
     assert g.conflict_resources(by_id["server-backbone"]) == frozenset({"authored-store"})
-    for shard in range(1, 4):
+    for shard in range(1, 7):
         suite = by_id[f"web-vitest-{shard}"]
         resources = g.conflict_resources(suite)
         assert suite.id not in g._WEB_SOURCE_READERS
@@ -6729,14 +6814,15 @@ _GIB = 2 ** 30
 
 
 @pytest.mark.parametrize("cpus, mem_bytes, expected", [
-    (8, 15 * _GIB, 4),
+    (8, 15 * _GIB, 6),
+    (8, 10 * _GIB, 6),
     (8, 8 * _GIB, 4),  # leaf-ci-run-1 and run-2: cpus 8, 8 GiB
     (36, 72 * _GIB, 16),
     (4, 7 * _GIB, 2),
     (2, 3 * _GIB, 1),
     (1, None, 1),
     (72, 144 * _GIB, 16),
-    (24, 72 * _GIB, 12),
+    (24, 72 * _GIB, 16),
     (36, 9 * _GIB, 4),
     (3, 12 * _GIB, 2),
     (3, 5 * _GIB, 2),
@@ -7771,7 +7857,7 @@ def test_web_stage_contracts_have_one_early_owner():
     import json
     selection = json.loads((g.REPO / "scripts/ci/test-selection-map.json").read_text())
     assert selection["mandatory_suite_ids"].count(row.id) == 1
-    for shard in range(1, 4):
+    for shard in range(1, 7):
         heavy = next(s for s in suites if s.id == f"web-vitest-{shard}")
         for file in files:
             assert heavy.argv.count(f"--exclude={file}") == 1
@@ -7781,7 +7867,7 @@ def test_web_stage_contracts_have_one_early_owner():
 def test_early_feedback_collects_all_reds_and_never_starts_heavy(tmp_path, monkeypatch, capsys):
     g = _load_runner()
     suites = [g.Suite(name, name, "script", tmp_path, ["fixture"], None)
-              for name in ["web-build", "harness-tsc-noemit", "server-campaign-dxf-inventory", "gate-runner-selftest",
+              for name in ["web-build", "harness-tsc-noemit", "server-campaign-dxf-inventory", "server-sip-r5-routes",
                            "web-stage-source-contracts", "web-studio-panels-proof"]]
     seen = []
     def run(suite, *_args, **_kwargs):
@@ -7793,21 +7879,21 @@ def test_early_feedback_collects_all_reds_and_never_starts_heavy(tmp_path, monke
     results, attempts = g.run_suites_parallel(suites, tmp_path, 2, 3, True,
                                              early_feedback=True,
                                              before_heavy_command=["trusted-ci", "--heavy-prerequisites"])
-    assert set(seen) == {"harness-tsc-noemit", "server-campaign-dxf-inventory", "gate-runner-selftest", "web-stage-source-contracts"}
+    assert set(seen) == {"harness-tsc-noemit", "server-campaign-dxf-inventory", "server-sip-r5-routes", "web-stage-source-contracts"}
     assert len(seen) == 4 and all(n == 1 for n in attempts.values())
     assert all(r.status == "FAIL" for r in results)
     output = capsys.readouterr().out
     assert "GATE_RESULT id=harness-tsc-noemit status=FAIL" in output
     assert "GATE_RESULT id=server-campaign-dxf-inventory status=FAIL" in output
     assert "GATE_RESULT id=web-stage-source-contracts status=FAIL" in output
-    assert "GATE_RESULT id=gate-runner-selftest status=FAIL" in output
+    assert "GATE_RESULT id=server-sip-r5-routes status=FAIL" in output
     assert "heavy_started=0" in output
 
 
 def test_early_feedback_healthy_catalog_parity_and_dependency_barrier(tmp_path, monkeypatch):
     g = _load_runner()
     names = ["web-studio-panels-proof", "harness-tsc-noemit", "web-build",
-             "server-campaign-dxf-inventory", "gate-runner-selftest", "web-stage-source-contracts", "other-full-control"]
+             "server-campaign-dxf-inventory", "server-sip-r5-routes", "web-stage-source-contracts", "other-full-control"]
     suites = [g.Suite(name, name, "script", tmp_path, ["fixture"], None) for name in names]
     seen = []
     def run(suite, *_args, **_kwargs):
@@ -8115,7 +8201,7 @@ def test_early_feedback_actual_trusted_heavy_entry_preserves_producers(tmp_path)
 
 _SIP_EARLY_POLICY_IDS = (
     "server-sip-r3b-chain", "server-sip-r4-jobs", "server-sip-r5-policy",
-    "server-sip-r6-routes", "server-sip-r3c-multi-add",
+    "server-sip-r3c-multi-add",
     "server-sip-r3d-conductors", "server-sip-r3e-groups",
     "server-start-leaf-harness-config",
 )
@@ -8201,8 +8287,9 @@ def test_service_smoke_row_registration_is_unique_and_mandatory():
     assert row.cwd == g.WEB and row.timeout_s == 600
     assert row.uses_database and row.db_gated and row.requires_linux
     assert not row.opt_in_env and not row.db_deferred
-    assert row.id not in g._EARLY_FEEDBACK_SUITES and len(g._EARLY_FEEDBACK_SUITES) == 17
-    assert "gate-runner-selftest" in g._EARLY_FEEDBACK_SUITES
+    assert row.id not in g._EARLY_FEEDBACK_SUITES and len(g._EARLY_FEEDBACK_SUITES) == 14
+    assert "web-stage-source-contracts" in g._EARLY_FEEDBACK_SUITES
+    assert not ({"server-sip-r6-routes", "gate-runner-selftest", "web-app-wiring"} & g._EARLY_FEEDBACK_SUITES)
     assert row.argv[1:] == ["--no-install", "playwright", "test", "--config", "playwright.page-service.config.mjs", "--workers=1"]
     assert all(not any("page-service.config" in arg or "project-page.service" in arg for arg in s.argv)
                for s in suites if s.id != row.id)

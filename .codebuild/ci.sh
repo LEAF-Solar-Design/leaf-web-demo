@@ -904,7 +904,9 @@ fi
 # Workflows still dark: speculate-platform-images, prewarm-staging-cutover,
 # the two PostgreSQL gates behind path filters, simulator-gate, the qualify-*
 # dispatch workflows, and dispatch-staging-deploys.
-npm i -g npm@10
+if [[ "$(npm -v 2>/dev/null || true)" != 10.* ]]; then
+  npm i -g npm@10
+fi
 echo "node=$(node -v 2>/dev/null || true) npm=$(npm -v 2>/dev/null || true) python=$(python --version 2>&1)"
 BASE_REF="${CODEBUILD_WEBHOOK_BASE_REF:-}"; BASE_REF="${BASE_REF##refs/heads/}"; BASE_REF="${BASE_REF:-main}"
 if git rev-parse --verify -q "origin/$BASE_REF" >/dev/null; then echo "origin/$BASE_REF"; elif git rev-parse --verify -q "$BASE_REF" >/dev/null; then echo "$BASE_REF"; else echo "FATAL: base ref $BASE_REF not in clone"; git branch -a | head -20; exit 1; fi > /tmp/base_ref
@@ -953,7 +955,9 @@ echo "LEAF_T start contract $(date +%s%3N)"
 echo "=== job contract ==="
 cd "$CODEBUILD_SRC_DIR"
 echo "--- 1/2 Install contract test dependencies"
-python -m pip install pytest "PyYAML>=6"
+if ! python -c 'import pytest, yaml' >/dev/null 2>&1; then
+  python -m pip install pytest "PyYAML>=6"
+fi
 cd "$CODEBUILD_SRC_DIR"
 echo "--- 2/2 Run workflow shape contract"
 PYTHONSAFEPATH=1 python -m pytest -q \

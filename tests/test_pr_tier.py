@@ -839,7 +839,7 @@ def test_non_web_pr_bounds_all_real_web_shards_without_changing_catalog(
     bounded = []
     for suite in observed:
         original = originals[suite.id]
-        if suite.id in {"web-vitest-1", "web-vitest-2", "web-vitest-3"}:
+        if suite.id in runner._WEB_VITEST_IDS:
             identities = [reason.removeprefix("fail30:") for reason in document["reasons"][suite.id]
                           if reason.startswith("fail30:")]
             paths = suite.argv[len(original.argv):]
@@ -852,7 +852,7 @@ def test_non_web_pr_bounds_all_real_web_shards_without_changing_catalog(
             bounded.append(suite.id)
         else:
             assert suite is original
-    assert len(bounded) == 3
+    assert len(bounded) == 6
     assert fingerprint == runner.catalog_fingerprint(suites)
 
 
@@ -1226,6 +1226,9 @@ def test_committed_pr_tier_covers_full_live_catalog_and_normalizes_owned_paths(r
 
 @pytest.mark.parametrize("changed_path,expected_sid", [
     ("server/x04_intake.py", "server-x04-intake-selection"),
+    ("server/x04_intake.py", "server-x04-intake-selection-2"),
+    ("server/x04_intake.py", "server-x04-intake-selection-3"),
+    ("server/x04_intake.py", "server-x04-intake-selection-4"),
     ("server/dxf_intake.py", "server-x04-intake-selection"),
     ("tools/xbench/x07_profile_workflow.py", "server-x07-offline"),
     ("tools/xbench/tests/x07_role_diff_adapter_dom.cjs", "server-x07-offline"),

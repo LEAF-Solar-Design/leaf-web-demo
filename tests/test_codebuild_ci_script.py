@@ -986,6 +986,40 @@ printf '%s\\n' "$gate_status"
         self.assertNotRegex(block, r"\bexit\b")
         self.assertNotRegex(block, r"\bgate_status\s*=")
 
+    @unittest.skipUnless(BASH, "bash is not on PATH; setup guard checks require bash")
+    def test_setup_guards_skip_redundant_npm_and_contract_pip_installs(self):
+        script = CI_PATH.read_text(encoding="utf-8")
+        npm_start = script.index('if [[ "$(npm -v 2>/dev/null || true)" != 10.* ]]; then')
+        npm_block = script[npm_start:script.index('\nfi\n', npm_start) + 4]
+        pip_start = script.index("if ! python -c 'import pytest, yaml' >/dev/null 2>&1; then")
+        pip_block = script[pip_start:script.index('\nfi\n', pip_start) + 4]
+
+        for npm_ver, expect_install in (("10.9.0", False), ("9.8.1", True)):
+            with self.subTest(npm_ver=npm_ver):
+                cmd = (
+                    'set -euo pipefail\n'
+                    'npm() {\n'
+                    f'  if [[ "$*" == "-v" ]]; then echo "{npm_ver}"; return 0; fi\n'
+                    '  echo "CALLED:$*"\n'
+                    '}\n' + npm_block
+                )
+                res = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=30)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual("CALLED:i -g npm@10" in res.stdout, expect_install)
+
+        for has_deps, expect_pip in ((True, False), (False, True)):
+            with self.subTest(has_deps=has_deps):
+                cmd = (
+                    'set -euo pipefail\n'
+                    'python() {\n'
+                    f'  if [[ "${{1:-}}" == "-c" ]]; then return {0 if has_deps else 1}; fi\n'
+                    '  echo "CALLED:$*"\n'
+                    '}\n' + pip_block
+                )
+                res = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=30)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual("CALLED:-m pip install pytest PyYAML>=6" in res.stdout, expect_pip)
+
     def test_autofill_solver_fetch_is_pinned_and_fail_open(self):
         script = CI_PATH.read_text(encoding="utf-8")
         block = script.split("# LEAF_AUTOFILL_SOLVER_BEGIN\n", 1)[1].split(
