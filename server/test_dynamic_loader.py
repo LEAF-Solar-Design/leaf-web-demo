@@ -403,3 +403,75 @@ def test_no_hardcoded_handler_for_authored_op(stack):
     sc_src = (PROJECT_ROOT / "engine" / "selfcheck.py").read_text(encoding="utf-8")
     mirrors_region = sc_src[sc_src.index("MIRRORS = {"):sc_src.index("def run_mock")]
     assert f'"{engine_op}"' not in mirrors_region, f"{engine_op} leaked into MIRRORS"
+
+
+def test_bad_params_reason_codes_cover_every_loader_site(monkeypatch):
+    import types
+    import tool_loader
+
+    monkeypatch.delenv("LEAF_SANDBOX", raising=False)
+    monkeypatch.delenv("LEAF_TOOL_SANDBOX_PROVIDER", raising=False)
+
+    # 1. Parameter schema validation
+    schema_tool = {
+        "name": "count-by-layer", "version": "1.0.0", "engine_op": "count_by_layer",
+        "params": {"type": "object", "properties": {"layer": {"type": "string"}}, "required": ["layer"]},
+    }
+    env = tool_loader.run_tool_dynamic(schema_tool, {}, {}, aps_live=False)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_PARAMS_SCHEMA_INVALID"
+
+    # 2. Instant tool with batch_fallback=False
+    instant_only = {"name": "instant-list-layers", "version": "1.0.0",
+                    "execution_class": "instant", "batch_fallback": False}
+    env = tool_loader.run_tool_dynamic(instant_only, {}, {}, aps_live=False)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_INSTANT_EXECUTOR_REQUIRED"
+
+    # 3. Instant tool with batch_fallback=True but unverified artifact/digest
+    instant_unverified = {"name": "instant-list-layers", "version": "9.9.9",
+                          "execution_class": "instant", "batch_fallback": True}
+    env = tool_loader.run_tool_dynamic(instant_unverified, {}, {}, aps_live=False)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_INSTANT_FALLBACK_UNVERIFIED"
+
+    # 4. Staged test source forbidden under APS_LIVE=1
+    staged_tool = {"name": "staged-sample", "version": "1.0.0", "entry": "tools/staged-sample/tool.py"}
+    env = tool_loader.run_tool_dynamic(staged_tool, {}, {}, aps_live=True, test_source="def run(i, p): return ({}, None)")
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_STAGED_TEST_APS_FORBIDDEN"
+
+    # 5. Staged test source with unsafe/missing Python entry
+    bad_entry_tool = {"name": "staged-sample", "version": "1.0.0", "entry": "../escape.py"}
+    env = tool_loader.run_tool_dynamic(bad_entry_tool, {}, {}, aps_live=False, test_source="def run(i, p): return ({}, None)")
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_STAGED_TEST_ENTRY_INVALID"
+
+    # 6. Staged test source exceeds sandbox size cap
+    oversized = "x" * (tool_loader._SANDBOX_LIMITS["source_bytes"] + 1)
+    env = tool_loader.run_tool_dynamic(staged_tool, {}, {}, aps_live=False, test_source=oversized)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_STAGED_TEST_SOURCE_TOO_LARGE"
+
+    # 7. Missing local implementation
+    missing_impl = {"name": "missing-local", "version": "1.0.0", "entry": "builtins/does_not_exist_999.py"}
+    env = tool_loader.run_tool_dynamic(missing_impl, {}, {}, aps_live=False)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_LOCAL_IMPL_MISSING"
+
+    # 8. Trusted read builtin raising InputValidationError
+    builtin_tool = {"name": "measure-panel-area", "version": "1.0.0",
+                    "engine_op": "measure_panel_area", "capabilities": ["drawing.read"]}
+
+    class FakeInputError(ValueError):
+        next_action = "Pick a valid unit."
+
+    fake_mod = types.SimpleNamespace(
+        InputValidationError=FakeInputError,
+        run=lambda _i, _p: (_ for _ in ()).throw(FakeInputError("invalid area input")),
+    )
+    monkeypatch.setattr(tool_loader, "_load_module", lambda _p: fake_mod)
+    env = tool_loader.run_tool_dynamic(builtin_tool, {}, {}, aps_live=False)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_EXECUTION_BAD_PARAMS"
+    assert env["error"]["next_action"] == "Pick a valid unit."

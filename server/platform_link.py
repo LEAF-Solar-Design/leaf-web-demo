@@ -34,12 +34,15 @@ Imports the platform package under the ``leaf_platform`` alias, exactly as
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import threading
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+
+_LOG = logging.getLogger(__name__)
 
 _lock = threading.Lock()
 # spine_job_id -> {"platform_job_id": uuid.UUID, "org_id": uuid.UUID}
@@ -682,9 +685,26 @@ def run_project_read_job(tenant, resolved_context, tool, params, idempotency_key
                 "error", "degraded_mode", "execution_provenance", "rule_reference") if key in result}
             # Reject unserializable/mutated output before it can poison the DB transaction.
             result = json.loads(json.dumps(result, allow_nan=False))
-        except Exception:
+        except Exception as exc:
             from envelopes import ErrorCode, err_envelope
             result = err_envelope(ErrorCode.INTERNAL, "project read execution failed", retryable=False)
+            result["error"]["reason_code"] = "PROJECT_READ_CALLBACK_EXCEPTION"
+            _LOG.warning(
+                "project_read_failed job_id=%s tool=%s error_code=%s reason_code=%s exception_type=%s",
+                row.get("job_id"), tool["name"], ErrorCode.INTERNAL,
+                "PROJECT_READ_CALLBACK_EXCEPTION", type(exc).__name__,
+            )
+        else:
+            if not result["ok"]:
+                err = result.get("error") if isinstance(result.get("error"), dict) else {}
+                raw_code = err.get("error_code")
+                raw_reason = err.get("reason_code")
+                safe_code = raw_code if isinstance(raw_code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", raw_code) else None
+                safe_reason = raw_reason if isinstance(raw_reason, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", raw_reason) else None
+                _LOG.warning(
+                    "project_read_failed job_id=%s tool=%s error_code=%s reason_code=%s",
+                    row.get("job_id"), tool["name"], safe_code, safe_reason,
+                )
         result["project_context"] = public_binding
         if result["ok"]:
             result["catalog_digest"] = digest

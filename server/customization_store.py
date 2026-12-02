@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -16,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 from uuid import uuid4
 
 from customization_audit import audit_payload, event_from_row
@@ -241,6 +242,19 @@ CREATE TABLE IF NOT EXISTS customization_deployment_audit (
   FOREIGN KEY (snapshot_id) REFERENCES customization_deployment_snapshots(snapshot_id)
 );
 """
+
+_MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,127}")
+
+
+def clean_model_id(value: Any) -> Optional[str]:
+    """Validate and bound a harness-reported authoring model identifier."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped or not _MODEL_ID_RE.fullmatch(stripped):
+        return None
+    return stripped
+
 
 _NEXT = {
     ChangeState.CREATED: {ChangeState.STAGING},
@@ -1047,6 +1061,59 @@ class SQLiteCustomizationStore(CustomizationRepository):
                  change.stage_attempt, change.version, staged_commit),
             )
 
+    def record_stage_model(
+        self, change: ChangeSet, model_id: str, *, staged_commit: str,
+    ) -> None:
+        """Persist authoring model_id on the staged audit event (write-once, no migration)."""
+        cleaned = clean_model_id(model_id)
+        if cleaned is None:
+            return
+        try:
+            staged_commit = require_sha(staged_commit, 40, "staged_commit")
+        except ValueError:
+            return
+        with self._transaction() as conn:
+            event = conn.execute(
+                "SELECT event_id, payload_json FROM customization_audit_events "
+                "WHERE tenant_id = ? AND change_set_id = ? AND next_state = ? AND staged_commit = ? "
+                "ORDER BY created_at DESC, event_id DESC LIMIT 1",
+                (change.tenant_id, change.change_set_id, ChangeState.STAGED.value, staged_commit),
+            ).fetchone()
+            if event is None:
+                return
+            try:
+                payload = json.loads(event["payload_json"])
+            except (TypeError, ValueError):
+                return
+            if not isinstance(payload, dict) or payload.get("model_id"):
+                return
+            payload["model_id"] = cleaned
+            conn.execute(
+                "UPDATE customization_audit_events SET payload_json = ? WHERE event_id = ?",
+                (json.dumps(payload, sort_keys=True), event["event_id"]),
+            )
+
+    def get_stage_model(
+        self, *, tenant_id: str, change_set_id: str, staged_commit: Optional[str],
+    ) -> Optional[str]:
+        """Read the persisted authoring model_id for a staged commit, if recorded."""
+        if not staged_commit:
+            return None
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM customization_audit_events "
+                "WHERE tenant_id = ? AND change_set_id = ? AND next_state = ? AND staged_commit = ? "
+                "ORDER BY created_at DESC, event_id DESC LIMIT 1",
+                (tenant_id, change_set_id, ChangeState.STAGED.value, staged_commit),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError):
+            return None
+        return clean_model_id(payload.get("model_id")) if isinstance(payload, dict) else None
+
     def complete_stage_claim(
         self, *, tenant_id: str, change_set_id: str, owner: str,
     ) -> bool:
@@ -1156,6 +1223,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
         stage_attempt: Optional[int] = None,
         catalog_record_fields_json: Optional[str] = None,
         compile_summary_json: Optional[str] = None,
+        author_model: Optional[str] = None,
     ) -> ChangeSet:
         validation_failure = None
         try:
@@ -1248,9 +1316,11 @@ class SQLiteCustomizationStore(CustomizationRepository):
                     "WHERE tenant_id = ? AND change_set_id = ?",
                     (snapshot, tenant_id, change_set_id),
                 )
+            cleaned_model = clean_model_id(author_model)
             self._transition_row(
                 conn, row, ChangeState.STAGED, expected_version, idempotency_key,
                 staged_commit=staged_commit, catalog_digest=catalog_digest,
+                audit_fields=({"model_id": cleaned_model} if cleaned_model else None),
             )
             conn.execute(
                 "UPDATE customization_change_sets SET stage_lease_owner = NULL, "
@@ -2044,6 +2114,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
         reason_code: Optional[str] = None, staged_commit: Optional[str] = None,
         catalog_digest: Optional[str] = None,
         allow_self_approval: bool = False,
+        audit_fields: Optional[dict[str, Any]] = None,
     ) -> ChangeSet:
         idempotency_key = require_bounded(idempotency_key, "idempotency_key", 200)
         if reason_code is not None:
@@ -2083,7 +2154,10 @@ class SQLiteCustomizationStore(CustomizationRepository):
         if updated.rowcount != 1:
             raise ChangeSetConflictError("change set was changed by another writer")
         result = self._find_change_set(conn, row.tenant_id, row.change_set_id)
-        self._append_audit(conn, result, row.state, next_state, idempotency_key, reason_code)
+        self._append_audit(
+            conn, result, row.state, next_state, idempotency_key, reason_code,
+            review_fields=audit_fields,
+        )
         return result
 
     def _append_audit(

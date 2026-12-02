@@ -642,6 +642,7 @@ async def import_solaredge_pdf(drawing_id: str, request: Request, project_id: Op
             "IMPORT_PDF_ENCRYPTED": (400, ErrorCode.BAD_PARAMS, False),
             "IMPORT_PDF_NO_PAGES": (400, ErrorCode.BAD_PARAMS, False),
             "IMPORT_PDF_TOO_MANY_PAGES": (400, ErrorCode.BAD_PARAMS, False),
+            "IMPORT_PDF_INSPECTION_TIMEOUT": (422, ErrorCode.BAD_PARAMS, False),
             "IMPORT_PDF_TOO_LARGE": (413, ErrorCode.BAD_PARAMS, False),
             "IMPORT_DRAWING_NOT_FOUND": (404, ErrorCode.BAD_PARAMS, False),
             "IMPORT_GRAPH_REQUIRED": (409, ErrorCode.BAD_PARAMS, False),
@@ -649,6 +650,8 @@ async def import_solaredge_pdf(drawing_id: str, request: Request, project_id: Op
             "IMPORT_QUOTA_EXCEEDED": (429, ErrorCode.QUOTA_EXCEEDED, False),
             "IMPORT_WRITES_DRAINED": (503, ErrorCode.INTERNAL, True),
             "IMPORT_STORE_UNAVAILABLE": (503, ErrorCode.INTERNAL, True),
+            "REPORT_BUSY": (503, ErrorCode.INTERNAL, True),
+            "REPORT_PARSE_UNAVAILABLE": (503, ErrorCode.INTERNAL, True),
             "IMPORT_SOURCE_CONFLICT": (500, ErrorCode.INTERNAL, False),
             "IMPORT_SOURCE_INVALID": (500, ErrorCode.INTERNAL, False),
         }
