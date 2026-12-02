@@ -4748,9 +4748,9 @@ def test_measured_weights_name_only_registered_suites():
 
 
 @pytest.mark.parametrize("suite_id, seconds", [
-    ("device-agent-tests", 59.6),
-    ("platform", 66.6),
-    ("server-reconcile-sessions-authority", 59.1),
+    ("device-agent-tests", 65.3),
+    ("platform", 175.3),
+    ("server-reconcile-sessions-authority", 64.0),
 ])
 def test_full_mode_measured_weights_replace_default(suite_id, seconds):
     g = _load_runner()
@@ -4820,13 +4820,43 @@ def test_partition_separates_all_six_web_vitest_suites():
     suites = g.build_suites()
     web_ids = {f"web-vitest-{shard}" for shard in range(1, 7)}
     assert {s.id for s in suites if s.id.startswith("web-vitest")} == web_ids
-    assert all(g._MEASURED_EST_S[sid] == 210.0 for sid in web_ids)
+    assert all(g._MEASURED_EST_S[sid] == 211.2 for sid in web_ids)
     partitions_3 = g.partition_suites(suites, 3)
     counts_3 = [len(web_ids & {s.id for s in shard}) for shard in partitions_3]
-    assert sum(counts_3) == 6 and all(c >= 1 for c in counts_3)
+    assert counts_3 == [2, 2, 2]
     partitions_6 = g.partition_suites(suites, 6)
     counts_6 = [len(web_ids & {s.id for s in shard}) for shard in partitions_6]
-    assert sum(counts_6) == 6 and max(counts_6) <= 2 and sum(c > 0 for c in counts_6) >= 5
+    assert counts_6 == [1, 1, 1, 1, 1, 1]
+
+
+def test_partition_separates_massive_browsers_barriers_and_is_host_independent(monkeypatch):
+    g = _load_runner()
+    suites = g.build_suites()
+    massive = {
+        "web-studio-panels-proof",
+        "web-version-restore-proof",
+        "web-ios-ship-surface-proof",
+        "web-async-author-stage",
+    }
+    barriers = g._PRELUDE_WRITERS | g._SERVICE_SMOKE_SUITES
+    for shard_count in (6, 7):
+        parts = g.partition_suites(suites, shard_count)
+        massive_counts = [len(massive & {s.id for s in sh}) for sh in parts]
+        assert sum(massive_counts) == 4 and max(massive_counts) == 1, (shard_count, massive_counts)
+        barrier_counts = [len(barriers & {s.id for s in sh}) for sh in parts]
+        assert sum(barrier_counts) == len(barriers) and max(barrier_counts) == 1, (shard_count, barrier_counts)
+    # Partition must be identical regardless of host RAM (fan-in determinism).
+    monkeypatch.setattr(g, "_effective_mem_bytes", lambda: 4 * 2 ** 30)
+    low_ram = [[s.id for s in sh] for sh in g.partition_suites(suites, 6)]
+    monkeypatch.setattr(g, "_effective_mem_bytes", lambda: 64 * 2 ** 30)
+    high_ram = [[s.id for s in sh] for sh in g.partition_suites(suites, 6)]
+    monkeypatch.setattr(g, "_effective_mem_bytes", lambda: None)
+    unknown_ram = [[s.id for s in sh] for sh in g.partition_suites(suites, 6)]
+    assert low_ram == high_ram == unknown_ram
+    # Synthetic suites with empty argv must pack cleanly.
+    stubs = [g.Suite(f"stub-{i}", f"stub {i}", "pytest", g.REPO, [], 1) for i in range(4)]
+    stub_parts = g.partition_suites(stubs, 2)
+    assert sorted(s.id for sh in stub_parts for s in sh) == [s.id for s in stubs]
 
 
 @pytest.mark.parametrize("cpus, mem_bytes, override, expected", [

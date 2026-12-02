@@ -6997,228 +6997,313 @@ def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
 # gate-runner-selftest pins every key here to a registered suite id so a
 # rename cannot strand a weight.
 _MEASURED_EST_S = {
-    # Measured 2026-11-11 from a full-mode gate job: previously unweighted suites above 50 s.
-    "device-agent-tests": 59.6,
-    "platform": 66.6,
-    "server-reconcile-sessions-authority": 59.1,
-    # Studio suite seconds measured 2026-10-28 on BUILD_GENERAL1_LARGE (gate build c5a2fa32, one run). The
-    # 2026-09-23 medians (344.9, 336.6, 211.7, 121.0) were about 5x high after the graph memo and left the
-    # shards that held them light. Without an entry they would fall back to the 2.0 s default.
-    "scripts-solar-w1-studio-string-add": 68.4,
-    "scripts-solar-w1-studio-string-delete": 65.1,
-    "scripts-solar-w1-studio-string-multi-add": 38.0,
-    "scripts-solar-w1-studio-solve": 28.5,
-    # Refreshed 2026-09-23 from build leaf-ci-leaf-web-demo:ab6b3982 (BUILD_GENERAL1_XLARGE, jobs auto=8).
-    "web-vitest-1": 210.0,
-    "web-vitest-2": 210.0,
-    "web-vitest-3": 210.0,
-    "web-vitest-4": 210.0,
-    "web-vitest-5": 210.0,
-    "web-vitest-6": 210.0,
-    "server-x04-intake-selection": 102.0,
-    "server-x04-intake-selection-2": 102.0,
-    "server-x04-intake-selection-3": 102.0,
-    "server-x04-intake-selection-4": 102.0,
-    "web-link-service-flow": 17.0,
-    "harness-vitest": 23.5,
-    "server-sessions-e2e": 16.3,
-    "platform-static": 26.8,
-    # Operator control-plane suites, MEASURED on the CI runner from the shard
-    # logs of run 33283298381 (the registration PR's own first green run), the
-    # same provenance as the 2026-08-17 entries below.
-    #
-    # Only production-unreachable earns an entry: at 3.4s it is the sole
-    # operator suite above _DEFAULT_EST_S. It leads because its O5 behavioral
-    # test spawns bash 14 times to execute the deploy workflow's own
-    # approval-mode branch. The other fifteen all measured 0.4-2.0s on CI, so
-    # the default already covers them.
-    #
-    # The first cut of this table modeled these from a LOADED WINDOWS host and
-    # over-weighted five suites by 3-10x (production-unreachable at 34.8 vs the
-    # real 3.4): Windows process creation dominated the model and does not
-    # exist on the Linux runner. Recorded because the direction is the trap --
-    # over-weighting cannot fail a gate, so nothing would have complained while
-    # the packer reserved a shard's worth of phantom load.
-    "server-operator-production-unreachable": 6.2,
-    "web-version-restore-proof": 163.9,
-    "server-checkout-crossproc": 63.7,
-    "server-backbone": 57.4,
-    "web-async-author-stage": 116.0,
-    "build-platform-images-workflow": 49.0,
-    "server-sessions-router": 30.3,
-    "executor": 21.4,
-    "server-turn-runner": 25.3,
-    "server-task-local-state-authority": 73.4,
-    "web-author-quota-gate": 41.1,
-    "server-write-loop": 12.0,
-    "server-sessions-routes": 8.5,
-    "server-wave5": 9.8,
-    "server-wave3": 11.4,
-    "server-hardening-3b": 10.1,
-    # web-pending-approvals-contract carried 7.3 here until #883. Its tests
-    # took 22ms; the rest was node:test waiting on telemetry.js's never-
-    # unref'd flush timer, misattributed to converse.js when first measured.
-    # With that unref'd the suite measures 0.23-0.29s (Windows, 3 runs,
-    # 2026-09-02, against 7.33/7.42s on 575bc57 for the A/B), so it takes the
-    # default like the other eight .test.mjs suites. Do not re-add it from a
-    # pre-#883 measurement.
-    "server-mcp-gateway-authority": 5.2,
-    "server-platform-customize": 6.0,
-    "server-wave4": 6.9,
-    "harness-tsc-noemit": 6.0,
-    "server-microvm": 5.3,
-    "server-agent-e2e": 6.6,
-    "server-jobs-connection-ownership": 8.3,
-    "server-dynamic-loader": 7.0,
-    "server-guest-purge": 6.5,
-    "web-demo-gate": 52.0,
-    "server-guest-uploads": 11.5,
-    "harness-tsc-build": 3.7,
-    "server-ui-wave": 7.7,
-    "server-wave2": 7.0,
-    "server-dependency-health": 16.9,
-    "server-dwg-local-extract": 5.4,
-    "server-submit-latency-metric": 5.7,
-    "web-build": 48.4,
-    "server-customization-adversarial": 3.0,
-    "server-job-lanes": 7.5,
-    # Measured 2026-10-28 on BUILD_GENERAL1_LARGE (gate build 6adf7f0a, 719 suites, one run): every suite of 5 s or
-    # more, from the run's summary rows. Re-measure the same way after a runner or catalog-wide change.
-    "gate-runner-selftest": 18.0,
-    "merge-queue-workflow": 40.2,
-    "prewarm-staging-cutover-workflow": 16.3,
-    "scripts-native-release-producer": 16.4,
-    "scripts-proof-string-sizer": 19.4,
-    "scripts-solar-parity-reachability": 5.1,
-    "scripts-solar-w1-studio-autofill": 16.4,
-    "scripts-solar-w1-studio-autofill-solve": 116.1,
-    "server-approval-policy": 17.4,
-    "server-broker-boundary": 5.0,
-    "server-campaigns": 11.2,
-    "server-cat-oracle": 14.3,
-    "server-customization-async-stage": 9.2,
-    "server-customization-runtime": 14.2,
-    "server-demo-actor": 7.8,
-    "server-demo-sessions": 5.2,
-    "server-e2e-golden": 7.3,
-    "server-entity-scope-binding": 47.2,
-    "server-guest-fail-closed": 5.1,
-    "server-guest-session-auth": 5.7,
-    "server-hardening-1c": 5.3,
-    "server-ios-ship-provider": 5.0,
-    "server-lab-activation": 10.2,
-    "server-lab-artifacts": 7.2,
-    "server-lab-artifacts-git": 8.4,
-    "server-lab-git-cutover": 13.6,
-    "server-lab-git-write": 11.6,
-    "server-lab-run-store": 5.1,
-    "server-lab-runs": 12.4,
-    "server-lab-stream": 7.6,
-    "server-lab-widgets": 7.6,
-    "server-lab-worker": 13.3,
-    "server-mcp-tenant-registry": 10.5,
-    "server-no-da-imports": 9.5,
+    # Measured 2026-12-02 from device CI full-mode shard medians (every registered suite >= 5.0 s,
+    # with web-vitest-1..6 split 1/6 of measured 3-shard total and server-x04-intake-selection{,-2,-3,-4}
+    # split 1/4 of the 407.6 s monolithic suite). Re-measure after any runner or catalog-wide change.
+    "build-platform-images-workflow": 73.4,
+    "device-agent-tests": 65.3,
+    "executor": 23.7,
+    "gate-runner-selftest": 76.7,
+    "harness-tsc-build": 7.1,
+    "harness-tsc-noemit": 14.1,
+    "harness-vitest": 99.0,
+    "merge-queue-workflow": 77.4,
+    "platform": 175.3,
+    "platform-addon-settings-api": 9.9,
+    "platform-org-invitations": 9.3,
+    "platform-sip-r14-exchange": 7.9,
+    "platform-sip-r14-sizing": 45.9,
+    "platform-sip-r3b-tools": 23.3,
+    "platform-sip-r3c-multi-add": 7.0,
+    "platform-sip-r3d-conductors": 8.9,
+    "platform-sip-r3e-groups": 17.6,
+    "platform-sip-r4-jobs": 5.6,
+    "platform-sip-r6-outputs": 15.2,
+    "platform-sip-w1c-exchange": 10.3,
+    "platform-static": 47.3,
+    "prewarm-staging-cutover-workflow": 22.0,
+    "scripts-ci-read-audit": 9.4,
+    "scripts-ci-suite-reads": 56.5,
+    "scripts-native-preview-completion": 10.3,
+    "scripts-native-preview-service": 15.3,
+    "scripts-native-preview-worker": 25.1,
+    "scripts-native-release-producer": 20.7,
+    "scripts-proof-project": 16.2,
+    "scripts-proof-project-pg": 5.5,
+    "scripts-proof-project-sizing": 6.0,
+    "scripts-proof-string-sizer": 21.3,
+    "scripts-solar-w1-studio-autofill": 18.0,
+    "scripts-solar-w1-studio-autofill-solve": 145.4,
+    "scripts-solar-w1-studio-solve": 29.2,
+    "scripts-solar-w1-studio-string-add": 97.2,
+    "scripts-solar-w1-studio-string-delete": 34.9,
+    "scripts-solar-w1-studio-string-multi-add": 64.2,
+    "server-agent-e2e": 5.6,
+    "server-agent-gate": 7.1,
+    "server-agent-gate-build-plan": 8.6,
+    "server-approval-policy": 17.3,
+    "server-arlo-lab-inputs": 13.4,
+    "server-arlo-review": 5.4,
+    "server-auth": 8.0,
+    "server-author-stage-status": 8.8,
+    "server-authored-tenant-isolation": 15.4,
+    "server-backbone": 59.6,
+    "server-backedge-author-identity": 6.5,
+    "server-branch-dev-publish": 13.3,
+    "server-branch-run-receipts": 14.1,
+    "server-branch-sync-receipts": 9.6,
+    "server-broker-boundary": 8.4,
+    "server-build-stage-authority": 12.0,
+    "server-c1a-project-read": 7.7,
+    "server-campaign-transform": 5.3,
+    "server-campaigns": 15.4,
+    "server-capabilities-promotion": 5.8,
+    "server-cat-oracle": 14.8,
+    "server-checkout-crossproc": 63.5,
+    "server-contract-freeze": 5.1,
+    "server-customization-adversarial": 5.2,
+    "server-customization-async-stage": 32.2,
+    "server-customization-branch-target": 31.1,
+    "server-customization-inline-review": 20.4,
+    "server-customization-record-fields-store": 7.4,
+    "server-customization-runtime": 26.8,
+    "server-customization-stage-grants": 57.3,
+    "server-customization-stage-recovery": 31.9,
+    "server-customization-stage-status-inline": 40.5,
+    "server-customization-tool-target-store": 5.2,
+    "server-demo-actor": 8.0,
+    "server-demo-actor-postgres": 98.0,
+    "server-demo-provisioning-postgres": 21.0,
+    "server-demo-sessions": 8.6,
+    "server-demo-sessions-postgres": 13.3,
+    "server-dependency-health": 17.0,
+    "server-deployment-source-identity": 5.8,
+    "server-device-relay": 18.8,
+    "server-device-store": 18.6,
+    "server-device-tools": 17.9,
+    "server-devices-router": 11.8,
+    "server-drawing-authority-postgres": 17.9,
+    "server-drawing-dxf-route": 6.7,
+    "server-dwg-local-extract": 7.5,
+    "server-dxf-extract-child": 21.1,
+    "server-dxf-intake-lines-text": 76.0,
+    "server-dynamic-loader": 9.3,
+    "server-e2e-golden": 5.2,
+    "server-entity-scope-admission": 5.6,
+    "server-entity-scope-binding": 50.3,
+    "server-estimator-surface": 5.5,
+    "server-g1a-canonical-e2e": 11.4,
+    "server-guest-fail-closed": 5.5,
+    "server-guest-purge": 8.0,
+    "server-guest-session-auth": 5.3,
+    "server-guest-uploads": 18.9,
+    "server-hardening-1c": 6.7,
+    "server-hardening-3b": 11.2,
+    "server-integration-browser-mount": 6.0,
+    "server-integration-element-save": 31.1,
+    "server-integration-tools": 96.8,
+    "server-investor-demo": 10.6,
+    "server-investor-demo-postgres": 20.4,
+    "server-job-lanes": 6.2,
+    "server-jobs-callbacks-postgres": 11.3,
+    "server-jobs-connection-ownership": 13.0,
+    "server-jobs-tenant-inflight-cap": 6.3,
+    "server-lab-activation": 78.6,
+    "server-lab-artifacts": 12.1,
+    "server-lab-artifacts-git": 25.7,
+    "server-lab-corpus-executor": 41.1,
+    "server-lab-corpus-export": 5.5,
+    "server-lab-evaluate": 6.1,
+    "server-lab-git-authority": 11.7,
+    "server-lab-git-cutover": 38.6,
+    "server-lab-git-write": 52.4,
+    "server-lab-run-store": 31.5,
+    "server-lab-runs": 63.0,
+    "server-lab-stream": 30.3,
+    "server-lab-surface": 21.9,
+    "server-lab-widgets": 17.8,
+    "server-lab-worker": 55.3,
+    "server-live-mutation-plan": 7.8,
+    "server-mcp-gateway-authority": 7.1,
+    "server-mcp-tenant-registry": 10.1,
+    "server-native-preview-job": 5.8,
+    "server-native-preview-remote": 30.9,
+    "server-native-project-routes": 7.2,
+    "server-no-da-imports": 8.8,
     "server-operator-integration-drills": 6.2,
-    "server-operator-router-authz-negative": 7.5,
-    "server-operator-vocab-freeze": 5.6,
-    "server-project-proof-identity": 7.2,
-    "server-router-authz-negative": 17.3,
-    "server-sip-r14-proof": 7.6,
-    "server-sip-r3b-tools": 57.7,
-    "server-sip-r3c-multi-add": 7.4,
-    "server-sip-r3d-conductors": 5.9,
-    "server-sip-r3e-groups": 9.3,
-    "server-sip-r4-runtime": 6.5,
-    "server-sip-r5-routes": 12.9,
-    "server-sip-r6-artifacts": 103.6,
-    "server-sip-r6-routes": 7.7,
-    "server-solar-civil-operations": 30.3,
-    "server-solar-civil-route": 64.7,
-    "server-solar-combiner-graph": 35.3,
-    "server-solar-combiner-intake-import": 35.7,
-    "server-solar-combiner-units": 40.3,
-    "server-solar-design-survives-saves": 19.7,
-    "server-solar-feeder-graph": 27.0,
-    "server-solar-feeder-units": 12.5,
-    "server-solar-frames-piles": 59.8,
-    "server-solar-graph-date-time": 5.9,
-    "server-solar-ground-compact-consumers": 22.6,
-    "server-solar-ground-compact-graph": 15.6,
-    "server-solar-ground-compact-string-tools": 22.9,
-    "server-solar-ground-conversion": 21.0,
-    "server-solar-ground-conversion-evidence": 5.7,
-    "server-solar-ground-equipment": 32.5,
-    "server-solar-ground-export-currency": 61.6,
-    "server-solar-ground-graph-codec": 21.6,
-    "server-solar-ground-invalidation": 10.8,
-    "server-solar-ground-outlines": 10.1,
-    "server-solar-ground-physical-admission": 13.8,
-    "server-solar-ground-route-kinds": 6.4,
-    "server-solar-ground-shade": 5.7,
-    "server-solar-ground-string-decode-memo": 36.5,
-    "server-solar-ground-terrain-adapter": 21.3,
-    "server-solar-import-sources": 12.1,
-    "server-solar-landxml-import": 6.9,
-    "server-solar-landxml-route": 10.9,
-    "server-solar-local-read": 7.1,
-    "server-solar-module-catalog": 5.7,
-    "server-solar-physical-state": 44.7,
-    "server-solar-pvcase-admission": 42.2,
-    "server-solar-pvcase-conversion": 7.9,
-    "server-solar-pvcase-graph": 20.4,
-    "server-solar-pvcase-outputs": 51.3,
-    "server-solar-pvcase-sources": 15.2,
-    "server-solar-settings-invalidation": 12.8,
-    "server-solar-solaredge-flow": 118.8,
-    "server-solar-solaredge-import": 11.0,
-    "server-solar-solaredge-parse": 9.5,
-    "server-solar-solaredge-parse-deadline": 16.1,
-    "server-solar-solaredge-pdf": 11.4,
-    "server-solar-solaredge-report": 22.3,
-    "server-solar-terrain-route": 6.7,
-    "server-solar-tool-cable-export": 43.1,
-    "server-solar-tool-central-inverter-add": 10.6,
-    "server-solar-tool-color-strings": 6.7,
-    "server-solar-tool-combiners": 37.1,
-    "server-solar-tool-design-presets": 6.6,
-    "server-solar-tool-electrical-schedules": 17.3,
-    "server-solar-tool-equipment-move": 8.1,
-    "server-solar-tool-feeders": 35.5,
-    "server-solar-tool-feeders-ground": 10.1,
-    "server-solar-tool-panel-groups": 12.5,
-    "server-solar-tool-panels-from-drawing": 8.7,
-    "server-solar-tool-solar-assign-strings": 7.9,
-    "server-solar-tool-solar-autofill": 29.4,
-    "server-solar-tool-solar-autofill-plan": 85.9,
-    "server-solar-tool-solar-elevation-zones": 13.4,
-    "server-solar-tool-solar-string-midpoint": 21.7,
-    "server-solar-tool-solar-string-multi-add": 6.5,
-    "server-solar-tool-solaredge-accept": 29.4,
-    "server-solar-tool-solaredge-tracking-read": 28.7,
-    "server-solar-tool-terrain-read": 10.8,
-    "server-solar-tool-trackers-to-panel-groups": 18.5,
-    "server-solar-tracker-rows-route": 6.7,
-    "server-solar-w1-route-consumers": 6.1,
-    "server-string-panels-units": 24.6,
-    "server-turn-queue": 5.0,
-    "server-version-plan-route": 6.0,
-    "server-w1-authored-reports": 8.5,
-    "server-w1-commit-solve-adapter": 38.3,
-    "server-w1-local-graph-jobs": 5.7,
-    "server-w1-local-graph-rail": 6.3,
-    "server-w1-project-settings": 5.0,
-    "server-w1-rooftop-acceptance": 194.1,
-    "server-w1-solve-commit": 5.1,
-    "server-w1-solve-parity": 7.0,
-    "server-w1-solve-split": 16.7,
-    "server-w1c-commit-solve": 8.3,
-    "server-w1c-solve-proposal": 7.8,
-    "studio-walk-regressions": 30.6,
-    "web-app-wiring": 31.7,
-    "web-ios-ship-surface-proof": 103.9,
-    "web-lifecycle-panel-proof": 58.6,
-    "web-staging-fixes-check": 34.7,
-    "web-studio-panels-proof": 265.5,
+    "server-operator-production-unreachable": 7.4,
+    "server-operator-router-authz-negative": 10.7,
+    "server-operator-vocab-freeze": 5.3,
+    "server-plan-conformance-corpus": 5.5,
+    "server-platform-customize": 16.4,
+    "server-platform-postgres-startup": 5.5,
+    "server-project-drawing-editor": 6.7,
+    "server-project-drawing-write": 9.8,
+    "server-project-editor-upload-source": 6.1,
+    "server-project-material-inspection": 11.8,
+    "server-project-preview-source": 10.9,
+    "server-project-proof-identity": 17.9,
+    "server-project-reference-materials": 7.2,
+    "server-project-solar-materialization": 24.9,
+    "server-project-solaredge": 62.1,
+    "server-project-string-tags": 21.5,
+    "server-publication-requests": 5.7,
+    "server-reconcile-sessions-authority": 64.0,
+    "server-router-authz-negative": 48.3,
+    "server-save-plan-version": 6.8,
+    "server-sessions-e2e": 20.1,
+    "server-sessions-router": 7.2,
+    "server-sessions-routes": 8.5,
+    "server-sip-r1-routes": 6.4,
+    "server-sip-r14-proof": 10.2,
+    "server-sip-r3b-chain": 5.9,
+    "server-sip-r3b-tools": 55.4,
+    "server-sip-r3c-multi-add": 8.8,
+    "server-sip-r3d-conductors": 7.3,
+    "server-sip-r3e-groups": 12.8,
+    "server-sip-r4-runtime": 8.8,
+    "server-sip-r5-routes": 15.4,
+    "server-sip-r6-artifacts": 119.4,
+    "server-sip-r6-read": 24.6,
+    "server-sip-r6-routes": 88.0,
+    "server-site": 5.1,
+    "server-solar-artifacts": 7.4,
+    "server-solar-civil-operations": 27.8,
+    "server-solar-civil-route": 69.2,
+    "server-solar-combiner-graph": 50.2,
+    "server-solar-combiner-intake-import": 27.9,
+    "server-solar-combiner-units": 38.0,
+    "server-solar-design-survives-saves": 20.5,
+    "server-solar-electrical-route-bridge": 5.8,
+    "server-solar-feeder-graph": 40.0,
+    "server-solar-feeder-units": 14.0,
+    "server-solar-frames-piles": 50.0,
+    "server-solar-graph-date-time": 8.1,
+    "server-solar-ground-admission": 5.6,
+    "server-solar-ground-compact-consumers": 27.5,
+    "server-solar-ground-compact-graph": 14.8,
+    "server-solar-ground-compact-string-tools": 17.3,
+    "server-solar-ground-conversion": 21.2,
+    "server-solar-ground-conversion-evidence": 5.3,
+    "server-solar-ground-equipment": 34.7,
+    "server-solar-ground-export-currency": 91.5,
+    "server-solar-ground-graph-codec": 25.5,
+    "server-solar-ground-invalidation": 12.0,
+    "server-solar-ground-outlines": 8.1,
+    "server-solar-ground-physical-admission": 17.6,
+    "server-solar-ground-route-kinds": 8.2,
+    "server-solar-ground-shade": 5.2,
+    "server-solar-ground-string-decode-memo": 53.2,
+    "server-solar-ground-terrain-adapter": 18.8,
+    "server-solar-import-sources": 16.9,
+    "server-solar-inverter-outputs": 5.1,
+    "server-solar-landxml-import": 10.7,
+    "server-solar-landxml-route": 13.3,
+    "server-solar-local-read": 7.4,
+    "server-solar-physical-head": 31.9,
+    "server-solar-physical-state": 38.9,
+    "server-solar-pvcase-admission": 46.1,
+    "server-solar-pvcase-conversion": 8.1,
+    "server-solar-pvcase-graph": 28.2,
+    "server-solar-pvcase-outputs": 72.9,
+    "server-solar-pvcase-sources": 14.0,
+    "server-solar-settings-invalidation": 15.8,
+    "server-solar-solaredge-flow": 133.2,
+    "server-solar-solaredge-import": 9.6,
+    "server-solar-solaredge-parse": 9.6,
+    "server-solar-solaredge-parse-deadline": 17.9,
+    "server-solar-solaredge-pdf": 9.3,
+    "server-solar-solaredge-report": 51.6,
+    "server-solar-string-tags": 21.2,
+    "server-solar-terrain-route": 8.9,
+    "server-solar-tool-cable-export": 99.5,
+    "server-solar-tool-central-inverter-add": 40.2,
+    "server-solar-tool-color-strings": 6.1,
+    "server-solar-tool-combiners": 127.7,
+    "server-solar-tool-design-presets": 5.8,
+    "server-solar-tool-electrical-schedules": 21.1,
+    "server-solar-tool-equipment-move": 9.0,
+    "server-solar-tool-feeders": 38.3,
+    "server-solar-tool-feeders-ground": 13.4,
+    "server-solar-tool-guardrails-read": 5.6,
+    "server-solar-tool-homeruns": 20.6,
+    "server-solar-tool-panel-groups": 16.7,
+    "server-solar-tool-panels-from-drawing": 19.6,
+    "server-solar-tool-physical-export": 11.5,
+    "server-solar-tool-solar-assign-strings": 13.6,
+    "server-solar-tool-solar-autofill": 40.4,
+    "server-solar-tool-solar-autofill-plan": 95.8,
+    "server-solar-tool-solar-elevation-zones": 12.8,
+    "server-solar-tool-solar-schedule": 11.4,
+    "server-solar-tool-solar-size-strings": 6.8,
+    "server-solar-tool-solar-string-midpoint": 23.1,
+    "server-solar-tool-solar-string-multi-add": 9.4,
+    "server-solar-tool-solar-string-reports": 35.7,
+    "server-solar-tool-solaredge-accept": 30.2,
+    "server-solar-tool-solaredge-tracking-read": 35.0,
+    "server-solar-tool-terrain-read": 16.5,
+    "server-solar-tool-trackers-to-panel-groups": 15.7,
+    "server-solar-tracker-rows": 6.0,
+    "server-solar-tracker-rows-route": 8.8,
+    "server-solar-w1-route-consumers": 6.5,
+    "server-string-panels-units": 46.2,
+    "server-submit-latency-metric": 5.3,
+    "server-task-local-state-authority": 107.4,
+    "server-tenant-catalog": 8.1,
+    "server-tenant-plugin-check": 5.1,
+    "server-tenant-publish": 12.2,
+    "server-tool-envelopes": 5.6,
+    "server-turn-queue": 5.7,
+    "server-turn-runner": 29.3,
+    "server-ui-wave": 7.0,
+    "server-version-plan-route": 8.1,
+    "server-version-restore": 13.3,
+    "server-w1-authored-reports": 10.2,
+    "server-w1-catalog-gates": 6.3,
+    "server-w1-commit-solve-adapter": 36.5,
+    "server-w1-local-graph-jobs": 10.2,
+    "server-w1-local-graph-rail": 7.4,
+    "server-w1-rooftop-acceptance": 195.4,
+    "server-w1-routes-schedule": 5.1,
+    "server-w1-seed-product-path": 7.7,
+    "server-w1-solve-commit": 6.6,
+    "server-w1-solve-parity": 7.9,
+    "server-w1-solve-split": 52.5,
+    "server-w1c-commit-solve": 15.3,
+    "server-w1c-commit-solve-postgres": 14.9,
+    "server-w1c-solve-proposal": 37.4,
+    "server-w1c-solve-proposal-postgres": 17.4,
+    "server-w2-autofill": 6.1,
+    "server-wave2": 9.4,
+    "server-wave3": 9.7,
+    "server-wave4": 6.4,
+    "server-wave5": 8.8,
+    "server-write-loop": 13.2,
+    "server-x04-intake-selection": 101.9,
+    "server-x04-intake-selection-2": 101.9,
+    "server-x04-intake-selection-3": 101.9,
+    "server-x04-intake-selection-4": 101.9,
+    "server-x07-offline": 175.8,
+    "studio-walk-regressions": 144.5,
+    "web-app-wiring": 47.5,
+    "web-async-author-stage": 261.4,
+    "web-author-quota-gate": 67.7,
+    "web-build": 54.2,
+    "web-demo-gate": 28.8,
+    "web-ios-ship-surface-proof": 262.0,
+    "web-lifecycle-panel-proof": 77.3,
+    "web-link-service-flow": 77.5,
+    "web-page-service-smoke": 52.3,
+    "web-staging-fixes-check": 37.8,
+    "web-studio-panels-proof": 291.9,
+    "web-version-restore-proof": 269.9,
+    "web-vitest-1": 211.2,
+    "web-vitest-2": 211.2,
+    "web-vitest-3": 211.2,
+    "web-vitest-4": 211.2,
+    "web-vitest-5": 211.2,
+    "web-vitest-6": 211.2,
+    "web-walk-unit": 11.4,
 }
 _DEFAULT_EST_S = 2.0
 
@@ -7227,26 +7312,198 @@ def suite_weight(suite: Suite) -> float:
     return _MEASURED_EST_S.get(suite.id, _DEFAULT_EST_S)
 
 
-def partition_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]:
-    """Deterministic longest-processing-time partition of the catalog.
+_PACKER_JOBS_MODEL = 6
+_PACKER_MASSIVE_BROWSER_MIN_S = 200.0
+_PACKER_EXTRA_HEAVY_BROWSERS = frozenset({
+    "studio-walk-regressions",
+    "web-link-service-flow",
+    "web-demo-gate",
+})
+_BROWSER_MEMORY_ORDER = (
+    "web-studio-panels-proof", "web-author-quota-gate",
+    "web-version-restore-proof", "web-async-author-stage",
+    "web-lifecycle-panel-proof", "web-ios-ship-surface-proof",
+)
 
-    Heaviest suite first (ties broken by id), each into the currently
-    least-loaded shard (ties broken by lowest index). Every input on both
-    sides of a tie is totally ordered, so the same catalog and count always
-    produce the same partition — the property the fan-in verifier recomputes
-    and stands on. Within a shard, suites run in catalog order, like a full
-    run does.
+
+def _packer_locks(suite: Suite) -> frozenset[str]:
+    """Static, host-independent equivalent of lane_resources() for deterministic sharding.
+
+    Never consults host memory or CPU count so every shard and fan-in verifier
+    recomputes the exact same partition regardless of container size or OS.
+    Assumes the two-lane CI browser-memory topology and keeps web-tree excluding
+    both browser-memory lanes, matching lane_resources().
+    """
+    if not serial_suite_reason(suite):
+        return frozenset()
+    override = _CONFLICT_RESOURCES_OVERRIDE.get(suite.id)
+    if override is not None:
+        held = set(override)
+        if suite.db_gated or suite.uses_database:
+            held.add("postgres")
+    else:
+        table_reason = _SERIAL_SUITE_REASONS.get(suite.id, "")
+        held = set()
+        if suite.reset_authored:
+            held.add("authored-store")
+        if suite.db_gated or suite.uses_database or table_reason == "shared PostgreSQL schema":
+            held.add("postgres")
+        if table_reason == "shared authored catalog or tool bodies":
+            held.add("authored-store")
+        isolated_browser = isolated_browser_suite(suite)
+        if isolated_browser:
+            held.add("browser-memory-" + str(_BROWSER_MEMORY_ORDER.index(suite.id) % 2))
+        if suite.cwd == WEB and not isolated_browser:
+            held.add("web-tree")
+        if suite.cwd == HARNESS:
+            held.add("harness-tree")
+        if not held and not isolated_browser:
+            held.add("legacy-serial")
+    if "web-tree" in held:
+        held.update(("browser-memory-0", "browser-memory-1"))
+    return frozenset(held)
+
+
+def _lock_chain_after(locks_map: dict, add_locks: frozenset[str], add_w: float) -> float:
+    best = max(locks_map.values(), default=0.0)
+    if add_locks:
+        chain_end = max((locks_map.get(lk, 0.0) for lk in add_locks), default=0.0) + add_w
+        if chain_end > best:
+            best = chain_end
+    return best
+
+
+def partition_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]:
+    """Deterministic barrier-, lock-, and memory-aware partition of the catalog.
+
+    Models each shard's four sequential execution phases (early-feedback,
+    service-smoke, prelude writers, and parallel pool) plus DAG lock-chain
+    serialization across shared resources (postgres, web-tree, harness-tree,
+    web-vitest, authored-store, browser-memory-0/1) and spreads heavy Chromium
+    proofs and web-vitest shards across distinct shards to cap both makespan
+    and peak per-shard RSS. Every tie is broken by suite id and lowest shard
+    index and no host state is read, so fan-in verification always recomputes
+    the identical partition. Within each shard, suites run in catalog order.
     """
     if shard_count < 1:
         raise ValueError("shard_count must be >= 1")
+    if shard_count == 1:
+        return [list(suites)]
     index_of = {s.id: i for i, s in enumerate(suites)}
-    heaviest_first = sorted(suites, key=lambda s: (-suite_weight(s), s.id))
-    loads = [0.0] * shard_count
+    locks_by_id = {s.id: _packer_locks(s) for s in suites}
+    weight_by_id = {s.id: suite_weight(s) for s in suites}
+    isolated_by_id = {s.id: isolated_browser_suite(s) for s in suites}
+
+    def phase_of(suite: Suite) -> str:
+        if suite.id in _EARLY_FEEDBACK_SUITES:
+            return "early"
+        if suite.id in _SERVICE_SMOKE_SUITES:
+            return "smoke"
+        if suite.id in _PRELUDE_WRITERS:
+            return "prelude"
+        return "rest"
+
+    def is_heavy_browser(suite: Suite) -> bool:
+        return isolated_by_id[suite.id] or suite.id in _PACKER_EXTRA_HEAVY_BROWSERS
+
+    def sort_key(suite: Suite) -> tuple[int, float, str]:
+        phase = phase_of(suite)
+        weight = weight_by_id[suite.id]
+        locks = locks_by_id[suite.id]
+        if phase in ("smoke", "prelude"):
+            tier = 0
+        elif is_heavy_browser(suite) or suite.id.startswith("web-vitest-") or locks:
+            tier = 1
+        elif phase == "early":
+            tier = 2
+        else:
+            tier = 3
+        return (tier, -weight, suite.id)
+
     bins: List[List[Suite]] = [[] for _ in range(shard_count)]
-    for suite in heaviest_first:
-        target = min(range(shard_count), key=lambda k: (loads[k], k))
+    states = [{
+        "early_work": 0.0, "early_max": 0.0, "early_locks": {},
+        "smoke_work": 0.0,
+        "pre_work": 0.0, "pre_max": 0.0, "pre_locks": {},
+        "rest_work": 0.0, "rest_max": 0.0, "rest_locks": {},
+        "heavy_browsers": 0,
+        "massive_browsers": 0,
+        "vitest_count": 0,
+        "total_work": 0.0,
+    } for _ in range(shard_count)]
+
+    def shard_cost(st: dict, phase: str, weight: float, locks: frozenset[str],
+                   add_hb: int, add_mb: int, add_vt: int) -> tuple[float, float, float]:
+        ew = st["early_work"] + (weight if phase == "early" else 0.0)
+        em = max(st["early_max"], weight if phase == "early" else 0.0)
+        el = _lock_chain_after(st["early_locks"], locks if phase == "early" else frozenset(), weight)
+        t_early = max(em, el, ew / _PACKER_JOBS_MODEL)
+
+        t_smoke = st["smoke_work"] + (weight if phase == "smoke" else 0.0)
+
+        pw = st["pre_work"] + (weight if phase == "prelude" else 0.0)
+        pm = max(st["pre_max"], weight if phase == "prelude" else 0.0)
+        pl = _lock_chain_after(st["pre_locks"], locks if phase == "prelude" else frozenset(), weight)
+        t_pre = max(pm, pl, pw / _PACKER_JOBS_MODEL)
+
+        rw = st["rest_work"] + (weight if phase == "rest" else 0.0)
+        rm = max(st["rest_max"], weight if phase == "rest" else 0.0)
+        rl = _lock_chain_after(st["rest_locks"], locks if phase == "rest" else frozenset(), weight)
+        t_rest = max(rm, rl, rw / _PACKER_JOBS_MODEL)
+
+        wall = t_early + t_smoke + t_pre + t_rest
+        total = st["total_work"] + weight
+        # Incremental contention/memory penalty applies ONLY when placing a browser or vitest
+        # suite, so unlocked suites still balance true predicted shard wall time evenly.
+        delta_penalty = 0.0
+        if add_mb:
+            delta_penalty += st["massive_browsers"] * 500.0 + st["vitest_count"] * 25.0 + st["heavy_browsers"] * 20.0
+        if add_vt:
+            delta_penalty += st["vitest_count"] * 400.0 + st["massive_browsers"] * 25.0
+        if add_hb and not add_mb:
+            delta_penalty += st["heavy_browsers"] * 30.0
+        return (wall + delta_penalty, wall, total)
+
+    for suite in sorted(suites, key=sort_key):
+        phase = phase_of(suite)
+        weight = weight_by_id[suite.id]
+        locks = locks_by_id[suite.id]
+        add_hb = 1 if is_heavy_browser(suite) else 0
+        add_mb = 1 if (isolated_by_id[suite.id] and weight >= _PACKER_MASSIVE_BROWSER_MIN_S) else 0
+        add_vt = 1 if suite.id.startswith("web-vitest-") else 0
+        target = min(
+            range(shard_count),
+            key=lambda k: (*shard_cost(states[k], phase, weight, locks, add_hb, add_mb, add_vt), k),
+        )
         bins[target].append(suite)
-        loads[target] += suite_weight(suite)
+        st = states[target]
+        st["total_work"] += weight
+        st["heavy_browsers"] += add_hb
+        st["massive_browsers"] += add_mb
+        st["vitest_count"] += add_vt
+        if phase == "early":
+            st["early_work"] += weight
+            st["early_max"] = max(st["early_max"], weight)
+            if locks:
+                end = max((st["early_locks"].get(lk, 0.0) for lk in locks), default=0.0) + weight
+                for lk in locks:
+                    st["early_locks"][lk] = end
+        elif phase == "smoke":
+            st["smoke_work"] += weight
+        elif phase == "prelude":
+            st["pre_work"] += weight
+            st["pre_max"] = max(st["pre_max"], weight)
+            if locks:
+                end = max((st["pre_locks"].get(lk, 0.0) for lk in locks), default=0.0) + weight
+                for lk in locks:
+                    st["pre_locks"][lk] = end
+        else:
+            st["rest_work"] += weight
+            st["rest_max"] = max(st["rest_max"], weight)
+            if locks:
+                end = max((st["rest_locks"].get(lk, 0.0) for lk in locks), default=0.0) + weight
+                for lk in locks:
+                    st["rest_locks"][lk] = end
     return [sorted(b, key=lambda s: index_of[s.id]) for b in bins]
 
 
@@ -7381,10 +7638,7 @@ def browser_memory_resource(suite: Suite) -> str:
     # two existing conflict lanes may overlap only with at least 6 GiB visible.
     memory = _effective_mem_bytes()
     lanes = 2 if memory is not None and memory >= 6 * 2 ** 30 else 1
-    order = ("web-studio-panels-proof", "web-author-quota-gate",
-             "web-version-restore-proof", "web-async-author-stage",
-             "web-lifecycle-panel-proof", "web-ios-ship-surface-proof")
-    return "browser-memory-" + str(order.index(suite.id) % lanes)
+    return "browser-memory-" + str(_BROWSER_MEMORY_ORDER.index(suite.id) % lanes)
 
 
 def run_browser_command(suite: Suite, spawn, *args, **kwargs):
@@ -7412,7 +7666,7 @@ def serial_suite_reason(suite: Suite) -> str:
         return "browser resource declaration drift"
     if suite.id in _WEB_SOURCE_READERS:
         return ""
-    executable = str(suite.argv[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    executable = str(suite.argv[0]).replace("\\", "/").rsplit("/", 1)[-1].lower() if suite.argv else ""
     if executable in ("npm", "npm.cmd", "npm.exe", "npx", "npx.cmd", "npx.exe"):
         return "npm/npx shares node_modules and build outputs in its cwd"
     return _SERIAL_SUITE_REASONS.get(suite.id, "")
