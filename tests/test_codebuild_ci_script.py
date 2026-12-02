@@ -942,7 +942,7 @@ printf '%s\\n' "$gate_status"
         missing_result_inspection = script.index(
             'if [[ ! -f /tmp/gate-results/gate-result.json ]]; then', gate_end)
         block_start = script.index(
-            'if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_BUILD_ID:-}" != device:* && -f /tmp/gate-results/gate-result.json ]]; then')
+            'if [[ -n "${CODEBUILD_BUILD_ID:-}" && -f /tmp/gate-results/gate-result.json ]]; then')
         block_end = script.index('\nfi\n', block_start)
         self.assertLess(gate_end, block_start)
         self.assertLess(block_end, missing_result_inspection)
@@ -972,8 +972,7 @@ printf '%s\\n' "$gate_status"
         self.assertLess(block_end, missing_result_inspection)
         block = script[block_start:block_end]
         condition = block[block.index('if [['):block.index(']]; then')]
-        for guard in ('"${CODEBUILD_BUILD_ID:-}" != device:*', 'refs/heads/main', '== PUSH',
-                      '"$selection_mode" == full',
+        for guard in ('refs/heads/main', '== PUSH', '"$selection_mode" == full',
                       '"$trusted_sha_override" != 1', '"$gate_status" == 0',
                       '"$postgres_status" == 0', '=~ ^[0-9a-f]{40}$'):
             self.assertIn(guard, condition)
@@ -988,14 +987,12 @@ printf '%s\\n' "$gate_status"
         self.assertNotRegex(block, r"\bgate_status\s*=")
 
     @unittest.skipUnless(BASH, "bash is not on PATH; setup guard checks require bash")
-    def test_device_setup_guards_skip_redundant_npm_pip_and_s3_receipts(self):
+    def test_setup_guards_skip_redundant_npm_and_contract_pip_installs(self):
         script = CI_PATH.read_text(encoding="utf-8")
         npm_start = script.index('if [[ "$(npm -v 2>/dev/null || true)" != 10.* ]]; then')
         npm_block = script[npm_start:script.index('\nfi\n', npm_start) + 4]
         pip_start = script.index("if ! python -c 'import pytest, yaml' >/dev/null 2>&1; then")
         pip_block = script[pip_start:script.index('\nfi\n', pip_start) + 4]
-        s3_start = script.index('if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_BUILD_ID:-}" != device:* ]]; then')
-        s3_block = script[s3_start:script.index('\nfi\n', s3_start) + 4]
 
         for npm_ver, expect_install in (("10.9.0", False), ("9.8.1", True)):
             with self.subTest(npm_ver=npm_ver):
@@ -1022,18 +1019,6 @@ printf '%s\\n' "$gate_status"
                 res = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=30)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual("CALLED:-m pip install pytest PyYAML>=6" in res.stdout, expect_pip)
-
-        for build_id, expect_s3 in (("device:dv-0123456789abcdef", False), ("leaf-ci:1234", True)):
-            with self.subTest(build_id=build_id):
-                cmd = (
-                    'set -euo pipefail\n'
-                    'selection_dir=/tmp\nselection_mode=full\n'
-                    'aws() { echo "CALLED:$1 $2"; }\n' + s3_block
-                )
-                env = dict(os.environ, CODEBUILD_BUILD_ID=build_id)
-                res = subprocess.run([BASH, "-c", cmd], env=env, capture_output=True, text=True, timeout=30)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.count("CALLED:s3api put-object"), 2 if expect_s3 else 0)
 
     def test_autofill_solver_fetch_is_pinned_and_fail_open(self):
         script = CI_PATH.read_text(encoding="utf-8")

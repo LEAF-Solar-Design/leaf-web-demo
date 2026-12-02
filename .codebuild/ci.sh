@@ -696,7 +696,7 @@ if [[ "$pr_tier_active" == 1 ]]; then
   export LEAF_SELECTION_EXECUTION_MODE=selected
 fi
 # LEAF_PR_TIER_ACTIVATION_END
-if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_BUILD_ID:-}" != device:* ]]; then
+if [[ -n "${CODEBUILD_BUILD_ID:-}" ]]; then
   receipt_failed=0
   aws s3api put-object --bucket leaf-mq-transport-807034087062-us-east-1 \
     --key "mq/leaf-web-demo/selection/${CODEBUILD_BUILD_ID}.json" --body "$selection_dir/mode.json" \
@@ -1594,7 +1594,7 @@ else
 fi
 echo "LEAF_T end gate $(date +%s%3N) rc=$gate_status"
 # Reuse evidence (plan ci-test-selection-20260925 S1): the shard's own result, immutable and advisory.
-if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_BUILD_ID:-}" != device:* && -f /tmp/gate-results/gate-result.json ]]; then
+if [[ -n "${CODEBUILD_BUILD_ID:-}" && -f /tmp/gate-results/gate-result.json ]]; then
   aws s3api put-object --bucket leaf-mq-transport-807034087062-us-east-1 \
     --key "mq/leaf-web-demo/selection/${CODEBUILD_BUILD_ID}.result.json" \
     --body /tmp/gate-results/gate-result.json \
@@ -1602,7 +1602,7 @@ if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_BUILD_ID:-}" != device:* && -
     || echo 'WARNING: result_write_failed; reuse evidence absent for this build' >&2
 fi
 # Reuse donor pointer (plan ci-test-selection-20260925 S1b): only a green, full, main-push shard names itself.
-if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_BUILD_ID:-}" != device:* && "${CODEBUILD_WEBHOOK_HEAD_REF:-}" == refs/heads/main \
+if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_WEBHOOK_HEAD_REF:-}" == refs/heads/main \
       && "${CODEBUILD_WEBHOOK_EVENT:-}" == PUSH && "$selection_mode" == full \
       && "$trusted_sha_override" != 1 && "$gate_status" == 0 && "$postgres_status" == 0 \
       && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
