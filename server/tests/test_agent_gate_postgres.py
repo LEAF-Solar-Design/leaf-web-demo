@@ -860,3 +860,93 @@ def test_postgres_redemption_records_the_subject_bound_grant(monkeypatch, tmp_pa
     assert recorded["target"] == agent_gate.grant_target(
         {"tool": "add-panel"}, "auth0|alice")
     assert "auth0|alice" in recorded["target"]
+
+
+def test_postgres_high_rate_limit_exempt_skips_rate_counter_but_audits(
+    monkeypatch, tmp_path,
+):
+    inserted = []
+    audits = []
+    medium_calls = []
+    redeem_calls = []
+
+    class FakeDb:
+        @staticmethod
+        def run_transaction(fn, **_kwargs):
+            return fn("conn")
+
+    class ExemptStore:
+        @staticmethod
+        def tenant_state(_tenant):
+            return {"agent_disabled": False, "overlay": {}, "revision": 0}
+
+        @staticmethod
+        def kill_switch_details():
+            return {"active": False, "reason": ""}
+
+        @staticmethod
+        def has_session_grant(*_args):
+            return False
+
+        @staticmethod
+        def _load_platform():
+            return FakeDb, None
+
+        @staticmethod
+        def _consume_rate_in_transaction(*_args, **_kwargs):
+            pytest.fail("high rate counter must be skipped for exempt tenant")
+
+        @staticmethod
+        def create_pending_with_rate(*_args, **_kwargs):
+            pytest.fail("create_pending_with_rate must be skipped for exempt high call")
+
+        @staticmethod
+        def _insert_pending_in_transaction(_conn, record):
+            inserted.append(record)
+
+        @staticmethod
+        def _append_audit_in_transaction(_conn, event):
+            audits.append(event)
+
+        @staticmethod
+        def redeem(*_args, **kwargs):
+            redeem_calls.append(kwargs)
+            return True, {"consumed_at": "now"}, "allow_via_approval"
+
+        @staticmethod
+        def consume_rate_and_audit(tenant, category, limit, **kwargs):
+            medium_calls.append((tenant, category, limit, kwargs))
+            return True, {
+                "category": category, "count": 1, "limit": limit,
+                "reason": f"rate_limit_ok: {category} (1/{limit})",
+            }
+
+    monkeypatch.setenv("LEAF_AGENT_STORE", "postgres")
+    monkeypatch.setenv("LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS", "t-exempt")
+    monkeypatch.setenv(
+        "LEAF_AGENT_TENANTS_FILE", str(tmp_path / "missing-tenants.json"))
+    monkeypatch.delenv("LEAF_AGENT_POLICY_FILE", raising=False)
+    monkeypatch.setattr(agent_gate, "_pg_store", lambda: ExemptStore)
+
+    high = agent_gate.gate(
+        "t-exempt", "s-1", "turn-1", "author_tool",
+        {"description": "count layers"}, {"build": True},
+    )
+    assert high["decision"] == "awaiting_approval"
+    assert len(inserted) == 1
+    assert len(audits) == 1 and audits[0]["kind"] == "approval_requested"
+
+    resumed = agent_gate.gate(
+        "t-exempt", "s-1", "turn-2", "author_tool",
+        {"description": "count layers", "confirmation_id": "conf-1"}, {"build": True},
+    )
+    assert resumed["decision"] == "allow"
+    assert len(redeem_calls) == 1 and redeem_calls[0].get("skip_rate") is True
+
+    # Non-high categories still consume the Postgres rate counter for exempt tenants.
+    med = agent_gate.gate(
+        "t-exempt", "s-1", "turn-3", "run_read_tool",
+        {"tool": "layer-report"}, {"run_read": True},
+    )
+    assert med["decision"] == "allow"
+    assert len(medium_calls) == 1 and medium_calls[0][1] == "medium"
