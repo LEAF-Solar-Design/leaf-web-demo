@@ -276,10 +276,126 @@ def test_sip_r1_invalid_intake_json(memory):
         assert_reason("INTAKE_INVALID", lambda: resolve(memory))
 
 
-def test_sip_r1_missing_intake_bytes(memory):
+def test_sip_r1_missing_intake_bytes(memory, monkeypatch, caplog):
+    sleeps = []
+    monkeypatch.setattr(service, "_sleep", sleeps.append)
     memory.blobs.clear()
     assert_reason("INTAKE_UNAVAILABLE", lambda: resolve(memory))
+    assert memory.reads == [memory.versions[V2].intake_ref] * 6
+    assert sleeps == [0.05, 0.1, 0.2, 0.4, 0.8]
+    assert sum(sleeps) < 2
+    lines = [record.getMessage() for record in caplog.records
+             if "solar_project_intake_unavailable" in record.getMessage()]
+    assert len(lines) == 1
+    assert "exception_type=KeyError" in lines[0] and "attempts=6" in lines[0]
+
+
+def test_sip_r1_intake_retries_stale_lookup(memory, monkeypatch, caplog):
+    sleeps = []
+    monkeypatch.setattr(service, "_sleep", sleeps.append)
+    original_get = memory.get
+
+    def get(key):
+        if len(memory.reads) < 2:
+            memory.reads.append(key)
+            raise KeyError(key)
+        return original_get(key)
+
+    monkeypatch.setattr(memory, "get", get)
+    context = resolve(memory)
+    assert context.intake_bytes == b"{}" and context.intake == {}
+    assert memory.reads == [memory.versions[V2].intake_ref] * 3
+    assert sleeps == [0.05, 0.1]
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("scan_fails", [False, True])
+def test_sip_r1_intake_retry_revalidates_directory(memory, monkeypatch, scan_fails):
+    events = []
+    key = memory.versions[V2].intake_ref
+    monkeypatch.setattr(service, "_sleep", lambda delay: events.append(("sleep", delay)))
+    monkeypatch.setattr(memory, "_path", lambda key: "/store/" + key, raising=False)
+    original_get = memory.get
+
+    def get(key):
+        events.append(("get", key))
+        if not memory.reads:
+            memory.reads.append(key)
+            raise KeyError(key)
+        return original_get(key)
+
+    @contextmanager
+    def scandir(parent):
+        events.append(("scan", parent))
+        if scan_fails:
+            raise OSError("synthetic directory failure")
+        yield iter(())
+
+    monkeypatch.setattr(memory, "get", get)
+    monkeypatch.setattr(service.os, "scandir", scandir)
+    assert resolve(memory).intake == {}
+    assert events == [("get", key), ("sleep", 0.05),
+                      ("scan", service.os.path.dirname("/store/" + key)), ("get", key)]
+
+
+def test_sip_r1_intake_other_failure_is_not_retried(memory, monkeypatch, caplog):
+    sleeps = []
+    monkeypatch.setattr(service, "_sleep", sleeps.append)
+
+    def get(key):
+        memory.reads.append(key)
+        raise OSError("private storage failure")
+
+    monkeypatch.setattr(memory, "get", get)
+    assert_reason("INTAKE_UNAVAILABLE", lambda: resolve(memory))
     assert memory.reads == [memory.versions[V2].intake_ref]
+    assert sleeps == []
+    assert "exception_type=OSError" in caplog.text
+    assert "private storage failure" not in caplog.text
+    assert "attempts=" not in caplog.text
+
+
+def test_sip_r1_backend_failure_preserves_intake_log(memory, monkeypatch, caplog):
+    def failed_backend(_tenant):
+        raise OSError("private backend failure")
+
+    monkeypatch.setattr(service.write_loop, "upload_backend_for_tenant", failed_backend)
+    assert_reason("INTAKE_UNAVAILABLE", lambda: resolve(memory))
+    assert memory.reads == []
+    lines = [record.getMessage() for record in caplog.records
+             if "solar_project_intake_unavailable" in record.getMessage()]
+    key = memory.versions[V2].intake_ref
+    assert lines == [
+        "solar_project_intake_unavailable exception_type=OSError http_status=None "
+        "intake_key_sha256=" + hashlib.sha256(key.encode("utf-8")).hexdigest()]
+
+
+@pytest.mark.parametrize("site", ["access", "resolve_context", "checkout_status",
+                                  "mutation", "verify_at_admission"])
+def test_sip_r1_store_failure_logs_class_only(memory, monkeypatch, caplog, site):
+    def fail(*args, **kwargs):
+        raise RuntimeError("private storage failure")
+
+    if site == "access":
+        monkeypatch.setattr(platform_link, "resolve_caller_binding", fail)
+        operation = lambda: resolve(memory)
+    elif site == "resolve_context":
+        monkeypatch.setattr(memory, "resolve_version_binding", fail)
+        operation = lambda: resolve(memory)
+    elif site == "checkout_status":
+        monkeypatch.setattr(memory, "get_checkout", fail)
+        operation = lambda: service.checkout_status(memory.tenant, P1, D1)
+    elif site == "mutation":
+        monkeypatch.setattr(memory, "run_transaction", fail)
+        operation = lambda: service._mutation(lambda conn: None)
+    else:
+        monkeypatch.setattr(memory, "get_checkout", fail)
+        operation = lambda: service.verify_at_admission(
+            memory.tenant, P1, D1, V2, checkout_capability=None)
+    assert_reason("STORE_UNAVAILABLE", operation)
+    lines = [record.getMessage() for record in caplog.records]
+    assert lines == [f"solar_project_store_unavailable site={site} exception_type=RuntimeError"]
+    assert "private storage failure" not in caplog.text
 
 
 def test_sip_r1_no_standalone_head_lookup(memory, monkeypatch):
