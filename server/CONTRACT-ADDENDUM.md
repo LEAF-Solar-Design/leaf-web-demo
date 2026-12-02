@@ -1384,8 +1384,9 @@ are built against their defaults; both are env-tunable without a code change.
   (`extracting|ready|failed` + §10 error; stale `extracting` past
   `LEAF_UPLOAD_EXTRACT_TIMEOUT_S` is PERSISTED as failed/TIMEOUT).
 * `GET /api/site/guest-upload-policy` — public config `{enabled,
-  retention_hours, max_bytes, accepted, extract_live, dxf_local_ok}`. The
+  guest_enabled, account_enabled, retention_hours, max_bytes, accepted, extract_live, dxf_local_ok}`. The
   frontend renders ALL retention/size copy from this payload.
+  `enabled` and `guest_enabled` are the guest switch; `account_enabled` is whether signed-in accounts may upload on this deployment (their plan's `upload` entitlement still applies server side).
 
 **The fabrication trap is closed** (`write_loop.ensure_demo_drawing` guards):
 a guest tenant NEVER bootstraps the cached rooftop intake (KeyError → 404), and

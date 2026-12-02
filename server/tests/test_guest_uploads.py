@@ -660,6 +660,27 @@ def test_policy_endpoint_reads_the_one_constant(client, monkeypatch):
     assert body["extract_live"] is False
 
 
+def test_policy_reports_account_uploads_separately_from_guest(client, monkeypatch):
+    monkeypatch.setenv("LEAF_GUEST_UPLOADS_ENABLED", "0")
+    monkeypatch.setenv("LEAF_UPLOAD_IMPORT_MUTATIONS_ENABLED", "1")
+    response = client.get("/api/site/guest-upload-policy")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["enabled"] is False
+    assert body["guest_enabled"] is False
+    assert body["account_enabled"] is True
+
+    monkeypatch.setenv("LEAF_UPLOAD_IMPORT_MUTATIONS_ENABLED", "0")
+    body = client.get("/api/site/guest-upload-policy").json()
+    assert body["account_enabled"] is False
+    assert body["guest_enabled"] is False
+
+    monkeypatch.setenv("LEAF_GUEST_UPLOADS_ENABLED", "1")
+    body = client.get("/api/site/guest-upload-policy").json()
+    assert body["guest_enabled"] is True
+    assert body["enabled"] is True
+
+
 def test_disabled_flag_503_and_policy_reports_it(client, monkeypatch):
     monkeypatch.setenv("LEAF_GUEST_UPLOADS_ENABLED", "0")
     assert _upload(client).status_code == 503
