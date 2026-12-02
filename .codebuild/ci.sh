@@ -696,7 +696,7 @@ if [[ "$pr_tier_active" == 1 ]]; then
   export LEAF_SELECTION_EXECUTION_MODE=selected
 fi
 # LEAF_PR_TIER_ACTIVATION_END
-if [[ -n "${CODEBUILD_BUILD_ID:-}" ]]; then
+if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_BUILD_ID:-}" != device:* ]]; then
   receipt_failed=0
   aws s3api put-object --bucket leaf-mq-transport-807034087062-us-east-1 \
     --key "mq/leaf-web-demo/selection/${CODEBUILD_BUILD_ID}.json" --body "$selection_dir/mode.json" \
@@ -904,7 +904,9 @@ fi
 # Workflows still dark: speculate-platform-images, prewarm-staging-cutover,
 # the two PostgreSQL gates behind path filters, simulator-gate, the qualify-*
 # dispatch workflows, and dispatch-staging-deploys.
-npm i -g npm@10
+if [[ "$(npm -v 2>/dev/null || true)" != 10.* ]]; then
+  npm i -g npm@10
+fi
 echo "node=$(node -v 2>/dev/null || true) npm=$(npm -v 2>/dev/null || true) python=$(python --version 2>&1)"
 BASE_REF="${CODEBUILD_WEBHOOK_BASE_REF:-}"; BASE_REF="${BASE_REF##refs/heads/}"; BASE_REF="${BASE_REF:-main}"
 if git rev-parse --verify -q "origin/$BASE_REF" >/dev/null; then echo "origin/$BASE_REF"; elif git rev-parse --verify -q "$BASE_REF" >/dev/null; then echo "$BASE_REF"; else echo "FATAL: base ref $BASE_REF not in clone"; git branch -a | head -20; exit 1; fi > /tmp/base_ref
@@ -953,7 +955,9 @@ echo "LEAF_T start contract $(date +%s%3N)"
 echo "=== job contract ==="
 cd "$CODEBUILD_SRC_DIR"
 echo "--- 1/2 Install contract test dependencies"
-python -m pip install pytest "PyYAML>=6"
+if ! python -c 'import pytest, yaml' >/dev/null 2>&1; then
+  python -m pip install pytest "PyYAML>=6"
+fi
 cd "$CODEBUILD_SRC_DIR"
 echo "--- 2/2 Run workflow shape contract"
 PYTHONSAFEPATH=1 python -m pytest -q \
@@ -1590,7 +1594,7 @@ else
 fi
 echo "LEAF_T end gate $(date +%s%3N) rc=$gate_status"
 # Reuse evidence (plan ci-test-selection-20260925 S1): the shard's own result, immutable and advisory.
-if [[ -n "${CODEBUILD_BUILD_ID:-}" && -f /tmp/gate-results/gate-result.json ]]; then
+if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_BUILD_ID:-}" != device:* && -f /tmp/gate-results/gate-result.json ]]; then
   aws s3api put-object --bucket leaf-mq-transport-807034087062-us-east-1 \
     --key "mq/leaf-web-demo/selection/${CODEBUILD_BUILD_ID}.result.json" \
     --body /tmp/gate-results/gate-result.json \
@@ -1598,7 +1602,7 @@ if [[ -n "${CODEBUILD_BUILD_ID:-}" && -f /tmp/gate-results/gate-result.json ]]; 
     || echo 'WARNING: result_write_failed; reuse evidence absent for this build' >&2
 fi
 # Reuse donor pointer (plan ci-test-selection-20260925 S1b): only a green, full, main-push shard names itself.
-if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_WEBHOOK_HEAD_REF:-}" == refs/heads/main \
+if [[ -n "${CODEBUILD_BUILD_ID:-}" && "${CODEBUILD_BUILD_ID:-}" != device:* && "${CODEBUILD_WEBHOOK_HEAD_REF:-}" == refs/heads/main \
       && "${CODEBUILD_WEBHOOK_EVENT:-}" == PUSH && "$selection_mode" == full \
       && "$trusted_sha_override" != 1 && "$gate_status" == 0 && "$postgres_status" == 0 \
       && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
