@@ -85,7 +85,6 @@ def test_fixed_path_reader_matches_changed_basename_and_relative_path(reader, li
     "fs.readFileSync(file)", "// no extractable path",
     "fs.readFileSync('view.jsx'); fs.readFileSync(file)",
     "fs.readFileSync('src/' + name)",
-    "fs.readFileSync(new URL('./view.jsx', import.meta.url))",
     "fs.readFileSync('view.jsx'); fs.renameSync('old.js', destination)",
     "fs.readFileSync('view.jsx'); const load = fs.readFileSync; load(file)",
     "fs.readFileSync('view.jsx'); import { readFileSync as load } from 'node:fs'; load(file)",
@@ -99,6 +98,81 @@ def test_dynamic_and_uncertain_test_readers_are_always_inputs(body):
     assert decision["inputs"] == ["src/plain.js", "src/reader.test.js"]
     assert decision["reader_always_count"] == 1
     assert decision["reader_fixed_count"] == decision["reader_fixed_selected"] == 0
+
+
+@pytest.mark.parametrize("body", [
+    "readFileSync('../src/view.jsx', 'utf8')",
+    "readFileSync(resolve(__dirname, '../src/view.jsx'), 'utf8')",
+    "readFileSync(path.resolve(__dirname, '..', 'src', 'view.jsx'), 'utf8')",
+    "readFileSync(path.join(process.cwd(), 'src/view.jsx'), 'utf8')",
+    "readFileSync(new URL('./view.jsx', import.meta.url), 'utf8')",
+    "const ROOT = resolve(__dirname, '..'); existsSync(resolve(ROOT, 'view.jsx'))",
+    "const ROOT = fileURLToPath(new URL('../', import.meta.url)); "
+    "readFileSync(join(ROOT, 'src', 'view.jsx'))",
+    "const HERE = dirname(fileURLToPath(import.meta.url));\n"
+    "const ROOT = path.resolve(HERE, '..');\nreadFileSync(join(ROOT, 'view.jsx'))",
+    "const __filename = fileURLToPath(import.meta.url); "
+    "const __dirname = dirname(__filename); readFileSync(resolve(__dirname, 'view.jsx'))",
+    "const FILE = fileURLToPath(import.meta.url); "
+    "const HERE = path.dirname(FILE); readFileSync(resolve(HERE, 'view.jsx'))",
+    "readFileSync(path.join(path.dirname(__filename), 'view.jsx'))",
+    "readFileSync(resolve('..', 'src', 'view.jsx'))",
+    "readFileSync('view.jsx'); existsSync(new URL('./other.js', import.meta.url))",
+    "const executor = globalThis.executor; const walkthrough = 'Worker'; "
+    "const message = `outside ${executor}`; readFileSync(resolve(__dirname, 'view.jsx'))",
+    "const names = ['executor']; const value = names[0]; "
+    "const pattern = /readFileSync\\(.*\\)/; readFileSync('view.jsx')",
+    "readFileSync('view.jsx', { encoding: `utf${8}` })",
+    "import Worker from './Worker.jsx'; const executor = globalThis.executor; "
+    "const pattern = /executor/; pattern.exec(`outside ${executor}`); readFileSync('view.jsx')",
+])
+def test_real_fixed_path_shapes_match_only_their_basenames(body):
+    sources = {**SOURCES, "web/src/reader.test.js": "import fs from 'node:fs'; " + body}
+    matched = policy.select(BASE, ["web/src/view.jsx"], sources)
+    assert matched["reader_fixed_count"] == matched["reader_fixed_selected"] == 1
+    assert matched["reader_always_count"] == 0
+    assert matched["inputs"] == ["src/reader.test.js", "src/view.jsx"]
+    unrelated = policy.select(BASE, ["web/src/plain.js"], sources)
+    assert unrelated["reader_fixed_count"] == 1
+    assert unrelated["reader_fixed_selected"] == 0
+    assert unrelated["inputs"] == ["src/plain.js"]
+
+
+@pytest.mark.parametrize("body", [
+    "readFileSync(variable)",
+    "function load(dir, name) { return readFileSync(resolve(dir, name)) }",
+    "function load(__dirname) { return readFileSync(resolve(__dirname, 'view.jsx')) }",
+    "readFileSync(resolve(__dirname, `src/${name}.jsx`))",
+    "readFileSync(new URL(`./${name}.jsx`, import.meta.url))",
+    "readFileSync(resolve(__dirname, 'src/' + name))",
+    "readFileSync(resolve(settings.root, 'view.jsx'))",
+    "readFileSync(resolve(getRoot(), 'view.jsx'))",
+    "readFileSync('view.jsx'); readFileSync(resolve(__dirname, name))",
+    "readFileSync('view.jsx'); readdirSync('src')",
+    "readFileSync('view.jsx'); execSync('tool')",
+    "readFileSync('view.jsx'); execFileSync('tool')",
+    "readFileSync('view.jsx'); spawnSync('tool')",
+    "readFileSync('view.jsx'); new Worker('./worker.js')",
+    "import { readdirSync as scan } from 'node:fs'; readFileSync('view.jsx')",
+    "import { glob as scan } from 'glob'; readFileSync('view.jsx')",
+    "import { execSync } from 'node:child_process'; readFileSync('view.jsx')",
+    "import { Worker } from 'node:worker_threads'; readFileSync('view.jsx')",
+    "const ROOT = resolve(__dirname, '..') + suffix; readFileSync(resolve(ROOT, 'view.jsx'))",
+    "const ROOT = resolve(__dirname, '..')\n + suffix; readFileSync(resolve(ROOT, 'view.jsx'))",
+    "let ROOT = resolve(__dirname, '..'); readFileSync(resolve(ROOT, 'view.jsx'))",
+    "function load() { const ROOT = resolve(__dirname, '..'); "
+    "return readFileSync(resolve(ROOT, 'view.jsx')) }",
+    "const ROOT = resolve(__dirname, '..'); ROOT = variable; "
+    "readFileSync(resolve(ROOT, 'view.jsx'))",
+    "const ROOT = resolve(__dirname, '..'); "
+    "function load(a, b, ROOT, c, d) { return readFileSync(resolve(ROOT, 'view.jsx')) }",
+])
+def test_unproved_paths_and_actual_scan_or_process_apis_remain_always_on(body):
+    sources = {**SOURCES, "web/src/reader.test.js": body}
+    decision = policy.select(BASE, ["web/src/plain.js"], sources)
+    assert decision["reader_count"] == decision["reader_always_count"] == 1
+    assert decision["reader_fixed_count"] == decision["reader_fixed_selected"] == 0
+    assert decision["inputs"] == ["src/plain.js", "src/reader.test.js"]
 
 
 def test_non_test_fixed_path_reader_remains_an_input():
