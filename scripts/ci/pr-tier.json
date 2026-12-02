@@ -684,6 +684,7 @@
     "server-template-undo",
     "server-template-write",
     "server-tenant-catalog",
+    "server-tenant-mcp-egress",
     "server-tenant-mcp-fake-oauth",
     "server-tenant-plugin-check",
     "server-tenant-publish",
@@ -814,7 +815,7 @@
   ],
   "enabled": true,
   "generated_from": {
-    "catalog_sha256": "b231febee4140aa0281cde0dffe8c25ba74860eea678bb8cd5b4876e5751edbd",
+    "catalog_sha256": "640334f92322f0429be7686e08e3c620a41b2b22f301c31b8cdbed27343f8f71",
     "input_sha256s": {
       "fail30": "1d12f16a43d821eed38c6c411a1639d2e0af5241db8ae50e372bfa2c02443d4a",
       "proposal": "b7ee7af28e7da38b36ec81821a9ad977d7100b40a2047318603ac8c6b7929f87",
@@ -1045,6 +1046,12 @@
     "server-tenant-catalog": [
       "server/branch_tools/tenant_catalog.py",
       "server/routers/tools.py"
+    ],
+    "server-tenant-mcp-egress": [
+      "server/routers/tenant_mcp.py",
+      "server/tenant_mcp_egress.py",
+      "server/tenant_mcp_store.py",
+      "server/tests/test_tenant_mcp.py"
     ],
     "server-tenant-plugin-check": [
       "server/branch_tools/package_check.py",
