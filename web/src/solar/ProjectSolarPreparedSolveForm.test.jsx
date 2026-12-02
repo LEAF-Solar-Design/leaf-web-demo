@@ -18,7 +18,7 @@ function fixture() {
     intake: { solar_design_graph_sha256: 'b'.repeat(64), solar_design_graph: {
       rev: 6, settings: { ...SEED_SETTINGS }, project: { name: 'Saved roof', zip_code: '', latitude: null, longitude: null } } },
     solve_preparation: { available: true, graph_revision: h.revision, graph_sha256: h.digest,
-      frames: h.frames, solve_history_available: h.historyAvailable,
+      frames: h.frames, solve_history_available: h.historyAvailable, solver_connection_refs: h.references,
       ...(options.solveFrame ? { frame_ref: FRAME, request: REQUEST } : {}) } })
   h.client = { getSnapshot: () => ({ binding: B, authorityKey: 'epoch' }),
     captureCatalogScope: () => () => h.current,
@@ -36,6 +36,33 @@ function fixture() {
   }
   return h
 }
+
+it.each([
+  { refs: ['west'], expected: 'west', reason: 'Choose a saved panel group.' },
+  { refs: ['east', 'west'], expected: '', reason: 'Choose a solver connection.' },
+  { refs: [], expected: '', reason: 'No solver connection is available for this organization.' },
+])('handles prepared connections $refs', async ({ refs, expected, reason }) => {
+  const h = fixture()
+  h.references = refs
+  h.props.draft = { params: { grant_ref: 'previous-org' } }
+  h.mount()
+  const connection = await screen.findByRole('combobox', { name: 'Solver connection' })
+  const submit = screen.getByRole('button', { name: 'Run solve' })
+  expect(connection).toHaveValue(expected)
+  expect(submit).toBeDisabled()
+  expect(submit).toHaveAccessibleDescription(expect.stringContaining(reason))
+  if (refs.length > 1) fireEvent.change(connection, { target: { value: 'east' } })
+  fireEvent.change(screen.getByLabelText('Panel group'), { target: { value: FRAME } })
+  if (!refs.length) {
+    expect(submit).toBeDisabled()
+    expect(h.props.onProjectSubmit).not.toHaveBeenCalled()
+    return
+  }
+  fireEvent.click(submit)
+  await waitFor(() => expect(h.client.prepareRun).toHaveBeenCalledWith(expect.objectContaining({
+    params: expect.objectContaining({ grant_ref: refs[0] }),
+  })))
+})
 
 it('shows saved group coverage for complete, partial and untouched groups', async () => {
   const h = fixture()

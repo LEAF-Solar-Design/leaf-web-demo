@@ -211,7 +211,7 @@ def _m2m_token(deadline: float) -> str | None:
     return operation.result
 
 
-def _resolve_m2m_grant(reference: str, tenant_id: str) -> CloudGrant:
+def _staging_m2m_grants() -> dict[str, str]:
     if os.environ.get("LEAF_RUNTIME_ENV") != "staging":
         raise CloudError("cloud_auth_missing", 401)
     invalid_allowlist = False
@@ -230,11 +230,28 @@ def _resolve_m2m_grant(reference: str, tenant_id: str) -> CloudGrant:
                     or key in grants):
                 raise ValueError()
             grants[key] = value
-        if reference not in grants:
-            raise ValueError()
     except (ValueError, TypeError, UnicodeError, RecursionError):
         invalid_allowlist = True
     if invalid_allowlist:
+        raise CloudError("cloud_auth_missing", 401)
+    return grants
+
+
+def solver_connection_refs(organization_id: str) -> list[str] | None:
+    """List nonsecret staging references for an already verified organization."""
+    if os.environ.get("LEAF_CLOUD_GRANT_SOURCE", "") != "m2m-staging":
+        return None
+    try:
+        grants = _staging_m2m_grants()
+    except CloudError:
+        return []
+    return sorted(reference for reference, tenant_id in grants.items()
+                  if tenant_id == organization_id)
+
+
+def _resolve_m2m_grant(reference: str, tenant_id: str) -> CloudGrant:
+    grants = _staging_m2m_grants()
+    if reference not in grants:
         raise CloudError("cloud_auth_missing", 401)
     if grants[reference] != tenant_id:
         raise CloudError("cloud_tenant_unauthorized", 403)
