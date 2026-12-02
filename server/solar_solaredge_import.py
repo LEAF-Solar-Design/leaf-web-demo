@@ -262,6 +262,57 @@ def shape_signature(matrix):
     return tuple(tuple(cell["Code"] for cell in row["Panels"]) for row in matrix["Rows"])
 
 
+_REVIEW_SHIFT = 3
+_REVIEW_MIN_OVERLAP = 700
+_REVIEW_MAX_CANDIDATES = 3
+_REVIEW_MAX_ROW_COMPARISONS = 1_000_000
+
+
+def _occupied_rows(signature):
+    return tuple(sum(1 << col for col, code in enumerate(row) if code == 1) for row in signature)
+
+
+def _review_overlap(drawing, pdf, occupied):
+    """Best occupied-cell Dice overlap over a small translation window, in permille."""
+    overlap = 0
+    for dx in range(-_REVIEW_SHIFT, _REVIEW_SHIFT + 1):
+        shifted = [row << dx if dx >= 0 else row >> -dx for row in pdf]
+        for dy in range(-_REVIEW_SHIFT, _REVIEW_SHIFT + 1):
+            start, end = max(0, dy), min(len(drawing), len(pdf) + dy)
+            shared = sum((drawing[row] & shifted[row - dy]).bit_count() for row in range(start, end))
+            overlap = max(overlap, shared)
+    return 2000 * overlap // occupied
+
+
+def _rank_review_shapes(drawings, by_shape):
+    """Rank otherwise unmatched masks. Exact claimants, even ambiguous ones, take precedence."""
+    missing = set(drawings) - by_shape.keys()
+    available = by_shape.keys() - set(drawings)
+    if not missing or not available:
+        return {}
+    shifts = (2 * _REVIEW_SHIFT + 1) ** 2
+    # Bound both candidate comparisons and row work before considering any approximate result.
+    if len(missing) * shifts * sum(len(shape) for shape in available) > _REVIEW_MAX_ROW_COMPARISONS:
+        return {}
+    pdf_masks = {shape: _occupied_rows(shape) for shape in available}
+    pdf_counts = {shape: sum(row.bit_count() for row in rows) for shape, rows in pdf_masks.items()}
+    ranked = {}
+    for shape in missing:
+        drawing = _occupied_rows(shape)
+        drawn = sum(row.bit_count() for row in drawing)
+        candidates = []
+        for pdf_shape, pdf in pdf_masks.items():
+            pdf_count = pdf_counts[pdf_shape]
+            occupied = drawn + pdf_count
+            if not occupied or 2000 * min(drawn, pdf_count) < _REVIEW_MIN_OVERLAP * occupied:
+                continue
+            score = _review_overlap(drawing, pdf, occupied)
+            if score >= _REVIEW_MIN_OVERLAP:
+                candidates.extend((index, score) for index in by_shape[pdf_shape][:_REVIEW_MAX_CANDIDATES])
+        ranked[shape] = sorted(candidates, key=lambda entry: (-entry[1], entry[0]))[:_REVIEW_MAX_CANDIDATES]
+    return ranked
+
+
 def lattice_row_angle(centres, *, spread_tolerance=1e-6, recorded_angle=None,
                       coordinate_tolerance=0.0):
     """The shared panel angle, reconstructed from the centroid lattice; fails closed.
@@ -456,7 +507,7 @@ def _whole_matrix_grids(matrices, grids, drawing_shapes):
 
 def run_import(matrices, groups, panels, *, row_angle=0.0, alignment_tolerance,
                selection_order="unknown", review=False, associations=None,
-               allow_whole_matrices=False):
+               allow_whole_matrices=False, rank_inexact=False):
     """S3 and S4 end to end.
 
     ``groups``: the drawing's panel groups in the plugin's selection order, each
@@ -533,6 +584,7 @@ def run_import(matrices, groups, panels, *, row_angle=0.0, alignment_tolerance,
         by_shape = {}
         for index, grid in enumerate(grids):
             by_shape.setdefault(shape_signature(grid["json"]), []).append(index)
+    ranked = _rank_review_shapes(shape_counts, by_shape) if rank_inexact and review else {}
     if choices:
         signatures = {}
         for group, (_, signature) in zip(groups, drawings):
@@ -548,10 +600,13 @@ def run_import(matrices, groups, panels, *, row_angle=0.0, alignment_tolerance,
         candidates = [i for i in by_shape.get(signature, ()) if review or i not in used]
         explicit = choices.get(group.get("block"))
         if review and explicit is None and (len(candidates) != 1 or shape_counts[signature] > 1):
+            suggestions = ranked.get(signature, ()) if not candidates else ()
             matches.append({"group_index": gi, "block": group.get("block"),
-                            "status": "ambiguous" if candidates else "unmatched",
+                            "status": "ambiguous" if candidates or suggestions else "unmatched",
                             "grid_index": None, "original_index": None, "sub_grid_id": None,
-                            "candidates": candidates})
+                            "candidates": candidates or [index for index, _ in suggestions],
+                            **({"candidate_overlap_permille": [score for _, score in suggestions]}
+                               if suggestions else {})})
             continue
         if not candidates:
             raise SolarEdgeImportError(

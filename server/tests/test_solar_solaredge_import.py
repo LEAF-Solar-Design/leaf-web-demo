@@ -357,3 +357,56 @@ def test_lattice_angle_recovers_a_rotation_and_refuses_mixed_orientations():
     assert err.value.code == "lattice-angle-ambiguous"
     with pytest.raises(SolarEdgeImportError):
         si.lattice_row_angle([(0.0, 0.0)])
+
+
+@pytest.mark.parametrize("case", ["copenhagen", "bensenville"])
+def test_ranked_grid_review_replays_frozen_capture_masks(case):
+    fixtures = Path(__file__).with_name("fixtures") / "x05_grid_masks.json"
+    capture = json.loads(fixtures.read_text(encoding="utf-8"))[case]
+    assert capture["branch_max_offset"] == 60
+    drawings = [tuple(tuple(map(int, row)) for row in mask) for mask in capture["drawing_masks"]]
+    pdf = [tuple(tuple(map(int, row)) for row in mask) for mask in capture["pdf_masks"]]
+    by_shape = {}
+    for index, shape in enumerate(pdf):
+        by_shape.setdefault(shape, []).append(index)
+    assert [by_shape.get(shape, []) for shape in drawings] == capture["captured_candidates"]
+
+    ranked = si._rank_review_shapes(drawings, by_shape)
+    if case == "copenhagen":
+        assert ranked == {}
+        assert sum(len(by_shape[shape]) > 1 for shape in drawings) == 6
+    else:
+        assert set(ranked) == set(drawings)
+        assert all(ranked.values())
+        assert [ranked[shape][0][0] for shape in drawings] == [2, 1, 3, 2, 2, 0, 4, 6]
+        for shape in drawings:
+            for index, score in ranked[shape]:
+                occupied = lambda mask: {(r, c) for r, row in enumerate(mask)
+                                         for c, code in enumerate(row) if code == 1}
+                drawing_cells, pdf_cells = occupied(shape), occupied(pdf[index])
+                overlap = max(len(drawing_cells & {(r + dy, c + dx) for r, c in pdf_cells})
+                              for dy in range(-3, 4) for dx in range(-3, 4))
+                assert score == 2000 * overlap // (len(drawing_cells) + len(pdf_cells))
+
+
+@pytest.mark.parametrize("drawn_count,pdf_count", [(3, 4), (5, 4), (4, 5)])
+def test_inexact_review_candidates_do_not_materialize_or_allow_explicit_choice(drawn_count, pdf_count):
+    panels = row_panels("A", drawn_count)
+    groups = [{"block": "GA", "panels": [p["handle"] for p in panels]}]
+    matrices = [plain_grid(list(range(1, pdf_count + 1)))]
+    settings = dict(row_angle=0.0, alignment_tolerance=1.0, selection_order="unknown", review=True, rank_inexact=True)
+    result = si.run_import(matrices, groups, panels, **settings)
+    match, = result["matches"]
+    assert match["status"] == "ambiguous"
+    assert match["candidates"] == [0]
+    assert match["candidate_overlap_permille"] == [2000 * min(drawn_count, pdf_count) // (drawn_count + pdf_count)]
+    assert match["grid_index"] is None
+    assert result["strings"] == []
+    assert len(result["unassigned"]) == drawn_count
+    with pytest.raises(SolarEdgeImportError, match="choice is not a structural candidate"):
+        si.run_import(matrices, groups, panels, associations={"GA": 0}, **settings)
+
+
+def test_inexact_review_ignores_dissimilar_and_exactly_claimed_footprints():
+    drawings = [((1, 1, 1),), ((1, 1, 1, 1),)]
+    assert si._rank_review_shapes(drawings, {drawings[1]: [0], ((1,),): [1]}) == {drawings[0]: []}

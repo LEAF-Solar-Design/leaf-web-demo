@@ -496,7 +496,7 @@ describe('project Solar transport and lifecycle', () => {
     expect(JSON.parse(init(fetchImpl).body)).toEqual({ source_artifact_id: 'a'.repeat(64), alignment_tolerance: 0.5, selection_order: 'recorded' })
   })
 
-  it.each(['atomic-v1', 'whole-matrix-v1'])('preserves SolarEdge matching policy %s in report transport', async (matchingPolicy) => {
+  it.each(['atomic-v1', 'whole-matrix-v1', 'ranked-review-v1'])('preserves SolarEdge matching policy %s in report transport', async (matchingPolicy) => {
     const { client, fetchImpl } = setup(edgeData(true))
     expect((await client.reportSolarEdgePdf({ sourceArtifactId: 'a'.repeat(64), alignmentTolerance: 0.5,
       matchingPolicy, associations: { east: 0 } })).ok).toBe(true)
