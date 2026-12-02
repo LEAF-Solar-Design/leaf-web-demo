@@ -8539,3 +8539,234 @@ def test_failed_log_retention_above_eight_mib_refused(tmp_path):
         helper.retain_failed_logs(result, logs, output)
     assert not output.exists()
     assert (logs / "red.log").read_bytes() == b"do not copy refused input"
+
+
+def _make_tiny_pytest_suite(g, suite_id, cwd, rel_file, expected):
+    return g.Suite(suite_id, suite_id, "pytest", cwd, g._py_pytest(rel_file), expected)
+
+
+def test_batch_tiny_pytest_runs_passing_suites_in_one_subprocess_with_exact_rows_and_gate_results(
+    tmp_path, monkeypatch, capsys
+):
+    g = _load_runner()
+    monkeypatch.delenv("LEAF_READSET_DIR", raising=False)
+    monkeypatch.delenv("LEAF_GATE_FAULT_INJECT", raising=False)
+    monkeypatch.delenv("LEAF_PROCESS_CAPTURE", raising=False)
+    monkeypatch.delenv("LEAF_BATCH_TINY_PYTEST", raising=False)
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_alpha.py").write_text(
+        "def test_a1(): assert True\ndef test_a2(): assert 1 + 1 == 2\n", encoding="utf-8")
+    (tests_dir / "test_beta.py").write_text(
+        "def test_b1(): assert True\ndef test_b2(): assert True\ndef test_b3(): assert True\n",
+        encoding="utf-8")
+    (tests_dir / "test_gamma.py").write_text(
+        "def test_g1(): assert 'ok' == 'ok'\n", encoding="utf-8")
+    suites = [
+        _make_tiny_pytest_suite(g, "tiny-alpha", tmp_path, "tests/test_alpha.py", 2),
+        _make_tiny_pytest_suite(g, "tiny-beta", tmp_path, "tests/test_beta.py", 3),
+        _make_tiny_pytest_suite(g, "tiny-gamma", tmp_path, "tests/test_gamma.py", 1),
+    ]
+    spawns = []
+    real_run = g.subprocess.run
+    def spy_run(cmd, *args, **kwargs):
+        spawns.append(list(cmd) if isinstance(cmd, (list, tuple)) else [cmd])
+        return real_run(cmd, *args, **kwargs)
+    monkeypatch.setattr(g.subprocess, "run", spy_run)
+
+    log_dir = tmp_path / "logs"
+    results, attempts = g.run_suites_parallel(suites, log_dir, jobs=1, retry=0, fail_fast=False)
+    out = capsys.readouterr().out
+    assert len(spawns) == 1, f"expected 1 batched pytest spawn, got {len(spawns)}: {spawns}"
+    assert [r.suite.id for r in results] == ["tiny-alpha", "tiny-beta", "tiny-gamma"]
+    assert [(r.status, r.got, g.executed_count(r)) for r in results] == [
+        ("PASS", "2", 2), ("PASS", "3", 3), ("PASS", "1", 1),
+    ]
+    assert attempts == {"tiny-alpha": 1, "tiny-beta": 1, "tiny-gamma": 1}
+    for suite in suites:
+        assert (log_dir / f"{suite.id}.log").is_file()
+        assert f"GATE_RESULT id={suite.id} status=PASS " in out
+        attempt_file = log_dir / "attempts" / f"{g.encoded_suite_id(suite.id)}.jsonl"
+        rows = [json.loads(ln) for ln in attempt_file.read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 1 and rows[0]["suite_id"] == suite.id and rows[0]["status"] == "PASS"
+
+
+def test_batch_tiny_pytest_seeded_failure_reruns_individually_and_attributes_single_suite(
+    tmp_path, monkeypatch, capsys
+):
+    g = _load_runner()
+    monkeypatch.delenv("LEAF_READSET_DIR", raising=False)
+    monkeypatch.delenv("LEAF_GATE_FAULT_INJECT", raising=False)
+    monkeypatch.delenv("LEAF_PROCESS_CAPTURE", raising=False)
+    monkeypatch.delenv("LEAF_BATCH_TINY_PYTEST", raising=False)
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_ok_one.py").write_text(
+        "def test_ok1(): assert True\ndef test_ok2(): assert True\n", encoding="utf-8")
+    (tests_dir / "test_seeded_red.py").write_text(
+        "def test_pass(): assert True\ndef test_seeded_boom(): assert 1 == 2\n", encoding="utf-8")
+    (tests_dir / "test_ok_two.py").write_text(
+        "def test_ok3(): assert True\ndef test_ok4(): assert True\n", encoding="utf-8")
+    suites = [
+        _make_tiny_pytest_suite(g, "tiny-ok-one", tmp_path, "tests/test_ok_one.py", 2),
+        _make_tiny_pytest_suite(g, "tiny-seeded-red", tmp_path, "tests/test_seeded_red.py", 2),
+        _make_tiny_pytest_suite(g, "tiny-ok-two", tmp_path, "tests/test_ok_two.py", 2),
+    ]
+    spawns = []
+    real_run = g.subprocess.run
+    def spy_run(cmd, *args, **kwargs):
+        spawns.append(list(cmd) if isinstance(cmd, (list, tuple)) else [cmd])
+        return real_run(cmd, *args, **kwargs)
+    monkeypatch.setattr(g.subprocess, "run", spy_run)
+
+    log_dir = tmp_path / "logs"
+    results, attempts = g.run_suites_parallel(suites, log_dir, jobs=1, retry=0, fail_fast=False)
+    out = capsys.readouterr().out
+    # 1 batched attempt (failed) + 3 individual reruns for exact single-suite attribution.
+    assert len(spawns) == 4, f"expected 1 batch + 3 single reruns, got {len(spawns)}"
+    by_id = {r.suite.id: r for r in results}
+    assert by_id["tiny-ok-one"].status == "PASS" and by_id["tiny-ok-one"].got == "2"
+    assert by_id["tiny-ok-two"].status == "PASS" and by_id["tiny-ok-two"].got == "2"
+    red = by_id["tiny-seeded-red"]
+    assert red.status == "FAIL"
+    assert "1 failed" in red.note
+    assert "assert 1 == 2" in (log_dir / "tiny-seeded-red.log").read_text(encoding="utf-8")
+    assert attempts == {"tiny-ok-one": 1, "tiny-seeded-red": 1, "tiny-ok-two": 1}
+    assert "GATE_RESULT id=tiny-ok-one status=PASS " in out
+    assert "GATE_RESULT id=tiny-seeded-red status=FAIL " in out
+    assert "GATE_RESULT id=tiny-ok-two status=PASS " in out
+    for sid, expected_status in [("tiny-ok-one", "PASS"), ("tiny-seeded-red", "FAIL"), ("tiny-ok-two", "PASS")]:
+        attempt_file = log_dir / "attempts" / f"{g.encoded_suite_id(sid)}.jsonl"
+        rows = [json.loads(ln) for ln in attempt_file.read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 1 and rows[0]["suite_id"] == sid and rows[0]["status"] == expected_status
+
+
+def test_batch_tiny_pytest_floor_regression_reruns_and_fails_offending_suite(tmp_path, monkeypatch):
+    g = _load_runner()
+    monkeypatch.delenv("LEAF_READSET_DIR", raising=False)
+    monkeypatch.delenv("LEAF_GATE_FAULT_INJECT", raising=False)
+    monkeypatch.delenv("LEAF_PROCESS_CAPTURE", raising=False)
+    monkeypatch.delenv("LEAF_BATCH_TINY_PYTEST", raising=False)
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_f1.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+    (tests_dir / "test_f2.py").write_text("def test_b(): assert True\n", encoding="utf-8")
+    (tests_dir / "test_f3.py").write_text("def test_c(): assert True\n", encoding="utf-8")
+    suites = [
+        _make_tiny_pytest_suite(g, "tiny-f1", tmp_path, "tests/test_f1.py", 1),
+        _make_tiny_pytest_suite(g, "tiny-f2-short", tmp_path, "tests/test_f2.py", 3),
+        _make_tiny_pytest_suite(g, "tiny-f3", tmp_path, "tests/test_f3.py", 1),
+    ]
+    log_dir = tmp_path / "logs"
+    results, _ = g.run_suites_parallel(suites, log_dir, jobs=1, retry=0, fail_fast=False)
+    by_id = {r.suite.id: r for r in results}
+    assert by_id["tiny-f1"].status == "PASS"
+    assert by_id["tiny-f3"].status == "PASS"
+    assert by_id["tiny-f2-short"].status == "FAIL"
+    assert "expected >= 3, got 1" in by_id["tiny-f2-short"].note
+
+
+def test_batch_tiny_pytest_disabled_when_leaf_readset_dir_is_set(tmp_path, monkeypatch):
+    g = _load_runner()
+    monkeypatch.delenv("LEAF_GATE_FAULT_INJECT", raising=False)
+    monkeypatch.delenv("LEAF_PROCESS_CAPTURE", raising=False)
+    monkeypatch.delenv("LEAF_BATCH_TINY_PYTEST", raising=False)
+    monkeypatch.setenv("LEAF_READSET_DIR", str(tmp_path / "readsets"))
+    assert g._tiny_pytest_batching_enabled() is False
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_r1.py").write_text("def test_1(): assert True\n", encoding="utf-8")
+    (tests_dir / "test_r2.py").write_text("def test_2(): assert True\n", encoding="utf-8")
+    suites = [
+        _make_tiny_pytest_suite(g, "tiny-r1", tmp_path, "tests/test_r1.py", 1),
+        _make_tiny_pytest_suite(g, "tiny-r2", tmp_path, "tests/test_r2.py", 1),
+    ]
+    spawns = []
+    real_run = g.subprocess.run
+    def spy_run(cmd, *args, **kwargs):
+        spawns.append(list(cmd) if isinstance(cmd, (list, tuple)) else [cmd])
+        return real_run(cmd, *args, **kwargs)
+    monkeypatch.setattr(g.subprocess, "run", spy_run)
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    results, _ = g.run_suites_parallel(suites, log_dir, jobs=1, retry=0, fail_fast=False)
+    assert all(r.status == "PASS" for r in results)
+    assert len(spawns) == 2, f"LEAF_READSET_DIR must disable batching; saw {len(spawns)} spawns"
+
+    monkeypatch.delenv("LEAF_READSET_DIR", raising=False)
+    monkeypatch.setenv("LEAF_BATCH_TINY_PYTEST", "0")
+    assert g._tiny_pytest_batching_enabled() is False
+
+
+def test_batch_tiny_pytest_eligibility_excludes_locked_db_heavy_skip_and_special_suites(tmp_path):
+    g = _load_runner()
+    suites = g.build_suites()
+    eligible = [s for s in suites if g._tiny_pytest_batch_target(s) is not None]
+    assert len(eligible) >= 400
+    for s in eligible:
+        assert s.kind == "pytest"
+        assert g.suite_weight(s) < g._TINY_PYTEST_BATCH_MAX_WEIGHT_S
+        assert not g.lane_resources(s)
+        assert not (s.db_gated or s.uses_database or s.reset_authored or s.requires_linux or s.opt_in_env)
+        assert not (s.allowed_skip_reasons or s.database_skip_reasons)
+        assert s.id not in g._EARLY_FEEDBACK_SUITES
+        assert s.id not in g._SERVICE_SMOKE_SUITES
+        assert s.id not in g._PRELUDE_WRITERS
+    audited = g.replace(eligible[0], read_audit_dir=tmp_path)
+    assert g._tiny_pytest_batch_target(audited) is None
+
+
+def test_batch_tiny_pytest_real_catalog_server_suites_pass_in_batch(tmp_path, monkeypatch, capsys):
+    g = _load_runner()
+    monkeypatch.delenv("LEAF_READSET_DIR", raising=False)
+    monkeypatch.delenv("LEAF_GATE_FAULT_INJECT", raising=False)
+    monkeypatch.delenv("LEAF_PROCESS_CAPTURE", raising=False)
+    monkeypatch.delenv("LEAF_BATCH_TINY_PYTEST", raising=False)
+    selected = [
+        s for s in g.build_suites()
+        if s.cwd == g.SERVER and g._tiny_pytest_batch_target(s) is not None
+    ][:6]
+    assert len(selected) == 6
+    spawns = []
+    real_run = g.subprocess.run
+    def spy_run(cmd, *args, **kwargs):
+        spawns.append(list(cmd) if isinstance(cmd, (list, tuple)) else [cmd])
+        return real_run(cmd, *args, **kwargs)
+    monkeypatch.setattr(g.subprocess, "run", spy_run)
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    results, attempts = g.run_suites_parallel(selected, log_dir, jobs=2, retry=0, fail_fast=False)
+    out = capsys.readouterr().out
+    assert all(r.status == "PASS" for r in results), [(r.suite.id, r.status, r.note) for r in results]
+    assert len(spawns) <= 2, f"expected <=2 batched spawns for 6 real server suites, got {len(spawns)}"
+    assert all(attempts[s.id] == 1 for s in selected)
+    for s in selected:
+        assert f"GATE_RESULT id={s.id} status=PASS " in out
+
+
+def test_batch_tiny_pytest_fail_fast_stops_rerun_after_first_failing_suite(tmp_path, monkeypatch):
+    g = _load_runner()
+    monkeypatch.delenv("LEAF_READSET_DIR", raising=False)
+    monkeypatch.delenv("LEAF_GATE_FAULT_INJECT", raising=False)
+    monkeypatch.delenv("LEAF_PROCESS_CAPTURE", raising=False)
+    monkeypatch.delenv("LEAF_BATCH_TINY_PYTEST", raising=False)
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_ff1.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    (tests_dir / "test_ff2.py").write_text("def test_red(): assert False\n", encoding="utf-8")
+    (tests_dir / "test_ff3.py").write_text("def test_after(): assert True\n", encoding="utf-8")
+    suites = [
+        _make_tiny_pytest_suite(g, "tiny-ff1", tmp_path, "tests/test_ff1.py", 1),
+        _make_tiny_pytest_suite(g, "tiny-ff2", tmp_path, "tests/test_ff2.py", 1),
+        _make_tiny_pytest_suite(g, "tiny-ff3", tmp_path, "tests/test_ff3.py", 1),
+    ]
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    results, _ = g.run_suites_parallel(suites, log_dir, jobs=1, retry=0, fail_fast=True)
+    by_id = {r.suite.id: r for r in results}
+    assert by_id["tiny-ff1"].status == "PASS"
+    assert by_id["tiny-ff2"].status == "FAIL"
+    assert "tiny-ff3" not in by_id, "fail_fast must not rerun suites after the first red suite"
