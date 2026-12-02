@@ -297,7 +297,7 @@ export default function ProjectSolarEdgePanel({ solarBinding, authorityKey, proj
             value={scope.choices[row.ref] ?? ''}
             disabled={busy || scope.accepting || inspection.pending || !!row.overlap || row.candidates.length === 0}
             onChange={(event) => {
-              if (!current() || scope.accepting || scope.report !== inspection.report || latest.current.busy) return
+              if (row.overlap || !current() || scope.accepting || scope.report !== inspection.report || latest.current.busy) return
               const choices = { ...scope.choices }, value = event.target.value
               if (value === '') delete choices[row.ref]
               else {
