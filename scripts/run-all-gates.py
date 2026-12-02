@@ -4105,6 +4105,7 @@ def build_suites() -> List[Suite]:
               _py_pytest("tests/test_tenant_mcp_fake_oauth.py"), 17),
         Suite("server-tenant-mcp-egress", "server tenant MCP egress refusals", "pytest", SERVER,
               _py_pytest("tests/test_tenant_mcp_egress.py"), 26),
+        Suite("server-solar-solve-failure-metric", "server tests/test_solar_solve_failure_metric.py", "pytest", SERVER, _py_pytest("tests/test_solar_solve_failure_metric.py"), 15),
         # #213: server test files registered from the measured sweep; floors are the passed counts of each file run alone.
         Suite("server-annotation-routes", "server tests/test_annotation_routes.py", "pytest", SERVER,
               _py_pytest("tests/test_annotation_routes.py"), 19),
