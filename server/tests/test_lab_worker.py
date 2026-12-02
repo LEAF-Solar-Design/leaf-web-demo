@@ -1139,6 +1139,46 @@ def test_corpus_expiry_cleanup_controls_next_sibling(monkeypatch, cleanup):
     assert sum(kind == 'submit' for kind, _ in rig.trace) == len(rig.creates)
 
 
+@pytest.mark.parametrize('failure', ['poll', 'after_cancel', 'submit'])
+def test_corpus_store_error_blocks_next_sibling(monkeypatch, failure):
+    from test_lab_tool_nodes import independent_corpus_rig, TENANT
+    import jobs
+    import lab_corpus_executor as corpus
+
+    rig = independent_corpus_rig(monkeypatch, ('evaluation-83', 'evaluation-19'))
+    rig.durations['evaluation-83'] = 1000
+    adapter = worker.CorpusNodeAdapter(TENANT, 'run', **rig.options)
+    get_job = jobs.get_job
+    submit_policy = corpus.submit_policy
+
+    def get(job_id):
+        if ((failure == 'poll' and rig.now == 0.25)
+                or (failure == 'after_cancel' and rig.cancels)):
+            raise RuntimeError('transient job read failure')
+        return get_job(job_id)
+
+    def submit(context, *, idempotency_key):
+        job_id = submit_policy(context, idempotency_key=idempotency_key)
+        if failure == 'submit':
+            raise RuntimeError('transient submit failure after job creation')
+        return job_id
+
+    monkeypatch.setattr(jobs, 'get_job', get)
+    monkeypatch.setattr(corpus, 'submit_policy', submit)
+    first, second = rig.graph['blocks']
+    manifest = rig.registry['corpus-evaluator@1.0.0']
+    result = adapter(first['id'], rig.trusted, manifest, {}, first['settings'], deadline_s=1)
+    assert result == {'error': 'lab_corpus_job_timeout'}
+    assert adapter.cleanup_blocked is True
+    assert rig.now == {'poll': 0.25, 'after_cancel': 1, 'submit': 0}[failure]
+    assert rig.cancels == ([(first['id'], 'job-' + first['id'], True)]
+                           if failure == 'after_cancel' else [])
+    next_result = adapter(second['id'], rig.trusted, manifest, {}, second['settings'], deadline_s=1)
+    assert next_result == {'error': 'lab_corpus_cleanup_unconfirmed'}
+    assert rig.creates == [f"lab:run:{first['id']}:corpus:v1"]
+    assert sum(kind == 'submit' for kind, _ in rig.trace) == 1
+
+
 @pytest.mark.parametrize('completed', [False, True])
 def test_corpus_redelivery_uses_original_job_deadline(monkeypatch, completed):
     from datetime import datetime, timezone

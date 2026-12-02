@@ -57,54 +57,58 @@ class CorpusNodeAdapter(lab_tool_nodes.ToolNodeAdapter):
         if self.cleanup_blocked:
             return {'error': 'lab_corpus_cleanup_unconfirmed'}
         context = self._corpus_context(block_id, settings)
-        job_id = corpus.submit_policy(context, idempotency_key=f'lab:{self.run_id}:{block_id}:corpus:v1')
-        self._corpus_jobs[block_id] = (context, job_id)
-        # Durable creation time prevents redelivery from granting a fresh budget.
-        # Read completion before expiry so a finished result always attaches.
-        while True:
-            self._corpus_running(None)
-            row = jobs.get_job(job_id)
-            if row is None or row['tenant_id'] != self.tenant:
-                return {'error': 'lab_corpus_job_unavailable'}
-            if row['status'] == 'complete':
-                return super()._corpus(block_id, settings, None)
-            if row['status'] == 'failed':
-                return {'error': lab_corpus_failures.failure_code(row.get('error'))}
-            created = row.get('created_at')
-            expired = deadline is not None and self.monotonic() >= deadline
-            if created is not None:
-                expired = expired or self.now().timestamp() >= float(created) + jobs.job_max_s()
-            if expired:
-                try:
-                    tag = self.corpus_cancel(block_id, job_id, True)
-                except Exception:
-                    self.cleanup_blocked = True
-                    return {'error': 'lab_corpus_job_timeout'}
+        try:
+            job_id = corpus.submit_policy(context, idempotency_key=f'lab:{self.run_id}:{block_id}:corpus:v1')
+            self._corpus_jobs[block_id] = (context, job_id)
+            # Durable creation time prevents redelivery from granting a fresh budget.
+            # Read completion before expiry so a finished result always attaches.
+            while True:
+                self._corpus_running(None)
                 row = jobs.get_job(job_id)
-                if row is not None and row['tenant_id'] == self.tenant and row['status'] == 'complete':
+                if row is None or row['tenant_id'] != self.tenant:
+                    return {'error': 'lab_corpus_job_unavailable'}
+                if row['status'] == 'complete':
                     return super()._corpus(block_id, settings, None)
-                # Do not start a sibling while the expired child's resources
-                # might still be live. Receipt waits remain bounded and fenced.
-                until = self.monotonic() + 10
-                while tag is not None:
-                    self._corpus_running(None)
+                if row['status'] == 'failed':
+                    return {'error': lab_corpus_failures.failure_code(row.get('error'))}
+                created = row.get('created_at')
+                expired = deadline is not None and self.monotonic() >= deadline
+                if created is not None:
+                    expired = expired or self.now().timestamp() >= float(created) + jobs.job_max_s()
+                if expired:
                     try:
-                        receipt = jobs.corpus_cleanup(job_id, self.tenant)
+                        tag = self.corpus_cancel(block_id, job_id, True)
                     except Exception:
                         self.cleanup_blocked = True
                         return {'error': 'lab_corpus_job_timeout'}
-                    if (receipt and receipt.get('cancel') == tag
-                            and (receipt.get('reaped') is True or receipt.get('not_started') is True)):
-                        del self._corpus_jobs[block_id]
-                        break
-                    if self.monotonic() >= until:
+                    row = jobs.get_job(job_id)
+                    if row is not None and row['tenant_id'] == self.tenant and row['status'] == 'complete':
+                        return super()._corpus(block_id, settings, None)
+                    # Do not start a sibling while the expired child's resources
+                    # might still be live. Receipt waits remain bounded and fenced.
+                    until = self.monotonic() + 10
+                    while tag is not None:
+                        self._corpus_running(None)
+                        try:
+                            receipt = jobs.corpus_cleanup(job_id, self.tenant)
+                        except Exception:
+                            self.cleanup_blocked = True
+                            return {'error': 'lab_corpus_job_timeout'}
+                        if (receipt and receipt.get('cancel') == tag
+                                and (receipt.get('reaped') is True or receipt.get('not_started') is True)):
+                            del self._corpus_jobs[block_id]
+                            break
+                        if self.monotonic() >= until:
+                            self.cleanup_blocked = True
+                            break
+                        self.sleep(min(0.25, max(0, until - self.monotonic())))
+                    if tag is None and (row is None or row['status'] not in jobs.TERMINAL):
                         self.cleanup_blocked = True
-                        break
-                    self.sleep(min(0.25, max(0, until - self.monotonic())))
-                if tag is None and (row is None or row['status'] not in jobs.TERMINAL):
-                    self.cleanup_blocked = True
-                return {'error': 'lab_corpus_job_timeout'}
-            self.sleep(0.25)
+                    return {'error': 'lab_corpus_job_timeout'}
+                self.sleep(0.25)
+        except Exception:
+            self.cleanup_blocked = True
+            return {'error': 'lab_corpus_job_timeout'}
 
 
 @dataclass
