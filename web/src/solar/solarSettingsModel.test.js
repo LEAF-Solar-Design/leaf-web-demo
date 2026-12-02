@@ -64,6 +64,21 @@ describe('Canonical Solar settings model', () => {
     expect(projectState().mode).toBe('edit');
     expect(projectState().units).toBeNull();
   });
+  it.each([{ elevation_datum: {} }, { elevation_datum: 5 }, { elevation_datum: '' },
+    { crs: {} }, { crs: 5 }])('omits malformed saved coordinate readouts: %j', (changes) => {
+    const units = { drawing_units: 'in', elevation_datum: 'local', crs: 'EPSG:2227', ...changes };
+    const state = projectState(projectView({ ...IE.intake,
+      solar_design_graph: { ...G, project: { ...project, units } } }));
+    expect(state.mode).toBe('edit');
+    expect(state.units).toBeNull();
+  });
+  it('reads saved coordinates with a null CRS', () => {
+    const units = { drawing_units: 'in', elevation_datum: 'local', crs: null };
+    const state = projectState(projectView({ ...IE.intake,
+      solar_design_graph: { ...G, project: { ...project, units } } }));
+    expect(state.mode).toBe('edit');
+    expect(state.units).toEqual(units);
+  });
   it.each([null, [], 'in', {}, { drawing_units: 'inches' }, { drawing_units: 1 }])(
     'keeps projects with malformed units editable: %j', (units) => {
       const state = projectState(projectView({ ...IE.intake,

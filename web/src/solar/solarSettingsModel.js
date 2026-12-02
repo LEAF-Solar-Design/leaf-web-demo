@@ -297,6 +297,8 @@ export function deriveProjectSettingsState({ binding, contextView }) {
     settings: Object.fromEntries(SETTINGS_FIELDS.map(({ key }) => [key, graph.settings[key]])),
     project: projectSnapshot(graph.project),
     units: plainObject(graph.project.units) && DRAWING_UNITS.includes(graph.project.units.drawing_units)
+      && typeof graph.project.units.elevation_datum === 'string' && graph.project.units.elevation_datum.length > 0
+      && (typeof graph.project.units.crs === 'string' || graph.project.units.crs === null)
       ? { drawing_units: graph.project.units.drawing_units, elevation_datum: graph.project.units.elevation_datum,
         crs: graph.project.units.crs } : null };
 }
