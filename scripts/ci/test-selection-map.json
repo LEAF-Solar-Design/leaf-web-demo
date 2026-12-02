@@ -702,6 +702,7 @@
     "server-template-undo",
     "server-template-write",
     "server-tenant-mcp-fake-oauth",
+    "server-tenant-mcp-egress",
     "server-tool-publication-policy",
     "server-tool-record-fields",
     "server-tool-envelopes",
