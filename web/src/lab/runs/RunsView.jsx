@@ -12,8 +12,27 @@ import './corpusEvidence.css'
 import { corpusReportDiagnostics } from './corpusReportDiagnostics.js'
 
 const summarize = value => {
-  try { return (typeof value === 'string' ? value : JSON.stringify(value) ?? 'null').slice(0, 200) }
-  catch { return 'Value unavailable' }
+  if (value == null) return 'No value'
+  if (typeof value === 'object') {
+    if (value.error) return summarize(value.error)
+    if (typeof value.code === 'string') return summarize(value.code)
+    if ('data' in value) return summarize(value.data)
+    if (Array.isArray(value)) return `${value.length} items`
+    return 'Structured result'
+  }
+  if (value === 'runs_on_bot') return 'Runs on bot'
+  if (value === 'browser-execution-refused') return 'Blocked in browser'
+  return String(value).replaceAll('_', ' ').slice(0, 200)
+}
+function ShortIdentity({ value }) {
+  const [message, setMessage] = useState('Copy')
+  const text = String(value ?? '')
+  if (text.length <= 8) return <code>{text || 'Unavailable'}</code>
+  return <span className="lab-identity"><code title={text}>{text.slice(0, 8)}…</code>{' '}
+    <button type="button" aria-label={`Copy ${text}`} onClick={async () => {
+      try { await navigator.clipboard.writeText(text); setMessage('Copied') }
+      catch { setMessage('Copy failed') }
+    }}>{message}</button></span>
 }
 const recoveryUnavailable = 'Recovery options unavailable. The plan could not be verified.'
 const recoveryChanged = 'Run or account context changed. Review recovery options again.'
@@ -149,9 +168,9 @@ function RecoveryPlan({ plan }) {
   return <section className="lab-corpus-evidence" aria-label="Recovery options preview" style={{ overflowWrap: 'anywhere' }}>
     <h4>Recovery options · read-only preview</h4>
     <p>Source document: {plan.source.doc_id} · revision {plan.source.graph_revision}</p>
-    <p>Source run: {plan.source.run_id} · {plan.source.state}</p>
-    <p>Graph digest: {plan.source.graph_sha256}</p>
-    <p>Plan digest: {plan.digest}</p>
+    <p>Source run: <ShortIdentity value={plan.source.run_id} /> · {plan.source.state}</p>
+    <p>Graph digest: <ShortIdentity value={plan.source.graph_sha256} /></p>
+    <p>Plan digest: <ShortIdentity value={plan.digest} /></p>
     <p>{plan.unresolved_block_ids.length ? 'Preparation blocked: unresolved nodes need review.'
       : plan.selected_failed_block_ids.length ? 'Preparation available for the selected failed nodes.' : 'No eligible failed nodes to prepare.'}</p>
     <p>Execution is unavailable in this preview. A later execution stage requires confirmation.</p>
@@ -160,7 +179,7 @@ function RecoveryPlan({ plan }) {
       <section key={disposition} aria-label={label}><h5>{label}</h5>
         {plan.blocks.some(block => block.disposition === disposition) ? <ul>{plan.blocks.filter(block => block.disposition === disposition).map(block =>
           <li key={block.block_id}><strong>{block.block_id}</strong>
-            <p>Job: {block.job_id ?? 'Unavailable'} · status: {block.status ?? 'Unavailable'}</p>
+            <p>Job: <ShortIdentity value={block.job_id} /> · status: {block.status ?? 'Unavailable'}</p>
             <p>Cleanup: {block.cleanup_evidence?.state === 'confirmed_reaped' ? 'Confirmed reaped'
               : block.cleanup_evidence?.state === 'confirmed_not_started' ? 'Confirmed not started' : 'Unconfirmed'} · attempt: {block.cleanup_evidence?.attempt ?? 'Unavailable'}</p>
             <p>{recoveryReasons[block.reason_category]} ({block.reason_category})</p>
@@ -255,7 +274,7 @@ const corpusEvidence = value => {
   } catch { return null }
 }
 function EvidenceField({ label, value }) {
-  return <div><h5>{label}</h5><pre>{value == null ? 'Unavailable (not evaluated)' : JSON.stringify(value, null, 2)}</pre></div>
+  return <details><summary>{label}</summary><pre>{value == null ? 'Unavailable (not evaluated)' : JSON.stringify(value, null, 2)}</pre></details>
 }
 function ConfirmationGuidance({ confirmation }) {
   if (confirmation?.verdict !== 'insufficient' && confirmation?.verdict !== 'inconclusive') return null
@@ -289,10 +308,10 @@ function CorpusEvidence({ evidence }) {
   const report = evidence.evaluation, confirmation = report.confirm_report
   return <section className="lab-corpus-evidence" aria-label="Corpus evaluation evidence">
     <h4>Corpus evaluation</h4>
-    <p>Policy digest: {evidence.policy_digest}</p>
+    <p>Policy digest: <ShortIdentity value={evidence.policy_digest} /></p>
     <p>Policy version: {evidence.policy.version}</p>
-    <p>Parent suite digest: {evidence.policy.parent_suite_sha256}</p>
-    <p>Evaluated suite digest: {evidence.evaluated_suite_sha256}</p>
+    <p>Parent suite digest: <ShortIdentity value={evidence.policy.parent_suite_sha256} /></p>
+    <p>Evaluated suite digest: <ShortIdentity value={evidence.evaluated_suite_sha256} /></p>
     <p>Verdict: {report.verdict}</p>
     <p>Confirmation verdict: {confirmation?.verdict ?? 'Unavailable (not evaluated)'}</p>
     {corpusReportDiagnostics(report).map(message => <p key={message} role="status">{message}</p>)}
@@ -402,14 +421,14 @@ const BlockResult = memo(function BlockResult({ store, runId, blockId, now }) {
   const block = useBlockValue(store, runId, blockId)
   if (!block) return null
   return <li><h4>{blockId}</h4>
-    {block.error && <p>{summarize(block.error)}</p>}
+    {block.error && <p role="alert">{summarize(block.error)}</p>}
     {Object.entries(block.value || {}).map(([port, value]) => {
       const asOf = value?.as_of
       const timestamp = typeof asOf === 'number' ? asOf : Date.parse(asOf)
       const age = asOf != null && Number.isFinite(timestamp) ? Math.max(0, now - timestamp) : null
       const evidence = corpusEvidence(value)
       return <div key={port}>{evidence ? <CorpusEvidence evidence={evidence} /> : <p>{port}: {summarize(value)}</p>}
-        {value?.error && <p>Output error: {summarize(value.error)}</p>}
+        {value?.error && <p role="alert">Output error: {summarize(value.error)}</p>}
         <p>Source age: {age == null ? 'unknown' : `${Math.floor(age / 1000)}s`}</p>
         {(value?.stale || age > 60000) && <span>Stale source</span>}
       </div>
@@ -436,7 +455,7 @@ function validCorpusJobs(data, run) {
     && new Set(data.blocks.map(block => block.block_id)).size === data.blocks.length
 }
 function CorpusJobField({ label, value }) {
-  return <div><dt>{label}</dt><dd style={{ overflowWrap: 'anywhere' }}><code>{value}</code></dd></div>
+  return <div><dt>{label}</dt><dd style={{ overflowWrap: 'anywhere' }}><ShortIdentity value={value} /></dd></div>
 }
 function CorpusJobs({ run, store, fetchImpl }) {
   const [view, setView] = useState(null)
@@ -523,9 +542,9 @@ const RunResult = memo(function RunResult({ store, runId, fetchImpl, now, showCo
     if (!result.ok) setCancelling(false)
   }
   return <article aria-label={`Run ${run.id}`}>
-    <h3>{run.id}</h3><p>{run.state} · revision {run.graph_revision ?? 'local'}</p>
+    <h3><ShortIdentity value={run.id} /></h3><p>{run.state} · revision {run.graph_revision ?? 'local'}</p>
     <p>Events: {run.events.length} · Dropped: {run.dropped}</p>
-    <p>Stream: {run.transport.status} · lag: {run.transport.lagMs == null ? 'unknown' : `${run.transport.lagMs} ms`}</p>
+    <p>Stream: {run.transport.status} · lag: {run.transport.lagMs == null ? 'unknown' : `${Math.round(run.transport.lagMs)} ms`}</p>
     {run.transport.status === 'auth_expired' && <p>Sign in again, then resume <button type="button" onClick={() => store.resume(runId)}>Resume</button></p>}
     {run.gaps.map((gap, index) => <p key={index}>{gap.recovered ? 'Recovered from a snapshot after a gap' : 'Gap detected; recovering snapshot'}</p>)}
     {['queued', 'running'].includes(run.state) && <button type="button" disabled={cancelling} onClick={cancel}>Cancel</button>}
