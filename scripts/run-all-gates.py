@@ -6557,8 +6557,13 @@ PR_TIER_DEFERRED_SCOPES = {
     "web-studio-panels-proof": (
         ("web/", "vendor/", "contract/"),
         ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
+    # 100% mocked via page.route('**/api/**', ...) in e2e/local/version-restore.spec.mjs.
     "web-version-restore-proof": (
-        ("web/", "vendor/", "contract/", "server/", "platform/", "harness/"),
+        ("web/", "vendor/", "contract/"),
+        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
+    # 100% mocked via page.route('http://leaf-proof.invalid/api/**', ...) in e2e/author-quota-gate.spec.mjs.
+    "web-author-quota-gate": (
+        ("web/", "vendor/", "contract/"),
         ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
     "studio-walk-regressions": (
         ("web/", "server/", "platform/", "harness/", "vendor/", "engine/",
@@ -7309,7 +7314,20 @@ _MEASURED_EST_S = {
 _DEFAULT_EST_S = 2.0
 
 
+# Bounded PR-tier web-vitest runs only the ~22 fail30 catcher files appended by
+# pr_tier_web_catchers() rather than the full 1/6 vitest shard (~211.2 s).
+_PR_TIER_BOUNDED_VITEST_EST_S = 35.0
+
+
+def _is_bounded_web_vitest(suite: Suite) -> bool:
+    return (suite.id in _WEB_VITEST_IDS
+            and any(arg.startswith("src/") and arg.endswith((".test.js", ".test.jsx"))
+                    for arg in suite.argv))
+
+
 def suite_weight(suite: Suite) -> float:
+    if _is_bounded_web_vitest(suite):
+        return _PR_TIER_BOUNDED_VITEST_EST_S
     return _MEASURED_EST_S.get(suite.id, _DEFAULT_EST_S)
 
 
@@ -7430,11 +7448,14 @@ def partition_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]
         "heavy_browsers": 0,
         "massive_browsers": 0,
         "vitest_count": 0,
+        "barriers": 0,
         "total_work": 0.0,
+        "wall": 0.0,
     } for _ in range(shard_count)]
 
     def shard_cost(st: dict, phase: str, weight: float, locks: frozenset[str],
-                   add_hb: int, add_mb: int, add_vt: int) -> tuple[float, float, float]:
+                   add_hb: int, add_mb: int, add_vt: int, add_br: int,
+                   cur_max_wall: float) -> tuple[float, float, float, float, float]:
         ew = st["early_work"] + (weight if phase == "early" else 0.0)
         em = max(st["early_max"], weight if phase == "early" else 0.0)
         el = _lock_chain_after(st["early_locks"], locks if phase == "early" else frozenset(), weight)
@@ -7453,17 +7474,29 @@ def partition_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]
         t_rest = max(rm, rl, rw / _PACKER_JOBS_MODEL)
 
         wall = t_early + t_smoke + t_pre + t_rest
+        makespan = max(wall, cur_max_wall)
+        delta_wall = wall - st["wall"]
         total = st["total_work"] + weight
-        # Incremental contention/memory penalty applies ONLY when placing a browser or vitest
+        phase_locks = (st["early_locks"] if phase == "early" else
+                       st["pre_locks"] if phase == "prelude" else
+                       st["rest_locks"])
+        own_lock = (max((phase_locks.get(lk, 0.0) for lk in locks), default=0.0) + weight) if locks else 0.0
+        # Incremental contention/memory penalty applies ONLY when placing a barrier, browser or vitest
         # suite, so unlocked suites still balance true predicted shard wall time evenly.
         delta_penalty = 0.0
+        if add_br:
+            delta_penalty += st["barriers"] * 200.0
         if add_mb:
             delta_penalty += st["massive_browsers"] * 500.0 + st["vitest_count"] * 25.0 + st["heavy_browsers"] * 20.0
         if add_vt:
             delta_penalty += st["vitest_count"] * 400.0 + st["massive_browsers"] * 25.0
         if add_hb and not add_mb:
             delta_penalty += st["heavy_browsers"] * 30.0
-        return (wall + delta_penalty, wall, total)
+        # Minimize makespan first; when a lock or prelude on one shard already fixes
+        # makespan, prefer zero marginal wall increase, then balance this suite's own
+        # lock chain (e.g. postgres/web-tree) and total work so suites never pile onto one shard.
+        return (round(makespan + delta_penalty, 6), round(delta_wall, 6),
+                round(own_lock, 6), round(total, 6), round(wall, 6))
 
     for suite in sorted(suites, key=sort_key):
         phase = phase_of(suite)
@@ -7472,9 +7505,11 @@ def partition_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]
         add_hb = 1 if is_heavy_browser(suite) else 0
         add_mb = 1 if (isolated_by_id[suite.id] and weight >= _PACKER_MASSIVE_BROWSER_MIN_S) else 0
         add_vt = 1 if suite.id.startswith("web-vitest-") else 0
+        add_br = 1 if phase in ("smoke", "prelude") else 0
+        cur_max_wall = max(st["wall"] for st in states)
         target = min(
             range(shard_count),
-            key=lambda k: (*shard_cost(states[k], phase, weight, locks, add_hb, add_mb, add_vt), k),
+            key=lambda k: (*shard_cost(states[k], phase, weight, locks, add_hb, add_mb, add_vt, add_br, cur_max_wall), k),
         )
         bins[target].append(suite)
         st = states[target]
@@ -7482,6 +7517,7 @@ def partition_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]
         st["heavy_browsers"] += add_hb
         st["massive_browsers"] += add_mb
         st["vitest_count"] += add_vt
+        st["barriers"] += add_br
         if phase == "early":
             st["early_work"] += weight
             st["early_max"] = max(st["early_max"], weight)
@@ -7505,24 +7541,21 @@ def partition_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]
                 end = max((st["rest_locks"].get(lk, 0.0) for lk in locks), default=0.0) + weight
                 for lk in locks:
                     st["rest_locks"][lk] = end
+        t_e = max(st["early_max"], max(st["early_locks"].values(), default=0.0), st["early_work"] / _PACKER_JOBS_MODEL)
+        t_p = max(st["pre_max"], max(st["pre_locks"].values(), default=0.0), st["pre_work"] / _PACKER_JOBS_MODEL)
+        t_r = max(st["rest_max"], max(st["rest_locks"].values(), default=0.0), st["rest_work"] / _PACKER_JOBS_MODEL)
+        st["wall"] = t_e + st["smoke_work"] + t_p + t_r
     return [sorted(b, key=lambda s: index_of[s.id]) for b in bins]
 
 
 def partition_pr_tier_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]:
-    """Keep LPT membership except for the measured three-shard tier moves."""
-    partitions = partition_suites(suites, shard_count)
-    if shard_count != 3:
-        return partitions
-    placement = {s.id: i for i, shard in enumerate(partitions) for s in shard}
-    for sid, target in {
-        "web-studio-panels-proof": 1,
-        "web-link-service-flow": 2,
-        "web-async-author-stage": 2,
-        "web-author-quota-gate": 2,
-    }.items():
-        if sid in placement:
-            placement[sid] = target
-    return [[s for s in suites if placement[s.id] == i] for i in range(shard_count)]
+    """Partition PR-tier suites with the barrier-, lock-, and memory-aware packer.
+
+    Bounded web-vitest catchers automatically use _PR_TIER_BOUNDED_VITEST_EST_S
+    via suite_weight(), and no hardcoded k=3 overrides pile browser or postgres
+    suites onto a single shard.
+    """
+    return partition_suites(suites, shard_count)
 
 
 # Source inventory for suites whose conflicts are not expressed by Suite flags
