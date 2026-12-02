@@ -3,6 +3,31 @@ import { act, cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import DrawingUploadControl from '../../components/DrawingUploadControl.jsx'
 import { createDrawingUploadController } from './createDrawingUploadController.js'
+import useDrawingUploadController from './useDrawingUploadController.js'
+import { getGuestUploadPolicy, uploadDrawing } from '../../api.js'
+
+const session = vi.hoisted(() => ({
+  signedIn: true,
+  unauthorizedListener: null,
+  unsubscribeUnauthorized: vi.fn(),
+  unsubscribeTokenStored: vi.fn(),
+}))
+
+vi.mock('../../api.js', () => ({
+  getGuestUploadPolicy: vi.fn(),
+  getDrawingUploadStatus: vi.fn(),
+  getUploadedDrawingIntake: vi.fn(),
+  uploadDrawing: vi.fn(),
+  subscribeUnauthorized: vi.fn((listener) => {
+    session.unauthorizedListener = listener
+    return session.unsubscribeUnauthorized
+  }),
+}))
+
+vi.mock('../../auth.js', () => ({
+  isSignedIn: () => session.signedIn,
+  subscribeTokenStored: vi.fn(() => session.unsubscribeTokenStored),
+}))
 
 const file = { name: 'roof.dxf', size: 10 }
 const accountPolicy = { enabled: false, guest_enabled: false, account_enabled: true, accepted: ['.dxf'], max_bytes: 1024 }
@@ -11,6 +36,11 @@ const controllers = []
 function UploadControl({ controller }) {
   const { policy, policyLoading, busy, phase, error } = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   return <DrawingUploadControl policy={policy} policyLoading={policyLoading} busy={busy} phase={phase} error={error} onUpload={controller.upload} />
+}
+
+function HookUploadControl() {
+  const { policy, policyLoading, busy, phase, error, actions } = useDrawingUploadController()
+  return <DrawingUploadControl policy={policy} policyLoading={policyLoading} busy={busy} phase={phase} error={error} onUpload={actions.upload} />
 }
 
 function setup({ policy = accountPolicy, signedIn } = {}) {
@@ -78,7 +108,26 @@ describe('signed-in upload policy', () => {
     await act(async () => { await controller.upload(file) })
     expect(services.upload).not.toHaveBeenCalled()
     expect(controller.getSnapshot().error).toContain('Sign in')
-    act(() => controller.refreshAccess())
     expect(screen.getByRole('button', { name: 'Upload DWG or DXF' })).toBeDisabled()
+    expect(screen.getByText('Sign in to upload')).toBeInTheDocument()
+  })
+
+  it('disables uploads on session expiry without an upload attempt', async () => {
+    session.signedIn = true
+    getGuestUploadPolicy.mockResolvedValue(accountPolicy)
+    const { unmount } = render(<HookUploadControl />)
+    expect(await screen.findByText('1 MB max')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Upload DWG or DXF' })).toBeEnabled()
+
+    session.signedIn = false
+    act(() => session.unauthorizedListener())
+
+    expect(screen.getByRole('button', { name: 'Upload DWG or DXF' })).toBeDisabled()
+    expect(screen.getByText('Sign in to upload')).toBeInTheDocument()
+    expect(uploadDrawing).not.toHaveBeenCalled()
+
+    unmount()
+    expect(session.unsubscribeUnauthorized).toHaveBeenCalledTimes(1)
+    expect(session.unsubscribeTokenStored).toHaveBeenCalledTimes(1)
   })
 })
