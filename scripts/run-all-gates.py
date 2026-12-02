@@ -8918,10 +8918,16 @@ _AUTO_READ_LIMIT = 8192
 
 
 def resolve_auto_jobs(cpus: float, mem_bytes: int | None) -> int:
-    """Pure: min(cpus / 2 rounded half up, mem_gib / 2 floored, 16), at least 1.
+    """Pure: min(cpu_bound, mem_bound, 16), at least 1.
 
-    Job 12613's 3 CPU / 12 GiB ran serially into the deadline with CPU flooring.
+    Uses ~2 CPUs and 2 GiB per worker on smaller/8-GiB containers (keeping 8 CPU / 8 GiB at 4,
+    and Job 12613's 3 CPU / 12 GiB at 2 via half-up CPU rounding), and scales to 6 workers on
+    8-CPU >=10 GiB containers (measured 8 vCPU / 15 GiB: jobs=6 beats jobs=4).
     """
+    if cpus >= 8 and (mem_bytes is None or mem_bytes >= 10 * 2 ** 30):
+        cpu_bound = int((cpus * 3) // 4)
+        mem_bound = int((mem_bytes * 3) // (5 * 2 ** 30)) if mem_bytes is not None else _AUTO_MAX_JOBS
+        return max(1, min(cpu_bound, mem_bound, _AUTO_MAX_JOBS))
     bounds = [int((cpus + _AUTO_CPUS_PER_WORKER / 2) // _AUTO_CPUS_PER_WORKER), _AUTO_MAX_JOBS]
     if mem_bytes is not None:
         bounds.append(int(mem_bytes // (_AUTO_GIB_PER_WORKER * 2 ** 30)))
