@@ -40,7 +40,8 @@ REPORT_TOOL = "solar-solaredge-report"
 REPORT_SCHEMA = "leaf.solar-solaredge-report.v1"
 ATOMIC_POLICY = "atomic-v1"
 WHOLE_MATRIX_POLICY = "whole-matrix-v1"
-MATCHING_POLICIES = frozenset({ATOMIC_POLICY, WHOLE_MATRIX_POLICY})
+RANKED_REVIEW_POLICY = "ranked-review-v1"
+MATCHING_POLICIES = frozenset({ATOMIC_POLICY, WHOLE_MATRIX_POLICY, RANKED_REVIEW_POLICY})
 REQUEST_SCHEMA = "leaf.solar-solaredge-report-request.v1"
 RESULT_SCHEMA = "leaf.solar-solaredge-report-result.v1"
 REPORT_KIND = "solaredge-report"
@@ -188,7 +189,9 @@ def report_from_matrices(graph, matrices, *, alignment_tolerance, selection_orde
                 raise
             row_angle = si.lattice_row_angle(centres, recorded_angle=angle,
                 coordinate_tolerance=panel_kernel.INTAKE_COORD_QUANTUM)
-        whole = {"allow_whole_matrices": True} if matching_policy == WHOLE_MATRIX_POLICY else {}
+        whole = {"allow_whole_matrices": True} if matching_policy != ATOMIC_POLICY else {}
+        if matching_policy == RANKED_REVIEW_POLICY:
+            whole["rank_inexact"] = True
         result = si.run_import(matrices, groups, kernel_panels, row_angle=row_angle,
                                alignment_tolerance=alignment_tolerance, selection_order=selection_order,
                                review=True, associations=associations, **whole)
@@ -212,6 +215,8 @@ def report_from_matrices(graph, matrices, *, alignment_tolerance, selection_orde
                 "pdf_matrix": m["original_index"], "pdf_sub_grid": m["sub_grid_id"],
                 "candidates": _report_candidates(m),
                 "candidate_count": len(m["candidates"]),
+                **({"candidate_overlap_permille": m["candidate_overlap_permille"]}
+                   if "candidate_overlap_permille" in m else {}),
                 **({"status": m["status"]} if "status" in m else {})} for m in result["matches"]]
     strings = []
     for s in result["strings"] + result["bridge_strings"]:

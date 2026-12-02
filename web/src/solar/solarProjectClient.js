@@ -826,7 +826,7 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
         typeof alignmentTolerance === 'number' && Number.isFinite(alignmentTolerance) &&
         alignmentTolerance >= 0.000001 && alignmentTolerance <= 1000000 &&
         ['unknown', 'recorded'].includes(selectionOrder))
-      assert(matchingPolicy === undefined || ['atomic-v1', 'whole-matrix-v1'].includes(matchingPolicy))
+      assert(matchingPolicy === undefined || ['atomic-v1', 'whole-matrix-v1', 'ranked-review-v1'].includes(matchingPolicy))
       if (associations !== undefined) {
         assert(plain(associations) && Object.keys(associations).length <= 10_000 &&
           Object.entries(associations).every(([ref, grid]) => ref.length > 0 && ref.length <= 100 &&
