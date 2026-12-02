@@ -183,7 +183,10 @@ function ProjectSettingsForContext(props) {
           return undefined;
         }
         const intent = projectClient.prepareRun(built.request);
-        candidate = { fingerprint, intent };
+        const { changes, project_changes: projectChanges } = built.request.params;
+        const maximumOnly = state.mode === 'edit' && !projectChanges
+          && Object.keys(changes ?? {}).length === 1 && Object.hasOwn(changes, 'panels_in_sequence');
+        candidate = { fingerprint, intent, maximumOnly };
         scope.candidate = candidate;
       }
     } catch {
@@ -323,6 +326,9 @@ function ProjectSettingsForContext(props) {
           && typeof result.data.job_id === 'string' && projectJobId.test(result.data.job_id)) {
         setFeedback({ scope, generation: scope.generation, outcome: result, text: 'Solar settings submitted.', code: null });
         traceExit('submitted');
+        if (accepted.candidate.maximumOnly) {
+          latest.current.onMaximumSubmitted?.(result.data.job_id);
+        }
       } else {
         setFeedback({ scope, generation: scope.generation, ...projectFeedback(result) });
         traceExit('refused');
@@ -446,11 +452,11 @@ function ProjectSettingsForContext(props) {
 
 export default function SolarSettingsForm(props) {
   const { context, readIntake, readVersions, checkoutHeld, busy, onSubmit, onClose, runMessage,
-    solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey, onProjectSubmit } = props;
+    solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey, onProjectSubmit, onMaximumSubmitted } = props;
   if (Object.prototype.hasOwnProperty.call(props, 'solarBinding') || context?.projectId != null || context?.project_id != null) {
     return <ProjectSettingsForContext solarBinding={solarBinding} authorityKey={authorityKey}
       projectClient={projectClient} catalogDigest={catalogDigest} newProjectIntentKey={newProjectIntentKey}
-      onProjectSubmit={onProjectSubmit} busy={busy} onClose={onClose} />;
+      onProjectSubmit={onProjectSubmit} onMaximumSubmitted={onMaximumSubmitted} busy={busy} onClose={onClose} />;
   }
   return (
     <SettingsForContext
