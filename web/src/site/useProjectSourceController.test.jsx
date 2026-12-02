@@ -760,7 +760,7 @@ describe('Browser source through the real API', () => {
       browser_action: 'create', source_request_id: body.source_request_id, material_refs: body.material_refs },
     { allowSecretOnce: false, requireImmediateTurn: true })
     expect(h.events.indexOf('mint')).toBeLessThan(h.events.indexOf('post'))
-    expect(posts[0].headers).toEqual({ 'Authorization': expect.stringMatching(/^Bearer /), 'Content-Type': 'application/json',
+    expect(posts[0].headers).toEqual({ 'Authorization': expect.stringMatching(/^Bearer /), 'Content-Type': 'application/json', Prefer: 'respond-async',
       'X-Authority-Session-Id': AUTHORITY.session_id, 'X-Authority-Turn-Id': AUTHORITY.turn_id })
     expect(h.calls.every((call) => call.cache === 'no-store')).toBe(true)
     expect(h.calls.every((call) => !call.url.includes('/content'))).toBe(true)
@@ -1098,4 +1098,21 @@ describe('real catalog optional source adapter', () => {
     expect(adapter).not.toHaveBeenCalled()
     c.controller.destroy()
   })
+})
+
+it('follows asynchronous Browser Stage with a scoped GET before accepting its source', async () => {
+  let id
+  const h = setup({ fetcher: (url, init) => {
+    if (init.method === 'POST') {
+      expect(init.headers.Prefer).toBe('respond-async')
+      id = JSON.parse(init.body).source_request_id
+      return reply({ schema: 'leaf.browser-source-stage.v1', state: 'staging', project_id: PROJECT, source_request_id: id }, 202)
+    }
+    if (id && (url.endsWith('/' + id + '?view=stage') || url.endsWith('/' + id))) return reply(row({ source_request_id: id }))
+  } })
+  await open(h)
+  await act(async () => { await h.result.current.stage() })
+  expect(h.calls.filter(call => call.method === 'POST')).toHaveLength(1)
+  expect(h.calls.some(call => call.url.endsWith('/' + id + '?view=stage'))).toBe(true)
+  expect(h.result.current.candidate?.source_request_id).toBe(id)
 })

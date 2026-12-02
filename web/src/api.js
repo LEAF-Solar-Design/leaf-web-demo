@@ -145,7 +145,7 @@ function sourceBody(action, body, sourceContext) {
     || (action === 'confirm' && !isSourceUuid(body.confirmation_id))) throw sourceUnavailable()
 }
 async function projectSourceRequest(projectId, requestId, action, body, { expectedScope, signal, authority, allowSecretOnce = false,
-  sourceContext = 'browser', materialMetadata } = {}) {
+  sourceContext = 'browser', materialMetadata, stageStatus = false } = {}) {
   const profile = sourceProfile(sourceContext)
   sourceId(projectId)
   if (requestId !== null) sourceId(requestId)
@@ -178,8 +178,8 @@ async function projectSourceRequest(projectId, requestId, action, body, { expect
   }
   const current = () => expectedScope && !signal?.aborted && readActiveScope() === expectedScope && !!authHeaders().Authorization && !isMockConversation()
   if (!current()) throw new Error('Sign in to the current account and open this project again.')
-  const path = `/api/projects/${projectId}/${profile.route}/source/requests${requestId ? `/${requestId}` : ''}${action && action !== 'request' ? `/${action}` : ''}`
-  const headers = { ...authHeaders(), ...(body ? { 'Content-Type': 'application/json',
+  const path = `/api/projects/${projectId}/${profile.route}/source/requests${requestId ? `/${requestId}` : ''}${action && action !== 'request' ? `/${action}` : ''}${stageStatus ? '?view=stage' : ''}`
+  const headers = { ...authHeaders(), ...(action === 'request' && sourceContext === 'browser' ? { Prefer: 'respond-async' } : {}), ...(body ? { 'Content-Type': 'application/json',
     'X-Authority-Session-Id': authority.session_id, 'X-Authority-Turn-Id': authority.turn_id } : {}) }
   const refusalExpected = sourceContext === 'native' && action === 'request' && body.source_operation === 'create'
     ? { schema: 'leaf.native-source-pre-generation-refusal.v1', project_id: projectId,
@@ -198,7 +198,7 @@ async function projectSourceRequest(projectId, requestId, action, body, { expect
       preGenerationRefusals.set(error, refusal)
       throw error
     }
-    const initialization = action === 'request' && sourceInitializationError(failureBody, body.source_request_id)
+    const initialization = (action === 'request' || stageStatus) && sourceInitializationError(failureBody, requestId || body.source_request_id)
     if (initialization) throw initialization
     const error = new Error(response.status === 409 ? 'Project source changed or its outcome is unknown. Refresh and review.'
       : response.status === 403 ? 'Project source access denied.' : 'Project source is unavailable. Refresh to review its current state.')
@@ -209,6 +209,12 @@ async function projectSourceRequest(projectId, requestId, action, body, { expect
   if (new TextEncoder().encode(raw).length > 262144 || !current()) throw sourceUnavailable()
   let value
   try { value = JSON.parse(raw) } catch { throw sourceUnavailable() }
+  if (response.status === 202) {
+    if (sourceContext !== 'browser' || !(action === 'request' || stageStatus)
+      || value?.schema !== 'leaf.browser-source-stage.v1' || value.state !== 'staging'
+      || value.project_id !== projectId || value.source_request_id !== (requestId || body?.source_request_id)) throw sourceUnavailable()
+    return value
+  }
   if (!body && !requestId) {
     if (!Array.isArray(value) || value.length > 20 || new Set(value.map((row) => row?.source_request_id)).size !== value.length) throw sourceUnavailable()
     return value.map((row) => validateProjectSource(row, projectId, undefined, sourceContext))

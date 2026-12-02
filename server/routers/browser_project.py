@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from starlette.background import BackgroundTask
+
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
@@ -10,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 import browser_project_flow as flow
 import browser_project_source_export as source_export
 import deps
+import browser_stage_admission as stage
 import browser_static_preview as static_preview
 import browser_static_build as static_build
 import browser_chart_state as chart_state
@@ -104,7 +107,15 @@ async def list_requests(project_id: str, tenant=Depends(deps.require_active_tena
 
 
 @router.get('/requests/{source_request_id}')
-async def get_request(project_id: str, source_request_id: str, tenant=Depends(deps.require_active_tenant)):
+async def get_request(project_id: str, source_request_id: str, request: Request, tenant=Depends(deps.require_active_tenant)):
+    if request.query_params.get('view') == 'stage':
+        try:
+            value, status = await run_in_threadpool(stage.poll, tenant, project_id, source_request_id)
+            return _response(value, status)
+        except flow.FlowError as exc:
+            return _failure(exc, request)
+        except Exception:
+            return _failure(flow.FlowError(503))
     return await _get(tenant, project_id, source_request_id)
 
 
@@ -135,6 +146,12 @@ async def _post(project_id, request, tenant, action, edit_id=None):
         if tuple(map(str, held[:3])) != current:
             raise flow.FlowError(403)
         body = flow.parse_request(await _raw(request), action)
+        if action == 'request' and request.headers.get('prefer') == 'respond-async':
+            binding, inserted = await run_in_threadpool(stage.admit, tenant, project_id, session_id, turn_id, body)
+            response = _response(stage.acknowledgement(project_id, body['source_request_id']), 202)
+            if inserted:
+                response.background = BackgroundTask(stage.execute, tenant, binding, session_id, turn_id, body)
+            return response
         value = await run_in_threadpool(flow.mutate, tenant, project_id, session_id, turn_id, action, edit_id, body)
         # Finishing authority can promote queued intent. Re-resolve the current
         # repository mapping and durable candidate before returning source state.

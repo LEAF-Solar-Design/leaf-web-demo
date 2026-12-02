@@ -136,6 +136,31 @@ export default function useProjectSourceController({ projectId, orgId, signedIn,
     restorePreview(row)
     return row
   }
+  const stagePointer = () => 'studio-browser-stage:' + owner.key
+  const rememberStage = (id) => {
+    try { sessionStorage.setItem(stagePointer(), id) } catch { /* readback still works in this tab */ }
+  }
+  const forgetStage = (id) => {
+    try { if (sessionStorage.getItem(stagePointer()) === id) sessionStorage.removeItem(stagePointer()) } catch { /* unavailable */ }
+  }
+  const pollStage = async (id, sequence) => {
+    const deadline = Date.now() + 20 * 60 * 1000
+    while (current() && sequence === owner.sequence && Date.now() < deadline) {
+      let row
+      try {
+        row = await readProjectSourceRequest(owner.projectId, id, { ...options(), stageStatus: true })
+      } catch (error) {
+        if ([403, 404, 409, 422].includes(error.status) && current() && sequence === owner.sequence) forgetStage(id)
+        throw error
+      }
+      if (row.state !== 'staging') {
+        if (current() && sequence === owner.sequence) forgetStage(id)
+        return row
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+    }
+    throw new Error('Source generation status is unavailable. Refresh to check the same request.')
+  }
   const refresh = async () => {
     if (owner.state.sourceRefusal) return
     if (owner.locked) return
@@ -146,6 +171,13 @@ export default function useProjectSourceController({ projectId, orgId, signedIn,
     const sequence = ++owner.sequence
     publish({ loading: true, error: null, sourceLoaded: false, previewBusy: false, previewJob: null, previewUnknown: false, previewError: null })
     try {
+      let stageId
+      try { stageId = sessionStorage.getItem(stagePointer()) } catch { /* storage unavailable */ }
+      if (owner.sourceContext === 'browser' && isSourceUuid(stageId)) {
+        publish({ intent: { source_request_id: stageId }, unknown: true })
+        await pollStage(stageId, sequence)
+        if (!current() || sequence !== owner.sequence) return
+      }
       const rows = await listProjectSourceRequests(owner.projectId, options())
       if (!current() || sequence !== owner.sequence) return
       rows.forEach(accept)
@@ -276,8 +308,12 @@ export default function useProjectSourceController({ projectId, orgId, signedIn,
       const opts = { ...options(), authority, allowSecretOnce,
         ...(action === 'stage' && owner.sourceContext === 'native'
           ? { materialMetadata: owner.state.selected.map((id) => owner.state.materials.find((row) => row.material_id === id)) } : {}) }
-      const result = action === 'stage' ? await stageProjectSource(owner.projectId, body, opts)
+      let result = action === 'stage' ? await stageProjectSource(owner.projectId, body, opts)
         : await ({ confirm: confirmProjectSource, recover: recoverProjectSource, reject: rejectProjectSource }[action])(owner.projectId, requestId, body, opts)
+      if (current() && result.state === 'staging') {
+        rememberStage(requestId)
+        result = await pollStage(requestId, owner.sequence)
+      }
       if (current()) {
         // The mutation's durable witnesses also fence a lagging subsequent read.
         // Keep them for comparison without announcing success before readback.
