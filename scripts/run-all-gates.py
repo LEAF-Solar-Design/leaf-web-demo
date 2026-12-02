@@ -6557,8 +6557,13 @@ PR_TIER_DEFERRED_SCOPES = {
     "web-studio-panels-proof": (
         ("web/", "vendor/", "contract/"),
         ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
+    # 100% mocked via page.route('**/api/**', ...) in e2e/local/version-restore.spec.mjs.
     "web-version-restore-proof": (
-        ("web/", "vendor/", "contract/", "server/", "platform/", "harness/"),
+        ("web/", "vendor/", "contract/"),
+        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
+    # 100% mocked via page.route('http://leaf-proof.invalid/api/**', ...) in e2e/author-quota-gate.spec.mjs.
+    "web-author-quota-gate": (
+        ("web/", "vendor/", "contract/"),
         ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
     "studio-walk-regressions": (
         ("web/", "server/", "platform/", "harness/", "vendor/", "engine/",
