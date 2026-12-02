@@ -19,7 +19,7 @@ PKCE S256 + RFC 8707 resource indicator) runs entirely server-side. Every
 outbound call is bounded (`_HTTP_TIMEOUT_S` timeout, `_MAX_RESPONSE_BYTES`
 body cap) and every failure is one of a NAMED fail-closed state
 (metadata_missing, dcr_refused, timeout, state_mismatch, audience_mismatch,
-service_unavailable)
+service_unavailable, egress_refused)
 — never a bare 500, never a partial record (a failed connect leaves the
 record in `state: "error"`, not half-written).
 
@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -49,10 +50,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import deps
 import entitlements
+import tenant_mcp_egress
 import tenant_mcp_store
 from envelopes import ErrorCode, err_envelope, with_envelope_fields
 from operator_egress_guard import OperatorEgressDenied
 from routers.tenant import _require_grant_owner
+from tenant_mcp_egress import TenantEgressRefused
 
 router = APIRouter()
 
@@ -83,6 +86,13 @@ def _local_url(value: str) -> bool:
 
 def _fake_resource(value: str) -> bool:
     return _local_url(value) and urlsplit(value).path == _FAKE_PREFIX
+
+
+def _fake_peer(url: str) -> bool:
+    try:
+        return _local_url(url) and urlsplit(url).path.startswith(_FAKE_PREFIX) and _fake_enabled()
+    except ValueError:
+        return False
 
 
 def _require_fake(request: Request) -> str:
@@ -186,6 +196,7 @@ _CONNECT_ERROR_STATUS = {
     "timeout": 504,
     "state_mismatch": 400,
     "audience_mismatch": 400,
+    "egress_refused": 400,
 }
 
 
@@ -250,6 +261,15 @@ def _error_body(code: str) -> JSONResponse:
 # --------------------------------------------------------------------------- #
 # bounded outbound HTTP (metadata discovery, DCR, token exchange)
 # --------------------------------------------------------------------------- #
+def _outbound(method: str, url: str, **kwargs) -> requests.Response:
+    send = getattr(requests, method)
+    if _fake_peer(url):
+        return send(url, allow_redirects=False, **kwargs)
+    tenant_mcp_egress.check_outbound_url(url)
+    with tenant_mcp_egress.public_connect_only():
+        return send(url, allow_redirects=False, proxies=tenant_mcp_egress.NO_PROXIES, **kwargs)
+
+
 def _bounded_json(resp: "requests.Response") -> Any:
     body = bytearray()
     for chunk in resp.iter_content(chunk_size=4096):
@@ -261,7 +281,9 @@ def _bounded_json(resp: "requests.Response") -> Any:
 
 def _fetch_metadata(url: str) -> Dict[str, Any]:
     try:
-        resp = requests.get(url, timeout=_HTTP_TIMEOUT_S, stream=True)
+        resp = _outbound("get", url, timeout=_HTTP_TIMEOUT_S, stream=True)
+    except TenantEgressRefused as exc:
+        raise McpConnectError("egress_refused", exc.reason) from exc
     except requests.Timeout as exc:
         raise McpConnectError("timeout", "metadata discovery timed out") from exc
     except requests.RequestException as exc:
@@ -288,7 +310,9 @@ def _register_client(registration_endpoint: str, redirect_uri: str) -> Dict[str,
         "client_name": "Leaf tenant MCP link",
     }
     try:
-        resp = requests.post(registration_endpoint, json=body, timeout=_HTTP_TIMEOUT_S, stream=True)
+        resp = _outbound("post", registration_endpoint, json=body, timeout=_HTTP_TIMEOUT_S, stream=True)
+    except TenantEgressRefused as exc:
+        raise McpConnectError("egress_refused", exc.reason) from exc
     except requests.Timeout as exc:
         raise McpConnectError("timeout", "dynamic client registration timed out") from exc
     except requests.RequestException as exc:
@@ -364,7 +388,9 @@ def _exchange_code(pending: Dict[str, Any], code: str) -> Dict[str, Any]:
     if pending.get("client_secret"):
         body["client_secret"] = pending["client_secret"]
     try:
-        resp = requests.post(pending["token_endpoint"], data=body, timeout=_HTTP_TIMEOUT_S, stream=True)
+        resp = _outbound("post", pending["token_endpoint"], data=body, timeout=_HTTP_TIMEOUT_S, stream=True)
+    except TenantEgressRefused as exc:
+        raise McpConnectError("egress_refused", exc.reason) from exc
     except requests.Timeout as exc:
         raise McpConnectError("timeout", "token exchange timed out") from exc
     except requests.RequestException as exc:
@@ -409,6 +435,17 @@ def _start_connect(tenant_id: str, record: Dict[str, Any], redirect_uri: str) ->
     token_endpoint = as_meta.get("token_endpoint")
     if not all(isinstance(v, str) and v for v in (registration_endpoint, authorization_endpoint, token_endpoint)):
         raise McpConnectError("metadata_missing", "authorization-server metadata is incomplete")
+    try:
+        for endpoint in (registration_endpoint, token_endpoint):
+            if not _fake_peer(endpoint):
+                tenant_mcp_egress.check_outbound_url(endpoint)
+        if not _fake_peer(authorization_endpoint):
+            tenant_mcp_egress.check_browser_url(authorization_endpoint)
+        revocation_endpoint = as_meta.get("revocation_endpoint")
+        if isinstance(revocation_endpoint, str) and revocation_endpoint and not _fake_peer(revocation_endpoint):
+            tenant_mcp_egress.check_outbound_url(revocation_endpoint)
+    except TenantEgressRefused as exc:
+        raise McpConnectError("egress_refused", exc.reason) from exc
     client = _register_client(registration_endpoint, redirect_uri)
 
     verifier, challenge = _pkce_pair()
@@ -477,6 +514,16 @@ class RegisterRequest(BaseModel):
             raise ValueError("url must not carry a query string")
         if parsed.fragment:
             raise ValueError("url must not carry a fragment")
+        if not (_fake_resource(value) and _fake_enabled()):
+            host = parsed.hostname
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                if "." not in host or host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+                    raise ValueError("url host is not allowed") from None
+            else:
+                if not tenant_mcp_egress.is_public_address(host):
+                    raise ValueError("url host is not allowed")
         return value
 
     @field_validator("label")
@@ -590,10 +637,10 @@ def health_server(server_id: str, tenant: Any = Depends(_require_grant_owner)):
     if record is None:
         raise HTTPException(status_code=404, detail="unknown MCP server")
     try:
-        resp = requests.head(record["url"], timeout=_HEALTH_TIMEOUT_S, allow_redirects=False)
+        resp = _outbound("head", record["url"], timeout=_HEALTH_TIMEOUT_S)
         state = "connected" if resp.status_code < 500 else "error"
         resp.close()
-    except (requests.RequestException, OperatorEgressDenied):
+    except (requests.RequestException, TenantEgressRefused, OperatorEgressDenied):
         state = "error"
     return deps.tenant_echo(with_envelope_fields({"id": server_id, "state": state}), tenant)
 
@@ -612,8 +659,8 @@ def _best_effort_revoke(oauth: Dict[str, Any]) -> None:
             body["client_id"] = oauth["client_id"]
         if oauth.get("client_secret"):
             body["client_secret"] = oauth["client_secret"]
-        requests.post(endpoint, data=body, timeout=_HTTP_TIMEOUT_S)
-    except requests.RequestException:
+        _outbound("post", endpoint, data=body, timeout=_HTTP_TIMEOUT_S)
+    except (requests.RequestException, TenantEgressRefused, OperatorEgressDenied):
         pass
 
 
