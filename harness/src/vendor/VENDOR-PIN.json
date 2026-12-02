@@ -30,8 +30,8 @@
       "sha256": "da9a6c252881368f8adffb8cd7fc6207bd227dab6db76553c1c40369d6b0ec34"
     },
     "ports/impl/envScrub.ts": {
-      "reason": "R-H1-ANTHROPIC-COMPATIBLE: scrub named provider credentials including LEAF_PROVIDER_KEY_MINI from subprocess environments; retire when upstream includes equivalent behavior.",
-      "sha256": "45f02aef0bfa81eddc99ea9e2f1c79705dd4754afa61843a36045edab3e9897b"
+      "reason": "R-H1-ANTHROPIC-COMPATIBLE: scrub named provider credentials including LEAF_PROVIDER_KEY_MINI from subprocess environments; retire when upstream includes equivalent behavior. HARDEN-ENVSCRUB (12-02): scrub database URLs, connection strings, DSNs and libpq PG* keys from subprocess environments; retire when upstream includes equivalent behavior.",
+      "sha256": "72bee1833062f58d189ee55783156efdac564e444374055de407617d21471265"
     },
     "ports/impl/forgeRemoteAuthority.ts": {
       "reason": "SEL-316d: initialize passes safe.directory for the bare cache when it sets the tenant origin (root-owned EFS cache under the harness uid); retire when upstream includes equivalent behavior.",
@@ -131,7 +131,7 @@
     "ports/impl/conversationManager.ts": "423899c87e552aef85fb8b4b14f78a25a8813284adff56fb0b32946b7032ce4e",
     "ports/impl/converseSdkRunner.ts": "da9a6c252881368f8adffb8cd7fc6207bd227dab6db76553c1c40369d6b0ec34",
     "ports/impl/e2bAgentRunner.ts": "3d89898c95e45e366107a10faa4ea1396f6aaa74242c3c2bacf55cd1add53a94",
-    "ports/impl/envScrub.ts": "45f02aef0bfa81eddc99ea9e2f1c79705dd4754afa61843a36045edab3e9897b",
+    "ports/impl/envScrub.ts": "72bee1833062f58d189ee55783156efdac564e444374055de407617d21471265",
     "ports/impl/escalationOutbox.ts": "f5b33fd43b776574d1a90fdccc4adbc9dfc2d1e3f540f4f9ae07c2ba7eb4ec5b",
     "ports/impl/forgeRemoteAuthority.ts": "e6dfbced8cd35c6398edde1482405e9e4c1d710c05010279bf723ee5f357e3ee",
     "ports/impl/gitWorker.ts": "efc5cdd3e199857fa6f40673091f6b56d1c398259c39f48270f03955867893e0",

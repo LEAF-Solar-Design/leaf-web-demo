@@ -42,9 +42,12 @@ const INTERNAL_FLAG_KEYS = ["LEAF_HARNESS_AUTH"];
  *  covers the password-PROVIDER hooks: not credential values themselves, but a
  *  child that honors one can be steered to a credential-emitting program.
  *  KEY segments also cover named provider credentials (LEAF_PROVIDER_KEY_MINI
- *  and other *_KEY_* names), not only names ending in _KEY. */
+ *  and other *_KEY_* names), not only names ending in _KEY.
+ *  round-6 (12-02 hardening): add DATABASE, DB/URL/URI/PASS segments, connection
+ *  strings, DSNs and libpq PG* keys because database URLs and connection strings
+ *  reached the Agent SDK and git children. */
 const SECRETLIKE_KEY_RE =
-  /(SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|APIKEY|API_KEY|_KEY(_|$)|AUTH|JWT|ASKPASS|(^|_)PAT(_|$))/i;
+  /(SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|APIKEY|API_KEY|_KEY(_|$)|AUTH|JWT|ASKPASS|(^|_)PAT(_|$)|DATABASE|(^|_)DB(_|$)|(^|_)UR[LI](_|$)|CONNECTION|CONN_?STR|(^|_)DSN(_|$)|(^|_)PASS(_|$)|^PG[A-Z]+$)/i;
 
 /** Scrubbed copy of `base`: known keys + every secret-like key removed. */
 export function scrubSecrets(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
