@@ -623,21 +623,52 @@ def test_migration_is_idempotent(world):
     before = _read(s)
     sql = (ROOT / "platform/migrations/0074_project_sizing_exchanges.sql").read_text(
         encoding="utf-8")
-    for _ in range(2):
-        with pg.db.transaction() as conn:
+    # Never commit historical function definitions over the current migrations.
+    # Roll back on success as well as failure, preserving definitions and grants.
+    with pg.db.transaction() as conn:
+        for _ in range(2):
             for statement in pg.db._split_sql_statements(sql):
                 conn.execute(statement)
+        assert _read(s, conn=conn) == before
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*) AS n FROM pg_class WHERE oid='project_sizing_exchanges'::regclass")
+            assert cur.fetchone()["n"] == 1
+            cur.execute("SELECT count(*) AS n FROM pg_indexes WHERE tablename='project_sizing_exchanges' "
+                        "AND indexname='idx_project_sizing_exchanges_scope'")
+            assert cur.fetchone()["n"] == 1
+            cur.execute("SELECT count(*) AS n FROM pg_trigger WHERE "
+                        "tgrelid='project_sizing_exchanges'::regclass "
+                        "AND tgname='project_sizing_exchanges_guard' AND tgenabled='O'")
+            assert cur.fetchone()["n"] == 1
+        raise psycopg.Rollback()
     assert _read(s) == before
+
+
+def test_migration_replay_preserves_current_completion_trigger(world):
     with pg.db.cursor() as cur:
-        cur.execute("SELECT count(*) AS n FROM pg_class WHERE oid='project_sizing_exchanges'::regclass")
-        assert cur.fetchone()["n"] == 1
-        cur.execute("SELECT count(*) AS n FROM pg_indexes WHERE tablename='project_sizing_exchanges' "
-                    "AND indexname='idx_project_sizing_exchanges_scope'")
-        assert cur.fetchone()["n"] == 1
-        cur.execute("SELECT count(*) AS n FROM pg_trigger WHERE "
-                    "tgrelid='project_sizing_exchanges'::regclass "
-                    "AND tgname='project_sizing_exchanges_guard' AND tgenabled='O'")
-        assert cur.fetchone()["n"] == 1
+        cur.execute("SELECT p.prosecdef, p.proconfig, pg_get_functiondef(p.oid) AS definition "
+                    "FROM pg_proc AS p WHERE "
+                    "p.oid='public.check_project_sizing_exchange_completion()'::regprocedure")
+        function = cur.fetchone()
+    assert function["prosecdef"] is True
+    assert "search_path=pg_catalog, pg_temp" in function["proconfig"]
+    definition = function["definition"]
+    assert "FROM public.jobs" in definition
+    assert "FROM public.project_sizing_exchanges AS e" in definition
+    assert "LEFT JOIN public.jobs AS j" in definition
+
+    s = world()
+    _ready(s)
+    before = _read(s)
+    with pg.db.transaction() as conn:
+        conn.execute("SET LOCAL search_path = pg_catalog, pg_temp")
+        row = conn.execute("UPDATE public.jobs SET status='failed' WHERE job_id=%s "
+                           "RETURNING status", (s.job,)).fetchone()
+        assert row["status"] == "failed"
+        # Fire the deferred jobs trigger while the caller's path is still narrow.
+        conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    assert pg.load(s.job)["status"] == "failed"
+    assert _read(s) == before
 
 
 def test_byte_digests_are_verified(world, monkeypatch):
