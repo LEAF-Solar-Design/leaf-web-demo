@@ -5,6 +5,7 @@ import { projectSolarIntentExtras } from '../runIntent.js'
 
 export const PROJECT_SOLAR_RUN_POLL_MS = 1000
 export const PROJECT_SOLAR_RUN_BUDGET_MS = 120000
+export const PROJECT_SOLAR_RUN_FOLLOW_MS = 1800000
 
 const UUID = new RegExp('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 const CODE = new RegExp('^[A-Za-z][A-Za-z0-9_]{0,127}$')
@@ -313,6 +314,9 @@ export function createProjectSolarRunController({
       run.preparedIntent = null
       if (submitted.kind === 'accepted') {
         run.jobId = submitted.jobId
+        run.deadline = Date.now() + PROJECT_SOLAR_RUN_FOLLOW_MS
+        clearTimeout(run.deadlineTimer)
+        run.deadlineTimer = setTimeout(() => interrupt(run, 'outcome_unknown'), PROJECT_SOLAR_RUN_FOLLOW_MS)
         run.submission.resolve({ ok: true, status: 202, data: { job_id: run.jobId, status: 'submitted' } })
         await follow(run)
       } else if (submitted.kind === 'refused') {
