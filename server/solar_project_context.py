@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass
 from uuid import UUID
@@ -247,12 +248,28 @@ def _load_intake(org_id, key, expected_digest):
                     raise
                 _sleep(_INTAKE_RETRY_DELAYS[attempt])
                 path_for_key = getattr(backend, "_path", None)
-                if callable(path_for_key):
+                root = getattr(backend, "root", None)
+                if root is not None and callable(path_for_key):
                     try:
-                        # Consume readdir to refresh this NFS client's lookup cache.
-                        with os.scandir(os.path.dirname(path_for_key(key))) as entries:
-                            for _ in entries:
-                                pass
+                        root = os.path.abspath(root)
+                        parent = os.path.dirname(os.path.abspath(path_for_key(key)))
+                        if os.path.commonpath((root, parent)) == root:
+                            ancestors = [parent]
+                            while ancestors[-1] != root:
+                                ancestors.append(os.path.dirname(ancestors[-1]))
+                            # Local directory mutations invalidate cached NFS lookups,
+                            # including misses for newly created intermediate directories.
+                            for ancestor in reversed(ancestors):
+                                try:
+                                    if os.path.isdir(ancestor):
+                                        fd, temp_path = tempfile.mkstemp(
+                                            prefix=".leaf-revalidate-", dir=ancestor)
+                                        try:
+                                            os.close(fd)
+                                        finally:
+                                            os.unlink(temp_path)
+                                except OSError:
+                                    pass
                     except OSError:
                         pass
         if not isinstance(raw, bytes):

@@ -309,12 +309,21 @@ def test_sip_r1_intake_retries_stale_lookup(memory, monkeypatch, caplog):
     assert not caplog.records
 
 
-@pytest.mark.parametrize("scan_fails", [False, True])
-def test_sip_r1_intake_retry_revalidates_directory(memory, monkeypatch, scan_fails):
+@pytest.mark.parametrize("missing_directory", [False, True])
+@pytest.mark.parametrize("create_fails", [False, True])
+def test_sip_r1_intake_retry_revalidates_directory(
+        memory, monkeypatch, tmp_path, missing_directory, create_fails):
     events = []
     key = memory.versions[V2].intake_ref
+    root = tmp_path / "store"
+    parent = root / key
+    parent = parent.parent
+    existing_parent = root / "tenants" if missing_directory else parent
+    existing_parent.mkdir(parents=True)
+    ancestors = [root]
+    for part in existing_parent.relative_to(root).parts:
+        ancestors.append(ancestors[-1] / part)
     monkeypatch.setattr(service, "_sleep", lambda delay: events.append(("sleep", delay)))
-    monkeypatch.setattr(memory, "_path", lambda key: "/store/" + key, raising=False)
     original_get = memory.get
 
     def get(key):
@@ -324,18 +333,66 @@ def test_sip_r1_intake_retry_revalidates_directory(memory, monkeypatch, scan_fai
             raise KeyError(key)
         return original_get(key)
 
-    @contextmanager
-    def scandir(parent):
-        events.append(("scan", parent))
-        if scan_fails:
-            raise OSError("synthetic directory failure")
-        yield iter(())
+    original_mkstemp = service.tempfile.mkstemp
+    original_unlink = service.os.unlink
+    created = []
 
-    monkeypatch.setattr(memory, "get", get)
-    monkeypatch.setattr(service.os, "scandir", scandir)
+    def mkstemp(*, prefix, dir):
+        events.append(("create", dir))
+        assert prefix == ".leaf-revalidate-"
+        if create_fails and dir == str(root):
+            raise OSError("synthetic directory failure")
+        fd, path = original_mkstemp(prefix=prefix, dir=dir)
+        created.append(path)
+        return fd, path
+
+    def unlink(path):
+        events.append(("unlink", service.os.path.dirname(path)))
+        assert service.os.path.getsize(path) == 0
+        original_unlink(path)
+
+    backend = SimpleNamespace(root=root, _path=lambda key: root / key, get=get)
+    monkeypatch.setattr(service.write_loop, "upload_backend_for_tenant", lambda tenant: backend)
+    monkeypatch.setattr(service.tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(service.os, "unlink", unlink)
     assert resolve(memory).intake == {}
-    assert events == [("get", key), ("sleep", 0.05),
-                      ("scan", service.os.path.dirname("/store/" + key)), ("get", key)]
+    expected = [("get", key), ("sleep", 0.05)]
+    for ancestor in ancestors:
+        expected.append(("create", str(ancestor)))
+        if not (create_fails and ancestor == root):
+            expected.append(("unlink", str(ancestor)))
+    assert events == expected + [("get", key)]
+    assert memory.reads == [key] * 2
+    assert len(created) == len(set(created))
+    assert not list(root.rglob(".leaf-revalidate-*"))
+
+
+@pytest.mark.parametrize("attribute", [None, "root", "_path"])
+def test_sip_r1_intake_retry_without_filesystem_attributes(memory, monkeypatch, tmp_path, attribute):
+    sleeps = []
+    monkeypatch.setattr(service, "_sleep", sleeps.append)
+    original_get = memory.get
+
+    def get(key):
+        if not memory.reads:
+            memory.reads.append(key)
+            raise KeyError(key)
+        return original_get(key)
+
+    backend = SimpleNamespace(get=get)
+    if attribute == "root":
+        backend.root = tmp_path
+    elif attribute == "_path":
+        backend._path = lambda key: tmp_path / key
+
+    def unexpected_create(**kwargs):
+        pytest.fail("backend without root/_path must skip revalidation")
+
+    monkeypatch.setattr(service.write_loop, "upload_backend_for_tenant", lambda tenant: backend)
+    monkeypatch.setattr(service.tempfile, "mkstemp", unexpected_create)
+    assert resolve(memory).intake == {}
+    assert memory.reads == [memory.versions[V2].intake_ref] * 2
+    assert sleeps == [0.05]
 
 
 def test_sip_r1_intake_other_failure_is_not_retried(memory, monkeypatch, caplog):
