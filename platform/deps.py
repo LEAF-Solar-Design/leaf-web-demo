@@ -254,6 +254,24 @@ def get_write_org_id(
     ).org_id
 
 
+def get_owner_write_org_id(
+    x_org_id: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    x_demo_session: str | None = Header(default=None),
+    request: Request = None,
+) -> uuid.UUID:
+    """Require a workspace owner for live add-on writes; preserve the dev seam."""
+    actor = get_write_actor(
+        x_org_id=x_org_id, x_actor_binding_id=None, authorization=authorization,
+        x_demo_session=x_demo_session, request=request,
+    )
+    if auth_live():
+        from .store import active_identity_role
+        if active_identity_role(actor.org_id, actor.binding_id) != "owner":
+            raise HTTPException(403, "only a workspace owner may change add-ons")
+    return actor.org_id
+
+
 def get_write_binding_id(
     x_actor_binding_id: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
