@@ -30,7 +30,8 @@ import test_w1_local_graph_broker as broker_tests
 # 767e5a42739f92308e73a215b557bc661809d61f, before this correction.
 PINNED_BASE_DIGESTS = {
     # moved 2026-09-29: solar-settings params gained project_changes (sf-solar-project-readiness)
-    "solar-settings": "sha256:a560ec3662e09efb3fefb2d7fa683cdbc55f2630abe633910b0bdd6645528559",
+    # moved 2026-12-02: project_changes gained installation_design (Roof | Ground)
+    "solar-settings": "sha256:b7cc57b2dc0cb305415902383bec363a90cde003ee82190ab07c473c44d29fde",
     "solar-size-strings": "sha256:6da06d36dc2c4de475f7fab48654003101d33d776562b76bc704e261d0f1d60e",
     # S02 #2984 adds geometry_only; canonical store digest at 5300ca2743b071b84337bf525a485cb4a8840ec8.
     "solar-panel-groups": "sha256:47819a8a1afc3d2ac512a309825de985ad9ddeadf4ba8335c7c249b6eabb9e54",

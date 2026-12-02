@@ -356,19 +356,26 @@ def test_presets_installation_set_design_guards(graph):
     assert validate_graph(empty) == empty
 
 
-@pytest.mark.parametrize("change", [
-    {"installation_design": "Ground"},
-    {"installation_design": "Roof"},
-    {"zip_code": "44224", "installation_design": "Ground"},
+@pytest.mark.parametrize("change,expected", [
+    ({"installation_design": "Ground"}, "Ground"),
+    ({"installation_design": "Roof"}, "Roof"),
+    ({"zip_code": "44224", "installation_design": "Ground"}, "Ground"),
 ])
-def test_presets_installation_project_changes_refuse_installation_design(graph, change):
+def test_presets_installation_project_changes_update_empty_graph_and_refuse_populated(graph, change, expected):
     g = bare(graph)
     before = digest(g)
-    with pytest.raises(GraphValidationError) as caught:
-        solar_local_graph._load_builtin("solar-settings").run(
-            copy.deepcopy(g), {"expected_rev": 0, "project_changes": change})
-    assert caught.value.code == "INVALID_PROJECT_REQUEST"
+    after = solar_local_graph._load_builtin("solar-settings").run(
+        copy.deepcopy(g), {"expected_rev": 0, "project_changes": change})
+    assert after["project"]["installation_design"] == expected
+    assert validate_graph(after) == after
     assert digest(g) == before
+    if expected != graph["project"]["installation_design"]:
+        populated_before = digest(graph)
+        with pytest.raises(GraphValidationError) as caught:
+            solar_local_graph._load_builtin("solar-settings").run(
+                copy.deepcopy(graph), {"expected_rev": 0, "project_changes": change})
+        assert caught.value.code == "INSTALLATION_DESIGN_MISMATCH"
+        assert digest(graph) == populated_before
 
 
 def test_presets_installation_project_changes_unchanged(graph):
