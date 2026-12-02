@@ -4787,32 +4787,42 @@ def test_partition_keeps_catalog_order_within_a_shard():
         assert indexes == sorted(indexes)
 
 
-def test_pr_tier_three_shard_memory_rebalance():
+def test_pr_tier_three_shard_memory_rebalance(monkeypatch):
     g = _load_runner()
     suites = g.build_suites()
-    moves = {
-        "web-studio-panels-proof": 1,
-        "web-link-service-flow": 2,
-        "web-async-author-stage": 2,
-        "web-author-quota-gate": 2,
-    }
-    assert set(moves) <= {s.id for s in suites}
-    # Exercise the real catalog and selections that omit some or all moved IDs.
-    for selection in (suites,
-                      [s for s in suites if s.id != "web-studio-panels-proof"],
-                      [s for s in suites if s.id not in moves]):
-        ordinary = g.partition_suites(selection, 3)
-        partitions = g.partition_pr_tier_suites(selection, 3)
-        placement = {s.id: i for i, shard in enumerate(partitions) for s in shard}
-        baseline = {s.id: i for i, shard in enumerate(ordinary) for s in shard}
-        assert placement == {sid: moves.get(sid, i) for sid, i in baseline.items()}
-        union = [s.id for shard in partitions for s in shard]
-        assert Counter(union) == Counter(s.id for s in selection)
-        for i, shard in enumerate(partitions):
-            assert shard == [s for s in selection if placement[s.id] == i]
-        for count in (1, 2, 4, 8):
-            assert g.partition_pr_tier_suites(selection, count) == \
-                   g.partition_suites(selection, count)
+    tier = json.loads((Path(__file__).resolve().parent / "ci" / "pr-tier.json").read_text(encoding="utf-8"))
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", "PULL_REQUEST_UPDATED")
+    monkeypatch.delenv("TRUSTED_SHA", raising=False)
+    monkeypatch.delenv("LEAF_PRIORITY_SUITES", raising=False)
+
+    # Full-vitest web PR: exact membership, catalog order, balanced counts, <=1 massive browser per shard.
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", '["web/src/App.jsx"]')
+    web_sel = g.select_pr_tier(suites, tier)
+    web_parts = g.partition_pr_tier_suites(web_sel, 3)
+    assert Counter(s.id for sh in web_parts for s in sh) == Counter(s.id for s in web_sel)
+    order = {s.id: i for i, s in enumerate(web_sel)}
+    for sh in web_parts:
+        assert [order[s.id] for s in sh] == sorted(order[s.id] for s in sh)
+    counts = [len(sh) for sh in web_parts]
+    assert min(counts) >= 30 and max(counts) <= 65, f"unbalanced k=3 web PR shard counts: {counts}"
+    massive = {"web-studio-panels-proof", "web-version-restore-proof", "web-async-author-stage"}
+    assert max(len(massive & {s.id for s in sh}) for sh in web_parts) <= 1
+    assert [len(g._WEB_VITEST_IDS & {s.id for s in sh}) for sh in web_parts] == [2, 2, 2]
+
+    # Bounded-vitest server PR: catcher vitest uses bounded weight (not 211.2 s) and balances postgres locks.
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", '["server/routers/projects.py"]')
+    srv_sel = g.select_pr_tier(suites, tier)
+    bounded_vit = [s for s in srv_sel if s.id in g._WEB_VITEST_IDS]
+    assert len(bounded_vit) == 6
+    assert all(g.suite_weight(s) == g._PR_TIER_BOUNDED_VITEST_EST_S for s in bounded_vit)
+    # Unbounded catalog vitest keeps its full 211.2 s weight.
+    assert all(g.suite_weight(s) == 211.2 for s in suites if s.id in g._WEB_VITEST_IDS)
+    srv_parts = g.partition_pr_tier_suites(srv_sel, 3)
+    assert Counter(s.id for sh in srv_parts for s in sh) == Counter(s.id for s in srv_sel)
+    pg_loads = [sum(g.suite_weight(s) for s in sh if "postgres" in g._packer_locks(s)) for sh in srv_parts]
+    assert max(pg_loads) < 300.0 and min(pg_loads) >= 100.0, f"postgres piled onto one shard: {pg_loads}"
+    for count in (1, 2, 4, 8):
+        assert g.partition_pr_tier_suites(srv_sel, count) == g.partition_suites(srv_sel, count)
 
 
 def test_partition_separates_all_six_web_vitest_suites():

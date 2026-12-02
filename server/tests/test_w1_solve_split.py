@@ -821,6 +821,20 @@ class PieceStore:
     def __init__(self):
         self.rows = {}
 
+    def _lock(self, conn, args):
+        scope = next(scope for scope in self.rows
+                     if isinstance(scope, self.PieceExchangeScope)
+                     and scope.job_id == args["job_id"] and scope.piece_index == args["piece_index"])
+        return None, copy.deepcopy(self.rows[scope].exchange)
+
+    def _write(self, conn, sql, args):
+        assert sql == self.BEGIN_SEND_SQL
+        assert args["send_protocol"] is None and args["send_principal_sha256"] is None
+        scope = next(scope for scope in self.rows
+                     if isinstance(scope, self.PieceExchangeScope)
+                     and scope.job_id == args["job_id"] and scope.piece_index == args["piece_index"])
+        return self.begin_send(scope, self.JobAttempt(args["worker"], args["attempt"]))
+
     def __getattr__(self, name):
         from leaf_platform import project_solve_store as real
         from test_w1c_solve_proposal import Store
@@ -830,6 +844,8 @@ class PieceStore:
 
         def operation(scope, *args, **kwargs):
             row = self.rows.setdefault(scope, Store())
+            if name == "capture_response":
+                kwargs.pop("conn", None)
             result = getattr(row, name)(scope, *args, **kwargs)
             if name == "prepare_exchange" and isinstance(scope, real.PieceExchangeScope):
                 row.exchange.update(piece_index=scope.piece_index, source_hash=scope.source_hash)
@@ -937,13 +953,16 @@ def canonical_split(graph, monkeypatch, request):
     monkeypatch.setattr(solar_project_graph, "_stored_job", lambda *args: copy.deepcopy(row))
     monkeypatch.setattr(cloud, "resolve_grant", lambda ref, tenant: CloudGrant(tenant, "synthetic-token"))
 
-    def send(request, grant, *, preserve_uncertainty):
-        assert preserve_uncertainty
+    def send(request, grant, key, *, remaining_seconds):
+        assert 0 < remaining_seconds <= canonical.SOLVE_POLL_BUDGET_SECONDS
+        assert key == solve.piece_job_id(row["job_id"], len(a.calls))
         assert grant.tenant_id == str(context.organization_id)
         a.calls.append(request)
-        return cloud.canonical_bytes(synthetic_response(request))
+        return "completed", cloud.canonical_bytes(synthetic_response(request))
     a.send = send
-    monkeypatch.setattr(cloud, "post_stringer", send)
+    monkeypatch.setattr(cloud, "submit_stringer_async", send)
+    monkeypatch.setattr(cloud, "post_stringer", lambda *args, **kwargs:
+        pytest.fail("canonical split must submit asynchronously"))
     return a
 
 
@@ -1006,16 +1025,124 @@ def test_canonical_split_reconciles_captured_piece_before_retry(canonical_split,
     assert len(a.calls) == len(a.store.rows) - 1
 
 
-def test_canonical_split_unknown_piece_is_partial_and_never_resent(canonical_split, monkeypatch):
+@pytest.mark.parametrize("never_completes", [False, True], ids=["275-second-piece", "budget-exhausted"])
+def test_canonical_split_async_poll_budget_and_null_metadata(canonical_split, monkeypatch, never_completes):
+    a = canonical_split
+    observed, grids, budgets = [0.0], {}, []
+    migrations = SERVER.parent / "platform/migrations"
+    before = {path.name: path.read_bytes() for path in migrations.glob("*.sql")}
+    monkeypatch.setattr(a.canonical.time, "monotonic", lambda: observed[0])
+    monkeypatch.setattr(a.canonical.time, "sleep", lambda delay: observed.__setitem__(0, observed[0] + delay))
+    monkeypatch.setattr(a.canonical, "SOLVE_POLL_BUDGET_SECONDS", 600)
+    monkeypatch.setattr(a.canonical, "SOLVE_POLL_INTERVAL_SECONDS", 5)
+
+    def submit(request, grant, key, *, remaining_seconds):
+        assert key == solve.piece_job_id(a.row["job_id"], len(a.calls))
+        assert remaining_seconds == 600
+        a.calls.append(request)
+        grid_id = uuid4()
+        grids[grid_id] = (observed[0], request)
+        return "accepted", grid_id
+
+    def poll(grid_id, grant, *, remaining_seconds):
+        started, request = grids[grid_id]
+        budgets.append(remaining_seconds)
+        if never_completes or observed[0] - started < 275:
+            return "pending", None
+        return "completed", cloud.canonical_bytes(synthetic_response(request))
+
+    monkeypatch.setattr(cloud, "submit_stringer_async", submit)
+    monkeypatch.setattr(cloud, "get_stringer_result", poll)
+    if never_completes:
+        with pytest.raises(CloudError, match="^solve_outcome_unknown$") as failed:
+            a.canonical.prepare_job(a.row, a.guard)
+        assert failed.value.solve_progress["completed_pieces"] == 0
+        assert observed[0] == 600
+        assert all(row.exchange["candidate_bytes"] is None for row in a.store.rows.values())
+    else:
+        assert a.canonical.prepare_job(a.row, a.guard)["schema"] == a.canonical.RESULT_SCHEMA
+        assert len(grids) >= 2
+        assert observed[0] == 275 * len(grids)
+    assert min(budgets) > 0 and max(budgets) == 600
+    for scope, row in a.store.rows.items():
+        if isinstance(scope, a.store.PieceExchangeScope):
+            assert all(row.exchange[field] is None for field in (
+                "send_protocol", "grid_id", "sent_at", "send_principal_sha256"))
+    assert {path.name: path.read_bytes() for path in migrations.glob("*.sql")} == before
+    assert b"CHECK (send_protocol IS NULL AND grid_id IS NULL" in before[
+        "0104_project_solve_piece_exchanges.sql"]
+
+
+def test_canonical_split_restart_resubmits_same_piece_key(canonical_split, monkeypatch):
+    a = canonical_split
+    keys, responses = [], {}
+
+    def submit(request, grant, key, **options):
+        keys.append(key)
+        # Emulate upstream idempotency: one grid/solve per unique key.
+        if key not in responses:
+            responses[key] = (uuid4(), cloud.canonical_bytes(synthetic_response(request)))
+        return "accepted", responses[key][0]
+
+    def poll(grid_id, grant, **options):
+        if a.row["attempt"] == 1:
+            a.guard.lost = True
+            return "pending", None
+        return "completed", next(raw for identity, raw in responses.values() if identity == grid_id)
+
+    monkeypatch.setattr(cloud, "submit_stringer_async", submit)
+    monkeypatch.setattr(cloud, "get_stringer_result", poll)
+    assert a.canonical.prepare_job(a.row, a.guard) is None
+    assert all(row.exchange["state"] == "prepared" for row in a.store.rows.values())
+    a.row.update(attempt=2, lease_owner="reclaimer")
+    a.guard.lost = False
+    assert a.canonical.prepare_job(a.row, a.guard)["schema"] == a.canonical.RESULT_SCHEMA
+    assert keys[0] == keys[1] == solve.piece_job_id(a.row["job_id"], 0)
+    assert len(set(keys)) == len(a.store.rows) - 1
+    assert keys[2] == solve.piece_job_id(a.row["job_id"], 1)
+
+
+def test_piece_async_client_sends_wire_payload_and_idempotency_key(monkeypatch):
+    params, _ = real_piece()
+    request = cloud.PieceStringerRequest.model_validate(params["request"])
+    grid_id, key = uuid4(), solve.piece_job_id(JOB, 0)
+
+    class Reply:
+        status_code = 202
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_content(self, size):
+            yield cloud.canonical_bytes({"status": "accepted", "grid_id": str(grid_id)})
+
+    def post(url, **options):
+        assert url == cloud.SOLVER_URL
+        assert json.loads(options["data"]) == request.wire_payload()
+        assert options["headers"]["Idempotency-Key"] == key
+        assert options["headers"]["Prefer"] == "respond-async"
+        return Reply()
+
+    monkeypatch.setattr(cloud.requests, "post", post)
+    assert cloud.submit_stringer_async(request, CloudGrant(TENANT, "token"), key) == ("accepted", grid_id)
+
+
+def test_canonical_split_unknown_piece_is_partial_and_retryable(canonical_split, monkeypatch):
     import solar_project_jobs
     a = canonical_split
 
-    def uncertain(request, grant, **options):
+    keys = []
+
+    def uncertain(request, grant, key, **options):
+        keys.append(key)
         if a.calls:
             a.calls.append(request)
             raise CloudError("solve_outcome_unknown", 502)
-        return a.send(request, grant, **options)
-    monkeypatch.setattr(cloud, "post_stringer", uncertain)
+        return a.send(request, grant, key, **options)
+    monkeypatch.setattr(cloud, "submit_stringer_async", uncertain)
     with pytest.raises(CloudError) as first:
         a.canonical.prepare_job(a.row, a.guard)
     error = solar_project_jobs._preparation_error(first.value)
@@ -1026,7 +1153,9 @@ def test_canonical_split_unknown_piece_is_partial_and_never_resent(canonical_spl
     with pytest.raises(CloudError) as second:
         a.canonical.prepare_job(a.row, a.guard)
     assert second.value.classification == "solve_outcome_unknown"
-    assert len(a.calls) == 2
+    assert len(a.calls) == 3
+    assert keys[1] == keys[2] == solve.piece_job_id(a.row["job_id"], 1)
+    assert keys[0] != keys[1]
     parent = next(row.exchange for scope, row in a.store.rows.items()
                   if type(scope) is a.store.ExchangeScope)
     assert parent["state"] == "prepared" and parent["candidate_bytes"] is None
