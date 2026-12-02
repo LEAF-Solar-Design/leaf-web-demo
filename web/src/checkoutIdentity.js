@@ -35,7 +35,9 @@ export const CHECKOUT_RELOAD_HANDOFF_KEY = 'leaf.checkout_reload_handoff'
 export const CHECKOUT_RELOAD_HANDOFF_MAX_AGE_MS = 30_000
 export const CHECKOUT_AUTH_RETURN_KEY = 'leaf.checkout_auth_return'
 export const CHECKOUT_AUTH_COMPLETE_KEY = 'leaf.checkout_auth_complete'
+export const PROJECT_CHECKOUT_AUTH_RECLAIM_KEY = 'leaf.project_checkout_auth_reclaim'
 export const CHECKOUT_AUTH_RETURN_MAX_AGE_MS = 15 * 60 * 1000
+export const PROJECT_CHECKOUT_AUTH_RECLAIM_MAX_AGE_MS = 60_000
 
 // Last-resort id for when there is no usable storage at all (SSR, or a browser
 // with storage disabled). Module-level so repeated calls in one runtime agree
@@ -113,19 +115,50 @@ export function stageCheckoutAuthReturn({
 export function clearCheckoutAuthReturn(storage = defaultStorage()) {
   if (!storage) return
   try { storage.removeItem(CHECKOUT_AUTH_RETURN_KEY) } catch { /* already unavailable */ }
+  try { storage.removeItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY) } catch { /* already unavailable */ }
 }
 
 export function completeCheckoutAuthReturn({
   storage = defaultStorage(),
   now = () => Date.now(),
 } = {}) {
-  if (!consumeCheckoutAuthReturn({ eligible: true, storage, now })) return false
+  const stamp = now()
+  if (!consumeCheckoutAuthReturn({ eligible: true, storage, now: () => stamp })) return false
+  const marker = JSON.stringify({
+    v: 1,
+    created_at_ms: stamp,
+  })
   try {
-    storage.setItem(CHECKOUT_AUTH_COMPLETE_KEY, JSON.stringify({
-      v: 1,
-      created_at_ms: now(),
-    }))
+    storage.setItem(CHECKOUT_AUTH_COMPLETE_KEY, marker)
+    storage.setItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY, marker)
     return true
+  } catch {
+    return false
+  }
+}
+
+// One-use, capability-free signal that this tab just returned from a verified
+// same-principal session renewal. Project checkout reads consume it once so
+// the same user automatically reclaims their own server lease via takeover,
+// while another user's lease is still refused by the server with 409.
+export function consumeProjectCheckoutAuthReclaim({
+  storage = defaultStorage(),
+  now = () => Date.now(),
+  maxAgeMs = PROJECT_CHECKOUT_AUTH_RECLAIM_MAX_AGE_MS,
+} = {}) {
+  if (!storage) return false
+  let raw = null
+  try {
+    raw = storage.getItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY)
+    storage.removeItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY)
+  } catch {
+    return false
+  }
+  if (!raw) return false
+  try {
+    const marker = JSON.parse(raw)
+    const age = now() - Number(marker?.created_at_ms)
+    return marker?.v === 1 && Number.isFinite(age) && age >= 0 && age <= maxAgeMs
   } catch {
     return false
   }
