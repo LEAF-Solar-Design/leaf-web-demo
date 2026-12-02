@@ -388,9 +388,20 @@ def _container_depth(value: Any) -> int:
     return maximum
 
 
+def _viewer_may_self_approve(tenant_id: Any, viewer_subject: Optional[str]) -> bool:
+    if not viewer_subject:
+        return False
+    try:
+        import customization_service
+        return customization_service.viewer_may_self_approve(tenant_id, viewer_subject) is True
+    except Exception:
+        return False
+
+
 def build_packet(tenant_id: Any, drawing_id: str,
                  classifier_hint: Optional[Dict[str, Any]] = None, *,
                  entitlements_override: Optional[Dict[str, bool]] = None,
+                 viewer_subject: Optional[str] = None,
                  grant_timeout_s: float = 10.0,
                  project_principal: Any = None,
                  session_id: Optional[str] = None,
@@ -403,6 +414,9 @@ def build_packet(tenant_id: Any, drawing_id: str,
     `tenant_id` may be the plain str or the TenantContext (it IS its tenant_id
     string) — the tier resolution needs the object when auth is live, unless
     `entitlements_override` carries the turn's already-resolved snapshot.
+
+    `viewer_subject` is the verified subject of the viewer whose approval role
+    the inline review facts describe; None reads as cannot self approve.
 
     `project_bound`: `drawing_id` is the server-owned project binding's drawing.
     Its digest lives in project storage, which the harness reads through the
@@ -447,7 +461,7 @@ def build_packet(tenant_id: Any, drawing_id: str,
     if customization_flags.inline_review_enabled(str(tenant_id)):
         # The harness tells the user where publication review happens from these.
         inline["inline_review"] = True
-        inline["self_approval"] = customization_flags.self_approval_allowed(str(tenant_id))
+        inline["self_approval"] = _viewer_may_self_approve(tenant_id, viewer_subject)
     if inline:
         packet["inline_authoring"] = inline
     if (project_principal is not None and str(project_principal) == str(tenant_id)

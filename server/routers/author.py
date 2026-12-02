@@ -1291,7 +1291,7 @@ def inline_authoring_flags(tenant=Depends(deps.require_tenant)) -> dict[str, boo
     return {
         "plan_mode": customization_flags.plan_mode_enabled(tenant),
         "inline_review": customization_flags.inline_review_enabled(tenant),
-        "self_approval": customization_flags.self_approval_allowed(tenant),
+        "self_approval": customization_service.viewer_may_self_approve(tenant, getattr(tenant, "subject", None)),
     }
 
 

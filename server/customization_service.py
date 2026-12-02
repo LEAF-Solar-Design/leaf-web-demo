@@ -707,6 +707,24 @@ def _ensure_bare_repo(tenant_id: str) -> Path:
     )
 
 
+def viewer_may_self_approve(tenant: Any, subject: Any) -> bool:
+    """True only when the tenant allows self approval and THIS viewer's bound role is owner or reviewer.
+
+    Read only and fail closed: any identity, binding or flag failure reads False. It grants
+    nothing; decide_review re-checks eligibility on every decision.
+    """
+    if not isinstance(subject, str) or not subject:
+        return False
+    try:
+        tenant_id = _tenant_id(tenant)
+        if not customization_flags.self_approval_allowed(tenant_id):
+            return False
+        principal = deps.TenantContext(tenant_id, org_id=getattr(tenant, "org_id", None), subject=subject)
+        return _binding(principal).role in {"owner", "reviewer"}
+    except Exception:
+        return False
+
+
 def _binding(tenant: Any) -> TenantBinding:
     tenant_id = _tenant_id(tenant)
     if not deps.auth_live():
@@ -3006,13 +3024,15 @@ class CustomizationService:
     def review_context(self, *, tenant: Any, change_set_id: str, gate_open: bool) -> dict[str, Any]:
         viewer = _binding(tenant)
         change, review, request = self._review_target(viewer, change_set_id, allow_author_view=True)
+        refusal_reason_code = None
         try:
             kind = self._review_eligibility(
                 viewer, change, review, request, gate_open=gate_open,
                 staged_commit=change.staged_commit, catalog_digest=change.catalog_digest,
             )
-        except CustomizationServiceError:
+        except CustomizationServiceError as exc:
             kind = None
+            refusal_reason_code = exc.code
 
         # Refresh can finish bookkeeping for a committed publication. It has
         # no authority to start or resume the external publish.
@@ -3028,13 +3048,15 @@ class CustomizationService:
         return {
             "viewer_may_approve": kind is not None,
             "approval_kind_if_approved": kind,
+            "refusal_reason_code": refusal_reason_code,
             "review": None if review is None else {
                 key: review[key] for key in ("decision", "approval_kind", "approver_role", "decided_at")
             },
             "flags": {
                 "plan_mode": customization_flags.plan_mode_enabled(viewer.tenant_id),
                 "inline_review": customization_flags.inline_review_enabled(viewer.tenant_id),
-                "self_approval": customization_flags.self_approval_allowed(viewer.tenant_id),
+                "self_approval": bool(customization_flags.self_approval_allowed(viewer.tenant_id)
+                                      and viewer.role in {"owner", "reviewer"}),
             },
         }
 

@@ -7,6 +7,12 @@ import DeployTarget from './DeployTarget.jsx'
 import './inlineAuthoring.css'
 
 const notReported = 'Not reported'
+const notApplicable = 'Not applicable'
+const refusalNotes = new Map([
+  ['approver_role_denied', 'Your account role cannot approve builds.'],
+  ['self_approval_not_allowed', 'This account does not allow approving your own builds.'],
+  ['tool_publication_disabled', 'Publishing is turned off for this account.'],
+])
 const stagedPollWindow = 30 * 60 * 1000
 const string = (value) => typeof value === 'string' ? value : ''
 const terminalPublicationStates = ['published', 'denied', 'superseded', 'rolled_back']
@@ -303,11 +309,15 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const mayApprove = context?.viewer_may_approve === true && context.commit === receipt?.staged_commit
     && !review && !!receipt?.catalog_digest && !closedPublicationStates.includes(reportedPublication)
     && !['published', 'denied'].includes(stage?.status)
+  const awaitingApprover = context?.viewer_may_approve === false && context.commit === receipt?.staged_commit
+    && !review && !!receipt?.catalog_digest && !closedPublicationStates.includes(reportedPublication)
+    && !['published', 'denied'].includes(stage?.status)
+  const refusalNote = refusalNotes.get(context?.refusal_reason_code) || ''
   const sourceReady = !!source && source.commit === receipt?.staged_commit
   const approvalReady = Boolean(plan && sourceReady)
   const self = context?.approval_kind_if_approved === 'self'
   const latest = attempts.at(-1)
-  const compile = latest ? attemptLabel(latest) : ''
+  const compile = latest ? attemptLabel(latest) : branchBuild ? '' : notApplicable
   const files = receipt?.package_files || stage?.result?.package_files || [stage?.result?.tool?.entry].filter(Boolean)
   const publicationState = terminalPublicationStates.includes(reportedPublication) ? reportedPublication
     : decision?.status === 'published' ? 'published' : reportedPublication || decision?.status || stage?.status
@@ -398,7 +408,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         {withdrawMessage && <p>{withdrawMessage}</p>}
         {stage?.status === 'failed' && <p>{string(stage.error?.message) || `This build did not finish${string(stage.error?.reason_code) ? ` (${stage.error.reason_code})` : ''}.`}</p>}</dd>
       <dt>Compile</dt><dd>{attempts.length > 0 && <ul>{attempts.map(row => <li key={row.attempt} title={attemptLabel(row)}>{attemptLabel(row, { limit: 3 })}</li>)}</ul>}
-        {!attempts.length && (['queued', 'running'].includes(stage?.status) ? 'Not yet' : notReported)}
+        {!attempts.length && (!branchBuild ? notApplicable : ['queued', 'running'].includes(stage?.status) ? 'Not yet' : notReported)}
         {stage?.status === 'failed' && (failedCompile || stage.error?.retryable === true) && <div><p>Trying again uses one of your daily builds. Claude starts again from the same plan.</p>
           <button type="button" className="chip-neutral" disabled={busy || retried || disabled} onClick={retry}>
             {retried ? 'Retry requested' : 'Try the build again'}</button></div>}</dd>
@@ -427,7 +437,8 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
             onChange={e => setComment(e.target.value)} /></label>
             <button type="button" className="chip-act" disabled={busy || !comment.trim()}
               onClick={() => decide('request_changes')}>Send change request</button></div>}
-        </div></> : ['queued', 'running'].includes(stage?.status) ? 'Not yet' : notReported}</dd>
+        </div></> : awaitingApprover ? <>Waiting for an account owner or reviewer{refusalNote && <p>{refusalNote}</p>}</>
+          : ['queued', 'running'].includes(stage?.status) ? 'Not yet' : notReported}</dd>
       <dt>Publish</dt><dd>{published
         ? <>Published to your plugin catalog<DecisionTime at={publication?.published_at ?? decision?.decided_at
           ?? (stage?.status === 'published' ? stage.updated_at : null)} />

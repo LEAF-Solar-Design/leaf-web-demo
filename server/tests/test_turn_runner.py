@@ -314,6 +314,28 @@ def test_start_turn_posts_context_packet_once_per_turn(monkeypatch, turn_stub, t
         assert "classifier_hint" not in stub.LAST_BODY
 
 
+def test_start_turn_context_packet_carries_verified_viewer_subject(monkeypatch, turn_stub, tmp_path):
+    url, stub = turn_stub
+    monkeypatch.setenv("LEAF_CONVERSE_HARNESS_URL", url)
+    monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", url)
+    monkeypatch.setenv("LEAF_STORE_DIR", str(tmp_path / "store"))
+    monkeypatch.setattr(deps, "all_tools", lambda tid=None: [])
+    stub.SCRIPT = [{"type": "turn_complete", "data": {"stop_reason": "end_turn"}}]
+    sess = _new_session("tenant-packet")
+    build = turn_runner.context_packet.build_packet
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(kwargs)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(turn_runner.context_packet, "build_packet", record)
+    turn_runner.start_turn("tenant-packet", sess["session_id"], text="hello", subject="auth0|packet-viewer")
+    assert _wait_until(lambda: session_store.get_session(sess["session_id"])["active_turn_id"] is None)
+    assert len(calls) == 1
+    assert calls[0]["viewer_subject"] == "auth0|packet-viewer"
+
+
 @pytest.mark.parametrize("queued", [False, True])
 def test_start_turn_context_packet_uses_entitlement_snapshot(monkeypatch, turn_stub, tmp_path, queued):
     url, stub = turn_stub
