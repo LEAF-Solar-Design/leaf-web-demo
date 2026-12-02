@@ -660,7 +660,7 @@ def test_migration_replay_preserves_current_completion_trigger(world):
     s = world()
     _ready(s)
 
-    def row():
+    def exchange_row():
         # Read by primary key: get_exchange joins the live job, which this test marks failed.
         with pg.db.cursor() as cur:
             cur.execute("SELECT to_jsonb(e) AS row FROM public.project_sizing_exchanges AS e "
@@ -668,7 +668,7 @@ def test_migration_replay_preserves_current_completion_trigger(world):
             found = cur.fetchone()
         return None if found is None else found["row"]
 
-    before = row()
+    before = exchange_row()
     assert before is not None
     with pg.db.transaction() as conn:
         conn.execute("SET LOCAL search_path = pg_catalog, pg_temp")
@@ -678,7 +678,7 @@ def test_migration_replay_preserves_current_completion_trigger(world):
         # Fire the deferred jobs trigger while the caller's path is still narrow.
         conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
     assert pg.load(s.job)["status"] == "failed"
-    assert row() == before
+    assert exchange_row() == before
 
 
 def test_byte_digests_are_verified(world, monkeypatch):
