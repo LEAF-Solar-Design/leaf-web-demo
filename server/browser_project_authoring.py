@@ -340,8 +340,13 @@ def author(tenant, project_id, request, *, cancelled=None, source_profile=WEB_PR
         raise AuthoringError('source_changed')
     response = None
     try:
+        remaining = deadline - time.monotonic() if visual is not None else 240
+        if remaining <= 0:
+            raise AuthoringError('video_timeout')
+        connect = min(10, remaining / 2) if visual is not None else 10
+        read = remaining - connect if visual is not None else 240
         response = requests.post(url + '/internal/project-repository-source/author', data=encoded,
-                                 headers=headers, timeout=(10, 240), allow_redirects=False)
+                                 headers=headers, timeout=(connect, read), allow_redirects=False)
         recheck()
         if _repo(scope) != authority:
             raise AuthoringError('source_changed')

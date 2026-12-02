@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import time
 import uuid
@@ -15,6 +16,7 @@ SCHEMA = 'leaf.video-decode-job.v1'
 _ERRORS = {'video_unavailable', 'video_changed', 'video_timeout', 'video_incomplete',
            'video_cleanup_failed', 'video_too_large'}
 _RESULT_LIMIT = 8 * 1024 * 1024
+_LOG = logging.getLogger(__name__)
 
 
 def available():
@@ -115,29 +117,43 @@ def decode(raw, material, *, identity, transcripts, recheck, deadline):
     recheck()
     _provider(store.put_object, Bucket=bucket, Key=context['input_key'], Body=raw,
               ContentType='video/quicktime', IfNoneMatch='*')
-    recheck()
-    job = _provider(jobs.reserve_video_decode_job, identity['organization_id'], identity['project_id'],
-                    identity['tenant_id'], execution_context=context)
-    while True:
+    job, succeeded = None, False
+    try:
         recheck()
-        now = time.monotonic()
-        if now >= deadline:
-            raise VideoError('video_timeout')
-        row = _provider(jobs.get_job_for_tenant, job['job_id'], identity['tenant_id'])
-        recheck()
-        if not row:
-            raise VideoError('video_unavailable')
-        status = row['status']
-        if status == 'succeeded':
-            result = _result(store, bucket, context, row['result'])
+        job = _provider(jobs.reserve_video_decode_job, identity['organization_id'], identity['project_id'],
+                        identity['tenant_id'], execution_context=context)
+        while True:
             recheck()
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 raise VideoError('video_timeout')
-            return result
-        if status == 'failed':
-            error = row.get('error')
-            code = error.get('code') if isinstance(error, dict) else None
-            raise VideoError(code if isinstance(code, str) and code in _ERRORS else 'video_unavailable')
-        if status not in {'queued', 'running'} or (status == 'queued' and now - start >= 30):
-            raise VideoError('video_unavailable')
-        time.sleep(min(1, max(0, deadline - time.monotonic())))
+            row = _provider(jobs.get_job_for_tenant, job['job_id'], identity['tenant_id'])
+            recheck()
+            if not row:
+                raise VideoError('video_unavailable')
+            status = row['status']
+            if status == 'succeeded':
+                result = _result(store, bucket, context, row['result'])
+                recheck()
+                if time.monotonic() >= deadline:
+                    raise VideoError('video_timeout')
+                succeeded = True
+                return result
+            if status == 'failed':
+                error = row.get('error')
+                code = error.get('code') if isinstance(error, dict) else None
+                raise VideoError(code if isinstance(code, str) and code in _ERRORS else 'video_unavailable')
+            if status not in {'queued', 'running'} or (status == 'queued' and now - start >= 30):
+                raise VideoError('video_unavailable')
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+    finally:
+        if not succeeded:
+            if job is not None:
+                try:
+                    jobs.abandon_video_decode_job(job['job_id'], identity['tenant_id'])
+                except Exception as exc:
+                    _LOG.warning('%s', type(exc).__name__)
+            try:
+                store.delete_object(Bucket=bucket, Key=context['input_key'])
+            except Exception as exc:
+                _LOG.warning('%s', type(exc).__name__)

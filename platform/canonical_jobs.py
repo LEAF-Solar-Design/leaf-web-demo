@@ -134,6 +134,21 @@ def reserve_video_decode_job(org_id, project_id, request_tenant_id, *, execution
         return _record(cur.fetchone())
 
 
+def abandon_video_decode_job(job_id, request_tenant_id, *, conn=None):
+    """Cancel only this tenant's unclaimed decoder handoff; never interrupt a worker."""
+    if conn is None:
+        with connection() as owned:
+            return abandon_video_decode_job(job_id, request_tenant_id, conn=owned)
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE jobs SET status='cancelled', finished_at=clock_timestamp(), "
+            "updated_at=clock_timestamp() WHERE job_id=%(job)s "
+            "AND request_tenant_id=%(tenant)s AND kind='run' AND tool_name='video-decode' "
+            "AND status='queued' RETURNING job_id",
+            {"job": job_id, "tenant": str(request_tenant_id)})
+        return cur.fetchone() is not None
+
+
 def finish_project_read_job(job, result, *, conn):
     """Complete the actual reserved row before the enclosing transaction can commit."""
     context = job["execution_context"]

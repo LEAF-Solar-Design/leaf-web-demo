@@ -41,7 +41,7 @@ def test_native_selected_originals_and_remaining_budget_reach_harness(lane, monk
         body = json.loads(data)
         seen.append(body)
         assert body['video'] == visual and 0 < body['budget_ms'] <= 240000
-        assert timeout == (10, 240) and allow_redirects is False
+        assert 0 < sum(timeout) <= 240 and allow_redirects is False
         assert len(body['material']) == 1 and body['material'][0]['sha256'] == lane.request['material_refs'][0]['sha256']
         assert movie['material_id'] not in [item['path'] for item in body['material']]
         # Reuse the existing synthetic receipt producer, whose legacy timeout assertion stays intact.
@@ -95,8 +95,19 @@ def test_decode_does_not_reset_the_existing_overall_deadline(lane, monkeypatch):
     assert not lane.posts and not lane.initializations
 
 
-@pytest.mark.parametrize('mode', [None, 'local', 'remote'])
-def test_decode_mode_routes_only_remote_to_client(lane, monkeypatch, mode):
+def test_video_deadline_expiring_before_author_post_prevents_dispatch(lane, monkeypatch):
+    prepare(lane, monkeypatch)
+    times = iter([0, 0, 0, 241])
+    monkeypatch.setattr(authoring, 'time', SimpleNamespace(monotonic=lambda: next(times)))
+    with pytest.raises(authoring.AuthoringError) as caught:
+        call(lane)
+    assert caught.value.code == 'video_timeout'
+    assert not lane.posts
+
+
+@pytest.mark.parametrize('mode', [None, 'local', 'remote', 'invalid'])
+@pytest.mark.parametrize('decode_elapsed', [37, 235])
+def test_decode_mode_routes_only_remote_to_client(lane, monkeypatch, mode, decode_elapsed):
     prepare(lane, monkeypatch)
     if mode is None:
         monkeypatch.delenv('LEAF_VIDEO_DECODE_MODE', raising=False)
@@ -106,10 +117,25 @@ def test_decode_mode_routes_only_remote_to_client(lane, monkeypatch, mode):
     monkeypatch.setattr(remote.platform_link, 'platform_db', lambda: SimpleNamespace(get_database_url=lambda: 'configured'))
     local = authoring.videos.decode
     calls = []
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(authoring, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    def local_decode(*args, **kwargs):
+        clock.now += decode_elapsed
+        return local(*args, **kwargs)
+    monkeypatch.setattr(authoring.videos, 'decode', local_decode)
     def decode(*args, **kwargs):
         calls.append(True)
-        return local(*args, **kwargs)
+        return local_decode(*args, **kwargs)
     monkeypatch.setattr(remote, 'decode', decode)
+    original_post = authoring.requests.post
+    def post(url, *, data, headers, timeout, allow_redirects):
+        import json
+        assert json.loads(data)['budget_ms'] == (240 - decode_elapsed) * 1000
+        assert all(value > 0 for value in timeout)
+        assert 0 < sum(timeout) <= 240 - clock.now and allow_redirects is False
+        assert timeout[0] == min(10, (240 - clock.now) / 2)
+        return original_post(url, data=data, headers=headers, timeout=(10, 240), allow_redirects=False)
+    monkeypatch.setattr(authoring.requests, 'post', post)
     call(lane)
     assert bool(calls) == (mode == 'remote')
 
@@ -144,6 +170,7 @@ class DecoderS3:
         self.objects = {}
         self.puts = []
         self.bodies = []
+        self.deletes = []
 
     def put_object(self, *, Bucket, Key, Body, ContentType, IfNoneMatch):
         assert Bucket == 'decoder-test' and IfNoneMatch == '*' and Key not in self.objects
@@ -156,6 +183,11 @@ class DecoderS3:
         self.bodies.append(body)
         return {'Body': body}
 
+    def delete_object(self, *, Bucket, Key):
+        assert Bucket == 'decoder-test'
+        self.deletes.append(Key)
+        self.objects.pop(Key, None)
+
 
 class DecoderJobs:
     def __init__(self, state):
@@ -165,6 +197,10 @@ class DecoderJobs:
         self.code = 'video_incomplete'
         self.mutate = lambda result, recorded: None
         self.reads = 0
+        self.abandoned = []
+
+    def abandon_video_decode_job(self, job_id, tenant):
+        self.abandoned.append((job_id, tenant))
 
     def reserve_video_decode_job(self, org, project, tenant, *, execution_context):
         ctx = execution_context
@@ -236,6 +272,13 @@ def test_remote_decode_verifies_full_result_and_uses_fresh_nonce(handoff):
     assert handoff.checks >= 5 and all(body.closed for body in handoff.store.bodies)
     handoff.decode()
     assert handoff.jobs.contexts[0]['request_sha256'] != handoff.jobs.contexts[1]['request_sha256']
+    assert not handoff.jobs.abandoned and not handoff.store.deletes
+
+
+def assert_abandoned(handoff):
+    assert handoff.jobs.abandoned == [('1', handoff.identity['tenant_id'])]
+    key = handoff.jobs.contexts[0]['input_key']
+    assert handoff.store.deletes == [key] and key not in handoff.store.objects
 
 
 def test_remote_request_digest_and_context_match_worker_contract(handoff, monkeypatch):
@@ -260,6 +303,7 @@ def test_remote_failed_job_exposes_only_known_code(handoff, code, expected):
     with pytest.raises(remote.VideoError, match=expected):
         handoff.decode()
     assert not handoff.store.bodies
+    assert_abandoned(handoff)
 
 
 @pytest.mark.parametrize('field', ['image', 'manifest', 'manifest_digest', 'identity', 'original',
@@ -288,6 +332,18 @@ def test_remote_result_mismatch_is_video_changed(handoff, field):
     with pytest.raises(remote.VideoError, match='video_changed'):
         handoff.decode()
     assert all(body.closed for body in handoff.store.bodies)
+    assert_abandoned(handoff)
+
+
+def test_remote_malformed_result_is_cleaned_up(handoff, monkeypatch):
+    original = handoff.store.get_object
+    def get_object(**kwargs):
+        handoff.store.objects[kwargs['Key']] = b'not JSON'
+        return original(**kwargs)
+    monkeypatch.setattr(handoff.store, 'get_object', get_object)
+    with pytest.raises(remote.VideoError, match='video_changed'):
+        handoff.decode()
+    assert_abandoned(handoff)
 
 
 def test_remote_no_worker_stops_after_thirty_seconds(handoff):
@@ -295,6 +351,7 @@ def test_remote_no_worker_stops_after_thirty_seconds(handoff):
     with pytest.raises(remote.VideoError, match='video_unavailable'):
         handoff.decode()
     assert handoff.clock == 30 and handoff.jobs.reads == 31
+    assert_abandoned(handoff)
 
 
 @pytest.mark.parametrize('deadline,elapsed', [(240, 90), (12, 12)])
@@ -303,6 +360,7 @@ def test_remote_running_job_obeys_capped_and_caller_deadline(handoff, deadline, 
     with pytest.raises(remote.VideoError, match='video_timeout'):
         handoff.decode(deadline)
     assert handoff.clock == elapsed
+    assert_abandoned(handoff)
 
 
 def test_remote_recheck_exception_stops_polling(handoff):
@@ -314,3 +372,28 @@ def test_remote_recheck_exception_stops_polling(handoff):
     with pytest.raises(PermissionError, match='revoked'):
         handoff.decode()
     assert handoff.jobs.reads == 2 and handoff.clock == 1
+    assert_abandoned(handoff)
+
+
+@pytest.mark.parametrize('failure', ['job', 'object', 'both'])
+def test_remote_cleanup_failure_preserves_original_error(handoff, monkeypatch, caplog, failure):
+    def fail(*args, **kwargs):
+        raise RuntimeError('private cleanup details')
+    if failure in {'job', 'both'}:
+        monkeypatch.setattr(handoff.jobs, 'abandon_video_decode_job', fail)
+    if failure in {'object', 'both'}:
+        monkeypatch.setattr(handoff.store, 'delete_object', fail)
+    def recheck():
+        if handoff.jobs.contexts:
+            raise PermissionError('revoked')
+    handoff.recheck = recheck
+    with pytest.raises(PermissionError, match='revoked'):
+        handoff.decode()
+    messages = [record.getMessage() for record in caplog.records
+                if record.name == remote.__name__]
+    assert messages == ['RuntimeError'] * (2 if failure == 'both' else 1)
+    if failure == 'job':
+        key = handoff.jobs.contexts[0]['input_key']
+        assert handoff.store.deletes == [key] and key not in handoff.store.objects
+    elif failure == 'object':
+        assert handoff.jobs.abandoned == [('1', handoff.identity['tenant_id'])]
