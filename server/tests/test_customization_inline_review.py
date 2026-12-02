@@ -243,6 +243,27 @@ def test_self_approval_flags_follow_viewer_role(review, role, expected):
     assert review.context().json()["flags"]["self_approval"] is expected
 
 
+@pytest.mark.parametrize("subject", [None, "", 123])
+def test_self_approval_fails_closed_for_invalid_subject(review, subject):
+    assert customization_service.viewer_may_self_approve("tenant-a", subject) is False
+
+
+def test_self_approval_disabled_skips_binding_read(review, monkeypatch):
+    monkeypatch.setenv("LEAF_STUDIO_INLINE_REVIEW", "all")
+    calls = []
+    monkeypatch.setattr(customization_service, "_binding", lambda principal: calls.append(principal))
+    assert customization_service.viewer_may_self_approve("tenant-a", "auth0|author") is False
+    assert calls == []
+
+
+def test_self_approval_fails_closed_when_binding_is_unavailable(review, monkeypatch):
+    def unavailable(principal):
+        raise RuntimeError("binding down")
+
+    monkeypatch.setattr(customization_service, "_binding", unavailable)
+    assert customization_service.viewer_may_self_approve("tenant-a", "auth0|author") is False
+
+
 def test_failure_before_publish_reservation_allows_a_new_approval(review, monkeypatch):
     def unavailable(*args):
         raise customization_service.CustomizationServiceError("branch_dev_catalog_unavailable", 503)

@@ -215,7 +215,7 @@ export function inlineReviewPrompt(packet: Record<string, unknown>): string {
   if (facts.self_approval !== true) return `
 
 === Publication review in this workspace ===
-Publication review happens inline, and this user cannot approve builds. request_publication
+Publication review happens inline, and this user cannot approve their own builds. request_publication
 is how this user asks to publish. When it reports awaiting_approval, say the request is
 waiting for an account owner or reviewer, who approves it on the build card, and that the
 user can ask an owner to review it. Do not tell this user they can approve it themselves,

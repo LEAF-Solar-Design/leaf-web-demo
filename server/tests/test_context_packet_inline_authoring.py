@@ -1,10 +1,12 @@
 import json
+import sys
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import context_packet
+import customization_service
 import deps
 from routers import author
 
@@ -110,3 +112,30 @@ def test_packet_tells_the_harness_where_review_happens(monkeypatch, packet_input
                     and role in {"owner", "reviewer"} and subject is not None}
     packet = context_packet.build_packet(tenant, "drawing-a", entitlements_override={}, viewer_subject=subject)
     assert packet["inline_authoring"] == expected
+
+
+@pytest.mark.parametrize("failure", ["helper", "import"])
+def test_packet_survives_self_approval_lookup_failure(monkeypatch, packet_inputs, failure):
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
+    monkeypatch.setenv("LEAF_STUDIO_INLINE_REVIEW", "internal")
+    monkeypatch.setattr(deps, "auth_live", lambda: True)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_ALLOW_STATIC_BINDINGS", "1")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_TENANT_BINDINGS", json.dumps({
+        "tenant-a": {"subject": "auth0|viewer", "role": "owner"},
+    }))
+
+    def unavailable(*args):
+        raise RuntimeError("self approval lookup down")
+
+    if failure == "helper":
+        monkeypatch.setattr(customization_service, "viewer_may_self_approve", unavailable)
+    else:
+        monkeypatch.setitem(sys.modules, "customization_service", None)
+
+    packet = context_packet.build_packet("tenant-a", "drawing-a", entitlements_override={},
+                                         viewer_subject="auth0|viewer")
+    assert packet["inline_authoring"] == {
+        "plan_mode": True, "inline_review": True, "self_approval": False,
+    }
+    assert {"catalog", "entitlements", "drawing"} <= packet.keys()
