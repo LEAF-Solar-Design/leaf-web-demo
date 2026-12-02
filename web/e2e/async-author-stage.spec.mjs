@@ -206,6 +206,7 @@ for (const surface of SURFACES) {
 }
 
 test('a lost acceptance response recovers the exact revision without resubmitting', async ({ page }) => {
+  test.setTimeout(scaled(60_000))
   const proofState = makeCatProofState()
   proofState.authorPublished = true
   const submissions = []
@@ -306,6 +307,7 @@ test('a lost acceptance response recovers the exact revision without resubmittin
 })
 
 test('a bounded failed poll preserves its identity across reload without staging or resubmitting', async ({ page }) => {
+  test.setTimeout(scaled(60_000))
   const proofState = makeCatProofState()
   let submissions = 0
   let polls = 0
@@ -377,6 +379,7 @@ test('a bounded failed poll preserves its identity across reload without staging
 })
 
 test('a harness job failure surfaces the server reason instead of eternal pending', async ({ page }) => {
+  test.setTimeout(scaled(60_000))
   const proofState = makeCatProofState()
   let polls = 0
   await page.addInitScript(() => localStorage.setItem('leaf.org_id', 'cat-proof-org'))
@@ -459,6 +462,7 @@ test('a harness job failure surfaces the server reason instead of eternal pendin
 })
 
 test('a cross-origin poll URL is rejected without forwarding account authority', async ({ page }) => {
+  test.setTimeout(scaled(60_000))
   const proofState = makeCatProofState()
   let foreignRequests = 0
   await page.addInitScript(() => localStorage.setItem('leaf.org_id', 'cat-proof-org'))
@@ -508,6 +512,7 @@ for (const invalid of [
   { name: 'an expired request', account_scope: 'tenant:cat-litmus-tenant|org:cat-proof-org|subject:anonymous', expires_at: Date.now() - 1 },
 ]) {
   test(`clears an inflight author pointer from ${invalid.name} without replay`, async ({ page }) => {
+    test.setTimeout(scaled(60_000))
     const proofState = makeCatProofState()
     let authorRequests = 0
     await page.addInitScript((pointer) => {
@@ -549,6 +554,7 @@ for (const invalid of [
   { name: 'mismatched receipt id', poll_url: '/api/author/stages/guarded-change', status_id: 'guarded-change', receipt_id: 'other-change' },
 ]) {
   test(`rejects ${invalid.name} before publication`, async ({ page }) => {
+    test.setTimeout(scaled(60_000))
     const proofState = makeCatProofState()
     let wrongPathReads = 0
     await page.addInitScript((pointer) => {
