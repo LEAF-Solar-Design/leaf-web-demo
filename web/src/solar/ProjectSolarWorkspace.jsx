@@ -16,6 +16,9 @@ const STEP_TOOLS = ['solar-size-strings', 'solar-string-add', 'solar-string-mult
 const GRAPH_TOOLS = ['solar-panels-from-drawing', 'solar-panel-groups', 'solar-homeruns', 'solar-schedule', 'solar-feeders']
 const READ_TOOLS = ['solar-string-data', 'solar-electrical-schedules', 'solar-cable-export', 'solar-solaredge-tracking-read', 'solar-takeoff', 'solar-assignment-report']
 const SOLVE_TOOLS = ['solar-solve-proposal', 'solar-commit-solve', 'solar-correct-string']
+// App remounts this workspace when Settings publishes a new drawing version.
+// Carry only the latest submitted maximum edit across that remount.
+let maximumSettingsJob = null
 const DIGEST = new RegExp('^sha256:[0-9a-f]{64}$')
 const TOOL_NAME = new RegExp('^[a-z0-9][a-z0-9-]{0,127}$')
 export const PROJECT_SOLAR_WORKSPACE_SUBMIT_CODES = Object.freeze(Object.fromEntries([
@@ -265,6 +268,8 @@ export default function ProjectSolarWorkspace(props) {
   }, [props.projectClient])
 
   function retire(flow, changingFlow = false) {
+    if (sameSolarDrawingBinding(maximumSettingsJob?.binding, owner.binding) &&
+        maximumSettingsJob?.authorityKey === owner.authorityKey) maximumSettingsJob = null
     presentation.current = { ...presentation.current, retired: true, generation: presentation.current.generation + 1, drafts: new Map() }
     const close = latest.current.onClose, change = latest.current.onFlowChange
     notifications.current.push(() => {
@@ -358,7 +363,12 @@ export default function ProjectSolarWorkspace(props) {
     catalogDigest: editorRow?.catalog_digest, newProjectIntentKey, onProjectSubmit: canWrite ? submit : undefined,
     busy, onClose: () => retire() }
   let editor = null
-  if (host === 'settings') editor = <SolarSettingsForm {...shared} />
+  if (host === 'settings') editor = <SolarSettingsForm {...shared}
+    onMaximumSubmitted={jobId => {
+      if (scope.isCurrent()) {
+        maximumSettingsJob = { jobId, binding: createSolarDrawingBinding(owner.binding), authorityKey: owner.authorityKey }
+      }
+    }} />
   if (host === 'step') editor = <StepEditor {...shared} row={editorRow} />
   if (host === 'graph') editor = <GraphForm {...shared} tool={editorRow} isCurrent={scope.isCurrent}
     projectOutcome={projectOutcome} submissionSignal={submissionSignal} />
@@ -372,6 +382,21 @@ export default function ProjectSolarWorkspace(props) {
     : <ProjectSolarReadPanel {...readProps} />
   const solveRow = owner.rows.find((row) => row.name === 'solar-solve-proposal')
   const commitRow = owner.rows.find((row) => row.name === 'solar-commit-solve')
+  useLayoutEffect(() => {
+    const pending = maximumSettingsJob
+    const { outcome, meta } = projectOutcome ?? {}
+    if (!pending || outcome?.jobId !== pending.jobId || meta?.tool !== 'solar-settings' ||
+        meta.authorityKey !== pending.authorityKey || !sameSolarDrawingBinding(meta.binding, pending.binding)) return
+    if (outcome.state !== 'succeeded') {
+      maximumSettingsJob = null
+      return
+    }
+    const output = { ...pending.binding, input_version_id: outcome.outputVersionId }
+    if (busy || !sameSolarDrawingBinding(output, owner.binding) || !solveRow || !admitted(solveRow) ||
+        typeof props.onOpenTool !== 'function') return
+    maximumSettingsJob = null
+    if (!openTool || openTool.name === 'solar-settings') open(solveRow)
+  })
   if (host === 'solve') {
     if (selected.name === 'solar-correct-string' || (selected.name === 'solar-solve-proposal' && !proposal)) {
       const kept = view.drafts.get(selected.name)
