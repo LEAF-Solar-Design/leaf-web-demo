@@ -12,9 +12,12 @@ export function estimatorOriginAllowed(origin, studioOrigin = globalThis.window?
   return local && Boolean(match && match[0] === origin && Number(match[1]) <= 65535)
 }
 
-// Studio origin -> hosted estimator entry page. Only environments with a configured
-// estimator are listed; production Studio has none yet, so its tab is hidden.
+const PRODUCTION_ESTIMATOR_LAUNCH_URL = 'https://estimation.leafautomation.ai/3d/'
+
+// Production Studio (both origins) opens the production estimator; unlisted origins (previews, look-alikes) get null so their tab stays hidden.
 export const ESTIMATOR_LAUNCH_URLS = Object.freeze({
+  'https://platform.leafdesign.ai': PRODUCTION_ESTIMATOR_LAUNCH_URL,
+  'https://studio.leafautomation.ai': PRODUCTION_ESTIMATOR_LAUNCH_URL,
   'https://platform-staging.leafdesign.ai': 'https://estimator-studio-staging-973968415611.us-central1.run.app/3d/',
   'http://localhost:3000': 'https://estimator-studio-staging-973968415611.us-central1.run.app/3d/',
 })
