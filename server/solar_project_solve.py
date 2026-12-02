@@ -10,6 +10,7 @@ import time
 from uuid import UUID
 
 import deps
+import emf_metrics
 import leaf_cloud_client as cloud
 import platform_link
 import solar_project_context as project
@@ -39,6 +40,21 @@ def _store():
 
 def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def _emit_solve_failure(reason_code):
+    try:
+        emf_metrics.emit_solar_solve_failure(reason_code)
+    except Exception as metric_exc:  # noqa: BLE001 - metrics must never break Solve
+        logger.debug("solar_solve_failure metric emission failed: %s", type(metric_exc).__name__)
+
+
+def _emit_solve_failure_for_exception(exc):
+    try:
+        from solar_project_jobs import solve_failure_reason_code
+        emf_metrics.emit_solar_solve_failure(solve_failure_reason_code(exc))
+    except Exception as metric_exc:  # noqa: BLE001 - metrics must never break Solve
+        logger.debug("solar_solve_failure metric emission failed: %s", type(metric_exc).__name__)
 
 
 def refuse_split(params, solve_context):
@@ -194,6 +210,7 @@ def _async_response(store, scope, lease, request, grant, guard, deadline):
             # The lease lapses and the next attempt resumes custody. After the
             # last attempt the job fails ATTEMPTS_EXHAUSTED; the exchange stays
             # sending. A user's next solve creates a new job.
+            _emit_solve_failure("TIMEOUT")
             return None
         exchange = store.get_exchange(scope, lease)
         if exchange.get("grid_id") is None:
@@ -610,6 +627,15 @@ def _prepare_split(job, context, plan, exchange, scope, lease, guard):
 
 
 def prepare_job(job, guard):
+    try:
+        return _prepare_job(job, guard)
+    except Exception as exc:
+        if not getattr(guard, "lost", False):
+            _emit_solve_failure_for_exception(exc)
+        raise
+
+
+def _prepare_job(job, guard):
     import xbench_solver_fault
     solver_fault = xbench_solver_fault.validate(job["execution_context"].get("xbench_solver_fault"))
     deadline = time.monotonic() + SOLVE_POLL_BUDGET_SECONDS

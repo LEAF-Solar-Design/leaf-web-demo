@@ -53,11 +53,14 @@ Only first-party (server/) imports; the broker image declares no boto3 / SDK.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sys
 import time
 from typing import Any, Dict, List, Optional
+
+_LOG = logging.getLogger(__name__)
 
 NAMESPACE = "Leaf/Platform/APS"
 
@@ -287,6 +290,56 @@ def emit_lab_queue_age_max(seconds: float) -> None:
               {"environment": _metrics_environment(), "LabQueueAgeMax": seconds})
     except Exception:
         pass
+
+
+SOLAR_SOLVE_FAILURE_REASON_ALLOW = frozenset({
+    "CLOUD_UPSTREAM_FAILURE",
+    "CLOUD_AUTH_MISSING",
+    "CLOUD_TENANT_UNAUTHORIZED",
+    "CLOUD_REQUEST_INVALID",
+    "CLOUD_REQUEST_REJECTED",
+    "CLOUD_RESPONSE_INVALID",
+    "SOLVE_OUTCOME_UNKNOWN",
+    "TIMEOUT",
+    "CONNECTION_ERROR",
+    "INVALID_FINAL_GRID_ORDER",
+    "INVALID_SOLVE_BINDING",
+    "INVALID_SOLVE_PROPOSAL",
+    "INVALID_SOLVE_CLASSIFICATION",
+    "SOLVE_SPLIT_UNSUPPORTED",
+    "SIP_R1_STORE_UNAVAILABLE",
+    "SIP_R1_CHECKOUT_UNAVAILABLE",
+    "SIP_R1_INTAKE_UNAVAILABLE",
+    "SIP_R14_EVIDENCE_REJECTED",
+    "OTHER",
+})
+
+
+def emit_solar_solve_failure(reason_code: Optional[str]) -> None:
+    """One project Solve failure or refusal count under {environment, reason_code}.
+
+    Low cardinality only: `reason_code` is uppercased and clamped to
+    SOLAR_SOLVE_FAILURE_REASON_ALLOW (fallback "OTHER"); never emits tenant,
+    project, user, or URL values. Never raises into the caller.
+    """
+    if _DISABLED:
+        return
+    try:
+        raw = reason_code.strip().upper() if isinstance(reason_code, str) and reason_code.strip() else ""
+        code = raw if raw in SOLAR_SOLVE_FAILURE_REASON_ALLOW else "OTHER"
+        _emit(
+            [{"Namespace": NAMESPACE,
+              "Dimensions": [["environment", "reason_code"]],
+              "Metrics": [{"Name": "SolarSolveFailure", "Unit": "Count"}]}],
+            {"environment": _metrics_environment(),
+             "reason_code": code,
+             "SolarSolveFailure": 1},
+        )
+    except Exception as exc:  # noqa: BLE001 - metrics must never break Solve
+        try:
+            _LOG.debug("emit_solar_solve_failure failed: %s", type(exc).__name__)
+        except Exception:  # pragma: no cover
+            pass
 
 
 GIVE_BACK_REASON_ALLOW = frozenset({"raised", "not_released"})

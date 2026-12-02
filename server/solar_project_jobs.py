@@ -345,7 +345,7 @@ class _ColdVoltageFailed(GraphValidationError):
         self.cold_voltage = cold_voltage
 
 
-def _preparation_error(exc):
+def _failure_reason(exc):
     reason = getattr(exc, "reason_code", getattr(exc, "code", None))
     if isinstance(exc, cloud.CloudError):
         allowed = {"cloud_request_invalid", "cloud_auth_missing", "cloud_tenant_unauthorized",
@@ -357,6 +357,23 @@ def _preparation_error(exc):
             reason = "solve_outcome_unknown"
     if isinstance(reason, str) and reason.startswith("SIP_R14_EXCHANGE_"):
         reason = "SIP_R14_EVIDENCE_REJECTED"
+    return reason
+
+
+def solve_failure_reason_code(exc):
+    """Classify a project Solve failure into a low-cardinality refusal code."""
+    reason = _failure_reason(exc)
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip().upper()
+    if isinstance(exc, TimeoutError):
+        return "TIMEOUT"
+    if isinstance(exc, ConnectionError):
+        return "CONNECTION_ERROR"
+    return "OTHER"
+
+
+def _preparation_error(exc):
+    reason = _failure_reason(exc)
     retryable = isinstance(exc, _TRANSPORT_FAILURES) or reason in {
         "SIP_R1_STORE_UNAVAILABLE", "SIP_R1_CHECKOUT_UNAVAILABLE"} or (
         reason == "SIP_R1_INTAKE_UNAVAILABLE" and _transport_caused(exc))
