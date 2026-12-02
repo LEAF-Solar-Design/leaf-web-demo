@@ -5,7 +5,7 @@ import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { createSolarProjectClient } from './solarProjectClient.js'
 import { PROJECT_SOLAR_RUN_REASONS } from './solarProjectCompletion.js'
-import { createProjectSolarRunController, PROJECT_SOLAR_RUN_POLL_MS, PROJECT_SOLAR_RUN_BUDGET_MS } from './createProjectSolarRunController.js'
+import { createProjectSolarRunController, PROJECT_SOLAR_RUN_POLL_MS, PROJECT_SOLAR_RUN_BUDGET_MS, PROJECT_SOLAR_RUN_FOLLOW_MS } from './createProjectSolarRunController.js'
 import workerUnavailable from './__fixtures__/workerUnavailable.json'
 
 const O = '11111111-1111-1111-1111-111111111111'
@@ -489,19 +489,22 @@ describe('bounded project Solar run controller', () => {
     second.resolve(readResponse())
     expect(await run.settled()).toEqual(success)
   })
-  it('R13B-32 enforces the total budget', async () => {
+  it('R13B-32 keeps the 120 s submit budget and gives accepted jobs a separate 30 min follow budget', async () => {
     expect(PROJECT_SOLAR_RUN_BUDGET_MS).toBe(120000)
-    for (const stage of ['follow', 'submit-recovery']) {
+    expect(PROJECT_SOLAR_RUN_FOLLOW_MS).toBe(1800000)
+    for (const stage of ['follow', 'submit', 'submit-recovery']) {
       const run = setup()
       const waiting = deferred()
       if (stage === 'follow') run.projectClient.readJob.mockReturnValueOnce(waiting.promise)
+      else if (stage === 'submit') run.projectClient.submitRun.mockReturnValueOnce(waiting.promise)
       else run.projectClient.submitRun.mockResolvedValueOnce(loss).mockReturnValueOnce(waiting.promise)
       const submitted = run.start()
       const settled = run.settled()
       const observed = vi.fn()
       settled.then(observed)
       await drain()
-      await vi.advanceTimersByTimeAsync(119999)
+      const budget = stage === 'follow' ? PROJECT_SOLAR_RUN_FOLLOW_MS : PROJECT_SOLAR_RUN_BUDGET_MS
+      await vi.advanceTimersByTimeAsync(budget - 1)
       expect(observed).not.toHaveBeenCalled()
       expect(run.onOutcome).not.toHaveBeenCalled()
       await vi.advanceTimersByTimeAsync(1)
@@ -515,12 +518,48 @@ describe('bounded project Solar run controller', () => {
       run.controller.dispose()
     }
     const boundary = setup()
-    boundary.projectClient.readJob.mockImplementationOnce(() => new Promise((done) => setTimeout(() => done(readResponse()), 120000)))
+    boundary.projectClient.readJob.mockImplementationOnce(() => new Promise((done) => setTimeout(() => done(readResponse()), PROJECT_SOLAR_RUN_FOLLOW_MS)))
     await boundary.start()
     const settled = boundary.settled()
     await drain()
-    await vi.advanceTimersByTimeAsync(120000)
+    await vi.advanceTimersByTimeAsync(PROJECT_SOLAR_RUN_FOLLOW_MS)
     expect(await settled).toEqual(unknown())
+  })
+  it('follows an accepted job pending for 300 s through completion and clears all timers', async () => {
+    const run = setup()
+    run.projectClient.readJob.mockImplementation(async () => readResponse(
+      job(Date.now() < 300000 ? { status: 'running' } : {})))
+    expect(await run.start()).toEqual(accepted)
+    const settled = run.settled()
+    await drain()
+    await vi.advanceTimersByTimeAsync(299999)
+    expect(run.onOutcome).not.toHaveBeenCalled()
+    expect(run.projectClient.readJob).toHaveBeenCalledTimes(300)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await settled).toEqual(success)
+    expect(run.onOutcome).toHaveBeenCalledOnce()
+    expect(run.onOutcome.mock.calls[0][0]).toEqual(success)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+  it('times out a polling job 30 min after acceptance even when submission takes 60 s', async () => {
+    const run = setup()
+    const submit = deferred()
+    run.projectClient.submitRun.mockReturnValueOnce(submit.promise)
+    run.projectClient.readJob.mockResolvedValue(readResponse(job({ status: 'running' })))
+    const submitted = run.start()
+    const settled = run.settled()
+    await drain()
+    await vi.advanceTimersByTimeAsync(60000)
+    submit.resolve(accepted)
+    expect(await submitted).toEqual(accepted)
+    await drain()
+    await vi.advanceTimersByTimeAsync(PROJECT_SOLAR_RUN_FOLLOW_MS - 1)
+    expect(run.onOutcome).not.toHaveBeenCalled()
+    expect(run.projectClient.readJob).toHaveBeenCalledTimes(1800)
+    await vi.advanceTimersByTimeAsync(2)
+    expect(await settled).toEqual(unknown())
+    expect(run.onOutcome).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
   })
   it('R13B-33 distinguishes rejection from uncertainty', async () => {
     const refusal = setup()
