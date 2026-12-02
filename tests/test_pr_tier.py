@@ -680,7 +680,8 @@ def test_full_mode_keeps_async_proof(runner, monkeypatch, tmp_path, async_author
 
 DEFERRED_SUITES = {
     "web-studio-panels-proof", "web-studio-panels-proof-2",
-    "web-version-restore-proof", "studio-walk-regressions",
+    "web-version-restore-proof", "web-version-restore-proof-2",
+    "studio-walk-regressions",
     "harness-vitest", "server-lab-runs",
 }
 
@@ -720,6 +721,9 @@ def test_unrelated_pr_defers_only_five_suites(runner, monkeypatch, deferred_case
     ("web-version-restore-proof", "web/e2e/local/version-restore.spec.mjs"),
     ("web-version-restore-proof", "web/fixtures/version.json"),
     ("web-version-restore-proof", "platform/migrations/0084_lab_runs.sql"),
+    ("web-version-restore-proof-2", "web/e2e/local/version-restore-2.spec.mjs"),
+    ("web-version-restore-proof-2", "web/fixtures/version.json"),
+    ("web-version-restore-proof-2", "platform/migrations/0084_lab_runs.sql"),
     ("studio-walk-regressions", "web/e2e/regressions/runGate.mjs"),
     ("studio-walk-regressions", "dispatch/worker.py"),
     ("harness-vitest", "harness/test/operatorLoop.test.ts"),

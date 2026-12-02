@@ -4838,6 +4838,7 @@ def test_partition_separates_massive_browsers_barriers_and_is_host_independent(m
         "web-studio-panels-proof",
         "web-studio-panels-proof-2",
         "web-version-restore-proof",
+        "web-version-restore-proof-2",
         "web-ios-ship-surface-proof",
         "web-async-author-stage",
     }
@@ -4845,7 +4846,7 @@ def test_partition_separates_massive_browsers_barriers_and_is_host_independent(m
     for shard_count in (6, 7):
         parts = g.partition_suites(suites, shard_count)
         massive_counts = [len(massive & {s.id for s in sh}) for sh in parts]
-        assert sum(massive_counts) == 5 and max(massive_counts) == 1, (shard_count, massive_counts)
+        assert sum(massive_counts) == 6 and max(massive_counts) == 1, (shard_count, massive_counts)
         barrier_counts = [len(barriers & {s.id for s in sh}) for sh in parts]
         assert sum(barrier_counts) == len(barriers) and max(barrier_counts) == 1, (shard_count, barrier_counts)
     # Partition must be identical regardless of host RAM (fan-in determinism).
@@ -6528,6 +6529,7 @@ def test_web_source_readers_are_registered_read_only_pool_suites():
 @pytest.mark.parametrize("sid", [
     "web-build", "web-demo-gate", "studio-walk-regressions", "web-link-service-flow",
     "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+    "web-version-restore-proof-2",
     "web-async-author-stage", "web-ios-ship-surface-proof", "web-lifecycle-panel-proof",
     "web-author-quota-gate", "web-staging-fixes-check", "web-prod-readonly-contract",
     "web-walk-unit",

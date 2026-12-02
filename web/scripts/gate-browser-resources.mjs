@@ -10,6 +10,7 @@ export const GATE_BROWSER_SUITES = Object.freeze([
   'web-lifecycle-panel-proof',
   'web-ios-ship-surface-proof',
   'web-studio-panels-proof-2',
+  'web-version-restore-proof-2',
 ])
 
 const legacyRoots = {

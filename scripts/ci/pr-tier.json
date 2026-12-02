@@ -812,6 +812,7 @@
     "web-tour-anchors",
     "web-usage-contract",
     "web-version-restore-proof",
+    "web-version-restore-proof-2",
     "web-vitest-1",
     "web-vitest-2",
     "web-vitest-3",
@@ -823,7 +824,7 @@
   ],
   "enabled": true,
   "generated_from": {
-    "catalog_sha256": "83ad1ad67702a0715b777a3fca59978c237cbf32a1ced27fdc6c465c9a1deca7",
+    "catalog_sha256": "61dd8e198e1dc4e2f74358322eec4f58971a96f06b95db33019af749d222d8cf",
     "input_sha256s": {
       "fail30": "1d12f16a43d821eed38c6c411a1639d2e0af5241db8ae50e372bfa2c02443d4a",
       "proposal": "b7ee7af28e7da38b36ec81821a9ad977d7100b40a2047318603ac8c6b7929f87",
@@ -1577,6 +1578,10 @@
       "studio-keep",
       "unknown-ownership"
     ],
+    "web-version-restore-proof-2": [
+      "studio-keep",
+      "unknown-ownership"
+    ],
     "web-vitest-1": [
       "fail30:web/src/appProjectSolarDrawing.test",
       "fail30:web/src/appProjectSolarScope.test",
@@ -1862,6 +1867,7 @@
     "web-tour-anchors",
     "web-usage-contract",
     "web-version-restore-proof",
+    "web-version-restore-proof-2",
     "web-vitest-1",
     "web-vitest-2",
     "web-vitest-3",
