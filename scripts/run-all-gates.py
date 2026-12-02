@@ -4507,7 +4507,7 @@ def build_suites() -> List[Suite]:
         Suite("web-ios-ship-surface-proof", "web iOS ship surface flag-off and flag-on browser proof",
               "script", WEB,
               [_npx(), "--no-install", "playwright", "test", "--config", "playwright.ios.config.mjs",
-               "e2e/ios-ship-surface.spec.mjs", "--workers=1"], None),
+               "e2e/ios-ship-surface.spec.mjs", "--workers=2"], None),
         Suite("web-page-service-smoke", "page editor real HTTP and PostgreSQL", "script", WEB,
               [_npx(), "--no-install", "playwright", "test", "--config",
                "playwright.page-service.config.mjs", "--workers=1"], None,
@@ -7291,7 +7291,7 @@ _WEB_SOURCE_READERS = frozenset({
 _BROWSER_NPM_PROOFS = {
     "web-version-restore-proof": ("proof:version-restore", "playwright test e2e/local/version-restore.spec.mjs --config playwright.config.mjs --workers=2"),
     "web-author-quota-gate": ("proof:author-quota-gate", "playwright test e2e/author-quota-gate.spec.mjs --config playwright.config.mjs"),
-    "web-async-author-stage": ("proof:async-author-stage", "playwright test e2e/async-author-stage.spec.mjs --config playwright.config.mjs"),
+    "web-async-author-stage": ("proof:async-author-stage", "playwright test e2e/async-author-stage.spec.mjs --config playwright.config.mjs --workers=2"),
 }
 _BROWSER_DIRECT_PROOFS = {
     "web-studio-panels-proof": ["playwright.config.mjs", "e2e/campaign-panel.spec.mjs",
@@ -7301,7 +7301,7 @@ _BROWSER_DIRECT_PROOFS = {
     "web-lifecycle-panel-proof": ["playwright.lifecycle.config.mjs",
         "e2e/project-lifecycle-panel.spec.mjs", "--workers=1"],
     "web-ios-ship-surface-proof": ["playwright.ios.config.mjs",
-        "e2e/ios-ship-surface.spec.mjs", "--workers=1"],
+        "e2e/ios-ship-surface.spec.mjs", "--workers=2"],
 }
 
 

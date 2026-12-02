@@ -6460,6 +6460,21 @@ def test_web_writers_browser_proofs_and_nested_runners_keep_web_tree(sid):
         assert not g.isolated_browser_suite(drifted)
         assert g.browser_suite_env(drifted) == {}
         assert g.serial_suite_reason(drifted) == "browser resource declaration drift"
+    elif sid == "web-ios-ship-surface-proof":
+        expected = [g._npx(), "--no-install", "playwright", "test", "--config",
+                    "playwright.ios.config.mjs", "e2e/ios-ship-surface.spec.mjs", "--workers=2"]
+        assert suite.argv == expected
+        assert g._BROWSER_DIRECT_PROOFS[sid] == expected[5:]
+        assert g.isolated_browser_suite(suite)
+        drifted = g.replace(suite, argv=[*expected[:-1], "--workers=3"])
+        assert not g.isolated_browser_suite(drifted)
+        assert g.serial_suite_reason(drifted) == "browser resource declaration drift"
+    elif sid == "web-async-author-stage":
+        assert g._BROWSER_NPM_PROOFS[sid] == (
+            "proof:async-author-stage",
+            "playwright test e2e/async-author-stage.spec.mjs --config playwright.config.mjs --workers=2",
+        )
+        assert g.isolated_browser_suite(suite)
     if g.isolated_browser_suite(suite):
         assert g.browser_suite_env(suite) == {"LEAF_GATE_BROWSER_SUITE": sid}
         resources = g.conflict_resources(suite)

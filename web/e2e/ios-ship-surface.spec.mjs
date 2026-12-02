@@ -156,6 +156,10 @@ async function showIosSurface(page) {
 const launchButton = (device) => device.getByRole('button', { name: 'Launch TestFlight build', exact: true })
 const ribbonLaunch = (page) => page.getByTestId('drafting-ribbon').locator('[data-tool="ship:launch"]')
 
+// Each test owns an isolated BrowserContext, fresh makeCatProofState() via
+// installApi(), and read-only Next dev servers on per-suite ports (gateBrowserResources).
+test.describe.configure({ mode: 'parallel' })
+
 test.beforeEach(async ({}, testInfo) => {
   test.skip(typeof testInfo.project.metadata?.iosSurface !== 'boolean',
     'iOS ship-surface proof runs only under playwright.ios.config.mjs')

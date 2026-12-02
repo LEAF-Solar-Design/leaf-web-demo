@@ -2,6 +2,9 @@ import { expect, test } from '@playwright/test'
 import { AUTHORED_TOOL, catProofResponse, makeCatProofState } from './catProofFixture.mjs'
 import { scaled } from './timeScale.mjs'
 
+// Each test owns an isolated BrowserContext, page.route mock for leaf-proof.invalid,
+// and fresh makeCatProofState(); zero backend server or shared mutable state.
+test.describe.configure({ mode: 'parallel' })
 // Save video encoding CPU in this mock-driven spec; inherit failure screenshots and retained traces.
 test.use({ video: 'off' })
 
