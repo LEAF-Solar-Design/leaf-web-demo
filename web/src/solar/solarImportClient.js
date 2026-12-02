@@ -45,6 +45,7 @@ export const SOLAREDGE_IMPORT_REASONS = Object.freeze({
   IMPORT_NOT_A_PDF: 'The chosen file is not a PDF, so choose the SolarEdge Designer PDF',
   IMPORT_PDF_MALFORMED: 'The PDF could not be read, so export it from SolarEdge Designer again',
   IMPORT_PDF_ENCRYPTED: 'The PDF is password protected, so export a copy without a password',
+  IMPORT_PDF_INSPECTION_TIMEOUT: 'The PDF took too long to read, so try a smaller or simpler export',
   IMPORT_PDF_NO_PAGES: 'The PDF has no pages, so export it from SolarEdge Designer again',
   IMPORT_PDF_TOO_MANY_PAGES: 'The PDF has more than 50 pages, more than an import accepts',
   IMPORT_PDF_TOO_LARGE: 'The PDF is larger than 16 MiB, more than an import accepts',
