@@ -35,7 +35,7 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.resetAllMocks(); vi.unstubAl
 const openDeployDetails = () => fireEvent.click(screen.getByText('What will be deployed'))
 
 it('explains a running build and marks the remaining steps as not yet', async () => {
-  getAuthorStage.mockResolvedValue({ change_set_id: 'change', status: 'running' })
+  getAuthorStage.mockResolvedValue({ change_set_id: 'change', status: 'running', target: 'branch' })
   await mount()
   const build = screen.getByText('Build').nextElementSibling
   expect(build).toHaveTextContent('Building')
@@ -44,6 +44,31 @@ it('explains a running build and marks the remaining steps as not yet', async ()
   for (const row of ['Compile', 'Review', 'Publish']) {
     expect(screen.getByText(row).nextElementSibling).toHaveTextContent(/^Not yet$/)
   }
+})
+
+it.each([
+  { ...staged, compile_attempts: [] },
+  { change_set_id: 'change', status: 'running' },
+])('marks Studio compile as not applicable for $status', async stage => {
+  getAuthorStage.mockResolvedValue(stage)
+  await mount()
+  expect(screen.getByText('Compile').nextElementSibling.textContent).toBe('Not applicable')
+})
+
+it.each([
+  ['approver_role_denied', 'Your account role cannot approve builds.'],
+  ['self_approval_not_allowed', 'This account does not allow approving your own builds.'],
+  [undefined, ''],
+  ['constructor', ''],
+])('explains who can approve when refusal is %s', async (code, note) => {
+  reviewContext.mockResolvedValue({ viewer_may_approve: false, approval_kind_if_approved: null,
+    review: null, ...(code === undefined ? {} : { refusal_reason_code: code }) })
+  await mount()
+  const headline = 'Waiting for an account owner or reviewer'
+  expect(screen.getByText('Review').nextElementSibling.textContent).toBe(headline + note)
+  if (note) expect(screen.getByText(note)).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
+  expect(getAuthorStageSource).not.toHaveBeenCalled()
 })
 
 it.each([
@@ -404,7 +429,7 @@ it('keeps the staged polling deadline across a hidden interval', async () => {
 })
 
 it('renders a historical review and Branch evidence without a Studio test run', async () => {
-  getAuthorStage.mockResolvedValue({ ...staged, compile_attempts: [], result: { test_run: { status: 'failed', summary: 'No result' } },
+  getAuthorStage.mockResolvedValue({ ...staged, target: 'branch', compile_attempts: [], result: { test_run: { status: 'failed', summary: 'No result' } },
     branch: { synced: true, compile: { status: 'passed' }, ran: true, summary: 'Drew 3 labels' } })
   reviewContext.mockResolvedValue({ viewer_may_approve: false,
     review: { decision: 'approve', approver_role: 'owner', decided_at: '2026-11-21T03:14:00Z' } })

@@ -276,8 +276,23 @@ describe("converse inline authoring", () => {
     }
     expect(prompts[0]).toContain("The user can approve it there themselves");
     expect(prompts[0]).toContain("Do not say an independent approver must act");
-    expect(prompts[1]).toContain("A reviewer on the account approves it there.");
+    expect(prompts[1]).toContain("request_publication\nis how this user asks to publish");
+    expect(prompts[1]).toContain("waiting for an account owner or reviewer");
+    expect(prompts[1]).not.toContain("The user can approve it there themselves");
     expect(prompts[2]).not.toContain("Publication review in this workspace");
+  });
+
+  it("uses exact per viewer publication review instructions", async () => {
+    const { inlineReviewPrompt } = await import("../src/agent/spineSystemPrompt.js");
+    expect(inlineReviewPrompt({ inline_authoring: { inline_review: true, self_approval: true } })).toBe(
+      "\n\n=== Publication review in this workspace ===\nPublication review happens inline. When request_publication reports awaiting_approval, say\nthat the build card in this conversation shows the change with an Approve button. The user can approve it there themselves; the platform records it as a self-approval.\nDo not say an independent approver must act, and do not send the user elsewhere to approve.",
+    );
+    const cannotApprove = "\n\n=== Publication review in this workspace ===\nPublication review happens inline, and this user cannot approve their own builds. request_publication\nis how this user asks to publish. When it reports awaiting_approval, say the request is\nwaiting for an account owner or reviewer, who approves it on the build card, and that the\nuser can ask an owner to review it. Do not tell this user they can approve it themselves,\nand do not send them elsewhere to approve.";
+    expect(inlineReviewPrompt({ inline_authoring: { inline_review: true, self_approval: false } })).toBe(cannotApprove);
+    expect(inlineReviewPrompt({ inline_authoring: { inline_review: true } })).toBe(cannotApprove);
+    for (const inline_review of [undefined, false, "true", 1]) {
+      expect(inlineReviewPrompt({ inline_authoring: { inline_review, self_approval: true } })).toBe("");
+    }
   });
 
   it("mirrors each proposal, binds approval to the plan and scopes retry keys", async () => {

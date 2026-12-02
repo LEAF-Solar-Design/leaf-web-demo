@@ -1029,6 +1029,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         # Project turns ground on their bound drawing or explicitly have no drawing.
         payload["context_packet"] = context_packet.build_packet(
             tenant_id, payload["drawing_id"], classifier_hint=classifier_hint,
+            viewer_subject=subject,
             project_bound=project_execution_context is not None,
             project_without_drawing=(project_execution_context is None and entity_scope is None
                                      and bool(sess.get("project_id"))),

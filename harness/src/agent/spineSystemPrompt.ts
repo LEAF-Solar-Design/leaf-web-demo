@@ -204,7 +204,7 @@ before building. After approval call author_tool exactly once with its plan_conf
 
 
 /**
- * Where publication review happens, from the context packet's inline_authoring facts.
+ * Where publication review happens, from the context packet's per viewer inline_authoring facts.
  * Empty unless inline review is on, so the default prompt stays byte-identical.
  */
 export function inlineReviewPrompt(packet: Record<string, unknown>): string {
@@ -212,13 +212,18 @@ export function inlineReviewPrompt(packet: Record<string, unknown>): string {
   if (typeof inline !== "object" || inline === null || Array.isArray(inline)) return "";
   const facts = inline as Record<string, unknown>;
   if (facts.inline_review !== true) return "";
-  const who = facts.self_approval === true
-    ? "The user can approve it there themselves; the platform records it as a self-approval."
-    : "A reviewer on the account approves it there.";
+  if (facts.self_approval !== true) return `
+
+=== Publication review in this workspace ===
+Publication review happens inline, and this user cannot approve their own builds. request_publication
+is how this user asks to publish. When it reports awaiting_approval, say the request is
+waiting for an account owner or reviewer, who approves it on the build card, and that the
+user can ask an owner to review it. Do not tell this user they can approve it themselves,
+and do not send them elsewhere to approve.`;
   return `
 
 === Publication review in this workspace ===
 Publication review happens inline. When request_publication reports awaiting_approval, say
-that the build card in this conversation shows the change with an Approve button. ${who}
+that the build card in this conversation shows the change with an Approve button. The user can approve it there themselves; the platform records it as a self-approval.
 Do not say an independent approver must act, and do not send the user elsewhere to approve.`;
 }
