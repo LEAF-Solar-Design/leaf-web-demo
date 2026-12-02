@@ -679,7 +679,8 @@ def test_full_mode_keeps_async_proof(runner, monkeypatch, tmp_path, async_author
 
 
 DEFERRED_SUITES = {
-    "web-studio-panels-proof", "web-version-restore-proof", "studio-walk-regressions",
+    "web-studio-panels-proof", "web-studio-panels-proof-2",
+    "web-version-restore-proof", "studio-walk-regressions",
     "harness-vitest", "server-lab-runs",
 }
 
@@ -714,6 +715,8 @@ def test_unrelated_pr_defers_only_five_suites(runner, monkeypatch, deferred_case
     ("web-studio-panels-proof", "web/e2e/campaign-panel.spec.mjs"),
     ("web-studio-panels-proof", "web/src/campaigns/CampaignPanel.jsx"),
     ("web-studio-panels-proof", "web/next.config.js"),
+    ("web-studio-panels-proof-2", "web/e2e/project-page-editor.spec.mjs"),
+    ("web-studio-panels-proof-2", "web/next.config.js"),
     ("web-version-restore-proof", "web/e2e/local/version-restore.spec.mjs"),
     ("web-version-restore-proof", "web/fixtures/version.json"),
     ("web-version-restore-proof", "platform/migrations/0084_lab_runs.sql"),
@@ -737,7 +740,9 @@ def test_mixed_pr_paths_retain_only_affected_deferred_suites(runner, monkeypatch
     suites, document = deferred_case
     monkeypatch.setenv("LEAF_CHANGED_PATHS", '["docs/ci.md", "platform/migrations/0084_lab_runs.sql"]')
     selected = {s.id for s in runner.select_pr_tier(suites, document)}
-    assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {"web-studio-panels-proof"}
+    assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {
+        "web-studio-panels-proof", "web-studio-panels-proof-2",
+    }
 
 
 @pytest.mark.parametrize("changed", [
@@ -767,7 +772,9 @@ def test_mixed_pr_paths_keep_only_related_deferred_suites(runner, monkeypatch, d
         "docs/ci.md", "platform/migrations/0084_lab_runs.sql", "tools/xbench/README.md",
     ]))
     selected = {s.id for s in runner.select_pr_tier(suites, document)}
-    assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {"web-studio-panels-proof"}
+    assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {
+        "web-studio-panels-proof", "web-studio-panels-proof-2",
+    }
 
 
 @pytest.mark.parametrize("event", ["PULL_REQUEST_MERGED", "PULL_REQUEST_CLOSED", "BUILD", ""])

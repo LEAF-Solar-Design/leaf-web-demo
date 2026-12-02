@@ -4525,10 +4525,6 @@ def build_suites() -> List[Suite]:
               _py_pytest("tests/test_version_source_ref.py"), 22),
         Suite("server-write-path-telemetry", "server tests/test_write_path_telemetry.py", "pytest", SERVER,
               _py_pytest("tests/test_write_path_telemetry.py"), 9),
-        Suite("web-link-service-flow", "web managed link service OAuth flow", "script", WEB,
-              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.local.config.mjs",
-               "e2e/local/link-service-flow.spec.mjs", "e2e/local/trust-state.spec.mjs", "--workers=1"], None,
-              uses_database=True, db_gated=True),
         # Browser proofs from studio-lanes-20260930 (lanes C, stu2-d, stu2-h, the
         # lifecycle panel, the iOS ship surface, the viewer grid toggle). One row
         # per Playwright config; every config derives its dev server port from
@@ -4538,10 +4534,14 @@ def build_suites() -> List[Suite]:
               [_npx(), "--no-install", "playwright", "test", "--config", "playwright.config.mjs",
                "e2e/campaign-panel.spec.mjs", "e2e/recovery-controls.spec.mjs",
                "e2e/workspace-create-no-prompt.spec.mjs", "e2e/viewer-grid-toggle.spec.mjs",
-               "e2e/studio-ux-regressions.spec.mjs", "e2e/project-page-editor.spec.mjs",
+               "e2e/studio-ux-regressions.spec.mjs",
                # Isolated test contexts use 2 workers on the same CI device;
                # other suites retain their own worker limits.
                "--workers=2"], None),
+        Suite("web-studio-panels-proof-2", "web project page editor browser proof",
+              "script", WEB,
+              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.config.mjs",
+               "e2e/project-page-editor.spec.mjs", "--workers=2"], None),
         Suite("web-lifecycle-panel-proof", "web mounted project lifecycle panel browser proof", "script", WEB,
               [_npx(), "--no-install", "playwright", "test", "--config", "playwright.lifecycle.config.mjs",
                "e2e/project-lifecycle-panel.spec.mjs", "--workers=1"], None),
@@ -4549,6 +4549,12 @@ def build_suites() -> List[Suite]:
               "script", WEB,
               [_npx(), "--no-install", "playwright", "test", "--config", "playwright.ios.config.mjs",
                "e2e/ios-ship-surface.spec.mjs", "--workers=1"], None),
+        # Placed after the isolated browser proofs so its combined postgres + web-tree
+        # locks do not head-of-line block isolated browsers behind earlier postgres suites.
+        Suite("web-link-service-flow", "web managed link service OAuth flow", "script", WEB,
+              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.local.config.mjs",
+               "e2e/local/link-service-flow.spec.mjs", "e2e/local/trust-state.spec.mjs", "--workers=1"], None,
+              uses_database=True, db_gated=True),
         Suite("web-page-service-smoke", "page editor real HTTP and PostgreSQL", "script", WEB,
               [_npx(), "--no-install", "playwright", "test", "--config",
                "playwright.page-service.config.mjs", "--workers=1"], None,
@@ -4970,7 +4976,7 @@ def reporting_command(suite: Suite, argv: List[str], trace_env: dict) -> List[st
     argv = [os.fsdecode(word) for word in argv]
     trusted = os.environ.get("LEAF_TRUSTED_CI_DIR")
     capturing = process_capture_enabled() and process_capture_eligible(suite)
-    panels = suite.id == "web-studio-panels-proof"
+    panels = suite.id in _STUDIO_PANELS_SUITES
     if not trusted and not capturing and not panels:
         return argv
     directory = Path(trusted) if trusted else SCRIPTS_DIR / "ci"
@@ -5526,6 +5532,10 @@ def parse_file_timings(suite: Suite, text: str) -> list[dict]:
             for path, seconds in sorted(totals.items())]
 
 
+_STUDIO_PANELS_SUITES = frozenset({
+    "web-studio-panels-proof",
+    "web-studio-panels-proof-2",
+})
 PW_PHASE_FILES = frozenset("web/e2e/" + name for name in (
     "campaign-panel.spec.mjs", "recovery-controls.spec.mjs",
     "workspace-create-no-prompt.spec.mjs", "viewer-grid-toggle.spec.mjs",
@@ -5540,7 +5550,7 @@ PW_PHASE_DURATIONS = ("duration_ms", "setup_ms", "teardown_ms", "api_ms",
 
 def parse_pw_phases(suite: Suite, text: str) -> list[dict]:
     """Only bounded, public result-duration partitions reach durable stdout."""
-    if suite.id != "web-studio-panels-proof":
+    if suite.id not in _STUDIO_PANELS_SUITES:
         return []
     rows = []
     for raw in text.splitlines():
@@ -6557,6 +6567,9 @@ PR_TIER_DEFERRED_SCOPES = {
     "web-studio-panels-proof": (
         ("web/", "vendor/", "contract/"),
         ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
+    "web-studio-panels-proof-2": (
+        ("web/", "vendor/", "contract/"),
+        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
     "web-version-restore-proof": (
         ("web/", "vendor/", "contract/", "server/", "platform/", "harness/"),
         ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
@@ -7296,7 +7309,8 @@ _MEASURED_EST_S = {
     "web-link-service-flow": 77.5,
     "web-page-service-smoke": 52.3,
     "web-staging-fixes-check": 37.8,
-    "web-studio-panels-proof": 291.9,
+    "web-studio-panels-proof": 146.0,
+    "web-studio-panels-proof-2": 146.0,
     "web-version-restore-proof": 269.9,
     "web-vitest-1": 211.2,
     "web-vitest-2": 211.2,
@@ -7314,7 +7328,7 @@ def suite_weight(suite: Suite) -> float:
 
 
 _PACKER_JOBS_MODEL = 6
-_PACKER_MASSIVE_BROWSER_MIN_S = 200.0
+_PACKER_MASSIVE_BROWSER_MIN_S = 140.0
 _PACKER_EXTRA_HEAVY_BROWSERS = frozenset({
     "studio-walk-regressions",
     "web-link-service-flow",
@@ -7324,6 +7338,7 @@ _BROWSER_MEMORY_ORDER = (
     "web-studio-panels-proof", "web-author-quota-gate",
     "web-version-restore-proof", "web-async-author-stage",
     "web-lifecycle-panel-proof", "web-ios-ship-surface-proof",
+    "web-studio-panels-proof-2",
 )
 
 
@@ -7604,6 +7619,8 @@ _BROWSER_DIRECT_PROOFS = {
     "web-studio-panels-proof": ["playwright.config.mjs", "e2e/campaign-panel.spec.mjs",
         "e2e/recovery-controls.spec.mjs", "e2e/workspace-create-no-prompt.spec.mjs",
         "e2e/viewer-grid-toggle.spec.mjs", "e2e/studio-ux-regressions.spec.mjs",
+        "--workers=2"],
+    "web-studio-panels-proof-2": ["playwright.config.mjs",
         "e2e/project-page-editor.spec.mjs", "--workers=2"],
     "web-lifecycle-panel-proof": ["playwright.lifecycle.config.mjs",
         "e2e/project-lifecycle-panel.spec.mjs", "--workers=1"],

@@ -12,6 +12,7 @@ test('all admitted suites and workers have disjoint ports, Next instances and re
   assert.deepEqual(GATE_BROWSER_SUITES, [
     'web-studio-panels-proof', 'web-author-quota-gate', 'web-version-restore-proof',
     'web-async-author-stage', 'web-lifecycle-panel-proof', 'web-ios-ship-surface-proof',
+    'web-studio-panels-proof-2',
   ])
   const ports = new Set()
   const instances = new Set()
@@ -46,9 +47,9 @@ test('all admitted suites and workers have disjoint ports, Next instances and re
       reports.add(resources.reportRoot)
     }
   }
-  assert.equal(ports.size, 56)
-  assert.equal(instances.size, 56)
-  assert.equal(reports.size, 48)
+  assert.equal(ports.size, 64)
+  assert.equal(instances.size, 64)
+  assert.equal(reports.size, 56)
 })
 
 test('missing suite preserves every legacy worker port, report root and instance default', () => {

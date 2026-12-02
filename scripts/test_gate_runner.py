@@ -202,7 +202,7 @@ def test_read_audit_unset_preserves_every_catalog_command_and_environment(tmp_pa
     for suite in g.build_suites():
         # Panels now always gets a reporting wrapper (covered separately).
         # This drill isolates the unchanged read-audit command/environment seam.
-        command = (list(suite.argv) if suite.id == "web-studio-panels-proof" else
+        command = (list(suite.argv) if suite.id in g._STUDIO_PANELS_SUITES else
                    g.reporting_command(suite, list(suite.argv),
                                        g.suite_trace_env(suite, tmp_path, 1)))
         trace_env = g.suite_trace_env(suite, tmp_path, 1)
@@ -661,7 +661,9 @@ const setEnv = (key, value) => {
 };
 try {
   const panels = 'web-studio-panels-proof';
-  const suites = [undefined, '', panels, 'web-studio-editor-proof',
+  const panels2 = 'web-studio-panels-proof-2';
+  const panelSuites = new Set([panels, panels2]);
+  const suites = [undefined, '', panels, panels2, 'web-studio-editor-proof',
     'web-studio-panels', panels + '-extra', 'prefix-' + panels,
     panels.toUpperCase(), panels + ' ', ' ' + panels];
   const phases = [undefined, 'phase-development-server', 'phase-production-build',
@@ -675,7 +677,7 @@ try {
         const config = nextConfig(phase);
         const development = phase === 'phase-development-server';
         const label = JSON.stringify({suite, phase, instance});
-        assert.equal(config.reactStrictMode, !(development && suite === panels), label);
+        assert.equal(config.reactStrictMode, !(development && panelSuites.has(suite)), label);
         assert.equal(Object.hasOwn(config, 'output'), !development, label);
         assert.equal(config.output, development ? undefined : 'export', label);
         assert.equal(Object.hasOwn(config, 'distDir'), development && !!instance, label);
@@ -4834,6 +4836,7 @@ def test_partition_separates_massive_browsers_barriers_and_is_host_independent(m
     suites = g.build_suites()
     massive = {
         "web-studio-panels-proof",
+        "web-studio-panels-proof-2",
         "web-version-restore-proof",
         "web-ios-ship-surface-proof",
         "web-async-author-stage",
@@ -4842,7 +4845,7 @@ def test_partition_separates_massive_browsers_barriers_and_is_host_independent(m
     for shard_count in (6, 7):
         parts = g.partition_suites(suites, shard_count)
         massive_counts = [len(massive & {s.id for s in sh}) for sh in parts]
-        assert sum(massive_counts) == 4 and max(massive_counts) == 1, (shard_count, massive_counts)
+        assert sum(massive_counts) == 5 and max(massive_counts) == 1, (shard_count, massive_counts)
         barrier_counts = [len(barriers & {s.id for s in sh}) for sh in parts]
         assert sum(barrier_counts) == len(barriers) and max(barrier_counts) == 1, (shard_count, barrier_counts)
     # Partition must be identical regardless of host RAM (fan-in determinism).
@@ -6524,9 +6527,10 @@ def test_web_source_readers_are_registered_read_only_pool_suites():
 
 @pytest.mark.parametrize("sid", [
     "web-build", "web-demo-gate", "studio-walk-regressions", "web-link-service-flow",
-    "web-studio-panels-proof", "web-version-restore-proof", "web-async-author-stage",
-    "web-ios-ship-surface-proof", "web-lifecycle-panel-proof", "web-author-quota-gate",
-    "web-staging-fixes-check", "web-prod-readonly-contract", "web-walk-unit",
+    "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+    "web-async-author-stage", "web-ios-ship-surface-proof", "web-lifecycle-panel-proof",
+    "web-author-quota-gate", "web-staging-fixes-check", "web-prod-readonly-contract",
+    "web-walk-unit",
 ])
 def test_web_writers_browser_proofs_and_nested_runners_keep_web_tree(sid):
     g = _load_runner()
@@ -6537,7 +6541,17 @@ def test_web_writers_browser_proofs_and_nested_runners_keep_web_tree(sid):
                     "playwright.config.mjs", "e2e/campaign-panel.spec.mjs",
                     "e2e/recovery-controls.spec.mjs", "e2e/workspace-create-no-prompt.spec.mjs",
                     "e2e/viewer-grid-toggle.spec.mjs", "e2e/studio-ux-regressions.spec.mjs",
-                    "e2e/project-page-editor.spec.mjs", "--workers=2"]
+                    "--workers=2"]
+        assert suite.argv == expected
+        assert g._BROWSER_DIRECT_PROOFS[sid] == expected[5:]
+        assert g.isolated_browser_suite(suite)
+        drifted = g.replace(suite, argv=[*expected[:-1], "--workers=3"])
+        assert not g.isolated_browser_suite(drifted)
+        assert g.browser_suite_env(drifted) == {}
+        assert g.serial_suite_reason(drifted) == "browser resource declaration drift"
+    elif sid == "web-studio-panels-proof-2":
+        expected = [g._npx(), "--no-install", "playwright", "test", "--config",
+                    "playwright.config.mjs", "e2e/project-page-editor.spec.mjs", "--workers=2"]
         assert suite.argv == expected
         assert g._BROWSER_DIRECT_PROOFS[sid] == expected[5:]
         assert g.isolated_browser_suite(suite)
