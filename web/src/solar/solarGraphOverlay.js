@@ -11,6 +11,9 @@ const refused = refusal => ({ polylines: [], refusal })
 // Plans are null-prototype records, so a field the projector never wrote (points,
 // refs or marker inherited from a polluted Object.prototype) reads undefined.
 const planOf = fields => Object.assign(Object.create(null), fields)
+const stringMembership = new WeakMap()
+
+export const solarStringMembershipOf = line => stringMembership.get(line)
 
 // Every value the projector uses is read exactly once and copied, so validation
 // and projection can never see different geometry. An array's length is read
@@ -159,10 +162,11 @@ function project(graph, options) {
           return x === centre[0] && y === centre[1]
         })
     }
+    const fields = { color: '#22c55e', refs, phase: 'saved', stringId: id }
     const inspectable = { id, kind: 'string' }
-    if (route.pts.length && !copiedCentres) plans.push(planOf({ points: route.pts, color: '#22c55e', route: inspectable }))
-    else if (refs.length > 1) plans.push(planOf({ refs, color: '#22c55e', route: inspectable }))
-    else if (refs.length === 1) plans.push(planOf({ marker: panels.get(refs[0]), color: '#22c55e' }))
+    if (route.pts.length && !copiedCentres) plans.push(planOf({ ...fields, points: route.pts, route: inspectable }))
+    else if (refs.length > 1) plans.push(planOf({ ...fields, route: inspectable }))
+    else if (refs.length === 1) plans.push(planOf({ ...fields, marker: panels.get(refs[0]) }))
   }
   for (let index = 0; index < lists.inverters.length; index += 1) {
     const inverter = lists.inverters.list[index]
@@ -192,19 +196,29 @@ function project(graph, options) {
 
   if (frameByPanel) {
     const { frame_id: frame, groups } = options.completedPreview
+    const jobId = options.terminalJobId
+    const requireComplete = jobId !== undefined
+    const groupLimit = requireComplete ? 4096 : 256
+    const panelLimit = requireComplete ? 100_000 : 4096
     if (!frameIds.has(frame) ||
-        !Array.isArray(groups) || groups.length < 1 || groups.length > 256) return refused('invalid_graph')
+        !Array.isArray(groups) || groups.length < 1 || groups.length > groupLimit) return refused('invalid_graph')
     const seen = new Set()
     for (const group of groups) {
-      if (!Array.isArray(group) || !group.length || seen.size + group.length > 4096) return refused('invalid_graph')
+      if (!Array.isArray(group) || !group.length || seen.size + group.length > panelLimit) return refused('invalid_graph')
       const refs = []
       for (const ref of group) {
         if (frameByPanel.get(ref) !== frame || seen.has(ref)) return refused('invalid_graph')
         seen.add(ref)
         refs.push(ref)
       }
-      const color = '#60a5fa'
-      plans.push(refs.length === 1 ? planOf({ marker: panels.get(refs[0]), color }) : planOf({ refs, color }))
+      const phase = requireComplete ? 'terminal' : 'preview'
+      const fields = { color: '#60a5fa', refs, phase, frameId: frame, jobId }
+      plans.push(refs.length === 1 ? planOf({ ...fields, marker: panels.get(refs[0]) }) : planOf(fields))
+    }
+    if (requireComplete) {
+      for (const [ref, sourceFrame] of frameByPanel) {
+        if (sourceFrame === frame && !seen.has(ref)) return refused('invalid_graph')
+      }
     }
   }
   const polylines = []
@@ -228,6 +242,12 @@ function project(graph, options) {
     }
     const line = { pts, color: plan.color }
     if (plan.route) line.route = plan.route
+    if (plan.refs?.length) {
+      const identity = plan.phase === 'saved' ? { stringId: plan.stringId } : { frameId: plan.frameId }
+      if (plan.phase === 'terminal') identity.jobId = plan.jobId
+      stringMembership.set(line, Object.freeze({ phase: plan.phase, ...identity,
+        panelRefs: Object.freeze(plan.refs) }))
+    }
     polylines.push(line)
     emittedPoints += count
   }

@@ -973,9 +973,10 @@ def complete_project_solve_job(job_id, worker_id, attempt, completion, *, conn):
             return "not_owner", None
         org, proj, _parent, _job, drawing, _actor = _graph_ids(row)
         exchange = exchanges.read_completed_exchange(org, proj, drawing, job_id, conn=conn)
-        if (type(completion) is not dict or set(completion) != {
-                "schema", "candidate_sha256", "request_sha256", "response_sha256", "frame_id",
-                "phase", "candidate_summary", "execution_provenance"}
+        required = {"schema", "candidate_sha256", "request_sha256", "response_sha256",
+                    "frame_id", "phase", "candidate_summary", "execution_provenance"}
+        if (type(completion) is not dict
+                or set(completion) not in (required, required | {"terminal_frame_membership"})
                 or completion["schema"] != "leaf.solar-solve-proposal.v1"
                 or any(completion[name] != exchange[name] for name in (
                     "candidate_sha256", "request_sha256", "response_sha256", "frame_id", "phase"))

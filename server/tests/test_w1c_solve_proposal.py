@@ -355,7 +355,7 @@ def test_route_forwards_context_and_derives_drawing(case, monkeypatch):
         assert conflict.json()["error"]["reason_code"] == "SIP_R4_IDEMPOTENCY_CONFLICT"
 
 
-def test_exact_wire_and_nonpublishing_candidate(world):
+def test_exact_wire_and_nonpublishing_candidate(world, case):
     a = world
     before = deepcopy((a.s.versions, a.s.writes))
     result = solve.prepare_job(a.row, a.guard)
@@ -363,12 +363,45 @@ def test_exact_wire_and_nonpublishing_candidate(world):
     assert a.store.events == ["prepare", "begin_send", "capture", "complete"]
     assert a.store.exchange["request_bytes"] == cloud.canonical_bytes(a.calls[0][0].wire_payload())
     assert result.keys() == {"schema", "candidate_sha256", "request_sha256", "response_sha256",
-        "frame_id", "phase", "candidate_summary", "execution_provenance"}
+        "frame_id", "phase", "candidate_summary", "execution_provenance", "terminal_frame_membership"}
+    refs = [ref for _, ref in sorted(
+        (cell["Seq"], cell["Id"]) for row in case[2]["data"]["final_grid"]["Rows"]
+        for cell in row["Panels"] if cell["Code"] == 1)]
+    assert result["terminal_frame_membership"] == {
+        "graph_revision": a.context.graph["rev"], "graph_sha256": solve.kernel.digest(a.context.graph),
+        "groups": [refs[:12], refs[12:]]}
     assert sum(row["panel_count"] for row in result["candidate_summary"]) == len(a.context.graph["panels"])
     assert all(len(row["endpoints"]) == 2 for row in result["candidate_summary"])
     assert (a.s.versions, a.s.writes) == before
     proof = solve.project_solve_job_provenance(UUID(a.row["job_id"]), result, conn=None)
     assert proof["candidate"]["scope"]["input_version_id"] == a.row["input_version_id"]
+
+
+@pytest.mark.parametrize("change", ["legacy", "omitted_panel", "reordered", "wrong_panel", "wrong_graph", "wrong_revision"])
+def test_terminal_membership_replay(world, change):
+    from leaf_platform.project_graph_store import ProjectContextError
+
+    result = solve.prepare_job(world.row, world.guard)
+    job_id = UUID(world.row["job_id"])
+    proof = solve.project_solve_job_provenance(job_id, result, conn=None)
+    membership = result["terminal_frame_membership"]
+    if change == "legacy":
+        del result["terminal_frame_membership"]
+        assert solve.project_solve_job_provenance(job_id, result, conn=None) == proof
+        return
+    groups = membership["groups"]
+    if change == "omitted_panel":
+        groups[0].pop()
+    elif change == "reordered":
+        groups[0].reverse()
+    elif change == "wrong_graph":
+        membership["graph_sha256"] = "0" * 64
+    elif change == "wrong_revision":
+        membership["graph_revision"] += 1
+    else:
+        groups[0][1] = groups[1][1]
+    with pytest.raises(ProjectContextError, match="SIP_R4_JOB_BINDING_MISMATCH"):
+        solve.project_solve_job_provenance(job_id, result, conn=None)
 
 
 def test_captured_response_reused_after_crash(world, monkeypatch):
@@ -1409,7 +1442,7 @@ def test_assembly_attribution_completed_parent_custody_is_still_checked(assembly
     manifest = solve._piece_manifest(assembly_world.children)
     assembly_world.parent.update(response_bytes=manifest, response_sha256=solve._sha(manifest),
                         solver_endpoint=cloud.SOLVER_URL, solver_version="1.0.0")
-    candidate, proof, _ = solve._derive_split(assembly_world.job, assembly_world.context, assembly_world.plan,
+    candidate, proof, _, _ = solve._derive_split(assembly_world.job, assembly_world.context, assembly_world.plan,
                                              assembly_world.parent, children=assembly_world.children)
     if corrupt:
         candidate = b'{"private-candidate":"must-not-leak"}'
@@ -1504,9 +1537,12 @@ def test_roof_continuity_split_refuses_before_proposal_return(graph, monkeypatch
         with pytest.raises(GraphValidationError, match="DISCONTIGUOUS_SOLVE_STRING"):
             solve._derive_split(job, context, plan, exchange, children=children)
     else:
-        envelope, proof, summary = solve._derive_split(job, context, plan, exchange, children=children)
+        envelope, proof, summary, membership = solve._derive_split(job, context, plan, exchange, children=children)
         assert json.loads(envelope)["candidate"] == candidate
         assert json.loads(proof)["candidate_sha256"] == solve._sha(envelope)
         assert [row["panel_count"] for row in summary] == [3, 1]
+        accepted = solve.kernel.accept_split_candidate(value, candidate, expected_rev=value["rev"])
+        assert membership == [string["ordered_panel_refs"] for string in accepted["strings"]]
+        assert {ref for refs in membership for ref in refs} == set(value["frames"][0]["panel_refs"])
     assert (value, candidate, children, exchange) == before
     assert store.events == [] and store.exchange is None

@@ -129,6 +129,48 @@ describe('exact project Solar completion', () => {
     expect(read(job({ tool_name: 'solar-solve-proposal', result, output_version_id: W }), { tool: 'solar-solve-proposal' })).toEqual(unreadable)
     expect(read(job({ tool_name: 'solar-solve-proposal', org_id: X, result, output_version_id: null }), { tool: 'solar-solve-proposal' })).toEqual(unreadable)
   })
+  const terminalProposal = (membership, phase = 'initial', binding = {}) => read(job({
+    tool_name: 'solar-solve-proposal', output_version_id: null,
+    result: { schema: 'leaf.solar-solve-proposal.v1', candidate_sha256: 'a'.repeat(64),
+      request_sha256: 'b'.repeat(64), response_sha256: 'c'.repeat(64),
+      execution_provenance: { schema: 'leaf.solar-solve-proposal.v1' }, frame_id: 'frame-1', phase,
+      candidate_summary: [{ panel_count: 3, endpoints: ['panel-1', 'panel-3'] },
+        { panel_count: 2, endpoints: ['panel-4', 'panel-5'] }],
+      terminal_frame_membership: { graph_revision: 3, graph_sha256: 'd'.repeat(64), groups: membership, ...binding } },
+  }), { tool: 'solar-solve-proposal' })
+
+  it.each([
+    ['initial', [['panel-3', 'panel-1', 'panel-2'], ['panel-4', 'panel-5']]],
+    ['background', [['slot-1', 'slot-3', 'slot-2'], ['slot-4', 'slot-5']]],
+  ])('preserves exact %s terminal membership in the nonpublishing result', (phase, membership) => {
+    const result = terminalProposal(membership, phase)
+    expect(result).toMatchObject({ state: 'proposal', outputVersionId: null, phase,
+      terminalMembership: { graphRevision: 3, graphSha256: 'd'.repeat(64), groups: membership } })
+    const { groups } = result.terminalMembership
+    expect(Object.isFrozen(groups)).toBe(true)
+    expect(Object.isFrozen(groups[0])).toBe(true)
+    expect(groups[0]).not.toBe(membership[0])
+  })
+
+  it.each([{ graph_revision: -1 }, { graph_revision: '3' }, { graph_sha256: '' }, { extra: true }])(
+    'rejects a malformed source graph binding %j', (binding) => {
+      expect(terminalProposal([['panel-1', 'panel-2', 'panel-3'], ['panel-4', 'panel-5']],
+        'initial', binding)).toEqual(unreadable)
+    })
+
+  it('refuses missing, repeated, or unreadable terminal panel entries', () => {
+    let accessorRead = false
+    const accessor = ['panel-1', 'panel-2', 'panel-3']
+    Object.defineProperty(accessor, '1', { get() { accessorRead = true; return 'panel-2' } })
+    for (const membership of [null, [['panel-1', 'panel-2', 'panel-3']],
+      [['panel-1', 'panel-2'], ['panel-4', 'panel-5']],
+      [['panel-1', 'panel-2', 'panel-3'], ['panel-4', 'panel-1']],
+      [['panel-1', 2, 'panel-3'], ['panel-4', 'panel-5']],
+      [accessor, ['panel-4', 'panel-5']]]) {
+      expect(terminalProposal(membership)).toEqual(unreadable)
+    }
+    expect(accessorRead).toBe(false)
+  })
   it('W1C5 preserves commit refusal codes and keeps uncertain solve results locked', () => {
     for (const code of ['SOLVE_PROPOSAL_STALE', 'SOLVE_PROPOSAL_NOT_FOUND', 'SOLVE_PROPOSAL_NOT_SUCCEEDED',
       'SOLVE_PROPOSAL_MANIFEST_MISMATCH', 'SOLVE_PROPOSAL_EVIDENCE_INVALID']) {
