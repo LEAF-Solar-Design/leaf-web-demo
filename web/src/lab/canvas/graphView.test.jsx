@@ -13,7 +13,7 @@ import { addBlock, emptyGraph } from './graphDoc.js'
 import { registry } from './registry.js'
 import { setLayoutEngineLoader } from './dependencyLayout.js'
 import { createLabArtifactsClient, labArtifactsClient } from '../history/labArtifactsClient.js'
-import { labValueStore } from '../runs/valueStore.js'
+import { createValueStore, labValueStore } from '../runs/valueStore.js'
 import { canonicalJSON } from '../contract.js'
 import { colorLiteralsIn, replacedWordsIn } from '../standardsChecks.js'
 import { sentence } from '../honesty.js'
@@ -148,6 +148,12 @@ describe('project corpus evaluation flow', () => {
     [1, project, 422],
     [0, '', 200],
   ])('waits for saved scope hydration before Runs discovery (%i corpus blocks, project %s, status %i)', async (count, savedProject, status) => {
+    // A confirmed submission creates a real stream and retains its run. Give
+    // this mounted view its own store so later capacity tests start clean.
+    const store = createValueStore()
+    for (const key of Object.keys(store)) {
+      if (typeof store[key] === 'function') vi.spyOn(labValueStore, key).mockImplementation(store[key])
+    }
     const response = options()
     let graph = emptyGraph()
     for (let i = 0; i < count; i += 1) graph = addBlock(graph, response.manifest)
