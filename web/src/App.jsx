@@ -4737,16 +4737,6 @@ export default function App() {
   const projectSolarOpenerRef = useRef(null)
   const [projectSolarFocusRequest, setProjectSolarFocusRequest] = useState(0)
   const [solarHeadRecovery, setSolarHeadRecovery] = useState(null)
-  useEffect(() => {
-    if (!solarHeadRecovery) return undefined
-    const check = () => {
-      const state = workspaceController.getSnapshot(), binding = solarHeadRecovery.binding
-      if (state.orgId !== binding.organization_id || state.openProjectId !== binding.project_id ||
-          state.canonicalVersionId !== binding.input_version_id) setSolarHeadRecovery(null)
-    }
-    check()
-    return workspaceController.subscribe(check)
-  }, [solarHeadRecovery, workspaceController.subscribe, workspaceController.getSnapshot])
   const projectSolarRows = (() => {
     const receipt = catalogState.projectCatalog
     try {
@@ -4760,20 +4750,6 @@ export default function App() {
         .filter((row, index, rows) => rows.findIndex(item => item.name === row.name) === index)
     } catch { return [] }
   })()
-  useEffect(() => {
-    if (!solarHeadRecovery) return
-    if (!projectSolar.ready) return
-    if (solarHeadRecovery.authorityKey !== projectSolar.scope.authorityKey) {
-      setSolarHeadRecovery(null)
-      return
-    }
-    const state = workspaceController.getSnapshot(), binding = solarHeadRecovery.binding
-    if (state.orgId !== binding.organization_id || state.openProjectId !== binding.project_id ||
-        state.canonicalVersionId !== binding.input_version_id) return
-    const row = projectSolarRows.find(item => item.name === 'solar-solve-proposal')
-    if (row && sameSolarDrawingBinding(projectSolar.scope.binding, binding) &&
-        projectSolarRuntime.onOpenTool(row)) setSolarHeadRecovery(null)
-  })
   function onOpenProjectSolarTool(row) {
     if (!projectSolarHostEnabled || !projectModeRef.current
       || !projectSolarRows.includes(row) || !PROJECT_SOLAR_SUPPORTED_TOOLS.has(row.name)
@@ -4808,6 +4784,30 @@ export default function App() {
   }, [projectSolarHostEnabled, projectSolarRuntime.openTool, projectSolarFocusRequest])
   useEscapeOwner('project-solar-form', projectSolarHostEnabled && !!projectSolarRuntime.openTool,
     onCloseProjectSolarTool, { layer: 'edit', scope: projectSolarWorkspaceRef, scoped: true })
+  useEffect(() => {
+    if (!solarHeadRecovery) return undefined
+    const check = () => {
+      const state = workspaceController.getSnapshot(), binding = solarHeadRecovery.binding
+      if (state.orgId !== binding.organization_id || state.openProjectId !== binding.project_id ||
+          state.canonicalVersionId !== binding.input_version_id) setSolarHeadRecovery(null)
+    }
+    check()
+    return workspaceController.subscribe(check)
+  }, [solarHeadRecovery, workspaceController.subscribe, workspaceController.getSnapshot])
+  useEffect(() => {
+    if (!solarHeadRecovery) return
+    if (!projectSolar.ready) return
+    if (solarHeadRecovery.authorityKey !== projectSolar.scope.authorityKey) {
+      setSolarHeadRecovery(null)
+      return
+    }
+    const state = workspaceController.getSnapshot(), binding = solarHeadRecovery.binding
+    if (state.orgId !== binding.organization_id || state.openProjectId !== binding.project_id ||
+        state.canonicalVersionId !== binding.input_version_id) return
+    const row = projectSolarRows.find(item => item.name === 'solar-solve-proposal')
+    if (row && sameSolarDrawingBinding(projectSolar.scope.binding, binding) &&
+        projectSolarRuntime.onOpenTool(row)) setSolarHeadRecovery(null)
+  })
   useEffect(() => {
     if (!(ENV_SOLAR_FLOW_RAIL && ENV_CAD_EDIT && ENV_SOLAR_SETTINGS_FORM && drafting && surfaceSlots.toolbar.profile === 'solar')) {
       setSolarFlow(DEFAULT_SOLAR_FLOW)
