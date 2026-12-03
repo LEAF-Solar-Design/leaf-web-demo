@@ -139,7 +139,9 @@ def test_sizing_commits_the_plugin_recommendation_through_its_guard(solved):
     assert record["request"] == sizing["request"] and record["response"] == sizing["response"]
     settings = graph["settings"]
     assert settings["panels_in_sequence"] == 14 and settings["global_string_sizing_confirmed"] is True
-    per_module = 52.58 * (1.0 + -0.13145 / 100.0 * (-2.700000047683716 - 25.0))
+    # The service Bvoc is V/degC; the guard converts it to %/degC first (BvocPercentPerC).
+    bvoc_pct = -0.13145 / 52.58 * 100.0
+    per_module = 52.58 * (1.0 + bvoc_pct / 100.0 * (-2.700000047683716 - 25.0))
     assert settings["voc_cold"] == {
         "passes": True, "override_accepted": False, "suggested_string_length": 0,
         "per_module": per_module, "string_voltage": per_module * 14, "max_dc_voltage": 1500.0}
