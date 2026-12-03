@@ -92,7 +92,7 @@ it.each([false, true])('shows storage-unavailable Commit feedback and prevents b
   const commit = screen.getByRole('button', { name: 'Commit proposal' })
   fireEvent.click(commit)
   await waitFor(() => expect(screen.getByRole('status').textContent).toBe(
-    'Solar storage was briefly unavailable. The server may still finish this step, so check the job before trying again. (SIP_R1_STORE_UNAVAILABLE)'))
+    'Solar storage was briefly unavailable. The server may still finish this step, so check the job before trying again.Technical detailsSIP_R1_STORE_UNAVAILABLE'))
   expect(screen.queryByText('private server prose')).toBeNull()
   expect(commit.disabled).toBe(true)
   expect(screen.queryByRole('button', { name: /retry|solve again/i })).toBeNull()
