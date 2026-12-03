@@ -158,6 +158,7 @@ export class PgTenantRepoLeaseCoordinator {
   private readonly ownsPool: boolean;
   private readonly ttlMs: number;
   private readonly table: string;
+  private readonly fenceContext = new AsyncLocalStorage<{ lease: RepoLease; active: boolean }>();
 
   constructor(opts: PgTenantRepoLeaseCoordinatorOptions) {
     if (!opts.pool && !opts.poolConfig) {
@@ -246,6 +247,16 @@ export class PgTenantRepoLeaseCoordinator {
   async runFenced<T>(lease: RepoLease, action: () => Promise<T>): Promise<T> {
     if (lease.lost) throw new TenantRepoLeaseLostError(lease.tenantId);
     try {
+      // re-entrant for the same lease in one async context; never takes the tenant lock twice
+      const currentFence = this.fenceContext.getStore();
+      if (currentFence?.active && (currentFence.lease === lease || (
+        currentFence.lease.tenantId === lease.tenantId
+        && currentFence.lease.ownerToken === lease.ownerToken
+        && currentFence.lease.generation === lease.generation
+      ))) {
+        if (currentFence.lease.lost) throw new TenantRepoLeaseLostError(lease.tenantId);
+        return await action();
+      }
       return await this.transaction(lease.tenantId, async (client, assertConnected) => {
         const current = await client.query(
           `SELECT 1 FROM ${this.table}
@@ -259,7 +270,13 @@ export class PgTenantRepoLeaseCoordinator {
           throw new TenantRepoLeaseLostError(lease.tenantId);
         }
         assertConnected();
-        const result = await action();
+        const fence = { lease, active: true };
+        let result: T;
+        try {
+          result = await this.fenceContext.run(fence, action);
+        } finally {
+          fence.active = false;
+        }
         assertConnected();
         if (lease.lost) throw new TenantRepoLeaseLostError(lease.tenantId);
         await client.query(
