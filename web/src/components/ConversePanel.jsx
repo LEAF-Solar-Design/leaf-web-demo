@@ -976,6 +976,14 @@ export default function ConversePanel({
     try { reader.readAsDataURL(image.file) } catch { fail() }
   })))
 
+  const buildTurnContext = () => projectContext ? {
+    projectContext: {
+      project_id: projectContext.project_id,
+      input_version_id: projectContext.input_version_id,
+    },
+  } : {}
+  const sendAuthoringTurn = text => postMessage(sessionId, { text, ...buildTurnContext() })
+
   // allowSecretOnce is the "Send anyway" click's authorisation, carried as a
   // PARAMETER into the one postMessage it authorises. Nothing here remembers
   // it: a click that lands while the box is busy returns early below and
@@ -985,10 +993,7 @@ export default function ConversePanel({
     const text = String(nextText).trim()
     if ((!text && !(includeAttachments && attachments.length)) || busy) return false
     // Capture before reading image files or waiting for either transport try.
-    const requestedProjectContext = projectContext ? {
-      project_id: projectContext.project_id,
-      input_version_id: projectContext.input_version_id,
-    } : null
+    const turnContext = buildTurnContext()
     const authoredViewLifetime = approvalScopeRef.current
     let delivered = false
     setSending(true); setSendErr(null)
@@ -1030,14 +1035,14 @@ export default function ConversePanel({
         accept(await postMessage(sessionId, {
           ...(text ? { text } : {}),
           ...(images.length ? { images } : {}),
-          ...(requestedProjectContext ? { projectContext: requestedProjectContext } : {}),
+          ...turnContext,
           allowSecretOnce,
         }), images)
         track('conversation.message_sent', { input_kind: text ? 'typed' : 'image_only', text_len: text.length })
       } catch (e) {
         if (!shouldRetryWithQueue(classifyAgentError(e), { text, images })) throw e
         accept(await postMessage(sessionId, { text, queue: true, allowSecretOnce,
-          ...(requestedProjectContext ? { projectContext: requestedProjectContext } : {}),
+          ...turnContext,
         }), images)
         // P2: the direct post failed (turn busy) and the queued retry landed —
         // the panel recovered the send rather than surfacing an error.
@@ -1259,7 +1264,7 @@ export default function ConversePanel({
       const bound = (tiedToBuild ?? model.plans.get(item.planId ?? resume?.approvedPlanId))?.proposal
       return <AuthoringCard key={`authoring-${sessionId}-${item.id}`} sessionId={sessionId} changeSetId={item.id}
         proposal={bound?.change_set_id && bound.change_set_id !== item.id ? undefined : bound}
-        disabled={busy} active={assistantTab === 'conversation'} onRetry={rememberInlineTurn} />
+        disabled={busy} active={assistantTab === 'conversation'} sendTurn={sendAuthoringTurn} onRetry={rememberInlineTurn} />
     }
     if (item.kind === 'text') {
       // Assistant prose renders through the element-only markdown path
