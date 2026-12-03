@@ -267,17 +267,18 @@ def test_sip_r1_pg_constraints_and_fence_guard(scope):
 def test_sip_r1_pg_migration_idempotent(scope):
     prior = acquire(scope)
     sql = (Path(db.__file__).parent / "migrations/0073_project_drawing_checkouts.sql").read_text(encoding="utf-8")
-    with db.transaction() as conn:
-        for _ in range(2):
-            for statement in db._split_sql_statements(sql):
-                conn.execute(statement)
-        with conn.cursor() as cur:
-            cur.execute("SELECT count(*) AS n FROM pg_class WHERE oid='project_drawing_checkouts'::regclass")
-            assert cur.fetchone()["n"] == 1
-            cur.execute("SELECT tgenabled FROM pg_trigger WHERE tgname='project_drawing_checkouts_guard' "
-                        "AND tgrelid='project_drawing_checkouts'::regclass")
-            rows = cur.fetchall()
-            assert len(rows) == 1 and rows[0]["tgenabled"] in {"O", "A"}
+    with db.connection() as conn:
+        with conn.transaction(force_rollback=True):
+            for _ in range(2):
+                for statement in db._split_sql_statements(sql):
+                    conn.execute(statement)
+            with conn.cursor() as cur:
+                cur.execute("SELECT count(*) AS n FROM pg_class WHERE oid='project_drawing_checkouts'::regclass")
+                assert cur.fetchone()["n"] == 1
+                cur.execute("SELECT tgenabled FROM pg_trigger WHERE tgname='project_drawing_checkouts_guard' "
+                            "AND tgrelid='project_drawing_checkouts'::regclass")
+                rows = cur.fetchall()
+                assert len(rows) == 1 and rows[0]["tgenabled"] in {"O", "A"}
     assert state(scope).checkout == prior
 
 
