@@ -359,6 +359,22 @@ it('forwards the sample request through the mounted App, surface and browser gro
   expect(source('site/BrowserAssetGround.jsx')).toMatch(/<WorkspaceEnvironment\b[\s\S]*?sampleEntry=\{sampleEntry\}/)
 })
 
+it('forwards projectRequest to the environment, which opens the Project sidebar once per new key', () => {
+  const { rerender } = render(<BrowserAssetGround {...props} projectRequest="version-0" />)
+  const toggle = screen.getByRole('button', { name: 'Project' })
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  rerender(<BrowserAssetGround {...props} projectRequest="version-1" />)
+  expect(toggle.getAttribute('aria-expanded')).toBe('true')
+  expect(screen.getByTestId('project-board-ground').hidden).toBe(false)
+  fireEvent.click(screen.getByRole('button', { name: 'Close Project' }))
+  rerender(<BrowserAssetGround {...props} projectRequest="version-1" />)
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  // The adoption's own project scope change keeps the sidebar the new key opened.
+  rerender(<BrowserAssetGround {...props} projectRequest="version-2" />)
+  rerender(<BrowserAssetGround {...props} projectId="project-two" projectRequest="version-2" />)
+  expect(toggle.getAttribute('aria-expanded')).toBe('true')
+})
+
 it('wires the signed-out chooser sign-in click to live auth login', () => {
   auth.signedIn = false
   const { container } = render(<BrowserAssetGround {...props} signedIn={false} />)

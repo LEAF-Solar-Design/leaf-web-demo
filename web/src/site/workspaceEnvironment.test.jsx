@@ -370,39 +370,42 @@ it('does not reopen the Project sidebar when the same adoption key re-renders, a
   expect(projectSidebarOpen(container)).toBe(false)
 })
 
-it('App signals the Project sidebar with the adopted version id only after the material intake seats it', () => {
-  const source = readFileSync(`${process.cwd()}/src/App.jsx`, 'utf8').replace(/\r\n/g, '\n')
-  const tree = parse(source, { sourceType: 'module', plugins: ['jsx'] })
-  let adopted
-  let opener
-  const walk = node => {
-    if (!node || typeof node.type !== 'string') return
-    if (node.type === 'JSXOpeningElement' && node.name.name === 'LiveProjectMaterialIntake') {
-      adopted = node.attributes.find(attr => attr.type === 'JSXAttribute' && attr.name.name === 'onAdopted')?.value?.expression
-    }
-    if (node.type === 'CallExpression' && node.callee.name === 'useLayoutEffect'
-      && node.arguments[1]?.type === 'ArrayExpression' && node.arguments[1].elements.length === 1
-      && node.arguments[1].elements[0].name === 'projectAdoption') opener = node.arguments[0]
-    for (const value of Object.values(node)) {
-      if (Array.isArray(value)) value.forEach(walk)
-      else if (value && typeof value.type === 'string') walk(value)
-    }
-  }
-  walk(tree)
-  expect(adopted).toBeTruthy()
-  expect(opener).toBeTruthy()
-  const setProjectAdoption = vi.fn()
-  Function('setProjectAdoption', `return (${source.slice(adopted.start, adopted.end)})`)(setProjectAdoption)({ version_id: 'version-7', project_id: 'p' })
-  expect(setProjectAdoption).toHaveBeenCalledExactlyOnceWith('version-7')
-  const setBrowserPanel = vi.fn()
-  const effect = projectAdoption => Function('projectAdoption', 'setBrowserPanel', `return (${source.slice(opener.start, opener.end)})`)(projectAdoption, setBrowserPanel)()
-  effect(null)
-  expect(setBrowserPanel).not.toHaveBeenCalled()
-  effect('version-7')
-  expect(setBrowserPanel).toHaveBeenCalledExactlyOnceWith('project')
-  // The seat result gates the signal; the existing onAttached binding is unchanged.
-  expect(source).toContain('onAttached={(row, capture) => seatAttachedProjectDrawing(workspaceController, row, capture)}')
-  expect(source).toMatch(/Promise\.resolve\(seated\)\.then\(ok => \{ if \(ok === true\) onAdopted\(row\) \}/)
+it('keeps a key-driven Project sidebar open through the one scope change that follows it', () => {
+  const { container, rerender } = render(<AdoptionHost />)
+  rerender(<AdoptionHost adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  rerender(<AdoptionHost scope="account/adopted" adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  expect(screen.getByLabelText('Project draft').value).toBe('Initial')
+  // Same when the key and a scope change land together, then the adoption's own scope change follows.
+  rerender(<AdoptionHost scope="account/next" adoption="version-2" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  rerender(<AdoptionHost scope="account/next-adopted" adoption="version-2" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+})
+
+it('closes a key-driven Project sidebar on a second scope change, a profile change, or a switch after Close', () => {
+  const { container, rerender } = render(<AdoptionHost />)
+  rerender(<AdoptionHost adoption="version-1" />)
+  rerender(<AdoptionHost scope="account/adopted" adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  rerender(<AdoptionHost scope="account/user-switch" adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+  fireEvent.click(screen.getByRole('button', { name: 'Project' }))
+  rerender(<AdoptionHost scope="account/another-switch" adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+
+  rerender(<AdoptionHost scope="account/another-switch" adoption="version-2" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  rerender(<AdoptionHost scope="account/another-switch" profile="cad" adoption="version-2" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+
+  rerender(<AdoptionHost scope="account/another-switch" profile="cad" adoption="version-3" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Close Project' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Project' }))
+  rerender(<AdoptionHost scope="account/after-close" profile="cad" adoption="version-3" />)
+  expect(projectSidebarOpen(container)).toBe(false)
 })
 
 it('keeps the layout owner mounted through Apply and readback even when Close or Escape is requested', async () => {

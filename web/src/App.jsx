@@ -4578,13 +4578,10 @@ export default function App() {
   }, [projectMode, mock, surfaceSlots.toolbar.profile, catalogRunContext?.drawingId, catalogRunContext?.drawingVersion, catalogRunContext?.projectId])
   const boardVisible = !!studioGround && (startOpen || surfaceSlots.ground === 'board')
   const [browserPanel, setBrowserPanel] = useState('none')
-  // One key per seated adoption (the adopted version id). App's layout effect runs after the
-  // environment's own [profile, scopeKey] reset in the same commit, so the Project sidebar,
-  // which holds the version picker, opens once per adoption and is not closed again.
+  // One key per seated adoption (the adopted version id), set only after rehydrate and version
+  // selection resolve. WorkspaceEnvironment consumes it as projectRequest and opens the Project
+  // sidebar, which holds the version picker; it is the only opener for an adoption.
   const [projectAdoption, setProjectAdoption] = useState(null)
-  useLayoutEffect(() => {
-    if (projectAdoption) setBrowserPanel('project')
-  }, [projectAdoption])
   const [browserHeaderActionsOpen, setBrowserHeaderActionsOpen] = useState(false)
   const transcriptDestination = resolveConversationDestination({
     hasDockHost: Boolean(commandTranscriptHost), agentMode, sessionId: agentSessionId,
@@ -5968,6 +5965,7 @@ export default function App() {
             onDescribe={() => { setTimeout(() => barInputRef.current?.focus(), 0) }}
             onEnterWorkspace={returnToDrawing}
             sampleEntry={sampleEntry}
+            projectRequest={projectAdoption}
             surface={activeSurface}
             boardVisible={boardVisible}
             leavingGround={leavingGround}
