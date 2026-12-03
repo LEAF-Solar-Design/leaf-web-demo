@@ -6,6 +6,7 @@ import {
   PROJECT_SETTINGS_REASONS, deriveProjectSettingsState, buildProjectSettingsRequest,
 } from './solarSettingsModel.js';
 import { createSolarDrawingBinding, sameSolarDrawingBinding, solarDrawingBindingKey } from './solarDrawingBinding.js';
+import { PROJECT_SOLAR_WORKSPACE_LABELS, PROJECT_SOLAR_WORKSPACE_REASONS } from './ProjectSolarReadPanel.jsx';
 
 const projectReasonCode = new RegExp('^[A-Za-z][A-Za-z0-9_]{0,127}$');
 const projectJobId = new RegExp('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$');
@@ -360,12 +361,12 @@ function ProjectSettingsForContext(props) {
   return (
     <section aria-label="Solar settings" data-testid="solar-settings-form" data-mode={state?.mode ?? 'loading'}
       data-submit-seq={String(submitTrace.seq)} data-submit-exit={submitTrace.exit ?? undefined}>
-      {state === null && <p role="status" data-testid="solar-settings-status">Reading the drawing.</p>}
+      {state === null && <p role="status" data-testid="solar-settings-status">{PROJECT_SOLAR_WORKSPACE_REASONS.loading_drawing}</p>}
       {state?.mode === 'edit' && <p>Graph revision {state.rev}</p>}
       {state?.mode === 'initialize' && <p>{PROJECT_SETTINGS_REASONS.graphless}</p>}
       {reason && <p role="status" data-testid="solar-settings-reason">{PROJECT_SETTINGS_REASONS[reason] ?? SOLAR_SETTINGS_REASONS[reason]}</p>}
       {runMessage && typeof runMessage === 'object' && typeof runMessage.text === 'string' && runMessage.text.length > 0 && (
-        <p className="solar-settings-run" role="status" data-testid="solar-settings-run">{runMessage.text}{runMessage.code ? ` (${runMessage.code})` : ''}</p>
+        <div className="solar-settings-run" role="status" data-testid="solar-settings-run">{runMessage.text}{runMessage.code && <details><summary>{PROJECT_SOLAR_WORKSPACE_LABELS.technical_details}</summary><code>{runMessage.code}</code></details>}</div>
       )}
       {editable && (
         <form className="params" onSubmit={submit} noValidate>
@@ -468,7 +469,7 @@ function ProjectSettingsForContext(props) {
               <p>Set when the project started; fixed for this drawing.</p>
             </section>
           )}
-          <button type="submit" data-seat-start="" disabled={Boolean(reason)}>{state.mode === 'edit' ? 'Apply settings' : 'Start Solar design'}</button>
+          <div className="solar-settings-footer"><button type="submit" data-seat-start="" disabled={Boolean(reason)}>{state.mode === 'edit' ? 'Apply settings' : 'Start Solar design'}</button></div>
         </form>
       )}
       {editable && <button type="button" disabled={submitting} onClick={() => {
@@ -570,11 +571,11 @@ function SettingsForContext({ context, readIntake, readVersions, checkoutHeld, b
 
   return (
     <section aria-label="Solar settings" data-testid="solar-settings-form" data-mode={state?.mode ?? 'loading'}>
-      {state === null && <p role="status" data-testid="solar-settings-status">Reading the drawing.</p>}
+      {state === null && <p role="status" data-testid="solar-settings-status">{PROJECT_SOLAR_WORKSPACE_REASONS.loading_drawing}</p>}
       {state?.mode === 'edit' && <p>Graph revision {state.rev}</p>}
       {reason && <p role="status" data-testid="solar-settings-reason">{SOLAR_SETTINGS_REASONS[reason]}</p>}
       {runMessage && typeof runMessage === 'object' && typeof runMessage.text === 'string' && runMessage.text.length > 0 && (
-        <p className="solar-settings-run" role="status" data-testid="solar-settings-run">{runMessage.text}{runMessage.code ? ` (${runMessage.code})` : ''}</p>
+        <div className="solar-settings-run" role="status" data-testid="solar-settings-run">{runMessage.text}{runMessage.code && <details><summary>{PROJECT_SOLAR_WORKSPACE_LABELS.technical_details}</summary><code>{runMessage.code}</code></details>}</div>
       )}
       {editable && (
         <form className="params" onSubmit={submit} noValidate>
@@ -677,7 +678,7 @@ function SettingsForContext({ context, readIntake, readVersions, checkoutHeld, b
               <p>Set when the project started; fixed for this drawing.</p>
             </section>
           )}
-          <button type="submit" data-seat-start="" disabled={Boolean(reason)}>{state.mode === 'edit' ? 'Apply settings' : 'Start Solar design'}</button>
+          <div className="solar-settings-footer"><button type="submit" data-seat-start="" disabled={Boolean(reason)}>{state.mode === 'edit' ? 'Apply settings' : 'Start Solar design'}</button></div>
         </form>
       )}
       <button type="button" onClick={() => onClose()}>Close</button>

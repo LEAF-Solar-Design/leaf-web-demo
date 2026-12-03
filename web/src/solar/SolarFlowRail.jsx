@@ -18,7 +18,7 @@ const STATUS_TEXT = Object.freeze({
 
 function runAnnouncement(item, run) {
   if (run.ok === true) return `${item.label} finished`
-  return typeof run.code === 'string' && run.code.length > 0 ? `${item.label} failed: ${run.code}` : `${item.label} failed`
+  return `${item.label} failed`
 }
 
 // The W1 Solar steps as one ordered rail. Every blocked step says why, with the
@@ -115,8 +115,12 @@ function ProjectSolarFlowRail({ solarBinding, authorityKey, projectClient, proje
                 </button>
                 {item.skip && <p className="solar-flow-note">An earlier step is not complete yet.</p>}
                 {reason && <p id={`${id}-reason`} className="solar-flow-reason">
-                  {item.invalidated && <span>Needs rerun: </span>}{reason}{item.codes.length ? ` (${item.codes.join(', ')})` : ''}
+                  {item.invalidated && <span>Needs rerun: </span>}{reason}
+                  {item.reasonKey === 'stage_refused' && item.codes.length > 0 && ` (${item.codes.join(', ')})`}
                 </p>}
+                {item.codes.length > 0 && <details className="solar-flow-reason">
+                  <summary>Technical details</summary><code>{item.codes.join(', ')}</code>
+                </details>}
               </li>
             })}
           </ol>

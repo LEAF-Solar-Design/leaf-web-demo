@@ -6,6 +6,8 @@ import { humanizeError } from '../errorHumanize.js'
 
 const message = error => humanizeError(error?.message || 'Reference files could not be loaded. Try again.')
 const merge = (rows, added) => [...new Map([...rows, ...added].map(row => [row.material_id, row])).values()]
+const referenceSize = bytes => bytes < 1024 ? `${bytes} B`
+  : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 
 export default function ReferenceMaterialIntake({ projectId, orgId, onRunArlo }) {
   const scope = useSyncExternalStore(subscribeActiveScope, readActiveScope, () => null)
@@ -108,7 +110,7 @@ function ReferenceSession({ projectId, orgId, scope, onRunArlo }) {
     setBusy(true)
     setQueue(items)
     setError('')
-    const update = (index, state, detail = '') => setQueue(previous => previous.map((item, i) => i === index ? { ...item, state, detail } : item))
+    const update = (index, state, detail = '', materialId = null) => setQueue(previous => previous.map((item, i) => i === index ? { ...item, state, detail, materialId } : item))
     try {
       for (let index = 0; index < items.length && current(); index++) {
         const item = items[index]
@@ -118,13 +120,18 @@ function ReferenceSession({ projectId, orgId, scope, onRunArlo }) {
           const result = await uploadProjectReference(projectId, item.file, options())
           if (!current()) break
           setRows(previous => merge(previous, [result.material]))
-          update(index, 'uploaded')
+          update(index, 'uploaded', '', result.material.material_id)
         } catch (cause) {
           if (!current()) break
           update(index, 'failed', message(cause))
         }
       }
-    } finally { running.current = false; if (current()) setBusy(false) }
+    } finally {
+      running.current = false
+      if (current()) {
+        setBusy(false)
+      }
+    }
   }
   const choose = event => {
     const files = Array.from(event.target.files || [])
@@ -380,6 +387,7 @@ function ReferenceSession({ projectId, orgId, scope, onRunArlo }) {
   }
   const failed = queue.filter(item => item.state === 'failed').length
   const uploaded = queue.filter(item => item.state === 'uploaded').length
+  const visibleQueue = queue.filter(item => !rows.some(row => row.material_id === item.materialId))
   return <section aria-label="Reference files">
     <h3>Reference files</h3>
     <p>Original MOV and gzip JSONL corpora up to 64 MiB; UTF-8 TXT and JSON up to 8 MiB each. Originals stay with this shared project.</p>
@@ -389,13 +397,15 @@ function ReferenceSession({ projectId, orgId, scope, onRunArlo }) {
     <p role="status">{busy ? `Uploading reference files: ${uploaded} of ${queue.length} uploaded.` : loading ? 'Loading reference files…' : `${rows.length} reference files in this project.${queue.length ? ` ${uploaded} uploaded; ${failed} need a retry.` : ''}`}</p>
     {error && <p role="alert">{error} <button type="button" disabled={busy || loading} onClick={() => void load()}>Reload reference files</button></p>}
     {failed > 0 && !busy && <button type="button" onClick={() => void run(queue)}>Retry failed reference files</button>}
-    {queue.length > 0 && <ul aria-label="Reference upload progress">{queue.map((item, index) => <li key={index}>
+    {visibleQueue.length > 0 && <ul aria-label="Reference upload progress">{visibleQueue.map((item, index) => <li key={index}>
       {item.file.name}: {item.state === 'failed' ? item.detail : item.state === 'uploaded' ? 'Uploaded' : item.state === 'uploading' ? 'Uploading…' : 'Waiting'}
     </li>)}</ul>}
     {rows.length > 0 && <ul aria-label="Saved reference files">{rows.map(row => <li key={row.material_id}>
-      <span>{row.name}</span>{' '}<span>{row.byte_size} bytes · {row.media_type}</span>{' '}
+      <span>{row.name}</span>{' '}<span>{referenceSize(row.byte_size)}</span>{' '}
       <span>Uploaded · Preview unavailable · Model not consumed</span>{' '}
-      <small>ID: {row.material_id} · SHA-256: {row.sha256}</small>{' '}
+      <details><summary>Details</summary>
+        <small>ID: {row.material_id} · SHA-256: {row.sha256} · {row.media_type}</small>
+      </details>{' '}
       <time dateTime={row.created_at}>{new Date(row.created_at).toLocaleString()}</time>{' '}
       <button type="button" disabled={downloading !== null} onClick={() => void download(row)}>
         {downloading === row.material_id ? 'Downloading…' : `Download original ${row.name}`}
