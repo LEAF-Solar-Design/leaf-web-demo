@@ -116,7 +116,7 @@ export class HttpGateClient implements GateClient {
           tenant_id: ctx.tenantId,
           session_id: ctx.sessionId,
           turn_id: ctx.turnId,
-          plan_turn: ctx.plan_turn === true,
+          ...(ctx.plan_turn === true ? { plan_turn: true } : {}),
           ...(ctx.authoritySessionId
             ? { authority_session_id: ctx.authoritySessionId }
             : {}),

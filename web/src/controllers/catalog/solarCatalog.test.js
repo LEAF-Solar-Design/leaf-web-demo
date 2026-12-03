@@ -328,7 +328,7 @@ describe('standalone solar refusal handoff', () => {
     expect(decision.tool).toBe('solar-size-strings')
     expect(adapters.startAgentTurn).toHaveBeenCalledExactlyOnceWith(prompt, {
       lane: 'run', tool: decision.tool, confidence: 0.9, rationale: `solar-size-strings is not ready here: ${reason}`,
-    }, { allowSecretOnce: true })
+    }, { allowSecretOnce: true, plan_mode: false })
     expect(controller.getState()).toMatchObject({ routeError: null, agentMode: 'primary', prompt: '' })
     expect(adapters.commitDecision).not.toHaveBeenCalled()
   })
@@ -616,7 +616,7 @@ describe('non-executable project prompt routing', () => {
         expect(await run.controller.actions.dispatch(prompt)).toEqual(run.decision)
         expect(run.adapters.startAgentTurn).toHaveBeenCalledExactlyOnceWith(prompt, {
           lane: 'run', tool: tool || null, confidence: 1, rationale: null,
-        }, { allowSecretOnce: false })
+        }, { allowSecretOnce: false, plan_mode: false })
         expect(run.adapters.commitDecision).not.toHaveBeenCalled()
         expect(run.controller.getState()).toMatchObject({ route: null, routeError: null,
           agentMode: 'primary', agentBanner: null, routing: false, secretRefusal: null })
