@@ -6,9 +6,12 @@ import {
   authorPrompt,
   completeRequiredBrokerTest,
   resolveAuthorModel,
+  resolveAuthorFirstResponseTimeoutMs,
+  withFirstAuthorResponseDeadline,
   sampleBrokerTestParams,
 } from "../src/ports/impl/agentSdkRunner.js";
 import type { AuthorBrokerTestState } from "../src/ports/impl/agentSdkRunner.js";
+import type { AuthorSdkQuery } from "../src/ports/impl/agentSdkRunner.js";
 import type { ResultEnvelope, ToolPackage } from "../src/ports/index.js";
 
 const TOOL = {
@@ -41,6 +44,65 @@ function envelope(ok: boolean, errorCode?: string): ResultEnvelope {
 }
 
 describe("Agent SDK author contract", () => {
+  it.each([undefined, "", "bad", "9", "601", "Infinity"])("defaults an invalid first-response deadline %s", value => {
+    expect(resolveAuthorFirstResponseTimeoutMs({ LEAF_AUTHOR_FIRST_RESPONSE_TIMEOUT_S: value })).toBe(90_000);
+  });
+
+  it.each(["10", "90", "600"])("accepts the bounded first-response deadline %s", value => {
+    expect(resolveAuthorFirstResponseTimeoutMs({ LEAF_AUTHOR_FIRST_RESPONSE_TIMEOUT_S: value })).toBe(Number(value) * 1000);
+  });
+
+  it("aborts an unresponsive provider even after SDK startup, exposing only its hostname", async () => {
+    vi.useFakeTimers();
+    try {
+      const close = vi.fn();
+      const query: AuthorSdkQuery = {
+        close,
+        async *[Symbol.asyncIterator]() {
+          yield { type: "system", subtype: "init" };
+          await new Promise<never>(() => {});
+        },
+      };
+      const abort = new AbortController();
+      const wrapped = withFirstAuthorResponseDeadline(query, abort, {
+        kind: "api_key", apiKey: "secret", baseUrl: "https://user:password@provider.example:8443/private?key=secret",
+      }, 10_000);
+      const run = (async () => { for await (const _message of wrapped) { /* Drain SDK messages. */ } })();
+      const rejection = expect(run).rejects.toMatchObject({ code: "provider_unreachable", message: "provider_unreachable host=provider.example" });
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(abort.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await rejection;
+      expect(abort.signal.aborted).toBe(true);
+      expect(close).toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("clears the first-response deadline on a normal model response", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: () => void;
+      const waiting = new Promise<void>(resolve => { finish = resolve; });
+      const query: AuthorSdkQuery = {
+        close: vi.fn(),
+        async *[Symbol.asyncIterator]() {
+          yield { type: "assistant" };
+          await waiting;
+          yield { type: "result" };
+        },
+      };
+      const abort = new AbortController();
+      const iterator = withFirstAuthorResponseDeadline(query, abort, { kind: "oauth", oauthToken: "secret" }, 10_000)[Symbol.asyncIterator]();
+      expect((await iterator.next()).value).toEqual({ type: "assistant" });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(abort.signal.aborted).toBe(false);
+      finish();
+      expect((await iterator.next()).value).toEqual({ type: "result" });
+      expect((await iterator.next()).done).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
   it("uses the explicit, environment, then proven default model", () => {
     expect(resolveAuthorModel("claude-opus-4-1", { LEAF_SPINE_MODEL: "claude-haiku-5-5" })).toBe(
       "claude-opus-4-1",

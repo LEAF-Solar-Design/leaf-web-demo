@@ -25,6 +25,64 @@ import type {
 } from "../index.js";
 import { TurnLockHeldError } from "./sessionStore.js";
 
+export const LEASE_HEARTBEAT_MS = 60_000;
+
+const guardedPools = new WeakSet<Pool>();
+export function logPgPoolErrors(pool: Pool): void {
+  if (guardedPools.has(pool)) return;
+  guardedPools.add(pool);
+  pool.on("error", (error: Error & { code?: string }) => {
+    const code = typeof error.code === "string" && /^[A-Za-z0-9_]{1,64}$/.test(error.code)
+      ? error.code : "unknown";
+    console.error(`[harness] pg pool error code=${code}`);
+  });
+}
+
+/** Race connection loss against work that may never settle after a disconnect. */
+export async function withHeldPgClient<T>(
+  pool: Pool,
+  lostError: () => Error,
+  action: (client: PoolClient, assertConnected: () => void) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  let connectionError: Error | undefined;
+  let rejectLost!: (error: Error) => void;
+  let heartbeatPending = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const lost = new Promise<never>((_resolve, reject) => { rejectLost = reject; });
+  const onError = () => {
+    if (connectionError) return;
+    connectionError = lostError();
+    clearInterval(timer);
+    rejectLost(connectionError);
+  };
+  const assertConnected = () => { if (connectionError) throw connectionError; };
+  client.on("error", onError);
+  timer = setInterval(() => {
+    if (heartbeatPending || connectionError) return;
+    heartbeatPending = true;
+    void Promise.resolve().then(() => client.query("SELECT 1"))
+      .catch(onError).finally(() => { heartbeatPending = false; });
+  }, LEASE_HEARTBEAT_MS);
+  timer.unref();
+  try {
+    return await Promise.race([Promise.resolve().then(() => action(client, assertConnected)), lost]);
+  } finally {
+    clearInterval(timer);
+    // release(error) destroys a failed socket rather than returning it to the pool.
+    client.release(connectionError);
+    client.removeListener("error", onError);
+  }
+}
+
+export class SessionStoreConnectionLostError extends Error {
+  readonly code = "session_store_connection_lost";
+  constructor() {
+    super("session_store_connection_lost");
+    this.name = "SessionStoreConnectionLostError";
+  }
+}
+
 const STALE_TURN_MARGIN_S = 60;
 const DEFAULT_PREFIX = "harness";
 
@@ -200,6 +258,7 @@ export class PgSessionStore implements SessionStore {
       throw new Error("staleTurnTimeoutS must be finite and positive");
     }
     this.pool = opts.pool ?? new Pool(opts.poolConfig);
+    logPgPoolErrors(this.pool);
     this.ownsPool = opts.pool === undefined;
     this.staleTurnMs = staleTurnTimeoutS * 1000;
   }
@@ -282,18 +341,21 @@ export class PgSessionStore implements SessionStore {
   }
 
   private async transaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const result = await fn(client);
-      await client.query("COMMIT");
-      return result;
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
+    return withHeldPgClient(this.pool, () => new SessionStoreConnectionLostError(), async (client, assertConnected) => {
+      try {
+        await client.query("BEGIN");
+        assertConnected();
+        const result = await fn(client);
+        assertConnected();
+        await client.query("COMMIT");
+        assertConnected();
+        return result;
+      } catch (error) {
+        assertConnected();
+        await client.query("ROLLBACK").catch(() => undefined);
+        throw error;
+      }
+    });
   }
 
   private async lockSession(client: PoolClient, sessionId: string): Promise<void> {
