@@ -11,6 +11,7 @@ pure-logic tests always run.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -25,6 +26,7 @@ import uuid
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1602,6 +1604,69 @@ def test_baseline_stable_hash(monkeypatch):
     assert RECONCILE.baseline(provider=fake)["identity_hash"] != first["identity_hash"]
 
 
+@pytest.mark.parametrize(("path", "mount"), [
+    (r"C:\Users\x\AppData\Local\Temp\pytest-1\fence.json", r"C:\Users\x\AppData\Local\Temp"),
+    ("C:\\Users\\x\\Temp\\" + "a" * 80 + "\\secret-token\\sessions.db", r"C:\Users\x\Temp"),
+    (r"\\server\share\state\sessions.db", r"\\server\share"),
+    ("/tmp/" + "a" * 80 + "/sessions.db", "/tmp"),
+])
+def test_baseline_filesystem_paths_are_portable(path, mount):
+    fake = BaselineFake()
+    fake.values["configuration"]["SESSIONS_DB"]["value"] = path
+    fake.values["storage"].update(path=path, mount=mount)
+    receipt = RECONCILE.baseline(provider=fake)
+    assert receipt["matched"]
+    assert receipt["observations"]["storage"]["value"]["path"] == path
+
+
+@pytest.mark.parametrize("value", [
+    "postgresql://user:secret@host/db", "a" * 40,
+    "password=private", "token=private", "AKIA" + "A" * 16,
+    r"C:\Users\x\secret@sessions.db",
+])
+@pytest.mark.parametrize("field", ["configuration", "storage", "postgres"])
+def test_baseline_paths_do_not_admit_credentials(field, value):
+    fake = BaselineFake()
+    if field == "configuration":
+        fake.values[field]["SESSIONS_DB"]["value"] = value
+    elif field == "storage":
+        fake.values[field]["path"] = value
+    else:
+        fake.values[field]["host"] = value
+    with pytest.raises(RECONCILE.BaselineError):
+        RECONCILE._baseline_validate(field, fake.values[field])
+
+
+@pytest.mark.parametrize("value", [
+    "C:relative.db", "relative.db", r"C:\state\..\sessions.db",
+    "/state/../sessions.db", "file:///tmp/sessions.db", "C:\\state\\sessions.db\n",
+])
+@pytest.mark.parametrize("field", ["configuration", "storage"])
+def test_baseline_path_fields_reject_nonabsolute_or_unsafe_paths(field, value):
+    selected = BaselineFake().values[field]
+    if field == "configuration":
+        selected["SESSIONS_DB"]["value"] = value
+    else:
+        selected["path"] = value
+    with pytest.raises(RECONCILE.BaselineError):
+        RECONCILE._baseline_validate(field, selected)
+
+
+@pytest.mark.parametrize("field", ["mount", "root_directory"])
+def test_baseline_storage_path_fields_reject_credentials(field):
+    value = BaselineFake().values["storage"]
+    value[field] = "postgresql://user:secret@host/db"
+    with pytest.raises(RECONCILE.BaselineError):
+        RECONCILE._baseline_validate("storage", value)
+
+
+def test_baseline_storage_path_remains_inside_mount():
+    value = BaselineFake().values["storage"]
+    value.update(path=r"C:\data-other\sessions.db", mount=r"C:\data")
+    with pytest.raises(RECONCILE.BaselineError, match="storage"):
+        RECONCILE._baseline_validate("storage", value)
+
+
 def test_baseline_missing_grant_fails(monkeypatch, tmp_path, capsys):
     fake = BaselineFake()
     fake.values["postgres"]["grants"]["app_sessions"]["INSERT"] = False
@@ -2427,3 +2492,990 @@ def test_annex_prod_guard_api(tmp_path, monkeypatch, apply, card):
     with pytest.raises(RECONCILE.AnnexError, match="later step" if apply and card else "requires"):
         RECONCILE.reconcile_annex(sqlite_path=tmp_path / "missing.db", apply=apply,
                                   production=True, signed_card=card)
+
+
+# Full-history parity: the recording lane executes keyset queries against an
+# in-memory SQL store; the requires_database lane executes the original SQL in
+# PostgreSQL. Each live case gets a private schema because exact parity must
+# see ALL target rows, including rows unrelated to this test's tenant.
+class ParityRecordingDb:
+    def __init__(self):
+        self.specs = RECONCILE._parity_tables()
+        self.store = sqlite3.connect(":memory:")
+        self.store.row_factory = sqlite3.Row
+        self.statements = []
+        self.read_only = False
+        self.info = SimpleNamespace(host="db.example.internal")
+        for table, spec in self.specs.items():
+            types = {RECONCILE.TEXT: "TEXT", RECONCILE.JSON: "TEXT", RECONCILE.FLOAT: "REAL",
+                     RECONCILE.INT: "INTEGER", RECONCILE.BOOL: "INTEGER"}
+            self.store.execute(f"CREATE TABLE {table} (" + ",".join(
+                f"{c} {types[k]}" for c, k in spec["columns"].items()) +
+                ", PRIMARY KEY (" + ",".join(spec["keys"]) + "))")
+
+    def get_pool(self):
+        return self
+
+    @contextmanager
+    def connection(self, *, timeout):
+        assert 0 < timeout <= 5
+        yield self
+
+    @contextmanager
+    def transaction(self):
+        yield self
+
+    def execute(self, sql, params=()):
+        self.statements.append((sql, params))
+        if sql.startswith("SET TRANSACTION"):
+            assert sql == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+            self.read_only = True
+            return _AnnexResult()
+        if sql.startswith("SET LOCAL"):
+            return _AnnexResult()
+        assert self.read_only, "parity read before READ ONLY transaction"
+        if sql.startswith("SELECT current_database()"):
+            return _AnnexResult([{"database": "leaf", "schema": "public", "username": "leaf_app"}])
+        if "FROM information_schema.columns" in sql:
+            types = {RECONCILE.TEXT: "text", RECONCILE.JSON: "jsonb", RECONCILE.FLOAT: "double precision",
+                     RECONCILE.INT: "bigint", RECONCILE.BOOL: "boolean"}
+            return _AnnexResult([{"table_name": t, "column_name": c,
+                                  "data_type": "integer" if c == "turn_count" else types[k]}
+                                 for t, s in self.specs.items() for c, k in s["columns"].items()])
+        if "FROM pg_constraint" in sql:
+            return _AnnexResult([{"table_name": t, "columns": list(s["keys"])}
+                                 for t, s in self.specs.items()])
+        assert sql.startswith("SELECT ") and "LIMIT 1" in sql
+        translated = re.sub(r"octet_length\((\w+)::text\)", r"length(CAST(\1 AS BLOB))", sql)
+        translated = re.sub(r"(\w+)::text", r"\1", translated)
+        translated = translated.replace('COLLATE "C"', "COLLATE BINARY")
+        translated = translated.replace("IS NOT DISTINCT FROM", "IS").replace("%s", "?")
+        return self.store.execute(translated, params)
+
+    def change(self, sql, params=()):
+        self.store.execute(sql.replace("%s", "?").replace("::jsonb", ""), params)
+        self.store.commit()
+
+
+class ParityPostgresDb:
+    def __init__(self, database, schema):
+        self.database, self.schema = database, schema
+        self.statements = []
+
+    def get_pool(self):
+        return self
+
+    @contextmanager
+    def connection(self, *, timeout):
+        with self.database.get_pool().connection(timeout=timeout) as connection:
+            owner = self
+
+            class Connection:
+                @property
+                def info(self):
+                    return connection.info
+
+                def transaction(self):
+                    return connection.transaction()
+
+                def execute(self, sql, params=()):
+                    owner.statements.append((sql, params))
+                    result = connection.execute(sql, params)
+                    if sql.startswith("SET TRANSACTION"):
+                        connection.execute(f'SET LOCAL search_path = "{owner.schema}"')
+                    return result
+
+            yield Connection()
+
+    def change(self, sql, params=()):
+        with self.database.transaction() as connection:
+            connection.execute(f'SET LOCAL search_path = "{self.schema}"')
+            connection.execute(sql, params)
+
+
+@pytest.fixture(params=["recording", pytest.param("postgres", marks=requires_database)])
+def parity_target(request, monkeypatch):
+    if request.param == "recording":
+        database = ParityRecordingDb()
+        monkeypatch.setattr(RECONCILE, "_platform_db", lambda: database)
+        try:
+            yield database
+        finally:
+            database.store.close()
+        return
+    target = request.getfixturevalue("target")
+    schema = "parity_" + uuid.uuid4().hex
+    with target.transaction() as connection:
+        parent = connection.execute("SELECT current_schema() AS schema").fetchone()["schema"]
+        connection.execute(f'CREATE SCHEMA "{schema}"')
+        for table in RECONCILE._parity_tables():
+            connection.execute(f'CREATE TABLE "{schema}".{table} (LIKE "{parent}".{table} INCLUDING ALL)')
+    database = ParityPostgresDb(target, schema)
+    monkeypatch.setattr(RECONCILE, "_platform_db", lambda: database)
+    try:
+        yield database
+    finally:
+        with target.transaction() as connection:
+            connection.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+def _parity_seed(database, table, row):
+    spec = RECONCILE._parity_tables()[table]
+    columns = spec["columns"]
+    values = tuple(bool(row[c]) if k == RECONCILE.BOOL and row[c] is not None else row[c]
+                   for c, k in columns.items())
+    marks = ",".join("%s::jsonb" if k == RECONCILE.JSON else "%s" for k in columns.values())
+    database.change(f"INSERT INTO {table} ({','.join(columns)}) VALUES ({marks})", values)
+
+
+@pytest.fixture
+def parity_stores(annex_source, parity_target):
+    parent = annex_source.parent["session_id"]
+    # Put two events in history: changing only seq=1 must still fail, even with
+    # a matching latest event and a matching session last_seq.
+    annex_source.source.event(parent, seq=1)
+    annex_source.source.event(parent, seq=2)
+    annex_source.source.approval(parent)
+    annex_source.checkpoint()
+    annex_source.policy()
+    with sqlite3.connect(annex_source.path) as connection:
+        connection.row_factory = sqlite3.Row
+        for table, spec in RECONCILE._parity_tables().items():
+            for row in connection.execute(f"SELECT {','.join(spec['columns'])} FROM {spec['source']}"):
+                _parity_seed(parity_target, table, dict(row))
+    return annex_source, parity_target
+
+
+def _parity_cli(source, tmp_path, capsys, *extra):
+    output = tmp_path / "parity.json"
+    code = RECONCILE.main(["--mode", "parity", "--scope", "all", "--require-exact",
+                           "--sqlite", str(source.path), "--receipt", str(output), *extra])
+    receipt = json.loads(output.read_text())
+    assert json.loads(capsys.readouterr().out) == receipt
+    return code, receipt
+
+
+def test_parity_equal(parity_stores, tmp_path, capsys):
+    source, database = parity_stores
+    before = source.path.read_bytes()
+    code, first = _parity_cli(source, tmp_path, capsys)
+    assert code == 0 and first["success"] and first["exact_equal"], first
+    code, second = _parity_cli(source, tmp_path, capsys)
+    assert code == 0 and first["result_hash"] == second["result_hash"]
+    assert len(first["tables"]) == 5
+    for table, entry in first["tables"].items():
+        assert entry["source_count"] == entry["target_count"] == (2 if table == "app_session_events" else 1)
+        assert entry["source_digest"] == entry["target_digest"]
+    assert source.path.read_bytes() == before
+    assert any("REPEATABLE READ READ ONLY" in sql for sql, _ in database.statements)
+    assert any("statement_timeout" in sql for sql, _ in database.statements)
+    assert not any(re.match(r"INSERT|UPDATE|DELETE|CREATE|ALTER|LOCK", sql) for sql, _ in database.statements)
+
+
+def test_old_event_drift(parity_stores, tmp_path, capsys):
+    source, database = parity_stores
+    database.change("UPDATE app_session_events SET data_json = %s::jsonb WHERE seq = 1", ('{"drift":"old"}',))
+    code, receipt = _parity_cli(source, tmp_path, capsys)
+    entry = receipt["tables"]["app_session_events"]
+    assert code == 1 and entry["differing"] == 1
+    assert entry["column_differences"]["data_json"] == 1
+    key = {"session_id": source.parent["session_id"], "seq": 1}
+    assert entry["key_samples"]["differing"] == [RECONCILE._parity_key_hash(RECONCILE._parity_tables()["app_session_events"], key)]
+    assert "drift" not in json.dumps(receipt) and key["session_id"] not in json.dumps(receipt)
+
+
+def test_target_extra(parity_stores, tmp_path, capsys):
+    source, database = parity_stores
+    row = {"session_id": "target-extra", "tenant_id": "extra-tenant", "policy": "confirm_all", "updated_at": None}
+    _parity_seed(database, "app_session_policies", row)
+    code, receipt = _parity_cli(source, tmp_path, capsys)
+    entry = receipt["tables"]["app_session_policies"]
+    assert code == 1 and entry["extra"] == 1 and entry["missing"] == 0
+    assert entry["source_count"] == 1 and entry["target_count"] == 2
+    assert entry["key_samples"]["extra"] == [RECONCILE._parity_key_hash(RECONCILE._parity_tables()["app_session_policies"], row)]
+
+
+def test_source_extra(parity_stores, tmp_path, capsys):
+    source, _ = parity_stores
+    row = source.policy(session_id="source-extra")
+    code, receipt = _parity_cli(source, tmp_path, capsys)
+    entry = receipt["tables"]["app_session_policies"]
+    assert code == 1 and entry["missing"] == 1 and entry["extra"] == 0
+    assert entry["source_count"] == 2 and entry["target_count"] == 1
+    assert entry["key_samples"]["missing"] == [RECONCILE._parity_key_hash(RECONCILE._parity_tables()["app_session_policies"], row)]
+
+
+@pytest.mark.parametrize("table,column,value", [
+    ("app_approvals", "consumed", False),
+    ("app_session_policies", "policy", "confirm_all"),
+    ("app_sessions", "active_turn_id", "previously-null"),
+], ids=["consumed_drift", "annex_drift", "null_vs_value"])
+def test_parity_column_drift(parity_stores, tmp_path, capsys, table, column, value):
+    source, database = parity_stores
+    database.change(f"UPDATE {table} SET {column} = %s", (value,))
+    code, receipt = _parity_cli(source, tmp_path, capsys)
+    entry = receipt["tables"][table]
+    assert code == 1 and entry["differing"] == 1 and entry["invalid"] == 0
+    assert entry["column_differences"][column] == 1
+    assert len(entry["key_samples"]["differing"]) == 1
+
+
+def test_timestamp_drift(parity_stores, tmp_path, capsys):
+    source, database = parity_stores
+    with sqlite3.connect(source.path) as connection:
+        timestamp = connection.execute("SELECT created_at FROM session_checkpoints").fetchone()[0]
+    database.change("UPDATE app_session_checkpoints SET created_at = %s", (math.nextafter(timestamp, math.inf),))
+    code, receipt = _parity_cli(source, tmp_path, capsys)
+    entry = receipt["tables"]["app_session_checkpoints"]
+    assert code == 1 and entry["differing"] == 1 and entry["invalid"] == 0
+    assert entry["column_differences"]["created_at"] == 1
+    assert entry["source_digest"] != entry["target_digest"]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_nan_invalid(parity_stores, tmp_path, capsys, value):
+    source, _ = parity_stores
+    # SQLite converts a bound IEEE NaN into SQL NULL. It cannot be recovered as
+    # NaN on read; the required timestamp check still rejects the stored NULL.
+    source.source.raw("UPDATE session_checkpoints SET created_at = ?", (value,))
+    code, receipt = _parity_cli(source, tmp_path, capsys)
+    entry = receipt["tables"]["app_session_checkpoints"]
+    assert code == 1 and entry["invalid"] == entry["source_invalid"] == 1
+    assert entry["differing"] == entry["target_invalid"] == 0
+    assert len(entry["key_samples"]["invalid"]) == 1
+
+
+@pytest.mark.parametrize("stage", ["before_open", "mid_stream"])
+def test_deadline_abort(parity_stores, tmp_path, capsys, monkeypatch, stage):
+    source, _ = parity_stores
+    real_merge = RECONCILE._parity_merge
+    real_time = RECONCILE.time.monotonic
+    offset = [0]
+
+    def expired(*args):
+        entry = real_merge(*args)
+        offset[0] = RECONCILE._PARITY_DEADLINE_SECONDS + 1
+        return entry
+
+    if stage == "before_open":
+        monkeypatch.setattr(RECONCILE, "_PARITY_DEADLINE_SECONDS", 0)
+    else:
+        monkeypatch.setattr(RECONCILE.time, "monotonic", lambda: real_time() + offset[0])
+        monkeypatch.setattr(RECONCILE, "_parity_merge", expired)
+    code, receipt = _parity_cli(source, tmp_path, capsys)
+    assert code == 2 and not receipt["success"] and not receipt["completed"]
+    assert receipt["result_hash"] is None and "deadline" in receipt["error"]
+
+
+def _parity_unit_spec():
+    return {"columns": {"id": RECONCILE.TEXT, "value": RECONCILE.JSON, "timestamp": RECONCILE.FLOAT},
+            "keys": ("id",), "required": ("id", "value", "timestamp")}
+
+
+def _parity_unit_merge(left, right):
+    return RECONCILE._parity_merge("unit_table", _parity_unit_spec(), iter(left), iter(right), math.inf)
+
+
+def test_parity_stream_merge_and_bounded_samples():
+    def rows(start, end):
+        for number in range(start, end):
+            yield {"id": f"{number:04}", "value": "{}", "timestamp": 1.0}
+
+    entry = _parity_unit_merge(rows(0, 31), rows(30, 62))
+    assert entry["source_count"] == 31 and entry["target_count"] == 32
+    assert entry["missing"] == 30 and entry["extra"] == 31
+    assert entry["differing"] == entry["invalid"] == 0
+    assert len(entry["key_samples"]["missing"]) == len(entry["key_samples"]["extra"]) == 20
+    assert all(len(key) == 64 for samples in entry["key_samples"].values() for key in samples)
+
+
+def test_parity_digest_stability_and_framing():
+    left = [{"id": "a", "value": '{"b":1.00,"a":[null,true,"é"]}', "timestamp": 1.0}]
+    right = [{"id": "a", "value": '{"a":[null,true,"\\u00e9"],"b":1e0}', "timestamp": 1.0}]
+    first, second = _parity_unit_merge(left, right), _parity_unit_merge(left, right)
+    assert first == second and first["source_digest"] == first["target_digest"]
+    assert RECONCILE._parity_frame(b"ab") + RECONCILE._parity_frame(b"c") != RECONCILE._parity_frame(b"a") + RECONCILE._parity_frame(b"bc")
+    # Pin the public framing independently of the row encoder.
+    digest = hashlib.sha256(b"leaf.parity.table.v1\x00")
+
+    def frame(value):
+        return struct.pack(">Q", len(value)) + value
+
+    digest.update(frame(b"unit_table"))
+    for name, kind in ((b"id", b"text"), (b"value", b"json"), (b"timestamp", b"float")):
+        digest.update(frame(name) + frame(kind))
+    digest.update(frame(b"id"))
+    digest.update(b"R" + frame(b"ta") + frame(b'j["obj",[["a",["arr",[["null"],["bool",true],["str","\\u00e9"]]]],["b",["num","1E0"]]]]') + frame(b"f" + struct.pack(">d", 1.0)))
+    digest.update(b"E" + struct.pack(">Q", 1))
+    assert first["source_digest"] == digest.hexdigest()
+
+
+@pytest.mark.parametrize("kind,left,right,equal", [
+    (RECONCILE.FLOAT, 1.0, math.nextafter(1.0, math.inf), False),
+    (RECONCILE.FLOAT, 0.0, -0.0, False),
+    (RECONCILE.INT, 2**53 + 1, 2**53, False),
+    (RECONCILE.BOOL, 1, True, True),
+    (RECONCILE.BOOL, 0, False, True),
+    (RECONCILE.TEXT, "é", "e\u0301", False),
+    (RECONCILE.TEXT, None, "", False),
+    (RECONCILE.JSON, None, "null", False),
+    (RECONCILE.JSON, "1", "true", False),
+    (RECONCILE.JSON, '"true"', "true", False),
+    (RECONCILE.JSON, "0.1", "0.10000000000000001", False),
+    (RECONCILE.JSON, '{"x":0,"x":1}', '{"x":1.0}', True),
+])
+def test_parity_value_comparison_rules(kind, left, right, equal):
+    a, valid_a = RECONCILE._parity_value(kind, left)
+    b, valid_b = RECONCILE._parity_value(kind, right)
+    assert valid_a and valid_b
+    assert (a == b) is equal
+
+
+@pytest.mark.parametrize("kind,value", [
+    (RECONCILE.FLOAT, float("nan")), (RECONCILE.FLOAT, float("inf")),
+    (RECONCILE.FLOAT, float("-inf")), (RECONCILE.FLOAT, "1.0"),
+    (RECONCILE.INT, 1.5), (RECONCILE.INT, True), (RECONCILE.BOOL, 2),
+    (RECONCILE.TEXT, b"text"), (RECONCILE.JSON, "NaN"),
+    (RECONCILE.JSON, '{"x":Infinity}'), (RECONCILE.JSON, "not json"),
+])
+def test_parity_invalid_values_are_not_differences(kind, value):
+    assert RECONCILE._parity_value(kind, value)[1] is False
+    row = {"id": "bad", "value": "{}", "timestamp": float("nan")}
+    entry = _parity_unit_merge([row], [row])
+    assert entry["invalid"] == entry["source_invalid"] == entry["target_invalid"] == 1
+    assert entry["differing"] == 0
+
+
+def test_parity_reads_sqlite_ro_and_keysets_all_history(parity_stores, tmp_path, capsys, monkeypatch):
+    source, database = parity_stores
+    real_connect = sqlite3.connect
+    statements = []
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, params=()):
+            statements.append((sql, params))
+            return super().execute(sql, params)
+
+    def readonly(path, **kwargs):
+        assert path.endswith("?mode=ro") and kwargs["uri"]
+        connection = real_connect(path, factory=Connection, **kwargs)
+        with pytest.raises(sqlite3.OperationalError):
+            connection.execute("CREATE TABLE forbidden (id TEXT)")
+        return connection
+
+    monkeypatch.setattr(RECONCILE.sqlite3, "connect", readonly)
+    code, receipt = _parity_cli(source, tmp_path, capsys)
+    assert code == 0, receipt
+    reads = [sql for sql, _ in statements if sql.startswith("SELECT ")]
+    assert reads and all("LIMIT 1" in sql for sql in reads)
+    assert any("rowid > ?" in sql for sql in reads)
+    assert any("seq > ?" in sql for sql in reads)
+    assert not any("OFFSET" in sql or "SELECT *" in sql for sql in reads)
+    assert not any("OFFSET" in sql or "SELECT *" in sql for sql, _ in database.statements)
+
+
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_parity_oversized_rejected_before_payload_fetch(parity_stores, tmp_path, capsys, monkeypatch, side):
+    source, database = parity_stores
+    if side == "source":
+        source.source.raw("UPDATE session_checkpoints SET label = ?", ("x" * 1000,))
+    else:
+        database.change("UPDATE app_session_checkpoints SET label = %s", ("x" * 1000,))
+    # Small enough for ordinary rows, too small for the label. The SQL CASE
+    # guard and the client guard share the same injected bound.
+    monkeypatch.setattr(RECONCILE, "_PARITY_MAX_BYTES", 2 * 1024 * 1024 + 256 * 1024)
+    code, receipt = _parity_cli(source, tmp_path, capsys)
+    assert code == 2 and not receipt["success"] and "oversized" in receipt["error"]
+    if side == "target":
+        assert not any(sql.startswith("SELECT checkpoint_id,session_id,") for sql, _ in database.statements)
+
+
+def test_parity_null_primary_keys_are_not_skipped(annex_source, parity_target):
+    annex_source.checkpoint(checkpoint_id=None)
+    annex_source.checkpoint(checkpoint_id=None)
+    receipt = RECONCILE.reconcile_parity(sqlite_path=annex_source.path)
+    entry = receipt["tables"]["app_session_checkpoints"]
+    assert receipt["completed"] and not receipt["success"]
+    assert entry["source_count"] == entry["source_invalid"] == entry["invalid"] == 2
+
+
+def test_parity_missing_source_is_not_created(tmp_path):
+    path = tmp_path / "absent.db"
+    receipt = RECONCILE.reconcile_parity(sqlite_path=path)
+    assert not receipt["success"] and not receipt["completed"] and not path.exists()
+    assert receipt["result_hash"] is None
+
+
+def test_parity_schema_drift_and_errors_are_fail_closed(parity_stores, monkeypatch):
+    source, database = parity_stores
+    source.source.raw("ALTER TABLE session_checkpoints DROP COLUMN label")
+    receipt = RECONCILE.reconcile_parity(sqlite_path=source.path)
+    assert not receipt["success"] and not receipt["completed"]
+    assert "missing columns" in receipt["error"]
+
+    def unavailable():
+        raise RuntimeError("postgresql://user:secret-token@host/db")
+
+    monkeypatch.setattr(RECONCILE, "_platform_db", unavailable)
+    receipt = RECONCILE.reconcile_parity(sqlite_path=source.path)
+    assert not receipt["success"] and "secret-token" not in json.dumps(receipt)
+
+
+def test_parity_receipt_cannot_overwrite_source(annex_source, capsys):
+    before = annex_source.path.read_bytes()
+    assert RECONCILE.main(["--mode", "parity", "--scope", "all", "--require-exact",
+                           "--sqlite", str(annex_source.path), "--receipt", str(annex_source.path)]) == 2
+    assert "must not overwrite" in capsys.readouterr().err
+    assert annex_source.path.read_bytes() == before
+
+
+# --------------------------------------------------------------------------- #
+# Reverse: the recording cases run everywhere; postgres cases use DATABASE_URL.
+# --------------------------------------------------------------------------- #
+def _reverse_snapshot(source):
+    with sqlite3.connect(source.path) as connection:
+        connection.row_factory = sqlite3.Row
+        return {table: [dict(row) for row in connection.execute(
+            f"SELECT {','.join(spec['columns'])} FROM {spec['source']} ORDER BY {','.join(spec['keys'])}")]
+            for table, spec in RECONCILE._parity_tables().items()}
+
+
+def _reverse_plan(source, tmp_path):
+    path = tmp_path / "reverse-plan.json"
+    receipt = RECONCILE.reconcile_reverse(sqlite_path=source.path, plan_path=path)
+    assert receipt["success"] and not receipt["applied"]
+    return path, receipt
+
+
+def _reverse_guards(source, plan, tmp_path):
+    fake = BaselineFake()
+    fake.values["configuration"]["SESSIONS_DB"]["value"] = str(source.path.resolve())
+    fake.values["storage"].update(path=str(source.path.resolve()), mount=str(source.path.parent))
+    fake.values["postgres"].update(json.loads(plan.read_text())["metadata"]["identities"]["postgres"])
+    receipt = RECONCILE.baseline(provider=fake)
+    baseline_path = tmp_path / "reverse-baseline.json"
+    baseline_path.write_text(json.dumps(receipt))
+    fence = tmp_path / "writers.fence"
+    fence.write_text("0\n")
+    return {"baseline_path": baseline_path, "fence_file": fence}
+
+
+def _reverse_apply(source, plan, guards, **kwargs):
+    return RECONCILE.reconcile_reverse(sqlite_path=source.path, plan_path=plan,
+                                       apply=True, **guards, **kwargs)
+
+
+@contextmanager
+def _hold_test_fence_lock(path):
+    """Independent OS lock contender, including on Windows unit hosts."""
+    with path.open("a+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+
+            def release():
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release():
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        try:
+            yield
+        finally:
+            release()
+
+
+def test_reverse_windows_lock_uses_fixed_byte(monkeypatch):
+    calls = []
+    lock = SimpleNamespace(seek=lambda offset: calls.append(("seek", offset)), fileno=lambda: 42)
+    windows = SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0,
+                              locking=lambda *args: calls.append(args))
+    monkeypatch.setitem(sys.modules, "msvcrt", windows)
+    monkeypatch.setattr(sys, "platform", "win32")
+    RECONCILE._reverse_fence_lock(lock)
+    RECONCILE._reverse_fence_lock(lock, unlock=True)
+    assert calls == [("seek", 0), (42, 2, 1), ("seek", 0), (42, 0, 1)]
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, errno.EAGAIN, errno.EDEADLK, errno.EIO])
+def test_reverse_windows_lock_errors_fail_closed(monkeypatch, error):
+    def unavailable(*args):
+        raise OSError(error, "private OS error")
+
+    monkeypatch.setitem(sys.modules, "msvcrt",
+                        SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=unavailable))
+    monkeypatch.setattr(sys, "platform", "win32")
+    lock = SimpleNamespace(seek=lambda offset: None, fileno=lambda: 42)
+    expected = OSError if error == errno.EIO else BlockingIOError
+    with pytest.raises(expected) as caught:
+        RECONCILE._reverse_fence_lock(lock)
+    assert caught.value.errno == error
+    if error == errno.EIO:
+        assert not isinstance(caught.value, BlockingIOError)
+
+
+def test_reverse_pg_write(parity_stores, tmp_path, capsys):
+    source, database = parity_stores
+    parent = source.parent["session_id"]
+    event = {"session_id": parent, "seq": 3, "turn_id": None, "type": "message",
+             "data_json": '{"precise":0.10000000000000001,"value":null}',
+             "created_at": float.fromhex("0x1.a24c65e000003p+30")}
+    _parity_seed(database, "app_session_events", event)
+    database.change("UPDATE app_sessions SET last_seq = %s WHERE session_id = %s", (3, parent))
+    approval = _reverse_snapshot(source)["app_approvals"][0]
+    approval.update(confirmation_id=_unique("pg-only"), consumed=True, approved=None,
+                    decided_by=None, params_json="null")
+    _parity_seed(database, "app_approvals", approval)
+    # The same transaction also repairs a consumed flag on an existing approval.
+    source.source.raw("UPDATE approvals SET consumed = 0")
+    before = _reverse_snapshot(source)
+    plan, planned = _reverse_plan(source, tmp_path)
+    assert _reverse_snapshot(source) == before
+    assert planned["tables"]["app_session_events"]["inserts"] == 1
+    assert planned["tables"]["app_approvals"]["inserts"] == 1
+    assert planned["tables"]["app_approvals"]["updates"] == 1
+    guards = _reverse_guards(source, plan, tmp_path)
+    receipt = _reverse_apply(source, plan, guards)
+    assert receipt["success"] and receipt["applied"]
+    after = _reverse_snapshot(source)
+    assert after["app_sessions"][0]["last_seq"] == 3
+    event_spec = RECONCILE._parity_tables()["app_session_events"]
+    assert RECONCILE._parity_encode_row(event_spec, after["app_session_events"][-1]) == RECONCILE._parity_encode_row(event_spec, event)
+    restored = next(r for r in after["app_approvals"] if r["confirmation_id"] == approval["confirmation_id"])
+    assert restored == approval
+    assert all(r["consumed"] == 1 for r in after["app_approvals"])
+    assert _parity_cli(source, tmp_path, capsys)[0] == 0
+
+
+def test_reverse_delete(parity_stores, tmp_path):
+    source, database = parity_stores
+    extra = source.source.session()
+    source.source.event(extra["session_id"])
+    source.source.approval(extra["session_id"])
+    source.checkpoint(checkpoint_id="sqlite-only")
+    plan, receipt = _reverse_plan(source, tmp_path)
+    document = json.loads(plan.read_text())
+    deletes = [op for op in document["operations"] if op["action"] == "delete"]
+    assert [op["table"] for op in deletes] == [
+        "app_session_checkpoints", "app_approvals", "app_session_events", "app_sessions"]
+    assert receipt["tables"]["app_sessions"]["deletes"] == 1
+    _reverse_apply(source, plan, _reverse_guards(source, plan, tmp_path))
+    assert RECONCILE.reconcile_parity(sqlite_path=source.path)["exact_equal"]
+
+
+def test_reverse_annex_preserves_nulls_and_all_columns(parity_stores, tmp_path):
+    source, database = parity_stores
+    database.change("UPDATE app_session_checkpoints SET label = NULL, drawing_version = %s", ("001.00",))
+    database.change("UPDATE app_session_policies SET policy = %s, updated_at = NULL", ("confirm_all",))
+    checkpoint = _reverse_snapshot(source)["app_session_checkpoints"][0]
+    checkpoint.update(checkpoint_id="pg-only-annex", session_id="orphan-kept", label=None)
+    _parity_seed(database, "app_session_checkpoints", checkpoint)
+    plan, _ = _reverse_plan(source, tmp_path)
+    _reverse_apply(source, plan, _reverse_guards(source, plan, tmp_path))
+    after = _reverse_snapshot(source)
+    assert after["app_session_policies"][0]["updated_at"] is None
+    assert next(r for r in after["app_session_checkpoints"] if r["checkpoint_id"] == "pg-only-annex") == checkpoint
+    assert RECONCILE.reconcile_parity(sqlite_path=source.path)["exact_equal"]
+
+
+def test_reverse_crash(parity_stores, tmp_path, monkeypatch):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("PG title",))
+    database.change("UPDATE app_approvals SET consumed = %s", (False,))
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    before, original = _reverse_snapshot(source), RECONCILE._reverse_mutate
+    calls = []
+
+    def crash(connection, operation, tables, deadline):
+        original(connection, operation, tables, deadline)
+        calls.append(operation["table"])
+        if len(calls) == 2:
+            raise RuntimeError("private-secret-payload")
+
+    monkeypatch.setattr(RECONCILE, "_reverse_mutate", crash)
+    with pytest.raises(RECONCILE.ReverseError) as error:
+        _reverse_apply(source, plan, guards)
+    assert "private-secret-payload" not in str(error.value)
+    assert len(calls) == 2 and _reverse_snapshot(source) == before
+
+
+@pytest.mark.parametrize("side", ["postgres", "sqlite"])
+def test_reverse_stale_plan(parity_stores, tmp_path, side):
+    source, database = parity_stores
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    if side == "postgres":
+        database.change("UPDATE app_sessions SET title = %s", ("after planning",))
+    else:
+        source.source.raw("UPDATE sessions SET title = ?", ("after planning",))
+    before = _reverse_snapshot(source)
+    with pytest.raises(RECONCILE.ReverseError, match="stale plan"):
+        _reverse_apply(source, plan, guards)
+    assert _reverse_snapshot(source) == before
+
+
+@pytest.mark.parametrize("state", [None, "missing", "1", "garbage", '{"fenced_at":"now","holder":"me"}'])
+def test_reverse_missing_fence(parity_stores, tmp_path, state):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("PG title",))
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    if state is None:
+        guards["fence_file"] = None
+    elif state == "missing":
+        guards["fence_file"].unlink()
+    else:
+        guards["fence_file"].write_text(state)
+    before = _reverse_snapshot(source)
+    with pytest.raises(RECONCILE.ReverseError):
+        _reverse_apply(source, plan, guards)
+    assert _reverse_snapshot(source) == before
+
+
+@pytest.mark.parametrize("loss", ["opened", "replaced", "lock_replaced"])
+def test_reverse_fence_lost(parity_stores, tmp_path, monkeypatch, loss):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("PG title",))
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    before, original = _reverse_snapshot(source), RECONCILE._parity_merge
+    mutated = []
+    mutate = RECONCILE._reverse_mutate
+    original_stat = Path.stat
+
+    def record(*args):
+        mutate(*args)
+        mutated.append(True)
+
+    def lose_fence(*args):
+        result = original(*args)
+        if mutated:  # During the final parity pass, immediately before COMMIT.
+            fence = guards["fence_file"]
+            if loss == "opened":
+                fence.write_text("1")
+            elif loss == "replaced":
+                replacement = tmp_path / "replacement.fence"
+                replacement.write_text("0")
+                replacement.replace(fence)
+            else:
+                lock_path = Path(str(fence) + ".lock")
+                if sys.platform == "win32":
+                    # Windows prevents replacing an open CRT lock handle.
+                    # Inject the replaced identity observed on a shared store.
+                    def replaced_stat(path, *args, **kwargs):
+                        stat = original_stat(path, *args, **kwargs)
+                        return (SimpleNamespace(st_dev=stat.st_dev, st_ino=stat.st_ino + 1)
+                                if path == lock_path else stat)
+
+                    monkeypatch.setattr(Path, "stat", replaced_stat)
+                else:
+                    replacement = tmp_path / "replacement.lock"
+                    replacement.write_text("")
+                    replacement.replace(lock_path)
+        return result
+
+    monkeypatch.setattr(RECONCILE, "_reverse_mutate", record)
+    monkeypatch.setattr(RECONCILE, "_parity_merge", lose_fence)
+    with pytest.raises(RECONCILE.ReverseError, match="fence"):
+        _reverse_apply(source, plan, guards)
+    assert mutated and _reverse_snapshot(source) == before
+
+
+def test_reverse_fence_lock_timeout(tmp_path):
+    fence = tmp_path / "writers.fence"
+    fence.write_text("0")
+    with _hold_test_fence_lock(Path(str(fence) + ".lock")):
+        with pytest.raises(RECONCILE.ReverseError, match="lock timeout"):
+            with RECONCILE._reverse_fence(fence, 0):
+                pytest.fail("admitted an apply while another controller held the fence lock")
+
+
+def test_reverse_holds_fence_lock_through_parity(parity_stores, tmp_path, monkeypatch):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("PG title",))
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    original, checks = RECONCILE._parity_merge, []
+
+    def check_lock(*args):
+        with pytest.raises(OSError) as busy:
+            with _hold_test_fence_lock(Path(str(guards["fence_file"]) + ".lock")):
+                pytest.fail("writer fence lock released before parity")
+        assert busy.value.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+        checks.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(RECONCILE, "_parity_merge", check_lock)
+    assert _reverse_apply(source, plan, guards)["success"]
+    assert len(checks) == 10  # Five tables before mutation, five before commit.
+    with _hold_test_fence_lock(Path(str(guards["fence_file"]) + ".lock")):
+        pass
+
+
+def test_reverse_atomic_plan_failure_keeps_reviewed_file(tmp_path):
+    plan = tmp_path / "reviewed.json"
+    plan.write_text("previous reviewed plan")
+
+    def failure():
+        yield {"table": "app_sessions", "action": "delete", "key": {"session_id": "s"}}
+        raise RuntimeError("injected read failure")
+
+    with pytest.raises(RuntimeError, match="injected read failure"):
+        RECONCILE._reverse_write_plan(plan, {"schema": "leaf.sessions-reverse.v1"},
+                                      failure(), float("inf"))
+    assert plan.read_text() == "previous reviewed plan"
+    assert not list(tmp_path.glob(".sessions-reverse-*"))
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("with_operations", [False, True], ids=["empty", "operations"])
+def test_reverse_plan_line_endings(tmp_path, newline, with_operations):
+    plan = tmp_path / "plan.json"
+    metadata = {"schema": "leaf.sessions-reverse.v1"}
+    operations = [
+        {"table": "app_sessions", "action": "insert",
+         "row": {"session_id": "s", "title": "line\r\nbreak \u2603"}},
+        {"table": "app_session_events", "action": "insert",
+         "row": {"session_id": "s", "seq": 7}},
+    ] if with_operations else []
+    digest = RECONCILE._reverse_write_plan(plan, metadata, iter(operations), float("inf"))
+    original = plan.read_bytes()
+    assert b"\r" not in original and original.endswith(b"\n")
+    plan.write_bytes(original.replace(b"\n", newline))
+    observed = []
+    assert RECONCILE._reverse_read_plan(plan, float("inf"), observed.append) == (metadata, digest)
+    assert observed == operations
+
+
+@pytest.mark.parametrize("content", [None, b"\xff\n"], ids=["missing", "non-ascii"])
+def test_reverse_unreadable_plan_is_unavailable(tmp_path, content):
+    plan = tmp_path / "plan.json"
+    if content is not None:
+        plan.write_bytes(content)
+    with pytest.raises(RECONCILE.ReverseError,
+                       match="store, plan or guard unavailable; transaction rolled back"):
+        RECONCILE.reconcile_reverse(sqlite_path=tmp_path / "absent.db",
+                                    plan_path=plan, apply=True)
+    assert not (tmp_path / "absent.db").exists()
+
+
+def test_reverse_crlf_plan_apply(parity_stores, tmp_path):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("PG title",))
+    plan, receipt = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    original = plan.read_bytes()
+    assert b"\r" not in original
+    plan.write_bytes(original.replace(b"\n", b"\r\n"))
+    applied = _reverse_apply(source, plan, guards)
+    assert applied["success"] and applied["plan_hash"] == receipt["plan_hash"]
+    assert RECONCILE.reconcile_parity(sqlite_path=source.path)["exact_equal"]
+
+
+def test_reverse_rerun_noop(parity_stores, tmp_path, monkeypatch):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("PG title",))
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    _reverse_apply(source, plan, guards)
+    # A new reviewed plan binds the now-equal stores. Reusing a plan whose
+    # target was changed by apply is intentionally stale, like any other edit.
+    plan, receipt = _reverse_plan(source, tmp_path)
+    assert receipt["changes"] == 0 and json.loads(plan.read_text())["operations"] == []
+    before = source.path.read_bytes()
+
+    def unexpected(*args):
+        pytest.fail("equal rerun issued a mutation")
+
+    monkeypatch.setattr(RECONCILE, "_reverse_mutate", unexpected)
+    assert _reverse_apply(source, plan, guards)["changes"] == 0
+    assert source.path.read_bytes() == before
+    assert _reverse_apply(source, plan, guards)["changes"] == 0
+
+
+def test_reverse_bad_plan_hash(parity_stores, tmp_path):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("PG title",))
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    original = plan.read_bytes().decode("ascii")
+    digest = json.loads(original)["plan_hash"]
+    plan.write_bytes(original.replace(digest, "0" * 64).encode("ascii"))
+    before = _reverse_snapshot(source)
+    with pytest.raises(RECONCILE.ReverseError, match="plan_hash"):
+        _reverse_apply(source, plan, guards)
+    assert _reverse_snapshot(source) == before
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_reverse_plan_ordering_and_hash_checks(parity_stores, tmp_path, newline):
+    source, database = parity_stores
+    source.source.raw("DELETE FROM session_events")
+    source.source.raw("DELETE FROM sessions")
+    plan, first = _reverse_plan(source, tmp_path)
+    original = plan.read_bytes()
+    _, second = _reverse_plan(source, tmp_path)
+    assert first["plan_hash"] == second["plan_hash"] and plan.read_bytes() == original
+    inserts = [op for op in json.loads(original)["operations"] if op["action"] == "insert"]
+    assert [op["table"] for op in inserts] == ["app_sessions", "app_session_events", "app_session_events"]
+    guards = _reverse_guards(source, plan, tmp_path)
+    # Even a self-consistently rehashed operation cannot authorize an action
+    # that the newly observed stores do not reproduce.
+    changed = original.decode("ascii").replace('"action":"insert"', '"action":"delete"', 1)
+    document = json.loads(changed)
+    digest = RECONCILE._reverse_hasher(document["metadata"])
+    for operation in document["operations"]:
+        RECONCILE._reverse_hash_operation(digest, operation)
+    plan.write_bytes(changed.replace(document["plan_hash"], digest.hexdigest()).encode("ascii")
+                     .replace(b"\n", newline))
+    assert RECONCILE._reverse_read_plan(plan, float("inf"))[1] == digest.hexdigest()
+    before = _reverse_snapshot(source)
+    with pytest.raises(RECONCILE.ReverseError, match="stale plan"):
+        _reverse_apply(source, plan, guards)
+    assert _reverse_snapshot(source) == before
+
+
+def test_reverse_fk_safe_sql_order():
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, title TEXT)")
+        connection.execute("CREATE TABLE session_events (session_id TEXT REFERENCES sessions(session_id),"
+                           " seq INTEGER, type TEXT, PRIMARY KEY(session_id, seq))")
+        tables = {
+            "app_sessions": {"source": "sessions", "keys": ("session_id",),
+                             "columns": {"session_id": "text", "title": "text"}},
+            "app_session_events": {"source": "session_events", "keys": ("session_id", "seq"),
+                                   "columns": {"session_id": "text", "seq": "int", "type": "text"}},
+        }
+        operations = [
+            {"table": "app_sessions", "action": "insert", "row": {"session_id": "s", "title": None}},
+            {"table": "app_session_events", "action": "insert", "row": {"session_id": "s", "seq": 7, "type": "event"}},
+            {"table": "app_session_events", "action": "delete", "key": {"session_id": "s", "seq": 7}},
+            {"table": "app_sessions", "action": "delete", "key": {"session_id": "s"}},
+        ]
+        for operation in operations:
+            RECONCILE._reverse_mutate(connection, operation, tables, float("inf"))
+        assert list(connection.execute("PRAGMA foreign_key_check")) == []
+        assert connection.total_changes == 4
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("defect", ["missing", "hash", "identity", "unmatched"])
+def test_reverse_baseline_required_and_bound(parity_stores, tmp_path, defect):
+    source, database = parity_stores
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    baseline_path = guards["baseline_path"]
+    receipt = json.loads(baseline_path.read_text())
+    if defect == "missing":
+        guards["baseline_path"] = None
+    else:
+        if defect == "hash":
+            receipt["identity_hash"] = "0" * 64
+        elif defect == "unmatched":
+            receipt["matched"] = False
+        else:
+            receipt["observations"]["storage"]["value"]["path"] += ".other"
+            values = {k: v["value"] for k, v in receipt["observations"].items()}
+            receipt["identity_hash"] = hashlib.sha256(RECONCILE._reverse_json(values).encode()).hexdigest()
+        baseline_path.write_text(json.dumps(receipt))
+    before = _reverse_snapshot(source)
+    with pytest.raises(RECONCILE.ReverseError, match="baseline"):
+        _reverse_apply(source, plan, guards)
+    assert _reverse_snapshot(source) == before
+
+
+def test_reverse_parity_failure_rolls_back(parity_stores, tmp_path, monkeypatch):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("PG title",))
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    before = _reverse_snapshot(source)
+    monkeypatch.setattr(RECONCILE, "_reverse_mutate", lambda *args: None)
+    with pytest.raises(RECONCILE.ReverseError, match="exact parity"):
+        _reverse_apply(source, plan, guards)
+    assert _reverse_snapshot(source) == before
+
+
+def test_reverse_deadline_rolls_back(parity_stores, tmp_path, monkeypatch):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("PG title",))
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    before, original = _reverse_snapshot(source), RECONCILE._reverse_mutate
+
+    def expire(*args):
+        original(*args)
+        monkeypatch.setattr(RECONCILE.time, "monotonic", lambda: args[-1] + 1)
+
+    monkeypatch.setattr(RECONCILE, "_reverse_mutate", expire)
+    with pytest.raises(RECONCILE.ReverseError):
+        _reverse_apply(source, plan, guards)
+    assert _reverse_snapshot(source) == before
+
+
+@pytest.mark.parametrize("side", ["postgres", "sqlite"])
+def test_reverse_oversized_row_refused(parity_stores, tmp_path, monkeypatch, side):
+    source, database = parity_stores
+    if side == "postgres":
+        database.change("UPDATE app_session_checkpoints SET label = %s", ("x" * 1000,))
+    else:
+        source.source.raw("UPDATE session_checkpoints SET label = ?", ("x" * 1000,))
+    monkeypatch.setattr(RECONCILE, "_PARITY_MAX_BYTES", 2 * 1024 * 1024 + 256 * 1024)
+    plan = tmp_path / "reverse-plan.json"
+    plan.write_text("old reviewed plan")
+    before = _reverse_snapshot(source)
+    with pytest.raises(RECONCILE.ReverseError):
+        RECONCILE.reconcile_reverse(sqlite_path=source.path, plan_path=plan)
+    assert plan.read_text() == "old reviewed plan" and _reverse_snapshot(source) == before
+    assert not list(tmp_path.glob(".sessions-reverse-*"))
+
+
+@pytest.mark.parametrize("card", [None, {}, {"card_id": "x"}, {"card_id": "x", "signature": ""}])
+def test_reverse_production_card_guard(tmp_path, card):
+    path = tmp_path / "card.json"
+    if card is not None:
+        path.write_text(json.dumps(card))
+    with pytest.raises(RECONCILE.ReverseError, match="signed-card"):
+        RECONCILE.reconcile_reverse(sqlite_path=tmp_path / "absent.db",
+            plan_path=tmp_path / "plan.json", production=True,
+            signed_card=path if card is not None else None)
+    assert not (tmp_path / "absent.db").exists()
+
+
+def test_reverse_production_uses_same_apply_path(parity_stores, tmp_path):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("production path",))
+    plan, _ = _reverse_plan(source, tmp_path)
+    guards = _reverse_guards(source, plan, tmp_path)
+    card = tmp_path / "card.json"
+    card.write_text(json.dumps({"card_id": "release-1202", "signature": "format-only"}))
+    assert _reverse_apply(source, plan, guards, production=True, signed_card=card)["success"]
+    assert RECONCILE.reconcile_parity(sqlite_path=source.path)["exact_equal"]
+
+
+def test_reverse_cli_redacts_and_protects_inputs(parity_stores, tmp_path, capsys):
+    source, database = parity_stores
+    database.change("UPDATE app_sessions SET title = %s", ("secret-title",))
+    argv = ["--mode", "reverse", "--scope", "all", "--sqlite", str(source.path)]
+    before = source.path.read_bytes()
+    assert RECONCILE.main([*argv, "--plan", str(source.path)]) == 2
+    assert "must not overwrite" in capsys.readouterr().err
+    assert source.path.read_bytes() == before
+    plan = tmp_path / "plan.json"
+    assert RECONCILE.main([*argv, "--plan", str(plan)]) == 0
+    output = capsys.readouterr()
+    assert "secret-title" not in output.out + output.err
+    guards = _reverse_guards(source, plan, tmp_path)
+    assert RECONCILE.main([*argv, "--plan", str(plan), "--apply",
+        "--baseline", str(guards["baseline_path"]), "--fence-file", str(guards["fence_file"])]) == 0
+    assert "secret-title" not in capsys.readouterr().out
