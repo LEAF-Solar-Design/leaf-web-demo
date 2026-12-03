@@ -316,6 +316,24 @@
       "notes": ""
     },
     {
+      "id": "history",
+      "plain": "History",
+      "means": "Saved graph revisions and their stored evaluation results in the Lab.",
+      "forms": {},
+      "replaces": [],
+      "code_names": [],
+      "notes": ""
+    },
+    {
+      "id": "runs",
+      "plain": "Runs",
+      "means": "Lab evaluations and their execution status and results.",
+      "forms": {},
+      "replaces": [],
+      "code_names": [],
+      "notes": ""
+    },
+    {
       "id": "test",
       "plain": "Test",
       "means": "A Change on probation for 4 hours on the Markets it touches.",

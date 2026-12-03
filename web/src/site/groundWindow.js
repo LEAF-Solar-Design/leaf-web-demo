@@ -81,10 +81,10 @@ export function useGroundWindow(active, contained = false, boardRef, occluders =
     }
     measure()
     const discovery = contained && typeof MutationObserver !== 'undefined' ? new MutationObserver((records) => {
-      if (records.some((record) => [...record.addedNodes, ...record.removedNodes].some((node) =>
+      if (records.some((record) => record.type === 'attributes' || [...record.addedNodes, ...record.removedNodes].some((node) =>
         node.nodeType === 1 && occluders.some(([selector]) => node.matches(selector) || node.querySelector(selector))))) schedule()
     }) : null
-    discovery?.observe(document.body, { childList: true, subtree: true })
+    discovery?.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] })
     window.addEventListener('resize', schedule)
     scroller?.addEventListener('scroll', schedule, { passive: true })
     return () => {
