@@ -1273,7 +1273,9 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
     }
     requires_plan = not discovery and ((plan_mode and plan_turn) or _plan_first_session(
         tenant_id, policy_session_id or session_id))
-    if requires_plan and not (plan_mode and action == "author_tool"):
+    # Authoring redeems its exact build plan below. Publication loads the
+    # durable staged change and enforces its own publication approval policy.
+    if requires_plan and not (plan_mode and action in {"author_tool", "request_publication"}):
         reason = _session_plan_refusal(tenant_id, policy_session_id or session_id, subject)
         if reason:
             # Older drawing clients still render their initial consent chip.

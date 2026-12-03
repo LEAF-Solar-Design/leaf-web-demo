@@ -57,7 +57,7 @@ const defaultUnauthorized = (error) =>
  * run-intent preparation are injected. The controller never runs a tool and
  * never imports a component.
  */
-export function createCatalogController({ services, adapters = {}, context = {} }) {
+export function createCatalogController({ services, adapters: baseAdapters = {}, context = {} }) {
   if (!services?.getTools || !services?.getCapabilities || !services?.routePrompt) {
     throw new Error('Catalog controller requires getTools, getCapabilities, and routePrompt services')
   }
@@ -71,6 +71,17 @@ export function createCatalogController({ services, adapters = {}, context = {} 
     guestReadsPaused: false,
     ...context,
   }
+  // delegates to the caller's adapters at call time; adds the current Plan choice to agent turns
+  const withLivePlanChoice = () => new Proxy(baseAdapters, {
+    get(target, key) {
+      if (key !== 'startAgentTurn' || typeof baseAdapters.startAgentTurn !== 'function') {
+        return Reflect.get(target, key)
+      }
+      return (text, hint, options) => baseAdapters.startAgentTurn(text, hint,
+        { ...options, plan_mode: current.planMode === true })
+    },
+  })
+  const adapters = withLivePlanChoice()
   let started = false
   let draft = null
   let draftGeneration = 0
@@ -638,7 +649,7 @@ export function createCatalogController({ services, adapters = {}, context = {} 
           await adapters.startAgentTurn(text, {
             lane: decision.lane, tool: decision.tool || null, confidence,
             rationale: `${decision.tool} is not ready here: ${reason}`,
-          }, { allowSecretOnce, plan_mode: current.planMode === true })
+          }, { allowSecretOnce })
         } catch (error) {
           if (!requestIsCurrent()) return undefined
           if (isSecretRefused(error)) throw error
@@ -680,7 +691,7 @@ export function createCatalogController({ services, adapters = {}, context = {} 
           commitDecision(decision, { requestText: text })
           try {
             if (!requestIsCurrent()) return undefined
-            await adapters.startAgentTurn(text, hint, { allowSecretOnce, plan_mode: current.planMode === true })
+            await adapters.startAgentTurn(text, hint, { allowSecretOnce })
             if (!requestIsCurrent()) return undefined
             publish({ agentMode: 'race', prompt: '' })
           } catch (error) {
@@ -695,7 +706,7 @@ export function createCatalogController({ services, adapters = {}, context = {} 
         } else {
           try {
             if (!requestIsCurrent()) return undefined
-            await adapters.startAgentTurn(text, hint, { allowSecretOnce, plan_mode: current.planMode === true })
+            await adapters.startAgentTurn(text, hint, { allowSecretOnce })
             if (!requestIsCurrent()) return undefined
             publish({ agentMode: 'primary', prompt: '' })
           } catch (error) {
