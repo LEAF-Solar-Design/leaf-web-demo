@@ -6,8 +6,12 @@ import logging
 import math
 import os
 import queue
+import re
 import threading
 import time
+
+# Host-controlled version text: keep only a bounded, plain version label.
+_VERSION_LABEL = re.compile(r"[A-Za-z0-9.+_-]{0,100}")
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -191,8 +195,7 @@ def _compare(kind, edition, inputs, python_result):
             raise ValueError()
         # Version text is host-controlled: retain only a bounded version label.
         version = response["meta"]["core_version"]
-        if isinstance(version, str) and len(version) <= 100 and all(
-                c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.+-_" for c in version):
+        if isinstance(version, str) and _VERSION_LABEL.fullmatch(version):
             core_version = version
         for index, (python, core) in enumerate(zip(expected, response["results"])):
             fields = []
