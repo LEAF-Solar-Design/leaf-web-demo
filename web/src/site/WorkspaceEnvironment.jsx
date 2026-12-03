@@ -107,7 +107,7 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
         <button type="button" tabIndex={entered ? -1 : undefined} onClick={() => enter('project')}>Open project or material</button>
         <button type="button" tabIndex={entered ? -1 : undefined} onClick={() => { onDescribe?.(); enter('studio') }}>Describe what to create</button>
         {hasContent && <button type="button" tabIndex={entered ? -1 : undefined} onClick={() => enter()}>Continue workspace</button>}
-        {typeof onSignIn === 'function' && <button type="button" tabIndex={entered ? -1 : undefined} onClick={() => onSignIn()}>Sign in</button>}
+        {typeof onSignIn === 'function' && <button type="button" className="environment-signin" tabIndex={entered ? -1 : undefined} onClick={() => onSignIn()}>Sign in</button>}
       </div>
       <nav className="environment-strip" aria-label="Workspace controls">
         <button ref={projectToggle} type="button" aria-expanded={panel === 'project'} aria-controls="environment-project-panel"
@@ -127,7 +127,9 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
         }}>Choose</button>
         <button ref={studioToggle} type="button" aria-expanded={panel === 'studio'} aria-controls="project-workspace-activity"
           onClick={() => panel === 'studio' ? close() : enter('studio')}>Studio</button>
-        {layoutProfile(profile) && <button type="button" aria-expanded={activeLayout.open} onClick={() => activeLayout.open ? closeLayout() : setLayout({ scope: layoutScope, open: true, preview: null })}>Layout</button>}
+        <span className="environment-strip-end">
+          {layoutProfile(profile) && <button type="button" aria-expanded={activeLayout.open} onClick={() => activeLayout.open ? closeLayout() : setLayout({ scope: layoutScope, open: true, preview: null })}>Layout</button>}
+        </span>
       </nav>
       {layoutProfile(profile) && activeLayout.open && <WorkspaceLayoutAsk key={layoutScope} scopeKey={scopeKey} profile={profile}
         mock={mock} canApplyLayout={canApplyLayout} position={committedHeader} onClose={closeLayout}

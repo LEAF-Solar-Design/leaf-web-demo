@@ -233,10 +233,9 @@ def _create(tenant, body):
             import lab_corpus_executor as corpus
             actor = _corpus_actor(tenant)
             context = _corpus_context(tenant, actor, block['settings'])
-            corpus.require_executor()
             from leaf_platform import project_lifecycle
             try:
-                corpus.read_sources(context)
+                corpus.admit_sources(context)
             except (ValueError, project_lifecycle.LifecycleForbidden, project_lifecycle.LifecycleUnavailable):
                 raise GraphRefused('lab_corpus_material_refused') from None
             authority = {'schema': 'leaf.lab-corpus-authority.v1', 'tenant_id': str(tenant),

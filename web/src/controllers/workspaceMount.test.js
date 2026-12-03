@@ -39,9 +39,36 @@ describe('console mount', () => {
     expect(mount.drawingOptions).toEqual({})
   })
 
-  it('is referentially stable across calls (provider callback identity depends on it)', () => {
+  it.each([undefined, null, '', 0, 42, false, {}, []].map((drawingId) => [drawingId]))('defaults an absent or non-string identity (%j) to the sample', (drawingId) => {
+    expect(consoleWorkspaceMount(drawingId)).toBe(consoleWorkspaceMount())
+    expect(consoleWorkspaceMount(drawingId).drawingId).toBe(CONSOLE_CONVERSE_DRAWING_ID)
+  })
+
+  it('follows the canvas drawing with the not_found retry', () => {
+    const mount = consoleWorkspaceMount('drawing-A')
+    expect(mount.drawingId).toBe('drawing-A')
+    expect(mount.retryNotFound).toBe(true)
+  })
+
+  it('memoizes frozen mounts per id and shares frozen drawing options across ids', () => {
+    const first = consoleWorkspaceMount('drawing-A')
+    const second = consoleWorkspaceMount('drawing-B')
+    expect(consoleWorkspaceMount('drawing-A')).toBe(first)
+    expect(consoleWorkspaceMount('drawing-B')).toBe(second)
     expect(consoleWorkspaceMount()).toBe(consoleWorkspaceMount())
-    expect(Object.isFrozen(consoleWorkspaceMount().drawingOptions)).toBe(true)
+    expect(Object.isFrozen(first)).toBe(true)
+    expect(Object.isFrozen(second)).toBe(true)
+    expect(first.drawingOptions).toBe(second.drawingOptions)
+    expect(first.drawingOptions).toBe(consoleWorkspaceMount().drawingOptions)
+    expect(Object.isFrozen(first.drawingOptions)).toBe(true)
+    expect(first.drawingOptions).toEqual({})
+  })
+
+  it('keeps only 32 mounts, evicting the oldest drawing', () => {
+    const mounts = Array.from({ length: 33 }, (_, index) => consoleWorkspaceMount(`cache-drawing-${index}`))
+    expect(consoleWorkspaceMount('cache-drawing-1')).toBe(mounts[1])
+    expect(consoleWorkspaceMount('cache-drawing-32')).toBe(mounts[32])
+    expect(consoleWorkspaceMount('cache-drawing-0')).not.toBe(mounts[0])
   })
 })
 
@@ -88,7 +115,9 @@ describe('call-site wiring', () => {
 
   it('SiteRoot mounts the console shape from the factory, not literals', () => {
     const src = read('../site/SiteRoot.jsx')
-    expect(src).toMatch(/<WorkspaceControllerProvider \{\.\.\.consoleWorkspaceMount\(\)\}>/)
+    expect(src).toMatch(/const \{ drawingId \} = useDrawingIdentity\(\)/)
+    expect(src).toMatch(/<WorkspaceControllerProvider \{\.\.\.consoleWorkspaceMount\(drawingId\)\}>/)
+    expect(src).toMatch(/<ConsoleWorkspaceMount>[\s\S]*?<App \/>[\s\S]*?<\/ConsoleWorkspaceMount>/)
     expect(src).not.toMatch(/drawingId="rooftop_demo"/)
   })
 

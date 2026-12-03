@@ -28,6 +28,7 @@ vi.mock('../drawing/DrawingIdentityProvider.jsx', () => ({
   DRAWING_MODE_CONSOLE: 'console',
   DRAWING_MODE_OPERATOR: 'operator',
   DrawingIdentityProvider: ({ children }) => <div data-testid="identity-stub">{children}</div>,
+  useDrawingIdentity: () => ({ drawingId: null }),
 }))
 vi.mock('../auth.js', () => ({
   isSignedIn: () => false,

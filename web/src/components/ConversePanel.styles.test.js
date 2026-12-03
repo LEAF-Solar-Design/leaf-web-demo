@@ -61,7 +61,7 @@ describe('ConversePanel V2 attribute styles', () => {
     const row = declarations('.converse-tool-row[data-converse-role="tool"]')
     expect(row).toMatch(/display:\s*flex\s*;/)
     expect(row).toMatch(/gap:\s*8px\s*;/)
-    expect(row).toMatch(/flex-wrap:\s*wrap\s*;/)
+    expect(row).toMatch(/flex-direction:\s*column\s*;/)
     expect(row).toMatch(/list-style:\s*none\s*;/)
     const pill = declarations('.converse-tool-chip')
     expect(pill).toMatch(/display:\s*inline-flex\s*;/)

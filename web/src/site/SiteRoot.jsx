@@ -43,6 +43,7 @@ import {
   DRAWING_MODE_CONSOLE,
   DRAWING_MODE_OPERATOR,
   DrawingIdentityProvider,
+  useDrawingIdentity,
 } from '../drawing/DrawingIdentityProvider.jsx'
 import { classifyDemo } from '../drawing/drawingIdentity.js'
 import './landing.css'
@@ -73,6 +74,15 @@ const SHEET_TARGETS = new Set(['l-000', 'g-000', 'a-101', 'a-102', 'e-401', 'c-2
 const BOOT_SEARCH = window.location.search
 const DEMO = classifyDemo(BOOT_SEARCH, isSignedIn())
 const PUBLIC_DEMO = DEMO.publicDemo
+
+function ConsoleWorkspaceMount({ children }) {
+  const { drawingId } = useDrawingIdentity()
+  return (
+    <WorkspaceControllerProvider {...consoleWorkspaceMount(drawingId)}>
+      {children}
+    </WorkspaceControllerProvider>
+  )
+}
 
 export default function SiteRoot() {
   // Evaluated once at boot — deep links into the console never see the site.
@@ -276,11 +286,11 @@ export default function SiteRoot() {
         <div className="studio-shell" data-scene="app" data-mode="console">
           <div className="studio-ground" ref={setStudioGround} role="region" aria-label="Drawing" aria-hidden={studioGround ? undefined : true} />
           <StudioGroundContext.Provider value={studioGround}>
-            <WorkspaceControllerProvider {...consoleWorkspaceMount()}>
+            <ConsoleWorkspaceMount>
               <Suspense fallback={<GroundSkeleton label="Studio" />}>
                 <App />
               </Suspense>
-            </WorkspaceControllerProvider>
+            </ConsoleWorkspaceMount>
           </StudioGroundContext.Provider>
         </div>
       ) : scene === 'leaf-platform' ? (

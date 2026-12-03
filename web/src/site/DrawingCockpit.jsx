@@ -302,10 +302,11 @@ export function useCursorReadout(ground, viewerRef, refs, canvasSelector = null)
       const viewer = viewerRef.current
       if (!viewer || !last) return
       const point = typeof viewer.unproject === 'function' ? viewer.unproject(last.x, last.y) : null
-      if (refs.x.current) refs.x.current.textContent = point ? formatCoordinate(point.x) : '·'
-      if (refs.y.current) refs.y.current.textContent = point ? formatCoordinate(point.y) : '·'
+      if (refs.x.current) refs.x.current.textContent = point && Number.isFinite(point.x) ? formatCoordinate(point.x) : '·'
+      if (refs.y.current) refs.y.current.textContent = point && Number.isFinite(point.y) ? formatCoordinate(point.y) : '·'
       const pose = typeof viewer.getPose === 'function' ? viewer.getPose() : null
-      if (refs.scale.current) refs.scale.current.textContent = formatScale(pose?.worldPerPixel)
+      const scale = formatScale(pose?.worldPerPixel)
+      if (refs.scale.current) refs.scale.current.textContent = scale === '·' ? '·' : scale
     }
     const onMove = (event) => {
       const target = event.target
@@ -353,7 +354,7 @@ export function StatusTabs({ name = '', onStart = null }) {
 //
 // The reference's bar is not a run of equal cells: the document tabs own the
 // left end and the drafting instruments own the right, with a gap between,
-// and ours carries a third group the reference has no equivalent for — the
+// and ours carries a third group the reference has no equivalent for · the
 // honesty signals (backend, solver, catalog fold, build). Flex `order` alone
 // arranged those three into ONE continuous strip: measured on the studio at
 // 1512x950 before this pass, every segment from x=505 to x=1504 was an
@@ -639,6 +640,13 @@ export function StatusToggles() {
   )
 }
 
+// Count the document's total layers consistently across the header, dock,
+// and footer, falling back to source facts when no layer table is available.
+export function drawingLayerNames(drawing) {
+  return Array.isArray(drawing?.layers) ? drawing.layers
+    : Object.keys(drawing?.sourceSummary?.countsByLayer || {})
+}
+
 export function CockpitStatus({ ground, viewerRef, shown = null, canvasIntake = undefined, selectedHandle = null, canvasSelector = null }) {
   const refs = useRef({ x: { current: null }, y: { current: null }, scale: { current: null } }).current
   useCursorReadout(ground, viewerRef, refs, canvasSelector)
@@ -652,14 +660,17 @@ export function CockpitStatus({ ground, viewerRef, shown = null, canvasIntake = 
   const scene = viewerRef?.current?.getDrawingScene?.()
   const sceneFor = canvasIntake === undefined ? shown : canvasIntake
   const stats = scene?.ready && sceneFor != null && scene.intake === sceneFor ? scene.renderStats : null
-  const layers = stats && `${stats.layers} ${stats.layers === 1 ? 'layer' : 'layers'}`
+  const layerCount = drawingLayerNames(shown).length
+  const layers = stats && `${layerCount} ${layerCount === 1 ? 'layer' : 'layers'}`
   const markers = stats?.markerReferences > 0
     ? ` · ${stats.markerReferences} block ${stats.markerReferences === 1 ? 'reference' : 'references'} shown as markers` : ''
   return (
     <span className="cockpit-status" data-testid="cockpit-status">
-      <span className="cockpit-coord">X <b ref={(el) => { refs.x.current = el }}>N/A</b></span>
-      <span className="cockpit-coord">Y <b ref={(el) => { refs.y.current = el }}>N/A</b></span>
-      <span className="cockpit-scale"><b ref={(el) => { refs.scale.current = el }}>N/A</b></span>
+      <span className="cockpit-coord">X <b ref={(el) => { refs.x.current = el }}>·</b></span>
+      {' · '}
+      <span className="cockpit-coord">Y <b ref={(el) => { refs.y.current = el }}>·</b></span>
+      {' · '}
+      <span className="cockpit-scale">Scale <b ref={(el) => { refs.scale.current = el }}>·</b></span>
       {shown && (
         <span className="cockpit-count" title={stats ? `${stats.paths} rendered paths · ${layers}${markers}` : undefined}>
           {stats ? <>{layers}
