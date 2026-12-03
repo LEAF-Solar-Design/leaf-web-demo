@@ -28,7 +28,7 @@ import {
   ProjectPageProposalRequest,
 } from "../ports/impl/appRunClient.js";
 import type { IntegrationTool } from "../ports/impl/appRunClient.js";
-import type { PlanGateCheckContext } from "../ports/impl/gateClient.js";
+import type { PlanGateCheckContext } from "../ports/index.js";
 import type {
   IntentSynthesizer,
   TurnIntent,

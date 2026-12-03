@@ -91,7 +91,7 @@ describe('project requests on surfaces without tool families', () => {
         expect(await controller.actions.dispatch()).toEqual(decision)
         expect(adapters.startAgentTurn).toHaveBeenCalledExactlyOnceWith(prompt, {
           lane: 'run', tool: decision.tool, confidence: 0.99, rationale: null,
-        }, { allowSecretOnce: false })
+        }, { allowSecretOnce: false, plan_mode: false })
         expect(adapters.commitDecision).not.toHaveBeenCalled()
         expect(controller.getState()).toMatchObject({ route: null, routeError: null,
           agentMode: 'primary', routing: false, prompt: '' })

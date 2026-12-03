@@ -3,6 +3,7 @@
 // in-repo importers; the implementation lives at the re-exported location and
 // is synced by scripts/sync-mushy-code.py (pin: harness/src/vendor/VENDOR-PIN.json).
 export * from "../vendor/mushy-author/ports/index.js";
+export type { PlanGateCheckContext } from "./impl/gateClient.js";
 
 // Host additions do not change the immutable vendor catalog.
 export const SPINE_TOOL_NAMES = [

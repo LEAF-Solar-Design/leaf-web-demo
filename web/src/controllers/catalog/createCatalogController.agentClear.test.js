@@ -43,7 +43,7 @@ describe('command bar prompt after dispatch', () => {
     expect(adapters.startAgentTurn).toHaveBeenCalledWith(
       prompt,
       expect.objectContaining({ lane: decision.lane, confidence: decision.confidence }),
-      { allowSecretOnce: false },
+      { allowSecretOnce: false, plan_mode: false },
     )
     expect(controller.getState().prompt).toBe('')
     expect(controller.getState().agentMode).toBe(mode)
