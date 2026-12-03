@@ -949,6 +949,45 @@ def _plan_refusal(record, tenant_id, session_id, subject, expired):
     return None
 
 
+def _session_plan_refusal(tenant_id, session_id, subject):
+    """Require the latest presented plan, never an individual action chip.
+
+    Authoring consumes its plan once. That stamp does not revoke the user's
+    consent for subsequent execution or idempotent campaign retries.
+    """
+    if _using_postgres():
+        store = _pg_store()
+        db, _ = store._load_platform()
+
+        def read(conn):
+            rows = conn.execute(
+                "SELECT * FROM agent_approvals WHERE tenant_id = %s AND session_id = %s "
+                "AND action = 'propose_build_plan' ORDER BY created_at DESC LIMIT 2",
+                (str(tenant_id), str(session_id)),
+            ).fetchall()
+            return [_pg_approval_record(row) for row in rows]
+
+        records = db.run_transaction(read)
+    else:
+        records = [record for path in approvals_dir().glob("*.json")
+                   if path == _approval_path(path.stem)
+                   for record in [read_pending(path.stem)]
+                   if record and record["tenant_id"] == str(tenant_id)
+                   and record["session_id"] == str(session_id)
+                   and record["action"] == "propose_build_plan"]
+    records = sorted(records, key=lambda record: record.get("created_at", ""), reverse=True)
+    if not records:
+        return "plan_required"
+    # Timestamp ties cannot establish which card superseded which. Ask again.
+    if len(records) > 1 and records[0].get("created_at") == records[1].get("created_at"):
+        return "plan_not_approved"
+    record = records[0]
+    if not _record_is_wellformed(record, record["confirmation_id"]):
+        return "plan_not_approved"
+    record = {key: value for key, value in record.items() if key != "consumed_at"}
+    return _plan_refusal(record, str(tenant_id), str(session_id), subject, _is_expired(record))
+
+
 def consumed_build_plan(tenant_id, session_id, turn_id, subject, confirmation_id=None):
     """Resolve the plan spent by this author in this app turn. Fail closed on ambiguity."""
     if not (session_id and turn_id and subject):
@@ -1224,6 +1263,26 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
     if action == "propose_build_plan":
         return _create_and_await()
 
+    # Consent precedes ALL redemption paths, including already-granted action
+    # confirmations and session grants. The rollout flag is authoritative for
+    # the composer plan path; persisted plan_first also tightens older clients.
+    discovery = action in {
+        "read_platform_state", "run_read_tool", "inspect_project_photo",
+        "ask_user", "request_confirmation",
+    }
+    requires_plan = not discovery and (plan_mode or _plan_first_session(
+        tenant_id, policy_session_id or session_id))
+    if requires_plan and not (plan_mode and action == "author_tool"):
+        reason = _session_plan_refusal(tenant_id, policy_session_id or session_id, subject)
+        if reason:
+            # Older drawing clients still render their initial consent chip.
+            # It is not plan consent: redemption re-enters this check and
+            # cannot execute until a session-bound plan has been approved.
+            if (reason == "plan_required" and not plan_mode
+                    and action == "run_drawing_edit_tool" and not args.get("confirmation_id")):
+                return _create_and_await()
+            return _deny(reason, act=act, extra={"gate": "policy"})
+
     if plan_mode and action == "author_tool":
         plan_id = args.get("plan_confirmation_id")
         if not isinstance(plan_id, str) or not plan_id:
@@ -1401,25 +1460,8 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
             return _allow("allow_via_approval", confirmation_id=str(confirmation_id))
         return _awaiting(record)
 
-    # PLAN-FIRST: the session policy can force an otherwise-auto action to
-    # confirm. Resolved HERE, in the gate, for two load-bearing reasons: only
-    # the app may mint an approvable confirmation_id (a locally minted one
-    # renders a chip that POST /api/agent/approvals/{id} answers 404), and the
-    # gate already holds the session identity it needs. The harness therefore
-    # needs NO new field and cannot assert the policy — otherwise a
-    # tenant-controlled turn body could weaken its own gating.
-    #
-    # It only ever NARROWS: an `auto` action becomes a confirmation; deny stays
-    # deny; an action already requiring approval is unchanged. An unreadable
-    # policy leaves today's behavior, which is right for a TIGHTENING feature —
-    # failing it closed would block every read on a storage blip.
-    # ask_user consults read_platform_state with this exact capabilities query.
-    plan_authoring = plan_mode and (
-        action in {"ask_user", "request_publication"} or
-        (action == "read_platform_state" and args == {"what": "capabilities"}))
-    if act.policy == "auto" and not plan_authoring and _plan_first_session(
-            tenant_id, policy_session_id or session_id):
-        return _create_and_await()
+    # Plan consent was checked before confirmation redemption. Discovery stays
+    # available while a card is pending; ordinary action policy still applies.
     if act.policy == "auto":
         return _allow("allow")
 

@@ -654,8 +654,17 @@ export class ConverseLoop {
         });
       }
 
+      const planHistory = planMode
+        ? planEvents(await store.eventsAfter(session.session_id, 0), input.authoritySessionId) : [];
+      const latestPlan = planHistory.findLast(event => event.type === "plan_proposed");
+      const planConfirmation = typeof latestPlan?.data.confirmation_id === "string"
+        ? await store.getConfirmation(latestPlan.data.confirmation_id) : null;
+      const planApproved = planConfirmation?.kind === "propose_build_plan" &&
+        planConfirmation.session_id === session.session_id &&
+        planConfirmation.status === "approved" && Date.parse(planConfirmation.expires_at) > Date.now();
       const tools = this.buildExecutor(session, turnId, state, emit, {
         planMode,
+        planApproved,
         projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
         instantAssignment: input.instantAssignment,
         instantDrawingContext: input.instantDrawingContext,
@@ -667,6 +676,9 @@ export class ConverseLoop {
       const canUseTool: CanUseTool = async (toolName, toolInput) => {
         const name = baseToolName(toolName);
         if (name === "propose_plan" && !planMode) return { behavior: "deny", message: "plan mode is off" };
+        if (name === "finish_project" && planMode && !planApproved) {
+          return { behavior: "deny", message: "propose a plan first and wait for approval" };
+        }
         if (isSpineTool(name)) {
           return { behavior: "allow", updatedInput: toolInput };
         }
@@ -828,6 +840,7 @@ export class ConverseLoop {
     emit: (type: ConverseEventType, data: Record<string, unknown>) => Promise<void>,
     instant: {
       planMode: boolean;
+      planApproved: boolean;
       projectWithoutDrawing: boolean;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
@@ -1169,6 +1182,9 @@ export class ConverseLoop {
         return err(`unknown tool: ${toolName}`);
       }
       if (tool === "propose_plan" && !instant.planMode) return err("plan mode is off");
+      if (tool === "finish_project" && instant.planMode && (!instant.planApproved || planProposed)) {
+        return err("propose a plan first and wait for approval");
+      }
       await emit("tool_call", { tool, args_summary: argsSummary(tool, args) });
 
       let result: SpineToolResult;
@@ -1282,7 +1298,7 @@ export class ConverseLoop {
           }
           verdict = await gate.check(consult.action, consult.args, {
             tenantId, sessionId, turnId,
-            ...(tool === "propose_project_page" || tool === "inspect_project_photo" || tool === "propose_project_photo_assignments" ? {
+            ...(tool === "finish_project" || tool === "propose_project_page" || tool === "inspect_project_photo" || tool === "propose_project_photo_assignments" ? {
               authoritySessionId: instant.authoritySessionId, authorityTurnId: instant.authorityTurnId,
             } : {}),
           });
@@ -1468,7 +1484,9 @@ export class ConverseLoop {
       return result;
     };
 
-    const names = instant.planMode ? SPINE_TOOL_NAMES : SPINE_TOOL_NAMES.filter(name => name !== "propose_plan");
+    const names = SPINE_TOOL_NAMES.filter(name =>
+      (instant.planMode || name !== "propose_plan") &&
+      (!instant.planMode || instant.planApproved || name !== "finish_project"));
     return { list: () => names, execute };
   }
 
