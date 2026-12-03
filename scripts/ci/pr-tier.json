@@ -73,6 +73,8 @@
     "reconcile-staging-fleet",
     "reconcile-upload-authority",
     "scripts-ci-read-audit",
+    "scripts-ci-run-all-gates-selection",
+    "scripts-ci-selection",
     "scripts-ci-suite-reads",
     "scripts-investor-demo-link",
     "scripts-native-command-coordinator",
@@ -823,7 +825,7 @@
   ],
   "enabled": true,
   "generated_from": {
-    "catalog_sha256": "83ad1ad67702a0715b777a3fca59978c237cbf32a1ced27fdc6c465c9a1deca7",
+    "catalog_sha256": "eefd9f429ea2308b1b9ae318f26b294b5d2cd355bc8581a485baa1a40af2d30b",
     "input_sha256s": {
       "fail30": "1d12f16a43d821eed38c6c411a1639d2e0af5241db8ae50e372bfa2c02443d4a",
       "proposal": "b7ee7af28e7da38b36ec81821a9ad977d7100b40a2047318603ac8c6b7929f87",
@@ -831,6 +833,15 @@
     }
   },
   "path_rules": {
+    "scripts-ci-run-all-gates-selection": [
+      "scripts/ci/",
+      "scripts/run-all-gates.py",
+      "tests/test_run_all_gates_selection.py"
+    ],
+    "scripts-ci-selection": [
+      "scripts/ci/",
+      "scripts/run-all-gates.py"
+    ],
     "scripts-investor-demo-link": [
       "scripts/investor_demo_link.py",
       "server/investor_demo.py",
@@ -850,6 +861,12 @@
     ],
     "scripts-native-session-contract": [
       "scripts/native_preview_session_contract.py"
+    ],
+    "scripts-solar-w1-studio-solve": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-agent-e2e": [
+      "server/routers/sessions.py"
     ],
     "server-agent-gate-build-plan": [
       "server/agent_gate.py",
@@ -1051,6 +1068,9 @@
       "server/solar_sizing_client.py",
       "server/solar_solve_results.py"
     ],
+    "server-solar-tool-nec-conduit-fill": [
+      "server/solar_nec.py"
+    ],
     "server-tenant-catalog": [
       "server/branch_tools/tenant_catalog.py",
       "server/routers/tools.py"
@@ -1074,6 +1094,9 @@
     "server-upload-extraction-concurrency": [
       "server/dxf_extract_child.py",
       "server/guest_uploads.py"
+    ],
+    "server-w1-solve-split": [
+      "server/solar_sizing_client.py"
     ],
     "server-workspace-identity-echo": [
       "server/investor_demo.py",

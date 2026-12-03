@@ -1262,6 +1262,24 @@ def test_committed_pr_tier_path_rules_select_heavy_and_new_suites(
     assert expected_sid in related
 
 
+# Merge-train breaks of 2026-12-02 (#4023, #4028, #4033): tier mode skipped these suites
+# for the PRs that broke them, so each (changed path, suite) pair must select its suite.
+@pytest.mark.parametrize("changed_path,expected_sid", [
+    ("server/solar_nec.py", "server-solar-tool-nec-conduit-fill"),
+    ("server/solar_sizing_client.py", "scripts-solar-w1-studio-solve"),
+    ("server/solar_sizing_client.py", "server-w1-solve-split"),
+    ("server/routers/sessions.py", "server-agent-e2e"),
+])
+def test_tier_selects_suites_behind_known_train_breaks(runner, monkeypatch, changed_path, expected_sid):
+    suites = runner.build_suites()
+    document = json.loads((ROOT / "scripts/ci/pr-tier.json").read_text(encoding="utf-8"))
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", "PULL_REQUEST_UPDATED")
+    monkeypatch.delenv("TRUSTED_SHA", raising=False)
+    monkeypatch.delenv("LEAF_PRIORITY_SUITES", raising=False)
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps([changed_path]))
+    assert expected_sid in {s.id for s in runner.select_pr_tier(suites, document)}
+
+
 @pytest.mark.parametrize("bad_rules", [
     [], {"absent-suite": ["server/a.py"]}, {"tier-member": []},
     {"tier-member": ["/abs/path.py"]}, {"tier-member": ["server/../escape.py"]},

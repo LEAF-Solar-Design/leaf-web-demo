@@ -1078,27 +1078,33 @@ printf '%s\\n' "$gate_status"
         self.assertTrue(after.startswith(guard))
         self.assertLess(script.index(guard), script.index('python scripts/run-all-gates.py'))
 
-    def _run_autofill_solver_outcome(self, build_id, allowed=None, fetch_status=1):
+    def _run_autofill_solver_outcome(self, build_id, allowed=None, fetch_status=1,
+                                     extra_env=None, capture_dir=None,
+                                     revision='inert-revision'):
         script = CI_PATH.read_text(encoding="utf-8")
-        start = script.index('autofill_solver_fatal=0\nif fetch_autofill_solver; then')
+        start = script.index('capture_solver_allowance() {\n')
+        self.assertLess(start, script.index('autofill_solver_fatal=0\nif fetch_autofill_solver; then'))
         end = script.index('\n', script.index('# LEAF_AUTOFILL_SOLVER_END\n', start)
                            + len('# LEAF_AUTOFILL_SOLVER_END\n'))
         env = {key: value for key, value in os.environ.items()
-               if key not in ('BASH_ENV', 'CODEBUILD_BUILD_ID',
-                              'LEAF_AUTOFILL_SOLVER_ABSENT_ALLOWED',
-                              'LEAF_AUTOFILL_SOLVER_ABSENT_OK')}
+               if key != 'BASH_ENV'
+               and not key.startswith(('LEAF_', 'FORGE_', 'CODEBUILD_', 'CI_SHARD_'))}
         if build_id is not None:
             env['CODEBUILD_BUILD_ID'] = build_id
         if allowed is not None:
             env['LEAF_AUTOFILL_SOLVER_ABSENT_ALLOWED'] = allowed
+        env.update(extra_env or {})
+        block = script[start:end]
+        if capture_dir is not None:
+            block = block.replace('/tmp/process-capture', shlex.quote(capture_dir.as_posix()))
         command = ('set -euo pipefail\n'
                    'autofill_solver_fatal=1\n'
                    'fetch_autofill_solver() {\n'
-                   '  autofill_solver_revision=inert-revision\n'
+                   f'  autofill_solver_revision={revision}\n'
                    '  autofill_solver_key=inert-seed\n'
                    f'  return {fetch_status}\n'
                    '}\n')
-        command += script[start:end] + '\nenv\n'
+        command += block + '\nenv\nprintf "autofill_solver_fatal=%s\\n" "$autofill_solver_fatal"\n'
         return subprocess.run([BASH, '-c', command], env=env,
                               capture_output=True, text=True, timeout=30)
 
@@ -1143,6 +1149,140 @@ printf '%s\\n' "$gate_status"
                 self.assertIn('AUTOFILL_SOLVER_REVISION=inert-revision', result.stdout.splitlines())
                 self.assertNotIn('LEAF_AUTOFILL_SOLVER_ABSENT_OK=', result.stdout)
                 self.assertEqual(result.stderr, '')
+
+    CAPTURE_ENV = {'LEAF_PROCESS_CAPTURE': '1'}
+    SOLVER_FATAL = ('FATAL: autofill-solver unavailable on this worker '
+                    '(dep-cache seed and S3 fetch both failed); seed the leaf-web-demo '
+                    'dep cache or run on a credentialed worker\n')
+
+    @unittest.skipUnless(BASH, "bash is not on PATH; capture solver allowance requires bash")
+    def test_manual_capture_continues_without_solver(self):
+        pinned = 'a' * 40
+        for revision, expected in ((pinned, pinned), ('inert-revision', '')):
+            for shards in (None, '', '1'):
+                with self.subTest(revision=revision, shards=shards), \
+                        tempfile.TemporaryDirectory() as temporary:
+                    capture = Path(temporary) / 'process-capture'
+                    extra = dict(self.CAPTURE_ENV)
+                    if shards is not None:
+                        extra['CI_SHARD_TOTAL'] = shards
+                    result = self._run_autofill_solver_outcome(
+                        'device:dv-0123456789abcdef', extra_env=extra, capture_dir=capture,
+                        revision=revision)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stderr, '')
+                    lines = result.stdout.splitlines()
+                    self.assertEqual(lines.count('LEAF_CAPTURE solver_absent'), 1)
+                    self.assertIn('LEAF_AUTOFILL_SOLVER_ABSENT_OK=1', lines)
+                    self.assertIn('autofill_solver_fatal=0', lines)
+                    self.assertNotIn('AUTOFILL_SOLVER_ROOT=', result.stdout)
+                    raw = (capture / 'solver-status.json').read_bytes()
+                    self.assertEqual(raw, ('{"schema":"leaf.capture-solver-status.v1","solver":"absent",'
+                                           f'"revision":"{expected}"}}\n').encode())
+                    self.assertEqual(json.loads(raw), {"schema": "leaf.capture-solver-status.v1",
+                                                       "solver": "absent", "revision": expected})
+
+    @unittest.skipUnless(BASH, "bash is not on PATH; capture solver allowance requires bash")
+    def test_capture_solver_status_write_failure_keeps_outcome(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            blocker = Path(temporary) / 'not-a-directory'
+            blocker.write_text('', encoding='utf-8')
+            result = self._run_autofill_solver_outcome(
+                'device:dv-0123456789abcdef', extra_env=self.CAPTURE_ENV,
+                capture_dir=blocker / 'process-capture')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, '')
+        self.assertIn('LEAF_CAPTURE solver_absent', result.stdout.splitlines())
+        self.assertIn('LEAF_AUTOFILL_SOLVER_ABSENT_OK=1', result.stdout.splitlines())
+
+    @unittest.skipUnless(BASH, "bash is not on PATH; capture solver allowance requires bash")
+    def test_non_capture_device_build_without_solver_stays_fatal(self):
+        cases = [
+            {},
+            {'LEAF_PROCESS_CAPTURE': '0'},
+            {'LEAF_PROCESS_CAPTURE': 'true'},
+            {'LEAF_PROCESS_CAPTURE': '1', 'CI_SHARD_TOTAL': '6'},
+            {'LEAF_PROCESS_CAPTURE': '1', 'CODEBUILD_WEBHOOK_HEAD_REF': 'refs/pull/7/head'},
+            {'LEAF_PROCESS_CAPTURE': '1', 'CODEBUILD_WEBHOOK_EVENT': 'PUSH'},
+            {'LEAF_PROCESS_CAPTURE': '1', 'CODEBUILD_WEBHOOK_BASE_REF': 'refs/heads/main'},
+            {'LEAF_PROCESS_CAPTURE': '1', 'CODEBUILD_WEBHOOK_TRIGGER': 'pr/7'},
+            {'LEAF_PROCESS_CAPTURE': '1', 'FORGE_CI_OPERATION': 'push'},
+            {'LEAF_PROCESS_CAPTURE': '1', 'LEAF_RELAY_MANIFEST': 'manifest.json'},
+            {'LEAF_PROCESS_CAPTURE': '1', 'CODEBUILD_INITIATOR': 'states/leaf-forge-ci-relay'},
+            {'LEAF_PROCESS_CAPTURE': '1', 'CODEBUILD_SOURCE_VERSION': 'pr/7'},
+            {'LEAF_PROCESS_CAPTURE': '1', 'CODEBUILD_SOURCE_VERSION': 'refs/pull/7/head'},
+        ]
+        for extra in cases:
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temporary:
+                capture = Path(temporary) / 'process-capture'
+                result = self._run_autofill_solver_outcome(
+                    'device:dv-0123456789abcdef', extra_env=extra, capture_dir=capture)
+                # Exit 1 comes only from the autofill_solver_fatal=1 guard line.
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr, self.SOLVER_FATAL)
+                self.assertFalse(capture.exists())
+
+    @unittest.skipUnless(BASH, "bash is not on PATH; capture solver allowance requires bash")
+    def test_capture_allowance_leaves_other_solver_paths_unchanged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            capture = Path(temporary) / 'process-capture'
+            allowed = self._run_autofill_solver_outcome(
+                'device:dv-0123456789abcdef', '1', extra_env=self.CAPTURE_ENV, capture_dir=capture)
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            self.assertIn('autofill-solver: absent allowed by LEAF_AUTOFILL_SOLVER_ABSENT_ALLOWED',
+                          allowed.stdout.splitlines())
+            self.assertNotIn('LEAF_CAPTURE', allowed.stdout)
+            for build_id in (None, 'leaf-ci:build'):
+                result = self._run_autofill_solver_outcome(
+                    build_id, extra_env=self.CAPTURE_ENV, capture_dir=capture)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn('LEAF_CAPTURE', result.stdout)
+                self.assertIn('LEAF_AUTOFILL_SOLVER_ABSENT_OK=1', result.stdout.splitlines())
+            success = self._run_autofill_solver_outcome(
+                'device:dv-0123456789abcdef', fetch_status=0, extra_env=self.CAPTURE_ENV,
+                capture_dir=capture)
+            self.assertEqual(success.returncode, 0, success.stdout + success.stderr)
+            self.assertNotIn('LEAF_CAPTURE', success.stdout)
+            self.assertFalse(capture.exists())
+        script = CI_PATH.read_text(encoding="utf-8")
+        block = script.split("# LEAF_AUTOFILL_SOLVER_BEGIN\n", 1)[1].split(
+            "# LEAF_AUTOFILL_SOLVER_END", 1)[0]
+        self.assertNotIn('AWS_', block.split('capture_solver_allowance() {', 1)[1])
+        self.assertNotIn('--env-file', script)
+
+    @unittest.skipUnless(BASH, "bash is not on PATH; selector timeout requires bash")
+    def test_selector_decide_is_time_bounded(self):
+        script = CI_PATH.read_text(encoding="utf-8")
+        self.assertIn('timeout 60 python -I -B "$selection_dir/select_tests.py" decide \\\n', script)
+        self.assertEqual(script.count('"$selection_dir/select_tests.py" decide'), 1)
+        start = script.index('          decide_status=0\n')
+        tail = '            selection_bootstrap_reason=selector_timeout\n          fi\n'
+        end = script.index(tail, start) + len(tail)
+        block = script[start:end]
+        self.assertIn('> "$selection_dir/decision-lines.txt" || decide_status=$?\n', block)
+        for status, ready, reason in ((0, '1', 'trusted_load_failed'),
+                                      (124, '0', 'selector_timeout'),
+                                      (1, '0', 'trusted_load_failed'),
+                                      (137, '0', 'trusted_load_failed')):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+                command = ('set -euo pipefail\n'
+                           f'selection_dir={shlex.quote(Path(temporary).as_posix())}\n'
+                           'CODEBUILD_SRC_DIR=. TRUSTED_SHA=trusted HEAD_SHA=head pr_number=\n'
+                           'selection_ready=0\n'
+                           'selection_bootstrap_reason=trusted_load_failed\n'
+                           'timeout() { printf "TIMEOUT %s %s\\n" "$1" "$2" >&2; '
+                           f'return {status}; }}\n'
+                           + block +
+                           'printf "READY=%s REASON=%s\\n" "$selection_ready" '
+                           '"$selection_bootstrap_reason"\n')
+                snippet = Path(temporary) / 'decide.sh'
+                snippet.write_text(command, encoding='utf-8', newline='\n')
+                result = subprocess.run([BASH, snippet.as_posix()], capture_output=True,
+                                        text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, 'TIMEOUT 60 python\n')
+                self.assertEqual(result.stdout, f'READY={ready} REASON={reason}\n')
 
     def test_gate_proof_receipt_guard(self):
         script = CI_PATH.read_text(encoding="utf-8")
