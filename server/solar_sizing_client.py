@@ -183,10 +183,26 @@ def recommend(response, accepted_string_length=None):
     string_voltage = per_module * length
     passes = string_voltage <= max_dc_voltage
     suggested = 0 if passes else max(1, math.floor(max_dc_voltage / per_module))
-    return {"panels_in_sequence": length, "voc_cold": {
+    result = {"panels_in_sequence": length, "voc_cold": {
         "passes": passes, "override_accepted": False, "suggested_string_length": suggested,
         "per_module": per_module, "string_voltage": string_voltage,
         "max_dc_voltage": max_dc_voltage}}
+    if os.environ.get("LEAF_NEC_AUTHORITY") != "shadow":
+        return result
+    nec_authority = None
+    try:
+        try:
+            from . import nec_authority
+        except ImportError:
+            import nec_authority
+        nec_authority.shadow_compare("voc-check", "2023", {
+            "n": length, "settings": {"voc_stc": response.voc,
+            "temp_coeff_voc_percent_per_c": response.bvoc,
+            "temp_min_c": response.min_temp, "max_dc_voltage": max_dc_voltage}}, result)
+    except Exception:
+        if nec_authority is not None:
+            nec_authority.observation_error()
+    return result
 
 
 class SizingParams(StrictModel):
