@@ -32,6 +32,7 @@ from customization_service import CustomizationService
 from customization_service import CustomizationServiceError
 from customization_store import SQLiteCustomizationStore
 from routers import author as author_router
+from _drawing_provision import drawing_store, provision_drawing
 
 
 BASE = "a" * 40
@@ -437,6 +438,7 @@ def test_real_authority_route_survives_repository_admission_until_stage_terminal
     monkeypatch.setattr(customization_service.entitlements, "entitlements_for",
                         lambda *_args: {"build": True, "converse": True})
     monkeypatch.setattr(turn_runner.request_journal, "enabled", lambda: False)
+    provision_drawing(tenant, "authority-drawing")
     session = session_store.get_or_create_session(str(tenant), "authority-drawing")
     sid = session["session_id"]
     app = FastAPI()

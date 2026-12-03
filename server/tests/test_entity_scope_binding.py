@@ -22,12 +22,14 @@ import session_store
 import turn_runner
 from routers import sessions as sessions_router
 from test_turn_runner import turn_stub, _wait_until
+from _drawing_provision import drawing_store, provision_drawing
 
-E = {"drawing_id": "D", "handle": "AB12"}
+DRAWING_ID = "scope-drawing"
+E = {"drawing_id": DRAWING_ID, "handle": "AB12"}
 INTAKE = {"polylines": [{"handle": "AB12"}, {"handle": "CD34"}],
           "circles": [{"handle": "EF56"}]}
 SOURCE = json.dumps(INTAKE).encode()
-B = {"drawing_id": "D", "base_version": 7,
+B = {"drawing_id": DRAWING_ID, "base_version": 7,
      "base_source_sha256": hashlib.sha256(SOURCE).hexdigest(), "allowed_handles": ["AB12"]}
 
 
@@ -47,17 +49,25 @@ def lane(monkeypatch, turn_stub):
     monkeypatch.setattr(turn_runner.session_policy, "get_policy", lambda *a: "confirm_all")
     monkeypatch.setattr(turn_runner.agent_ledger, "append", lambda *a, **k: None)
     monkeypatch.setattr(turn_runner.telemetry_sink, "emit", lambda *a, **k: None)
-    sess = session_store.get_or_create_session(tenant, "D")
+    provision_drawing(tenant, DRAWING_ID)
+    sess = session_store.get_or_create_session(tenant, DRAWING_ID)
     reads = []
     backend = SimpleNamespace(get=lambda key: SOURCE)
-    monkeypatch.setattr(entity_scope.write_loop, "backend_for_tenant", lambda *a, **k: backend)
-    monkeypatch.setattr(entity_scope.store, "resolve_version", lambda b, t, d, v: (7, "source-7"))
 
     def read(b, t, d, v):
         reads.append((d, v))
         return v, deepcopy(INTAKE)
 
-    monkeypatch.setattr(entity_scope.write_loop, "read_intake", read)
+    # Scope snapshots use a controlled version without replacing the shared
+    # modules that the drawing read route uses to authorize the real upload.
+    monkeypatch.setattr(entity_scope, "write_loop", SimpleNamespace(
+        backend_for_tenant=lambda *a, **k: backend,
+        read_intake=read,
+        ProofStateUnreadable=entity_scope.write_loop.ProofStateUnreadable,
+    ))
+    monkeypatch.setattr(entity_scope, "store", SimpleNamespace(
+        resolve_version=lambda b, t, d, v: (7, "source-7"),
+    ))
     app = FastAPI()
     install_error_handlers(app)
     app.add_middleware(sessions_router.MessageBodyLimitMiddleware)
@@ -87,10 +97,10 @@ def proposal(lane, shapes=("proposed_run",), capability="drawing.write"):
     forged = dict(B, allowed_handles=["CD34"])
     lane.stub.SCRIPT = []
     for shape in shapes:
-        data = {"confirmation_id": lane.cid, "dwg": "D", "tool": "drawing.write",
+        data = {"confirmation_id": lane.cid, "dwg": DRAWING_ID, "tool": "drawing.write",
                 "params": {"x": 1}, "capability": capability,
                 "kind": "run_capability", "entity_scope": forged,
-                "payload": {"dwg": "D", "entity_scope": forged}}
+                "payload": {"dwg": DRAWING_ID, "entity_scope": forged}}
         lane.stub.SCRIPT.append({"type": shape, "data": data})
     lane.stub.SCRIPT.append({"type": "turn_complete", "data": {"stop_reason": "awaiting_approval"}})
 
@@ -180,7 +190,7 @@ def test_other_drawing_is_refused_without_reading_it(lane):
 
 
 MALFORMED = [("null", None), ("array", []), ("scalar", "AB12"), ("empty_object", {}),
-             ("missing_drawing", {"handle": "AB12"}), ("missing_handle", {"drawing_id": "D"}),
+             ("missing_drawing", {"handle": "AB12"}), ("missing_handle", {"drawing_id": DRAWING_ID}),
              ("extra_key", dict(E, allowed_handles=["AB12"]))]
 for field in E:
     for name, value in [("null", None), ("number", 1), ("boolean", True), ("array", []),
@@ -221,7 +231,7 @@ def test_reattach_after_proposal_preserves_approval_binding(lane):
     proposal(lane)
     assert lane.post({"text": "move A", "entity_scope": E}).status_code == 202
     lane.drain()
-    session_store.get_or_create_session(lane.tenant, "D", scope_kind="entity", scope_handle="CD34")
+    session_store.get_or_create_session(lane.tenant, DRAWING_ID, scope_kind="entity", scope_handle="CD34")
     assert session_store.get_session(lane.sid)["scope_handle"] == "CD34"
     assert session_store.get_approval(lane.cid)["payload"]["entity_scope"] == B
     resume(lane)
@@ -229,7 +239,7 @@ def test_reattach_after_proposal_preserves_approval_binding(lane):
 
 
 def test_unbound_turn_never_inherits_session_scope(lane):
-    session_store.get_or_create_session(lane.tenant, "D", scope_kind="entity", scope_handle="AB12")
+    session_store.get_or_create_session(lane.tenant, DRAWING_ID, scope_kind="entity", scope_handle="AB12")
     proposal(lane)
     assert lane.post({"text": "move A"}).status_code == 202
     lane.drain()
@@ -273,7 +283,7 @@ def run_policy_resume(lane, monkeypatch):
     assert lane.post({"text": "move A", "entity_scope": E}).status_code == 202
     lane.drain()
     wait_terminal()
-    session_store.get_or_create_session(lane.tenant, "D", scope_kind="entity", scope_handle="CD34")
+    session_store.get_or_create_session(lane.tenant, DRAWING_ID, scope_kind="entity", scope_handle="CD34")
     lane.stub.SCRIPT = [{"type": "turn_complete", "data": {"stop_reason": "end_turn"}}]
     monkeypatch.setattr(turn_runner.session_policy, "get_policy", lambda *a: "auto_approve_reads")
     monkeypatch.setattr(turn_runner.agent_gate, "read_pending_strict", lambda *a: (None, "absent"))
@@ -282,7 +292,7 @@ def run_policy_resume(lane, monkeypatch):
     lane.drain()
     wait_terminal(2)
     assert [e["entity_scope"] for e in starts(lane)] == [B, B]
-    assert lane.reads == [("D", 7)]
+    assert lane.reads == [(DRAWING_ID, 7)]
     assert starters == [True]
 
 
@@ -388,7 +398,7 @@ def test_binding_pins_one_numeric_source_version(lane, monkeypatch):
     assert lane.post({"text": "move A", "entity_scope": E}).status_code == 202
     lane.drain()
     assert head == [8]
-    assert lane.reads == [("D", 7)]
+    assert lane.reads == [(DRAWING_ID, 7)]
     assert starts(lane)[0]["entity_scope"] == B
 
 
@@ -502,7 +512,7 @@ def test_request_id_distinguishes_entity_scope(lane, monkeypatch, order):
         assert response.json()["error"]["error_code"] == "BAD_PARAMS"
     assert lane.post(body).status_code in (200, 202)
     assert len(starts(lane)) == 1
-    assert lane.reads == [("D", 7)]
+    assert lane.reads == [(DRAWING_ID, 7)]
     assert digests[0] != digests[1] != digests[2]
     assert digests[0] == digests[3]
     assert json.dumps(digests[2]) == json.dumps({"text": "move", "classifier_hint": None, "model": None, "queue": False})
@@ -518,7 +528,7 @@ def binding_journal(lane, monkeypatch):
                         lambda *a: (8, {"polylines": [{"handle": "CD34"}]}))
     rid = str(uuid.uuid4())
     body = {"text": "move", "request_id": rid, "entity_scope": E}
-    row = {"request_id": rid, "tenant_id": lane.tenant, "drawing_id": "D",
+    row = {"request_id": rid, "tenant_id": lane.tenant, "drawing_id": DRAWING_ID,
            "session_id": lane.sid, "principal_key": "", "org_id": None, "project_id": None,
            "digest": journal.payload_digest({"text": "move", "classifier_hint": None,
                                              "model": None, "queue": False, "entity_scope": E}),
@@ -759,7 +769,7 @@ def test_invalid_stored_binding_requires_fresh_approval(lane, value):
     session_store.create_approval(lane.cid, lane.sid, lane.tenant, turn_id="proposal",
                                   tool="drawing.write", params={}, capability="drawing.write",
                                   rationale=None, kind="run", ttl_s=300,
-                                  payload={"dwg": "D", "entity_scope": value})
+                                  payload={"dwg": DRAWING_ID, "entity_scope": value})
     session_store.decide_approval(lane.cid, True)
     response = lane.post({"confirm": {"confirmationId": lane.cid, "approved": True}})
     assert response.status_code == 409
@@ -771,7 +781,7 @@ def test_invalid_stored_binding_requires_fresh_approval(lane, value):
 
 # This passes on main by construction and is kept as a regression guard.
 def test_foreign_and_unknown_sessions_do_not_read_drawing(lane):
-    foreign = session_store.get_or_create_session("foreign-" + uuid.uuid4().hex, "D")
+    foreign = session_store.get_or_create_session("foreign-" + uuid.uuid4().hex, DRAWING_ID)
     for sid in [foreign["session_id"], "unknown-session"]:
         response = lane.client.post(f"/api/sessions/{sid}/messages", json={"text": "move A", "entity_scope": E})
         assert response.status_code == 404

@@ -14,7 +14,7 @@ Covers:
   GET  /api/sessions/{id}/stream      -> SSE replay from after_seq
   GET  /api/sessions/{id}/transcript  -> ascending events, limit clamp
 
-Hermetic: in-process TestClient wrapping ONLY routers/sessions.py. SESSIONS_DB
+Hermetic: in-process TestClient wrapping sessions and drawing intake routes. SESSIONS_DB
 is redirected to a fresh tmp path BEFORE the first import of session_store
 (read once at import time — same posture as tests/test_agent_approvals.py /
 tests/test_turn_runner.py) so the real server/sessions.db is never touched.
@@ -33,6 +33,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
+from unittest.mock import Mock
 
 _TMP_DIR = Path(tempfile.mkdtemp(prefix="sessions-routes-test-"))
 _TMP_DB = _TMP_DIR / "sessions.db"
@@ -44,11 +45,18 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import pytest  # noqa: E402
+from starlette.responses import Response  # noqa: E402
 
 import entitlements  # noqa: E402
+import deps  # noqa: E402
+import drawing_access  # noqa: E402
 import session_store  # noqa: E402  (import after env redirect, by design)
 import turn_runner  # noqa: E402
+import write_loop  # noqa: E402
+import store  # noqa: E402
+from routers import session as drawing_route  # noqa: E402
 from routers import sessions as sessions_router  # noqa: E402
+from _drawing_provision import drawing_store as drawing_env, provision_drawing  # noqa: E402
 
 REAL_DB_PATH = SERVER_DIR / "sessions.db"
 
@@ -78,8 +86,30 @@ def test_sessions_db_isolated_to_tmp_path():
 
 
 # --------------------------------------------------------------------------- #
-# HTTP harness: minimal FastAPI app wrapping ONLY the sessions router
+# HTTP harness: minimal FastAPI app wrapping sessions and drawing intake
 # --------------------------------------------------------------------------- #
+@pytest.fixture(params=[False, True], ids=["offline", "live"])
+def drawing_read_mode(request, monkeypatch):
+    from types import SimpleNamespace
+    from broker import _resolve_live_dwg
+    from envelopes import ErrorCode, err_envelope
+
+    monkeypatch.setattr(deps, "APS_LIVE", request.param)
+
+    def extract(url, *, json, **kwargs):
+        assert url.endswith("/broker/extract")
+        # Exercise the real broker library resolver, but never start APS.
+        try:
+            _resolve_live_dwg(json["dwg"])
+        except ValueError:
+            body = err_envelope(ErrorCode.BAD_PARAMS, "drawing unavailable", False)
+            return SimpleNamespace(status_code=400, json=lambda: body)
+        return SimpleNamespace(status_code=200, json=lambda: {"intake": {"layers": []}})
+
+    monkeypatch.setattr(drawing_route.requests, "post", extract)
+    return request.param
+
+
 @pytest.fixture()
 def client():
     from fastapi import FastAPI
@@ -89,6 +119,7 @@ def client():
     app = FastAPI()
     install_error_handlers(app)
     app.include_router(sessions_router.router)
+    app.include_router(drawing_route.router)
     return TestClient(app, raise_server_exceptions=False)
 
 
@@ -110,8 +141,14 @@ def _new_drawing() -> str:
     return f"drawing-routes-{_counter[0]}"
 
 
+def _seed_drawing(tenant_id: str, drawing_id: str) -> None:
+    provision_drawing(tenant_id, drawing_id)
+
+
 def _seed_session(tenant_id: str = "tenant-a") -> Dict[str, Any]:
-    return session_store.get_or_create_session(tenant_id, _new_drawing())
+    drawing_id = _new_drawing()
+    _seed_drawing(tenant_id, drawing_id)
+    return session_store.get_or_create_session(tenant_id, drawing_id)
 
 
 def _seed_approval(session_id: str, tenant_id: str, *, ttl_s: float = 300,
@@ -134,6 +171,7 @@ def _seed_approval(session_id: str, tenant_id: str, *, ttl_s: float = 300,
 # POST /api/sessions — idempotent create/attach
 # =========================================================================== #
 def test_create_session_returns_session_id_status_created_at(client):
+    _seed_drawing("tenant-a", "dwg-1")
     r = client.post("/api/sessions", json={"drawing_id": "dwg-1"}, headers=_h("tenant-a"))
     assert 200 <= r.status_code < 300, r.text
     body = r.json()
@@ -143,15 +181,238 @@ def test_create_session_returns_session_id_status_created_at(client):
 
 
 def test_create_session_idempotent_per_tenant_drawing(client):
+    _seed_drawing("tenant-b", "dwg-idem")
     r1 = client.post("/api/sessions", json={"drawing_id": "dwg-idem"}, headers=_h("tenant-b"))
     r2 = client.post("/api/sessions", json={"drawing_id": "dwg-idem"}, headers=_h("tenant-b"))
     assert r1.json()["session_id"] == r2.json()["session_id"]
 
 
 def test_create_session_different_tenants_get_different_sessions(client):
+    _seed_drawing("tenant-c", "dwg-shared")
+    _seed_drawing("tenant-d", "dwg-shared")
     r1 = client.post("/api/sessions", json={"drawing_id": "dwg-shared"}, headers=_h("tenant-c"))
     r2 = client.post("/api/sessions", json={"drawing_id": "dwg-shared"}, headers=_h("tenant-d"))
     assert r1.json()["session_id"] != r2.json()["session_id"]
+
+
+def test_create_session_own_uploaded_drawing(client, drawing_read_mode):
+    drawing_id = _new_drawing()
+    _seed_drawing("tenant-upload-owner", drawing_id)
+    read = client.get("/api/session", params={"dwg": drawing_id},
+                      headers=_h("tenant-upload-owner"))
+    assert read.status_code == 200, read.text
+    response = client.post("/api/sessions", json={"drawing_id": drawing_id},
+                           headers=_h("tenant-upload-owner"))
+    assert response.status_code == 200, response.text
+    session = session_store.get_session(response.json()["session_id"])
+    assert session["drawing_id"] == drawing_id
+    assert session["tenant_id"] == "tenant-upload-owner"
+
+
+def test_create_session_foreign_and_missing_drawings_identical(
+    client, monkeypatch, drawing_read_mode,
+):
+    drawing_id = _new_drawing()
+    _seed_drawing("tenant-upload-owner", drawing_id)
+    create = Mock(side_effect=AssertionError("unreadable drawing created a session"))
+    monkeypatch.setattr(session_store, "get_or_create_session", create)
+    foreign = client.post("/api/sessions", json={"drawing_id": drawing_id},
+                          headers=_h("tenant-upload-other"))
+    missing = client.post("/api/sessions", json={"drawing_id": _new_drawing()},
+                          headers=_h("tenant-upload-other"))
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.content == missing.content == sessions_router._session_not_found("drawing").body
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize("drawing_id", ["rooftop_demo", "rooftop-demo", "demo"])
+def test_create_session_curated_aliases(client, drawing_read_mode, drawing_id):
+    response = client.post("/api/sessions", json={"drawing_id": drawing_id},
+                           headers=_h("tenant-sample"))
+    assert response.status_code == 200, response.text
+
+
+def test_create_session_curated_library_without_manifest(client, drawing_read_mode):
+    backend = write_loop.upload_backend_for_tenant("tenant-library")
+    with pytest.raises(KeyError):
+        store.load_manifest(backend, "tenant-library", "rooftop_unsplit")
+    read = client.get("/api/session", params={"dwg": "rooftop_unsplit"},
+                      headers=_h("tenant-library"))
+    # This library drawing is served without a manifest only by the live route.
+    expected_status = 200 if drawing_read_mode else 404
+    assert read.status_code == expected_status, read.text
+    response = client.post("/api/sessions", json={"drawing_id": "rooftop_unsplit"},
+                           headers=_h("tenant-library"))
+    assert response.status_code == expected_status, response.text
+    with pytest.raises(KeyError):
+        store.load_manifest(backend, "tenant-library", "rooftop_unsplit")
+
+
+@pytest.mark.parametrize("drawing_id", ["../private", "UPPERCASE", "", "a" * 64, "bad/id"])
+def test_create_session_malformed_drawing_not_found(client, drawing_read_mode, drawing_id):
+    response = client.post("/api/sessions", json={"drawing_id": drawing_id},
+                           headers=_h("tenant-upload-other"))
+    assert response.status_code == 404, response.text
+    assert response.content == sessions_router._session_not_found("drawing").body
+
+
+@pytest.mark.parametrize("queue", [False, True])
+@pytest.mark.parametrize("drawing", ["foreign", "missing", "malformed"])
+def test_messages_legacy_unreadable_drawing_queues_nothing(
+    client, monkeypatch, drawing_read_mode, queue, drawing,
+):
+    drawing_id = "../private" if drawing == "malformed" else _new_drawing()
+    if drawing == "foreign":
+        _seed_drawing("tenant-upload-owner", drawing_id)
+    legacy = session_store.get_or_create_session("tenant-upload-other", drawing_id)
+    start = Mock(side_effect=turn_runner.TurnBusy())
+    enqueue = Mock()
+    monkeypatch.setattr(turn_runner, "start_turn", start)
+    monkeypatch.setattr(turn_runner, "try_enqueue_turn", enqueue)
+    response = client.post(f"/api/sessions/{legacy['session_id']}/messages",
+                           json={"text": "author a tool", "queue": queue},
+                           headers=_h("tenant-upload-other"))
+    assert response.status_code == 404, response.text
+    assert response.content == sessions_router._session_not_found(legacy["session_id"]).body
+    assert turn_runner.queued_prompt(legacy["session_id"]) is None
+    assert session_store.recent_events(legacy["session_id"], 10) == []
+    start.assert_not_called()
+    enqueue.assert_not_called()
+
+
+def test_messages_owned_drawing_still_dispatches(client, monkeypatch, drawing_read_mode):
+    session = _seed_session("tenant-upload-owner")
+    start = Mock(return_value="owned-drawing-turn")
+    monkeypatch.setattr(turn_runner, "start_turn", start)
+    response = client.post(f"/api/sessions/{session['session_id']}/messages",
+                           json={"text": "author a tool"}, headers=_h(session["tenant_id"]))
+    assert response.status_code == 202, response.text
+    assert response.json()["turn_id"] == "owned-drawing-turn"
+    start.assert_called_once()
+
+
+def test_drawing_access_owned_drawing_skips_route_read(monkeypatch, drawing_read_mode):
+    drawing_id = _new_drawing()
+    _seed_drawing("tenant-cache-owner", drawing_id)
+    read = Mock(side_effect=AssertionError("owned drawing must not load intake"))
+    monkeypatch.setattr(drawing_route, "session", read)
+    assert drawing_access.standalone_drawing_readable("tenant-cache-owner", drawing_id)
+    read.assert_not_called()
+
+
+@pytest.mark.parametrize("drawing_id", ["rooftop_demo", "rooftop-demo", "demo"])
+def test_drawing_access_curated_alias_skips_route_read(monkeypatch, drawing_id):
+    read = Mock(side_effect=AssertionError("curated alias must not load intake"))
+    monkeypatch.setattr(drawing_route, "session", read)
+    assert drawing_access.standalone_drawing_readable("tenant-cache-sample", drawing_id)
+    read.assert_not_called()
+
+
+@pytest.mark.parametrize("readable", [False, True])
+def test_drawing_access_cache_expires_without_sliding_ttl(monkeypatch, readable):
+    drawing_id = _new_drawing()
+    tenant = "tenant-cache-owner"
+    if readable:
+        _seed_drawing(tenant, drawing_id)
+    now = [100.0]
+    monkeypatch.setattr(drawing_access, "monotonic", lambda: now[0])
+    manifest = Mock(wraps=store.load_manifest)
+    read = Mock(return_value={"intake": {}} if readable else Response(status_code=404))
+    monkeypatch.setattr(store, "load_manifest", manifest)
+    monkeypatch.setattr(drawing_route, "session", read)
+
+    assert drawing_access.standalone_drawing_readable(tenant, drawing_id) is readable
+    assert manifest.call_count == 1
+    now[0] = 159.0
+    assert drawing_access.standalone_drawing_readable(tenant, drawing_id) is readable
+    assert manifest.call_count == 1
+    assert read.call_count == (0 if readable else 1)
+    now[0] = 160.0
+    assert drawing_access.standalone_drawing_readable(tenant, drawing_id) is readable
+    assert manifest.call_count == 2
+    assert read.call_count == (0 if readable else 2)
+
+
+def test_drawing_access_cache_is_tenant_scoped(monkeypatch):
+    drawing_id = _new_drawing()
+    _seed_drawing("tenant-cache-owner", drawing_id)
+    read = Mock(return_value=Response(status_code=404))
+    monkeypatch.setattr(drawing_route, "session", read)
+    assert drawing_access.standalone_drawing_readable("tenant-cache-owner", drawing_id)
+    assert not drawing_access.standalone_drawing_readable("tenant-cache-other", drawing_id)
+    read.assert_called_once_with(dwg=drawing_id, tenant="tenant-cache-other")
+
+
+def test_drawing_access_cache_bounded_and_evicts_oldest(monkeypatch):
+    manifest = Mock(side_effect=KeyError("missing"))
+    read = Mock(return_value=Response(status_code=404))
+    monkeypatch.setattr(store, "load_manifest", manifest)
+    monkeypatch.setattr(drawing_route, "session", read)
+    monkeypatch.setattr(drawing_access, "monotonic", lambda: 100.0)
+    tenant = "tenant-cache-bound"
+    for index in range(1024):
+        assert not drawing_access.standalone_drawing_readable(tenant, f"cache-{index}")
+        assert len(drawing_access._readability_cache) <= 1024
+    # A hit does not change insertion order: eviction removes the oldest entry.
+    assert not drawing_access.standalone_drawing_readable(tenant, "cache-0")
+    assert not drawing_access.standalone_drawing_readable(tenant, "cache-1024")
+    assert len(drawing_access._readability_cache) == 1024
+    assert (tenant, "cache-0") not in drawing_access._readability_cache
+    assert (tenant, "cache-1") in drawing_access._readability_cache
+    assert not drawing_access.standalone_drawing_readable(tenant, "cache-0")
+    assert manifest.call_count == read.call_count == 1026
+    assert len(drawing_access._readability_cache) == 1024
+
+
+def test_drawing_access_storage_exception_is_not_cached(monkeypatch, caplog):
+    drawing_id = _new_drawing()
+    tenant = "tenant-cache-owner"
+    _seed_drawing(tenant, drawing_id)
+    load_manifest = store.load_manifest
+    manifest = Mock(side_effect=OSError("private drawing contents"))
+    monkeypatch.setattr(store, "load_manifest", manifest)
+    with caplog.at_level("WARNING", logger="drawing_access"):
+        assert not drawing_access.standalone_drawing_readable(tenant, drawing_id)
+    assert (tenant, drawing_id) not in drawing_access._readability_cache
+    manifest.side_effect = load_manifest
+    assert drawing_access.standalone_drawing_readable(tenant, drawing_id)
+    assert manifest.call_count == 2
+    records = [record for record in caplog.records if record.name == "drawing_access"]
+    assert len(records) == 1
+    assert "private drawing contents" not in records[0].getMessage()
+    assert records[0].exc_info is None
+
+
+@pytest.mark.parametrize("operation", ["create", "message"])
+def test_drawing_access_storage_error_fails_closed(
+    client, monkeypatch, caplog, drawing_read_mode, operation,
+):
+    session = _seed_session("tenant-upload-owner")
+    start = Mock()
+    monkeypatch.setattr(turn_runner, "start_turn", start)
+
+    def broken_manifest(*args, **kwargs):
+        raise OSError("private drawing contents must not be logged")
+
+    monkeypatch.setattr(store, "load_manifest", broken_manifest)
+    with caplog.at_level("WARNING", logger="drawing_access"):
+        if operation == "create":
+            response = client.post("/api/sessions", json={"drawing_id": session["drawing_id"]},
+                                   headers=_h(session["tenant_id"]))
+            expected = sessions_router._session_not_found("drawing")
+        else:
+            response = client.post(f"/api/sessions/{session['session_id']}/messages",
+                                   json={"text": "author a tool", "queue": True},
+                                   headers=_h(session["tenant_id"]))
+            expected = sessions_router._session_not_found(session["session_id"])
+    assert response.status_code == 404, response.text
+    assert response.content == expected.body
+    records = [record for record in caplog.records if record.name == "drawing_access"]
+    assert len(records) == 1
+    assert "private drawing contents" not in records[0].getMessage()
+    assert records[0].exc_info is None
+    assert turn_runner.queued_prompt(session["session_id"]) is None
+    start.assert_not_called()
 
 
 # =========================================================================== #

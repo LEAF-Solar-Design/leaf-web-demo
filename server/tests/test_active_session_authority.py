@@ -11,6 +11,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from routers import agent, session, sessions
+from _drawing_provision import drawing_store, provision_drawing
 
 
 def _route_dependencies(router, paths):
@@ -88,6 +89,7 @@ def _live_client(monkeypatch):
 
 def test_stale_jwt_claim_cannot_split_intake_session_and_turn_tenant(monkeypatch):
     client = _live_client(monkeypatch)
+    provision_drawing("platform-canonical", "drawing-1")
     captured = {}
 
     def create(tenant_id, drawing_id, model=None):
