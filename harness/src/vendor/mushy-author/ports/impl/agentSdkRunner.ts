@@ -382,6 +382,66 @@ export function resolveAuthorTimeoutMs(
     : 300_000;
 }
 
+export function resolveAuthorFirstResponseTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const seconds = Number(env.LEAF_AUTHOR_FIRST_RESPONSE_TIMEOUT_S ?? "90");
+  return Number.isFinite(seconds) && seconds >= 10 && seconds <= 600 ? seconds * 1000 : 90_000;
+}
+
+export class ProviderUnreachableError extends Error {
+  readonly code = "provider_unreachable";
+  constructor(host: string) {
+    super(`provider_unreachable host=${host}`);
+    this.name = "ProviderUnreachableError";
+    withFailureCategory(this, "unavailable");
+  }
+}
+
+/** SDK startup and retry messages do not prove that the model has responded. */
+export function withFirstAuthorResponseDeadline(
+  query: AuthorSdkQuery,
+  abort: AbortController,
+  grant: AgentGrant,
+  timeoutMs = resolveAuthorFirstResponseTimeoutMs(),
+): AuthorSdkQuery {
+  let host = "api.anthropic.com";
+  if (grant.kind === "api_key" && grant.baseUrl !== undefined) {
+    try { host = new URL(grant.baseUrl).hostname; } catch { host = "unknown"; }
+  }
+  return {
+    close: () => query.close(),
+    async *[Symbol.asyncIterator]() {
+      const iterator = query[Symbol.asyncIterator]();
+      let responded = false;
+      let failure: ProviderUnreachableError | undefined;
+      let rejectDeadline!: (error: Error) => void;
+      const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject; });
+      const timer = setTimeout(() => {
+        failure = new ProviderUnreachableError(host);
+        rejectDeadline(failure);
+        try { query.close(); } catch { /* Keep the closed error authoritative. */ }
+        abort.abort();
+      }, timeoutMs);
+      try {
+        while (true) {
+          const next = await (responded ? iterator.next() : Promise.race([iterator.next(), deadline]));
+          if (failure) throw failure;
+          if (next.done) return;
+          const message = next.value as { type?: string } | null;
+          if (message?.type === "assistant" || message?.type === "result") {
+            responded = true;
+            clearTimeout(timer);
+          }
+          yield next.value;
+        }
+      } finally {
+        clearTimeout(timer);
+        // Do not await iterator.return(): a dead SDK iterator may never settle.
+        try { query.close(); } catch { /* Cleanup cannot replace the result. */ }
+      }
+    },
+  };
+}
+
 export function resolveAuthorEffort(
   explicit: AuthorEffort | undefined,
   env: NodeJS.ProcessEnv = process.env,
@@ -689,7 +749,7 @@ export class AgentSdkRunner implements AgentRunner {
       ...(services ? { services } : {}),
     });
     const allowed = new Set(composition.allowedTools ?? []);
-    const q = sdk.query({
+    const q = withFirstAuthorResponseDeadline(sdk.query({
       prompt: authorPrompt(input.systemPrompt, input.description, registry !== null),
       options: {
         env: childEnv,
@@ -711,7 +771,7 @@ export class AgentSdkRunner implements AgentRunner {
           };
         },
       },
-    });
+    }), abort, input.grant);
 
     // 5) Drain the session; self-meter per turn; enforce the spend cap.
     //    Cost-relevant tokens = input + output + cache_creation. cache_read is the

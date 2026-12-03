@@ -8,7 +8,7 @@ import { createFileStoreProbe, createPgStoreProbe } from "../../storeReadiness.j
 import type { StoreProbe } from "../../storeReadiness.js";
 import { createSessionStore } from "../../vendor/mushy-author/ports/impl/sessionStoreFactory.js";
 import type { SessionStoreHandle } from "../../vendor/mushy-author/ports/impl/sessionStoreFactory.js";
-import { PgSessionStore } from "./pgSessionStore.js";
+import { logPgPoolErrors, PgSessionStore } from "./pgSessionStore.js";
 import { FileSessionStore, resolveSessionsDir } from "./sessionStore.js";
 
 export * from "../../vendor/mushy-author/ports/impl/sessionStoreFactory.js";
@@ -58,6 +58,7 @@ export function createProbedSessionStore(
     max: 5,
     application_name: "leaf-platform-harness",
   });
+  logPgPoolErrors(pool);
   // One guarded probe per pool: a hanging acquisition is joined, never repeated.
   const probe = createPgStoreProbe(async () => {
     const client = await pool.connect();

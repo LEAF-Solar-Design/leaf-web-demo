@@ -7,7 +7,8 @@
 
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { EventEmitter } from "node:events";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   InactiveTurnError,
@@ -20,6 +21,32 @@ const testUrl = process.env.PG_SESSION_STORE_TEST_URL;
 const describeWithPostgres = testUrl ? describe : describe.skip;
 
 describe("PgSessionStore configuration", () => {
+  it("rejects a held-client disconnect with the closed session-store code", async () => {
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const client = Object.assign(new EventEmitter(), {
+      query: vi.fn(async (sql: string) => {
+        if (sql.startsWith("SELECT pg_advisory")) {
+          started();
+          return new Promise<never>(() => {});
+        }
+        return { rows: [], rowCount: 0 };
+      }),
+      release: vi.fn(),
+    });
+    const pool = Object.assign(new EventEmitter(), { connect: async () => client });
+    const store = new PgSessionStore({ pool: pool as unknown as Pool });
+    const run = store.getActiveTurn("session");
+    const rejection = expect(run).rejects.toMatchObject({ code: "session_store_connection_lost" });
+    await ready;
+    expect(pool.listenerCount("error")).toBe(1);
+    expect(() => client.emit("error", new Error("connection terminated"))).not.toThrow();
+    await rejection;
+    expect(client.release).toHaveBeenCalledWith(expect.objectContaining({ code: "session_store_connection_lost" }));
+    expect(client.listenerCount("error")).toBe(0);
+    expect(client.query).not.toHaveBeenCalledWith("COMMIT");
+    expect(client.query).not.toHaveBeenCalledWith("ROLLBACK");
+  });
   it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
     "rejects invalid staleTurnTimeoutS %s",
     (staleTurnTimeoutS) => {
