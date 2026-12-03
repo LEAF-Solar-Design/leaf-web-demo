@@ -14,6 +14,7 @@ import { OpenAiConverseRunner } from "../src/ports/impl/openaiConverseRunner.js"
 import { HttpAppRunClient } from "../src/ports/impl/appRunClient.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
+import { HttpGateClient } from "../src/ports/impl/gateClient.js";
 
 // The same plan and digest are frozen by server/tests/test_build_plan.py::test_golden_description.
 const plan: BuildPlan = {
@@ -85,10 +86,26 @@ describe("converse inline authoring", () => {
     });
     expect(check.mock.calls[0]?.slice(0, 2)).toEqual(["author_tool",
       { description: " count   lines ", mode: "build", target: "branch" }]);
+    expect(check.mock.calls[0]?.[2]).toEqual({ tenantId: "tenant",
+      sessionId: session.session_id, turnId: expect.any(String) });
     const legacyKey = createHash("sha256").update(JSON.stringify({ action: "author_tool", tenant_id: "tenant",
       session_id: session.session_id, description: "count lines", target: "branch" })).digest("hex");
     expect(appRun.authorCalls[0]).toMatchObject({ description: "count lines", mode: "build", target: "branch",
       idempotencyKey: "author:" + legacyKey });
+  });
+
+  it.each([undefined, false, true])("omits default gate metadata and carries an active Plan turn (%s)", async planTurn => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ decision: "allow" }));
+    const gate = new HttpGateClient({ appBaseUrl: "http://app", dispatchSecret: "test-secret", fetchImpl });
+    await gate.check("author_tool", { description: "Count lines" }, {
+      tenantId: "tenant", sessionId: "session", turnId: "turn",
+      ...(planTurn !== undefined ? { plan_turn: planTurn } : {}),
+    });
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))).toEqual({
+      tenant_id: "tenant", session_id: "session", turn_id: "turn",
+      ...(planTurn === true ? { plan_turn: true } : {}),
+      action: "author_tool", args: { description: "Count lines" },
+    });
   });
 
   it("matches the contract keys, required fields, enums and numeric bounds", () => {

@@ -48,7 +48,7 @@ describe('photo inspection uses existing agent tools', () => {
     expect(adapters.openAuthor).not.toHaveBeenCalled()
     expect(adapters.startAgentTurn).toHaveBeenCalledOnce()
     expect(adapters.startAgentTurn).toHaveBeenCalledWith(
-      prompt, expect.objectContaining({ lane: 'build', confidence: 0.2 }), { allowSecretOnce: false },
+      prompt, expect.objectContaining({ lane: 'build', confidence: 0.2 }), { allowSecretOnce: false, plan_mode: false },
     )
     expect(controller.getState().agentMode).toBe('primary')
     expect(controller.getState().prompt).toBe('')

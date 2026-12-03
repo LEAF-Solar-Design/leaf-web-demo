@@ -132,7 +132,8 @@ describe("plan-first campaign dispatch", () => {
     expect(results).toHaveLength(1);
     expect(results[0]?.isError).not.toBe(true);
     expect(finishProject).toHaveBeenCalledTimes(1);
-    expect(check).toHaveBeenCalledWith("finish_project", expect.any(Object), expect.objectContaining({ plan_turn: false }));
+    expect(check).toHaveBeenCalledWith("finish_project", expect.any(Object), expect.not.objectContaining({ plan_turn: expect.anything() }));
+    expect(check.mock.calls[0]![2]).not.toHaveProperty("plan_turn");
   });
 
   it.each([undefined, false, true])("sends only the trusted gate context plan_turn (%s)", async planTurn => {
@@ -142,7 +143,8 @@ describe("plan-first campaign dispatch", () => {
       tenantId: "tenant", sessionId: "session", turnId: "turn", plan_turn: planTurn,
     });
     const body = JSON.parse(fetchImpl.mock.calls[0]![1]!.body as string);
-    expect(body.plan_turn).toBe(planTurn === true);
+    if (planTurn === true) expect(body).toHaveProperty("plan_turn", true);
+    else expect(body).not.toHaveProperty("plan_turn");
     expect(body.args.plan_turn).toBe(planTurn !== true);
   });
 });

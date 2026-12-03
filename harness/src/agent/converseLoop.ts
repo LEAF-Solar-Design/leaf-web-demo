@@ -1299,7 +1299,7 @@ export class ConverseLoop {
           }
           const gateContext: PlanGateCheckContext = {
             tenantId, sessionId, turnId,
-            plan_turn: instant.planMode,
+            ...(instant.planMode ? { plan_turn: true } : {}),
             ...(tool === "finish_project" || tool === "propose_project_page" || tool === "inspect_project_photo" || tool === "propose_project_photo_assignments" ? {
               authoritySessionId: instant.authoritySessionId, authorityTurnId: instant.authorityTurnId,
             } : {}),
