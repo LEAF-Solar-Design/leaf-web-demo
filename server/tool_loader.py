@@ -23,6 +23,7 @@ from __future__ import annotations
 import importlib.util
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -37,6 +38,7 @@ from types import CodeType
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from envelopes import ErrorCode, err_envelope, error_obj, ok_envelope
+from tenant_starter_fixture import is_starter_identity, starter_fixture_root
 from tool_validate import validate_envelope, validate_params
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -60,6 +62,7 @@ BUILTIN_OPS: Dict[str, str] = {
 }
 
 _MOD_CACHE: Dict[str, Any] = {}
+_STARTER_FALLBACK_LOGGED: set[Tuple[str, str]] = set()
 
 
 @lru_cache(maxsize=1)
@@ -1014,6 +1017,11 @@ def resolve_local_file(tool: Dict[str, Any], tenant_id: Optional[str] = None) ->
     built-in-op compat lookup. Authored tools always resolve via their `entry`, so
     they run their OWN persisted body.
 
+    One exception for older tenant repos missing provisioned starter bodies: an
+    identical starter registry identity (name, entry, version, engine_op) may
+    resolve from the read-only starter fixture after all existing roots miss.
+    This serves the starter's own body, not a substitute implementation.
+
     Wave 3/4 (Contract 2/5): a tenant-repo tool carries a repo-RELATIVE entry (e.g.
     ``tools/<name>/tool.py``). We resolve it against the requesting tenant's repo root
     (absolute — ``$LEAF_TENANTS_DIR/<tenant_id>``, or ``$LEAF_TENANT_REPO`` for the demo
@@ -1068,8 +1076,26 @@ def resolve_local_file(tool: Dict[str, Any], tenant_id: Optional[str] = None) ->
             hit = _resolve_within(root, rel)
             if hit is not None:
                 return hit
+        # Only tenant-repo entries qualify; authored and basename entries retain
+        # their exact-or-miss boundary even if a fixture declares the same path.
+        parts = PureWindowsPath(entry).parts
+        if tenant_id and troot is not None and len(parts) > 1 and parts[0] != "authored":
+            fixture_root = starter_fixture_root()
+            if fixture_root is not None:
+                if is_starter_identity(fixture_root, tool):
+                    hit = _resolve_within(fixture_root, entry)
+                    if hit is not None:
+                        log_key = (tenant_id, tool["name"])
+                        if log_key not in _STARTER_FALLBACK_LOGGED:
+                            _STARTER_FALLBACK_LOGGED.add(log_key)
+                            logging.getLogger(__name__).info(
+                                "tool_loader: starter fallback tool=%s entry=%s",
+                                tool["name"], entry)
+                        return hit
     # A DECLARED `.py` ENTRY IS THE TOOL: if it did not resolve above, stop here rather
-    # than letting `script` (or BUILTIN_OPS below) supply a stand-in. Probing on would be
+    # than substituting another body. The sole exception above serves the starter's
+    # OWN body for an identical starter registry entry, so is not a substitution.
+    # Letting `script` (or BUILTIN_OPS below) supply a stand-in would be
     # the same substitution one level down, and `script` is tenant-controlled in a
     # tenant-repo registry, so it could name a body this package does not own.
     if isinstance(entry, str) and entry.strip().lower().endswith(".py"):

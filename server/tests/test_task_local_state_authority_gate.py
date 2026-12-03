@@ -233,6 +233,19 @@ _TASK_LOCAL_STATE: dict[str, _State] = {
             "manifests name it."
         ),
     ),
+    "LEAF_TENANT_FIXTURE": _State(
+        container_default="/app/harness/tenant-starter",
+        modules=("server/tenant_starter_fixture.py",),
+        manifests=(),
+        compose={"harness": "/app/tenant-starter"},
+        read_only=True,
+        why=(
+            "The starter tool bodies and registry ship in the app and harness "
+            "images and are only read (exact-identity fallback for older tenant "
+            "repos). A task replacement restores them; a write added to "
+            "tenant_starter_fixture.py turns the read-only check red."
+        ),
+    ),
     "LEAF_TENANTS_FILE": _State(
         container_default="/app/data/tenants.sample.json",
         modules=("server/tenancy.py",),
@@ -1188,6 +1201,11 @@ def test_compose_puts_each_state_path_on_a_mount_that_service_actually_has(var: 
             "rebuilt image destroys it. Declare compose_absent_why with the "
             "reason that is acceptable, or set it to a mounted path."
         )
+        return
+
+    # read_only_input is verified write-free by the read-only write scan, so a
+    # task replacement loses nothing; no durable mount is needed, as in the absent branch above.
+    if state.read_only:
         return
 
     for service, value in sorted(actual.items()):

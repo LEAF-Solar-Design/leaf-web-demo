@@ -2349,6 +2349,8 @@ def build_suites() -> List[Suite]:
         # it EXECUTES there rather than skipping.
         Suite("server-broker-boundary", "server tests/test_broker_boundary.py", "pytest",
               SERVER, _py_pytest("tests/test_broker_boundary.py") + ["tests/test_broker_egress_harness.py"], 86),
+        Suite("server-tool-loader-starter-fallback", "server tests/test_tool_loader_starter_fallback.py", "pytest",
+              SERVER, _py_pytest("tests/test_tool_loader_starter_fallback.py"), 20),
         # The /broker/run-plan route, boundary's companion: it owns the live-write
         # entry point's schema, identity, fail-closed and readiness-cache contracts.
         # Registered per the #29 fix-then-register rule after it sat UNREGISTERED
