@@ -56,6 +56,7 @@ import re
 import sqlite3
 import struct
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -1634,7 +1635,9 @@ def baseline(*, provider: Any, expected: Mapping[str, Any] | None = None) -> dic
             "mismatches": mismatches, "matched": not mismatches}
 
 
-_ANNEX_MAX_BYTES = 64 * 1024 * 1024
+ANNEX_BATCH_ROWS = 500
+ANNEX_BATCH_BYTES = 64 * 1024 * 1024
+_ANNEX_MAX_BYTES = ANNEX_BATCH_BYTES
 _ANNEX_DEADLINE_SECONDS = 15 * 60
 _ANNEX_POLICIES = frozenset(("confirm_all", "auto_approve_reads", "plan_first"))
 
@@ -1659,22 +1662,20 @@ def _annex_check_deadline(deadline: float) -> None:
 
 def _annex_execute(connection: Any, deadline: float, sql: str, params: tuple = ()) -> Any:
     _annex_check_deadline(deadline)
-    # Shrink the per-statement limit near the total deadline as well. SET LOCAL
-    # and the transaction helper never change a pooled connection's defaults.
-    milliseconds = max(1, min(5000, int((deadline - time.monotonic()) * 1000)))
-    connection.execute(f"SET LOCAL statement_timeout = '{milliseconds}ms'")
     result = connection.execute(sql, params)
     _annex_check_deadline(deadline)
     return result
 
 
 def _annex_size_guard(byte_length: int) -> None:
-    # Process ONE row per keyset batch (<=500). Reserve 1 MiB for metadata,
-    # driver objects and bounded samples, and conservatively charge 16x the SQL
-    # byte length for Python Unicode, encoding, source/target and iterator
-    # overlap. Inspect lengths on BOTH stores before fetching full rows.
-    if byte_length * 16 + 4096 > _ANNEX_MAX_BYTES - 1024 * 1024:
+    # Reserve metadata space and charge for Unicode, encoding, both stores,
+    # serialization and iterator overlap, for individual rows AND whole batches.
+    if byte_length * 16 + 4096 > _annex_byte_budget():
         raise AnnexError("annex: oversized row exceeds buffer budget")
+
+
+def _annex_byte_budget() -> int:
+    return min(ANNEX_BATCH_BYTES, _ANNEX_MAX_BYTES) - 1024 * 1024
 
 
 def _annex_row_size_guard(byte_length: int, manifest: Any, key: Any, side: str) -> None:
@@ -1773,11 +1774,11 @@ def _annex_source_schema(source: sqlite3.Connection, manifests: tuple, deadline:
     return identities
 
 
-def _annex_rows(source: sqlite3.Connection, manifest: Any, deadline: float) -> Iterator[dict]:
+def _annex_batches(source: sqlite3.Connection, manifest: Any, deadline: float) -> Iterator[list[dict]]:
     table, key = manifest.source_table, manifest.primary_key
     size = " + ".join(f"coalesce(length(CAST({c} AS BLOB)), 0)" for c in manifest.columns)
-    # The CASE also prevents fetching an oversized PRIMARY KEY whole. No
-    # OFFSET, fetchall of data, runtime helper, or schema initialization.
+    # The CASE also prevents fetching an oversized PRIMARY KEY whole. Stream
+    # metadata so 500 individually legal large keys cannot overflow the budget.
     last = None
     while True:
         _annex_check_deadline(deadline)
@@ -1790,18 +1791,32 @@ def _annex_rows(source: sqlite3.Connection, manifest: Any, deadline: float) -> I
             f"SELECT CASE WHEN coalesce(length(CAST({key} AS BLOB)), 0) * 16 + 4096 <= ?"
             f" THEN {key} END AS key,"
             f" ({size}) AS byte_length FROM {table} WHERE {predicate}"
-            f" ORDER BY {key} COLLATE BINARY LIMIT 1",
-            (_ANNEX_MAX_BYTES - 1024 * 1024,) + params,
-        ).fetchone()
-        if metadata is None:
+            f" ORDER BY {key} COLLATE BINARY LIMIT {ANNEX_BATCH_ROWS}",
+            (_annex_byte_budget(),) + params,
+        )
+        keys, charged = [], 0
+        for item in metadata:
+            cost = item["byte_length"] * 16 + 4096
+            if keys and charged + cost > _annex_byte_budget():
+                break
+            _annex_row_size_guard(item["byte_length"], manifest, item["key"], "sqlite")
+            keys.append(item["key"])
+            charged += cost
+        metadata.close()
+        if not keys:
             break
-        _annex_row_size_guard(metadata["byte_length"], manifest, metadata["key"], "sqlite")
-        last = metadata["key"]
-        row = _annex_source_execute(source, deadline,
+        last = keys[-1]
+        rows = _annex_source_execute(source, deadline,
             f"SELECT {','.join(manifest.columns)} FROM {table}"
-            f" WHERE {key} COLLATE BINARY = ? LIMIT 1", (last,),
-        ).fetchone()
-        yield dict(row)
+            f" WHERE {key} COLLATE BINARY IN ({','.join('?' for _ in keys)})"
+            f" ORDER BY {key} COLLATE BINARY", tuple(keys),
+        ).fetchall()
+        yield [dict(row) for row in rows]
+
+
+def _annex_rows(source: sqlite3.Connection, manifest: Any, deadline: float) -> Iterator[dict]:
+    for batch in _annex_batches(source, manifest, deadline):
+        yield from batch
 
 
 def _annex_target_schema(connection: Any, manifests: tuple, deadline: float) -> dict:
@@ -1856,17 +1871,27 @@ def _annex_target_schema(connection: Any, manifests: tuple, deadline: float) -> 
     return identity
 
 
-def _annex_target_row(connection: Any, manifest: Any, key: str, deadline: float) -> dict | None:
+def _annex_target_batch(connection: Any, manifest: Any, keys: list[str], deadline: float) -> dict:
     size = " + ".join(f"coalesce(octet_length({c}::text), 0)" for c in manifest.columns)
-    metadata = _annex_execute(connection, deadline,
-        f"SELECT ({size}) AS byte_length FROM {manifest.target_table}"
-        f" WHERE {manifest.primary_key} = %s", (key,)).fetchone()
-    if metadata is None:
-        return None
-    _annex_row_size_guard(metadata["byte_length"], manifest, key, "postgres")
-    return dict(_annex_execute(connection, deadline,
-        f"SELECT {','.join(manifest.columns)} FROM {manifest.target_table}"
-        f" WHERE {manifest.primary_key} = %s", (key,)).fetchone())
+    # The window total guards every payload column on the server, BEFORE the
+    # driver receives any full rows. Even an oversized target stays bounded.
+    payload_columns = [c for c in manifest.columns if c != manifest.primary_key]
+    columns = manifest.primary_key + ',' + ','.join(
+        f"CASE WHEN batch_bytes <= %s THEN {c} END AS {c}" for c in payload_columns)
+    rows = _annex_execute(connection, deadline,
+        f"SELECT byte_length,batch_bytes,{columns} FROM ("
+        f"SELECT {','.join(manifest.columns)}, ({size}) AS byte_length,"
+        f" sum(({size}) * 16 + 4096) OVER () AS batch_bytes"
+        f" FROM {manifest.target_table} WHERE {manifest.primary_key} = ANY(%s)"
+        f") AS bounded_annex", (_annex_byte_budget(),) * len(payload_columns) + (keys,)).fetchall()
+    result = {}
+    for row in rows:
+        key = row[manifest.primary_key]
+        _annex_row_size_guard(row["byte_length"], manifest, key or keys[0], "postgres")
+        if row["batch_bytes"] > _annex_byte_budget():
+            raise AnnexError("annex: oversized row exceeds buffer budget")
+        result[key] = {c: row[c] for c in manifest.columns}
+    return result
 
 
 def _annex_differences(manifest: Any, source: Mapping, target: Mapping) -> list[str]:
@@ -1952,13 +1977,22 @@ def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
             ).fetchone()[0]
             if nulls:
                 _annex_sample(entry, "invalid", None, (manifest.primary_key,))
-            for row in _annex_rows(source, manifest, deadline):
+            def validated_rows() -> Iterator[dict]:
+                for batch in _annex_batches(source, manifest, deadline):
+                    parents = set()
+                    if has_parents:
+                        parents = {r[0] for r in _annex_source_execute(source, deadline,
+                            "SELECT session_id FROM sessions WHERE session_id IN (" +
+                            ','.join('?' for _ in batch) + ")",
+                            tuple(r["session_id"] for r in batch))}
+                    for row in batch:
+                        if row["session_id"] not in parents:
+                            _annex_sample(entry, "orphan", row[manifest.primary_key])
+                        yield row
+
+            for row in validated_rows():
                 entry["scanned"] += 1
                 key = row[manifest.primary_key]
-                if not has_parents or not _annex_source_execute(source, deadline,
-                        "SELECT 1 FROM sessions WHERE session_id = ? LIMIT 1",
-                        (row["session_id"],)).fetchone():
-                    _annex_sample(entry, "orphan", key)
                 invalid = _annex_invalid(manifest, row)
                 if invalid:
                     entry["invalid"] += 1
@@ -1974,7 +2008,10 @@ def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
         receipt["source_digest"] = digest.hexdigest()
         _annex_check_deadline(deadline)
         database = _platform_db()
-        with _annex_transaction(database, apply, deadline) as connection:
+        # Disk-backed batches keep memory bounded without a third source scan.
+        # The spool is private, automatically removed, and never a receipt.
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as pending, \
+                _annex_transaction(database, apply, deadline) as connection:
             if apply:
                 # Unlike an advisory lock, this protects against writers that
                 # do not cooperate with this tool. Lock before the PG snapshot.
@@ -1982,26 +2019,39 @@ def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
                     "LOCK TABLE " + ",".join(m.target_table for m in manifests) +
                     " IN SHARE ROW EXCLUSIVE MODE")
             receipt["schema_identities"]["postgres"] = _annex_target_schema(connection, manifests, deadline)
-            for manifest in manifests:
+            for manifest_index, manifest in enumerate(manifests):
                 entry = receipt["tables"][manifest.target_table]
-                for row in _annex_rows(source, manifest, deadline):
-                    key = row[manifest.primary_key]
-                    target = _annex_target_row(connection, manifest, key, deadline)
-                    differences = _annex_differences(manifest, row, target) if target is not None else []
-                    category = "insert" if target is None else ("conflict" if differences else "equal")
-                    entry[category] += 1
-                    _annex_sample(entry, category, key, differences)
+                for batch in _annex_batches(source, manifest, deadline):
+                    targets = _annex_target_batch(connection, manifest,
+                        [r[manifest.primary_key] for r in batch], deadline)
+                    missing = []
+                    for row in batch:
+                        key = row[manifest.primary_key]
+                        target = targets.get(key)
+                        differences = _annex_differences(manifest, row, target) if target is not None else []
+                        category = "insert" if target is None else ("conflict" if differences else "equal")
+                        entry[category] += 1
+                        _annex_sample(entry, category, key, differences)
+                        if target is None and apply:
+                            missing.append(row)
+                    if missing:
+                        pending.write(json.dumps([manifest_index, missing], ensure_ascii=False) + "\n")
+                    del targets, missing, batch
             if any(e["conflict"] for e in receipt["tables"].values()):
                 raise AnnexError("annex: target conflicts; whole transaction aborted; zero writes")
             if apply:
-                for manifest in manifests:
+                pending.seek(0)
+                for line in pending:
+                    _annex_check_deadline(deadline)
+                    manifest_index, batch = json.loads(line)
+                    manifest = manifests[manifest_index]
                     placeholders = ",".join("%s" for _ in manifest.columns)
-                    for row in _annex_rows(source, manifest, deadline):
-                        if _annex_target_row(connection, manifest, row[manifest.primary_key], deadline) is None:
-                            _annex_execute(connection, deadline,
-                                f"INSERT INTO {manifest.target_table} ({','.join(manifest.columns)})"
-                                f" VALUES ({placeholders})", tuple(row[c] for c in manifest.columns))
-                            receipt["tables"][manifest.target_table]["inserted"] += 1
+                    _annex_execute(connection, deadline,
+                        f"INSERT INTO {manifest.target_table} ({','.join(manifest.columns)})"
+                        " VALUES " + ','.join(f"({placeholders})" for _ in batch),
+                        tuple(row[c] for row in batch for c in manifest.columns))
+                    receipt["tables"][manifest.target_table]["inserted"] += len(batch)
+                    del line, batch
             _annex_check_deadline(deadline)
         # Only count committed inserts after the transaction context exits.
         receipt["inserted_total"] = sum(e["inserted"] for e in receipt["tables"].values())
@@ -2456,12 +2506,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      Path(str(source_path) + "-shm"), Path(str(source_path) + "-journal")} or
                     (output.exists() and sqlite_path.exists() and output.samefile(sqlite_path))):
                 raise AnnexError("annex: receipt must not overwrite SQLite or its journal")
-            # Establish receipt write access before any database mutation.
-            with output.open("w", encoding="utf-8") as receipt_output:
-                receipt = reconcile_annex(sqlite_path=sqlite_path, apply=args.apply)
-                rendered = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
-                print(rendered)
-                receipt_output.write(rendered + "\n")
+            # Probe the destination before mutation, but preserve any previous
+            # receipt until a complete successful replacement is ready.
+            if output.is_dir():
+                raise OSError("receipt destination is a directory")
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                        dir=output.parent, prefix=".annex-receipt-", delete=False) as receipt_output:
+                    temporary = Path(receipt_output.name)
+                    receipt = reconcile_annex(sqlite_path=sqlite_path, apply=args.apply)
+                    rendered = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+                    print(rendered)
+                    receipt_output.write(rendered + "\n")
+                    receipt_output.flush()
+                    os.fsync(receipt_output.fileno())
+                if receipt["success"] or not output.exists():
+                    os.replace(temporary, output)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
             return 0 if receipt["success"] else 2
         except Exception as exc:
             print(str(exc) if isinstance(exc, AnnexError) else

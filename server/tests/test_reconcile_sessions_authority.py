@@ -1860,6 +1860,19 @@ class AnnexRecordingDb:
         match = re.search(r"FROM (app_session_checkpoints|app_session_policies) WHERE", sql)
         if match:
             table = match[1]
+            if "AS bounded_annex" in sql:
+                assert f"WHERE {_ANNEX_KEYS[table]} = ANY(%s)" in sql
+                assert "OVER () AS batch_bytes" in sql
+                keys = params[-1]
+                assert len(keys) <= 500
+                rows = [self.rows[table][key] for key in keys if key in self.rows[table]]
+                sizes = [sum(len(str(v).encode("utf-8")) for v in row.values()
+                             if v is not None) for row in rows]
+                total = sum(size * 16 + 4096 for size in sizes)
+                return _AnnexResult([
+                    dict({c: (v if total <= params[0] or c == _ANNEX_KEYS[table] else None)
+                          for c, v in row.items()}, byte_length=size, batch_bytes=total)
+                    for row, size in zip(rows, sizes)])
             row = self.rows[table].get(params[0])
             if row is None:
                 return _AnnexResult()
@@ -1874,10 +1887,13 @@ class AnnexRecordingDb:
             table = match[1]
             assert tuple(match[2].split(",")) == _ANNEX_COLUMNS[table]
             assert "ON CONFLICT" not in sql and "UPDATE" not in sql
-            row = dict(zip(_ANNEX_COLUMNS[table], params))
-            key = row[_ANNEX_KEYS[table]]
-            assert key not in self.rows[table], "duplicate insert must not be hidden"
-            self.rows[table][key] = row
+            width = len(_ANNEX_COLUMNS[table])
+            assert len(params) % width == 0
+            for start in range(0, len(params), width):
+                row = dict(zip(_ANNEX_COLUMNS[table], params[start:start + width]))
+                key = row[_ANNEX_KEYS[table]]
+                assert key not in self.rows[table], "duplicate insert must not be hidden"
+                self.rows[table][key] = row
             return _AnnexResult()
         raise AssertionError(f"unexpected annex SQL: {sql}")
 
@@ -2262,12 +2278,112 @@ def test_annex_ordered_keyset_and_default_receipt(annex_source, monkeypatch, tmp
     assert receipt["dry_run"] and receipt["inserted_total"] == 0
     assert json.loads(capsys.readouterr().out) == receipt
     full_reads = [(sql, params) for sql, params in statements if sql.startswith("SELECT checkpoint_id,session_id,")]
-    assert [params[0] for _, params in full_reads] == ["a", "m", "z"] * 2
-    assert all("LIMIT 1" in sql for sql, _ in full_reads)
+    assert [params for _, params in full_reads] == [("a", "m", "z")] * 2
+    assert all("COLLATE BINARY IN (?,?,?)" in sql for sql, _ in full_reads)
     assert any("AND checkpoint_id COLLATE BINARY > ?" in sql and
-               "ORDER BY checkpoint_id COLLATE BINARY LIMIT 1" in sql for sql, _ in statements)
+               "ORDER BY checkpoint_id COLLATE BINARY LIMIT 500" in sql for sql, _ in statements)
     assert not any("OFFSET" in sql or re.search(r"SELECT\s+\*", sql) for sql, _ in statements)
     assert not any(sql.startswith("INSERT INTO") for sql, _ in database.statements)
+
+
+def test_annex_1201_rows_use_three_batches_and_two_source_passes(annex_source, monkeypatch):
+    template = annex_source.checkpoint(checkpoint_id="key-0000")
+    columns = _ANNEX_COLUMNS["app_session_checkpoints"]
+    with sqlite3.connect(annex_source.path) as source:
+        source.executemany(
+            f"INSERT INTO session_checkpoints ({','.join(columns)})"
+            f" VALUES ({','.join('?' for _ in columns)})",
+            [tuple(dict(template, checkpoint_id=f"key-{i:04d}")[c] for c in columns)
+             for i in range(1, 1201)])
+    manifest = RECONCILE._annex_manifests()[0]
+    deadline = RECONCILE.time.monotonic() + 60
+    with sqlite3.connect(annex_source.path) as source:
+        source.row_factory = sqlite3.Row
+        batches = list(RECONCILE._annex_batches(source, manifest, deadline))
+    assert [len(batch) for batch in batches] == [500, 500, 201]
+    assert [r["checkpoint_id"] for batch in batches for r in batch] == [
+        f"key-{i:04d}" for i in range(1201)]
+
+    database = AnnexRecordingDb()
+    monkeypatch.setattr(RECONCILE, "_platform_db", lambda: database)
+    reads = []
+    execute = RECONCILE._annex_source_execute
+
+    def recording_source(source, deadline, sql, params=()):
+        if sql.startswith("SELECT checkpoint_id,session_id,"):
+            reads.append(params)
+        return execute(source, deadline, sql, params)
+
+    monkeypatch.setattr(RECONCILE, "_annex_source_execute", recording_source)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert receipt["success"], receipt
+    assert receipt["inserted_total"] == 1201
+    assert [len(keys) for keys in reads] == [500, 500, 201] * 2
+    lookups = [(sql, params) for sql, params in database.statements if "AS bounded_annex" in sql]
+    inserts = [(sql, params) for sql, params in database.statements if sql.startswith("INSERT INTO")]
+    assert [len(params[-1]) for _, params in lookups] == [500, 500, 201]
+    assert [len(params) // len(columns) for _, params in inserts] == [500, 500, 201]
+    assert sum(sql.startswith("SET LOCAL statement_timeout") for sql, _ in database.statements) == 1
+    assert sum(sql.startswith("SET LOCAL lock_timeout") for sql, _ in database.statements) == 1
+
+    # A missing first-batch row must not be inserted before conflicts in the
+    # later batches have all been counted.
+    del database.rows["app_session_checkpoints"]["key-0000"]
+    for key in ("key-0500", "key-1200"):
+        database.rows["app_session_checkpoints"][key]["label"] = "incumbent"
+    database.statements.clear()
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert not receipt["success"] and receipt["inserted_total"] == 0
+    assert receipt["tables"]["app_session_checkpoints"]["conflict"] == 2
+    assert receipt["tables"]["app_session_checkpoints"]["insert"] == 1
+    assert "key-0000" not in database.rows["app_session_checkpoints"]
+    assert not any(sql.startswith("INSERT INTO") for sql, _ in database.statements)
+
+
+def test_annex_batch_byte_budget_cuts_before_row_limit(annex_source, monkeypatch):
+    for i in range(5):
+        annex_source.checkpoint(checkpoint_id=f"key-{i}", label="x" * 30000)
+    monkeypatch.setattr(RECONCILE, "ANNEX_BATCH_BYTES", 2 * 1024 * 1024)
+    with sqlite3.connect(annex_source.path) as source:
+        source.row_factory = sqlite3.Row
+        batches = list(RECONCILE._annex_batches(
+            source, RECONCILE._annex_manifests()[0], RECONCILE.time.monotonic() + 60))
+    assert [len(batch) for batch in batches] == [2, 2, 1]
+    assert [r["checkpoint_id"] for batch in batches for r in batch] == [f"key-{i}" for i in range(5)]
+
+
+def test_annex_target_batch_aggregate_guard_suppresses_payloads(annex_source, monkeypatch):
+    database = AnnexRecordingDb()
+    rows = [annex_source.checkpoint(checkpoint_id=f"key-{i}", label="x" * 30000)
+            for i in range(3)]
+    for row in rows:
+        _annex_seed(database, "app_session_checkpoints", row)
+    monkeypatch.setattr(RECONCILE, "ANNEX_BATCH_BYTES", 2 * 1024 * 1024)
+    manifest = RECONCILE._annex_manifests()[0]
+    for row in rows:
+        RECONCILE._annex_size_guard(sum(len(str(v).encode()) for v in row.values() if v is not None))
+    with pytest.raises(RECONCILE.AnnexError, match="buffer budget"):
+        RECONCILE._annex_target_batch(database, manifest,
+            [r["checkpoint_id"] for r in rows], RECONCILE.time.monotonic() + 60)
+    assert sum("AS bounded_annex" in sql for sql, _ in database.statements) == 1
+
+
+@pytest.mark.parametrize("failure", ["receipt", "exception"])
+def test_annex_failed_run_preserves_previous_receipt(tmp_path, monkeypatch, capsys, failure):
+    output = tmp_path / "receipt.json"
+    previous = b'{"success":true,"previous":"receipt"}\n'
+    output.write_bytes(previous)
+
+    def fail(**kwargs):
+        if failure == "exception":
+            raise RuntimeError("private database error")
+        return {"success": False, "error": "annex: invalid source rows; zero writes"}
+
+    monkeypatch.setattr(RECONCILE, "reconcile_annex", fail)
+    assert RECONCILE.main(["--mode", "backfill", "--scope", "annex", "--receipt", str(output)]) == 2
+    assert output.read_bytes() == previous
+    assert list(tmp_path.iterdir()) == [output]
+    assert "private database error" not in capsys.readouterr().err
 
 
 def test_annex_failure_after_insert_rolls_back_and_redacts(annex_source, annex_target, monkeypatch):
