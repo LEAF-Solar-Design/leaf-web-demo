@@ -862,6 +862,9 @@
     "scripts-native-session-contract": [
       "scripts/native_preview_session_contract.py"
     ],
+    "scripts-proof-project-sizing": [
+      "server/solar_sizing_client.py"
+    ],
     "scripts-solar-w1-studio-solve": [
       "server/solar_sizing_client.py"
     ],
@@ -872,6 +875,27 @@
       "server/agent_gate.py",
       "server/agent_policy.py",
       "server/build_plan.py"
+    ],
+    "server-agent-ledger-unreadable": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-agent-metering-hook": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-agent-router": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-approval-policy": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-arlo-lab-inputs": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-author-live-harness": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-author-quota": [
+      "server/solar_sizing_client.py"
     ],
     "server-b02-initializer-failure": [
       "server/browser_project_authoring.py",
@@ -904,6 +928,15 @@
       "server/branch_tools/sync_receipts.py",
       "server/routers/tools.py"
     ],
+    "server-broker-demo-guard": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-broker-metering-crash-window": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-broker-upload-resolver": [
+      "server/solar_sizing_client.py"
+    ],
     "server-browser-source-error-serializer": [
       "server/browser_project_flow.py",
       "server/routers/browser_project.py"
@@ -923,11 +956,71 @@
       "server/branch_tools/package_check.py",
       "server/build_plan.py"
     ],
+    "server-build-receipts": [
+      "server/solar_sizing_client.py"
+    ],
     "server-build-stage-authority": [
       "platform/entitlements.py",
       "server/agent_gate.py",
       "server/author_quota.py",
       "server/build_plan.py"
+    ],
+    "server-builds-route": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-c1a-project-read": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-campaign-capability-api": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-campaign-capability-resolver": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-campaign-delivery": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-campaign-quota-state": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-campaign-release": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-campaign-release-service": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-campaign-release-wiring": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-campaign-release-worker": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-campaign-transform-admission": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-campaigns": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-capabilities-cold-import": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-capabilities-promotion": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-catalog-digest-boundary": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-catalog-read-fallback": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-checkpoints": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-completion-broker-file-route": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-converse-registry": [
+      "server/solar_sizing_client.py"
     ],
     "server-customization-branch-target": [
       "server/customization_models.py",
@@ -940,6 +1033,9 @@
       "server/branch_tools/dev_publish.py",
       "server/customization_authority.py",
       "server/customization_models.py"
+    ],
+    "server-customization-revision-evolve": [
+      "server/solar_sizing_client.py"
     ],
     "server-customization-stage-grants": [
       "platform/entitlements.py",
@@ -959,14 +1055,32 @@
       "server/customization_postgres_store.py",
       "server/customization_store.py"
     ],
+    "server-da-callback": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-deployment-source-identity": [
+      "server/solar_sizing_client.py"
+    ],
     "server-drawing-plan-grammar": [
       "server/cost_meter/store.py",
       "server/envelopes.py",
       "server/mutation_plan.py"
     ],
+    "server-drawings-bootstrap": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-drawings-bootstrap-scope-callers": [
+      "server/solar_sizing_client.py"
+    ],
     "server-dxf-extract-child": [
       "server/dwg_convert.py",
       "server/dxf_extract_child.py"
+    ],
+    "server-e2e-golden": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-engine-selector": [
+      "server/solar_sizing_client.py"
     ],
     "server-estimator-handoff": [
       "server/estimator_handoff.py"
@@ -976,6 +1090,24 @@
       "server/estimator_handoff.py",
       "server/platform_link.py"
     ],
+    "server-exact-write-pins": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-guest-fail-closed": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-guest-purge": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-guest-uploads": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-hardening-1f": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-hardening-quota": [
+      "server/solar_sizing_client.py"
+    ],
     "server-inline-authoring-context-packet": [
       "server/context_packet.py",
       "server/customization_service.py",
@@ -983,6 +1115,9 @@
     ],
     "server-inline-authoring-flags": [
       "server/customization_flags.py"
+    ],
+    "server-instant-session-wiring": [
+      "server/solar_sizing_client.py"
     ],
     "server-integration-browser": [
       "server/integration_config.py",
@@ -998,6 +1133,9 @@
       "server/routers/integration_browser.py",
       "server/service_browser_sessions.py"
     ],
+    "server-integration-tools": [
+      "server/solar_sizing_client.py"
+    ],
     "server-investor-demo": [
       "server/demo_sessions.py",
       "server/investor_demo.py",
@@ -1009,17 +1147,77 @@
       "server/platform_link.py",
       "server/routers/investor_demo.py"
     ],
+    "server-job-dwg-version": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-job-lanes": [
+      "server/solar_sizing_client.py"
+    ],
     "server-lab-corpus-export": [
       "platform/project_reference_materials.py",
       "server/lab_artifacts.py"
     ],
+    "server-lab-mirror-ops": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-live-lsp-resolution": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-mcp-gateway-authority": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-nl-router": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-no-da-imports": [
+      "server/solar_sizing_client.py"
+    ],
     "server-online-signer": [
       "server/branch_tools/online_signer.py"
+    ],
+    "server-operator-integration-drills": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-operator-principals": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-operator-runbooks": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-ops-metrics": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-ops-operator-boundary": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-overlay-routes-stream": [
+      "server/solar_sizing_client.py"
     ],
     "server-plan-conformance-corpus": [
       "scripts/plan_conformance/",
       "server/mutation_plan.py",
       "server/tests/fixtures/plan_conformance/"
+    ],
+    "server-plan-first": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-platform-postgres-startup": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-policy-unavailable-paths": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-project-preview-source": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-project-session-consumers": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-project-session-queue-recovery": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-project-session-routes": [
+      "server/solar_sizing_client.py"
     ],
     "server-project-string-tags": [
       "server/builtins/solar_string_tags.py",
@@ -1036,9 +1234,21 @@
     "server-project-video-packaging": [
       "server/project_video_materials.py"
     ],
+    "server-question-required": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-quota-shape": [
+      "server/solar_sizing_client.py"
+    ],
     "server-rc-c02-unbound-read-idem": [
       "server/jobs.py",
       "server/routers/jobs.py"
+    ],
+    "server-receipts-endpoint": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-request-journal": [
+      "server/solar_sizing_client.py"
     ],
     "server-s02-decorated-panel-blocks": [
       "server/solar_panel_group_kernel.py"
@@ -1061,6 +1271,138 @@
       "server/solar_solaredge_import.py",
       "server/solar_solaredge_report.py"
     ],
+    "server-save-edited-version": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-save-plan-version": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-search": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-session-fanout": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-sessions-list": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-sessions-routes": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-ship-skills-telemetry": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-sip-r1-routes": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-sip-r14-admission": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-sip-r14-evidence": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-sip-r14-proof": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-sip-r14-worker": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-sip-r6-artifacts": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-sip-r6-read": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-skills-catalog": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-batch2-simple": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-combiner-graph": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-combiner-units": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-electrical-bridge": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-electrical-route-bridge": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-feeder-graph": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-feeder-units": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-graph-date-time": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-admission": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-compact-consumers": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-compact-graph": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-compact-string-tools": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-conversion-evidence": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-conversion-units": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-equipment": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-export-currency": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-graph": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-graph-codec": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-invalidation": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-outlines": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-route-kinds": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-string-decode-memo": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-ground-string-readiness": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-local-read": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-physical-state": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-pvcase-admission": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-pvcase-graph": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-pvcase-outputs": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-settings-invalidation": [
+      "server/solar_sizing_client.py"
+    ],
     "server-solar-string-tags": [
       "server/builtins/solar_string_tags.py",
       "server/solar_design_graph.py",
@@ -1068,8 +1410,84 @@
       "server/solar_sizing_client.py",
       "server/solar_solve_results.py"
     ],
+    "server-solar-terrain-route": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-cable-export": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-central-inverter-add": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-design-presets": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-design-presets-apply": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-design-presets-installation": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-electrical-schedules": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-feeders": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-feeders-ground": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-guardrails-read": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-homeruns": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-nec-ac-voltage-drop": [
+      "server/solar_sizing_client.py"
+    ],
     "server-solar-tool-nec-conduit-fill": [
-      "server/solar_nec.py"
+      "server/solar_nec.py",
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-physical-shade": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-settings-l2-mode": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-solar-autofill-plan": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-solar-elevation-zones": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-solar-schedule": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tool-solar-trench-manual": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-tracker-rows-route": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-solar-w1-route-consumers": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-submit-latency-metric": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-tab-close-reap": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-task-local-state-authority": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-telemetry-emits": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-template-e2e": [
+      "server/solar_sizing_client.py"
     ],
     "server-tenant-catalog": [
       "server/branch_tools/tenant_catalog.py",
@@ -1091,11 +1509,92 @@
       "server/branch_tools/tenant_catalog.py",
       "server/branch_tools/tenant_publish.py"
     ],
+    "server-text-match-request-sites": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-tool-publication-policy": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-tool-record-fields": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-turn-queue": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-ui-wave": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-unit-economics-ops": [
+      "server/solar_sizing_client.py"
+    ],
     "server-upload-extraction-concurrency": [
       "server/dxf_extract_child.py",
       "server/guest_uploads.py"
     ],
+    "server-version-restore": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-version-source-ref": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1-electrical-zones": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1-equipment": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1-local-graph-broker": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1-local-graph-jobs": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1-local-graph-rail": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1-local-graph-seed": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1-module-power": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1-project-settings": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1-routes-schedule": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1-sizing-groups": [
+      "server/solar_sizing_client.py"
+    ],
     "server-w1-solve-split": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w1c-commit-solve": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w2-autofill": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w2-equipment-intent": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w2-panel-add": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w2-string-add": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w22c2-block-panels": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-w4g7c-01s": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-wave2-trust-boundary": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-wave5": [
       "server/solar_sizing_client.py"
     ],
     "server-workspace-identity-echo": [
