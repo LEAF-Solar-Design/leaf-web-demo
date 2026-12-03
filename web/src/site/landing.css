@@ -33,6 +33,9 @@
   font-family: 'Inter Tight', 'Inter', system-ui, sans-serif;
 }
 .stage-root button { font-family: inherit; }
+.stage-root[data-scene="site"] { overflow-y: auto; display: flex; flex-direction: column; }
+.stage-root[data-scene="site"] .lp-stmt { position: relative; left: auto; right: auto; top: auto; flex-shrink: 0; margin: clamp(72px, 12vh, 168px) 60px 32px; }
+.stage-root[data-scene="site"] .lp-index { position: relative; flex-shrink: 0; margin-top: auto; }
 
 /* ---------------- layer 0: the permanent stage ---------------- */
 
@@ -50,6 +53,7 @@
 .stage-viewer {
   position: absolute; inset: 0;
   opacity: 0;
+  visibility: hidden;
   filter: blur(var(--recast-blur)) saturate(.6);
   transform: scale(var(--recast-scale));
   will-change: opacity, filter, transform;
@@ -95,7 +99,8 @@
   transition:
     opacity var(--recast-exit) var(--recast-exit-curve),
     transform var(--recast-exit) var(--recast-exit-curve),
-    filter var(--recast-exit) var(--recast-exit-curve);
+    filter var(--recast-exit) var(--recast-exit-curve),
+    visibility 0s linear var(--recast-exit);
 }
 
 /* will-change is a hint, not a permanent state: it only earns its GPU layer
@@ -122,6 +127,7 @@
 .stage-root[data-scene="site"] [data-cast="site"],
 .stage-root[data-scene="tool"] [data-cast="tool"] {
   opacity: 1;
+  visibility: visible;
   filter: blur(0) saturate(1);
   transform: none;
   pointer-events: auto;
@@ -359,7 +365,8 @@
   display: grid; gap: 4px; padding: 6px 8px;
   background: color-mix(in srgb, var(--leaf-ink) 3%, transparent); border-radius: var(--leaf-radius-key);
 }
-.membership-member { font-family: ui-monospace, monospace; font-size: var(--leaf-size-caption); word-break: break-all; }
+.membership-member { font-family: ui-monospace, monospace; font-size: var(--leaf-size-caption); overflow-wrap: break-word; }
+.membership-row .chip-act:disabled { color: var(--leaf-ink-muted); background: var(--leaf-raised); border-color: var(--leaf-line); opacity: 1; cursor: not-allowed; }
 .membership-invite { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .membership-invite input, .membership-invite select {
   background: rgba(0, 0, 0, .3); border: 1px solid color-mix(in srgb, var(--leaf-ink) 12%, transparent);
@@ -497,6 +504,11 @@
 .lp-tab[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 .lp-index-note { font-size: var(--leaf-size-caption); color: var(--leaf-ink-muted); white-space: nowrap; }
 .lp-index-meta { margin-left: auto; font-size: var(--leaf-size-caption); color: var(--leaf-ink-muted); }
+@media (max-width: 1024px) {
+  .lp-index { flex-wrap: wrap; }
+  .lp-index .lp-tab { white-space: nowrap; }
+  .lp-index-note { order: 1; flex-basis: 100%; white-space: normal; }
+}
 .lp-mono { font: 400 var(--leaf-size-caption) ui-monospace, monospace; }
 
 /* ---------------- tool: rails (z 20) ---------------- */
@@ -1285,6 +1297,8 @@
     linear-gradient(90deg, rgba(240, 242, 240, .045) 1px, transparent 1px) 0 0 / 48px 100%,
     #0d100e;
 }
+:is(.studio-ground-board, .browser-project-panel) ul[aria-label="Projects"] { list-style: none; padding: 0; min-width: 0; }
+:is(.studio-ground-board, .browser-project-panel) ul[aria-label="Projects"] button { max-width: 100%; overflow-wrap: anywhere; white-space: normal; box-sizing: border-box; }
 .studio-ground-device { background: radial-gradient(ellipse at 50% 45%, var(--leaf-raised) 0%, var(--leaf-ground) 68%); }
 .ground-desk, .ground-device-stage {
   position: absolute; top: var(--ground-top); left: var(--ground-left); right: var(--ground-right);
@@ -1356,6 +1370,7 @@
   border-radius: var(--leaf-radius-key); background: var(--leaf-raised); color: color-mix(in srgb, var(--leaf-ink) 96%, transparent);
   font: var(--leaf-size-caption) var(--font-sans); cursor: pointer;
 }
+.ground-tile[data-tile="versions"] li { display: flex; flex-wrap: wrap; gap: 6px; }
 .ground-theme-toggle:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 3px; }
 .studio-ground-board.studio-ground-board[data-ground="browser"][data-board-theme="light"] {
   color: var(--leaf-foreground);
@@ -1436,7 +1451,7 @@
 .device-screen { display: grid; gap: 6px; padding: 0 16px; text-align: center; }
 .device-v { font: 500 var(--leaf-size-body)/1.2 var(--font-sans); color: color-mix(in srgb, var(--leaf-ink) 96%, transparent); }
 .device-stage { font: var(--leaf-size-caption) var(--font-mono); color: var(--studio-accent); }
-.device-meta { font: var(--leaf-size-caption) var(--font-mono); color: color-mix(in srgb, var(--leaf-ink) 55%, transparent); word-break: break-all; }
+.device-meta { font: var(--leaf-size-caption) var(--font-mono); color: color-mix(in srgb, var(--leaf-ink) 55%, transparent); overflow-wrap: break-word; }
 .studio-ground-device[data-state="ready"] .device-frame { border-color: var(--studio-accent); }
 .studio-ground-device[data-state="unavailable"] .device-frame { border-color: #f0997b; }
 .ground-device-side { display: grid; gap: 14px; max-width: 340px; }
@@ -2005,22 +2020,24 @@
 /* ---------------- landing: phone (lp-006, lp-007, lp-008) ----------------
    The statement block, the solver card and the sheet index are all absolutely
    positioned for a desktop stage; at 390px they clip and overlap. The block
-   below reflows the statement to the viewport, drops the solver card and the
-   index meta, and lets the tab strip scroll. Desktop rules above are untouched. */
+   below reflows the statement, solver card and sheet tabs to the viewport. */
 @media (max-width: 599px) {
+  .stage-root[data-scene="site"] .lp-stmt { margin: 96px 16px 24px; width: auto; }
+  .stage-root[data-scene="site"] .stage-scrim { background: color-mix(in srgb, var(--leaf-ground) 94%, transparent); }
+  .lp-top-slot { min-width: 0; flex: 1; }
+  .lp-trial { white-space: nowrap; padding: 6px 12px; }
   .lp-stmt { left: 16px; right: 16px; width: auto; top: 96px; gap: 14px; }
   .lp-headline { font-size: var(--leaf-size-title); }
   .lp-sub { font-size: var(--leaf-size-body); }
   .lp-cta-row { flex-wrap: wrap; gap: 10px; }
   .lp-stmt form { flex-wrap: wrap; }
   .lp-stmt form input { width: 100%; box-sizing: border-box; }
-  .lp-solver { display: none; }
+  .stage-root[data-scene="site"] .lp-solver { position: relative; inset: auto; width: auto; flex-shrink: 0; margin: 0 16px 24px; }
   .lp-sheetno, .lp-index-meta, .lp-brandsub { display: none; }
-  .lp-index { overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+  .stage-root[data-scene="site"] .lp-index { position: relative; }
+  .lp-index { flex-wrap: wrap; }
   .lp-index .lp-tab { white-space: nowrap; }
-  /* The phone row scrolls sideways, so the sentence leads it instead of trailing off screen,
-     and it takes exactly the first screen of the row and wraps, so no word is cut at the edge. */
-  .lp-index .lp-index-note { order: -1; flex: 0 0 calc(100vw - 40px); box-sizing: border-box; white-space: normal; line-height: 1.3; }
+  .lp-index .lp-index-note { order: 1; flex: 0 0 100%; box-sizing: border-box; white-space: normal; line-height: 1.3; }
   .lp-stats { flex-wrap: wrap; gap: 16px; }
   .stage-loading { left: 16px; bottom: 96px; }
   .lp-stmt .lp-cta-row button { min-height: 44px; box-sizing: border-box; }

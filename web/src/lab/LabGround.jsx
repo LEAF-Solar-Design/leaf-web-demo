@@ -19,7 +19,10 @@ export default function LabGround({ active, mock = false, studioShell = false, o
   const route = typeof window === 'undefined' ? null : parseLabRoute(window.location.pathname, window.location.search)
   const embedded = isLabEmbedded(route)
   // The floating command dock must stay outside the scrollable Lab window.
-  const labOccluders = useMemo(() => [...occluders, ['.bar-dock', 'bottom']], [occluders])
+  const labOccluders = useMemo(() => [...occluders, ...(studioShell ? [
+    ['header.top', 'top'], ['.environment-strip', 'top'],
+    ['.browser-project-panel', 'left'], ['#project-workspace-activity', 'right'],
+  ] : []), ['.bar-dock', 'bottom']], [occluders, studioShell])
   const win = useGroundWindow(active && !embedded, true, ref, labOccluders)
   const status = useLabSurfaceStatus(mock)
   useEffect(() => {

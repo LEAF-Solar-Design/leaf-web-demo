@@ -105,7 +105,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import xml.etree.ElementTree as ET
 from time import monotonic_ns
 import time
 from collections import deque
@@ -4653,6 +4655,7 @@ _ENV_DENYLIST = (
     # runners or suite children.
     "LEAF_GATE_FAULT_INJECT",
     "LEAF_GATE_BROWSER_SUITE", "LEAF_CI_WEB_FAMILY_REQUIRED",
+    "LEAF_BATCH_TINY_PYTEST",
     # The gate's own database contract. run_suite injects the DSN as
     # DATABASE_URL into uses_database/db_gated suites only; every other child
     # stays hermetic, and no nested runner inherits the require flag.
@@ -7897,6 +7900,265 @@ def _run_parallel_suite(suite: Suite, log_dir: Path, retry: int) -> tuple[Result
     return res, attempts
 
 
+_DEFAULT_RUN_SUITE = run_suite
+_DEFAULT_RUN_SUITE_ATTEMPT = _run_suite_attempt
+_DEFAULT_RUN_SUITE_GUARDED = run_suite_guarded
+_DEFAULT_RUN_PARALLEL_SUITE = _run_parallel_suite
+
+_PY_PYTEST_SUFFIX = ("-q", "--color=no", "-r", "s", "-p", "no:cacheprovider")
+_TINY_PYTEST_BATCH_MAX_WEIGHT_S = 10.0
+_TINY_PYTEST_BATCH_MAX_SUITES = 12
+_TINY_PYTEST_BATCH_MAX_TOTAL_S = 24.0
+
+
+def _tiny_pytest_batching_enabled() -> bool:
+    """Batch tiny unlocked pytest suites only when tracing/readset capture is off."""
+    if os.environ.get("LEAF_READSET_DIR", "").strip():
+        return False
+    if process_capture_enabled():
+        return False
+    if os.environ.get("LEAF_GATE_FAULT_INJECT", "").strip():
+        return False
+    if os.environ.get("LEAF_BATCH_TINY_PYTEST", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if (run_suite is not _DEFAULT_RUN_SUITE
+            or _run_suite_attempt is not _DEFAULT_RUN_SUITE_ATTEMPT
+            or run_suite_guarded is not _DEFAULT_RUN_SUITE_GUARDED
+            or _run_parallel_suite is not _DEFAULT_RUN_PARALLEL_SUITE):
+        return False
+    return True
+
+
+def _tiny_pytest_batch_target(suite: Suite) -> Optional[tuple[Path, str]]:
+    """Return (resolved_cwd, target_relpath) iff suite is safe to batch with sibling tiny pytests."""
+    if suite.kind != "pytest" or suite.read_audit_dir is not None:
+        return None
+    if (suite.db_gated or suite.uses_database or suite.reset_authored
+            or suite.requires_linux or suite.opt_in_env or suite.db_deferred):
+        return None
+    if suite.allowed_skip_reasons or suite.database_skip_reasons:
+        return None
+    if (suite.id in _EARLY_FEEDBACK_SUITES
+            or suite.id in _SERVICE_SMOKE_SUITES
+            or suite.id in _PRELUDE_WRITERS):
+        return None
+    if suite_weight(suite) >= _TINY_PYTEST_BATCH_MAX_WEIGHT_S:
+        return None
+    if lane_resources(suite):
+        return None
+    argv = [os.fsdecode(a) for a in suite.argv]
+    suffix_len = len(_PY_PYTEST_SUFFIX)
+    if (len(argv) != 4 + suffix_len
+            or argv[0] != os.fsdecode(sys.executable)
+            or argv[1:3] != ["-m", "pytest"]
+            or tuple(argv[-suffix_len:]) != _PY_PYTEST_SUFFIX):
+        return None
+    target = argv[3]
+    if not target or target.startswith("-") or "::" in target or not target.endswith(".py"):
+        return None
+    cwd = suite.cwd.resolve()
+    if not (cwd / target).is_file():
+        return None
+    return cwd, target
+
+
+def _plan_tiny_pytest_unlocked_units(
+    suites: List[Suite],
+    unlocked_indices: List[int],
+    weight: List[float],
+    jobs: int,
+) -> tuple[deque[tuple[int, ...]], dict[int, tuple[Path, str]]]:
+    """Group unlocked tiny pytest suites sharing a cwd into small batches; keep others single."""
+    if not _tiny_pytest_batching_enabled() or len(unlocked_indices) < 2:
+        return deque((i,) for i in unlocked_indices), {}
+
+    singles: List[tuple[int, ...]] = []
+    by_cwd: dict[Path, List[tuple[int, str]]] = {}
+    targets: dict[int, tuple[Path, str]] = {}
+    for i in unlocked_indices:
+        spec = _tiny_pytest_batch_target(suites[i])
+        if spec is None:
+            singles.append((i,))
+        else:
+            cwd, target = spec
+            targets[i] = spec
+            by_cwd.setdefault(cwd, []).append((i, target))
+
+    units: List[tuple[int, ...]] = list(singles)
+    for cwd, items in by_cwd.items():
+        if len(items) < 2:
+            units.extend((i,) for i, _ in items)
+            continue
+        max_batch = min(_TINY_PYTEST_BATCH_MAX_SUITES, max(2, math.ceil(len(items) / max(1, jobs))))
+        cur: List[int] = []
+        cur_w = 0.0
+        cur_paths: set[Path] = set()
+        cur_names: set[str] = set()
+        for i, target in items:
+            resolved = (cwd / target).resolve()
+            basename = Path(target).name
+            w = weight[i]
+            if cur and (len(cur) >= max_batch
+                        or cur_w + w > _TINY_PYTEST_BATCH_MAX_TOTAL_S
+                        or resolved in cur_paths
+                        or basename in cur_names):
+                units.append(tuple(cur))
+                cur, cur_w, cur_paths, cur_names = [], 0.0, set(), set()
+            cur.append(i)
+            cur_w += w
+            cur_paths.add(resolved)
+            cur_names.add(basename)
+        if cur:
+            units.append(tuple(cur))
+
+    units.sort(key=lambda unit: (-max(weight[i] for i in unit), unit[0]))
+    return deque(units), targets
+
+
+def _resolve_batch_suite_id(raw_path: str, cwd: Path, by_posix: dict[str, str],
+                            by_resolved: dict[Path, str]) -> Optional[str]:
+    norm = raw_path.replace("\\", "/").lstrip("./")
+    sid = by_posix.get(norm)
+    if sid is not None:
+        return sid
+    for base in (cwd, REPO, REPO_PARENT):
+        try:
+            cand = (base / raw_path).resolve()
+        except OSError:
+            continue
+        sid = by_resolved.get(cand)
+        if sid is not None:
+            return sid
+    return None
+
+
+def _extract_batch_duration_lines(out: str, cwd: Path, targets: List[str],
+                                  batch: List[Suite]) -> dict[str, List[str]]:
+    by_resolved = {(cwd / target).resolve(): s.id for s, target in zip(batch, targets)}
+    by_posix = {target.replace("\\", "/").lstrip("./"): s.id for s, target in zip(batch, targets)}
+    lines_by_id: dict[str, List[str]] = {s.id: [] for s in batch}
+    pattern = re.compile(r"^\s*\d+(?:\.\d+)?s\s+(?:setup|call|teardown)\s+(\S+?)(?:::.*)?$")
+    for raw in strip_ansi(out).splitlines():
+        m = pattern.match(raw)
+        if not m:
+            continue
+        sid = _resolve_batch_suite_id(m.group(1), cwd, by_posix, by_resolved)
+        if sid is not None:
+            lines_by_id[sid].append(raw)
+    return lines_by_id
+
+
+def _run_pytest_batch(batch: List[Suite], targets: List[str], cwd: Path,
+                      log_dir: Path) -> Optional[List[Result]]:
+    """Run compatible tiny pytest suites in one subprocess; return per-suite PASS Results
+    only if every test attributes cleanly and clears every suite's floor, else None to
+    trigger automatic single-suite reruns."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="leaf-pytest-batch-") as tmp_dir:
+        junit_xml = Path(tmp_dir) / "junit.xml"
+        basetemp = Path(tmp_dir) / "basetemp"
+        argv = [
+            sys.executable, "-m", "pytest", *targets,
+            *_PY_PYTEST_SUFFIX,
+            "--durations=0", "--durations-min=0",
+            f"--basetemp={basetemp}",
+            "-o", "junit_family=legacy",
+            f"--junitxml={junit_xml}",
+        ]
+        timeout_s = max(s.timeout_s for s in batch)
+        try:
+            proc = subprocess.run(
+                argv, cwd=str(cwd), env=clean_env(),
+                capture_output=True, text=True, timeout=timeout_s,
+                encoding="utf-8", errors="replace",
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        batch_wall = time.perf_counter() - t0
+        out = _text(proc.stdout) + "\n" + _text(proc.stderr)
+        if proc.returncode != 0:
+            return None
+        batch_counts = parse_pytest(out)
+        if (batch_counts["failed"] or batch_counts["errors"]
+                or batch_counts["skipped"] or batch_counts["xfailed"]
+                or batch_counts["xpassed"] or batch_counts["passed"] <= 0
+                or batch_counts["got"] != batch_counts["passed"]):
+            return None
+        if not junit_xml.is_file():
+            return None
+        try:
+            tree = ET.parse(junit_xml)
+            root = tree.getroot()
+        except (ET.ParseError, OSError):
+            return None
+
+    by_resolved = {(cwd / target).resolve(): s.id for s, target in zip(batch, targets)}
+    by_posix = {target.replace("\\", "/").lstrip("./"): s.id for s, target in zip(batch, targets)}
+    passed_by_id: dict[str, int] = {s.id: 0 for s in batch}
+    time_by_id: dict[str, float] = {s.id: 0.0 for s in batch}
+
+    for tc in root.iter("testcase"):
+        if (tc.find("failure") is not None
+                or tc.find("error") is not None
+                or tc.find("skipped") is not None):
+            return None
+        file_attr = (tc.attrib.get("file") or "").strip()
+        if not file_attr:
+            return None
+        sid = _resolve_batch_suite_id(file_attr, cwd, by_posix, by_resolved)
+        if sid is None:
+            return None
+        passed_by_id[sid] += 1
+        try:
+            tc_time = float(tc.attrib.get("time", "0") or 0.0)
+        except ValueError:
+            tc_time = 0.0
+        if math.isfinite(tc_time) and tc_time >= 0.0:
+            time_by_id[sid] += tc_time
+
+    if sum(passed_by_id.values()) != batch_counts["passed"]:
+        return None
+
+    verdicts = []
+    for suite in batch:
+        n = passed_by_id[suite.id]
+        if n <= 0:
+            return None
+        counts = {"passed": n, "failed": 0, "errors": 0, "skipped": 0,
+                  "xfailed": 0, "xpassed": 0, "got": n, "skip_reasons": []}
+        ok, note = coverage_verdict(counts, suite.expected, True, "")
+        if not ok:
+            return None
+        verdicts.append((suite, counts, note.strip()))
+
+    tc_sum = sum(time_by_id.values())
+    per_suite_overhead = max(0.0, batch_wall - tc_sum) / len(batch)
+    dur_lines_by_id = _extract_batch_duration_lines(out, cwd, targets, batch)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    cmd_str = " ".join(argv)
+    results: List[Result] = []
+    for suite, counts, note in verdicts:
+        secs = time_by_id[suite.id] + per_suite_overhead
+        log_path = log_dir / f"{suite.id}.log"
+        dur_block = "\n".join(dur_lines_by_id[suite.id])
+        log_text = (
+            f"$ (cwd={cwd})\n$ {cmd_str}\n"
+            f"$ attempt 1 @ {stamp} [batched pytest: {len(batch)} suites, batch_wall={batch_wall:.2f}s]\n\n"
+            + (dur_block + "\n" if dur_block else "")
+            + f"{counts['passed']} passed in {secs:.2f}s\n"
+        )
+        log_path.write_text(log_text, encoding="utf-8", errors="replace")
+        emit_file_timings(suite, log_text, 1)
+        res = Result(suite, "PASS", str(counts["got"]), secs, note=note,
+                     log_path=log_path, counts=counts, test_report={})
+        res.attempt_seconds = secs
+        res.attempts = 1
+        record_attempt(res, log_dir, 1)
+        results.append(res)
+    return results
+
+
 _LANE_IDLE_WAIT_S = 1.0  # bounded wait before an idle worker re-checks eligibility
 
 
@@ -7940,22 +8202,27 @@ def run_lanes(suites: List[Suite], log_dir: Path, jobs: int, retry: int,
         for name in sorted(held):
             queued.setdefault(name, deque()).append(index)
     # Pending lock-free suites, heaviest first, ties by catalog index.
-    unlocked = deque(sorted((i for i, held in enumerate(locks) if not held),
-                            key=lambda i: (-weight[i], i)))
+    unlocked_sorted = sorted((i for i, held in enumerate(locks) if not held),
+                             key=lambda i: (-weight[i], i))
+    unlocked, batch_targets = _plan_tiny_pytest_unlocked_units(
+        suites, unlocked_sorted, weight, jobs)
     busy: set = set()
     ready = threading.Condition()
 
     def pending() -> bool:
         return bool(unlocked) or any(queued.values())
 
-    def claim() -> Optional[int]:
-        # Caller holds `ready`. Returns the claimed catalog index, resources taken.
+    def claim() -> Optional[tuple[int, ...]]:
+        # Caller holds `ready`. Returns the claimed catalog indices, resources taken.
         if state["stopped_after"] is not None:
             return None
-        best, best_key = None, None
+        best_unit: Optional[tuple[int, ...]] = None
+        best_key = None
+        best_is_locked = False
         if unlocked:
-            best = unlocked[0]
-            best_key = (-weight[best], best)
+            unit = unlocked[0]
+            best_unit = unit
+            best_key = (-max(weight[i] for i in unit), unit[0])
         for queue in queued.values():
             if not queue:
                 continue
@@ -7967,66 +8234,106 @@ def run_lanes(suites: List[Suite], log_dir: Path, jobs: int, retry: int,
             behind.discard(head)
             key = (-(weight[head] + sum(weight[i] for i in behind)), head)
             if best_key is None or key < best_key:
-                best, best_key = head, key
-        if best is None:
+                best_unit, best_key, best_is_locked = (head,), key, True
+        if best_unit is None:
             return None
-        if locks[best]:
-            for name in locks[best]:
+        if best_is_locked:
+            head = best_unit[0]
+            for name in locks[head]:
                 queued[name].popleft()
-            busy.update(locks[best])
+            busy.update(locks[head])
         else:
             unlocked.popleft()
-        return best
+        return best_unit
+
+    def publish_result(suite: Suite, res: Result, attempts: int) -> None:
+        # Caller holds `ready`.
+        completed[suite.id] = (res, attempts)
+        if state.get("stream_results"):
+            # Stream one atomic, scrubbed completion block while
+            # other lanes continue; catalog-order rows stay below.
+            print(f"GATE_RESULT id={suite.id} status={res.status} "
+                  f"seconds={res.seconds:.1f} attempts={attempts} "
+                  f"queued_seconds={res.queued_seconds:.1f} "
+                  f"note={scrub_evidence(res.note)}", flush=True)
+            if res.status == "FAIL":
+                for line in failed_suite_evidence([res], max_suites=1,
+                                                  tail_lines=6, max_chars=1400):
+                    print(line, flush=True)
+        if (fail_fast and res.status == "FAIL"
+                and state["stopped_after"] is None):
+            state["stopped_after"] = suite.id
 
     def worker(seed: List[Suite]) -> None:
-        index = position[id(seed[0])] if seed else None
+        unit: Optional[tuple[int, ...]] = tuple(position[id(s)] for s in seed) if seed else None
         while True:
-            if index is None:
+            if unit is None:
                 with ready:
-                    while index is None:
+                    while unit is None:
                         if state["stopped_after"] is not None or not pending():
                             return
-                        index = claim()
-                        if index is None:
+                        unit = claim()
+                        if unit is None:
                             ready.wait(timeout=_LANE_IDLE_WAIT_S)
-            suite = suites[index]
-            res, attempts = None, 1
-            try:
-                res, attempts = _run_parallel_suite(suite, log_dir, retry)
-            except Exception as exc:
-                res = Result(suite, "FAIL", "err", 0.0,
-                             note=f"runner error: {type(exc).__name__}: {str(exc)[:160]}")
-                attempts = 1
-            finally:
-                # Release even on a non-Exception escape, so no lane waits on a dead holder.
-                with ready:
-                    if res is not None:
-                        completed[suite.id] = (res, attempts)
-                        if state.get("stream_results"):
-                            # Stream one atomic, scrubbed completion block while
-                            # other lanes continue; catalog-order rows stay below.
-                            print(f"GATE_RESULT id={suite.id} status={res.status} "
-                                  f"seconds={res.seconds:.1f} attempts={attempts} "
-                                  f"queued_seconds={res.queued_seconds:.1f} "
-                                  f"note={scrub_evidence(res.note)}", flush=True)
-                            if res.status == "FAIL":
-                                for line in failed_suite_evidence([res], max_suites=1,
-                                                                  tail_lines=6, max_chars=1400):
-                                    print(line, flush=True)
-                        if (fail_fast and res.status == "FAIL"
-                                and state["stopped_after"] is None):
-                            state["stopped_after"] = suite.id
-                    busy.difference_update(locks[index])
-                    ready.notify_all()
-            index = None
+            if len(unit) == 1:
+                index = unit[0]
+                suite = suites[index]
+                res, attempts = None, 1
+                try:
+                    res, attempts = _run_parallel_suite(suite, log_dir, retry)
+                except Exception as exc:
+                    res = Result(suite, "FAIL", "err", 0.0,
+                                 note=f"runner error: {type(exc).__name__}: {str(exc)[:160]}")
+                    attempts = 1
+                finally:
+                    # Release even on a non-Exception escape, so no lane waits on a dead holder.
+                    with ready:
+                        if res is not None:
+                            publish_result(suite, res, attempts)
+                        busy.difference_update(locks[index])
+                        ready.notify_all()
+            else:
+                # Batched unlocked tiny pytest suites: single subprocess on green,
+                # automatic single-suite rerun on any failure/skip/floor/attribution miss.
+                batch_suites = [suites[i] for i in unit]
+                batch_cwd = batch_targets[unit[0]][0]
+                targets = [batch_targets[i][1] for i in unit]
+                try:
+                    batch_results = _run_pytest_batch(batch_suites, targets, batch_cwd, log_dir)
+                except Exception:
+                    batch_results = None
+                if batch_results is not None:
+                    with ready:
+                        for res in batch_results:
+                            publish_result(res.suite, res, 1)
+                        ready.notify_all()
+                else:
+                    for suite in batch_suites:
+                        if fail_fast:
+                            with ready:
+                                if state["stopped_after"] is not None:
+                                    break
+                        res, attempts = None, 1
+                        try:
+                            res, attempts = _run_parallel_suite(suite, log_dir, retry)
+                        except Exception as exc:
+                            res = Result(suite, "FAIL", "err", 0.0,
+                                         note=f"runner error: {type(exc).__name__}: {str(exc)[:160]}")
+                            attempts = 1
+                        finally:
+                            with ready:
+                                if res is not None:
+                                    publish_result(suite, res, attempts)
+                                ready.notify_all()
+            unit = None
 
     workers = min(jobs, len(suites))
     # The first wave is claimed here, so its picks are deterministic.
     with ready:
         seeds = []
         for _ in range(workers):
-            index = claim()
-            seeds.append([suites[index]] if index is not None else [])
+            claimed = claim()
+            seeds.append([suites[i] for i in claimed] if claimed is not None else [])
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(worker, seed) for seed in seeds]
         for future in futures:

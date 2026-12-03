@@ -396,7 +396,7 @@ export default function DraftingRibbon({ clusters = [], tab = 'draw', children =
         if (open && !event.currentTarget.contains(event.relatedTarget)) setOpen(false)
       }}
     >
-      {compact && <button type="button" className="ribbon-draw-toggle" aria-expanded={drawOpen} aria-controls="drafting-ribbon-panels" onClick={() => setDrawOpen((value) => !value)}>Draw</button>}
+      {compact && <button type="button" className="ribbon-draw-toggle" aria-label="Draw" aria-expanded={drawOpen} aria-controls="drafting-ribbon-panels" onClick={() => setDrawOpen((value) => !value)}>{tab === 'solar' ? 'Solar tools' : 'Drafting tools'}</button>}
       {catalogError && (
         <div className="ribbon-catalog-error" role="status">
           <span>Couldn't load tools: {catalogError}</span>

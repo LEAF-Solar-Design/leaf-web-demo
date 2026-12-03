@@ -47,6 +47,9 @@ def _require_video_prerequisites(tenant, project_id, request, *, cancelled=None)
             raise authoring.AuthoringError('source_changed')
         if row.get('media_type') != 'video/quicktime':
             continue
+        if authoring.video_decode_client.available():
+            recheck()
+            continue
         try:
             decoder = importlib.import_module('project_video_materials')
         except ModuleNotFoundError as exc:

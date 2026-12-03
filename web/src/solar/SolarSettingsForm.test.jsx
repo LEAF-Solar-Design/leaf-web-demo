@@ -93,6 +93,31 @@ function rerenderProject(view, harness, changes) {
 const previewCalls = (harness) => harness.fetchImpl.mock.calls.filter(([url]) => url.includes('/api/capabilities?'));
 
 describe('Canonical Solar settings form through the merged project client', () => {
+  it.each(['EPSG:2227', null])('shows saved drawing coordinates read-only with CRS %s', async (crs) => {
+    const units = { drawing_units: 'in', elevation_datum: 'local', crs };
+    const h = projectHarness({ intake: { ...IE.intake, solar_design_graph: {
+      ...IE.intake.solar_design_graph,
+      project: { ...IE.intake.solar_design_graph.project, units },
+    } } });
+    render(<SolarSettingsForm {...h.props} />);
+    await waitForMode('edit');
+    expect(screen.getByRole('heading', { name: 'Drawing coordinates' })).toBeTruthy();
+    expect(screen.getByText('Drawing units: in')).toBeTruthy();
+    expect(screen.getByText('Elevation datum: local')).toBeTruthy();
+    expect(screen.getByText(`Coordinate system: ${crs || 'Not set'}`)).toBeTruthy();
+    expect(screen.getByText('Set when the project started; fixed for this drawing.')).toBeTruthy();
+    for (const label of ['Drawing units', 'Elevation datum', 'Coordinate system']) {
+      expect(screen.queryByLabelText(label)).toBeNull();
+    }
+    const block = screen.getByRole('heading', { name: 'Drawing coordinates' }).closest('section');
+    expect(block.querySelector('input, select, textarea')).toBeNull();
+  });
+  it('omits the coordinate readout for an edit state without saved units', async () => {
+    const h = projectHarness();
+    render(<SolarSettingsForm {...h.props} />);
+    await waitForMode('edit');
+    expect(screen.queryByText('Drawing coordinates')).toBeNull();
+  });
   it.each([true, false])('G20b settings worker refusal classification: %s', async (worker) => {
     const h = projectHarness();
     h.submitResponses.push(projectResponse(worker ? workerUnavailable : { error: { reason_code: 'OTHER' } }, 503));

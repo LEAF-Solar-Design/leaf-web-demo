@@ -24,6 +24,8 @@ from solar_grid_restitch import is_response_failed
 TOOL_NAME = "solar-solve-proposal"
 SOLVER_URL = "https://api.leafdesign.ai/api/ml/"
 MAX_RESPONSE_BYTES = 1024 * 1024
+# Solver contract: aws-ai-manager app/api/endpoints/ml.py accepts only these keys.
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 class StrictModel(BaseModel):
@@ -470,6 +472,9 @@ def grant_principal_sha256(grant: CloudGrant) -> str:
 
 def _async_stringer_call(method, url, grant, *, remaining_seconds, request=None,
                          idempotency_key=None, grid_id=None):
+    if idempotency_key is not None and (not isinstance(idempotency_key, str)
+            or IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key) is None):
+        raise CloudError("cloud_request_invalid", 400)
     if remaining_seconds <= 0:
         return "retryable", 0.0
     deadline = time.monotonic() + min(50, remaining_seconds)

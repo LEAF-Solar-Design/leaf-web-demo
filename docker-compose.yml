@@ -79,7 +79,7 @@ services:
       LEAF_BROKER_SECRET: ${LEAF_BROKER_SECRET:-}
       LEAF_TENANTS_DIR: /data/tenants     # MUST match the app's LEAF_TENANTS_DIR (§16.H)
       LEAF_GRANTS_DIR: /data/grants       # per-tenant Claude token files (harness-only)
-      LEAF_TENANT_FIXTURE: /app/test/fixtures/tenant-repo
+      LEAF_TENANT_FIXTURE: /app/tenant-starter
       # F5 caller auth (harness/src/server.ts): the gate is ON in the container
       # stack, so every non-/health route requires X-Harness-Secret. The harness
       # port is NOT published to the host (compose-network only); the default

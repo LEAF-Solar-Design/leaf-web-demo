@@ -26,6 +26,7 @@ import write_loop
 from solar_graph_seed import new_empty_graph
 from solar_sizing_client import digest
 from test_solar_registry import package, load_package  # noqa: F401
+from test_w1_panel_group_kernel import captured_panel_block_intake
 from test_w1_local_graph_seed import (
     ORDINARY_KEYS, held, refused, rewrite_intake, request as seed_request,
     no_network,  # noqa: F401
@@ -248,6 +249,91 @@ def test_large_panel_import_over_bound(builtin, g1, kind):
         builtin.run(g1, params, source_intake=intake)
 
     assert (g1, params, intake) == before
+
+
+@pytest.mark.parametrize("kind", ["polylines", "inserts"])
+def test_mixed_layer_discovery_preserves_panel_identity_and_geometry(builtin, g1, kind):
+    intake = large_panel_intake(kind, 2)
+    intake.setdefault("blocks", {})["EQMT-PANEL"] = {
+        "complete": False, "count": 1, "base": [0, 0, 0],
+        "children": [{"kind": "OTHER", "type": "MTEXT", "layer": "0"}],
+    }
+    intake.setdefault("inserts", []).extend([
+        {"handle": "88A6", "layer": "Panels", "name": "EQMT-PANEL"},
+        {"handle": "5A09", "layer": "Panels", "name": "Titleblk-Info"},
+    ])
+    intake["blocks"]["Titleblk-Info"] = copy.deepcopy(intake["blocks"]["EQMT-PANEL"])
+    original = copy.deepcopy((g1, intake))
+    after = builtin.run(g1, {"expected_rev": 1}, source_intake=intake)
+    assert after["panels"] == [
+        expected_panel(g1, "00000001", [1, .5], 0),
+        expected_panel(g1, "00000002", [4, .5], 0),
+    ]
+    assert (g1, intake) == original
+
+
+def test_captured_panel_import_keeps_rectangle_footprint_and_source_identity(builtin, g1):
+    intake = captured_panel_block_intake()
+    graph = copy.deepcopy(g1)
+    graph["settings"]["panel_layer_contains"] = "0"
+    before = copy.deepcopy((graph, intake))
+    result = builtin.run(graph, {"expected_rev": 1}, source_intake=intake)
+    assert result["panels"] == [expected_panel(graph, "88A6", [3, 0], 270)]
+    assert (graph, intake) == before
+
+
+@pytest.mark.parametrize("damage", ["unknown", "two_rectangles"])
+def test_captured_panel_import_refuses_without_partial_graph(builtin, g1, damage):
+    intake = captured_panel_block_intake()
+    graph = copy.deepcopy(g1)
+    graph["settings"]["panel_layer_contains"] = "0"
+    definition = intake["blocks"]["EQMT-PANEL"]
+    if damage == "unknown":
+        definition["children"][0]["type"] = "3DSOLID"
+    else:
+        definition["children"].append(copy.deepcopy(definition["children"][1]))
+        definition["count"] += 1
+    before = copy.deepcopy((graph, intake))
+    with pytest.raises(builtin.GraphValidationError) as caught:
+        builtin.run(graph, {"expected_rev": 1}, source_intake=intake)
+    assert caught.value.code == "INVALID_SOURCE_INTAKE"
+    assert "88A6" in caught.value.path and "EQMT-PANEL" in caught.value.path
+    assert "unresolved panel block" in caught.value.path
+    assert (graph, intake) == before
+
+
+def test_unsupported_module_keeps_refusal_and_saved_graph(seeded, builtin, g1):
+    intake = large_panel_intake("inserts", 1)
+    intake["inserts"][0]["scale"] = [0, 1, 1]
+    original = copy.deepcopy((g1, intake))
+    # Explicit requests to the outline validator never use automatic exclusion.
+    with pytest.raises(kernel.PanelGroupKernelError, match="^unsupported panel block$"):
+        kernel.panel_outline_from_insert(intake["inserts"][0], intake["blocks"])
+    with pytest.raises(builtin.GraphValidationError) as caught:
+        builtin.run(g1, {"expected_rev": 1}, source_intake=intake)
+    assert caught.value.code == "INVALID_SOURCE_INTAKE"
+    assert "00000001" in caught.value.path and "module" in caught.value.path
+    assert "unsupported panel block" in caught.value.path
+    assert (g1, intake) == original
+    parent = stored(seeded, 2)
+    parent.update(intake)
+    rewrite_intake(seeded, 2, parent)
+    with refused("INVALID_SOURCE_INTAKE"):
+        run(seeded)
+    version_count(seeded, 2)
+    assert stored(seeded, 2) == parent
+
+
+def test_unresolved_insert_reports_identity_without_importing_valid_panels(builtin, g1):
+    intake = {"polylines": [copy.deepcopy(P1)], "inserts": [
+        {"handle": "88A6", "layer": "Panels", "name": "Missing"}]}
+    original = copy.deepcopy((g1, intake))
+    with pytest.raises(builtin.GraphValidationError) as caught:
+        builtin.run(g1, {"expected_rev": 1}, source_intake=intake)
+    assert caught.value.code == "INVALID_SOURCE_INTAKE"
+    assert "88A6" in caught.value.path and "Missing" in caught.value.path
+    assert "unresolved panel block" in caught.value.path
+    assert (g1, intake) == original
 
 
 @pytest.mark.parametrize("adapter,seedable", [

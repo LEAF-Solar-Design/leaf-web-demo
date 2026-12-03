@@ -259,7 +259,11 @@ def _piece_scope(scope, binding, index):
         scope.job_id, index, binding["source_rev"], binding["graph_sha256"], binding["source_hash"])
 
 
-def _piece_async_response(request, grant, job_id, guard, deadline):
+def _piece_idempotency_key(job_id, index):
+    return f"{job_id}-piece-{index}"
+
+
+def _piece_async_response(request, grant, idempotency_key, guard, deadline):
     # The handle is local: a restarted worker resubmits the identical piece key.
     grid_id = None
     while not guard.lost:
@@ -267,7 +271,7 @@ def _piece_async_response(request, grant, job_id, guard, deadline):
         if remaining <= 0:
             raise cloud.CloudError("solve_outcome_unknown", 502)
         if grid_id is None:
-            status, value = cloud.submit_stringer_async(request, grant, job_id,
+            status, value = cloud.submit_stringer_async(request, grant, idempotency_key,
                 remaining_seconds=remaining)
         else:
             status, value = cloud.get_stringer_result(grid_id, grant,
@@ -381,7 +385,7 @@ def _prepare_piece(job, context, plan, index, scope, lease, guard):
         try:
             raw = _piece_async_response(cloud.PieceStringerRequest.model_validate(
                 plan["split_binding"]["pieces"][index]["request"]), grant,
-                kernel.piece_job_id(str(job["job_id"]), index), guard,
+                _piece_idempotency_key(str(job["job_id"]), index), guard,
                 time.monotonic() + SOLVE_POLL_BUDGET_SECONDS)
         except cloud.CloudError as exc:
             if guard.lost:

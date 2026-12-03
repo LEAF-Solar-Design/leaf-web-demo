@@ -146,6 +146,7 @@ export function projectSolarRunFailure(code) {
     case 'cloud_upstream_failure': return Object.freeze({ reasonCode: key, message: SOLAR_SIZING_RUN_REASONS.cloud_unavailable })
     case 'cloud_response_invalid': return Object.freeze({ reasonCode: key, message: SOLAR_SIZING_RUN_REASONS.cloud_response_invalid })
     case 'cloud_request_invalid': return Object.freeze({ reasonCode: key, message: SOLAR_SIZING_RUN_REASONS.request_invalid })
+    case 'cloud_request_rejected': return Object.freeze({ reasonCode: key, message: 'The solver rejected this request. Review the solve inputs (panel group and string sizing) before submitting again.' })
     case 'invalid_pvcase_convert_request': return Object.freeze({ reasonCode: key, message: SOLAR_REFUSAL_REASONS.invalid_pvcase_convert_request })
     case 'invalid_pvcase_solve_request': return Object.freeze({ reasonCode: key, message: SOLAR_REFUSAL_REASONS.invalid_pvcase_solve_request })
     case 'invalid_pvcase_export_request': return Object.freeze({ reasonCode: key, message: SOLAR_REFUSAL_REASONS.invalid_pvcase_export_request })
@@ -347,6 +348,6 @@ export function readProjectSolarCompletion(options = {}) {
     const failure = projectSolarRunFailure(reason === undefined ? code : reason)
     const detail = status === 'failed' && tool === 'solar-solve-proposal'
       ? splitSolveFailureMessage(error) : null
-    return completion('failed', jobId, null, failure.reasonCode, detail ?? failure.message)
+    return completion('failed', jobId, null, failure.reasonCode, detail ? `${detail} ${failure.message}` : failure.message)
   } catch { return unreadable() }
 }

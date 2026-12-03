@@ -96,6 +96,18 @@ class PanelGroupMatrixLimitError(PanelGroupKernelError):
     """Signals a matrix larger than the caller's cell budget."""
 
 
+class PanelDiscoveryError(PanelGroupKernelError):
+    """An automatic candidate needs attention; no partial result is returned."""
+
+    def __init__(self, insert, reason, discovered_count):
+        self.handle = insert.get("handle")
+        self.block_name = insert.get("name")
+        self.reason = reason
+        self.discovered_count = discovered_count
+        self.unresolved_count = 1
+        super().__init__(f"{reason}: INSERT {self.handle!r} block {self.block_name!r}")
+
+
 # ----------------------------------------------------------------- primitives
 
 
@@ -506,17 +518,84 @@ def panel_outline_from_insert(insert, blocks) -> dict:
     return outline
 
 
+def panel_outline_from_discovery(insert, blocks) -> dict:
+    """Resolve discovery's narrowly allowed HATCH/ATTDEF panel definitions.
+
+    Intake still marks these definitions incomplete. Only a fully captured list
+    with one four-vertex rectangle and LINE/HATCH/ATTDEF decoration can supply
+    an outline here; decoration never contributes to its bounds.
+    """
+    definition = blocks.get(insert.get("name")) if (
+        isinstance(blocks, Mapping) and isinstance(insert, Mapping)
+        and isinstance(insert.get("name"), str)) else None
+    if isinstance(definition, Mapping) and definition.get("complete") is False:
+        children = definition.get("children")
+        if (type(definition.get("count")) is int and isinstance(children, list)
+                and 1 <= len(children) <= 256 and definition["count"] == len(children)
+                and all(isinstance(child, Mapping) for child in children)):
+            outlines = [child for child in children if child.get("kind") == "LWPOLYLINE"]
+            other = [child for child in children if child.get("kind") == "OTHER"]
+            if (len(outlines) == 1 and other
+                    and all(child.get("kind") in {"LWPOLYLINE", "LINE", "OTHER"}
+                            for child in children)
+                    and all(child.get("type") in {"HATCH", "ATTDEF"} for child in other)):
+                child = outlines[0]
+                if (child.get("closed") is True and isinstance(child.get("pts"), list)
+                        and len(child["pts"]) == 4):
+                    # The captured entity list omits the default WCS plane.
+                    boundary = dict(child, nrm=child.get("nrm", [0, 0, 1]),
+                                    elev=child.get("elev", 0))
+                    captured = dict(definition, complete=True, count=1, children=[boundary])
+                    return panel_outline_from_insert(insert, {insert["name"]: captured})
+    return panel_outline_from_insert(insert, blocks)
+
+
+def _non_panel_block(definition) -> bool:
+    """Prove an INSERT has no panel outline from its captured child kinds.
+
+    Incomplete catalogues can still fully capture annotation as OTHER children.
+    Missing/truncated children and nested or unknown geometry are unresolved,
+    rather than evidence that a block is unrelated to panels. A closed polyline
+    is a candidate even when malformed; the strict validator must decide it.
+    Block names and the matching layer alone do not declare a module.
+    """
+    if not isinstance(definition, Mapping):
+        return False
+    children = definition.get("children")
+    if (type(definition.get("complete")) is not bool
+            or type(definition.get("count")) is not int
+            or not isinstance(children, list) or len(children) > 256
+            or definition["count"] != len(children)
+            or not children and definition["complete"] is False):
+        return False
+    annotation = {"TEXT", "MTEXT", "ATTRIB", "ATTDEF", "DIMENSION", "LEADER"}
+    for child in children:
+        if not isinstance(child, Mapping):
+            return False
+        kind = child.get("kind")
+        if not isinstance(kind, str):
+            return False
+        if kind == "OTHER":
+            if not isinstance(child.get("type"), str) or child["type"] not in annotation:
+                return False
+        elif kind not in annotation | {"LINE", "POINT", "CIRCLE", "ARC"}:
+            return False
+    return True
+
+
 def panels_from_intake(
     intake: Mapping[str, Any], *, layer_contains: str = "Panel", installation_design: str = ROOF
 ) -> list[dict]:
     """Every panel the plugin's select-all would take from a Studio intake.
 
-    One panel per rectangular polyline or complete unambiguous panel block on
-    ``layer_contains``; polylines precede INSERTs. Duplicate handles fail closed.
+    One panel per rectangular polyline or discovery-resolved panel block on
+    ``layer_contains``; polylines precede INSERTs. Proven non-panel blocks are
+    excluded only here, never by the direct outline validator. Unresolved block
+    candidates and duplicate handles fail closed.
     """
     if not isinstance(intake, Mapping):
         raise PanelGroupKernelError("intake must be a mapping")
-    polylines = intake.get("polylines") or []
+    polylines = intake.get("polylines", [])
     if not isinstance(polylines, list):
         raise PanelGroupKernelError("intake.polylines must be a list")
     panels: list[dict] = []
@@ -544,7 +623,18 @@ def panels_from_intake(
         layer = insert.get("layer")
         if not isinstance(layer, str) or not _layer_matches(layer, layer_contains):
             continue
-        outline = panel_outline_from_insert(insert, intake.get("blocks"))
+        blocks = intake.get("blocks")
+        definition = blocks.get(insert.get("name")) if (
+            isinstance(blocks, Mapping) and isinstance(insert.get("name"), str)) else None
+        if _non_panel_block(definition):
+            continue
+        try:
+            outline = panel_outline_from_discovery(insert, blocks)
+        except PanelGroupKernelError:
+            reason = ("unresolved panel block" if not isinstance(definition, Mapping)
+                      or definition.get("complete") is not True
+                      else "unsupported panel block")
+            raise PanelDiscoveryError(insert, reason, len(panels)) from None
         panel = panel_from_polyline(outline, installation_design)
         key = panel["handle"].upper()
         if key in seen:

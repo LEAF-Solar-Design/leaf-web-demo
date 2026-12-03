@@ -253,7 +253,7 @@ export default function PromptBox({
     const computedLineHeight = getComputedStyle(field).lineHeight
     const parsedLineHeight = computedLineHeight.endsWith('px') ? Number.parseFloat(computedLineHeight) : NaN
     const lineHeight = Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : LINE_PX
-    const needsGrowth = field.scrollHeight > field.clientHeight + 1
+    const needsGrowth = Boolean(value.trim()) && field.scrollHeight > field.clientHeight + 1
     if (needsGrowth) field.style.height = `${Math.min(field.scrollHeight, MAX_ROWS * lineHeight)}px`
     setWrapped(Boolean(baseline) || needsGrowth)
   }, [value])
@@ -998,7 +998,7 @@ export default function PromptBox({
             onKeyDown={onKeyDown}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
-            placeholder={placeholder !== undefined ? placeholder : commandLine ? armedAsk || 'Type a command, or describe what you want ( / for tools)' : 'Find, act, or build… ( / for tools)'}
+            placeholder={placeholder !== undefined ? placeholder : commandLine ? armedAsk || 'Command or prompt (/ for tools)' : 'Find, act, or build… ( / for tools)'}
             spellCheck={false}
             aria-label="Command bar"
             data-testid="command-bar"

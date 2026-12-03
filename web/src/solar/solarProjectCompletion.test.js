@@ -138,6 +138,31 @@ describe('exact project Solar completion', () => {
       error: { error_code: 'GRAPH_JOB_FAILED', reason_code: 'SOLVE_OUTCOME_UNKNOWN', retryable: false } }),
     { tool: 'solar-solve-proposal' })).toMatchObject({ state: 'outcome_unknown', jobId: J })
   })
+  it('maps rejected solve requests with and without validated split progress while hiding upstream prose', () => {
+    const message = 'The solver rejected this request. Review the solve inputs (panel group and string sizing) before submitting again.'
+    const tool = 'solar-solve-proposal'
+    for (const reason of ['CLOUD_REQUEST_REJECTED', 'cloud_request_rejected']) {
+      expect(projectSolarRunFailure(reason)).toEqual({ reasonCode: 'cloud_request_rejected', message })
+      for (const [progress, detail] of [
+        [undefined, null],
+        [{ status: 'incomplete', completed_pieces: 0, total_pieces: 3, failed_piece_index: 0 },
+          'Solve stopped before any pieces finished.'],
+        [{ status: 'partial', completed_pieces: 1, total_pieces: 3, failed_piece_index: 1 },
+          'Solve stopped after 1 of 3 pieces.'],
+        [{ status: 'partial', completed_pieces: 3, total_pieces: 3, phase: 'assembly' },
+          'Solve could not assemble a proposal from the 3 completed pieces.'],
+        [{ status: 'partial', completed_pieces: 2, total_pieces: 3, failed_piece_index: 0 }, null],
+      ]) {
+        const error = { error_code: 'GRAPH_JOB_FAILED', reason_code: reason, retryable: false,
+          message: 'Raw upstream details', ...(progress ? { solve_progress: progress } : {}) }
+        const outcome = read(failed({ tool_name: tool, error }), { tool })
+        expect(outcome).toEqual({ state: 'failed', jobId: J, outputVersionId: null,
+          reasonCode: 'cloud_request_rejected',
+          message: detail ? `${detail} The drawing keeps the last saved strings. ${message}` : message })
+        expect(JSON.stringify(outcome)).not.toContain('Raw upstream details')
+      }
+    }
+  })
   it('R14D-08 test_cloud_completion_preserves_envelope_guards', () => {
     const cases = [
       ['CLOUD_AUTH_MISSING', SOLAR_SIZING_RUN_REASONS.grant_missing],
