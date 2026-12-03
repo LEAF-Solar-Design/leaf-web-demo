@@ -300,6 +300,34 @@ def corpus_admit(lane):
     return response.json()['run_id'], body
 
 
+def test_corpus_submit_and_reconcile_do_not_wait_for_payload_reader(corpus_join, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import lab_corpus_executor as corpus
+    from test_lab_run_store import intent_id
+
+    lane = corpus_join
+    release = threading.Event()
+    called = threading.Event()
+    def blocked(context):
+        called.set()
+        release.wait(EVENT_WAIT_S)
+        raise AssertionError('submission fetched private originals')
+    monkeypatch.setattr(corpus, 'read_sources', blocked)
+    body = {'doc_id': lane.doc_id, 'graph_revision': 1, 'submission_id': intent_id()}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            response = pool.submit(lane.http.post, '/api/lab/runs', json=body).result(timeout=5)
+            assert response.status_code == 202, response.text
+            body['reconcile_only'] = True
+            recovered = pool.submit(lane.http.post, '/api/lab/runs', json=body).result(timeout=5)
+            assert recovered.status_code == 202, recovered.text
+            assert recovered.json() == response.json()
+            assert not called.is_set()
+        finally:
+            release.set()
+
+
 def corpus_adapter(lane, run_id, owner='corpus-worker'):
     import lab_tool_nodes
     row = store.get(str(lane.tenant), run_id)

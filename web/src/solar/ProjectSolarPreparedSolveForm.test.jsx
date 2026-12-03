@@ -110,8 +110,8 @@ it.each([true, false])('shows the latest version-bound solve independently of sa
   ]
   h.mount()
   await screen.findByRole('columnheader', { name: 'Latest solve' })
-  expect(screen.getByRole('row', { name: `West roof 1 2 ${available ? 'Failed (CLOUD_REQUEST_REJECTED)' : 'Unavailable'}` }))
-    .toBeInTheDocument()
+  expect(screen.getByRole('rowheader', { name: 'West roof' }).closest('tr').textContent)
+    .toBe(`West roof12${available ? 'FailedTechnical detailsCLOUD_REQUEST_REJECTED' : 'Unavailable'}`)
   expect(screen.getByRole('row', { name: `East roof 0 6 ${available ? 'Proposal finished' : 'Unavailable'}` }))
     .toBeInTheDocument()
   expect(screen.getByRole('row', { name: `South roof 0 9 ${available ? 'No matching solve' : 'Unavailable'}` }))
