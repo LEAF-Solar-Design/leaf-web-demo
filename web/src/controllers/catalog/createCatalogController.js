@@ -57,7 +57,7 @@ const defaultUnauthorized = (error) =>
  * run-intent preparation are injected. The controller never runs a tool and
  * never imports a component.
  */
-export function createCatalogController({ services, adapters = {}, context = {} }) {
+export function createCatalogController({ services, adapters: baseAdapters = {}, context = {} }) {
   if (!services?.getTools || !services?.getCapabilities || !services?.routePrompt) {
     throw new Error('Catalog controller requires getTools, getCapabilities, and routePrompt services')
   }
@@ -71,6 +71,17 @@ export function createCatalogController({ services, adapters = {}, context = {} 
     guestReadsPaused: false,
     ...context,
   }
+  // delegates to the caller's adapters at call time; adds the current Plan choice to agent turns
+  const withLivePlanChoice = () => new Proxy(baseAdapters, {
+    get(target, key) {
+      if (key !== 'startAgentTurn' || typeof baseAdapters.startAgentTurn !== 'function') {
+        return Reflect.get(target, key)
+      }
+      return (text, hint, options) => baseAdapters.startAgentTurn(text, hint,
+        { ...options, plan_mode: current.planMode === true })
+    },
+  })
+  const adapters = withLivePlanChoice()
   let started = false
   let draft = null
   let draftGeneration = 0

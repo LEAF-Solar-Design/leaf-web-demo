@@ -18,6 +18,7 @@ import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { SPINE_SYSTEM_PROMPT } from "../src/agent/spineSystemPrompt.js";
 import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
+import { HttpGateClient } from "../src/ports/impl/gateClient.js";
 import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
 import type {
   ConverseEvent,
@@ -38,6 +39,115 @@ const PACKET = {
 
 /** A confirmation id only the (fake) app gate can produce. */
 const APP_MINTED_CID = "app-minted-confirmation-1";
+
+describe("plan-first campaign dispatch", () => {
+  it.each(["dashboard", "report", "workflow"])("requires approval before creating a %s, including retries", async kind => {
+    for (const approved of [false, true]) {
+      const store = new FakeSessionStore();
+      const campaigns = new Map<string, Record<string, unknown>>();
+      const finishProject = vi.fn(async (_tenant: string, finish: Record<string, unknown>, key: string) => {
+        if (!campaigns.has(key)) campaigns.set(key, { campaign_id: "campaign-1", title: finish.title });
+        return campaigns.get(key)!;
+      });
+      const appRun = Object.assign(new FakeAppRunClient(), { finishProject });
+      const gate = new FakeGateClient();
+      const check = vi.spyOn(gate, "check").mockImplementation(async action => action === "propose_build_plan"
+        ? { decision: "awaiting_approval", confirmation_id: "campaign-plan" }
+        : { decision: "allow" });
+      let step: (input: ConverseRunInput) => Promise<void> = async () => {};
+      const runner: SpineConverseRunner = { async *run(input) {
+        await step(input);
+        yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+      } };
+      const loop = new ConverseLoop({ runner, appRun, gate, store });
+      const session = await loop.createOrGetSession("tenant", "drawing");
+      const finish = { title: `Build a ${kind}`, prompt: `Create my ${kind}`, delivery_profile: kind,
+        intended_user: "Project owner", workflow: `Open the ${kind}`, artifact_refs: [] };
+      const plan = { schema: "leaf.build-plan.v1", target: "studio", change_kind: "create", tool_name: `project-${kind}`,
+        title: finish.title, summary: finish.prompt, behavior: [`Show the ${kind}`], inputs: [], output: kind,
+        capabilities: ["drawing.read"], undo: "", assumptions: [], acceptance: [], answers: {} };
+      const results: SpineToolResult[] = [];
+      const offers: boolean[] = [];
+      const permissions: string[] = [];
+      const attempt = async (input: ConverseRunInput) => {
+        offers.push(input.tools.list().includes("finish_project"));
+        permissions.push((await input.canUseTool("mcp__spine__finish_project", finish)).behavior);
+        results.push(await input.tools.execute("finish_project", { ...finish, plan_turn: false }));
+        results.push(await input.tools.execute("mcp__spine__finish_project", { ...finish, plan_turn: false }));
+      };
+      const events: ConverseEvent[] = [];
+      const turn = async (run: typeof step, confirm?: { confirmationId: string; approved: boolean }, authoritySessionId = "app-session") => {
+        step = run;
+        const started = await loop.handleMessage({ sessionId: session.session_id, tenantId: "tenant",
+          contextPacket: { inline_authoring: { plan_mode: true } }, authoritySessionId, authorityTurnId: "app-turn",
+          ...(confirm ? { confirm } : { text: "Continue" }), onEvent: event => events.push(event) });
+        await started.done;
+        expect(events.filter(event => event.type === "error")).toEqual([]);
+      };
+      await turn(attempt);
+      expect(campaigns.size).toBe(0);
+      await turn(async input => { results.push(await input.tools.execute("propose_plan", { plan })); });
+      expect(events.some(event => event.type === "plan_proposed")).toBe(true);
+      await turn(attempt); // direct dispatch and retry with a pending card
+      expect(campaigns.size).toBe(0);
+      expect(finishProject).not.toHaveBeenCalled();
+      expect(results.filter(result => result.isError)).toHaveLength(4);
+      await turn(attempt, { confirmationId: "campaign-plan", approved });
+      await turn(attempt); // retry after the decision
+      expect(campaigns.size).toBe(approved ? 1 : 0);
+      expect(finishProject).toHaveBeenCalledTimes(approved ? 4 : 0);
+      expect(offers).toEqual([false, false, approved, approved]);
+      expect(permissions).toEqual(["deny", "deny", approved ? "allow" : "deny", approved ? "allow" : "deny"]);
+      if (approved) {
+        expect(check).toHaveBeenCalledWith("finish_project", finish, expect.objectContaining({
+          authoritySessionId: "app-session", authorityTurnId: "app-turn", plan_turn: true }));
+        const calls = finishProject.mock.calls.length;
+        await turn(attempt, undefined, "foreign-app-session");
+        expect(finishProject).toHaveBeenCalledTimes(calls);
+        check.mockResolvedValue({ decision: "deny", reason: "plan_not_approved" });
+        await turn(attempt); // server remains authoritative despite the local approval
+        expect(finishProject).toHaveBeenCalledTimes(calls);
+      }
+      expect(check.mock.calls.length).toBeGreaterThan(0);
+      expect(check.mock.calls.every(([, , ctx]) => ctx.plan_turn === true)).toBe(true);
+    }
+  });
+
+  it("preserves ordinary finish_project dispatch when plan mode is off", async () => {
+    const finishProject = vi.fn(async () => ({ campaign_id: "ordinary-campaign" }));
+    const gate = new FakeGateClient();
+    const check = vi.spyOn(gate, "check").mockResolvedValue({ decision: "allow" });
+    const results: SpineToolResult[] = [];
+    const runner: SpineConverseRunner = { async *run(input) {
+      results.push(await input.tools.execute("finish_project", { title: "Report", prompt: "Create a report",
+        delivery_profile: "report", intended_user: "Owner", workflow: "Open report", artifact_refs: [], plan_turn: true }));
+      yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+    } };
+    const loop = new ConverseLoop({ runner, gate, appRun: Object.assign(new FakeAppRunClient(), { finishProject }),
+      store: new FakeSessionStore() });
+    const session = await loop.createOrGetSession("tenant", "drawing");
+    const turn = await loop.handleMessage({ sessionId: session.session_id, tenantId: "tenant", text: "Finish",
+      contextPacket: PACKET, onEvent: () => {} });
+    await turn.done;
+    expect(results).toHaveLength(1);
+    expect(results[0]?.isError).not.toBe(true);
+    expect(finishProject).toHaveBeenCalledTimes(1);
+    expect(check).toHaveBeenCalledWith("finish_project", expect.any(Object), expect.not.objectContaining({ plan_turn: expect.anything() }));
+    expect(check.mock.calls[0]![2]).not.toHaveProperty("plan_turn");
+  });
+
+  it.each([undefined, false, true])("sends only the trusted gate context plan_turn (%s)", async planTurn => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ decision: "allow" })));
+    const gate = new HttpGateClient({ appBaseUrl: "http://app", dispatchSecret: "test-secret", fetchImpl });
+    await gate.check("finish_project", { plan_turn: planTurn !== true }, {
+      tenantId: "tenant", sessionId: "session", turnId: "turn", plan_turn: planTurn,
+    });
+    const body = JSON.parse(fetchImpl.mock.calls[0]![1]!.body as string);
+    if (planTurn === true) expect(body).toHaveProperty("plan_turn", true);
+    else expect(body).not.toHaveProperty("plan_turn");
+    expect(body.args.plan_turn).toBe(planTurn !== true);
+  });
+});
 
 describe("private project photo inspection", () => {
   const org = "11111111-1111-4111-8111-111111111111";

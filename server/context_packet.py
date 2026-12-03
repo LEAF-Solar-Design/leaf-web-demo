@@ -402,6 +402,7 @@ def build_packet(tenant_id: Any, drawing_id: str,
                  classifier_hint: Optional[Dict[str, Any]] = None, *,
                  entitlements_override: Optional[Dict[str, bool]] = None,
                  viewer_subject: Optional[str] = None,
+                 plan_mode: Optional[bool] = None,
                  grant_timeout_s: float = 10.0,
                  project_principal: Any = None,
                  session_id: Optional[str] = None,
@@ -457,7 +458,7 @@ def build_packet(tenant_id: Any, drawing_id: str,
             packet["drawing_source"] = source
     inline: Dict[str, Any] = {}
     if customization_flags.plan_mode_enabled(str(tenant_id)):
-        inline["plan_mode"] = True
+        inline["plan_mode"] = plan_mode if plan_mode is not None else True
     if customization_flags.inline_review_enabled(str(tenant_id)):
         # The harness tells the user where publication review happens from these.
         inline["inline_review"] = True

@@ -39,8 +39,9 @@ describe('plan mode dispatch', () => {
     await controller.actions.dispatch(undefined, { allowSecretOnce: true })
 
     expect(adapters.startAgentTurn).toHaveBeenCalledOnce()
+    // the controller adds the current Plan choice to every agent turn (withLivePlanChoice)
     expect(adapters.startAgentTurn).toHaveBeenCalledWith(
-      prompt, { ...decision, rationale: null }, { allowSecretOnce: true },
+      prompt, { ...decision, rationale: null }, { allowSecretOnce: true, plan_mode: true },
     )
     expect(adapters.commitDecision).not.toHaveBeenCalled()
     expect(controller.getState()).toMatchObject({ agentMode: 'primary', prompt: '', route: null })
@@ -122,7 +123,7 @@ describe('plan mode with a refused capability', () => {
     await controller.actions.dispatch(undefined, { allowSecretOnce: true })
 
     expect(adapters.startAgentTurn).toHaveBeenCalledExactlyOnceWith(
-      prompt, { ...decision, rationale: `${tool} is not ready here: ${reason}` }, { allowSecretOnce: true },
+      prompt, { ...decision, rationale: `${tool} is not ready here: ${reason}` }, { allowSecretOnce: true, plan_mode: true },
     )
     expect(adapters.commitDecision).not.toHaveBeenCalled()
     expect(adapters.openProjectSource).not.toHaveBeenCalled()

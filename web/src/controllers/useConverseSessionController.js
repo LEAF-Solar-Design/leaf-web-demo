@@ -116,6 +116,7 @@ export default function useConverseSessionController({ drawingId, retryNotFound 
   // authorises nothing.
   const startTurn = useCallback(async (text, classifierHint, {
     allowSecretOnce = false, requireImmediateTurn = false, existingSessionOnly = false,
+    plan_mode,
   } = {}) => {
     // Only mock author staging needs local authority. Do not attach these ids
     // to the live session cache or load the mint for ordinary/live turns.
@@ -141,7 +142,8 @@ export default function useConverseSessionController({ drawingId, retryNotFound 
     }
     const send = async (id, turnGeneration) => {
       assertCurrent(id, turnGeneration)
-      const payload = { text, classifier_hint: classifierHint, allowSecretOnce }
+      const payload = { text, classifier_hint: classifierHint, allowSecretOnce,
+        ...(plan_mode !== undefined ? { plan_mode } : {}) }
       if (requestedProjectContext) payload.projectContext = requestedProjectContext
       if (requestedProjectId) {
         payload.queue = !requireImmediateTurn

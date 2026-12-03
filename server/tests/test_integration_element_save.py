@@ -10,7 +10,7 @@ import json
 import httpx
 import pytest
 
-from test_integration_tool_service import rig, REF, QUERY, TOKEN, SERVER
+from test_integration_tool_service import rig, REF, QUERY, TOKEN, SERVER, _approve_integration_plan
 from test_integration_tool_routes import host
 from leaf_platform.integration_turn_grant_store import GrantStoreError
 import integration_tool_service as service
@@ -308,11 +308,20 @@ def test_real_plan_first_approval_exact_recipe_revision_and_one_use(save, tmp_pa
         monkeypatch.setenv(env, str(tmp_path / path))
     monkeypatch.setenv("LEAF_AGENT_STORE", "legacy")
     monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
     monkeypatch.delenv("LEAF_AGENT_POLICY_FILE", raising=False)
     monkeypatch.setattr(session_policy, "get_policy", lambda session, tenant: "plan_first")
     save.svc.gate = agent_gate.gate
     value = {"recipe": recipe(kind), "expectedRevision": 7}
     save.response.update(element=recipe(kind), revision=8)
+    blocked = save.save(value)["gate"]
+    assert blocked["decision"] == "deny" and blocked["reason"] == "plan_required"
+    assert not save.requests
+    _approve_integration_plan(save)
+    agent_policy.tenants_file().write_text(json.dumps({save.auth.tenant_id: {
+        "overlay": {"save_integration_element": {"policy": "always-confirm"}}
+    }}), encoding="utf-8")
     pending = save.save(value)["gate"]
     assert pending["decision"] == "awaiting_approval" and not save.requests
     confirmation = pending["confirmation_id"]

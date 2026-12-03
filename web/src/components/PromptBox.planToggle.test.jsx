@@ -158,7 +158,7 @@ it('uses catalog context to route a Plan send and restores ordinary routing on t
   await waitFor(() => expect(startAgentTurn).toHaveBeenCalledOnce())
   expect(send.mock.calls[0][1]).not.toHaveProperty('planMode')
   expect(routePrompt.mock.calls[0][3]).toEqual({ allowSecretOnce: false })
-  expect(startAgentTurn.mock.calls[0][2]).toEqual({ allowSecretOnce: false })
+  expect(startAgentTurn.mock.calls[0][2]).toEqual({ allowSecretOnce: false, plan_mode: true })
   expect(commitDecision).not.toHaveBeenCalled()
   fireEvent.keyDown(input(), { key: 'Tab', shiftKey: true })
   fireEvent.keyDown(input(), { key: 'Enter' })

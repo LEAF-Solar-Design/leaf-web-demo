@@ -135,6 +135,7 @@ class GateRequest(BaseModel):
     turn_id: str
     authority_session_id: Optional[str] = None
     authority_turn_id: Optional[str] = None
+    plan_turn: bool = False
     action: str
     args: Dict[str, Any] = {}
 
@@ -222,6 +223,7 @@ def internal_gate(req: GateRequest,
     result = agent_gate.gate(req.tenant_id, req.session_id, req.turn_id,
                              req.action, req.args, tier_caps, tier=tier,
                              subject=turn_subject,
+                             plan_turn=req.plan_turn,
                              scope_refusal=scope_refusal,
                              # The APP-owned session the client stored its
                              # approval policy against — req.session_id is the
