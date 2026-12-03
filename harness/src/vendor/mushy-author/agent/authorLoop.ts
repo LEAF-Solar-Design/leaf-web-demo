@@ -614,6 +614,7 @@ export class AuthorLoop {
                     proposal = candidate;
                     ({ manifest, files } = prepared);
                     outcome = rechecked;
+                    console.error(`[harness] branch source decoded: entities=${sourceDecoded.entities} original=${sourceDecoded.original_sha256.slice(0, 12)} compiled=${sourceDecoded.compiled_sha256.slice(0, 12)} tenant=${tenantId}`);
                     scrub.progress?.("source_decoded", compileAttempts.length + 1);
                   } else if (rechecked.status === "refused") {
                     decodedRefusal = { entities: decoded.entities, diagnostics: rechecked.diagnostics };
@@ -630,6 +631,7 @@ export class AuthorLoop {
                 ...(sourceDecoded ? { source_decoded: sourceDecoded } : {}),
               });
             }
+            console.error(`[harness] branch compile check: decision=${branchCompileDecision(outcome)} ms=${outcome.ms} tenant=${tenantId}`);
             scrub.progress?.(`compile_${branchCompileDecision(outcome)}`, compileAttempts.length);
             const path = `branch-tools/${manifest.name}/main.csx`;
             if (outcome.status === "unavailable") {
@@ -1415,7 +1417,7 @@ export class AuthorLoop {
     let attempt = 1;
     const progress = (stage: string, nextAttempt?: number) => {
       if (nextAttempt !== undefined) attempt = Math.max(1, nextAttempt);
-      console.error(`[harness] author job change_set_id=${changeSetId} attempt=${attempt} stage=${stage} elapsed_ms=${Date.now() - startedAt}`);
+      console.info(`[harness] author job change_set_id=${changeSetId} attempt=${attempt} stage=${stage} elapsed_ms=${Date.now() - startedAt}`);
     };
     progress("start");
     if (request.target !== undefined && request.target !== "studio" && request.target !== "branch") {
