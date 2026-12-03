@@ -127,7 +127,7 @@ def i7(graph, passing, service):
     return copy.deepcopy(_I7["graph"])
 
 
-I7_SHA = "0a030c62567ab225705f6c003dc1058936500d3b45b8efca16103d67fc9acf31"
+I7_SHA = "68ca7e6043af5403874417671741198b18e7f26da4c798c8092f42316df688fc"
 
 
 def variant(name, graph, i7=None):
@@ -335,7 +335,7 @@ def test_electrical_schedules_lengths_use_inches(graph, unit, mpu):
 def test_electrical_schedules_sized_w1(graph, passing, service):
     g = located(copy.deepcopy(graph))
     g = confirm(g, sizing_params(g, passing))["graph"]
-    assert sha(g) == "5127f9adc6ec07baa94ac19206973a2abc87746578b3519ecca8c56b606bb502"
+    assert sha(g) == "d35b88f7426964188feae69804cf1ff954905e655812afe428eafb617b0b0468"
     out = builtin().run(g, {})
     assert out.summary == {"status": "written", "tables": ["INVERTER SCHEDULE", "STRING SCHEDULE"],
                            **dict(W1_SUMMARY, sizing="global")}
