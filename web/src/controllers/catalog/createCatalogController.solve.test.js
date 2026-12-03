@@ -63,7 +63,7 @@ describe('solve lane dispatch', () => {
     expect(adapters.startAgentTurn).toHaveBeenCalledWith(
       'solve the string sizing for this array with 12 panels',
       { lane: 'run', tool: 'string-autofill-opt', confidence: 0.43, rationale: bound.rationale },
-      { allowSecretOnce: false },
+      { allowSecretOnce: false, plan_mode: false },
     )
     expect(controller.getState().agentMode).toBe('race')
   })
