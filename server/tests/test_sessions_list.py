@@ -34,6 +34,7 @@ import pytest  # noqa: E402
 
 import session_store  # noqa: E402  (import after env redirect, by design)
 from routers import sessions as sessions_router  # noqa: E402
+from _drawing_provision import drawing_store as drawing_env, provision_drawing  # noqa: E402
 
 _counter = [0]
 
@@ -60,6 +61,7 @@ def _h(tenant: str) -> dict:
 
 
 def _attach(client, tenant: str, drawing_id: str, **extra) -> Dict[str, Any]:
+    provision_drawing(tenant, drawing_id)
     body = {"drawing_id": drawing_id, **extra}
     r = client.post("/api/sessions", json=body, headers=_h(tenant))
     assert r.status_code == 200, r.text

@@ -404,11 +404,13 @@ it('S1-123 gives a readable fallback for an unlisted refusal', async () => {
 it('W1C5 releases a proposal run lock, preserves review, and starts commit as a new run', async () => {
   const h = await setup({ toolName: 'solar-solve-proposal' })
   expect(await h.submit()).toEqual(accepted)
-  await h.finish({ tool_name: 'solar-solve-proposal', output_version_id: null,
-    result: { schema: 'leaf.solar-solve-proposal.v1', candidate_sha256: 'a'.repeat(64), frame_id: 'frame-1',
-      phase: 'initial', candidate_summary: [], request_sha256: 'b'.repeat(64), response_sha256: 'c'.repeat(64),
-      execution_provenance: { schema: 'leaf.solar-solve-proposal.v1' } } })
+  const result = { ...savedProposal().result,
+    candidate_summary: [{ panel_count: 2, endpoints: ['panel-a', 'panel-b'] }],
+    terminal_frame_membership: { graph_revision: 3, graph_sha256: 'd'.repeat(64), groups: [['panel-b', 'panel-a']] } }
+  await h.finish({ tool_name: 'solar-solve-proposal', output_version_id: null, result })
   expect(h.result.current.projectOutcome.outcome).toMatchObject({ state: 'proposal', jobId: J, outputVersionId: null })
+  expect(h.result.current.solvePreview).toEqual({ frame_id: 'frame-1', graph_revision: 3,
+    graph_sha256: 'd'.repeat(64), groups: [['panel-b', 'panel-a']], terminal: true, job_id: J })
   expect(h.result.current.projectPending).toBeNull()
   expect(h.result.current.busy).toBe(false)
   expect(h.props.completedVersionRef.current).not.toHaveBeenCalled()

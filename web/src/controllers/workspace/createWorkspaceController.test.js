@@ -3,6 +3,125 @@ import { createWorkspaceController, WORKSPACE_ORG_KEY } from './createWorkspaceC
 import { serviceSession, authorityStorage } from '../../lib/serviceAuthSession.js'
 import { createProject as apiCreateProject } from '../../api.js'
 import { createProjectFromDrawing } from '../../workspace/createProjectFromDrawing.js'
+import { openCurrentSolarDrawingVersion } from '../../App.jsx'
+
+describe('explicit current Solar drawing recovery', () => {
+  const id = (digit) => `${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}-8${digit.repeat(3)}-${digit.repeat(12)}`
+  const binding = { kind: 'project', organization_id: id('1'), project_id: id('2'),
+    drawing_id: id('3'), input_version_id: id('4') }
+  const head = id('5')
+  const row = (version_id, seq, changes = {}) => ({ version_id, seq, org_id: binding.organization_id,
+    project_id: binding.project_id, drawing_id: binding.drawing_id, ...changes })
+  const workspace = (rows) => ({ project: { project_id: binding.project_id, org_id: binding.organization_id }, drawing_versions: rows })
+  async function recoveryFixture() {
+    const callbacks = { onCanonicalVersionSelected: vi.fn() }
+    const h = setup({ storage: mapStorage([[WORKSPACE_ORG_KEY, binding.organization_id]]), callbacks })
+    h.services.openProject.mockResolvedValue(workspace([row(binding.input_version_id, 4)]))
+    await h.controller.openProject(binding.project_id)
+    h.services.openProject.mockResolvedValue(workspace([row(binding.input_version_id, 4), row(head, 5),
+      row(id('6'), 999, { drawing_id: id('7') })]))
+    h.client = { readContext: vi.fn(async () => ({ ok: true, data: { context: {
+      organization_id: binding.organization_id, project_id: binding.project_id, drawing_id: binding.drawing_id,
+      input_version_id: binding.input_version_id, head_version_id: head, is_head: false } } })),
+      submitRun: vi.fn(), commit: vi.fn() }
+    h.callbacks = callbacks
+    callbacks.onCanonicalVersionSelected.mockClear()
+    return h
+  }
+
+  it('recovers a committed head after an ambiguous publication using only reads and selection', async () => {
+    const h = await recoveryFixture()
+    expect(h.controller.getSnapshot().canonicalVersionId).toBe(binding.input_version_id)
+    const result = await openCurrentSolarDrawingVersion(h.controller, h.client, binding, () => true)
+    expect(result).toEqual({ ok: true, binding: { ...binding, input_version_id: head } })
+    expect(h.controller.getSnapshot().canonicalVersionId).toBe(head)
+    expect(h.callbacks.onCanonicalVersionSelected).toHaveBeenCalledExactlyOnceWith(head)
+    expect(h.client.readContext).toHaveBeenCalledExactlyOnceWith()
+    expect(h.client.submitRun).not.toHaveBeenCalled()
+    expect(h.client.commit).not.toHaveBeenCalled()
+    expect(h.services.createProject).not.toHaveBeenCalled()
+  })
+
+  it('refreshes a saved historical open without opting into recovery', async () => {
+    const h = await recoveryFixture()
+    await h.controller.rehydrate()
+    expect(h.controller.getSnapshot().canonicalVersionId).toBe(binding.input_version_id)
+    expect(h.callbacks.onCanonicalVersionSelected).not.toHaveBeenCalled()
+    expect(h.client.readContext).not.toHaveBeenCalled()
+  })
+
+  it('preserves an explicit historical open even after the current head was selected', async () => {
+    const h = await recoveryFixture()
+    await openCurrentSolarDrawingVersion(h.controller, h.client, binding, () => true)
+    await h.controller.openProject(binding.project_id, binding)
+    expect(h.controller.getSnapshot().canonicalVersionId).toBe(binding.input_version_id)
+    await h.controller.rehydrate()
+    expect(h.controller.getSnapshot().canonicalVersionId).toBe(binding.input_version_id)
+  })
+
+  it('does not override a selection changed while the workspace refresh is pending', async () => {
+    const h = await recoveryFixture()
+    const pending = deferred()
+    const refreshed = await h.services.openProject()
+    h.services.openProject.mockReturnValue(pending.promise)
+    const recovery = openCurrentSolarDrawingVersion(h.controller, h.client, binding, () => true)
+    h.controller.selectCanonicalVersion(id('6'))
+    h.callbacks.onCanonicalVersionSelected.mockClear()
+    pending.resolve(refreshed)
+    expect((await recovery).ok).toBe(false)
+    expect(h.controller.getSnapshot().canonicalVersionId).toBe(id('6'))
+    expect(h.client.readContext).not.toHaveBeenCalled()
+    expect(h.callbacks.onCanonicalVersionSelected).not.toHaveBeenCalled()
+  })
+
+  it.each(['missing', 'foreign drawing', 'foreign org', 'foreign project', 'unreadable', 'failed refresh'])(
+    'retains history when the authoritative head is %s', async (variant) => {
+      const h = await recoveryFixture()
+      if (variant === 'failed refresh') h.services.openProject.mockRejectedValue(new Error('offline'))
+      else if (variant === 'unreadable') h.client.readContext.mockResolvedValue({ ok: false })
+      else {
+        const changes = variant === 'foreign drawing' ? { drawing_id: id('7') }
+          : variant === 'foreign org' ? { org_id: id('7') }
+            : variant === 'foreign project' ? { project_id: id('7') } : { version_id: id('7') }
+        h.services.openProject.mockResolvedValue(workspace([row(binding.input_version_id, 4), row(head, 5, changes)]))
+      }
+      const result = await openCurrentSolarDrawingVersion(h.controller, h.client, binding, () => true)
+      expect(result.ok).toBe(false)
+      expect(result.reason).toMatch(/could not/)
+      expect(h.controller.getSnapshot().canonicalVersionId).toBe(binding.input_version_id)
+      expect(h.callbacks.onCanonicalVersionSelected).not.toHaveBeenCalled()
+      expect(h.client.submitRun).not.toHaveBeenCalled()
+      expect(h.client.commit).not.toHaveBeenCalled()
+    })
+
+  it.each(['project', 'organization', 'drawing', 'selection', 'selection round trip', 'scope'])(
+    'invalidates recovery after a %s change during the asynchronous read', async (variant) => {
+      const h = await recoveryFixture()
+      const pending = deferred()
+      const answer = await h.client.readContext()
+      h.client.readContext.mockReturnValue(pending.promise)
+      let current = true
+      const recovery = openCurrentSolarDrawingVersion(h.controller, h.client, binding, () => current)
+      // Wait until rehydration has settled and the authoritative context read is pending.
+      await Promise.resolve()
+      await Promise.resolve()
+      if (variant === 'project') await h.controller.openProject(id('8'))
+      if (variant === 'organization') h.controller.adoptOrgId(id('8'))
+      if (variant === 'drawing' || variant === 'selection' || variant === 'selection round trip') {
+        h.controller.selectCanonicalVersion(id('6'))
+        if (variant === 'selection round trip') h.controller.selectCanonicalVersion(binding.input_version_id)
+      }
+      if (variant === 'scope') current = false
+      const selected = h.controller.getSnapshot().canonicalVersionId
+      h.callbacks.onCanonicalVersionSelected.mockClear()
+      pending.resolve(answer)
+      expect((await recovery).ok).toBe(false)
+      expect(h.controller.getSnapshot().canonicalVersionId).toBe(selected)
+      expect(h.callbacks.onCanonicalVersionSelected).not.toHaveBeenCalled()
+      expect(h.client.submitRun).not.toHaveBeenCalled()
+      expect(h.client.commit).not.toHaveBeenCalled()
+    })
+})
 
 describe('fresh project creation', () => {
   const project = { project_id: 'p1', name: 'Maple' }

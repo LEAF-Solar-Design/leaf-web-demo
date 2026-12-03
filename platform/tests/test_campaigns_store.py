@@ -201,9 +201,10 @@ def test_question_replay_and_conflict(make_org):
 def test_migration_is_idempotent_on_existing_campaigns(make_org):
     org, project, _, campaign, _ = _seed(make_org)
     sql = (Path(__file__).resolve().parents[1] / 'migrations' / '0055_campaigns.sql').read_text(encoding='utf-8')
-    with campaigns.connection() as conn, conn.cursor() as cur:
+    with campaigns.connection() as conn, conn.transaction(force_rollback=True), conn.cursor() as cur:
         cur.execute(sql)
         cur.execute(sql)
+    # The store reader opens its own connection, so read only after DDL rolls back.
     assert campaigns.get_campaign(org.org_id, project.project_id, campaign['campaign_id']) is not None
 
 

@@ -667,7 +667,7 @@ def build_suites() -> List[Suite]:
         # (2026-09-22, 1.6 s): 36 test functions, 24 of them parametrized over
         # literal lists.
         Suite("server-solar-nec", "server tests/test_solar_nec.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_nec.py"), 221),
+              _py_pytest("tests/test_solar_nec.py", "tests/test_core_host_client.py", "tests/test_nec_authority.py"), 221),
         # S28 probe calculations (2026-09-22): server/solar_probe_calcs.py, the
         # literal port of four more licensed engines (PanelGroupTradeCalculator
         # .SnakeOrder, ProjectSummary.ToCsv/ToJson, ShadeLimitAngleCalculator with
@@ -4141,6 +4141,9 @@ def build_suites() -> List[Suite]:
         Suite("web-version-restore-proof",
               "web /app version restore browser proof", "script", WEB,
               [_npm(), "run", "proof:version-restore"], None, timeout_s=1800),
+        Suite("web-version-restore-proof-2",
+              "web /app version restore lock-recovery browser proof", "script", WEB,
+              [_npm(), "run", "proof:version-restore-2"], None, timeout_s=1800),
         # The daily authoring cap refuses with 429 (CONTRACT-ADDENDUM §17). The
         # only thing standing between that refusal and a red "Couldn't author
         # the tool" is api.js tagging quota_kind=="daily_author"; nothing else
@@ -6592,6 +6595,10 @@ PR_TIER_DEFERRED_SCOPES = {
     "web-author-quota-gate": (
         ("web/", "vendor/", "contract/"),
         ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
+    # Same page.route('**/api/**', ...) mock through e2e/local/version-restore-helpers.mjs as its sibling.
+    "web-version-restore-proof-2": (
+        ("web/", "vendor/", "contract/"),
+        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
     "studio-walk-regressions": (
         ("web/", "server/", "platform/", "harness/", "vendor/", "engine/",
          "executor/", "dispatch/", "contract/", "data/", "auth0/", "deploy/",
@@ -7330,7 +7337,8 @@ _MEASURED_EST_S = {
     "web-staging-fixes-check": 37.8,
     "web-studio-panels-proof": 146.0,
     "web-studio-panels-proof-2": 146.0,
-    "web-version-restore-proof": 269.9,
+    "web-version-restore-proof": 135.0,
+    "web-version-restore-proof-2": 135.0,
     "web-vitest-1": 211.2,
     "web-vitest-2": 211.2,
     "web-vitest-3": 211.2,
@@ -7360,7 +7368,7 @@ def suite_weight(suite: Suite) -> float:
 
 
 _PACKER_JOBS_MODEL = 6
-_PACKER_MASSIVE_BROWSER_MIN_S = 140.0
+_PACKER_MASSIVE_BROWSER_MIN_S = 130.0
 _PACKER_EXTRA_HEAVY_BROWSERS = frozenset({
     "studio-walk-regressions",
     "web-link-service-flow",
@@ -7370,7 +7378,7 @@ _BROWSER_MEMORY_ORDER = (
     "web-studio-panels-proof", "web-author-quota-gate",
     "web-version-restore-proof", "web-async-author-stage",
     "web-lifecycle-panel-proof", "web-ios-ship-surface-proof",
-    "web-studio-panels-proof-2",
+    "web-studio-panels-proof-2", "web-version-restore-proof-2",
 )
 
 
@@ -7659,6 +7667,7 @@ _WEB_SOURCE_READERS = frozenset({
 # Bind the resource opt-in and lock relaxation to the same command/config shape.
 _BROWSER_NPM_PROOFS = {
     "web-version-restore-proof": ("proof:version-restore", "playwright test e2e/local/version-restore.spec.mjs --config playwright.config.mjs --workers=2"),
+    "web-version-restore-proof-2": ("proof:version-restore-2", "playwright test e2e/local/version-restore-2.spec.mjs --config playwright.config.mjs --workers=2"),
     "web-author-quota-gate": ("proof:author-quota-gate", "playwright test e2e/author-quota-gate.spec.mjs --config playwright.config.mjs"),
     "web-async-author-stage": ("proof:async-author-stage", "playwright test e2e/async-author-stage.spec.mjs --config playwright.config.mjs"),
 }

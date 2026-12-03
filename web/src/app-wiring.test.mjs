@@ -447,6 +447,7 @@ it('R13G2B-05 workspace props use the existing canonical owners', () => {
     projectClient: 'projectSolar.projectClient', projectCatalog: 'catalogState.projectCatalog', isCurrent: 'projectSolar.isCurrent',
     FlowRail: 'SolarFlowRail', StepEditor: 'SolarStepEditor', GraphForm: 'ProjectSolarGraphForm',
     newProjectIntentKey: 'mintCorrelationId', onProjectSubmit: 'projectSolarRuntime.onProjectSubmit',
+    onOpenCurrentDrawingVersion: 'async (captured, isCurrent) => {\n                      const authorityKey = projectSolar.scope.authorityKey\n                      const result = await openCurrentSolarDrawingVersion(\n                        workspaceController, projectSolar.projectClient, captured, isCurrent)\n                      if (result.ok) setSolarHeadRecovery({ binding: result.binding, authorityKey })\n                      return result\n                    }',
     onEstimatePublished: '(receipt, captured, isCurrent) => seatProjectDrawingPublication(workspaceController, receipt,\n                      () => isCurrent() && workspaceController.getSnapshot().canonicalVersionId === captured.input_version_id)',
     submissionSignal: 'projectSolarRuntime.submissionSignal', openTool: 'projectSolarRuntime.openTool',
     onOpenTool: 'onOpenProjectSolarTool', onClose: 'onCloseProjectSolarTool', busy: 'projectSolarRuntime.busy',
@@ -1788,15 +1789,17 @@ describe('A1b-2 stored Solar graph wiring', () => {
       && node.id.name === 'visibleSolarOverlay')[0]?.init
     assert.equal(visibleOverlay?.callee?.name, 'useMemo')
     assert.equal(text(visibleOverlay.arguments[1], viewerSource),
-      '[overlayLines, overlayIntake, overlayDrawingKey, activeIntake, sceneDrawingKey]')
+      '[overlayLines, overlayIntake, overlayDrawingKey, overlayGraphRev, overlayGraphSha256, activeIntake, sceneDrawingKey]')
     assert.equal(text(solar.arguments[1], viewerSource), '[visibleSolarOverlay, buildTick]')
     const body = text(solar.arguments[0], viewerSource)
     assert.ok(body.includes('s.intake !== visibleSolarOverlay.intake'))
     assert.ok(body.includes('s.drawingKey !== visibleSolarOverlay.drawingKey'))
-    assert.ok(body.includes('!visibleSolarOverlay?.polylines.length'))
+    assert.ok(body.includes('!s || !visibleSolarOverlay'))
+    assert.ok(body.includes('s.solarOverlay = visibleSolarOverlay'))
+    assert.ok(body.includes('if (!visibleSolarOverlay.polylines.length)'))
     assert.ok(body.includes('s.solarGroup.add(layer.group)'))
     assert.ok(body.includes('layer.dispose()'))
-    assert.ok(body.includes('if (s.solarLayer === layer) s.solarLayer = null'))
+    assert.match(body, /if \(s\.solarLayer === layer\) \{\s*s\.solarLayer = null\s*s\.solarOverlay = null\s*\}/)
     assert.ok(!body.slice(body.indexOf('return () =>')).includes('stateRef.current'))
     const build = effects.find(effect => text(effect.arguments[0], viewerSource).includes('new THREE.WebGLRenderer'))
     const buildBody = text(build.arguments[0], viewerSource)
@@ -6318,15 +6321,15 @@ it('R13G2A-12 drawing activation retains one Viewer and the existing owners', ()
     useCatalogController: 1, projectSolarDrawingView: 1, useEngineSession: 0,
     createProjectSolarRunController: 0, useProjectRunController: 0,
   })) assert.equal(r13Find(n => n.type === 'CallExpression' && n.callee.name === name).length, count, name)
-  for (const [name, count] of Object.entries({ readContext: 0, readJob: 0, subscribe: 2, observe: 3 }))
+  for (const [name, count] of Object.entries({ readContext: 1, readJob: 0, subscribe: 4, observe: 3 }))
     assert.equal(r13Find(n => n.type === 'CallExpression' && (n.callee.property?.name === name || n.callee.name === name)).length, count, name)
   const app = r13One(n => n.type === 'FunctionDeclaration' && n.id?.name === 'App')
-  const subscription = r13One(n => n.type === 'CallExpression' && n.callee.property?.name === 'subscribe', app)
-  assert.equal(r13Text(subscription.callee), 'controller.subscribe')
+  const subscriptions = r13Find(n => n.type === 'CallExpression' && n.callee.property?.name === 'subscribe', app)
+  assert.deepEqual(subscriptions.map(n => r13Text(n.callee)), ['controller.subscribe', 'workspaceController.subscribe'])
   const captureNode = r13One(n => n.type === 'FunctionDeclaration' && n.id?.name === 'captureProjectMaterialSelection')
   const captureSubscription = r13One(n => n.type === 'CallExpression' && n.callee.property?.name === 'subscribe', captureNode)
   assert.equal(r13Text(captureSubscription.callee), 'controller.subscribe')
-  // The second call belongs to an upload's invalidation guard, not another mounted Viewer owner.
+  // The other calls guard uploads, opening the current Solar drawing version, and Solar head recovery.
   // Execute that production guard to pin its one-subscription lifetime and latched scope fence.
   let state = { orgId: 'org-wiring', openProjectId: 'project-wiring', canonicalVersionId: null, mock: false }
   const listeners = []

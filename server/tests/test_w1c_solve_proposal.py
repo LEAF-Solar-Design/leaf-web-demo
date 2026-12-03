@@ -1,5 +1,6 @@
 """Canonical proposal admission, single-send recovery and offline proof seams."""
 import json
+import math
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import deployment_identity
@@ -354,7 +355,7 @@ def test_route_forwards_context_and_derives_drawing(case, monkeypatch):
         assert conflict.json()["error"]["reason_code"] == "SIP_R4_IDEMPOTENCY_CONFLICT"
 
 
-def test_exact_wire_and_nonpublishing_candidate(world):
+def test_exact_wire_and_nonpublishing_candidate(world, case):
     a = world
     before = deepcopy((a.s.versions, a.s.writes))
     result = solve.prepare_job(a.row, a.guard)
@@ -362,12 +363,45 @@ def test_exact_wire_and_nonpublishing_candidate(world):
     assert a.store.events == ["prepare", "begin_send", "capture", "complete"]
     assert a.store.exchange["request_bytes"] == cloud.canonical_bytes(a.calls[0][0].wire_payload())
     assert result.keys() == {"schema", "candidate_sha256", "request_sha256", "response_sha256",
-        "frame_id", "phase", "candidate_summary", "execution_provenance"}
+        "frame_id", "phase", "candidate_summary", "execution_provenance", "terminal_frame_membership"}
+    refs = [ref for _, ref in sorted(
+        (cell["Seq"], cell["Id"]) for row in case[2]["data"]["final_grid"]["Rows"]
+        for cell in row["Panels"] if cell["Code"] == 1)]
+    assert result["terminal_frame_membership"] == {
+        "graph_revision": a.context.graph["rev"], "graph_sha256": solve.kernel.digest(a.context.graph),
+        "groups": [refs[:12], refs[12:]]}
     assert sum(row["panel_count"] for row in result["candidate_summary"]) == len(a.context.graph["panels"])
     assert all(len(row["endpoints"]) == 2 for row in result["candidate_summary"])
     assert (a.s.versions, a.s.writes) == before
     proof = solve.project_solve_job_provenance(UUID(a.row["job_id"]), result, conn=None)
     assert proof["candidate"]["scope"]["input_version_id"] == a.row["input_version_id"]
+
+
+@pytest.mark.parametrize("change", ["legacy", "omitted_panel", "reordered", "wrong_panel", "wrong_graph", "wrong_revision"])
+def test_terminal_membership_replay(world, change):
+    from leaf_platform.project_graph_store import ProjectContextError
+
+    result = solve.prepare_job(world.row, world.guard)
+    job_id = UUID(world.row["job_id"])
+    proof = solve.project_solve_job_provenance(job_id, result, conn=None)
+    membership = result["terminal_frame_membership"]
+    if change == "legacy":
+        del result["terminal_frame_membership"]
+        assert solve.project_solve_job_provenance(job_id, result, conn=None) == proof
+        return
+    groups = membership["groups"]
+    if change == "omitted_panel":
+        groups[0].pop()
+    elif change == "reordered":
+        groups[0].reverse()
+    elif change == "wrong_graph":
+        membership["graph_sha256"] = "0" * 64
+    elif change == "wrong_revision":
+        membership["graph_revision"] += 1
+    else:
+        groups[0][1] = groups[1][1]
+    with pytest.raises(ProjectContextError, match="SIP_R4_JOB_BINDING_MISMATCH"):
+        solve.project_solve_job_provenance(job_id, result, conn=None)
 
 
 def test_captured_response_reused_after_crash(world, monkeypatch):
@@ -1043,31 +1077,51 @@ class AssemblyReadStore:
 
 
 @pytest.fixture
-def assembly_world(graph, monkeypatch):
+def assembly_world(graph, monkeypatch, request):
+    continuity_case = getattr(request, "param", None)
     frame = graph["frames"][0]
     template = graph["panels"][0]
     panels, matrix = [], []
-    for r in range(15):
+    height, width = 15, 14
+    for r in range(height):
         row = []
-        for c in range(14):
-            n = r * 14 + c
+        for c in range(width):
+            n = r * width + c
+            x = float(c)
+            if continuity_case and n:
+                x = c + (5.0 + 3e-9 if continuity_case == "tolerance" else 40.0)
             ref = app_id("panel", n + 1) if n < 201 else None
             if ref:
                 panel = deepcopy(template)
-                panel.update(id=ref, centre=[float(c), float(r * 2)], matrix_cell={"row": r, "col": c},
+                panel.update(id=ref, centre=[x, float(r * 2)], matrix_cell={"row": r, "col": c},
                              assignment={"string_ref": None, "seq": None})
                 panels.append(panel)
             row.append({"code": "panel" if ref else "empty", "panel_ref": ref,
                         "seq": None, "inverter_id": None, "string_input_number": None,
-                        "x": float(c), "y": float(r * 2), "angle": 0})
+                        "x": x, "y": float(r * 2), "angle": 0})
         matrix.append(row)
-    frame.update(panel_refs=[p["id"] for p in panels], matrix=matrix, module_rows=15,
-                 module_columns=14, module_slots=210, sequences=[], electrical_zone_ref=None,
+    frame.update(panel_refs=[p["id"] for p in panels], matrix=matrix, module_rows=height,
+                 module_columns=width, module_slots=height * width, sequences=[], electrical_zone_ref=None,
                  panel_assignments=[{"panel_ref": p["id"], "string_ref": None, "seq": None,
                                      "inverter_id": None, "string_input_number": None} for p in panels])
     graph.update(panels=panels, strings=[], inverters=[], electrical_zones=[], routes=[], schedules=[])
+    if continuity_case:
+        frame.update(module_width_along_row=2.0, module_height_across_row=1.0)
     graph["settings"].update(panels_in_sequence=14, voc_cold=sizing.manual_voltage())
     graph["settings"]["extra"]["string_sizing"] = sizing.manual_sizing_evidence(graph)
+    if continuity_case:
+        def seam_pieces(value, frame_ref, *, max_string_length, dwgname):
+            full = solve.requests.build_stringer_request(value, frame_ref,
+                max_string_length=max_string_length, dwgname=dwgname, full_frame=True)["grid"]
+            first, second = deepcopy(full), deepcopy(full)
+            first.update(Rows=[{"Panels": first["Rows"][0]["Panels"][:1]}],
+                         Sequences=[[1, 0], [1, 0]])
+            second["Rows"][0]["Panels"][0].update(Code=0, Id="", Seq=0)
+            second["Sequences"] = [[14, 13], [5, 10]]
+            return [{"request": {"grid": first}, "row_indices": [0]},
+                    {"request": {"grid": second}, "row_indices": list(range(height))}]
+
+        monkeypatch.setattr(solve.requests, "build_split_requests", seam_pieces)
     validate_graph(graph)
     intake = {"solar_design_graph": graph, "solar_design_graph_sha256": solve.kernel.digest(graph)}
     raw = cloud.canonical_bytes(intake)
@@ -1101,6 +1155,9 @@ def assembly_world(graph, monkeypatch):
         child = {**solve._reservation(job, context, solve._piece_plan(plan, piece), "live"),
                  **vars(child_scope), "state": "completed", "solver_endpoint": cloud.SOLVER_URL,
                  "solver_version": "1.0.0", "response_bytes": cloud.canonical_bytes(assembly_native_response(piece["request"]))}
+        if continuity_case and i == 0:
+            from test_w1_solve_split import as_partial_beam
+            child["response_bytes"] = cloud.canonical_bytes(as_partial_beam(json.loads(child["response_bytes"])))
         child["response_sha256"] = solve._sha(child["response_bytes"])
         _, child["candidate_bytes"], child["proof_bytes"] = solve._piece_evidence(job, context, plan, i, child)
         child["candidate_sha256"] = solve._sha(child["candidate_bytes"])
@@ -1257,6 +1314,78 @@ def test_assembly_attribution_byte_limit_refuses_before_loading_evidence(assembl
     assert len(assembly_world.db.queries) == 1
 
 
+@pytest.mark.parametrize("assembly_world", ["seam", "tolerance"], indirect=True)
+def test_assembly_continuity_partial_boundary_and_tolerance(assembly_world):
+    a = assembly_world
+    before = deepcopy((a.context.graph, a.parent, a.children, a.job))
+    result = read_assembly(a).json()["assembly_attribution"]
+    assert result["implementation_source_sha"] == ASSEMBLY_SOURCE
+    if a.context.graph["panels"][1]["centre"][0] > 40:
+        assert result["status"] == "attributed", result
+        assert result["reason"] == "DISCONTIGUOUS_SOLVE_STRING"
+        assert result["validation_stage"] == "solve.continuity"
+        assert result["continuity"] == {
+            "string_ordinal": 1, "edge_ordinal": 1, "distance_m": 41.0, "limit_m": 6.0,
+            "origin_piece_indices": [0, 1], "edge_in_explicit_child_cut": False}
+        assert a.parent["candidate_bytes"] is None and a.parent["proof_bytes"] is None
+    else:
+        assert result["status"] == "validated", result
+        assert "continuity" not in result
+    serialized = json.dumps(result)
+    assert all(p["id"] not in serialized and p["id"].upper() not in serialized
+               for p in a.context.graph["panels"])
+    assert (a.context.graph, a.parent, a.children, a.job) == before
+
+
+@pytest.mark.parametrize("fault", [None, "job", "version", "proof"])
+def test_assembly_continuity_explicit_child_cut_and_bound_evidence(assembly_world, fault):
+    a = assembly_world
+    child = a.children[0]
+    response = json.loads(child["response_bytes"])
+    cells = sorted((cell for row in response["data"]["final_grid"]["Rows"]
+                    for cell in row["Panels"] if cell["Code"] == 1), key=lambda cell: cell["Seq"])
+    # Put the most distant panel second in the first explicit cut, keeping
+    # the echoed geometry and producer's visited topology intact.
+    distance = lambda cell: math.dist((cells[0]["X"], cells[0]["Y"]), (cell["X"], cell["Y"]))
+    distant = max(cells[1:], key=distance)
+    expected_distance = distance(distant)
+    frame = a.context.graph["frames"][0]
+    limit = 3 * max(frame["module_width_along_row"], frame["module_height_across_row"])
+    assert expected_distance > limit
+    distant["Seq"], cells[1]["Seq"] = cells[1]["Seq"], distant["Seq"]
+    child["response_bytes"] = cloud.canonical_bytes(response)
+    child["response_sha256"] = solve._sha(child["response_bytes"])
+    _, child["candidate_bytes"], child["proof_bytes"] = solve._piece_evidence(
+        a.job, a.context, a.plan, 0, child)
+    child["candidate_sha256"] = solve._sha(child["candidate_bytes"])
+    child["proof_sha256"] = solve._sha(child["proof_bytes"])
+    if fault == "job":
+        child["job_id"] = UUID(int=99)
+    elif fault == "version":
+        child["input_version_id"] = UUID(int=99)
+    elif fault == "proof":
+        child["proof_bytes"] = b"{}"
+        child["proof_sha256"] = solve._sha(child["proof_bytes"])
+    before = deepcopy((a.context.graph, a.parent, a.children, a.job))
+    result = read_assembly(a).json()["assembly_attribution"]
+    if fault:
+        assert result["status"] == "unavailable", result
+        assert "continuity" not in result
+    else:
+        assert result["status"] == "attributed", result
+        assert result["reason"] == "DISCONTIGUOUS_SOLVE_STRING"
+        witness = result["continuity"]
+        assert witness == {"string_ordinal": 1, "edge_ordinal": 1,
+            "distance_m": expected_distance, "limit_m": limit,
+            "origin_piece_indices": [0, 0], "edge_in_explicit_child_cut": True}
+        assert result["implementation_source_sha"] == ASSEMBLY_SOURCE
+    serialized = json.dumps(result)
+    assert all(p["id"] not in serialized and p["id"].upper() not in serialized
+               for p in a.context.graph["panels"])
+    assert a.parent["candidate_bytes"] is None and a.parent["proof_bytes"] is None
+    assert (a.context.graph, a.parent, a.children, a.job) == before
+
+
 @pytest.mark.parametrize("kind", ["unknown", "repeated", "missing"])
 def test_assembly_coverage_predicates_preserve_refusal_and_hide_identities(assembly_world, monkeypatch, kind):
     members = assembly_world.context.graph["frames"][0]["panel_refs"]
@@ -1313,7 +1442,7 @@ def test_assembly_attribution_completed_parent_custody_is_still_checked(assembly
     manifest = solve._piece_manifest(assembly_world.children)
     assembly_world.parent.update(response_bytes=manifest, response_sha256=solve._sha(manifest),
                         solver_endpoint=cloud.SOLVER_URL, solver_version="1.0.0")
-    candidate, proof, _ = solve._derive_split(assembly_world.job, assembly_world.context, assembly_world.plan,
+    candidate, proof, _, _ = solve._derive_split(assembly_world.job, assembly_world.context, assembly_world.plan,
                                              assembly_world.parent, children=assembly_world.children)
     if corrupt:
         candidate = b'{"private-candidate":"must-not-leak"}'
@@ -1408,9 +1537,12 @@ def test_roof_continuity_split_refuses_before_proposal_return(graph, monkeypatch
         with pytest.raises(GraphValidationError, match="DISCONTIGUOUS_SOLVE_STRING"):
             solve._derive_split(job, context, plan, exchange, children=children)
     else:
-        envelope, proof, summary = solve._derive_split(job, context, plan, exchange, children=children)
+        envelope, proof, summary, membership = solve._derive_split(job, context, plan, exchange, children=children)
         assert json.loads(envelope)["candidate"] == candidate
         assert json.loads(proof)["candidate_sha256"] == solve._sha(envelope)
         assert [row["panel_count"] for row in summary] == [3, 1]
+        accepted = solve.kernel.accept_split_candidate(value, candidate, expected_rev=value["rev"])
+        assert membership == [string["ordered_panel_refs"] for string in accepted["strings"]]
+        assert {ref for refs in membership for ref in refs} == set(value["frames"][0]["panel_refs"])
     assert (value, candidate, children, exchange) == before
     assert store.events == [] and store.exchange is None

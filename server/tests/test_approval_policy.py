@@ -46,6 +46,7 @@ import session_policy  # noqa: E402
 import session_store  # noqa: E402
 import turn_runner  # noqa: E402
 from routers import sessions as sessions_router  # noqa: E402
+from _drawing_provision import drawing_store, provision_drawing  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -115,8 +116,9 @@ _counter = [0]
 
 def _new_session(tenant_id: str = "tenant-p") -> Dict[str, Any]:
     _counter[0] += 1
-    return session_store.get_or_create_session(
-        tenant_id, f"dwg-policy-{_counter[0]}-{time.time()}")
+    drawing_id = f"dwg-policy-{_counter[0]}-{time.time_ns()}"
+    provision_drawing(tenant_id, drawing_id)
+    return session_store.get_or_create_session(tenant_id, drawing_id)
 
 
 def _wait_until(predicate, timeout_s: float = 5.0, poll_s: float = 0.02):
@@ -515,6 +517,7 @@ def _h(tenant: str) -> dict:
 def test_route_validates_persists_and_keeps_policy(client):
     _counter[0] += 1
     dwg = f"dwg-rp-{_counter[0]}"
+    provision_drawing("tenant-rp", dwg)
     bad = client.post("/api/sessions", json={"drawing_id": dwg, "policy": "yolo"},
                       headers=_h("tenant-rp"))
     assert bad.status_code == 400

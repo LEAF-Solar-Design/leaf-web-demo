@@ -180,6 +180,7 @@ def build_document(proposal, failures, sentinels, catalog, input_sha256s, runner
     for sid in sentinels:
         include(sid, "hard-harm-sentinel")
     include("web-version-restore-proof", "studio-keep")
+    include("web-version-restore-proof-2", "studio-keep")
     for sid, reason in contract_reasons.items():
         include(sid, reason)
     # An optional baseline makes a future regeneration retain every new suite,

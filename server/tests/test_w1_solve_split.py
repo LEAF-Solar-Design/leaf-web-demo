@@ -1292,12 +1292,16 @@ def test_canonical_split_offline_proof_checks_every_piece(canonical_split, chang
         a.canonical.project_solve_job_provenance(UUID(a.row["job_id"]), conn=None)
 
 
-def roof_seam_candidate(graph, monkeypatch, *, long_step):
+def roof_seam_candidate(graph, monkeypatch, *, long_step, edge_kind="seam"):
     """One partial cell then a full three-cell piece; the first string crosses the seam."""
     value, _ = group_graph(graph, {"group_grid": [["a", "b", "c", "d"]]})
     frame = value["frames"][0]
     frame.update(module_width_along_row=2.0, module_height_across_row=1.0)
     positions = [0.0, 40.0, 41.0, 100.0] if long_step else [39.0, 40.0, 41.0, 100.0]
+    if edge_kind == "explicit":
+        positions = [39.0, 40.0, 80.0, 81.0]
+    elif edge_kind == "tolerance":
+        positions = [0.0, 6.0 + 3e-9, 7.0, 100.0]
     for panel, x in zip(value["panels"], positions, strict=True):
         panel["centre"] = [x, 0.0]
         frame["matrix"][0][panel["matrix_cell"]["col"]].update(x=x, y=0.0)
@@ -1346,4 +1350,73 @@ def test_plugin_parity_split_preserves_recorded_cut_across_long_seam(graph, monk
     assert not any(solve.coverage(result).values())
     with pytest.raises(GraphValidationError, match="DISCONTIGUOUS_SOLVE_STRING"):
         solve.accept_split_candidate(value, proposal, expected_rev=0)
+    assert (value, proposal) == before
+
+
+@pytest.mark.parametrize("edge_kind,ordinal,origins,explicit,distance", [
+    ("seam", 1, [0, 1], False, 40.0),
+    ("explicit", 2, [1, 1], True, 40.0),
+])
+def test_split_continuity_first_edge_witness(graph, monkeypatch, edge_kind, ordinal,
+                                             origins, explicit, distance):
+    value, proposal = roof_seam_candidate(graph, monkeypatch, long_step=True, edge_kind=edge_kind)
+    before = copy.deepcopy((value, proposal))
+    with pytest.raises(GraphValidationError, match="DISCONTIGUOUS_SOLVE_STRING") as refused:
+        solve.accept_split_candidate(value, proposal, expected_rev=value["rev"])
+    assert refused.value.path == "solve.continuity"
+    assert refused.value.continuity_attribution == {
+        "string_ordinal": 1, "edge_ordinal": ordinal, "distance_m": distance, "limit_m": 6.0,
+        "origin_piece_indices": origins, "edge_in_explicit_child_cut": explicit}
+    result = solve.accept_split_candidate(value, proposal, expected_rev=value["rev"], plugin_parity=True)
+    assert [s["ordered_panel_refs"] for s in result["strings"]] == [
+        value["frames"][0]["panel_refs"][:3], value["frames"][0]["panel_refs"][3:]]
+    assert (value, proposal) == before
+
+
+@pytest.mark.parametrize("fault", ["missing_origin", "malformed_child", "bad_ordinal", "helper_error"])
+def test_split_continuity_attribution_failure_preserves_refusal(graph, monkeypatch, fault):
+    value, proposal = roof_seam_candidate(graph, monkeypatch, long_step=True)
+    before = copy.deepcopy((value, proposal))
+    attribute = solve._split_edge_attribution
+
+    def incomplete_attribution(binding, responses, ordered_lists, witness):
+        # Fault only the diagnostic inputs, after normal proof and scope checks.
+        binding, responses, ordered_lists = copy.deepcopy((binding, responses, ordered_lists))
+        if fault == "missing_origin":
+            missing = ordered_lists[0][0].upper()
+            for piece in binding["pieces"]:
+                for row in piece["request"]["grid"]["Rows"]:
+                    row["Panels"] = [cell for cell in row["Panels"]
+                                     if cell.get("Id", "").upper() != missing]
+        elif fault == "malformed_child":
+            responses[0]["data"] = None
+        elif fault == "bad_ordinal":
+            ordered_lists.clear()
+        else:
+            raise RuntimeError("attribution unavailable")
+        return attribute(binding, responses, ordered_lists, witness)
+
+    monkeypatch.setattr(solve, "_split_edge_attribution", incomplete_attribution)
+    with pytest.raises(GraphValidationError, match="DISCONTIGUOUS_SOLVE_STRING") as refused:
+        solve.accept_split_candidate(value, proposal, expected_rev=value["rev"])
+    assert refused.value.code == "DISCONTIGUOUS_SOLVE_STRING"
+    assert refused.value.path == "solve.continuity"
+    witness = refused.value.continuity_attribution
+    basic = {"string_ordinal": 1, "edge_ordinal": 1, "distance_m": 40.0, "limit_m": 6.0}
+    assert {key: witness[key] for key in basic} == basic
+    if fault == "missing_origin":
+        assert witness["origin_piece_indices"] == [None, 1]
+        assert witness["edge_in_explicit_child_cut"] is False
+    elif fault == "helper_error":
+        assert witness == basic
+    else:
+        assert witness == {**basic, "attribution_incomplete": True}
+    assert (value, proposal) == before
+
+
+def test_split_continuity_preserves_existing_tolerance(graph, monkeypatch):
+    value, proposal = roof_seam_candidate(graph, monkeypatch, long_step=False, edge_kind="tolerance")
+    before = copy.deepcopy((value, proposal))
+    result = solve.accept_split_candidate(value, proposal, expected_rev=value["rev"])
+    assert not any(solve.coverage(result).values())
     assert (value, proposal) == before

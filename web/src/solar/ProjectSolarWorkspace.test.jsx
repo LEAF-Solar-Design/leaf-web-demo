@@ -2050,6 +2050,71 @@ it('production cloud Solve opens the saved-group preparation form', async () => 
   expect(h.submit).not.toHaveBeenCalled()
 })
 
+it('offers current drawing recovery through the mounted Solve workspace without submitting', async () => {
+  const h = fixture('solar-solve-proposal')
+  h.row.engine_op = 'solar_solve_proposal'
+  h.client.readContext.mockResolvedValue({ ok: true, data: { ...context(),
+    solve_preparation: { available: false, reason: 'STALE_VERSION' } } })
+  const recover = vi.fn(async () => ({ ok: false, reason: 'The current drawing head is not available.' }))
+  h.mount({ openTool: h.row, onOpenCurrentDrawingVersion: recover })
+  const action = await screen.findByRole('button', { name: 'Open current drawing version' })
+  expect(recover).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: 'Run solve' })).toBeDisabled()
+  fireEvent.click(action)
+  await screen.findByText('The current drawing head is not available.')
+  expect(recover).toHaveBeenCalledWith(B, expect.any(Function))
+  expect(recover.mock.calls[0][1]()).toBe(true)
+  expect(h.submit).not.toHaveBeenCalled()
+  expect(h.client.prepareRun).not.toHaveBeenCalled()
+})
+
+it('mounts fresh prepared choices when recovery selects a newer saved version', async () => {
+  const h = fixture('solar-solve-proposal')
+  h.row.engine_op = 'solar_solve_proposal'
+  h.client.readContext.mockResolvedValue({ ok: true, data: { ...context(),
+    solve_preparation: { available: false, reason: 'STALE_VERSION' } } })
+  const next = { ...B, input_version_id: JOB }
+  const recover = vi.fn(async () => {
+    h.snapshot = { ...h.snapshot, binding: next }
+    h.client.readContext.mockResolvedValue({ ok: true, data: {
+      ...context(), context: { ...next, head_version_id: JOB, is_head: true, intake_sha256: 'a'.repeat(64) },
+      solve_preparation: { available: true, frames: [{ id: 'current-frame', name: 'Current roof', panel_count: 8 }],
+        solver_connection_refs: ['current-solver'] } } })
+    h.props = { ...h.props, solarBinding: next, projectCatalog: { ...h.catalog, binding: next } }
+    // App keys the workspace by its binding and reopens Solve after the new catalog arrives.
+    h.view.rerender(<ProjectSolarWorkspace key={JOB} {...h.props} />)
+    return { ok: true }
+  })
+  h.mount({ openTool: h.row, onOpenCurrentDrawingVersion: recover })
+  fireEvent.click(await screen.findByRole('button', { name: 'Open current drawing version' }))
+  await screen.findByRole('option', { name: 'Current roof (8 panels)' })
+  expect(screen.getByLabelText('Solver connection')).toHaveValue('current-solver')
+  expect(screen.getByLabelText('Panel group')).toHaveValue('')
+  expect(screen.getByRole('button', { name: 'Run solve' })).toBeDisabled()
+  expect(h.submit).not.toHaveBeenCalled()
+  expect(h.client.prepareRun).not.toHaveBeenCalled()
+})
+
+it('retires the recovery guard when a different drawing is mounted during refresh', async () => {
+  const h = fixture('solar-solve-proposal')
+  h.row.engine_op = 'solar_solve_proposal'
+  h.client.readContext.mockResolvedValue({ ok: true, data: { ...context(),
+    solve_preparation: { available: false, reason: 'STALE_VERSION' } } })
+  const pending = deferred()
+  const recover = vi.fn(() => pending.promise)
+  h.mount({ openTool: h.row, onOpenCurrentDrawingVersion: recover })
+  fireEvent.click(await screen.findByRole('button', { name: 'Open current drawing version' }))
+  const guard = recover.mock.calls[0][1]
+  expect(guard()).toBe(true)
+  const next = { ...B, drawing_id: JOB }
+  h.snapshot = { ...h.snapshot, binding: next }
+  h.update({ solarBinding: next, projectCatalog: { ...h.catalog, binding: next } })
+  expect(guard()).toBe(false)
+  await act(async () => pending.resolve({ ok: false, reason: 'Old recovery result' }))
+  expect(screen.queryByText('Old recovery result')).toBeNull()
+  expect(h.submit).not.toHaveBeenCalled()
+})
+
 it.each(['solar-panel-groups', 'solar-solaredge-accept'])('explains revoked write access for %s without submitting', (name) => {
   const h = fixture(name)
   h.mount({ openTool: h.row })

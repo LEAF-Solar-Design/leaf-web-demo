@@ -7,6 +7,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from _drawing_provision import drawing_store, provision_drawing
+
 import agent_audit
 import agent_policy
 import deps
@@ -29,11 +31,12 @@ def broken(*args, **kwargs):
 
 
 @pytest.fixture
-def session(tmp_path, monkeypatch):
+def session(tmp_path, monkeypatch, drawing_store):
     monkeypatch.setattr(session_store, "DB_PATH", tmp_path / "sessions.db")
     monkeypatch.setattr(session_store, "_conn", None)
     monkeypatch.setattr(session_store, "_store_mode", lambda: "legacy")
     session_store.ensure_started()
+    provision_drawing("tenant-a", "drawing-a")
     return session_store.get_or_create_session("tenant-a", "drawing-a")["session_id"]
 
 

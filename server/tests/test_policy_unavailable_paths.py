@@ -24,6 +24,7 @@ from routers import agent as agent_router
 from routers import author as author_router
 from routers import sessions as sessions_router
 from routers import tools as tools_router
+from _drawing_provision import drawing_store, provision_drawing
 
 
 def _plain_request() -> Request:
@@ -62,7 +63,9 @@ def test_invalid_policy_returns_the_503_envelope_from_all_unfixed_paths(monkeypa
     author_response = author_router.author(author_router.AuthorRequest(description="make a tool"),
                                            tenant="tenant-a")
 
-    monkeypatch.setattr(sessions_router, "_require_owned_session", lambda *_args: {})
+    provision_drawing("tenant-a", "policy-paths-drawing")
+    monkeypatch.setattr(sessions_router, "_require_owned_session",
+                        lambda *_args: {"drawing_id": "policy-paths-drawing"})
     sessions_response = sessions_router.post_message(
         "session-a", sessions_router.MessageRequest(text="hello"), _plain_request(),
         tenant="tenant-a")
@@ -89,6 +92,17 @@ def test_invalid_policy_returns_the_503_envelope_from_all_unfixed_paths(monkeypa
         (broker_response, "run_read"),
     ):
         _assert_policy_unavailable(response, required)
+
+
+def test_post_message_without_drawing_id_returns_normal_refusal(monkeypatch):
+    monkeypatch.setattr(sessions_router, "_require_owned_session", lambda *_args: {})
+
+    response = sessions_router.post_message(
+        "session-a", sessions_router.MessageRequest(text="hello"), _plain_request(),
+        tenant="tenant-a")
+
+    assert response.status_code == 404
+    assert response.body == sessions_router._session_not_found("session-a").body
 
 
 def test_missing_policy_file_keeps_the_existing_default_behavior(monkeypatch, tmp_path):

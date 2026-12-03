@@ -623,21 +623,34 @@ def test_migration_is_idempotent(world):
     before = _read(s)
     sql = (ROOT / "platform/migrations/0074_project_sizing_exchanges.sql").read_text(
         encoding="utf-8")
-    for _ in range(2):
-        with pg.db.transaction() as conn:
-            for statement in pg.db._split_sql_statements(sql):
-                conn.execute(statement)
-    assert _read(s) == before
+    with pg.db.connection() as conn:
+        with conn.transaction(force_rollback=True):
+            for _ in range(2):
+                for statement in pg.db._split_sql_statements(sql):
+                    conn.execute(statement)
+            assert _read(s, conn=conn) == before
+            assert conn.execute(
+                "SELECT count(*) AS n FROM pg_class WHERE oid='project_sizing_exchanges'::regclass"
+            ).fetchone()["n"] == 1
+            assert conn.execute(
+                "SELECT count(*) AS n FROM pg_indexes WHERE tablename='project_sizing_exchanges' "
+                "AND indexname='idx_project_sizing_exchanges_scope'"
+            ).fetchone()["n"] == 1
+            assert conn.execute(
+                "SELECT count(*) AS n FROM pg_trigger WHERE "
+                "tgrelid='project_sizing_exchanges'::regclass "
+                "AND tgname='project_sizing_exchanges_guard' AND tgenabled='O'"
+            ).fetchone()["n"] == 1
+    # Re-applying 0074 must not leave 0115/0118 undone for later suites on the same database.
     with pg.db.cursor() as cur:
-        cur.execute("SELECT count(*) AS n FROM pg_class WHERE oid='project_sizing_exchanges'::regclass")
-        assert cur.fetchone()["n"] == 1
-        cur.execute("SELECT count(*) AS n FROM pg_indexes WHERE tablename='project_sizing_exchanges' "
-                    "AND indexname='idx_project_sizing_exchanges_scope'")
-        assert cur.fetchone()["n"] == 1
-        cur.execute("SELECT count(*) AS n FROM pg_trigger WHERE "
-                    "tgrelid='project_sizing_exchanges'::regclass "
-                    "AND tgname='project_sizing_exchanges_guard' AND tgenabled='O'")
-        assert cur.fetchone()["n"] == 1
+        cur.execute(
+            "SELECT p.prosecdef, p.proconfig FROM pg_catalog.pg_proc p "
+            "WHERE p.oid = pg_catalog.to_regprocedure("
+            "pg_catalog.quote_ident(pg_catalog.current_schema()) "
+            "|| '.check_project_sizing_exchange_completion()')")
+        row = cur.fetchone()
+    assert row is not None and row["prosecdef"] is True
+    assert "search_path=pg_catalog, pg_temp" in (row["proconfig"] or [])
 
 
 def test_byte_digests_are_verified(world, monkeypatch):

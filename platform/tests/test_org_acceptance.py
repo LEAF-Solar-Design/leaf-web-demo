@@ -107,7 +107,7 @@ def test_acceptance_migration_reapply_and_constraints(period):
     org = _acceptance()
     observation = economics.append_observation(**_observation(period, org.org_id))
     oid = uuid.uuid4()
-    with db.cursor() as cur:
+    with db.connection() as conn, conn.transaction(force_rollback=True), conn.cursor() as cur:
         cur.execute("INSERT INTO orgs (org_id, name) VALUES (%s, 'Default customer')", (oid,))
         sql = (db._PKG_DIR / "migrations/0075_org_acceptance_classification.sql").read_text()
         cur.execute(sql)
@@ -129,21 +129,21 @@ def test_acceptance_migration_reapply_and_constraints(period):
                     "conrelid = 'unit_economics_observations'::regclass "
                     "AND conname = 'unit_economics_observations_org_class_check'")
         assert cur.fetchone()["n"] == 1
-    for value, error in ((None, NotNullViolation), ("synthetic", CheckViolation)):
-        with pytest.raises(error):
-            with db.cursor() as cur:
-                cur.execute("INSERT INTO orgs (org_id, name, account_class) VALUES (%s, 'Invalid', %s)",
-                            (uuid.uuid4(), value))
-    for org_id, org_class in ((org.org_id, None), (None, "production_acceptance")):
-        with pytest.raises(CheckViolation) as exc:
-            with db.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO unit_economics_observations "
-                    "(observation_key, period_start, period_end, kind, category, amount_usd, "
-                    "source, payload_sha256, org_id, org_account_class) "
-                    "VALUES (%s, %s, %s, 'revenue', 'invalid-class', 7, 'acceptance-test', %s, %s, %s)",
-                    (uuid.uuid4().hex * 2, *period, uuid.uuid4().hex * 2, org_id, org_class))
-        assert exc.value.diag.constraint_name == "unit_economics_observations_org_class_check"
+        for value, error in ((None, NotNullViolation), ("synthetic", CheckViolation)):
+            with pytest.raises(error):
+                with conn.transaction():
+                    cur.execute("INSERT INTO orgs (org_id, name, account_class) VALUES (%s, 'Invalid', %s)",
+                                (uuid.uuid4(), value))
+        for org_id, org_class in ((org.org_id, None), (None, "production_acceptance")):
+            with pytest.raises(CheckViolation) as exc:
+                with conn.transaction():
+                    cur.execute(
+                        "INSERT INTO unit_economics_observations "
+                        "(observation_key, period_start, period_end, kind, category, amount_usd, "
+                        "source, payload_sha256, org_id, org_account_class) "
+                        "VALUES (%s, %s, %s, 'revenue', 'invalid-class', 7, 'acceptance-test', %s, %s, %s)",
+                        (uuid.uuid4().hex * 2, *period, uuid.uuid4().hex * 2, org_id, org_class))
+            assert exc.value.diag.constraint_name == "unit_economics_observations_org_class_check"
 
 
 def test_acceptance_classification_is_server_owned(client, monkeypatch):

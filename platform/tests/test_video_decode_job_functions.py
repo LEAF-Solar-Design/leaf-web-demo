@@ -364,21 +364,22 @@ def test_sizing_check_is_definer_with_no_public_execute(committed_decoder):
     owner, role_dsn, _, schema = committed_decoder
     role = conninfo_to_dict(role_dsn)['user']
     migration = Path(__file__).parents[1] / 'migrations' / '0118_sizing_exchange_check_security_definer.sql'
-    for rerun in (False, True):
-        if rerun:
-            owner.execute(migration.read_text(encoding='utf-8'))
-        # OID zero denotes PUBLIC, which is an ACL grantee rather than a pg_roles row.
-        row = owner.execute(
-            "SELECT p.prosecdef, p.proconfig, "
-            "pg_catalog.has_function_privilege(0::oid, p.oid, 'EXECUTE') AS public_execute, "
-            "pg_catalog.has_function_privilege(%s, p.oid, 'EXECUTE') AS role_execute "
-            "FROM pg_catalog.pg_proc p WHERE p.oid=pg_catalog.to_regprocedure("
-            "pg_catalog.quote_ident(%s) || '.check_project_sizing_exchange_completion()')",
-            (role, schema)).fetchone()
-        assert row['prosecdef'] is True
-        assert row['public_execute'] is False
-        assert row['role_execute'] is False
-        assert 'search_path=pg_catalog, pg_temp' in row['proconfig']
+    with owner.transaction(force_rollback=True):
+        for rerun in (False, True):
+            if rerun:
+                owner.execute(migration.read_text(encoding='utf-8'))
+            # OID zero denotes PUBLIC, which is an ACL grantee rather than a pg_roles row.
+            row = owner.execute(
+                "SELECT p.prosecdef, p.proconfig, "
+                "pg_catalog.has_function_privilege(0::oid, p.oid, 'EXECUTE') AS public_execute, "
+                "pg_catalog.has_function_privilege(%s, p.oid, 'EXECUTE') AS role_execute "
+                "FROM pg_catalog.pg_proc p WHERE p.oid=pg_catalog.to_regprocedure("
+                "pg_catalog.quote_ident(%s) || '.check_project_sizing_exchange_completion()')",
+                (role, schema)).fetchone()
+            assert row['prosecdef'] is True
+            assert row['public_execute'] is False
+            assert row['role_execute'] is False
+            assert 'search_path=pg_catalog, pg_temp' in row['proconfig']
 
 
 def test_untrusted_shadow_table_cannot_redirect_check(committed_decoder):

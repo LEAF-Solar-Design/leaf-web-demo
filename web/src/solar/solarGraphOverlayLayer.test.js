@@ -160,6 +160,93 @@ const vertices = mesh => {
   return Array.from({ length: position.count }, (_, index) => [position.getX(index), position.getY(index)])
 }
 
+describe('string membership of submitted Solar overlay geometry', () => {
+  const mounted = layer => {
+    const scene = new THREE.Scene()
+    const camera = new THREE.OrthographicCamera(-2, 2, 2, -2, .1, 20)
+    camera.position.z = 10
+    camera.updateMatrixWorld()
+    scene.add(layer.group)
+    scene.updateMatrixWorld()
+    return { camera, draw: mesh => mesh.onAfterRender(null, scene, camera) }
+  }
+  const saved = (n, ...refs) => ({
+    phase: 'saved', stringId: U('string', n), panelRefs: refs.map(n => U('panel', n)),
+  })
+
+  it('picks a compact Ground string and records its ordered membership in the same scene', () => {
+    const { polylines, refusal } = project(ground())
+    expect(refusal).toBeNull()
+    const layer = buildSolarGraphOverlayLayer(polylines)
+    try {
+      const { draw } = mounted(layer)
+      const raycaster = new THREE.Raycaster(new THREE.Vector3(.75, -.75, 10), new THREE.Vector3(0, 0, -1))
+      raycaster.params.Line.threshold = .01
+      const drawn = layer.captureStringDraws(() => layer.group.children.forEach(draw))
+      const picked = layer.routesFromHits(raycaster.intersectObjects(layer.pickObjects))
+      expect(drawn).toEqual([saved(1, 2, 1)])
+      expect(picked).toEqual([drawn[0].stringId])
+    } finally {
+      layer.dispose()
+    }
+  })
+
+  it('reports ordered saved strings, custom paths and singleton markers but ignores non-string geometry', () => {
+    const graph = roof()
+    graph.strings = [S(1, [1, 2]), S(2, [6, 5, 4], [[-8, 1], [8, 1]]), S(3, [4])]
+    const { polylines } = project(graph)
+    const layer = buildSolarGraphOverlayLayer([...polylines, { ...polylines.at(-1), color: green }])
+    const { draw } = mounted(layer)
+    for (const mesh of layer.group.children) draw(mesh)
+    const records = layer.captureStringDraws(() => layer.group.children.forEach(draw))
+    expect(records).toEqual([saved(1, 1, 2), saved(2, 6, 5, 4), saved(3, 4)])
+    expect(Object.isFrozen(records[0].panelRefs)).toBe(true)
+    expect(layer.captureStringDraws(() => {})).toEqual([])
+  })
+
+  it('reports the completed Ground group with the frame identity and preview phase', () => {
+    const { polylines, refusal } = solarGraphOverlay(ground(), { metersPerUnit: 2,
+      completedPreview: { frame_id: U('frame'), groups: [[U('panel', 2), U('panel', 1)]] } })
+    expect(refusal).toBe(null)
+    const layer = buildSolarGraphOverlayLayer(polylines)
+    const { draw } = mounted(layer)
+    expect(layer.captureStringDraws(() => layer.group.children.forEach(draw))).toEqual([
+      saved(1, 2, 1),
+      { phase: 'preview', frameId: U('frame'), panelRefs: [U('panel', 2), U('panel', 1)] },
+    ])
+  })
+
+  it('reports a complete terminal proposal separately from progress and leaves the saved group intact', () => {
+    const graph = ground()
+    const frame = U('frame')
+    const jobId = '55555555-5555-5555-5555-555555555555'
+    const panelRefs = [U('panel', 1), U('panel', 2)]
+    const { polylines, refusal } = solarGraphOverlay(graph, { metersPerUnit: 2,
+      completedPreview: { frame_id: frame, groups: [panelRefs] }, terminalJobId: jobId })
+    expect(refusal).toBe(null)
+    const layer = buildSolarGraphOverlayLayer(polylines)
+    const { draw } = mounted(layer)
+    expect(layer.captureStringDraws(() => layer.group.children.forEach(draw))).toEqual([
+      saved(1, 2, 1),
+      { phase: 'terminal', frameId: frame, jobId, panelRefs },
+    ])
+  })
+
+  it('excludes offscreen and partially submitted spans from the same color batch', () => {
+    const graph = roof()
+    graph.strings = [S(1, [1, 2, 3]), S(2, [6, 5], [[3, 4], [7, 8]]), S(3, [4])]
+    const layer = buildSolarGraphOverlayLayer(project(graph).polylines)
+    const { draw } = mounted(layer)
+    const [mesh] = layer.group.children
+    mesh.geometry.setDrawRange(2, Infinity)
+    expect(layer.captureStringDraws(() => draw(mesh))).toEqual([saved(3, 4)])
+    layer.group.removeFromParent()
+    expect(layer.captureStringDraws(() => draw(mesh))).toEqual([])
+    layer.dispose()
+    expect(layer.captureStringDraws(() => draw(mesh))).toBe(null)
+  })
+})
+
 describe('unmounted Solar graph overlay layer', () => {
   it('A1B1-L01 empty layer owns no resources', () => {
     const geometryDispose = vi.spyOn(THREE.BufferGeometry.prototype, 'dispose')

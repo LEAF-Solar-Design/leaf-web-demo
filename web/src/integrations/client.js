@@ -435,8 +435,26 @@ export function createIntegrationsClient({ origin = import.meta.env.VITE_INTEGRA
       if (service) rememberServiceResponse(response, authority)
       noteUnauthorized(response, 'integrations', auth.Authorization, { fatal: false })
       if (!response.ok) {
-        response.body?.cancel?.().catch(() => {})
-        throw integrationRequestError(response.status, method, path)
+        const failure = integrationRequestError(response.status, method, path)
+        if (method === 'POST' && path === '/integrations/dataset-imports' && [400, 422].includes(response.status)) {
+          try {
+            const value = await boundedJson(response, signal)
+            if (Array.isArray(value?.errors)) {
+              const details = value.errors.slice(0, 100).filter(item => item &&
+                typeof item.field === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(item.field) &&
+                !['__proto__', 'prototype', 'constructor'].includes(item.field) &&
+                Number.isSafeInteger(item.row) && item.row >= 0 &&
+                typeof item.reason === 'string' && item.reason.length > 0 && item.reason.length <= 160 &&
+                !/[\u0000-\u001f\u007f]/.test(item.reason))
+                .map(({ field, row, reason }) => ({ field, row, reason }))
+              if (details.length) {
+                failure.errors = details
+                failure.message = details.map(item => `Field ${item.field}, row ${item.row}: ${item.reason}`).join(' ')
+              }
+            }
+          } catch (error) { if (error?.name === 'AbortError') throw error }
+        } else response.body?.cancel?.().catch(() => {})
+        throw failure
       }
       return await boundedJson(response, signal)
     } catch (error) {

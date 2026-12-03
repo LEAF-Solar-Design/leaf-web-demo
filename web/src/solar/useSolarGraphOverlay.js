@@ -154,10 +154,21 @@ export function useSolarGraphOverlay(input) {
   const polylines = saved?.polylines
   const intake = saved?.intake
   const drawingKey = saved?.drawingKey
+  // The admitted engine scene carries geometry. Its saved graph comes from the shown drawing.
+  const shown = saved ? read(input, 'shown') : null
+  const engineSaved = shown != null && intake !== shown
+  const graphRev = engineSaved && graph != null ? read(graph, 'rev') : undefined
+  const graphSha256 = engineSaved ? read(shown, 'solar_design_graph_sha256') : undefined
   // Recheck admission above on every render. Keep the admitted saved geometry stable for the Viewer.
-  const savedOverlay = useMemo(() => (
-    polylines ? { polylines, intake, drawingKey } : null
-  ), [polylines, intake, drawingKey])
+  const savedOverlay = useMemo(() => {
+    if (!polylines) return null
+    const overlay = { polylines, intake, drawingKey }
+    if (Number.isSafeInteger(graphRev) && graphRev >= 0 &&
+        typeof graphSha256 === 'string' && /^[a-f0-9]{64}$/.test(graphSha256)) {
+      return { ...overlay, graphRev, graphSha256 }
+    }
+    return overlay
+  }, [polylines, intake, drawingKey, graphRev, graphSha256])
   return savedOverlay ? { solarOverlay: savedOverlay, reason: null } : decision
 }
 

@@ -142,7 +142,8 @@ describe('Viewer local XY origin', () => {
     const intake = freeze(data), before = JSON.stringify(intake)
     const view = mount(intake)
     const api = view.container.firstChild.__leafViewerObservation
-    expect(Object.keys(api)).toEqual(['snapshot', 'project'])
+    expect(Object.keys(api).sort()).toEqual(['project', 'snapshot', 'subscribeSolarDraws'])
+    expect(api.subscribeSolarDraws(null)).toBeNull()
     expect(api.snapshot()).toBeNull()
     frame()
     const snapshot = api.snapshot()

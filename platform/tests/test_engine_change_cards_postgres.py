@@ -26,7 +26,7 @@ def fields():
 
 def test_migration_applies_idempotently_and_is_in_readiness():
     migration = Path(__file__).resolve().parents[1] / "migrations/0071_engine_change_cards.sql"
-    with db.cursor() as cur:
+    with db.connection() as conn, conn.transaction(force_rollback=True), conn.cursor() as cur:
         cur.execute(migration.read_text(encoding="utf-8"))
         cur.execute(migration.read_text(encoding="utf-8"))
         for table in ("engine_change_cards", "engine_change_card_reads"):

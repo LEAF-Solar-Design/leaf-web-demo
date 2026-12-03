@@ -61,6 +61,7 @@ import session_store  # noqa: E402
 import turn_runner  # noqa: E402
 from envelopes import ErrorCode  # noqa: E402
 from routers import sessions as sessions_router  # noqa: E402
+from _drawing_provision import drawing_store, provision_drawing  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -131,8 +132,9 @@ _counter = [0]
 
 def _new_session(tenant_id: str = "tenant-q") -> Dict[str, Any]:
     _counter[0] += 1
-    return session_store.get_or_create_session(
-        tenant_id, f"dwg-queue-{_counter[0]}-{time.time()}")
+    drawing_id = f"dwg-queue-{_counter[0]}-{time.time_ns()}"
+    provision_drawing(tenant_id, drawing_id)
+    return session_store.get_or_create_session(tenant_id, drawing_id)
 
 
 def _wait_until(predicate, timeout_s: float = 5.0, poll_s: float = 0.02):
@@ -687,7 +689,9 @@ def _h(tenant: str) -> dict:
 
 def _route_session(client, tenant: str) -> str:
     _counter[0] += 1
-    r = client.post("/api/sessions", json={"drawing_id": f"dwg-rq-{_counter[0]}"},
+    drawing_id = f"dwg-rq-{_counter[0]}"
+    provision_drawing(tenant, drawing_id)
+    r = client.post("/api/sessions", json={"drawing_id": drawing_id},
                     headers=_h(tenant))
     assert r.status_code < 300, r.text
     return r.json()["session_id"]

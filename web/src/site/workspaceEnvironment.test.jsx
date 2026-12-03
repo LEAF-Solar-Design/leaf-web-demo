@@ -255,6 +255,43 @@ it('keeps both panel drafts mounted while toggling and changing profiles', () =>
   expect(project.value).toBe('Keep project')
 })
 
+it('keeps header control labels whole while bounding account text separately', () => {
+  // jsdom parses CSS but cannot measure phone text rectangles; viewport
+  // geometry and keyboard scrolling are covered by the staging walk.
+  const style = document.createElement('style')
+  style.textContent = readFileSync(`${process.cwd()}/src/site/workspaceEnvironment.css`, 'utf8')
+  document.head.appendChild(style)
+  try {
+    const rules = [...style.sheet.cssRules]
+    const prefix = '.studio-shell .app[data-environment-panel] header.top .who'
+    const declarations = selector => {
+      const rule = rules.find(rule => rule.selectorText === selector)
+      expect(rule, selector).toBeTruthy()
+      return rule.style
+    }
+    const row = declarations(prefix)
+    expect(row.getPropertyValue('min-width')).toBe('0')
+    expect(row.getPropertyValue('max-width')).toBe('100%')
+    expect(row.getPropertyValue('flex-wrap')).toBe('wrap')
+    const children = declarations(`${prefix} > *`)
+    expect(children.getPropertyValue('max-width')).toBe('100%')
+    expect(children.getPropertyValue('overflow-wrap')).toBe('normal')
+    expect(children.getPropertyValue('word-break')).not.toMatch(/break-all|break-word/)
+    const controls = declarations(`${prefix} :is(button, .switch)`)
+    expect(controls.getPropertyValue('flex-shrink')).toBe('0')
+    expect(controls.getPropertyValue('white-space')).toBe('nowrap')
+    expect(controls.getPropertyValue('overflow-wrap')).toBe('normal')
+    expect(controls.getPropertyValue('word-break')).toBe('normal')
+    const account = declarations(`${prefix} .who-id`)
+    expect(account.getPropertyValue('min-width')).toBe('0')
+    expect(account.getPropertyValue('max-width')).toBe('100%')
+    expect(account.getPropertyValue('white-space')).toBe('normal')
+    expect(account.getPropertyValue('overflow-wrap')).toBe('anywhere')
+  } finally {
+    style.remove()
+  }
+})
+
 it('reserves drawing space for docked instruments and edge panels, never the whole app', () => {
   for (const entry of STUDIO_DRAWING_OCCLUDERS) expect(ENVIRONMENT_OCCLUDERS).toContain(entry)
   expect(ENVIRONMENT_OCCLUDERS).toContainEqual(['#project-workspace-activity', 'right'])

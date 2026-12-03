@@ -71,6 +71,7 @@ import session_store  # noqa: E402
 from envelopes import DEFAULT_HTTP_STATUS, ErrorCode  # noqa: E402
 from routers import agent as agent_router  # noqa: E402
 from routers import sessions as sessions_router  # noqa: E402
+from _drawing_provision import drawing_store, provision_drawing  # noqa: E402
 
 
 # =========================================================================== #
@@ -237,7 +238,9 @@ _counter = [0]
 
 def _new_session(tenant_id: str = "tenant-a") -> Dict[str, Any]:
     _counter[0] += 1
-    return session_store.get_or_create_session(tenant_id, f"dwg-router-{_counter[0]}")
+    drawing_id = f"dwg-router-{_counter[0]}"
+    provision_drawing(tenant_id, drawing_id)
+    return session_store.get_or_create_session(tenant_id, drawing_id)
 
 
 def _post_text(client, sess, text="hi", hint=None):
@@ -784,6 +787,7 @@ def test_entitlement_denied_403_before_any_harness_traffic_or_events(client, wir
 # "Mount your LLM" — per-session model + bring-your-own credential on the wire
 # =========================================================================== #
 def _create_session_via_client(client, tenant: str, drawing: str, model=None):
+    provision_drawing(tenant, drawing)
     body = {"drawing_id": drawing}
     if model is not None:
         body["model"] = model
@@ -1126,6 +1130,7 @@ def test_create_session_non_demo_callers_unchanged(client, kind):
             ),
         )
     client.app.dependency_overrides[router.deps.require_active_tenant] = lambda: tenant
+    provision_drawing(tenant, "non-demo-control")
     response = client.post("/api/sessions", json={"drawing_id": "non-demo-control"})
     assert response.status_code == 200, response.text
     session = session_store.get_session(response.json()["session_id"])

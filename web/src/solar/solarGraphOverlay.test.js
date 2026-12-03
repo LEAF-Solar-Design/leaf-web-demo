@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { solarGraphOverlay } from './solarGraphOverlay.js'
+import { solarGraphOverlay, solarStringMembershipOf } from './solarGraphOverlay.js'
 import { decodeGroundFrameSlots } from './solarGroundSlots.js'
 
 const U = (k, n = 1) => `leaf:${k}:00000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`
@@ -117,6 +117,26 @@ const freeze = value => {
 }
 
 describe('solarGraphOverlay', () => {
+  it.each([
+    ['stored route', () => {
+      const graph = roof()
+      graph.strings[0].route = [[0, 0], [1, 1], [2, 0]]
+      return graph
+    }, 1],
+    ['panel-centre path', roof, 1],
+    ['compact Ground path', ground, 2],
+  ])('projects route identity and ordered membership together for a %s', (_name, makeGraph, metersPerUnit) => {
+    const graph = makeGraph()
+    const savedString = graph.strings[0]
+    const result = solarGraphOverlay(graph, { metersPerUnit })
+    expect(result.refusal).toBeNull()
+    const line = result.polylines.find(item => item.route?.id === savedString.id)
+    expect(line?.route).toEqual({ id: savedString.id, kind: 'string' })
+    expect(solarStringMembershipOf(line)).toEqual({
+      phase: 'saved', stringId: savedString.id, panelRefs: savedString.ordered_panel_refs,
+    })
+  })
+
   it('SGO01 projects metre geometry in viewer order without mutation or aliases', () => {
     const g = freeze(roof())
     const before = JSON.stringify(g)

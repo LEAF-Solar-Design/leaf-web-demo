@@ -143,6 +143,32 @@ const engine = (result, input, index = 0) => {
 }
 
 describe('unmounted Solar graph overlay hook', () => {
+  it.each([['Rooftop', roof], ['compact Ground', ground]])('binds the saved %s graph to the admitted engine overlay', (_, fixture) => {
+    const input = engineFor(inputFor(fixture()))
+    input.shown.solar_design_graph_sha256 = 'a'.repeat(64)
+    const mounted = mount(input)
+    const first = mounted.result.current.solarOverlay
+    expect(first).toMatchObject({ graphRev: 0, graphSha256: 'a'.repeat(64) })
+    expect(first.intake).toBe(input.activeIntake)
+    mounted.rerender({ ...input, engineDocument: { ...input.engineDocument } })
+    expect(mounted.result.current.solarOverlay).toBe(first)
+
+    const shown = { solar_design_graph: { ...input.shown.solar_design_graph, rev: 1 },
+      solar_design_graph_sha256: 'b'.repeat(64) }
+    mounted.rerender({ ...input, shown })
+    expect(mounted.result.current.solarOverlay).toMatchObject({ graphRev: 1, graphSha256: 'b'.repeat(64) })
+    mounted.rerender({ ...input, shown, engineDirty: true })
+    expect(mounted.result.current).toEqual(N('drawing_mismatch'))
+  })
+
+  it('leaves engine overlay paint eligible when its saved digest is invalid', () => {
+    const input = engineFor()
+    input.shown.solar_design_graph_sha256 = 'not-a-digest'
+    const { result } = mount(input)
+    expect(result.current.solarOverlay.polylines).toHaveLength(4)
+    expect(result.current.solarOverlay).not.toHaveProperty('graphSha256')
+  })
+
   it.each([
     ['ordinary Rooftop', () => inputFor(roofAt(.0254)), { refreshPending: true }, 'refresh_pending'],
     ['compact Ground', () => inputFor(ground()), { sceneCurrent: false }, 'drawing_mismatch'],
