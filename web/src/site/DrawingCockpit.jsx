@@ -302,11 +302,11 @@ export function useCursorReadout(ground, viewerRef, refs, canvasSelector = null)
       const viewer = viewerRef.current
       if (!viewer || !last) return
       const point = typeof viewer.unproject === 'function' ? viewer.unproject(last.x, last.y) : null
-      if (refs.x.current) refs.x.current.textContent = point && Number.isFinite(point.x) ? formatCoordinate(point.x) : '—'
-      if (refs.y.current) refs.y.current.textContent = point && Number.isFinite(point.y) ? formatCoordinate(point.y) : '—'
+      if (refs.x.current) refs.x.current.textContent = point && Number.isFinite(point.x) ? formatCoordinate(point.x) : '·'
+      if (refs.y.current) refs.y.current.textContent = point && Number.isFinite(point.y) ? formatCoordinate(point.y) : '·'
       const pose = typeof viewer.getPose === 'function' ? viewer.getPose() : null
       const scale = formatScale(pose?.worldPerPixel)
-      if (refs.scale.current) refs.scale.current.textContent = scale === '·' ? '—' : scale
+      if (refs.scale.current) refs.scale.current.textContent = scale === '·' ? '·' : scale
     }
     const onMove = (event) => {
       const target = event.target
@@ -321,8 +321,8 @@ export function useCursorReadout(ground, viewerRef, refs, canvasSelector = null)
     }
     const onLeave = () => {
       last = null
-      if (refs.x.current) refs.x.current.textContent = '—'
-      if (refs.y.current) refs.y.current.textContent = '—'
+      if (refs.x.current) refs.x.current.textContent = '·'
+      if (refs.y.current) refs.y.current.textContent = '·'
     }
     ground.addEventListener('pointermove', onMove, { passive: true })
     ground.addEventListener('pointerleave', onLeave)
@@ -354,7 +354,7 @@ export function StatusTabs({ name = '', onStart = null }) {
 //
 // The reference's bar is not a run of equal cells: the document tabs own the
 // left end and the drafting instruments own the right, with a gap between,
-// and ours carries a third group the reference has no equivalent for — the
+// and ours carries a third group the reference has no equivalent for · the
 // honesty signals (backend, solver, catalog fold, build). Flex `order` alone
 // arranged those three into ONE continuous strip: measured on the studio at
 // 1512x950 before this pass, every segment from x=505 to x=1504 was an
@@ -666,11 +666,11 @@ export function CockpitStatus({ ground, viewerRef, shown = null, canvasIntake = 
     ? ` · ${stats.markerReferences} block ${stats.markerReferences === 1 ? 'reference' : 'references'} shown as markers` : ''
   return (
     <span className="cockpit-status" data-testid="cockpit-status">
-      <span className="cockpit-coord">X <b ref={(el) => { refs.x.current = el }}>—</b></span>
+      <span className="cockpit-coord">X <b ref={(el) => { refs.x.current = el }}>·</b></span>
       {' · '}
-      <span className="cockpit-coord">Y <b ref={(el) => { refs.y.current = el }}>—</b></span>
+      <span className="cockpit-coord">Y <b ref={(el) => { refs.y.current = el }}>·</b></span>
       {' · '}
-      <span className="cockpit-scale">Scale <b ref={(el) => { refs.scale.current = el }}>—</b></span>
+      <span className="cockpit-scale">Scale <b ref={(el) => { refs.scale.current = el }}>·</b></span>
       {shown && (
         <span className="cockpit-count" title={stats ? `${stats.paths} rendered paths · ${layers}${markers}` : undefined}>
           {stats ? <>{layers}
