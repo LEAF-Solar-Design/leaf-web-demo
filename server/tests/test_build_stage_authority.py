@@ -239,13 +239,11 @@ def test_active_origin_turn_also_uses_the_build_authority(lane, monkeypatch):
 
 @pytest.mark.parametrize("lane", ["foreign-drawing", "missing-drawing"], indirect=True)
 @pytest.mark.parametrize("ended", [False, True])
-@pytest.mark.parametrize("approved", [False, True])
-def test_unreadable_drawing_never_authorizes_or_dispatches(lane, monkeypatch, ended, approved):
+def test_unreadable_drawing_never_authorizes_or_dispatches(lane, monkeypatch, ended):
     begin_turn(lane)
     change = claimed_plan_build(lane)
     if ended:
         end_turn(lane)
-    lane.approvals["granted"] = approved
     before = session_store.recent_events(lane.session_id, 100)
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
         bsa.check(change, service=lane.service)
@@ -255,6 +253,7 @@ def test_unreadable_drawing_never_authorizes_or_dispatches(lane, monkeypatch, en
     with pytest.raises(CustomizationServiceError) as caught:
         bsa.mint(lane.service, change)
     assert caught.value.code == "stage_authority_invalid"
+    assert caught.value.status_code == 409
     assert caught.value.harness_not_called is True
     assert caught.value.__cause__.code == "drawing_unreadable"
     with pytest.raises(CustomizationServiceError) as caught:
@@ -280,25 +279,81 @@ def test_unrelated_not_found_in_mint_preserves_fallback(lane, monkeypatch, sourc
     denied.assert_called_once()
 
 
-@pytest.mark.parametrize("session_tenant", [None, "tenant-b"])
-def test_unavailable_build_session_is_a_drawing_refusal(lane, monkeypatch, session_tenant):
+def test_missing_build_session_preserves_fallback(lane, monkeypatch):
     begin_turn(lane)
     change = claimed_plan_build(lane)
-    session = session_store.get_session(lane.session_id)
-    unavailable = None if session_tenant is None else dict(session, tenant_id=session_tenant)
-    monkeypatch.setattr(session_store, "get_session", lambda _: unavailable)
+    monkeypatch.setattr(session_store, "get_session", lambda _: None)
     monkeypatch.setattr("drawing_access.standalone_drawing_readable",
                         lambda *_: pytest.fail("drawing lookup on unavailable session"))
-    calls = fake_harness(monkeypatch, lambda headers: None)
+    assert bsa.mint(lane.service, change) is None
     with pytest.raises(bsa.BuildAuthorityDenied) as caught:
-        bsa.check(change, service=lane.service)
-    assert caught.value.code == "drawing_unreadable"
-    with pytest.raises(CustomizationServiceError) as caught:
-        lane.service._harness_stage(TENANT, DESCRIPTION, change)
-    assert caught.value.code == "stage_authority_invalid"
-    assert caught.value.harness_not_called is True
-    assert caught.value.__cause__.code == "drawing_unreadable"
-    assert calls == []
+        bsa._require_drawing_access(change)
+    assert caught.value.code == "not_found"
+
+
+def test_none_authority_session_id_preserves_fallback(lane, monkeypatch):
+    begin_turn(lane)
+    change = replace(claimed_plan_build(lane), authority_session_id=None)
+    monkeypatch.setattr(lane.store, "get_change_set", lambda **_: change)
+    lookup = Mock(side_effect=AssertionError("session lookup without an id"))
+    monkeypatch.setattr(session_store, "get_session", lookup)
+    assert bsa.mint(lane.service, change) is None
+    lookup.assert_not_called()
+
+
+def test_build_session_store_error_preserves_fallback(lane, monkeypatch):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    monkeypatch.setattr(session_store, "get_session", Mock(side_effect=RuntimeError("down")))
+    monkeypatch.setattr("drawing_access.standalone_drawing_readable",
+                        lambda *_: pytest.fail("drawing lookup after session store error"))
+    assert bsa.mint(lane.service, change) is None
+    with pytest.raises(bsa.BuildAuthorityDenied) as caught:
+        bsa._require_drawing_access(change)
+    assert caught.value.code == "unavailable"
+    assert isinstance(caught.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize("lane", ["missing-drawing"], indirect=True)
+def test_stale_attempt_on_unreadable_drawing_preserves_fallback(lane, monkeypatch, caplog):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    stale = replace(change, stage_attempt=change.stage_attempt + 1)
+    monkeypatch.setattr("drawing_access.standalone_drawing_readable",
+                        lambda *_: pytest.fail("drawing lookup on stale attempt"))
+    assert bsa.mint(lane.service, stale) is None
+    assert "code=attempt_changed" in caplog.text
+
+
+@pytest.mark.parametrize("lane", ["missing-drawing"], indirect=True)
+@pytest.mark.parametrize("refusal", [
+    "not_staging", "not_a_plan_build", "lease_not_held", "plan_not_approved", "unavailable",
+])
+def test_existing_refusals_precede_drawing_check(lane, monkeypatch, caplog, refusal):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    if refusal == "not_staging":
+        change = replace(change, state=ChangeState.FAILED)
+    elif refusal == "not_a_plan_build":
+        change = replace(change, plan_digest=None)
+    elif refusal == "lease_not_held":
+        change = replace(change, stage_lease_expires_at=0)
+    elif refusal == "plan_not_approved":
+        lane.approvals["granted"] = False
+    else:
+        monkeypatch.setattr(agent_gate, "consumed_build_plan",
+                            Mock(side_effect=RuntimeError("down")))
+    monkeypatch.setattr(lane.store, "get_change_set", lambda **_: change)
+    monkeypatch.setattr("drawing_access.standalone_drawing_readable",
+                        lambda *_: pytest.fail("drawing lookup before existing refusal"))
+    assert bsa.mint(lane.service, change) is None
+    assert f"code={refusal}" in caplog.text
+
+
+def test_owned_standalone_drawing_mints(lane):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    assert bsa.mint(lane.service, change) == bsa.authority_id_for(change)
 
 
 def test_project_build_keeps_the_live_project_check(lane, monkeypatch):
@@ -319,6 +374,10 @@ def test_project_build_keeps_the_live_project_check(lane, monkeypatch):
     monkeypatch.setattr(customization_stage_grants, "live_check", live_check)
     assert bsa.check(change, service=lane.service) == (SUBJECT, "hosted_pro")
     assert checked == [(lane.service, change)]
+    assert bsa.mint(lane.service, change) == bsa.authority_id_for(change)
+    # Losing the project session keeps the fallback route too.
+    monkeypatch.setattr(session_store, "get_session", lambda _: None)
+    assert bsa.mint(lane.service, change) is None
 
 
 @pytest.mark.parametrize("lane", ["rooftop_demo", "rooftop-demo", "demo"], indirect=True)

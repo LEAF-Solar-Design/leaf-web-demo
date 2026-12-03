@@ -128,19 +128,18 @@ def _require_drawing_access(change: Any) -> None:
     try:
         session = session_store.get_session(change.authority_session_id)
         if session is None:
-            raise BuildAuthorityDenied("drawing_unreadable")
+            raise BuildAuthorityDenied("not_found")
         # Standalone plans inherit their drawing from the durable session;
         # project plans retain the project authorization in live_check.
         if (session.get("org_id") is None and session.get("project_id") is None
-                and (str(session.get("tenant_id")) != change.tenant_id
-                     or not drawing_access.standalone_drawing_readable(
-                         session["tenant_id"], session.get("drawing_id"),
-                     ))):
+                and not drawing_access.standalone_drawing_readable(
+                    session["tenant_id"], session.get("drawing_id"),
+                )):
             raise BuildAuthorityDenied("drawing_unreadable")
     except BuildAuthorityDenied:
         raise
     except Exception as exc:  # noqa: BLE001 - unreadable authority grants nothing
-        raise BuildAuthorityDenied("drawing_unreadable") from exc
+        raise BuildAuthorityDenied("unavailable") from exc
 
 
 def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[str, str]:
@@ -153,8 +152,6 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
 
     now = int(time.time() * 1000) if now_ms is None else now_ms
     try:
-        if change.plan_confirmation_id:
-            _require_drawing_access(change)
         if change.state is not ChangeState.STAGING:
             raise BuildAuthorityDenied("not_staging")
         if not (change.author_subject and change.authority_session_id
@@ -186,6 +183,7 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
             raise BuildAuthorityDenied("tenant_changed")
         if customization_stage_grants.live_check(service, change) != tier:
             raise BuildAuthorityDenied("entitlement_changed")
+        _require_drawing_access(change)
         return change.author_subject, tier
     except BuildAuthorityDenied:
         raise
@@ -218,8 +216,6 @@ def mint(service: Any, change: Any) -> Optional[str]:
     stage_authority_invalid refusal rather than allowing a fallback dispatch.
     """
     try:
-        if change.plan_confirmation_id:
-            _require_drawing_access(change)
         fresh = service.store.get_change_set(
             tenant_id=change.tenant_id, change_set_id=change.change_set_id)
         if (fresh.stage_attempt != change.stage_attempt
