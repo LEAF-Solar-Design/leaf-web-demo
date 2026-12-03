@@ -419,6 +419,7 @@ export default function ProjectSolarWorkspace(props) {
       const kept = view.drafts.get(selected.name)
       const Form = selected.name === 'solar-solve-proposal' && editorRow.engine_op === 'solar_solve_proposal' ? ProjectSolarPreparedSolveForm : ProjectSolarSchemaForm
       editor = <Form key={selected.name} {...shared} tool={editorRow} isCurrent={scope.isCurrent}
+        onOpenCurrentDrawingVersion={props.onOpenCurrentDrawingVersion}
         projectOutcome={projectOutcome} submissionSignal={submissionSignal}
         draft={kept && sameOwner(kept, owner) && kept.schemaKey === schemaDeclaration(editorRow) ? kept.draft : undefined}
         onDraftChange={(draft) => {

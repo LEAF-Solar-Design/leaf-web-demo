@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useSubmission, Feedback } from './ProjectSolveReview.jsx'
 import { deriveProjectSolarGraphFormState } from './solarProjectGraphFormModel.js'
 import { PROJECT_SOLAR_WORKSPACE_LABELS } from './ProjectSolarReadPanel.jsx'
@@ -51,11 +51,13 @@ function recommendGroups(frames) {
 }
 
 export function ProjectSolarPreparedSolveForm(props) {
-  const { projectClient, solarBinding, authorityKey, isCurrent, onClose, draft, onDraftChange } = props
+  const { projectClient, solarBinding, authorityKey, isCurrent, onClose, draft, onDraftChange, onOpenCurrentDrawingVersion } = props
   const [connection, setConnection] = useState(draft?.params?.grant_ref ?? '')
   const [frame, setFrame] = useState(draft?.context?.frame_ref ?? '')
   const [phase, setPhase] = useState(draft?.context?.phase ?? 'initial')
   const [loaded, setLoaded] = useState(null)
+  const [recovery, setRecovery] = useState(null)
+  const recovering = useRef(false)
   const recommendationsId = useId()
   const readinessId = useId()
   const run = useSubmission(props, 'solar-solve-proposal')
@@ -63,12 +65,15 @@ export function ProjectSolarPreparedSolveForm(props) {
     const controller = new AbortController()
     let alive = true
     setLoaded(null)
+    setRecovery(null)
     const captured = projectClient.captureCatalogScope()
     const update = (value) => {
       if (!alive || !current(isCurrent) || !current(captured)) return
       setLoaded({ projectClient, solarBinding, authorityKey, isCurrent, value })
     }
     projectClient.readContext({ prepareSolve: true, signal: controller.signal }).then((response) => {
+      if (response.ok && response.data.solve_preparation?.available === false &&
+          response.data.solve_preparation.reason === 'STALE_VERSION') return response.data.solve_preparation
       const state = deriveProjectSolarGraphFormState({ binding: solarBinding, contextView: response.ok ? response.data : null })
       return state.mode === 'edit' ? response.data.solve_preparation : { available: false }
     }).catch(() => ({ available: false })).then(update)
@@ -107,7 +112,23 @@ export function ProjectSolarPreparedSolveForm(props) {
     <p>Use the saved panel groups and confirmed string length. Review the proposal before saving strings.</p>
     {!preparation && <p role="status" id={readinessId}>Reading saved panel groups and solver connections.</p>}
     {preparation?.available === false && <>
-      <p role="status" id={readinessId}>This saved drawing cannot be prepared for Solve.</p>
+      <p role="status" id={readinessId}>{preparation.reason === 'STALE_VERSION'
+        ? 'The selected revision is saved and older than the current drawing head. You can keep viewing it or open the current drawing version to prepare Solve.'
+        : 'This saved drawing cannot be prepared for Solve.'}</p>
+      {preparation.reason === 'STALE_VERSION' && typeof onOpenCurrentDrawingVersion === 'function' &&
+        <button type="button" disabled={recovery?.pending || run.locked} onClick={async () => {
+          if (recovering.current || !current(isCurrent)) return
+          recovering.current = true
+          setRecovery({ pending: true })
+          try {
+            const result = await onOpenCurrentDrawingVersion(solarBinding, isCurrent)
+            if (current(isCurrent)) setRecovery({ reason: result?.ok ? null : result?.reason || 'The current drawing head could not be established. Your saved revision remains selected.' })
+          } catch {
+            if (current(isCurrent)) setRecovery({ reason: 'The current drawing head could not be read. Your saved revision remains selected.' })
+          } finally { recovering.current = false }
+        }}>Open current drawing version</button>}
+      {recovery?.pending && <p role="status">Reading the current drawing version.</p>}
+      {recovery?.reason && <p role="status">{recovery.reason}</p>}
       {code(preparation.reason) && <details><summary>{PROJECT_SOLAR_WORKSPACE_LABELS.technical_details}</summary><code>{code(preparation.reason)}</code></details>}
     </>}
     {frames.some(hasSavedCoverage) && <div className="table-scroll"><table>
