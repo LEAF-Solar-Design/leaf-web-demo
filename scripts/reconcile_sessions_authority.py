@@ -2778,18 +2778,25 @@ def reconcile_reverse(*, sqlite_path: Path, plan_path: Path, apply: bool = False
             card = _reverse_document(signed_card)
             if any(not isinstance(card.get(k), str) or not card[k].strip() for k in ("card_id", "signature")):
                 raise ReverseError("reverse: signed-card requires card_id and signature strings")
-        expected_hash = _reverse_read_plan(plan_path, deadline)[1] if apply else None
+        expected_hash = None
+        write = False
+        if apply:
+            planned_metadata, expected_hash = _reverse_read_plan(plan_path, deadline)
+            write = any(e[k] for e in planned_metadata["tables"].values()
+                        for k in ("inserts", "updates", "deletes"))
         tables = _parity_tables()
 
         def run(check: Any = None) -> dict:
             nonlocal source
-            source = sqlite3.connect(sqlite_path.as_uri() + ("?mode=rw" if apply else "?mode=ro"),
+            # Even closing a writable WAL connection can checkpoint existing
+            # pages. A zero-change apply must use a genuinely read-only handle.
+            source = sqlite3.connect(sqlite_path.as_uri() + ("?mode=rw" if write else "?mode=ro"),
                                      uri=True, timeout=min(5.0, max(0.0, deadline - time.monotonic())))
             source.row_factory = sqlite3.Row
             _annex_source_execute(source, deadline, "PRAGMA foreign_keys = ON")
             _annex_source_execute(source, deadline, "PRAGMA cache_size = -1024")
-            _annex_source_execute(source, deadline, "PRAGMA query_only = " + ("OFF" if apply else "ON"))
-            _annex_source_execute(source, deadline, "BEGIN IMMEDIATE" if apply else "BEGIN")
+            _annex_source_execute(source, deadline, "PRAGMA query_only = " + ("OFF" if write else "ON"))
+            _annex_source_execute(source, deadline, "BEGIN IMMEDIATE" if write else "BEGIN")
             with _annex_transaction(_platform_db(), False, deadline) as connection:
                 metadata = _reverse_metadata(source, connection, sqlite_path, tables, deadline)
                 operations = _reverse_operations(source, connection, tables, deadline)
@@ -2825,7 +2832,7 @@ def reconcile_reverse(*, sqlite_path: Path, plan_path: Path, apply: bool = False
                 if (stat.st_dev, stat.st_ino) != (identity["device"], identity["inode"]):
                     raise ReverseError("reverse: target identity changed; transaction rolled back")
                 check()
-                _annex_source_execute(source, deadline, "COMMIT")
+                _annex_source_execute(source, deadline, "COMMIT" if write else "ROLLBACK")
             return {"mode": "reverse", "scope": "all", "success": True, "applied": apply,
                     "plan_hash": plan_hash, "tables": metadata["tables"],
                     "changes": sum(e[k] for e in metadata["tables"].values()
