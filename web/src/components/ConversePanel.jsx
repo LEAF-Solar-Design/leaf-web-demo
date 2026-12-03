@@ -1423,7 +1423,7 @@ export default function ConversePanel({
     if (item.kind === 'question') {
       const resolved = questionChoiceState(events, item.id)
       return (
-        <div key={i} className="strip-decision converse-question" data-converse-role="question" data-ink={resolved.answered ? 'answered' : 'question'}>
+        <div key={i} className="strip-decision converse-question" data-converse-role="question" data-ink={resolved.answered || resolved.dismissed ? 'answered' : 'question'}>
           <span className="dot square" aria-hidden="true" />
           <span className="strip-sentence">{item.question}</span>
           <span className="converse-question-options">

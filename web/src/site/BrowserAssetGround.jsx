@@ -270,7 +270,7 @@ export function BrowserAssetGround({ browserActive = false, browserPanel: contro
       onSignIn={showSignIn ? () => { void login() } : undefined}
       hasContent={profile === 'browser' ? Boolean(shown) : Boolean(boardProps.drawing
         || boardProps.workspace?.drawing_versions?.length || boardProps.workspace?.jobs?.length || boardProps.workspace?.built_tools?.length)}>
-      {signedIn && projectId && <ProjectPageEditor key={scopeKey} projectId={projectId} accountScope={accountScope}
+      {profile === 'browser' && signedIn && projectId && <ProjectPageEditor key={scopeKey} projectId={projectId} accountScope={accountScope}
         selectedField={selectedField} onPreview={previewPage} onSession={acceptSession} selectedElement={selectedElement} onSelectElement={setSelectedElement}
         incomingProposal={incomingProposal?.scope === currentScope ? incomingProposal : null} />}
       <ProjectBoardGround {...boardProps} active={browserPanel === 'project'} occluders={undefined} />
