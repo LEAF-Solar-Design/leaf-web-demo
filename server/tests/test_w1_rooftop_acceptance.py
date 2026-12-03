@@ -442,7 +442,8 @@ def rooftop(tmp_path_factory):
             string = next(s for s in graph["strings"] if s["id"] == expected["string_ref"])
             assert string["inverter_ref"] == expected["inverter_ref"]
         response = sizing.require_sizing(graph)["records"][settings_id]["response"]
-        cold = response["voc"] * (1 + response["bvoc"] / 100 * (response["min_temp"] - 25))
+        cold = sizing.compute_voc_cold(response["voc"], sizing.bvoc_percent_per_c(
+            response["voc"], response["bvoc"]), response["min_temp"])
         assert cold == graph["settings"]["voc_cold"]["per_module"]
         assert all(len(s["ordered_panel_refs"]) <= 14 and len(s["ordered_panel_refs"]) * cold < 1500
                    for s in graph["strings"])

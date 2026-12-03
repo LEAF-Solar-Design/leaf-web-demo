@@ -161,6 +161,11 @@ class SizingResponse(StrictModel):
     simulation_results: SimulationResults
 
 
+def bvoc_percent_per_c(voc, bvoc):
+    """StringSizerVocColdGuard.BvocPercentPerC: service Bvoco (V/degC) to %/degC."""
+    return bvoc / voc * 100.0 if voc > 0 else 0.0
+
+
 def compute_voc_cold(voc_stc, temp_coeff_pct_per_c, temp_min_c):
     """NecVocGate.ComputeVocCold, same operation order so the doubles match."""
     delta = temp_min_c - 25.0
@@ -177,7 +182,8 @@ def recommend(response, accepted_string_length=None):
             raise ValueError("invalid accepted string length")
         length = accepted_string_length
     max_dc_voltage = float(int(standard.string_design_voltage))
-    per_module = compute_voc_cold(response.voc, response.bvoc, response.min_temp)
+    per_module = compute_voc_cold(response.voc, bvoc_percent_per_c(response.voc, response.bvoc),
+                                  response.min_temp)
     if length < 1 or not math.isfinite(per_module) or per_module <= 0:
         raise ValueError("incomplete guard inputs")
     string_voltage = per_module * length

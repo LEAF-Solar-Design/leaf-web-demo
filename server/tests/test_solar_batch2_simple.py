@@ -258,11 +258,14 @@ def form_outcome(value, resolution=None, standard="standard", intake=SIZER_INTAK
 
 
 def test_sizer_passes_first_time_on_selected_standard():
-    report, changed = form_outcome(committed_sizer_result(), standard="conservative")
+    # The former conservative choice (39 modules) now exceeds 1500 V.
+    with pytest.raises(eng.BatchTwoError, match="blocks Close"):
+        form_outcome(committed_sizer_result(), standard="conservative")
+    report, changed = form_outcome(committed_sizer_result(), standard="day")
     assert report == {"calculation": "succeeded"}
-    assert changed == {"PanelsInSequence": 39, "VocColdPasses": True, "VocColdOverrideAccepted": False,
-                       "VocColdSuggestedStringLength": 0, "VocColdPerModule": 37.505023875,
-                       "VocColdStringVoltage": 1462.695931125, "VocColdMaxDcVoltage": 1500.0}
+    assert changed == {"PanelsInSequence": 36, "VocColdPasses": True, "VocColdOverrideAccepted": False,
+                       "VocColdSuggestedStringLength": 0, "VocColdPerModule": 39.619625,
+                       "VocColdStringVoltage": 39.619625 * 36, "VocColdMaxDcVoltage": 1500.0}
 
 
 def test_sizer_pick_shorter_rechecks_and_commits_only_changes():
@@ -272,8 +275,8 @@ def test_sizer_pick_shorter_rechecks_and_commits_only_changes():
     intake = dict(SIZER_INTAKE, settings=settings)
     report, changed = form_outcome(value, "pick-shorter", intake=intake)
     assert report == {"calculation": "succeeded"}
-    assert changed == {"PanelsInSequence": 39, "VocColdPasses": True, "VocColdPerModule": 37.505023875,
-                       "VocColdStringVoltage": 1462.695931125, "VocColdMaxDcVoltage": 1500.0}
+    assert changed == {"PanelsInSequence": 37, "VocColdPasses": True, "VocColdPerModule": 39.619625,
+                       "VocColdStringVoltage": 1465.926125, "VocColdMaxDcVoltage": 1500.0}
     assert eng.string_sizer_rows(intake, sizer_response(_json.dumps(value)),
                                 {"design_standard": "standard", "voc_cold_resolution": "pick-shorter"})["setting"] == [
         (f"setting-{name}", {"name": name, "value": changed[name]}) for name in sorted(changed)]
@@ -282,8 +285,8 @@ def test_sizer_pick_shorter_rechecks_and_commits_only_changes():
 def test_sizer_override_preserves_failed_voltage_and_length():
     _, changed = form_outcome(committed_sizer_result(), "override")
     assert changed == {"PanelsInSequence": 41, "VocColdPasses": False, "VocColdOverrideAccepted": True,
-                       "VocColdSuggestedStringLength": 39, "VocColdPerModule": 37.505023875,
-                       "VocColdStringVoltage": 37.505023875 * 41, "VocColdMaxDcVoltage": 1500.0}
+                       "VocColdSuggestedStringLength": 37, "VocColdPerModule": 39.619625,
+                       "VocColdStringVoltage": 39.619625 * 41, "VocColdMaxDcVoltage": 1500.0}
 
 
 def test_sizer_failed_close_requires_resolution():
@@ -325,7 +328,22 @@ def test_sizer_ignores_the_legacy_mintemp_key():
     value = committed_sizer_result()
     value["mintemp"] = 25.0
     _, changed = form_outcome(value, "pick-shorter")
-    assert changed["PanelsInSequence"] == 39 and changed["VocColdPerModule"] == 37.505023875
+    assert changed["PanelsInSequence"] == 37 and changed["VocColdPerModule"] == 39.619625
+
+
+def test_sizer_service_bvoc_golden_vector_blocks_previously_passing_length():
+    value = committed_sizer_result()
+    value.update(voc=49.0, bvoc=-0.15, min_temp=-15.0)
+    value["simulation_results"]["standard"].update(string_length=11, string_design_voltage=600)
+    assert 49.0 * (1 + -0.15 / 100 * (-15 - 25)) * 11 < 600
+    with pytest.raises(eng.BatchTwoError, match="blocks Close"):
+        form_outcome(value)
+    _, changed = form_outcome(value, "override")
+    assert changed["VocColdPerModule"] == pytest.approx(55.0, rel=1e-12)
+    assert changed["VocColdPasses"] is False
+    assert changed["VocColdSuggestedStringLength"] == 10
+    _, shorter = form_outcome(value, "pick-shorter")
+    assert shorter["PanelsInSequence"] == 10 and shorter["VocColdPasses"] is True
 
 
 # --- string midpoint connection (m1) and customer open (o1) --------------------------------------------------------

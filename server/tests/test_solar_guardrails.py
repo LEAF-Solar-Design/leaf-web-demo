@@ -82,6 +82,16 @@ def test_cold_voc_goes_critical_past_the_inverter_limit():
     assert report(rows)["status"] == "CRITICAL" and list(report(rows))[0] == "critical-count"
 
 
+@pytest.mark.parametrize("mode", ["plugin", "drawing"])
+def test_host_bvoc_is_already_percent_per_degree(mode, monkeypatch):
+    host = dict(HOST, Voc=49.0, BVoc=-0.15 / 49.0 * 100.0, NumPanelsInSequence=11)
+    monkeypatch.setattr(eng, "min_temp_c", lambda lat, lon: -15.0)
+    snapshot = eng.build_snapshot(intake(host=host, catalog=dict(CATALOG, max_dc_voltage=600)), mode)
+    assert snapshot["module_bvoc_pct"] == host["BVoc"]
+    assert snapshot["module_voc"] * (1 + snapshot["module_bvoc_pct"] / 100 * (-15 - 25)) == pytest.approx(55.0, rel=1e-12)
+    assert eng.cold_voc(snapshot) == [eng.CRITICAL]
+
+
 def test_design_temperature_follows_the_plugin_lookup():
     assert eng.build_snapshot(intake(), "plugin")["min_temp_c"] == -40.0
     assert "DesignMinTempC" in eng.build_snapshot(intake(), "plugin")["synthetic"]
