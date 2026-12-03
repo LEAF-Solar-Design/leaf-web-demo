@@ -20,6 +20,30 @@ afterEach(() => {
   Object.assign(config, originalConfig)
   vi.restoreAllMocks(); vi.useRealTimers()
 })
+function identityRow(root, label, value, suffix = '') {
+  const text = String(value ?? '')
+  const row = root.getAllByText(`${label}:${suffix ? ` ${suffix}` : ''}`).find(element =>
+    [...element.querySelectorAll('code')].some(code => text.length > 8 ? code.title === text : code.textContent === (text || 'Unavailable')))
+  expect(row).toBeDefined()
+  const identity = within(row).getByText(text.length > 8 ? `${text.slice(0, 8)}…` : text || 'Unavailable', { selector: 'code' })
+  if (text.length > 8) {
+    expect(identity).toHaveAttribute('title', text)
+    expect(within(row).getByRole('button', { name: `Copy ${text}` })).toBeVisible()
+  }
+  return row
+}
+
+function evidenceField(section, label) {
+  const summary = section.getByText(label, { selector: 'summary', exact: true })
+  const details = summary.closest('details')
+  if (!details.open) {
+    expect(details).not.toHaveAttribute('open')
+    fireEvent.click(summary)
+    expect(details).toHaveAttribute('open')
+  }
+  return summary.nextElementSibling
+}
+
 const seed = () => {
   const store = createValueStore()
   store.upsertRun('r', { state: 'running', graph_revision: 4 })
@@ -157,11 +181,11 @@ describe('Runs factual cleanup evidence', () => {
     expect(preview.getByText('ETH')).toBeVisible()
     const eth = within(preview.getByText('ETH').closest('li'))
     expect(eth.getByText(`Cleanup: ${label} · attempt: 1`)).toBeVisible()
-    expect(eth.getByText('Job: authoritative-job-1 · status: failed')).toBeVisible()
-    expect(preview.getByText(`Source run: ${plan.source.run_id} · finished`)).toBeVisible()
-    expect(preview.getByText(`Graph digest: ${plan.source.graph_sha256}`)).toBeVisible()
+    expect(identityRow(eth, 'Job', 'authoritative-job-1', '· status: failed')).toBeVisible()
+    expect(identityRow(preview, 'Source run', plan.source.run_id, '· finished')).toBeVisible()
+    expect(identityRow(preview, 'Graph digest', plan.source.graph_sha256)).toBeVisible()
     expect(preview.getByText('Execution is unavailable in this preview. A later execution stage requires confirmation.')).toBeVisible()
-    expect(screen.getAllByRole('button')).toHaveLength(1)
+    expect(screen.getAllByRole('button')).toHaveLength(7)
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     expectRecoveryGets(fetchImpl)
   })
@@ -252,17 +276,17 @@ describe('Runs recovery options preview', () => {
     expect(options).toMatchObject({ method: 'GET', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
       headers: { Authorization: 'one', 'X-Tenant-Id': config.tenant, accept: 'application/json' } })
     expect(preview.getByText('Source document: original-document · revision 7')).toBeVisible()
-    expect(preview.getByText(`Graph digest: ${smallRecoveryPlan.source.graph_sha256}`)).toBeVisible()
-    expect(preview.getByText(`Plan digest: ${smallRecoveryPlan.digest}`)).toBeVisible()
+    expect(identityRow(preview, 'Graph digest', smallRecoveryPlan.source.graph_sha256)).toBeVisible()
+    expect(identityRow(preview, 'Plan digest', smallRecoveryPlan.digest)).toBeVisible()
     for (const [label, ids] of [['Selected failed nodes', smallRecoveryPlan.selected_failed_block_ids],
       ['Retained completed nodes', smallRecoveryPlan.retained_completed_block_ids]]) {
       const group = within(preview.getByRole('region', { name: label }))
       expect(group.getAllByRole('listitem').map(row => row.querySelector('strong').textContent)).toEqual(ids)
     }
-    for (const block of smallRecoveryPlan.blocks) expect(preview.getByText(`Job: ${block.job_id} · status: ${block.status}`)).toBeVisible()
+    for (const block of smallRecoveryPlan.blocks) expect(identityRow(within(preview.getByText(block.block_id).closest('li')), 'Job', block.job_id, `· status: ${block.status}`)).toBeVisible()
     expect(preview.getByText(/including verdict fail/)).toBeVisible()
     expect(preview.getByText('Preparation available for the selected failed nodes.')).toBeVisible()
-    expect(screen.getAllByRole('button')).toHaveLength(1)
+    expect(screen.getAllByRole('button')).toHaveLength(8)
     expect(preview.queryByText(/synthetic-project|leaf.lab-graph/)).toBeNull()
     reviewRecovery()
     expect(screen.queryByRole('region', { name: 'Recovery options preview' })).toBeNull()
@@ -291,12 +315,12 @@ describe('Runs recovery options preview', () => {
       'Job is still pending or running (job_nonterminal)', 'Failure cause is unverified (unknown_failure)']) {
       expect(preview.getByText(reason)).toBeVisible()
     }
-    expect(preview.getByText('Job: Unavailable · status: Unavailable')).toBeVisible()
+    expect(identityRow(preview, 'Job', null, '· status: Unavailable')).toBeVisible()
     expect(preview.getByText('<img src=x onerror=alert(1)>')).toBeVisible()
-    expect(preview.getByText('Job: <script>alert(3)</script> · status: failed')).toBeVisible()
+    expect(identityRow(within(preview.getByText(plan.blocks[11].block_id).closest('li')), 'Job', '<script>alert(3)</script>', '· status: failed')).toBeVisible()
     expect(preview.getByText('Source document: <svg onload=alert(2)> · revision 7')).toBeVisible()
     expect(view.container.querySelector('img, script, svg')).toBeNull()
-    expect(screen.getAllByRole('button')).toHaveLength(1)
+    expect(screen.getAllByRole('button')).toHaveLength(16)
     expectRecoveryGets(fetchImpl)
   })
   it('does not offer recovery on running, missing, or local runs', () => {
@@ -416,10 +440,10 @@ describe('Runs recovery options preview', () => {
     act(() => { authority.account = 'account-two'; notifyActiveScopeChanged() })
     expect(oldResponse.reader.cancel).toHaveBeenCalled()
     reviewRecovery()
-    await screen.findByText(`Plan digest: ${currentPlan.digest}`)
+    await screen.findByTitle(currentPlan.digest)
     await act(async () => { gate.resolve() })
-    expect(screen.getByText('Job: current-authoritative-job · status: failed')).toBeVisible()
-    expect(screen.queryByText(`Plan digest: ${smallRecoveryPlan.digest}`)).toBeNull()
+    expect(identityRow(screen, 'Job', 'current-authoritative-job', '· status: failed')).toBeVisible()
+    expect(screen.queryByTitle(smallRecoveryPlan.digest)).toBeNull()
     expect(fetchImpl).toHaveBeenCalledTimes(2)
     expectRecoveryGets(fetchImpl)
   })
@@ -456,7 +480,7 @@ describe('Runs recovery options preview', () => {
     await act(async () => { gate.resolve() })
     expect(screen.getByText('current-node')).toBeVisible()
     expect(screen.queryByText('failed-timeout')).toBeNull()
-    expect(screen.getByText(`Plan digest: ${currentPlan.digest}`)).toBeVisible()
+    expect(identityRow(screen, 'Plan digest', currentPlan.digest)).toBeVisible()
     expect(fetchImpl).toHaveBeenCalledTimes(2)
     expectRecoveryGets(fetchImpl)
   })
@@ -521,7 +545,7 @@ describe('Runs view', () => {
     for (const message of messages) expect(section.getByText(message)).toBeVisible()
     expect(section.getByText(/Replaying the pinned inputs adds no new confirmation evidence/)).toBeVisible()
     expect(section.getByText(/same saved policy/)).toBeVisible()
-    expect(section.getByText(`Policy digest: ${evidence.policy_digest}`)).toBeVisible()
+    expect(identityRow(section, 'Policy digest', evidence.policy_digest)).toBeVisible()
   })
   it('leaves conclusive confirmation outcomes without resolution guidance', () => {
     const { store } = evidenceRun(true, { verdict: 'worse' })
@@ -532,12 +556,12 @@ describe('Runs view', () => {
     const { store, evidence } = evidenceRun()
     render(<RunsView store={store} mock />)
     const section = within(screen.getByRole('region', { name: 'Corpus evaluation evidence' }))
-    expect(section.getByText(`Policy digest: ${evidence.policy_digest}`)).toBeVisible()
-    expect(section.getByText(`Parent suite digest: ${evidence.policy.parent_suite_sha256}`)).toBeVisible()
+    expect(identityRow(section, 'Policy digest', evidence.policy_digest)).toBeVisible()
+    expect(identityRow(section, 'Parent suite digest', evidence.policy.parent_suite_sha256)).toBeVisible()
     expect(section.getByText('Policy version: 1')).toBeVisible()
     expect(section.getByText('Verdict: fail')).toBeVisible()
     expect(section.getByText('Confirmation verdict: insufficient')).toBeVisible()
-    const field = label => section.getByRole('heading', { name: label }).nextElementSibling
+    const field = label => evidenceField(section, label)
     expect(JSON.parse(field('Policy and graph lineage').textContent)).toEqual(evidence.policy)
     expect(JSON.parse(field('Selection evidence').textContent)).toEqual({
       candidates: evidence.evaluation.candidates, chosen: evidence.evaluation.chosen })
@@ -557,7 +581,7 @@ describe('Runs view', () => {
     expect(section.getByText('Verdict: no_candidate')).toBeVisible()
     expect(section.getByText('Confirmation verdict: Unavailable (not evaluated)')).toBeVisible()
     for (const label of ['Confirmation evidence', 'Calibration', 'Uncertainty']) {
-      expect(section.getByRole('heading', { name: label }).nextElementSibling).toHaveTextContent('Unavailable (not evaluated)')
+      expect(evidenceField(section, label)).toHaveTextContent('Unavailable (not evaluated)')
     }
     expect(section.queryByText('Verdict: pass')).toBeNull()
   })
@@ -617,7 +641,7 @@ describe('Runs view', () => {
     expect(JSON.stringify(graph)).toBe(previous)
     expect(store.getRun('evaluation')).toBe(previousRun)
     render(<RunsView store={store} mock />)
-    expect(screen.getByText(`Policy digest: ${evidence.policy_digest}`)).toBeVisible()
+    expect(identityRow(screen, 'Policy digest', evidence.policy_digest)).toBeVisible()
     expect(screen.getByText('Confirmation verdict: insufficient')).toBeVisible()
   })
   it('shows execution failure as an explicit output error', () => {
@@ -626,7 +650,7 @@ describe('Runs view', () => {
     store.apply('failed-evaluation', { seq: 0, kind: 'value', block_id: 'corpus',
       payload: { result: { data: null, error: { code: 'lab_corpus_failed' } } } })
     render(<RunsView store={store} mock />)
-    expect(screen.getByText('Output error: {"code":"lab_corpus_failed"}')).toBeVisible()
+    expect(screen.getByText('Output error: lab corpus failed')).toBeVisible()
     expect(screen.queryByRole('region', { name: 'Corpus evaluation evidence' })).toBeNull()
   })
   it('says the worker status is unavailable instead of offline when the store read failed', () => {
@@ -743,8 +767,8 @@ describe('corpus job lineage', () => {
     expect(panel().getByText('first').closest('li').textContent).toContain('Queued')
     expect(panel().getByText('second').closest('li').textContent).toContain('Running')
     expect(panel().getByText('third').closest('li').textContent).toContain('Not submitted')
-    expect(panel().getByText('b'.repeat(64))).toBeTruthy()
-    expect(panel().getAllByText('e'.repeat(64))).toHaveLength(3)
+    expect(panel().getByText('bbbbbbbb…', { selector: 'code' })).toHaveAttribute('title', 'b'.repeat(64))
+    expect(panel().getAllByTitle('e'.repeat(64))).toHaveLength(3)
     act(() => store.apply('r', { seq: 1, kind: 'finished', payload: {} }))
     fireEvent.click(panel().getByRole('button', { name: 'Refresh corpus jobs' }))
     expect(await panel().findByText('job-1')).toBeTruthy()

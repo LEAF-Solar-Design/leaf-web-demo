@@ -75,7 +75,7 @@ export function ShipStage({ ship, onLaunch }) {
     ['delivery', 'Delivery', receipt ? 'ready' : execution?.status === 'failed' ? 'unavailable' : launched ? 'busy' : 'missing'],
   ]
   return (
-    <div className="ios-ship-stage" data-state={phase}>
+    <div className="ios-ship-stage" data-state={phase} style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
       <p role="status">{SHIP_PHASE_REASONS[phase] || SHIP_PHASE_REASONS.unavailable}</p>
       <ol className="ground-lane" aria-label="Ship stage ladder" data-testid="ios-stage-ladder">
         {rungs.map(([id, label, state]) => (
@@ -84,7 +84,7 @@ export function ShipStage({ ship, onLaunch }) {
       </ol>
       {setupSentence(readiness) && <p>{setupSentence(readiness)}</p>}
       {Array.isArray(ship.sources) && (
-        <section className="ios-ship-sources" data-testid="ios-ship-sources" aria-label="Imported source revisions">
+        <section className="ios-ship-sources" data-testid="ios-ship-sources" aria-label="Imported source revisions" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
           <h3>iOS project source</h3>
           {ship.selectedSourceRevision && <p data-testid="ios-selected-source">Selected native source: {ship.selectedSourceRevision}
             {ship.selectedSourceAvailable === false && '. No longer available. Select an imported source again.'}</p>}
@@ -98,13 +98,13 @@ export function ShipStage({ ship, onLaunch }) {
                 return (
                   <li key={source.source_revision} data-testid="ios-ship-source" data-revision={source.source_revision} data-state={state} data-selected={selected}>
                     {source.bundle_identifier} · {source.marketing_version} ({source.build_number}) · {source.source_revision.slice(0, 12)}
-                    {typeof ship.selectSource === 'function' && <button type="button" aria-pressed={selected}
+                    {typeof ship.selectSource === 'function' && <button type="button" className="chip-neutral" aria-pressed={selected}
                       disabled={ship.selectionLocked === true || ship.approving === true || ship.busy === true}
                       onClick={() => ship.selectSource(source.source_revision)}>{selected ? 'Native source selected' : 'Select native source'}</button>}
                     {state === 'approved' ? <span>approved for the selected version</span>
                       : state === 'consumed' ? <span>approval consumed</span>
                         : ship.canApprove === true && typeof ship.approve === 'function' && ship.revision && canApproveSource ? (
-                          <button type="button" data-testid="ios-ship-approve" disabled={ship.approving === true || ship.selectionLocked === true}
+                          <button type="button" className="chip-neutral" data-testid="ios-ship-approve" disabled={ship.approving === true || ship.selectionLocked === true}
                             title={ship.approving ? SHIP_APPROVE_REASONS.busy : 'Approve for the selected version'}
                             onClick={() => ship.approve(source.source_revision)}>Approve for the selected version</button>
                         ) : <p>{!ship.revision || !canApproveSource ? SHIP_APPROVE_REASONS.noRevision : SHIP_APPROVE_REASONS.owner}</p>}
@@ -119,14 +119,14 @@ export function ShipStage({ ship, onLaunch }) {
               const shortRevision = entry.source_revision.slice(0, 12)
               return <li key={entry.source_revision} data-testid="ios-ship-import" data-revision={entry.source_revision} data-state={entry.state}>
                 {shortRevision} <span>{state.label}</span>
-                {state.canRetry && typeof ship.retryImport === 'function' && <button type="button"
+                {state.canRetry && typeof ship.retryImport === 'function' && <button type="button" className="chip-neutral"
                   aria-label={`Retry import ${shortRevision}`} disabled={ship.retryingImports?.includes(entry.source_revision) === true}
                   onClick={() => ship.retryImport(entry.source_revision)}>Retry</button>}
               </li>
             })}
           </ul>}
           {ship.sourcesError && <p role="alert" data-testid="ios-ship-sources-error">{humanizeError(ship.sourcesError)}</p>}
-          {ship.refreshSources && <button type="button" disabled={ship.approving === true} onClick={ship.refreshSources}>Refresh imported sources</button>}
+          {ship.refreshSources && <button type="button" className="chip-neutral" disabled={ship.approving === true} onClick={ship.refreshSources}>Refresh imported sources</button>}
         </section>
       )}
       {execution && (
@@ -137,16 +137,16 @@ export function ShipStage({ ship, onLaunch }) {
       )}
       {receipt && <ShipReceipts receipts={[receipt]} />}
       {error && <p role="alert">{humanizeError(error)}</p>}
-      {ship.followStopped && ship.refresh && <button type="button" onClick={ship.refresh}>Resume status updates</button>}
+      {ship.followStopped && ship.refresh && <button type="button" className="chip-neutral" onClick={ship.refresh}>Resume status updates</button>}
       {['succeeded', 'failed'].includes(phase) && ship.nextBuild && (
-        <button type="button" disabled={ship.loading} onClick={ship.nextBuild}>Check for next build</button>
+        <button type="button" className="chip-neutral" disabled={ship.loading} onClick={ship.nextBuild}>Check for next build</button>
       )}
       {['setup-required', 'unavailable'].includes(phase) && ship.refresh && (
-        <button type="button" disabled={ship.loading} onClick={ship.refresh}>Check build readiness</button>
+        <button type="button" className="chip-neutral" disabled={ship.loading} onClick={ship.refresh}>Check build readiness</button>
       )}
       {onLaunch && (
         <>
-          <button type="button" disabled={phase !== 'ready'} title={SHIP_PHASE_REASONS[phase]} onClick={onLaunch}>Launch TestFlight build</button>
+          <button type="button" className="chip-neutral" disabled={phase !== 'ready'} title={SHIP_PHASE_REASONS[phase]} onClick={onLaunch}>Launch TestFlight build</button>
         </>
       )}
     </div>

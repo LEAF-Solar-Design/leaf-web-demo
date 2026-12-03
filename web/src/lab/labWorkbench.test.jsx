@@ -92,7 +92,7 @@ describe('Lab view registration', () => {
     expect(first.map(({ id }) => id)).toEqual(['graph', 'widgets', 'history', 'runs', 'deploys', 'test-trade'])
     expect(new Set(first.map(({ component }) => component)).size).toBe(6)
     expect(first.find(({ id }) => id === 'widgets').component).toBe(WidgetsView)
-    expect(first.map(({ label }) => label)).toEqual(['strategy', 'widgets', 'test', 'keeper', 'lane']
+    expect(first.map(({ label }) => label)).toEqual(['strategy', 'widgets', 'history', 'runs', 'lane']
       .map((id) => id === 'widgets' ? 'Widgets' : glossary.terms.find((term) => term.id === id).plain).concat('Test trade'))
     expect(Object.isFrozen(first)).toBe(true)
     expect(first.every(Object.isFrozen)).toBe(true)

@@ -12,7 +12,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 import pytest
 
-from leaf_platform import db, store
+from leaf_platform import canonical_jobs, db, store
 
 
 pytestmark = pytest.mark.skipif(
@@ -67,6 +67,49 @@ def jobs(make_org):
         # Decoder rows and temporary roles never survive the test, including failed tests.
         with conn.transaction(force_rollback=True):
             yield Jobs(conn, org, project)
+
+
+def test_reserved_video_decode_job_is_claimable(jobs):
+    jobs.execute('DELETE FROM jobs WHERE job_id=%s', (jobs.job_id,))
+    row = canonical_jobs.reserve_video_decode_job(
+        jobs.org.org_id, jobs.project.project_id, 'decoder-tenant',
+        execution_context=jobs.context, conn=jobs.conn)
+    assert row['tool_name'] == 'video-decode' and row['kind'] == 'run'
+    assert row['status'] == 'queued' and row['attempt'] == 0 and row['max_attempts'] == 1
+    assert row['deleted_at'] is None and row['request_tenant_id'] == 'decoder-tenant'
+    claimed = jobs.claim()
+    assert str(claimed['job_id']) == row['job_id'] and claimed['attempt'] == 1
+    assert claimed['execution_context'] == jobs.context
+
+
+def test_client_abandon_cancels_queued_job(jobs):
+    assert canonical_jobs.abandon_video_decode_job(jobs.job_id, 'decoder-tenant', conn=jobs.conn)
+    row = jobs.execute('SELECT status,finished_at,updated_at,attempt FROM jobs WHERE job_id=%s',
+                       (jobs.job_id,)).fetchone()
+    assert row['status'] == 'cancelled' and row['attempt'] == 0
+    assert row['finished_at'] is not None and row['updated_at'] is not None
+    assert jobs.claim() is None
+    assert not canonical_jobs.abandon_video_decode_job(jobs.job_id, 'decoder-tenant', conn=jobs.conn)
+
+
+@pytest.mark.parametrize('condition', ['claimed', 'tenant', 'tool', 'kind', 'job_id', 'terminal'])
+def test_client_abandon_only_touches_own_queued_decoder_job(jobs, condition):
+    tenant, job_id = 'decoder-tenant', jobs.job_id
+    if condition == 'claimed':
+        jobs.claim()
+    elif condition == 'tenant':
+        tenant = 'foreign-tenant'
+    elif condition == 'tool':
+        jobs.execute("UPDATE jobs SET tool_name='other' WHERE job_id=%s", (job_id,))
+    elif condition == 'kind':
+        jobs.execute("UPDATE jobs SET kind='solve' WHERE job_id=%s", (job_id,))
+    elif condition == 'terminal':
+        jobs.execute("UPDATE jobs SET status='failed' WHERE job_id=%s", (job_id,))
+    else:
+        job_id = uuid.uuid4()
+    before = jobs.execute('SELECT * FROM jobs WHERE job_id=%s', (jobs.job_id,)).fetchone()
+    assert not canonical_jobs.abandon_video_decode_job(job_id, tenant, conn=jobs.conn)
+    assert jobs.execute('SELECT * FROM jobs WHERE job_id=%s', (jobs.job_id,)).fetchone() == before
 
 
 def test_positive_claim_heartbeat_complete_and_replay(jobs):

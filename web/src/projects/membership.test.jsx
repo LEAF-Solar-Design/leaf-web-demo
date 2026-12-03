@@ -127,8 +127,10 @@ describe('acceptance #1: owner invites/demotes/revokes; revoked member drops the
     })
     const picker = screen.getByLabelText('Role for Editor Two')
     expect(picker.disabled).toBe(false)
-    expect(Array.from(picker.options, option => option.value)).toEqual(['reviewer', 'read-only'])
-    expect(picker.selectedIndex).toBe(-1)
+    expect(Array.from(picker.options, option => option.value)).toEqual(['', 'reviewer', 'read-only'])
+    expect(picker.selectedIndex).toBe(0)
+    expect(picker.options[0].textContent).toBe('Change role…')
+    expect(picker.options[0].disabled).toBe(true)
     fireEvent.change(picker, { target: { value: role } })
     await waitFor(() => expect(onChangeRole).toHaveBeenCalledWith('u-editor', role))
     expect(onChangeRole).toHaveBeenCalledTimes(1)
@@ -141,7 +143,8 @@ describe('acceptance #1: owner invites/demotes/revokes; revoked member drops the
     })
     const pickers = [screen.getByLabelText('Invite role'), ...MEMBERS.map(member => screen.getByLabelText(`Role for ${member.name}`))]
     for (const picker of pickers) {
-      expect(Array.from(picker.options, option => option.value)).toEqual(['reviewer', 'read-only'])
+      expect(Array.from(picker.options, option => option.value)).toEqual(picker === pickers[0]
+        ? ['reviewer', 'read-only'] : ['', 'reviewer', 'read-only'])
     }
     for (const role of ['owner', 'editor']) {
       fireEvent.change(screen.getByLabelText('Role for Reviewer Three'), { target: { value: role } })
