@@ -955,6 +955,15 @@ class SelectionContracts(unittest.TestCase):
         self.assertEqual(decision["merge_base_sha"], self.trusted)
         self.assertNotIn("target_mismatch", decision["reasons"])
 
+    def test_forge_device_target_uses_origin(self):
+        self.change()
+        event = self.forge_device_evidence()
+        self.assert_full(self.choose(event), "target_mismatch")
+        self.git("update-ref", "refs/remotes/origin/main", self.trusted)
+        decision = self.choose(event)
+        self.assertEqual(decision["merge_base_sha"], self.trusted)
+        self.assertNotIn("target_mismatch", decision["reasons"])
+
     def test_non_pr_event(self):
         self.change()
         for event_name in ("PUSH", "MANUAL", "MERGE_GROUP", "FORGE", "unknown"):

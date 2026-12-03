@@ -3819,6 +3819,15 @@ def build_suites() -> List[Suite]:
               allowed_skip_reasons=(r"pytest-xdist is not installed in leaf-web-demo CI",)),
         Suite("scripts-ci-suite-reads", "scripts ci suite reads", "pytest",
               SCRIPTS_DIR, _py_pytest("ci/tests/test_suite_reads.py"), 438),
+        # The selector's own tests, so a selector or map change runs them in device CI.
+        # cwd is the repo root; -P keeps the repo's platform/ package off sys.path.
+        Suite("scripts-ci-selection", "scripts ci selection", "pytest",
+              REPO, [sys.executable, "-P", "-m", "pytest", "-o", "pythonpath=scripts/ci",
+                     "scripts/ci/tests/test_selection.py", "-q",
+                     "--color=no", "-r", "s", "-p", "no:cacheprovider"], None),
+        Suite("scripts-ci-run-all-gates-selection", "scripts ci run-all-gates selection", "pytest",
+              REPO, [sys.executable, "-P", "-m", "pytest", "tests/test_run_all_gates_selection.py", "-q",
+                     "--color=no", "-r", "s", "-p", "no:cacheprovider"], None),
         # cwd is the repo root; -P keeps it off sys.path so the repo's platform/
         # package cannot shadow the stdlib (the same reason as the executor suite).
         Suite("ci-process-capture-runner", "process capture runner", "pytest",

@@ -313,6 +313,76 @@ it('App keeps the Project owner independent of the edge toggle on every Studio p
   expect(hasPanel(false)).toBe(false)
 })
 
+function AdoptionHost({ scope = 'account/project', profile = 'browser', adoption = null }) {
+  const [panel, setPanel] = useState('none')
+  return <WorkspaceEnvironment scopeKey={scope} profile={profile} profiles={profiles} panel={panel} onPanel={setPanel}
+    projectRequest={adoption}>
+    <label>Project draft<input defaultValue="Initial" /></label>
+  </WorkspaceEnvironment>
+}
+const projectSidebarOpen = container => {
+  const sidebar = container.querySelector('#environment-project-panel')
+  const expanded = screen.getByRole('button', { name: 'Project' }).getAttribute('aria-expanded') === 'true'
+  expect(sidebar.hidden).toBe(!expanded)
+  return expanded
+}
+
+it('opens the Project sidebar once per adoption key, even when the scope changes in the same update', () => {
+  const { container, rerender } = render(<AdoptionHost adoption="mounted-version" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+  rerender(<AdoptionHost adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close Project' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Close Project' }))
+  expect(projectSidebarOpen(container)).toBe(false)
+  rerender(<AdoptionHost scope="account/new-project" adoption="version-2" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  expect(screen.getByLabelText('Project draft').value).toBe('Initial')
+})
+
+it('does not open the Project sidebar on a scope or profile change without a new adoption key', () => {
+  const { container, rerender } = render(<AdoptionHost adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+  rerender(<AdoptionHost scope="account/other" adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+  rerender(<AdoptionHost scope="account/other" profile="cad" adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+  rerender(<AdoptionHost scope="account/project" profile="cad" adoption={null} />)
+  expect(projectSidebarOpen(container)).toBe(false)
+})
+
+it('does not reopen the Project sidebar when the same adoption key re-renders, and Close and Escape still close it', () => {
+  const { container, rerender } = render(<AdoptionHost />)
+  rerender(<AdoptionHost adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Close Project' }))
+  expect(projectSidebarOpen(container)).toBe(false)
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Project' }))
+  rerender(<AdoptionHost adoption="version-1" />)
+  rerender(<AdoptionHost profile="cad" adoption="version-1" />)
+  rerender(<AdoptionHost adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+  rerender(<AdoptionHost adoption="version-2" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  fireEvent.keyDown(window, { key: 'Escape' })
+  expect(projectSidebarOpen(container)).toBe(false)
+  rerender(<AdoptionHost adoption="version-2" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+})
+
+it.each([
+  { scope: 'account/other-project' },
+  { profile: 'cad' },
+])('closes a key-driven Project sidebar on the next project or profile change: %j', changed => {
+  const { container, rerender } = render(<AdoptionHost />)
+  rerender(<AdoptionHost adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(true)
+  rerender(<AdoptionHost {...changed} adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+  rerender(<AdoptionHost {...changed} adoption="version-1" />)
+  expect(projectSidebarOpen(container)).toBe(false)
+})
+
 it('keeps the layout owner mounted through Apply and readback even when Close or Escape is requested', async () => {
   const receipt = { sha256: 'a'.repeat(64), authored_at: '2026-11-01T12:00:00Z' }
   let surfaces = {}

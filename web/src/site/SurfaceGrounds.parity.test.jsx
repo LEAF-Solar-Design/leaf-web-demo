@@ -125,6 +125,13 @@ it('passes sampleEntry through to the browser ground by identity', () => {
   expect(browserProps.mock.lastCall[0].sampleEntry).toBe(sampleEntry)
 })
 
+it('passes the adoption projectRequest key through to the browser ground', () => {
+  const { rerender } = render(<SurfaceGrounds surface="browser" studioShell />)
+  expect(browserProps.mock.lastCall[0].projectRequest).toBeUndefined()
+  rerender(<SurfaceGrounds surface="browser" studioShell projectRequest="version-7" />)
+  expect(browserProps.mock.lastCall[0].projectRequest).toBe('version-7')
+})
+
 it('forwards explicit layout eligibility to the Studio ground and defaults to denied', () => {
   const { rerender } = render(<SurfaceGrounds surface="cad" studioShell />)
   expect(browserProps.mock.lastCall[0].canApplyLayout).toBe(false)

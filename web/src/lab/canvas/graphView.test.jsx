@@ -13,7 +13,7 @@ import { addBlock, emptyGraph } from './graphDoc.js'
 import { registry } from './registry.js'
 import { setLayoutEngineLoader } from './dependencyLayout.js'
 import { createLabArtifactsClient, labArtifactsClient } from '../history/labArtifactsClient.js'
-import { labValueStore } from '../runs/valueStore.js'
+import { createValueStore, labValueStore } from '../runs/valueStore.js'
 import { canonicalJSON } from '../contract.js'
 import { colorLiteralsIn, replacedWordsIn } from '../standardsChecks.js'
 import { sentence } from '../honesty.js'
@@ -148,6 +148,12 @@ describe('project corpus evaluation flow', () => {
     [1, project, 422],
     [0, '', 200],
   ])('waits for saved scope hydration before Runs discovery (%i corpus blocks, project %s, status %i)', async (count, savedProject, status) => {
+    // A confirmed submission creates a real stream and retains its run. Give
+    // this mounted view its own store so later capacity tests start clean.
+    const store = createValueStore()
+    for (const key of Object.keys(store)) {
+      if (typeof store[key] === 'function') vi.spyOn(labValueStore, key).mockImplementation(store[key])
+    }
     const response = options()
     let graph = emptyGraph()
     for (let i = 0; i < count; i += 1) graph = addBlock(graph, response.manifest)
@@ -167,12 +173,14 @@ describe('project corpus evaluation flow', () => {
       if (url.endsWith('/revisions/4')) { revisionRequested = true; return graphReply }
       return json({})
     }) })
-    client.setDocId('scope-hydration')
+    const docId = `scope-hydration-${count}-${savedProject}-${status}`
+    client.setDocId(docId)
     const discoveries = []
-    const fetchImpl = vi.fn(async url => {
+    const fetchImpl = vi.fn(async (url, init = {}) => {
       const parsed = new URL(url, window.location.origin)
       if (parsed.pathname.endsWith('/corpus-options')) return manifestReply
       if (parsed.pathname.endsWith('/runs')) {
+        if (init.method === 'POST') return json({ run_id: `${docId}-run`, state: 'finished' }, 202)
         discoveries.push(Object.fromEntries(parsed.searchParams))
         return json(status === 200 ? { runs: [] } : { detail: 'lab_run_project_mismatch' }, status)
       }
@@ -196,11 +204,29 @@ describe('project corpus evaluation flow', () => {
         await act(async () => { releaseManifest(json(response)) })
       }
       await waitFor(() => expect(discoveries.length).toBeGreaterThan(0))
-      expect(discoveries.every(query => query.doc_id === 'scope-hydration' && query.project_id === savedProject)).toBe(true)
+      expect(discoveries.every(query => query.doc_id === docId && query.project_id === savedProject)).toBe(true)
       if (status === 422) expect(await screen.findByText('Previous runs could not be checked. Recover before starting another run.')).toBeVisible()
       else expect(await screen.findByRole('button', { name: 'Run saved revision r4' })).toBeEnabled()
       expect(fetchImpl.mock.calls.every(([, init = {}]) => (init.method || 'GET') === 'GET')).toBe(true)
       expect(client.state.restoredGraph).toEqual(graph)
+      if (count && status === 200) {
+        const run = screen.getByRole('button', { name: 'Run saved revision r4' })
+        const posts = () => fetchImpl.mock.calls.filter(([, init]) => init?.method === 'POST')
+        fireEvent.click(run)
+        let panel = await screen.findByRole('region', { name: 'Confirm corpus evaluation' })
+        expect(within(panel).getAllByRole('listitem')).toHaveLength(count)
+        for (const row of within(panel).getAllByRole('listitem')) {
+          expect(row).toHaveTextContent(corpusId)
+          expect(row).toHaveTextContent(suiteId)
+        }
+        fireEvent.click(within(panel).getByRole('button', { name: 'Cancel' }))
+        expect(posts()).toHaveLength(0)
+        fireEvent.click(run)
+        panel = await screen.findByRole('region', { name: 'Confirm corpus evaluation' })
+        fireEvent.click(within(panel).getByRole('button', { name: 'Confirm evaluation' }))
+        await waitFor(() => expect(posts()).toHaveLength(1))
+        expect(JSON.parse(posts()[0][1].body)).toMatchObject({ graph_revision: 4, project_id: savedProject })
+      }
     } finally {
       view?.unmount()
       if (previousToken === null) localStorage.removeItem('leaf.jwt')
