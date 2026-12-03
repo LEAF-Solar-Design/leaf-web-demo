@@ -41,6 +41,7 @@ export const WORKSPACE_PROJECT_COPY = Object.freeze({
   drawingOnlyRail: 'no workspace project',
   emptyHeadline: 'No project open',
   emptyExplainer: 'Add a drawing to start working in CAD. A project keeps your files, conversation, and annotations together.',
+  emptyNeutralExplainer: 'Open a project to start working. A project keeps your files, conversation, and annotations together.',
   emptyRail: 'no project open',
   actionLabel: 'Create project from this drawing',
   // Use the caller's own message when it supplies a reason.
@@ -91,6 +92,7 @@ function presentId(value) {
  * @param {string?} input.projectsUnavailable why the project list could not load
  * @param {boolean} input.mock                offline demo build (no platform at all)
  * @param {boolean} input.drawingAttachable   false when the mounted drawing is the built-in sample
+ * @param {string}  input.profile             active product profile; legacy callers default to CAD
  * @returns {Readonly<object>} frozen state; `kind` is always one of
  *          'project' | 'opening' | 'open-failed' | 'drawing-only' | 'empty'
  */
@@ -102,6 +104,7 @@ export function deriveWorkspaceProjectState({
   projectsUnavailable = null,
   mock = false,
   drawingAttachable = true,
+  profile = 'cad',
   workspace,
   workspaceLoading = false,
   workspaceError = null,
@@ -181,7 +184,9 @@ export function deriveWorkspaceProjectState({
     drawingName: null,
     railLabel: WORKSPACE_PROJECT_COPY.emptyRail,
     headline: WORKSPACE_PROJECT_COPY.emptyHeadline,
-    explainer: WORKSPACE_PROJECT_COPY.emptyExplainer,
+    explainer: profile === 'cad' || profile === 'solar'
+      ? WORKSPACE_PROJECT_COPY.emptyExplainer
+      : WORKSPACE_PROJECT_COPY.emptyNeutralExplainer,
     action: null,
   })
 }

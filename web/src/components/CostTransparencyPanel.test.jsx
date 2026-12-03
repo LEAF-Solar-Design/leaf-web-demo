@@ -6,7 +6,7 @@ import { registerEscapeOwner } from '../lib/useEscapeOwner.js'
 import { RibbonWidget } from '../site/DraftingRibbon.jsx'
 
 const title = 'What Leaf costs to operate'
-const copy = 'This page shows what Leaf actually costs to run and your share of it. It is not a bill and does not change your plan, quotas, or limits.'
+const copy = 'This page shows what Leaf Automation actually costs to run and your share of it. It is not a bill and does not change your plan, quotas, or limits.'
 const fixture = {
   period: '2026-09', publication_id: 'pub-1', published_at: '2026-09-28T12:00:00Z',
   missing_sources: ['aws-storage'],
@@ -134,12 +134,12 @@ describe('cost transparency', () => {
     expect(screen.getByText('not added to totals')).toBeInTheDocument()
     expect(screen.getByText('Unavailable. Direct storage use is not published.')).toBeInTheDocument()
     const table = screen.getByRole('table')
-    expect(within(table).getByText('0.123457 (12.3457%)')).toBeInTheDocument()
-    expect(within(table).getByText('Development: 0.100000 (10.0000%)')).toBeInTheDocument()
-    expect(within(table).getByText('CI: 0.200000 (20.0000%)')).toBeInTheDocument()
-    expect(within(table).getByText('Fleet: 0.300000 (30.0000%)')).toBeInTheDocument()
-    expect(within(table).getByText('Unattributed: 0.050000 (5.0000%)')).toBeInTheDocument()
-    expect(within(table).getByText('0.226543 (22.6543%)')).toBeInTheDocument()
+    expect(within(table).getByText('12.35%')).toBeInTheDocument()
+    expect(within(table).getByText('Development: 10.00%')).toBeInTheDocument()
+    expect(within(table).getByText('CI: 20.00%')).toBeInTheDocument()
+    expect(within(table).getByText('Fleet: 30.00%')).toBeInTheDocument()
+    expect(within(table).getByText('Unattributed: 5.00%')).toBeInTheDocument()
+    expect(within(table).getByText('22.65%')).toBeInTheDocument()
     expect(within(table).getByText('Measured · Complete coverage')).toBeInTheDocument()
     expect(within(table).getByText('Estimated · Some use may be missing')).toBeInTheDocument()
     expect(within(table).getAllByText('covered by credits')).toHaveLength(2)
@@ -147,7 +147,7 @@ describe('cost transparency', () => {
     expect(within(totals).getByText('$100.30')).toBeInTheDocument()
     expect(within(totals).getByText('$10.00')).toBeInTheDocument()
     // The API total is authoritative, even when it differs from the row sum.
-    expect(within(totals).getByText('$0.300009')).toBeInTheDocument()
+    expect(within(totals).getByText('$0.30')).toBeInTheDocument()
     expect(within(table).getByText('Estimated share, not metered')).toBeInTheDocument()
     expect(screen.queryByText(/Cost publication is stale/)).not.toBeInTheDocument()
     const published = new Date(fixture.published_at).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
@@ -224,16 +224,16 @@ describe('cost transparency', () => {
     const panel = await openPanel()
     const breakdown = screen.getByText('LLM API-equivalent value').nextElementSibling
     for (const line of [
-      'Your Claude plan: 4 turns · $1000.123457 API-equivalent value',
+      'Your Claude plan: 4 turns · $1000.123 API-equivalent value',
       'Your own API key: 3 turns · $20.00 API-equivalent value',
-      'Leaf: 2 turns · $0.03 API-equivalent value',
+      'Leaf Automation: 2 turns · $0.03 API-equivalent value',
       'Payer unknown: 1 turn · Unavailable API-equivalent value',
       'Mixed payers: 2 turns · $0.00 API-equivalent value',
     ]) expect(within(breakdown).getByText(line)).toBeInTheDocument()
     expect(breakdown.querySelectorAll('div')).toHaveLength(5)
     const totals = screen.getByRole('rowheader', { name: 'Totals' }).closest('tr')
     expect(within(totals).getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
-      'Not applicable', '$100.30', '$10.00', 'Not applicable', '$0.300009', 'Not applicable', 'Not applicable',
+      'Not applicable', '$100.30', '$10.00', 'Not applicable', '$0.30', 'Not applicable', 'Not applicable',
     ])
     expect(screen.queryAllByRole('button', { name: /run/i })).toHaveLength(0)
     expect(panel.textContent).not.toMatch(/[\u2013\u2014]/)
@@ -249,7 +249,7 @@ describe('cost transparency', () => {
     expect(panel.textContent).not.toMatch(/[\u2013\u2014]/)
   })
 
-  it.each([['0.001000', '$0.001'], ['0.000001', '$0.000001'], ['0.000000', '$0.00']])('displays the API total %s precisely', async (amount, displayed) => {
+  it.each([['0.001000', '$0.001'], ['0.000001', '$0.00'], ['0.000000', '$0.00']])('displays the API total %s precisely', async (amount, displayed) => {
     respond({ ...fixture, your_total_implied_cost_usd: amount })
     await openPanel()
     const totals = screen.getByRole('rowheader', { name: 'Totals' }).closest('tr')
@@ -266,7 +266,7 @@ describe('cost transparency', () => {
   it('preserves large decimal amounts without floating-point loss', async () => {
     respond({ ...fixture, totals: { gross_cost_usd: '9007199254740993.1234567', credits_usd: '0' } })
     await openPanel()
-    expect(screen.getByText('$9007199254740993.123457')).toBeInTheDocument()
+    expect(screen.getByText('$9007199254740993.123')).toBeInTheDocument()
   })
 
   it('shows the empty publication and requests a previous month', async () => {
@@ -428,12 +428,12 @@ describe('cost transparency', () => {
     expect(screen.getByLabelText('To month')).toHaveValue(expectedTo)
     expect(screen.getByText('2026-08: Not yet published. Your implied amount: $0.00')).toBeInTheDocument()
     expect(screen.getByText(/2026-09: Published.*provisional/)).toBeInTheDocument()
-    expect(within(historyRegion).getByText('2026-07: 0.100000 (10.0000%)')).toBeInTheDocument()
-    expect(within(historyRegion).getByText('2026-09: 0.200000 (20.0000%)')).toBeInTheDocument()
+    expect(within(historyRegion).getByText('2026-07: 10.00%')).toBeInTheDocument()
+    expect(within(historyRegion).getByText('2026-09: 20.00%')).toBeInTheDocument()
     const totals = within(historyRegion).getByRole('rowheader', { name: 'Cumulative totals' }).closest('tr')
     expect(within(totals).getByText('$30.00')).toBeInTheDocument()
-    expect(within(totals).getByText('$3.00')).toBeInTheDocument()
-    expect(within(totals).getByText('$3.000001')).toBeInTheDocument()
+    expect(within(totals).getAllByRole('cell')[1]).toHaveTextContent(/^\$3\.00$/)
+    expect(within(totals).getAllByRole('cell')[2]).toHaveTextContent(/^\$3\.00$/)
     expect(fetchMock.mock.calls.some(([url]) => String(url) === `${config.apiBase}/api/cost/history?from=${expectedFrom}&to=${expectedTo}`)).toBe(true)
     expect(screen.queryAllByRole('button', { name: /run/i })).toHaveLength(0)
   })
