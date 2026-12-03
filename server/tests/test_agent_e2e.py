@@ -219,7 +219,7 @@ def test_agent_and_sessions_routers_mounted_on_production_app(fake_harness):
     assert r.status_code == 200, r.text
     assert r.json()["active"] is False
 
-    r = c.post("/api/sessions", json={"drawing_id": "mount-probe"}, headers=_h("t-alpha"))
+    r = c.post("/api/sessions", json={"drawing_id": "rooftop_demo"}, headers=_h("t-alpha"))
     assert r.status_code == 200, r.text
     assert r.json()["session_id"]
 
