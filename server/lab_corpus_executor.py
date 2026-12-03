@@ -235,11 +235,10 @@ def record_context(execution, record):
     return context
 
 
-def read_sources(context):
-    """Resolve actual metadata and membership before reading private originals."""
+def admit_sources(context):
+    """Check membership and material custody without fetching original bytes."""
     context = validate_context(context)
     import platform_link
-    import project_reference_materials as originals
     platform_link._ensure_platform_package()
     from leaf_platform import project_reference_materials as metadata
     result = {}
@@ -252,7 +251,20 @@ def read_sources(context):
                 or material['project_id'] != context['project_id']
                 or material['media_type'] != media_type):
             raise ValueError('Corpus material custody mismatch.')
+        result[key] = material
+    return result
+
+
+def read_sources(context):
+    """Verify private original bytes in the worker after cheap custody admission."""
+    import project_reference_materials as originals
+    materials = admit_sources(context)
+    result = {}
+    for key, material in materials.items():
         raw = originals.read_content(context['org_id'], context['project_id'], material)
+        if len(raw) != context[key]['byte_size'] or _hash(raw) != context[key]['sha256']:
+            raise ValueError('Corpus material payload mismatch.')
+        media_type = material['media_type']
         originals.validate(material['name'], media_type, raw, allow_corpus_members=True)
         result[key] = raw
     return result
