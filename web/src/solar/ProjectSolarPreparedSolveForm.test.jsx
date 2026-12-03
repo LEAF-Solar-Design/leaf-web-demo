@@ -37,6 +37,59 @@ function fixture() {
   return h
 }
 
+it('keeps a saved historical revision mounted until recovery is explicitly requested', async () => {
+  const h = fixture()
+  h.client.readContext.mockResolvedValue({ ok: true, data: { solve_preparation: { available: false, reason: 'STALE_VERSION' } } })
+  h.props.onOpenCurrentDrawingVersion = vi.fn(async () => ({ ok: false, reason: 'The workspace could not be refreshed.' }))
+  h.mount()
+  const open = await screen.findByRole('button', { name: 'Open current drawing version' })
+  expect(screen.getByText(/selected revision is saved and older/)).toBeTruthy()
+  expect(h.props.onOpenCurrentDrawingVersion).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: 'Run solve' })).toBeDisabled()
+  fireEvent.click(open)
+  await screen.findByText('The workspace could not be refreshed.')
+  expect(h.props.onOpenCurrentDrawingVersion).toHaveBeenCalledWith(B, h.props.isCurrent)
+  expect(h.client.prepareRun).not.toHaveBeenCalled()
+  expect(h.props.onProjectSubmit).not.toHaveBeenCalled()
+})
+
+it('reads preparation for the resolved version after recovery without running Solve', async () => {
+  const h = fixture()
+  const freshRead = h.client.readContext.getMockImplementation()
+  h.client.readContext.mockResolvedValue({ ok: true, data: { solve_preparation: { available: false, reason: 'STALE_VERSION' } } })
+  h.props.onOpenCurrentDrawingVersion = vi.fn(async () => ({ ok: true }))
+  const view = h.mount()
+  fireEvent.click(await screen.findByRole('button', { name: 'Open current drawing version' }))
+  await waitFor(() => expect(h.props.onOpenCurrentDrawingVersion).toHaveBeenCalledOnce())
+  const head = { ...B, input_version_id: JOB }
+  const client = { ...h.client, readContext: vi.fn(async (options) => {
+    const result = await freshRead(options)
+    result.data.context = { ...head, head_version_id: JOB, is_head: true, intake_sha256: 'a'.repeat(64) }
+    return result
+  }) }
+  view.rerender(<ProjectSolarPreparedSolveForm key={JOB} {...h.props} solarBinding={head} projectClient={client} />)
+  await screen.findByRole('option', { name: 'West roof (3 panels)' })
+  expect(client.readContext).toHaveBeenCalledWith(expect.objectContaining({ prepareSolve: true }))
+  expect(screen.queryByRole('button', { name: 'Open current drawing version' })).toBeNull()
+  expect(screen.getByLabelText('Panel group')).toHaveValue('')
+  expect(h.props.onProjectSubmit).not.toHaveBeenCalled()
+  expect(h.client.prepareRun).not.toHaveBeenCalled()
+})
+
+it('does not show late recovery feedback in a replacement selection', async () => {
+  const h = fixture()
+  let finish
+  h.client.readContext.mockResolvedValue({ ok: true, data: { solve_preparation: { available: false, reason: 'STALE_VERSION' } } })
+  h.props.onOpenCurrentDrawingVersion = vi.fn(() => new Promise(resolve => { finish = resolve }))
+  const view = h.mount()
+  fireEvent.click(await screen.findByRole('button', { name: 'Open current drawing version' }))
+  h.current = false
+  view.unmount()
+  await act(async () => finish({ ok: false, reason: 'Old selection failure' }))
+  expect(screen.queryByText('Old selection failure')).toBeNull()
+  expect(h.props.onProjectSubmit).not.toHaveBeenCalled()
+})
+
 it.each([
   { refs: ['west'], expected: 'west', reason: 'Choose a saved panel group.' },
   { refs: ['east', 'west'], expected: '', reason: 'Choose a solver connection.' },

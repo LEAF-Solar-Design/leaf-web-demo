@@ -609,6 +609,40 @@ export async function seatSolarProjectPublication(controller, receipt, captured,
   return seatProjectDrawingPublication(controller, receipt, isCurrent)
 }
 
+export async function openCurrentSolarDrawingVersion(controller, client, captured, isCurrent) {
+  const refused = (reason) => ({ ok: false, reason })
+  let invalidated = false
+  const matches = () => {
+    const state = controller.getSnapshot()
+    const selected = state.workspace?.drawing_versions?.find(row => row.version_id === state.canonicalVersionId)
+    return !invalidated && isCurrent() && state.orgId === captured.organization_id &&
+      state.openProjectId === captured.project_id && state.canonicalVersionId === captured.input_version_id &&
+      selected?.drawing_id === captured.drawing_id
+  }
+  if (!matches()) return refused('The drawing selection changed. Open Solve again for the selected revision.')
+  const unsubscribe = controller.subscribe(() => { if (!matches()) invalidated = true })
+  try {
+    const workspace = await controller.rehydrate()
+    if (!matches()) return refused('The drawing selection changed. Open Solve again for the selected revision.')
+    if (!workspace) return refused('The workspace could not be refreshed. Your saved revision remains selected.')
+    const response = await client.readContext()
+    if (!matches()) return refused('The drawing selection changed. Open Solve again for the selected revision.')
+    if (controller.getSnapshot().workspace !== workspace) return refused('The workspace changed during refresh. Try opening the current drawing version again.')
+    const context = response?.ok ? response.data?.context : null
+    const head = context?.head_version_id
+    const rows = workspace.drawing_versions?.filter(row => row.org_id === captured.organization_id &&
+      row.project_id === captured.project_id && row.drawing_id === captured.drawing_id && row.version_id === head)
+    const contextBinding = context && { kind: 'project', organization_id: context.organization_id,
+      project_id: context.project_id, drawing_id: context.drawing_id, input_version_id: context.input_version_id }
+    if (!sameSolarDrawingBinding(contextBinding, captured) || typeof head !== 'string' ||
+        head === captured.input_version_id || context.is_head !== false || rows?.length !== 1) {
+      return refused('The current drawing head could not be established in this workspace. Your saved revision remains selected.')
+    }
+    controller.selectCanonicalVersion(head)
+    return { ok: true, binding: { ...captured, input_version_id: head } }
+  } finally { unsubscribe() }
+}
+
 export function projectEditorScope({ enabled, orgId, projectId, workspace, versionId }) {
   if (!enabled || !orgId || !projectId || workspace?.project?.project_id !== projectId
     || workspace.project.org_id !== orgId) return null
@@ -4692,6 +4726,17 @@ export default function App() {
   const projectSolarWorkspaceRef = useRef(null)
   const projectSolarOpenerRef = useRef(null)
   const [projectSolarFocusRequest, setProjectSolarFocusRequest] = useState(0)
+  const [solarHeadRecovery, setSolarHeadRecovery] = useState(null)
+  useEffect(() => {
+    if (!solarHeadRecovery) return undefined
+    const check = () => {
+      const state = workspaceController.getSnapshot(), binding = solarHeadRecovery.binding
+      if (state.orgId !== binding.organization_id || state.openProjectId !== binding.project_id ||
+          state.canonicalVersionId !== binding.input_version_id) setSolarHeadRecovery(null)
+    }
+    check()
+    return workspaceController.subscribe(check)
+  }, [solarHeadRecovery, workspaceController.subscribe, workspaceController.getSnapshot])
   const projectSolarRows = (() => {
     const receipt = catalogState.projectCatalog
     try {
@@ -4705,6 +4750,20 @@ export default function App() {
         .filter((row, index, rows) => rows.findIndex(item => item.name === row.name) === index)
     } catch { return [] }
   })()
+  useEffect(() => {
+    if (!solarHeadRecovery) return
+    if (!projectSolar.ready) return
+    if (solarHeadRecovery.authorityKey !== projectSolar.scope.authorityKey) {
+      setSolarHeadRecovery(null)
+      return
+    }
+    const state = workspaceController.getSnapshot(), binding = solarHeadRecovery.binding
+    if (state.orgId !== binding.organization_id || state.openProjectId !== binding.project_id ||
+        state.canonicalVersionId !== binding.input_version_id) return
+    const row = projectSolarRows.find(item => item.name === 'solar-solve-proposal')
+    if (row && sameSolarDrawingBinding(projectSolar.scope.binding, binding) &&
+        projectSolarRuntime.onOpenTool(row)) setSolarHeadRecovery(null)
+  })
   function onOpenProjectSolarTool(row) {
     if (!projectSolarHostEnabled || !projectModeRef.current
       || !projectSolarRows.includes(row) || !PROJECT_SOLAR_SUPPORTED_TOOLS.has(row.name)
@@ -6193,6 +6252,13 @@ export default function App() {
                   GraphForm={ProjectSolarGraphForm}
                   newProjectIntentKey={mintCorrelationId}
                   onProjectSubmit={projectSolarRuntime.onProjectSubmit}
+                  onOpenCurrentDrawingVersion={async (captured, isCurrent) => {
+                    const authorityKey = projectSolar.scope.authorityKey
+                    const result = await openCurrentSolarDrawingVersion(
+                      workspaceController, projectSolar.projectClient, captured, isCurrent)
+                    if (result.ok) setSolarHeadRecovery({ binding: result.binding, authorityKey })
+                    return result
+                  }}
                   onEstimatePublished={(receipt, captured, isCurrent) => seatProjectDrawingPublication(workspaceController, receipt,
                     () => isCurrent() && workspaceController.getSnapshot().canonicalVersionId === captured.input_version_id)}
                   submissionSignal={projectSolarRuntime.submissionSignal}
