@@ -257,9 +257,11 @@ def test_corpus_postgres_upgrade_route_and_scope(tmp_path, monkeypatch):
             headers={**headers, 'Content-Type': 'text/plain'})
         assert old.status_code == 201, old.text
         # Execute the additive SQL twice against real catalog constraints.
-        for _ in range(2):
-            with db.transaction() as conn:
+        with db.connection() as conn, conn.transaction(force_rollback=True):
+            for _ in range(2):
                 conn.execute(migration.read_text())
+        # Schema readiness and HTTP handlers use their own pooled connections.
+        # Run them after rollback so they cannot wait on this test's DDL locks.
         db.assert_schema_current()
         response = client.post(url + '?filename=BTC.jsonl.gz', content=raw,
             headers={**headers, 'Content-Type': 'application/gzip'})
