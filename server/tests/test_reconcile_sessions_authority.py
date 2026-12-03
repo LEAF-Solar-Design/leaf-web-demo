@@ -1517,3 +1517,210 @@ def test_receipt_never_discloses_tenant_or_payload_values(source):
     assert "leak" not in encoded
     assert source.tenant not in encoded
     assert session["drawing_id"] not in encoded
+
+
+class BaselineFake:
+    """Only observation methods exist; any attempted mutation raises."""
+
+    def __init__(self):
+        self.calls = []
+        self.values = {
+            "deployment": {
+                "task_definition": "arn:aws:ecs:us-east-1:123456789012:task-definition/app:98",
+                "revision": 98, "image_digest": "sha256:" + "a" * 64,
+                "tasks": ["arn:aws:ecs:us-east-1:123456789012:task/one"],
+            },
+            "configuration": {
+                name: {"value": "legacy", "source": "image_default"}
+                for name in RECONCILE.BASELINE_SELECTORS
+            },
+            "storage": {"path": "/data/state/sessions.db", "file_system": "fs-123",
+                        "access_point": "fsap-123", "mount": "/data", "root_directory": "/"},
+            "postgres": {
+                "host": "db.example.internal", "database": "leaf", "schema": "public",
+                "user": "leaf_app", "migrations": sorted(
+                    p.name for p in (ROOT / "platform" / "migrations").glob("*.sql")
+                ),
+                "grants": {table: dict.fromkeys(("SELECT", "INSERT", "UPDATE", "DELETE"), True)
+                           for table in RECONCILE.BASELINE_TABLES},
+                "schema_usage": True, "pool_max_size": 4,
+            },
+            "backup": {"identity": "arn:aws:backup:us-east-1:123456789012:recovery-point/one",
+                       "time": "2026-01-01T00:00:00+00:00"},
+        }
+        self.values["configuration"]["SESSIONS_DB"] = {
+            "value": "/data/state/sessions.db", "source": "task_definition",
+        }
+
+    def __getattr__(self, name):
+        assert name in self.values, f"non-observation call: {name}"
+
+        def observe():
+            self.calls.append(name)
+            return json.loads(json.dumps(self.values[name]))
+
+        return observe
+
+
+def _baseline_cli(monkeypatch, tmp_path, fake, expected=None, extra=()):
+    monkeypatch.setattr(RECONCILE, "LiveBaselineProvider", lambda **kwargs: fake)
+    output = tmp_path / "baseline-receipt.json"
+    argv = ["--mode", "baseline", "--cluster", "production", "--receipt", str(output), *extra]
+    if expected is not None:
+        expected_path = tmp_path / "expected.json"
+        expected_path.write_text(json.dumps(expected), encoding="utf-8")
+        argv += ["--expected", str(expected_path)]
+    return RECONCILE.main(argv), output
+
+
+def test_baseline_writes_credential_free_receipt(monkeypatch, tmp_path):
+    fake = BaselineFake()
+    code, output = _baseline_cli(monkeypatch, tmp_path, fake)
+    assert code == 0
+    text = output.read_text(encoding="utf-8")
+    receipt = json.loads(text)
+    assert receipt["matched"] is True
+    assert all(field["observed_at"] for field in receipt["observations"].values())
+    assert not re.search(r"(?i)password[=:]|secret[=:]|token[=:]|postgresql://|AKIA[0-9A-Z]{16}", text)
+    # A provider accidentally returning its connection URL must fail, not echo it.
+    fake.values["postgres"]["host"] = "postgresql://user:very-private@db/leaf"
+    code, _ = _baseline_cli(monkeypatch, tmp_path, fake)
+    assert code == 2
+    assert "very-private" not in output.read_text(encoding="utf-8")
+
+
+def test_baseline_stable_hash(monkeypatch):
+    first = RECONCILE.baseline(provider=BaselineFake())
+    second = RECONCILE.baseline(provider=BaselineFake())
+    assert first["identity_hash"] == second["identity_hash"]
+    fake = BaselineFake()
+    fake.values["deployment"]["image_digest"] = "sha256:" + "b" * 64
+    assert RECONCILE.baseline(provider=fake)["identity_hash"] != first["identity_hash"]
+
+
+def test_baseline_missing_grant_fails(monkeypatch, tmp_path, capsys):
+    fake = BaselineFake()
+    fake.values["postgres"]["grants"]["app_sessions"]["INSERT"] = False
+    code, output = _baseline_cli(monkeypatch, tmp_path, fake)
+    assert code == 2
+    assert not output.exists()
+    assert "postgres.grants" in capsys.readouterr().err
+
+
+def test_baseline_revision_mismatch_fails(monkeypatch, tmp_path, capsys):
+    fake = BaselineFake()
+    expected = json.loads(json.dumps(fake.values))
+    expected.update(rpo=100_000_000, rto=600)
+    expected["deployment"]["revision"] = 99
+    code, output = _baseline_cli(monkeypatch, tmp_path, fake, expected)
+    assert code == 1
+    assert "deployment.revision" in capsys.readouterr().err
+    assert "deployment.revision" in json.loads(output.read_text())["mismatches"]
+
+
+def test_baseline_selector_from_image_default():
+    receipt = RECONCILE.baseline(provider=BaselineFake())
+    selected = receipt["observations"]["configuration"]["value"]
+    assert selected["LEAF_SESSIONS_STORE"] == {"value": "legacy", "source": "image_default"}
+    assert selected["LEAF_SESSION_ANNEX_STORE"] == {"value": "legacy", "source": "image_default"}
+
+
+def test_baseline_live_configuration_reads_digest_bound_image_defaults(monkeypatch):
+    from io import BytesIO
+    import urllib.request
+
+    blob = json.dumps({"config": {"Env": [
+        "LEAF_SESSIONS_STORE=legacy", "LEAF_SESSION_ANNEX_STORE=legacy",
+        "SESSIONS_DB=/image/sessions.db", "UNRELATED_SECRET=do-not-disclose",
+    ]}}).encode()
+    blob_digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+    manifest = json.dumps({"config": {"digest": blob_digest}})
+    digest = "sha256:" + hashlib.sha256(manifest.encode()).hexdigest()
+
+    class ReadOnlyECR:
+        def batch_get_image(self, **kwargs):
+            assert kwargs["imageIds"] == [{"imageDigest": digest}]
+            return {"images": [{"imageManifest": manifest}]}
+
+        def get_download_url_for_layer(self, **kwargs):
+            assert kwargs["layerDigest"] == blob_digest
+            return {"downloadUrl": "https://example.invalid/config"}
+
+    def download(url, timeout):
+        assert timeout <= 10
+        return BytesIO(blob)
+
+    monkeypatch.setattr(urllib.request, "urlopen", download)
+    provider = RECONCILE.LiveBaselineProvider(
+        cluster="production", service="leaf-platform", container="app", region="us-east-1",
+    )
+    provider._deployment = {"image_digest": digest}
+    provider.app = {"image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/app:mutable",
+                    "environment": [{"name": "SESSIONS_DB", "value": "/data/state/sessions.db"}]}
+    monkeypatch.setattr(provider, "_client", lambda service: ReadOnlyECR())
+    selected = provider.configuration()
+    assert selected["LEAF_SESSIONS_STORE"] == {"value": "legacy", "source": "image_default"}
+    assert selected["LEAF_SESSION_ANNEX_STORE"] == {"value": "legacy", "source": "image_default"}
+    assert selected["SESSIONS_DB"]["source"] == "task_definition"
+    assert "do-not-disclose" not in json.dumps(selected)
+
+
+def test_baseline_timeout_fails(monkeypatch, tmp_path, capsys):
+    class ExpiredQueue:
+        def __init__(self, **kwargs):
+            pass
+
+        def put(self, value):
+            pass
+
+        def get(self, timeout):
+            assert 0 < timeout <= 10
+            raise RECONCILE.queue.Empty
+
+    monkeypatch.setattr(RECONCILE.queue, "Queue", ExpiredQueue)
+    code, output = _baseline_cli(monkeypatch, tmp_path, BaselineFake())
+    assert code == 2
+    assert not output.exists()
+    assert "timeout" in capsys.readouterr().err
+
+
+def test_baseline_no_writes(monkeypatch, tmp_path):
+    fake = BaselineFake()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("baseline invoked a reconciliation/migration helper")
+
+    for name in ("reconcile", "_ensure_source_schema", "_session_store", "default_sqlite_path"):
+        monkeypatch.setattr(RECONCILE, name, forbidden)
+    code, output = _baseline_cli(monkeypatch, tmp_path, fake, extra=("--allow-empty-source",))
+    assert code == 0
+    assert fake.calls == ["deployment", "configuration", "storage", "postgres", "backup", "deployment"]
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_baseline_revision_race_fails():
+    fake = BaselineFake()
+    original = fake.deployment
+
+    def racing():
+        result = original()
+        if fake.calls.count("deployment") > 1:
+            result["revision"] = 99
+        return result
+
+    fake.deployment = racing
+    with pytest.raises(RECONCILE.BaselineError, match="deployment: changed"):
+        RECONCILE.baseline(provider=fake)
+
+
+@pytest.mark.parametrize("field", ["storage", "postgres", "backup"])
+def test_baseline_unreadable_fails_without_provider_error_values(field):
+    fake = BaselineFake()
+
+    def unreadable():
+        raise RuntimeError("password=do-not-disclose")
+
+    setattr(fake, field, unreadable)
+    with pytest.raises(RECONCILE.BaselineError, match=field + ": unreadable") as error:
+        RECONCILE.baseline(provider=fake)
+    assert "do-not-disclose" not in str(error.value)
