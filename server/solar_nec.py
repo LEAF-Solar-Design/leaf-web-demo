@@ -54,6 +54,26 @@ from __future__ import annotations
 from decimal import Decimal, localcontext, ROUND_HALF_UP
 import math
 
+
+def _shadow(kind, inputs, result):
+    """Observe completed Python calculations without changing their return value."""
+    nec_authority = None
+    try:
+        try:
+            from . import nec_authority
+        except ImportError:
+            try:
+                import nec_authority
+            except ImportError:
+                from server import nec_authority
+        if nec_authority.mode() == "shadow":
+            nec_authority.shadow_compare(kind, "2023", inputs, result)
+    except Exception:
+        # Shadow telemetry must never affect a product calculation.
+        if nec_authority is not None:
+            nec_authority.observation_error()
+    return result
+
 # Exact binary expansion of a double can need ~1080 significant digits, so every
 # rendering below runs in a context wide enough that quantize never overflows.
 _DECIMAL_PRECISION = 1200
@@ -344,7 +364,7 @@ def ampacity_correction_310_15b16(base_ampacity, temp_factor, conduit_factor):
     multiplication is not associative, so regrouping breaks byte parity.
     """
     corrected = base_ampacity * temp_factor * conduit_factor
-    return NecCitation(
+    result = NecCitation(
         article="NEC 310.16",
         short_description="Conductor ampacity with temperature and conduit-fill correction",
         formula=("I_corrected = I_base {t} temp_factor {t} conduit_factor = {0} {t} {1} {t} {2}"
@@ -357,6 +377,8 @@ def ampacity_correction_310_15b16(base_ampacity, temp_factor, conduit_factor):
             "I_base with no temperature correction", base_ampacity * conduit_factor,
             "Required when ambient exceeds 30\u00b0C.")],
     )
+    return _shadow("citation", {"kind": "ampacity-correction", "base_ampacity": base_ampacity,
+                                "temp_factor": temp_factor, "conduit_factor": conduit_factor}, result)
 
 
 def voltage_drop(current, one_way_length_ft, resistivity_ohm_per_1000ft, source_voltage):
@@ -390,6 +412,7 @@ def voltage_drop_ac(current_a, one_way_length_ft, r_ohm_per_1000ft, x_ohm_per_10
     """
     if phase != 1 and phase != 3:
         raise ValueError("phase must be 1 or 3")
+    input_power_factor = power_factor
     if power_factor < 0:
         power_factor = 0
     if power_factor > 1:
@@ -403,7 +426,7 @@ def voltage_drop_ac(current_a, one_way_length_ft, r_ohm_per_1000ft, x_ohm_per_10
     glyph = SQRT + "3" if phase == 3 else "2"
     template = ("VD% = ({0} {t} I {t} (R{d}cos{p} + X{d}sin{p}) {t} L / 1000) / V {t} 100 = "
                 "({0} {t} {1} {t} ({2}{d}{3} + {4}{d}{5}) {t} {6} / 1000) / {7} {t} 100")
-    return NecCitation(
+    result = NecCitation(
         article="NEC 210.19(A)(4) Informational Note 4 (AC)",
         short_description="AC voltage drop ({0}-phase, recommended <= 3% for inverter output)".format(phase),
         formula=template.format(glyph, format_g6(current_a), format_g6(r_ohm_per_1000ft),
@@ -416,6 +439,12 @@ def voltage_drop_ac(current_a, one_way_length_ft, r_ohm_per_1000ft, x_ohm_per_10
         result=vd_pct,
         units="% (3% recommended max)",
     )
+    return _shadow("citation", {"kind": "voltage-drop-ac", "current_a": current_a,
+                                "one_way_length_ft": one_way_length_ft,
+                                "r_ohm_per1000_ft": r_ohm_per_1000ft,
+                                "x_ohm_per1000_ft": x_ohm_per_1000ft,
+                                "power_factor": input_power_factor, "phase": phase,
+                                "source_voltage": source_voltage}, result)
 
 
 # --------------------------------------------------------------------------- #
@@ -602,6 +631,11 @@ def conduit_type_label(conduit_type):
 
 
 def size_conduit(conduit_type, conductors):
+    result = _size_conduit_python(conduit_type, conductors)
+    return _shadow("conduit-fill", {"conduit_type": conduit_type, "conductors": conductors}, result)
+
+
+def _size_conduit_python(conduit_type, conductors):
     """Smallest trade size whose fill stays inside NEC Ch9 Table 1.
 
     NecConduitFillEngine.cs:196-266. Fails closed with the plugin's exact
@@ -756,7 +790,8 @@ def size_pv_source_ocpd(isc_a, egc_material=COPPER):
     note = ("NEC 690.9(B) - Isc {0}A {t} 1.25 {t} 1.25 = {1}A {a} {2}A OCPD; EGC: {3} per NEC 250.122"
             .format(format_fixed(isc_a, 2), format_fixed(min_ocpd, 2), format_double(ocpd),
                     egc if egc is not None else "N/A", t=TIMES, a=ARROW))
-    return OcpdSizingResult(i_cont, min_ocpd, ocpd, egc, note)
+    return _shadow("ocpd", {"kind": "pv-source", "current_a": isc_a, "material": egc_material},
+                   OcpdSizingResult(i_cont, min_ocpd, ocpd, egc, note))
 
 
 def size_feeder_ocpd(continuous_current_a, is_continuous=True, egc_material=COPPER):
@@ -776,4 +811,6 @@ def size_feeder_ocpd(continuous_current_a, is_continuous=True, egc_material=COPP
             .format(nec_ref, format_fixed(continuous_current_a, 1), segment,
                     format_double(ocpd), egc if egc is not None else "N/A",
                     e=EM_DASH, a=ARROW))
-    return OcpdSizingResult(continuous_current_a, min_ocpd, ocpd, egc, note)
+    return _shadow("ocpd", {"kind": "feeder", "current_a": continuous_current_a,
+                            "is_continuous": is_continuous, "material": egc_material},
+                   OcpdSizingResult(continuous_current_a, min_ocpd, ocpd, egc, note))

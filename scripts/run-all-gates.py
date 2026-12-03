@@ -667,7 +667,7 @@ def build_suites() -> List[Suite]:
         # (2026-09-22, 1.6 s): 36 test functions, 24 of them parametrized over
         # literal lists.
         Suite("server-solar-nec", "server tests/test_solar_nec.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_nec.py"), 221),
+              _py_pytest("tests/test_solar_nec.py", "tests/test_core_host_client.py", "tests/test_nec_authority.py"), 221),
         # S28 probe calculations (2026-09-22): server/solar_probe_calcs.py, the
         # literal port of four more licensed engines (PanelGroupTradeCalculator
         # .SnakeOrder, ProjectSummary.ToCsv/ToJson, ShadeLimitAngleCalculator with
