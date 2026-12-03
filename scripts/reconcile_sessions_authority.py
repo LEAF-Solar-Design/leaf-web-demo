@@ -29,6 +29,12 @@ Exit codes:
 The command prints counts, reason tallies, hashed primary keys, and aggregate
 digests only. It never prints tenant identifiers, event payloads, approval
 params, approval payloads, or the database URL.
+
+``--mode backfill --scope annex`` uses a separate bounded, read-only-source
+path. It defaults to dry run; ``--apply`` inserts only after complete source
+validation and conflict comparison. Its receipt defaults to
+``annex-backfill-receipt.json`` (override with ``--receipt``). Production is
+refused until a later step supplies signed-card and maintained-fence checks.
 """
 from __future__ import annotations
 
@@ -36,10 +42,12 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import queue
 import re
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -1619,9 +1627,397 @@ def baseline(*, provider: Any, expected: Mapping[str, Any] | None = None) -> dic
             "mismatches": mismatches, "matched": not mismatches}
 
 
+_ANNEX_MAX_BYTES = 64 * 1024 * 1024
+_ANNEX_DEADLINE_SECONDS = 15 * 60
+_ANNEX_POLICIES = frozenset(("confirm_all", "auto_approve_reads", "plan_first"))
+
+
+class AnnexError(RuntimeError):
+    """Only fixed messages/manifest identifiers may cross the CLI boundary."""
+
+
+def _annex_manifests() -> tuple:
+    server_dir = str(ROOT / "server")
+    if server_dir not in sys.path:
+        sys.path.insert(0, server_dir)
+    from session_annex import ANNEX_MANIFESTS
+
+    return ANNEX_MANIFESTS
+
+
+def _annex_check_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise AnnexError("annex: total deadline exceeded; transaction rolled back")
+
+
+def _annex_execute(connection: Any, deadline: float, sql: str, params: tuple = ()) -> Any:
+    _annex_check_deadline(deadline)
+    # Shrink the per-statement limit near the total deadline as well. SET LOCAL
+    # and the transaction helper never change a pooled connection's defaults.
+    milliseconds = max(1, min(5000, int((deadline - time.monotonic()) * 1000)))
+    connection.execute(f"SET LOCAL statement_timeout = '{milliseconds}ms'")
+    result = connection.execute(sql, params)
+    _annex_check_deadline(deadline)
+    return result
+
+
+def _annex_size_guard(byte_length: int) -> None:
+    # Process ONE row per keyset batch (<=500). Reserve 1 MiB for metadata,
+    # driver objects and bounded samples, and conservatively charge 16x the SQL
+    # byte length for Python Unicode, encoding, source/target and iterator
+    # overlap. Inspect lengths on BOTH stores before fetching full rows.
+    if byte_length * 16 + 4096 > _ANNEX_MAX_BYTES - 1024 * 1024:
+        raise AnnexError("annex: oversized row exceeds buffer budget")
+
+
+def _annex_row_size_guard(byte_length: int, manifest: Any, key: Any, side: str) -> None:
+    try:
+        _annex_size_guard(byte_length)
+    except AnnexError as exc:
+        # A huge primary key itself cannot be fetched just to diagnose it.
+        # Other oversized rows can still identify their (small) key safely.
+        exc.key_sample = {"table": manifest.target_table, "side": side,
+                          "key_sha256": (hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+                                         if key is not None else None)}
+        raise
+
+
+def _annex_sample(entry: dict, category: str, key: Any, columns: Sequence[str] = ()) -> None:
+    samples = entry["key_samples"][category]
+    if len(samples) < _KEY_SAMPLE_LIMIT:
+        encoded = b"NULL" if key is None else str(key).encode("utf-8")
+        samples.append({"key_sha256": hashlib.sha256(encoded).hexdigest(),
+                        "columns": list(columns)})
+
+
+def _annex_hash_value(digest: Any, value: Any, pg_type: str = "text") -> None:
+    if value is None:
+        tag, encoded = b"n", b""
+    elif pg_type == "double precision":
+        tag, encoded = b"f", struct.pack(">d", float(value))
+    elif pg_type == "bigint":
+        tag, encoded = b"i", str(value).encode("ascii")
+    else:
+        tag, encoded = b"s", value.encode("utf-8")
+    digest.update(tag)
+    digest.update(struct.pack(">Q", len(encoded)))
+    digest.update(encoded)
+
+
+def _annex_invalid(manifest: Any, row: Mapping) -> list[str]:
+    invalid = []
+    for column in manifest.column_constraints:
+        value = row[column.name]
+        if value is None:
+            bad = column.required
+        elif column.pg_type == "text":
+            # PostgreSQL text cannot represent NUL even though SQLite can.
+            bad = not isinstance(value, str) or "\x00" in value
+            if column.name == "policy":
+                bad = bad or value not in _ANNEX_POLICIES
+        elif column.pg_type == "bigint":
+            bad = type(value) is not int or not 0 <= value <= 2**63 - 1
+        else:
+            bad = type(value) not in (int, float) or not math.isfinite(value)
+        if bad:
+            invalid.append(column.name)
+    return invalid
+
+
+def _annex_source_execute(source: sqlite3.Connection, deadline: float,
+                         sql: str, params: tuple = ()) -> sqlite3.Cursor:
+    _annex_check_deadline(deadline)
+    statement_deadline = min(deadline, time.monotonic() + 5)
+    source.set_progress_handler(lambda: int(time.monotonic() >= statement_deadline), 1000)
+    return source.execute(sql, params)
+
+
+def _annex_source_schema(source: sqlite3.Connection, manifests: tuple, deadline: float) -> dict:
+    identities = {}
+    for manifest in manifests:
+        rows = _annex_source_execute(source, deadline, f"PRAGMA table_info({manifest.source_table})").fetchall()
+        present = {row["name"] for row in rows}
+        if not set(manifest.columns) <= present:
+            raise AnnexError(f"annex: SQLite {manifest.source_table} missing manifest columns")
+        primary = [row["name"] for row in rows if row["pk"]]
+        if primary != [manifest.primary_key]:
+            raise AnnexError(f"annex: SQLite {manifest.source_table} primary key differs")
+        types = {row["name"]: row["type"].upper() for row in rows}
+        expected_types = {"text": "TEXT", "bigint": "INTEGER", "double precision": "REAL"}
+        if any(types[c.name] != expected_types[c.pg_type] for c in manifest.column_constraints):
+            raise AnnexError(f"annex: SQLite {manifest.source_table} column types differ")
+        ddl = _annex_source_execute(source, deadline,
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (manifest.source_table,),
+        ).fetchone()
+        if not ddl:
+            raise AnnexError(f"annex: SQLite {manifest.source_table} is not a table")
+        identities[manifest.source_table] = hashlib.sha256(ddl[0].encode("utf-8")).hexdigest()
+    parent_columns = {row["name"] for row in _annex_source_execute(source, deadline, "PRAGMA table_info(sessions)")}
+    if parent_columns and "session_id" not in parent_columns:
+        raise AnnexError("annex: SQLite sessions parent schema unavailable")
+    # The independent legacy annex writers can create their own tables before
+    # any session exists. An absent parent table makes every annex row an
+    # orphan; it must not turn the corrected orphan rule back into an abort.
+    parent_ddl = _annex_source_execute(source, deadline,
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").fetchone()
+    identities["sessions"] = (hashlib.sha256(parent_ddl[0].encode("utf-8")).hexdigest()
+                               if parent_ddl else None)
+    return identities
+
+
+def _annex_rows(source: sqlite3.Connection, manifest: Any, deadline: float) -> Iterator[dict]:
+    table, key = manifest.source_table, manifest.primary_key
+    size = " + ".join(f"coalesce(length(CAST({c} AS BLOB)), 0)" for c in manifest.columns)
+    # The CASE also prevents fetching an oversized PRIMARY KEY whole. No
+    # OFFSET, fetchall of data, runtime helper, or schema initialization.
+    last = None
+    while True:
+        _annex_check_deadline(deadline)
+        predicate = f"{key} IS NOT NULL"
+        params = ()
+        if last is not None:
+            predicate += f" AND {key} COLLATE BINARY > ?"
+            params = (last,)
+        metadata = _annex_source_execute(source, deadline,
+            f"SELECT CASE WHEN coalesce(length(CAST({key} AS BLOB)), 0) * 16 + 4096 <= ?"
+            f" THEN {key} END AS key,"
+            f" ({size}) AS byte_length FROM {table} WHERE {predicate}"
+            f" ORDER BY {key} COLLATE BINARY LIMIT 1",
+            (_ANNEX_MAX_BYTES - 1024 * 1024,) + params,
+        ).fetchone()
+        if metadata is None:
+            break
+        _annex_row_size_guard(metadata["byte_length"], manifest, metadata["key"], "sqlite")
+        last = metadata["key"]
+        row = _annex_source_execute(source, deadline,
+            f"SELECT {','.join(manifest.columns)} FROM {table}"
+            f" WHERE {key} COLLATE BINARY = ? LIMIT 1", (last,),
+        ).fetchone()
+        yield dict(row)
+
+
+def _annex_target_schema(connection: Any, manifests: tuple, deadline: float) -> dict:
+    tables = [m.target_table for m in manifests]
+    columns = _annex_execute(connection, deadline,
+        "SELECT table_name, column_name, data_type, is_nullable"
+        " FROM information_schema.columns WHERE table_schema = current_schema()"
+        " AND table_name = ANY(%s) ORDER BY table_name, ordinal_position LIMIT 100",
+        (tables,)).fetchall()
+    constraints = _annex_execute(connection, deadline,
+        "SELECT t.relname AS table_name, c.contype, c.convalidated,"
+        " pg_get_constraintdef(c.oid) AS definition,"
+        " ARRAY(SELECT a.attname FROM unnest(c.conkey) WITH ORDINALITY AS k(num, ord)"
+        " JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.num"
+        " ORDER BY k.ord) AS columns"
+        " FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid"
+        " JOIN pg_namespace n ON n.oid = t.relnamespace"
+        " WHERE n.nspname = current_schema() AND t.relname = ANY(%s)"
+        " AND c.contype IN ('p', 'c', 'f') ORDER BY t.relname, c.conname LIMIT 100",
+        (tables,)).fetchall()
+    for manifest in manifests:
+        found = {r["column_name"]: r for r in columns if r["table_name"] == manifest.target_table}
+        for column in manifest.column_constraints:
+            actual = found.get(column.name)
+            if (not actual or actual["data_type"] != column.pg_type or
+                    actual["is_nullable"] != ("NO" if column.required else "YES")):
+                raise AnnexError(f"annex: PostgreSQL {manifest.target_table}.{column.name} schema differs; apply 0029")
+        checks = [r for r in constraints if r["table_name"] == manifest.target_table]
+        primary = [list(r["columns"]) for r in checks if r["contype"] == "p"]
+        if primary != [[manifest.primary_key]] or any(
+            r["contype"] == "f" or not r["convalidated"] for r in checks
+        ):
+            raise AnnexError(f"annex: PostgreSQL {manifest.target_table} constraints differ")
+        definitions = [re.sub(r'[\s()"]', '', r["definition"])
+                       for r in checks if r["contype"] == "c"]
+        if manifest.primary_key == "checkpoint_id":
+            valid_check = any(d in ("CHECKtranscript_seq>=0", "CHECKtranscript_seq>=0::bigint")
+                              for d in definitions)
+        else:
+            valid_check = any(
+                re.sub(r"'[^']*'::text", "V", d) == "CHECKpolicy=ANYARRAY[V,V,V]" and
+                set(re.findall(r"'([^']*)'", d)) == _ANNEX_POLICIES for d in definitions)
+        if not valid_check:
+            raise AnnexError(f"annex: PostgreSQL {manifest.target_table} CHECK unavailable")
+    identity = dict(_annex_execute(connection, deadline,
+        "SELECT current_database() AS database, current_schema() AS schema,"
+        " current_user AS role").fetchone())
+    identity["schema_sha256"] = hashlib.sha256(json.dumps(
+        {"columns": [dict(r) for r in columns], "constraints": [dict(r) for r in constraints]},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    return identity
+
+
+def _annex_target_row(connection: Any, manifest: Any, key: str, deadline: float) -> dict | None:
+    size = " + ".join(f"coalesce(octet_length({c}::text), 0)" for c in manifest.columns)
+    metadata = _annex_execute(connection, deadline,
+        f"SELECT ({size}) AS byte_length FROM {manifest.target_table}"
+        f" WHERE {manifest.primary_key} = %s", (key,)).fetchone()
+    if metadata is None:
+        return None
+    _annex_row_size_guard(metadata["byte_length"], manifest, key, "postgres")
+    return dict(_annex_execute(connection, deadline,
+        f"SELECT {','.join(manifest.columns)} FROM {manifest.target_table}"
+        f" WHERE {manifest.primary_key} = %s", (key,)).fetchone())
+
+
+def _annex_differences(manifest: Any, source: Mapping, target: Mapping) -> list[str]:
+    differences = []
+    for column in manifest.column_constraints:
+        left, right = source[column.name], target[column.name]
+        if column.pg_type == "double precision" and left is not None and right is not None:
+            equal = (type(right) is float and math.isfinite(right) and
+                     struct.pack(">d", float(left)) == struct.pack(">d", right))
+        else:
+            equal = type(left) is type(right) and left == right
+        if not equal:
+            differences.append(column.name)
+    return differences
+
+
+@contextmanager
+def _annex_transaction(database: Any, apply: bool, deadline: float) -> Iterator[Any]:
+    _annex_check_deadline(deadline)
+    # The general transaction helper uses the pool's default acquisition
+    # timeout. Bound acquisition too, without any background writer that could
+    # survive a timeout and commit after the caller has reported failure.
+    with database.get_pool().connection(timeout=min(5.0, deadline - time.monotonic())) as connection:
+        with connection.transaction():
+            connection.execute("SET TRANSACTION ISOLATION LEVEL " + (
+                "SERIALIZABLE READ WRITE" if apply else "REPEATABLE READ READ ONLY"))
+            connection.execute("SET LOCAL lock_timeout = '5s'")
+            connection.execute("SET LOCAL statement_timeout = '5s'")
+            yield connection
+            _annex_check_deadline(deadline)
+
+
+def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
+                    production: bool = False, signed_card: Path | None = None) -> dict:
+    """Frozen source, complete validation, complete comparison, then inserts.
+
+    Production remains refused even with every flag: this step has no card or
+    maintained-fence verifier. A non-production apply requires quiesced writers
+    operationally; its receipt is not proof of a production fence.
+    """
+    if production:
+        if not apply or not signed_card:
+            raise AnnexError("annex: production requires --apply --signed-card CARD")
+        raise AnnexError("annex: production refused; signed-card and fence checks are implemented by a later step")
+    deadline = time.monotonic() + _ANNEX_DEADLINE_SECONDS
+    manifests = _annex_manifests()
+    receipt = {"schema": "leaf.sessions-annex-backfill.v1", "mode": "backfill", "scope": "annex",
+               "dry_run": not apply, "success": False, "inserted_total": 0,
+               "source_digest": None, "schema_identities": {}, "tables": {}}
+    for manifest in manifests:
+        receipt["tables"][manifest.target_table] = {
+            "scanned": 0, "insert": 0, "equal": 0, "conflict": 0, "invalid": 0, "orphan": 0,
+            "inserted": 0, "key_samples": {k: [] for k in ("insert", "equal", "conflict", "invalid", "orphan")},
+        }
+    source = None
+    try:
+        _annex_check_deadline(deadline)
+        source = sqlite3.connect(sqlite_path.resolve().as_uri() + "?mode=ro", uri=True,
+                                timeout=min(5.0, max(0.0, deadline - time.monotonic())))
+        source.row_factory = sqlite3.Row
+        _annex_source_execute(source, deadline, "PRAGMA query_only = ON")
+        _annex_source_execute(source, deadline, "BEGIN")
+        receipt["schema_identities"]["sqlite"] = _annex_source_schema(source, manifests, deadline)
+        has_parents = receipt["schema_identities"]["sqlite"]["sessions"] is not None
+        digest = hashlib.sha256(b"leaf.annex.source.v1\x00")
+        for manifest in manifests:
+            entry = receipt["tables"][manifest.target_table]
+            digest.update(b"T")
+            _annex_hash_value(digest, manifest.source_table)
+            for column in manifest.columns:
+                _annex_hash_value(digest, column)
+            # SQLite TEXT PRIMARY KEY permits NULL. Count these explicitly;
+            # the ordered non-NULL keyset below must never skip them silently.
+            nulls = _annex_source_execute(source, deadline,
+                f"SELECT count(*) FROM {manifest.source_table} WHERE {manifest.primary_key} IS NULL"
+            ).fetchone()[0]
+            entry["scanned"] += nulls
+            entry["invalid"] += nulls
+            entry["orphan"] = _annex_source_execute(source, deadline,
+                f"SELECT count(*) FROM {manifest.source_table} AS annex" + (
+                    " WHERE NOT EXISTS (SELECT 1 FROM sessions"
+                    " WHERE sessions.session_id = annex.session_id)" if has_parents else "")
+            ).fetchone()[0]
+            if nulls:
+                _annex_sample(entry, "invalid", None, (manifest.primary_key,))
+            for row in _annex_rows(source, manifest, deadline):
+                entry["scanned"] += 1
+                key = row[manifest.primary_key]
+                if not has_parents or not _annex_source_execute(source, deadline,
+                        "SELECT 1 FROM sessions WHERE session_id = ? LIMIT 1",
+                        (row["session_id"],)).fetchone():
+                    _annex_sample(entry, "orphan", key)
+                invalid = _annex_invalid(manifest, row)
+                if invalid:
+                    entry["invalid"] += 1
+                    _annex_sample(entry, "invalid", key, invalid)
+                    continue
+                digest.update(b"R")
+                for column in manifest.column_constraints:
+                    _annex_hash_value(digest, row[column.name], column.pg_type)
+            digest.update(b"E")
+            digest.update(struct.pack(">Q", entry["scanned"]))
+        if any(e["invalid"] for e in receipt["tables"].values()):
+            raise AnnexError("annex: invalid source rows; zero writes")
+        receipt["source_digest"] = digest.hexdigest()
+        _annex_check_deadline(deadline)
+        database = _platform_db()
+        with _annex_transaction(database, apply, deadline) as connection:
+            if apply:
+                # Unlike an advisory lock, this protects against writers that
+                # do not cooperate with this tool. Lock before the PG snapshot.
+                _annex_execute(connection, deadline,
+                    "LOCK TABLE " + ",".join(m.target_table for m in manifests) +
+                    " IN SHARE ROW EXCLUSIVE MODE")
+            receipt["schema_identities"]["postgres"] = _annex_target_schema(connection, manifests, deadline)
+            for manifest in manifests:
+                entry = receipt["tables"][manifest.target_table]
+                for row in _annex_rows(source, manifest, deadline):
+                    key = row[manifest.primary_key]
+                    target = _annex_target_row(connection, manifest, key, deadline)
+                    differences = _annex_differences(manifest, row, target) if target is not None else []
+                    category = "insert" if target is None else ("conflict" if differences else "equal")
+                    entry[category] += 1
+                    _annex_sample(entry, category, key, differences)
+            if any(e["conflict"] for e in receipt["tables"].values()):
+                raise AnnexError("annex: target conflicts; whole transaction aborted; zero writes")
+            if apply:
+                for manifest in manifests:
+                    placeholders = ",".join("%s" for _ in manifest.columns)
+                    for row in _annex_rows(source, manifest, deadline):
+                        if _annex_target_row(connection, manifest, row[manifest.primary_key], deadline) is None:
+                            _annex_execute(connection, deadline,
+                                f"INSERT INTO {manifest.target_table} ({','.join(manifest.columns)})"
+                                f" VALUES ({placeholders})", tuple(row[c] for c in manifest.columns))
+                            receipt["tables"][manifest.target_table]["inserted"] += 1
+            _annex_check_deadline(deadline)
+        # Only count committed inserts after the transaction context exits.
+        receipt["inserted_total"] = sum(e["inserted"] for e in receipt["tables"].values())
+        receipt["success"] = True
+    except Exception as exc:
+        receipt["error"] = str(exc) if isinstance(exc, AnnexError) else "annex: database operation failed; transaction rolled back"
+        if isinstance(exc, AnnexError) and hasattr(exc, "key_sample"):
+            receipt["failure_key"] = exc.key_sample
+        for entry in receipt["tables"].values():
+            entry["inserted"] = 0
+    finally:
+        if source is not None:
+            source.close()
+    return receipt
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("backfill", "parity", "baseline"), required=True)
+    parser.add_argument("--scope", choices=("sessions", "annex"), default="sessions")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--production", action="store_true")
+    parser.add_argument("--signed-card", type=Path)
     parser.add_argument("--expected", type=Path)
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--cluster", default=os.environ.get("LEAF_ECS_CLUSTER"))
@@ -1664,6 +2060,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:
             print(str(exc) if isinstance(exc, BaselineError) else
                   "baseline: observation or receipt unavailable", file=sys.stderr)
+            return 2
+    if args.production:
+        # Flags alone never authorize production; refuse before opening either
+        # store or a receipt, including on the older default sessions scope.
+        if not args.apply or not args.signed_card:
+            print("annex: production requires --apply --signed-card CARD", file=sys.stderr)
+        else:
+            print("annex: production refused; signed-card and fence checks are implemented by a later step",
+                  file=sys.stderr)
+        return 2
+    if args.scope == "annex":
+        try:
+            if args.mode != "backfill":
+                raise AnnexError("annex: only --mode backfill is implemented")
+            sqlite_path = args.sqlite if args.sqlite is not None else Path(
+                os.environ.get("SESSIONS_DB", str(ROOT / "server" / "sessions.db")))
+            output = args.receipt or Path("annex-backfill-receipt.json")
+            source_path = sqlite_path.resolve()
+            if (output.resolve() in {source_path, Path(str(source_path) + "-wal"),
+                                     Path(str(source_path) + "-shm"), Path(str(source_path) + "-journal")} or
+                    (output.exists() and sqlite_path.exists() and output.samefile(sqlite_path))):
+                raise AnnexError("annex: receipt must not overwrite SQLite or its journal")
+            # Establish receipt write access before any database mutation.
+            with output.open("w", encoding="utf-8") as receipt_output:
+                receipt = reconcile_annex(sqlite_path=sqlite_path, apply=args.apply)
+                rendered = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+                print(rendered)
+                receipt_output.write(rendered + "\n")
+            return 0 if receipt["success"] else 2
+        except Exception as exc:
+            print(str(exc) if isinstance(exc, AnnexError) else
+                  "annex: receipt unavailable", file=sys.stderr)
             return 2
     try:
         sqlite_path = args.sqlite if args.sqlite is not None else default_sqlite_path()

@@ -14,12 +14,16 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import sqlite3
+import struct
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -1724,3 +1728,586 @@ def test_baseline_unreadable_fails_without_provider_error_values(field):
     with pytest.raises(RECONCILE.BaselineError, match=field + ": unreadable") as error:
         RECONCILE.baseline(provider=fake)
     assert "do-not-disclose" not in str(error.value)
+
+
+# --------------------------------------------------------------------------- #
+# Annex backfill. Recording cases run without PostgreSQL; the same behavioral
+# cases also use the existing explicit-DATABASE_URL/target integration harness.
+# The fake verifies emitted SQL and transaction rollback, not PostgreSQL SQL
+# execution or catalog semantics. The live parametrization supplies that proof.
+# --------------------------------------------------------------------------- #
+_ANNEX_COLUMNS = {
+    "app_session_checkpoints": (
+        "checkpoint_id", "session_id", "tenant_id", "drawing_id",
+        "drawing_version", "transcript_seq", "label", "created_at",
+    ),
+    "app_session_policies": ("session_id", "tenant_id", "policy", "updated_at"),
+}
+_ANNEX_KEYS = {"app_session_checkpoints": "checkpoint_id", "app_session_policies": "session_id"}
+
+
+class AnnexSource:
+    def __init__(self, source):
+        self.source = source
+        self.path = source.path
+        self.parent = source.session()
+        source.raw("CREATE TABLE session_checkpoints (checkpoint_id TEXT PRIMARY KEY,"
+                   " session_id TEXT, tenant_id TEXT, drawing_id TEXT, drawing_version TEXT,"
+                   " transcript_seq INTEGER, label TEXT, created_at REAL)")
+        source.raw("CREATE TABLE session_policies (session_id TEXT PRIMARY KEY,"
+                   " tenant_id TEXT NOT NULL, policy TEXT NOT NULL, updated_at REAL)")
+
+    def checkpoint(self, **overrides):
+        row = dict(zip(_ANNEX_COLUMNS["app_session_checkpoints"], (
+            _unique("checkpoint"), self.parent["session_id"], self.source.tenant,
+            "drawing-\u2600", "007.20", 2**53 + 1, "unchanged \u00e9\nlabel",
+            float.fromhex("0x1.a24c65e000001p+30"),
+        )))
+        row.update(overrides)
+        self.source._insert("session_checkpoints", row)
+        return row
+
+    def policy(self, **overrides):
+        row = dict(zip(_ANNEX_COLUMNS["app_session_policies"], (
+            self.parent["session_id"], self.source.tenant, "plan_first",
+            float.fromhex("0x1.a24c65e000003p+30"),
+        )))
+        row.update(overrides)
+        self.source._insert("session_policies", row)
+        return row
+
+
+@pytest.fixture
+def annex_source(source):
+    return AnnexSource(source)
+
+
+class _AnnexResult:
+    def __init__(self, rows=()):
+        self.rows = list(rows)
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class AnnexRecordingDb:
+    """Small transactional recording stand-in, following session_annex_store.
+
+    Catalog answers are literal migration expectations, independent of the
+    implementation's manifest. Unexpected SQL fails rather than returning an
+    empty response that could disguise a missing comparison or write.
+    """
+    def __init__(self):
+        self.rows = {t: {} for t in _ANNEX_COLUMNS}
+        self.statements = []
+        self.acquisitions = 0
+        self.rollbacks = 0
+        self.read_only = False
+
+    def get_pool(self):
+        return self
+
+    @contextmanager
+    def connection(self, *, timeout):
+        assert 0 < timeout <= 5
+        self.acquisitions += 1
+        yield self
+
+    @contextmanager
+    def transaction(self):
+        before = deepcopy(self.rows)
+        try:
+            yield self
+        except Exception:
+            self.rows = before
+            self.rollbacks += 1
+            raise
+
+    def execute(self, sql, params=()):
+        sql = " ".join(sql.split())
+        self.statements.append((sql, params))
+        if sql.startswith("SET TRANSACTION"):
+            self.read_only = "READ ONLY" in sql
+            return _AnnexResult()
+        if sql.startswith(("SET LOCAL", "LOCK TABLE")):
+            return _AnnexResult()
+        if "FROM information_schema.columns" in sql:
+            rows = []
+            for table, columns in _ANNEX_COLUMNS.items():
+                for name in columns:
+                    kind = ("double precision" if name in ("created_at", "updated_at")
+                            else "bigint" if name == "transcript_seq" else "text")
+                    nullable = name in ("drawing_id", "drawing_version", "label", "updated_at")
+                    rows.append({"table_name": table, "column_name": name, "data_type": kind,
+                                 "is_nullable": "YES" if nullable else "NO"})
+            return _AnnexResult(rows)
+        if "FROM pg_constraint" in sql:
+            rows = []
+            for table, key in _ANNEX_KEYS.items():
+                rows.append({"table_name": table, "contype": "p", "convalidated": True,
+                             "definition": f"PRIMARY KEY ({key})", "columns": [key]})
+                check = ("CHECK ((transcript_seq >= 0))" if key == "checkpoint_id" else
+                         "CHECK ((policy = ANY (ARRAY['confirm_all'::text,"
+                         " 'auto_approve_reads'::text, 'plan_first'::text])))")
+                rows.append({"table_name": table, "contype": "c", "convalidated": True,
+                             "definition": check, "columns": ["transcript_seq" if key == "checkpoint_id" else "policy"]})
+            return _AnnexResult(rows)
+        if sql.startswith("SELECT current_database()"):
+            return _AnnexResult([{"database": "test", "schema": "public", "role": "test-role"}])
+        match = re.search(r"FROM (app_session_checkpoints|app_session_policies) WHERE", sql)
+        if match:
+            table = match[1]
+            row = self.rows[table].get(params[0])
+            if row is None:
+                return _AnnexResult()
+            if "AS byte_length" in sql:
+                size = sum(len(str(v).encode("utf-8")) for v in row.values() if v is not None)
+                return _AnnexResult([{"byte_length": size}])
+            assert sql.startswith("SELECT " + ",".join(_ANNEX_COLUMNS[table]))
+            return _AnnexResult([dict(row)])
+        match = re.match(r"INSERT INTO (app_session_checkpoints|app_session_policies) \(([^)]+)\)", sql)
+        if match:
+            assert not self.read_only, "dry run emitted a write"
+            table = match[1]
+            assert tuple(match[2].split(",")) == _ANNEX_COLUMNS[table]
+            assert "ON CONFLICT" not in sql and "UPDATE" not in sql
+            row = dict(zip(_ANNEX_COLUMNS[table], params))
+            key = row[_ANNEX_KEYS[table]]
+            assert key not in self.rows[table], "duplicate insert must not be hidden"
+            self.rows[table][key] = row
+            return _AnnexResult()
+        raise AssertionError(f"unexpected annex SQL: {sql}")
+
+
+@pytest.fixture(params=["recording", pytest.param("postgres", marks=requires_database)])
+def annex_target(request, monkeypatch):
+    if request.param == "postgres":
+        return request.getfixturevalue("target")
+    database = AnnexRecordingDb()
+    monkeypatch.setattr(RECONCILE, "_platform_db", lambda: database)
+    return database
+
+
+def _annex_stored(database, table, row):
+    key = _ANNEX_KEYS[table]
+    if isinstance(database, AnnexRecordingDb):
+        found = database.rows[table].get(row[key])
+        return [] if found is None else [dict(found)]
+    return _rows(database, table, **{key: row[key]})
+
+
+def _annex_seed(database, table, row):
+    with database.transaction() as connection:
+        connection.execute(f"INSERT INTO {table} ({','.join(_ANNEX_COLUMNS[table])})"
+                           f" VALUES ({','.join('%s' for _ in row)})", tuple(row.values()))
+
+
+def test_annex_mapping(annex_source, annex_target):
+    manifests = RECONCILE._annex_manifests()
+    assert {m.target_table: m.columns for m in manifests} == _ANNEX_COLUMNS
+    assert {m.target_table: m.primary_key for m in manifests} == _ANNEX_KEYS
+    assert [m.source_table for m in manifests] == ["session_checkpoints", "session_policies"]
+    with pytest.raises(AttributeError):
+        manifests[0].primary_key = "tenant_id"
+    with pytest.raises(TypeError):
+        manifests[0].column_constraints[0] = "mutable"
+    checkpoint = annex_source.checkpoint()
+    nullable_checkpoint = annex_source.checkpoint(drawing_id=None, drawing_version=None, label=None)
+    policy = annex_source.policy()
+    nullable_policy = annex_source.policy(session_id=_unique("orphan-null-policy"), updated_at=None)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert receipt["success"], receipt
+    assert receipt["inserted_total"] == 4
+    assert set(receipt["schema_identities"]) == {"sqlite", "postgres"}
+    for table, expected in [("app_session_checkpoints", checkpoint),
+                            ("app_session_checkpoints", nullable_checkpoint),
+                            ("app_session_policies", policy), ("app_session_policies", nullable_policy)]:
+        actual = _annex_stored(annex_target, table, expected)
+        assert actual == [expected]
+        timestamp = "created_at" if table == "app_session_checkpoints" else "updated_at"
+        if expected[timestamp] is not None:
+            assert struct.pack(">d", actual[0][timestamp]) == struct.pack(">d", expected[timestamp])
+
+
+@pytest.mark.parametrize("table,overrides", [
+    ("checkpoint", {"checkpoint_id": None}), ("checkpoint", {"session_id": None}),
+    ("checkpoint", {"tenant_id": None}), ("checkpoint", {"transcript_seq": None}),
+    ("checkpoint", {"created_at": None}), ("checkpoint", {"transcript_seq": -1}),
+    ("checkpoint", {"transcript_seq": 1.25}), ("checkpoint", {"created_at": float("inf")}),
+    ("checkpoint", {"created_at": float("nan")}), ("checkpoint", {"created_at": "not-a-time"}),
+    ("checkpoint", {"label": "nul\x00label"}), ("checkpoint", {"drawing_version": b"blob"}),
+    ("policy", {"policy": "invalid-policy"}), ("policy", {"updated_at": float("-inf")}),
+])
+def test_annex_constraints(annex_source, annex_target, table, overrides):
+    valid = annex_source.checkpoint(checkpoint_id=_unique("a-valid"))
+    getattr(annex_source, table)(**overrides)
+    before = annex_source.path.read_bytes()
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert not receipt["success"] and receipt["inserted_total"] == 0
+    assert sum(t["invalid"] for t in receipt["tables"].values()) == 1
+    assert sum(t["scanned"] for t in receipt["tables"].values()) == 2
+    assert _annex_stored(annex_target, "app_session_checkpoints", valid) == []
+    assert annex_source.path.read_bytes() == before
+    if isinstance(annex_target, AnnexRecordingDb):
+        assert annex_target.acquisitions == 0
+
+
+def test_annex_orphan(annex_source, annex_target):
+    missing_parent = _unique("missing-parent")
+    checkpoint = annex_source.checkpoint(session_id=missing_parent)
+    policy = annex_source.policy(session_id=missing_parent)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert receipt["success"], receipt
+    for table, row in [("app_session_checkpoints", checkpoint), ("app_session_policies", policy)]:
+        assert receipt["tables"][table]["orphan"] == 1
+        assert receipt["tables"][table]["invalid"] == 0
+        assert _annex_stored(annex_target, table, row) == [row]
+
+
+def test_annex_retry(annex_source, annex_target):
+    annex_source.checkpoint()
+    annex_source.policy()
+    first = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    second = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert first["success"] and second["success"], (first, second)
+    assert first["inserted_total"] == 2 and second["inserted_total"] == 0
+    assert first["source_digest"] == second["source_digest"]
+    for entry in second["tables"].values():
+        assert entry["scanned"] == entry["equal"] == 1
+        assert entry["insert"] == entry["conflict"] == 0
+
+
+@pytest.mark.parametrize("table,column", [
+    ("app_session_checkpoints", "tenant_id"), ("app_session_checkpoints", "created_at"),
+    ("app_session_policies", "tenant_id"), ("app_session_policies", "updated_at"),
+])
+def test_annex_collision(annex_source, annex_target, table, column):
+    fresh = annex_source.checkpoint(checkpoint_id=_unique("a-fresh"))
+    checkpoint = annex_source.checkpoint(checkpoint_id=_unique("z-collision"))
+    policy = annex_source.policy()
+    expected = checkpoint if table == "app_session_checkpoints" else policy
+    incumbent = dict(expected)
+    incumbent[column] = (_unique("different-tenant") if column == "tenant_id" else
+                         math.nextafter(incumbent[column], math.inf))
+    _annex_seed(annex_target, table, incumbent)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert not receipt["success"] and receipt["inserted_total"] == 0
+    assert receipt["tables"][table]["conflict"] == 1
+    assert receipt["tables"][table]["key_samples"]["conflict"][0]["columns"] == [column]
+    assert _annex_stored(annex_target, table, expected) == [incumbent]
+    assert _annex_stored(annex_target, "app_session_checkpoints", fresh) == []
+    other_table, other_row = (("app_session_policies", policy) if table == "app_session_checkpoints"
+                              else ("app_session_checkpoints", checkpoint))
+    assert _annex_stored(annex_target, other_table, other_row) == []
+    assert incumbent["tenant_id"] not in json.dumps(receipt)
+
+
+def test_annex_bounds_oversized_source(annex_source, annex_target, monkeypatch):
+    # Lower the budget to exercise the exact same prefetch guard cheaply.
+    checkpoint = annex_source.checkpoint(label="x" * 80000)
+    monkeypatch.setattr(RECONCILE, "_ANNEX_MAX_BYTES", 2 * 1024 * 1024)
+    statements = []
+    real_connect = sqlite3.connect
+
+    class TracedConnection(sqlite3.Connection):
+        def execute(self, sql, params=()):
+            statements.append(sql)
+            return super().execute(sql, params)
+
+    def readonly_connect(path, **kwargs):
+        assert path.endswith("?mode=ro") and kwargs["uri"] is True
+        return real_connect(path, factory=TracedConnection, **kwargs)
+
+    monkeypatch.setattr(RECONCILE.sqlite3, "connect", readonly_connect)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert not receipt["success"] and "oversized" in receipt["error"]
+    assert receipt["inserted_total"] == 0
+    assert receipt["failure_key"] == {
+        "table": "app_session_checkpoints", "side": "sqlite",
+        "key_sha256": hashlib.sha256(checkpoint["checkpoint_id"].encode()).hexdigest(),
+    }
+    assert not any(sql.startswith("SELECT checkpoint_id,session_id,") for sql in statements)
+    assert _annex_stored(annex_target, "app_session_checkpoints", checkpoint) == []
+
+
+def test_annex_bounds_oversized_target(annex_source, annex_target, monkeypatch):
+    checkpoint = annex_source.checkpoint(label="small")
+    incumbent = dict(checkpoint, label="x" * 80000)
+    _annex_seed(annex_target, "app_session_checkpoints", incumbent)
+    monkeypatch.setattr(RECONCILE, "_ANNEX_MAX_BYTES", 2 * 1024 * 1024)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert not receipt["success"] and "oversized" in receipt["error"]
+    assert receipt["inserted_total"] == 0
+    assert _annex_stored(annex_target, "app_session_checkpoints", checkpoint) == [incumbent]
+    if isinstance(annex_target, AnnexRecordingDb):
+        assert not any(sql.startswith("SELECT checkpoint_id,session_id,") for sql, _ in annex_target.statements)
+
+
+def test_annex_bounds_deadline_rolls_back_insert(annex_source, annex_target, monkeypatch):
+    checkpoint = annex_source.checkpoint()
+    policy = annex_source.policy()
+    clock = [RECONCILE.time.monotonic()]
+    real_execute = RECONCILE._annex_execute
+    inserts = []
+
+    def expire_after_insert(connection, deadline, sql, params=()):
+        result = real_execute(connection, deadline, sql, params)
+        if sql.startswith("INSERT INTO"):
+            inserts.append(sql)
+            clock[0] += RECONCILE._ANNEX_DEADLINE_SECONDS + 1
+        return result
+
+    monkeypatch.setattr(RECONCILE.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(RECONCILE, "_annex_execute", expire_after_insert)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert len(inserts) == 1, receipt
+    assert not receipt["success"] and "deadline" in receipt["error"]
+    assert receipt["inserted_total"] == 0
+    assert all(e["inserted"] == 0 for e in receipt["tables"].values())
+    assert _annex_stored(annex_target, "app_session_checkpoints", checkpoint) == []
+    assert _annex_stored(annex_target, "app_session_policies", policy) == []
+
+
+@pytest.mark.parametrize("flags", [
+    ["--production"], ["--production", "--apply"],
+    ["--production", "--signed-card", "card.json"],
+    ["--production", "--apply", "--signed-card", "card.json"],
+])
+def test_annex_prod_guard(flags, tmp_path, monkeypatch, capsys):
+    def forbidden(*args, **kwargs):
+        pytest.fail("production guard touched a store or runtime helper")
+
+    for name in ("_platform_db", "_session_store", "default_sqlite_path", "_annex_manifests", "reconcile_annex"):
+        monkeypatch.setattr(RECONCILE, name, forbidden)
+    monkeypatch.setattr(RECONCILE.sqlite3, "connect", forbidden)
+    output = tmp_path / "receipt.json"
+    assert RECONCILE.main(["--mode", "backfill", "--scope", "annex", "--receipt", str(output)] + flags) == 2
+    assert not output.exists()
+    message = capsys.readouterr().err
+    assert "production" in message
+    assert "later step" in message if "--apply" in flags and "--signed-card" in flags else "requires" in message
+
+
+def test_annex_dry_run(annex_source, annex_target, tmp_path, monkeypatch, capsys):
+    equal = annex_source.checkpoint()
+    missing = annex_source.checkpoint(session_id=_unique("orphan-session"))
+    policy = annex_source.policy()
+    _annex_seed(annex_target, "app_session_checkpoints", equal)
+    before = annex_source.path.read_bytes()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("annex called a runtime/initialization helper")
+
+    for name in ("_session_store", "_legacy_connection", "_ensure_source_schema", "default_sqlite_path"):
+        monkeypatch.setattr(RECONCILE, name, forbidden)
+    monkeypatch.setenv("SESSIONS_DB", str(annex_source.path))
+    output = tmp_path / "receipt.json"
+    assert RECONCILE.main(["--mode", "backfill", "--scope", "annex", "--receipt", str(output)]) == 0
+    captured = capsys.readouterr()
+    receipt = json.loads(output.read_text())
+    assert json.loads(captured.out) == receipt
+    assert receipt["dry_run"] and receipt["success"] and receipt["inserted_total"] == 0
+    checkpoint_counts = receipt["tables"]["app_session_checkpoints"]
+    assert {k: checkpoint_counts[k] for k in ("scanned", "insert", "equal", "conflict", "invalid", "orphan")} == {
+        "scanned": 2, "insert": 1, "equal": 1, "conflict": 0, "invalid": 0, "orphan": 1,
+    }
+    assert receipt["tables"]["app_session_policies"]["insert"] == 1
+    assert annex_source.path.read_bytes() == before
+    assert _annex_stored(annex_target, "app_session_checkpoints", equal) == [equal]
+    assert _annex_stored(annex_target, "app_session_checkpoints", missing) == []
+    assert _annex_stored(annex_target, "app_session_policies", policy) == []
+    assert equal["label"] not in captured.out and equal["tenant_id"] not in captured.out
+    again = RECONCILE.reconcile_annex(sqlite_path=annex_source.path)
+    assert again["source_digest"] == receipt["source_digest"]
+    if isinstance(annex_target, AnnexRecordingDb):
+        assert annex_target.read_only
+        assert sum(sql.startswith("INSERT INTO") for sql, _ in annex_target.statements) == 1  # fixture seed only
+        assert not any(sql.startswith("LOCK TABLE") for sql, _ in annex_target.statements)
+
+
+def test_annex_missing_column_does_not_bootstrap(annex_source, monkeypatch, tmp_path, capsys):
+    annex_source.source.raw("ALTER TABLE session_checkpoints DROP COLUMN label")
+    before = annex_source.path.read_bytes()
+
+    def forbidden():
+        pytest.fail("invalid source acquired PostgreSQL")
+
+    monkeypatch.setattr(RECONCILE, "_platform_db", forbidden)
+    output = tmp_path / "receipt.json"
+    assert RECONCILE.main(["--mode", "backfill", "--scope", "annex", "--apply",
+                           "--sqlite", str(annex_source.path), "--receipt", str(output)]) == 2
+    receipt = json.loads(output.read_text())
+    assert "missing manifest columns" in receipt["error"]
+    assert receipt["inserted_total"] == 0
+    assert annex_source.path.read_bytes() == before
+    assert "missing manifest columns" in capsys.readouterr().out
+
+
+def test_annex_missing_source_is_not_created(tmp_path):
+    source = tmp_path / "absent.db"
+    receipt = RECONCILE.reconcile_annex(sqlite_path=source)
+    assert not receipt["success"] and not source.exists()
+
+
+def test_annex_receipt_cannot_overwrite_source(annex_source, capsys):
+    before = annex_source.path.read_bytes()
+    assert RECONCILE.main(["--mode", "backfill", "--scope", "annex", "--apply",
+                           "--sqlite", str(annex_source.path), "--receipt", str(annex_source.path)]) == 2
+    assert "must not overwrite" in capsys.readouterr().err
+    assert annex_source.path.read_bytes() == before
+
+
+def test_annex_bounded_key_samples(annex_source, monkeypatch):
+    database = AnnexRecordingDb()
+    monkeypatch.setattr(RECONCILE, "_platform_db", lambda: database)
+    for _ in range(RECONCILE._KEY_SAMPLE_LIMIT + 5):
+        annex_source.checkpoint(transcript_seq=-1)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    entry = receipt["tables"]["app_session_checkpoints"]
+    assert entry["invalid"] == entry["scanned"] == RECONCILE._KEY_SAMPLE_LIMIT + 5
+    assert len(entry["key_samples"]["invalid"]) == RECONCILE._KEY_SAMPLE_LIMIT
+    assert all(s["columns"] == ["transcript_seq"] for s in entry["key_samples"]["invalid"])
+    assert database.acquisitions == 0
+
+
+def test_annex_orphan_without_parent_table(annex_source, annex_target):
+    checkpoint = annex_source.checkpoint()
+    annex_source.source.raw("DROP TABLE sessions")
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert receipt["success"], receipt
+    assert receipt["tables"]["app_session_checkpoints"]["orphan"] == 1
+    assert receipt["schema_identities"]["sqlite"]["sessions"] is None
+    assert _annex_stored(annex_target, "app_session_checkpoints", checkpoint) == [checkpoint]
+
+
+def test_annex_dry_run_conflict_counts(annex_source, annex_target):
+    fresh = annex_source.checkpoint()
+    conflict = annex_source.checkpoint()
+    incumbent = dict(conflict, tenant_id=_unique("incumbent-tenant"))
+    _annex_seed(annex_target, "app_session_checkpoints", incumbent)
+    before = annex_source.path.read_bytes()
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path)
+    assert receipt["dry_run"] and not receipt["success"]
+    counts = receipt["tables"]["app_session_checkpoints"]
+    assert counts["scanned"] == 2 and counts["insert"] == counts["conflict"] == 1
+    assert counts["equal"] == counts["invalid"] == receipt["inserted_total"] == 0
+    assert annex_source.path.read_bytes() == before
+    assert _annex_stored(annex_target, "app_session_checkpoints", fresh) == []
+    assert _annex_stored(annex_target, "app_session_checkpoints", conflict) == [incumbent]
+
+
+@pytest.mark.parametrize("defect", ["missing_column", "type", "nullable", "primary_key", "check", "foreign_key"])
+def test_annex_target_schema_refuses_drift(annex_source, monkeypatch, defect):
+    annex_source.checkpoint()
+    database = AnnexRecordingDb()
+    original = database.execute
+
+    def drift(sql, params=()):
+        result = original(sql, params)
+        if "FROM information_schema.columns" in sql:
+            for row in result.rows:
+                if row["column_name"] == "created_at":
+                    if defect == "missing_column":
+                        result.rows.remove(row)
+                    elif defect == "type":
+                        row["data_type"] = "real"
+                    elif defect == "nullable":
+                        row["is_nullable"] = "YES"
+                    break
+        if "FROM pg_constraint" in sql:
+            for row in result.rows:
+                if row["table_name"] == "app_session_checkpoints":
+                    if defect == "primary_key" and row["contype"] == "p":
+                        row["columns"] = ["checkpoint_id", "tenant_id"]
+                    elif defect == "check" and row["contype"] == "c":
+                        row["definition"] = "CHECK ((transcript_seq >= 0 OR transcript_seq < 0))"
+            if defect == "foreign_key":
+                result.rows.append({"table_name": "app_session_checkpoints", "contype": "f",
+                                    "convalidated": True, "definition": "FOREIGN KEY (session_id)",
+                                    "columns": ["session_id"]})
+        return result
+
+    monkeypatch.setattr(database, "execute", drift)
+    monkeypatch.setattr(RECONCILE, "_platform_db", lambda: database)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert not receipt["success"] and receipt["inserted_total"] == 0
+    assert database.rollbacks == 1
+    assert not any(sql.startswith("INSERT INTO") for sql, _ in database.statements)
+
+
+def test_annex_ordered_keyset_and_default_receipt(annex_source, monkeypatch, tmp_path, capsys):
+    for key in ("z", "a", "m"):
+        annex_source.checkpoint(checkpoint_id=key)
+    database = AnnexRecordingDb()
+    monkeypatch.setattr(RECONCILE, "_platform_db", lambda: database)
+    real_connect = sqlite3.connect
+    statements = []
+
+    class TracedConnection(sqlite3.Connection):
+        def execute(self, sql, params=()):
+            statements.append((sql, params))
+            return super().execute(sql, params)
+
+    def readonly_connect(path, **kwargs):
+        assert path.endswith("?mode=ro") and kwargs["uri"]
+        return real_connect(path, factory=TracedConnection, **kwargs)
+
+    monkeypatch.setattr(RECONCILE.sqlite3, "connect", readonly_connect)
+    monkeypatch.chdir(tmp_path)
+    assert RECONCILE.main(["--mode", "backfill", "--scope", "annex", "--sqlite", str(annex_source.path)]) == 0
+    receipt = json.loads((tmp_path / "annex-backfill-receipt.json").read_text())
+    assert receipt["dry_run"] and receipt["inserted_total"] == 0
+    assert json.loads(capsys.readouterr().out) == receipt
+    full_reads = [(sql, params) for sql, params in statements if sql.startswith("SELECT checkpoint_id,session_id,")]
+    assert [params[0] for _, params in full_reads] == ["a", "m", "z"] * 2
+    assert all("LIMIT 1" in sql for sql, _ in full_reads)
+    assert any("AND checkpoint_id COLLATE BINARY > ?" in sql and
+               "ORDER BY checkpoint_id COLLATE BINARY LIMIT 1" in sql for sql, _ in statements)
+    assert not any("OFFSET" in sql or re.search(r"SELECT\s+\*", sql) for sql, _ in statements)
+    assert not any(sql.startswith("INSERT INTO") for sql, _ in database.statements)
+
+
+def test_annex_failure_after_insert_rolls_back_and_redacts(annex_source, annex_target, monkeypatch):
+    checkpoint = annex_source.checkpoint()
+    real_execute = RECONCILE._annex_execute
+    inserts = []
+
+    def fail_after_insert(connection, deadline, sql, params=()):
+        result = real_execute(connection, deadline, sql, params)
+        if sql.startswith("INSERT INTO"):
+            inserts.append(sql)
+            raise RuntimeError("postgresql://user:private-password@host/db")
+        return result
+
+    monkeypatch.setattr(RECONCILE, "_annex_execute", fail_after_insert)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=annex_source.path, apply=True)
+    assert len(inserts) == 1, receipt
+    assert not receipt["success"] and receipt["inserted_total"] == 0
+    assert "private-password" not in json.dumps(receipt)
+    assert _annex_stored(annex_target, "app_session_checkpoints", checkpoint) == []
+
+
+def test_annex_unwritable_receipt_refuses_before_database(annex_source, tmp_path, monkeypatch, capsys):
+    def forbidden(**kwargs):
+        pytest.fail("apply ran without a writable receipt")
+
+    monkeypatch.setattr(RECONCILE, "reconcile_annex", forbidden)
+    assert RECONCILE.main(["--mode", "backfill", "--scope", "annex", "--apply",
+                           "--sqlite", str(annex_source.path), "--receipt", str(tmp_path)]) == 2
+    assert "receipt unavailable" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("apply,card", [(False, None), (True, None), (False, Path("card")), (True, Path("card"))])
+def test_annex_prod_guard_api(tmp_path, monkeypatch, apply, card):
+    def forbidden(*args, **kwargs):
+        pytest.fail("production API touched a store")
+
+    monkeypatch.setattr(RECONCILE, "_annex_manifests", forbidden)
+    monkeypatch.setattr(RECONCILE, "_platform_db", forbidden)
+    monkeypatch.setattr(RECONCILE.sqlite3, "connect", forbidden)
+    with pytest.raises(RECONCILE.AnnexError, match="later step" if apply and card else "requires"):
+        RECONCILE.reconcile_annex(sqlite_path=tmp_path / "missing.db", apply=apply,
+                                  production=True, signed_card=card)
