@@ -4375,7 +4375,7 @@ def build_suites() -> List[Suite]:
               _py_pytest("tests/test_integration_turn_grant_lifecycle.py"), 1),
         Suite("server-integration-tools", "turn-bound integration read endpoints", "pytest", SERVER,
               _py_pytest("tests/test_integration_tool_service.py")
-              + ["tests/test_integration_tool_routes.py", "tests/test_x03_material_provenance.py",
+              + ["tests/test_integration_tool_routes.py", "tests/test_integration_original_import.py", "tests/test_x03_material_provenance.py",
                  "tests/test_x03_action_discovery.py", "tests/test_x03_action_discovery_author.py", "tests/test_x03_material_selection_author.py",
                   "tests/test_x03_material_revision_author.py",
                   "tests/test_x03_material_array_diff_author.py",

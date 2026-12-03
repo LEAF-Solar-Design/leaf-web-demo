@@ -72,3 +72,13 @@ def action_catalog(parsed=Depends(_request)):
 @router.post("/internal/integrations/elements")
 def elements(parsed=Depends(_request)):
     return _execute("elements", parsed)
+
+
+@router.post("/internal/integrations/original-inspect")
+def original_inspect(parsed=Depends(_request)):
+    return _execute("original_inspect", parsed)
+
+
+@router.post("/internal/integrations/original-import")
+def original_import(parsed=Depends(_request)):
+    return _execute("original_import", parsed)

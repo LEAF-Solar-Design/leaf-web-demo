@@ -28,6 +28,7 @@ import platform_link
 import session_store
 import turn_runner
 import agent_gate
+import project_original_structure as original_structure
 
 try:
     from . import integration_turn_grant_crypto as crypto
@@ -181,6 +182,20 @@ def normalize(operation, value):
                     or re.fullmatch(r"[A-Za-z0-9_-]+", after) is None):
                 raise ReadFailure("invalid_input")
             args["after"] = after
+    elif operation in {"original_inspect", "original_import"}:
+        allowed = {"material_id", "confirmation_id"}
+        if operation == "original_import":
+            allowed |= {"sha256", "definition", "mapping", "selection"}
+        if set(value) - allowed or "material_id" not in value:
+            raise ReadFailure("invalid_input")
+        try:
+            canonical_uuid(value["material_id"])
+            args = strict_json(json.dumps(value, allow_nan=False).encode("utf-8"))
+        except (ValueError, TypeError, UnicodeError, ReadFailure):
+            raise ReadFailure("invalid_input") from None
+        args.pop("confirmation_id", None)
+        if operation == "original_import":
+            validate_original_import(args)
     elif operation == "elements":
         if set(value) - {"recipe", "expectedRevision", "confirmation_id"} or "recipe" not in value:
             raise ReadFailure("invalid_input")
@@ -215,6 +230,96 @@ def canonical_uuid(value):
     if type(value) is not str or len(value) != 36 or str(UUID(value)) != value or UUID(value).int == 0:
         raise ReadFailure("denied")
     return value
+
+
+def validate_original_import(args):
+    if not {"sha256", "definition", "mapping"} <= args.keys():
+        raise ReadFailure("invalid_input")
+    validate("DatasetDefinitionV1", args["definition"])
+    validate("TransformMappingV1", args["mapping"])
+    definition, mapping = args["definition"], args["mapping"]
+    lineage = definition["lineage"]
+    ids = [field["id"] for field in definition["fields"]]
+    mapped = [field["field_id"] for field in mapping["fields"]]
+    by_id = {field["id"]: field for field in definition["fields"]}
+    if (type(args["sha256"]) is not str or re.fullmatch(r"[a-f0-9]{64}", args["sha256"]) is None
+            or lineage.get("kind") != "project_material"
+            or lineage.get("material_id") != args["material_id"] or lineage.get("sha256") != args["sha256"]
+            or len(set(ids)) != len(ids) or sorted(ids) != sorted(mapped)
+            or len(set(definition["key_fields"])) != len(definition["key_fields"])):
+        raise ReadFailure("invalid_input")
+    reserved = {"__proto__", "prototype", "constructor"}
+    for entry in mapping["fields"]:
+        parts = entry["pointer"][1:].split("/") if entry["pointer"] else []
+        if (entry["field_id"] in reserved or len(parts) > 32 or any(
+                part.replace("~1", "/").replace("~0", "~") in reserved for part in parts)):
+            raise ReadFailure("invalid_input")
+    for key in definition["key_fields"]:
+        field = by_id.get(key)
+        if not field or field["nullable"] or field["type"]["kind"] not in {"identifier", "text", "count"}:
+            raise ReadFailure("invalid_input")
+    if "time_field" in definition:
+        field = by_id.get(definition["time_field"])
+        if not field or field["type"]["kind"] not in {"date", "instant"}:
+            raise ReadFailure("invalid_input")
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        ZoneInfo(definition["reporting_time_zone"])
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ReadFailure("invalid_input") from None
+    if "selection" in args:
+        selection = args["selection"]
+        pointer = selection.get("records_pointer") if type(selection) is dict else None
+        if (type(selection) is not dict or set(selection) != {"records_pointer"}
+                or type(pointer) is not str or len(pointer) > 1024
+                or (pointer and not pointer.startswith("/")) or re.search(r"~(?:[^01]|$)", pointer)):
+            raise ReadFailure("invalid_input")
+        parts = pointer[1:].split("/") if pointer else []
+        if len(parts) > 32 or any(part.replace("~1", "/").replace("~0", "~") in
+                                  {"__proto__", "prototype", "constructor"} for part in parts):
+            raise ReadFailure("invalid_input")
+        if not pointer:
+            del args["selection"]
+    body = {key: args[key] for key in ("definition", "mapping", "selection") if key in args}
+    if len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 65536:
+        raise ReadFailure("invalid_input")
+
+
+def original_material(authority, args):
+    from leaf_platform import project_reference_materials as metadata
+    from leaf_platform.project_lifecycle import LifecycleForbidden, LifecycleUnavailable
+    try:
+        material = metadata.get_material(authority.tenant_id, authority.project_id,
+                                         authority.binding_id, args["material_id"])
+    except (LifecycleForbidden, LifecycleUnavailable):
+        raise ReadFailure("denied") from None
+    if (not material or material.get("org_id") != authority.tenant_id
+            or material.get("project_id") != authority.project_id
+            or material.get("material_id") != args["material_id"]):
+        raise ReadFailure("denied")
+    if (material.get("media_type") != "application/json" or type(material.get("byte_size")) is not int
+            or not 0 < material["byte_size"] <= original_structure.MAX_BYTES):
+        raise ReadFailure("invalid_input")
+    if "sha256" in args and args["sha256"] != material.get("sha256"):
+        raise ReadFailure("conflict")
+    if "definition" in args and args["definition"]["lineage"]["byte_length"] != material["byte_size"]:
+        raise ReadFailure("invalid_input")
+    return material
+
+
+def original_gate_args(operation, args):
+    # Gate and audit only bounded material/dataset metadata, never file values.
+    if operation == "original_inspect":
+        projected = {"operation": "datasets", "limit": 1}
+    else:
+        definition = args["definition"]
+        projected = {"material_id": args["material_id"], "sha256": args["sha256"],
+                     "dataset_id": definition["id"], "dataset_version": definition["version"],
+                     "field_count": len(definition["fields"]),
+                     "record_pointer": args.get("selection", {}).get("records_pointer", "")}
+    if "confirmation_id" in args:
+        projected["confirmation_id"] = args["confirmation_id"]
+    return projected
 
 
 def authority_headers(tenant, session, turn):
@@ -639,7 +744,7 @@ class IntegrationToolService:
         yield from self._catalog_pages("datasets", tenant, session, turn, limit, authority)
 
     def _resolve_operation(self, operation, tenant, session, turn):
-        if operation in {"elements", "action_catalog"}:
+        if operation in {"elements", "action_catalog", "original_import"}:
             if self.resolve_write is not None:
                 return self.resolve_write(tenant, session, turn)
             return resolve_current(tenant, session, turn, write=True)
@@ -878,7 +983,7 @@ class IntegrationToolService:
             args = normalize(operation, value)
             if provider_statuses is not None:
                 args["statuses"] = list(provider_statuses)
-            saving = operation == "elements"
+            saving = operation in {"elements", "original_import"}
             def resolve():
                 return self._resolve_operation(operation, tenant, session, turn)
             current = resolve()
@@ -891,7 +996,7 @@ class IntegrationToolService:
             binding.__post_init__()
             required = ("element_save" if saving else
                         "action_discovery" if operation == "action_catalog" else
-                        "dataset_discovery" if operation == "datasets" else "dataset_query")
+                        "dataset_discovery" if operation in {"datasets", "original_inspect"} else "dataset_query")
 
             def check():
                 fresh = resolve()
@@ -910,16 +1015,41 @@ class IntegrationToolService:
                     fresh = check()
                     verdict = self.gate(
                         fresh.authority.tenant_id, fresh.authority.session_id, fresh.authority.turn_id,
+                        "import_project_original" if operation == "original_import" else
                         "save_integration_element" if saving else "read_integration_data",
-                        args, fresh.capabilities, tier=fresh.tier,
+                        original_gate_args(operation, args) if operation in {"original_inspect", "original_import"} else args,
+                        fresh.capabilities, tier=fresh.tier,
                         subject=fresh.authority.subject, policy_session_id=fresh.authority.session_id)
                     if _reflection(verdict, token):
                         raise ReadFailure("invalid_response")
                     output = {"gate": project_gate(verdict)}
                     if verdict["decision"] == "allow":
                         check()
+                        if operation in {"original_inspect", "original_import"}:
+                            material = original_material(fresh.authority, args)
+                            if operation == "original_inspect":
+                                from project_reference_materials import read_content
+                                raw = read_content(fresh.authority.tenant_id, fresh.authority.project_id, material)
+                                if (len(raw) != material["byte_size"] or len(raw) > original_structure.MAX_BYTES
+                                        or hashlib.sha256(raw).hexdigest() != material["sha256"]):
+                                    raise ReadFailure("invalid_response")
+                                try:
+                                    structure = original_structure.inspect_structure(original_structure.parse_original(raw))
+                                except (ValueError, UnicodeError, RecursionError):
+                                    raise ReadFailure("invalid_input") from None
+                                output["result"] = {"material_id": material["material_id"], "sha256": material["sha256"],
+                                                    "byte_size": material["byte_size"], **structure}
+                                check()
+                                if _reflection(output, token):
+                                    raise ReadFailure("invalid_response")
+                                return output
                         base = fresh.authority.origin + "/api/v1/projects/" + fresh.authority.project_id + "/integrations/datasets"
-                        if saving:
+                        if operation == "original_import":
+                            method = "POST"
+                            url = fresh.authority.origin + "/api/v1/projects/" + fresh.authority.project_id + "/integrations/dataset-imports"
+                            body = json.dumps({key: args[key] for key in ("definition", "mapping", "selection") if key in args},
+                                              ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+                        elif saving:
                             method = "PUT" if "expectedRevision" in args else "POST"
                             url = fresh.authority.origin + "/api/v1/projects/" + fresh.authority.project_id + "/integrations/elements"
                             if method == "PUT":
@@ -965,7 +1095,18 @@ class IntegrationToolService:
                         if _reflection(value, token):
                             raise ReadFailure("invalid_response")
                         try:
-                            if saving:
+                            if operation == "original_import":
+                                if type(value) is not dict:
+                                    raise ReadFailure("invalid_response")
+                                validate("IntegrationRefV1", value.get("reference"))
+                                if (value["reference"]["id"] != args["definition"]["id"]
+                                        or value["reference"]["version"] != args["definition"]["version"]
+                                        or type(value.get("revision")) is not int or not 1 <= value["revision"] <= 9007199254740991
+                                        or type(value.get("rowCount")) is not int or not 0 <= value["rowCount"] <= 9007199254740991
+                                        or value.get("status") != "complete"):
+                                    raise ReadFailure("invalid_response")
+                                projected = {key: value[key] for key in ("reference", "revision", "rowCount", "status")}
+                            elif saving:
                                 if type(value) is not dict:
                                     raise ReadFailure("invalid_response")
                                 validate("IntegrationElementV1", value.get("element"))

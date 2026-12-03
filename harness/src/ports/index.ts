@@ -10,6 +10,7 @@ export const SPINE_TOOL_NAMES = [
   "author_tool", "author_stage_status", "propose_plan", "request_publication", "request_confirmation", "propose_overlay",
   "customize_platform", "finish_project", "project_completion_status", "view_control",
   "integration_datasets", "integration_action_catalog", "integration_query",
+  "integration_inspect_original", "integration_import_original",
   "integration_save_element", "propose_project_page", "inspect_project_photo", "propose_project_photo_assignments",
   "device_list", "device_install_package", "device_ha_step", "device_light",
   "device_light_states", "device_command_status",
