@@ -213,8 +213,9 @@ def test_session_error_redacts():
 
 
 class WorkspacePage:
-    def __init__(self, body="", loading_timeout=False, networkidle_timeout=False):
+    def __init__(self, body="", loading_timeout=False, networkidle_timeout=False, titles=()):
         self.body = body
+        self.titles = list(titles)
         self.loading_timeout = loading_timeout
         self.networkidle_timeout = networkidle_timeout
         self.calls = []
@@ -251,11 +252,15 @@ class WorkspacePage:
             raise TimeoutError("projects still loading")
 
     def locator(self, selector):
-        assert selector == "body"
+        assert selector in ("body", 'button[title^="Session details · build "]')
         return self
 
     def inner_text(self):
         return self.body
+
+    def evaluate_all(self, expression):
+        assert expression == "buttons => buttons.map(button => button.title)"
+        return self.titles
 
 
 def test_open_workspace_waits_and_build():
@@ -278,10 +283,25 @@ def test_open_workspace_waits_and_build():
     assert [call[1] for call in page.calls if call[0] == "role"] == ["link", "button"]
 
 
-def test_open_workspace_loading_timeout_and_absent_build():
-    assert session.open_workspace(WorkspacePage(loading_timeout=True)) == {
-        "web_build": None, "projects_loading_timeout": True, "landing_networkidle_timeout": False
+@pytest.mark.parametrize("footer", ["", "Studio Build " + SOURCE[:7], "Studio Build " + SOURCE])
+def test_open_workspace_reads_details_with_or_without_full_footer(footer):
+    assert session.open_workspace(WorkspacePage(
+        footer, loading_timeout=True, titles=[f"Session details · build {SOURCE}"]
+    )) == {
+        "web_build": SOURCE, "projects_loading_timeout": True, "landing_networkidle_timeout": False
     }
+
+
+def test_open_workspace_refuses_absent_full_build():
+    with pytest.raises(session.SessionError, match="build SHA is missing"):
+        session.open_workspace(WorkspacePage("Studio Build " + SOURCE[:7]))
+
+
+def test_open_workspace_refuses_conflicting_full_builds():
+    with pytest.raises(session.SessionError, match="build SHA sources disagree"):
+        session.open_workspace(WorkspacePage(
+            "Studio Build " + SOURCE, titles=[f"Session details · build {'0' * 40}"]
+        ))
 
 
 def test_open_workspace_networkidle_timeout_is_best_effort():
