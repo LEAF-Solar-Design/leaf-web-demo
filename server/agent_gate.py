@@ -1035,6 +1035,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
          subject: Optional[str] = None,
          policy_session_id: Optional[str] = None,
          authority_turn_id: Optional[str] = None,
+         plan_turn: bool = False,
          scope_refusal: Optional[str] = None) -> Dict[str, Any]:
     """Run the full gate chain for one proposed agent action.
 
@@ -1264,13 +1265,13 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
         return _create_and_await()
 
     # Consent precedes ALL redemption paths, including already-granted action
-    # confirmations and session grants. The rollout flag is authoritative for
-    # the composer plan path; persisted plan_first also tightens older clients.
+    # confirmations and session grants. The harness supplies the composer turn
+    # choice; persisted plan_first also tightens older clients.
     discovery = action in {
         "read_platform_state", "run_read_tool", "inspect_project_photo",
-        "ask_user", "request_confirmation",
+        "ask_user", "request_confirmation", "read_integration_data",
     }
-    requires_plan = not discovery and (plan_mode or _plan_first_session(
+    requires_plan = not discovery and ((plan_mode and plan_turn) or _plan_first_session(
         tenant_id, policy_session_id or session_id))
     if requires_plan and not (plan_mode and action == "author_tool"):
         reason = _session_plan_refusal(tenant_id, policy_session_id or session_id, subject)
@@ -1278,7 +1279,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
             # Older drawing clients still render their initial consent chip.
             # It is not plan consent: redemption re-enters this check and
             # cannot execute until a session-bound plan has been approved.
-            if (reason == "plan_required" and not plan_mode
+            if (reason == "plan_required" and not plan_turn
                     and action == "run_drawing_edit_tool" and not args.get("confirmation_id")):
                 return _create_and_await()
             return _deny(reason, act=act, extra={"gate": "policy"})

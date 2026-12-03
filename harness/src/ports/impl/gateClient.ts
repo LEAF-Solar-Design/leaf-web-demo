@@ -33,6 +33,11 @@ export interface HttpGateClientOptions {
 
 const GATE_PATH = "/internal/agent/gate";
 
+/** Host turn metadata, separate from model-supplied tool arguments. */
+export interface PlanGateCheckContext extends GateCheckContext {
+  plan_turn?: boolean;
+}
+
 function diagnosticProperty(value: unknown, key: string): unknown {
   try {
     return typeof value === "object" && value !== null
@@ -93,7 +98,7 @@ export class HttpGateClient implements GateClient {
   async check(
     action: string,
     args: Record<string, unknown>,
-    ctx: GateCheckContext,
+    ctx: PlanGateCheckContext,
   ): Promise<GateCheckResult> {
     let res: Response;
     let transportStarted = false;
@@ -111,6 +116,7 @@ export class HttpGateClient implements GateClient {
           tenant_id: ctx.tenantId,
           session_id: ctx.sessionId,
           turn_id: ctx.turnId,
+          plan_turn: ctx.plan_turn === true,
           ...(ctx.authoritySessionId
             ? { authority_session_id: ctx.authoritySessionId }
             : {}),

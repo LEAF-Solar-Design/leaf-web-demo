@@ -23,6 +23,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import type { PlanGateCheckContext } from "../impl/gateClient.js";
 import type {
   GateCheckContext,
   GateCheckResult,
@@ -48,7 +49,7 @@ const KNOWN_ACTIONS = new Set([
 export interface RecordedGateCheck {
   action: string;
   args: Record<string, unknown>;
-  ctx: GateCheckContext;
+  ctx: PlanGateCheckContext;
   decision: GateCheckResult["decision"];
 }
 
@@ -108,7 +109,7 @@ export class FakeGateClient implements GateClient {
   async check(
     action: string,
     args: Record<string, unknown>,
-    ctx: GateCheckContext,
+    ctx: PlanGateCheckContext,
   ): Promise<GateCheckResult> {
     const result = this.decide(action, args, ctx);
     this.checks.push({ action, args, ctx, decision: result.decision });

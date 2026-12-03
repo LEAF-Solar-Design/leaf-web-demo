@@ -28,6 +28,7 @@ import {
   ProjectPageProposalRequest,
 } from "../ports/impl/appRunClient.js";
 import type { IntegrationTool } from "../ports/impl/appRunClient.js";
+import type { PlanGateCheckContext } from "../ports/impl/gateClient.js";
 import type {
   IntentSynthesizer,
   TurnIntent,
@@ -1296,12 +1297,14 @@ export class ConverseLoop {
             proposingPlan = true;
             ownsProposal = true;
           }
-          verdict = await gate.check(consult.action, consult.args, {
+          const gateContext: PlanGateCheckContext = {
             tenantId, sessionId, turnId,
+            plan_turn: instant.planMode,
             ...(tool === "finish_project" || tool === "propose_project_page" || tool === "inspect_project_photo" || tool === "propose_project_photo_assignments" ? {
               authoritySessionId: instant.authoritySessionId, authorityTurnId: instant.authorityTurnId,
             } : {}),
-          });
+          };
+          verdict = await gate.check(consult.action, consult.args, gateContext);
         }
 
         // A deny is a RELAYABLE result, not a crash: the model explains it calmly.

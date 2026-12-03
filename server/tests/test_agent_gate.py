@@ -87,6 +87,19 @@ def test_kill_switch_beats_everything(agent_env):
     assert agent_gate.kill_switch_active() is True
 
 
+def test_rollout_alone_keeps_author_plan_binding_but_not_auto_plan_consent(monkeypatch):
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    # These callers omit plan_turn, as existing non-harness callers do.
+    result = _gate("finish_project", {
+        "title": "Report", "prompt": "Create report", "delivery_profile": "report",
+        "intended_user": "Owner", "workflow": "Open report", "artifact_refs": [],
+    })
+    assert result["decision"] == "allow", result
+    author = _gate("author_tool", {"description": "Build a report tool"})
+    assert author["decision"] == "deny" and author["reason"] == "plan_required", author
+
+
 def test_unknown_action_denies():
     res = _gate("no_such_action")
     assert res["decision"] == "deny"

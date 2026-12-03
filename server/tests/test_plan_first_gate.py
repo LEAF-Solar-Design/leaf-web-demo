@@ -10,7 +10,7 @@ ConverseLoop, and there EVERY tool call already passes the app gate
 (a) is on the live path, (b) already owns confirmation-id minting — which only
 the app may do, since a locally minted id renders a chip that
 POST /api/agent/approvals/{id} answers 404 — and (c) already knows the session,
-so the harness needs no new field and cannot assert its own gating.
+so persisted plan-first remains authoritative even without a harness signal.
 
 Plan consent is required before mutations, including direct dispatch and
 retries carrying an individual action confirmation. Discovery remains usable.
@@ -166,11 +166,79 @@ def plan_rollout(monkeypatch):
     monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
 
 
-def _call(sid, action, args, *, subject=SUBJECT, tenant="tenant-pfg"):
+def _call(sid, action, args, *, subject=SUBJECT, tenant="tenant-pfg", plan_turn=True):
     return agent_gate.gate(tenant, "harness-private", f"turn-{uuid.uuid4()}",
                            action, args, {"build": True, "converse": True, "run_write": True},
                            subject=subject, policy_session_id=sid,
+                           plan_turn=plan_turn,
                            authority_turn_id=f"app-turn-{uuid.uuid4()}")
+
+
+@pytest.mark.parametrize("persisted", [False, True])
+def test_integration_discovery_without_a_plan(plan_rollout, persisted):
+    sid = _session()["session_id"]
+    if persisted:
+        session_policy.set_policy(sid, "tenant-pfg", "plan_first")
+    result = _call(sid, "read_integration_data", {"operation": "datasets", "limit": 50},
+                   plan_turn=not persisted)
+    assert result["decision"] == "allow", result
+
+
+@pytest.mark.parametrize("action,args", [
+    ("finish_project", _finish("report")),
+    ("run_drawing_edit_tool", {"tool": "add-panel"}),
+    ("save_integration_element", {"recipe": {
+        "schema_version": 1, "id": "sales-view", "title": "Sales", "kind": "dataset.table",
+        "dataset_ref": {"id": "sales", "version": 1, "digest": "a" * 64},
+        "query": {"fields": ["amount"], "limit": 5},
+        "props": {"columns": ["amount"], "row_limit": 5},
+    }}),
+])
+def test_rollout_without_plan_turn_preserves_auto_actions(plan_rollout, action, args):
+    sid = _session()["session_id"]
+    result = _call(sid, action, args, plan_turn=False)
+    assert result["decision"] == "allow", result
+
+
+def test_plan_turn_requires_latest_approved_card_without_persisted_policy(plan_rollout):
+    sid = _session()["session_id"]
+    assert _call(sid, "finish_project", _finish("report"))["reason"] == "plan_required"
+    cid = _call(sid, "propose_build_plan", {"plan": _plan("report")})["confirmation_id"]
+    assert agent_gate.grant_approval(cid, by=SUBJECT)[0]
+    assert _call(sid, "finish_project", _finish("report"))["decision"] == "allow"
+
+
+def test_persisted_plan_first_cannot_be_disabled_by_turn_signal(plan_rollout):
+    sid = _session()["session_id"]
+    session_policy.set_policy(sid, "tenant-pfg", "plan_first")
+    result = _call(sid, "finish_project", _finish("report"), plan_turn=False)
+    assert result["decision"] == "deny" and result["reason"] == "plan_required"
+
+
+@pytest.mark.parametrize("signal", [None, False, True])
+def test_gate_route_passes_plan_turn_with_false_default(monkeypatch, signal):
+    from routers import agent as agent_router
+
+    monkeypatch.setenv("LEAF_APP_DISPATCH_SECRET", "test-secret")
+    monkeypatch.setattr(session_store, "active_turn_tier", lambda *_: "demo")
+    monkeypatch.setattr(session_store, "active_turn_subject", lambda *_: SUBJECT)
+    monkeypatch.setattr(session_store, "get_session", lambda *_: None)
+    monkeypatch.setattr(agent_router.entity_scope, "gate_scope_refusal", lambda *_: None)
+    captured = {}
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        return {"decision": "allow"}
+
+    monkeypatch.setattr(agent_gate, "gate", capture)
+    request = agent_router.GateRequest(
+        tenant_id="tenant-pfg", session_id="harness-private", turn_id="harness-turn",
+        authority_session_id="app-session", authority_turn_id="app-turn",
+        action="finish_project", args=_finish("report"),
+        **({} if signal is None else {"plan_turn": signal}))
+    agent_router.internal_gate(request, x_dispatch_secret="test-secret")
+    assert captured["plan_turn"] is (signal is True)
+    assert captured["policy_session_id"] == "app-session"
 
 
 @pytest.mark.parametrize("kind", ["dashboard", "report", "workflow"])
@@ -232,7 +300,7 @@ def test_action_approval_cannot_replace_plan_or_cross_session_subject_tenant(pla
 def test_non_plan_campaign_flow_is_unchanged(monkeypatch):
     monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "off")
     sid = _session()["session_id"]
-    assert _call(sid, "finish_project", _finish("report"))["decision"] == "allow"
+    assert _call(sid, "finish_project", _finish("report"), plan_turn=False)["decision"] == "allow"
 
 
 def test_new_pending_or_declined_card_supersedes_prior_consent(plan_rollout, monkeypatch):
@@ -260,13 +328,14 @@ def test_expired_plan_cannot_authorize_campaign_but_consumed_author_plan_can(pla
     assert _call(sid, "finish_project", _finish("workflow"))["reason"] == "plan_expired"
 
 
-def test_legacy_drawing_chip_cannot_bypass_the_plan_gate(monkeypatch):
-    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "off")
+@pytest.mark.parametrize("rollout", ["off", "all"])
+def test_legacy_drawing_chip_cannot_bypass_the_plan_gate(monkeypatch, rollout):
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", rollout)
     sid = _session()["session_id"]
     session_policy.set_policy(sid, "tenant-pfg", "plan_first")
-    pending = _call(sid, "run_drawing_edit_tool", {"tool": "add-panel"})
+    pending = _call(sid, "run_drawing_edit_tool", {"tool": "add-panel"}, plan_turn=False)
     assert pending["decision"] == "awaiting_approval"
     assert agent_gate.grant_approval(pending["confirmation_id"], by=SUBJECT)[0]
     result = _call(sid, "run_drawing_edit_tool", {
-        "tool": "add-panel", "confirmation_id": pending["confirmation_id"]})
+        "tool": "add-panel", "confirmation_id": pending["confirmation_id"]}, plan_turn=False)
     assert result["decision"] == "deny" and result["reason"] == "plan_required"

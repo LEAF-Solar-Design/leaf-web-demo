@@ -18,6 +18,7 @@ import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { SPINE_SYSTEM_PROMPT } from "../src/agent/spineSystemPrompt.js";
 import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
+import { HttpGateClient } from "../src/ports/impl/gateClient.js";
 import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
 import type {
   ConverseEvent,
@@ -71,8 +72,8 @@ describe("plan-first campaign dispatch", () => {
       const attempt = async (input: ConverseRunInput) => {
         offers.push(input.tools.list().includes("finish_project"));
         permissions.push((await input.canUseTool("mcp__spine__finish_project", finish)).behavior);
-        results.push(await input.tools.execute("finish_project", finish));
-        results.push(await input.tools.execute("mcp__spine__finish_project", finish));
+        results.push(await input.tools.execute("finish_project", { ...finish, plan_turn: false }));
+        results.push(await input.tools.execute("mcp__spine__finish_project", { ...finish, plan_turn: false }));
       };
       const events: ConverseEvent[] = [];
       const turn = async (run: typeof step, confirm?: { confirmationId: string; approved: boolean }, authoritySessionId = "app-session") => {
@@ -99,7 +100,7 @@ describe("plan-first campaign dispatch", () => {
       expect(permissions).toEqual(["deny", "deny", approved ? "allow" : "deny", approved ? "allow" : "deny"]);
       if (approved) {
         expect(check).toHaveBeenCalledWith("finish_project", finish, expect.objectContaining({
-          authoritySessionId: "app-session", authorityTurnId: "app-turn" }));
+          authoritySessionId: "app-session", authorityTurnId: "app-turn", plan_turn: true }));
         const calls = finishProject.mock.calls.length;
         await turn(attempt, undefined, "foreign-app-session");
         expect(finishProject).toHaveBeenCalledTimes(calls);
@@ -107,17 +108,19 @@ describe("plan-first campaign dispatch", () => {
         await turn(attempt); // server remains authoritative despite the local approval
         expect(finishProject).toHaveBeenCalledTimes(calls);
       }
+      expect(check.mock.calls.length).toBeGreaterThan(0);
+      expect(check.mock.calls.every(([, , ctx]) => ctx.plan_turn === true)).toBe(true);
     }
   });
 
   it("preserves ordinary finish_project dispatch when plan mode is off", async () => {
     const finishProject = vi.fn(async () => ({ campaign_id: "ordinary-campaign" }));
     const gate = new FakeGateClient();
-    vi.spyOn(gate, "check").mockResolvedValue({ decision: "allow" });
+    const check = vi.spyOn(gate, "check").mockResolvedValue({ decision: "allow" });
     const results: SpineToolResult[] = [];
     const runner: SpineConverseRunner = { async *run(input) {
       results.push(await input.tools.execute("finish_project", { title: "Report", prompt: "Create a report",
-        delivery_profile: "report", intended_user: "Owner", workflow: "Open report", artifact_refs: [] }));
+        delivery_profile: "report", intended_user: "Owner", workflow: "Open report", artifact_refs: [], plan_turn: true }));
       yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
     } };
     const loop = new ConverseLoop({ runner, gate, appRun: Object.assign(new FakeAppRunClient(), { finishProject }),
@@ -129,6 +132,18 @@ describe("plan-first campaign dispatch", () => {
     expect(results).toHaveLength(1);
     expect(results[0]?.isError).not.toBe(true);
     expect(finishProject).toHaveBeenCalledTimes(1);
+    expect(check).toHaveBeenCalledWith("finish_project", expect.any(Object), expect.objectContaining({ plan_turn: false }));
+  });
+
+  it.each([undefined, false, true])("sends only the trusted gate context plan_turn (%s)", async planTurn => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ decision: "allow" })));
+    const gate = new HttpGateClient({ appBaseUrl: "http://app", dispatchSecret: "test-secret", fetchImpl });
+    await gate.check("finish_project", { plan_turn: planTurn !== true }, {
+      tenantId: "tenant", sessionId: "session", turnId: "turn", plan_turn: planTurn,
+    });
+    const body = JSON.parse(fetchImpl.mock.calls[0]![1]!.body as string);
+    expect(body.plan_turn).toBe(planTurn === true);
+    expect(body.args.plan_turn).toBe(planTurn !== true);
   });
 });
 
