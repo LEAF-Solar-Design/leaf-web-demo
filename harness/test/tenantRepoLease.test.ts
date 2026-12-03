@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { EventEmitter } from "node:events";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ProjectRepositoryAuthority } from "../src/ports/index.js";
 import {
@@ -33,6 +34,71 @@ const PROJECT_LEASE_KEY = [
 const testUrl =
   process.env.PG_REPO_LEASE_TEST_URL ??
   process.env.PG_SESSION_STORE_TEST_URL;
+
+describe("tenant repo checked-out connection", () => {
+  function fixture() {
+    const client = Object.assign(new EventEmitter(), {
+      query: vi.fn(async (_sql: string) => ({ rows: [], rowCount: 1 })),
+      release: vi.fn(),
+    });
+    const pool = Object.assign(new EventEmitter(), { connect: vi.fn(async () => client) });
+    const coordinator = new PgTenantRepoLeaseCoordinator({ pool: pool as unknown as Pool });
+    const lease = { tenantId: "test", ownerToken: "owner", generation: "1", lost: false, repoDirs: new Set<string>() };
+    return { client, pool, coordinator, lease };
+  }
+
+  it("handles client errors, loses the fence, and discards the checkout promptly", async () => {
+    const { client, pool, coordinator, lease } = fixture();
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    let finish!: () => void;
+    const action = new Promise<void>(resolve => { finish = resolve; });
+    const run = coordinator.runFenced(lease, () => { started(); return action; });
+    const rejection = expect(run).rejects.toMatchObject({ code: "tenant_repo_lease_lost" });
+    await ready;
+    expect(pool.listenerCount("error")).toBe(1);
+    expect(() => client.emit("error", new Error("socket closed"))).not.toThrow();
+    await rejection;
+    expect(lease.lost).toBe(true);
+    expect(client.release).toHaveBeenCalledWith(expect.objectContaining({ code: "tenant_repo_lease_lost" }));
+    expect(client.listenerCount("error")).toBe(0);
+    finish();
+    await Promise.resolve();
+    expect(client.query.mock.calls.some(([sql]) => sql.startsWith("UPDATE"))).toBe(false);
+    expect(client.query).not.toHaveBeenCalledWith("COMMIT");
+  });
+
+  it.each([false, true])("heartbeats every 60s and clears the timer (failure=%s)", async fail => {
+    vi.useFakeTimers();
+    try {
+      const { client, coordinator, lease } = fixture();
+      let started!: () => void;
+      const ready = new Promise<void>(resolve => { started = resolve; });
+      let finish!: () => void;
+      const action = new Promise<void>(resolve => { finish = resolve; });
+      const run = coordinator.runFenced(lease, () => { started(); return action; });
+      const outcome = fail
+        ? expect(run).rejects.toMatchObject({ code: "tenant_repo_lease_lost" })
+        : expect(run).resolves.toBeUndefined();
+      await ready;
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(client.query).not.toHaveBeenCalledWith("SELECT 1");
+      if (fail) client.query.mockRejectedValueOnce(new Error("heartbeat failed"));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.query.mock.calls.filter(([sql]) => sql === "SELECT 1")).toHaveLength(1);
+      if (!fail) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(client.query.mock.calls.filter(([sql]) => sql === "SELECT 1")).toHaveLength(2);
+      }
+      finish();
+      await outcome;
+      const count = client.query.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(client.query).toHaveBeenCalledTimes(count);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+});
 
 describe("tenant repo lease production gate", () => {
   it("returns the exact witness and fence from one project lease acquisition", async () => {

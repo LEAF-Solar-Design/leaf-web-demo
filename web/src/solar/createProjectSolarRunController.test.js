@@ -75,6 +75,36 @@ afterEach(async () => {
 })
 
 describe('bounded project Solar run controller', () => {
+  it.each(['solar-solve-proposal', 'solar-commit-solve'])('preserves a storage-unavailable 503 for %s as uncertain', async (tool) => {
+    for (const recovered of [false, true]) {
+      const run = setup()
+      const intent = { ...run.preparedIntent, tool, ...(tool === 'solar-solve-proposal'
+        ? { solveContext: { frame_ref: 'frame-1', expected_rev: 0 } } : { proposalJobId: J }) }
+      if (recovered) run.projectClient.submitRun.mockResolvedValueOnce(loss)
+      run.projectClient.submitRun.mockResolvedValueOnce({ ok: false, status: 503,
+        reason: 'SIP_R1_STORE_UNAVAILABLE', envelope: { error: {
+          reason_code: 'SIP_R1_STORE_UNAVAILABLE', message: 'private-server-prose' } } })
+      expect(await run.controller.onProjectSubmit(intent, run.options)).toEqual(local('SIP_R1_STORE_UNAVAILABLE', 503))
+      expect(await run.settled()).toEqual({ ...unknown(null), reasonCode: 'SIP_R1_STORE_UNAVAILABLE',
+        message: 'Solar storage was briefly unavailable. The server may still finish this step, so check the job before trying again.' })
+      expect(run.projectClient.submitRun).toHaveBeenCalledTimes(recovered ? 2 : 1)
+      expect(run.projectClient.readJob).not.toHaveBeenCalled()
+      expect(run.onOutcome).toHaveBeenCalledOnce()
+      expect(vi.getTimerCount()).toBe(0)
+      run.controller.dispose()
+    }
+  })
+  it.each([null, { error: { reason_code: 'OTHER' } }, { error: {} },
+    { error: { reason_code: 503 } }])('keeps other or malformed 503 responses unknown: %j', async (envelope) => {
+    const run = setup()
+    run.projectClient.submitRun.mockResolvedValueOnce({ ok: false, status: 503,
+      reason: 'SIP_R1_STORE_UNAVAILABLE', envelope })
+    const intent = { ...run.preparedIntent, tool: 'solar-commit-solve', proposalJobId: J }
+    expect(await run.controller.onProjectSubmit(intent, run.options)).toEqual(local('SIP_R13B_OUTCOME_UNKNOWN'))
+    expect(await run.settled()).toEqual(unknown(null))
+    expect(run.projectClient.submitRun).toHaveBeenCalledOnce()
+    expect(run.projectClient.readJob).not.toHaveBeenCalled()
+  })
   it('G17 real wire refusal is definite on first submit', async () => {
     for (const [tool, label, suffix] of [
       ['solar-panels-from-drawing', 'Import panels from drawing', ': Refresh preview, then Review & run.'],
