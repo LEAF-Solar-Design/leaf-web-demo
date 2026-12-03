@@ -149,7 +149,7 @@ const malformedCodes = [
 describe('pure Solar string composer', () => {
   it('SC1 Ground view preserves frame and slot order', () => {
     expect(makeView()).toEqual({ ok: true, binding: { drawingId: 'd1', drawingVersion: 7, rev: 2 },
-      design: 'Ground', savedLimit: 27, rows: [
+      design: 'Ground', savedLimit: 26, rows: [
         { frameIndex: 0, frameId: ground.frames[0].id, name: 'Group 1', slotCount: 3, panelIds: P.slice(0, 3) },
         { frameIndex: 1, frameId: ground.frames[1].id, name: 'Group 2', slotCount: 2, panelIds: P.slice(3) },
       ], panels: [], assignedCount: 0 })
@@ -552,7 +552,7 @@ describe('project Solar string composer', () => {
   it('R10-02 Ground projection preserves canonical identity and freezes public containers', () => {
     const view = projectView()
     expect(view).toEqual({ ok: true, binding: projectBinding, rev: 2,
-      intakeSha256: 'b'.repeat(64), graphSha256: 'c'.repeat(64), design: 'Ground', savedLimit: 27,
+      intakeSha256: 'b'.repeat(64), graphSha256: 'c'.repeat(64), design: 'Ground', savedLimit: 26,
       rows: [{ frameIndex: 0, frameId: ground.frames[0].id, name: 'Group 1', slotCount: 3, panelIds: P.slice(0, 3) },
         { frameIndex: 1, frameId: ground.frames[1].id, name: 'Group 2', slotCount: 2, panelIds: P.slice(3) }],
       panels: [], assignedCount: 0 })
