@@ -413,11 +413,16 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
 
 // Mount the upload controller only on the live material pane. Its policy
 // request must not run when the drawing profiles or offline demo boot.
-function LiveProjectMaterialIntake({ project, artifacts, onAttachmentStarted, onAttached, onRunArlo }) {
+function LiveProjectMaterialIntake({ project, artifacts, onAttachmentStarted, onAttached, onAdopted, onRunArlo }) {
   const projectUpload = useDrawingUploadController()
   const attachmentRef = useRef(null)
   const materialIntake = useMaterialIntake({ upload: projectUpload,
-    onAttached: (row) => onAttached(row, attachmentRef.current) })
+    onAttached: (row) => {
+      const seated = onAttached(row, attachmentRef.current)
+      // Only a drawing the controller actually seated counts as adopted; the result is returned unchanged.
+      if (typeof onAdopted === 'function') Promise.resolve(seated).then(ok => { if (ok === true) onAdopted(row) }, () => {})
+      return seated
+    } })
   useEffect(() => () => attachmentRef.current?.dispose(), [])
   const startMaterialUpload = (file) => {
     if (!project?.project_id) return
@@ -4573,6 +4578,13 @@ export default function App() {
   }, [projectMode, mock, surfaceSlots.toolbar.profile, catalogRunContext?.drawingId, catalogRunContext?.drawingVersion, catalogRunContext?.projectId])
   const boardVisible = !!studioGround && (startOpen || surfaceSlots.ground === 'board')
   const [browserPanel, setBrowserPanel] = useState('none')
+  // One key per seated adoption (the adopted version id). App's layout effect runs after the
+  // environment's own [profile, scopeKey] reset in the same commit, so the Project sidebar,
+  // which holds the version picker, opens once per adoption and is not closed again.
+  const [projectAdoption, setProjectAdoption] = useState(null)
+  useLayoutEffect(() => {
+    if (projectAdoption) setBrowserPanel('project')
+  }, [projectAdoption])
   const [browserHeaderActionsOpen, setBrowserHeaderActionsOpen] = useState(false)
   const transcriptDestination = resolveConversationDestination({
     hasDockHost: Boolean(commandTranscriptHost), agentMode, sessionId: agentSessionId,
@@ -6051,6 +6063,7 @@ export default function App() {
                       artifacts={workspace.drawing_artifacts || []}
                       onAttachmentStarted={() => captureProjectMaterialSelection(workspaceController, session.controller)}
                       onAttached={(row, capture) => seatAttachedProjectDrawing(workspaceController, row, capture)}
+                      onAdopted={(row) => setProjectAdoption(row.version_id)}
                       onRunArlo={onRunArloReference}
                     /> : <p>Material will be available after the project opens.</p>,
                   catalog: <ul>{railFamilies.map((family) => <li key={family.family_id}>{family.label}</li>)}</ul>,
