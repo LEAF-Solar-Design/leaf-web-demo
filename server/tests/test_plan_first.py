@@ -92,7 +92,7 @@ _counter = [0]
 
 def _new_session(tenant: str = "tenant-pf") -> Dict[str, Any]:
     _counter[0] += 1
-    drawing_id = f"dwg-pf-{_counter[0]}-{time.time()}"
+    drawing_id = f"dwg-pf-{_counter[0]}-{time.time_ns()}"
     provision_drawing(tenant, drawing_id)
     return session_store.get_or_create_session(tenant, drawing_id)
 
