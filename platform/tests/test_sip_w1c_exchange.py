@@ -138,8 +138,8 @@ def _respond(s):
     assert _capture(s) == "stored"
 
 
-def _read(s):
-    return exchanges.get_exchange(s.scope, s.attempt)
+def _read(s, *, conn=None):
+    return exchanges.get_exchange(s.scope, s.attempt, conn=conn)
 
 
 def _completed(s, scope=None):
@@ -638,11 +638,12 @@ def test_migration_is_idempotent(world):
     _respond(s)
     before = _read(s)
     sql = (ROOT / "platform/migrations/0078_project_solve_exchanges.sql").read_text(encoding="utf-8")
-    for _ in range(2):
-        with pg.db.transaction() as conn:
-            for statement in pg.db._split_sql_statements(sql):
-                conn.execute(statement)
-    assert _read(s) == before
+    with pg.db.connection() as conn:
+        with conn.transaction(force_rollback=True):
+            for _ in range(2):
+                for statement in pg.db._split_sql_statements(sql):
+                    conn.execute(statement)
+            assert _read(s, conn=conn) == before
 
 
 PRINCIPAL = sha256(b"test-issuer|test-subject").hexdigest()
@@ -813,11 +814,12 @@ def test_async_migration_reapplication_preserves_custody(world):
     exchanges.record_grid(s.scope, s.attempt, uuid4())
     before = _read(s)
     sql = (ROOT / "platform/migrations/0094_project_solve_async.sql").read_text(encoding="utf-8")
-    for _ in range(2):
-        with pg.db.transaction() as conn:
-            for statement in pg.db._split_sql_statements(sql):
-                conn.execute(statement)
-    assert _read(s) == before
+    with pg.db.connection() as conn:
+        with conn.transaction(force_rollback=True):
+            for _ in range(2):
+                for statement in pg.db._split_sql_statements(sql):
+                    conn.execute(statement)
+            assert _read(s, conn=conn) == before
 
 
 def _piece(s, index=0):
@@ -826,7 +828,9 @@ def _piece(s, index=0):
     return SimpleNamespace(**{**vars(s), "scope": scope})
 
 
-def _completed_piece(s):
+def _completed_piece(s, *, conn=None):
+    if conn is not None:
+        return exchanges.read_completed_piece_exchange(s.scope, conn=conn)
     with pg.db.connection() as conn:
         return exchanges.read_completed_piece_exchange(s.scope, conn=conn)
 
@@ -1084,8 +1088,9 @@ def test_piece_migration_reapplication_preserves_legacy_and_piece_custody(world)
     _complete(piece)
     legacy, child = _read(parent), _completed_piece(piece)
     sql = (ROOT / "platform/migrations/0104_project_solve_piece_exchanges.sql").read_text(encoding="utf-8")
-    for _ in range(2):
-        with pg.db.transaction() as conn:
-            for statement in pg.db._split_sql_statements(sql):
-                conn.execute(statement)
-    assert _read(parent) == legacy and _completed_piece(piece) == child
+    with pg.db.connection() as conn:
+        with conn.transaction(force_rollback=True):
+            for _ in range(2):
+                for statement in pg.db._split_sql_statements(sql):
+                    conn.execute(statement)
+            assert _read(parent, conn=conn) == legacy and _completed_piece(piece, conn=conn) == child
