@@ -47,8 +47,18 @@ function fixed(value, places, shift = 0) {
   const digits = n.toString().padStart(places + 1, '0')
   return places ? `${digits.slice(0, -places)}.${digits.slice(-places)}` : digits
 }
-const money = (value) => decimal(value) ? `$${fixed(value, 3).replace(/(\.\d{2})0$/, '$1')}` : 'Unavailable'
-const share = (value) => decimal(value) ? `${fixed(value, 2, 2)}%` : 'Unavailable'
+const money = (value) => {
+  const d = decimal(value)
+  if (!d) return 'Unavailable'
+  if (d.n > 0n && d.n * 1000n < 10n ** BigInt(d.scale)) return '<$0.001'
+  return `$${fixed(value, 3).replace(/(\.\d{2})0$/, '$1')}`
+}
+const share = (value) => {
+  const d = decimal(value)
+  if (!d) return 'Unavailable'
+  if (d.n > 0n && d.n * 20000n < 10n ** BigInt(d.scale)) return '<0.01%'
+  return `${fixed(value, 2, 2)}%`
+}
 const quantity = (value) => typeof value === 'number' || decimal(value) ? String(value) : 'Unavailable'
 
 function shiftMonth(period, delta) {

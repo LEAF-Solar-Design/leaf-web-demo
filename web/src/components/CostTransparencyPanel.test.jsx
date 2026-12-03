@@ -249,11 +249,27 @@ describe('cost transparency', () => {
     expect(panel.textContent).not.toMatch(/[\u2013\u2014]/)
   })
 
-  it.each([['0.001000', '$0.001'], ['0.000001', '$0.00'], ['0.000000', '$0.00']])('displays the API total %s precisely', async (amount, displayed) => {
+  it.each([['0.001000', '$0.001'], ['0.000001', '<$0.001'], ['0.000999', '<$0.001'], ['0.000000', '$0.00'], ['3.000001', '$3.00']])('displays the API total %s precisely', async (amount, displayed) => {
     respond({ ...fixture, your_total_implied_cost_usd: amount })
     await openPanel()
     const totals = screen.getByRole('rowheader', { name: 'Totals' }).closest('tr')
     expect(within(totals).getByText(displayed)).toBeInTheDocument()
+  })
+
+  it.each([['0.000001', '<0.01%'], ['0.000049999', '<0.01%'], ['0.00005', '0.01%']])('displays the nonzero share %s without hiding it', async (value, displayed) => {
+    respond({ ...fixture, resources: [{ ...fixture.resources[0], your_share: value }] })
+    await openPanel()
+    const row = screen.getByRole('rowheader', { name: /APS engine/ }).closest('tr')
+    expect(within(row).getAllByRole('cell')[3]).toHaveTextContent(displayed)
+  })
+
+  it('displays true zero costs and shares as zero', async () => {
+    respond({ ...fixture, resources: [{ ...fixture.resources[0], your_implied_cost_usd: '0.000000', your_share: '0.000000' }] })
+    await openPanel()
+    const row = screen.getByRole('rowheader', { name: /APS engine/ }).closest('tr')
+    const cells = within(row).getAllByRole('cell')
+    expect(cells[3]).toHaveTextContent(/^0\.00%$/)
+    expect(cells[4]).toHaveTextContent(/^\$0\.00$/)
   })
 
   it('does not infer a missing API total from resource rows', async () => {
