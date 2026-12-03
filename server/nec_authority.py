@@ -9,11 +9,6 @@ import queue
 import threading
 import time
 
-try:
-    from . import core_host_client
-except ImportError:
-    import core_host_client
-
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _invalid_mode_logged = False
@@ -185,6 +180,10 @@ def _compare(kind, edition, inputs, python_result):
     core_version = None
     count = 1
     try:
+        try:
+            from . import core_host_client
+        except ImportError:
+            import core_host_client
         endpoint, items, expected = _ADAPTERS[kind](inputs, python_result)
         count = len(items)
         response = getattr(core_host_client, endpoint)(edition, items)

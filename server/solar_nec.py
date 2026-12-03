@@ -53,10 +53,13 @@ from __future__ import annotations
 
 from decimal import Decimal, localcontext, ROUND_HALF_UP
 import math
+import os
 
 
 def _shadow(kind, inputs, result):
     """Observe completed Python calculations without changing their return value."""
+    if os.environ.get("LEAF_NEC_AUTHORITY") != "shadow":
+        return result
     nec_authority = None
     try:
         try:
@@ -66,8 +69,7 @@ def _shadow(kind, inputs, result):
                 import nec_authority
             except ImportError:
                 from server import nec_authority
-        if nec_authority.mode() == "shadow":
-            nec_authority.shadow_compare(kind, "2023", inputs, result)
+        nec_authority.shadow_compare(kind, "2023", inputs, result)
     except Exception:
         # Shadow telemetry must never affect a product calculation.
         if nec_authority is not None:
