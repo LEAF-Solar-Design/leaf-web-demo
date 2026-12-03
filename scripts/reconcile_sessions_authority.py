@@ -36,10 +36,15 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
+import queue
+import re
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -1206,9 +1211,423 @@ def default_sqlite_path() -> Path:
     return Path(_session_store().DB_PATH)
 
 
+BASELINE_SELECTORS = ("LEAF_SESSIONS_STORE", "LEAF_SESSION_ANNEX_STORE")
+BASELINE_TABLES = tuple(TABLE_COLUMNS) + (
+    "app_session_checkpoints", "app_session_policies",
+)
+
+
+class BaselineError(RuntimeError):
+    """Safe to report: messages contain field names, never provider values."""
+
+
+def _baseline_call(field: str, operation: Any, deadline: float) -> Any:
+    """Bound even injected providers without waiting for a stuck worker on exit.
+
+    Providers must be read-only: a timed-out daemon may finish its read later.
+    Real network requests also have transport-level timeouts and no retries.
+    """
+    remaining = min(10.0, deadline - time.monotonic())
+    if remaining <= 0:
+        raise BaselineError(f"{field}: total timeout")
+    result: queue.Queue = queue.Queue(maxsize=1)
+
+    def run() -> None:
+        try:
+            result.put((True, operation()))
+        except Exception:  # Never propagate SDK/driver messages containing secrets.
+            result.put((False, None))
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        ok, value = result.get(timeout=remaining)
+    except queue.Empty:
+        raise BaselineError(f"{field}: timeout") from None
+    if not ok:
+        raise BaselineError(f"{field}: unreadable observation")
+    if time.monotonic() > deadline:
+        raise BaselineError(f"{field}: total timeout")
+    return value
+
+
+class LiveBaselineProvider:
+    """Read ECS/ECR/EFS/AWS Backup and the locally configured PostgreSQL.
+
+    Run in the app's database environment. Cluster/service/container are explicit
+    targets; no deployment or database bootstrap helper is ever invoked here.
+    """
+
+    def __init__(self, *, cluster: str, service: str, container: str, region: str | None):
+        self.cluster, self.service, self.container = cluster, service, container
+        self.region = region
+        self._clients: dict[str, Any] = {}
+
+    def _client(self, service: str) -> Any:
+        import boto3
+        from botocore.config import Config
+
+        if service not in self._clients:
+            self._clients[service] = boto3.client(
+                service, region_name=self.region,
+                config=Config(connect_timeout=5, read_timeout=5,
+                              retries={"total_max_attempts": 1}),
+            )
+        return self._clients[service]
+
+    def deployment(self) -> dict[str, Any]:
+        ecs = self._client("ecs")
+        response = ecs.describe_services(cluster=self.cluster, services=[self.service])
+        if response.get("failures") or len(response["services"]) != 1:
+            raise ValueError("service unavailable")
+        service = response["services"][0]
+        if (len(service["deployments"]) != 1 or service["pendingCount"] or
+                not service["runningCount"] or
+                service["desiredCount"] != service["runningCount"]):
+            raise ValueError("deployment not steady")
+        listing = ecs.list_tasks(cluster=self.cluster, serviceName=self.service,
+                                 desiredStatus="RUNNING", maxResults=100)
+        if listing.get("nextToken") or not listing["taskArns"]:
+            raise ValueError("task pagination bound")
+        tasks = ecs.describe_tasks(cluster=self.cluster, tasks=listing["taskArns"])
+        if tasks.get("failures") or len(tasks["tasks"]) != service["runningCount"]:
+            raise ValueError("incomplete tasks")
+        digests = set()
+        for task in tasks["tasks"]:
+            if task["taskDefinitionArn"] != service["taskDefinition"]:
+                raise ValueError("mixed revisions")
+            # Runtime overrides cannot be mistaken for task-definition defaults.
+            if any(c.get("environment") or c.get("environmentFiles")
+                   for c in task.get("overrides", {}).get("containerOverrides", [])):
+                raise ValueError("runtime environment override")
+            app = [c for c in task["containers"] if c["name"] == self.container]
+            if len(app) != 1 or app[0].get("lastStatus") != "RUNNING":
+                raise ValueError("missing running app")
+            digests.add(app[0]["imageDigest"])
+        if len(digests) != 1:
+            raise ValueError("mixed images")
+        self.task_definition = ecs.describe_task_definition(
+            taskDefinition=service["taskDefinition"])["taskDefinition"]
+        apps = [c for c in self.task_definition["containerDefinitions"]
+                if c["name"] == self.container]
+        if len(apps) != 1:
+            raise ValueError("app definition missing")
+        self.app = apps[0]
+        self._deployment = {"task_definition": service["taskDefinition"],
+                            "revision": self.task_definition["revision"],
+                            "image_digest": digests.pop(),
+                            "tasks": sorted(listing["taskArns"])}
+        return self._deployment
+
+    def configuration(self) -> dict[str, Any]:
+        """Fetch the config blob of the *running digest*, never a mutable tag."""
+        from urllib.request import urlopen
+
+        image = self.app["image"]
+        registry, repository = image.split("/", 1)
+        repository = repository.split("@", 1)[0].split(":", 1)[0]
+        digest = self._deployment["image_digest"]
+        manifest_response = self._client("ecr").batch_get_image(
+            registryId=registry.split(".")[0], repositoryName=repository,
+            imageIds=[{"imageDigest": digest}],
+            acceptedMediaTypes=["application/vnd.docker.distribution.manifest.v2+json",
+                                "application/vnd.oci.image.manifest.v1+json"],
+        )
+        if manifest_response.get("failures") or len(manifest_response["images"]) != 1:
+            raise ValueError("image manifest unavailable")
+        manifest_text = manifest_response["images"][0]["imageManifest"]
+        if "sha256:" + hashlib.sha256(manifest_text.encode()).hexdigest() != digest:
+            raise ValueError("manifest digest mismatch")
+        manifest = json.loads(manifest_text)
+        blob_digest = manifest["config"]["digest"]
+        download = self._client("ecr").get_download_url_for_layer(
+            registryId=registry.split(".")[0], repositoryName=repository,
+            layerDigest=blob_digest,
+        )
+        with urlopen(download["downloadUrl"], timeout=5) as response:
+            blob = response.read(1024 * 1024 + 1)
+        if len(blob) > 1024 * 1024 or "sha256:" + hashlib.sha256(blob).hexdigest() != blob_digest:
+            raise ValueError("config digest mismatch")
+        defaults = dict(item.split("=", 1) for item in json.loads(blob)["config"]["Env"])
+        environment = {item["name"]: item["value"] for item in self.app.get("environment", [])}
+        if len(environment) != len(self.app.get("environment", [])):
+            raise ValueError("duplicate environment entries")
+        names = (*BASELINE_SELECTORS, "SESSIONS_DB")
+        if self.app.get("environmentFiles") or any(
+            item["name"] in names for item in self.app.get("secrets", [])
+        ):
+            raise ValueError("unresolved configuration source")
+        effective = {}
+        for name in names:
+            if name in environment:
+                effective[name] = {"value": environment[name], "source": "task_definition"}
+            else:
+                effective[name] = {"value": defaults[name], "source": "image_default"}
+        self.environment = {**defaults, **environment}
+        return effective
+
+    def storage(self) -> dict[str, Any]:
+        path = self.environment["SESSIONS_DB"]
+        mounts = [m for m in self.app.get("mountPoints", [])
+                  if path.startswith(m["containerPath"].rstrip("/") + "/")]
+        if not mounts:
+            raise ValueError("sessions path has no mount")
+        mount = max(mounts, key=lambda m: len(m["containerPath"]))
+        volume = next(v for v in self.task_definition["volumes"]
+                      if v["name"] == mount["sourceVolume"])
+        efs = volume["efsVolumeConfiguration"]
+        access_point = efs["authorizationConfig"]["accessPointId"]
+        ap = self._client("efs").describe_access_points(AccessPointId=access_point)["AccessPoints"]
+        if len(ap) != 1 or ap[0]["FileSystemId"] != efs["fileSystemId"]:
+            raise ValueError("EFS access point mismatch")
+        fs = self._client("efs").describe_file_systems(FileSystemId=efs["fileSystemId"])["FileSystems"]
+        if len(fs) != 1 or fs[0]["LifeCycleState"] != "available":
+            raise ValueError("EFS unavailable")
+        self.resource_arn = fs[0]["FileSystemArn"]
+        return {"path": path, "file_system": efs["fileSystemId"],
+                "access_point": access_point, "mount": mount["containerPath"],
+                "root_directory": ap[0]["RootDirectory"]["Path"]}
+
+    def postgres(self) -> dict[str, Any]:
+        database = _platform_db()
+        # Bind the queried database to this deployment, rather than accepting an
+        # unrelated local DATABASE_URL as production evidence. Secrets stay in
+        # memory and are never included in an exception or observation.
+        deployed_url = self.environment.get("DATABASE_URL")
+        references = [s["valueFrom"] for s in self.app.get("secrets", [])
+                      if s["name"] == "DATABASE_URL"]
+        if references:
+            if len(references) != 1 or deployed_url:
+                raise ValueError("ambiguous database configuration")
+            reference = references[0]
+            if ":secretsmanager:" in reference:
+                parts = reference.split(":")
+                args = {"SecretId": ":".join(parts[:7])}
+                if len(parts) > 8 and parts[8]:
+                    args["VersionStage"] = parts[8]
+                if len(parts) > 9 and parts[9]:
+                    args["VersionId"] = parts[9]
+                deployed_url = self._client("secretsmanager").get_secret_value(**args)["SecretString"]
+                if len(parts) > 7 and parts[7]:
+                    deployed_url = json.loads(deployed_url)[parts[7]]
+            else:
+                deployed_url = self._client("ssm").get_parameter(
+                    Name=reference, WithDecryption=True)["Parameter"]["Value"]
+        if not deployed_url:
+            raise ValueError("DATABASE_URL must be available in deployment environment")
+        if deployed_url != database.get_database_url():
+            raise ValueError("local database does not match deployment")
+        with database.transaction(read_only=True, isolation="repeatable read") as conn:
+            conn.execute("SET LOCAL statement_timeout = '5s'")
+            conn.execute("SET LOCAL lock_timeout = '5s'")
+            identity = conn.execute(
+                "SELECT current_database() AS database, current_schema() AS schema, "
+                "current_user AS username"
+            ).fetchone()
+            migrations = conn.execute(
+                "SELECT name FROM leaf_schema_migrations ORDER BY name LIMIT 1001"
+            ).fetchall()
+            if len(migrations) > 1000:
+                raise ValueError("migration bound")
+            grants = {}
+            for table in BASELINE_TABLES:
+                grants[table] = {}
+                for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                    row = conn.execute(
+                        "SELECT has_table_privilege(current_user, %s, %s) AS allowed",
+                        (identity["schema"] + "." + table, privilege),
+                    ).fetchone()
+                    grants[table][privilege] = row["allowed"]
+            usage = conn.execute(
+                "SELECT has_schema_privilege(current_user, current_schema(), 'USAGE') AS allowed"
+            ).fetchone()["allowed"]
+            return {"host": conn.info.host, "database": identity["database"],
+                    "schema": identity["schema"], "user": identity["username"],
+                    "migrations": [r["name"] for r in migrations],
+                    "grants": grants, "schema_usage": usage,
+                    "pool_max_size": database.pool_max_size_from_env(self.environment)}
+
+    def backup(self) -> dict[str, Any]:
+        points = []
+        token = None
+        for _ in range(10):
+            args = {"ResourceArn": self.resource_arn, "MaxResults": 100}
+            if token:
+                args["NextToken"] = token
+            response = self._client("backup").list_recovery_points_by_resource(**args)
+            points.extend(p for p in response["RecoveryPoints"] if p["Status"] == "COMPLETED")
+            token = response.get("NextToken")
+            if not token:
+                break
+        if token or not points:
+            raise ValueError("backup unavailable or pagination exceeded")
+        latest = max(points, key=lambda p: p["CreationDate"])
+        return {"identity": latest["RecoveryPointArn"],
+                "time": latest["CreationDate"].astimezone(timezone.utc).isoformat()}
+
+
+def _baseline_validate(field: str, value: Any) -> None:
+    """An exact output schema prevents accidental credential-bearing additions."""
+    shapes = {
+        "deployment": {"task_definition", "revision", "image_digest", "tasks"},
+        "configuration": {*BASELINE_SELECTORS, "SESSIONS_DB"},
+        "storage": {"path", "file_system", "access_point", "mount", "root_directory"},
+        "postgres": {"host", "database", "schema", "user", "migrations", "grants",
+                     "schema_usage", "pool_max_size"},
+        "backup": {"identity", "time"},
+    }
+    if not isinstance(value, dict) or set(value) != shapes[field]:
+        raise BaselineError(f"{field}: missing or unexpected fields")
+    migration_names = {p.name for p in (ROOT / "platform" / "migrations").glob("*.sql")}
+
+    def safe(item: Any) -> bool:
+        if isinstance(item, dict):
+            return all(safe(k) and safe(v) for k, v in item.items())
+        if isinstance(item, list):
+            return bool(item) and all(safe(v) for v in item)
+        if isinstance(item, str):
+            # Names such as 0028_overlay_tokens.sql describe schema, not secrets.
+            if item in migration_names:
+                return True
+            return bool(item) and len(item) <= 2048 and bool(re.fullmatch(r"[\w./:@+ =-]+", item)) and not re.search(
+                r"(?i)(password|secret|token|credential|postgres(?:ql)?://|AKIA[0-9A-Z]{16})", item
+            )
+        return isinstance(item, (bool, int))
+
+    if not safe(value):
+        raise BaselineError(f"{field}: invalid or credential-shaped value")
+    if field == "deployment":
+        if (type(value["revision"]) is not int or value["revision"] < 1 or
+                not isinstance(value["task_definition"], str) or
+                not isinstance(value["image_digest"], str) or
+                not isinstance(value["tasks"], list) or
+                not all(isinstance(task, str) for task in value["tasks"]) or
+                not re.fullmatch(r"sha256:[0-9a-f]{64}", value["image_digest"]) or
+                not value["task_definition"].endswith(":" + str(value["revision"]))):
+            raise BaselineError("deployment.revision: inconsistent identity")
+    if field == "configuration":
+        for name, selected in value.items():
+            if (not isinstance(selected, dict) or set(selected) != {"value", "source"} or
+                    selected["source"] not in ("task_definition", "image_default")):
+                raise BaselineError(f"configuration.{name}: missing source")
+            if name in BASELINE_SELECTORS and selected["value"] not in (
+                "legacy", "shadow", "dual_write", "dual_write_shadow", "postgres"
+            ):
+                raise BaselineError(f"configuration.{name}: invalid selector")
+            if name == "SESSIONS_DB" and (not isinstance(selected["value"], str) or
+                                          not selected["value"].startswith("/")):
+                raise BaselineError("configuration.SESSIONS_DB: invalid absolute path")
+    if field == "storage":
+        if (not all(isinstance(v, str) for v in value.values()) or
+                not value["path"].startswith(value["mount"].rstrip("/") + "/") or
+                ".." in value["path"].split("/") or
+                not value["mount"].startswith("/") or
+                not value["root_directory"].startswith("/") or
+                not value["file_system"].startswith("fs-") or
+                not value["access_point"].startswith("fsap-")):
+            raise BaselineError("storage: inconsistent EFS mount")
+    if field == "postgres":
+        if (not all(isinstance(value[k], str) for k in ("host", "database", "schema", "user")) or
+                not isinstance(value["migrations"], list) or
+                not all(isinstance(m, str) for m in value["migrations"]) or
+                len(value["migrations"]) != len(set(value["migrations"])) or
+                not isinstance(value["grants"], dict)):
+            raise BaselineError("postgres: invalid identity or migration evidence")
+        grants = value["grants"]
+        if (value["schema_usage"] is not True or set(grants) != set(BASELINE_TABLES) or
+                any(set(g) != {"SELECT", "INSERT", "UPDATE", "DELETE"} or
+                    any(v is not True for v in g.values()) for g in grants.values())):
+            raise BaselineError("postgres.grants: missing effective grant")
+        applied = value["migrations"]
+        required = [name for name in migration_names
+                    if name[:4] in {"0012", "0035", "0039", "0053", "0029"}]
+        if not set(required).issubset(applied):
+            raise BaselineError("postgres.migrations: missing required migration")
+        if type(value["pool_max_size"]) is not int or value["pool_max_size"] < 1:
+            raise BaselineError("postgres.pool_max_size: invalid limit")
+    if field == "backup":
+        try:
+            if not isinstance(value["identity"], str):
+                raise ValueError("invalid backup identity")
+            stamp = datetime.fromisoformat(value["time"])
+            if stamp.tzinfo is None or stamp > datetime.now(timezone.utc):
+                raise ValueError("invalid backup time")
+        except (TypeError, ValueError):
+            raise BaselineError("backup.time: invalid timestamp") from None
+
+
+def baseline(*, provider: Any, expected: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Collect only allowlisted observations; compare every expected identity leaf.
+
+    Expected files are either a previous receipt or its flat observation values,
+    with operator-supplied ``rpo`` and ``rto`` (positive seconds). Timestamps and
+    the derived hash are excluded from comparisons and from the identity hash.
+    """
+    deadline = time.monotonic() + 120
+    values: dict[str, Any] = {}
+    observations = {}
+    for field in ("deployment", "configuration", "storage", "postgres", "backup"):
+        value = _baseline_call(field, getattr(provider, field), deadline)
+        _baseline_validate(field, value)
+        values[field] = value
+        observations[field] = {"value": value, "observed_at": datetime.now(timezone.utc).isoformat()}
+    again = _baseline_call("deployment", provider.deployment, deadline)
+    if again != values["deployment"]:
+        raise BaselineError("deployment: changed during observation")
+    if values["configuration"]["SESSIONS_DB"]["value"] != values["storage"]["path"]:
+        raise BaselineError("storage.path: inconsistent with configuration.SESSIONS_DB")
+    expected_values = {}
+    if expected is not None:
+        if not isinstance(expected, Mapping):
+            raise BaselineError("expected: invalid document")
+        source = expected.get("observations", expected)
+        if not isinstance(source, Mapping):
+            raise BaselineError("expected.observations: invalid document")
+        expected_values = {k: v["value"] if isinstance(v, dict) and
+                           set(v) == {"value", "observed_at"} else v
+                           for k, v in source.items() if k != "identity_hash"}
+    for field in ("rpo", "rto"):
+        value = expected_values.get(field)
+        if expected is not None and (type(value) is not int or value <= 0):
+            raise BaselineError(f"{field}: expected positive operator-supplied seconds")
+        values[field] = value
+        observations[field] = {"value": value, "observed_at": datetime.now(timezone.utc).isoformat()}
+    mismatches = []
+
+    def compare(path: str, actual: Any, wanted: Any) -> None:
+        if isinstance(actual, dict) and isinstance(wanted, dict):
+            for key in sorted(set(actual) | set(wanted)):
+                # Unknown expected keys are untrusted input, too.
+                label = key if key in actual else "unexpected_field"
+                child = f"{path}.{label}" if path else label
+                if key not in actual or key not in wanted:
+                    mismatches.append(child)
+                else:
+                    compare(child, actual[key], wanted[key])
+        elif actual != wanted:
+            mismatches.append(path)
+
+    if expected is not None:
+        compare("", values, expected_values)
+    # RPO is also a freshness bound on the source backup, not merely a label.
+    if values["rpo"] is not None:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(values["backup"]["time"])).total_seconds()
+        if age > values["rpo"]:
+            mismatches.append("backup.time: exceeds rpo")
+    encoded = json.dumps(values, sort_keys=True, separators=(",", ":"))
+    return {"observations": observations,
+            "identity_hash": hashlib.sha256(encoded.encode()).hexdigest(),
+            "mismatches": mismatches, "matched": not mismatches}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("backfill", "parity"), required=True)
+    parser.add_argument("--mode", choices=("backfill", "parity", "baseline"), required=True)
+    parser.add_argument("--expected", type=Path)
+    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--cluster", default=os.environ.get("LEAF_ECS_CLUSTER"))
+    parser.add_argument("--service", default=os.environ.get("LEAF_ECS_SERVICE", "leaf-platform"))
+    parser.add_argument("--container", default=os.environ.get("LEAF_ECS_CONTAINER", "app"))
+    parser.add_argument("--region", default=os.environ.get("AWS_REGION"))
     parser.add_argument(
         "--sqlite",
         type=Path,
@@ -1225,6 +1644,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    if args.mode == "baseline":
+        try:
+            # Database helpers are imported lazily; baseline must not create
+            # Python bytecode files as an incidental effect of those imports.
+            sys.dont_write_bytecode = True
+            if not args.receipt or not args.cluster:
+                raise BaselineError("baseline: --receipt and --cluster are required")
+            if args.expected and args.expected.resolve() == args.receipt.resolve():
+                raise BaselineError("baseline: receipt must not overwrite expected")
+            expected = json.loads(args.expected.read_text(encoding="utf-8")) if args.expected else None
+            receipt = baseline(provider=LiveBaselineProvider(
+                cluster=args.cluster, service=args.service, container=args.container,
+                region=args.region), expected=expected)
+            args.receipt.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            for field in receipt["mismatches"]:
+                print(f"baseline mismatch: {field}", file=sys.stderr)
+            return 0 if receipt["matched"] else 1
+        except Exception as exc:
+            print(str(exc) if isinstance(exc, BaselineError) else
+                  "baseline: observation or receipt unavailable", file=sys.stderr)
+            return 2
     try:
         sqlite_path = args.sqlite if args.sqlite is not None else default_sqlite_path()
         receipt = reconcile(sqlite_path=sqlite_path, mode=args.mode)
