@@ -201,6 +201,24 @@ describe('project corpus evaluation flow', () => {
       else expect(await screen.findByRole('button', { name: 'Run saved revision r4' })).toBeEnabled()
       expect(fetchImpl.mock.calls.every(([, init = {}]) => (init.method || 'GET') === 'GET')).toBe(true)
       expect(client.state.restoredGraph).toEqual(graph)
+      if (count && status === 200) {
+        const run = screen.getByRole('button', { name: 'Run saved revision r4' })
+        const posts = () => fetchImpl.mock.calls.filter(([, init]) => init?.method === 'POST')
+        fireEvent.click(run)
+        let panel = await screen.findByRole('region', { name: 'Confirm corpus evaluation' })
+        expect(within(panel).getAllByRole('listitem')).toHaveLength(count)
+        for (const row of within(panel).getAllByRole('listitem')) {
+          expect(row).toHaveTextContent(corpusId)
+          expect(row).toHaveTextContent(suiteId)
+        }
+        fireEvent.click(within(panel).getByRole('button', { name: 'Cancel' }))
+        expect(posts()).toHaveLength(0)
+        fireEvent.click(run)
+        panel = await screen.findByRole('region', { name: 'Confirm corpus evaluation' })
+        fireEvent.click(within(panel).getByRole('button', { name: 'Confirm evaluation' }))
+        await waitFor(() => expect(posts()).toHaveLength(1))
+        expect(JSON.parse(posts()[0][1].body)).toMatchObject({ graph_revision: 4, project_id: savedProject })
+      }
     } finally {
       view?.unmount()
       if (previousToken === null) localStorage.removeItem('leaf.jwt')
