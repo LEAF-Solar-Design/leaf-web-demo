@@ -12,8 +12,9 @@ from benches.x11_evidence import (
     partition,
     solve_frame_p95,
 )
-from benches.x11_runtime import preflight
-from xbench_core import Step
+from benches.x08_runtime import permitted_path
+from benches.x11_runtime import capture_settings_edit, preflight
+from xbench_core import Step, read_health, write_json_atomic
 
 
 LIMITS = "X11 requires live product observations. Saved or injected samples cannot qualify."
@@ -211,11 +212,24 @@ def score_live_observations(observations, source_sha):
 
 
 def run(ctx):
-    """Fail closed until the live product collector is wired to the grader."""
+    """Acquire evidence in the live session. Archived fixtures are test-only."""
     try:
         preflight(ctx)
+        destination = permitted_path(ctx.out_dir / EVIDENCE)
+        edit = capture_settings_edit(ctx)
+        if read_health(ctx.base) != ctx.source_sha:
+            raise UnreadableEvidence("serving source changed during Settings acquisition")
     except UnreadableEvidence as exc:
         reason = str(exc)
+    except Exception as exc:
+        reason = f"X11 acquisition unavailable ({type(exc).__name__})"
     else:
-        reason = "Live browser capture of painted membership is unavailable"
+        observations = {"source_sha": edit["source_sha"], "settings_capture": edit,
+                        LENA: [{"fixture_id": LENA, "settings_before": edit["before"]["settings"],
+                                "settings_after": edit["after"]["settings"],
+                                "drawing_key": edit["drawing_key"], "commit_ms": edit["commit_ms"],
+                                "saved_frames": edit["saved_frames"]}]}
+        steps = score_live_observations(observations, ctx.source_sha)
+        write_json_atomic(destination, observations)
+        return steps
     return [Step(n, "UNREADABLE", LIMITS, {"reason": reason}) for n in range(1, 7)]
