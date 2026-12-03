@@ -35,6 +35,13 @@ path. It defaults to dry run; ``--apply`` inserts only after complete source
 validation and conflict comparison. Its receipt defaults to
 ``annex-backfill-receipt.json`` (override with ``--receipt``). Production is
 refused until a later step supplies signed-card and maintained-fence checks.
+
+``--mode parity --scope all --require-exact`` is a separate, read-only gate
+over all five table pairs. Unlike the historical coverage check, it rejects
+target-only rows. JSON is read as text on both sides, decoded once with exact
+Decimal numbers, then encoded with recursively tagged types and sorted object
+keys (last duplicate key wins, as in JSONB). Text is unchanged UTF-8; SQL NULL
+is distinct from JSON null. Receipts contain hashed keys and column names only.
 """
 from __future__ import annotations
 
@@ -2011,10 +2018,354 @@ def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
     return receipt
 
 
+_PARITY_MAX_BYTES = 64 * 1024 * 1024
+_PARITY_DEADLINE_SECONDS = 15 * 60
+_PARITY_ENCODING = "typed-length-prefixed-v1; json=tagged-decimal-sorted-keys-last-wins"
+
+
+class ParityError(RuntimeError):
+    """Fixed diagnostics only: never propagate database values or credentials."""
+
+
+def _parity_tables() -> dict[str, dict]:
+    tables = {
+        table: {"source": LEGACY_TABLES[table], "columns": dict(columns),
+                "keys": _PRIMARY_KEYS[table], "required": _TARGET_NOT_NULL[table]}
+        for table, columns in TABLE_COLUMNS.items()
+    }
+    kinds = {"text": TEXT, "bigint": INT, "double precision": FLOAT}
+    for manifest in _annex_manifests():
+        tables[manifest.target_table] = {
+            "source": manifest.source_table,
+            "columns": {c.name: kinds[c.pg_type] for c in manifest.column_constraints},
+            "keys": (manifest.primary_key,),
+            "required": tuple(c.name for c in manifest.column_constraints if c.required),
+        }
+    return tables
+
+
+def _parity_frame(value: bytes) -> bytes:
+    return struct.pack(">Q", len(value)) + value
+
+
+def _parity_raw(value: Any) -> bytes:
+    # Also frames invalid database values deterministically. No repr(), which
+    # could hide a type distinction or introduce a process-specific identity.
+    if value is None:
+        return b"n"
+    if type(value) is bool:
+        return b"b" + bytes((value,))
+    if type(value) is int:
+        return b"i" + str(value).encode("ascii")
+    if type(value) is float:
+        return b"f" + struct.pack(">d", value)
+    if type(value) is str:
+        return b"t" + value.encode("utf-8", errors="surrogatepass")
+    if isinstance(value, bytes):
+        return b"x" + value
+    raise ParityError("parity: unsupported database value type")
+
+
+def _parity_value(kind: str, value: Any) -> tuple[bytes, bool]:
+    """Canonical bytes and validity, without lossy coercions or tolerances."""
+    if value is None:
+        return b"n", True
+    if kind == TEXT and type(value) is str and "\x00" not in value:
+        return b"t" + value.encode("utf-8"), True
+    if kind == INT and type(value) is int and -2**63 <= value < 2**63:
+        return b"i" + str(value).encode("ascii"), True
+    if kind == BOOL and (type(value) is bool or type(value) is int and value in (0, 1)):
+        return b"b" + bytes((bool(value),)), True
+    if kind == FLOAT and type(value) in (int, float) and math.isfinite(value):
+        return b"f" + struct.pack(">d", float(value)), True
+    if kind == JSON and type(value) is str:
+        try:
+            canonical = _canonical_json(_json_scalars(value))
+            return b"j" + json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("ascii"), True
+        except (ValueError, TypeError, RecursionError):
+            pass
+    return b"!" + _parity_frame(kind.encode("ascii")) + _parity_raw(value), False
+
+
+def _parity_encode_row(spec: Mapping, row: Mapping) -> tuple[tuple[bytes, ...], list[str]]:
+    encoded, invalid = [], []
+    for column, kind in spec["columns"].items():
+        value = row[column]
+        canonical, valid = _parity_value(kind, value)
+        if not valid or value is None and column in spec["required"]:
+            invalid.append(column)
+        encoded.append(canonical)
+    for column in ("last_seq", "turn_count", "transcript_seq"):
+        if column in row and type(row[column]) is int and row[column] < 0:
+            invalid.append(column)
+    if "seq" in row and type(row["seq"]) is int and row["seq"] <= 0:
+        invalid.append("seq")
+    if row.get("consumed") in (1, True) and row.get("decided") not in (1, True):
+        invalid.append("consumed")
+    if "policy" in row and row["policy"] not in _ANNEX_POLICIES:
+        invalid.append("policy")
+    return tuple(encoded), invalid
+
+
+def _parity_key(spec: Mapping, row: Mapping) -> tuple:
+    # SQLite's storage-class order, then BINARY/C text order. Invalid keys must
+    # still be consumed, counted and hashed; Python cannot compare NULL to str.
+    def ordered(value: Any) -> tuple:
+        if value is None:
+            return (0, 0)
+        if type(value) in (int, float, bool):
+            return (1, value)
+        if type(value) is str:
+            return (2, value.encode("utf-8"))
+        if isinstance(value, bytes):
+            return (3, value)
+        raise ParityError("parity: unsupported primary key type")
+    return tuple(ordered(row[k]) for k in spec["keys"])
+
+
+def _parity_key_hash(spec: Mapping, row: Mapping) -> str:
+    digest = hashlib.sha256(b"leaf.parity.key.v1\x00")
+    for key in spec["keys"]:
+        digest.update(_parity_frame(_parity_raw(row[key])))
+    return digest.hexdigest()
+
+
+def _parity_size_guard(size: int) -> None:
+    # Two live rows, driver/UTF-8 copies, exact Decimal JSON trees, recursive
+    # type tags and encoded comparisons can coexist. Charge 512x on-disk bytes
+    # and reserve 2 MiB for cursors, schemas and bounded hashed-key samples.
+    # This deliberately rejects conservatively BEFORE fetching any row/key.
+    if size * 512 + 4096 > _PARITY_MAX_BYTES - 2 * 1024 * 1024:
+        raise ParityError("parity: oversized row exceeds buffer budget")
+
+
+def _parity_schema(source: sqlite3.Connection, connection: Any,
+                   tables: Mapping, deadline: float) -> None:
+    target_columns = _annex_execute(connection, deadline,
+        "SELECT table_name, column_name, data_type FROM information_schema.columns"
+        " WHERE table_schema = current_schema() AND table_name = ANY(%s)"
+        " ORDER BY table_name, ordinal_position LIMIT 200", (list(tables),)).fetchall()
+    target_keys = _annex_execute(connection, deadline,
+        "SELECT t.relname AS table_name, ARRAY(SELECT a.attname"
+        " FROM unnest(c.conkey) WITH ORDINALITY AS k(num, ord)"
+        " JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.num"
+        " ORDER BY k.ord) AS columns FROM pg_constraint c"
+        " JOIN pg_class t ON t.oid = c.conrelid"
+        " JOIN pg_namespace n ON n.oid = t.relnamespace"
+        " WHERE n.nspname = current_schema() AND t.relname = ANY(%s)"
+        " AND c.contype = 'p' ORDER BY t.relname LIMIT 10", (list(tables),)).fetchall()
+    # INT is a value contract: turn_count is PostgreSQL INTEGER, whereas seq,
+    # last_seq and transcript_seq are BIGINT. Both drivers return exact ints.
+    pg_types = {TEXT: ("text",), FLOAT: ("double precision",), INT: ("bigint", "integer"),
+                BOOL: ("boolean",), JSON: ("jsonb",)}
+    sqlite_types = {TEXT: "TEXT", FLOAT: "REAL", INT: "INTEGER", BOOL: "INTEGER", JSON: "TEXT"}
+    for table, spec in tables.items():
+        source_columns = _annex_source_execute(source, deadline,
+            f"PRAGMA table_info({spec['source']})").fetchmany(201)
+        found = {r["name"]: r for r in source_columns}
+        if any(c not in found or found[c]["type"].upper() != sqlite_types[k]
+               for c, k in spec["columns"].items()):
+            raise ParityError(f"parity: SQLite {spec['source']} missing columns or wrong types")
+        keys = tuple(r["name"] for r in sorted(source_columns, key=lambda r: r["pk"]) if r["pk"])
+        if keys != spec["keys"]:
+            raise ParityError(f"parity: SQLite {spec['source']} primary key differs")
+        found_pg = {r["column_name"]: r["data_type"] for r in target_columns if r["table_name"] == table}
+        if any(found_pg.get(c) not in pg_types[k] for c, k in spec["columns"].items()):
+            raise ParityError(f"parity: PostgreSQL {table} missing columns or wrong types")
+        if [tuple(r["columns"]) for r in target_keys if r["table_name"] == table] != [spec["keys"]]:
+            raise ParityError(f"parity: PostgreSQL {table} primary key differs")
+
+
+def _parity_rows(connection: Any, table: str, spec: Mapping,
+                 deadline: float, *, sqlite: bool) -> Iterator[dict]:
+    """One-row ordered keyset batches, size metadata before any payload fetch.
+
+    SQLite's rowid breaks ties for invalid NULL primary keys (SQLite permits
+    several), so even those rows cannot be silently skipped. It is a locator,
+    never a compared column. PostgreSQL enforces non-NULL unique primary keys.
+    """
+    execute = _annex_source_execute if sqlite else _annex_execute
+    name = spec["source"] if sqlite else table
+    mark = "?" if sqlite else "%s"
+    collate = "BINARY" if sqlite else '"C"'
+    keys = list(spec["keys"])
+    ordered = [f"{k} COLLATE {collate}" if spec["columns"][k] == TEXT else k for k in keys]
+    if sqlite:
+        ordered.append("rowid")
+    size = " + ".join(
+        f"coalesce(length(CAST({c} AS BLOB)), 0)" if sqlite else
+        f"coalesce(octet_length({c}::text), 0)" for c in spec["columns"])
+    # Guard keys too: fetching a huge key just to enforce a size bound is late.
+    selected_keys = ",".join(f"CASE WHEN ({size}) * 512 + 4096 <= {_PARITY_MAX_BYTES - 2 * 1024 * 1024}"
+                             f" THEN {k} END AS {k}" for k in keys)
+    last = None
+    while True:
+        _annex_check_deadline(deadline)
+        params, alternatives = [], []
+        if last is not None:
+            for i, expression in enumerate(ordered):
+                prefix = []
+                for j in range(i):
+                    prefix.append(f"{ordered[j]} " + (f"IS {mark}" if sqlite else f"IS NOT DISTINCT FROM {mark}"))
+                    params.append(last[j])
+                if last[i] is None:
+                    prefix.append(f"{expression} IS NOT NULL")
+                else:
+                    prefix.append(f"{expression} > {mark}")
+                    params.append(last[i])
+                alternatives.append("(" + " AND ".join(prefix) + ")")
+        where = " WHERE " + " OR ".join(alternatives) if alternatives else ""
+        metadata = execute(connection, deadline,
+            f"SELECT {selected_keys}, ({size}) AS byte_length" +
+            (", rowid AS locator" if sqlite else "") + f" FROM {name}{where}"
+            f" ORDER BY {','.join(ordered)} LIMIT 1", tuple(params)).fetchone()
+        if metadata is None:
+            return
+        _parity_size_guard(metadata["byte_length"])
+        last = tuple(metadata[k] for k in keys) + ((metadata["locator"],) if sqlite else ())
+        selected = ",".join(f"{c}::text AS {c}" if not sqlite and k == JSON else c
+                            for c, k in spec["columns"].items())
+        predicate = "rowid = ?" if sqlite else " AND ".join(f"{k} = %s" for k in keys)
+        row = execute(connection, deadline, f"SELECT {selected} FROM {name} WHERE {predicate} LIMIT 1",
+                      (metadata["locator"],) if sqlite else last).fetchone()
+        if row is None:
+            raise ParityError("parity: snapshot row unavailable")
+        yield dict(row)
+
+
+def _parity_merge(table: str, spec: Mapping, source: Iterator[Mapping],
+                  target: Iterator[Mapping], deadline: float) -> dict:
+    # missing = source keys absent in target; extra = target keys absent in
+    # source. Invalid counts are the union of invalid keys, with side counts
+    # as well; invalid values never become ordinary column differences.
+    entry = {"source_count": 0, "target_count": 0, "missing": 0, "extra": 0,
+             "differing": 0, "invalid": 0, "source_invalid": 0, "target_invalid": 0,
+             "column_differences": {c: 0 for c in spec["columns"]},
+             "key_samples": {c: [] for c in ("missing", "extra", "differing", "invalid")}}
+    digests = [hashlib.sha256(b"leaf.parity.table.v1\x00") for _ in range(2)]
+    for digest in digests:
+        digest.update(_parity_frame(table.encode("ascii")))
+        for column, kind in spec["columns"].items():
+            digest.update(_parity_frame(column.encode("ascii")))
+            digest.update(_parity_frame(kind.encode("ascii")))
+        for key in spec["keys"]:
+            digest.update(_parity_frame(key.encode("ascii")))
+
+    def sample(category: str, row: Mapping) -> None:
+        samples = entry["key_samples"][category]
+        if len(samples) < _KEY_SAMPLE_LIMIT:
+            samples.append(_parity_key_hash(spec, row))
+
+    def consume(row: Mapping, side: int) -> tuple:
+        _annex_check_deadline(deadline)
+        encoded, invalid = _parity_encode_row(spec, row)
+        label = "target" if side else "source"
+        entry[label + "_count"] += 1
+        digests[side].update(b"R")
+        for value in encoded:
+            digests[side].update(_parity_frame(value))
+        if invalid:
+            entry[label + "_invalid"] += 1
+        return encoded, invalid
+
+    left, right = next(source, None), next(target, None)
+    while left is not None or right is not None:
+        _annex_check_deadline(deadline)
+        order = (-1 if right is None else 1 if left is None else
+                 (_parity_key(spec, left) > _parity_key(spec, right)) -
+                 (_parity_key(spec, left) < _parity_key(spec, right)))
+        if order == 0:
+            a, bad_a = consume(left, 0)
+            b, bad_b = consume(right, 1)
+            if bad_a or bad_b:
+                entry["invalid"] += 1
+                sample("invalid", left)
+            else:
+                differences = [c for c, x, y in zip(spec["columns"], a, b) if x != y]
+                if differences:
+                    entry["differing"] += 1
+                    sample("differing", left)
+                    for column in differences:
+                        entry["column_differences"][column] += 1
+            left, right = next(source, None), next(target, None)
+        else:
+            row, side = (left, 0) if order < 0 else (right, 1)
+            _, invalid = consume(row, side)
+            category = "missing" if side == 0 else "extra"
+            entry[category] += 1
+            sample(category, row)
+            if invalid:
+                entry["invalid"] += 1
+                sample("invalid", row)
+            if side == 0:
+                left = next(source, None)
+            else:
+                right = next(target, None)
+    for side, label in enumerate(("source", "target")):
+        digests[side].update(b"E" + struct.pack(">Q", entry[label + "_count"]))
+        entry[label + "_digest"] = digests[side].hexdigest()
+    return entry
+
+
+def reconcile_parity(*, sqlite_path: Path) -> dict:
+    """Full history exact equality of two read-only, independently frozen stores.
+
+    Digest framing: domain, u64be-length-prefixed table/column/type/key names,
+    then R + length-prefixed typed values per ordered row, then E + u64be count.
+    Floats use their eight big-endian IEEE-754 bytes, including signed zero.
+    result_hash covers the deterministic receipt, excluding itself; no paths,
+    wall clocks, transaction IDs or credentials are included. Writer quiescence
+    is an operational prerequisite for using these independent snapshots as a
+    cutover proof; this command does not fence application writers.
+    """
+    sys.dont_write_bytecode = True
+    receipt = {"schema": "leaf.sessions-exact-parity.v1", "mode": "parity", "scope": "all",
+               "encoding": _PARITY_ENCODING, "completed": False, "success": False,
+               "exact_equal": False, "result_hash": None, "tables": {}}
+    source = None
+    deadline = time.monotonic() + _PARITY_DEADLINE_SECONDS
+    try:
+        _annex_check_deadline(deadline)
+        tables = _parity_tables()
+        source = sqlite3.connect(sqlite_path.resolve().as_uri() + "?mode=ro", uri=True,
+                                timeout=min(5.0, max(0.0, deadline - time.monotonic())))
+        source.row_factory = sqlite3.Row
+        _annex_source_execute(source, deadline, "PRAGMA query_only = ON")
+        _annex_source_execute(source, deadline, "PRAGMA cache_size = -1024")
+        _annex_source_execute(source, deadline, "BEGIN")
+        with _annex_transaction(_platform_db(), False, deadline) as connection:
+            _parity_schema(source, connection, tables, deadline)
+            for table, spec in tables.items():
+                receipt["tables"][table] = _parity_merge(table, spec,
+                    _parity_rows(source, table, spec, deadline, sqlite=True),
+                    _parity_rows(connection, table, spec, deadline, sqlite=False), deadline)
+        _annex_check_deadline(deadline)
+        receipt["completed"] = True
+        receipt["exact_equal"] = all(
+            not any(e[c] for c in ("missing", "extra", "differing", "invalid")) and
+            e["source_count"] == e["target_count"] and e["source_digest"] == e["target_digest"]
+            for e in receipt["tables"].values())
+        receipt["success"] = receipt["exact_equal"]
+        frozen = {k: v for k, v in receipt.items() if k != "result_hash"}
+        receipt["result_hash"] = hashlib.sha256(_parity_frame(json.dumps(
+            frozen, sort_keys=True, separators=(",", ":")).encode("utf-8"))).hexdigest()
+        _annex_check_deadline(deadline)
+    except Exception as exc:
+        receipt.update(completed=False, success=False, exact_equal=False, result_hash=None)
+        receipt["error"] = (str(exc) if isinstance(exc, ParityError) else
+                            "parity: deadline exceeded" if isinstance(exc, AnnexError) else
+                            "parity: store unreadable or database operation failed")
+    finally:
+        if source is not None:
+            source.close()
+    return receipt
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("backfill", "parity", "baseline"), required=True)
-    parser.add_argument("--scope", choices=("sessions", "annex"), default="sessions")
+    parser.add_argument("--scope", choices=("sessions", "annex", "all"), default="sessions")
+    parser.add_argument("--require-exact", action="store_true")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--production", action="store_true")
     parser.add_argument("--signed-card", type=Path)
@@ -2040,6 +2391,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    if args.scope == "all" or args.require_exact:
+        try:
+            if args.scope != "all" or args.mode != "parity" or args.apply:
+                raise ParityError("parity: use --mode parity --scope all [--require-exact] without --apply")
+            sqlite_path = args.sqlite if args.sqlite is not None else Path(
+                os.environ.get("SESSIONS_DB", str(ROOT / "server" / "sessions.db")))
+            output = args.receipt or Path("sessions-parity-receipt.json")
+            source_path = sqlite_path.resolve()
+            protected = (source_path, Path(str(source_path) + "-wal"),
+                         Path(str(source_path) + "-shm"), Path(str(source_path) + "-journal"))
+            if any(output.resolve() == path or output.exists() and path.exists() and output.samefile(path)
+                   for path in protected):
+                raise ParityError("parity: receipt must not overwrite SQLite or its journal")
+            with output.open("w", encoding="utf-8") as receipt_output:
+                receipt = reconcile_parity(sqlite_path=sqlite_path)
+                rendered = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+                print(rendered)
+                receipt_output.write(rendered + "\n")
+            return 0 if receipt["success"] else 1 if receipt["completed"] else 2
+        except Exception as exc:
+            print(str(exc) if isinstance(exc, ParityError) else
+                  "parity: receipt unavailable", file=sys.stderr)
+            return 2
     if args.mode == "baseline":
         try:
             # Database helpers are imported lazily; baseline must not create
