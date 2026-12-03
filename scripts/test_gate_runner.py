@@ -871,6 +871,17 @@ def _unprivileged_helper():
     return mod
 
 
+def test_session_annex_store_gate_uses_database():
+    # Its PostgreSQL integration tests skipped even on device CI until the suite
+    # was declared: only uses_database/db_gated suites receive the gate's DSN.
+    runner = _load_runner()
+    suite = {s.id: s for s in runner.build_suites()}["server-session-annex-store"]
+    assert suite.uses_database is True and suite.db_gated is False
+    assert suite.expected == 28
+    assert suite.database_skip_reasons == (
+        r"PostgreSQL integration test requires explicit DATABASE_URL",)
+
+
 def test_unprivileged_named_gates_preserve_contract(monkeypatch, tmp_path):
     runner = _load_runner()
     suites = {suite.id: suite for suite in runner.build_suites()}

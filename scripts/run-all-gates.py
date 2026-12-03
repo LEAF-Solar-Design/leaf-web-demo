@@ -2853,7 +2853,9 @@ def build_suites() -> List[Suite]:
         # above was true of the intent and false of the number.
         Suite("server-session-annex-store",
               "server tests/test_session_annex_store.py", "pytest",
-              SERVER, _py_pytest("tests/test_session_annex_store.py"), 28),
+              SERVER, _py_pytest("tests/test_session_annex_store.py"), 28,
+              uses_database=True, database_skip_reasons=(
+                  r"PostgreSQL integration test requires explicit DATABASE_URL",)),
         # The regression fence for GitHub secret-scanning alerts #2-#7 (presigned
         # APS reportUrl credentials committed in data/*_receipt.json). Fully
         # offline: it greps the tracked tree, no DB or network. Added alongside
