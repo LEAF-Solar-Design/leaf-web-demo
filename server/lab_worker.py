@@ -76,11 +76,7 @@ class CorpusNodeAdapter(lab_tool_nodes.ToolNodeAdapter):
                 if created is not None:
                     expired = expired or self.now().timestamp() >= float(created) + jobs.job_max_s()
                 if expired:
-                    try:
-                        tag = self.corpus_cancel(block_id, job_id, True)
-                    except Exception:
-                        self.cleanup_blocked = True
-                        return {'error': 'lab_corpus_job_timeout'}
+                    tag = self.corpus_cancel(block_id, job_id, True)
                     row = jobs.get_job(job_id)
                     if row is not None and row['tenant_id'] == self.tenant and row['status'] == 'complete':
                         return super()._corpus(block_id, settings, None)
@@ -89,11 +85,7 @@ class CorpusNodeAdapter(lab_tool_nodes.ToolNodeAdapter):
                     until = self.monotonic() + 10
                     while tag is not None:
                         self._corpus_running(None)
-                        try:
-                            receipt = jobs.corpus_cleanup(job_id, self.tenant)
-                        except Exception:
-                            self.cleanup_blocked = True
-                            return {'error': 'lab_corpus_job_timeout'}
+                        receipt = jobs.corpus_cleanup(job_id, self.tenant)
                         if (receipt and receipt.get('cancel') == tag
                                 and (receipt.get('reaped') is True or receipt.get('not_started') is True)):
                             del self._corpus_jobs[block_id]
@@ -106,6 +98,9 @@ class CorpusNodeAdapter(lab_tool_nodes.ToolNodeAdapter):
                         self.cleanup_blocked = True
                     return {'error': 'lab_corpus_job_timeout'}
                 self.sleep(0.25)
+        except (RunCancelled, RunBudgetExceeded):
+            self.cleanup_blocked = True
+            raise
         except Exception:
             self.cleanup_blocked = True
             return {'error': 'lab_corpus_job_timeout'}

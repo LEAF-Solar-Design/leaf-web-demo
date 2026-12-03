@@ -1204,3 +1204,23 @@ def test_corpus_redelivery_uses_original_job_deadline(monkeypatch, completed):
     else:
         assert result == {'error': 'lab_corpus_job_timeout'}
         assert rig.cancels == [(block['id'], 'job-' + block['id'], True)]
+
+
+@pytest.mark.parametrize('signal', [worker.RunCancelled, worker.RunBudgetExceeded])
+def test_corpus_worker_control_signal_during_poll(monkeypatch, signal):
+    from test_lab_tool_nodes import independent_corpus_rig, TENANT
+
+    rig = independent_corpus_rig(monkeypatch, ('first', 'second'))
+    adapter = worker.CorpusNodeAdapter(TENANT, 'run', **rig.options)
+    first = rig.graph['blocks'][0]
+
+    def check_running(deadline):
+        if first['id'] in adapter._corpus_jobs:
+            raise signal()
+
+    monkeypatch.setattr(adapter, '_corpus_running', check_running)
+    with pytest.raises(signal):
+        adapter(first['id'], rig.trusted, rig.registry['corpus-evaluator@1.0.0'],
+                {}, first['settings'], deadline_s=600)
+    assert adapter.cleanup_blocked
+    assert len(rig.creates) == 1
