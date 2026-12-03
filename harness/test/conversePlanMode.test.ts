@@ -73,7 +73,8 @@ describe("converse inline authoring", () => {
     const { turn, check, appRun, session } = await setup();
     await turn({ text: "Build a tool", contextPacket: {} }, async input => {
       expect(createHash("sha256").update(JSON.stringify(input.tools.list())).digest("hex"))
-        .toBe("b3d8b2fd552a673bf12c70e3988f39ab4d8d2ee7b91295acf3f4b5f85a0ebb1a");
+        .toBe("5735ff8dc7830756d3295e4e43225912fb477ee3f79e49ea6f26ea02160ddaa4");
+      // Pin moved with the O02 F1 project-original inspect and import tools (#4078).
       // Pin moved with the R2-I in_flight rule (a finished build never blocks a new propose).
       // Pin moved with the drawing_source data rule (M3 S2), the publish-refused rule (M3 S2b), the build card narration rule (F3b) and the project no-drawing rule (I2).
       expect(createHash("sha256").update(input.systemPrompt).digest("hex"))
