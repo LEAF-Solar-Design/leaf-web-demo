@@ -19,7 +19,7 @@ export const ENVIRONMENT_OCCLUDERS = Object.freeze([
 
 // Session memory belongs to this mounted authority scope, never to storage.
 export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', profiles = [], onSelect,
-  panel = 'none', onPanel, hasContent = false, activation = 0, sampleEntry, chooseRequest = 0, onEnter, onDescribe, onSignIn,
+  panel = 'none', onPanel, hasContent = false, activation = 0, sampleEntry, chooseRequest = 0, projectRequest, onEnter, onDescribe, onSignIn,
   mock = true, canApplyLayout = false, children }) {
   const contract = useSurfaceContract(profile, mock)
   const externalLinks = PRODUCT_SURFACES.flatMap(item => {
@@ -53,7 +53,17 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
     ;(panel === 'project' ? projectToggle : studioToggle).current?.focus()
   }
   useEscapeOwner('workspace-environment', panel !== 'none', close, { layer: 'drawer' })
-  useLayoutEffect(() => { onPanel('none') }, [profile, scopeKey])
+  useLayoutEffect(() => {
+    onPanel('none')
+  }, [profile, scopeKey])
+  // Declared after the reset above, so a new adoption key opens the Project sidebar even
+  // when the scope changes in the same update. Consumed by value: mounts and repeats never open it.
+  const previousProjectRequest = useRef(projectRequest)
+  useLayoutEffect(() => {
+    if (!projectRequest || projectRequest === previousProjectRequest.current) return
+    previousProjectRequest.current = projectRequest
+    onPanel('project')
+  }, [projectRequest])
   useLayoutEffect(() => {
     if (focusChooser) chooser.current?.querySelector('button')?.focus()
   }, [focusChooser])
