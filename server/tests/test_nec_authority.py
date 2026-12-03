@@ -1,5 +1,6 @@
 """Shadow comparison cannot change Python authority or expose input values."""
 from concurrent.futures import Future, ThreadPoolExecutor
+import importlib.util
 import json
 import logging
 from pathlib import Path
@@ -24,11 +25,142 @@ class InlineExecutor:
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
+    authority.shutdown_shadow_executor()
     monkeypatch.delenv("LEAF_NEC_AUTHORITY", raising=False)
     monkeypatch.setattr(authority, "_stats", dict.fromkeys(authority.shadow_stats(), 0))
     monkeypatch.setattr(authority, "_slots", threading.BoundedSemaphore(66))
     monkeypatch.setattr(authority, "_executor", InlineExecutor())
     monkeypatch.setattr(authority, "_invalid_mode_logged", False)
+    yield
+    authority.shutdown_shadow_executor()
+
+
+def shadow_threads():
+    return [thread for thread in threading.enumerate() if thread.name.startswith("nec-shadow-")]
+
+
+def test_import_and_python_wired_function_start_no_workers(monkeypatch):
+    assert not shadow_threads()
+    spec = importlib.util.spec_from_file_location("nec_authority", authority.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(fresh)
+        assert not shadow_threads()
+        monkeypatch.setitem(sys.modules, "nec_authority", fresh)
+        monkeypatch.setenv("LEAF_NEC_AUTHORITY", "python")
+        assert nec.size_feeder_ocpd(80).ocpd_rating_a == 100
+        python = result()
+        assert fresh.shadow_compare("ocpd", "2023", {}, python) is python
+        assert fresh._executor is None
+        assert not shadow_threads()
+    finally:
+        fresh.shutdown_shadow_executor()
+
+
+def test_first_shadow_call_starts_two_workers_and_can_restart(monkeypatch):
+    monkeypatch.setattr(authority, "_executor", None)
+    monkeypatch.setenv("LEAF_NEC_AUTHORITY", "shadow")
+    called = threading.Event()
+
+    def host(*_):
+        called.set()
+        return reply(authority._plain(result()))
+
+    monkeypatch.setattr(authority.core_host_client, "ocpd", host)
+    assert not shadow_threads()
+    python = result()
+    assert authority.shadow_compare("ocpd", "2023", {}, python) is python
+    first = authority._executor
+    assert len(shadow_threads()) == 2
+    assert called.wait(timeout=3)
+    authority.shutdown_shadow_executor()
+    assert not shadow_threads()
+    assert authority._executor is None
+    authority.shutdown_shadow_executor()
+    called.clear()
+    assert authority.shadow_compare("ocpd", "2023", {}, python) is python
+    assert authority._executor is not first
+    assert len(shadow_threads()) == 2
+    assert called.wait(timeout=3)
+    authority.shutdown_shadow_executor()
+    assert not shadow_threads()
+    assert authority.shadow_stats()["equal"] == 2
+
+
+def test_concurrent_first_calls_create_one_executor(monkeypatch):
+    monkeypatch.setattr(authority, "_executor", None)
+    monkeypatch.setenv("LEAF_NEC_AUTHORITY", "shadow")
+    monkeypatch.setattr(authority.core_host_client, "ocpd", lambda *_: reply(authority._plain(result())))
+    original = authority._BoundedExecutor
+    created = []
+    ready = threading.Barrier(8)
+    slots = authority._slots
+
+    class SynchronizedSlots:
+        def acquire(self, blocking):
+            acquired = slots.acquire(blocking=blocking)
+            ready.wait(timeout=3)
+            return acquired
+
+        def release(self):
+            slots.release()
+
+    def create():
+        # The construction itself must be inside the guard, regardless of timing.
+        assert authority._executor_lock.locked()
+        executor = original()
+        created.append(executor)
+        return executor
+
+    monkeypatch.setattr(authority, "_slots", SynchronizedSlots())
+    monkeypatch.setattr(authority, "_BoundedExecutor", create)
+    python = result()
+    try:
+        with ThreadPoolExecutor(max_workers=8) as callers:
+            futures = [callers.submit(authority.shadow_compare, "ocpd", "2023", {}, python)
+                       for _ in range(8)]
+            assert all(future.result(timeout=5) is python for future in futures)
+        assert len(created) == 1
+        assert authority._executor is created[0]
+        assert len(shadow_threads()) == 2
+        assert authority.shadow_stats()["submitted"] == 8
+    finally:
+        authority.shutdown_shadow_executor()
+        for executor in created:
+            executor.shutdown(2.0)
+
+
+def test_shutdown_drops_queued_work_and_releases_slots(monkeypatch):
+    monkeypatch.setattr(authority, "_executor", None)
+    monkeypatch.setenv("LEAF_NEC_AUTHORITY", "shadow")
+    entered = threading.Barrier(3)
+    release = threading.Event()
+
+    def blocked(*_):
+        entered.wait(timeout=3)
+        release.wait(timeout=5)
+        return reply(authority._plain(result()))
+
+    monkeypatch.setattr(authority.core_host_client, "ocpd", blocked)
+    executor = None
+    try:
+        for _ in range(2):
+            authority.shadow_compare("ocpd", "2023", {}, result())
+        executor = authority._executor
+        entered.wait(timeout=3)
+        for _ in range(64):
+            authority.shadow_compare("ocpd", "2023", {}, result())
+        authority.shutdown_shadow_executor(timeout_s=0.0)
+        assert authority._executor is None
+        assert authority.shadow_stats()["dropped"] == 64
+    finally:
+        release.set()
+        if executor is not None:
+            executor.shutdown(2.0)
+    assert not shadow_threads()
+    assert authority.shadow_stats()["completed"] == 2
+    assert all(authority._slots.acquire(blocking=False) for _ in range(66))
+    assert not authority._slots.acquire(blocking=False)
 
 
 def result():

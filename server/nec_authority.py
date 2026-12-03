@@ -7,6 +7,7 @@ import math
 import os
 import queue
 import threading
+import time
 
 try:
     from . import core_host_client
@@ -21,18 +22,48 @@ _invalid_mode_logged = False
 class _BoundedExecutor:
     def __init__(self):
         self._queue = queue.Queue(maxsize=64)
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._threads = []
         for index in range(2):
-            threading.Thread(target=self._run, name="nec-shadow-" + str(index), daemon=True).start()
+            thread = threading.Thread(target=self._run, name="nec-shadow-" + str(index), daemon=True)
+            self._threads.append(thread)
+            thread.start()
 
     def submit(self, function, *args):
         future = Future()
-        self._queue.put_nowait((future, function, args))
+        with self._lock:
+            if self._stopped:
+                raise queue.Full()
+            self._queue.put_nowait((future, function, args))
         return future
+
+    def shutdown(self, timeout_s):
+        with self._lock:
+            if not self._stopped:
+                self._stopped = True
+                while True:
+                    try:
+                        future, _, _ = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    future.cancel()
+                    _count(dropped=1)
+                    self._queue.task_done()
+                for _ in self._threads:
+                    self._queue.put_nowait(None)
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(max(0.0, deadline - time.monotonic()))
 
     def _run(self):
         while True:
-            future, function, args = self._queue.get()
+            item = self._queue.get()
             try:
+                if item is None:
+                    return
+                future, function, args = item
                 if future.set_running_or_notify_cancel():
                     try:
                         future.set_result(function(*args))
@@ -42,10 +73,24 @@ class _BoundedExecutor:
                 self._queue.task_done()
 
 
-_executor = _BoundedExecutor()
+_executor = None
+_executor_lock = threading.Lock()
 # Two running jobs and at most 64 waiting jobs. Acquire before submit; never wait.
 _slots = threading.BoundedSemaphore(66)
 _stats = {key: 0 for key in ("submitted", "completed", "equal", "different", "error", "dropped", "skipped")}
+
+
+def shutdown_shadow_executor(timeout_s: float = 2.0) -> None:
+    """Drop waiting work and stop workers; a later shadow call can restart them."""
+    global _executor
+    try:
+        with _executor_lock:
+            executor = _executor
+            _executor = None
+        if executor is not None:
+            executor.shutdown(timeout_s)
+    except Exception:
+        pass
 
 
 def mode():
@@ -177,6 +222,7 @@ def _compare(kind, edition, inputs, python_result):
 
 def shadow_compare(kind, edition, inputs, python_result):
     """Return the identical result immediately; shadow work never decides output."""
+    global _executor
     if mode() != "shadow":
         return python_result
     if kind not in _ADAPTERS or edition not in ("2017", "2020", "2023"):
@@ -187,7 +233,11 @@ def shadow_compare(kind, edition, inputs, python_result):
         return python_result
     try:
         snapshot = copy.deepcopy((inputs, python_result))
-        future = _executor.submit(_compare, kind, edition, *snapshot)
+        with _executor_lock:
+            if _executor is None:
+                _executor = _BoundedExecutor()
+            executor = _executor
+        future = executor.submit(_compare, kind, edition, *snapshot)
         _count(submitted=1)
         future.add_done_callback(lambda _: _slots.release())
     except queue.Full:
