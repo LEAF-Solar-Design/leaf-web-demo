@@ -56,7 +56,10 @@
 /* Header controls wrap within the viewport; each band retains its own seat. */
 .studio-shell .app[data-studio-shell][data-surface][data-environment-panel] header.top { max-width: 100%; min-width: 0; height: auto; min-height: var(--ck-top); flex-wrap: wrap; overflow: visible; }
 .studio-shell .app[data-environment-panel] header.top .who { min-width: 0; max-width: 100%; flex-wrap: wrap; }
-.studio-shell .app[data-environment-panel] header.top .who > * { max-width: 100%; overflow-wrap: anywhere; }
+.studio-shell .app[data-environment-panel] header.top .who > * { max-width: 100%; overflow-wrap: normal; }
+.studio-shell .app[data-environment-panel] header.top .who :is(button, .switch) { flex-shrink: 0; white-space: nowrap; overflow-wrap: normal; word-break: normal; }
+/* Account text may break independently of the adjacent control labels. */
+.studio-shell .app[data-environment-panel] header.top .who .who-id { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .studio-shell .app[data-environment-panel] header.top .cockpit-band { min-width: 0; max-width: 100%; overflow-x: auto; }
 @media (min-width: 1024px) and (max-width: 1279px) {
   .environment-strip { bottom: 80px; }
