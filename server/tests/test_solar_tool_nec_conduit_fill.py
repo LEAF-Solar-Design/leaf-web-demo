@@ -30,6 +30,12 @@ TENANT = "fixture-tenant"
 TOOL = "solar-nec-conduit-fill"
 PARAMS = {"conductor_gauge": "10 AWG", "current_carrying_count": 2,
           "egc_gauge": "10 AWG", "conduit_type": "PvcSch40", "conductor_insulation": "THWN2"}
+# NEC Chapter 9 Tables 4/5, NecConduitFillEngine.cs:156,171,178; synced in PR #4023.
+RECEIPT_SUPERSEDED = {
+    ("10 AWG", "XHHW2"): (0.0176, 0.0243),
+    ("1/0 AWG", "XHHW2"): (0.1676, 0.1825),
+    ("4", "EMT"): (15.901, 14.753),
+}
 C1_SHA = "aeacfd372240eee8d1acb94de0c848adc3fe1584ec465ebe8f0f53d469cc829d"
 C1 = {
     "success": True, "trade_size": "1/2", "conduit_type": "PvcSch40",
@@ -71,7 +77,7 @@ C5 = {
         {"trade_size": "2-1/2", "area_sq_in": 5.858},
         {"trade_size": "3", "area_sq_in": 8.846},
         {"trade_size": "3-1/2", "area_sq_in": 11.545},
-        {"trade_size": "4", "area_sq_in": 15.901}],
+        {"trade_size": "4", "area_sq_in": 14.753}],
 }
 DECLARATION = {
     "schema": "leaf.solar-tool.v1",
@@ -226,15 +232,15 @@ CASES = [
      {"success": True, "trade_size": "1-1/2", "conductor_area_sq_in": 0.6739999999999999,
       "fill_pct": 33.93756294058409}),
     (("10 AWG", 2, None, "EMT", "THWN2"), 876,
-     "8025d18097f774a1636424f63d53a7ad68cb933c1b4d7c7d2f7fc82621b6ce48",
+     "c6decc179ea53da8cef9dca78c65b7ef0da3701bad09307ab9a8347389754b89",
      {"success": True, "trade_size": "1/2", "fill_pct": 13.881578947368423,
       "max_fill_pct": 31.0, "max_fill_fraction": 0.31}),
     (("6 AWG", 1, None, "EMT", "THWN2"), 874,
-     "62efb28c131fc1ae3bef40291f8faa4719da3feed2bae0de14d0aed20254c5df",
+     "39ae6505d59379bdcef12a89fb53cece34a4507cc7b576466768c5006bba0277",
      {"success": True, "trade_size": "1/2", "fill_pct": 16.67763157894737,
       "max_fill_pct": 53.0, "max_fill_fraction": 0.53}),
     (("10 AWG", 0, None, "EMT", "THWN2"), 706,
-     "4bdf0b921832fa684842bcbf208565d7b4c8aa2378ea04b6df80926c441f3235",
+     "71dbe2879bbf385d7dd559d742189aca1e4c5a3155ce493d5b43ab72b2178a9c",
      C5),
     (("1000 kcmil", 6, None, "LFNC_B", "THWN2"), 875,
      "5710ba8c1b65028e9f96c41e51333b899af605006cd74934c88015bd06372210",
@@ -242,7 +248,7 @@ CASES = [
       "fill_pct": 0.0, "conduit_type_label": "LFNC-B",
       "failure_reason": 'No LFNC-B trade size (up to 4") fits 6 conductors (8.0868 sq in total, 40% max fill).'}),
     (("10 AWG", 0, "250 kcmil", "EMT", "THWN2"), 807,
-     "499b9f57e85bb9efc408bde29fdd6b8dd149e6303b97897b8878065d9e888374",
+     "8dc51ed0e97a381c448934189ede11bd934e2d2fbf547a06aa35830117016f08",
      {"success": False, "failure_reason": "Unknown conductor: 250 kcmil (Bare)",
       "conductor_area_sq_in": 0.0, "total_conductors": 0,
       "conductors": [{"role": "egc", "gauge": "250", "unit": "kcmil",
@@ -416,13 +422,22 @@ def test_conduit_fill_receipt_tables_replays(graph):
                     assert output["conductor_area_sq_in"] == f["csharpArea"]
             else:
                 output = builtin.run(graph, parameters(gauge=label, insulation=f["insulation"]))
-                assert output["conductors"][0]["area_sq_in"] == f["csharpArea"] == output["conductor_area_sq_in"]
+                if (label, f["insulation"]) in RECEIPT_SUPERSEDED:
+                    old, new = RECEIPT_SUPERSEDED[(label, f["insulation"])]
+                    assert f["csharpArea"] == old
+                    assert output["conductors"][0]["area_sq_in"] == new == output["conductor_area_sq_in"]
+                else:
+                    assert output["conductors"][0]["area_sq_in"] == f["csharpArea"] == output["conductor_area_sq_in"]
         elif kind == "nec-conduit-area":
             output = builtin.run(graph, parameters(conduit=f["conduitType"]))
             table = {item["trade_size"]: item["area_sq_in"] for item in output["conduit_table"]}
             if f["tradeSize"] == "9999":
                 assert f["csharpArea"] == 0.0
                 assert "9999" not in table
+            elif (f["tradeSize"], f["conduitType"]) in RECEIPT_SUPERSEDED:
+                old, new = RECEIPT_SUPERSEDED[(f["tradeSize"], f["conduitType"])]
+                assert f["csharpArea"] == old
+                assert table[f["tradeSize"]] == new
             else:
                 assert table[f["tradeSize"]] == f["csharpArea"]
         else:
