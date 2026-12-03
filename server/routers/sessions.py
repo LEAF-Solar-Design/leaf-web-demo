@@ -102,7 +102,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 import deps
 import emf_metrics
@@ -659,6 +659,8 @@ class MessageRequest(BaseModel):
     # never enter the busy-turn queue (which is in-memory).
     images: Optional[List[Dict[str, Any]]] = None
     classifier_hint: Optional[Dict[str, Any]] = None
+    # Absent retains the tenant rollout default; an explicit false narrows it.
+    plan_mode: Optional[StrictBool] = None
     # Per-turn model override (validated); falls back to the session's stored model.
     model: Optional[str] = None
     # Optional bring-your-own Agent SDK credential for THIS turn only. Ephemeral:
@@ -1482,6 +1484,8 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
             "model": req.model,
             "queue": req.queue is True,
         }
+        if req.plan_mode is not None:
+            digest_input["plan_mode"] = req.plan_mode
         if requested_scope is not None:
             digest_input["entity_scope"] = requested_scope
         if requested_project_context is not None:
@@ -1654,6 +1658,7 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
             tenant, session_id,
             text=req.text, confirm=confirm_payload, classifier_hint=req.classifier_hint,
             model=req.model, credential_grant=validated_grant, images=images,
+            **({"plan_mode": req.plan_mode} if req.plan_mode is not None else {}),
             **({"answers": req.answers} if req.answers is not None else {}),
             request_id=journal_request_id,
             **({"integration_capture": integration_capture} if integration_capture is not None else {}),
@@ -1670,6 +1675,7 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
                 q_status, queued_id = turn_runner.try_enqueue_turn(
                     tenant, session_id, text=req.text,
                     classifier_hint=req.classifier_hint, model=req.model,
+                    **({"plan_mode": req.plan_mode} if req.plan_mode is not None else {}),
                     request_id=journal_request_id,
                     **({"project_execution_context": frozen_project_context} if frozen_project_context is not None else {}))
             except turn_runner.TurnRejected as exc:

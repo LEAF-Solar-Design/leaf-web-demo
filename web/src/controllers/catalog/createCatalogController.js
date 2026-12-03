@@ -638,7 +638,7 @@ export function createCatalogController({ services, adapters = {}, context = {} 
           await adapters.startAgentTurn(text, {
             lane: decision.lane, tool: decision.tool || null, confidence,
             rationale: `${decision.tool} is not ready here: ${reason}`,
-          }, { allowSecretOnce })
+          }, { allowSecretOnce, plan_mode: current.planMode === true })
         } catch (error) {
           if (!requestIsCurrent()) return undefined
           if (isSecretRefused(error)) throw error
@@ -680,7 +680,7 @@ export function createCatalogController({ services, adapters = {}, context = {} 
           commitDecision(decision, { requestText: text })
           try {
             if (!requestIsCurrent()) return undefined
-            await adapters.startAgentTurn(text, hint, { allowSecretOnce })
+            await adapters.startAgentTurn(text, hint, { allowSecretOnce, plan_mode: current.planMode === true })
             if (!requestIsCurrent()) return undefined
             publish({ agentMode: 'race', prompt: '' })
           } catch (error) {
@@ -695,7 +695,7 @@ export function createCatalogController({ services, adapters = {}, context = {} 
         } else {
           try {
             if (!requestIsCurrent()) return undefined
-            await adapters.startAgentTurn(text, hint, { allowSecretOnce })
+            await adapters.startAgentTurn(text, hint, { allowSecretOnce, plan_mode: current.planMode === true })
             if (!requestIsCurrent()) return undefined
             publish({ agentMode: 'primary', prompt: '' })
           } catch (error) {

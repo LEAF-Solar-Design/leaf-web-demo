@@ -734,6 +734,7 @@ def validate_answers(value: Any) -> None:
 
 
 def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
+               plan_mode: Optional[bool] = None,
                confirm: Optional[Dict[str, Any]] = None,
                classifier_hint: Optional[Dict[str, Any]] = None,
                model: Optional[str] = None,
@@ -1030,6 +1031,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         payload["context_packet"] = context_packet.build_packet(
             tenant_id, payload["drawing_id"], classifier_hint=classifier_hint,
             viewer_subject=subject,
+            **({"plan_mode": plan_mode} if plan_mode is not None else {}),
             project_bound=project_execution_context is not None,
             project_without_drawing=(project_execution_context is None and entity_scope is None
                                      and bool(sess.get("project_id"))),
@@ -1366,6 +1368,7 @@ def queued_prompt(session_id: str) -> Optional[Dict[str, Any]]:
 
 
 def try_enqueue_turn(tenant_id: str, session_id: str, *, text: str,
+                     plan_mode: Optional[bool] = None,
                      classifier_hint: Optional[Dict[str, Any]] = None,
                      model: Optional[str] = None,
                      request_id: Optional[str] = None,
@@ -1407,6 +1410,8 @@ def try_enqueue_turn(tenant_id: str, session_id: str, *, text: str,
             "classifier_hint": classifier_hint,
             "model": model,
         }
+        if plan_mode is not None:
+            recoverable["plan_mode"] = plan_mode
         if project_execution_context is not None:
             recoverable[project_context_binding.KEY] = project_context_binding.validate_binding(project_execution_context)
         try:
@@ -1453,6 +1458,8 @@ def try_enqueue_turn(tenant_id: str, session_id: str, *, text: str,
         "created_at": time.time(),
         "starting": False,
     }
+    if plan_mode is not None:
+        payload["plan_mode"] = plan_mode
     if project_execution_context is not None:
         payload[project_context_binding.KEY] = project_context_binding.validate_binding(project_execution_context)
     with _queued_lock:
@@ -1596,6 +1603,7 @@ def _kick_durable_queued(session_id: Optional[str] = None) -> int:
                 text=payload["text"],
                 classifier_hint=payload.get("classifier_hint"),
                 model=payload.get("model"),
+                **({"plan_mode": payload["plan_mode"]} if "plan_mode" in payload else {}),
                 **({"project_execution_context": payload[project_context_binding.KEY]}
                    if project_context_binding.KEY in payload else {}),
                 tier=(payload.get("tier")
@@ -1783,6 +1791,7 @@ def _kick_queued(session_id: str) -> None:
                            text=payload["text"],
                            classifier_hint=payload["classifier_hint"],
                            model=payload["model"],
+                           **({"plan_mode": payload["plan_mode"]} if "plan_mode" in payload else {}),
                            **({"project_execution_context": payload[project_context_binding.KEY]}
                               if project_context_binding.KEY in payload else {}),
                            tier=payload["tier"],

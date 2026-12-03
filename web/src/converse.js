@@ -314,7 +314,7 @@ function isCompletedJournalReply(res, body, requestId) {
 // llm_rate_limited · 404 session_not_found).
 export async function postMessage(sessionId, {
   text, confirm, answers, images, classifier_hint, credential_grant, queue, request_id,
-  entity_scope,
+  entity_scope, plan_mode,
   projectContext,
   // Slice 6b hand-off identity: WHO asked for this background start. Bounded
   // and trimmed below before it can reach the wire; slice 11 is its consumer
@@ -341,6 +341,7 @@ export async function postMessage(sessionId, {
   if (confirm?.feedback != null) guardPlanText(confirm.feedback)
   if (images != null) payload.images = images
   if (classifier_hint != null) payload.classifier_hint = classifier_hint
+  if (plan_mode !== undefined) payload.plan_mode = plan_mode === true
   if (credential_grant != null) payload.credential_grant = credential_grant
   if (queue === true) payload.queue = true
   if (request_id != null) payload.request_id = request_id

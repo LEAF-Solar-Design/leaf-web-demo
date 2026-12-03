@@ -1668,7 +1668,7 @@ def build_suites() -> List[Suite]:
         # Plan-first consent on the live gate path. Unregistered until now, so
         # it sat red on main for weeks after #1110 changed the action catalog.
         Suite("server-plan-first-gate", "server tests/test_plan_first_gate.py",
-              "pytest", SERVER, _py_pytest("tests/test_plan_first_gate.py"), 5),
+              "pytest", SERVER, _py_pytest("tests/test_plan_first_gate.py", "tests/test_plan_mode_turn_choice.py"), 5),
         # W14 admin self-edit lane (R7): branch-only platform-repo writes,
         # fundamental-path co-sign, landing handoff. Own process: it builds
         # real git repos and toggles the R7 rollout env.
