@@ -22,19 +22,26 @@ export function SettingField({ name, schema, label, required, value, onChange, o
       field.current?.setCustomValidity('')
     }
   }, [complex, value])
-  return <label>{label || name}{required ? ' (required)' : ' (optional)'}
-    {schema.enum ? <select value={value === undefined ? '' : canonicalJSON(value)} required={required}
+  const fieldLabel = `${label || name}${required ? ' (required)' : ' (optional)'}`
+  if (['Project identity', 'Selected original corpus', 'Selected suite'].includes(label)) {
+    const binding = typeof value === 'string' ? value.slice(0, 8)
+      : value?.material_id ? `${value.material_id.slice(0, 8)} · ${value.sha256?.slice(0, 8) || 'No digest'}` : 'Not selected'
+    return <div><span>{label}</span> <output className="lab-binding" aria-label={fieldLabel}
+      title={typeof value === 'string' ? value : value ? canonicalJSON(value) : undefined}>{binding || 'Not selected'}</output></div>
+  }
+  return <label>{label || name.replaceAll('_', ' ').replace(/^./, character => character.toUpperCase())}{required ? ' (required)' : ' (optional)'}
+    {schema.enum ? <select aria-label={fieldLabel} value={value === undefined ? '' : canonicalJSON(value)} required={required}
       onChange={event => onChange(event.target.value === '' ? undefined : JSON.parse(event.target.value))}>
       <option value="">Choose</option>{schema.enum.map(item => <option key={canonicalJSON(item)} value={canonicalJSON(item)}>{String(item)}</option>)}
-    </select> : complex ? <textarea ref={field} value={raw} required={required} onChange={event => {
+    </select> : complex ? <textarea aria-label={fieldLabel} ref={field} value={raw} required={required} onChange={event => {
       onEdit?.()
       setRaw(event.target.value)
       try { onChange(event.target.value === '' ? undefined : JSON.parse(event.target.value)); event.target.setCustomValidity(''); setError('') }
       catch { event.target.setCustomValidity('Enter valid JSON'); setError('Enter valid JSON') }
-    }} /> : schema.type === 'boolean' ? <select value={value === undefined ? '' : String(value)} required={required}
+    }} /> : schema.type === 'boolean' ? <select aria-label={fieldLabel} value={value === undefined ? '' : String(value)} required={required}
       onChange={event => onChange(event.target.value === '' ? undefined : event.target.value === 'true')}>
       <option value="">Choose</option><option value="true">True</option><option value="false">False</option>
-    </select> : <input type={['number', 'integer'].includes(schema.type) ? 'number' : 'text'}
+    </select> : <input aria-label={fieldLabel} type={['number', 'integer'].includes(schema.type) ? 'number' : 'text'}
       step={schema.type === 'integer' ? 1 : 'any'} min={schema.minimum} max={schema.maximum}
       minLength={schema.minLength} maxLength={schema.maxLength} required={required} value={value ?? ''}
       onChange={event => onChange(event.target.value === '' ? undefined : ['number', 'integer'].includes(schema.type) ? Number(event.target.value) : event.target.value)} />}

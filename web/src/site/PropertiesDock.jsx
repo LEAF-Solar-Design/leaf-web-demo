@@ -87,7 +87,9 @@ export function drawingPropertyName(displayName, documentId) {
 export function DrawingRows({ drawing, offscreenResult = null, onShowResult = null }) {
   if (!drawing) return null
   const n = (v) => (Number.isFinite(v) ? v.toLocaleString() : '·')
-  const u = (v) => (Number.isFinite(v) ? `${formatUnits(v)} u` : '·')
+  const u = (v) => (Number.isFinite(v) ? `${formatUnits(v)} units` : '·')
+  const extentsX = drawing.extents ? `${formatUnits(drawing.extents.minX)} … ${formatUnits(drawing.extents.maxX)}` : '·'
+  const extentsY = drawing.extents ? `${formatUnits(drawing.extents.minY)} … ${formatUnits(drawing.extents.maxY)}` : '·'
   return (
     <>
     <dl className="dock-drawing" data-testid="dock-drawing">
@@ -98,8 +100,8 @@ export function DrawingRows({ drawing, offscreenResult = null, onShowResult = nu
       <dt>3D faces</dt><dd>{n(drawing.faces)}</dd>
       <dt>Layers</dt><dd>{n(drawing.layers)}</dd>
       <dt>Layers shown</dt><dd>{n(drawing.layersShown)}</dd>
-      <dt>Extents X</dt><dd>{drawing.extents ? `${formatUnits(drawing.extents.minX)} … ${formatUnits(drawing.extents.maxX)}` : '·'}</dd>
-      <dt>Extents Y</dt><dd>{drawing.extents ? `${formatUnits(drawing.extents.minY)} … ${formatUnits(drawing.extents.maxY)}` : '·'}</dd>
+      <dt>Extents X</dt><dd title={`${extentsX} drawing units`}>{extentsX}</dd>
+      <dt>Extents Y</dt><dd title={`${extentsY} drawing units`}>{extentsY}</dd>
       <dt>Width</dt><dd>{u(drawing.extents ? drawing.extents.maxX - drawing.extents.minX : NaN)}</dd>
       <dt>Height</dt><dd>{u(drawing.extents ? drawing.extents.maxY - drawing.extents.minY : NaN)}</dd>
       <dt>Source</dt><dd>{drawing.source || '·'}</dd>

@@ -160,6 +160,25 @@ it.each(['compile_failed', 'failed'])('shortens %s diagnostics in the list and k
   expect(postMessage.mock.calls[0][1].text).not.toContain('Compiler report')
 })
 
+it.each([true, false])('sends a retry through the provided sender when available=%s', async provided => {
+  getAuthorStage.mockResolvedValue({ change_set_id: 'change', status: 'failed',
+    error: { reason_code: 'stage_grant_expired', retryable: true } })
+  const sendTurn = vi.fn().mockResolvedValue({ turn_id: 'retry' })
+  const onRetry = vi.fn()
+  postMessage.mockResolvedValue({ turn_id: 'retry' })
+  await mount({ ...(provided ? { sendTurn } : {}), onRetry })
+  await act(async () => fireEvent.click(button('Try the build again')))
+  if (provided) {
+    expect(sendTurn).toHaveBeenCalledExactlyOnceWith(retryMessage)
+    expect(postMessage).not.toHaveBeenCalled()
+  } else {
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith('session', { text: retryMessage })
+    expect(sendTurn).not.toHaveBeenCalled()
+  }
+  expect(onRetry).toHaveBeenCalledExactlyOnceWith('retry')
+  expect(button('Retry requested')).toBeDisabled()
+})
+
 it('shows the staged files, source, compile and plan risks behind a self deploy', async () => {
   postReview.mockResolvedValue({ change_set_id: 'change', decision: 'approve', approval_kind: 'self',
     approver_role: 'owner', decided_at: '2026-11-21T03:14:00Z', status: 'published' })

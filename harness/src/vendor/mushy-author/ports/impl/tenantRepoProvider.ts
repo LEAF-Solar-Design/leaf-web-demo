@@ -15,9 +15,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { scrubSecrets } from "./envScrub.js";
 import { gitWorkerAvailable, workerCommit } from "./gitWorker.js";
 import { redactTokens } from "../../redact.js";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Pool } from "pg";
 import type { PoolClient, PoolConfig } from "pg";
 import { HARNESS_IDENTITY } from "../../registry/registerTool.js";
@@ -62,7 +62,8 @@ export interface TenantRepoProviderOptions {
    * Wave 4 auto-provision (in-place only): when set, the FIRST checkout of a tenant
    * whose repo does not yet exist materializes it from this pristine fixture dir
    * (copy + ensure the __pycache__ .gitignore + `git init` + ONE seed commit). Later
-   * checkouts see the existing repo and skip provisioning. This is what makes a brand
+   * checkouts backfill only absent entry files declared by the tenant's registry
+   * from the fixture, without replacing tenant contents. This makes a brand
    * new tenant's first authoring "just work" with no manual repo setup.
    */
   autoProvisionFrom?: string;
@@ -829,6 +830,122 @@ export class TenantRepoProviderImpl implements TenantRepoProvider {
     );
   }
 
+  /** Add only absent registry-declared fixture entries; callers exclude Forge tenants. */
+  private async backfillFixture(tenantId: string, dir: string, inPlace = false): Promise<void> {
+    if (!this.opts.autoProvisionFrom || !existsSync(dir)) return;
+    try {
+      const action = async () => {
+        if (inPlace && !existsSync(join(dir, ".git"))) return;
+        let main: string;
+        try {
+          main = execFileSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/main"], {
+            cwd: dir, env: tenantGitEnvironment(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+          }).trim();
+        } catch (error) {
+          // An unborn main has nothing to backfill.
+          if ((error as { status?: number }).status === 1) return;
+          throw error;
+        }
+        const entries = new Map(git(dir, ["ls-tree", "-r", "-t", "-z", main])
+          .split("\0").filter(Boolean).map(entry => {
+            const tab = entry.indexOf("\t");
+            return [entry.slice(tab + 1), entry.slice(0, tab).split(" ")[1]] as const;
+          }));
+        const registry = JSON.parse(git(dir, ["show", `${main}:registry.json`])) as { tools?: unknown } | null;
+        if (!registry || !Array.isArray(registry.tools)) {
+          throw new Error("fixture backfill requires a tenant registry tools array");
+        }
+        const fixture = realpathSync(this.opts.autoProvisionFrom!);
+        const missing: { path: string; source: string; mode: string }[] = [];
+        const paths = new Set<string>();
+        for (const row of registry.tools) {
+          const path = row && typeof row === "object" ? (row as { entry?: unknown }).entry : undefined;
+          if (typeof path !== "string" || !path || isAbsolute(path) || /^[A-Za-z]:/.test(path)
+            || path.includes("\\") || path.includes("\0")
+            || path.split("/").some(part => part === ".." || part === ".git" || part === "." || !part)
+            || entries.has(path) || paths.has(path)) continue;
+          paths.add(path);
+          // A tenant blob or symlink ancestor must never be replaced by a tree.
+          const parts = path.split("/");
+          if (parts.some((_, index) => {
+            const ancestor = parts.slice(0, index).join("/");
+            return entries.has(ancestor) && entries.get(ancestor) !== "tree";
+          })) continue;
+          const file = join(fixture, path);
+          let stat;
+          try { stat = lstatSync(file); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+            throw error;
+          }
+          if (!stat.isFile()) continue;
+          const contained = relative(fixture, realpathSync(file));
+          if (isAbsolute(contained) || contained === ".." || contained.startsWith(`..${sep}`)) continue;
+          missing.push({ path, source: file, mode: stat.mode & 0o111 ? "100755" : "100644" });
+        }
+        if (!missing.length) return;
+        // A two-tree read-tree below preserves edits to unchanged tenant paths.
+        // Never move a checkout that is currently authoring on another branch.
+        if (inPlace && git(dir, ["symbolic-ref", "HEAD"]).trim() !== "refs/heads/main") {
+          throw new Error("fixture backfill requires a main checkout");
+        }
+        // Git may overwrite ignored files during read-tree -u. Refuse those too,
+        // including symlink ancestors, rather than replace tenant-authored bytes.
+        if (inPlace) {
+          for (const file of missing) {
+            const parts = file.path.split("/");
+            let candidate = dir;
+            for (const [index, part] of parts.entries()) {
+              candidate = join(candidate, part);
+              let stat;
+              try { stat = lstatSync(candidate); }
+              catch (error) {
+                if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
+                throw error;
+              }
+              if (index === parts.length - 1 || !stat.isDirectory()) {
+                throw new Error("fixture backfill path already exists in checkout");
+              }
+            }
+          }
+        }
+        const temporary = mkdtempSync(join(tmpdir(), "leaf-fixture-backfill-"));
+        try {
+          const identity = HARNESS_IDENTITY;
+          const env = { ...tenantGitEnvironment(), GIT_INDEX_FILE: join(temporary, "index"),
+            GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email,
+            GIT_COMMITTER_NAME: identity.name, GIT_COMMITTER_EMAIL: identity.email };
+          const run = (args: string[], input?: Buffer | string) => execFileSync("git", args, {
+            cwd: dir, env, input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+          }).trim();
+          run(["read-tree", main]);
+          for (const file of missing) {
+            const blob = run(["hash-object", "-w", "--stdin"], readFileSync(file.source));
+            run(["update-index", "--add", "--cacheinfo", file.mode, blob, file.path]);
+          }
+          const tree = run(["write-tree"]);
+          const commit = run(["-c", `user.name=${identity.name}`, "-c", `user.email=${identity.email}`,
+            "commit-tree", tree, "-p", main],
+          "fixture backfill: add missing tenant fixture files\n\nCatalog pins continue to read their pinned snapshot; this does not advance them.\n");
+          if (inPlace) git(dir, ["read-tree", "-m", "-u", main, commit]);
+          git(dir, ["update-ref", "refs/heads/main", commit, main]);
+        } finally {
+          rmSync(temporary, { recursive: true, force: true });
+        }
+      };
+      const lease = this.leaseContext.getStore();
+      if (this.lease) {
+        if (!lease || lease.tenantId !== tenantId || lease.lost) throw new TenantRepoLeaseLostError(tenantId);
+        await this.lease.runFenced(lease, action);
+      } else {
+        await action();
+      }
+    } catch (error) {
+      console.error("[harness] tenant fixture backfill failed:", tenantId,
+        redactTokens(error instanceof Error ? error.message : String(error)));
+    }
+  }
+
   async checkout(tenantId: string): Promise<TenantRepo> {
     if (!/^[A-Za-z0-9._-]+$/.test(tenantId)) {
       throw new Error("tenantId must be a single safe path component");
@@ -908,6 +1025,7 @@ export class TenantRepoProviderImpl implements TenantRepoProvider {
         await this.lease.runFenced(lease, async () => resetWorkingTree(ref));
         lease.repoDirs.add(ref);
       }
+      await this.backfillFixture(tenantId, ref, true);
       const fence =
         this.lease && lease
           ? <T>(action: () => Promise<T>) => this.lease!.runFenced(lease, action)
@@ -1009,6 +1127,7 @@ export class TenantRepoProviderImpl implements TenantRepoProvider {
       trustSharedRepo(existing.dir);
       if (existing.sourceRef && existsSync(existing.sourceRef)) trustSharedRepo(existing.sourceRef);
       if (existing.sourceRef) ensureBareOrigin(existing.dir, existing.sourceRef);
+      if (existsSync(ref)) await this.backfillFixture(tenantId, existing.dir);
       return existing;
     }
     if (!/^[A-Za-z0-9._-]+$/.test(tenantId)) {
@@ -1039,6 +1158,7 @@ export class TenantRepoProviderImpl implements TenantRepoProvider {
       gitTransport(dir, ["clone", "--no-local", "--bare", ref, "."], ref);
     }
     const repo = { dir, sourceRef: ref };
+    if (existsSync(ref)) await this.backfillFixture(tenantId, dir);
     this.bareRepos.set(tenantId, repo);
     return repo;
   }

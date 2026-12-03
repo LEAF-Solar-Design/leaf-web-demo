@@ -1438,7 +1438,7 @@ describe('project checkout toolbar row', () => {
       assert.ok(group.includes(declaration + ';'), declaration)
     }
     const status = rule(scope + ' p[role="status"]')
-    for (const declaration of ['margin: 0', 'min-width: 0', 'white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis', 'max-width: 320px', 'font: 400 var(--leaf-size-caption)/20px var(--ck-font)']) {
+    for (const declaration of ['margin: 0', 'min-width: 0', 'white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis', 'max-width: min(560px, 42vw)', 'font: 400 var(--leaf-size-caption)/20px var(--ck-font)']) {
       assert.ok(status.includes(declaration + ';'), declaration)
     }
     assert.match(readCss('./styles.css'), /\.checkout-controls\s*>\s*p\s*\{\s*margin:\s*0;\s*\}/)
@@ -3678,7 +3678,7 @@ describe('Solar step rail wiring', () => {
     const fixedRules = rules.filter(({ body }) => body.includes('position: fixed'))
     assert.equal(fixedRules.length, 1)
     const { start, body: rule } = fixedRules[0]
-    for (const value of ['position: fixed', 'left: calc(var(--ck-pane) + 458px)', 'top: calc(var(--ck-canvas-top-live) + 86px)']) assert.ok(rule.includes(value))
+    for (const value of ['position: fixed', 'right: 12px', 'top: calc(var(--ck-canvas-top-live) + 156px)', 'max-height: calc(100dvh - var(--ck-canvas-top-live) - 156px - 122px)']) assert.ok(rule.includes(value))
     const fixed = css.indexOf('top: calc(var(--ck-canvas-top-live) + 36px)')
     const workbench = css.lastIndexOf('.cad-edit-workbench {', fixed)
     assert.ok(workbench >= 0 && start > fixed && start < css.indexOf('/* ---- y 880-905: the command line'))
@@ -5968,7 +5968,7 @@ describe('S20 console chrome', () => {
     const end = appNoComments.indexOf('</span>', appNoComments.indexOf('Loading drawing', start))
     assert.ok(start >= 0 && end > start)
     const meta = appNoComments.slice(start, end)
-    assert.ok(meta.includes(': drawingLoadShown && ('))
+    assert.ok(meta.includes(': signedIn && !signedOut && drafting && drawingLoadShown && ('))
     assert.match(meta, /<span className="dot hollow" aria-hidden="true" \/>Loading drawing/)
   })
 
@@ -6259,7 +6259,12 @@ it('BSP5 imported drawing labels and counts follow source objects', () => {
   const summary = { entityCount: 80, countsByType: { LWPOLYLINE: 74, TEXT: 6 }, countsByLayer }
   // The header summary is the exported pure headerDrawingMetadata (unit-tested in
   // appProjectDrawingSummary.test.jsx); pin its call shape and mirror its rules here.
-  const metadataCall = init('drawingMetadata')
+  const metadataExpression = init('drawingMetadata')
+  assert.equal(metadataExpression.type, 'ConditionalExpression')
+  assert.equal(r13Text(metadataExpression.test), 'signedIn && !signedOut && drafting')
+  assert.equal(metadataExpression.alternate.type, 'StringLiteral')
+  assert.equal(metadataExpression.alternate.value, '')
+  const metadataCall = metadataExpression.consequent
   assert.equal(metadataCall.type, 'CallExpression')
   assert.equal(metadataCall.callee.name, 'headerDrawingMetadata')
   assert.deepEqual(Object.fromEntries(metadataCall.arguments[0].properties.map(prop => [prop.key.name, prop.value.name])),
@@ -6269,7 +6274,7 @@ it('BSP5 imported drawing labels and counts follow source objects', () => {
     : projectMode ? (Array.isArray(projectIntake?.polylines) && Array.isArray(projectIntake?.layers)
       ? `${projectIntake.polylines.length} polylines · ${projectIntake.layers.length} layers` : '')
       : shown ? `${shown.polylines.length} polylines · ${shown.layers.length} layers` : ''
-  const metadata = env => r13Evaluate(metadataCall, { headerDrawingMetadata, projectMode: false, drawingIntake: null, shown: null, ...env })
+  const metadata = env => r13Evaluate(metadataExpression, { headerDrawingMetadata, signedIn: true, signedOut: false, drafting: true, projectMode: false, drawingIntake: null, shown: null, ...env })
   assert.equal(metadata({ sourceDrawingSummary: summary }), '80 entities · 8 layers')
   assert.equal(metadata({ projectMode: true, sourceDrawingSummary: undefined, shown: { polylines: Array(2), layers: ['a', 'b'] } }), '')
   const drawingIntake = { sourceSummary: summary, polylines: Array(96), layers: Object.keys(countsByLayer) }

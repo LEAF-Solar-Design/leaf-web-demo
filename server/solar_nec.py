@@ -10,13 +10,17 @@ source read at C:/tmp/solar-parity/wt-b25-s17 on 2026-09-22:
   * LeafSolarDesign.Core/Engineering/NecCitation.cs:140-338 (the 690.x / 310.16
     / DC voltage-drop citation factories)
   * LeafSolarDesign.Core/Engineering/NecCitation.cs:353-391 (VoltageDropAc)
-  * LeafSolarDesign.Core/CableSizing/NecConduitFillEngine.cs:120-358
+  * LeafSolarDesign.Core/CableSizing/NecConduitFillEngine.cs:120-360
     (MaxFillFraction, Chapter 9 Tables 1/4/5, SizeConduit, SizeForCircuit,
     the lookups and ConduitTypeLabel)
-  * LeafSolarDesign.Core/CableSizing/NecOcpdSizing.cs:40-171
+  * LeafSolarDesign.Core/CableSizing/NecOcpdSizing.cs:40-172
     (NEC 240.6(A) standard sizes, the 250.122 EGC table, NextStandardOcpd,
     SizeEgc, SizePvSourceOcpd, SizeFeederOcpd)
-  * LeafSolarDesign.Core/NecCableSizingEngine.cs:103-115 (WireLabels/WireUnits)
+  * LeafSolarDesign.Core/NecCableSizingEngine.cs:110-122 (WireLabels/WireUnits)
+
+Table values synchronized on 2026-12-02 against the leaf-solar-core sources
+provided in .pair-ref/. The historical licensed capture predates these table
+corrections; the comparison audit is in server/tests/test_solar_nec.py.
 
 Contract of this module, so a later reader and a later completion condition on
 it rather than guessing:
@@ -419,7 +423,7 @@ def voltage_drop_ac(current_a, one_way_length_ft, r_ohm_per_1000ft, x_ohm_per_10
 
 
 # --------------------------------------------------------------------------- #
-# Wire size catalog (NecCableSizingEngine.cs:103-115)
+# Wire size catalog (NecCableSizingEngine.cs:110-122)
 # --------------------------------------------------------------------------- #
 WIRE_LABELS = ("14", "12", "10", "8", "6", "4", "3", "2", "1",
                "1/0", "2/0", "3/0", "4/0",
@@ -454,10 +458,12 @@ INSULATION_TYPES = (THWN2, XHHW2, USE2, BARE)
 TRADE_SIZES = ("1/2", "3/4", "1", "1-1/4", "1-1/2",
                "2", "2-1/2", "3", "3-1/2", "4")
 TRADE_COUNT = 10
+# NecConduitFillEngine.cs:129.
 NIPPLE_FILL_FRACTION = 0.60
 
 # NEC Chapter 9 Table 4, internal area in square inches. Row = trade size,
 # column = conduit type. A 0 means the type does not offer that trade size.
+# NecConduitFillEngine.cs:134-157 (trade sizes, count, and areas).
 #                    EMT      PvcSch40  PvcSch80  RMC      LFNC-B
 CONDUIT_AREA = (
     (0.304, 0.285, 0.217, 0.314, 0.275),      # 1/2
@@ -469,24 +475,25 @@ CONDUIT_AREA = (
     (5.858, 4.695, 3.647, 4.866, 0),          # 2-1/2
     (8.846, 7.268, 5.541, 7.499, 0),          # 3
     (11.545, 9.737, 7.845, 10.010, 0),        # 3-1/2
-    (15.901, 12.554, 10.255, 12.882, 0),      # 4
+    (14.753, 12.554, 10.255, 12.882, 0),      # 4
 )
 
 CONDUCTOR_SIZE_COUNT = 21
 # NEC Chapter 9 Table 5, conductor area in square inches. Row = WIRE_LABELS
 # index, column = insulation type. The Bare column is 0 for every kcmil size.
+# NecConduitFillEngine.cs:163-190 (count and areas).
 #                     THWN-2   XHHW-2   USE-2    Bare
 CONDUCTOR_AREA = (
-    (0.0097, 0.0085, 0.0097, 0.0042),         # 14 AWG
-    (0.0133, 0.0117, 0.0133, 0.0066),         # 12 AWG
-    (0.0211, 0.0176, 0.0211, 0.0106),         # 10 AWG
-    (0.0366, 0.0322, 0.0366, 0.0167),         # 8 AWG
-    (0.0507, 0.0459, 0.0507, 0.0266),         # 6 AWG
-    (0.0824, 0.0726, 0.0824, 0.0423),         # 4 AWG
+    (0.0097, 0.0139, 0.0097, 0.0042),         # 14 AWG
+    (0.0133, 0.0181, 0.0133, 0.0066),         # 12 AWG
+    (0.0211, 0.0243, 0.0211, 0.0106),         # 10 AWG
+    (0.0366, 0.0437, 0.0366, 0.0167),         # 8 AWG
+    (0.0507, 0.0590, 0.0507, 0.0266),         # 6 AWG
+    (0.0824, 0.0814, 0.0824, 0.0423),         # 4 AWG
     (0.0973, 0.0869, 0.0973, 0.0530),         # 3 AWG
-    (0.1158, 0.1035, 0.1158, 0.0670),         # 2 AWG
+    (0.1158, 0.1146, 0.1158, 0.0670),         # 2 AWG
     (0.1562, 0.1399, 0.1562, 0.0845),         # 1 AWG
-    (0.1855, 0.1676, 0.1855, 0.1066),         # 1/0 AWG
+    (0.1855, 0.1825, 0.1855, 0.1066),         # 1/0 AWG
     (0.2223, 0.2027, 0.2223, 0.1344),         # 2/0 AWG
     (0.2679, 0.2463, 0.2679, 0.1694),         # 3/0 AWG
     (0.3237, 0.2996, 0.3237, 0.2136),         # 4/0 AWG
@@ -558,7 +565,7 @@ def max_fill_fraction(conductor_count):
 
 
 def find_wire_index(gauge, gauge_unit=None):
-    """NecConduitFillEngine.cs:325-334. -1 when unknown; the unit is not matched."""
+    """NecConduitFillEngine.cs:327-336. -1 when unknown; the unit is not matched."""
     if gauge is None:
         return -1
     for index, label in enumerate(WIRE_LABELS):
@@ -568,7 +575,7 @@ def find_wire_index(gauge, gauge_unit=None):
 
 
 def find_trade_index(trade_size):
-    """NecConduitFillEngine.cs:336-344. -1 when unknown."""
+    """NecConduitFillEngine.cs:338-346. -1 when unknown."""
     if trade_size is None:
         return -1
     for index in range(TRADE_COUNT):
@@ -596,7 +603,7 @@ def lookup_conduit_area(trade_size, conduit_type):
 
 
 def conduit_type_label(conduit_type):
-    """NecConduitFillEngine.cs:347-358."""
+    """NecConduitFillEngine.cs:349-360."""
     return {EMT: "EMT", PVC_SCH40: "PVC Sch 40", PVC_SCH80: "PVC Sch 80",
             RMC: "RMC", LFNC_B: "LFNC-B"}.get(conduit_type, str(conduit_type))
 
@@ -604,15 +611,15 @@ def conduit_type_label(conduit_type):
 def size_conduit(conduit_type, conductors):
     """Smallest trade size whose fill stays inside NEC Ch9 Table 1.
 
-    NecConduitFillEngine.cs:196-266. Fails closed with the plugin's exact
+    NecConduitFillEngine.cs:198-268. Fails closed with the plugin's exact
     FailureReason text on a null/empty list, an unknown conductor, or no trade
     size large enough. Conductor areas accumulate in the LIST'S OWN ORDER, which
     is what makes the running float sum bit-identical to the plugin's.
 
     The `note` text is the one string in this module NOT verified against the
     licensed build: no DEMO probe file records it, so it is ported verbatim from
-    the wt-b25-s17 checkout (line 254-256), ASCII hyphen included. The two
-    strings that ARE evidenced use U+2014 there; if a later capture shows this
+    the wt-b25-s17 checkout (lines 256-258 in .pair-ref), ASCII hyphen included.
+    The two strings that ARE evidenced use U+2014 there; if a later capture shows this
     note does too, change it here and nowhere else.
     """
     result = ConduitSizingResult(conduit_type=conduit_type)
@@ -670,7 +677,7 @@ def size_for_circuit(conductor_gauge_label, current_carrying_count, egc_gauge_la
                      conduit_type=PVC_SCH40, conductor_insulation=THWN2):
     """N current-carrying conductors of one gauge plus an optional bare EGC.
 
-    NecConduitFillEngine.cs:272-296.
+    NecConduitFillEngine.cs:274-298.
     """
     conductor = ConduitConductor.parse(conductor_gauge_label, conductor_insulation)
     if conductor is None:
@@ -689,6 +696,7 @@ def size_for_circuit(conductor_gauge_label, current_carrying_count, egc_gauge_la
 # NecOcpdSizing (CableSizing/NecOcpdSizing.cs)
 # --------------------------------------------------------------------------- #
 # NEC 240.6(A) standard fuse and inverse-time breaker ratings, amperes.
+# NecOcpdSizing.cs:40-46.
 STANDARD_OCPD_SIZES = (
     15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100,
     110, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450,
@@ -697,11 +705,12 @@ STANDARD_OCPD_SIZES = (
 )
 
 # NEC 250.122: (max OCPD amps, copper WIRE_LABELS index, aluminum index).
+# NecOcpdSizing.cs:52-76.
 EGC_TABLE = (
     (15, 0, 1), (20, 1, 2), (30, 2, 3), (40, 2, 3), (60, 2, 3),
-    (100, 3, 4), (200, 4, 5), (300, 5, 6), (400, 6, 8), (500, 7, 9),
+    (100, 3, 4), (200, 4, 5), (300, 5, 7), (400, 6, 8), (500, 7, 9),
     (600, 8, 10), (800, 9, 11), (1000, 10, 12), (1200, 11, 13),
-    (1600, 12, 15), (2000, 13, 16), (2500, 15, 17), (3000, 16, 17),
+    (1600, 12, 15), (2000, 13, 16), (2500, 15, 18), (3000, 16, 18),
     (4000, 17, 19), (5000, 19, 20), (6000, 19, 20),
 )
 
@@ -722,7 +731,7 @@ class OcpdSizingResult:
 def next_standard_ocpd(minimum_amps):
     """Smallest NEC 240.6(A) size >= minimum_amps; the input above 6000 A.
 
-    NecOcpdSizing.cs:83-92. Returning the input is the plugin's documented
+    NecOcpdSizing.cs:84-93. Returning the input is the plugin's documented
     non-standard passthrough, not a failure.
     """
     for size in STANDARD_OCPD_SIZES:
@@ -734,7 +743,7 @@ def next_standard_ocpd(minimum_amps):
 def size_egc(ocpd_amps, material=COPPER):
     """NEC 250.122 EGC gauge label, or None above the table's 6000 A limit.
 
-    NecOcpdSizing.cs:99-112. None is the plugin's own sentinel and callers
+    NecOcpdSizing.cs:100-113. None is the plugin's own sentinel and callers
     render it as "N/A"; it is never silently replaced by the largest row.
     """
     for max_ocpd, cu_index, al_index in EGC_TABLE:
@@ -747,7 +756,7 @@ def size_egc(ocpd_amps, material=COPPER):
 def size_pv_source_ocpd(isc_a, egc_material=COPPER):
     """NEC 690.9(B): OCPD >= Isc x 1.25 x 1.25, rounded up per 240.6(A).
 
-    NecOcpdSizing.cs:121-142.
+    NecOcpdSizing.cs:122-143.
     """
     i_cont = isc_a * 1.25
     min_ocpd = i_cont * 1.25
@@ -762,7 +771,7 @@ def size_pv_source_ocpd(isc_a, egc_material=COPPER):
 def size_feeder_ocpd(continuous_current_a, is_continuous=True, egc_material=COPPER):
     """NEC 215.3 / 210.20(A) feeder OCPD plus its EGC.
 
-    NecOcpdSizing.cs:148-171. The separator is U+2014 EM DASH: that is what the
+    NecOcpdSizing.cs:149-172. The separator is U+2014 EM DASH: that is what the
     licensed build emits (leaffeederocpd_probes.json line 11). The conditional
     " x 1.25 = <F1>A" segment is elided entirely for a non-continuous load, and
     a missing EGC renders as "N/A", never as an empty string.

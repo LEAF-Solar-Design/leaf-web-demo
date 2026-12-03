@@ -101,7 +101,7 @@ describe('the console render (no stage props) is byte-identical to before slice 
 describe('S12 command bar grammar', () => {
   it('pairs the neutral command-line hint with the Command caret', () => {
     const { container } = mount({ commandLine: true })
-    expect(screen.getByLabelText('Command bar')).toHaveAttribute('placeholder', 'Type a command, or describe what you want ( / for tools)')
+    expect(screen.getByLabelText('Command bar')).toHaveAttribute('placeholder', 'Command or prompt (/ for tools)')
     expect(container.querySelector('.bar-caret').textContent).toBe('Command:')
   })
 

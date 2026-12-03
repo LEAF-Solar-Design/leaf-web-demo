@@ -28,8 +28,7 @@ import { sentence } from '../honesty.js'
 const displayContexts = new WeakMap()
 
 const wallTime = () => Date.now()
-const corpusOptionLabel = (item, items) => items.filter(other => other.name === item.name && other.media_type === item.media_type).length > 1
-  ? `${item.name} (SHA-256 ${item.sha256.slice(0, 12)}, ID ${item.material_id})` : item.name
+const corpusOptionLabel = item => `${item.name} · ${item.sha256.slice(0, 8)}`
 // Display partition only. The server verifies authority on every request.
 function runAccount() {
   if (serviceState().mode) return serviceScope()
@@ -41,7 +40,8 @@ function runAccount() {
 }
 const tick = () => performance.now()
 const projectFor = graph => graph?.blocks.map(block => block.settings?.project_id || block.settings?.drawing?.project_id).find(Boolean) || ''
-const summary = value => value.error?.code === 'runs_on_bot' ? sentence('runs_on_bot') : value.error ? `error: ${value.error.code}`
+const summary = value => value.error?.code === 'runs_on_bot' ? sentence('runs_on_bot')
+  : value.error?.code === 'browser-execution-refused' ? 'Blocked in browser' : value.error ? `Error: ${String(value.error.code || 'unavailable').replaceAll('_', ' ').replaceAll('-', ' ')}`
   : value.data === null ? 'null' : Array.isArray(value.data) ? `${value.data.length} rows`
     : typeof value.data === 'number' ? String(value.data) : 'text'
 const seriesOf = data => Array.isArray(data) ? data.map(item => typeof item === 'number' ? item
@@ -106,7 +106,7 @@ export function useLiveGraph({ provider, registry: base = registry, now = wallTi
       const title = entries[`${block.registry.id}@${block.registry.version}`]?.title || id
       for (const [port, value] of Object.entries(outputs)) {
         upstream[`${id}/${port}`] = value.data
-        measurements.blocks[id] = { value: summary(value), count, ...latency }
+        measurements.blocks[id] = { value: summary(value), error: value.error, count, ...latency }
         values.push(card(id, port, title, value))
       }
     }
@@ -702,6 +702,7 @@ export default function GraphView({ hidden = false, initialDocument, entries, on
   return (
     <div className="lab-graph-view" hidden={hidden}>
       {opened ? <>
+        <div className="lab-toolbar">
         <section className="lab-graph-status" aria-label="Graph readiness">
           {waitingForCorpusManifest ? (
             savedCorpusError ? <div role="alert">
@@ -710,7 +711,7 @@ export default function GraphView({ hidden = false, initialDocument, entries, on
                 onClick={() => { void loadCorpusOptions(savedCorpusBlock.settings.project_id, savedGraph) }}>Retry corpus controls</button>}
             </div> : <p role="status">Loading saved corpus controls…</p>
           ) : <>
-            <p role="status">{validDocument ? 'Ready' : 'No valid graph'}</p>
+            <p role="status">{outcomeUnknown ? 'Run outcome unknown' : recoveringRun ? 'Recovering run' : validDocument ? 'Ready' : 'No valid graph'}</p>
             {live.problems.length > 0 && <ul>{live.problems.map((problem, index) => <li key={index}>{problem}</li>)}</ul>}
           </>}
           <button type="button" disabled={!validDocument || (!onRun && (!savedCorpusAdmitted || explicitlySignedOut.current || !client.state.headLoaded || client.state.head == null || submitting))}
@@ -735,14 +736,13 @@ export default function GraphView({ hidden = false, initialDocument, entries, on
               window.dispatchEvent(new PopStateEvent('popstate'))
             }}>Test trade evidence</a>
           {!onRun && client.state.head == null && <p id={saveHintId}>Save this graph before running it</p>}
-          {runMessage && <p role="status">{runMessage}</p>}
+          {runMessage && <p role="status" className={outcomeUnknown || /failed|unavailable|could not|full|Sign in|refused|not found|expired/i.test(runMessage) ? 'lab-error' : undefined}>{runMessage}</p>}
           {reopenMessage && <p role="status">{reopenMessage}</p>}
           {activeRunStatus.endsWith('/auth_expired') && <p>Sign in again, then resume <button type="button" onClick={() => labValueStore.resume(valueRunId)}>Resume</button></p>}
         </section>
-        {!hidden && !onRun && observedAccount && !explicitlySignedOut.current && runScopeReady && client.state.headLoaded && client.state.head != null &&
-          <RevisionRunAccounting key={reportScope} client={client}
-            docId={client.currentDocId()} projectId={reportProjectId} />}
         <button type="button" onClick={openCorpus}>Evaluate project corpus</button>
+        <LabSaveBar document={live.draft?.document} ready={live.ready} client={client} onSaved={() => setReopenMessage('')} onTakeTheirs={graph => client.takeGraph(graph)} />
+        </div>
         {corpusPanel && <section aria-label="Project corpus evaluation">
           <label>Project<select value={corpusProject} onChange={event => {
             const project = event.target.value; setCorpusProject(project); setCorpusMaterial(''); setCorpusSuite('');
@@ -759,10 +759,14 @@ export default function GraphView({ hidden = false, initialDocument, entries, on
           <p>Original files stay in this project. Running evaluates the complete corpus without starting a model or trade.</p>
           {corpusMessage && <p role="status">{corpusMessage}</p>}
         </section>}
-        <LabSaveBar document={live.draft?.document} ready={live.ready} client={client} onTakeTheirs={graph => client.takeGraph(graph)} />
+        <details className="lab-telemetry"><summary>Save and run telemetry</summary>
+        {!hidden && !onRun && observedAccount && !explicitlySignedOut.current && runScopeReady && client.state.headLoaded && client.state.head != null &&
+          <RevisionRunAccounting key={reportScope} client={client}
+            docId={client.currentDocId()} projectId={reportProjectId} />}
         <LiveValues values={live.values} provider={provider} saveBar={false} runId={onRun ? 'local' : valueRunId} renderProbe={renderProbe} />
+        </details>
         <Suspense fallback={<p role="status" aria-label="Loading dependency canvas">Loading dependency canvas…</p>}>
-          <LabCanvas key={restored.key} initialDocument={restored.graph || initialDocument} entries={live.entries} tools={tools} onLoadTools={onLoadTools} measurements={localTiming?.measurements || live.measurements} upstream={live.upstream} onChange={live.onChange} codeEvidence={block => evidenceFor(provider, block)} />
+          <LabCanvas key={restored.key} initialDocument={restored.graph || initialDocument} entries={live.entries} tools={tools} onLoadTools={onLoadTools} measurements={localTiming?.measurements || live.measurements} runId={onRun ? 'local' : valueRunId} upstream={live.upstream} onChange={live.onChange} codeEvidence={block => evidenceFor(provider, block)} />
         </Suspense>
       </> : <p data-graph-placeholder>Open Strategy to load the dependency canvas.</p>}
     </div>

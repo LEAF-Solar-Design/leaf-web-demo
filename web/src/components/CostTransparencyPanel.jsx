@@ -5,10 +5,10 @@ import './CostTransparencyPanel.css'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
 
-const TITLE = 'What Leaf costs to operate'
-const COPY = 'This page shows what Leaf actually costs to run and your share of it. It is not a bill and does not change your plan, quotas, or limits.'
+const TITLE = 'What Leaf Automation costs to operate'
+const COPY = 'This page shows what Leaf Automation actually costs to run and your share of it. It is not a bill and does not change your plan, quotas, or limits.'
 const dimensions = [['development', 'Development'], ['ci', 'CI'], ['fleet', 'Fleet'], ['unattributed', 'Unattributed']]
-const payerLabels = { tenant_plan: 'Your Claude plan', tenant_api_key: 'Your own API key', leaf: 'Leaf', mixed: 'Mixed payers', unknown: 'Payer unknown' }
+const payerLabels = { tenant_plan: 'Your Claude plan', tenant_api_key: 'Your own API key', leaf: 'Leaf Automation', mixed: 'Mixed payers', unknown: 'Payer unknown' }
 const statusLabels = { MEASURED: 'Measured', ESTIMATED: 'Estimated' }
 const historyStatusLabels = { published: 'Published', unpublished: 'Not yet published', unavailable: 'Unavailable' }
 const coverageLabels = { complete: 'Complete coverage', partial: 'Some use may be missing', unknown: 'Coverage unknown' }
@@ -47,8 +47,18 @@ function fixed(value, places, shift = 0) {
   const digits = n.toString().padStart(places + 1, '0')
   return places ? `${digits.slice(0, -places)}.${digits.slice(-places)}` : digits
 }
-const money = (value) => decimal(value) ? `$${fixed(value, 6).replace(/(\.\d{2}\d*?)0+$/, '$1')}` : 'Unavailable'
-const share = (value) => decimal(value) ? `${fixed(value, 6)} (${fixed(value, 4, 2)}%)` : 'Unavailable'
+const money = (value) => {
+  const d = decimal(value)
+  if (!d) return 'Unavailable'
+  if (d.n > 0n && d.n * 1000n < 10n ** BigInt(d.scale)) return '<$0.001'
+  return `$${fixed(value, 3).replace(/(\.\d{2})0$/, '$1')}`
+}
+const share = (value) => {
+  const d = decimal(value)
+  if (!d) return 'Unavailable'
+  if (d.n > 0n && d.n * 20000n < 10n ** BigInt(d.scale)) return '<0.01%'
+  return `${fixed(value, 2, 2)}%`
+}
 const quantity = (value) => typeof value === 'number' || decimal(value) ? String(value) : 'Unavailable'
 
 function shiftMonth(period, delta) {
@@ -197,7 +207,7 @@ export default function CostTransparencyPanel({ mock = false, readsPaused = fals
   const resources = data?.resources || []
   const own = data?.own_use
   const panel = open && (
-        <section ref={panelRef} className="cost-panel" aria-label={TITLE} style={{ fontSize: 'var(--leaf-size-caption)' }}>
+        <section ref={panelRef} className="cost-panel" aria-label="What Leaf costs to operate" style={{ fontSize: 'var(--leaf-size-caption)' }}>
           <button type="button" ref={closeButton} className="chip-neutral cost-close" onClick={close}>Close cost panel</button>
           <h2>{TITLE}</h2>
           <p>{COPY}</p>
@@ -232,13 +242,13 @@ export default function CostTransparencyPanel({ mock = false, readsPaused = fals
               <dt>Marathon runs</dt><dd>{quantity(own?.marathon?.runs)} <small>not added to totals</small></dd>
               <dt>Storage</dt><dd>Unavailable. Direct storage use is not published.</dd>
             </dl>
-            <h3>Leaf's costs and your share</h3>
+            <h3>Leaf Automation's costs and your share</h3>
             {data.stale && <p role="status">Cost publication is stale. Recent use may be missing.</p>}
             {!data.publication_id ? <p>{data.degraded_mode ? 'Cost data for this month is unreadable. Publication details are unavailable.' : 'The publication for this month has not been made yet.'}</p> : <>
               <div className="cost-table-scroll" role="region" aria-label="Resource costs" tabIndex={0}>
                 <table>
                   <caption>Monthly resource use and costs (USD)</caption>
-                  <thead><tr>{['Resource', 'Total used', 'Gross cost', 'Credits', 'Your share', 'Your implied amount', "Leaf’s own share", 'Other customers combined'].map((heading) => <th key={heading} scope="col">{heading}</th>)}</tr></thead>
+                  <thead><tr>{['Resource', 'Total used', 'Gross cost', 'Credits', 'Your share', 'Your implied amount', "Leaf Automation’s own share", 'Other customers combined'].map((heading) => <th key={heading} scope="col">{heading}</th>)}</tr></thead>
                   <tbody>{resources.map((row) => <tr key={row.resource_id}>
                     <th scope="row">{row.display_name}<small>{displayLabel(statusLabels, row.status, 'Status unknown')} · {coverageLabel(row.coverage)}</small>
                       {row.status === 'ESTIMATED' && <small>{row.unit === 'usd-by-environment' ? 'Split by environment tag and activity' : 'Estimated share, not metered'}</small>}
@@ -267,7 +277,7 @@ export default function CostTransparencyPanel({ mock = false, readsPaused = fals
   )
   return (
     <div className="cost-transparency">
-      <button type="button" className="chip-neutral" ref={trigger} aria-expanded={open}
+      <button type="button" className="chip-neutral" ref={trigger} aria-label="What Leaf costs to operate" aria-expanded={open}
         onClick={() => setOpen(!open)}>{TITLE}</button>
       {host ? createPortal(panel, host) : panel}
     </div>

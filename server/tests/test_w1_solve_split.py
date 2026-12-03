@@ -5,10 +5,12 @@ import copy
 import hashlib
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -955,7 +957,7 @@ def canonical_split(graph, monkeypatch, request):
 
     def send(request, grant, key, *, remaining_seconds):
         assert 0 < remaining_seconds <= canonical.SOLVE_POLL_BUDGET_SECONDS
-        assert key == solve.piece_job_id(row["job_id"], len(a.calls))
+        assert key == canonical._piece_idempotency_key(row["job_id"], len(a.calls))
         assert grant.tenant_id == str(context.organization_id)
         a.calls.append(request)
         return "completed", cloud.canonical_bytes(synthetic_response(request))
@@ -1037,7 +1039,7 @@ def test_canonical_split_async_poll_budget_and_null_metadata(canonical_split, mo
     monkeypatch.setattr(a.canonical, "SOLVE_POLL_INTERVAL_SECONDS", 5)
 
     def submit(request, grant, key, *, remaining_seconds):
-        assert key == solve.piece_job_id(a.row["job_id"], len(a.calls))
+        assert key == a.canonical._piece_idempotency_key(a.row["job_id"], len(a.calls))
         assert remaining_seconds == 600
         a.calls.append(request)
         grid_id = uuid4()
@@ -1097,15 +1099,58 @@ def test_canonical_split_restart_resubmits_same_piece_key(canonical_split, monke
     a.row.update(attempt=2, lease_owner="reclaimer")
     a.guard.lost = False
     assert a.canonical.prepare_job(a.row, a.guard)["schema"] == a.canonical.RESULT_SCHEMA
-    assert keys[0] == keys[1] == solve.piece_job_id(a.row["job_id"], 0)
+    assert keys[0] == keys[1] == a.canonical._piece_idempotency_key(a.row["job_id"], 0)
     assert len(set(keys)) == len(a.store.rows) - 1
-    assert keys[2] == solve.piece_job_id(a.row["job_id"], 1)
+    assert keys[2] == a.canonical._piece_idempotency_key(a.row["job_id"], 1)
+
+
+def test_piece_submit_keys_are_solver_safe_stable_and_preserve_receipts(canonical_split, monkeypatch):
+    a = canonical_split
+    assert str(UUID(a.row["job_id"])) == a.row["job_id"]
+    plan = a.canonical.plan_request(a.context, a.row["params"], a.binding)
+    # Exercise both indexes with the same valid piece payload.
+    plan["split_binding"]["pieces"] = [plan["split_binding"]["pieces"][0]] * 8
+    scope, lease = a.canonical._authority(a.row)
+    keys = []
+
+    def submit(request, grant, key, **options):
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
+        keys.append(key)
+        if len(keys) % 2:
+            return "retryable", 0.0
+        return "completed", cloud.canonical_bytes(synthetic_response(request))
+
+    monkeypatch.setattr(cloud, "submit_stringer_async", submit)
+    monkeypatch.setattr(a.canonical.time, "sleep", lambda delay: None)
+    for index in (0, 7):
+        exchange = a.canonical._prepare_piece(
+            a.row, a.context, plan, index, scope, lease, a.guard)
+        receipt = json.loads(exchange["candidate_bytes"])
+        assert receipt["job_id"] == solve.piece_job_id(a.row["job_id"], index)
+    assert keys[0] == keys[1] == a.canonical._piece_idempotency_key(a.row["job_id"], 0)
+    assert keys[2] == keys[3] == a.canonical._piece_idempotency_key(a.row["job_id"], 7)
+    assert keys[0] != keys[2]
+
+
+@pytest.mark.parametrize("key", [str(uuid4()) + ":piece-0", "", "a" * 129, "key\n"])
+def test_piece_async_client_refuses_invalid_key_before_http(monkeypatch, key):
+    params, _ = real_piece()
+    request = cloud.PieceStringerRequest.model_validate(params["request"])
+    post = Mock()
+    monkeypatch.setattr(cloud.requests, "post", post)
+    with pytest.raises(CloudError) as refused:
+        cloud.submit_stringer_async(request, CloudGrant(TENANT, "token"), key)
+    assert refused.value.classification == "cloud_request_invalid"
+    assert refused.value.status == 400
+    post.assert_not_called()
 
 
 def test_piece_async_client_sends_wire_payload_and_idempotency_key(monkeypatch):
+    from solar_project_solve import _piece_idempotency_key
+
     params, _ = real_piece()
     request = cloud.PieceStringerRequest.model_validate(params["request"])
-    grid_id, key = uuid4(), solve.piece_job_id(JOB, 0)
+    grid_id, key = uuid4(), _piece_idempotency_key(str(uuid4()), 0)
 
     class Reply:
         status_code = 202
@@ -1154,7 +1199,7 @@ def test_canonical_split_unknown_piece_is_partial_and_retryable(canonical_split,
         a.canonical.prepare_job(a.row, a.guard)
     assert second.value.classification == "solve_outcome_unknown"
     assert len(a.calls) == 3
-    assert keys[1] == keys[2] == solve.piece_job_id(a.row["job_id"], 1)
+    assert keys[1] == keys[2] == a.canonical._piece_idempotency_key(a.row["job_id"], 1)
     assert keys[0] != keys[1]
     parent = next(row.exchange for scope, row in a.store.rows.items()
                   if type(scope) is a.store.ExchangeScope)
