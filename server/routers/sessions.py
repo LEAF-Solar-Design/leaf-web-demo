@@ -1291,7 +1291,7 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
         return _session_not_found(session_id)
 
     if session.get("project_id") is None and not drawing_access.standalone_drawing_readable(
-        tenant, session["drawing_id"],
+        tenant, session.get("drawing_id"),
     ):
         return _session_not_found(session_id)
 

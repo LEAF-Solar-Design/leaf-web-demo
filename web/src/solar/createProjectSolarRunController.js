@@ -1,6 +1,7 @@
 import { createSolarDrawingBinding, sameSolarDrawingBinding } from './solarDrawingBinding.js'
 import { PROJECT_SOLAR_RUN_REASONS, projectSolarRunFailure, readProjectSolarCompletion,
-  readProjectSolarWorkerRefusal, projectSolarWorkerRefusal } from './solarProjectCompletion.js'
+  readProjectSolarWorkerRefusal, projectSolarWorkerRefusal, PROJECT_SOLAR_STORE_UNAVAILABLE,
+  PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE, readProjectSolarStoreUnavailable } from './solarProjectCompletion.js'
 import { projectSolarIntentExtras } from '../runIntent.js'
 
 export const PROJECT_SOLAR_RUN_POLL_MS = 1000
@@ -41,6 +42,9 @@ function transport(value, submitting, tool) {
     const workerReason = submitting ? readProjectSolarWorkerRefusal(value) : null
     if (workerReason) return { kind: 'refused', status: 503, reason: workerReason,
       failure: projectSolarWorkerRefusal(tool) }
+    if (submitting && ['solar-solve-proposal', 'solar-commit-solve'].includes(tool) &&
+        readProjectSolarStoreUnavailable(value)) return { kind: 'unknown', status: 503,
+      reason: PROJECT_SOLAR_STORE_UNAVAILABLE }
     const ok = field(value, 'ok')
     assert(typeof ok === 'boolean')
     definiteFailure = ok === false
@@ -307,7 +311,7 @@ export function createProjectSolarRunController({
       if (submitted.kind === 'lost') {
         run.recovered = true
         submitted = await request(run, true)
-        if (submitted.kind !== 'accepted') submitted = { kind: 'unknown' }
+        if (submitted.kind !== 'accepted' && submitted.reason !== PROJECT_SOLAR_STORE_UNAVAILABLE) submitted = { kind: 'unknown' }
       }
       const stopped = check(run)
       if (stopped) throw stopped
@@ -324,8 +328,10 @@ export function createProjectSolarRunController({
         finish(run, outcome('refused', null, submitted.failure.reasonCode,
           submitted.reason === 'SIP_R7_REQUEST_INVALID' ? PROJECT_SOLAR_RUN_REASONS.request_invalid : submitted.failure.message))
       } else {
-        run.submission.resolve(local('SIP_R13B_OUTCOME_UNKNOWN'))
-        finish(run, unknown(run.jobId))
+        const storeUnavailable = submitted.reason === PROJECT_SOLAR_STORE_UNAVAILABLE
+        run.submission.resolve(storeUnavailable ? local(submitted.reason, submitted.status) : local('SIP_R13B_OUTCOME_UNKNOWN'))
+        finish(run, storeUnavailable ? outcome('outcome_unknown', run.jobId,
+          PROJECT_SOLAR_STORE_UNAVAILABLE, PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE) : unknown(run.jobId))
       }
     } catch (state) {
       const interruption = ['stale', 'aborted', 'outcome_unknown'].includes(state) ? state : 'outcome_unknown'

@@ -42,6 +42,17 @@ import type { Server } from "node:http";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { Pool } from "pg";
+import { logPgPoolErrors } from "../src/ports/impl/pgSessionStore.js";
+
+function fatalProcessError(kind: string, error: unknown): never {
+  const value = error as { name?: unknown; code?: unknown } | null;
+  const token = (part: unknown) => typeof part === "string" && /^[A-Za-z0-9_]{1,64}$/.test(part)
+    ? part : "unknown";
+  console.error(`[harness] ${kind} name=${token(value?.name)} code=${token(value?.code)}`);
+  process.exit(1);
+}
+process.on("uncaughtException", error => fatalProcessError("uncaughtException", error));
+process.on("unhandledRejection", error => fatalProcessError("unhandledRejection", error));
 
 import {
   createEnabledProductionInstantExecutorClient,
@@ -385,6 +396,7 @@ async function validatePostgresStartup(): Promise<void> {
     max: 1,
     application_name: "leaf-platform-harness-startup",
   });
+  logPgPoolErrors(pool);
   try {
     const tableNames = [
       "harness_sessions",

@@ -83,6 +83,24 @@ it.each([true, false])('G20b commit worker refusal classification: %s', async (w
   }
 })
 
+it.each([false, true])('shows storage-unavailable Commit feedback and prevents blind resubmit (projected: %s)', async (projected) => {
+  const h = fixture()
+  h.result = http({ error: { reason_code: 'SIP_R1_STORE_UNAVAILABLE', message: 'private server prose' } }, 503)
+  if (projected) h.props.onProjectSubmit.mockResolvedValue({ ok: false, status: 503,
+    reason: 'SIP_R1_STORE_UNAVAILABLE', envelope: null })
+  render(<ProjectSolveReview {...h.props} />)
+  const commit = screen.getByRole('button', { name: 'Commit proposal' })
+  fireEvent.click(commit)
+  await waitFor(() => expect(screen.getByRole('status').textContent).toBe(
+    'Solar storage was briefly unavailable. The server may still finish this step, so check the job before trying again.Technical detailsSIP_R1_STORE_UNAVAILABLE'))
+  expect(screen.queryByText('private server prose')).toBeNull()
+  expect(commit.disabled).toBe(true)
+  expect(screen.queryByRole('button', { name: /retry|solve again/i })).toBeNull()
+  fireEvent.click(commit)
+  expect(h.props.onProjectSubmit).toHaveBeenCalledOnce()
+  expect(h.props.newProjectIntentKey).toHaveBeenCalledOnce()
+})
+
 it('W1C5 renders frame, phase, counts and endpoints, bounded at 200 rows', () => {
   const h = fixture()
   const view = render(<ProjectSolveReview {...h.props} proposal={proposal(203)} />)

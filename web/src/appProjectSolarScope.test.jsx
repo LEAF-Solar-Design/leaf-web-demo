@@ -7,6 +7,7 @@ import { createCatalogRunContext } from './runIntent.js'
 import { composerDraftAccountScope } from './lib/composerDraft.js'
 import { createProjectSolarClient, getCapabilities } from './api.js'
 import { useProjectSolarScope } from './solar/useProjectSolarScope.js'
+import { ProjectStringFocus } from './solar/SolarConductorForm.jsx'
 import useCatalogController from './controllers/catalog/useCatalogController.js'
 import { useProjectCheckoutController } from './controllers/useProjectCheckoutController.js'
 import { createSessionController } from './controllers/session/createSessionController.js'
@@ -43,6 +44,12 @@ const evaluate = (node, inputs) => Function(...Object.keys(inputs),
   `return (${text(node)})`)(...Object.values(inputs))
 // Interpret the actual App AST, selecting branches before reading their JSX
 // or props. Component bindings are supplied explicitly by each rendered row.
+function jsxName(node) {
+  if (node.type === 'JSXIdentifier') return node.name
+  if (node.type === 'JSXMemberExpression') return jsxName(node.object) + '.' + jsxName(node.property)
+  throw new Error('Unsupported JSX name')
+}
+
 function element(node, inputs, components = {}) {
   const bindings = { ...inputs, ...components }
   if (node.type === 'LogicalExpression') {
@@ -67,9 +74,10 @@ function element(node, inputs, components = {}) {
     if (node.type.startsWith('JSX')) throw new Error('Unsupported JSX form: ' + node.type)
     return evaluate(node, bindings)
   }
-  if (node.openingElement.name.type !== 'JSXIdentifier') throw new Error('Unsupported JSX name')
-  const name = node.openingElement.name.name
-  const component = components[name] ?? (name[0] === name[0].toLowerCase() ? name : null)
+  const name = jsxName(node.openingElement.name)
+  const isHost = node.openingElement.name.type === 'JSXIdentifier' && name[0] === name[0].toLowerCase()
+  const component = name.split('.').reduce((value, part) =>
+    value && Object.hasOwn(value, part) ? value[part] : null, components) ?? (isHost ? name : null)
   if (!component) throw new Error('Missing component binding: ' + name)
   const props = {}
   for (const attribute of node.openingElement.attributes) {
@@ -282,9 +290,15 @@ describe('App project Solar scope ownership', () => {
         props.readVersions?.(props.context?.drawingId)
         return React.createElement('div', { 'data-testid': name })
       })]))
-    const workspaceProbe = vi.fn(() => React.createElement('div', { 'data-testid': 'project-workspace' }))
+    const focusProbe = vi.fn()
+    const setProjectStringFocus = vi.fn()
+    const workspaceProbe = vi.fn(() => {
+      focusProbe(React.useContext(ProjectStringFocus))
+      return React.createElement('div', { 'data-testid': 'project-workspace' })
+    })
     const publicationProbe = vi.fn(() => null)
     const projectComponents = { ...components, ProjectSolarWorkspace: workspaceProbe,
+      ProjectStringFocus,
       ProjectSolarGraphForm: () => null, ProjectLayoutPublicationTools: publicationProbe }
     const projectEditorBinding = { organization_id: O, project_id: P, drawing_id: D, input_version_id: V }
     const registry = { panels: 'registry' }
@@ -315,6 +329,7 @@ describe('App project Solar scope ownership', () => {
     }
     const reset = () => {
       workspaceProbe.mockClear()
+      focusProbe.mockClear()
       publicationProbe.mockClear()
       Object.values(components).forEach((probe) => probe.mockClear())
       Object.values(loaders).forEach((loader) => loader.mockClear())
@@ -330,6 +345,7 @@ describe('App project Solar scope ownership', () => {
                   reset()
                   const solarFlowSeated = ENV_CAD_EDIT && ENV_SOLAR_SETTINGS_FORM && ENV_SOLAR_FLOW_RAIL && profile === 'solar'
                   const variant = { ...inputs, projectMode: true, solarFlowSeated, projectEditorBinding,
+                    setProjectStringFocus,
                     projectSolar: { ready, scope: { authorityKey: 'test', binding: null } },
                     projectSolarWorkspaceRef: { current: null }, drawerViewport: false, catalogState: {}, projectSolarRuntime: {},
                     mintCorrelationId: vi.fn(), onOpenProjectSolarTool: vi.fn(), onCloseProjectSolarTool: vi.fn(), running, routeErr,
@@ -342,11 +358,13 @@ describe('App project Solar scope ownership', () => {
                   expect(statuses).toHaveLength(solarFlowSeated ? 0 : 1)
                   if (solarFlowSeated) {
                     expect(workspaceProbe).toHaveBeenCalledOnce()
+                    expect(focusProbe).toHaveBeenCalledExactlyOnceWith(setProjectStringFocus)
                     expect(subtree.querySelector('[data-testid="project-workspace"]')).not.toBeNull()
                     expect(publicationProbe).toHaveBeenCalledOnce()
                     expect(publicationProbe.mock.calls[0][0].projectScope).toBe(projectEditorBinding)
                   } else {
                     expect(workspaceProbe).not.toHaveBeenCalled()
+                    expect(focusProbe).not.toHaveBeenCalled()
                     expect(publicationProbe).not.toHaveBeenCalled()
                     expect(statuses[0].textContent).toBe(projectSolarAppReason('project_unavailable'))
                     expect(statuses[0].getAttribute('aria-live')).toBe('polite')

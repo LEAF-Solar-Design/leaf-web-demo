@@ -191,6 +191,7 @@ COPY platform/  /app/platform/
 COPY contract/  /app/contract/
 COPY device-agent/ /app/device-agent/
 COPY data/      /app/data/
+COPY harness/tenant-starter/ /app/tenant-starter/
 COPY scripts/reconcile_customization_authority.py /app/scripts/reconcile_customization_authority.py
 COPY scripts/reconcile_sessions_authority.py /app/scripts/reconcile_sessions_authority.py
 COPY scripts/reconcile_drawing_authority.py /app/scripts/reconcile_drawing_authority.py
@@ -299,6 +300,7 @@ ENV APS_LIVE=0 \
     LEAF_UPLOAD_STORE=legacy \
     LEAF_SOURCE_SHA=${LEAF_SOURCE_SHA} \
     LEAF_PLATFORM_SOURCE_SNAPSHOT_DIR=/opt/leaf-platform-source \
+    LEAF_TENANT_FIXTURE=/app/tenant-starter \
     LEAF_APP_VERSION=${LEAF_SOURCE_SHA} \
     LEAF_DWG_CONVERT_REQUIRE_CAGE=1 \
     PYTHONUNBUFFERED=1 \

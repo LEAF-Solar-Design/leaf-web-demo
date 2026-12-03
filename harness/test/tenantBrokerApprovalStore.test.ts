@@ -358,6 +358,26 @@ describe("broker receipt reconciliation", () => {
 });
 
 describe("durable tenant broker approval store", () => {
+  it("logs private pool errors without exposing connection details", async () => {
+    const handle = createTenantBrokerApprovalStore({
+      LEAF_HARNESS_SESSION_STORE: "postgres",
+      LEAF_HARNESS_DATABASE_URL: "postgresql://user:secret@invalid.invalid/leaf",
+    });
+    const pool = (handle.store as unknown as { pool: Pool }).pool;
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(pool.listenerCount("error")).toBe(1);
+      expect(() => pool.emit("error", Object.assign(new Error("secret query"), { code: "ECONNRESET" }))).not.toThrow();
+      expect(log).toHaveBeenCalledExactlyOnceWith("[harness] pg pool error code=ECONNRESET");
+      log.mockClear();
+      expect(() => pool.emit("error", Object.assign(new Error("secret query"), { code: "postgresql://user:secret@invalid.invalid/leaf" }))).not.toThrow();
+      expect(log).toHaveBeenCalledExactlyOnceWith("[harness] pg pool error code=unknown");
+    } finally {
+      log.mockRestore();
+      await handle.close();
+    }
+  });
+
   it("matches the provider artifact id and count contract exactly", () => {
     const leadingIds = ["-aaaaaaaaaaaaaaa", "_bbbbbbbbbbbbbbb"];
     expect(leadingIds.every((artifactId) => artifactId.length === 16)).toBe(true);

@@ -288,6 +288,7 @@ export function authorGrantSettlement(
  * grant", and those need opposite capture behaviour, so the flag is explicit.
  */
 interface ScrubState {
+  progress?: (stage: string, attempt?: number) => void;
   held: string[];
   grantResolved: boolean;
   /**
@@ -563,6 +564,7 @@ export class AuthorLoop {
     compileAttempts: BranchCompileAttempt[],
     revision?: { packagePath: string; version: string },
   ): Promise<{ submission: BranchSubmissionResult; run: BranchAuthorResult }> {
+    scrub.progress?.("grant");
     const lease = this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
       ? await this.ports.oauth.acquireGrant(tenantId) : null;
     const grant = lease?.grant ?? await this.ports.oauth.getGrant(tenantId);
@@ -576,6 +578,7 @@ export class AuthorLoop {
     let run: BranchAuthorResult | undefined;
     let failure: unknown;
     try {
+      scrub.progress?.("model");
       run = await this.branchRunner({
         description, systemPrompt: withApprovedToolName(branchTargetPrompt(revision), request.toolName), repoDir, grant,
         fsTenantRepo: new FsTenantRepo(repoDir),
@@ -587,6 +590,7 @@ export class AuthorLoop {
           let sourceDecoded: BranchCompileAttempt["source_decoded"];
           let decodedRefusal: { entities: number; diagnostics: string[] } | undefined;
           if (!branchCompileDisabled()) {
+            scrub.progress?.("compile", compileAttempts.length + 1);
             // Keep the checked proposal stable across the asynchronous compiler call.
             proposal = snapshotUntrusted(proposal);
             let outcome = await branchCompileCheck(manifest.name, files);
@@ -611,6 +615,7 @@ export class AuthorLoop {
                     ({ manifest, files } = prepared);
                     outcome = rechecked;
                     console.error(`[harness] branch source decoded: entities=${sourceDecoded.entities} original=${sourceDecoded.original_sha256.slice(0, 12)} compiled=${sourceDecoded.compiled_sha256.slice(0, 12)} tenant=${tenantId}`);
+                    scrub.progress?.("source_decoded", compileAttempts.length + 1);
                   } else if (rechecked.status === "refused") {
                     decodedRefusal = { entities: decoded.entities, diagnostics: rechecked.diagnostics };
                   }
@@ -627,6 +632,7 @@ export class AuthorLoop {
               });
             }
             console.error(`[harness] branch compile check: decision=${branchCompileDecision(outcome)} ms=${outcome.ms} tenant=${tenantId}`);
+            scrub.progress?.(`compile_${branchCompileDecision(outcome)}`, compileAttempts.length);
             const path = `branch-tools/${manifest.name}/main.csx`;
             if (outcome.status === "unavailable") {
               throw new BranchCompileRefusal(path, `compile check unavailable (${outcome.code})`, {
@@ -1190,6 +1196,7 @@ export class AuthorLoop {
     // Concern 2 grant ONLY (never the platform JWT). Use the same mounted-account
     // lease router as conversation turns, while retaining legacy single-grant
     // providers that expose only getGrant().
+    scrubSink?.progress?.("grant");
     const lease = this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
       ? await this.ports.oauth.acquireGrant(tenantId)
       : null;
@@ -1224,6 +1231,7 @@ export class AuthorLoop {
       // this mark is applied by the loop, at the one place the boundary is
       // crossed -- and `failureCategory` checks it before the brand.
       try {
+        scrubSink?.progress?.("model");
         run = await this.ports.agentRunner.run({
           description,
           systemPrompt: withApprovedToolName(AUTHOR_SYSTEM_PROMPT, toolName),
@@ -1279,6 +1287,7 @@ export class AuthorLoop {
       }
       verifyRevision(run);
 
+      scrubSink?.progress?.("validate");
       this.verifySubmittedTool(tenantId, repoDir, run);
 
       // Defense in depth: re-run the CONTRACT section 2 oracle on the result
@@ -1401,7 +1410,18 @@ export class AuthorLoop {
     description: string,
     request: StageCustomizationRequest,
   ): Promise<StageCustomizationResponse> {
+    const startedAt = Date.now();
+    const changeSetId = /^[0-9a-f-]{36}$/i.test(request.changeSetId) ? request.changeSetId : "invalid";
+    // The request carries no durable retry counter; attempts count model/compile
+    // attempts within this invocation, starting at one.
+    let attempt = 1;
+    const progress = (stage: string, nextAttempt?: number) => {
+      if (nextAttempt !== undefined) attempt = Math.max(1, nextAttempt);
+      console.info(`[harness] author job change_set_id=${changeSetId} attempt=${attempt} stage=${stage} elapsed_ms=${Date.now() - startedAt}`);
+    };
+    progress("start");
     if (request.target !== undefined && request.target !== "studio" && request.target !== "branch") {
+      progress("failure");
       throw new AuthorLoopError('target must be "studio" or "branch"', 400);
     }
     const scrub: ScrubState = {
@@ -1409,10 +1429,14 @@ export class AuthorLoop {
       grantResolved: false,
       captured: false,
       invocationId: randomUUID(),
+      progress,
     };
     try {
-      return await this.stageInner(tenantId, description, request, scrub);
+      const result = await this.stageInner(tenantId, description, request, scrub);
+      progress("complete");
+      return result;
     } catch (error) {
+      progress("failure");
       this.captureUpstream({
         tenantId,
         route: "stage",
@@ -1431,7 +1455,9 @@ export class AuthorLoop {
     request: StageCustomizationRequest,
     scrub: ScrubState,
   ): Promise<StageCustomizationResponse> {
+    scrub.progress?.("lease");
     return this.withTenantRepoLease(tenantId, async (runFenced) => {
+      scrub.progress?.("checkout");
       const { bare, coordination } = this.lifecyclePorts();
       const bareRepo = await runFenced(() => bare.call(this.ports.tenantRepo, tenantId));
       if (bareRepo.refreshMain) await runFenced(() => bareRepo.refreshMain!());
@@ -1448,6 +1474,7 @@ export class AuthorLoop {
       const compileAttempts: BranchCompileAttempt[] = [];
       try {
         if (change.stagedSha !== null) {
+          scrub.progress?.("resume");
           if (request.target !== "branch" && this.branchGit(change.dir, [
             "diff", "--name-only", "--no-renames", "-z", change.expectedBaseSha, change.stagedSha,
           ]).split("\0").some(path => path.startsWith("branch-tools/"))) {
@@ -1508,6 +1535,7 @@ export class AuthorLoop {
           const { submission, run } = await this.authorBranchInRepo(
             tenantId, description, change.dir, request, scrub, compileAttempts, revision,
           );
+          scrub.progress?.("commit");
           const { stagedCommit, catalogDigest, metadata } = await runFenced(() => {
             this.verifyBranchSubmission(change.dir, submission);
             const catalogDigest = createHash("sha256").update(
@@ -1538,6 +1566,7 @@ export class AuthorLoop {
             ...metadata,
           });
           const history = compileAttempts.length ? { compile_attempts: compileAttempts } : {};
+          scrub.progress?.("record");
           await coordination.recordStaged({ ...receipt, ...history });
           this.captureUpstream({
             tenantId, route: "stage", description, scrub,
@@ -1559,6 +1588,7 @@ export class AuthorLoop {
         const run = await this.authorInRepo(
           tenantId, description, change.dir, scrub, request,
         );
+        scrub.progress?.("commit");
         const { stagedCommit, catalogDigest } = await runFenced(() => {
           registerTool(change.dir, run.tool, {
             replaceExisting: request.targetToolName !== undefined,
@@ -1581,6 +1611,7 @@ export class AuthorLoop {
         workspace_contract_digest: request.workspaceContractDigest,
         idempotency_key: request.idempotencyKey,
       });
+        scrub.progress?.("record");
         await coordination.recordStaged(receipt);
         this.captureUpstream({
           tenantId,
@@ -1606,6 +1637,7 @@ export class AuthorLoop {
         }
         throw error;
       } finally {
+        scrub.progress?.("cleanup");
         await runFenced(() => changes.cleanupWorktree(change));
       }
     });
