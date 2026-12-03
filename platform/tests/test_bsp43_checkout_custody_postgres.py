@@ -35,12 +35,14 @@ def test_real_postgres_custody_issue_replay_revoke_and_no_credentials(monkeypatc
     database = PrivateDatabase(os.environ['DATABASE_URL'])
     migration = (ROOT / 'platform/migrations/0097_project_checkout_custody.sql').read_text()
     def initialize(conn):
-        # The normal platform autouse fixture applies the actual migration
-        # closure first. Reapplying this migration must remain idempotent.
-        assert conn.execute("SELECT to_regclass('project_checkout_custody') AS table_name").fetchone()['table_name'] == 'project_checkout_custody'
-        assert conn.execute('SELECT count(*) AS n FROM project_checkout_custody').fetchone()['n'] == 0
-        conn.execute(migration)
+        with conn.transaction(force_rollback=True):
+            # The normal platform autouse fixture applies the actual migration
+            # closure first. Reapplying this migration must remain idempotent.
+            assert conn.execute("SELECT to_regclass('project_checkout_custody') AS table_name").fetchone()['table_name'] == 'project_checkout_custody'
+            assert conn.execute('SELECT count(*) AS n FROM project_checkout_custody').fetchone()['n'] == 0
+            conn.execute(migration)
     database.run_transaction(initialize)
+    # The custody race needs separate connections after the DDL has rolled back.
     try:
         lane = cases.lane.__wrapped__(monkeypatch)
         monkeypatch.setattr(custody.platform_link, 'platform_db', lambda: database)
