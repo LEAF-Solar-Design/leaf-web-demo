@@ -17,6 +17,7 @@ if str(SERVER_DIR) not in sys.path:
 import request_journal  # noqa: E402
 import turn_runner  # noqa: E402
 from routers import sessions  # noqa: E402
+from _drawing_provision import drawing_store, provision_drawing  # noqa: E402
 
 
 class _Result:
@@ -676,6 +677,7 @@ def test_terminal_retry_returns_stored_result_without_dispatch(monkeypatch):
         subject = "auth0|alice"
         tier = "hosted_pro"
     tenant = Tenant("tenant-a")
+    provision_drawing(tenant, "drawing-a")
     monkeypatch.setattr(request_journal, "enabled", lambda: True)
     monkeypatch.setattr(request_journal, "canonical_request_id", lambda _v: request_id)
     monkeypatch.setattr(request_journal, "payload_digest", lambda _v: "a" * 64)
@@ -743,6 +745,7 @@ def test_queue_secret_shapes_are_rejected_before_persistence(
         tier = "hosted_pro"
 
     tenant = Tenant("tenant-a")
+    provision_drawing(tenant, "drawing-a")
     persisted = []
     monkeypatch.setattr(request_journal, "enabled", lambda: True)
     monkeypatch.setattr(
@@ -792,6 +795,7 @@ def test_legacy_mode_ignores_request_id_and_keeps_dispatch_response(monkeypatch)
         tier = "hosted_pro"
 
     tenant = Tenant("tenant-a")
+    provision_drawing(tenant, "drawing-a")
     calls = []
     monkeypatch.setattr(request_journal, "enabled", lambda: False)
     monkeypatch.setattr(sessions, "_require_owned_session",
