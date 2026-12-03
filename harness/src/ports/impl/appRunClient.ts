@@ -255,7 +255,23 @@ const StageStatusMetadata = z.object({
     retryable: z.boolean(),
     message: z.string().min(1).max(500).optional(),
   }).optional(),
+  // Only the publication state and its server-constant reason cross; digests and
+  // timestamps are stripped. Without it a SUPERSEDED change set read as plain "staged".
+  publication: z.object({
+    state: z.string().regex(/^[a-z_]{1,40}$/),
+    reason_code: z.string().regex(/^[a-z0-9_]{1,80}$/).optional(),
+  }).optional(),
 });
+
+/**
+ * R2-I: whether a stage is genuinely still building or publishing. A failed stage, or a
+ * staged one whose publication is terminal (superseded, rolled back, published), is over
+ * and must never stop the user's next build request.
+ */
+export function authorStageInFlight(result: { status: string; publication?: { state: string } }): boolean {
+  if (result.status === "queued" || result.status === "running") return true;
+  return result.status === "staged" && result.publication?.state === "publishing";
+}
 
 export function projectAuthorStageStatus(changeSetId: string, value: unknown): Record<string, unknown> {
   const parsed = StageStatusMetadata.safeParse(value);
@@ -266,7 +282,7 @@ export function projectAuthorStageStatus(changeSetId: string, value: unknown): R
   if (result.phase !== phases[result.status] ||
       (result.status === "failed") !== (result.error !== undefined) ||
       /\bbearer\s+\S+|\b(?:api[_ -]?key|password|access[_ -]?token|secret)\s*[:=]\s*\S+|\bsk-[A-Za-z0-9_-]{16,}/i.test(JSON.stringify(result))) throw fail();
-  return result;
+  return { ...result, in_flight: authorStageInFlight(result) };
 }
 
 export class HttpAppRunClient implements AppRunClient {
@@ -932,7 +948,7 @@ export class HttpAppRunClient implements AppRunClient {
    * up to the full job timeout) keeps the job_id in hand even when the budget runs
    * out — the caller gets {job_id, status} and the model can job_status later.
    */
-  async submitRun(req: SubmitRunRequest): Promise<SubmitRunResponse> {
+  async submitRun(req: SubmitRunRequest & { idempotencyKey?: string }): Promise<SubmitRunResponse> {
     const response = await this.requestWithStatus(
       req.tenantId,
       "POST",
@@ -961,6 +977,9 @@ export class HttpAppRunClient implements AppRunClient {
           : {}),
         ...(req.authorityTurnId
           ? { "x-authority-turn-id": req.authorityTurnId }
+          : {}),
+        ...(typeof req.idempotencyKey === "string" && req.idempotencyKey.length > 0
+          ? { "idempotency-key": req.idempotencyKey }
           : {}),
       },
     );

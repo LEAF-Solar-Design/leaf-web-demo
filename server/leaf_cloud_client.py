@@ -24,6 +24,8 @@ from solar_grid_restitch import is_response_failed
 TOOL_NAME = "solar-solve-proposal"
 SOLVER_URL = "https://api.leafdesign.ai/api/ml/"
 MAX_RESPONSE_BYTES = 1024 * 1024
+# Solver contract: aws-ai-manager app/api/endpoints/ml.py accepts only these keys.
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 class StrictModel(BaseModel):
@@ -405,35 +407,54 @@ def _known_prewrite_failure(exc):
     return False
 
 
+_SYNC_RETRY_BACKOFF_SECONDS = (1.0, 2.0)
+
+
+# Retry only provably-unsent attempts because the sync POST has no idempotency key.
 def post_stringer(request: StringerRequest, grant: CloudGrant, *, preserve_uncertainty=False,
                   _transport=None) -> bytes:
     """Broker and custodied worker transport; no redirects or response logging."""
-    try:
-        deadline = time.monotonic() + 50
-        with (_transport or requests).post(
-            SOLVER_URL, data=canonical_bytes(request.wire_payload()),
-            headers={"Authorization": "Bearer " + grant.access_token,
-                     "Content-Type": "application/json"},
-            timeout=(5, 45), allow_redirects=False, stream=True,
-        ) as response:
-            if response.status_code == 400:
-                raise CloudError("CLOUD_REQUEST_REJECTED", 400)
-            if response.status_code == 401:
-                raise CloudError("cloud_auth_missing", 401)
-            if response.status_code == 403:
-                raise CloudError("cloud_tenant_unauthorized", 403)
-            if response.status_code != 200:
-                raise CloudError("cloud_upstream_failure", 502)
-            chunks = bytearray()
-            for chunk in response.iter_content(16384):
-                chunks.extend(chunk)
-                if len(chunks) > MAX_RESPONSE_BYTES or time.monotonic() > deadline:
-                    raise CloudError("cloud_response_invalid", 502)
-            return bytes(chunks)
-    except requests.RequestException as exc:
-        if preserve_uncertainty and not _known_prewrite_failure(exc):
-            raise CloudError("solve_outcome_unknown", 502) from None
-        raise CloudError("cloud_upstream_failure", 502) from None
+    deadline = time.monotonic() + 50
+    body = canonical_bytes(request.wire_payload())
+    for attempt in range(len(_SYNC_RETRY_BACKOFF_SECONDS) + 1):
+        remaining = deadline - time.monotonic()
+        try:
+            with (_transport or requests).post(
+                SOLVER_URL, data=body,
+                headers={"Authorization": "Bearer " + grant.access_token,
+                         "Content-Type": "application/json"},
+                timeout=(min(5, remaining), min(45, remaining)),
+                allow_redirects=False, stream=True,
+            ) as response:
+                if response.status_code == 400:
+                    raise CloudError("CLOUD_REQUEST_REJECTED", 400)
+                if response.status_code == 401:
+                    raise CloudError("cloud_auth_missing", 401)
+                if response.status_code == 403:
+                    raise CloudError("cloud_tenant_unauthorized", 403)
+                if response.status_code != 200:
+                    if not (response.status_code == 503 and str(
+                            (getattr(response, "headers", None) or {}).get("Server", "")
+                            ).lower().startswith("awselb")):
+                        raise CloudError("cloud_upstream_failure", 502)
+                else:
+                    chunks = bytearray()
+                    for chunk in response.iter_content(16384):
+                        chunks.extend(chunk)
+                        if len(chunks) > MAX_RESPONSE_BYTES or time.monotonic() > deadline:
+                            raise CloudError("cloud_response_invalid", 502)
+                    return bytes(chunks)
+        except requests.RequestException as exc:
+            if not _known_prewrite_failure(exc):
+                if preserve_uncertainty:
+                    raise CloudError("solve_outcome_unknown", 502) from None
+                raise CloudError("cloud_upstream_failure", 502) from None
+        if attempt == len(_SYNC_RETRY_BACKOFF_SECONDS):
+            raise CloudError("cloud_upstream_failure", 502) from None
+        backoff = _SYNC_RETRY_BACKOFF_SECONDS[attempt]
+        if deadline - time.monotonic() - backoff < 5:
+            raise CloudError("cloud_upstream_failure", 502) from None
+        time.sleep(backoff)
 
 
 def grant_principal_sha256(grant: CloudGrant) -> str:
@@ -451,6 +472,9 @@ def grant_principal_sha256(grant: CloudGrant) -> str:
 
 def _async_stringer_call(method, url, grant, *, remaining_seconds, request=None,
                          idempotency_key=None, grid_id=None):
+    if idempotency_key is not None and (not isinstance(idempotency_key, str)
+            or IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key) is None):
+        raise CloudError("cloud_request_invalid", 400)
     if remaining_seconds <= 0:
         return "retryable", 0.0
     deadline = time.monotonic() + min(50, remaining_seconds)

@@ -11,9 +11,10 @@ import {
   getSessionHolderId, claimHolderId, isLegacyHolder, lockState,
   HOLDER_STORAGE_KEY, CHECKOUT_RELOAD_HANDOFF_KEY,
   CHECKOUT_AUTH_RETURN_KEY, CHECKOUT_AUTH_COMPLETE_KEY, CHECKOUT_AUTH_RETURN_MAX_AGE_MS,
+  PROJECT_CHECKOUT_AUTH_RECLAIM_KEY, PROJECT_CHECKOUT_AUTH_RECLAIM_MAX_AGE_MS,
   stageCheckoutReloadHandoff, consumeCheckoutReloadHandoff,
   stageCheckoutAuthReturn, clearCheckoutAuthReturn, consumeCheckoutAuthReturn,
-  completeCheckoutAuthReturn, consumeCheckoutAuthComplete,
+  completeCheckoutAuthReturn, consumeCheckoutAuthComplete, consumeProjectCheckoutAuthReclaim,
   bootstrapCheckoutReloadHandoff, holdCheckoutReloadAuthority, remintSessionHolderId,
 } from '../src/checkoutIdentity.js'
 
@@ -242,9 +243,39 @@ const TENANTS = ['demo-tenant', 'demo', 'acme', 'acme-corp', 'leaf', 'tenant-1',
 
   const invalidCompletion = makeStorage()
   if (completeCheckoutAuthReturn({ storage: invalidCompletion, now: () => 91_000 }) ||
-      consumeCheckoutAuthComplete({ eligible: true, storage: invalidCompletion, now: () => 91_001 })) {
+      consumeCheckoutAuthComplete({ eligible: true, storage: invalidCompletion, now: () => 91_001 }) ||
+      consumeProjectCheckoutAuthReclaim({ storage: invalidCompletion, now: () => 91_001 })) {
     fail('(c1) Auth0 completion existed without an intentional login marker')
   } else pass('(c1) Auth0 completion cannot be minted without an intentional login')
+
+  const projectReclaimStorage = makeStorage()
+  stageCheckoutAuthReturn({ storage: projectReclaimStorage, now: () => 92_000 })
+  if (!completeCheckoutAuthReturn({ storage: projectReclaimStorage, now: () => 92_100 })) {
+    fail('(c1) project auth reclaim marker was not minted on completion')
+  } else if (!consumeProjectCheckoutAuthReclaim({ storage: projectReclaimStorage, now: () => 92_500 })) {
+    fail('(c1) project auth reclaim marker was not consumed once')
+  } else if (projectReclaimStorage.getItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY) !== null ||
+      consumeProjectCheckoutAuthReclaim({ storage: projectReclaimStorage, now: () => 92_600 })) {
+    fail('(c1) project auth reclaim marker could be replayed')
+  } else pass('(c1) project auth reclaim marker is minted on verified return and consumed once')
+
+  const staleReclaim = makeStorage()
+  stageCheckoutAuthReturn({ storage: staleReclaim, now: () => 93_000 })
+  completeCheckoutAuthReturn({ storage: staleReclaim, now: () => 93_100 })
+  if (consumeProjectCheckoutAuthReclaim({
+    storage: staleReclaim,
+    now: () => 93_100 + PROJECT_CHECKOUT_AUTH_RECLAIM_MAX_AGE_MS + 1,
+  }) || staleReclaim.getItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY) !== null) {
+    fail('(c1) stale project auth reclaim marker was accepted or kept')
+  } else pass('(c1) stale project auth reclaim marker fails closed and is deleted')
+
+  const clearedReclaim = makeStorage()
+  stageCheckoutAuthReturn({ storage: clearedReclaim, now: () => 94_000 })
+  completeCheckoutAuthReturn({ storage: clearedReclaim, now: () => 94_100 })
+  clearCheckoutAuthReturn(clearedReclaim)
+  if (clearedReclaim.getItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY) !== null) {
+    fail('(c1) clearCheckoutAuthReturn left project reclaim marker behind')
+  } else pass('(c1) clearCheckoutAuthReturn clears project reclaim marker')
 
   const waiters = []
   let held = false

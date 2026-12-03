@@ -62,7 +62,7 @@ from customization_models import (
     IdempotencyReplayError, InvalidTransitionError, RetryTargetInvalidError, require_uuid,
 )
 from customization_postgres_store import PostgresCustomizationStore
-from customization_store import CustomizationRepository, SQLiteCustomizationStore
+from customization_store import CustomizationRepository, SQLiteCustomizationStore, clean_model_id
 from platform_release_policy import PlatformReleasePolicyError, classify_path, load_policy
 from tool_record_fields import (
     ToolRecordFieldError, validate_graph_input,
@@ -707,6 +707,24 @@ def _ensure_bare_repo(tenant_id: str) -> Path:
     )
 
 
+def viewer_may_self_approve(tenant: Any, subject: Any) -> bool:
+    """True only when the tenant allows self approval and THIS viewer's bound role is owner or reviewer.
+
+    Read only and fail closed: any identity, binding or flag failure reads False. It grants
+    nothing; decide_review re-checks eligibility on every decision.
+    """
+    if not isinstance(subject, str) or not subject:
+        return False
+    try:
+        tenant_id = _tenant_id(tenant)
+        if not customization_flags.self_approval_allowed(tenant_id):
+            return False
+        principal = deps.TenantContext(tenant_id, org_id=getattr(tenant, "org_id", None), subject=subject)
+        return _binding(principal).role in {"owner", "reviewer"}
+    except Exception:
+        return False
+
+
 def _binding(tenant: Any) -> TenantBinding:
     tenant_id = _tenant_id(tenant)
     if not deps.auth_live():
@@ -1283,6 +1301,7 @@ class CustomizationService:
         if not enabled(5, tenant_id):
             raise CustomizationServiceError("customization_stage_disabled", 404)
         plan_fields = {}
+        planned_tool_name = None
         change_kind = "revise" if target_tool_name else "create"
         if customization_flags.plan_mode_enabled(tenant_id):
             record = agent_gate.consumed_build_plan(
@@ -1299,6 +1318,7 @@ class CustomizationService:
             target = plan["target"]
             change_kind = plan["change_kind"]
             target_tool_name = plan.get("target_tool_name")
+            planned_tool_name = plan["tool_name"]
             description = build_plan.render_description(plan)
             plan_fields = {
                 "plan_confirmation_id": record["confirmation_id"],
@@ -1359,6 +1379,15 @@ class CustomizationService:
         )
         if target == "branch" and target_tool_name:
             self._branch_revision_base(tenant_id, base, target_tool_name)
+        elif (target == "branch" and change_kind == "create" and planned_tool_name is not None
+              and self._planned_create_is_published(tenant_id, base, planned_tool_name, idempotency_key)):
+            # R2-H: a planned create whose name is already published for this tenant
+            # would stage the model's own version (usually 1.0.0) and lose to the
+            # existing name/version at publish (branch_version_conflict). Build it as a
+            # revision of the latest published version instead: the revision path
+            # seeds that version and requires a strictly greater one, so the staged,
+            # reviewed and published identities stay the same bytes.
+            change_kind, target_tool_name = "revise", planned_tool_name
         limit = _stage_queue_limit()
         if limit > 0:
             # The cap is soft: concurrent admissions between this check and the
@@ -1625,6 +1654,7 @@ class CustomizationService:
         return self._receipt(
             change, changed=changed,
             tool=body.get("tool"), preview=body.get("preview"),
+            model_id=self._telemetry_model_id(body),
         )
 
     def _complete_stage(
@@ -1682,8 +1712,10 @@ class CustomizationService:
                 raise CustomizationServiceError("record_fields_read_failed", 503) from exc
             raise
         snapshot = self._derive_catalog_record_fields(proposed)
+        model_id = self._telemetry_model_id(body)
         if durable.state is ChangeState.STAGED:
             agreement(durable, snapshot)
+            self._record_stage_model(durable, model_id, staged_commit=receipt["staged_commit"])
             finish_stage_authority_for_change(durable)
             return durable, changed
         if durable.state is not ChangeState.STAGING:
@@ -1699,11 +1731,13 @@ class CustomizationService:
                 stage_lease_owner=lease_owner, stage_attempt=lease_attempt,
                 catalog_record_fields_json=snapshot,
                 compile_summary_json=compile_summary_json,
+                **({"author_model": model_id} if model_id is not None else {}),
             )
         except (ChangeSetConflictError, InvalidTransitionError, IdempotencyReplayError) as exc:
             winner = self._record_fields_change(durable.tenant_id, durable.change_set_id)
             if winner.state is ChangeState.STAGED:
                 agreement(winner, snapshot)
+                self._record_stage_model(winner, model_id, staged_commit=receipt["staged_commit"])
                 finish_stage_authority_for_change(winner)
                 return winner, changed
             code = "idempotency_replay" if isinstance(exc, IdempotencyReplayError) else "record_fields_stage_conflict"
@@ -2097,12 +2131,19 @@ class CustomizationService:
                         _LOG.warning("publication_digest_unavailable: change_set=%s", change.change_set_id)
             elif change.state in (ChangeState.PUBLISHING, ChangeState.SUPERSEDED, ChangeState.ROLLED_BACK):
                 result["publication"] = {"state": change.state.value}
+                if change.state is ChangeState.SUPERSEDED:
+                    reason = self._superseded_reason(change)
+                    if reason is not None:
+                        result["publication"]["reason_code"] = reason
             else:
                 publication = self.store.get_publication_request(**key)
                 if publication is not None:
                     result["publication"] = {"state": publication["status"]}
             receipt = self._raw_receipt(change)
             result["receipt"] = receipt
+            model_id = self._stage_model(change)
+            if model_id is not None:
+                result["model_id"] = model_id
             if change.tool_target == "branch":
                 self._verified_record_fields(change, set())
                 result["package_path"] = receipt["package_path"]
@@ -2128,9 +2169,16 @@ class CustomizationService:
                         result["branch"] = branch
                 else:
                     manifest = self._staged_tool(change)
-                result["result"] = {"branch_package": manifest}
+                branch_result: dict[str, Any] = {"branch_package": manifest}
+                if model_id is not None:
+                    branch_result["model_id"] = model_id
+                result["result"] = branch_result
             else:
-                result["result"] = {"tool": self._decorate_stage_tool(change, self._staged_tool(change))}
+                tool = self._decorate_stage_tool(change, self._staged_tool(change))
+                studio_result: dict[str, Any] = {"tool": self._with_tool_model(tool, model_id)}
+                if model_id is not None:
+                    studio_result["model_id"] = model_id
+                result["result"] = studio_result
         elif status == "failed":
             reason_code = change.stage_error_code or "customization_stage_failed"
             message = change.stage_error_message
@@ -2285,13 +2333,21 @@ class CustomizationService:
         return None
 
     def _harness_stage(self, tenant_id: str, description: str, change: ChangeSet) -> Mapping[str, Any]:
+        # C1: an approved plan build carries its own authority, scoped to this
+        # change set's leased attempt, so the harness's later service attach
+        # never races the end of the conversation turn that approved it.
+        build_authority = None
+        if (self is not None and tenant_id == change.tenant_id
+                and getattr(change, "plan_confirmation_id", None)):
+            import build_stage_authority
+            build_authority = build_stage_authority.mint(self, change)
         active_subject = deps.active_stage_author_subject(
             tenant_id,
             change.authority_session_id,
             change.authority_turn_id,
         )
         without_services = False
-        if (
+        if build_authority is None and (
             tenant_id != change.tenant_id
             or not active_subject
             or active_subject != change.author_subject
@@ -2328,6 +2384,10 @@ class CustomizationService:
                 raise refusal
         if without_services:
             customization_stage_grants.admit(self, change, change.stage_lease_owner)
+        if build_authority is None:
+            import build_stage_authority
+            build_stage_authority.path_line(
+                "without_services" if without_services else "live_turn", change)
         try:
             import requests
             response = requests.post(
@@ -2336,7 +2396,7 @@ class CustomizationService:
                     "X-Harness-Secret": secret,
                     **({"X-Author-Services": "none"} if without_services else {
                         "X-Authority-Session-Id": change.authority_session_id,
-                        "X-Authority-Turn-Id": change.authority_turn_id,
+                        "X-Authority-Turn-Id": build_authority or change.authority_turn_id,
                     } if change.authority_session_id and change.authority_turn_id else {}),
                 },
                 json={"tenant_id": tenant_id, "description": description, "changeSetId": change.change_set_id,
@@ -2394,12 +2454,66 @@ class CustomizationService:
                 "invalid_staged_receipt", 502,
                 diagnostic_code="staged_receipt_not_a_mapping",
             )
-        if getattr(change, "tool_target", None) == "branch" and "compile_attempts" in body:
-            receipt = body.get("receipt")
-            if isinstance(receipt, Mapping):
-                staged_commit = self._validate_receipt(receipt, change)["staged_commit"]
-                self._record_compile_attempts(change, body, staged_commit=staged_commit)
+        receipt = body.get("receipt")
+        if isinstance(receipt, Mapping):
+            validated_commit = None
+            if getattr(change, "tool_target", None) == "branch" and "compile_attempts" in body:
+                validated_commit = self._validate_receipt(receipt, change)["staged_commit"]
+                self._record_compile_attempts(change, body, staged_commit=validated_commit)
+            model_id = self._telemetry_model_id(body)
+            if model_id is not None:
+                if validated_commit is None:
+                    validated_commit = self._validate_receipt(receipt, change)["staged_commit"]
+                self._record_stage_model(change, model_id, staged_commit=validated_commit)
         return body
+
+    @staticmethod
+    def _telemetry_model_id(body: Any) -> str | None:
+        if not isinstance(body, Mapping):
+            return None
+        telemetry = body.get("telemetry")
+        if not isinstance(telemetry, Mapping):
+            return None
+        models = telemetry.get("models")
+        if isinstance(models, list):
+            for item in models:
+                cleaned = clean_model_id(item)
+                if cleaned is not None:
+                    return cleaned
+        for key in ("model_id", "model"):
+            cleaned = clean_model_id(telemetry.get(key))
+            if cleaned is not None:
+                return cleaned
+        return None
+
+    @staticmethod
+    def _with_tool_model(tool: Mapping[str, Any], model_id: str | None) -> dict[str, Any]:
+        decorated = dict(tool)
+        if model_id is None:
+            return decorated
+        provenance = dict(decorated["provenance"]) if isinstance(decorated.get("provenance"), Mapping) else {}
+        provenance.setdefault("model_id", model_id)
+        decorated["provenance"] = provenance
+        return decorated
+
+    def _stage_model(self, change: ChangeSet) -> str | None:
+        getter = getattr(self.store, "get_stage_model", None)
+        if not callable(getter) or not change.staged_commit:
+            return None
+        return getter(
+            tenant_id=change.tenant_id,
+            change_set_id=change.change_set_id,
+            staged_commit=change.staged_commit,
+        )
+
+    def _record_stage_model(
+        self, change: ChangeSet, model_id: str | None, *, staged_commit: str,
+    ) -> None:
+        if model_id is None:
+            return
+        recorder = getattr(self.store, "record_stage_model", None)
+        if callable(recorder):
+            recorder(change, model_id, staged_commit=staged_commit)
 
     def _record_compile_attempts(
         self, change: ChangeSet, body: Any, *, staged_commit: str | None,
@@ -2531,6 +2645,35 @@ class CustomizationService:
                 return row.change_set_id, row.staged_commit
             raise missing
         raise missing
+
+    def _planned_create_is_published(self, tenant_id: str, base: str, name: str, idempotency_key: str) -> bool:
+        """Whether a planned branch create names a tool already published for the tenant.
+
+        Reads only, before any reservation or charge, and never refuses a stage: any
+        failure to run the lookup (an unconfigured or unavailable tenant repository,
+        store or catalog) reads as "not published", so the create stays a create exactly
+        as before R2-H. A replay keeps the kind it was first reserved with, so publishing
+        the same name in between cannot turn an idempotent retry into a replay mismatch.
+        """
+        try:
+            try:
+                reserved = self.store.get_change_set_by_idempotency(
+                    tenant_id=tenant_id, idempotency_key=idempotency_key,
+                )
+            except ChangeSetNotFoundError:
+                reserved = None
+            if reserved is not None:
+                return reserved.change_kind == "revise" and reserved.target_tool_name == name
+            # None means the base catalog already holds the package: branch_tool_exists applies.
+            return self._branch_revision_base(tenant_id, base, name) is not None
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if code != "revision_target_missing":
+                _LOG.warning(
+                    "planned_create_lookup_unavailable: code=%s exception=%s",
+                    code if isinstance(code, str) else "-", type(exc).__name__,
+                )
+            return False
 
     def _published_branch_seed(self, change: ChangeSet, bare: Path, package_path: str) -> str:
         missing = CustomizationServiceError("branch_revise_target_missing", 404)
@@ -2859,6 +3002,24 @@ class CustomizationService:
             raise CustomizationServiceError("independent_approval_pending", 409)
         return {"confirmation_id": record["confirmation_id"]}
 
+    def _superseded_reason(self, change: ChangeSet) -> str | None:
+        """The server reason code that ended this publish, or None when unreadable.
+
+        Read only for a terminal SUPERSEDED row, so the polling path pays nothing.
+        Codes are server constants (for example branch_branch_version_conflict).
+        """
+        try:
+            events = self.store.audit_events(tenant_id=change.tenant_id, change_set_id=change.change_set_id)
+        except Exception as exc:
+            _LOG.warning("superseded_reason_unavailable: change_set=%s exception=%s",
+                         change.change_set_id, type(exc).__name__)
+            return None
+        for event in reversed(events):
+            if event.next_state is ChangeState.SUPERSEDED:
+                reason = event.reason_code
+                return reason if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_]{1,200}", reason) else None
+        return None
+
     @staticmethod
     def _publication_status(change: ChangeSet, status: str) -> dict[str, Any]:
         """Return the bounded agent-facing view, without approval material."""
@@ -2932,13 +3093,15 @@ class CustomizationService:
     def review_context(self, *, tenant: Any, change_set_id: str, gate_open: bool) -> dict[str, Any]:
         viewer = _binding(tenant)
         change, review, request = self._review_target(viewer, change_set_id, allow_author_view=True)
+        refusal_reason_code = None
         try:
             kind = self._review_eligibility(
                 viewer, change, review, request, gate_open=gate_open,
                 staged_commit=change.staged_commit, catalog_digest=change.catalog_digest,
             )
-        except CustomizationServiceError:
+        except CustomizationServiceError as exc:
             kind = None
+            refusal_reason_code = exc.code
 
         # Refresh can finish bookkeeping for a committed publication. It has
         # no authority to start or resume the external publish.
@@ -2954,13 +3117,15 @@ class CustomizationService:
         return {
             "viewer_may_approve": kind is not None,
             "approval_kind_if_approved": kind,
+            "refusal_reason_code": refusal_reason_code,
             "review": None if review is None else {
                 key: review[key] for key in ("decision", "approval_kind", "approver_role", "decided_at")
             },
             "flags": {
                 "plan_mode": customization_flags.plan_mode_enabled(viewer.tenant_id),
                 "inline_review": customization_flags.inline_review_enabled(viewer.tenant_id),
-                "self_approval": customization_flags.self_approval_allowed(viewer.tenant_id),
+                "self_approval": bool(customization_flags.self_approval_allowed(viewer.tenant_id)
+                                      and viewer.role in {"owner", "reviewer"}),
             },
         }
 
@@ -3752,6 +3917,11 @@ class CustomizationService:
                 if tool is None:
                     tool = self._staged_tool(change)
                 extra["tool"] = self._decorate_stage_tool(change, tool)
+        model_id = clean_model_id(extra.pop("model_id", None)) or self._stage_model(change)
+        if model_id is not None:
+            extra["model_id"] = model_id
+            if isinstance(extra.get("tool"), Mapping):
+                extra["tool"] = self._with_tool_model(extra["tool"], model_id)
         body = {"receipt": self._raw_receipt(change),
                 **{k: v for k, v in extra.items() if v is not None}}
         if change.tool_target == "branch":

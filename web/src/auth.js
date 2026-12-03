@@ -321,6 +321,7 @@ export function isSignedIn() {
 // Clear the local token and (best-effort) end the Auth0 session, returning to
 // the app origin -- which comes back up in the calm signed-out gate.
 export async function logout(hint) {
+  clearCheckoutAuthReturn()
   const service = serviceState()
   let investor = !service.mode && (hint?.investor === true || isInvestorSession())
   if (!service.mode && !investor) {

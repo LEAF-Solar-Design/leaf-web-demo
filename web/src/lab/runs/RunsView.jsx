@@ -6,13 +6,33 @@ import { canonicalJSON } from '../contract.js'
 import { sha256Hex } from '../runtime/sha256.js'
 import { useLabSurfaceStatus } from '../useLabSurfaceStatus.js'
 import { labValueStore, useBlockValue, useRun, useRuns } from './valueStore.js'
-import { cancelRun, readCorpusJobs } from './runStream.js'
+import { cancelRun, discoverRuns, openRunStream, readCorpusJobs } from './runStream.js'
+import { labArtifactsClient } from '../history/labArtifactsClient.js'
 import './corpusEvidence.css'
 import { corpusReportDiagnostics } from './corpusReportDiagnostics.js'
 
 const summarize = value => {
-  try { return (typeof value === 'string' ? value : JSON.stringify(value) ?? 'null').slice(0, 200) }
-  catch { return 'Value unavailable' }
+  if (value == null) return 'No value'
+  if (typeof value === 'object') {
+    if (value.error) return summarize(value.error)
+    if (typeof value.code === 'string') return summarize(value.code)
+    if ('data' in value) return summarize(value.data)
+    if (Array.isArray(value)) return `${value.length} items`
+    return 'Structured result'
+  }
+  if (value === 'runs_on_bot') return 'Runs on bot'
+  if (value === 'browser-execution-refused') return 'Blocked in browser'
+  return String(value).replaceAll('_', ' ').slice(0, 200)
+}
+function ShortIdentity({ value }) {
+  const [message, setMessage] = useState('Copy')
+  const text = String(value ?? '')
+  if (text.length <= 8) return <code>{text || 'Unavailable'}</code>
+  return <span className="lab-identity"><code title={text}>{text.slice(0, 8)}…</code>{' '}
+    <button type="button" aria-label={`Copy ${text}`} onClick={async () => {
+      try { await navigator.clipboard.writeText(text); setMessage('Copied') }
+      catch { setMessage('Copy failed') }
+    }}>{message}</button></span>
 }
 const recoveryUnavailable = 'Recovery options unavailable. The plan could not be verified.'
 const recoveryChanged = 'Run or account context changed. Review recovery options again.'
@@ -148,9 +168,9 @@ function RecoveryPlan({ plan }) {
   return <section className="lab-corpus-evidence" aria-label="Recovery options preview" style={{ overflowWrap: 'anywhere' }}>
     <h4>Recovery options · read-only preview</h4>
     <p>Source document: {plan.source.doc_id} · revision {plan.source.graph_revision}</p>
-    <p>Source run: {plan.source.run_id} · {plan.source.state}</p>
-    <p>Graph digest: {plan.source.graph_sha256}</p>
-    <p>Plan digest: {plan.digest}</p>
+    <p>Source run: <ShortIdentity value={plan.source.run_id} /> · {plan.source.state}</p>
+    <p>Graph digest: <ShortIdentity value={plan.source.graph_sha256} /></p>
+    <p>Plan digest: <ShortIdentity value={plan.digest} /></p>
     <p>{plan.unresolved_block_ids.length ? 'Preparation blocked: unresolved nodes need review.'
       : plan.selected_failed_block_ids.length ? 'Preparation available for the selected failed nodes.' : 'No eligible failed nodes to prepare.'}</p>
     <p>Execution is unavailable in this preview. A later execution stage requires confirmation.</p>
@@ -159,7 +179,7 @@ function RecoveryPlan({ plan }) {
       <section key={disposition} aria-label={label}><h5>{label}</h5>
         {plan.blocks.some(block => block.disposition === disposition) ? <ul>{plan.blocks.filter(block => block.disposition === disposition).map(block =>
           <li key={block.block_id}><strong>{block.block_id}</strong>
-            <p>Job: {block.job_id ?? 'Unavailable'} · status: {block.status ?? 'Unavailable'}</p>
+            <p>Job: <ShortIdentity value={block.job_id} /> · status: {block.status ?? 'Unavailable'}</p>
             <p>Cleanup: {block.cleanup_evidence?.state === 'confirmed_reaped' ? 'Confirmed reaped'
               : block.cleanup_evidence?.state === 'confirmed_not_started' ? 'Confirmed not started' : 'Unconfirmed'} · attempt: {block.cleanup_evidence?.attempt ?? 'Unavailable'}</p>
             <p>{recoveryReasons[block.reason_category]} ({block.reason_category})</p>
@@ -254,7 +274,7 @@ const corpusEvidence = value => {
   } catch { return null }
 }
 function EvidenceField({ label, value }) {
-  return <div><h5>{label}</h5><pre>{value == null ? 'Unavailable (not evaluated)' : JSON.stringify(value, null, 2)}</pre></div>
+  return <details><summary>{label}</summary><pre>{value == null ? 'Unavailable (not evaluated)' : JSON.stringify(value, null, 2)}</pre></details>
 }
 function ConfirmationGuidance({ confirmation }) {
   if (confirmation?.verdict !== 'insufficient' && confirmation?.verdict !== 'inconclusive') return null
@@ -288,10 +308,10 @@ function CorpusEvidence({ evidence }) {
   const report = evidence.evaluation, confirmation = report.confirm_report
   return <section className="lab-corpus-evidence" aria-label="Corpus evaluation evidence">
     <h4>Corpus evaluation</h4>
-    <p>Policy digest: {evidence.policy_digest}</p>
+    <p>Policy digest: <ShortIdentity value={evidence.policy_digest} /></p>
     <p>Policy version: {evidence.policy.version}</p>
-    <p>Parent suite digest: {evidence.policy.parent_suite_sha256}</p>
-    <p>Evaluated suite digest: {evidence.evaluated_suite_sha256}</p>
+    <p>Parent suite digest: <ShortIdentity value={evidence.policy.parent_suite_sha256} /></p>
+    <p>Evaluated suite digest: <ShortIdentity value={evidence.evaluated_suite_sha256} /></p>
     <p>Verdict: {report.verdict}</p>
     <p>Confirmation verdict: {confirmation?.verdict ?? 'Unavailable (not evaluated)'}</p>
     {corpusReportDiagnostics(report).map(message => <p key={message} role="status">{message}</p>)}
@@ -401,14 +421,14 @@ const BlockResult = memo(function BlockResult({ store, runId, blockId, now }) {
   const block = useBlockValue(store, runId, blockId)
   if (!block) return null
   return <li><h4>{blockId}</h4>
-    {block.error && <p>{summarize(block.error)}</p>}
+    {block.error && <p role="alert">{summarize(block.error)}</p>}
     {Object.entries(block.value || {}).map(([port, value]) => {
       const asOf = value?.as_of
       const timestamp = typeof asOf === 'number' ? asOf : Date.parse(asOf)
       const age = asOf != null && Number.isFinite(timestamp) ? Math.max(0, now - timestamp) : null
       const evidence = corpusEvidence(value)
       return <div key={port}>{evidence ? <CorpusEvidence evidence={evidence} /> : <p>{port}: {summarize(value)}</p>}
-        {value?.error && <p>Output error: {summarize(value.error)}</p>}
+        {value?.error && <p role="alert">Output error: {summarize(value.error)}</p>}
         <p>Source age: {age == null ? 'unknown' : `${Math.floor(age / 1000)}s`}</p>
         {(value?.stale || age > 60000) && <span>Stale source</span>}
       </div>
@@ -435,7 +455,7 @@ function validCorpusJobs(data, run) {
     && new Set(data.blocks.map(block => block.block_id)).size === data.blocks.length
 }
 function CorpusJobField({ label, value }) {
-  return <div><dt>{label}</dt><dd style={{ overflowWrap: 'anywhere' }}><code>{value}</code></dd></div>
+  return <div><dt>{label}</dt><dd style={{ overflowWrap: 'anywhere' }}><ShortIdentity value={value} /></dd></div>
 }
 function CorpusJobs({ run, store, fetchImpl }) {
   const [view, setView] = useState(null)
@@ -522,9 +542,9 @@ const RunResult = memo(function RunResult({ store, runId, fetchImpl, now, showCo
     if (!result.ok) setCancelling(false)
   }
   return <article aria-label={`Run ${run.id}`}>
-    <h3>{run.id}</h3><p>{run.state} · revision {run.graph_revision ?? 'local'}</p>
+    <h3><ShortIdentity value={run.id} /></h3><p>{run.state} · revision {run.graph_revision ?? 'local'}</p>
     <p>Events: {run.events.length} · Dropped: {run.dropped}</p>
-    <p>Stream: {run.transport.status} · lag: {run.transport.lagMs == null ? 'unknown' : `${run.transport.lagMs} ms`}</p>
+    <p>Stream: {run.transport.status} · lag: {run.transport.lagMs == null ? 'unknown' : `${Math.round(run.transport.lagMs)} ms`}</p>
     {run.transport.status === 'auth_expired' && <p>Sign in again, then resume <button type="button" onClick={() => store.resume(runId)}>Resume</button></p>}
     {run.gaps.map((gap, index) => <p key={index}>{gap.recovered ? 'Recovered from a snapshot after a gap' : 'Gap detected; recovering snapshot'}</p>)}
     {['queued', 'running'].includes(run.state) && <button type="button" disabled={cancelling} onClick={cancel}>Cancel</button>}
@@ -565,10 +585,84 @@ function WorkerStatus({ mock, fetchImpl }) {
     <p>Queue age: {health?.queue_age_max_s == null ? 'unknown' : `${health.queue_age_max_s}s`}</p>
   </>
 }
-export default function RunsView({ hidden = false, store = labValueStore, mock = false, fetchImpl = globalThis.fetch }) {
+// Completed read-only discoveries per store, keyed by API base, tenant, account
+// and document. A failed attempt is never recorded, so a later visit retries.
+const completedDiscoveries = new WeakMap()
+const discoveryKey = client => canonicalJSON([config.apiBase, config.tenant, readActiveScope(), client.currentDocId()])
+// Same rule as projectFor in canvas/GraphView.jsx.
+const discoveryProject = graph => (Array.isArray(graph?.blocks) ? graph.blocks : [])
+  .map(block => block?.settings?.project_id || block?.settings?.drawing?.project_id).find(Boolean) || ''
+// After a reload the graph view never opens, so read past runs for the
+// current document here, once per discovery key. Read-only: no submission.
+function useRunDiscovery({ enabled, store, client, fetchImpl }) {
+  const [, rescope] = useState(0)
+  const [status, setStatus] = useState({ key: null, state: 'idle' })
+  const task = useRef(null)
+  useEffect(() => subscribeActiveScope(() => rescope(value => value + 1)), [])
+  const key = discoveryKey(client)
+  useEffect(() => {
+    if (!enabled || completedDiscoveries.get(store)?.has(key)) return
+    if (task.current?.key === key && task.current.store === store) return
+    const current = { key, store, streams: [], stopped: false }
+    task.current = current
+    const live = () => !current.stopped && task.current === current && discoveryKey(client) === key
+    const finish = state => {
+      if (task.current === current) task.current = null
+      if (state === 'done') {
+        let keys = completedDiscoveries.get(store)
+        if (!keys) completedDiscoveries.set(store, keys = new Set())
+        keys.add(key)
+      }
+      setStatus({ key, state })
+    }
+    setStatus({ key, state: 'loading' })
+    void (async () => {
+      try {
+        const docId = client.currentDocId()
+        const head = await client.head(docId)
+        if (!live()) return
+        // A document that was never saved has no runs to recover.
+        if (!head?.ok && head?.status === 404) return finish('done')
+        if (!head?.ok) return finish('failed')
+        if (head.revision == null) return finish('done')
+        let projectId = ''
+        try {
+          const row = await client.revision(docId, head.revision)
+          if (row?.ok) projectId = discoveryProject(row.graph)
+        } catch { /* An unreadable revision discovers runs without a project. */ }
+        if (!live()) return
+        const result = await discoverRuns({ docId, projectId, fetchImpl })
+        if (!live()) return
+        if (!result.ok) return finish('failed')
+        const runIds = []
+        for (const row of [...result.runs].reverse().slice(0, 20)) {
+          if (!store.canAddRun()) break
+          store.upsertRun(row.run_id, { state: row.state, graph_revision: row.graph_revision, doc_id: docId })
+          runIds.push(row.run_id)
+        }
+        for (let index = 0; index < runIds.length; index += 8) {
+          current.streams.push(openRunStream({ runIds: runIds.slice(index, index + 8), store, fetchImpl }))
+        }
+        finish('done')
+      } catch { if (live()) finish('failed') }
+    })()
+  }, [enabled, key, store, client, fetchImpl])
+  useEffect(() => () => {
+    const current = task.current
+    task.current = null
+    if (!current) return
+    current.stopped = true
+    current.streams.forEach(stream => stream.stop())
+  }, [])
+  return status.key === key ? status.state : 'idle'
+}
+export default function RunsView({ hidden = false, store = labValueStore, mock = false, fetchImpl = globalThis.fetch,
+  client = labArtifactsClient }) {
   const [now, setNow] = useState(Date.now)
   const allRuns = useRuns(store)
   const runs = allRuns.filter(run => run.id !== 'local')
+  const discovery = useRunDiscovery({ store, client, fetchImpl,
+    enabled: !hidden && !mock && allRuns.every(run => run.id === 'local') && !!readActiveScope() })
   useEffect(() => {
     if (hidden) return undefined
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -577,7 +671,9 @@ export default function RunsView({ hidden = false, store = labValueStore, mock =
   return <div hidden={hidden}>
     <h2>Runs</h2>
     {!hidden && <WorkerStatus mock={mock} fetchImpl={fetchImpl} />}
-    {!runs.length && <p>No runs yet. Run a saved revision from the graph.</p>}
+    {!runs.length && (discovery === 'loading' ? <p>Loading previous runs</p>
+      : <p>No runs yet. Run a saved revision from the graph.</p>)}
+    {!runs.length && discovery === 'failed' && <p role="status">Previous runs could not be loaded.</p>}
     {!!runs.length && <CorpusComparison runs={allRuns} />}
     {runs.map(run => <RunResult key={run.id} store={store} runId={run.id} fetchImpl={fetchImpl} now={now} showCorpusJobs={!hidden && !mock} />)}
   </div>

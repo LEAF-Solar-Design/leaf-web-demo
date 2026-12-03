@@ -1112,11 +1112,12 @@ def test_source_phase_sequence_is_correlated_and_contains_no_request_data(lane, 
     assert len(attempts) == 1
     UUID(attempts.pop())
     for event in events:
-        assert set(event) == {"event", "schema", "attempt_id", "phase", "state", "elapsed_ms"}
+        assert set(event) == {"event", "schema", "attempt_id", "project_id", "phase", "state", "elapsed_ms"}
         assert event["schema"] == "leaf.solar-pdf-intake-phase.v1"
+        assert event["project_id"] == str(lane.project)
         assert type(event["elapsed_ms"]) is int and event["elapsed_ms"] >= 0
     text = json.dumps(events)
-    for value in (str(lane.org), str(lane.project), str(lane.drawing),
+    for value in (str(lane.org), str(lane.drawing),
                   str(lane.ctx.parent_version_id), result["source"]["content_sha256"]):
         assert value not in text
     assert (lane.head, len(lane.versions), len(lane.calls)) == before
@@ -1126,8 +1127,8 @@ def test_source_phase_sequence_is_correlated_and_contains_no_request_data(lane, 
 def test_inspection_failure_keeps_refusal_and_does_not_log_exception_text(lane, monkeypatch, capfd):
     before = dict(lane.blobs)
     def fail(_data):
-        raise se.sources.ImportSourceError("IMPORT_PDF_MALFORMED")
-    monkeypatch.setattr(se.sources, "inspect_solaredge_pdf", fail)
+        raise se.reports.SolarEdgeReportError("IMPORT_PDF_MALFORMED")
+    monkeypatch.setattr(se.reports, "inspect_import_source", fail)
     with pytest.raises(GraphValidationError) as exc:
         upload(lane)
     assert exc.value.code == "IMPORT_PDF_MALFORMED"
@@ -1141,12 +1142,12 @@ def test_inspection_failure_keeps_refusal_and_does_not_log_exception_text(lane, 
 
 def test_pending_inspection_is_observable_before_it_finishes(lane, monkeypatch, capfd):
     entered, release = Event(), Event()
-    original = se.sources.inspect_solaredge_pdf
+    original = se.reports.inspect_import_source
     def pending(data):
         entered.set()
         assert release.wait(5), "synthetic supervisor deadline"
         return original(data)
-    monkeypatch.setattr(se.sources, "inspect_solaredge_pdf", pending)
+    monkeypatch.setattr(se.reports, "inspect_import_source", pending)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(upload, lane)
         try:
@@ -1160,6 +1161,47 @@ def test_pending_inspection_is_observable_before_it_finishes(lane, monkeypatch, 
     late = records(capfd)
     assert late[0]["phase"] == "inspection" and late[0]["state"] == "completed"
     assert early[-1]["attempt_id"] == late[0]["attempt_id"]
+
+
+def test_intake_timeout_reaps_child_before_restoring_slot(lane, monkeypatch):
+    import sys
+
+    reports = se.reports
+    before = dict(lane.blobs)
+    spawn = reports.subprocess.Popen
+    children = []
+
+    def record_child(*args, **kwargs):
+        child = spawn(*args, **kwargs)
+        children.append(child)
+        return child
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, "SOURCE_INSPECTION_DEADLINE_S", 0.2)
+        patch.setattr(reports, "_worker_argv",
+                      lambda: [sys.executable, "-c", "import time; time.sleep(30)"])
+        patch.setattr(reports.subprocess, "Popen", record_child)
+        with pytest.raises(GraphValidationError) as exc:
+            upload(lane)
+    assert exc.value.code == "REPORT_PARSE_TIMEOUT"
+    assert len(children) == 1 and children[0].returncode is not None
+    assert lane.blobs == before
+    assert upload(lane)["schema"] == se.SOURCE_SCHEMA
+
+
+def test_intake_refuses_without_writes_when_parser_is_busy(lane):
+    reports = se.reports
+    before = dict(lane.blobs)
+    for _ in range(reports.MAX_CONCURRENT_PARSES):
+        assert reports._PARSE_SLOTS.acquire(blocking=False)
+    try:
+        with pytest.raises(GraphValidationError) as exc:
+            upload(lane)
+        assert exc.value.code == "REPORT_BUSY"
+        assert lane.blobs == before
+    finally:
+        for _ in range(reports.MAX_CONCURRENT_PARSES):
+            reports._PARSE_SLOTS.release()
 
 
 def test_observer_failure_cannot_break_success_or_denial(lane, monkeypatch):

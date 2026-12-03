@@ -125,6 +125,11 @@ def validate_package(package, environment):
     return package
 
 
+# Tolerate host clock drift against the issuer: an unsynced Windows clock a few
+# seconds slow otherwise rejects every fresh token as "not yet valid" (iat).
+CLOCK_SKEW_S = 60
+
+
 def verify_token(token, package):
     import jwt
     if not isinstance(token, str) or len(token) > 32768:
@@ -142,7 +147,8 @@ def verify_token(token, package):
         raise LoginFailure()
     payload = jwt.decode(token, jwt.PyJWK.from_dict(matches[0]).key, algorithms=["RS256"],
                          issuer=ISSUER, audience=package["audience"],
-                         options={"require": ["iss", "aud", "exp", "iat", "sub", "azp"]})
+                         options={"require": ["iss", "aud", "exp", "iat", "sub", "azp"]},
+                         leeway=CLOCK_SKEW_S)
     if (payload.get("sub") != package["client_id"] + "@clients"
             or payload.get("azp") != package["client_id"]
             or payload.get(NS + "principal_type") != "service_admin"

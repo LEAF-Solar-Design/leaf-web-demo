@@ -1007,6 +1007,24 @@ class FilesystemBackend(StorageBackend):
             except FileNotFoundError:
                 pass
 
+    def replace_immutable_if_matches(self, key: str, expected: bytes, data: bytes) -> bool:
+        """Compare and replace an existing immutable object across processes.
+
+        Use for keys whose writers use immutable creation or this replacement
+        method. Unconditional put and delete are outside that writer contract.
+        """
+        name = os.path.normcase(os.path.relpath(self._path(key), self.root))
+        digest = hashlib.sha256(os.fsencode(name)).hexdigest()
+        with self.cross_process_lock(f".leaf-immutable-repair-locks/{digest}.lck"):
+            try:
+                current = self.get(key)
+            except KeyError:
+                return False
+            if current != expected:
+                return False
+            self.put(key, data)
+            return True
+
     def exists(self, key: str) -> bool:
         return os.path.exists(self._path(key))
 

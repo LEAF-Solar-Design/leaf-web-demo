@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createSolarProjectClient } from './solarProjectClient.js'
 import { createRunSubmissionRequest } from '../runIntent.js'
+import {
+  PROJECT_CHECKOUT_AUTH_RECLAIM_KEY,
+  clearCheckoutAuthReturn,
+  completeCheckoutAuthReturn,
+  consumeProjectCheckoutAuthReclaim,
+  stageCheckoutAuthReturn,
+} from '../checkoutIdentity.js'
+import { projectSolarCheckoutState } from './solarProjectAppModel.js'
 import { webcrypto } from 'node:crypto'
 import { engineeringTotalsPath, createEngineeringTotalsRecord } from './projectReconciliation.js'
 
@@ -227,6 +235,44 @@ function estimateReceipt() {
 
 describe('canonical estimate custody', () => {
   const save = { requestId: J, rateCard: estimateCard, catalogDigest: digest }
+  it('forwards supplied shift terms in the saved rate card', async () => {
+    const h = setup(acquired())
+    await h.client.acquireCheckout()
+    const card = { ...estimateCard, overtime: { worked_minutes: 510, ordinary_hour_cents: 2400,
+      threshold_minutes: 480, extra_premium_percent: 50 } }
+    const receipt = estimateReceipt()
+    receipt.result.estimate.rate_card = card
+    h.fetchImpl.mockResolvedValueOnce(response(receipt))
+    expect((await h.client.saveEstimate({ ...save, rateCard: card })).ok).toBe(true)
+    expect(JSON.parse(init(h.fetchImpl).body).rate_card).toEqual(card)
+  })
+
+  it('sends every dated rate window and leaves overlap decisions to the estimate route', async () => {
+    const h = setup(acquired())
+    await h.client.acquireCheckout()
+    const as_of = '2026-02-01T00:00:00Z'
+    const rates = [
+      { ...estimateCard.rates[0], start: '2026-01-01T00:00:00Z', end: as_of },
+      { ...estimateCard.rates[0], rate: '3', start: as_of, end: '2026-03-01T00:00:00Z' },
+    ]
+    const card = { ...estimateCard, as_of, rates }
+    const receipt = estimateReceipt()
+    receipt.result.estimate.rate_card = card
+    h.fetchImpl.mockResolvedValueOnce(response(receipt))
+    expect((await h.client.saveEstimate({ ...save, rateCard: card })).ok).toBe(true)
+    expect(JSON.parse(init(h.fetchImpl).body).rate_card).toEqual(card)
+    const overlapping = { ...card, rates: [...rates, { ...rates[1], rate: '4' }] }
+    h.fetchImpl.mockResolvedValueOnce(new Response(JSON.stringify({ error: { reason_code: 'RATE_WINDOW_OVERLAP' } }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } }))
+    expect(await h.client.saveEstimate({ ...save, rateCard: overlapping }))
+      .toMatchObject({ ok: false, status: 400, reason: 'RATE_WINDOW_OVERLAP' })
+    expect(JSON.parse(init(h.fetchImpl).body).rate_card).toEqual(overlapping)
+    const calls = h.fetchImpl.mock.calls.length
+    expect((await h.client.saveEstimate({ ...save, rateCard: { ...estimateCard, rates } })).ok).toBe(false)
+    expect((await h.client.saveEstimate({ ...save, rateCard: { ...card, rates: estimateCard.rates } })).ok).toBe(false)
+    expect(h.fetchImpl).toHaveBeenCalledTimes(calls)
+  })
+
   it('requires a held checkout, then forwards only the copied rate card and catalog with private proof', async () => {
     const h = setup(acquired())
     expect(await h.client.saveEstimate(save)).toMatchObject({ ok: false, reason: 'SIP_R7_CHECKOUT_NOT_HELD' })
@@ -458,7 +504,7 @@ describe('project Solar transport and lifecycle', () => {
     expect(JSON.parse(init(fetchImpl).body)).toEqual({ source_artifact_id: 'a'.repeat(64), alignment_tolerance: 0.5, selection_order: 'recorded' })
   })
 
-  it.each(['atomic-v1', 'whole-matrix-v1'])('preserves SolarEdge matching policy %s in report transport', async (matchingPolicy) => {
+  it.each(['atomic-v1', 'whole-matrix-v1', 'ranked-review-v1'])('preserves SolarEdge matching policy %s in report transport', async (matchingPolicy) => {
     const { client, fetchImpl } = setup(edgeData(true))
     expect((await client.reportSolarEdgePdf({ sourceArtifactId: 'a'.repeat(64), alignmentTolerance: 0.5,
       matchingPolicy, associations: { east: 0 } })).ok).toBe(true)
@@ -1015,6 +1061,22 @@ describe('project Solar transport and lifecycle', () => {
     expect(init(fetchImpl).method).toBe('POST')
     expect(init(fetchImpl).headers).not.toHaveProperty('X-Checkout-Capability')
   })
+  it('R7-13b an explicit takeover posts takeover true and refuses any other value locally', async () => {
+    const { client, fetchImpl } = setup(acquired())
+    const before = fetchImpl.mock.calls.length
+    for (const takeover of ['x', false, 1, null]) {
+      expect((await client.acquireCheckout({ takeover })).reason).toBe('SIP_R7_REQUEST_INVALID')
+    }
+    expect(fetchImpl.mock.calls.length).toBe(before)
+    const result = await client.acquireCheckout({ takeover: true })
+    expect(result.ok).toBe(true)
+    expect(fetchImpl.mock.calls.length).toBe(before + 1)
+    expect(url(fetchImpl)).toBe(`https://api.test/api/projects/${P}/drawings/${D}/checkout`)
+    expect(init(fetchImpl).method).toBe('POST')
+    expect(init(fetchImpl).body).toBe('{"ttl_s":3600,"takeover":true}')
+    expect(init(fetchImpl).headers).not.toHaveProperty('X-Checkout-Capability')
+    expect(client.getSnapshot().ownsCheckout).toBe(true)
+  })
   it('R7-14 renewal sends current proof replaces it and invalidates pending preview', async () => {
     const { client, fetchImpl, intent } = setup(acquired())
     await client.acquireCheckout()
@@ -1414,5 +1476,120 @@ describe('persisted project catalog reads', () => {
     change(job)
     const { client, intent } = setup(job, 202)
     expect(await client.submitRun(intent({ tool }))).toMatchObject({ ok: false, reason: 'SIP_R7_RESPONSE_INVALID' })
+  })
+})
+
+describe('project checkout auto-reclaim after session renewal', () => {
+  const makeStorage = () => {
+    const map = new Map()
+    return {
+      getItem: (key) => (map.has(key) ? map.get(key) : null),
+      setItem: (key, value) => { map.set(key, String(value)) },
+      removeItem: (key) => { map.delete(key) },
+    }
+  }
+  const projectScope = { mode: 'project', binding, authorityKey: 'session-1', reason: null }
+
+  it('reclaims the same user lease automatically after verified session renewal without a prompt', async () => {
+    const storage = makeStorage()
+    stageCheckoutAuthReturn({ storage })
+    expect(completeCheckoutAuthReturn({ storage })).toBe(true)
+    const renewedLease = { ...lease, fence: '9007199254740994' }
+    const renewedToken = 'lco1.' + 'c'.repeat(64)
+    const { client, fetchImpl } = setup({ ...identity, checkout: lease }, 200, {
+      consumeAuthReclaim: () => consumeProjectCheckoutAuthReclaim({ storage }),
+    })
+    fetchImpl.mockResolvedValueOnce(response({ ...identity, checkout: lease }))
+    fetchImpl.mockResolvedValueOnce(response({
+      ...identity, acquired: true, checkout: renewedLease, checkout_capability: renewedToken,
+    }))
+
+    const outcome = await client.readCheckout()
+    expect(outcome.ok).toBe(true)
+    expect(outcome.data).not.toHaveProperty('checkout_capability')
+    expect(fetchImpl.mock.calls.map(([, req]) => req.method)).toEqual(['GET', 'POST'])
+    expect(JSON.parse(fetchImpl.mock.calls[1][1].body)).toEqual({ ttl_s: 3600, takeover: true })
+    expect(client.getSnapshot()).toMatchObject({
+      ownsCheckout: true, checkout: renewedLease, pending: false, error: null,
+    })
+    expect(JSON.stringify(client.getSnapshot())).not.toContain(renewedToken)
+    expect(projectSolarCheckoutState({ scope: projectScope, snapshot: client.getSnapshot() })).toMatchObject({
+      ownsCheckout: true, canTake: false, canTakeOver: false, canRelease: true, reason: null,
+    })
+    // Marker was consumed once; a later refresh does not replay takeover.
+    expect(storage.getItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY)).toBeNull()
+    fetchImpl.mockResolvedValueOnce(response({ ...identity, checkout: renewedLease }))
+    await client.readCheckout()
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
+    expect(fetchImpl.mock.calls[2][1].method).toBe('GET')
+  })
+
+  it('keeps the held-checkout prompt when another user holds the lease and server refuses takeover with 409', async () => {
+    const storage = makeStorage()
+    stageCheckoutAuthReturn({ storage })
+    expect(completeCheckoutAuthReturn({ storage })).toBe(true)
+    const { client, fetchImpl } = setup({ ...identity, checkout: lease }, 200, {
+      consumeAuthReclaim: () => consumeProjectCheckoutAuthReclaim({ storage }),
+    })
+    fetchImpl.mockResolvedValueOnce(response({ ...identity, checkout: lease }))
+    fetchImpl.mockResolvedValueOnce(response(refusal('SIP_R1_CHECKOUT_CONFLICT'), 409))
+
+    const outcome = await client.readCheckout()
+    expect(outcome.ok).toBe(true)
+    expect(fetchImpl.mock.calls.map(([, req]) => req.method)).toEqual(['GET', 'POST'])
+    expect(client.getSnapshot()).toMatchObject({
+      ownsCheckout: false, checkout: lease, pending: false, error: null,
+    })
+    expect(projectSolarCheckoutState({ scope: projectScope, snapshot: client.getSnapshot() })).toMatchObject({
+      ownsCheckout: false, canTake: false, canTakeOver: true, canRelease: false, reason: 'checkout_held',
+    })
+    expect(storage.getItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY)).toBeNull()
+  })
+
+  it('never attempts takeover when auth return was cleared for a different principal', async () => {
+    const storage = makeStorage()
+    stageCheckoutAuthReturn({ storage })
+    clearCheckoutAuthReturn(storage)
+    const { client, fetchImpl } = setup({ ...identity, checkout: lease }, 200, {
+      consumeAuthReclaim: () => consumeProjectCheckoutAuthReclaim({ storage }),
+    })
+
+    const outcome = await client.readCheckout()
+    expect(outcome.ok).toBe(true)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(fetchImpl.mock.calls[0][1].method).toBe('GET')
+    expect(projectSolarCheckoutState({ scope: projectScope, snapshot: client.getSnapshot() })).toMatchObject({
+      ownsCheckout: false, canTakeOver: true, reason: 'checkout_held',
+    })
+  })
+
+  it('consumes the one-use renewal marker on an unheld drawing and ignores a stale overlapping read', async () => {
+    const storage = makeStorage()
+    stageCheckoutAuthReturn({ storage })
+    expect(completeCheckoutAuthReturn({ storage })).toBe(true)
+    const { client, fetchImpl } = setup({ ...identity, checkout: null }, 200, {
+      consumeAuthReclaim: () => consumeProjectCheckoutAuthReclaim({ storage }),
+    })
+    await client.readCheckout()
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(storage.getItem(PROJECT_CHECKOUT_AUTH_RECLAIM_KEY)).toBeNull()
+
+    // Overlapping StrictMode refresh returning old fence after reclaim must not drop ownership.
+    stageCheckoutAuthReturn({ storage })
+    expect(completeCheckoutAuthReturn({ storage })).toBe(true)
+    const secondRead = deferred()
+    const renewedLease = { ...lease, fence: '9007199254740994' }
+    fetchImpl.mockResolvedValueOnce(response({ ...identity, checkout: lease }))
+    fetchImpl.mockReturnValueOnce(secondRead.promise)
+    fetchImpl.mockResolvedValueOnce(response({
+      ...identity, acquired: true, checkout: renewedLease, checkout_capability: 'lco1.' + 'd'.repeat(64),
+    }))
+    const first = client.readCheckout()
+    const overlapping = client.readCheckout()
+    expect((await first).ok).toBe(true)
+    expect(client.getSnapshot().ownsCheckout).toBe(true)
+    secondRead.resolve(response({ ...identity, checkout: lease }))
+    expect((await overlapping).reason).toBe('SIP_R7_SCOPE_STALE')
+    expect(client.getSnapshot()).toMatchObject({ ownsCheckout: true, checkout: renewedLease })
   })
 })

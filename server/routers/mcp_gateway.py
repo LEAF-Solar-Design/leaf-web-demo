@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -20,6 +21,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, ConfigDict
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+import build_stage_authority
 import deps
 import mcp_authority
 import platform_link
@@ -28,6 +30,7 @@ import standard_service_contract
 import turn_runner
 
 
+_LOG = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -360,6 +363,29 @@ def _active_authority(
     return subject, tier
 
 
+def _build_authority(
+    tenant_id: str,
+    session_id: str,
+    authority_session_id: str,
+    authority_id: str,
+) -> tuple[str, str]:
+    """Resolve one build-scoped authority; every failure is one closed 409."""
+    try:
+        if session_id != authority_session_id:
+            raise build_stage_authority.BuildAuthorityDenied("session_mismatch")
+        return build_stage_authority.resolve(tenant_id, authority_session_id, authority_id)
+    except build_stage_authority.BuildAuthorityDenied as exc:
+        match = re.fullmatch(r"bsa\.([0-9a-f-]{36})\.([0-9]{1,6})", authority_id or "")
+        _LOG.warning(
+            "build_authority_denied change_set=%s attempt=%s %s",
+            match.group(1) if match else "unparsed", match.group(2) if match else "unparsed",
+            build_stage_authority.refusal_detail(exc),
+        )
+        raise _deny(
+            409, "the named build authority is not valid", "build_authority_invalid",
+        ) from exc
+
+
 def _mint_attachment(
     *,
     tenant_id: str,
@@ -545,9 +571,18 @@ def exchange_attachment(
     _id("authority_turn_id", request.authority_turn_id)
     _id("subscription_mount_id", request.subscription_mount_id)
     _runner_profile(request.runner_profile_id)
-    subject, tier = _active_authority(
-        tenant_id, request.authority_session_id, request.authority_turn_id
-    )
+    if build_stage_authority.is_build_authority_id(request.authority_turn_id):
+        # C1: an approved plan build's own authority, scoped to one leased
+        # stage attempt. Only this internal exchange accepts it; the human
+        # approval routes keep requiring a live turn.
+        subject, tier = _build_authority(
+            tenant_id, request.session_id, request.authority_session_id,
+            request.authority_turn_id,
+        )
+    else:
+        subject, tier = _active_authority(
+            tenant_id, request.authority_session_id, request.authority_turn_id
+        )
     _require_project_execution(request.authority_session_id, tenant_id, subject, tier)
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
@@ -724,6 +759,19 @@ def execute_human_approval(
             # stored identity and sends one execute; the host replays only a harness-uncertain
             # row and never an executing one, and the broker journal never runs the adapter twice.
             if approval_status in {"pending", "approved", "uncertain"}:
+                if build_stage_authority.is_build_authority_id(identity["authority_turn_id"]):
+                    # A stored build-scoped authority is re-resolved before any
+                    # mint: a cancelled build, a lost lease or a passed deadline
+                    # refuses with 409 build_authority_invalid and mints nothing.
+                    build_subject, _build_tier = _build_authority(
+                        tenant_id, identity["session_id"], identity["session_id"],
+                        identity["authority_turn_id"],
+                    )
+                    if not secrets.compare_digest(build_subject, tenant.subject):
+                        raise _deny(
+                            409, "the named build authority is not valid",
+                            "build_authority_invalid",
+                        )
                 mcp_authority.verify_subscription_mount(
                     tenant_id, identity["subscription_mount_id"]
                 )

@@ -1464,3 +1464,148 @@ def test_project_catalog_preference_persists_read_without_authority_turn(lane, r
     assert row["result"]["project_context"]["organization_id"] == str(O1)
     repeat = request(lane, headers=headers)
     assert repeat.status_code == 202 and repeat.json()["job_id"] == row["job_id"]
+
+
+@pytest.fixture
+def comparison_jobs(monkeypatch, tmp_path):
+    import build_receipts
+
+    store = route.jobs
+    monkeypatch.setattr(store, "job_store_mode", lambda: "legacy")
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "jobs.sqlite")
+    monkeypatch.setattr(store, "_conn", None)
+    monkeypatch.setattr(store, "ensure_started", lambda: None)
+    executor = SimpleNamespace(submit=lambda *args, **kwargs: None)
+    monkeypatch.setattr(store, "_executors", {store.LANE_FAST: executor, store.LANE_SLOW: executor})
+    monkeypatch.setattr(store.platform_link, "on_submit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(store, "_emit_job_terminal", lambda *args, **kwargs: None)
+    monkeypatch.setattr(store, "_emit_job_terminal_event", lambda *args, **kwargs: None)
+    write_receipt = build_receipts.write_terminal_receipt
+    monkeypatch.setattr(build_receipts, "write_terminal_receipt",
+                        lambda *args, **kwargs: write_receipt(*args, base=tmp_path, **kwargs))
+    app = FastAPI()
+    app.include_router(route.router)
+    app.dependency_overrides[deps.require_tenant] = lambda: "comparison-owner"
+
+    def submit(tool, drawing, version, owner="comparison-owner"):
+        job_id = store.submit_job(owner, tool, {}, drawing, aps_live=False, dwg_version=version)
+        assert store.claim_lease(job_id, "local-worker") == 1
+        assert store.complete_callback(
+            job_id, "complete", worker_id="local-worker",
+            result_env={"ok": True, "result": {"count": 7}},
+            provenance={"attempt": 1, "execution_path": "local"},
+        ) == "applied"
+        return job_id
+
+    with TestClient(app) as client:
+        yield client, submit
+    store.reset_connection()
+
+
+@pytest.mark.parametrize(("tool_rev", "drawing", "version", "mismatches"), [
+    (2, "sample", 3, ["tool_manifest_sha256"]),
+    (1, "sample", 4, ["drawing_version"]),
+    (1, "other", 3, ["drawing_id"]),
+    (1, "sample", 3, []),
+])
+def test_saved_job_comparison_explains_equal_results(comparison_jobs, tool_rev, drawing, version, mismatches):
+    client, submit = comparison_jobs
+    tool = {"name": "count-by-layer", "engine_op": "count_by_layer", "capabilities": ["drawing.read"],
+            "params": {}, "version": 1}
+    first = submit(tool, "sample", 3)
+    other = submit({**tool, "version": tool_rev}, drawing, version)
+    route.jobs.reset_connection()
+    for job_id in (first, other):
+        assert client.get(f"/api/jobs/{job_id}").json()["result"]["result"] == {"count": 7}
+
+    response = client.get(f"/api/jobs/{first}/compare", params={
+        "other_job_id": other, "sample_drawing_id": "sample", "sample_drawing_version": "3",
+        "sample_tool_manifest_sha256": deps.catalog_tool_digest(tool),
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["matching_job_ids"] == ([first] if mismatches else [first, other])
+    assert response.json()["jobs"][1]["mismatched_fields"] == mismatches
+    assert response.json()["jobs"][1]["unavailable_fields"] == []
+    assert response.json()["jobs"][1]["matches_sample"] is (not mismatches)
+
+
+def test_saved_job_comparison_reports_missing_and_refuses_foreign(comparison_jobs):
+    client, submit = comparison_jobs
+    tool = {"name": "count-by-layer", "engine_op": "count_by_layer", "capabilities": ["drawing.read"],
+            "params": {}}
+    first = submit(tool, "sample", 3)
+    missing = submit(tool, "sample", None)
+    foreign = submit(tool, "sample", 3, owner="another-owner")
+    params = {"other_job_id": missing, "sample_drawing_id": "sample", "sample_drawing_version": "3",
+              "sample_tool_manifest_sha256": deps.catalog_tool_digest(tool)}
+    body = client.get(f"/api/jobs/{first}/compare", params=params).json()
+    assert body["jobs"][1]["matches_sample"] is None
+    assert body["jobs"][1]["unavailable_fields"] == ["drawing_version"]
+    for other in (foreign, "missing-job"):
+        response = client.get(f"/api/jobs/{first}/compare", params={**params, "other_job_id": other})
+        assert response.status_code == 404, response.text
+        assert "jobs" not in response.json()
+
+
+def test_saved_job_comparison_rechecks_canonical_membership(lane, read_job_store, monkeypatch):
+    monkeypatch.setattr(canonical_jobs, "connection", read_job_store.connection)
+    first = _real_read_job(lane, key="compare-a")
+    second = _real_read_job(lane, key="compare-b")
+    first_id, second_id = str(first["job_id"]), str(second["job_id"])
+    assert first_id != second_id
+    pins = first["execution_context"]
+    path = f"/api/jobs/{first_id}/compare"
+    params = {"other_job_id": second_id, "sample_drawing_id": pins["drawing_id"],
+              "sample_drawing_version": pins["input_version_id"],
+              "sample_tool_manifest_sha256": pins["catalog_digest"]}
+    response = lane.client.get(path, params=params)
+    assert response.status_code == 200, response.text
+    assert response.json()["matching_job_ids"] == [first_id, second_id]
+    assert response.json()["jobs"][0]["tool_manifest_sha256"] == pins["catalog_digest"]
+    read_job_store.db.execute("UPDATE project_member_bindings SET status='revoked'")
+    response = lane.client.get(path, params=params)
+    assert response.status_code == 403, response.text
+    assert "jobs" not in response.json()
+
+
+def test_project_read_failure_logs_reason_code_without_leaking_inputs(lane, read_job_store, caplog):
+    import logging
+
+    bad_tool = {
+        **deps.find_tool(BATCH_LAYER_TOOL, str(lane.memory.tenant)),
+        "params": {"type": "object", "properties": {"layer": {"type": "string"}}, "required": ["layer"]},
+    }
+    with caplog.at_level(logging.WARNING, logger="platform_link"):
+        failed = _real_read_job(
+            lane, key="bad-params-log", tool=bad_tool,
+            params={"layer": 123, "secret_note": "SECRET_USER_INPUT_42"},
+        )
+    assert failed["status"] == "failed"
+    assert failed["error"]["error_code"] == "BAD_PARAMS"
+    assert failed["error"]["reason_code"] == "TOOL_PARAMS_SCHEMA_INVALID"
+    bad_logs = [r.getMessage() for r in caplog.records if "project_read_failed" in r.getMessage()]
+    assert len(bad_logs) == 1
+    assert str(failed["job_id"]) in bad_logs[0]
+    assert BATCH_LAYER_TOOL in bad_logs[0]
+    assert "error_code=BAD_PARAMS" in bad_logs[0]
+    assert "reason_code=TOOL_PARAMS_SCHEMA_INVALID" in bad_logs[0]
+    assert "SECRET_USER_INPUT_42" not in bad_logs[0]
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="platform_link"):
+        crashed = _real_read_job(
+            lane, key="callback-crash-log",
+            params={"secret_note": "SENSITIVE_PARAM_77"},
+            callback=lambda: (_ for _ in ()).throw(RuntimeError("SENSITIVE_TOKEN_LEAK_99")),
+        )
+    assert crashed["status"] == "failed"
+    assert crashed["error"]["error_code"] == "INTERNAL"
+    assert crashed["error"]["reason_code"] == "PROJECT_READ_CALLBACK_EXCEPTION"
+    crash_logs = [r.getMessage() for r in caplog.records if "project_read_failed" in r.getMessage()]
+    assert len(crash_logs) == 1
+    assert str(crashed["job_id"]) in crash_logs[0]
+    assert BATCH_LAYER_TOOL in crash_logs[0]
+    assert "error_code=INTERNAL" in crash_logs[0]
+    assert "reason_code=PROJECT_READ_CALLBACK_EXCEPTION" in crash_logs[0]
+    assert "SENSITIVE_TOKEN_LEAK_99" not in crash_logs[0]
+    assert "SENSITIVE_PARAM_77" not in crash_logs[0]

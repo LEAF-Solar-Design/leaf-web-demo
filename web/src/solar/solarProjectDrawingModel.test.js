@@ -14,7 +14,7 @@ const ids = [
 const other = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee'
 const fields = ['organization_id', 'project_id', 'drawing_id', 'input_version_id']
 const key = 'project:' + ids.join(':')
-const lines = [{ pts: [[1, 2], [3, 4]], color: '#22c55e' }]
+const lines = [{ pts: [[1, 2], [3, 4]], color: '#22c55e', route: { id: 'string', kind: 'string' } }]
 const codes = [
   'READY', 'GRAPHLESS', 'SCENE_PENDING', 'BINDING_INVALID', 'SCOPE_STALE',
   'CONTEXT_INVALID', 'CONTEXT_MISMATCH', 'GRAPH_PAIR_INVALID',
@@ -326,7 +326,7 @@ describe('focusProjectSolarStrings', () => {
     expect(focus.overlay.intake).toBe(view.intake)
     expect(focus.overlay.drawingKey).toBe(view.drawingKey)
     expect(focus.overlay.polylines).toEqual([
-      ...view.overlay.polylines, { pts: points, color: '#facc15' },
+      ...view.overlay.polylines, { pts: points, color: '#facc15', route: { id: 'roof', kind: 'string' } },
     ])
     expect(view.overlay.polylines[1].pts).toEqual([[30, 30], [40, 30]])
     expect(focusProjectSolarStrings(view, null).overlay).toBe(view.overlay)

@@ -45,11 +45,14 @@ def _require_grant_admin(cur: Any, org_id: uuid.UUID, project_id: uuid.UUID,
         "WHERE p.org_id = %(org)s AND p.project_id = %(project)s "
         "AND p.deleted_at IS NULL AND p.status = 'active' "
         "AND b.binding_id = %(binding)s AND b.status = 'active' "
-        "AND b.role IN ('owner', 'editor')",
+        "AND (b.role = 'owner' OR EXISTS ("
+        "SELECT 1 FROM project_member_bindings m "
+        "WHERE m.org_id = p.org_id AND m.project_id = p.project_id "
+        "AND m.binding_id = b.binding_id AND m.status = 'active' AND m.role = 'owner'))",
         {"org": org_id, "project": project_id, "binding": binding_id},
     )
     if cur.fetchone() is None:
-        raise PermissionError("active owner or editor binding is required")
+        raise PermissionError("project owner or workspace owner is required")
 
 
 def create_project_share_grant(org_id: uuid.UUID, project_id: uuid.UUID,

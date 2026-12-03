@@ -85,7 +85,7 @@ import type { AgentGrant, ConverseRunner, ConverseTurnInput, HarnessPorts, Harne
 import { ALLOWED_MODELS, isAllowedModel } from "./ports/modelAllowlist.js";
 import { parseWireGrant } from "./ports/wireGrant.js";
 import { PlanToolName, TurnAnswers } from "./agent/buildPlan.js";
-import { BadMessageError } from "./agent/converseLoop.js";
+import { BadMessageError, ConfirmationInvalidError } from "./agent/converseLoop.js";
 import { authoredExecutionEnabled } from "./runtimeSafety.js";
 import {
   withAuthorStandardServicesAuthority,
@@ -1821,6 +1821,14 @@ export function createHarness(ports: HarnessPorts, opts?: {
       // Missing per-tenant grant -> a clean 401 with a machine-detectable marker the app
       // proxy maps to GRANT_REQUIRED (frontend prompts "sign in with Claude"). No token.
       if (err instanceof BadMessageError) return send(res, 400, { error: { message: err.message } });
+      // A confirm the loop refused before acting on it (unknown, already decided
+      // or expired). Nothing was redeemed, so this is a caller-visible conflict,
+      // never the catch-all 500 the app reads as "broker unreachable".
+      if (err instanceof ConfirmationInvalidError) {
+        return send(res, err.reason === "expired" ? 410 : 409, {
+          error: { message: err.message, code: "confirmation_invalid", reason: err.reason },
+        });
+      }
       if (err instanceof GrantRequiredError) {
         return send(res, 401, {
           grant_required: true,
@@ -2063,6 +2071,8 @@ export async function startReal(port = 8130): Promise<Server> {
   const upstreamSink = upstreamSinkFromEnv();
 
   const basePorts = {
+    // R2-G: trust only the bundled runner's provider auth refusals for grant routing.
+    trustRunnerAuthRefusals: true,
     agentRunner: new AuthorStandardServicesRunner(
       new AgentSdkRunner({
         ...(standardServicesResolver ? { standardServicesResolver } : {}),

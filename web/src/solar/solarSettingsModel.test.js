@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
-  SETTINGS_FIELDS, SEED_SETTINGS, DRAWING_UNITS, IDENTITY_WCS_TO_UCS,
+  SETTINGS_FIELDS, SEED_SETTINGS, DRAWING_UNITS, INSTALLATION_DESIGNS, INSTALLATION_DESIGN_NOTE, IDENTITY_WCS_TO_UCS,
   SOLAR_SETTINGS_REASONS, L2_COLLECTORS_NOTE, deriveFormState, buildSettingsParams, parseField, pyStrip,
   PROJECT_SETTINGS_REASONS, deriveProjectSettingsState, buildProjectSettingsRequest,
 } from './solarSettingsModel.js';
@@ -30,7 +30,7 @@ describe('Canonical Solar settings model', () => {
     const view = projectView();
     const before = JSON.stringify(view);
     const state = projectState(view);
-    expect(state).toEqual({ mode: 'edit', binding: PB, intakeSha256: SHA, rev: 2, settings, project });
+    expect(state).toEqual({ mode: 'edit', binding: PB, intakeSha256: SHA, rev: 2, settings, project, units: null });
     expect(Object.isFrozen(state.binding)).toBe(true);
     expect(state.binding).not.toBe(PB);
     expect(state.settings).not.toBe(view.intake.solar_design_graph.settings);
@@ -45,9 +45,48 @@ describe('Canonical Solar settings model', () => {
     const view = projectView(IG.intake, { intake_sha256: 'e'.repeat(64) });
     expect(projectState(view)).toEqual({ mode: 'initialize', binding: PB, intakeSha256: 'e'.repeat(64),
       sourceIntakeSha256: 'e'.repeat(64), settings: SEED_SETTINGS,
-      project: { name: '', zip_code: '', latitude: null, longitude: null } });
+      project: { name: '', zip_code: '', latitude: null, longitude: null, installation_design: 'Roof' } });
     expect(projectState(view).settings).not.toBe(SEED_SETTINGS);
+    expect(projectState(view)).not.toHaveProperty('units');
   });
+  it('reads saved coordinates without changing edit submit params', () => {
+    const units = { drawing_units: 'in', elevation_datum: 'local', crs: 'EPSG:2227' };
+    const state = projectState(projectView({ ...IE.intake,
+      solar_design_graph: { ...G, project: { ...project, units } } }));
+    expect(state.mode).toBe('edit');
+    expect(state.units).toEqual(units);
+    expect(state.units).not.toBe(units);
+    expect(JSON.stringify(projectRequest({ state, units }).request.params))
+      .toBe(JSON.stringify(projectRequest().request.params));
+    expect(projectRequest({ state, units }).request.params).not.toHaveProperty('units');
+  });
+  it('keeps projects with missing units editable', () => {
+    expect(projectState().mode).toBe('edit');
+    expect(projectState().units).toBeNull();
+  });
+  it.each([{ elevation_datum: {} }, { elevation_datum: 5 }, { elevation_datum: '' },
+    { crs: {} }, { crs: 5 }])('omits malformed saved coordinate readouts: %j', (changes) => {
+    const units = { drawing_units: 'in', elevation_datum: 'local', crs: 'EPSG:2227', ...changes };
+    const state = projectState(projectView({ ...IE.intake,
+      solar_design_graph: { ...G, project: { ...project, units } } }));
+    expect(state.mode).toBe('edit');
+    expect(state.units).toBeNull();
+  });
+  it('reads saved coordinates with a null CRS', () => {
+    const units = { drawing_units: 'in', elevation_datum: 'local', crs: null };
+    const state = projectState(projectView({ ...IE.intake,
+      solar_design_graph: { ...G, project: { ...project, units } } }));
+    expect(state.mode).toBe('edit');
+    expect(state.units).toEqual(units);
+  });
+  it.each([null, [], 'in', {}, { drawing_units: 'inches' }, { drawing_units: 1 }])(
+    'keeps projects with malformed units editable: %j', (units) => {
+      const state = projectState(projectView({ ...IE.intake,
+        solar_design_graph: { ...G, project: { ...project, units } } }));
+      expect(state.mode).toBe('edit');
+      expect(state.units).toBeNull();
+    },
+  );
   it('R8-03 composes ordinary canonical request arguments with drawing identity once', () => {
     expect(projectRequest()).toEqual({ ok: true, request: { tool: 'solar-settings',
       params: { drawing_id: PB.drawing_id, expected_rev: 2, changes: { num_mppt: 4 } },
@@ -186,7 +225,7 @@ const settings = {
   panel_group_number: 1, string_number: 1, inverter_number: 1, mppt_letter: 'A',
 };
 const S = { ...settings, global_string_sizing_confirmed: false, extra: {} };
-const project = { name: 'Roof A', zip_code: '44224', latitude: 41, longitude: -81 };
+const project = { name: 'Roof A', zip_code: '44224', latitude: 41, longitude: -81, installation_design: 'Roof' };
 const G = { rev: 2, settings: S, project };
 const IE = {
   version: 3, head: 3, latest: 3,
@@ -204,7 +243,7 @@ const E = { mode: 'edit', drawingId: 'd1', version: 3, rev: 2, settings, project
 const I = {
   mode: 'initialize', drawingId: 'd1', version: 3, sourceIntakeSha256: SHA,
   settings: { ...settings, panels_in_sequence: 0, num_mppt: 0 },
-  project: { name: '', zip_code: '', latitude: null, longitude: null },
+  project: { name: '', zip_code: '', latitude: null, longitude: null, installation_design: 'Roof' },
 };
 const R = { ...E, settings: { ...settings, optimizer_ratio: 5e-7 } };
 const U = { drawing_units: 'ft', elevation_datum: 'unknown', crs: '' };
@@ -390,7 +429,7 @@ const W1_SETTINGS = {
   optimizer_ratio: 1, use_l2_collectors: false, panel_group_number: 2, string_number: 3,
   inverter_number: 2, mppt_letter: 'A',
 };
-const W1_PROJECT = { name: 'Synthetic rooftop', zip_code: '00000', latitude: null, longitude: null };
+const W1_PROJECT = { name: 'Synthetic rooftop', zip_code: '00000', latitude: null, longitude: null, installation_design: 'Roof' };
 const served = (mode) => ({
   ...IE,
   intake: {
@@ -504,12 +543,52 @@ describe('Solar project validation', () => {
     null, [], undefined, { ...project, name: 3 }, { ...project, zip_code: '1'.repeat(11) },
     { ...project, latitude: true }, { ...project, longitude: Infinity },
     { ...project, latitude: 91 }, { ...project, name: '\uD800' },
+    { ...project, installation_design: 'Carport' }, { ...project, installation_design: 'roof' },
+    { ...project, installation_design: '' }, { ...project, installation_design: null },
+    { ...project, installation_design: 123 },
   ])('refuses malformed saved project %j', (value) => {
     expect(derive(withGraph({ project: value }))).toEqual(refused('graph_unreadable'));
+    expect(projectState(projectView({ ...IE.intake, solar_design_graph: { ...G, project: value } })))
+      .toEqual(refused('graph_unreadable'));
   });
   it('accepts incomplete saved setup without defaulting coordinates', () => {
     const empty = { name: '', zip_code: '', latitude: null, longitude: null };
-    expect(derive(withGraph({ project: empty }))).toEqual({ ...E, project: empty });
+    expect(derive(withGraph({ project: empty }))).toEqual({
+      ...E, project: { ...empty, installation_design: 'Roof' },
+    });
+  });
+  it('preserves saved Roof and Ground installation_design and builds project_changes payloads', () => {
+    for (const saved of INSTALLATION_DESIGNS) {
+      const other = saved === 'Roof' ? 'Ground' : 'Roof';
+      const savedProject = { ...project, installation_design: saved };
+      const editState = derive(withGraph({ project: savedProject }));
+      const canonState = projectState(projectView({ ...IE.intake, solar_design_graph: { ...G, project: savedProject } }));
+      expect(editState.project.installation_design).toBe(saved);
+      expect(canonState.project.installation_design).toBe(saved);
+      expect(buildSettingsParams(editState, {}, {}, { installation_design: saved })).toEqual({ ok: false, reason: 'no_changes' });
+      expect(buildSettingsParams(editState, {}, {}, { installation_design: other })).toEqual({
+        ok: true, params: { expected_rev: 2, project_changes: { installation_design: other } },
+      });
+      expect(projectRequest({ state: canonState, drafts: {}, projectDrafts: { installation_design: saved } }))
+        .toEqual({ ok: false, reason: 'no_changes' });
+      expect(projectRequest({ state: canonState, drafts: {}, projectDrafts: { installation_design: other } }).request.params)
+        .toEqual({ drawing_id: PB.drawing_id, expected_rev: 2, project_changes: { installation_design: other } });
+    }
+    const seedGround = projectRequest({
+      state: projectState(projectView(IG.intake)), drafts: {}, units: U,
+      projectDrafts: { installation_design: 'Ground' },
+    });
+    expect(seedGround.request.params).toEqual({
+      drawing_id: PB.drawing_id, expected_rev: 0,
+      project_changes: { installation_design: 'Ground' },
+      initialize: seedRequest().params.initialize,
+    });
+    expect(buildSettingsParams(I, {}, U, { installation_design: 'Roof' })).toEqual({ ok: false, reason: 'no_changes' });
+  });
+  it.each(['Carport', 'roof', 'ground', '', null, 123, true])('refuses invalid installation_design draft %j', (value) => {
+    expect(buildSettingsParams(E, {}, {}, { installation_design: value })).toEqual({ ok: false, reason: 'invalid_project_request' });
+    expect(projectRequest({ drafts: {}, projectDrafts: { installation_design: value } }))
+      .toEqual({ ok: false, reason: 'invalid_project_request' });
   });
   it.each([
     { name: ' '.repeat(4096) + 'A' }, { zip_code: ' 44224     ' },
@@ -590,6 +669,12 @@ describe('Solar settings server parity', () => {
   });
   it('unit names match the graph schema units enum', () => {
     expect(schema().$defs.units.properties.drawing_units.enum).toEqual(DRAWING_UNITS);
+  });
+  it('installation design values match the graph schema enum', () => {
+    expect(Object.isFrozen(INSTALLATION_DESIGNS)).toBe(true);
+    expect(schema().$defs.project.properties.installation_design.enum).toEqual(INSTALLATION_DESIGNS);
+    expect(typeof INSTALLATION_DESIGN_NOTE).toBe('string');
+    expect(INSTALLATION_DESIGN_NOTE.endsWith('.')).toBe(true);
   });
   it('reason map is frozen and every sentence is at least 12 characters', () => {
     for (const value of [SETTINGS_FIELDS, ...SETTINGS_FIELDS, SEED_SETTINGS, DRAWING_UNITS, IDENTITY_WCS_TO_UCS, SOLAR_SETTINGS_REASONS]) {

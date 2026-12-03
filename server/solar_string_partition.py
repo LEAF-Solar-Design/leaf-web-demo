@@ -206,11 +206,20 @@ def plan_partition(ordered, points, minimum, maximum, max_step,
     components = list(_components(ordered, neighbors))
     for component in components:
         if not _count_feasible(len(component), minimum, maximum):
+            witness = {"panel_count": len(component),
+                       "minimum_strings": (len(component) + maximum - 1) // maximum,
+                       "maximum_strings": len(component) // minimum}
+            if len(components) > 1 and _count_feasible(len(ordered), minimum, maximum):
+                members = set(component)
+                outside = [index for index in ordered if index not in members]
+                nearest = min(
+                    ((left, right) for left in component for right in outside),
+                    key=lambda pair: (math.dist(points[pair[0]], points[pair[1]]),
+                                      rank[pair[0]], rank[pair[1]]),
+                )
+                witness["nearest_disconnected_pair"] = sorted(nearest, key=rank.__getitem__)
             return {"status": "infeasible", "reason": "component_cardinality",
-                    "paths": [], "searched_states": 0,
-                    "witness": {"panel_count": len(component),
-                                "minimum_strings": (len(component) + maximum - 1) // maximum,
-                                "maximum_strings": len(component) // minimum}}
+                    "paths": [], "searched_states": 0, "witness": witness}
     paths, searched = [], 0
     for component in components:
         if len(component) > 8 * maximum:

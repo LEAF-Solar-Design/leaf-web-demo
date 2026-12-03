@@ -1696,6 +1696,10 @@ footer .warn-txt { color: var(--status-warning); }
   padding: 3px 9px; cursor: pointer;
 }
 @media (hover: hover) and (pointer: fine) { .chip-act:hover { background: var(--accent-tint-hover); } }
+.chip-act:disabled {
+  color: var(--leaf-ink-muted); background: var(--leaf-surface);
+  box-shadow: inset 0 0 0 1px var(--leaf-line); opacity: 1; cursor: default;
+}
 .chip-neutral {
   font: 500 var(--leaf-size-caption) var(--sans); color: var(--muted);
   background: var(--hover-tint); border: 0; border-radius: var(--leaf-radius-key);
@@ -1745,8 +1749,8 @@ footer .warn-txt { color: var(--status-warning); }
   font-size: var(--leaf-size-dense); color: var(--well-accent);
   pointer-events: none;
 }
-.bar-input { display: flex; align-items: center; gap: 10px; padding: 13px 16px 9px; }
-.bar-caret { font: 600 var(--leaf-size-dense) var(--font-mono); color: var(--well-accent); } /* the green prompt caret */
+.bar-input { display: flex; align-items: flex-start; gap: 10px; padding: 13px 16px 9px; }
+.bar-caret { padding-top: 2px; font: 600 var(--leaf-size-dense) var(--font-mono); color: var(--well-accent); } /* the green prompt caret */
 /* the command line reads in mono — typed intent looks like a command */
 .bar-input input, .bar-input .bar-field {
   flex: 1; border: 0; outline: 0; background: transparent;
@@ -2099,12 +2103,12 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
 /* Assistant turns carry no per-turn label: the panel head already says
    Assistant, and repeating it on every reply was noise (P8, D21). */
 .converse-tool-row[data-converse-role="tool"] {
-  display: flex; gap: 8px; flex-wrap: wrap;
+  display: flex; gap: 8px; flex-direction: column;
   list-style: none; margin: 0; padding: 0;
 }
 .converse-tool-chip {
   display: inline-flex; flex-wrap: wrap; align-items: center; gap: 7px;
-  align-self: flex-start;
+  align-self: stretch;
   font: 500 var(--leaf-size-dense) var(--font-mono);
   color: var(--foreground);
   background: var(--card);

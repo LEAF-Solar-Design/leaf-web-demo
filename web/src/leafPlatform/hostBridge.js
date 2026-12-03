@@ -8,6 +8,8 @@ export const DISPATCH_MODE = 'autocad_idle_document_lock'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const IDENTITY_KEYS = ['platformTenantId', 'projectId', 'drawingId', 'drawingVersionId']
+const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
+const LEGACY_HELLO_DELAY = 350
 const unavailable = () => ({ status: 'unavailable', ready: null, bindingGrantVersion: null, selectedObjectId: null, selectedHandles: null, lastCommand: null, helloSentAt: null })
 const isRecord = (value) => !!value && typeof value === 'object' && !Array.isArray(value)
 const isObjectId = (value) => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(value) && value === value.trim()
@@ -107,8 +109,10 @@ function isReady(value) {
   const hasEndpoint = Object.hasOwn(value, 'bridgeEndpoint')
   const extras = [...IDENTITY_KEYS, ...(hasEndpoint ? ['bridgeEndpoint'] : []),
     ...(Object.hasOwn(value, 'syncCursor') ? ['syncCursor'] : []),
-    ...(Object.hasOwn(value, 'capabilities') ? ['capabilities'] : [])]
+    ...(Object.hasOwn(value, 'capabilities') ? ['capabilities'] : []),
+    ...(Object.hasOwn(value, 'snapshotOpen') ? ['snapshotOpen'] : [])]
   return isHandshake(value, 'host_bridge_ready', extras) &&
+    (!Object.hasOwn(value, 'snapshotOpen') || value.snapshotOpen === true) &&
     (!Object.hasOwn(value, 'capabilities') || isCapabilities(value.capabilities)) &&
     (!Object.hasOwn(value, 'syncCursor') || (isRecord(value.syncCursor) &&
       Object.keys(value.syncCursor).length === 2 &&
@@ -176,7 +180,8 @@ function isSendCopyFileName(value) {
 
 /** Signed WebView2 channel. Session keys stay in memory and are used only for HMAC. */
 export class LeafHostBridge {
-  constructor({ channel, location, replayCapacity = 4096, diagnostics = getDiagnostics(), now = Date.now } = {}) {
+  constructor({ channel, location, replayCapacity = 4096, diagnostics = getDiagnostics(), now = Date.now,
+    negotiateSnapshotOpen = false } = {}) {
     this.injectedChannel = channel
     this.location = location
     this.replayCapacity = replayCapacity
@@ -192,6 +197,9 @@ export class LeafHostBridge {
     this.handshakeTimer = null
     this.bindTimer = null
     this.pendingSend = null
+    this.negotiateSnapshotOpen = negotiateSnapshotOpen
+    this.legacyHelloTimer = null
+    this.snapshotReceiveQueue = null
   }
 
   diagnose(phase, detail = {}) {
@@ -226,7 +234,16 @@ export class LeafHostBridge {
     if (!this.channel) return
     this.state = { ...this.state, helloSentAt: Date.now(),
       status: this.state.ready ? this.state.status : 'connecting' }
-    this.channel.postMessage({ kind: 'host_bridge_hello', contractVersion: LEAF_PLATFORM_CONTRACT_VERSION })
+    const channel = this.channel
+    const hello = { kind: 'host_bridge_hello', contractVersion: LEAF_PLATFORM_CONTRACT_VERSION }
+    clearTimeout(this.legacyHelloTimer)
+    if (this.negotiateSnapshotOpen) {
+      this.legacyHelloTimer = setTimeout(() => {
+        this.legacyHelloTimer = null
+        if (this.channel === channel) channel.postMessage(hello)
+      }, LEGACY_HELLO_DELAY)
+      channel.postMessage({ ...hello, snapshotOpen: true })
+    } else channel.postMessage(hello)
     this.diagnose('hello-sent')
     clearTimeout(this.handshakeTimer)
     if (!this.state.ready) this.handshakeTimer = setTimeout(() => {
@@ -239,6 +256,8 @@ export class LeafHostBridge {
   stop() {
     clearTimeout(this.handshakeTimer)
     clearTimeout(this.bindTimer)
+    clearTimeout(this.legacyHelloTimer)
+    this.snapshotReceiveQueue = null
     this.finishCommand('superseded', null, false)
     this.finishSend({ status: 'failed', reason: 'session_changed' })
     this.channel?.removeEventListener('message', this.onMessage)
@@ -269,7 +288,8 @@ export class LeafHostBridge {
       this.state = { ...this.state, lastCommand: outcome }
       this.publish()
     }
-    if (pending.sync && (!callback || (pending.action === 'export_dxf' && status !== 'applied'))) pending.reject(new Error(reason || status))
+    if (pending.action === 'open_snapshot') pending.resolve(outcome)
+    else if (pending.sync && (!callback || (pending.action === 'export_dxf' && status !== 'applied'))) pending.reject(new Error(reason || status))
     else pending.resolve(pending.action === 'export_dxf' && status === 'applied'
       ? pending.export : pending.sync ? callback : outcome)
   }
@@ -299,6 +319,26 @@ export class LeafHostBridge {
 
   exportDxf() { return this.sendCommand('drawing.export_dxf', 'export_dxf', {}) }
 
+  async openSnapshot({ bytes, source_sha256, versionId }, expectedReady, isCurrent = () => true) {
+    const ready = this.state.ready
+    if (!isCurrent() || ready !== expectedReady || ready?.snapshotOpen !== true ||
+        typeof versionId !== 'string' || versionId.toLowerCase() !== ready.drawingVersionId.toLowerCase()) {
+      throw new Error('AutoCAD snapshot connection changed')
+    }
+    if (Object.prototype.toString.call(bytes) !== '[object Uint8Array]' ||
+        !bytes.length || bytes.length > MAX_SNAPSHOT_BYTES ||
+        typeof source_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(source_sha256)) {
+      throw new Error('Invalid snapshot bytes')
+    }
+    const chunks = []
+    for (let start = 0; start < bytes.length; start += 32768) {
+      chunks.push(String.fromCharCode(...bytes.subarray(start, start + 32768)))
+    }
+    return this.sendCommand('drawing.open_snapshot', 'open_snapshot', {
+      byteLength: bytes.length, sha256: source_sha256, dxfBase64: btoa(chunks.join('')),
+    }, 'leaf.open_snapshot.v1', isCurrent)
+  }
+
   listTools() { return this.sendCommand('list_tools', 'list_tools', {}) }
 
   async runTool(payload) {
@@ -310,8 +350,11 @@ export class LeafHostBridge {
     return this.sendCommand('drawing.sync_cursor', 'sync_cursor', { drawingStoreId, version, exportSha256 }, 'leaf.sync_cursor.v1')
   }
 
-  async sendCommand(verb, action, payload, allowedMutation) {
+  async sendCommand(verb, action, payload, allowedMutation, isCurrent = () => true) {
     if (this.state.status !== 'connected' || !this.channel) throw new Error('AutoCAD bridge unavailable')
+    if (this.pendingCommand?.action === 'open_snapshot' || this.snapshotReceiveQueue) {
+      throw new Error('AutoCAD snapshot open in progress')
+    }
     const sync = verb !== 'drawing.focus_objects'
     const ready = this.state.ready
     const channel = this.channel
@@ -343,10 +386,10 @@ export class LeafHostBridge {
         this.diagnose('timeout', { kind: 'command' })
         this.finishCommand('unknown', 'timeout')
       }
-    }, sync ? action === 'export_dxf' ? 60_000 : 30_000 : 15_000)
+    }, ['export_dxf', 'open_snapshot'].includes(action) ? 60_000 : sync ? 30_000 : 15_000)
     void signature(body, ready.sessionKey).then((signed) => {
       if (this.pendingCommand !== pending) return
-      if (this.channel !== channel || this.state.ready !== ready) throw new Error('AutoCAD connection changed')
+      if (!isCurrent() || this.channel !== channel || this.state.ready !== ready) throw new Error('AutoCAD connection changed')
       channel.postMessage({ ...body, signature: signed })
       this.diagnose('command-sent', { action })
     }).catch((error) => {
@@ -498,7 +541,26 @@ export class LeafHostBridge {
     return true
   }
 
-  onMessage = (event) => { void this.receive(event.data).catch(() => {}) }
+  onMessage = ({ data }) => {
+    const pending = this.pendingCommand
+    if (!this.snapshotReceiveQueue && pending?.action === 'open_snapshot' &&
+        data?.verb === 'host.callback' && data.sessionId === this.state.ready?.sessionId &&
+        typeof data.payload?.commandId === 'string' &&
+        data.payload.commandId.toLowerCase() === pending.commandId.toLowerCase()) {
+      this.snapshotReceiveQueue = { tail: Promise.resolve() }
+    }
+    const queue = this.snapshotReceiveQueue
+    if (!queue) { void this.receive(data).catch(() => {}); return }
+    // The host sends the result under the previous session before announcing
+    // the opened drawing. Verify that result before installing the handshake.
+    const tail = queue.tail.then(() => {
+      if (this.snapshotReceiveQueue === queue) return this.receive(data)
+    }).catch(() => {})
+    queue.tail = tail
+    void tail.then(() => {
+      if (this.snapshotReceiveQueue === queue && queue.tail === tail) this.snapshotReceiveQueue = null
+    })
+  }
 
   async receive(value) {
     if (!this.channel) return
@@ -511,6 +573,7 @@ export class LeafHostBridge {
       clearTimeout(this.handshakeTimer)
       clearTimeout(this.bindTimer)
       this.bindTimer = null
+      clearTimeout(this.legacyHelloTimer)
       this.finishCommand('superseded', null, false)
       this.finishSend({ status: 'failed', reason: 'session_changed' })
       this.seenHostMessages.clear()
@@ -641,6 +704,6 @@ export function createLeafHostBridge(options = {}) { return new LeafHostBridge(o
 
 let defaultBridge
 export function getLeafHostBridge() {
-  defaultBridge ??= createLeafHostBridge()
+  defaultBridge ??= createLeafHostBridge({ negotiateSnapshotOpen: true })
   return defaultBridge
 }

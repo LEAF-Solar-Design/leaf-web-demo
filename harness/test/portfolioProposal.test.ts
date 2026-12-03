@@ -174,7 +174,9 @@ describe("source-bound portfolio proposals", () => {
   ] satisfies Array<{ events: unknown[]; code: PortfolioProposalFailure["code"] }>)("requires successful SDK completion and assistant text (%#)", async ({ events, code }) => {
     const f = setup(events);
     await expect(f.service.propose(request())).rejects.toBeInstanceOf(PortfolioProposalError);
-    expect(f.settleGrant).toHaveBeenCalledExactlyOnceWith("tenant", "lease", { usage: {}, stop_reason: "error" });
+    expect(f.settleGrant).toHaveBeenCalledExactlyOnceWith("tenant", "lease", {
+      usage: {}, stop_reason: "error", ...(code === "authentication_failed" ? { error_code: code } : {}),
+    });
     expectFailure(f.logger, "sdk_query", code);
   });
 
@@ -199,6 +201,7 @@ describe("source-bound portfolio proposals", () => {
     expectFailure(f.logger, "sdk_query", code);
     expect(f.settleGrant).toHaveBeenCalledExactlyOnceWith("tenant", "lease", {
       usage: {}, stop_reason: code === "rate_limit" ? "llm_quota_exhausted" : "error",
+      ...(code === "oauth_org_not_allowed" || code === "authentication_failed" ? { error_code: code } : {}),
     });
     expect(f.query).toHaveBeenCalledTimes(1);
     expect(input).toEqual(original);

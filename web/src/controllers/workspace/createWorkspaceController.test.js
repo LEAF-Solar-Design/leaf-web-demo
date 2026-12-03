@@ -157,6 +157,97 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
+describe('tab-local project pointer (W1)', () => {
+  const key = 'leaf.project_id:o1'
+  const projects = [{ project_id: 'p1', name: 'Maple' }, { project_id: 'p2', name: 'Birch' }]
+  function tab(storage, tabStorage) {
+    const result = setup({ storage, tabStorage })
+    result.services.listProjects.mockResolvedValue(projects)
+    return result
+  }
+
+  it('a storage event from another tab does not change the open project', async () => {
+    const storage = mapStorage([[WORKSPACE_ORG_KEY, 'o1']])
+    const first = tab(storage, mapStorage())
+    const second = tab(storage, mapStorage())
+    try {
+      await first.controller.openProject('p1')
+      await second.controller.openProject('p2')
+      expect(storage.getItem(key)).toBe('p2')
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'p2' }))
+      await first.controller.loadProjects()
+      expect(first.controller.getSnapshot().openProjectId).toBe('p1')
+      expect(first.services.openProject).not.toHaveBeenCalledWith('p2', 'o1')
+    } finally { first.controller.dispose(); second.controller.dispose() }
+  })
+
+  it("reload restores the tab's own project, not another tab's", async () => {
+    const storage = mapStorage([[WORKSPACE_ORG_KEY, 'o1']])
+    const tabStorage = mapStorage()
+    const first = tab(storage, tabStorage)
+    const second = tab(storage, mapStorage())
+    const fresh = tab(storage, mapStorage())
+    let reloaded
+    try {
+      await first.controller.openProject('p1')
+      await second.controller.openProject('p2')
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'p2' }))
+      await fresh.controller.loadProjects()
+      expect(fresh.services.openProject).toHaveBeenCalledExactlyOnceWith('p2', 'o1')
+      first.controller.dispose()
+      reloaded = tab(storage, tabStorage)
+      await reloaded.controller.loadProjects()
+      expect(reloaded.services.openProject).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+      expect(reloaded.controller.getSnapshot().openProjectId).toBe('p1')
+    } finally {
+      first.controller.dispose(); second.controller.dispose(); fresh.controller.dispose()
+      reloaded?.controller.dispose()
+    }
+  })
+
+  it("an explicit close in this tab is not undone by another tab's default", async () => {
+    const storage = mapStorage([[WORKSPACE_ORG_KEY, 'o1']])
+    const tabStorage = mapStorage()
+    const first = tab(storage, tabStorage)
+    const second = tab(storage, mapStorage())
+    let reloaded
+    try {
+      await first.controller.openProject('p1')
+      first.controller.closeProject()
+      expect(tabStorage.getItem(key)).toBe('')
+      expect(storage.getItem(key)).toBeNull()
+      await second.controller.openProject('p2')
+      expect(storage.getItem(key)).toBe('p2')
+      first.controller.dispose()
+      reloaded = tab(storage, tabStorage)
+      await reloaded.controller.loadProjects()
+      expect(reloaded.services.openProject).not.toHaveBeenCalled()
+      expect(reloaded.controller.getSnapshot().openProjectId).toBeNull()
+    } finally {
+      first.controller.dispose(); second.controller.dispose(); reloaded?.controller.dispose()
+    }
+  })
+
+  it('default browser tab store', async () => {
+    let controller
+    try {
+      localStorage.setItem(WORKSPACE_ORG_KEY, 'o1')
+      sessionStorage.removeItem(key)
+      const result = setup({ storage: undefined })
+      controller = result.controller
+      result.services.listProjects.mockResolvedValue(projects)
+      await controller.openProject('p1')
+      expect(sessionStorage.getItem(key)).toBe('p1')
+      expect(localStorage.getItem(key)).toBe('p1')
+    } finally {
+      controller?.dispose()
+      sessionStorage.removeItem(key)
+      localStorage.removeItem(key)
+      localStorage.removeItem(WORKSPACE_ORG_KEY)
+    }
+  })
+})
+
 describe('remembered project selection', () => {
   const selectionKey = (orgId) => `leaf.project_id:${orgId}`
   const rememberedStorage = () => mapStorage([
@@ -1015,5 +1106,130 @@ describe('server workspace bootstrap', () => {
     services.createOrg.mockRejectedValue({ status: 409, body })
     await controller.createOrg('Retained workspace')
     expect(controller.getSnapshot()).toMatchObject({ orgDraftError: sentence, orgConflict: true })
+  })
+})
+
+describe('default canonical version on open', () => {
+  const versionKey = 'leaf.canonical_version:o1:p1'
+  const row = (version_id, seq, changes = {}) => ({ version_id, drawing_id: 'd1', org_id: 'o1', project_id: 'p1', seq, ...changes })
+  const workspaceWith = (rows) => ({ project: { project_id: 'p1', org_id: 'o1' }, drawing_versions: rows })
+  const versioned = () => workspaceWith([row('v2', 2), row('v3', 3), row('v1', 1),
+    row('foreign-org', 9, { org_id: 'o2' }), row('foreign-project', 9, { project_id: 'p2' })])
+  function setupVersioned(entries = [], workspace = versioned()) {
+    const storage = mapStorage([[WORKSPACE_ORG_KEY, 'o1'], ...entries])
+    const callbacks = { onWorkspaceOpened: vi.fn(), onCanonicalVersionSelected: vi.fn() }
+    const result = setup({ storage, callbacks })
+    result.services.openProject.mockResolvedValue(workspace)
+    return { ...result, storage, callbacks }
+  }
+
+  it('selects the latest scoped version when opened without a revision', async () => {
+    const { controller, callbacks } = setupVersioned()
+    await controller.openProject('p1')
+    expect(controller.getSnapshot()).toMatchObject({ openProjectId: 'p1', canonicalVersionId: 'v3', workspaceLoading: false })
+    expect(callbacks.onCanonicalVersionSelected).toHaveBeenCalledExactlyOnceWith('v3')
+    expect(callbacks.onWorkspaceOpened.mock.invocationCallOrder[0])
+      .toBeLessThan(callbacks.onCanonicalVersionSelected.mock.invocationCallOrder[0])
+  })
+
+  it('accepts unscoped rows of the opened project and breaks seq ties by the later row', async () => {
+    const rows = [{ version_id: 'a', seq: 4 }, { version_id: 'b', seq: 4 }, { version_id: 'c', seq: 2 }]
+    const { controller } = setupVersioned([], workspaceWith(rows))
+    await controller.openProject('p1')
+    expect(controller.getSnapshot().canonicalVersionId).toBe('b')
+  })
+
+  it('prefers a remembered version that is still present, else falls back to the latest', async () => {
+    const remembered = setupVersioned([[versionKey, 'v1']])
+    await remembered.controller.openProject('p1')
+    expect(remembered.controller.getSnapshot().canonicalVersionId).toBe('v1')
+    expect(remembered.callbacks.onCanonicalVersionSelected).toHaveBeenCalledExactlyOnceWith('v1')
+
+    const stale = setupVersioned([[versionKey, 'deleted-version']])
+    await stale.controller.openProject('p1')
+    expect(stale.controller.getSnapshot().canonicalVersionId).toBe('v3')
+
+    const foreign = setupVersioned([[versionKey, 'foreign-org']])
+    await foreign.controller.openProject('p1')
+    expect(foreign.controller.getSnapshot().canonicalVersionId).toBe('v3')
+  })
+
+  it('selects the latest version when a reload resumes the remembered project', async () => {
+    const { controller, services, callbacks } = setupVersioned([['leaf.project_id:o1', 'p1']])
+    await controller.loadProjects()
+    expect(services.openProject).toHaveBeenCalledExactlyOnceWith('p1', 'o1')
+    expect(controller.getSnapshot()).toMatchObject({ openProjectId: 'p1', canonicalVersionId: 'v3' })
+    expect(callbacks.onCanonicalVersionSelected).toHaveBeenCalledExactlyOnceWith('v3')
+  })
+
+  it.each([
+    ['no rows', workspaceWith([])],
+    ['no versions field', { project: { project_id: 'p1', org_id: 'o1' } }],
+    ['only foreign rows', workspaceWith([row('x', 1, { org_id: 'o2' }), row('y', 2, { project_id: 'p2' })])],
+  ])('leaves the selection empty with %s', async (_case, workspace) => {
+    const { controller, callbacks } = setupVersioned([], workspace)
+    await controller.openProject('p1')
+    expect(controller.getSnapshot()).toMatchObject({ workspace, canonicalVersionId: null })
+    expect(callbacks.onCanonicalVersionSelected).not.toHaveBeenCalled()
+  })
+
+  it('never overrides a selection made while the open was in flight', async () => {
+    const { controller, services, callbacks, storage } = setupVersioned()
+    const open = deferred()
+    services.openProject.mockReturnValueOnce(open.promise)
+    const opening = controller.openProject('p1')
+    controller.selectCanonicalVersion('v1')
+    open.resolve(versioned())
+    await opening
+    expect(controller.getSnapshot().canonicalVersionId).toBe('v1')
+    expect(callbacks.onCanonicalVersionSelected).toHaveBeenCalledExactlyOnceWith('v1')
+    expect(storage.getItem(versionKey)).toBe('v1')
+  })
+
+  it('applies no default in mock mode', async () => {
+    const { controller, callbacks, storage } = setupVersioned()
+    controller.setMock(true)
+    await controller.openProject('p1')
+    expect(controller.getSnapshot().canonicalVersionId).toBeNull()
+    expect(callbacks.onCanonicalVersionSelected).not.toHaveBeenCalled()
+    controller.selectCanonicalVersion('v2')
+    expect(storage.getItem(versionKey)).toBeNull()
+  })
+
+  it('remembers the chosen version per org and project and forgets a cleared one', async () => {
+    const { controller, storage } = setupVersioned()
+    await controller.openProject('p1')
+    controller.selectCanonicalVersion('v2')
+    expect(storage.setItem).toHaveBeenCalledWith(versionKey, 'v2')
+    expect(storage.getItem(versionKey)).toBe('v2')
+
+    const next = setupVersioned([[versionKey, storage.getItem(versionKey)]])
+    await next.controller.openProject('p1')
+    expect(next.controller.getSnapshot().canonicalVersionId).toBe('v2')
+
+    controller.selectCanonicalVersion(null)
+    expect(storage.removeItem).toHaveBeenCalledWith(versionKey)
+    expect(storage.getItem(versionKey)).toBeNull()
+  })
+
+  it('does not write a version without a settled org and project', () => {
+    const storage = mapStorage()
+    const { controller } = setup({ storage })
+    controller.selectCanonicalVersion('v1')
+    expect(storage.setItem).not.toHaveBeenCalled()
+  })
+
+  it('remembers a selected revision and keeps the revision branch unchanged', async () => {
+    const { controller, callbacks, storage } = setupVersioned()
+    const revision = { organization_id: 'o1', project_id: 'p1', drawing_id: 'd1', input_version_id: 'v2' }
+    await controller.openProject('p1', revision)
+    expect(controller.getSnapshot().canonicalVersionId).toBe('v2')
+    expect(callbacks.onCanonicalVersionSelected).toHaveBeenCalledExactlyOnceWith('v2')
+    expect(storage.getItem(versionKey)).toBe('v2')
+
+    const unmatched = setupVersioned()
+    expect(await unmatched.controller.openProject('p1', { ...revision, input_version_id: 'missing' })).toBeNull()
+    expect(unmatched.controller.getSnapshot().canonicalVersionId).toBeNull()
+    expect(unmatched.callbacks.onCanonicalVersionSelected).not.toHaveBeenCalled()
   })
 })

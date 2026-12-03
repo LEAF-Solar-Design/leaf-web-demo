@@ -12,6 +12,17 @@
 FROM scratch AS platform_source
 COPY deploy/platform-source-absent.json /unavailable.json
 
+# dwg2dxf (LibreDWG 0.14.8584) comes prebuilt from the last good app image.
+# Upstream removed the 0.14.8584 release assets and tag archive on 2026-11-28
+# (the day 0.15 was published), so the source tarball pinned at sha256
+# 23330d9f887ebb93ff9512751c0f77a905a16b11ba659787074469c8f1581402 now returns 404 and
+# no archive holds it. This image was built from exactly that verified tarball
+# (tag native-832-86d24536, pushed 2026-11-28 06:08 CT); the copied binary is
+# re-verified by sha256 in the app stage. Reference copy and provenance:
+# s3://leaf-studio-release-artifacts-807034087062-us-east-1/reference/libredwg-0.14.8584/.
+# Moving to LibreDWG 0.15 is a separate, reviewed follow-up (SEC-1 parser change).
+FROM 807034087062.dkr.ecr.us-east-1.amazonaws.com/leaf-platform-app@sha256:75927760aa466cf7dd5df3e6295584f7a2fe1b4f962e920eefc48fb635f13abb AS libredwg_prebuilt
+
 FROM python:3.12-slim AS app
 
 WORKDIR /app
@@ -99,6 +110,7 @@ COPY deploy/gen_seccomp_filter.c /tmp/gen_seccomp_filter.c
 ARG TRIXIE_DEBIAN_SECURITY_INRELEASE_SHA256
 ARG TRIXIE_DEBIAN_UPDATES_INRELEASE_SHA256
 
+COPY --from=libredwg_prebuilt /usr/local/bin/dwg2dxf /tmp/dwg2dxf.prebuilt
 # NOTE: the `apt-get install ... git` prefix below is pinned verbatim by
 # server/tests/test_postgres_container_wiring.py (_PINNED_GIT_INSTALL).
 RUN printf '%s\n' "$TRIXIE_DEBIAN_SECURITY_INRELEASE_SHA256" \
@@ -119,19 +131,10 @@ RUN printf '%s\n' "$TRIXIE_DEBIAN_SECURITY_INRELEASE_SHA256" \
  && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends git curl ca-certificates util-linux \
       xz-utils gcc make libc6-dev libseccomp-dev ffmpeg bubblewrap \
- && curl -fsSL https://github.com/LibreDWG/libredwg/releases/download/0.14.8584/libredwg-0.14.8584.tar.xz \
-      -o /tmp/libredwg.tar.xz \
- && echo "23330d9f887ebb93ff9512751c0f77a905a16b11ba659787074469c8f1581402  /tmp/libredwg.tar.xz" \
+ && echo "d3aca13638ace7ed224f564e76b4860c53f803e259c2b9560b402595a6d7d637  /tmp/dwg2dxf.prebuilt" \
       | sha256sum -c - \
- && tar -xJf /tmp/libredwg.tar.xz -C /tmp \
- && cd /tmp/libredwg-0.14.8584 \
- && ./configure --disable-shared --disable-bindings --disable-werror \
-      > /tmp/libredwg-configure.log 2>&1 \
- && make -j4 > /tmp/libredwg-make.log 2>&1 \
- && install -s -m755 programs/dwg2dxf /usr/local/bin/dwg2dxf \
- && cd / \
- && rm -rf /tmp/libredwg-0.14.8584 /tmp/libredwg.tar.xz \
-      /tmp/libredwg-configure.log /tmp/libredwg-make.log \
+ && install -m755 /tmp/dwg2dxf.prebuilt /usr/local/bin/dwg2dxf \
+ && rm -f /tmp/dwg2dxf.prebuilt \
  && mkdir -p /usr/local/etc/leaf \
  && gcc -O2 -o /tmp/gen_seccomp_filter /tmp/gen_seccomp_filter.c -lseccomp \
  && /tmp/gen_seccomp_filter /usr/local/etc/leaf/seccomp-dwg2dxf.bpf \

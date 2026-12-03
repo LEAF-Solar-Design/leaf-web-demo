@@ -224,11 +224,12 @@ def redeem(
     rate_category: Optional[str] = None, rate_limit: Optional[int] = None,
     rate_rejected_event: Optional[Dict[str, Any]] = None,
     outcome_events: Optional[Dict[str, Dict[str, Any]]] = None,
+    skip_rate: bool = False,
 ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
     db, _counter_type = _load_platform()
 
     def operation(conn):
-        if rate_category is not None:
+        if rate_category is not None and not skip_rate:
             if rate_limit is None:
                 raise ValueError("rate_limit is required with rate_category")
             rate = _consume_rate_in_transaction(

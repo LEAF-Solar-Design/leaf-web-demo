@@ -42,8 +42,8 @@ export function validateIosShipSources(data) {
   if (!object(data) || data.ok !== true) invalid('ok')
   const secret = hasSecretShapedField(data)
   if (secret) invalid(typeof secret === 'string' ? secret : 'secret-shaped field')
-  const list = (field, project) => {
-    if (!Array.isArray(data[field]) || data[field].length > 50) invalid(field)
+  const list = (field, project, limit = 50) => {
+    if (!Array.isArray(data[field]) || data[field].length > limit) invalid(field)
     return Object.freeze(data[field].map((entry) => {
       if (!object(entry)) invalid(field)
       return Object.freeze(project(entry))
@@ -61,6 +61,12 @@ export function validateIosShipSources(data) {
     return source
   })
   const approvals = list('approvals', (entry) => validateSourceApproval(entry, invalid))
+  const imports = data.imports === undefined ? Object.freeze([]) : list('imports', (entry) => {
+    const source_revision = validateSourceField(entry.source_revision, 'source_revision', invalid)
+    if (typeof entry.state !== 'string' || !fullMatch(/^[a-z_]{1,32}$/, entry.state)) invalid('imports.state')
+    if (entry.reason !== null && (typeof entry.reason !== 'string' || !fullMatch(/^[a-z_]{1,64}$/, entry.reason))) invalid('imports.reason')
+    return { source_revision, state: entry.state, reason: entry.reason }
+  }, 20)
   let sync = null
   if (data.sync !== undefined) {
     if (!object(data.sync)) invalid('sync')
@@ -73,7 +79,36 @@ export function validateIosShipSources(data) {
     }
     Object.freeze(sync)
   }
-  return Object.freeze({ sources, approvals, sync, canApprove: data.can_approve === true })
+  return Object.freeze({ sources, approvals, imports, sync, canApprove: data.can_approve === true })
+}
+
+export function iosImportState(entry) {
+  switch (entry?.state) {
+    case 'exporting':
+    case 'uploaded': return { label: 'Sending to build service', canRetry: false }
+    case 'importing': return { label: 'Importing', canRetry: false }
+    case 'imported': return { label: 'Ready to approve', canRetry: false }
+    case 'stalled': return { label: 'Import failed: the build service did not respond', canRetry: true }
+    case 'refused': return ['bundle_unavailable', 'transient'].includes(entry.reason)
+      ? { label: 'Import failed: the build service could not read this revision', canRetry: true }
+      : { label: 'Import failed: this revision cannot be imported', canRetry: false }
+    default: return { label: 'Import status unavailable', canRetry: false }
+  }
+}
+
+export async function requestIosImportRetry({ projectId, sourceRevision, fetchImpl = globalThis.fetch }) {
+  validateSourceField(sourceRevision, 'source_revision', () => { throw new Error('This revision is unavailable. Refresh imported sources.') })
+  const res = await iosFetch(`/api/projects/${encodeURIComponent(projectId)}/ios/sources/${encodeURIComponent(sourceRevision)}/retry-import`, {
+    method: 'POST', headers: { accept: 'application/json' },
+  }, fetchImpl)
+  if (!res.ok) {
+    const error = new Error(res.status === 409 ? 'This revision cannot be retried. Refresh imported sources.'
+      : res.status === 404 ? 'This revision is unavailable. Refresh imported sources.'
+        : 'Could not retry this import. Try again.')
+    error.status = res.status
+    throw error
+  }
+  return res.json()
 }
 
 export function iosSourceApprovalState(source, approvals, revision) {

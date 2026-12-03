@@ -116,27 +116,38 @@ it('R13A-08 foreign checkout snapshots fail closed', () => {
   for (const value of foreign) {
     expect(projectSolarCheckoutState({ scope, snapshot: value, now })).toEqual({ checkout: null,
       ownsCheckout: false, pending: false, error: null, leaseRevision: null,
-      canTake: false, canRelease: false, reason: 'scope_stale' })
+      canTake: false, canRelease: false, canTakeOver: false, reason: 'scope_stale' })
   }
 })
 
 it('R13A-09 checkout ownership comes from the R7 ownership flag', () => {
   const foreign = projectSolarCheckoutState({ scope, snapshot: snapshot({ checkout: lease }), now })
-  expect(foreign).toMatchObject({ checkout: lease, ownsCheckout: false, canTake: false, canRelease: false, reason: 'checkout_held' })
+  expect(foreign).toMatchObject({ checkout: lease, ownsCheckout: false, canTake: false, canRelease: false, canTakeOver: true, reason: 'checkout_held' })
   const own = projectSolarCheckoutState({ scope, snapshot: snapshot({ checkout: lease, ownsCheckout: true }), now })
-  expect(own).toMatchObject({ checkout: lease, ownsCheckout: true, canTake: false, canRelease: true, reason: null })
+  expect(own).toMatchObject({ checkout: lease, ownsCheckout: true, canTake: false, canRelease: true, canTakeOver: false, reason: null })
   expect(Object.keys(own.checkout)).toEqual(['holder', 'fence', 'acquired', 'expires'])
   expect(own.checkout).not.toBe(lease)
   expect(Object.isFrozen(own.checkout)).toBe(true)
 })
 
+it('R13A-09b a live lease left by another tab offers Take over, never Take', () => {
+  const held = projectSolarCheckoutState({ scope, snapshot: snapshot({ checkout: lease, ownsCheckout: false }), now })
+  expect(held).toEqual({ checkout: lease, ownsCheckout: false, pending: false, error: null, leaseRevision: 4,
+    canTake: false, canRelease: false, canTakeOver: true, reason: 'checkout_held' })
+  const expired = projectSolarCheckoutState({ scope, now,
+    snapshot: snapshot({ checkout: { ...lease, expires: '2030-01-01T00:00:00Z' }, ownsCheckout: false }) })
+  expect(expired).toMatchObject({ canTake: true, canTakeOver: false, reason: 'checkout_expired' })
+})
+
 it('R13A-10 absent expired and pending checkouts have exact projections', () => {
   for (const [extra, expected] of [
-    [{}, { checkout: null, ownsCheckout: false, pending: false, canTake: true, canRelease: false, reason: 'checkout_required' }],
+    [{}, { checkout: null, ownsCheckout: false, pending: false, canTake: true, canRelease: false, canTakeOver: false, reason: 'checkout_required' }],
     [{ checkout: { ...lease, expires: '2030-01-01T00:00:00Z' }, ownsCheckout: true },
-      { checkout: { ...lease, expires: '2030-01-01T00:00:00Z' }, ownsCheckout: false, pending: false, canTake: true, canRelease: false, reason: 'checkout_expired' }],
+      { checkout: { ...lease, expires: '2030-01-01T00:00:00Z' }, ownsCheckout: false, pending: false, canTake: true, canRelease: false, canTakeOver: false, reason: 'checkout_expired' }],
     [{ checkout: lease, ownsCheckout: true, pending: true },
-      { checkout: lease, ownsCheckout: true, pending: true, canTake: false, canRelease: false, reason: 'checkout_pending' }],
+      { checkout: lease, ownsCheckout: true, pending: true, canTake: false, canRelease: false, canTakeOver: false, reason: 'checkout_pending' }],
+    [{ checkout: lease, ownsCheckout: false, pending: true },
+      { checkout: lease, ownsCheckout: false, pending: true, canTake: false, canRelease: false, canTakeOver: false, reason: 'checkout_pending' }],
   ]) {
     const result = projectSolarCheckoutState({ scope, snapshot: snapshot(extra), now })
     expect(result).toEqual({ ...expected, error: null, leaseRevision: 4 })
@@ -155,7 +166,7 @@ it('R13A-11 checkout projection never retains credential or exception fields', (
   for (const extra of [{ checkout: { ...lease, holder: capability } }, { checkout: { ...lease, holder: bearer } },
     { error: new Error(bearer) }, { error: bearer }, { checkout: { ...lease, fence: 12 } }, { checkout: undefined }]) {
     const result = projectSolarCheckoutState({ scope, now, snapshot: snapshot(extra) })
-    expect(result).toMatchObject({ checkout: null, ownsCheckout: false, canTake: false, canRelease: false, reason: 'checkout_unavailable' })
+    expect(result).toMatchObject({ checkout: null, ownsCheckout: false, canTake: false, canRelease: false, canTakeOver: false, reason: 'checkout_unavailable' })
     expect(JSON.stringify(result)).not.toContain(capability)
     expect(JSON.stringify(result)).not.toContain(bearer)
     expect(result.error).not.toBeInstanceOf(Error)
@@ -181,7 +192,7 @@ it('R13A-12 reason sentences and the static selector are frozen', () => {
     scope_stale: 'The project Solar scope changed. Refresh before continuing.',
     scope_pending: 'Project Solar is preparing this drawing version.',
     checkout_required: 'Take the project checkout before changing this drawing.',
-    checkout_held: 'Another session holds the project checkout.',
+    checkout_held: 'Another session holds the project checkout. If it was yours, choose Take over.',
     checkout_expired: 'The project checkout expired. Take it again before continuing.',
     checkout_pending: 'Wait for the project checkout request to finish.',
     checkout_unavailable: 'Project checkout details are unavailable. Refresh before continuing.',

@@ -609,6 +609,8 @@ if (!CAPTURE) {
       tabs: [
         ...tabs.slice(0, capturedTabPrefix.length),
         'button||', 'span||', 'small||',
+        // Estimator tab is an external link on the console (scene 'app') only.
+        ...(key.startsWith('console:') ? ['a|tc-product-tab-link|', 'span||', 'span||', 'small||'] : []),
         ...tabs.slice(capturedTabPrefix.length),
       ],
     }
@@ -639,8 +641,15 @@ describe.skipIf(CAPTURE)('SurfaceFrame — zero visual change against the captur
   describe('1. the transcription still matches the frozen fixture', () => {
     for (const testCase of CASES) {
       it(`${testCase.key} renders today's captured element sequence`, () => {
-        const built = testCase.console ? todayConsole(testCase.surface) : todayStage(testCase.surface)
-        expect(capture(built)).toEqual(expectedCase(testCase.key))
+        const originalHref = window.location.href
+        try {
+          // The console transcription is App's tab band, which renders at /app (jsdom starts at '/').
+          if (testCase.console) window.history.replaceState({}, '', '/app')
+          const built = testCase.console ? todayConsole(testCase.surface) : todayStage(testCase.surface)
+          expect(capture(built)).toEqual(expectedCase(testCase.key))
+        } finally {
+          window.history.replaceState({}, '', originalHref)
+        }
       })
     }
   })

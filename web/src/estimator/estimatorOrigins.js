@@ -12,5 +12,23 @@ export function estimatorOriginAllowed(origin, studioOrigin = globalThis.window?
   return local && Boolean(match && match[0] === origin && Number(match[1]) <= 65535)
 }
 
+const PRODUCTION_ESTIMATOR_LAUNCH_URL = 'https://estimation.leafautomation.ai/3d/'
+
+// Production Studio (both origins) opens the production estimator; unlisted origins (previews, look-alikes) get null so their tab stays hidden.
+export const ESTIMATOR_LAUNCH_URLS = Object.freeze({
+  'https://platform.leafdesign.ai': PRODUCTION_ESTIMATOR_LAUNCH_URL,
+  'https://studio.leafautomation.ai': PRODUCTION_ESTIMATOR_LAUNCH_URL,
+  'https://platform-staging.leafdesign.ai': 'https://estimator-studio-staging-973968415611.us-central1.run.app/3d/',
+  'http://localhost:3000': 'https://estimator-studio-staging-973968415611.us-central1.run.app/3d/',
+})
+
+// No argument reads the current window origin; an explicit argument (even
+// undefined) is judged as given, so a missing origin never borrows the window's.
+export function estimatorLaunchUrl(...args) {
+  const studioOrigin = args.length ? args[0] : globalThis.window?.location?.origin
+  return typeof studioOrigin === 'string' && Object.hasOwn(ESTIMATOR_LAUNCH_URLS, studioOrigin)
+    ? ESTIMATOR_LAUNCH_URLS[studioOrigin] : null
+}
+
 export const canonicalProject = value => typeof value === 'string' && value.length === 36
   && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)

@@ -1,4 +1,5 @@
 import { createRunSubmissionRequest, projectSolarIntentExtras, projectSolarRequestExtras } from '../runIntent.js'
+import { consumeProjectCheckoutAuthReclaim } from '../checkoutIdentity.js'
 import { createSolarDrawingBinding, sameSolarDrawingBinding, sameSolarCheckoutBinding } from './solarDrawingBinding.js'
 import { engineeringTotalsPath, createEngineeringTotalsRecord, parseEngineeringTotalsRecord } from './projectReconciliation.js'
 
@@ -12,6 +13,12 @@ const CONTAINS_CAPABILITY = /lco1\.[0-9a-f]{64}/
 const REASON = /^[A-Za-z][A-Za-z0-9_]{0,127}$/
 const MAX_RESPONSE_DEPTH = 128
 const MAX_BODY = 262144
+const ESTIMATE_CARD_FIELDS = new Set(['schema', 'label', 'currency', 'version', 'rates',
+  'as_of', 'cost_escalation', 'retainage', 'overhead_profit', 'overtime'])
+const ESTIMATE_RATE_FIELDS = new Set(['line_id', 'unit', 'rate', 'start', 'end',
+  'minimum_amount', 'minimum_semantics', 'price_basis', 'basis_unit', 'increment',
+  'increment_semantics', 'tiers', 'tier_mode', 'tier_quantity_basis'])
+const UTC_SECOND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/
 const MAX_ARTIFACT = 16777216
 const REF_KEYS = ['organization_id', 'project_id', 'drawing_id', 'source_version_id',
   'source_intake_sha256', 'graph_sha256', 'artifact_id', 'media_type', 'filename',
@@ -187,9 +194,11 @@ function publicData(value) {
 }
 
 export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.fetch(...args),
-  apiBase = '', authHeaders = () => ({}), onUnauthorized, timeoutMs = 30000 } = {}) {
+  apiBase = '', authHeaders = () => ({}), onUnauthorized, timeoutMs = 30000,
+  consumeAuthReclaim = consumeProjectCheckoutAuthReclaim } = {}) {
   assert(typeof fetchImpl === 'function' && typeof authHeaders === 'function' && typeof apiBase === 'string' &&
-    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0)
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 &&
+    typeof consumeAuthReclaim === 'function')
   let binding = null
   let authorityKey = null
   let bindingGeneration = 0
@@ -357,17 +366,20 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
       typeof idempotencyKey === 'string' && idempotencyKey.trim().length > 0 && utf8(idempotencyKey) <= 256 && !CONTAINS_CAPABILITY.test(idempotencyKey))
     return Object.freeze({ binding, authorityKey, tool, params: parameters(params, binding), catalogDigest, idempotencyKey, ...extras })
   }
-  async function mutate(kind, options, scope) {
+  async function mutate(kind, options, scope, { silentRefusal = false } = {}) {
     if (!binding || disposed) return local('SIP_R7_BINDING_INVALID')
     if (mutation) return local('SIP_R7_CHECKOUT_BUSY')
     if (!plain(options)) return local('SIP_R7_REQUEST_INVALID')
     let body
     try {
       if (kind === 'take') {
-        const { holder, ttlS = 3600 } = options
+        const { holder, ttlS = 3600, takeover } = options
         assert(typeof ttlS === 'number' && Number.isFinite(ttlS) && ttlS > 0 && ttlS <= 86400)
         assert(holder === undefined || (typeof holder === 'string' && Array.from(holder).length >= 1 && Array.from(holder).length <= 200 && !CONTAINS_CAPABILITY.test(holder)))
-        body = JSON.stringify({ ...(holder !== undefined ? { holder } : {}), ttl_s: ttlS })
+        // An explicit same-user takeover of a lease whose capability was lost (closed tab).
+        assert(takeover === undefined || takeover === true)
+        body = JSON.stringify({ ...(holder !== undefined ? { holder } : {}), ttl_s: ttlS,
+          ...(takeover === true ? { takeover: true } : {}) })
       }
     } catch { return local('SIP_R7_REQUEST_INVALID') }
     revokeDelegations()
@@ -390,7 +402,7 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
       if (outcome.ok) {
         rotate(kind === 'take' ? outcome.data.checkout_capability : null, outcome.data.checkout)
         outcome.data = publicData(outcome.data)
-      } else error = outcome.reason
+      } else if (!silentRefusal) error = outcome.reason
     }
     if (mutation === lock) { mutation = null; pending = false; publish() }
     return current(scope) ? outcome : local('SIP_R7_SCOPE_STALE')
@@ -573,8 +585,21 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
       const { signal } = options
       const outcome = await request(checkoutPath(scope.binding), { scope, signal, validate: validCheckout })
       if (outcome.ok && current(scope)) {
+        // Ignore a status read that began before a newer checkout mutation completed.
+        if (scope.revision !== leaseRevision) return local('SIP_R7_SCOPE_STALE')
         error = null
         const lease = outcome.data.checkout
+        const shouldReclaim = Boolean(consumeAuthReclaim())
+        if (shouldReclaim && !capability && !mutation && lease !== null && Date.parse(lease.expires) > Date.now()) {
+          checkout = lease
+          const reclaimed = await mutate('take',
+            { takeover: true, ...(signal !== undefined ? { signal } : {}) },
+            scope, { silentRefusal: true })
+          if (!current(scope)) return local('SIP_R7_SCOPE_STALE')
+          if (reclaimed.ok) return reclaimed
+          publish()
+          return outcome
+        }
         if (capability && (!lease || lease.fence !== checkout?.fence || Date.parse(lease.expires) <= Date.now())) rotate(null, lease)
         else { checkout = lease; publish() }
       }
@@ -718,13 +743,19 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
       assert(typeof requestId === 'string' && UUID.test(requestId) && typeof catalogDigest === 'string' && DIGEST.test(catalogDigest))
       if (!capability || mutation || !checkout || Date.parse(checkout.expires) <= Date.now()) return local('SIP_R7_CHECKOUT_NOT_HELD')
       const card = copyJson(options.rateCard)
-      assert(plain(card) && Object.keys(card).length === 5 && card.schema === 'leaf.solar-estimate-rate-card.v1' && card.label === 'TEST RATES' &&
+      assert(plain(card) && Object.keys(card).every((key) => ESTIMATE_CARD_FIELDS.has(key)) &&
+        card.schema === 'leaf.solar-estimate-rate-card.v1' && card.label === 'TEST RATES' &&
         card.currency === 'USD' && typeof card.version === 'string' && card.version.trim() && card.version.length <= 120 &&
         Array.isArray(card.rates) && card.rates.length <= 128)
+      const dated = Object.hasOwn(card, 'as_of')
+      assert(!dated || (typeof card.as_of === 'string' && UTC_SECOND.test(card.as_of)))
       const ids = new Set()
       assert(card.rates.every((row) => {
-        const valid = plain(row) && Object.keys(row).length === 3 && typeof row.line_id === 'string' &&
-          row.line_id.trim() && row.line_id.length <= 96 && !ids.has(row.line_id) &&
+        const valid = plain(row) && Object.keys(row).every((key) => ESTIMATE_RATE_FIELDS.has(key)) &&
+          (dated ? typeof row.start === 'string' && UTC_SECOND.test(row.start) &&
+            typeof row.end === 'string' && UTC_SECOND.test(row.end) && row.start < row.end :
+            !Object.hasOwn(row, 'start') && !Object.hasOwn(row, 'end') && !ids.has(row.line_id)) &&
+          typeof row.line_id === 'string' && row.line_id.trim() && row.line_id.length <= 96 &&
           typeof row.unit === 'string' && row.unit.trim() && row.unit.length <= 120 &&
           typeof row.rate === 'string' && row.rate.length <= 40 && /^\d+(\.\d+)?$/.test(row.rate) && Number(row.rate) <= 1000000000000
         ids.add(row.line_id)
@@ -811,7 +842,7 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
         typeof alignmentTolerance === 'number' && Number.isFinite(alignmentTolerance) &&
         alignmentTolerance >= 0.000001 && alignmentTolerance <= 1000000 &&
         ['unknown', 'recorded'].includes(selectionOrder))
-      assert(matchingPolicy === undefined || ['atomic-v1', 'whole-matrix-v1'].includes(matchingPolicy))
+      assert(matchingPolicy === undefined || ['atomic-v1', 'whole-matrix-v1', 'ranked-review-v1'].includes(matchingPolicy))
       if (associations !== undefined) {
         assert(plain(associations) && Object.keys(associations).length <= 10_000 &&
           Object.entries(associations).every(([ref, grid]) => ref.length > 0 && ref.length <= 100 &&

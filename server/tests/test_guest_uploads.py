@@ -15,10 +15,13 @@ from __future__ import annotations
 import io
 import json
 import random
+import struct
 import uuid
+import zipfile
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 import pytest
 from fastapi import HTTPException
@@ -26,7 +29,9 @@ from fastapi.testclient import TestClient
 
 import app as app_module
 import deps
+import drawing_bundle_preflight
 import entitlements
+import dxf_extract_child
 import guest_uploads
 import platform_link
 import write_loop
@@ -65,6 +70,196 @@ def _upload(client, data=DXF_BYTES, name="mine.dxf", headers=None):
     return client.post("/api/drawings/upload",
                        files={"file": (name, io.BytesIO(data))},
                        headers=headers or {})
+
+
+def _bundle_request(client, members, *, primary="A101.dxf", account=True):
+    data = io.BytesIO()
+    with ZipFile(data, "w") as archive:
+        for name, payload in members.items():
+            archive.writestr(name, payload)
+    return client.post(
+        "/api/drawings/upload",
+        params={"bundle_root": primary},
+        files={"file": ("drawings.zip", data.getvalue(), "application/zip")},
+        headers={"X-Tenant-Id": "acme-solar"} if account else {},
+    )
+
+
+def _with_external_block(target):
+    return DXF_BYTES.replace(
+        b"0\nEOF",
+        b"0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nXREF\n70\n4\n1\n"
+        + target.encode("ascii") + b"\n0\nENDBLK\n0\nENDSEC\n0\nEOF",
+    )
+
+
+def test_bundle_preflight_follows_nested_references_without_writes(client, monkeypatch):
+    def reject_storage(*args):
+        pytest.fail("bundle preflight must not open upload storage")
+
+    monkeypatch.setattr(write_loop, "upload_backend_for_tenant", reject_storage)
+    response = _bundle_request(client, {
+        "A101.dxf": _with_external_block(r"REFS\Roof.dxf"),
+        "refs/roof.dxf": _with_external_block("../a101.DXF"),
+    })
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["primary_member"] == "A101.dxf"
+    assert report["drawings_inspected"] == ["A101.dxf", "refs/roof.dxf"]
+    assert [(row["drawing"], row["member"], row["resolution"]) for row in report["dependencies"]] == [
+        ("A101.dxf", "refs/roof.dxf", "present"),
+        ("refs/roof.dxf", "A101.dxf", "present"),
+    ]
+
+
+@pytest.mark.parametrize("target, resolution", [
+    ("missing.dxf", "missing"),
+    ("../outside.dxf", "outside_bundle"),
+    (r"C:\outside.dxf", "outside_bundle"),
+])
+def test_bundle_preflight_keeps_unresolved_references_visible(client, target, resolution):
+    response = _bundle_request(client, {"A101.dxf": _with_external_block(target)})
+    assert response.status_code == 200, response.text
+    assert response.json()["dependencies"] == [{
+        "drawing": "A101.dxf",
+        "kind": "xref",
+        "declared_path": target,
+        "resolution": resolution,
+        "member": None,
+    }]
+
+
+@pytest.mark.parametrize("members, message", [
+    ({"../outside.dxf": DXF_BYTES}, "unsafe member name '../outside.dxf'"),
+    ({"A101.dxf": DXF_BYTES, "a101.DXF": DXF_BYTES}, "ambiguous member names 'A101.dxf' and 'a101.DXF'"),
+    ({"A101.dxf": DXF_BYTES.replace(b"0\nENDSEC\n0\nEOF\n", b"")}, "invalid ASCII DXF"),
+    ({"A101.dxf": _with_external_block("roof.dxf"), "roof.dxf": b"not a drawing"}, "invalid drawing roof.dxf"),
+])
+def test_bundle_preflight_rejects_unsafe_or_incomplete_inventory(client, members, message):
+    response = _bundle_request(client, members)
+    assert response.status_code == 400, response.text
+    assert message in response.json()["error"]["message"]
+
+
+def test_bundle_preflight_flags_large_unreferenced_drawing(client, monkeypatch):
+    size_limit = len(DXF_BYTES) * 2
+    monkeypatch.setattr("drawing_bundle_preflight._MAX_DRAWING_BYTES", size_limit)
+    response = _bundle_request(client, {
+        "A101.dxf": DXF_BYTES,
+        "unattached.dxf": DXF_BYTES + b" " * size_limit,
+    })
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == (
+        f"ZIP member 'unattached.dxf' exceeds the {size_limit} byte expanded size limit"
+    )
+
+
+def test_bundle_preflight_requires_account_and_explicit_primary(client):
+    members = {"A101.dxf": DXF_BYTES}
+    assert _bundle_request(client, members, account=False).status_code == 403
+    assert _bundle_request(client, members, primary="").status_code == 400
+
+
+@pytest.fixture()
+def inflation_meter(monkeypatch):
+    counter = {"bytes": 0}
+    original_get_decompressor = zipfile._get_decompressor
+
+    class MeteredDecompressor:
+        def __init__(self):
+            self._inner = zlib.decompressobj(-15)
+
+        def decompress(self, *args, **kwargs):
+            result = self._inner.decompress(*args, **kwargs)
+            counter["bytes"] += len(result)
+            return result
+
+        def flush(self, *args, **kwargs):
+            result = self._inner.flush(*args, **kwargs)
+            counter["bytes"] += len(result)
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def get_decompressor(compress_type):
+        if compress_type == zipfile.ZIP_DEFLATED:
+            return MeteredDecompressor()
+        return original_get_decompressor(compress_type)
+
+    monkeypatch.setattr(zipfile, "_get_decompressor", get_decompressor)
+    return counter
+
+
+def test_member_declaring_one_byte_but_inflating_mib_is_refused_without_full_inflate(inflation_meter):
+    data = io.BytesIO()
+    with ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("A101.dxf", DXF_BYTES + b" " * (4 * 1024 * 1024))
+    raw = bytearray(data.getvalue())
+    struct.pack_into("<I", raw, raw.index(b"PK\x03\x04") + 22, 1)
+    struct.pack_into("<I", raw, raw.index(b"PK\x01\x02") + 24, 1)
+
+    with pytest.raises(
+        drawing_bundle_preflight.BundlePreflightError,
+        match=r"exceeds its declared expanded size|cannot read drawing A101\.dxf",
+    ):
+        drawing_bundle_preflight.inspect_drawing_bundle(bytes(raw), primary_member="A101.dxf")
+    assert inflation_meter["bytes"] <= 1 + drawing_bundle_preflight._READ_CHUNK_BYTES
+
+
+def test_honest_sizes_over_total_limit_are_refused(monkeypatch, inflation_meter):
+    primary_bytes = _with_external_block("roof.dxf")
+    roof_bytes = DXF_BYTES + b" " * 1000
+    data = io.BytesIO()
+    with ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("A101.dxf", primary_bytes)
+        archive.writestr("roof.dxf", roof_bytes)
+    monkeypatch.setattr(
+        drawing_bundle_preflight, "_MAX_TOTAL_DRAWING_BYTES",
+        len(primary_bytes) + len(roof_bytes) - 1,
+    )
+
+    with pytest.raises(
+        drawing_bundle_preflight.BundlePreflightError,
+        match="ZIP exceeds the preflight drawing size limits",
+    ):
+        drawing_bundle_preflight.inspect_drawing_bundle(data.getvalue(), primary_member="A101.dxf")
+    assert inflation_meter["bytes"] <= (
+        len(primary_bytes) + len(roof_bytes) + drawing_bundle_preflight._READ_CHUNK_BYTES
+    )
+
+
+def test_reader_never_inflates_past_limit_plus_one_chunk(inflation_meter):
+    data = io.BytesIO()
+    with ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("A101.dxf", b" " * (1024 * 1024))
+    with ZipFile(io.BytesIO(data.getvalue())) as archive:
+        with pytest.raises(
+            drawing_bundle_preflight.BundlePreflightError,
+            match="exceeds its declared expanded size",
+        ):
+            drawing_bundle_preflight._read_member_bounded(
+                archive, "A101.dxf", archive.getinfo("A101.dxf"), limit=1000,
+            )
+    assert inflation_meter["bytes"] <= 1000 + drawing_bundle_preflight._READ_CHUNK_BYTES
+
+
+def test_valid_bundle_still_passes():
+    data = io.BytesIO()
+    with ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("A101.dxf", _with_external_block("refs/roof.dxf"))
+        archive.writestr("refs/roof.dxf", DXF_BYTES)
+
+    report = drawing_bundle_preflight.inspect_drawing_bundle(data.getvalue(), primary_member="A101.dxf")
+    assert report["schema"] == "leaf.drawing-bundle-preflight.v1"
+    assert report["drawings_inspected"] == ["A101.dxf", "refs/roof.dxf"]
+    assert report["dependencies"] == [{
+        "drawing": "A101.dxf",
+        "kind": "xref",
+        "declared_path": "refs/roof.dxf",
+        "resolution": "present",
+        "member": "refs/roof.dxf",
+    }]
 
 
 def test_live_account_upload_uses_active_binding_not_stale_org_claim(monkeypatch):
@@ -570,6 +765,27 @@ def test_policy_endpoint_reads_the_one_constant(client, monkeypatch):
     assert body["extract_live"] is False
 
 
+def test_policy_reports_account_uploads_separately_from_guest(client, monkeypatch):
+    monkeypatch.setenv("LEAF_GUEST_UPLOADS_ENABLED", "0")
+    monkeypatch.setenv("LEAF_UPLOAD_IMPORT_MUTATIONS_ENABLED", "1")
+    response = client.get("/api/site/guest-upload-policy")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["enabled"] is False
+    assert body["guest_enabled"] is False
+    assert body["account_enabled"] is True
+
+    monkeypatch.setenv("LEAF_UPLOAD_IMPORT_MUTATIONS_ENABLED", "0")
+    body = client.get("/api/site/guest-upload-policy").json()
+    assert body["account_enabled"] is False
+    assert body["guest_enabled"] is False
+
+    monkeypatch.setenv("LEAF_GUEST_UPLOADS_ENABLED", "1")
+    body = client.get("/api/site/guest-upload-policy").json()
+    assert body["guest_enabled"] is True
+    assert body["enabled"] is True
+
+
 def test_disabled_flag_503_and_policy_reports_it(client, monkeypatch):
     monkeypatch.setenv("LEAF_GUEST_UPLOADS_ENABLED", "0")
     assert _upload(client).status_code == 503
@@ -1065,7 +1281,7 @@ def test_guest_failed_upload_retry_replaces_failure(client, monkeypatch):
                                               retryable=True)
         return real_parse(*args, **kwargs)
 
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", flaky_parse)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", flaky_parse)
 
     first = _upload(client)
     assert first.status_code == 202
@@ -1104,7 +1320,7 @@ def test_guest_failed_retry_wipes_partial_ingest_residue(client, monkeypatch):
             raise guest_uploads._ExtractError("INTERNAL", "boom", retryable=True)
         return real_parse(*args, **kwargs)
 
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", flaky_parse)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", flaky_parse)
     first = _upload(client)
     tenant, did = first.json()["tenant_id"], first.json()["drawing_id"]
     backend = write_loop.backend_for_tenant(tenant, aps_live=False, da=None)
@@ -1155,7 +1371,7 @@ def test_stale_worker_cannot_overwrite_replaced_attempt(client, monkeypatch):
     # First upload: capture ids BEFORE extraction runs, so run the thread
     # manually instead of inline.
     monkeypatch.setattr(guest_uploads, "start_extraction_thread", lambda *a, **k: None)
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", parse_with_midflight_replacement)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", parse_with_midflight_replacement)
     first = _upload(client)
     tenant, did = first.json()["tenant_id"], first.json()["drawing_id"]
     state["tenant"], state["did"] = tenant, did
@@ -1216,7 +1432,7 @@ def test_failed_retry_wipe_failure_is_honest_and_recoverable(client, monkeypatch
             raise guest_uploads._ExtractError("INTERNAL", "boom", retryable=True)
         return real_parse(*args, **kwargs)
 
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", flaky_parse)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", flaky_parse)
     first = _upload(client)
     tenant, did = first.json()["tenant_id"], first.json()["drawing_id"]
     backend = write_loop.backend_for_tenant(tenant, aps_live=False, da=None)
@@ -1231,7 +1447,7 @@ def test_failed_retry_wipe_failure_is_honest_and_recoverable(client, monkeypatch
     assert guest_uploads.read_marker(backend, tenant, did)["status"] == "failed"
 
     monkeypatch.setattr(guest_uploads, "wipe_failed_attempt_residue", real_wipe)
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", real_parse)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", real_parse)
     retry = _upload(client, headers={"X-Tenant-Id": tenant})
     assert retry.status_code == 202
     assert retry.json()["drawing_id"] == did

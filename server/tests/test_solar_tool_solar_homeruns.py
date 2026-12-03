@@ -1,8 +1,10 @@
 """Terminal leads on the intake graph, committed through the Studio job rail."""
 import copy
 import importlib.util
+import io
 import json
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -14,20 +16,23 @@ sys.path.insert(0, str(SERVER / "tests"))
 import deps
 import jobs
 import product_capability_availability as availability
+import solar_artifacts
 import solar_local_graph
 import solar_tools
 import store
 import write_loop
 from solar_design_graph import GraphValidationError
 from solar_graph_context import resolve_graph_context
-from solar_joint_homerun_routing import route_together
-from solar_sizing_client import digest
+from solar_joint_homerun_routing import JointRoutingInfeasible, MAX_DRAWING_LEADS, route_together
+from solar_saved_aisle_routing import MAX_DESTINATIONS, route_saved_aisles
+from solar_sizing_client import SizingRequest, digest, parse_response_bytes, sizing_basis, sizing_record
 from test_w1_design_graph import app_id, graph  # noqa: F401
 from test_w1_equipment import case, equipment, licensed  # noqa: F401
 from test_w1_graph_versions import drawing, commit, request_for, TENANT as BUNDLE_TENANT, DRAWING  # noqa: F401
 from test_w1_local_graph_adapter import seed, held
 from test_w1_local_graph_jobs import isolated_jobs, no_network  # noqa: F401
 from test_w1_local_graph_rail import api, _api, body  # noqa: F401
+from test_w1_sizing_groups import plugin  # noqa: F401
 
 TOOL = "solar-homeruns"
 TENANT = "fixture-tenant"
@@ -831,15 +836,46 @@ def _aisles(assigned, lines, layer="Roof Aisles", **properties):
      [[1, 0, 0], [2, 0, 0], [3, 0, 0], [3, -1, 0], [5, -1, 0], [5, 0, 0]], 2),
 ], ids=["offset-crossing-and-tee", "aligned-midsegment-and-overlap", "reversed-endpoint-elbows"])
 def test_selected_saved_aisles_persist_exact_terminal_routes(
-        assigned, isolated_jobs, no_network, monkeypatch, tmp_path, lines, first_points, detour):
+        case, isolated_jobs, no_network, monkeypatch, tmp_path, plugin, lines, first_points, detour):
+    source, equipment_params, intake = case
+    settings = source["settings"]
+    # Cable export reads the standard scenario from the sizing adapter response.
+    request = SizingRequest.model_validate(plugin["request"])
+    response = parse_response_bytes(json.dumps(plugin["response"]).encode())
+    record = sizing_record(request, response, TENANT, "saved-aisle-sizing", accepted_string_length=2)
+    settings["voc_cold"] = record["sizing"]["voc_cold"]
+    sizing = settings["extra"]["string_sizing"]
+    sizing["records"][settings["id"]] = record
+    sizing["basis_sha256"] = sizing_basis(source)
+    assigned = equipment.assign_equipment(
+        source, equipment_params, drawing_intake=intake, licensed_equipment=licensed)["graph"]
     polylines = _aisles(assigned, lines)
     polylines += _aisles(assigned, [[(1, 0), (5, 0)]], space="paper", bulges=[1])
     polylines += _aisles(assigned, [[(1, 0), (5, 0)]], layer="Other Aisles")
     backend = _save(assigned, monkeypatch, tmp_path, polylines)
     for api in _api(backend, tmp_path, monkeypatch):
+        export_tool = solar_tools.trusted_record("solar-cable-export")
+        api[2]["solar-cable-export"] = export_tool
+        jobs._executors.setdefault(jobs.lane_for(export_tool, False), next(iter(jobs._executors.values())))
         response = api[0].post("/api/run?wait=1", json=body(
             api, TOOL, {"expected_rev": 1, "saved_aisle_layer": "roof aisles"}))
         assert response.status_code == 200, response.text
+        schedule = body(api, "solar-schedule", {"expected_rev": 2, "insertion_point": [10, 20]})
+        schedule["dwg_version"] = 2
+        response = api[0].post("/api/run?wait=1", json=schedule)
+        assert response.status_code == 200, response.text
+        export = body(api, "solar-cable-export", {"export_format": "route_bundle"})
+        export["dwg_version"] = 3
+        response = api[0].post("/api/run?wait=1", json=export)
+        assert response.status_code == 200, response.text
+        artifact = response.json()["result"]["output"]["artifact"]
+        assert artifact["source_version"] == 3
+        _, content = solar_artifacts.read_artifact(
+            backend, TENANT, "solar", artifact["artifact_id"], require_head=True)
+        with zipfile.ZipFile(io.BytesIO(content)) as bundle:
+            assert {"CableExport.xlsx", "CableRoutes.dxf", "RouteIndex.json"} <= set(bundle.namelist())
+            index = json.loads(bundle.read("RouteIndex.json"))
+        assert sorted(row["route_id"] for row in index["routes"]) == sorted(ROUTE_IDS)
     _, key, _ = store.resolve_version_entry(backend, TENANT, "solar", 2)
     saved = json.loads(backend.get(key))
     assert saved["polylines"] == polylines
@@ -899,3 +935,72 @@ def test_selected_saved_aisle_geometry_errors(
         assert response.status_code == 400, response.text
         assert response.json()["reason_code"] == reason
     assert store.load_manifest(backend, TENANT, "solar")["head"] == 1
+
+
+def _scale_aisle_route(ref, start, end):
+    return {"from_ref": ref, "route_kind": "start", "points": [start, end], "extra": {}}
+
+
+def _scale_aisle_intake(*lines):
+    return {"polylines": [{"layer": "Aisles", "pts": points} for points in lines]}
+
+
+@pytest.mark.parametrize("count", [65, 346, MAX_DRAWING_LEADS])
+def test_drawing_scale_leads_share_destination_searches(count):
+    routes = [
+        _scale_aisle_route(str(i), [1 + i % 8, i % 2, i % 2], [10, i % 2, i % 2])
+        for i in range(count)
+    ]
+    endpoints = copy.deepcopy([route["points"] for route in routes])
+    intake = _scale_aisle_intake([[0, 0, 0], [10, 0, 0]], [[0, 1, 1], [10, 1, 1]])
+
+    assert route_saved_aisles(routes, intake, "aisles", 1, ()) is routes
+
+    for i, route in enumerate(routes):
+        start, end = endpoints[i]
+        assert route["from_ref"] == str(i)
+        assert route["points"][0] == start
+        assert route["points"][-1] == end
+        assert all(point[1:] == start[1:] for point in route["points"])
+        assert route["length_ft"] == pytest.approx((end[0] - start[0]) / .3048)
+        assert route["extra"] == {
+            "routing_policy": "saved-aisle-centerline-v1", "saved_aisle_layer": "aisles",
+        }
+
+
+def test_disconnected_leads_keep_input_order_and_routes_are_unchanged():
+    routes = [
+        _scale_aisle_route("first", [1, 2, 0], [4, 0, 0]),
+        _scale_aisle_route("second", [1, 3, 0], [5, 0, 0]),
+        _scale_aisle_route("third", [1, 4, 0], [4, 0, 0]),
+        _scale_aisle_route("connected", [1, 0, 0], [4, 0, 0]),
+    ]
+    before = copy.deepcopy(routes)
+
+    with pytest.raises(JointRoutingInfeasible) as error:
+        route_saved_aisles(routes, _scale_aisle_intake([[0, 0], [5, 0]]), "aisles", 1, ())
+
+    assert [lead["string_ref"] for lead in error.value.unassigned_leads] == [
+        "first", "second", "third",
+    ]
+    assert routes == before
+
+
+@pytest.mark.parametrize(("leads", "destinations"), [
+    (MAX_DRAWING_LEADS + 1, 1),
+    (MAX_DESTINATIONS + 1, MAX_DESTINATIONS + 1),
+])
+def test_saved_aisle_work_limits_leave_leads_unchanged(leads, destinations):
+    routes = [
+        _scale_aisle_route(str(i), [0, 0, 0], [1 + i % destinations, 0, 0])
+        for i in range(leads)
+    ]
+    before = copy.deepcopy(routes)
+
+    with pytest.raises(GraphValidationError) as error:
+        route_saved_aisles(
+            routes, _scale_aisle_intake([[0, 0], [destinations, 0]]), "aisles", 1, (),
+        )
+
+    assert error.value.code == "INVALID_SAVED_AISLE_GEOMETRY"
+    assert routes == before

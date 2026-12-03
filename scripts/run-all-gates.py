@@ -94,16 +94,20 @@ emit per-test skip reasons.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import importlib.util
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import xml.etree.ElementTree as ET
 from time import monotonic_ns
 import time
 from collections import deque
@@ -377,6 +381,45 @@ PLATFORM_SINGLE_OWNER_FILES = {
 JUSTIFIED_DUPLICATE_NODES: dict[str, str] = {}
 
 
+_WEB_VITEST_SHARDS = 6
+_WEB_VITEST_IDS = frozenset(f"web-vitest-{shard}" for shard in range(1, _WEB_VITEST_SHARDS + 1))
+_VITEST_MAX_WORKERS_CAP = 4
+
+
+def resolve_vitest_max_workers(
+        cpus: float, mem_bytes: Optional[int], override: Optional[str] = None) -> int:
+    """Container-quota-capped Vitest worker count (2..4; LEAF_VITEST_MAX_WORKERS overrides 1..4)."""
+    raw = os.environ.get("LEAF_VITEST_MAX_WORKERS") if override is None else override
+    if isinstance(raw, str) and raw.strip().isdigit():
+        parsed = int(raw.strip())
+        if 1 <= parsed <= _VITEST_MAX_WORKERS_CAP:
+            return parsed
+    cpu_workers = max(2, min(_VITEST_MAX_WORKERS_CAP, int(cpus // 2)))
+    if mem_bytes is not None:
+        if mem_bytes < 8 * 2 ** 30:
+            return 2
+        if mem_bytes < 10 * 2 ** 30:
+            return min(cpu_workers, 3)
+    return cpu_workers
+
+
+def _apply_vitest_max_workers(argv: List[str], workers: int) -> List[str]:
+    return [f"--maxWorkers={workers}" if arg.startswith("--maxWorkers=") else arg for arg in argv]
+
+
+def _x04_intake_selection_suites(files: tuple[str, ...]) -> List[Suite]:
+    # Floors measured on Linux via pytest --collect-only (585/523/432/577 = 2,117 total).
+    floors = (580, 520, 430, 570)
+    suites = []
+    for idx, floor in enumerate(floors):
+        sid = "server-x04-intake-selection" if idx == 0 else f"server-x04-intake-selection-{idx + 1}"
+        slice_files = list(files[idx::4])
+        suites.append(Suite(
+            sid, f"server X04 module and dependency replay ({idx + 1}/4)", "pytest",
+            SERVER, _py_pytest(slice_files[0]) + slice_files[1:], floor))
+    return suites
+
+
 def build_suites() -> List[Suite]:
     repo_name = REPO.name  # "leaf-web-demo"
     platform_argv = _py_pytest(f"{repo_name}/platform/tests")
@@ -501,9 +544,9 @@ def build_suites() -> List[Suite]:
         # sf-w3-conversion-graph piece 2: the physical head's trackers as compact Ground frames; 87 cases.
         Suite("server-solar-ground-conversion", "server tests/test_solar_ground_conversion.py", "pytest",
               SERVER, _py_pytest("tests/test_solar_ground_conversion.py"), 94),
-        # sf-units-ground-conversion: converted Ground frame geometry is metres in both drawing units; 12 cases.
+        # sf-units-ground-conversion: converted Ground frame geometry is metres in both drawing units; 11 cases (inches left the unsupported list with #3687).
         Suite("server-solar-ground-conversion-units", "server tests/test_solar_ground_conversion_units.py", "pytest",
-              SERVER, _py_pytest("tests/test_solar_ground_conversion_units.py"), 12),
+              SERVER, _py_pytest("tests/test_solar_ground_conversion_units.py"), 11),
         # The graph validator decides RFC 3339 date-time itself (2026-10-01, sf-graph-date-time-deterministic):
         # one module-local rule on a FormatChecker that knows only date-time, shared with the conversion
         # kernel, so a host without the optional rfc3339_validator package refuses what every other host
@@ -918,8 +961,11 @@ def build_suites() -> List[Suite]:
         # as a graph with its feeders reproduces the four sheets of the plugin's i9 workbook. Inputs are authored in
         # the file or read from committed evidence, so the floor is the exact count on every runner. COUNTED: 24
         # tests + 70 more parametrizations = 94; sf-xlsx-xml-chars adds 6 cases = 100.
-        Suite("server-solar-tool-cable-export", "server tests/test_solar_tool_cable_export.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_cable_export.py"), 100),
+        # Saved circuit revision comparison adds 19 cases, including the project read.
+        Suite("server-solar-tool-cable-export", "Cable Export and saved circuit revision comparison",
+              "pytest", SERVER, _py_pytest("tests/test_solar_tool_cable_export.py",
+                                            "tests/test_solar_cable_revision_lengths.py",
+                                            "tests/test_solar_cable_export_project_read.py"), 119),
         # LEAFCOMBINERAUTO as a tool (2026-10-01, sf-w2-combiners-tool): the drawing's recorded combiner intake
         # carried by source_intake, bound and placed by solar_combiner_graph, persisted in one commit (C5: 14
         # combiners, 346 homeruns, 14 feeders) with the rail's replay proof. Inputs are authored in the file and
@@ -1816,6 +1862,12 @@ def build_suites() -> List[Suite]:
                   r"needs the real app image: dwg2dxf, prlimit/setpriv, AND the "
                   r"compiled seccomp filter deploy/Dockerfile.app bakes in",
               )),
+        # 37 total, 4 Linux cage cases, floor 33 on hosts without util-linux.
+        Suite("server-dxf-extract-child", "server tests/test_dxf_extract_child.py", "pytest",
+              SERVER, _py_pytest("tests/test_dxf_extract_child.py"), 33,
+              allowed_skip_reasons=(
+                  r"util-linux prlimit/setpriv are not available on this non-Linux host",
+              )),
         # The cross-process fence probe uses POSIX fcntl and therefore skips on
         # Windows operator boxes. Linux CI executes it. Keep the Windows run
         # honest with the exact measured floor for every portable test and an
@@ -1842,6 +1894,8 @@ def build_suites() -> List[Suite]:
         # --- gate entries; every count below measured one-process-per-file)   --- #
         Suite("server-catalog-version-pin", "server tests/test_catalog_and_version_pin.py",
               "pytest", SERVER, _py_pytest("tests/test_catalog_and_version_pin.py"), 23),
+        Suite("server-rc-c02-unbound-read-idem", "server tests/test_unbound_read_idempotency.py",
+              "pytest", SERVER, _py_pytest("tests/test_unbound_read_idempotency.py"), 7),
         Suite("server-live-lsp-resolution", "server tests/test_live_lsp_resolution.py",
               "pytest", SERVER, _py_pytest("tests/test_live_lsp_resolution.py"), 2),
         Suite("server-job-dwg-version", "server tests/test_job_dwg_version_persist.py",
@@ -1966,10 +2020,11 @@ def build_suites() -> List[Suite]:
         # capabilities, dependency-free.
         Suite("server-appbundle-activity-spec", "server tests/test_appbundle_activity_spec.py",
               "pytest", SERVER, _py_pytest("tests/test_appbundle_activity_spec.py"), 7),
-        # X04 generic module counting and dependency replay, synthetic and offline.
-        Suite("server-x04-intake-selection", "server X04 module and dependency replay", "pytest", SERVER,
-              _py_pytest("tests/test_count_modules.py") + [
-                  "tests/test_drawing_dependency_report.py",
+        # X04 generic module counting and dependency replay, synthetic and offline
+        # (242 files, 407.6s single-threaded -> 4 interleaved slices ~102s each).
+        *(_x04_intake_selection_suites((
+            "tests/test_count_modules.py",
+            "tests/test_drawing_dependency_report.py",
                   "tests/test_x04_candidate_metadata_types.py",
                   "tests/test_x04_count_differential.py",
                   "tests/test_x04_count_json_roundtrip.py",
@@ -2210,7 +2265,7 @@ def build_suites() -> List[Suite]:
                   "tests/test_x04_operand_binding_arguments.py",
                   "tests/test_x04_operand_binding_substitution.py",
                   "tests/test_x04_operand_binding_precedence.py",
-              ], 1934),
+        ))),
         Suite("server-dxf-intake-lines-text", "server DXF intake and offline drawing authoring",
               "pytest", SERVER, _py_pytest("tests/test_dxf_intake_lines_text.py") + [
                   "tests/test_x03_offline_drawing_author.py", "tests/test_x03_beam_author_product.py", "tests/test_x06_layer_subtotals.py",
@@ -2966,6 +3021,8 @@ def build_suites() -> List[Suite]:
               SERVER, _py_pytest("tests/test_customization_async_stage.py"), 82),
         Suite("server-customization-stage-grants", "server customization stage grants", "pytest",
               SERVER, _py_pytest("tests/test_customization_stage_grants.py"), None),
+        Suite("server-build-stage-authority", "server build-scoped stage authority", "pytest",
+              SERVER, _py_pytest("tests/test_build_stage_authority.py"), None),
         Suite("server-author-stage-status", "server author stage status", "pytest",
               SERVER, _py_pytest("tests/test_author_stage_status.py"), 41),
         Suite("server-customization-stage-recovery",
@@ -3920,8 +3977,8 @@ def build_suites() -> List[Suite]:
         Suite("web-stage-source-contracts", "web stage and surface source contracts", "vitest", WEB,
               [_npm(), "run", "test:unit", "--", "src/site/surfaceGates.test.js",
                "src/site/toolCastStageBar.test.js", "--maxWorkers=1"], 1),
-        *(Suite(f"web-vitest-{shard}", f"web npm run test:unit (vitest {shard}/3)", "vitest", WEB,
-              [_npm(), "run", "test:unit", "--", f"--shard={shard}/3",
+        *(Suite(f"web-vitest-{shard}", f"web npm run test:unit (vitest {shard}/{_WEB_VITEST_SHARDS})", "vitest", WEB,
+              [_npm(), "run", "test:unit", "--", f"--shard={shard}/{_WEB_VITEST_SHARDS}",
                "--exclude=src/site/surfaceGates.test.js",
                "--exclude=src/site/toolCastStageBar.test.js", "--maxWorkers=2"], 1,
               allowed_vitest_skips=(
@@ -3945,7 +4002,7 @@ def build_suites() -> List[Suite]:
                   # S01 lifecycle replay: four cases require the same optional
                   # compiled Node WASM package; executed proof retained separately.
                   ("src/cad/solarLifecycleReplay.test.jsx", 4),
-              )) for shard in range(1, 4)),
+              )) for shard in range(1, _WEB_VITEST_SHARDS + 1)),
         Suite("harness-tsc-noemit", "harness npx tsc --noEmit", "tsc", HARNESS,
               [_npx(), "tsc", "--noEmit"], None),
         Suite("harness-tsc-build", "harness npx tsc -p tsconfig.build.json", "tsc", HARNESS,
@@ -4088,6 +4145,9 @@ def build_suites() -> List[Suite]:
               [_npm(), "run", "proof:async-author-stage"], None),
         Suite("server-tenant-mcp-fake-oauth", "server app-hosted OAuth pins", "pytest", SERVER,
               _py_pytest("tests/test_tenant_mcp_fake_oauth.py"), 17),
+        Suite("server-tenant-mcp-egress", "server tenant MCP egress refusals", "pytest", SERVER,
+              _py_pytest("tests/test_tenant_mcp_egress.py"), 26),
+        Suite("server-solar-solve-failure-metric", "server tests/test_solar_solve_failure_metric.py", "pytest", SERVER, _py_pytest("tests/test_solar_solve_failure_metric.py"), 15),
         # #213: server test files registered from the measured sweep; floors are the passed counts of each file run alone.
         Suite("server-annotation-routes", "server tests/test_annotation_routes.py", "pytest", SERVER,
               _py_pytest("tests/test_annotation_routes.py"), 19),
@@ -4467,10 +4527,6 @@ def build_suites() -> List[Suite]:
               _py_pytest("tests/test_version_source_ref.py"), 22),
         Suite("server-write-path-telemetry", "server tests/test_write_path_telemetry.py", "pytest", SERVER,
               _py_pytest("tests/test_write_path_telemetry.py"), 9),
-        Suite("web-link-service-flow", "web managed link service OAuth flow", "script", WEB,
-              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.local.config.mjs",
-               "e2e/local/link-service-flow.spec.mjs", "e2e/local/trust-state.spec.mjs", "--workers=1"], None,
-              uses_database=True, db_gated=True),
         # Browser proofs from studio-lanes-20260930 (lanes C, stu2-d, stu2-h, the
         # lifecycle panel, the iOS ship surface, the viewer grid toggle). One row
         # per Playwright config; every config derives its dev server port from
@@ -4480,10 +4536,14 @@ def build_suites() -> List[Suite]:
               [_npx(), "--no-install", "playwright", "test", "--config", "playwright.config.mjs",
                "e2e/campaign-panel.spec.mjs", "e2e/recovery-controls.spec.mjs",
                "e2e/workspace-create-no-prompt.spec.mjs", "e2e/viewer-grid-toggle.spec.mjs",
-               "e2e/studio-ux-regressions.spec.mjs", "e2e/project-page-editor.spec.mjs",
+               "e2e/studio-ux-regressions.spec.mjs",
                # Isolated test contexts use 2 workers on the same CI device;
                # other suites retain their own worker limits.
                "--workers=2"], None),
+        Suite("web-studio-panels-proof-2", "web project page editor browser proof",
+              "script", WEB,
+              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.config.mjs",
+               "e2e/project-page-editor.spec.mjs", "--workers=2"], None),
         Suite("web-lifecycle-panel-proof", "web mounted project lifecycle panel browser proof", "script", WEB,
               [_npx(), "--no-install", "playwright", "test", "--config", "playwright.lifecycle.config.mjs",
                "e2e/project-lifecycle-panel.spec.mjs", "--workers=1"], None),
@@ -4491,6 +4551,12 @@ def build_suites() -> List[Suite]:
               "script", WEB,
               [_npx(), "--no-install", "playwright", "test", "--config", "playwright.ios.config.mjs",
                "e2e/ios-ship-surface.spec.mjs", "--workers=1"], None),
+        # Placed after the isolated browser proofs so its combined postgres + web-tree
+        # locks do not head-of-line block isolated browsers behind earlier postgres suites.
+        Suite("web-link-service-flow", "web managed link service OAuth flow", "script", WEB,
+              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.local.config.mjs",
+               "e2e/local/link-service-flow.spec.mjs", "e2e/local/trust-state.spec.mjs", "--workers=1"], None,
+              uses_database=True, db_gated=True),
         Suite("web-page-service-smoke", "page editor real HTTP and PostgreSQL", "script", WEB,
               [_npx(), "--no-install", "playwright", "test", "--config",
                "playwright.page-service.config.mjs", "--workers=1"], None,
@@ -4589,6 +4655,7 @@ _ENV_DENYLIST = (
     # runners or suite children.
     "LEAF_GATE_FAULT_INJECT",
     "LEAF_GATE_BROWSER_SUITE", "LEAF_CI_WEB_FAMILY_REQUIRED",
+    "LEAF_BATCH_TINY_PYTEST",
     # The gate's own database contract. run_suite injects the DSN as
     # DATABASE_URL into uses_database/db_gated suites only; every other child
     # stays hermetic, and no nested runner inherits the require flag.
@@ -4912,7 +4979,7 @@ def reporting_command(suite: Suite, argv: List[str], trace_env: dict) -> List[st
     argv = [os.fsdecode(word) for word in argv]
     trusted = os.environ.get("LEAF_TRUSTED_CI_DIR")
     capturing = process_capture_enabled() and process_capture_eligible(suite)
-    panels = suite.id == "web-studio-panels-proof"
+    panels = suite.id in _STUDIO_PANELS_SUITES
     if not trusted and not capturing and not panels:
         return argv
     directory = Path(trusted) if trusted else SCRIPTS_DIR / "ci"
@@ -5468,6 +5535,10 @@ def parse_file_timings(suite: Suite, text: str) -> list[dict]:
             for path, seconds in sorted(totals.items())]
 
 
+_STUDIO_PANELS_SUITES = frozenset({
+    "web-studio-panels-proof",
+    "web-studio-panels-proof-2",
+})
 PW_PHASE_FILES = frozenset("web/e2e/" + name for name in (
     "campaign-panel.spec.mjs", "recovery-controls.spec.mjs",
     "workspace-create-no-prompt.spec.mjs", "viewer-grid-toggle.spec.mjs",
@@ -5482,7 +5553,7 @@ PW_PHASE_DURATIONS = ("duration_ms", "setup_ms", "teardown_ms", "api_ms",
 
 def parse_pw_phases(suite: Suite, text: str) -> list[dict]:
     """Only bounded, public result-duration partitions reach durable stdout."""
-    if suite.id != "web-studio-panels-proof":
+    if suite.id not in _STUDIO_PANELS_SUITES:
         return []
     rows = []
     for raw in text.splitlines():
@@ -6089,8 +6160,9 @@ def _run_suite_attempt(suite: Suite, log_dir: Path, attempt: int = 1,
     t0 = time.perf_counter()
     argv = [os.fsdecode(a) for a in suite.argv]
     vitest_selection = {}
-    if (suite.id in {"web-vitest-1", "web-vitest-2", "web-vitest-3"}
-            and suite.kind == "vitest" and suite.cwd == WEB):
+    if suite.id in _WEB_VITEST_IDS and suite.kind == "vitest" and suite.cwd == WEB:
+        argv = _apply_vitest_max_workers(
+            argv, resolve_vitest_max_workers(_effective_cpus(), _effective_mem_bytes()))
         policy = load_vitest_related_selection()
         if os.environ.get("LEAF_CI_FULL") == "1" or policy is None:
             decision = {"base": None, "mode": "full",
@@ -6498,8 +6570,16 @@ PR_TIER_DEFERRED_SCOPES = {
     "web-studio-panels-proof": (
         ("web/", "vendor/", "contract/"),
         ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
+    "web-studio-panels-proof-2": (
+        ("web/", "vendor/", "contract/"),
+        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
+    # 100% mocked via page.route('**/api/**', ...) in e2e/local/version-restore.spec.mjs.
     "web-version-restore-proof": (
-        ("web/", "vendor/", "contract/", "server/", "platform/", "harness/"),
+        ("web/", "vendor/", "contract/"),
+        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
+    # 100% mocked via page.route('http://leaf-proof.invalid/api/**', ...) in e2e/author-quota-gate.spec.mjs.
+    "web-author-quota-gate": (
+        ("web/", "vendor/", "contract/"),
         ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
     "studio-walk-regressions": (
         ("web/", "server/", "platform/", "harness/", "vendor/", "engine/",
@@ -6572,9 +6652,30 @@ def pr_tier_owned_paths(row: dict) -> List[str]:
         if target.startswith("<REPO>/"):
             target = target[len("<REPO>/"):]
         elif row["cwd"] not in (".", ".."):
-            target = row["cwd"].rstrip("/") + "/" + target
+            target = posixpath.normpath(row["cwd"].rstrip("/") + "/" + target)
+        else:
+            target = posixpath.normpath(target)
         paths.append(pr_tier_path(target))
     return paths
+
+
+def pr_tier_path_rule_matches(pattern: str, path: str) -> bool:
+    """Match a repo-relative path against an exact path, prefix/, or glob pattern."""
+    if not isinstance(pattern, str) or not pattern or not isinstance(path, str) or not path:
+        return False
+    norm_path = path.replace("\\", "/")
+    while norm_path.startswith("./"):
+        norm_path = norm_path[2:]
+    if pattern.endswith("/"):
+        return norm_path.startswith(pattern)
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3]
+        return norm_path == prefix or norm_path.startswith(prefix + "/")
+    if "/**/" in pattern:
+        head, tail = pattern.split("/**/", 1)
+        if fnmatch.fnmatchcase(norm_path, head + "/" + tail):
+            return True
+    return fnmatch.fnmatchcase(norm_path, pattern)
 
 
 def pr_tier_owns(row: dict, path: str) -> bool:
@@ -6631,6 +6732,14 @@ def load_pr_tier(path: str, *, quiet: bool = False):
                        or any(not isinstance(d, str) or not d for d in v)
                        for k, v in dependencies.items())):
             raise ValueError("invalid prerequisites")
+        path_rules = data.get("path_rules", {})
+        if (not isinstance(path_rules, dict)
+                or not set(path_rules) <= set(data["catalog_suite_ids"])
+                or any(not isinstance(k, str) or not isinstance(v, list) or not v
+                       or any(not isinstance(p, str) or not p or p.startswith("/")
+                              or "\\" in p or ".." in p.split("/") for p in v)
+                       for k, v in path_rules.items())):
+            raise ValueError("invalid path_rules")
         return data
     except (OSError, ValueError, UnicodeError) as exc:
         if not quiet:
@@ -6708,7 +6817,7 @@ def pr_tier_outside_web_closure(changed) -> bool:
 
 def pr_tier_web_catchers(suite: Suite, tier: dict) -> Suite:
     """Resolve normalized fail30 identities exactly; never guess shard ownership."""
-    if (suite.id not in {"web-vitest-1", "web-vitest-2", "web-vitest-3"}
+    if (suite.id not in _WEB_VITEST_IDS
             or suite.id not in tier["suite_ids"] or suite.kind != "vitest"
             or suite.cwd != WEB):
         return suite
@@ -6802,13 +6911,17 @@ def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
             raise ValueError("invalid LEAF_PRIORITY_SUITES")
         selected.update(ids & set(priority))
         rows = web_family_rows(suites)
+        path_rules = tier.get("path_rules") or {}
         for suite in suites:
             row = {"id": suite.id, "command": _fingerprint_argv(suite.argv, cwd=suite.cwd),
                    "cwd": _fingerprint_cwd(suite.cwd), "kind": suite.kind}
             if ((not pr_tier_owned_paths(row) and row["kind"] != "vitest")
                     or (suite.id == "web-async-author-stage"
                         and not pr_tier_outside_web_closure(changed))
-                    or any(pr_tier_owns(row, path) for path in changed)):
+                    or any(pr_tier_owns(row, path) for path in changed)
+                    or any(pr_tier_path_rule_matches(pattern, path)
+                           for pattern in path_rules.get(suite.id, ())
+                           for path in changed)):
                 selected.add(suite.id)
         event = os.environ.get("CODEBUILD_WEBHOOK_EVENT")
         deferred = set(PR_TIER_DEFERRED_SCOPES) & ids
@@ -6906,267 +7019,561 @@ def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
 # gate-runner-selftest pins every key here to a registered suite id so a
 # rename cannot strand a weight.
 _MEASURED_EST_S = {
-    # Measured 2026-11-11 from a full-mode gate job: previously unweighted suites above 50 s.
-    "device-agent-tests": 59.6,
-    "platform": 66.6,
-    "server-reconcile-sessions-authority": 59.1,
-    # Studio suite seconds measured 2026-10-28 on BUILD_GENERAL1_LARGE (gate build c5a2fa32, one run). The
-    # 2026-09-23 medians (344.9, 336.6, 211.7, 121.0) were about 5x high after the graph memo and left the
-    # shards that held them light. Without an entry they would fall back to the 2.0 s default.
-    "scripts-solar-w1-studio-string-add": 68.4,
-    "scripts-solar-w1-studio-string-delete": 65.1,
-    "scripts-solar-w1-studio-string-multi-add": 38.0,
-    "scripts-solar-w1-studio-solve": 28.5,
-    # Refreshed 2026-09-23 from build leaf-ci-leaf-web-demo:ab6b3982 (BUILD_GENERAL1_XLARGE, jobs auto=8).
-    "web-vitest-1": 140.0,
-    "web-vitest-2": 140.0,
-    "web-vitest-3": 140.0,
-    "web-link-service-flow": 17.0,
-    "harness-vitest": 23.5,
-    "server-sessions-e2e": 16.3,
-    "platform-static": 26.8,
-    # Operator control-plane suites, MEASURED on the CI runner from the shard
-    # logs of run 33283298381 (the registration PR's own first green run), the
-    # same provenance as the 2026-08-17 entries below.
-    #
-    # Only production-unreachable earns an entry: at 3.4s it is the sole
-    # operator suite above _DEFAULT_EST_S. It leads because its O5 behavioral
-    # test spawns bash 14 times to execute the deploy workflow's own
-    # approval-mode branch. The other fifteen all measured 0.4-2.0s on CI, so
-    # the default already covers them.
-    #
-    # The first cut of this table modeled these from a LOADED WINDOWS host and
-    # over-weighted five suites by 3-10x (production-unreachable at 34.8 vs the
-    # real 3.4): Windows process creation dominated the model and does not
-    # exist on the Linux runner. Recorded because the direction is the trap --
-    # over-weighting cannot fail a gate, so nothing would have complained while
-    # the packer reserved a shard's worth of phantom load.
-    "server-operator-production-unreachable": 6.2,
-    "web-version-restore-proof": 163.9,
-    "server-checkout-crossproc": 63.7,
-    "server-backbone": 57.4,
-    "web-async-author-stage": 116.0,
-    "build-platform-images-workflow": 49.0,
-    "server-sessions-router": 30.3,
-    "executor": 21.4,
-    "server-turn-runner": 25.3,
-    "server-task-local-state-authority": 73.4,
-    "web-author-quota-gate": 41.1,
-    "server-write-loop": 12.0,
-    "server-sessions-routes": 8.5,
-    "server-wave5": 9.8,
-    "server-wave3": 11.4,
-    "server-hardening-3b": 10.1,
-    # web-pending-approvals-contract carried 7.3 here until #883. Its tests
-    # took 22ms; the rest was node:test waiting on telemetry.js's never-
-    # unref'd flush timer, misattributed to converse.js when first measured.
-    # With that unref'd the suite measures 0.23-0.29s (Windows, 3 runs,
-    # 2026-09-02, against 7.33/7.42s on 575bc57 for the A/B), so it takes the
-    # default like the other eight .test.mjs suites. Do not re-add it from a
-    # pre-#883 measurement.
-    "server-mcp-gateway-authority": 5.2,
-    "server-platform-customize": 6.0,
-    "server-wave4": 6.9,
-    "harness-tsc-noemit": 6.0,
-    "server-microvm": 5.3,
-    "server-agent-e2e": 6.6,
-    "server-jobs-connection-ownership": 8.3,
-    "server-dynamic-loader": 7.0,
-    "server-guest-purge": 6.5,
-    "web-demo-gate": 52.0,
-    "server-guest-uploads": 11.5,
-    "harness-tsc-build": 3.7,
-    "server-ui-wave": 7.7,
-    "server-wave2": 7.0,
-    "server-dependency-health": 16.9,
-    "server-dwg-local-extract": 5.4,
-    "server-submit-latency-metric": 5.7,
-    "web-build": 48.4,
-    "server-customization-adversarial": 3.0,
-    "server-job-lanes": 7.5,
-    # Measured 2026-10-28 on BUILD_GENERAL1_LARGE (gate build 6adf7f0a, 719 suites, one run): every suite of 5 s or
-    # more, from the run's summary rows. Re-measure the same way after a runner or catalog-wide change.
-    "gate-runner-selftest": 18.0,
-    "merge-queue-workflow": 40.2,
-    "prewarm-staging-cutover-workflow": 16.3,
-    "scripts-native-release-producer": 16.4,
-    "scripts-proof-string-sizer": 19.4,
-    "scripts-solar-parity-reachability": 5.1,
-    "scripts-solar-w1-studio-autofill": 16.4,
-    "scripts-solar-w1-studio-autofill-solve": 116.1,
-    "server-approval-policy": 17.4,
-    "server-broker-boundary": 5.0,
-    "server-campaigns": 11.2,
-    "server-cat-oracle": 14.3,
-    "server-customization-async-stage": 9.2,
-    "server-customization-runtime": 14.2,
-    "server-demo-actor": 7.8,
-    "server-demo-sessions": 5.2,
-    "server-e2e-golden": 7.3,
-    "server-entity-scope-binding": 47.2,
-    "server-guest-fail-closed": 5.1,
-    "server-guest-session-auth": 5.7,
-    "server-hardening-1c": 5.3,
-    "server-ios-ship-provider": 5.0,
-    "server-lab-activation": 10.2,
-    "server-lab-artifacts": 7.2,
-    "server-lab-artifacts-git": 8.4,
-    "server-lab-git-cutover": 13.6,
-    "server-lab-git-write": 11.6,
-    "server-lab-run-store": 5.1,
-    "server-lab-runs": 12.4,
-    "server-lab-stream": 7.6,
-    "server-lab-widgets": 7.6,
-    "server-lab-worker": 13.3,
-    "server-mcp-tenant-registry": 10.5,
-    "server-no-da-imports": 9.5,
+    # Measured 2026-12-02 from device CI full-mode shard medians (every registered suite >= 5.0 s,
+    # with web-vitest-1..6 split 1/6 of measured 3-shard total and server-x04-intake-selection{,-2,-3,-4}
+    # split 1/4 of the 407.6 s monolithic suite). Re-measure after any runner or catalog-wide change.
+    "build-platform-images-workflow": 73.4,
+    "device-agent-tests": 65.3,
+    "executor": 23.7,
+    "gate-runner-selftest": 76.7,
+    "harness-tsc-build": 7.1,
+    "harness-tsc-noemit": 14.1,
+    "harness-vitest": 99.0,
+    "merge-queue-workflow": 77.4,
+    "platform": 175.3,
+    "platform-addon-settings-api": 9.9,
+    "platform-org-invitations": 9.3,
+    "platform-sip-r14-exchange": 7.9,
+    "platform-sip-r14-sizing": 45.9,
+    "platform-sip-r3b-tools": 23.3,
+    "platform-sip-r3c-multi-add": 7.0,
+    "platform-sip-r3d-conductors": 8.9,
+    "platform-sip-r3e-groups": 17.6,
+    "platform-sip-r4-jobs": 5.6,
+    "platform-sip-r6-outputs": 15.2,
+    "platform-sip-w1c-exchange": 10.3,
+    "platform-static": 47.3,
+    "prewarm-staging-cutover-workflow": 22.0,
+    "scripts-ci-read-audit": 9.4,
+    "scripts-ci-suite-reads": 56.5,
+    "scripts-native-preview-completion": 10.3,
+    "scripts-native-preview-service": 15.3,
+    "scripts-native-preview-worker": 25.1,
+    "scripts-native-release-producer": 20.7,
+    "scripts-proof-project": 16.2,
+    "scripts-proof-project-pg": 5.5,
+    "scripts-proof-project-sizing": 6.0,
+    "scripts-proof-string-sizer": 21.3,
+    "scripts-solar-w1-studio-autofill": 18.0,
+    "scripts-solar-w1-studio-autofill-solve": 145.4,
+    "scripts-solar-w1-studio-solve": 29.2,
+    "scripts-solar-w1-studio-string-add": 97.2,
+    "scripts-solar-w1-studio-string-delete": 34.9,
+    "scripts-solar-w1-studio-string-multi-add": 64.2,
+    "server-agent-e2e": 5.6,
+    "server-agent-gate": 7.1,
+    "server-agent-gate-build-plan": 8.6,
+    "server-approval-policy": 17.3,
+    "server-arlo-lab-inputs": 13.4,
+    "server-arlo-review": 5.4,
+    "server-auth": 8.0,
+    "server-author-stage-status": 8.8,
+    "server-authored-tenant-isolation": 15.4,
+    "server-backbone": 59.6,
+    "server-backedge-author-identity": 6.5,
+    "server-branch-dev-publish": 13.3,
+    "server-branch-run-receipts": 14.1,
+    "server-branch-sync-receipts": 9.6,
+    "server-broker-boundary": 8.4,
+    "server-build-stage-authority": 12.0,
+    "server-c1a-project-read": 7.7,
+    "server-campaign-transform": 5.3,
+    "server-campaigns": 15.4,
+    "server-capabilities-promotion": 5.8,
+    "server-cat-oracle": 14.8,
+    "server-checkout-crossproc": 63.5,
+    "server-contract-freeze": 5.1,
+    "server-customization-adversarial": 5.2,
+    "server-customization-async-stage": 32.2,
+    "server-customization-branch-target": 31.1,
+    "server-customization-inline-review": 20.4,
+    "server-customization-record-fields-store": 7.4,
+    "server-customization-runtime": 26.8,
+    "server-customization-stage-grants": 57.3,
+    "server-customization-stage-recovery": 31.9,
+    "server-customization-stage-status-inline": 40.5,
+    "server-customization-tool-target-store": 5.2,
+    "server-demo-actor": 8.0,
+    "server-demo-actor-postgres": 98.0,
+    "server-demo-provisioning-postgres": 21.0,
+    "server-demo-sessions": 8.6,
+    "server-demo-sessions-postgres": 13.3,
+    "server-dependency-health": 17.0,
+    "server-deployment-source-identity": 5.8,
+    "server-device-relay": 18.8,
+    "server-device-store": 18.6,
+    "server-device-tools": 17.9,
+    "server-devices-router": 11.8,
+    "server-drawing-authority-postgres": 17.9,
+    "server-drawing-dxf-route": 6.7,
+    "server-dwg-local-extract": 7.5,
+    "server-dxf-extract-child": 21.1,
+    "server-dxf-intake-lines-text": 76.0,
+    "server-dynamic-loader": 9.3,
+    "server-e2e-golden": 5.2,
+    "server-entity-scope-admission": 5.6,
+    "server-entity-scope-binding": 50.3,
+    "server-estimator-surface": 5.5,
+    "server-g1a-canonical-e2e": 11.4,
+    "server-guest-fail-closed": 5.5,
+    "server-guest-purge": 8.0,
+    "server-guest-session-auth": 5.3,
+    "server-guest-uploads": 18.9,
+    "server-hardening-1c": 6.7,
+    "server-hardening-3b": 11.2,
+    "server-integration-browser-mount": 6.0,
+    "server-integration-element-save": 31.1,
+    "server-integration-tools": 96.8,
+    "server-investor-demo": 10.6,
+    "server-investor-demo-postgres": 20.4,
+    "server-job-lanes": 6.2,
+    "server-jobs-callbacks-postgres": 11.3,
+    "server-jobs-connection-ownership": 13.0,
+    "server-jobs-tenant-inflight-cap": 6.3,
+    "server-lab-activation": 78.6,
+    "server-lab-artifacts": 12.1,
+    "server-lab-artifacts-git": 25.7,
+    "server-lab-corpus-executor": 41.1,
+    "server-lab-corpus-export": 5.5,
+    "server-lab-evaluate": 6.1,
+    "server-lab-git-authority": 11.7,
+    "server-lab-git-cutover": 38.6,
+    "server-lab-git-write": 52.4,
+    "server-lab-run-store": 31.5,
+    "server-lab-runs": 63.0,
+    "server-lab-stream": 30.3,
+    "server-lab-surface": 21.9,
+    "server-lab-widgets": 17.8,
+    "server-lab-worker": 55.3,
+    "server-live-mutation-plan": 7.8,
+    "server-mcp-gateway-authority": 7.1,
+    "server-mcp-tenant-registry": 10.1,
+    "server-native-preview-job": 5.8,
+    "server-native-preview-remote": 30.9,
+    "server-native-project-routes": 7.2,
+    "server-no-da-imports": 8.8,
     "server-operator-integration-drills": 6.2,
-    "server-operator-router-authz-negative": 7.5,
-    "server-operator-vocab-freeze": 5.6,
-    "server-project-proof-identity": 7.2,
-    "server-router-authz-negative": 17.3,
-    "server-sip-r14-proof": 7.6,
-    "server-sip-r3b-tools": 57.7,
-    "server-sip-r3c-multi-add": 7.4,
-    "server-sip-r3d-conductors": 5.9,
-    "server-sip-r3e-groups": 9.3,
-    "server-sip-r4-runtime": 6.5,
-    "server-sip-r5-routes": 12.9,
-    "server-sip-r6-artifacts": 103.6,
-    "server-sip-r6-routes": 7.7,
-    "server-solar-civil-operations": 30.3,
-    "server-solar-civil-route": 64.7,
-    "server-solar-combiner-graph": 35.3,
-    "server-solar-combiner-intake-import": 35.7,
-    "server-solar-combiner-units": 40.3,
-    "server-solar-design-survives-saves": 19.7,
-    "server-solar-feeder-graph": 27.0,
-    "server-solar-feeder-units": 12.5,
-    "server-solar-frames-piles": 59.8,
-    "server-solar-graph-date-time": 5.9,
-    "server-solar-ground-compact-consumers": 22.6,
-    "server-solar-ground-compact-graph": 15.6,
-    "server-solar-ground-compact-string-tools": 22.9,
-    "server-solar-ground-conversion": 21.0,
-    "server-solar-ground-conversion-evidence": 5.7,
-    "server-solar-ground-equipment": 32.5,
-    "server-solar-ground-export-currency": 61.6,
-    "server-solar-ground-graph-codec": 21.6,
-    "server-solar-ground-invalidation": 10.8,
-    "server-solar-ground-outlines": 10.1,
-    "server-solar-ground-physical-admission": 13.8,
-    "server-solar-ground-route-kinds": 6.4,
-    "server-solar-ground-shade": 5.7,
-    "server-solar-ground-string-decode-memo": 36.5,
-    "server-solar-ground-terrain-adapter": 21.3,
-    "server-solar-import-sources": 12.1,
-    "server-solar-landxml-import": 6.9,
-    "server-solar-landxml-route": 10.9,
-    "server-solar-local-read": 7.1,
-    "server-solar-module-catalog": 5.7,
-    "server-solar-physical-state": 44.7,
-    "server-solar-pvcase-admission": 42.2,
-    "server-solar-pvcase-conversion": 7.9,
-    "server-solar-pvcase-graph": 20.4,
-    "server-solar-pvcase-outputs": 51.3,
-    "server-solar-pvcase-sources": 15.2,
-    "server-solar-settings-invalidation": 12.8,
-    "server-solar-solaredge-flow": 118.8,
-    "server-solar-solaredge-import": 11.0,
-    "server-solar-solaredge-parse": 9.5,
-    "server-solar-solaredge-parse-deadline": 16.1,
-    "server-solar-solaredge-pdf": 11.4,
-    "server-solar-solaredge-report": 22.3,
-    "server-solar-terrain-route": 6.7,
-    "server-solar-tool-cable-export": 43.1,
-    "server-solar-tool-central-inverter-add": 10.6,
-    "server-solar-tool-color-strings": 6.7,
-    "server-solar-tool-combiners": 37.1,
-    "server-solar-tool-design-presets": 6.6,
-    "server-solar-tool-electrical-schedules": 17.3,
-    "server-solar-tool-equipment-move": 8.1,
-    "server-solar-tool-feeders": 35.5,
-    "server-solar-tool-feeders-ground": 10.1,
-    "server-solar-tool-panel-groups": 12.5,
-    "server-solar-tool-panels-from-drawing": 8.7,
-    "server-solar-tool-solar-assign-strings": 7.9,
-    "server-solar-tool-solar-autofill": 29.4,
-    "server-solar-tool-solar-autofill-plan": 85.9,
-    "server-solar-tool-solar-elevation-zones": 13.4,
-    "server-solar-tool-solar-string-midpoint": 21.7,
-    "server-solar-tool-solar-string-multi-add": 6.5,
-    "server-solar-tool-solaredge-accept": 29.4,
-    "server-solar-tool-solaredge-tracking-read": 28.7,
-    "server-solar-tool-terrain-read": 10.8,
-    "server-solar-tool-trackers-to-panel-groups": 18.5,
-    "server-solar-tracker-rows-route": 6.7,
-    "server-solar-w1-route-consumers": 6.1,
-    "server-string-panels-units": 24.6,
-    "server-turn-queue": 5.0,
-    "server-version-plan-route": 6.0,
-    "server-w1-authored-reports": 8.5,
-    "server-w1-commit-solve-adapter": 38.3,
-    "server-w1-local-graph-jobs": 5.7,
-    "server-w1-local-graph-rail": 6.3,
-    "server-w1-project-settings": 5.0,
-    "server-w1-rooftop-acceptance": 194.1,
-    "server-w1-solve-commit": 5.1,
-    "server-w1-solve-parity": 7.0,
-    "server-w1-solve-split": 16.7,
-    "server-w1c-commit-solve": 8.3,
-    "server-w1c-solve-proposal": 7.8,
-    "studio-walk-regressions": 30.6,
-    "web-app-wiring": 31.7,
-    "web-ios-ship-surface-proof": 103.9,
-    "web-lifecycle-panel-proof": 58.6,
-    "web-staging-fixes-check": 34.7,
-    "web-studio-panels-proof": 265.5,
+    "server-operator-production-unreachable": 7.4,
+    "server-operator-router-authz-negative": 10.7,
+    "server-operator-vocab-freeze": 5.3,
+    "server-plan-conformance-corpus": 5.5,
+    "server-platform-customize": 16.4,
+    "server-platform-postgres-startup": 5.5,
+    "server-project-drawing-editor": 6.7,
+    "server-project-drawing-write": 9.8,
+    "server-project-editor-upload-source": 6.1,
+    "server-project-material-inspection": 11.8,
+    "server-project-preview-source": 10.9,
+    "server-project-proof-identity": 17.9,
+    "server-project-reference-materials": 7.2,
+    "server-project-solar-materialization": 24.9,
+    "server-project-solaredge": 62.1,
+    "server-project-string-tags": 21.5,
+    "server-publication-requests": 5.7,
+    "server-reconcile-sessions-authority": 64.0,
+    "server-router-authz-negative": 48.3,
+    "server-save-plan-version": 6.8,
+    "server-sessions-e2e": 20.1,
+    "server-sessions-router": 7.2,
+    "server-sessions-routes": 8.5,
+    "server-sip-r1-routes": 6.4,
+    "server-sip-r14-proof": 10.2,
+    "server-sip-r3b-chain": 5.9,
+    "server-sip-r3b-tools": 55.4,
+    "server-sip-r3c-multi-add": 8.8,
+    "server-sip-r3d-conductors": 7.3,
+    "server-sip-r3e-groups": 12.8,
+    "server-sip-r4-runtime": 8.8,
+    "server-sip-r5-routes": 15.4,
+    "server-sip-r6-artifacts": 119.4,
+    "server-sip-r6-read": 24.6,
+    "server-sip-r6-routes": 88.0,
+    "server-site": 5.1,
+    "server-solar-artifacts": 7.4,
+    "server-solar-civil-operations": 27.8,
+    "server-solar-civil-route": 69.2,
+    "server-solar-combiner-graph": 50.2,
+    "server-solar-combiner-intake-import": 27.9,
+    "server-solar-combiner-units": 38.0,
+    "server-solar-design-survives-saves": 20.5,
+    "server-solar-electrical-route-bridge": 5.8,
+    "server-solar-feeder-graph": 40.0,
+    "server-solar-feeder-units": 14.0,
+    "server-solar-frames-piles": 50.0,
+    "server-solar-graph-date-time": 8.1,
+    "server-solar-ground-admission": 5.6,
+    "server-solar-ground-compact-consumers": 27.5,
+    "server-solar-ground-compact-graph": 14.8,
+    "server-solar-ground-compact-string-tools": 17.3,
+    "server-solar-ground-conversion": 21.2,
+    "server-solar-ground-conversion-evidence": 5.3,
+    "server-solar-ground-equipment": 34.7,
+    "server-solar-ground-export-currency": 91.5,
+    "server-solar-ground-graph-codec": 25.5,
+    "server-solar-ground-invalidation": 12.0,
+    "server-solar-ground-outlines": 8.1,
+    "server-solar-ground-physical-admission": 17.6,
+    "server-solar-ground-route-kinds": 8.2,
+    "server-solar-ground-shade": 5.2,
+    "server-solar-ground-string-decode-memo": 53.2,
+    "server-solar-ground-terrain-adapter": 18.8,
+    "server-solar-import-sources": 16.9,
+    "server-solar-inverter-outputs": 5.1,
+    "server-solar-landxml-import": 10.7,
+    "server-solar-landxml-route": 13.3,
+    "server-solar-local-read": 7.4,
+    "server-solar-physical-head": 31.9,
+    "server-solar-physical-state": 38.9,
+    "server-solar-pvcase-admission": 46.1,
+    "server-solar-pvcase-conversion": 8.1,
+    "server-solar-pvcase-graph": 28.2,
+    "server-solar-pvcase-outputs": 72.9,
+    "server-solar-pvcase-sources": 14.0,
+    "server-solar-settings-invalidation": 15.8,
+    "server-solar-solaredge-flow": 133.2,
+    "server-solar-solaredge-import": 9.6,
+    "server-solar-solaredge-parse": 9.6,
+    "server-solar-solaredge-parse-deadline": 17.9,
+    "server-solar-solaredge-pdf": 9.3,
+    "server-solar-solaredge-report": 51.6,
+    "server-solar-string-tags": 21.2,
+    "server-solar-terrain-route": 8.9,
+    "server-solar-tool-cable-export": 99.5,
+    "server-solar-tool-central-inverter-add": 40.2,
+    "server-solar-tool-color-strings": 6.1,
+    "server-solar-tool-combiners": 127.7,
+    "server-solar-tool-design-presets": 5.8,
+    "server-solar-tool-electrical-schedules": 21.1,
+    "server-solar-tool-equipment-move": 9.0,
+    "server-solar-tool-feeders": 38.3,
+    "server-solar-tool-feeders-ground": 13.4,
+    "server-solar-tool-guardrails-read": 5.6,
+    "server-solar-tool-homeruns": 20.6,
+    "server-solar-tool-panel-groups": 16.7,
+    "server-solar-tool-panels-from-drawing": 19.6,
+    "server-solar-tool-physical-export": 11.5,
+    "server-solar-tool-solar-assign-strings": 13.6,
+    "server-solar-tool-solar-autofill": 40.4,
+    "server-solar-tool-solar-autofill-plan": 95.8,
+    "server-solar-tool-solar-elevation-zones": 12.8,
+    "server-solar-tool-solar-schedule": 11.4,
+    "server-solar-tool-solar-size-strings": 6.8,
+    "server-solar-tool-solar-string-midpoint": 23.1,
+    "server-solar-tool-solar-string-multi-add": 9.4,
+    "server-solar-tool-solar-string-reports": 35.7,
+    "server-solar-tool-solaredge-accept": 30.2,
+    "server-solar-tool-solaredge-tracking-read": 35.0,
+    "server-solar-tool-terrain-read": 16.5,
+    "server-solar-tool-trackers-to-panel-groups": 15.7,
+    "server-solar-tracker-rows": 6.0,
+    "server-solar-tracker-rows-route": 8.8,
+    "server-solar-w1-route-consumers": 6.5,
+    "server-string-panels-units": 46.2,
+    "server-submit-latency-metric": 5.3,
+    "server-task-local-state-authority": 107.4,
+    "server-tenant-catalog": 8.1,
+    "server-tenant-plugin-check": 5.1,
+    "server-tenant-publish": 12.2,
+    "server-tool-envelopes": 5.6,
+    "server-turn-queue": 5.7,
+    "server-turn-runner": 29.3,
+    "server-ui-wave": 7.0,
+    "server-version-plan-route": 8.1,
+    "server-version-restore": 13.3,
+    "server-w1-authored-reports": 10.2,
+    "server-w1-catalog-gates": 6.3,
+    "server-w1-commit-solve-adapter": 36.5,
+    "server-w1-local-graph-jobs": 10.2,
+    "server-w1-local-graph-rail": 7.4,
+    "server-w1-rooftop-acceptance": 195.4,
+    "server-w1-routes-schedule": 5.1,
+    "server-w1-seed-product-path": 7.7,
+    "server-w1-solve-commit": 6.6,
+    "server-w1-solve-parity": 7.9,
+    "server-w1-solve-split": 52.5,
+    "server-w1c-commit-solve": 15.3,
+    "server-w1c-commit-solve-postgres": 14.9,
+    "server-w1c-solve-proposal": 37.4,
+    "server-w1c-solve-proposal-postgres": 17.4,
+    "server-w2-autofill": 6.1,
+    "server-wave2": 9.4,
+    "server-wave3": 9.7,
+    "server-wave4": 6.4,
+    "server-wave5": 8.8,
+    "server-write-loop": 13.2,
+    "server-x04-intake-selection": 101.9,
+    "server-x04-intake-selection-2": 101.9,
+    "server-x04-intake-selection-3": 101.9,
+    "server-x04-intake-selection-4": 101.9,
+    "server-x07-offline": 175.8,
+    "studio-walk-regressions": 144.5,
+    "web-app-wiring": 47.5,
+    "web-async-author-stage": 261.4,
+    "web-author-quota-gate": 67.7,
+    "web-build": 54.2,
+    "web-demo-gate": 28.8,
+    "web-ios-ship-surface-proof": 262.0,
+    "web-lifecycle-panel-proof": 77.3,
+    "web-link-service-flow": 77.5,
+    "web-page-service-smoke": 52.3,
+    "web-staging-fixes-check": 37.8,
+    "web-studio-panels-proof": 146.0,
+    "web-studio-panels-proof-2": 146.0,
+    "web-version-restore-proof": 269.9,
+    "web-vitest-1": 211.2,
+    "web-vitest-2": 211.2,
+    "web-vitest-3": 211.2,
+    "web-vitest-4": 211.2,
+    "web-vitest-5": 211.2,
+    "web-vitest-6": 211.2,
+    "web-walk-unit": 11.4,
 }
 _DEFAULT_EST_S = 2.0
 
 
+# Bounded PR-tier web-vitest runs only the ~22 fail30 catcher files appended by
+# pr_tier_web_catchers() rather than the full 1/6 vitest shard (~211.2 s).
+_PR_TIER_BOUNDED_VITEST_EST_S = 35.0
+
+
+def _is_bounded_web_vitest(suite: Suite) -> bool:
+    return (suite.id in _WEB_VITEST_IDS
+            and any(arg.startswith("src/") and arg.endswith((".test.js", ".test.jsx"))
+                    for arg in suite.argv))
+
+
 def suite_weight(suite: Suite) -> float:
+    if _is_bounded_web_vitest(suite):
+        return _PR_TIER_BOUNDED_VITEST_EST_S
     return _MEASURED_EST_S.get(suite.id, _DEFAULT_EST_S)
 
 
-def partition_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]:
-    """Deterministic longest-processing-time partition of the catalog.
+_PACKER_JOBS_MODEL = 6
+_PACKER_MASSIVE_BROWSER_MIN_S = 140.0
+_PACKER_EXTRA_HEAVY_BROWSERS = frozenset({
+    "studio-walk-regressions",
+    "web-link-service-flow",
+    "web-demo-gate",
+})
+_BROWSER_MEMORY_ORDER = (
+    "web-studio-panels-proof", "web-author-quota-gate",
+    "web-version-restore-proof", "web-async-author-stage",
+    "web-lifecycle-panel-proof", "web-ios-ship-surface-proof",
+    "web-studio-panels-proof-2",
+)
 
-    Heaviest suite first (ties broken by id), each into the currently
-    least-loaded shard (ties broken by lowest index). Every input on both
-    sides of a tie is totally ordered, so the same catalog and count always
-    produce the same partition — the property the fan-in verifier recomputes
-    and stands on. Within a shard, suites run in catalog order, like a full
-    run does.
+
+def _packer_locks(suite: Suite) -> frozenset[str]:
+    """Static, host-independent equivalent of lane_resources() for deterministic sharding.
+
+    Never consults host memory or CPU count so every shard and fan-in verifier
+    recomputes the exact same partition regardless of container size or OS.
+    Assumes the two-lane CI browser-memory topology and keeps web-tree excluding
+    both browser-memory lanes, matching lane_resources().
+    """
+    if not serial_suite_reason(suite):
+        return frozenset()
+    override = _CONFLICT_RESOURCES_OVERRIDE.get(suite.id)
+    if override is not None:
+        held = set(override)
+        if suite.db_gated or suite.uses_database:
+            held.add("postgres")
+    else:
+        table_reason = _SERIAL_SUITE_REASONS.get(suite.id, "")
+        held = set()
+        if suite.reset_authored:
+            held.add("authored-store")
+        if suite.db_gated or suite.uses_database or table_reason == "shared PostgreSQL schema":
+            held.add("postgres")
+        if table_reason == "shared authored catalog or tool bodies":
+            held.add("authored-store")
+        isolated_browser = isolated_browser_suite(suite)
+        if isolated_browser:
+            held.add("browser-memory-" + str(_BROWSER_MEMORY_ORDER.index(suite.id) % 2))
+        if suite.cwd == WEB and not isolated_browser:
+            held.add("web-tree")
+        if suite.cwd == HARNESS:
+            held.add("harness-tree")
+        if not held and not isolated_browser:
+            held.add("legacy-serial")
+    if "web-tree" in held:
+        held.update(("browser-memory-0", "browser-memory-1"))
+    return frozenset(held)
+
+
+def _lock_chain_after(locks_map: dict, add_locks: frozenset[str], add_w: float) -> float:
+    best = max(locks_map.values(), default=0.0)
+    if add_locks:
+        chain_end = max((locks_map.get(lk, 0.0) for lk in add_locks), default=0.0) + add_w
+        if chain_end > best:
+            best = chain_end
+    return best
+
+
+def partition_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]:
+    """Deterministic barrier-, lock-, and memory-aware partition of the catalog.
+
+    Models each shard's four sequential execution phases (early-feedback,
+    service-smoke, prelude writers, and parallel pool) plus DAG lock-chain
+    serialization across shared resources (postgres, web-tree, harness-tree,
+    web-vitest, authored-store, browser-memory-0/1) and spreads heavy Chromium
+    proofs and web-vitest shards across distinct shards to cap both makespan
+    and peak per-shard RSS. Every tie is broken by suite id and lowest shard
+    index and no host state is read, so fan-in verification always recomputes
+    the identical partition. Within each shard, suites run in catalog order.
     """
     if shard_count < 1:
         raise ValueError("shard_count must be >= 1")
+    if shard_count == 1:
+        return [list(suites)]
     index_of = {s.id: i for i, s in enumerate(suites)}
-    heaviest_first = sorted(suites, key=lambda s: (-suite_weight(s), s.id))
-    loads = [0.0] * shard_count
+    locks_by_id = {s.id: _packer_locks(s) for s in suites}
+    weight_by_id = {s.id: suite_weight(s) for s in suites}
+    isolated_by_id = {s.id: isolated_browser_suite(s) for s in suites}
+
+    def phase_of(suite: Suite) -> str:
+        if suite.id in _EARLY_FEEDBACK_SUITES:
+            return "early"
+        if suite.id in _SERVICE_SMOKE_SUITES:
+            return "smoke"
+        if suite.id in _PRELUDE_WRITERS:
+            return "prelude"
+        return "rest"
+
+    def is_heavy_browser(suite: Suite) -> bool:
+        return isolated_by_id[suite.id] or suite.id in _PACKER_EXTRA_HEAVY_BROWSERS
+
+    def sort_key(suite: Suite) -> tuple[int, float, str]:
+        phase = phase_of(suite)
+        weight = weight_by_id[suite.id]
+        locks = locks_by_id[suite.id]
+        if phase in ("smoke", "prelude"):
+            tier = 0
+        elif is_heavy_browser(suite) or suite.id.startswith("web-vitest-") or locks:
+            tier = 1
+        elif phase == "early":
+            tier = 2
+        else:
+            tier = 3
+        return (tier, -weight, suite.id)
+
     bins: List[List[Suite]] = [[] for _ in range(shard_count)]
-    for suite in heaviest_first:
-        target = min(range(shard_count), key=lambda k: (loads[k], k))
+    states = [{
+        "early_work": 0.0, "early_max": 0.0, "early_locks": {},
+        "smoke_work": 0.0,
+        "pre_work": 0.0, "pre_max": 0.0, "pre_locks": {},
+        "rest_work": 0.0, "rest_max": 0.0, "rest_locks": {},
+        "heavy_browsers": 0,
+        "massive_browsers": 0,
+        "vitest_count": 0,
+        "barriers": 0,
+        "total_work": 0.0,
+        "wall": 0.0,
+    } for _ in range(shard_count)]
+
+    def shard_cost(st: dict, phase: str, weight: float, locks: frozenset[str],
+                   add_hb: int, add_mb: int, add_vt: int, add_br: int,
+                   cur_max_wall: float) -> tuple[float, float, float, float, float]:
+        ew = st["early_work"] + (weight if phase == "early" else 0.0)
+        em = max(st["early_max"], weight if phase == "early" else 0.0)
+        el = _lock_chain_after(st["early_locks"], locks if phase == "early" else frozenset(), weight)
+        t_early = max(em, el, ew / _PACKER_JOBS_MODEL)
+
+        t_smoke = st["smoke_work"] + (weight if phase == "smoke" else 0.0)
+
+        pw = st["pre_work"] + (weight if phase == "prelude" else 0.0)
+        pm = max(st["pre_max"], weight if phase == "prelude" else 0.0)
+        pl = _lock_chain_after(st["pre_locks"], locks if phase == "prelude" else frozenset(), weight)
+        t_pre = max(pm, pl, pw / _PACKER_JOBS_MODEL)
+
+        rw = st["rest_work"] + (weight if phase == "rest" else 0.0)
+        rm = max(st["rest_max"], weight if phase == "rest" else 0.0)
+        rl = _lock_chain_after(st["rest_locks"], locks if phase == "rest" else frozenset(), weight)
+        t_rest = max(rm, rl, rw / _PACKER_JOBS_MODEL)
+
+        wall = t_early + t_smoke + t_pre + t_rest
+        makespan = max(wall, cur_max_wall)
+        delta_wall = wall - st["wall"]
+        total = st["total_work"] + weight
+        phase_locks = (st["early_locks"] if phase == "early" else
+                       st["pre_locks"] if phase == "prelude" else
+                       st["rest_locks"])
+        own_lock = (max((phase_locks.get(lk, 0.0) for lk in locks), default=0.0) + weight) if locks else 0.0
+        # Incremental contention/memory penalty applies ONLY when placing a barrier, browser or vitest
+        # suite, so unlocked suites still balance true predicted shard wall time evenly.
+        delta_penalty = 0.0
+        if add_br:
+            delta_penalty += st["barriers"] * 200.0
+        if add_mb:
+            delta_penalty += st["massive_browsers"] * 500.0 + st["vitest_count"] * 25.0 + st["heavy_browsers"] * 20.0
+        if add_vt:
+            delta_penalty += st["vitest_count"] * 400.0 + st["massive_browsers"] * 25.0
+        if add_hb and not add_mb:
+            delta_penalty += st["heavy_browsers"] * 30.0
+        # Minimize makespan first; when a lock or prelude on one shard already fixes
+        # makespan, prefer zero marginal wall increase, then balance this suite's own
+        # lock chain (e.g. postgres/web-tree) and total work so suites never pile onto one shard.
+        return (round(makespan + delta_penalty, 6), round(delta_wall, 6),
+                round(own_lock, 6), round(total, 6), round(wall, 6))
+
+    for suite in sorted(suites, key=sort_key):
+        phase = phase_of(suite)
+        weight = weight_by_id[suite.id]
+        locks = locks_by_id[suite.id]
+        add_hb = 1 if is_heavy_browser(suite) else 0
+        add_mb = 1 if (isolated_by_id[suite.id] and weight >= _PACKER_MASSIVE_BROWSER_MIN_S) else 0
+        add_vt = 1 if suite.id.startswith("web-vitest-") else 0
+        add_br = 1 if phase in ("smoke", "prelude") else 0
+        cur_max_wall = max(st["wall"] for st in states)
+        target = min(
+            range(shard_count),
+            key=lambda k: (*shard_cost(states[k], phase, weight, locks, add_hb, add_mb, add_vt, add_br, cur_max_wall), k),
+        )
         bins[target].append(suite)
-        loads[target] += suite_weight(suite)
+        st = states[target]
+        st["total_work"] += weight
+        st["heavy_browsers"] += add_hb
+        st["massive_browsers"] += add_mb
+        st["vitest_count"] += add_vt
+        st["barriers"] += add_br
+        if phase == "early":
+            st["early_work"] += weight
+            st["early_max"] = max(st["early_max"], weight)
+            if locks:
+                end = max((st["early_locks"].get(lk, 0.0) for lk in locks), default=0.0) + weight
+                for lk in locks:
+                    st["early_locks"][lk] = end
+        elif phase == "smoke":
+            st["smoke_work"] += weight
+        elif phase == "prelude":
+            st["pre_work"] += weight
+            st["pre_max"] = max(st["pre_max"], weight)
+            if locks:
+                end = max((st["pre_locks"].get(lk, 0.0) for lk in locks), default=0.0) + weight
+                for lk in locks:
+                    st["pre_locks"][lk] = end
+        else:
+            st["rest_work"] += weight
+            st["rest_max"] = max(st["rest_max"], weight)
+            if locks:
+                end = max((st["rest_locks"].get(lk, 0.0) for lk in locks), default=0.0) + weight
+                for lk in locks:
+                    st["rest_locks"][lk] = end
+        t_e = max(st["early_max"], max(st["early_locks"].values(), default=0.0), st["early_work"] / _PACKER_JOBS_MODEL)
+        t_p = max(st["pre_max"], max(st["pre_locks"].values(), default=0.0), st["pre_work"] / _PACKER_JOBS_MODEL)
+        t_r = max(st["rest_max"], max(st["rest_locks"].values(), default=0.0), st["rest_work"] / _PACKER_JOBS_MODEL)
+        st["wall"] = t_e + st["smoke_work"] + t_p + t_r
     return [sorted(b, key=lambda s: index_of[s.id]) for b in bins]
 
 
 def partition_pr_tier_suites(suites: List[Suite], shard_count: int) -> List[List[Suite]]:
-    """Keep LPT membership except for the measured three-shard tier moves."""
-    partitions = partition_suites(suites, shard_count)
-    if shard_count != 3:
-        return partitions
-    placement = {s.id: i for i, shard in enumerate(partitions) for s in shard}
-    for sid, target in {
-        "web-studio-panels-proof": 1,
-        "web-link-service-flow": 2,
-        "web-async-author-stage": 2,
-        "web-author-quota-gate": 2,
-    }.items():
-        if sid in placement:
-            placement[sid] = target
-    return [[s for s in suites if placement[s.id] == i] for i in range(shard_count)]
+    """Partition PR-tier suites with the barrier-, lock-, and memory-aware packer.
+
+    Bounded web-vitest catchers automatically use _PR_TIER_BOUNDED_VITEST_EST_S
+    via suite_weight(), and no hardcoded k=3 overrides pile browser or postgres
+    suites onto a single shard.
+    """
+    return partition_suites(suites, shard_count)
 
 
 # Source inventory for suites whose conflicts are not expressed by Suite flags
@@ -7201,6 +7608,7 @@ _SERIAL_SUITE_REASONS = {
     "web-demo-gate": "nested runner rebuilds web/dist and may unpack node_modules",
     "studio-walk-regressions": "nested stack boots services and rebuilds shared production bundle",
     "harness-container-smoke": "fixed compose project and container ports 8130/8150",
+    "scripts-proof-project": "inspects harness/dist/scripts/serve.js",
 }
 
 
@@ -7247,6 +7655,8 @@ _BROWSER_DIRECT_PROOFS = {
     "web-studio-panels-proof": ["playwright.config.mjs", "e2e/campaign-panel.spec.mjs",
         "e2e/recovery-controls.spec.mjs", "e2e/workspace-create-no-prompt.spec.mjs",
         "e2e/viewer-grid-toggle.spec.mjs", "e2e/studio-ux-regressions.spec.mjs",
+        "--workers=2"],
+    "web-studio-panels-proof-2": ["playwright.config.mjs",
         "e2e/project-page-editor.spec.mjs", "--workers=2"],
     "web-lifecycle-panel-proof": ["playwright.lifecycle.config.mjs",
         "e2e/project-lifecycle-panel.spec.mjs", "--workers=1"],
@@ -7282,10 +7692,7 @@ def browser_memory_resource(suite: Suite) -> str:
     # two existing conflict lanes may overlap only with at least 6 GiB visible.
     memory = _effective_mem_bytes()
     lanes = 2 if memory is not None and memory >= 6 * 2 ** 30 else 1
-    order = ("web-studio-panels-proof", "web-author-quota-gate",
-             "web-version-restore-proof", "web-async-author-stage",
-             "web-lifecycle-panel-proof", "web-ios-ship-surface-proof")
-    return "browser-memory-" + str(order.index(suite.id) % lanes)
+    return "browser-memory-" + str(_BROWSER_MEMORY_ORDER.index(suite.id) % lanes)
 
 
 def run_browser_command(suite: Suite, spawn, *args, **kwargs):
@@ -7313,7 +7720,7 @@ def serial_suite_reason(suite: Suite) -> str:
         return "browser resource declaration drift"
     if suite.id in _WEB_SOURCE_READERS:
         return ""
-    executable = str(suite.argv[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    executable = str(suite.argv[0]).replace("\\", "/").rsplit("/", 1)[-1].lower() if suite.argv else ""
     if executable in ("npm", "npm.cmd", "npm.exe", "npx", "npx.cmd", "npx.exe"):
         return "npm/npx shares node_modules and build outputs in its cwd"
     return _SERIAL_SUITE_REASONS.get(suite.id, "")
@@ -7324,6 +7731,8 @@ def serial_suite_reason(suite: Suite) -> str:
 _CONFLICT_RESOURCES_OVERRIDE = {
     # Runs `npm --prefix harness run build` and clears ports 5275/8230/8240/8250.
     "web-link-service-flow": frozenset({"web-tree", "harness-tree", "link-flow-ports"}),
+    # Checks harness/dist/scripts/serve.js existence, so serialize against harness-tree builders.
+    "scripts-proof-project": frozenset({"harness-tree"}),
     # Its fixture rebuilds harness/dist with npm before starting Node.
     "server-sessions-e2e": frozenset({"harness-tree"}),
     # The nested runner rebuilds web/dist and may unpack web/node_modules.
@@ -7341,17 +7750,17 @@ _CONFLICT_RESOURCES_OVERRIDE = {
     # suites: shard 3 took 597 s with 5,000 and 30,000 ms timeouts. PR job 18879
     # spent 886 s of a 976 s gate on the web chain, 360 s of it in these shards.
     "web-stage-source-contracts": frozenset({"web-tree", "web-vitest"}),
-    "web-vitest-1": frozenset({"web-vitest"}),
-    "web-vitest-2": frozenset({"web-vitest"}),
-    "web-vitest-3": frozenset({"web-vitest"}),
+    **{sid: frozenset({"web-vitest"}) for sid in _WEB_VITEST_IDS},
 }
 
 # Suites that rewrite build outputs (web/dist, harness/dist) other suites may
 # read without declaring it. They run first, as their own lane-scheduled
 # phase, and every one finishes before any other suite starts.
+# web-link-service-flow stays out of prelude (it only builds harness/dist under
+# its harness-tree lock and never deletes web/.next or web/dist); studio-walk-regressions
+# remains in prelude because sameOriginProxy.mjs clears web/.next and rebuilds web/dist.
 _PRELUDE_WRITERS = frozenset({
     "web-build", "harness-tsc-build", "web-demo-gate", "server-sessions-e2e",
-    "web-link-service-flow",
     "studio-walk-regressions",
 })
 
@@ -7359,18 +7768,20 @@ _PRELUDE_WRITERS = frozenset({
 # These checks consume source/runtime dependencies, not the build outputs
 # produced by _PRELUDE_WRITERS. Their observed failures cost seconds while
 # browser/native suites cost minutes. Unknown suites remain in the full phase.
+# Slow suites (server-sip-r6-routes ~88s, gate-runner-selftest ~77s, web-app-wiring ~48s)
+# run in the parallel pool so the early-feedback barrier stays <=16s.
 _EARLY_FEEDBACK_SUITES = frozenset({
     # Existing inert framework/registration checks run once, before expensive
     # prerequisites, so stale catalog contracts cannot consume a full run.
-    "gate-runner-selftest", "web-stage-source-contracts",
+    "web-stage-source-contracts",
     "harness-tsc-noemit", "server-campaign-dxf-inventory",
     "server-campaign-release-service", "server-entity-scope-admission",
-    "server-entity-scope-transport", "server-sip-r5-routes", "web-app-wiring",
+    "server-entity-scope-transport", "server-sip-r5-routes",
     # Existing deterministic Solar authority/registry contracts use patched
     # in-memory graph/blob/transaction fixtures; launcher processes are doubles.
     # They require installed Python dependencies, not writer/build/browser output.
     "server-sip-r3b-chain", "server-sip-r4-jobs", "server-sip-r5-policy",
-    "server-sip-r6-routes", "server-sip-r3c-multi-add",
+    "server-sip-r3c-multi-add",
     "server-sip-r3d-conductors", "server-sip-r3e-groups",
     "server-start-leaf-harness-config",
 })
@@ -7489,6 +7900,265 @@ def _run_parallel_suite(suite: Suite, log_dir: Path, retry: int) -> tuple[Result
     return res, attempts
 
 
+_DEFAULT_RUN_SUITE = run_suite
+_DEFAULT_RUN_SUITE_ATTEMPT = _run_suite_attempt
+_DEFAULT_RUN_SUITE_GUARDED = run_suite_guarded
+_DEFAULT_RUN_PARALLEL_SUITE = _run_parallel_suite
+
+_PY_PYTEST_SUFFIX = ("-q", "--color=no", "-r", "s", "-p", "no:cacheprovider")
+_TINY_PYTEST_BATCH_MAX_WEIGHT_S = 10.0
+_TINY_PYTEST_BATCH_MAX_SUITES = 12
+_TINY_PYTEST_BATCH_MAX_TOTAL_S = 24.0
+
+
+def _tiny_pytest_batching_enabled() -> bool:
+    """Batch tiny unlocked pytest suites only when tracing/readset capture is off."""
+    if os.environ.get("LEAF_READSET_DIR", "").strip():
+        return False
+    if process_capture_enabled():
+        return False
+    if os.environ.get("LEAF_GATE_FAULT_INJECT", "").strip():
+        return False
+    if os.environ.get("LEAF_BATCH_TINY_PYTEST", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if (run_suite is not _DEFAULT_RUN_SUITE
+            or _run_suite_attempt is not _DEFAULT_RUN_SUITE_ATTEMPT
+            or run_suite_guarded is not _DEFAULT_RUN_SUITE_GUARDED
+            or _run_parallel_suite is not _DEFAULT_RUN_PARALLEL_SUITE):
+        return False
+    return True
+
+
+def _tiny_pytest_batch_target(suite: Suite) -> Optional[tuple[Path, str]]:
+    """Return (resolved_cwd, target_relpath) iff suite is safe to batch with sibling tiny pytests."""
+    if suite.kind != "pytest" or suite.read_audit_dir is not None:
+        return None
+    if (suite.db_gated or suite.uses_database or suite.reset_authored
+            or suite.requires_linux or suite.opt_in_env or suite.db_deferred):
+        return None
+    if suite.allowed_skip_reasons or suite.database_skip_reasons:
+        return None
+    if (suite.id in _EARLY_FEEDBACK_SUITES
+            or suite.id in _SERVICE_SMOKE_SUITES
+            or suite.id in _PRELUDE_WRITERS):
+        return None
+    if suite_weight(suite) >= _TINY_PYTEST_BATCH_MAX_WEIGHT_S:
+        return None
+    if lane_resources(suite):
+        return None
+    argv = [os.fsdecode(a) for a in suite.argv]
+    suffix_len = len(_PY_PYTEST_SUFFIX)
+    if (len(argv) != 4 + suffix_len
+            or argv[0] != os.fsdecode(sys.executable)
+            or argv[1:3] != ["-m", "pytest"]
+            or tuple(argv[-suffix_len:]) != _PY_PYTEST_SUFFIX):
+        return None
+    target = argv[3]
+    if not target or target.startswith("-") or "::" in target or not target.endswith(".py"):
+        return None
+    cwd = suite.cwd.resolve()
+    if not (cwd / target).is_file():
+        return None
+    return cwd, target
+
+
+def _plan_tiny_pytest_unlocked_units(
+    suites: List[Suite],
+    unlocked_indices: List[int],
+    weight: List[float],
+    jobs: int,
+) -> tuple[deque[tuple[int, ...]], dict[int, tuple[Path, str]]]:
+    """Group unlocked tiny pytest suites sharing a cwd into small batches; keep others single."""
+    if not _tiny_pytest_batching_enabled() or len(unlocked_indices) < 2:
+        return deque((i,) for i in unlocked_indices), {}
+
+    singles: List[tuple[int, ...]] = []
+    by_cwd: dict[Path, List[tuple[int, str]]] = {}
+    targets: dict[int, tuple[Path, str]] = {}
+    for i in unlocked_indices:
+        spec = _tiny_pytest_batch_target(suites[i])
+        if spec is None:
+            singles.append((i,))
+        else:
+            cwd, target = spec
+            targets[i] = spec
+            by_cwd.setdefault(cwd, []).append((i, target))
+
+    units: List[tuple[int, ...]] = list(singles)
+    for cwd, items in by_cwd.items():
+        if len(items) < 2:
+            units.extend((i,) for i, _ in items)
+            continue
+        max_batch = min(_TINY_PYTEST_BATCH_MAX_SUITES, max(2, math.ceil(len(items) / max(1, jobs))))
+        cur: List[int] = []
+        cur_w = 0.0
+        cur_paths: set[Path] = set()
+        cur_names: set[str] = set()
+        for i, target in items:
+            resolved = (cwd / target).resolve()
+            basename = Path(target).name
+            w = weight[i]
+            if cur and (len(cur) >= max_batch
+                        or cur_w + w > _TINY_PYTEST_BATCH_MAX_TOTAL_S
+                        or resolved in cur_paths
+                        or basename in cur_names):
+                units.append(tuple(cur))
+                cur, cur_w, cur_paths, cur_names = [], 0.0, set(), set()
+            cur.append(i)
+            cur_w += w
+            cur_paths.add(resolved)
+            cur_names.add(basename)
+        if cur:
+            units.append(tuple(cur))
+
+    units.sort(key=lambda unit: (-max(weight[i] for i in unit), unit[0]))
+    return deque(units), targets
+
+
+def _resolve_batch_suite_id(raw_path: str, cwd: Path, by_posix: dict[str, str],
+                            by_resolved: dict[Path, str]) -> Optional[str]:
+    norm = raw_path.replace("\\", "/").lstrip("./")
+    sid = by_posix.get(norm)
+    if sid is not None:
+        return sid
+    for base in (cwd, REPO, REPO_PARENT):
+        try:
+            cand = (base / raw_path).resolve()
+        except OSError:
+            continue
+        sid = by_resolved.get(cand)
+        if sid is not None:
+            return sid
+    return None
+
+
+def _extract_batch_duration_lines(out: str, cwd: Path, targets: List[str],
+                                  batch: List[Suite]) -> dict[str, List[str]]:
+    by_resolved = {(cwd / target).resolve(): s.id for s, target in zip(batch, targets)}
+    by_posix = {target.replace("\\", "/").lstrip("./"): s.id for s, target in zip(batch, targets)}
+    lines_by_id: dict[str, List[str]] = {s.id: [] for s in batch}
+    pattern = re.compile(r"^\s*\d+(?:\.\d+)?s\s+(?:setup|call|teardown)\s+(\S+?)(?:::.*)?$")
+    for raw in strip_ansi(out).splitlines():
+        m = pattern.match(raw)
+        if not m:
+            continue
+        sid = _resolve_batch_suite_id(m.group(1), cwd, by_posix, by_resolved)
+        if sid is not None:
+            lines_by_id[sid].append(raw)
+    return lines_by_id
+
+
+def _run_pytest_batch(batch: List[Suite], targets: List[str], cwd: Path,
+                      log_dir: Path) -> Optional[List[Result]]:
+    """Run compatible tiny pytest suites in one subprocess; return per-suite PASS Results
+    only if every test attributes cleanly and clears every suite's floor, else None to
+    trigger automatic single-suite reruns."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="leaf-pytest-batch-") as tmp_dir:
+        junit_xml = Path(tmp_dir) / "junit.xml"
+        basetemp = Path(tmp_dir) / "basetemp"
+        argv = [
+            sys.executable, "-m", "pytest", *targets,
+            *_PY_PYTEST_SUFFIX,
+            "--durations=0", "--durations-min=0",
+            f"--basetemp={basetemp}",
+            "-o", "junit_family=legacy",
+            f"--junitxml={junit_xml}",
+        ]
+        timeout_s = max(s.timeout_s for s in batch)
+        try:
+            proc = subprocess.run(
+                argv, cwd=str(cwd), env=clean_env(),
+                capture_output=True, text=True, timeout=timeout_s,
+                encoding="utf-8", errors="replace",
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        batch_wall = time.perf_counter() - t0
+        out = _text(proc.stdout) + "\n" + _text(proc.stderr)
+        if proc.returncode != 0:
+            return None
+        batch_counts = parse_pytest(out)
+        if (batch_counts["failed"] or batch_counts["errors"]
+                or batch_counts["skipped"] or batch_counts["xfailed"]
+                or batch_counts["xpassed"] or batch_counts["passed"] <= 0
+                or batch_counts["got"] != batch_counts["passed"]):
+            return None
+        if not junit_xml.is_file():
+            return None
+        try:
+            tree = ET.parse(junit_xml)
+            root = tree.getroot()
+        except (ET.ParseError, OSError):
+            return None
+
+    by_resolved = {(cwd / target).resolve(): s.id for s, target in zip(batch, targets)}
+    by_posix = {target.replace("\\", "/").lstrip("./"): s.id for s, target in zip(batch, targets)}
+    passed_by_id: dict[str, int] = {s.id: 0 for s in batch}
+    time_by_id: dict[str, float] = {s.id: 0.0 for s in batch}
+
+    for tc in root.iter("testcase"):
+        if (tc.find("failure") is not None
+                or tc.find("error") is not None
+                or tc.find("skipped") is not None):
+            return None
+        file_attr = (tc.attrib.get("file") or "").strip()
+        if not file_attr:
+            return None
+        sid = _resolve_batch_suite_id(file_attr, cwd, by_posix, by_resolved)
+        if sid is None:
+            return None
+        passed_by_id[sid] += 1
+        try:
+            tc_time = float(tc.attrib.get("time", "0") or 0.0)
+        except ValueError:
+            tc_time = 0.0
+        if math.isfinite(tc_time) and tc_time >= 0.0:
+            time_by_id[sid] += tc_time
+
+    if sum(passed_by_id.values()) != batch_counts["passed"]:
+        return None
+
+    verdicts = []
+    for suite in batch:
+        n = passed_by_id[suite.id]
+        if n <= 0:
+            return None
+        counts = {"passed": n, "failed": 0, "errors": 0, "skipped": 0,
+                  "xfailed": 0, "xpassed": 0, "got": n, "skip_reasons": []}
+        ok, note = coverage_verdict(counts, suite.expected, True, "")
+        if not ok:
+            return None
+        verdicts.append((suite, counts, note.strip()))
+
+    tc_sum = sum(time_by_id.values())
+    per_suite_overhead = max(0.0, batch_wall - tc_sum) / len(batch)
+    dur_lines_by_id = _extract_batch_duration_lines(out, cwd, targets, batch)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    cmd_str = " ".join(argv)
+    results: List[Result] = []
+    for suite, counts, note in verdicts:
+        secs = time_by_id[suite.id] + per_suite_overhead
+        log_path = log_dir / f"{suite.id}.log"
+        dur_block = "\n".join(dur_lines_by_id[suite.id])
+        log_text = (
+            f"$ (cwd={cwd})\n$ {cmd_str}\n"
+            f"$ attempt 1 @ {stamp} [batched pytest: {len(batch)} suites, batch_wall={batch_wall:.2f}s]\n\n"
+            + (dur_block + "\n" if dur_block else "")
+            + f"{counts['passed']} passed in {secs:.2f}s\n"
+        )
+        log_path.write_text(log_text, encoding="utf-8", errors="replace")
+        emit_file_timings(suite, log_text, 1)
+        res = Result(suite, "PASS", str(counts["got"]), secs, note=note,
+                     log_path=log_path, counts=counts, test_report={})
+        res.attempt_seconds = secs
+        res.attempts = 1
+        record_attempt(res, log_dir, 1)
+        results.append(res)
+    return results
+
+
 _LANE_IDLE_WAIT_S = 1.0  # bounded wait before an idle worker re-checks eligibility
 
 
@@ -7532,22 +8202,27 @@ def run_lanes(suites: List[Suite], log_dir: Path, jobs: int, retry: int,
         for name in sorted(held):
             queued.setdefault(name, deque()).append(index)
     # Pending lock-free suites, heaviest first, ties by catalog index.
-    unlocked = deque(sorted((i for i, held in enumerate(locks) if not held),
-                            key=lambda i: (-weight[i], i)))
+    unlocked_sorted = sorted((i for i, held in enumerate(locks) if not held),
+                             key=lambda i: (-weight[i], i))
+    unlocked, batch_targets = _plan_tiny_pytest_unlocked_units(
+        suites, unlocked_sorted, weight, jobs)
     busy: set = set()
     ready = threading.Condition()
 
     def pending() -> bool:
         return bool(unlocked) or any(queued.values())
 
-    def claim() -> Optional[int]:
-        # Caller holds `ready`. Returns the claimed catalog index, resources taken.
+    def claim() -> Optional[tuple[int, ...]]:
+        # Caller holds `ready`. Returns the claimed catalog indices, resources taken.
         if state["stopped_after"] is not None:
             return None
-        best, best_key = None, None
+        best_unit: Optional[tuple[int, ...]] = None
+        best_key = None
+        best_is_locked = False
         if unlocked:
-            best = unlocked[0]
-            best_key = (-weight[best], best)
+            unit = unlocked[0]
+            best_unit = unit
+            best_key = (-max(weight[i] for i in unit), unit[0])
         for queue in queued.values():
             if not queue:
                 continue
@@ -7559,66 +8234,106 @@ def run_lanes(suites: List[Suite], log_dir: Path, jobs: int, retry: int,
             behind.discard(head)
             key = (-(weight[head] + sum(weight[i] for i in behind)), head)
             if best_key is None or key < best_key:
-                best, best_key = head, key
-        if best is None:
+                best_unit, best_key, best_is_locked = (head,), key, True
+        if best_unit is None:
             return None
-        if locks[best]:
-            for name in locks[best]:
+        if best_is_locked:
+            head = best_unit[0]
+            for name in locks[head]:
                 queued[name].popleft()
-            busy.update(locks[best])
+            busy.update(locks[head])
         else:
             unlocked.popleft()
-        return best
+        return best_unit
+
+    def publish_result(suite: Suite, res: Result, attempts: int) -> None:
+        # Caller holds `ready`.
+        completed[suite.id] = (res, attempts)
+        if state.get("stream_results"):
+            # Stream one atomic, scrubbed completion block while
+            # other lanes continue; catalog-order rows stay below.
+            print(f"GATE_RESULT id={suite.id} status={res.status} "
+                  f"seconds={res.seconds:.1f} attempts={attempts} "
+                  f"queued_seconds={res.queued_seconds:.1f} "
+                  f"note={scrub_evidence(res.note)}", flush=True)
+            if res.status == "FAIL":
+                for line in failed_suite_evidence([res], max_suites=1,
+                                                  tail_lines=6, max_chars=1400):
+                    print(line, flush=True)
+        if (fail_fast and res.status == "FAIL"
+                and state["stopped_after"] is None):
+            state["stopped_after"] = suite.id
 
     def worker(seed: List[Suite]) -> None:
-        index = position[id(seed[0])] if seed else None
+        unit: Optional[tuple[int, ...]] = tuple(position[id(s)] for s in seed) if seed else None
         while True:
-            if index is None:
+            if unit is None:
                 with ready:
-                    while index is None:
+                    while unit is None:
                         if state["stopped_after"] is not None or not pending():
                             return
-                        index = claim()
-                        if index is None:
+                        unit = claim()
+                        if unit is None:
                             ready.wait(timeout=_LANE_IDLE_WAIT_S)
-            suite = suites[index]
-            res, attempts = None, 1
-            try:
-                res, attempts = _run_parallel_suite(suite, log_dir, retry)
-            except Exception as exc:
-                res = Result(suite, "FAIL", "err", 0.0,
-                             note=f"runner error: {type(exc).__name__}: {str(exc)[:160]}")
-                attempts = 1
-            finally:
-                # Release even on a non-Exception escape, so no lane waits on a dead holder.
-                with ready:
-                    if res is not None:
-                        completed[suite.id] = (res, attempts)
-                        if state.get("stream_results"):
-                            # Stream one atomic, scrubbed completion block while
-                            # other lanes continue; catalog-order rows stay below.
-                            print(f"GATE_RESULT id={suite.id} status={res.status} "
-                                  f"seconds={res.seconds:.1f} attempts={attempts} "
-                                  f"queued_seconds={res.queued_seconds:.1f} "
-                                  f"note={scrub_evidence(res.note)}", flush=True)
-                            if res.status == "FAIL":
-                                for line in failed_suite_evidence([res], max_suites=1,
-                                                                  tail_lines=6, max_chars=1400):
-                                    print(line, flush=True)
-                        if (fail_fast and res.status == "FAIL"
-                                and state["stopped_after"] is None):
-                            state["stopped_after"] = suite.id
-                    busy.difference_update(locks[index])
-                    ready.notify_all()
-            index = None
+            if len(unit) == 1:
+                index = unit[0]
+                suite = suites[index]
+                res, attempts = None, 1
+                try:
+                    res, attempts = _run_parallel_suite(suite, log_dir, retry)
+                except Exception as exc:
+                    res = Result(suite, "FAIL", "err", 0.0,
+                                 note=f"runner error: {type(exc).__name__}: {str(exc)[:160]}")
+                    attempts = 1
+                finally:
+                    # Release even on a non-Exception escape, so no lane waits on a dead holder.
+                    with ready:
+                        if res is not None:
+                            publish_result(suite, res, attempts)
+                        busy.difference_update(locks[index])
+                        ready.notify_all()
+            else:
+                # Batched unlocked tiny pytest suites: single subprocess on green,
+                # automatic single-suite rerun on any failure/skip/floor/attribution miss.
+                batch_suites = [suites[i] for i in unit]
+                batch_cwd = batch_targets[unit[0]][0]
+                targets = [batch_targets[i][1] for i in unit]
+                try:
+                    batch_results = _run_pytest_batch(batch_suites, targets, batch_cwd, log_dir)
+                except Exception:
+                    batch_results = None
+                if batch_results is not None:
+                    with ready:
+                        for res in batch_results:
+                            publish_result(res.suite, res, 1)
+                        ready.notify_all()
+                else:
+                    for suite in batch_suites:
+                        if fail_fast:
+                            with ready:
+                                if state["stopped_after"] is not None:
+                                    break
+                        res, attempts = None, 1
+                        try:
+                            res, attempts = _run_parallel_suite(suite, log_dir, retry)
+                        except Exception as exc:
+                            res = Result(suite, "FAIL", "err", 0.0,
+                                         note=f"runner error: {type(exc).__name__}: {str(exc)[:160]}")
+                            attempts = 1
+                        finally:
+                            with ready:
+                                if res is not None:
+                                    publish_result(suite, res, attempts)
+                                ready.notify_all()
+            unit = None
 
     workers = min(jobs, len(suites))
     # The first wave is claimed here, so its picks are deterministic.
     with ready:
         seeds = []
         for _ in range(workers):
-            index = claim()
-            seeds.append([suites[index]] if index is not None else [])
+            claimed = claim()
+            seeds.append([suites[i] for i in claimed] if claimed is not None else [])
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(worker, seed) for seed in seeds]
         for future in futures:
@@ -8464,7 +9179,7 @@ def verify_shard_results(results_dir: Path, *,
                     # corrupt `executed: true` would satisfy isinstance and
                     # clear a floor of 1 (sol-critic #436 round 4). Negative
                     # counts are equally meaningless and refused.
-                    related = (suite.id in {"web-vitest-1", "web-vitest-2", "web-vitest-3"}
+                    related = (suite.id in _WEB_VITEST_IDS
                                and suite.kind == "vitest" and suite.cwd == WEB
                                and load_vitest_related_selection() is not None
                                and vitest_related_selection.valid_related_result(
@@ -8815,10 +9530,16 @@ _AUTO_READ_LIMIT = 8192
 
 
 def resolve_auto_jobs(cpus: float, mem_bytes: int | None) -> int:
-    """Pure: min(cpus / 2 rounded half up, mem_gib / 2 floored, 16), at least 1.
+    """Pure: min(cpu_bound, mem_bound, 16), at least 1.
 
-    Job 12613's 3 CPU / 12 GiB ran serially into the deadline with CPU flooring.
+    Uses ~2 CPUs and 2 GiB per worker on smaller/8-GiB containers (keeping 8 CPU / 8 GiB at 4,
+    and Job 12613's 3 CPU / 12 GiB at 2 via half-up CPU rounding), and scales to 6 workers on
+    8-CPU >=10 GiB containers (measured 8 vCPU / 15 GiB: jobs=6 beats jobs=4).
     """
+    if cpus >= 8 and (mem_bytes is None or mem_bytes >= 10 * 2 ** 30):
+        cpu_bound = int((cpus * 3) // 4)
+        mem_bound = int((mem_bytes * 3) // (5 * 2 ** 30)) if mem_bytes is not None else _AUTO_MAX_JOBS
+        return max(1, min(cpu_bound, mem_bound, _AUTO_MAX_JOBS))
     bounds = [int((cpus + _AUTO_CPUS_PER_WORKER / 2) // _AUTO_CPUS_PER_WORKER), _AUTO_MAX_JOBS]
     if mem_bytes is not None:
         bounds.append(int(mem_bytes // (_AUTO_GIB_PER_WORKER * 2 ** 30)))

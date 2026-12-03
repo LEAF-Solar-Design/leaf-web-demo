@@ -80,10 +80,14 @@ def _project_material_context(tenant: Any, session_id: str, turn_id: str,
             page["omitted_field_count"] = 0
             page["text_truncated"] = text_truncated
         materials = section["materials"]
+        reference_materials = section.get("reference_materials")
         while len(_serialize(section)) > PROJECT_MATERIAL_CONTEXT_CHARS:
             if materials["samples"]:
                 materials["samples"].pop()
                 materials["omitted_count"] += 1
+            elif reference_materials is not None and reference_materials["samples"]:
+                reference_materials["samples"].pop()
+                reference_materials["omitted_count"] += 1
             elif fields:
                 fields.pop()
                 page["omitted_field_count"] += 1
@@ -384,19 +388,43 @@ def _container_depth(value: Any) -> int:
     return maximum
 
 
+def _viewer_may_self_approve(tenant_id: Any, viewer_subject: Optional[str]) -> bool:
+    if not viewer_subject:
+        return False
+    try:
+        import customization_service
+        return customization_service.viewer_may_self_approve(tenant_id, viewer_subject) is True
+    except Exception:
+        return False
+
+
 def build_packet(tenant_id: Any, drawing_id: str,
                  classifier_hint: Optional[Dict[str, Any]] = None, *,
                  entitlements_override: Optional[Dict[str, bool]] = None,
+                 viewer_subject: Optional[str] = None,
                  grant_timeout_s: float = 10.0,
                  project_principal: Any = None,
                  session_id: Optional[str] = None,
                  turn_id: Optional[str] = None,
-                 turn_max_age_s: float = 300.0) -> Dict[str, Any]:
+                 turn_max_age_s: float = 300.0,
+                 project_bound: bool = False,
+                 project_without_drawing: bool = False) -> Dict[str, Any]:
     """Assemble the §4 ContextPacket for one turn. Pure reads; no writes.
 
     `tenant_id` may be the plain str or the TenantContext (it IS its tenant_id
     string) — the tier resolution needs the object when auth is live, unless
     `entitlements_override` carries the turn's already-resolved snapshot.
+
+    `viewer_subject` is the verified subject of the viewer whose approval role
+    the inline review facts describe; None reads as cannot self approve.
+
+    `project_bound`: `drawing_id` is the server-owned project binding's drawing.
+    Its digest lives in project storage, which the harness reads through the
+    revalidated project-drawing-state back-edge, so this packet names only the
+    bound id and never reads the app-level drawing store or its upload marker
+    (that store holds the session's sample drawing, not the project's).
+    `project_without_drawing` omits drawing grounding and app-store reads unless
+    `project_bound` is True, which takes precedence.
     """
     tools = _visible_tools(str(tenant_id))
     entries = _catalog_entries(tools)
@@ -415,17 +443,25 @@ def build_packet(tenant_id: Any, drawing_id: str,
         "grant": _grant_status(str(tenant_id), grant_timeout_s=grant_timeout_s),
         "classifier_hint": classifier_hint,
     }
-    packet.update(_drawing_sections(str(tenant_id), drawing_id))
-    source = _drawing_source(str(tenant_id), drawing_id, packet["drawing"].get("head_version"))
-    if source is not None:
-        packet["drawing_source"] = source
+    if project_bound:
+        packet.update({"drawing": _empty_drawing(drawing_id), "versions": [],
+                       "checkout": {"held_by": None, "expires_at": None}})
+    elif project_without_drawing:
+        packet.update({"drawing": None, "versions": [],
+                       "checkout": {"held_by": None, "expires_at": None},
+                       "project_drawing": "none"})
+    else:
+        packet.update(_drawing_sections(str(tenant_id), drawing_id))
+        source = _drawing_source(str(tenant_id), drawing_id, packet["drawing"].get("head_version"))
+        if source is not None:
+            packet["drawing_source"] = source
     inline: Dict[str, Any] = {}
     if customization_flags.plan_mode_enabled(str(tenant_id)):
         inline["plan_mode"] = True
     if customization_flags.inline_review_enabled(str(tenant_id)):
         # The harness tells the user where publication review happens from these.
         inline["inline_review"] = True
-        inline["self_approval"] = customization_flags.self_approval_allowed(str(tenant_id))
+        inline["self_approval"] = _viewer_may_self_approve(tenant_id, viewer_subject)
     if inline:
         packet["inline_authoring"] = inline
     if (project_principal is not None and str(project_principal) == str(tenant_id)
@@ -453,7 +489,7 @@ def build_packet(tenant_id: Any, drawing_id: str,
     if len(raw) >= MAX_PACKET_CHARS and "project_material_context" in packet:
         del packet["project_material_context"]
         raw = _serialize(packet)
-    layers = packet["drawing"]["layers"]
+    layers = packet["drawing"]["layers"] if packet["drawing"] is not None else []
     omitted = 0
     if layers and "more" in layers[-1]:
         omitted = layers[-1]["more"]

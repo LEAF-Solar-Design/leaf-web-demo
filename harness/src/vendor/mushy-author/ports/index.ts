@@ -1498,6 +1498,13 @@ export interface HarnessPortsBase {
    */
   trustRunnerFailureCategories?: boolean;
   /**
+   * Trust ONLY the runner's provider auth refusals (oauth_org_not_allowed,
+   * authentication_failed) for grant settlement, so a refused account stops being
+   * selected. Every other runner category stays untrusted. Set only for the bundled
+   * AgentSdkRunner. Operator decision 2026-11-30 (R2-G).
+   */
+  trustRunnerAuthRefusals?: boolean;
+  /**
    * DANGEROUS. Exports the model's OUTPUT -- generated code, the tool
    * manifest, and raw failure messages -- to the upstream queue. Default
    * false, and the name says "dangerously" because the safe reading of the

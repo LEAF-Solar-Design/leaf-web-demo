@@ -141,7 +141,7 @@ it('R13G2A-01 E1 receives the actual Viewer scene readiness', () => {
   const intake = graphIntake(), good = { intake, drawingKey: keyOf(B), ready: true }
   const view = projection(environment(intake, good)).projectDrawing
   expect(view.reason).toBe('READY')
-  expect(view.overlay.polylines).toEqual([{ pts: [[1, 2], [3, 4]], color: '#22c55e' }])
+  expect(view.overlay.polylines).toEqual([{ pts: [[1, 2], [3, 4]], color: '#22c55e', route: { id: 'string', kind: 'string' } }])
   for (const scene of [{ ...good, intake: { ...intake } }, { ...good, drawingKey: 'wrong' },
     { ...good, ready: false }, { ...good, ready: 1 }, { ...good, ready: false, current: true }]) {
     const result = projection(environment(intake, scene)).projectDrawing
@@ -276,7 +276,7 @@ it('R13G2A-04 drawing facts and object identity follow the canonical intake', ()
   const title = one(node => node.type === 'JSXElement' && node.openingElement.attributes.some(a => a.name?.name === 'className' && a.value?.value === 'viewer-title'))
   const titleBranch = one(node => node.type === 'ConditionalExpression' && node.test.name === 'projectMode', title)
   const rendered = render(evaluate(titleBranch, env))
-  expect(rendered.container.textContent).toBe(`canonical.dwg ${B.input_version_id}`)
+  expect(rendered.container.textContent).toBe('canonical.dwg')
   expect(evaluate(prop(element('StatusTabs'), 'name'), env)).toBe('canonical.dwg')
   const layersCall = one(node => node.type === 'CallExpression' && node.callee.name === 'layersCluster')
   const layerProp = one(node => node.type === 'ObjectProperty' && node.key.name === 'layers', layersCall.arguments[0])

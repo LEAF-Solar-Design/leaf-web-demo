@@ -276,6 +276,40 @@ def test_schedule_audit_reads_only_the_stored_source(tmp_path, monkeypatch, clie
     assert written(backend) == before
 
 
+def test_schedule_audit_incremental_revision(tmp_path, monkeypatch, client):
+    from test_solar_solaredge_pdf import HELVETICA, _pdf
+
+    backend, _ = seed_small(tmp_path, monkeypatch)
+    original = b"BT /F1 10 Tf 5 20 Td (S01) Tj 0 60 Td (S02) Tj ET"
+    changed = b"BT /F1 10 Tf 5 20 Td (S02) Tj 0 60 Td (S01) Tj ET"
+    baseline = _pdf(original, resources=HELVETICA)
+    prev = int(baseline.rsplit(b"startxref\n", 1)[1].splitlines()[0])
+    stream = (f"4 0 obj\n<< /Length {len(changed)} >>\nstream\n".encode()
+              + changed + b"\nendstream\nendobj\n")
+    revision = baseline + stream + (
+        f"xref\n4 1\n{len(baseline):010d} 00000 n \n"
+        f"trailer\n<< /Size 5 /Root 1 0 R /Prev {prev} >>\n"
+        f"startxref\n{len(baseline) + len(stream)}\n%%EOF\n"
+    ).encode()
+    baseline_id = sources.import_solaredge_source(backend, TENANT, "solar", baseline)["source"]["artifact_id"]
+    revision_id = sources.import_solaredge_source(backend, TENANT, "solar", revision)["source"]["artifact_id"]
+    before = written(backend)
+
+    response = post(client, {
+        "source_artifact_id": revision_id,
+        "baseline_source_artifact_id": baseline_id,
+        "approved_pages": [["S02", "S01"]],
+    }, url=SCHEDULE_URL)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["baseline_source_artifact_id"] == baseline_id
+    assert result["baseline_source_content_sha256"] == hashlib.sha256(baseline).hexdigest()
+    assert result["source_content_sha256"] == hashlib.sha256(revision).hexdigest()
+    assert result["pages"] == [{"page": 1, "expected": ["S02", "S01"], "observed": ["S01", "S02"],
+                                "matches": False}]
+    assert written(backend) == before
+
+
 @pytest.mark.parametrize("include_placements", [True, False])
 def test_schedule_audit_opt_in_placements(tmp_path, monkeypatch, client, include_placements):
     from test_solar_solaredge_pdf import HELVETICA, _pdf
@@ -292,7 +326,7 @@ def test_schedule_audit_opt_in_placements(tmp_path, monkeypatch, client, include
     assert first["observed"] == ["S01", "S02"] and first["matches"]
     assert missing["observed"] is None and not missing["matches"]
     if include_placements:
-        assert first["placements"] == [{"tag": "S02", "x": 5, "y": 20}, {"tag": "S01", "x": 5, "y": 80}]
+        assert first["placements"] == [{"tag": "S01", "x": 5, "y": 80}, {"tag": "S02", "x": 5, "y": 20}]
         assert missing["placements"] is None
     else:
         assert "placements" not in first and "placements" not in missing
@@ -306,7 +340,9 @@ def _paper_origin(tag, x, y):
 @pytest.mark.parametrize("second_origin, expected_movement", [(18, []), (17, [
     {"tag": "S01", "occurrence": 2, "expected": [17, 20], "observed": [20, 20], "distance_points": 3},
 ])])
-def test_schedule_position_tolerance(tmp_path, monkeypatch, client, second_origin, expected_movement):
+@pytest.mark.parametrize("include_distance_mm", [False, True])
+def test_schedule_position_tolerance(
+        tmp_path, monkeypatch, client, second_origin, expected_movement, include_distance_mm):
     from test_solar_solaredge_pdf import HELVETICA, _pdf
 
     backend, _ = seed_small(tmp_path, monkeypatch)
@@ -322,6 +358,12 @@ def test_schedule_position_tolerance(tmp_path, monkeypatch, client, second_origi
             "approved_origins": [[_paper_origin("S01", 5, 20), _paper_origin("S01", second_origin, 20)]],
         },
     }
+    if include_distance_mm:
+        payload["position_check"]["include_distance_mm"] = True
+        expected_movement = [
+            item | {"distance_mm": pytest.approx(item["distance_points"] * 25.4 / 72)}
+            for item in expected_movement
+        ]
     response = post(client, payload, url=SCHEDULE_URL)
     assert response.status_code == 200, response.text
     page, = response.json()["pages"]
@@ -370,6 +412,60 @@ def test_schedule_position_inventory_mismatch(
     assert written(backend) == before
 
 
+@pytest.mark.parametrize("first, second, extra, expected_replacement", [
+    ("S00", "19", b"", "S0019"),
+    ("s00", "19A", b"", "s0019A"),
+    ("S00-", "19", b"", "S00-19"),
+    ("s00.", "19a", b"", "s00.19a"),
+    ("S00", "19", b"BT /F1 10 Tf 21 40 Td (S0020) Tj ET", None),
+    ("X00", "19", b"", None),
+])
+def test_schedule_reports_unique_mixed_font_replacement(
+        tmp_path, monkeypatch, client, first, second, extra, expected_replacement):
+    from test_solar_solaredge_pdf import HELVETICA, _pdf
+
+    backend, _ = seed_small(tmp_path, monkeypatch)
+    resources = HELVETICA[:-2] + b"/F2 << /Type /Font /Subtype /Type1 /BaseFont /Courier >> >>"
+    data = _pdf(
+        b"BT /F1 10 Tf 20 80 Td (S0017) Tj ET "
+        + f"BT /F1 10 Tf 20 40 Td ({first}) Tj /F2 10 Tf ({second}) Tj ET ".encode()
+        + extra, resources=resources,
+    )
+    source = sources.import_solaredge_source(backend, TENANT, "solar", data)["source"]
+    before = written(backend)
+    missing = _paper_origin("S0018", 20, 40)
+    position_check = {
+        "tolerance_points": 2,
+        "approved_origins": [[_paper_origin("S0017", 20, 80), missing]],
+    }
+    payload = {
+        "source_artifact_id": source["artifact_id"],
+        "approved_pages": [["S0017", "S0018"]],
+        "include_placements": True,
+        "position_check": position_check,
+    }
+    legacy = post(client, payload, url=SCHEDULE_URL)
+    assert legacy.status_code == 200, legacy.text
+    position_check["include_replacements"] = True
+    response = post(client, payload, url=SCHEDULE_URL)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    page, = result["pages"]
+    assert page["observed"] == ["S0017"]
+    assert page["placements"] == [_paper_origin("S0017", 20, 80)]
+    assert page["position_check"]["count_mismatches"] == [
+        {"tag": "S0018", "expected": 1, "observed": 0},
+    ]
+    expected = [] if expected_replacement is None else [{
+        "expected": missing,
+        "observed": _paper_origin(expected_replacement, 20, 40),
+        "distance_points": 0,
+    }]
+    assert page["position_check"].pop("replacements") == expected
+    assert result == legacy.json()
+    assert written(backend) == before
+
+
 @pytest.mark.parametrize("position", [
     None,
     {"tolerance_points": True, "approved_origins": [[_paper_origin("S01", 0, 0)]]},
@@ -378,6 +474,8 @@ def test_schedule_position_inventory_mismatch(
     {"tolerance_points": 2, "approved_origins": [[_paper_origin("S02", 0, 0)]]},
     {"tolerance_points": 2, "approved_origins": [[_paper_origin("S01", 0, 0)] * 2]},
     {"tolerance_points": 2, "approved_origins": []},
+    {"tolerance_points": 2, "approved_origins": [[_paper_origin("S01", 0, 0)]],
+     "include_replacements": 1},
 ])
 def test_schedule_rejects_invalid_position_check_before_parse(
         tmp_path, monkeypatch, client, position):
@@ -396,6 +494,46 @@ def test_schedule_rejects_invalid_position_check_before_parse(
     assert response.status_code == 400, response.text
     assert response.json()["error"]["reason_code"] == "REPORT_REQUEST_INVALID"
     assert written(backend) == before
+
+@pytest.mark.parametrize("origins, observed, expected_replacements, expected_ambiguity", [
+    ([("S01", 20), ("S02", 70)], [("s03A", 20), ("s0.4", 70), ("X01", 22)],
+     ["s03A", "s0.4"], []),
+    ([("S01", 21), ("S02", 23)], [("s03A", 20), ("s0.4", 22)],
+     [], [("multiple_candidates", 2, ["s03A", "s0.4"])] * 2),
+    ([("S01", 20), ("S02", 24)], [("s0-3", 22)],
+     [], [("shared_candidate", 1, ["s0-3"])] * 2),
+    ([("S01", 20)], [("S03", 18), ("s04", 19), ("s05A", 21), ("s0.6", 22)],
+     [], [("multiple_candidates", 4, ["S03", "s04", "s05A"])]),
+])
+def test_schedule_reports_opt_in_replacement_ambiguity(
+        tmp_path, monkeypatch, client, origins, observed, expected_replacements, expected_ambiguity):
+    from test_solar_solaredge_pdf import HELVETICA, _pdf
+
+    backend, _ = seed_small(tmp_path, monkeypatch)
+    operators = " ".join(f"1 0 0 1 {x} 30 Tm ({tag}) Tj" for tag, x in observed)
+    data = _pdf(f"BT /F1 5 Tf {operators} ET".encode(), resources=HELVETICA)
+    source = sources.import_solaredge_source(backend, TENANT, "solar", data)["source"]
+    before = written(backend)
+    payload = {
+        "source_artifact_id": source["artifact_id"],
+        "approved_pages": [[tag for tag, _ in origins]],
+        "position_check": {
+            "tolerance_points": 3,
+            "approved_origins": [[_paper_origin(tag, x, 30) for tag, x in origins]],
+            "include_replacements": True,
+            "include_replacement_ambiguity": True,
+        },
+    }
+    response = post(client, payload, url=SCHEDULE_URL)
+    assert response.status_code == 200, response.text
+    checks = response.json()["pages"][0]["position_check"]
+    assert [row["observed"]["tag"] for row in checks["replacements"]] == expected_replacements
+    assert [
+        (row["reason"], row["candidate_count"], [item["tag"] for item in row["candidates"]])
+        for row in checks["replacement_ambiguities"]
+    ] == expected_ambiguity
+    assert written(backend) == before
+
 
 @pytest.mark.parametrize("changes, status, reason", [
     ({"include_placements": 1}, 400, "REPORT_REQUEST_INVALID"),

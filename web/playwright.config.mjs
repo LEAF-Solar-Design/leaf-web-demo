@@ -18,7 +18,7 @@ export default defineConfig({
     baseURL,
     browserName: 'chromium',
     headless: true,
-    video: 'on',
+    video: 'retain-on-failure',
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
     viewport: { width: 1600, height: 1000 },

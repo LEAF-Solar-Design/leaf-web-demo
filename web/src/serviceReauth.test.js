@@ -7,6 +7,7 @@ import { stageCheckoutAuthReturn } from './checkoutIdentity.js'
 const RETURN_KEY = 'leaf.service.reauth_return'
 const CHECKOUT_RETURN_KEY = 'leaf.checkout_auth_return'
 const CHECKOUT_COMPLETE_KEY = 'leaf.checkout_auth_complete'
+const PROJECT_CHECKOUT_RECLAIM_KEY = 'leaf.project_checkout_auth_reclaim'
 const SELECTOR_KEY = 'leaf.service.selector'
 const OLD_SELECTOR = '11111111-1111-4111-8111-111111111111'
 const NEW_SELECTOR = '22222222-2222-4222-8222-222222222222'
@@ -157,6 +158,7 @@ it('restores the same principal route and checkout once after verifying the new 
   expect(window.location.pathname + window.location.search + window.location.hash).toBe(route)
   expect(sessionStorage.getItem(CHECKOUT_RETURN_KEY)).toBeNull()
   expect(JSON.parse(sessionStorage.getItem(CHECKOUT_COMPLETE_KEY))).toMatchObject({ v: 1 })
+  expect(JSON.parse(sessionStorage.getItem(PROJECT_CHECKOUT_RECLAIM_KEY))).toMatchObject({ v: 1 })
   expect(sessionStorage.getItem(RETURN_KEY)).toBeNull()
   window.history.replaceState({}, '', '/other')
   replace.mockClear()
@@ -177,6 +179,7 @@ it.each([
   expect(window.location.pathname).toBe('/')
   expect(sessionStorage.getItem(CHECKOUT_RETURN_KEY)).toBeNull()
   expect(sessionStorage.getItem(CHECKOUT_COMPLETE_KEY)).toBeNull()
+  expect(sessionStorage.getItem(PROJECT_CHECKOUT_RECLAIM_KEY)).toBeNull()
   expect(sessionStorage.getItem(RETURN_KEY)).toBeNull()
 })
 
@@ -240,4 +243,5 @@ it('leaves both return markers intact when the probe fails', async () => {
   expect(sessionStorage.getItem(RETURN_KEY)).toBe(record)
   expect(sessionStorage.getItem(CHECKOUT_RETURN_KEY)).toBe(checkout)
   expect(sessionStorage.getItem(CHECKOUT_COMPLETE_KEY)).toBeNull()
+  expect(sessionStorage.getItem(PROJECT_CHECKOUT_RECLAIM_KEY)).toBeNull()
 })

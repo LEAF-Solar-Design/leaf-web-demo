@@ -15,10 +15,13 @@ function savedSelection(report) {
       job.org_id !== context.organization_id || !isId(context.drawing_id) ||
       result?.selection_required !== false) return null
 
+  const completedEmpty = result.count === 0 && result.selected_sets?.length === 0
+  const highlightHandles = completedEmpty && overlay == null ? [] : overlay?.highlight_handles
+
   return selectionFromSnapshot({
     job_id: id, project_id: job.project_id, organization_id: job.org_id, drawing_id: context.drawing_id,
     drawing_revision: { input_version_id: drawingVersion, intake_sha256: context.intake_sha256 },
-    rule, selected_sets: result.selected_sets, highlight_handles: overlay?.highlight_handles, count: result.count,
+    rule, selected_sets: result.selected_sets, highlight_handles: highlightHandles, count: result.count,
   })
 }
 
@@ -29,7 +32,8 @@ function selectionFromSnapshot(value) {
   if (![job_id, project_id, organization_id, drawing_id, drawing_revision?.input_version_id].every(isId) ||
       !isDigest(drawing_revision.intake_sha256) || rule?.schema !== ruleSchema ||
       !isDigest(rule.entry_sha256) || !isDigest(rule.geometry_sha256) || !isCount(count) ||
-      !Array.isArray(selected_sets) || !selected_sets.length || !Array.isArray(highlight_handles)) return null
+      !Array.isArray(selected_sets) || !Array.isArray(highlight_handles)) return null
+  if (selected_sets.length === 0 && (count !== 0 || highlight_handles.length > 0)) return null
 
   const sets = new Map()
   for (const row of selected_sets) {

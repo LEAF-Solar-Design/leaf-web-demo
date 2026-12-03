@@ -90,12 +90,16 @@ class Memory:
         return self.original_store.validate_checkout_params(holder, ttl_s)
 
     def acquire_checkout(self, org_id, project_id, drawing_id, *, actor_binding_id,
-                         holder, ttl_s, expected_fence, conn):
+                         holder, ttl_s, expected_fence, conn, takeover=False):
+        if type(takeover) is not bool:
+            service.refuse("CHECKOUT_PARAMS_INVALID")
         prior = self.checkout
         if expected_fence is not None and (prior is None or prior.fence != expected_fence):
             service.refuse("CHECKOUT_STALE")
         if prior and prior.expires_at > self.now:
-            if expected_fence is None or actor_binding_id != prior.holder_binding_id:
+            if actor_binding_id != prior.holder_binding_id:
+                service.refuse("CHECKOUT_CONFLICT", checkout=prior)
+            if expected_fence is None and not takeover:
                 service.refuse("CHECKOUT_CONFLICT", checkout=prior)
         self.last_fence += 1
         self.checkout = service.CheckoutLease(org_id, project_id, drawing_id, holder,
@@ -272,10 +276,183 @@ def test_sip_r1_invalid_intake_json(memory):
         assert_reason("INTAKE_INVALID", lambda: resolve(memory))
 
 
-def test_sip_r1_missing_intake_bytes(memory):
+def test_sip_r1_missing_intake_bytes(memory, monkeypatch, caplog):
+    sleeps = []
+    monkeypatch.setattr(service, "_sleep", sleeps.append)
     memory.blobs.clear()
     assert_reason("INTAKE_UNAVAILABLE", lambda: resolve(memory))
+    assert memory.reads == [memory.versions[V2].intake_ref] * 6
+    assert sleeps == [0.05, 0.1, 0.2, 0.4, 0.8]
+    assert sum(sleeps) < 2
+    lines = [record.getMessage() for record in caplog.records
+             if "solar_project_intake_unavailable" in record.getMessage()]
+    assert len(lines) == 1
+    assert "exception_type=KeyError" in lines[0] and "attempts=6" in lines[0]
+
+
+def test_sip_r1_intake_retries_stale_lookup(memory, monkeypatch, caplog):
+    sleeps = []
+    monkeypatch.setattr(service, "_sleep", sleeps.append)
+    original_get = memory.get
+
+    def get(key):
+        if len(memory.reads) < 2:
+            memory.reads.append(key)
+            raise KeyError(key)
+        return original_get(key)
+
+    monkeypatch.setattr(memory, "get", get)
+    context = resolve(memory)
+    assert context.intake_bytes == b"{}" and context.intake == {}
+    assert memory.reads == [memory.versions[V2].intake_ref] * 3
+    assert sleeps == [0.05, 0.1]
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("missing_directory", [False, True])
+@pytest.mark.parametrize("create_fails", [False, True])
+def test_sip_r1_intake_retry_revalidates_directory(
+        memory, monkeypatch, tmp_path, missing_directory, create_fails):
+    events = []
+    key = memory.versions[V2].intake_ref
+    root = tmp_path / "store"
+    parent = root / key
+    parent = parent.parent
+    existing_parent = root / "tenants" if missing_directory else parent
+    existing_parent.mkdir(parents=True)
+    ancestors = [root]
+    for part in existing_parent.relative_to(root).parts:
+        ancestors.append(ancestors[-1] / part)
+    monkeypatch.setattr(service, "_sleep", lambda delay: events.append(("sleep", delay)))
+    original_get = memory.get
+
+    def get(key):
+        events.append(("get", key))
+        if not memory.reads:
+            memory.reads.append(key)
+            raise KeyError(key)
+        return original_get(key)
+
+    original_mkstemp = service.tempfile.mkstemp
+    original_unlink = service.os.unlink
+    created = []
+
+    def mkstemp(*, prefix, dir):
+        events.append(("create", dir))
+        assert prefix == ".leaf-revalidate-"
+        if create_fails and dir == str(root):
+            raise OSError("synthetic directory failure")
+        fd, path = original_mkstemp(prefix=prefix, dir=dir)
+        created.append(path)
+        return fd, path
+
+    def unlink(path):
+        events.append(("unlink", service.os.path.dirname(path)))
+        assert service.os.path.getsize(path) == 0
+        original_unlink(path)
+
+    backend = SimpleNamespace(root=root, _path=lambda key: root / key, get=get)
+    monkeypatch.setattr(service.write_loop, "upload_backend_for_tenant", lambda tenant: backend)
+    monkeypatch.setattr(service.tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(service.os, "unlink", unlink)
+    assert resolve(memory).intake == {}
+    expected = [("get", key), ("sleep", 0.05)]
+    for ancestor in ancestors:
+        expected.append(("create", str(ancestor)))
+        if not (create_fails and ancestor == root):
+            expected.append(("unlink", str(ancestor)))
+    assert events == expected + [("get", key)]
+    assert memory.reads == [key] * 2
+    assert len(created) == len(set(created))
+    assert not list(root.rglob(".leaf-revalidate-*"))
+
+
+@pytest.mark.parametrize("attribute", [None, "root", "_path"])
+def test_sip_r1_intake_retry_without_filesystem_attributes(memory, monkeypatch, tmp_path, attribute):
+    sleeps = []
+    monkeypatch.setattr(service, "_sleep", sleeps.append)
+    original_get = memory.get
+
+    def get(key):
+        if not memory.reads:
+            memory.reads.append(key)
+            raise KeyError(key)
+        return original_get(key)
+
+    backend = SimpleNamespace(get=get)
+    if attribute == "root":
+        backend.root = tmp_path
+    elif attribute == "_path":
+        backend._path = lambda key: tmp_path / key
+
+    def unexpected_create(**kwargs):
+        pytest.fail("backend without root/_path must skip revalidation")
+
+    monkeypatch.setattr(service.write_loop, "upload_backend_for_tenant", lambda tenant: backend)
+    monkeypatch.setattr(service.tempfile, "mkstemp", unexpected_create)
+    assert resolve(memory).intake == {}
+    assert memory.reads == [memory.versions[V2].intake_ref] * 2
+    assert sleeps == [0.05]
+
+
+def test_sip_r1_intake_other_failure_is_not_retried(memory, monkeypatch, caplog):
+    sleeps = []
+    monkeypatch.setattr(service, "_sleep", sleeps.append)
+
+    def get(key):
+        memory.reads.append(key)
+        raise OSError("private storage failure")
+
+    monkeypatch.setattr(memory, "get", get)
+    assert_reason("INTAKE_UNAVAILABLE", lambda: resolve(memory))
     assert memory.reads == [memory.versions[V2].intake_ref]
+    assert sleeps == []
+    assert "exception_type=OSError" in caplog.text
+    assert "private storage failure" not in caplog.text
+    assert "attempts=" not in caplog.text
+
+
+def test_sip_r1_backend_failure_preserves_intake_log(memory, monkeypatch, caplog):
+    def failed_backend(_tenant):
+        raise OSError("private backend failure")
+
+    monkeypatch.setattr(service.write_loop, "upload_backend_for_tenant", failed_backend)
+    assert_reason("INTAKE_UNAVAILABLE", lambda: resolve(memory))
+    assert memory.reads == []
+    lines = [record.getMessage() for record in caplog.records
+             if "solar_project_intake_unavailable" in record.getMessage()]
+    key = memory.versions[V2].intake_ref
+    assert lines == [
+        "solar_project_intake_unavailable exception_type=OSError http_status=None "
+        "intake_key_sha256=" + hashlib.sha256(key.encode("utf-8")).hexdigest()]
+
+
+@pytest.mark.parametrize("site", ["access", "resolve_context", "checkout_status",
+                                  "mutation", "verify_at_admission"])
+def test_sip_r1_store_failure_logs_class_only(memory, monkeypatch, caplog, site):
+    def fail(*args, **kwargs):
+        raise RuntimeError("private storage failure")
+
+    if site == "access":
+        monkeypatch.setattr(platform_link, "resolve_caller_binding", fail)
+        operation = lambda: resolve(memory)
+    elif site == "resolve_context":
+        monkeypatch.setattr(memory, "resolve_version_binding", fail)
+        operation = lambda: resolve(memory)
+    elif site == "checkout_status":
+        monkeypatch.setattr(memory, "get_checkout", fail)
+        operation = lambda: service.checkout_status(memory.tenant, P1, D1)
+    elif site == "mutation":
+        monkeypatch.setattr(memory, "run_transaction", fail)
+        operation = lambda: service._mutation(lambda conn: None)
+    else:
+        monkeypatch.setattr(memory, "get_checkout", fail)
+        operation = lambda: service.verify_at_admission(
+            memory.tenant, P1, D1, V2, checkout_capability=None)
+    assert_reason("STORE_UNAVAILABLE", operation)
+    lines = [record.getMessage() for record in caplog.records]
+    assert lines == [f"solar_project_store_unavailable site={site} exception_type=RuntimeError"]
+    assert "private storage failure" not in caplog.text
 
 
 def test_sip_r1_no_standalone_head_lookup(memory, monkeypatch):
@@ -456,6 +633,76 @@ def test_sip_r1_admission_nonascii_proof(memory):
     assert_reason("CHECKOUT_DENIED", lambda: service.verify_at_admission(
         memory.tenant, P1, D1, V2, checkout_capability="lco1." + "a" * 63 + "\u00e9"))
     assert (memory.checkout, memory.last_fence, memory.mutations) == before
+
+
+@pytest.fixture
+def checkout_http(memory):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import envelopes
+    from routers import project_drawings as routes
+    app = FastAPI()
+    envelopes.install_error_handlers(app)
+    app.include_router(routes.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: memory.tenant
+    with TestClient(app) as client:
+        yield client
+
+
+CHECKOUT_PATH = f"/api/projects/{P1}/drawings/{D1}/checkout"
+
+
+def _take(client, body=None, capability=None):
+    headers = {} if capability is None else {"X-Checkout-Capability": capability}
+    return client.post(CHECKOUT_PATH, json=body, headers=headers)
+
+
+def test_sip_r1_same_user_takeover_replaces_lost_capability(memory, checkout_http):
+    first = _take(checkout_http)
+    assert first.status_code == 200
+    old_token, old_fence = first.json()["checkout_capability"], int(first.json()["checkout"]["fence"])
+    taken = _take(checkout_http, {"takeover": True})
+    assert taken.status_code == 200, taken.text
+    new_fence = int(taken.json()["checkout"]["fence"])
+    assert new_fence > old_fence
+    assert taken.json()["checkout_capability"] != old_token
+    assert memory.checkout.holder_binding_id == A and memory.checkout.fence == new_fence
+    assert_reason("CHECKOUT_DENIED", lambda: service.verify_at_admission(
+        memory.tenant, P1, D1, V2, checkout_capability=old_token))
+    assert service.verify_at_admission(memory.tenant, P1, D1, V2,
+        checkout_capability=taken.json()["checkout_capability"]).checkout.fence == new_fence
+
+
+def test_sip_r1_same_user_without_takeover_still_conflicts(memory, checkout_http):
+    assert _take(checkout_http).status_code == 200
+    before = memory.checkout, memory.last_fence
+    refused = _take(checkout_http, {"ttl_s": 3600})
+    assert refused.status_code == 409
+    assert refused.json()["error"]["reason_code"] == "SIP_R1_CHECKOUT_CONFLICT"
+    assert (memory.checkout, memory.last_fence) == before
+
+
+def test_sip_r1_other_user_takeover_conflicts(memory, checkout_http):
+    assert _take(checkout_http).status_code == 200
+    before = memory.checkout, memory.last_fence
+    memory.binding = SimpleNamespace(platform_tenant_id=O1, binding_id=B)
+    refused = _take(checkout_http, {"takeover": True})
+    assert refused.status_code == 409
+    assert refused.json()["error"]["reason_code"] == "SIP_R1_CHECKOUT_CONFLICT"
+    assert (memory.checkout, memory.last_fence) == before
+    assert memory.checkout.holder_binding_id == A
+
+
+def test_sip_r1_takeover_must_be_boolean(memory, checkout_http):
+    for value in ("yes", 1, None):
+        response = _take(checkout_http, {"takeover": value})
+        assert response.status_code == 422, value
+    assert memory.checkout is None and memory.mutations == []
+    assert_reason("CHECKOUT_PARAMS_INVALID", lambda: service.acquire_project_checkout(
+        memory.tenant, P1, D1, takeover="yes"))
+    assert_reason("CHECKOUT_PARAMS_INVALID", lambda: memory.original_store.acquire_checkout(
+        O1, P1, D1, actor_binding_id=A, holder="Editor", ttl_s=60, expected_fence=None,
+        conn=None, takeover="yes"))
 
 
 def test_sip_r1_admission_wrong_ascii_proof(memory):

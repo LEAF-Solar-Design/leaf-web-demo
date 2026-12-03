@@ -51,7 +51,20 @@ def stored_binding(payload):
     return validate_binding(payload[KEY])
 
 
-def freeze(tenant, session, requested):
+def proposal_turn_was_unbound(session_id, turn_id, tenant):
+    """True only when the proposing turn provably ran with no project binding."""
+    if not isinstance(turn_id, str) or not turn_id:
+        return False
+    try:
+        import session_store
+
+        data = session_store.turn_started_data(session_id, turn_id, str(tenant))
+        return isinstance(data, dict) and KEY not in data
+    except Exception:
+        return False
+
+
+def freeze(tenant, session, requested, *, author=None):
     if requested is None:
         return None
     requested = validate_request(requested)
@@ -63,10 +76,11 @@ def freeze(tenant, session, requested):
             or not session.get("org_id")):
         raise ContextError("project_context_session_mismatch")
     try:
-        if platform_link.require_project_session_access(session, tenant, write=False) is None:
+        authority = tenant if author is None else author
+        if platform_link.require_project_session_access(session, authority, write=False) is None:
             raise ContextError("project_context_forbidden", 403)
         context = solar_project_context.resolve_context(
-            tenant, UUID(requested["project_id"]), UUID(requested["input_version_id"]), write=False)
+            authority, UUID(requested["project_id"]), UUID(requested["input_version_id"]), write=False)
         binding = context.binding
         value = validate_binding({
             "schema": SCHEMA,
@@ -89,15 +103,48 @@ def freeze(tenant, session, requested):
         raise ContextError("project_context_unavailable") from None
 
 
-def revalidate(tenant, session, binding):
+def revalidate(tenant, session, binding, *, author=None):
     value = validate_binding(binding)
-    current = freeze(tenant, session, {key: value[key] for key in ("project_id", "input_version_id")})
+    current = freeze(tenant, session, {key: value[key] for key in ("project_id", "input_version_id")},
+                     author=author)
     if current != value:
         raise ContextError("project_execution_context_changed")
     return value
 
 
 def resolve_turn_binding(session_id, turn_id, tenant, *, required=True):
+    value, _author = _resolve_turn_binding(session_id, turn_id, tenant, required=required)
+    return value
+
+
+def _turn_author(session_id, turn_id, session):
+    import deps
+    import session_store
+    import turn_runner
+
+    try:
+        org = _uuid(session["org_id"])
+        if not session.get("project_id"):
+            raise ContextError("project_context_forbidden", 403)
+        subject = session_store.active_turn_subject(
+            session_id, turn_id, session["tenant_id"], turn_runner.turn_max_s())
+        if not subject:
+            raise ContextError("project_turn_authority_required", 403)
+        platform_tenant, tier = deps.resolve_active_platform_tenant_authority(subject)
+        if platform_tenant != org:
+            raise ContextError("project_context_forbidden", 403)
+        turn_tier = session_store.active_turn_tier(session_id, turn_id, session["tenant_id"])
+        if isinstance(turn_tier, str) and turn_tier:
+            tier = turn_tier
+        return deps.TenantContext(org, org_id=org, tier=tier, subject=subject,
+                                  authority_resolved=True)
+    except ContextError:
+        raise
+    except Exception:
+        raise ContextError("project_context_forbidden", 403) from None
+
+
+def _resolve_turn_binding(session_id, turn_id, tenant, *, required=True, verified_author=False):
     import session_store
     import turn_runner
 
@@ -115,11 +162,12 @@ def resolve_turn_binding(session_id, turn_id, tenant, *, required=True):
         value = stored_binding(data)
         if value is None:
             if not required:
-                return None
+                return None, None
             if session.get("project_id") is not None or session.get("org_id") is not None:
                 raise ContextError("project_execution_context_required")
-            return None
-        return revalidate(tenant, session, value)
+            return None, None
+        author = _turn_author(session_id, turn_id, session) if verified_author else None
+        return revalidate(tenant, session, value, author=author), author
     except ContextError:
         raise
     except Exception:
@@ -140,12 +188,13 @@ def approval_payload(payload, binding):
 
 def drawing_state(session_id, turn_id, tenant):
     """Revalidate stored authority and project only bounded immutable source facts."""
-    value = resolve_turn_binding(session_id, turn_id, tenant, required=False)
+    value, author = _resolve_turn_binding(
+        session_id, turn_id, tenant, required=False, verified_author=True)
     if value is None:
         return {"binding": None}
     import solar_project_context
     current = solar_project_context.resolve_context(
-        tenant, UUID(value["project_id"]), UUID(value["input_version_id"]),
+        author, UUID(value["project_id"]), UUID(value["input_version_id"]),
         drawing_id=UUID(value["drawing_id"]), write=False)
     binding = current.binding
     if current.intake_sha256 != value["intake_sha256"]:

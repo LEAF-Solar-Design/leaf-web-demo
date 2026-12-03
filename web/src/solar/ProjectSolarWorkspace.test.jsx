@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { readFileSync } from 'node:fs'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import ProjectSolarWorkspace, { PROJECT_SOLAR_WORKSPACE_SUBMIT_CODES } from './ProjectSolarWorkspace.jsx'
 import SolarFlowRail from './SolarFlowRail.jsx'
@@ -235,7 +235,7 @@ function fixture(name = STEP[0], { code = null, realGraph = false, rows = null }
   h.mount = (changes = {}) => { h.props = { ...h.props, ...changes }; h.view = render(<ProjectSolarWorkspace {...h.props} />); return h.view }
   h.update = (changes = {}) => { h.props = { ...h.props, ...changes }; h.view.rerender(<ProjectSolarWorkspace {...h.props} />) }
   h.open = (row = h.row) => fireEvent.click(screen.getByRole('button', { name: 'Rail ' + row.name }))
-  h.inspect = (row = h.row) => fireEvent.click(screen.getByRole('button', { name: row.label || row.name }))
+  h.inspect = (row = h.row) => fireEvent.click(screen.getByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS[row.name] || row.label || row.name }))
   h.emit = () => { for (const listener of [...h.listeners]) listener() }
   return h
 }
@@ -281,6 +281,246 @@ function estimateControlsFixture() {
   }
   return h
 }
+
+const quoteBasis = { price_basis: '1000', basis_unit: 'ea' }
+const quoteMinimum = { minimum_amount: '25.00', minimum_semantics: 'per_line_floor_after_rounding' }
+const quoteIncrement = { increment: '1/3', increment_semantics: 'ceil_quantity_before_pricing' }
+const quoteTiers = [{ up_to: 1000, rate: '40' }, { up_to: null, rate: '30' }]
+const anniversaryPolicy = (base_date, as_of) => ({
+  base_date, as_of, annual_basis_points: 1000, compound: 'anniversary', rounding: 'half_even_final_cent',
+})
+
+it.each([
+  ['minimum binds', '2', { ...quoteBasis, ...quoteMinimum }, '25.00', '25.00'],
+  ['one basis', '1000', { ...quoteBasis, ...quoteMinimum }, '40.00', '50.00'],
+  ['fractional basis', '1500', { ...quoteBasis, ...quoteMinimum }, '60.00', '75.00'],
+  ['half-cent rounds down to even', '0.1', quoteBasis, '0.00', '0.00'],
+  ['half-cent rounds up to even', '0.3', quoteBasis, '0.01', '0.02'],
+  ['fractional billing increment', '1000.1', { ...quoteBasis, ...quoteIncrement }, '40.01', '50.02'],
+  ['volume tiers', '1000.1', { ...quoteBasis, ...quoteIncrement, tiers: quoteTiers, tier_mode: 'volume' }, '30.01', '30.01'],
+  ['marginal tiers', '1000.1', { ...quoteBasis, ...quoteIncrement, tiers: quoteTiers, tier_mode: 'marginal' }, '40.01', '40.01'],
+  ['base day', '1000', quoteBasis, '40.00', '50.00', anniversaryPolicy('2024-02-29', '2024-02-29')],
+  ['before leap-day anniversary', '1000', quoteBasis, '40.00', '50.00', anniversaryPolicy('2024-02-29', '2025-02-27')],
+  ['leap-day anniversary', '1000', quoteBasis, '44.00', '55.00', anniversaryPolicy('2024-02-29', '2025-02-28')],
+  ['three anniversaries', '1000', quoteBasis, '53.24', '66.55', anniversaryPolicy('2024-02-29', '2027-02-28')],
+  ['minimum after escalation', '2', { ...quoteBasis, ...quoteMinimum }, '25.00', '25.00',
+    anniversaryPolicy('2024-02-29', '2027-02-28')],
+  ['tier selected before billing and then escalated', '1000.1', { ...quoteBasis, ...quoteIncrement,
+    tiers: [{ up_to: '1000.1', rate: '40' }, quoteTiers[1]], tier_mode: 'volume', tier_quantity_basis: 'measured',
+  }, '44.01', '44.01', anniversaryPolicy('2024-02-29', '2025-02-28')],
+])('preserves reopened quote terms when editing the rate card (%s)', async (
+  name, quantity, terms, savedSubtotal, editedSubtotal, escalation,
+) => {
+  const h = estimateControlsFixture()
+  const estimate = h.saved.estimate
+  estimate.takeoff.lines[0].quantity = quantity
+  estimate.lines[0].quantity = quantity
+  estimate.lines[0].rate = '40'
+  estimate.lines[0].amount = savedSubtotal
+  estimate.priced_subtotal = savedSubtotal
+  Object.assign(estimate.rate_card.rates[0], { ...terms, rate: '40' })
+  if (escalation) estimate.rate_card.cost_escalation = escalation
+  const retry = name === 'tier selected before billing and then escalated'
+  if (retry) h.client.saveEstimate.mockResolvedValueOnce({ ok: false, status: null, reason: 'SIP_R7_TIMEOUT' })
+
+  h.mountEstimate()
+  h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
+  fireEvent.click(screen.getByRole('button', { name: 'Reopen saved estimate' }))
+  await screen.findByText('Saved estimate reopened.')
+  expect(screen.getByText(`Priced subtotal (preview): $${savedSubtotal}`)).toBeTruthy()
+  const rate = screen.getByLabelText('TEST rate USD panels')
+  expect(rate.value).toBe('40')
+  fireEvent.change(rate, { target: { value: '50' } })
+  expect(screen.getByText(`Priced subtotal (preview): $${editedSubtotal}`)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Save estimate' }))
+  await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(1))
+  const first = h.client.saveEstimate.mock.calls[0][0]
+  expect(first.rateCard.cost_escalation).toEqual(escalation)
+  expect(first.rateCard.rates).toEqual([
+    { line_id: 'panels', unit: 'ea', rate: '50', ...terms },
+  ])
+  if (retry) {
+    await screen.findByText('Save outcome unknown. Retry Save estimate with the unchanged card.')
+    fireEvent.click(screen.getByRole('button', { name: 'Save estimate' }))
+    await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
+    const second = h.client.saveEstimate.mock.calls[1][0]
+    expect(second.requestId).toBe(first.requestId)
+    expect(second.rateCard).toBe(first.rateCard)
+    expect(h.key).toHaveBeenCalledTimes(1)
+  }
+})
+
+it.each([
+  [0, 0, 0, 3000, '$0.00', '$30.00'],
+  [750, 0, 225, 2775, '$2.25', '$27.75'],
+  [750, 100, 125, 2875, '$1.25', '$28.75'],
+  [750, 225, 0, 3000, '$0.00', '$30.00'],
+])('shows saved retainage at %i basis points with %i cents released', async (
+  basisPoints, released, withheld, payable, heldLabel, payableLabel,
+) => {
+  const h = estimateControlsFixture()
+  const estimate = h.saved.estimate
+  const policy = { contract_basis: 'priced_subtotal', withhold_basis_points: basisPoints, released_cents: released }
+  estimate.rate_card.retainage = policy
+  estimate.priced_subtotal = '30.00'
+  estimate.payment = { withheld_cents: withheld, payable_cents: payable }
+  h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
+  h.client.saveEstimate.mockResolvedValueOnce({ ok: false, status: null, reason: 'SIP_R7_TIMEOUT' })
+
+  h.mountEstimate()
+  fireEvent.click(screen.getByRole('button', { name: 'Reopen saved estimate' }))
+  await screen.findByText('Saved estimate reopened.')
+  const paymentText = `Saved retainage withheld: ${heldLabel}. Saved payable: ${payableLabel}.`
+  expect(screen.getByText(/Saved subtotal: 30.00 USD/)).toBeTruthy()
+  expect(screen.getByText(paymentText)).toBeTruthy()
+  fireEvent.change(screen.getByLabelText('TEST rate USD panels'), { target: { value: '50' } })
+  expect(screen.getByText(paymentText)).toBeTruthy()
+  const save = screen.getByRole('button', { name: 'Save estimate' })
+  fireEvent.click(save)
+  await screen.findByText('Save outcome unknown. Retry Save estimate with the unchanged card.')
+  const first = h.client.saveEstimate.mock.calls[0][0]
+  expect(first.rateCard.retainage).toEqual(policy)
+  expect(Object.isFrozen(first.rateCard.retainage)).toBe(true)
+  fireEvent.click(save)
+  await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
+  const second = h.client.saveEstimate.mock.calls[1][0]
+  expect(second.requestId).toBe(first.requestId)
+  expect(second.rateCard).toBe(first.rateCard)
+  await waitFor(() => expect(h.published).toHaveBeenCalledTimes(1))
+})
+
+it.each([
+  ['additive', 1250, 800, '3.75', '2.40', '36.15', '$120.50', '$8.00'],
+  ['sequential', 1250, 800, '3.75', '2.70', '36.45', '$121.50', '$9.00'],
+  ['sequential', 0, 0, '0.00', '0.00', '30.00', '$100.00', '$0.00'],
+  ['sequential', 15, 15, '0.04', '0.05', '30.09', '$100.30', '$0.15'],
+])('shows and preserves %s overhead and profit at %i and %i basis points', async (
+  method, overheadBps, profitBps, overhead, profit, savedTotal, editedTotal, editedProfit,
+) => {
+  const h = estimateControlsFixture()
+  const estimate = h.saved.estimate
+  const policy = { method, overhead_bps: overheadBps, profit_bps: profitBps,
+    order: ['overhead', 'profit'], rounding: 'half_even_each_charge' }
+  estimate.rate_card.overhead_profit = policy
+  estimate.rate_card.rates[0].rate = '15'
+  estimate.lines[0].amount = '30.00'
+  estimate.priced_subtotal = savedTotal
+  estimate.lines.push({ line_id: 'estimate.overhead', amount: overhead }, { line_id: 'estimate.profit', amount: profit })
+  h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
+  h.client.saveEstimate.mockResolvedValueOnce({ ok: false, status: null, reason: 'SIP_R7_TIMEOUT' })
+
+  h.mountEstimate()
+  fireEvent.click(screen.getByRole('button', { name: 'Reopen saved estimate' }))
+  await screen.findByText('Saved estimate reopened.')
+  const charge = (name) => within(screen.getByRole('row', { name: new RegExp('^' + name + ' ') })).getAllByRole('cell').at(-1)
+  expect(charge('Overhead')).toHaveTextContent('$' + overhead)
+  expect(charge('Profit')).toHaveTextContent('$' + profit)
+  expect(screen.getByText('Priced subtotal (preview): $' + savedTotal)).toBeTruthy()
+
+  fireEvent.change(screen.getByLabelText('TEST rate USD panels'), { target: { value: '50' } })
+  expect(charge('Profit')).toHaveTextContent(editedProfit)
+  expect(screen.getByText('Priced subtotal (preview): ' + editedTotal)).toBeTruthy()
+  const save = screen.getByRole('button', { name: 'Save estimate' })
+  fireEvent.click(save)
+  await screen.findByText('Save outcome unknown. Retry Save estimate with the unchanged card.')
+  const first = h.client.saveEstimate.mock.calls[0][0]
+  expect(first.rateCard.overhead_profit).toEqual(policy)
+  expect(Object.isFrozen(first.rateCard.overhead_profit.order)).toBe(true)
+  expect(Object.isFrozen(first.rateCard.overhead_profit)).toBe(true)
+  fireEvent.click(save)
+  await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
+  const second = h.client.saveEstimate.mock.calls[1][0]
+  expect(second.requestId).toBe(first.requestId)
+  expect(second.rateCard).toBe(first.rateCard)
+  await waitFor(() => expect(h.published).toHaveBeenCalledTimes(1))
+})
+
+it.each([
+  [450, '$180.00', '$200.00'], [480, '$192.00', '$212.00'], [510, '$210.00', '$230.00'],
+])('prices %i worked minutes in the estimate editor and saves the shift terms', async (minutes, labor, total) => {
+  const h = estimateControlsFixture()
+  h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
+  h.client.saveEstimate.mockResolvedValueOnce({ ok: false, status: null, reason: 'SIP_R7_TIMEOUT' })
+  h.mountEstimate()
+  fireEvent.click(screen.getByRole('button', { name: 'Reopen saved estimate' }))
+  await screen.findByText('Saved estimate reopened.')
+  fireEvent.click(screen.getByRole('button', { name: 'Add shift labor' }))
+  const save = screen.getByRole('button', { name: 'Save estimate' })
+  const duration = screen.getByLabelText('Worked minutes')
+  fireEvent.change(duration, { target: { value: '' } })
+  expect(save).toBeDisabled()
+  fireEvent.change(duration, { target: { value: String(minutes) } })
+  fireEvent.change(screen.getByLabelText('Ordinary hourly rate (cents)'), { target: { value: '2400' } })
+  fireEvent.change(screen.getByLabelText('TEST rate USD panels'), { target: { value: '10' } })
+  expect(within(screen.getByRole('row', { name: /^Shift labor / })).getAllByRole('cell').at(-1)).toHaveTextContent(labor)
+  expect(screen.getByText('Priced subtotal (preview): ' + total)).toBeTruthy()
+  fireEvent.click(save)
+  await screen.findByText('Save outcome unknown. Retry Save estimate with the unchanged card.')
+  const first = h.client.saveEstimate.mock.calls[0][0]
+  expect(first.rateCard.overtime).toEqual({ worked_minutes: minutes, ordinary_hour_cents: 2400,
+    threshold_minutes: 480, extra_premium_percent: 50 })
+  expect(Object.isFrozen(first.rateCard.overtime)).toBe(true)
+  expect(duration).toBeDisabled()
+  fireEvent.click(save)
+  await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
+  expect(h.client.saveEstimate.mock.calls[1][0].rateCard).toBe(first.rateCard)
+})
+
+it.each([
+  ['first window', '2026-01-15T12:00', '10', '$20.00', null],
+  ['shared boundary', '2026-02-01T00:00', '20', '$40.00', null],
+  ['gap at exclusive end', '2026-03-01T00:00', '', '$0.00', 'Dates without a rate: 1'],
+  ['overlap', '2026-04-15T00:00', '', '$0.00', 'Overlapping rate windows: 1'],
+])('reopens and reprices dated rate cards at the %s', async (name, date, expectedRate, subtotal, breakdown) => {
+  const h = estimateControlsFixture()
+  const estimate = h.saved.estimate
+  const asOf = '2026-01-15T12:00:00Z'
+  const makeWindow = (rate, start, end, unit = 'ea') =>
+    ({ line_id: 'panels', unit, rate, start: start + 'T00:00:00Z', end: end + 'T00:00:00Z' })
+  const rates = [
+    makeWindow('10', '2026-01-01', '2026-02-01'),
+    makeWindow('20', '2026-02-01', '2026-03-01'),
+    makeWindow('88', '2026-01-01', '2026-06-01', 'ft'),
+    makeWindow('30', '2026-04-01', '2026-05-01'),
+    makeWindow('40', '2026-04-10', '2026-05-10'),
+  ]
+  Object.assign(estimate.rate_card, { as_of: asOf, rates })
+  estimate.lines[0].amount = '20.00'
+  estimate.priced_subtotal = '20.00'
+  h.client.readEstimate.mockResolvedValue({ ok: true, data: { result: h.saved } })
+  h.client.saveEstimate.mockResolvedValueOnce({ ok: false, status: null, reason: 'SIP_R7_TIMEOUT' })
+
+  h.mountEstimate()
+  fireEvent.click(screen.getByRole('button', { name: 'Reopen saved estimate' }))
+  await screen.findByText('Saved estimate reopened.')
+  const effectiveDate = screen.getByLabelText('Effective date and time (UTC)')
+  const rate = screen.getByLabelText('TEST rate USD panels')
+  expect(rate.value).toBe('10')
+  fireEvent.change(effectiveDate, { target: { value: date } })
+  expect(rate.value).toBe(expectedRate)
+  expect(screen.getByText('Priced subtotal (preview): ' + subtotal)).toBeTruthy()
+  if (breakdown) expect(screen.getByText(breakdown)).toBeTruthy()
+  if (!expectedRate) expect(rate).toBeDisabled()
+  const save = screen.getByRole('button', { name: 'Save estimate' })
+  if (name === 'overlap') {
+    expect(save).toBeDisabled()
+    fireEvent.click(save)
+    expect(h.client.saveEstimate).not.toHaveBeenCalled()
+    return
+  }
+  if (expectedRate) fireEvent.change(rate, { target: { value: '11' } })
+  fireEvent.click(save)
+  await screen.findByText('Save outcome unknown. Retry Save estimate with the unchanged card.')
+  const first = h.client.saveEstimate.mock.calls[0][0]
+  expect(first.rateCard.as_of).toBe(date + ':00Z')
+  expect(first.rateCard.rates).toEqual(rates.map((row) => row.rate === expectedRate ? { ...row, rate: '11' } : row))
+  expect(effectiveDate).toBeDisabled()
+  fireEvent.click(save)
+  await waitFor(() => expect(h.client.saveEstimate).toHaveBeenCalledTimes(2))
+  const second = h.client.saveEstimate.mock.calls[1][0]
+  expect(second.requestId).toBe(first.requestId)
+  expect(second.rateCard).toBe(first.rateCard)
+})
 
 it('saves through the validated callback boundary, reopens all saved quantities and exports exact Blob bytes', async () => {
   const h = estimateControlsFixture(), blobs = []
@@ -1137,7 +1377,7 @@ describe('Project Solar workspace composition', () => {
     const code = 'EQUIPMENT_ASSIGNMENT_REQUIRED'
     const h = fixture('solar-homeruns', { code, realGraph: true })
     h.mount()
-    expect(screen.getByRole('button', { name: h.row.name }).disabled).toBe(false)
+    expect(screen.getByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS[h.row.name] }).disabled).toBe(false)
     h.inspect()
     expect(h.props.onOpenTool).toHaveBeenCalledWith(h.row)
     await expectGraphRefusal(h, code,
@@ -1284,7 +1524,7 @@ describe('Project Solar workspace composition', () => {
       noHost()
       expect(h.view.container.textContent).toContain(projectSolarWorkspaceReason(reason))
       if (last(h.rails)?.onOpenStep) act(() => last(h.rails).onOpenStep(h.props.openTool))
-      const inspection = screen.queryByRole('button', { name: h.row.name })
+      const inspection = screen.queryByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS[h.row.name] })
       if (inspection && h.props.openTool === h.row) fireEvent.click(inspection)
       noHost()
       expect(h.submit).not.toHaveBeenCalled()
@@ -1386,8 +1626,8 @@ describe('Project Solar workspace composition', () => {
     const noOpening = fixture('solar-homeruns')
     noOpening.mount({ onOpenTool: undefined })
     expect(last(noOpening.rails).onOpenStep).toBeUndefined()
-    expect(screen.getByRole('button', { name: noOpening.row.name }).disabled).toBe(true)
-    fireEvent.click(screen.getByRole('button', { name: noOpening.row.name }))
+    expect(screen.getByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS[noOpening.row.name] }).disabled).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS[noOpening.row.name] }))
     noHost()
     noOpening.view.unmount()
     for (const name of READ) {
@@ -1775,7 +2015,7 @@ describe('Project Solar workspace composition', () => {
       noHost()
       h.view.unmount()
     }
-    expect(Object.keys(PROJECT_SOLAR_WORKSPACE_REASONS)).toHaveLength(25)
+    expect(Object.keys(PROJECT_SOLAR_WORKSPACE_REASONS)).toHaveLength(26)
     expect(projectSolarWorkspaceReason('not_a_reason')).toBeNull()
   })
 
@@ -1784,7 +2024,7 @@ describe('Project Solar workspace composition', () => {
     const maps = { PROJECT_SOLAR_WORKSPACE_REASONS, PROJECT_SOLAR_WORKSPACE_LABELS }
     const references = [...source.matchAll(new RegExp('PROJECT_SOLAR_WORKSPACE_(REASONS|LABELS)\\.(\\w+)', 'g'))]
     for (const map of Object.values(maps)) expect(Object.isFrozen(map)).toBe(true)
-    expect(new Set(references.map((match) => match[0])).size).toBe(26)
+    expect(new Set(references.map((match) => match[0])).size).toBe(27)
     for (const [, kind, key] of references) {
       const map = maps[`PROJECT_SOLAR_WORKSPACE_${kind}`]
       expect(Object.hasOwn(map, key)).toBe(true)
@@ -1843,4 +2083,20 @@ it('does not describe denied read permission as lost write access', () => {
   h.mount({ openTool: h.row, projectCatalog: { ...h.catalog, families: [{ capabilities: [denied] }] } })
   expect(screen.queryByText(/You do not have write access for this Solar step/)).toBeNull()
   expect(h.submit).not.toHaveBeenCalled()
+})
+
+it('authorizes in-place solar-size-strings confirmation from solar-panel-groups and exposes Open string sizing', async () => {
+  const groups = Row('solar-panel-groups'), sizing = Row('solar-size-strings')
+  const h = fixture(groups.name, { rows: [groups, sizing] })
+  h.mount({ openTool: groups })
+  const editor = last(h.graphs)
+  expect(editor.sizingCatalogDigest).toBe(D)
+  expect(typeof editor.onConfirmSizing).toBe('function')
+  expect(typeof editor.onOpenSizing).toBe('function')
+  const sizingIntent = { ...h.intent(), tool: sizing.name, catalogDigest: D }
+  expect(await editor.onConfirmSizing(sizingIntent, optionsFor(h))).toBe(h.outcome)
+  expect(h.submit).toHaveBeenCalledTimes(1)
+  expect(h.submit.mock.calls[0][0].tool).toBe('solar-size-strings')
+  editor.onOpenSizing()
+  expect(h.props.onOpenTool).toHaveBeenCalledWith(sizing)
 })

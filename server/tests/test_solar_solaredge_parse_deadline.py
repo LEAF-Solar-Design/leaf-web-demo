@@ -418,6 +418,7 @@ def test_parse_deadline_real_parse_is_cut(monkeypatch, children):
 def test_schedule_audit_timeout_reaps_child_before_releasing_slot(tmp_path, monkeypatch, children,
                                                                   mode, include_placements):
     backend, source = seed_small(tmp_path, monkeypatch)
+    children.clear()
     use(monkeypatch, [sys.executable, "-c", HANG], deadline=0.1, slots=1)
     before = written(backend)
     request = {"source_artifact_id": source["artifact_id"], "approved_pages": [[]],
@@ -434,6 +435,7 @@ def test_schedule_audit_timeout_reaps_child_before_releasing_slot(tmp_path, monk
 
 def test_parse_deadline_unread_stdin(tmp_path, monkeypatch, children):
     backend, source = seed_small(tmp_path, monkeypatch)
+    children.clear()
     monkeypatch.setattr(report.solar_import_sources, "load_import_source",
                         lambda *a, **k: ({"content_sha256": "a" * 64}, b"x" * 1_048_576))
     use(monkeypatch, [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -466,6 +468,7 @@ def memory_builder(tmp_path, monkeypatch):
 
 def test_parse_deadline_builder_spawn_failure(tmp_path, monkeypatch, children):
     backend, source = memory_builder(tmp_path, monkeypatch)
+    children.clear()
     before = written(backend)
     use(monkeypatch, [str(tmp_path / "no-such-interpreter.exe")], slots=2)
     refusal("REPORT_PARSE_UNAVAILABLE", save, backend, source)
@@ -480,6 +483,7 @@ def test_parse_deadline_builder_spawn_failure(tmp_path, monkeypatch, children):
 
 def test_parse_deadline_two_live_parses_are_busy(tmp_path, monkeypatch, children):
     backend, source = memory_builder(tmp_path, monkeypatch)
+    children.clear()
     use(monkeypatch, [sys.executable, "-c", HANG], deadline=60.0, slots=2)
     real_wait = subprocess.Popen.communicate
     ready = threading.Barrier(3)
@@ -561,6 +565,7 @@ def test_parse_deadline_worker_script_input_cap(monkeypatch):
 
 def test_parse_deadline_slot_outlives_the_child(tmp_path, monkeypatch, children):
     backend, source = seed_small(tmp_path, monkeypatch)
+    children.clear()
     before = written(backend)
     use(monkeypatch, [sys.executable, "-c", HANG], deadline=1.0, slots=1)
     for attempt in range(3):
@@ -624,6 +629,7 @@ def test_parse_deadline_input_bound_spawns_nothing(monkeypatch, children):
 
 def test_parse_deadline_reuse_spawns_nothing(tmp_path, monkeypatch, children):
     backend, source = seed_small(tmp_path, monkeypatch)
+    children.clear()
     echo(monkeypatch, tmp_path, grids_verdict())
     assert save(backend, source) == SMALL_RESULT
     assert len(children) == 1

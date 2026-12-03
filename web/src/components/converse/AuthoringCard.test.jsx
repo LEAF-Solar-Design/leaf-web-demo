@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { getAuthorStage, getAuthorStageSource, postReview, reviewContext, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
-import AuthoringCard from './AuthoringCard.jsx'
+import AuthoringCard, { publishLabel } from './AuthoringCard.jsx'
 
 vi.mock('../../api.js', () => ({
   getAuthorStage: vi.fn(), getAuthorStageSource: vi.fn(), postReview: vi.fn(), reviewContext: vi.fn(),
@@ -35,7 +35,7 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.resetAllMocks(); vi.unstubAl
 const openDeployDetails = () => fireEvent.click(screen.getByText('What will be deployed'))
 
 it('explains a running build and marks the remaining steps as not yet', async () => {
-  getAuthorStage.mockResolvedValue({ change_set_id: 'change', status: 'running' })
+  getAuthorStage.mockResolvedValue({ change_set_id: 'change', status: 'running', target: 'branch' })
   await mount()
   const build = screen.getByText('Build').nextElementSibling
   expect(build).toHaveTextContent('Building')
@@ -44,6 +44,31 @@ it('explains a running build and marks the remaining steps as not yet', async ()
   for (const row of ['Compile', 'Review', 'Publish']) {
     expect(screen.getByText(row).nextElementSibling).toHaveTextContent(/^Not yet$/)
   }
+})
+
+it.each([
+  { ...staged, compile_attempts: [] },
+  { change_set_id: 'change', status: 'running' },
+])('marks Studio compile as not applicable for $status', async stage => {
+  getAuthorStage.mockResolvedValue(stage)
+  await mount()
+  expect(screen.getByText('Compile').nextElementSibling.textContent).toBe('Not applicable')
+})
+
+it.each([
+  ['approver_role_denied', 'Your account role cannot approve builds.'],
+  ['self_approval_not_allowed', 'This account does not allow approving your own builds.'],
+  [undefined, ''],
+  ['constructor', ''],
+])('explains who can approve when refusal is %s', async (code, note) => {
+  reviewContext.mockResolvedValue({ viewer_may_approve: false, approval_kind_if_approved: null,
+    review: null, ...(code === undefined ? {} : { refusal_reason_code: code }) })
+  await mount()
+  const headline = 'Waiting for an account owner or reviewer'
+  expect(screen.getByText('Review').nextElementSibling.textContent).toBe(headline + note)
+  if (note) expect(screen.getByText(note)).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
+  expect(getAuthorStageSource).not.toHaveBeenCalled()
 })
 
 it.each([
@@ -133,6 +158,25 @@ it.each(['compile_failed', 'failed'])('shortens %s diagnostics in the list and k
   await act(async () => fireEvent.click(button('Try the build again')))
   expect(postMessage.mock.calls[0][1].text).toBe(retryMessage)
   expect(postMessage.mock.calls[0][1].text).not.toContain('Compiler report')
+})
+
+it.each([true, false])('sends a retry through the provided sender when available=%s', async provided => {
+  getAuthorStage.mockResolvedValue({ change_set_id: 'change', status: 'failed',
+    error: { reason_code: 'stage_grant_expired', retryable: true } })
+  const sendTurn = vi.fn().mockResolvedValue({ turn_id: 'retry' })
+  const onRetry = vi.fn()
+  postMessage.mockResolvedValue({ turn_id: 'retry' })
+  await mount({ ...(provided ? { sendTurn } : {}), onRetry })
+  await act(async () => fireEvent.click(button('Try the build again')))
+  if (provided) {
+    expect(sendTurn).toHaveBeenCalledExactlyOnceWith(retryMessage)
+    expect(postMessage).not.toHaveBeenCalled()
+  } else {
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith('session', { text: retryMessage })
+    expect(sendTurn).not.toHaveBeenCalled()
+  }
+  expect(onRetry).toHaveBeenCalledExactlyOnceWith('retry')
+  expect(button('Retry requested')).toBeDisabled()
 })
 
 it('shows the staged files, source, compile and plan risks behind a self deploy', async () => {
@@ -226,6 +270,28 @@ it.each([
   expect(screen.getByText(publish)).toBeVisible()
   expect(screen.queryByRole('button', { name: 'Deploy to AutoCAD' })).toBeNull()
   expect(getAuthorStageSource).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['branch_branch_version_conflict', 'Not published: this tool name and version is already published'],
+  ['harness_stale_base', 'Not published: another change was published first'],
+  [undefined, 'Not published: another change was published first'],
+])('names the superseded reason %s truthfully', async (reason, label) => {
+  getAuthorStage.mockResolvedValue({ ...staged, review: selfReview,
+    publication: { state: 'superseded', ...(reason ? { reason_code: reason } : {}) } })
+  await mount()
+  expect(screen.getByText('Not deployed')).toBeVisible()
+  expect(screen.getByText(label)).toBeVisible()
+})
+
+it('maps a version-conflict reason only on a superseded publication', () => {
+  expect(publishLabel('superseded', 'branch_branch_version_conflict'))
+    .toBe('Not published: this tool name and version is already published')
+  expect(publishLabel('denied', 'branch_branch_version_conflict')).toBe('Not published: changes were requested')
+  expect(publishLabel('rolled_back', 'branch_branch_version_conflict')).toBe('Rolled back from your plugin catalog')
+  expect(publishLabel('superseded', { code: 'branch_branch_version_conflict' }))
+    .toBe('Not published: another change was published first')
+  expect(publishLabel('superseded', 'constructor')).toBe('Not published: another change was published first')
 })
 
 it.each(['published', 'denied', 'superseded', 'rolled_back', 'publishing'])(
@@ -382,7 +448,7 @@ it('keeps the staged polling deadline across a hidden interval', async () => {
 })
 
 it('renders a historical review and Branch evidence without a Studio test run', async () => {
-  getAuthorStage.mockResolvedValue({ ...staged, compile_attempts: [], result: { test_run: { status: 'failed', summary: 'No result' } },
+  getAuthorStage.mockResolvedValue({ ...staged, target: 'branch', compile_attempts: [], result: { test_run: { status: 'failed', summary: 'No result' } },
     branch: { synced: true, compile: { status: 'passed' }, ran: true, summary: 'Drew 3 labels' } })
   reviewContext.mockResolvedValue({ viewer_may_approve: false,
     review: { decision: 'approve', approver_role: 'owner', decided_at: '2026-11-21T03:14:00Z' } })

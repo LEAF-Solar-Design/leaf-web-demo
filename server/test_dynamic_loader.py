@@ -178,6 +178,52 @@ def core_validates(env: dict) -> None:
     jsonschema.validate(core, ENGINE_SCHEMA)  # raises on failure
 
 
+def test_tenant_starter_python_entries_resolve(monkeypatch):
+    import tool_loader
+
+    repo = PROJECT_ROOT / "harness" / "tenant-starter"
+    registry = json.loads((repo / "registry.json").read_text(encoding="utf-8"))
+    monkeypatch.setattr(tool_loader, "_tenant_repo_root", lambda tid=None: repo)
+    for tool in registry["tools"]:
+        entry = tool.get("entry")
+        if isinstance(entry, str) and entry.lower().endswith(".py"):
+            resolved = tool_loader.resolve_local_file(tool, tenant_id="fixture-tenant")
+            assert resolved is not None, tool
+            assert resolved.is_file(), tool
+            assert resolved == (repo / entry).resolve(), tool
+
+
+@pytest.mark.parametrize("intake", [
+    {
+        "layers": ["Panels", {"name": "Empty"}],
+        "polylines": [{"layer": "Panels"}, {"layer": "Panels", "space": "paper"}, {}],
+        "inserts": [{"layer": "Panels", "space": "model"}, {"layer": "Equipment"}],
+        "faces3d": [{"layer": "Roof"}, {"layer": "Roof", "space": "paper"}],
+    },
+    {},
+    {"model_entity_counts": {"Panels": 12, "Roof": 3},
+     "polylines": [{"layer": "Ignored"}], "layers": [{"name": "Empty"}]},
+    {"model_entity_counts": {}, "polylines": [{"layer": "Ignored"}],
+     "inserts": None, "faces3d": None},
+])
+@pytest.mark.parametrize("params", [
+    None, {}, {"layer": "Panels"}, {"layer": "Empty"}, {"layer": ""},
+    {"layer": "Missing\n\x00" + "x" * 220},
+])
+def test_tenant_starter_count_by_layer_matches_fallback(intake, params):
+    import runpy
+    import tools_fallback
+
+    path = PROJECT_ROOT / "harness" / "tenant-starter" / "tools" / "count-by-layer" / "tool.py"
+    run = runpy.run_path(str(path))["run"]
+    assert run(intake, params) == tools_fallback.op_count_by_layer(intake, params or {})
+
+
+def test_tenant_repo_fixture_has_no_tools_directory():
+    repo = PROJECT_ROOT / "harness" / "test" / "fixtures" / "tenant-repo"
+    assert not (repo / "tools").exists()
+
+
 # --------------------------------------------------------------------------- #
 # ACCEPTANCE 7 (do it first): the 3 built-ins are byte-identical to baseline
 # --------------------------------------------------------------------------- #
@@ -403,3 +449,75 @@ def test_no_hardcoded_handler_for_authored_op(stack):
     sc_src = (PROJECT_ROOT / "engine" / "selfcheck.py").read_text(encoding="utf-8")
     mirrors_region = sc_src[sc_src.index("MIRRORS = {"):sc_src.index("def run_mock")]
     assert f'"{engine_op}"' not in mirrors_region, f"{engine_op} leaked into MIRRORS"
+
+
+def test_bad_params_reason_codes_cover_every_loader_site(monkeypatch):
+    import types
+    import tool_loader
+
+    monkeypatch.delenv("LEAF_SANDBOX", raising=False)
+    monkeypatch.delenv("LEAF_TOOL_SANDBOX_PROVIDER", raising=False)
+
+    # 1. Parameter schema validation
+    schema_tool = {
+        "name": "count-by-layer", "version": "1.0.0", "engine_op": "count_by_layer",
+        "params": {"type": "object", "properties": {"layer": {"type": "string"}}, "required": ["layer"]},
+    }
+    env = tool_loader.run_tool_dynamic(schema_tool, {}, {}, aps_live=False)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_PARAMS_SCHEMA_INVALID"
+
+    # 2. Instant tool with batch_fallback=False
+    instant_only = {"name": "instant-list-layers", "version": "1.0.0",
+                    "execution_class": "instant", "batch_fallback": False}
+    env = tool_loader.run_tool_dynamic(instant_only, {}, {}, aps_live=False)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_INSTANT_EXECUTOR_REQUIRED"
+
+    # 3. Instant tool with batch_fallback=True but unverified artifact/digest
+    instant_unverified = {"name": "instant-list-layers", "version": "9.9.9",
+                          "execution_class": "instant", "batch_fallback": True}
+    env = tool_loader.run_tool_dynamic(instant_unverified, {}, {}, aps_live=False)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_INSTANT_FALLBACK_UNVERIFIED"
+
+    # 4. Staged test source forbidden under APS_LIVE=1
+    staged_tool = {"name": "staged-sample", "version": "1.0.0", "entry": "tools/staged-sample/tool.py"}
+    env = tool_loader.run_tool_dynamic(staged_tool, {}, {}, aps_live=True, test_source="def run(i, p): return ({}, None)")
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_STAGED_TEST_APS_FORBIDDEN"
+
+    # 5. Staged test source with unsafe/missing Python entry
+    bad_entry_tool = {"name": "staged-sample", "version": "1.0.0", "entry": "../escape.py"}
+    env = tool_loader.run_tool_dynamic(bad_entry_tool, {}, {}, aps_live=False, test_source="def run(i, p): return ({}, None)")
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_STAGED_TEST_ENTRY_INVALID"
+
+    # 6. Staged test source exceeds sandbox size cap
+    oversized = "x" * (tool_loader._SANDBOX_LIMITS["source_bytes"] + 1)
+    env = tool_loader.run_tool_dynamic(staged_tool, {}, {}, aps_live=False, test_source=oversized)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_STAGED_TEST_SOURCE_TOO_LARGE"
+
+    # 7. Missing local implementation
+    missing_impl = {"name": "missing-local", "version": "1.0.0", "entry": "builtins/does_not_exist_999.py"}
+    env = tool_loader.run_tool_dynamic(missing_impl, {}, {}, aps_live=False)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_LOCAL_IMPL_MISSING"
+
+    # 8. Trusted read builtin raising InputValidationError
+    builtin_tool = {"name": "measure-panel-area", "version": "1.0.0",
+                    "engine_op": "measure_panel_area", "capabilities": ["drawing.read"]}
+
+    class FakeInputError(ValueError):
+        next_action = "Pick a valid unit."
+
+    fake_mod = types.SimpleNamespace(
+        InputValidationError=FakeInputError,
+        run=lambda _i, _p: (_ for _ in ()).throw(FakeInputError("invalid area input")),
+    )
+    monkeypatch.setattr(tool_loader, "_load_module", lambda _p: fake_mod)
+    env = tool_loader.run_tool_dynamic(builtin_tool, {}, {}, aps_live=False)
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "TOOL_EXECUTION_BAD_PARAMS"
+    assert env["error"]["next_action"] == "Pick a valid unit."

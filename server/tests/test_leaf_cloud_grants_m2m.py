@@ -36,6 +36,20 @@ def staging(monkeypatch):
     grants.reset_m2m_grant_cache()
 
 
+def test_solver_connection_refs_only_lists_matching_org_without_tokens(monkeypatch):
+    mint = Mock(side_effect=AssertionError("readback must not mint tokens"))
+    monkeypatch.setattr(grants, "_m2m_token", mint)
+    monkeypatch.setenv("LEAF_CLOUD_M2M_GRANTS", "west=tenant-a,foreign=tenant-b,east=tenant-a")
+    assert grants.solver_connection_refs("tenant-a") == ["east", "west"]
+    assert grants.solver_connection_refs("tenant-b") == ["foreign"]
+    assert grants.solver_connection_refs("tenant-c") == []
+    monkeypatch.setenv("LEAF_CLOUD_M2M_GRANTS", "west=tenant-a,west=tenant-b")
+    assert grants.solver_connection_refs("tenant-a") == []
+    monkeypatch.delenv("LEAF_CLOUD_GRANT_SOURCE")
+    assert grants.solver_connection_refs("tenant-a") is None
+    mint.assert_not_called()
+
+
 @pytest.fixture
 def transport(monkeypatch):
     response = Mock(status=200)

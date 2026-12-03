@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { compactRefusal, errorActorLabel, errorPresentation, requiresReconciliation } from './errorPresentation.js'
+import { compactRefusal, errorActorLabel, errorPresentation, PLAN_REQUIRED_MESSAGE, requiresReconciliation } from './errorPresentation.js'
 import { humanizeError } from './errorHumanize.js'
 
 describe('reconciliation retry guard', () => {
@@ -30,6 +30,21 @@ describe('reconciliation retry guard', () => {
 })
 
 describe('shared error presentation', () => {
+  it('maps plan_required from each authoring envelope and the explicit reason', () => {
+    const error = { message: 'Protected tool authoring could not complete.' }
+    for (const [input, reason] of [
+      [{ body: { reason_code: 'plan_required', error } }, undefined],
+      [{ body: { error: { ...error, reason_code: 'plan_required' } } }, undefined],
+      [{ body: { error } }, 'plan_required'],
+    ]) {
+      expect(errorPresentation(input, '', reason)).toMatchObject({
+        code: 'plan_required', message: PLAN_REQUIRED_MESSAGE,
+      })
+    }
+    expect(errorPresentation({ body: { reason_code: 'plan_binding_mismatch', error } }))
+      .toEqual(errorPresentation({ body: { error } }))
+  })
+
   it.each(['SOLAREDGE_GRID_UNMATCHED', 'SOLAREDGE_GRID_AMBIGUOUS', 'CLOUD_REQUEST_REJECTED', 'solve_outcome_unknown'])(
     'shows the specific product cause %s and keeps its object and action', (reason_code) => {
       const error = { reason_code, error_code: 'GRAPH_JOB_FAILED',

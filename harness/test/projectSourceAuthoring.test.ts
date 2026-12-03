@@ -21,6 +21,26 @@ import { PROJECT_REPOSITORY_EDIT_COORDINATION_CONTRACT as contract,
   type HarnessPorts, type OAuthGrantProvider, type ProjectRepositoryAuthority, type ProjectRepositoryEditCoordination,
   type ProjectRepositoryStagedReceipt, type TenantMutationFence, type WriterLeaseWitness } from "../src/ports/index.js";
 
+// Staging runs the harness as a different uid than the EFS owner of the tenant
+// repository. Git's own ownership test hook reproduces that. The source helper
+// deletes every GIT_* variable, so inject it at the spawn layer; while the flag
+// is off this is a pure pass-through.
+const foreignOwner = vi.hoisted(() => ({ active: false }));
+vi.mock("node:child_process", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  const execFileSync = (...params: unknown[]) => {
+    if (!foreignOwner.active || params[0] !== "git") return (actual.execFileSync as unknown as (...args: unknown[]) => unknown)(...params);
+    const [file, args, options] = params as [string, string[], { env?: NodeJS.ProcessEnv } | undefined];
+    return actual.execFileSync(file, args, { ...options, env: { ...(options?.env ?? process.env), GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" } });
+  };
+  return { ...actual, execFileSync };
+});
+afterEach(() => { foreignOwner.active = false; });
+async function asForeignOwner<T>(action: () => Promise<T>): Promise<T> {
+  foreignOwner.active = true;
+  try { return await action(); } finally { foreignOwner.active = false; }
+}
+
 const authority: ProjectRepositoryAuthority = {
   tenantId: "11111111-1111-4111-8111-111111111111", organizationId: "22222222-2222-4222-8222-222222222222",
   projectId: "33333333-3333-4333-8333-333333333333", repoKey: "44444444-4444-4444-8444-444444444444",
@@ -281,6 +301,14 @@ describe("mounted first source author transaction with real private Git", () => 
     });
     expect((await post({ ...body(), source_profile: nativeProfile.id })).status).toBe(200);
     expect(edit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["Native", "Web"])("stages a %s create when the project repository is owned by another uid (staging EFS access point)", async profile => {
+    // Before the exact safe.directory, the author's first rev-parse HEAD was refused and the create returned 409.
+    if (profile === "Native") nativeEditor();
+    const response = await asForeignOwner(() => post(profile === "Native" ? { ...body(), source_profile: nativeProfile.id } : body()));
+    expect(response.status).toBe(200);
+    expect(coordination.recordStaged).toHaveBeenCalledTimes(1);
   });
 
   it.each([null, 1, false, {}, [], "", "update", "EDIT"])("rejects invalid operation %j before grants", async source_operation => {

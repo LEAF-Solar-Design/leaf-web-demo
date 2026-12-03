@@ -28,19 +28,60 @@ const AUTO_PROVISION_REFUSED = 'Self-serve workspaces are not available for this
 const AUTO_PROVISION_FAILED = 'We could not set up your workspace. Please retry.'
 const AUTO_PROVISION_MAX_SUPERSEDED = 2
 
+// The tab-local entry wins; localStorage is only the new-tab default.
 const projectStorageKey = (orgId) => `leaf.project_id:${orgId}`
 
-function readStoredProjectId(orgId, storage) {
+function readStoredProjectId(orgId, storage, tabStorage) {
   if (!orgId) return null
+  try {
+    const projectId = tabStorage?.getItem(projectStorageKey(orgId))
+    if (projectId != null) return projectId
+  } catch { /* workspace persistence is best effort */ }
   try { return storage?.getItem(projectStorageKey(orgId)) || null } catch { return null }
 }
 
-function writeStoredProjectId(orgId, projectId, storage) {
+function writeStoredProjectId(orgId, projectId, storage, tabStorage) {
   if (!orgId) return
+  try { tabStorage?.setItem(projectStorageKey(orgId), projectId || '') } catch { /* workspace persistence is best effort */ }
   try {
     if (projectId) storage?.setItem(projectStorageKey(orgId), projectId)
     else storage?.removeItem(projectStorageKey(orgId))
   } catch { /* workspace persistence is best effort */ }
+}
+
+const versionStorageKey = (orgId, projectId) => `leaf.canonical_version:${orgId}:${projectId}`
+
+function readStoredVersionId(orgId, projectId, storage) {
+  if (!orgId || !projectId) return null
+  try { return storage?.getItem(versionStorageKey(orgId, projectId)) || null } catch { return null }
+}
+
+function writeStoredVersionId(orgId, projectId, versionId, storage) {
+  if (!orgId || !projectId) return
+  try {
+    if (versionId) storage?.setItem(versionStorageKey(orgId, projectId), versionId)
+    else storage?.removeItem(versionStorageKey(orgId, projectId))
+  } catch { /* version persistence is best effort */ }
+}
+
+// The version a plain open selects: the remembered one if still present, else the latest seq
+// (ties go to the later row). Only rows scoped to this org and project are eligible.
+function defaultVersionIdFor(workspace, orgId, projectId, storage) {
+  const rows = Array.isArray(workspace?.drawing_versions) ? workspace.drawing_versions : []
+  const projectMatches = workspace?.project?.project_id === projectId
+  const eligible = rows.filter((row) => row && typeof row.version_id === 'string' && row.version_id
+    && (row.org_id == null ? projectMatches : row.org_id === orgId)
+    && (row.project_id == null ? projectMatches : row.project_id === projectId))
+  if (!eligible.length) return null
+  const remembered = readStoredVersionId(orgId, projectId, storage)
+  if (remembered && eligible.some((row) => row.version_id === remembered)) return remembered
+  let latest = null
+  let latestSeq = -Infinity
+  for (const row of eligible) {
+    const seq = Number.isInteger(row.seq) ? row.seq : -Infinity
+    if (latest === null || seq >= latestSeq) { latest = row; latestSeq = seq }
+  }
+  return latest.version_id
 }
 
 function browserStorage() {
@@ -53,9 +94,25 @@ function browserStorage() {
   }
 }
 
+function browserTabStorage() {
+  return {
+    getItem: key => {
+      try { return serviceState().mode ? null : globalThis.sessionStorage?.getItem(key) ?? null } catch { return null }
+    },
+    setItem: (key, value) => {
+      try { if (!serviceState().mode) globalThis.sessionStorage?.setItem(key, value) } catch { /* workspace persistence is best effort */ }
+    },
+    removeItem: key => {
+      try { if (!serviceState().mode) globalThis.sessionStorage?.removeItem(key) } catch { /* workspace persistence is best effort */ }
+    },
+  }
+}
+
 /** Make the next /app boot resume this project for this org (M3 S4 opens a sent copy there). */
-export function rememberOpenProject(orgId, projectId, storage = browserStorage()) {
-  writeStoredProjectId(orgId, projectId, storage)
+export function rememberOpenProject(orgId, projectId, storage, tabStorage) {
+  const defaulted = storage === undefined
+  writeStoredProjectId(orgId, projectId, defaulted ? browserStorage() : storage,
+    tabStorage !== undefined ? tabStorage : (defaulted ? browserTabStorage() : null))
 }
 
 export function readStoredOrgId(storage = browserStorage()) {
@@ -106,12 +163,14 @@ export function createWorkspaceController({
   authLive = false,
   services,
   storage,
+  tabStorage,
   formatError = defaultFormatError,
   isBootstrapRequired = defaultIsBootstrapRequired,
   callbacks = {},
 } = {}) {
   if (!services) throw new TypeError('createWorkspaceController requires services')
   const followsAuthority = storage === undefined
+  tabStorage = tabStorage !== undefined ? tabStorage : (followsAuthority ? browserTabStorage() : null)
   storage = storage === undefined ? browserStorage() : storage
 
   const listeners = new Set()
@@ -203,7 +262,7 @@ export function createWorkspaceController({
       if (isCurrent('projects', request) && state.orgId === orgId
         && generations.workspace === workspaceRequest && !state.mock
         && !state.openProjectId && !state.projectBusy && !resumeAttempted) {
-        const projectId = readStoredProjectId(orgId, storage)
+        const projectId = readStoredProjectId(orgId, storage, tabStorage)
         if (projectId && projects.some((project) => projectIdOf(project) === projectId)) {
           resumeAttempted = true
           await openProject(projectId)
@@ -265,15 +324,22 @@ export function createWorkspaceController({
         const workspace = await services.openProject(projectId, orgId)
         if (!isCurrentWorkspace(request, projectId, orgId) || !acceptWorkspaceOrg(workspace, orgId)) return null
         const settledOrgId = state.orgId
-        if (!state.mock) writeStoredProjectId(settledOrgId, projectId, storage)
+        if (!state.mock) writeStoredProjectId(settledOrgId, projectId, storage, tabStorage)
         const selected = revision && workspace?.project?.project_id === projectId &&
           workspace.project.org_id === settledOrgId && workspace.drawing_versions?.some(row =>
             row.org_id === settledOrgId && row.project_id === projectId &&
             row.drawing_id === revision.drawing_id && row.version_id === revision.input_version_id)
         const versionId = selected ? revision.input_version_id : null
-        publish({ workspace, workspaceLoading: false, ...(revision && { canonicalVersionId: versionId }) })
+        if (versionId && !state.mock) writeStoredVersionId(settledOrgId, projectId, versionId, storage)
+        // A plain open (resume, continue, select) defaults to the remembered or latest version,
+        // unless the user already picked one while this open was in flight.
+        const defaultVersionId = !revision && !state.mock && state.canonicalVersionId === null
+          ? defaultVersionIdFor(workspace, settledOrgId, projectId, storage) : null
+        publish({ workspace, workspaceLoading: false, ...(revision && { canonicalVersionId: versionId }),
+          ...(defaultVersionId && { canonicalVersionId: defaultVersionId }) })
         invoke(callbacks.onWorkspaceOpened, { projectId, orgId: settledOrgId, workspace })
         if (versionId) invoke(callbacks.onCanonicalVersionSelected, versionId)
+        if (defaultVersionId) invoke(callbacks.onCanonicalVersionSelected, defaultVersionId)
         return revision && !selected ? null : workspace
       } catch {
         if (!isCurrentWorkspace(request, projectId, orgId)) return null
@@ -296,7 +362,7 @@ export function createWorkspaceController({
       const workspace = await services.openProject(projectId, orgId)
       if (!isCurrentWorkspace(request, projectId, orgId) || !acceptWorkspaceOrg(workspace, orgId)) return null
       const settledOrgId = state.orgId
-      if (!state.mock) writeStoredProjectId(settledOrgId, projectId, storage)
+      if (!state.mock) writeStoredProjectId(settledOrgId, projectId, storage, tabStorage)
       publish({ workspace, workspaceLoading: false })
       invoke(callbacks.onWorkspaceRehydrated, { projectId, orgId: settledOrgId, workspace })
       return workspace
@@ -311,7 +377,7 @@ export function createWorkspaceController({
   function closeProject() {
     nextGeneration('workspace')
     resumeAttempted = true
-    if (!state.mock) writeStoredProjectId(state.orgId, null, storage)
+    if (!state.mock) writeStoredProjectId(state.orgId, null, storage, tabStorage)
     const projectId = state.openProjectId
     publish({
       openProjectId: null,
@@ -512,7 +578,7 @@ export function createWorkspaceController({
       try {
         const workspace = await services.openProject(projectId, orgId)
         if (!isCurrent('workspace', openRequest) || state.openProjectId !== projectId || state.orgId !== orgId) return project
-        if (!state.mock) writeStoredProjectId(orgId, projectId, storage)
+        if (!state.mock) writeStoredProjectId(orgId, projectId, storage, tabStorage)
         publish({ workspace, workspaceLoading: false })
         invoke(callbacks.onWorkspaceOpened, { projectId, orgId, workspace })
       } catch {
@@ -532,6 +598,9 @@ export function createWorkspaceController({
   }
 
   function selectCanonicalVersion(versionId) {
+    if (state.orgId && state.openProjectId && !state.mock) {
+      writeStoredVersionId(state.orgId, state.openProjectId, versionId || null, storage)
+    }
     publish({ canonicalVersionId: versionId || null })
     invoke(callbacks.onCanonicalVersionSelected, versionId || null)
   }

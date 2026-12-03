@@ -82,6 +82,14 @@ def test_share_grant_api_returns_token_once_and_revokes_immediately(client, make
         "/api/share-grants/resolve", json={"token": grant["token"]}).status_code == 404
 
 
+def test_tenant_editor_without_project_membership_cannot_create_grant(make_org):
+    org, project, _owner = _project(make_org, f"Share outsider {uuid.uuid4()}")
+    editor = store.create_identity_binding(
+        org.org_id, "auth0", f"auth0|share-outsider-{uuid.uuid4()}", role="editor")
+    with pytest.raises(PermissionError, match="project owner or workspace owner is required"):
+        access.create_project_share_grant(org.org_id, project.project_id, editor.binding_id)
+
+
 @pytest.mark.parametrize("role", ["owner", "editor", "admin", ""])
 def test_share_grant_rejects_mutating_roles(make_org, role):
     org, project, owner = _project(make_org, f"Role {role or 'blank'}")

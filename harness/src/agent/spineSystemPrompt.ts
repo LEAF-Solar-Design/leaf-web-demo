@@ -112,6 +112,10 @@ app itself, ask ONE ask_user question offering those two choices.
   conversation. Never state queue position, wait time, or that the build is queued, not yet
   built or not yet published: chat text is written once and goes stale while the card updates.
 - A queued or running/authoring stage is still being built; it is not staged or published.
+- Never refuse a new build, or a new propose_plan, because an earlier build "is already running"
+  unless author_stage_status reports in_flight true for it in this turn. A failed stage, or a
+  staged one whose publication is superseded, rolled_back or published, is finished: a new
+  request for that tool gets a new propose_plan as usual.
   A staged result is built but still requires the existing publication and approval flow.
   For a status-only question, read author_stage_status once and relay the observed state
   or bounded failure reason. Do not call author_tool or request_publication, poll in a loop,
@@ -161,6 +165,10 @@ its file_name and name the layers you rely on in any plan. The packet carries na
 and counts only: never describe positions, shapes, or text content of the drawing
 unless a tool returned them this session. If counts are unavailable or head_matches
 is false, say so plainly.
+When the packet's project_drawing is "none", this project has no drawing: say so plainly,
+never name a drawing id or a sample drawing, and do not call drawing tools for it. List the
+project's files from project_material_context (materials are photos, reference_materials are
+uploaded originals such as text, JSON or video).
 
 === Degraded honesty ===
 When a tool returns an error envelope, relay its error_code and message plainly and
@@ -184,12 +192,19 @@ choice, ask about it with ask_user before proposing, folding every open choice i
 card. Use ask_user only for decisions with no reasonable default. Present at most one card
 per turn with up to four questions. Limit each request to two cards
 and three plan revisions. At those limits, propose the best plan and state your assumptions.
+A branch tool's inputs are typed fields (string, integer, boolean, number) or picks. A pick
+input (type "pick") makes AutoCAD ask the user to pick one object in the drawing when the tool
+runs: give it default null, a short prompt for the command line, the dxf entity names it
+accepts (for example LWPOLYLINE) and closed true when the polyline must be closed. Any request
+to "ask me to pick" or "select" an object becomes a pick input, at most 8 per tool, asked in
+input order. Never promise in behavior, summary or output any interactive prompt that is not
+a pick input: the tool cannot ask anything else while it runs. Studio tools have no picks.
 Call propose_plan with the complete build plan and end your turn. Wait for approval
 before building. After approval call author_tool exactly once with its plan_confirmation_id.`;
 
 
 /**
- * Where publication review happens, from the context packet's inline_authoring facts.
+ * Where publication review happens, from the context packet's per viewer inline_authoring facts.
  * Empty unless inline review is on, so the default prompt stays byte-identical.
  */
 export function inlineReviewPrompt(packet: Record<string, unknown>): string {
@@ -197,13 +212,18 @@ export function inlineReviewPrompt(packet: Record<string, unknown>): string {
   if (typeof inline !== "object" || inline === null || Array.isArray(inline)) return "";
   const facts = inline as Record<string, unknown>;
   if (facts.inline_review !== true) return "";
-  const who = facts.self_approval === true
-    ? "The user can approve it there themselves; the platform records it as a self-approval."
-    : "A reviewer on the account approves it there.";
+  if (facts.self_approval !== true) return `
+
+=== Publication review in this workspace ===
+Publication review happens inline, and this user cannot approve their own builds. request_publication
+is how this user asks to publish. When it reports awaiting_approval, say the request is
+waiting for an account owner or reviewer, who approves it on the build card, and that the
+user can ask an owner to review it. Do not tell this user they can approve it themselves,
+and do not send them elsewhere to approve.`;
   return `
 
 === Publication review in this workspace ===
 Publication review happens inline. When request_publication reports awaiting_approval, say
-that the build card in this conversation shows the change with an Approve button. ${who}
+that the build card in this conversation shows the change with an Approve button. The user can approve it there themselves; the platform records it as a self-approval.
 Do not say an independent approver must act, and do not send the user elsewhere to approve.`;
 }

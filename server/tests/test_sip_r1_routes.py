@@ -95,6 +95,21 @@ def test_context_solve_preparation_is_opt_in_and_scope_checked(http, memory, mon
     assert calls == [] and memory.mutations == []
 
 
+def test_solve_preparation_lists_references_for_resolved_org(http, memory, monkeypatch):
+    import solar_project_solve_preparation as preparation
+    monkeypatch.setattr(preparation, "prepare_solve",
+                        lambda *args, **kwargs: {"available": True, "frames": []})
+    monkeypatch.setattr(project_drawings, "_add_solve_history", lambda *args: None)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
+    monkeypatch.setenv("LEAF_CLOUD_GRANT_SOURCE", "m2m-staging")
+    monkeypatch.setenv("LEAF_CLOUD_M2M_GRANTS", f"our-solver={O1},other-solver={O2}")
+    response = http.get(CONTEXT, params={"prepare_solve": True})
+    assert response.status_code == 200
+    assert response.json()["solve_preparation"]["solver_connection_refs"] == ["our-solver"]
+    assert "other-solver" not in response.text
+    assert memory.mutations == []
+
+
 def test_sip_r1_status_without_checkout(http, memory):
     response = http.get(CHECKOUT)
     assert response.status_code == 200 and response.json()["checkout"] is None

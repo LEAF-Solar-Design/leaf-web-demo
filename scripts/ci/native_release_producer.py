@@ -39,6 +39,11 @@ FRESHNESS = {
 }
 TRIXIE = ("TRIXIE_DEBIAN_SECURITY_INRELEASE_SHA256", "TRIXIE_DEBIAN_UPDATES_INRELEASE_SHA256")
 PIN_RACE_MARKERS = ("computed checksum did NOT match", "InRelease")
+# Fast BuildKit frontend transport failures eligible for one image-build retry.
+TRANSIENT_BUILDKIT_MARKERS = (
+    "frontend grpc server closed unexpectedly",
+    "failed to solve: rpc error: code = Unavailable",
+)
 
 # Reviewed infrastructure NO_SOURCE loader, normalized to LF (native_release_start.py).
 FORGE_BUILDSPEC_SHA256 = "dab800906a375e62bbe09021b57999ff44afdc18d66e1e93b448cb3c9c1e115a"
@@ -469,10 +474,33 @@ def build_image(root: Path, service: str, source: str, build_number: int,
         if log_path is None:
             subprocess.run(command, cwd=root, check=True, timeout=45 * 60)
         else:
-            # Exclusive, like metadata: a retry never appends to a stale log.
-            with log_path.open("xb") as log:
-                subprocess.run(command, cwd=root, check=True, timeout=45 * 60,
-                               stdout=log, stderr=subprocess.STDOUT)
+            for attempt in range(2):
+                started = time.monotonic()
+                try:
+                    # Exclusive, like metadata: a retry never appends to a stale log.
+                    with log_path.open("xb") as log:
+                        subprocess.run(command, cwd=root, check=True, timeout=45 * 60,
+                                       stdout=log, stderr=subprocess.STDOUT)
+                except subprocess.CalledProcessError:
+                    elapsed = time.monotonic() - started
+                    if attempt or elapsed >= 300:
+                        raise
+                    with log_path.open("rb") as log:
+                        log.seek(0, 2)
+                        log.seek(max(0, log.tell() - 64 * 1024))
+                        tail = log.read(64 * 1024).decode("utf-8", errors="replace")
+                    if not any(marker in tail for marker in TRANSIENT_BUILDKIT_MARKERS):
+                        raise
+                    # Link then unlink is an exclusive rename on POSIX and Windows.
+                    os.link(log_path, log_path.with_name(log_path.name + ".attempt1"))
+                    log_path.unlink()
+                    metadata.unlink()
+                    with metadata.open("x", encoding="utf-8") as stream:
+                        stream.write("{}")
+                    print(f"native_release_producer: retrying {service} image build once "
+                          "after a BuildKit frontend crash", file=sys.stderr)
+                else:
+                    break
     result = json.loads(metadata.read_text(encoding="utf-8"))
     digest = result.get("containerimage.digest")
     if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):

@@ -644,6 +644,20 @@ def project_snapshot(
     )
 
 
+def _require_other_project_owner(
+    cur: Any, org_id: uuid.UUID, project_id: uuid.UUID, membership_id: uuid.UUID,
+) -> None:
+    cur.execute(
+        "SELECT membership_id FROM project_member_bindings "
+        "WHERE org_id = %(org_id)s AND project_id = %(project_id)s "
+        "AND membership_id <> %(membership_id)s AND role = 'owner' "
+        "AND status = 'active' FOR UPDATE",
+        {"org_id": org_id, "project_id": project_id, "membership_id": membership_id},
+    )
+    if not cur.fetchall():
+        raise LifecycleConflict("a project must keep at least one owner")
+
+
 def invite_project_member(
     org_id: uuid.UUID, project_id: uuid.UUID, actor_binding_id: uuid.UUID, *,
     member_binding_id: uuid.UUID, role: str, idempotency_key: str,
@@ -667,7 +681,9 @@ def invite_project_member(
             if replay is not None:
                 return replay
             _target_binding_role(cur, org_id, member_binding_id)
-            if actor_role != "owner" and role in WRITE_ROLES:
+            tenant_role = _actor_tenant_role(cur, org_id, actor_binding_id)
+            owner_authority = actor_role == "owner" or tenant_role == "owner"
+            if not owner_authority and role in WRITE_ROLES:
                 raise LifecycleForbidden("only an owner may grant owner or editor access")
             cur.execute(
                 "SELECT membership_id, role FROM project_member_bindings "
@@ -680,6 +696,13 @@ def invite_project_member(
                 },
             )
             existing = cur.fetchone()
+            if existing is not None:
+                if not owner_authority and existing["role"] in WRITE_ROLES:
+                    raise LifecycleForbidden("only an owner may change owner or editor access")
+                if existing["role"] == "owner" and role != "owner":
+                    _require_other_project_owner(
+                        cur, org_id, project_id, existing["membership_id"],
+                    )
             if existing is None:
                 membership_id = new_uuid()
                 cur.execute(
@@ -754,9 +777,13 @@ def revoke_project_member(
             member = cur.fetchone()
             if member is None:
                 raise LifecycleUnavailable("project member not found")
-            if actor_role != "owner" and member["role"] in WRITE_ROLES:
+            tenant_role = _actor_tenant_role(cur, org_id, actor_binding_id)
+            owner_authority = actor_role == "owner" or tenant_role == "owner"
+            if not owner_authority and member["role"] in WRITE_ROLES:
                 raise LifecycleForbidden("only an owner may revoke owner or editor access")
             if member["status"] == "active":
+                if member["role"] == "owner":
+                    _require_other_project_owner(cur, org_id, project_id, membership_id)
                 cur.execute(
                     "UPDATE project_member_bindings SET status = 'revoked', revoked_at = NOW() "
                     "WHERE membership_id = %(membership_id)s",
@@ -1142,9 +1169,12 @@ def reset_project(
     def operation(conn: Any) -> Dict[str, Any]:
         with conn.cursor() as cur:
             _project_row(cur, org_id, project_id)
-            _require_project_role(
+            actor_role = _require_project_role(
                 cur, org_id, project_id, actor_binding_id, write=True, allow_archived=True,
             )
+            tenant_role = _actor_tenant_role(cur, org_id, actor_binding_id)
+            if actor_role != "owner" and tenant_role != "owner":
+                raise LifecycleForbidden("only an owner may reset a project")
             replay = _receipt_replay(
                 cur, org_id, project_id, "project_reset", idempotency_key,
                 input_digest,

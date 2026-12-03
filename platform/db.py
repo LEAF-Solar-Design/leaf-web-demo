@@ -15,6 +15,7 @@ this file you will not get a pre-warmed cutover.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
@@ -30,11 +31,17 @@ from psycopg.errors import DeadlockDetected, SerializationFailure
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+_LOGGER = logging.getLogger(__name__)
+
 _PKG_DIR = Path(__file__).resolve().parent
 _ENV_LOCAL = _PKG_DIR / ".env.local"
 
 _pool: Optional[ConnectionPool] = None
 _pool_lock = threading.Lock()
+POOL_MAX_SIZE_ENV = "LEAF_DB_POOL_MAX_SIZE"
+POOL_MAX_SIZE_DEFAULT = 15
+POOL_MAX_SIZE_MIN = 1
+POOL_MAX_SIZE_MAX = 50
 _T = TypeVar("_T")
 
 _TRANSACTION_ISOLATION = {
@@ -487,6 +494,11 @@ _REQUIRED_COLUMNS = {
         "catalog_id", "org_id", "project_id", "catalog_key", "repository",
         "source_revision", "source_sha256", "bundle_identifier",
         "marketing_version", "build_number", "producer_receipt_digest", "imported_at",
+    },
+    "ios_ship_source_handoffs": {
+        "org_id", "project_id", "source_request_id", "source_revision",
+        "bundle_sha256", "receipt_digest", "state", "reason", "attempts",
+        "last_error_code", "next_attempt_at", "created_at", "updated_at",
     },
 }
 
@@ -2281,6 +2293,29 @@ def _configure(conn: psycopg.Connection) -> None:
     conn.prepare_threshold = None
 
 
+def pool_max_size_from_env(environ: Optional[Mapping[str, str]] = None) -> int:
+    """Return a bounded size, fail closed to the default, and never log values."""
+    if environ is None:
+        environ = os.environ
+    raw = environ.get(POOL_MAX_SIZE_ENV)
+    if raw is None or not raw.strip():
+        return POOL_MAX_SIZE_DEFAULT
+    text = raw.strip()
+    try:
+        size = int(text, 10)
+    except ValueError:
+        pass
+    else:
+        if POOL_MAX_SIZE_MIN <= size <= POOL_MAX_SIZE_MAX:
+            return size
+    _LOGGER.warning(
+        "%s must be an integer from %d to %d; using default %d",
+        POOL_MAX_SIZE_ENV, POOL_MAX_SIZE_MIN, POOL_MAX_SIZE_MAX,
+        POOL_MAX_SIZE_DEFAULT,
+    )
+    return POOL_MAX_SIZE_DEFAULT
+
+
 def get_pool() -> ConnectionPool:
     global _pool
     if _pool is None:
@@ -2293,7 +2328,7 @@ def get_pool() -> ConnectionPool:
                     # Keep no floor connection. Staging can then release every
                     # direct Aurora connection before its auto-pause window.
                     min_size=0,
-                    max_size=5,
+                    max_size=pool_max_size_from_env(),
                     max_idle=600,
                     configure=_configure,
                     check=ConnectionPool.check_connection,

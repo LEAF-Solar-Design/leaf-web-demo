@@ -359,7 +359,7 @@ def test_malformed_cage_knob_falls_back_to_the_safe_default(
     argv = _captured_argv(monkeypatch, tmp_path,
                           LEAF_DWG_CONVERT_MEM_BYTES="not-a-number",
                           LEAF_DWG_CONVERT_NOFILE="-5")
-    assert f"--as={2 * 1024 * 1024 * 1024}" in argv
+    assert f"--as={1024 * 1024 * 1024}" in argv
     assert "--nofile=64" in argv
 
 

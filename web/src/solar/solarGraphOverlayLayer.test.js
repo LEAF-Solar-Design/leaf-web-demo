@@ -70,12 +70,12 @@ const ground = () => {
 const lines = n => G({ routes: Array.from({ length: n }, (_, i) => R(i + 1, 'feeder', [[0, 0], [1, 1]])) })
 
 const roofPolylines = [
-  { color: '#22c55e', pts: [[0, 0], [1, 0], [2, 0]] },
-  { color: '#22c55e', pts: [[2, 1], [1, 1], [0, 1]] },
+  { color: '#22c55e', pts: [[0, 0], [1, 0], [2, 0]], route: { id: U('string', 1), kind: 'string' } },
+  { color: '#22c55e', pts: [[2, 1], [1, 1], [0, 1]], route: { id: U('string', 2), kind: 'string' } },
   { color: '#f59e0b', pts: [[2.75, 1.75], [3.25, 1.75], [3.25, 2.25], [2.75, 2.25], [2.75, 1.75]] },
   { color: '#38bdf8', pts: [[2, 0], [3, 0], [3, 2]], route: { id: U('route'), kind: 'start homerun' } },
 ]
-const groundPolylines = [{ color: '#22c55e', pts: [[1, -1], [.5, -.5]] }]
+const groundPolylines = [{ color: '#22c55e', pts: [[1, -1], [.5, -.5]], route: { id: U('string', 1), kind: 'string' } }]
 const freeze = value => {
   if (value && typeof value === 'object') {
     Object.values(value).forEach(freeze)

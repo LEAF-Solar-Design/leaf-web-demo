@@ -383,6 +383,7 @@ def test_checkpoint_restore_route_fires_checkpoint_restored_with_real_ids(monkey
 
     class _Restored:
         version = 99
+        restored_edited_source = None  # #3892 reads this field from the real restore result
 
     monkeypatch.setattr(checkpoints_router.drawings, "restore_drawing_version",
                         lambda *a, **k: _Restored())

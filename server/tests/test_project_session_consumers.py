@@ -150,7 +150,8 @@ def material_source(monkeypatch):
     import session_store
 
     platform_link._ensure_platform_package()
-    from leaf_platform import project_materials, project_web_page, project_page_proposal
+    from leaf_platform import (project_materials, project_web_page, project_page_proposal,
+                               project_reference_materials)
 
     project = "22222222-2222-4222-8222-222222222222"
     session = {"session_id": "s", "tenant_id": ORG_ID, "org_id": ORG_ID,
@@ -194,7 +195,33 @@ def material_source(monkeypatch):
 
     monkeypatch.setattr(project_web_page, "read", read)
     monkeypatch.setattr(project_materials, "list_materials", listing)
+
+    def reference_listing(*scope, limit):
+        assert scope == (ORG_ID, project, "binding") and limit == 200
+        return {"materials": [{
+            "material_id": "original-1", "org_id": ORG_ID, "project_id": project,
+            "actor_binding_id": "binding", "name": "countdown-timer-requirements.txt",
+            "media_type": "text/plain", "byte_size": 322, "sha256": "c" * 64,
+            "created_at": "2026-11-30", "storage_key": "secret",
+        }], "next_cursor": None}
+
+    monkeypatch.setattr(project_reference_materials, "list_materials", reference_listing)
     return session, page, rows, checks, project_materials
+
+
+def test_project_material_read_lists_reference_originals(material_source):
+    _, _, rows, _, _ = material_source
+    rows.clear()
+    result = platform_link.read_turn_project_materials(_tenant(), "s", "t", 300)
+    assert result["materials"]["observed_count"] == 0
+    assert result["reference_materials"] == {
+        "observed_count": 1, "count_complete": True,
+        "samples": [{"material_id": "original-1", "name": "countdown-timer-requirements.txt",
+                     "media_type": "text/plain", "byte_size": 322, "sha256": "c" * 64}],
+        "omitted_count": 0,
+    }
+    raw = json.dumps(result["reference_materials"])
+    assert "secret" not in raw and "binding" not in raw
 
 
 def test_project_material_read_uses_catalog_and_does_not_mutate(material_source):

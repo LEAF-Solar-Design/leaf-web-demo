@@ -587,3 +587,46 @@ def test_publication_read_failure_keeps_published_status(review, monkeypatch, ca
     caplog.clear()
     assert review.service.stage_status_change(change) == expected
     assert caplog.messages == [f"publication_digest_unavailable: change_set={change.change_set_id}"]
+
+
+def test_telemetry_model_round_trips_to_stage_status(lane, monkeypatch):
+    post = requests.post
+
+    def stage_with_telemetry(url, **kwargs):
+        response = post(url, **kwargs)
+        response.json()["telemetry"] = {
+            "turns": 2,
+            "input_tokens": 1200,
+            "output_tokens": 350,
+            "models": ["claude-sonnet-4-6"],
+        }
+        return response
+
+    monkeypatch.setattr(requests, "post", stage_with_telemetry)
+    job = lane.service.enqueue_stage(**_request(lane))
+    assert customization_stage_worker.run_once("worker", service=lane.service)
+    branch_status = lane.service.stage_status_change(_change(lane, job))
+    assert branch_status["model_id"] == "claude-sonnet-4-6"
+    assert branch_status["result"]["model_id"] == "claude-sonnet-4-6"
+    assert "model_id" not in branch_status["receipt"]
+    # Malformed or absent telemetry never leaks invalid model ids.
+    assert CustomizationService._telemetry_model_id({"telemetry": {"models": ["bad model\n"]}}) is None
+    assert CustomizationService._telemetry_model_id({"telemetry": {"models": []}}) is None
+    assert CustomizationService._telemetry_model_id({}) is None
+
+
+def test_studio_stage_status_returns_persisted_model_for_x03(status_api):
+    change = _seed(status_api, "staged")
+    status_api.store.record_stage_model(
+        change, "claude-sonnet-4-6", staged_commit=change.staged_commit,
+    )
+    response = status_api.client.get(PATH, headers=_headers())
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["model_id"] == "claude-sonnet-4-6"
+    assert body["result"]["model_id"] == "claude-sonnet-4-6"
+    assert body["result"]["tool"]["provenance"]["model_id"] == "claude-sonnet-4-6"
+    assert "model_id" not in body["receipt"]
+    unpacked = {**body["result"], "receipt": body["receipt"]}
+    assert unpacked["model_id"] == "claude-sonnet-4-6"
+    assert unpacked["tool"]["provenance"]["model_id"] == "claude-sonnet-4-6"

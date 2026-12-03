@@ -26,7 +26,7 @@ import { useEstimatorSurfaceStatus } from './estimator/useEstimatorSurfaceStatus
 import { parseLabRoute } from './lab/labRoute.js'
 import { useRoute } from './site/router.js'
 import { START_BOARD_COPY } from './site/startBoardCopy.js'
-import { CockpitStatus, FootRegion, StatusTabs, ViewCluster, useViewNavigation } from './site/DrawingCockpit.jsx'
+import { CockpitStatus, FootRegion, StatusTabs, ViewCluster, drawingLayerNames, useViewNavigation } from './site/DrawingCockpit.jsx'
 import { createViewHistory } from './lib/viewHistory.js'
 // Slice 4a: the ONE shell wrapper both scenes mount, and the console nav
 // rail it used to spell inline. Every shared chrome gate lives there now.
@@ -153,6 +153,7 @@ import {
   surfaceContract,
   surfaceGround,
   surfaceRailState,
+  EXTERNAL_SURFACE_LINKS,
 } from './site/productSurfaces.js'
 import { useSurfaceContract } from './site/useSurfaceContract.js'
 import { fetchIosSurfaceStatus } from './ios/iosSurfaceStatus.js'
@@ -209,6 +210,7 @@ import { entitlementAllowed } from './controllers/platform/index.js'
 import useBuildQueue from './controllers/useBuildQueue.js'
 import useJobController from './controllers/useJobController.js'
 import useAuthorStageController from './controllers/useAuthorStageController.js'
+import useAuthorPlanHandoff from './lib/useAuthorPlanHandoff.js'
 import useDrawingVersionController from './controllers/useDrawingVersionController.js'
 import usePlatformTrustController from './controllers/platform/usePlatformTrustController.js'
 import useWorkspaceController from './controllers/workspace/useWorkspaceController.js'
@@ -379,6 +381,16 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
         return actions.take()
       },
     }, 'Take'),
+    // A live lease this tab cannot prove, e.g. one left by a closed tab. The server
+    // grants the takeover only to the same signed-in user.
+    checkout.canTakeOver && React.createElement('button', {
+      type: 'button',
+      className: 'btn ghost',
+      onClick: () => {
+        if (!isCurrent() || !checkout.canTakeOver) return
+        return actions.take({ takeover: true })
+      },
+    }, 'Take over'),
     React.createElement('button', {
       type: 'button',
       className: 'btn ghost',
@@ -556,6 +568,19 @@ export function boardDrawingFacts({ projectMode, shown, standaloneName, selected
   return Array.isArray(projectIntake?.polylines) && Array.isArray(projectIntake?.layers)
     ? { ...facts, polylines: projectIntake.polylines.length, layers: projectIntake.layers.length }
     : { ...facts, pending: true }
+}
+
+// The header's drawing summary. In a project it reports only the project's own intake and
+// never reads the standalone drawing.
+export function headerDrawingMetadata({ projectMode, sourceSummary, projectIntake, shown }) {
+  if (sourceSummary) {
+    return `${sourceSummary.entityCount} entities · ${Object.keys(sourceSummary.countsByLayer).length} layers`
+  }
+  if (projectMode) {
+    return Array.isArray(projectIntake?.polylines) && Array.isArray(projectIntake?.layers)
+      ? `${projectIntake.polylines.length} polylines · ${drawingLayerNames(projectIntake).length} layers` : ''
+  }
+  return shown ? `${shown.polylines.length} polylines · ${drawingLayerNames(shown).length} layers` : ''
 }
 
 // The version buttons' first gate. In a project it is the selected project drawing version;
@@ -867,6 +892,8 @@ export function useComposerPlanMode(sessionId, live, catalogController, startAge
   }, [catalogController, planMode])
   return {
     planMode,
+    planAvailable: visible,
+    enterPlanMode: visible ? () => setChoice({ sessionId, on: true }) : undefined,
     onTogglePlanMode: visible ? () => setChoice({ sessionId, on: !planMode }) : undefined,
     startComposerTurn: !sessionId && planMode ? async (...args) => {
       const turn = await startAgentTurn(...args)
@@ -1770,7 +1797,7 @@ export default function App() {
       } : {}),
     },
   })
-  const { planMode, onTogglePlanMode, startComposerTurn } = useComposerPlanMode(
+  const { planMode, planAvailable, enterPlanMode, onTogglePlanMode, startComposerTurn } = useComposerPlanMode(
     agentSessionId, !mock && !knownGuest, catalogController, startAgentTurn,
   )
   const {
@@ -3954,6 +3981,10 @@ export default function App() {
     setTimeout(() => authorSectionRef.current?.scrollIntoView({ block: 'nearest' }), 0)
   }, [prompt])
 
+  const authorPlanHandoff = useAuthorPlanHandoff({
+    available: planAvailable, planMode, enterPlanMode, setPrompt: onPromptChange, dispatch: onDispatch,
+  })
+
   // --- M5 guided tour: canned prompts ride the REAL handlers ----------------
   // The tour types its beat into the real command bar, dispatches it through the
   // real nl-prompt router (onDispatch), and — for a read-only run beat — runs it
@@ -5051,6 +5082,8 @@ export default function App() {
       files: { onUpload: !mock && (openProjectId ? signedIn : standalonePolicyReady) ? () => setProjectPane('material') : null },
       conversation: {
         onNew: startNewConversation,
+        // R2-K: a project's chat is one continuous conversation.
+        projectOpen: !!openProjectId,
       },
       activity: { onJobs: openJobs, onReceipts: jobs.length ? openJobs : null },
       ship,
@@ -5339,9 +5372,8 @@ export default function App() {
   mountedDrawingRef.current = { drawingState, requestedDrawingId: REQUESTED_DRAWING_ID,
     name: activeDrawingName, mounted: Boolean(shown) && !projectMode }
   const sourceDrawingSummary = drawingIntake?.sourceSummary
-  const drawingMetadata = sourceDrawingSummary
-    ? `${sourceDrawingSummary.entityCount} entities · ${Object.keys(sourceDrawingSummary.countsByLayer).length} layers`
-    : shown ? `${shown.polylines.length} polylines · ${shown.layers.length} layers` : ''
+  const drawingMetadata = signedIn && !signedOut && drafting
+    ? headerDrawingMetadata({ projectMode, sourceSummary: sourceDrawingSummary, projectIntake: drawingIntake, shown }) : ''
   const paneDrawingFacts = useMemo(() => {
     if (!(studioGround && drafting && drawingIntake)) return null
     const source = drawingIntake.sourceSummary
@@ -5555,7 +5587,7 @@ export default function App() {
           routeActive={!!route}
           mcpDiscoveryEnabled={!mock && !knownGuest}
           liveCallsAllowed={signedIn && !mock && !knownGuest && !signedOut}
-          starter={signedIn && !mock && !knownGuest && !signedOut ? BUILD_TOOL_STARTER : null}
+          starter={signedIn && !mock && !knownGuest && !signedOut && drafting ? BUILD_TOOL_STARTER : null}
           mock={mock}
           onOpenAuthor={onOpenAuthor}
           // Slice 8a round 3: the bar has no guard of its own. This is the
@@ -5679,7 +5711,7 @@ export default function App() {
             orgId={orgId}
             projects={projects}
             openProjectId={openProjectId}
-            workspaceProject={workspaceProjectState}
+            workspaceProject={signedIn && !signedOut && drafting || workspaceProjectState.kind !== 'drawing-only' ? workspaceProjectState : deriveWorkspaceProjectState()}
             unavailable={projectsErr}
             loading={projectsLoading}
             orgBusy={orgBusy}
@@ -5693,7 +5725,7 @@ export default function App() {
           <span className="meta">
             {drawingMetadata
               ? drawingMetadata
-              : drawingLoadShown && (
+              : signedIn && !signedOut && drafting && drawingLoadShown && (
                 <span className="meta-loading" role="status">
                   <span className="dot hollow" aria-hidden="true" />Loading drawing
                 </span>
@@ -5930,7 +5962,7 @@ export default function App() {
             browserPanel={browserPanel}
             onBrowserPanel={setBrowserPanel}
             onSelectSurface={onSelectSurface}
-            environmentProfiles={PRODUCT_SURFACES.filter(item => item.contract.scene === 'app' && item.contract.chrome.shell === 'cockpit' && item.contract.chrome.tab && surfaceRailState(item.id, labStatus, 'app'))}
+            environmentProfiles={PRODUCT_SURFACES.filter(item => item.contract.scene === 'app' && item.contract.chrome.shell === 'cockpit' && item.contract.chrome.tab && surfaceRailState(item.id, labStatus, 'app') && !Object.hasOwn(EXTERNAL_SURFACE_LINKS, item.id))}
             onDescribe={() => { setTimeout(() => barInputRef.current?.focus(), 0) }}
             onEnterWorkspace={returnToDrawing}
             sampleEntry={sampleEntry}
@@ -6449,16 +6481,15 @@ export default function App() {
             {studioGround && drafting && (
               <button type="button" className="doc-tab-start" onClick={onOpenStart}>Start</button>
             )}
-            <div className="viewer-title">
-              {projectMode ? <>{projectDrawingName} <code>{projectSolar.scope.binding?.input_version_id}</code></> : <>
-              {/* One loading voice per pane — the pulse-dot line in the viewer
-                  announces loading; the title placeholder stays a muted dash. */}
-              {activeDrawingName || <span className="dim">—</span>}
+            <div className="viewer-title" data-empty={!activeDrawingName}>
+              {projectMode ? <>{projectDrawingName || 'No drawing'}</> : <>
+              {/* Loading is announced in the viewer; the tab names its empty state. */}
+              {activeDrawingName || 'No drawing'}
               {drawingMetadata && (
                 <span className="dim">
                   {' · '}{drawingMetadata}
-                  {!sourceDrawingSummary && shown?.inserts?.length ? ` · ${shown.inserts.length} inserts` : ''}
-                  {!sourceDrawingSummary && shown?.faces3d?.length ? ` · ${shown.faces3d.length} faces` : ''}
+                  {!projectMode && !sourceDrawingSummary && shown?.inserts?.length ? ` · ${shown.inserts.length} inserts` : ''}
+                  {!projectMode && !sourceDrawingSummary && shown?.faces3d?.length ? ` · ${shown.faces3d.length} faces` : ''}
                 </span>
               )}
               </>}
@@ -6633,7 +6664,7 @@ export default function App() {
             {projectMode ? (
               <>
                 {(projectSolarRuntime.notice || projectDrawing.mode !== 'ready') && (
-                  <p role="status" aria-live="polite">
+                  <p className="project-solar-banner" role="status" aria-live="polite">
                     {projectSolarRuntime.notice || projectSolarAppReason(projectSolar.scope.reason || 'scope_pending')}
                     {projectSolarRuntime.publishedVersionId && <code>{projectSolarRuntime.publishedVersionId}</code>}
                     {projectSolarRuntime.canRetryReadback && <button type="button" className="chip-act" disabled={projectSolarRuntime.busy} onClick={projectSolarRuntime.retryReadback}>Retry</button>}
@@ -6956,6 +6987,7 @@ export default function App() {
           <PersistentSeat destination={paneSeats.authorTarget}>
             <AuthorPanel
               onAuthor={onAuthor}
+              planHandoff={authorPlanHandoff}
               onStageSettled={onTourAuthorSettled}
               onPublish={onPublishAuthor}
               onUseAuthored={onUseAuthored}
@@ -7182,7 +7214,7 @@ export default function App() {
             Restart guided tour
           </button>
         )}
-        <span style={{ marginLeft: 'auto' }}>Build <span style={{ fontFamily: 'var(--font-mono)' }}>{__BUILD_HASH__}</span></span>
+        <span style={{ marginLeft: 'auto' }}>Build <span style={{ fontFamily: 'var(--font-mono)' }}>{__BUILD_HASH__.slice(0, 7)}</span></span>
         </FootRegion>
         {/* The drawing instruments, anchored at the right edge like the
             reference's. They moved BELOW the build hash in the DOM so the

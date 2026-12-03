@@ -10,6 +10,7 @@ import sys
 STAGING_ORIGIN = "https://platform-staging.leafdesign.ai"
 CAPTURE_HEADER_NAMES = ("authorization", "x-tenant-id", "x-org-id")
 CAPTURE_TIMEOUT_S = 30
+LANDING_NETWORKIDLE_BEST_EFFORT_MS = 5_000
 CHALLENGE_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 APPROVE_TIMEOUT_S = 90
 MAX_APPROVE_ATTEMPTS = 2
@@ -103,7 +104,13 @@ def login(page, repo, source, *, origin=STAGING_ORIGIN, runner=subprocess.run) -
 
 def open_workspace(page, *, origin=STAGING_ORIGIN) -> dict:
     page.wait_for_url(re.compile(r"^" + re.escape(origin) + r"/(\?.*)?$"), timeout=60_000)
-    page.wait_for_load_state("networkidle", timeout=30_000)
+    page.wait_for_load_state("load", timeout=30_000)
+    landing_networkidle_timeout = False
+    # The landing page keeps polling, so networkidle is a hint only; Sign out below is the readiness gate.
+    try:
+        page.wait_for_load_state("networkidle", timeout=LANDING_NETWORKIDLE_BEST_EFFORT_MS)
+    except Exception:
+        landing_networkidle_timeout = True
     name = re.compile(r"open workspace", re.I)
     page.get_by_role("link", name=name).or_(page.get_by_role("button", name=name)).first.click(
         timeout=20_000
@@ -120,7 +127,8 @@ def open_workspace(page, *, origin=STAGING_ORIGIN) -> dict:
         loading_timeout = True
     build = re.search(r"\bBuild ([0-9a-f]{40})\b", page.locator("body").inner_text())
     return {"web_build": build.group(1) if build else None,
-            "projects_loading_timeout": loading_timeout}
+            "projects_loading_timeout": loading_timeout,
+            "landing_networkidle_timeout": landing_networkidle_timeout}
 
 
 @contextmanager

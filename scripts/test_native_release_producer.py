@@ -1735,6 +1735,127 @@ def test_build_image_without_log_inherits_console(tmp_path, monkeypatch):
     assert "stdout" not in kwargs and "stderr" not in kwargs
 
 
+def fake_buildx_failures(monkeypatch, tmp_path, outputs):
+    calls = fake_buildx(monkeypatch, tmp_path)
+    succeed = producer.subprocess.run
+    errors = []
+
+    def run(command, **kwargs):
+        if command[:3] != ["docker", "buildx", "build"]:
+            return succeed(command, **kwargs)
+        assert (tmp_path / "image.json").read_text() == "{}"
+        if len(errors) == len(outputs):
+            return succeed(command, **kwargs)
+        calls.append((command, kwargs))
+        if "stdout" in kwargs:
+            kwargs["stdout"].write(outputs[len(errors)])
+        error = subprocess.CalledProcessError(1, command, output="original output", stderr="original error")
+        errors.append(error)
+        raise error
+
+    monkeypatch.setattr(producer.subprocess, "run", run)
+    return calls, errors
+
+
+@pytest.mark.parametrize("marker", [
+    "frontend grpc server closed unexpectedly",
+    "failed to solve: rpc error: code = Unavailable",
+])
+def test_build_image_retries_fast_frontend_failure_once(tmp_path, monkeypatch, capsys, marker):
+    first_output = b"x" * (64 * 1024) + marker.encode() + b"\n"
+    calls, errors = fake_buildx_failures(monkeypatch, tmp_path, [first_output])
+    clock = iter([100, 101, 102])
+    monkeypatch.setattr(producer.time, "monotonic", lambda: next(clock))
+    log = tmp_path / "app.log"
+    result = producer.build_image(tmp_path, "app", "a" * 40, 7,
+        {name: "b" * 64 for name in TRIXIE}, tmp_path / "image.json", log_path=log)
+    builds = [(command, kwargs) for command, kwargs in calls if command[:3] == ["docker", "buildx", "build"]]
+    assert len(builds) == 2 and len(errors) == 1
+    assert builds[0][0] == builds[1][0]
+    assert all(kwargs["timeout"] == 45 * 60 and kwargs["check"] is True
+               and kwargs["stderr"] == subprocess.STDOUT for _, kwargs in builds)
+    assert (tmp_path / "app.log.attempt1").read_bytes() == first_output
+    assert log.read_bytes() == b"buildx output"
+    assert result["image_digest"] == "sha256:" + "c" * 64
+    assert capsys.readouterr().err == (
+        "native_release_producer: retrying app image build once after a BuildKit frontend crash\n")
+
+
+@pytest.mark.parametrize("elapsed", [300, 400])
+def test_build_image_does_not_retry_slow_frontend_failure(tmp_path, monkeypatch, capsys, elapsed):
+    calls, errors = fake_buildx_failures(monkeypatch, tmp_path, [FRONTEND_ERROR.encode()])
+    clock = iter([100, 100 + elapsed])
+    monkeypatch.setattr(producer.time, "monotonic", lambda: next(clock))
+    log = tmp_path / "app.log"
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        producer.build_image(tmp_path, "app", "a" * 40, 7,
+            {name: "b" * 64 for name in TRIXIE}, tmp_path / "image.json", log_path=log)
+    assert raised.value is errors[0]
+    assert len(calls) == 2 and len(errors) == 1
+    assert not (tmp_path / "app.log.attempt1").exists()
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("output", [
+    b"source compilation failed",
+    FRONTEND_ERROR.encode() + b"x" * (64 * 1024),
+])
+def test_build_image_does_not_retry_without_marker_in_log_tail(tmp_path, monkeypatch, capsys, output):
+    calls, errors = fake_buildx_failures(monkeypatch, tmp_path, [output])
+    monkeypatch.setattr(producer.time, "monotonic", lambda: 100)
+    log = tmp_path / "app.log"
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        producer.build_image(tmp_path, "app", "a" * 40, 7,
+            {name: "b" * 64 for name in TRIXIE}, tmp_path / "image.json", log_path=log)
+    assert raised.value is errors[0]
+    assert len(calls) == 2 and len(errors) == 1
+    assert log.read_bytes() == output
+    assert not (tmp_path / "app.log.attempt1").exists()
+    assert capsys.readouterr().err == ""
+
+
+def test_build_image_second_frontend_failure_is_terminal(tmp_path, monkeypatch, capsys):
+    outputs = [FRONTEND_ERROR.encode(), FRONTEND_ERROR.encode() + b" again"]
+    calls, errors = fake_buildx_failures(monkeypatch, tmp_path, outputs)
+    monkeypatch.setattr(producer.time, "monotonic", lambda: 100)
+    log = tmp_path / "app.log"
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        producer.build_image(tmp_path, "app", "a" * 40, 7,
+            {name: "b" * 64 for name in TRIXIE}, tmp_path / "image.json", log_path=log)
+    assert len(calls) == 3 and len(errors) == 2
+    assert raised.value is errors[1]
+    assert (tmp_path / "app.log.attempt1").read_bytes() == outputs[0]
+    assert log.read_bytes() == outputs[1]
+    assert capsys.readouterr().err.count("retrying app image build once") == 1
+
+
+def test_build_image_refuses_existing_first_attempt_log(tmp_path, monkeypatch):
+    calls, errors = fake_buildx_failures(monkeypatch, tmp_path, [FRONTEND_ERROR.encode()])
+    monkeypatch.setattr(producer.time, "monotonic", lambda: 100)
+    archived = tmp_path / "app.log.attempt1"
+    archived.write_bytes(b"existing attempt")
+    log = tmp_path / "app.log"
+    with pytest.raises(FileExistsError):
+        producer.build_image(tmp_path, "app", "a" * 40, 7,
+            {name: "b" * 64 for name in TRIXIE}, tmp_path / "image.json", log_path=log)
+    assert len(calls) == 2 and len(errors) == 1
+    assert archived.read_bytes() == b"existing attempt"
+    assert log.read_bytes() == FRONTEND_ERROR.encode()
+    assert (tmp_path / "image.json").read_text() == "{}"
+
+
+def test_build_image_console_failure_never_retries(tmp_path, monkeypatch, capsys):
+    calls, errors = fake_buildx_failures(monkeypatch, tmp_path, [FRONTEND_ERROR.encode()])
+    monkeypatch.setattr(producer.time, "monotonic", lambda: pytest.fail("console builds must not time retries"))
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        producer.build_image(tmp_path, "app", "a" * 40, 7,
+            {name: "b" * 64 for name in TRIXIE}, tmp_path / "image.json")
+    assert raised.value is errors[0]
+    assert len(calls) == 2 and len(errors) == 1
+    assert "stdout" not in calls[-1][1] and "stderr" not in calls[-1][1]
+    assert capsys.readouterr().err == ""
+
+
 @pytest.mark.parametrize("total,expected", [
     (1, (1, 1)), (2, (2, 1)), (3, (2, 1)), (4, (4, 1)), (5, (4, 1)), (8, (8, 1)),
     (12, (8, 1)), (16, (8, 2)), (200, (8, 16)),

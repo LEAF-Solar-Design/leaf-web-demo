@@ -200,6 +200,24 @@ def test_conflicting_existing_version_still_conflicts(publishing, signer):
     assert error.value.code == "branch_version_conflict"
 
 
+def test_greater_version_of_a_published_name_publishes_and_leaves_the_old_one(publishing, signer):
+    # R2-H: a planned create of a published name builds as a revision with a strictly
+    # greater version; that publish lands beside 1.2.0 and never rewrites it.
+    state = publishing
+    tenant_publish.publish_tenant_tool(state.files, NAME, TENANT, signer, state.root, NOW)
+    envelope = tenant_catalog.envelope_bytes(state.root, TENANT, NAME, VERSION)
+    package_bytes = tenant_catalog.package_path(state.root, TENANT, NAME, VERSION).read_bytes()
+    files = dict(state.files)
+    files["main.csx"] += b"\n// the new build\n"
+    files["tool.json"] = json.dumps(dict(json.loads(files["tool.json"]), version="1.2.1")).encode()
+    result = tenant_publish.publish_tenant_tool(files, NAME, TENANT, signer, state.root, NOW)
+    assert result.version == "1.2.1"
+    assert tenant_catalog.envelope_bytes(state.root, TENANT, NAME, VERSION) == envelope
+    assert tenant_catalog.package_path(state.root, TENANT, NAME, VERSION).read_bytes() == package_bytes
+    assert [(t["name"], t["version"]) for t in tenant_catalog.list_latest_versions(state.root, TENANT)] == [
+        (NAME, "1.2.1")]
+
+
 def test_publish_refuses_past_the_version_scan_limit(publishing, signer, monkeypatch):
     state = publishing
     monkeypatch.setattr(tenant_catalog, "VERSION_SCAN_LIMIT", 2)

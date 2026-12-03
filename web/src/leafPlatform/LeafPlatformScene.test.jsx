@@ -1,17 +1,18 @@
 // @vitest-environment jsdom
 import React from 'react'
+import { webcrypto } from 'node:crypto'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getSessionIdentity, getStoredOrgId, setStoredOrgId, listProjects, openProject, requestBindingGrant, getDrawingVersions } from '../api.js'
+import { createProjectDrawingEditorTransport, getSessionIdentity, getStoredOrgId, setStoredOrgId, listProjects, openProject, requestBindingGrant, getDrawingVersions } from '../api.js'
 import { pull, publish } from './drawingSync.js'
 import { isSignedIn, login, subscribeTokenStored } from '../auth.js'
 import { getLeafHostBridge } from './hostBridge.js'
 import LeafPlatformScene from './LeafPlatformScene.jsx'
 import { studioFeature, studioFeatureAvailable } from '../site/studioAvailability.js'
 
-vi.mock('../api.js', () => ({ getSessionIdentity: vi.fn(), getStoredOrgId: vi.fn(), setStoredOrgId: vi.fn(), listProjects: vi.fn(), openProject: vi.fn(), requestBindingGrant: vi.fn(), getDrawingVersions: vi.fn() }))
+vi.mock('../api.js', () => ({ createProjectDrawingEditorTransport: vi.fn(), getSessionIdentity: vi.fn(), getStoredOrgId: vi.fn(), setStoredOrgId: vi.fn(), listProjects: vi.fn(), openProject: vi.fn(), requestBindingGrant: vi.fn(), getDrawingVersions: vi.fn() }))
 vi.mock('./drawingSync.js', async (importOriginal) => ({ ...await importOriginal(), pull: vi.fn(), publish: vi.fn() }))
-vi.mock('../auth.js', () => ({ isSignedIn: vi.fn(), login: vi.fn(), subscribeTokenStored: vi.fn() }))
+vi.mock('../auth.js', () => ({ isSignedIn: vi.fn(), login: vi.fn(), subscribeBeforeLogout: () => () => {}, subscribeTokenStored: vi.fn() }))
 vi.mock('./hostBridge.js', () => ({ getLeafHostBridge: vi.fn() }))
 vi.mock('../site/studioAvailability.js', async (importOriginal) => ({
   ...await importOriginal(), studioFeatureAvailable: vi.fn(),
@@ -36,10 +37,12 @@ beforeEach(() => {
   studioFeatureAvailable.mockImplementation((id, env) => studioFeature(id, env).available)
   state = { status: 'unavailable', ready: null, selectedObjectId: null, selectedHandles: null, lastCommand: null, helloSentAt: null }
   bridge = {
+    get state() { return state },
     subscribe: vi.fn((fn) => { listener = fn; fn(state); return vi.fn() }),
     start: vi.fn(), stop: vi.fn(), bindDrawing: vi.fn().mockResolvedValue(undefined),
     bindDrawingWithGrant: vi.fn().mockResolvedValue(undefined),
     focusObject: vi.fn().mockResolvedValue(undefined),
+    openSnapshot: vi.fn(),
     listTools: vi.fn().mockResolvedValue({ tools: [] }),
     retryHello: vi.fn(() => { state = { ...state, helloSentAt: Date.now() }; listener(state) }),
   }
@@ -54,7 +57,7 @@ beforeEach(() => {
   openProject.mockResolvedValue({ drawing_versions: [version] })
   requestBindingGrant.mockResolvedValue({ grant: 'opaque-grant', expiresAt: '2026-09-26T12:00:00Z' })
 })
-afterEach(() => { cleanup(); vi.useRealTimers() })
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 function mountUnbound() {
   state = { status: 'unbound', ready: { sessionKey }, selectedObjectId: null, bindingResult: null }
@@ -77,11 +80,13 @@ describe('AutoCAD palette scene in Studio', () => {
       getSessionIdentity.mockResolvedValue({ org: orgId })
       mountUnbound()
       expect(await screen.findByRole('option', { name: 'Roof project' })).toBeTruthy()
-      expect(setStoredOrgId).toHaveBeenCalledTimes(1)
-      expect(setStoredOrgId).toHaveBeenCalledWith(orgId)
-      expect(listProjects).toHaveBeenLastCalledWith(orgId)
-      expect(getSessionIdentity).toHaveBeenCalledTimes(1)
-      expect(getSessionIdentity).toHaveBeenCalledWith(false)
+      await waitFor(() => {
+        expect(setStoredOrgId).toHaveBeenCalledTimes(1)
+        expect(setStoredOrgId).toHaveBeenCalledWith(orgId)
+        expect(listProjects).toHaveBeenLastCalledWith(orgId)
+        expect(getSessionIdentity).toHaveBeenCalledTimes(1)
+        expect(getSessionIdentity).toHaveBeenCalledWith(false)
+      })
     })
 
   it.each(['null', 'invalid', 'rejected'])('keeps the Studio message for %s identity', async kind => {
@@ -184,6 +189,45 @@ describe('AutoCAD palette scene in Studio', () => {
       expect(listProjects).not.toHaveBeenCalled()
       expect(screen.getByText('Choose a workspace in Studio, then reopen this palette.')).toBeTruthy()
     } finally { window.history.replaceState({}, '', '/') }
+  })
+
+  it.each([true, false])('opens only digest-verified bytes for the bound version (%s)', async (valid) => {
+    vi.stubGlobal('crypto', webcrypto)
+    const bound = { ...ready, snapshotOpen: true }
+    state = { status: 'connected', ready: bound }
+    const bytes = new Uint8Array([97, 98, 99])
+    const digest = valid ? 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' : '0'.repeat(64)
+    const read = vi.fn().mockResolvedValue({ bytes, source_sha256: digest })
+    createProjectDrawingEditorTransport.mockReturnValue({ read, save: vi.fn(), restore: vi.fn() })
+    bridge.openSnapshot.mockResolvedValue({ status: 'applied' })
+    render(<LeafPlatformScene />)
+    fireEvent.click(screen.getByRole('button', { name: 'Open in AutoCAD' }))
+    expect(read).toHaveBeenCalledWith({ organization_id: orgId, project_id: projectId,
+      drawing_id: drawingId, input_version_id: versionId })
+    if (valid) {
+      expect(await screen.findByText('Opened the saved version in AutoCAD.')).toBeTruthy()
+      expect(bridge.openSnapshot).toHaveBeenCalledWith({ bytes, source_sha256: digest, versionId,
+        documentId: 'project.dxf' }, bound, expect.any(Function))
+    } else {
+      await waitFor(() => expect(getActionStatus().textContent).toMatch(/request could not be completed/))
+      expect(bridge.openSnapshot).not.toHaveBeenCalled()
+    }
+  })
+
+  it('refuses a snapshot when the login changes while its bytes are being read', async () => {
+    vi.stubGlobal('crypto', webcrypto)
+    state = { status: 'connected', ready: { ...ready, snapshotOpen: true } }
+    let finish
+    const read = vi.fn(() => new Promise(resolve => { finish = resolve }))
+    createProjectDrawingEditorTransport.mockReturnValue({ read, save: vi.fn(), restore: vi.fn() })
+    render(<LeafPlatformScene />)
+    fireEvent.click(screen.getByRole('button', { name: 'Open in AutoCAD' }))
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: 'leaf.jwt' }))
+      finish({ bytes: new Uint8Array([97, 98, 99]),
+        source_sha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' })
+    })
+    expect(bridge.openSnapshot).not.toHaveBeenCalled()
   })
 
   it.each([undefined, false, true])('mounts Branch tools only with runTool true (%s)', async (runTool) => {

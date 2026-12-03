@@ -407,6 +407,55 @@ def test_estimate_canonical_save_and_exact_historical_retry(estimate_lane):
     assert s.publications[-1] == first
 
 
+@pytest.mark.parametrize("floor, low_rate, high_rate, measured_total, billed_total", [
+    ("16.20", "12.50", "7.50", "25.00", "16.20"),
+    ("36.50", "25.20", "18.00", "50.40", "36.50"),
+    ("18.00", "16.00", "10.00", "32.00", "20.00"),
+])
+def test_estimate_saves_volume_tier_quantity_basis(
+        estimate_lane, floor, low_rate, high_rate, measured_total, billed_total):
+    from decimal import Decimal
+    import project_estimate_custody as custody
+
+    s = estimate_lane
+    original = custody.material.encode_estimate(s.saved["result"]["estimate"])
+    previous = s.successor
+    card = deepcopy(s.card)
+    rate = card["rates"][0]
+    line_id = rate["line_id"]
+    measured = Decimal(next(row["quantity"] for row in s.saved["result"]["estimate"]["lines"]
+                            if row["line_id"] == line_id))
+    billed = str(int(measured * 2))
+    rate.update(
+        increment=billed, increment_semantics="ceil_quantity_before_pricing",
+        tier_mode="volume", tiers=[{"up_to": str(measured), "rate": low_rate},
+                                   {"up_to": None, "rate": high_rate}],
+        price_basis=str(measured), basis_unit=rate["unit"],
+        minimum_amount=floor, minimum_semantics="per_line_floor_after_rounding",
+    )
+    for sequence, (basis, total) in enumerate(
+            [("measured", measured_total), ("billed", billed_total), (None, billed_total)], 1):
+        if basis is None:
+            rate.pop("tier_quantity_basis")
+        else:
+            rate["tier_quantity_basis"] = basis
+        s.request_id = UUID(int=2000000 + sequence)
+        s.successor_id = UUID(int=2000010 + sequence)
+        s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+        saved = s.save_estimate(card)["result"]["estimate"]
+        row = next(row for row in saved["lines"] if row["line_id"] == line_id)
+        assert (row["quantity"], row["billed_quantity"], row["amount"]) == (str(measured), billed, total)
+        assert saved["rate_card"] == card and saved["priced_subtotal"] == total
+        raw = s.publications[-1][-1]["_restored_intake"]
+        binding = replace(previous.binding, input_version_id=s.successor_id,
+                          version=replace(previous.binding.version, version_id=s.successor_id))
+        s.successor = replace(previous, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                              intake_sha256=sha256(raw).hexdigest())
+        reopened = custody.read_estimate(s.tenant, s.project, s.drawing, s.successor_id)["result"]["estimate"]
+        assert custody.material.encode_estimate(reopened) == custody.material.encode_estimate(saved)
+    assert custody.material.encode_estimate(json.loads(previous.intake[custody.KEY]["estimate"])) == original
+
+
 def test_estimate_reopen_empty_and_changed_source(estimate_lane, monkeypatch):
     import project_estimate_custody as custody
     s = estimate_lane
@@ -550,6 +599,456 @@ def test_estimate_parent_router_save_read_export_and_request_guards(estimate_lan
     response = client.get(saved_url)
     assert response.status_code == 401 and response.headers["cache-control"] == "no-store"
     assert "private authentication detail" not in response.text
+
+
+@pytest.mark.parametrize("overrides, minimum, total", [
+    ({"as_of": "2026-01-01"}, None, "30.00"),
+    ({}, None, "32.02"),
+    ({"as_of": "2029-01-01"}, None, "36.49"),
+    ({"base_date": "2024-02-29", "as_of": "2025-02-27"}, None, "30.00"),
+    ({"base_date": "2024-02-29", "as_of": "2025-02-28"}, None, "32.02"),
+    ({}, "33.00", "33.00"),
+    ({"base_date": "2026-01-02", "as_of": "2026-01-01"}, None, None),
+    ({"base_date": "2026-W01-4"}, None, None),
+    ({"annual_basis_points": True}, None, None),
+    ({"annual_basis_points": 10001}, None, None),
+    ({"as_of": "2127-01-01"}, None, None),
+    ({"rounding": "half_up"}, None, None),
+], ids=["base-date", "one-anniversary-half-even", "three-anniversaries",
+        "leap-anniversary-eve", "leap-anniversary", "fixed-floor", "reversed-dates",
+        "noncanonical-date", "boolean-basis-points", "basis-points-limit", "anniversary-limit",
+        "unsupported-rounding"])
+def test_estimate_anniversary_escalation(estimate_lane, monkeypatch, overrides, minimum, total):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    s = estimate_lane
+    prior_id, prior = s.successor_id, s.successor
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: s.tenant
+    client = TestClient(app)
+    base = f"/api/projects/{s.project}/drawings/{s.drawing}/versions"
+    prior_url = f"{base}/{prior_id}/estimates/export"
+    original = client.get(prior_url)
+    assert original.status_code == 200
+
+    card = deepcopy(s.card)
+    rate = card["rates"][0]
+    rate.update(rate="0.25", increment="120", increment_semantics="ceil_quantity_before_pricing")
+    if minimum is not None:
+        rate.update(minimum_amount=minimum, minimum_semantics="per_line_floor_after_rounding")
+    card["cost_escalation"] = {
+        "base_date": "2026-01-01", "as_of": "2027-01-01", "annual_basis_points": 675,
+        "compound": "anniversary", "rounding": "half_even_final_cent", **overrides,
+    }
+    s.request_id = UUID(int=2200001)
+    s.successor_id = UUID(int=2200002)
+    s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+    resolve = project.resolve_context
+
+    def resolve_both(tenant, proj, version_id, **kwargs):
+        if version_id == prior_id and proj == s.project and kwargs.get("drawing_id") == s.drawing:
+            return prior
+        return resolve(tenant, proj, version_id, **kwargs)
+
+    monkeypatch.setattr(project, "resolve_context", resolve_both)
+    response = client.post(f"{base}/{s.source_id}/estimates",
+        json={"rate_card": card, "catalog_digest": tools_cases.manifest("solar-takeoff")},
+        headers={"Idempotency-Key": str(s.request_id), "X-Checkout-Capability": s.capability})
+    if total is None:
+        assert response.status_code == 400
+        assert response.json()["error"]["reason_code"] == "ESTIMATE_RATE_CARD_INVALID"
+        assert len(s.publications) == 1
+    else:
+        assert response.status_code == 200, response.text
+        assert len(s.publications) == 2
+        saved = response.json()["result"]["estimate"]
+        line = next(row for row in saved["lines"] if row["line_id"] == rate["line_id"])
+        assert (line["billed_quantity"], line["rate"], line["amount"]) == ("120", "0.25", total)
+        assert saved["priced_subtotal"] == total
+        assert saved["rate_card"] == card
+        raw = s.publications[-1][-1]["_restored_intake"]
+        binding = replace(prior.binding, input_version_id=s.successor_id,
+                          version=replace(prior.binding.version, version_id=s.successor_id))
+        s.successor = replace(prior, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                              intake_sha256=sha256(raw).hexdigest())
+        new_url = f"{base}/{s.successor_id}/estimates"
+        reopened, exported = (client.get(url) for url in (new_url, new_url + "/export"))
+        assert reopened.status_code == exported.status_code == 200
+        assert reopened.json()["result"]["estimate"] == exported.json() == saved
+        assert exported.headers["etag"] == '"' + saved["content_sha256"] + '"'
+    again = client.get(prior_url)
+    assert again.status_code == 200
+    assert (again.content, again.headers["etag"]) == (original.content, original.headers["etag"])
+
+
+@pytest.mark.parametrize("bps, released, held", [
+    (0, 0, 0), (750, 0, 225), (750, 100, 125), (750, 225, 0),
+    (15, 0, 4), (25, 0, 8), (10000, 0, 3000),
+    (750, 226, None), (True, 0, None), (750, True, None), (10001, 0, None),
+])
+def test_estimate_retainage(estimate_lane, bps, released, held):
+    import project_estimate_custody as custody
+
+    s = estimate_lane
+    prior = s.successor
+    original = custody.material.encode_estimate(s.saved["result"]["estimate"])
+    card = deepcopy(s.card)
+    rate = card["rates"][0]
+    rate.update(rate="0.25", increment="120", increment_semantics="ceil_quantity_before_pricing")
+    card["retainage"] = {
+        "contract_basis": "priced_subtotal", "withhold_basis_points": bps, "released_cents": released,
+    }
+    s.request_id = UUID(int=2200004)
+    s.successor_id = UUID(int=2200005)
+    s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+    if held is None:
+        refused("ESTIMATE_RATE_CARD_INVALID", lambda: s.save_estimate(card))
+        assert len(s.publications) == 1
+        return
+
+    saved = s.save_estimate(card)["result"]["estimate"]
+    assert len(s.publications) == 2
+    line = next(row for row in saved["lines"] if row["line_id"] == rate["line_id"])
+    assert line["amount"] == saved["priced_subtotal"] == "30.00"
+    assert saved["payment"] == {"withheld_cents": held, "payable_cents": 3000 - held}
+    assert saved["rate_card"] == card
+    raw = s.publications[-1][-1]["_restored_intake"]
+    binding = replace(prior.binding, input_version_id=s.successor_id,
+                      version=replace(prior.binding.version, version_id=s.successor_id))
+    s.successor = replace(prior, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                          intake_sha256=sha256(raw).hexdigest())
+    reopened = custody.read_estimate(s.tenant, s.project, s.drawing, s.successor_id)["result"]["estimate"]
+    assert custody.material.encode_estimate(reopened) == custody.material.encode_estimate(saved)
+    assert prior.intake[custody.KEY]["estimate"].encode() == original
+
+
+@pytest.mark.parametrize("overrides,rate,expected", [
+    ({}, "0.25", ("3.75", "2.40", "36.15", "3000")),
+    ({"method": "sequential"}, "0.25", ("3.75", "2.70", "36.45", "3375")),
+    ({"method": "sequential", "overhead_bps": 0, "profit_bps": 0}, "0.25",
+     ("0.00", "0.00", "30.00", "3000")),
+    ({"method": "sequential", "overhead_bps": 15, "profit_bps": 15}, "0.25",
+     ("0.04", "0.05", "30.09", "3004")),
+    ({"overhead_bps": 25, "profit_bps": 15}, "0.25", ("0.08", "0.04", "30.12", "3000")),
+    ({}, "0", ("0.00", "0.00", "0.00", "0")),
+    ({}, None, (None, None, None, None)),
+    ({"order": ["profit", "overhead"]}, "0.25", None),
+    ({"method": "other"}, "0.25", None),
+    ({"profit_bps": True}, "0.25", None),
+    ({"profit_bps": -1}, "0.25", None),
+    ({"overhead_bps": 10001}, "0.25", None),
+    ({"rounding": "half_up"}, "0.25", None),
+    ({"extra": 1}, None, None),
+], ids=["additive", "sequential", "zero-rates", "sequential-rounded-basis", "ties-to-even",
+        "zero-priced-base", "unpriced-base", "reversed-order", "unknown-method", "boolean-bps",
+        "negative-bps", "excess-bps", "unknown-rounding", "invalid-without-prices"])
+def test_estimate_overhead_profit(estimate_lane, monkeypatch, overrides, rate, expected):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    s = estimate_lane
+    prior_id, prior = s.successor_id, s.successor
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: s.tenant
+    client = TestClient(app)
+    base = f"/api/projects/{s.project}/drawings/{s.drawing}/versions"
+    prior_url = f"{base}/{prior_id}/estimates/export"
+    original = client.get(prior_url)
+    assert original.status_code == 200
+
+    card = deepcopy(s.card)
+    if rate is None:
+        card["rates"] = []
+    else:
+        card["rates"][0].update(rate=rate, increment="120", increment_semantics="ceil_quantity_before_pricing")
+    policy = {"method": "additive", "overhead_bps": 1250, "profit_bps": 800,
+              "order": ["overhead", "profit"], "rounding": "half_even_each_charge", **overrides}
+    card["overhead_profit"] = policy
+    if rate is not None:
+        card["retainage"] = {"contract_basis": "priced_subtotal", "withhold_basis_points": 1000, "released_cents": 0}
+    s.request_id = UUID(int=2200006)
+    s.successor_id = UUID(int=2200007)
+    s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+    resolve = project.resolve_context
+
+    def resolve_both(tenant, proj, version_id, **kwargs):
+        if version_id == prior_id and proj == s.project and kwargs.get("drawing_id") == s.drawing:
+            return prior
+        return resolve(tenant, proj, version_id, **kwargs)
+
+    monkeypatch.setattr(project, "resolve_context", resolve_both)
+    response = client.post(f"{base}/{s.source_id}/estimates",
+        json={"rate_card": card, "catalog_digest": tools_cases.manifest("solar-takeoff")},
+        headers={"Idempotency-Key": str(s.request_id), "X-Checkout-Capability": s.capability})
+    if expected is None:
+        assert response.status_code == 400
+        assert response.json()["error"]["reason_code"] == "ESTIMATE_RATE_CARD_INVALID"
+        assert len(s.publications) == 1
+    else:
+        assert response.status_code == 200, response.text
+        assert len(s.publications) == 2
+        saved = response.json()["result"]["estimate"]
+        old = original.json()
+        overhead, profit, subtotal, profit_basis = expected
+        ids = ("estimate.overhead", "estimate.profit")
+        charges = [row for row in saved["lines"] if row["line_id"] in ids]
+        assert saved["takeoff"] == old["takeoff"]
+        assert saved["rate_card"] == card and saved["priced_subtotal"] == subtotal
+        assert saved["unpriced_count"] == old["unpriced_count"] + (rate is None)
+        if subtotal is None:
+            assert charges == []
+            assert "payment" not in saved
+        else:
+            assert [row["line_id"] for row in charges] == list(ids)
+            assert [row["amount"] for row in charges] == [overhead, profit]
+            assert [row["source"] for row in charges] == [
+                {"method": policy["method"], "basis_cents": "0" if rate == "0" else "3000",
+                 "basis_points": policy["overhead_bps"]},
+                {"method": policy["method"], "basis_cents": profit_basis, "basis_points": policy["profit_bps"]},
+            ]
+            total_cents = int(subtotal.replace(".", ""))
+            assert sum(int(row["amount"].replace(".", "")) for row in saved["lines"] if row["amount"] is not None) == total_cents
+            withheld = round(total_cents / 10)
+            assert saved["payment"] == {"withheld_cents": withheld, "payable_cents": total_cents - withheld}
+        raw = s.publications[-1][-1]["_restored_intake"]
+        binding = replace(prior.binding, input_version_id=s.successor_id,
+                          version=replace(prior.binding.version, version_id=s.successor_id))
+        s.successor = replace(prior, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                              intake_sha256=sha256(raw).hexdigest())
+        new_url = f"{base}/{s.successor_id}/estimates"
+        reopened, exported = (client.get(url) for url in (new_url, new_url + "/export"))
+        assert reopened.status_code == exported.status_code == 200
+        assert reopened.json()["result"]["estimate"] == exported.json() == saved
+        assert exported.headers["etag"] == '"' + saved["content_sha256"] + '"'
+
+        for before, after, from_existing in ((prior_id, s.successor_id, False), (s.successor_id, prior_id, True)):
+            response = client.get(f"{base}/{before}/estimates/compare", params={"compare_version_id": str(after)})
+            assert response.status_code == 200, response.text
+            diff = response.json()["result"]
+            assert sum(int(row["subtotal_delta_cents"]) for row in diff["lines"]) == int(diff["subtotal_delta_cents"])
+            diff_charges = [row for row in diff["lines"] if row["line_id"] in ids]
+            existing, absent = ("before", "after") if from_existing else ("after", "before")
+            assert [row[existing]["amount"] for row in diff_charges] == [row["amount"] for row in charges]
+            assert all(row[absent]["amount"] is None for row in diff_charges)
+    again = client.get(prior_url)
+    assert again.status_code == 200
+    assert (again.content, again.headers["etag"]) == (original.content, original.headers["etag"])
+
+
+@pytest.mark.parametrize("terms,expected,overtime,with_financial_terms", [
+    ({"worked_minutes": 450}, "180.00", 0, False),
+    ({"worked_minutes": 480}, "192.00", 0, False),
+    ({"worked_minutes": 510}, "210.00", 30, False),
+    ({"worked_minutes": 510, "extra_premium_percent": 0}, "204.00", 30, False),
+    ({"worked_minutes": 3, "ordinary_hour_cents": 10}, "0.00", 0, False),
+    ({"worked_minutes": 9, "ordinary_hour_cents": 10}, "0.02", 0, False),
+    ({"worked_minutes": 510}, "252.00", 30, True),
+    ({"worked_minutes": True}, None, None, False),
+    ({"threshold_minutes": -1}, None, None, False),
+    ({"extra_premium_percent": 1001}, None, None, False),
+    ({"ordinary_hour_cents": 12.5}, None, None, False),
+    ({"extra_field": 1}, None, None, False),
+], ids=["below", "at", "above", "no-premium", "even-down", "even-up", "labor-only-with-markups",
+        "boolean-minutes", "negative-threshold", "excess-premium", "fractional-cents", "unknown-field"])
+def test_shift_overtime_save_reopen_compare_and_export(
+    estimate_lane, monkeypatch, terms, expected, overtime, with_financial_terms,
+):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    s = estimate_lane
+    prior_id, prior = s.successor_id, s.successor
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: s.tenant
+    client = TestClient(app)
+    base = f"/api/projects/{s.project}/drawings/{s.drawing}/versions"
+    prior_url = f"{base}/{prior_id}/estimates/export"
+    original = client.get(prior_url)
+    assert original.status_code == 200
+    card = deepcopy(s.card)
+    card["overtime"] = {"worked_minutes": 510, "ordinary_hour_cents": 2400,
+                        "threshold_minutes": 480, "extra_premium_percent": 50, **terms}
+    card["rates"][0].update(rate="0.25", increment="120", increment_semantics="ceil_quantity_before_pricing")
+    if with_financial_terms:
+        card.update(rates=[], cost_escalation={
+            "base_date": "2026-07-01", "as_of": "2027-07-01", "annual_basis_points": 2000,
+            "compound": "anniversary", "rounding": "half_even_final_cent",
+        }, overhead_profit={
+            "method": "additive", "overhead_bps": 1000, "profit_bps": 0,
+            "order": ["overhead", "profit"], "rounding": "half_even_each_charge",
+        }, retainage={"contract_basis": "priced_subtotal", "withhold_basis_points": 1000, "released_cents": 0})
+    s.request_id = UUID(int=2200092)
+    s.successor_id = UUID(int=2200093)
+    s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+    resolve = project.resolve_context
+
+    def resolve_both(tenant, proj, version_id, **kwargs):
+        if version_id == prior_id and proj == s.project and kwargs.get("drawing_id") == s.drawing:
+            return prior
+        return resolve(tenant, proj, version_id, **kwargs)
+
+    monkeypatch.setattr(project, "resolve_context", resolve_both)
+    response = client.post(f"{base}/{s.source_id}/estimates",
+        json={"rate_card": card, "catalog_digest": tools_cases.manifest("solar-takeoff")},
+        headers={"Idempotency-Key": str(s.request_id), "X-Checkout-Capability": s.capability})
+    if expected is None:
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["reason_code"] == "ESTIMATE_RATE_CARD_INVALID"
+        assert len(s.publications) == 1
+    else:
+        assert response.status_code == 200, response.text
+        assert len(s.publications) == 2
+        saved = response.json()["result"]["estimate"]
+        old = original.json()
+        assert saved["takeoff"] == old["takeoff"]
+        assert saved["rate_card"] == card
+        assert saved["unpriced_count"] == old["unpriced_count"] + with_financial_terms
+        labor_id = "estimate.shift_labor"
+        labor = next(row for row in saved["lines"] if row["line_id"] == labor_id)
+        assert (labor["unit"], labor["quantity"], labor["amount"]) == (
+            "min", str(card["overtime"]["worked_minutes"]), expected)
+        assert labor["source"] == {**card["overtime"], "overtime_minutes": overtime}
+        original_labor = next(row for row in saved["lines"] if row["line_id"] == "phase_b.labor")
+        assert original_labor["pricing_reason"] == "NONCOMPUTED_LINE"
+        assert original_labor["quantity"] is None
+        amount_cents = int(expected.replace(".", ""))
+        if with_financial_terms:
+            assert saved["priced_subtotal"] == "277.20"
+            assert saved["payment"] == {"withheld_cents": 2772, "payable_cents": 24948}
+        else:
+            assert int(saved["priced_subtotal"].replace(".", "")) == amount_cents + 3000
+        raw = s.publications[-1][-1]["_restored_intake"]
+        binding = replace(prior.binding, input_version_id=s.successor_id,
+                          version=replace(prior.binding.version, version_id=s.successor_id))
+        s.successor = replace(prior, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                              intake_sha256=sha256(raw).hexdigest())
+        new_url = f"{base}/{s.successor_id}/estimates"
+        reopened, exported = (client.get(url) for url in (new_url, new_url + "/export"))
+        assert reopened.status_code == exported.status_code == 200
+        assert reopened.json()["result"]["estimate"] == exported.json() == saved
+        assert exported.headers["etag"] == '"' + saved["content_sha256"] + '"'
+        compared = client.get(f"{base}/{prior_id}/estimates/compare",
+                              params={"compare_version_id": str(s.successor_id)})
+        assert compared.status_code == 200, compared.text
+        difference = compared.json()["result"]
+        delta = next(row for row in difference["lines"] if row["line_id"] == labor_id)
+        assert delta["before"]["amount"] is None and delta["after"]["amount"] == expected
+        assert int(delta["subtotal_delta_cents"]) == amount_cents
+        assert sum(int(row["subtotal_delta_cents"]) for row in difference["lines"]) == int(
+            difference["subtotal_delta_cents"])
+    again = client.get(prior_url)
+    assert (again.status_code, again.content, again.headers["etag"]) == (
+        200, original.content, original.headers["etag"])
+
+
+@pytest.mark.parametrize("date,expected,reason", [
+    ("2026-01-01", "6.00", None),
+    ("2026-02-01", "16.00", None),
+    ("2026-03-01", None, "RATE_WINDOW_GAP"),
+    ("2026-04-01", None, "RATE_WINDOW_OVERLAP"),
+    ("2026-02-30", None, "ESTIMATE_RATE_CARD_INVALID"),
+    (None, None, "MISSING_ASOF"),
+], ids=["inclusive-start", "shared-boundary", "exclusive-end", "overlap", "invalid-day", "missing-date"])
+def test_dated_estimate_save_reopen_compare_and_export(estimate_lane, monkeypatch, date, expected, reason):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    s = estimate_lane
+    prior_id, prior = s.successor_id, s.successor
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: s.tenant
+    client = TestClient(app)
+    base = f"/api/projects/{s.project}/drawings/{s.drawing}/versions"
+    prior_url = f"{base}/{prior_id}/estimates/export"
+    original = client.get(prior_url)
+    assert original.status_code == 200
+
+    card = deepcopy(s.card)
+    flat = card["rates"][0]
+    line_id = flat["line_id"]
+    january, february, march, april, may, june = (
+        f"2026-{month:02d}-01T00:00:00Z" for month in range(1, 7)
+    )
+    card["as_of"] = f"{date}T00:00:00Z" if date else None
+    card["rates"] = [
+        dict(flat, start=february, end=march, rate="4.00", increment="2",
+             increment_semantics="ceil_quantity_before_pricing"),
+        dict(flat, start=january, end=june, unit="incorrect_unit", rate="900.00"),
+        dict(flat, start=april, end=may, rate="5.00"),
+        dict(flat, start=january, end=february, rate="2.00"),
+        dict(flat, start=april, end=june, rate="6.00"),
+    ]
+    s.request_id = UUID(int=2200010)
+    s.successor_id = UUID(int=2200011)
+    s.receipt = {"drawing_version": {"version_id": str(s.successor_id)}}
+    resolve = project.resolve_context
+
+    def resolve_both(tenant, proj, version_id, **kwargs):
+        if version_id == prior_id and proj == s.project and kwargs.get("drawing_id") == s.drawing:
+            return prior
+        return resolve(tenant, proj, version_id, **kwargs)
+
+    monkeypatch.setattr(project, "resolve_context", resolve_both)
+    response = client.post(f"{base}/{s.source_id}/estimates",
+        json={"rate_card": card, "catalog_digest": tools_cases.manifest("solar-takeoff")},
+        headers={"Idempotency-Key": str(s.request_id), "X-Checkout-Capability": s.capability})
+    if reason and reason != "RATE_WINDOW_GAP":
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["reason_code"] == reason
+        assert len(s.publications) == 1
+    else:
+        assert response.status_code == 200, response.text
+        assert len(s.publications) == 2
+        saved = response.json()["result"]["estimate"]
+        line = next(row for row in saved["lines"] if row["line_id"] == line_id)
+        assert (line["amount"], line["pricing_reason"]) == (expected, reason)
+        assert saved["priced_subtotal"] == expected
+        card["rates"].sort(key=lambda row: (row["start"], row["end"]))
+        assert saved["rate_card"] == card
+        raw = s.publications[-1][-1]["_restored_intake"]
+        binding = replace(prior.binding, input_version_id=s.successor_id,
+                          version=replace(prior.binding.version, version_id=s.successor_id))
+        s.successor = replace(prior, binding=binding, intake_bytes=raw, intake=json.loads(raw),
+                              intake_sha256=sha256(raw).hexdigest())
+        new_url = f"{base}/{s.successor_id}/estimates"
+        reopened, exported = (client.get(url) for url in (new_url, new_url + "/export"))
+        assert reopened.status_code == exported.status_code == 200
+        assert reopened.json()["result"]["estimate"] == exported.json() == saved
+        assert exported.headers["etag"] == '"' + saved["content_sha256"] + '"'
+
+        compared = client.get(f"{base}/{prior_id}/estimates/compare",
+                              params={"compare_version_id": str(s.successor_id)})
+        assert compared.status_code == 200, compared.text
+        difference = compared.json()["result"]
+        assert sum(int(row["subtotal_delta_cents"]) for row in difference["lines"]) == int(
+            difference["subtotal_delta_cents"]
+        )
+    again = client.get(prior_url)
+    assert again.status_code == 200
+    assert (again.content, again.headers["etag"]) == (original.content, original.headers["etag"])
+
+
+def test_estimate_anniversary_escalation_on_flat_rate(estimate_lane):
+    from decimal import Decimal
+
+    s = estimate_lane
+    card = deepcopy(s.card)
+    rate = card["rates"][0]
+    rate["rate"] = "0.25"
+    card["cost_escalation"] = {
+        "base_date": "2026-07-01", "as_of": "2027-07-01", "annual_basis_points": 2000,
+        "compound": "anniversary", "rounding": "half_even_final_cent",
+    }
+    s.request_id = UUID(int=2200003)
+    saved = s.save_estimate(card)["result"]["estimate"]
+    line = next(row for row in saved["lines"] if row["line_id"] == rate["line_id"])
+    assert Decimal(line["amount"]) == Decimal(line["quantity"]) * Decimal("0.30")
+    assert "billed_quantity" not in line and line["rate"] == "0.25"
 
 
 @pytest.mark.parametrize("new_rate,expected_sign", [("2.75", 1), ("0.25", -1), (None, -1)],

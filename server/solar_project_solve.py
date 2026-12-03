@@ -10,6 +10,7 @@ import time
 from uuid import UUID
 
 import deps
+import emf_metrics
 import leaf_cloud_client as cloud
 import platform_link
 import solar_project_context as project
@@ -39,6 +40,21 @@ def _store():
 
 def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def _emit_solve_failure(reason_code):
+    try:
+        emf_metrics.emit_solar_solve_failure(reason_code)
+    except Exception as metric_exc:  # noqa: BLE001 - metrics must never break Solve
+        logger.debug("solar_solve_failure metric emission failed: %s", type(metric_exc).__name__)
+
+
+def _emit_solve_failure_for_exception(exc):
+    try:
+        from solar_project_jobs import solve_failure_reason_code
+        emf_metrics.emit_solar_solve_failure(solve_failure_reason_code(exc))
+    except Exception as metric_exc:  # noqa: BLE001 - metrics must never break Solve
+        logger.debug("solar_solve_failure metric emission failed: %s", type(metric_exc).__name__)
 
 
 def refuse_split(params, solve_context):
@@ -194,6 +210,7 @@ def _async_response(store, scope, lease, request, grant, guard, deadline):
             # The lease lapses and the next attempt resumes custody. After the
             # last attempt the job fails ATTEMPTS_EXHAUSTED; the exchange stays
             # sending. A user's next solve creates a new job.
+            _emit_solve_failure("TIMEOUT")
             return None
         exchange = store.get_exchange(scope, lease)
         if exchange.get("grid_id") is None:
@@ -240,6 +257,64 @@ def _async_response(store, scope, lease, request, grant, guard, deadline):
 def _piece_scope(scope, binding, index):
     return _store().PieceExchangeScope(scope.org_id, scope.project_id, scope.drawing_id,
         scope.job_id, index, binding["source_rev"], binding["graph_sha256"], binding["source_hash"])
+
+
+def _piece_idempotency_key(job_id, index):
+    return f"{job_id}-piece-{index}"
+
+
+def _piece_async_response(request, grant, idempotency_key, guard, deadline):
+    # The handle is local: a restarted worker resubmits the identical piece key.
+    grid_id = None
+    while not guard.lost:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise cloud.CloudError("solve_outcome_unknown", 502)
+        if grid_id is None:
+            status, value = cloud.submit_stringer_async(request, grant, idempotency_key,
+                remaining_seconds=remaining)
+        else:
+            status, value = cloud.get_stringer_result(grid_id, grant,
+                remaining_seconds=remaining)
+        if guard.lost:
+            return None
+        if time.monotonic() >= deadline:
+            raise cloud.CloudError("solve_outcome_unknown", 502)
+        if status == "completed":
+            return value
+        if status == "accepted":
+            grid_id = value
+            continue
+        if status in {"expired", "missing"}:
+            raise cloud.CloudError("solve_outcome_unknown", 502)
+        if status not in {"pending", "busy", "retryable"}:
+            raise cloud.CloudError("cloud_response_invalid", 502)
+        delay = SOLVE_POLL_INTERVAL_SECONDS
+        if status in {"busy", "retryable"}:
+            delay = max(delay, value)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(delay, remaining))
+    return None
+
+
+def _capture_piece_response(store, scope, lease, raw):
+    # No durable sending state is needed before this idempotent network call.
+    # Commit intent and response together so a restart cannot strand a piece
+    # in the legacy sending state, which has no retry authority. Keep all of
+    # 0104's async metadata columns NULL; the grid handle never enters custody.
+    args = store._parameters(scope, lease)
+    args.update(send_protocol=None, send_principal_sha256=None)
+
+    def capture(conn):
+        _, exchange = store._lock(conn, args)
+        if exchange["state"] != "prepared":
+            raise store.ExchangeStateError()
+        store._write(conn, store.BEGIN_SEND_SQL, args)
+        store.capture_response(scope, lease, response_bytes=raw, response_sha256=_sha(raw),
+            solver_endpoint=cloud.SOLVER_URL, solver_version="1.0.0", conn=conn)
+
+    platform_link.platform_db().run_transaction(capture)
 
 
 def _piece_plan(plan, piece):
@@ -292,9 +367,8 @@ def _prepare_piece(job, context, plan, index, scope, lease, guard):
         exchange = store.prepare_exchange(scope, lease, **reservation)
     if any(exchange[key] != value for key, value in reservation.items()):
         raise store.ExchangeConflict()
-    # A sending row is reconciled against durable custody before any dispatch.
-    # The synchronous protocol has no upstream deduplication promise: missing
-    # response custody becomes outcome_unknown and is never sent again.
+    # Reconcile old synchronous sends conservatively. New async pieces stay
+    # prepared until response capture, so retries reuse the same upstream key.
     resume = store.resume_exchange(scope, lease)
     if resume.action == "outcome_unknown":
         raise cloud.CloudError("solve_outcome_unknown", 502)
@@ -306,29 +380,28 @@ def _prepare_piece(job, context, plan, index, scope, lease, guard):
         except cloud.CloudError as exc:
             store.refuse_exchange(scope, lease, reason_code=exc.classification)
             raise
-        if guard.lost or not store.begin_send(scope, lease):
+        if guard.lost:
             return None
         try:
-            raw = cloud.post_stringer(cloud.PieceStringerRequest.model_validate(
-                plan["split_binding"]["pieces"][index]["request"]), grant, preserve_uncertainty=True)
+            raw = _piece_async_response(cloud.PieceStringerRequest.model_validate(
+                plan["split_binding"]["pieces"][index]["request"]), grant,
+                _piece_idempotency_key(str(job["job_id"]), index), guard,
+                time.monotonic() + SOLVE_POLL_BUDGET_SECONDS)
         except cloud.CloudError as exc:
             if guard.lost:
                 return None
-            if exc.classification == "solve_outcome_unknown":
-                store.record_outcome_unknown(scope, lease)
-            else:
+            if exc.classification != "solve_outcome_unknown":
                 store.refuse_exchange(scope, lease, reason_code=exc.classification)
             raise
         except Exception:
             return None
-        if guard.lost:
+        if guard.lost or raw is None:
             return None
         if type(raw) is not bytes or not 1 <= len(raw) <= store.MAX_RESPONSE_BYTES:
             store.refuse_exchange(scope, lease, reason_code="cloud_response_invalid")
             raise cloud.CloudError("cloud_response_invalid", 502)
         try:
-            store.capture_response(scope, lease, response_bytes=raw, response_sha256=_sha(raw),
-                solver_endpoint=cloud.SOLVER_URL, solver_version="1.0.0")
+            _capture_piece_response(store, scope, lease, raw)
         except Exception:
             return None
     if guard.lost:
@@ -610,6 +683,15 @@ def _prepare_split(job, context, plan, exchange, scope, lease, guard):
 
 
 def prepare_job(job, guard):
+    try:
+        return _prepare_job(job, guard)
+    except Exception as exc:
+        if not getattr(guard, "lost", False):
+            _emit_solve_failure_for_exception(exc)
+        raise
+
+
+def _prepare_job(job, guard):
     import xbench_solver_fault
     solver_fault = xbench_solver_fault.validate(job["execution_context"].get("xbench_solver_fault"))
     deadline = time.monotonic() + SOLVE_POLL_BUDGET_SECONDS

@@ -82,6 +82,11 @@ def test_project_blank_zip_keeps_sizing_unavailable(empty_graph):
     ({"name": 12}, "INVALID_PROJECT_REQUEST"),
     ({"name": "\ud800"}, "INVALID_PROJECT_REQUEST"),
     ({"zip_code": "\ud800"}, "INVALID_PROJECT_REQUEST"),
+    ({"installation_design": "Carport"}, "INVALID_PROJECT_REQUEST"),
+    ({"installation_design": "roof"}, "INVALID_PROJECT_REQUEST"),
+    ({"installation_design": ""}, "INVALID_PROJECT_REQUEST"),
+    ({"installation_design": None}, "INVALID_PROJECT_REQUEST"),
+    ({"installation_design": 1}, "INVALID_PROJECT_REQUEST"),
     ({}, "INVALID_PROJECT_REQUEST"),
     ({"latitude": float("nan"), "longitude": 0}, "INVALID_PROJECT_COORDINATES"),
 ])
@@ -403,8 +408,8 @@ def test_project_settings_schema_accepts_setup_and_rejects_unknown_or_empty():
     Draft7Validator.check_schema(schema)
     validator = Draft7Validator(schema)
     assert validator.is_valid({"expected_rev": 0, "project_changes": {
-        "name": " Roof A ", "zip_code": "44224"}})
-    for patch in ({"city": "x"}, {}):
+        "name": " Roof A ", "zip_code": "44224", "installation_design": "Ground"}})
+    for patch in ({"city": "x"}, {}, {"installation_design": "Carport"}, {"installation_design": 1}):
         assert not validator.is_valid({"expected_rev": 0, "project_changes": patch})
 
 
@@ -473,3 +478,30 @@ def test_project_settings_still_requires_valid_change_sets(graph, extra):
         params["project_changes"] = {"name": "Roof A"}
     with pytest.raises(GraphValidationError, match="INVALID_SETTINGS_REQUEST"):
         settings.run(graph, params)
+
+
+def test_project_installation_design_edits_on_empty_graph(empty_graph):
+    assert empty_graph["project"]["installation_design"] == "Roof"
+    ground = settings.run(empty_graph, {"expected_rev": 0, "project_changes": {
+        "installation_design": "Ground"}})
+    assert ground["project"]["installation_design"] == "Ground"
+    assert ground["rev"] == 1 and ground["project"]["rev"] == 1
+    assert empty_graph["project"]["installation_design"] == "Roof"
+    roof = settings.run(ground, {"expected_rev": 1, "project_changes": {
+        "installation_design": "Roof"}})
+    assert roof["project"]["installation_design"] == "Roof"
+    assert roof["rev"] == 2 and roof["project"]["rev"] == 2
+
+
+def test_project_installation_design_refused_with_frames_and_noop_allowed(graph):
+    before = copy.deepcopy(graph)
+    assert graph["frames"] and graph["project"]["installation_design"] == "Roof"
+    with pytest.raises(GraphValidationError) as error:
+        settings.run(graph, {"expected_rev": 0, "project_changes": {
+            "name": "Should Not Apply", "installation_design": "Ground"}})
+    assert error.value.code == "INSTALLATION_DESIGN_MISMATCH"
+    assert graph == before
+    noop = settings.run(graph, {"expected_rev": 0, "project_changes": {
+        "installation_design": "Roof"}})
+    assert noop["project"]["installation_design"] == "Roof"
+    assert noop["rev"] == 1

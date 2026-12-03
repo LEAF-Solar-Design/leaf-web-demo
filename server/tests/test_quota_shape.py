@@ -23,8 +23,12 @@ import os
 import sys
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import pytest
 
 SERVER_DIR = Path(__file__).resolve().parent.parent
@@ -36,8 +40,10 @@ if str(SERVER_DIR) not in sys.path:
 # this unit-only test suite never touches the real DB (mirrors test_wave2.py).
 os.environ.setdefault("JOBS_DB", str(Path(tempfile.mkdtemp(prefix="quota-shape-jobs-")) / "jobs.db"))
 
+import build_receipts  # noqa: E402
 import deps  # noqa: E402
-from routers.jobs import _record_body  # noqa: E402
+import jobs  # noqa: E402
+from routers.jobs import _record_body, router  # noqa: E402
 
 
 def _load_usage():
@@ -320,3 +326,91 @@ def test_summary_list_preserves_current_caller_binding_and_denied_rows(monkeypat
     state["allowed"] = False
     assert routes.list_jobs(tenant=tenant, summary=summary)["jobs"] == []
     assert state["resolutions"] == state["checks"] == 2
+
+
+# Opt-in count types from stored worker results.
+@pytest.fixture
+def count_report_client(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(jobs, "job_store_mode", lambda: "legacy")
+    monkeypatch.setattr(jobs, "DB_PATH", tmp_path / "jobs.sqlite")
+    monkeypatch.setattr(jobs, "_conn", None)
+    monkeypatch.setattr(jobs, "ensure_started", lambda: None)
+    executor = SimpleNamespace(submit=lambda *args, **kwargs: None)
+    monkeypatch.setattr(jobs, "_executors", {jobs.LANE_FAST: executor, jobs.LANE_SLOW: executor})
+    monkeypatch.setattr(jobs.platform_link, "on_submit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(jobs.platform_link, "list_canonical_jobs", lambda *args, **kwargs: [])
+    monkeypatch.setattr(jobs, "_emit_job_terminal", lambda *args, **kwargs: None)
+    monkeypatch.setattr(jobs, "_emit_job_terminal_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        build_receipts, "write_terminal_receipt",
+        partial(build_receipts.write_terminal_receipt, base=tmp_path / "receipts"),
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[deps.require_tenant] = lambda: "count-report-owner"
+    with TestClient(app) as mounted:
+        yield mounted
+    jobs.reset_connection()
+
+
+def _submit_count_job(payload, *, owner="count-report-owner", status="complete"):
+    tool = {"name": "count-by-layer", "engine_op": "count_by_layer",
+            "capabilities": ["drawing.read"], "params": {}}
+    job_id = jobs.submit_job(owner, tool, {}, "local-sample", aps_live=False)
+    if status == "submitted":
+        return job_id
+    worker = "count-report-worker"
+    assert jobs.claim_lease(job_id, worker) == 1
+    if status == "complete":
+        output = {
+            "result_env": {"ok": True, "result": payload},
+            "provenance": {"attempt": 1, "execution_path": "local"},
+        }
+    else:
+        output = {"error": {"error_code": "BAD_PARAMS", "message": "No count"}}
+    assert jobs.complete_callback(job_id, status, worker_id=worker, **output) == "applied"
+    return job_id
+
+
+@pytest.mark.parametrize("summary", [True, False])
+def test_count_type_report_reads_saved_callbacks_without_coercion(count_report_client, summary):
+    cases = [
+        ({"count": True}, "boolean"),
+        ({"count": False}, "boolean"),
+        ({"count": 1}, "integer"),
+        ({"count": 0}, "integer"),
+        ({"count": 1.0}, "number"),
+        ({"count": "1"}, "string"),
+        ({"count": None}, "null"),
+        ({"count": [1]}, "array"),
+        ({"count": {"total": 1}}, "object"),
+        ({}, "missing"),
+    ]
+    expected = {_submit_count_job(payload): count_type for payload, count_type in cases}
+    incomplete = [_submit_count_job(None, status=status) for status in ("submitted", "failed")]
+    foreign = _submit_count_job({"count": True}, owner="other-owner")
+    jobs.reset_connection()
+
+    params = {"summary": summary}
+    response = count_report_client.get("/api/jobs", params={**params, "include_count_type": True})
+    assert response.status_code == 200, response.text
+    rows = {row["job_id"]: row for row in response.json()["jobs"]}
+    assert foreign not in rows
+    assert rows.keys() == set(expected) | set(incomplete)
+    assert {job_id: row["count_type"] for job_id, row in rows.items()
+            if "count_type" in row} == expected
+    assert all(("result" not in row) == summary for row in rows.values())
+
+    default = count_report_client.get("/api/jobs", params=params)
+    assert default.status_code == 200
+    assert all("count_type" not in row for row in default.json()["jobs"])
+
+
+def test_count_type_projection_respects_list_limit(count_report_client):
+    _submit_count_job({"count": True})
+    _submit_count_job({"count": 0})
+    response = count_report_client.get("/api/jobs", params={"limit": 1, "include_count_type": True})
+    assert response.status_code == 200
+    rows = response.json()["jobs"]
+    assert len(rows) == 1
+    assert rows[0]["count_type"] in {"boolean", "integer"}

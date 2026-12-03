@@ -10,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from psycopg import Error as PostgresError
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 
 import deps
 from demo_actor import DemoActorRefused, is_demo_context, resolve_demo_actor, require_demo_project
@@ -57,6 +57,7 @@ class CheckoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     holder: Optional[StrictStr] = Field(default=None, min_length=1, max_length=200)
     ttl_s: float = Field(default=3600, gt=0, le=86400, allow_inf_nan=False)
+    takeover: StrictBool = False
 
     @field_validator("ttl_s", mode="before")
     @classmethod
@@ -164,6 +165,10 @@ def context_route(project_id: UUID, input_version_id: UUID, drawing_id: Optional
             from solar_project_solve_preparation import prepare_solve as prepare
             preparation = prepare(context.intake, solve_frame, is_head=binding.is_head)
             if preparation["available"] and solve_frame is None:
+                from leaf_cloud_grants import solver_connection_refs
+                references = solver_connection_refs(str(binding.organization_id))
+                if references is not None:
+                    preparation["solver_connection_refs"] = references
                 _add_solve_history(context, preparation)
             result["solve_preparation"] = preparation
         return result
@@ -198,7 +203,8 @@ def acquire_route(project_id: UUID, drawing_id: UUID, req: Optional[CheckoutRequ
         _headers(tenant, project_id, x_org_id, x_project_id)
         request = req or CheckoutRequest()
         lease, token = service.acquire_project_checkout(tenant, project_id, drawing_id,
-            holder=request.holder, ttl_s=request.ttl_s, checkout_capability_token=x_checkout_capability)
+            holder=request.holder, ttl_s=request.ttl_s, checkout_capability_token=x_checkout_capability,
+            takeover=request.takeover)
         return {**_identity(lease.organization_id, project_id, drawing_id), "acquired": True,
                 "checkout": service.public_checkout(lease), "checkout_capability": token}
     return _dispatch(operation)
@@ -531,11 +537,14 @@ async def _solar_read_body(request: Request):
             raw.extend(chunk)
         body = json.loads(bytes(raw).decode("utf-8"), object_pairs_hook=service._object_pairs,
                           parse_constant=service._nonfinite, parse_float=service._json_float)
-        if (type(body) is not dict or set(body) - {"tool", "params", "catalog_digest", "current"}
+        if (type(body) is not dict
+                or set(body) - {"tool", "params", "catalog_digest", "current", "repair_damaged_metadata"}
                 or type(body.get("tool")) is not str or not body["tool"]
                 or type(body.get("catalog_digest")) is not str or not body["catalog_digest"]
                 or type(body.get("params", {})) is not dict
-                or type(body.get("current", False)) is not bool):
+                or type(body.get("current", False)) is not bool
+                or type(body.get("repair_damaged_metadata", False)) is not bool
+                or (body.get("current", False) and body.get("repair_damaged_metadata", False))):
             raise ValueError()
         return body
     except (ValueError, TypeError, UnicodeError, RecursionError):
@@ -555,7 +564,8 @@ def solar_read_route(project_id: str, drawing_id: str, input_version_id: str,
         proj, drawing, version = _output_scope(tenant, project_id, drawing_id,
             x_org_id, x_project_id, input_version_id)
         return output_reads.run_project_read(tenant, proj, drawing, version, body["tool"],
-            body.get("params", {}), catalog_digest=body["catalog_digest"], current=body.get("current", False))
+            body.get("params", {}), catalog_digest=body["catalog_digest"], current=body.get("current", False),
+            repair_damaged_metadata=body.get("repair_damaged_metadata", False))
     return _output_dispatch(operation)
 
 

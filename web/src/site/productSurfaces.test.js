@@ -17,13 +17,17 @@ import {
   surfaceRailState,
   setEstimatorSurfaceStatus,
   SURFACE_RAIL_PROBES,
+  EXTERNAL_SURFACE_LINKS,
+  externalSurfaceHref,
 } from './productSurfaces.js'
 import { groundShowsDrawing } from './SurfaceGrounds.jsx'
 import ProductSurfaceTabs from '../components/ProductSurfaceTabs.jsx'
 import * as surfaceOverlay from './useSurfaceContract.js'
 
+const STAGING_ESTIMATOR = 'https://estimator-studio-staging-973968415611.us-central1.run.app/3d/'
+
 describe('product surface contract', () => {
-  it('S1-A11 ignores Estimator overlays in both directions and never grants rail authority', () => {
+  it('S1-A11 ignores Estimator overlays: the tab is always the hosted-estimator link on /app', () => {
     const overlay = vi.spyOn(surfaceOverlay, 'useSurfaceConfigOverlay')
     const originalUrl = window.location.href
     window.history.replaceState({}, '', '/app')
@@ -35,8 +39,9 @@ describe('product surface contract', () => {
           const html = renderToStaticMarkup(createElement(ProductSurfaceTabs, {
             activeSurface: 'cad', states: productSurfaceStates(), onSelect: () => {}, mock: true,
           }))
-          expect(html.includes('id="product-surface-tab-estimator"')).toBe(on)
-          expect(surfaceRailState('estimator', { state: 'on' }, 'app')).toBe(on)
+          expect(html.includes('id="product-surface-link-estimator"')).toBe(true)
+          expect(html.includes('id="product-surface-tab-estimator"')).toBe(false)
+          expect(surfaceRailState('estimator', { state: 'on' }, 'app')).toBe(true)
         }
       }
     } finally {
@@ -45,21 +50,54 @@ describe('product surface contract', () => {
       window.history.replaceState({}, '', originalUrl)
     }
   })
-  it('Estimator has separate frozen rail authority and only opens in app with a binding', () => {
+  it('renders the Estimator as a new-tab link to the hosted estimator, never a selectable tab', () => {
+    const originalUrl = window.location.href
+    window.history.replaceState({}, '', '/app')
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    try {
+      host.innerHTML = renderToStaticMarkup(createElement(ProductSurfaceTabs, {
+        activeSurface: 'cad', states: productSurfaceStates(), onSelect: () => {}, mock: true,
+      }))
+      const link = host.querySelector('#product-surface-link-estimator')
+      expect(link?.tagName).toBe('A')
+      expect(link.getAttribute('href')).toBe(STAGING_ESTIMATOR)
+      expect(link.getAttribute('target')).toBe('_blank')
+      expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+      expect(link.getAttribute('role')).toBeNull()
+      expect(link.closest('[role="tablist"]')).not.toBeNull()
+      expect(host.querySelector('#product-surface-tab-estimator')).toBeNull()
+      expect(productSurfaceStates().estimator).toEqual({ state: 'available', label: 'Opens in new tab' })
+    } finally {
+      host.remove()
+      window.history.replaceState({}, '', originalUrl)
+    }
+  })
+  it('Estimator keeps frozen rail authority, opens only on the console and is never selectable', () => {
     expect(Object.isFrozen(SURFACE_RAIL_PROBES)).toBe(true)
     expect(Object.keys(SURFACE_RAIL_PROBES)).toEqual(['lab', 'estimator'])
+    expect(Object.isFrozen(EXTERNAL_SURFACE_LINKS)).toBe(true)
     try {
-      for (const status of [null, { state: 'off' }, { state: 'on', bindings: [] }, { state: 'on' }]) {
+      for (const status of [null, { state: 'off' }, { state: 'on', bindings: [] }, { state: 'on', bindings: [{ project_id: 'bound' }] }]) {
         setEstimatorSurfaceStatus(status)
-        expect(surfaceRailState('estimator', { state: 'on' }, 'app')).toBe(false)
+        expect(surfaceRailState('estimator', null, 'app')).toBe(true)
+        expect(surfaceRailState('estimator', null, 'tool')).toBe(false)
       }
-      setEstimatorSurfaceStatus({ state: 'on', bindings: [{ project_id: 'bound' }] })
-      expect(surfaceRailState('estimator', null, 'app')).toBe(true)
-      expect(surfaceRailState('estimator', { state: 'on' }, 'tool')).toBe(false)
+      expect(normalizeProductSurface('estimator')).toBe(DEFAULT_PRODUCT_SURFACE)
+      expect(productSurfaceFromSearch('?surface=estimator')).toBe(DEFAULT_PRODUCT_SURFACE)
+      expect(externalSurfaceHref('cad')).toBeNull()
+      expect(externalSurfaceHref('estimator')).toBe(STAGING_ESTIMATOR)
       expect(surfaceContract('estimator').chrome.rail).toBe('estimator')
       expect(surfaceGround('estimator')).toBe('embedded-app')
       expect(groundShowsDrawing('estimator')).toBe(false)
     } finally { setEstimatorSurfaceStatus(null) }
+  })
+  it('the Studio profile list can never offer an external-link surface', () => {
+    const app = readFileSync(`${process.cwd()}/src/App.jsx`, 'utf8')
+    const start = app.indexOf('environmentProfiles=')
+    expect(start).toBeGreaterThan(-1)
+    const expression = app.slice(start, app.indexOf('\n', start))
+    expect(expression).toContain('!Object.hasOwn(EXTERNAL_SURFACE_LINKS, item.id)')
   })
   it('C-04C row1 signed out still reads sign-in / Sign in', () => {
     expect(productSurfaceStates({ sessionActive: false, solarReady: true }).solar)
@@ -122,9 +160,10 @@ describe('product surface contract', () => {
     expect(surfaceGround('sheets')).toBe('sheet')
 
     // The rule is derived from the slot, not from the id: every selectable id
-    // is exactly a tab-declaring id.
+    // is exactly a tab-declaring id that is not an external link.
     for (const { id, contract } of PRODUCT_SURFACES) {
-      expect(normalizeProductSurface(id, null) === id).toBe(contract.chrome.tab && surfaceRailState(id, null))
+      expect(normalizeProductSurface(id, null) === id)
+        .toBe(contract.chrome.tab && surfaceRailState(id, null) && !Object.hasOwn(EXTERNAL_SURFACE_LINKS, id))
     }
   })
 

@@ -52,6 +52,7 @@ def review(lane, tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(author.router)
     client = TestClient(app)
+    lane.client = client
 
     def viewer(subject, role, tenant_id="tenant-a"):
         principal = deps.TenantContext(tenant_id, subject=subject)
@@ -129,6 +130,7 @@ def test_self_refused_in_all_mode_and_a_different_owner_can_publish(review, monk
     review.viewer("auth0|author", "owner")
     assert review.context().json() == {
         "viewer_may_approve": False, "approval_kind_if_approved": None, "review": None,
+        "refusal_reason_code": "self_approval_not_allowed",
         "flags": {"plan_mode": True, "inline_review": True, "self_approval": False},
     }
     refused(review.post(), 403, "self_approval_not_allowed")
@@ -208,6 +210,7 @@ def test_denial_records_clean_comment_and_minimal_context(review):
     assert (request["status"], request["reason_code"]) == ("denied", "reviewer_requested_changes")
     assert review.context().json() == {
         "viewer_may_approve": False, "approval_kind_if_approved": None,
+        "refusal_reason_code": "review_already_decided",
         "review": {key: result[key] for key in ("approval_kind", "decision", "decided_at", "approver_role")},
         "flags": {"inline_review": True, "plan_mode": True, "self_approval": True},
     }
@@ -217,6 +220,48 @@ def test_denial_records_clean_comment_and_minimal_context(review):
                     "UPDATE customization_review_decisions SET comment = NULL"):
             with pytest.raises(sqlite3.IntegrityError, match="immutable"):
                 conn.execute(sql)
+
+
+@pytest.mark.parametrize("subject,role,may_approve,reason", [
+    ("auth0|author", "editor", False, "approver_role_denied"),
+    ("auth0|reviewer", "reviewer", True, None),
+])
+def test_context_reports_eligibility_refusal(review, subject, role, may_approve, reason):
+    review.viewer(subject, role)
+    response = review.context()
+    assert response.status_code == 200
+    assert response.json()["viewer_may_approve"] is may_approve
+    assert response.json()["refusal_reason_code"] == reason
+
+
+@pytest.mark.parametrize("role,expected", [("owner", True), ("reviewer", True), ("editor", False)])
+def test_self_approval_flags_follow_viewer_role(review, role, expected):
+    review.viewer("auth0|author", role)
+    response = review.client.get("/api/author/inline-authoring")
+    assert response.status_code == 200
+    assert response.json()["self_approval"] is expected
+    assert review.context().json()["flags"]["self_approval"] is expected
+
+
+@pytest.mark.parametrize("subject", [None, "", 123])
+def test_self_approval_fails_closed_for_invalid_subject(review, subject):
+    assert customization_service.viewer_may_self_approve("tenant-a", subject) is False
+
+
+def test_self_approval_disabled_skips_binding_read(review, monkeypatch):
+    monkeypatch.setenv("LEAF_STUDIO_INLINE_REVIEW", "all")
+    calls = []
+    monkeypatch.setattr(customization_service, "_binding", lambda principal: calls.append(principal))
+    assert customization_service.viewer_may_self_approve("tenant-a", "auth0|author") is False
+    assert calls == []
+
+
+def test_self_approval_fails_closed_when_binding_is_unavailable(review, monkeypatch):
+    def unavailable(principal):
+        raise RuntimeError("binding down")
+
+    monkeypatch.setattr(customization_service, "_binding", unavailable)
+    assert customization_service.viewer_may_self_approve("tenant-a", "auth0|author") is False
 
 
 def test_failure_before_publish_reservation_allows_a_new_approval(review, monkeypatch):

@@ -50,6 +50,57 @@ function fixture() {
     authorityKey: 'authority-one', isCurrent, projectCatalog: null } }
 }
 
+it.each([
+  ['Deck East', 'Deck West', 'outline', undefined, undefined],
+  ['Roof Lower', 'Roof Upper', 'outline', undefined, undefined],
+  ['Roof East', 'Roof West', 'insert', 'Level 1', 'Level 2'],
+])('reviews %s and %s before saving a replacement roof role', async (first, second, kind, firstBlock, secondBlock) => {
+  const h = fixture()
+  h.state.profile = { customer_key: ids[0], profile_id: 'profile-one', version: 2, roles: copy(roles) }
+  h.state.pin = { ...copy(h.state.profile), version: 1, project_key: ids[1] }
+  h.state.profile.roles.roof = { layer: 'Roof Middle' }
+  h.state.pin.roles.roof = { layer: 'Roof Middle' }
+  const originalPin = copy(h.state.pin)
+  const firstRole = firstBlock ? { layer: first, block: firstBlock } : { layer: first }
+  const secondRole = secondBlock ? { layer: second, block: secondBlock } : { layer: second }
+  const candidates = [
+    { handle: 'E1', role: firstRole, kind, bounds: kind === 'outline' ? [0, 0, 8, 8] : [0, 0, 0, 0] },
+    { handle: 'E2', role: secondRole, kind, bounds: kind === 'outline' ? [12, 0, 20, 8] : [12, 0, 12, 0] },
+  ]
+  const base = h.fetchImpl.getMockImplementation()
+  h.fetchImpl.mockImplementation((url, init) => url.endsWith(path) && init.method === 'GET'
+    ? Promise.resolve(response({ ...identity, expected_version: h.state.profile.version,
+      profile: h.state.profile, application_record: h.state.pin,
+      roof_inheritance_candidates: h.state.profile.version === 2 ? candidates : [] }))
+    : base(url, init))
+  const writes = () => h.fetchImpl.mock.calls.filter(([, init]) => init.method !== 'GET')
+  const firstLabel = firstBlock ? `${first} · ${firstBlock}` : first
+  const secondLabel = secondBlock ? `${second} · ${secondBlock}` : second
+
+  render(<ProjectSolarWorkspace {...h.props} />)
+  await screen.findByRole('group', { name: 'Roof role candidates' })
+  expect(screen.getByText(`${firstLabel} · E1`)).toBeTruthy()
+  expect(screen.getByText(`${secondLabel} · E2`)).toBeTruthy()
+  expect(screen.getByText(kind === 'outline' ? 'Outline bounds: 12, 0, 20, 8' : 'Insertion point: 12, 0')).toBeTruthy()
+  expect(screen.getByLabelText('Roof layer').value).toBe('Roof Middle')
+  expect(writes()).toHaveLength(0)
+  fireEvent.click(screen.getByRole('button', { name: `Use ${firstLabel} in draft` }))
+  expect(screen.getByLabelText('Roof layer').value).toBe(first)
+  fireEvent.click(screen.getByRole('button', { name: `Use ${secondLabel} in draft` }))
+  expect(screen.getByLabelText('Roof layer').value).toBe(second)
+  expect(screen.queryByLabelText('Roof block')?.value).toBe(secondBlock)
+  expect(screen.getByLabelText('Module block').value).toBe('Panel')
+  expect(writes()).toHaveLength(0)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Save profile' }))
+  await waitFor(() => expect(screen.queryByRole('group', { name: 'Roof role candidates' })).toBeNull())
+  expect(h.state.profile.version).toBe(3)
+  expect(h.state.pin).toEqual(originalPin)
+  expect(writes()).toHaveLength(1)
+  expect(writes()[0][1].method).toBe('PUT')
+  expect(JSON.parse(writes()[0][1].body)).toEqual({ expected_version: 2, roles: { ...roles, roof: secondRole } })
+})
+
 it('normal Solar workspace confirms once, edits a new version and reloads the old project pin without catalog', async () => {
   const h = fixture()
   const view = render(<ProjectSolarWorkspace {...h.props} />)

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ProjectLogRetentionPanel } from './ProjectLogRetentionPanel.jsx'
+import { RETENTION_SETTINGS_LIMITS } from './projectLogRetentionClient.js'
 
 const projectId = '11111111-1111-4111-8111-111111111111'
 const execution = `retention-execution:${'a'.repeat(64)}`, table = `retention-table:${'b'.repeat(64)}`
@@ -40,6 +41,61 @@ async function saveDefinition() { change('Definition slug', 'logs'); change('Def
 async function openRun() { change('Execution ID', execution); click('Open run'); await screen.findByRole('region', { name: 'Actual run audit' }); await screen.findByText('No records in this view.') }
 async function previewAndReview() { click('Preview retention'); await screen.findByRole('region', { name: 'Retention preview' }); click('Review deletion'); await idle() }
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
+describe('D-O5 retention settings bounds', () => {
+  it('shows the shared server bounds and selects prefilled settings on focus', () => {
+    const h = setup(); render(<ProjectLogRetentionPanel {...h.props} />)
+    for (const [label, limits] of [['Batch size', RETENTION_SETTINGS_LIMITS.batchSize], ['Maximum batches per class', RETENTION_SETTINGS_LIMITS.maxBatchesPerClass]]) {
+      const input = screen.getByLabelText(label), select = vi.spyOn(input, 'select')
+      expect(input).toHaveAttribute('min', String(limits.min))
+      expect(input).toHaveAttribute('max', String(limits.max))
+      expect(input).toHaveAttribute('step', '1')
+      expect(input).toHaveAttribute('aria-invalid', 'false')
+      fireEvent.focus(input); expect(select).toHaveBeenCalledTimes(1)
+    }
+  })
+  it.each([
+    ['Batch size', '10', 'Batch size must be a whole number from 100 to 20000.'],
+    ['Batch size', '20001', 'Batch size must be a whole number from 100 to 20000.'],
+    ['Batch size', '100.5', 'Batch size must be a whole number from 100 to 20000.'],
+    ['Batch size', '', 'Batch size must be a whole number from 100 to 20000.'],
+    ['Maximum batches per class', '5000', 'Maximum batches per class must be a whole number from 1 to 2000.'],
+    ['Maximum batches per class', '0', 'Maximum batches per class must be a whole number from 1 to 2000.'],
+    ['Maximum batches per class', '1.5', 'Maximum batches per class must be a whole number from 1 to 2000.'],
+  ])('blocks invalid %s value %s before dispatch', async (label, value, message) => {
+    const h = setup(); render(<ProjectLogRetentionPanel {...h.props} />)
+    change(label, value); click('Save definition'); await idle()
+    expect(screen.getByRole('alert')).toHaveTextContent(message)
+    expect(screen.getByLabelText(label)).toHaveAttribute('aria-invalid', 'true')
+    expect(h.client.retentionRegisterDefinition).not.toHaveBeenCalled()
+  })
+  it('reports batch size first when both settings are invalid', async () => {
+    const h = setup(); render(<ProjectLogRetentionPanel {...h.props} />)
+    change('Batch size', '10'); change('Maximum batches per class', '5000'); click('Save definition'); await idle()
+    expect(screen.getByRole('alert')).toHaveTextContent('Batch size must be a whole number from 100 to 20000.')
+    expect(h.client.retentionRegisterDefinition).not.toHaveBeenCalled()
+  })
+  it('shows the returned settings and title and explains server-adjusted values', async () => {
+    const h = setup()
+    h.client.retentionRegisterDefinition.mockResolvedValue({ ...definition, definition: { ...definition.definition,
+      title: 'Stored title', settings: { batchSize: 250, maxBatchesPerClass: 3 } } })
+    render(<ProjectLogRetentionPanel {...h.props} />)
+    change('Definition slug', 'logs'); change('Definition title', 'Submitted title')
+    change('Batch size', '300'); change('Maximum batches per class', '4'); click('Save definition'); await idle()
+    expect(h.client.retentionRegisterDefinition).toHaveBeenCalledWith(projectId,
+      expect.objectContaining({ settings: { batchSize: 300, maxBatchesPerClass: 4 } }), expect.any(Object))
+    expect(screen.getByLabelText('Batch size')).toHaveValue(250)
+    expect(screen.getByLabelText('Maximum batches per class')).toHaveValue(3)
+    expect(screen.getByLabelText('Definition title')).toHaveValue('Stored title')
+    expect(screen.getByRole('status')).toHaveTextContent('The server stored batch size 250 and maximum batches per class 3.')
+    expect(screen.getByRole('button', { name: 'Export definition' })).toBeEnabled()
+  })
+  it('keeps the original notice when the server returns the submitted settings', async () => {
+    const h = setup(); render(<ProjectLogRetentionPanel {...h.props} />)
+    await saveDefinition()
+    expect(screen.getByRole('status').textContent).toBe('Definition saved as an immutable version.')
+  })
+})
 
 describe('O03 standalone retention controls, inert client only', () => {
   it.each([

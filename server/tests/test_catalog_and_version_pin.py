@@ -786,15 +786,20 @@ def test_panel_area_square_feet_uses_dxf_insertion_units(insunits, side, source_
     }
 
 
-@pytest.mark.parametrize("intake", [{}, {"insunits": 0}, {"insunits": 2, "insunits_error": "conflict"}])
-def test_panel_area_square_feet_refuses_unknown_drawing_units(intake):
+@pytest.mark.parametrize(("intake", "diagnosis"), [
+    ({}, "no units specified by $INSUNITS"),
+    ({"insunits": 0}, "no units specified by $INSUNITS"),
+    ({"insunits": 2, "insunits_error": "conflict"}, "conflicting $INSUNITS declarations"),
+    ({"insunits": 999}, "unsupported $INSUNITS value"),
+], ids=["missing", "unitless", "conflicting", "unsupported"])
+def test_panel_area_square_feet_explains_invalid_drawing_units(intake, diagnosis):
     from tool_loader import run_tool_dynamic
 
     tool = next(tool for tool in deps.load_engine_registry_tools() if tool["name"] == "measure-panel-area")
     result = run_tool_dynamic(tool, intake, {"output_units": "ft2"}, aps_live=False)
     assert not result["ok"]
     assert result["error"]["error_code"] == "BAD_PARAMS"
-    assert "$INSUNITS" in result["error"]["message"]
+    assert diagnosis in result["error"]["message"]
 
 
 def _panel_ring(x, y, size):

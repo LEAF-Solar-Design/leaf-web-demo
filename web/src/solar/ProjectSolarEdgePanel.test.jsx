@@ -240,8 +240,28 @@ it.each([
   fireEvent.change(screen.getByLabelText('Alignment tolerance'), { target: { value: '0.25' } })
   fireEvent.click(screen.getByRole('button', { name: 'Build report' }))
   await waitFor(() => expect(calls()).toHaveLength(4))
-  expect(JSON.parse(calls().at(-1)[1].body)).not.toHaveProperty('matching_policy')
+  expect(JSON.parse(calls().at(-1)[1].body).matching_policy).toBe('ranked-review-v1')
   expect(JSON.parse(calls().at(-1)[1].body)).not.toHaveProperty('associations')
+})
+
+it('shows ranked footprint confidence without offering an association choice', async () => {
+  const bytes = matchReport({ request: { matching_policy: 'ranked-review-v1' },
+    matches: [{ frame_ref: 'roof-east', pdf_grid: null, pdf_matrix: null, pdf_sub_grid: null,
+      candidates: [2, 1], candidate_count: 2, status: 'ambiguous',
+      candidate_overlap_permille: [881, 755] }] })
+  const { fetchImpl } = setup({ reportBytes: bytes })
+  await upload(); await report()
+  fireEvent.click(screen.getByRole('button', { name: 'Inspect group matches' }))
+  const choice = await screen.findByLabelText('PDF choice for roof-east')
+  expect(choice.disabled).toBe(true)
+  expect(screen.getByText('PDF grid 2 (88.1% footprint overlap), PDF grid 1 (75.5% footprint overlap)')).toBeTruthy()
+  fireEvent.change(choice, { target: { value: '2' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Build report' }))
+  const calls = () => fetchImpl.mock.calls.filter(([url]) => url.endsWith('/report'))
+  await waitFor(() => expect(calls()).toHaveLength(2))
+  const body = JSON.parse(calls().at(-1)[1].body)
+  expect(body.matching_policy).toBe('ranked-review-v1')
+  expect(body).not.toHaveProperty('associations')
 })
 
 it('S02 correction builds a new immutable report, accepts its identity separately and resets to automatic review', async () => {
@@ -390,6 +410,38 @@ it('S02 review shows matched, unmatched and ambiguous groups from verified repor
   expect(table.textContent).toContain('roof-southAmbiguousPDF grid 1, PDF grid 2')
   expect(props.onProjectSubmit).not.toHaveBeenCalled()
   expect(save.createObjectURL).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['all unmatched', [{ frame_ref: 'roof-east', pdf_grid: null, candidates: [], candidate_count: 0, status: 'unmatched' }]],
+  ['with a matched group', [{ frame_ref: 'roof-east', pdf_grid: 0, candidates: [0], candidate_count: 1 }]],
+  ['with an ambiguous group', [{ frame_ref: 'roof-east', pdf_grid: null, candidates: [0, 1], candidate_count: 2, status: 'ambiguous' }]],
+])('gives unmatched rows drawing or PDF recovery guidance %s', async (variant, otherMatches) => {
+  downloads()
+  const { props } = setup({ reportBytes: matchReport({ matches: [
+    { frame_ref: 'roof-west', pdf_grid: null, candidates: [], candidate_count: 0, status: 'unmatched' },
+    ...otherMatches,
+  ] }) })
+  await upload(); await report()
+  fireEvent.click(screen.getByRole('button', { name: 'Inspect group matches' }))
+  const table = await screen.findByRole('table', { name: 'SolarEdge group matches' })
+  const guidance = 'Compare this panel group with the PDF. Correct the drawing or upload a matching PDF, then build the report again.'
+  const unmatched = within(table).getAllByText('Unmatched').map((cell) => cell.closest('tr'))
+  expect(unmatched).toHaveLength(variant === 'all unmatched' ? 2 : 1)
+  for (const row of unmatched) {
+    expect(within(row).getByText(guidance)).toBeTruthy()
+    expect(within(row).getByRole('combobox').disabled).toBe(true)
+  }
+  const candidateGuidance = screen.queryByText(/^Choose a PDF candidate/)
+  if (variant === 'all unmatched') {
+    expect(candidateGuidance).toBeNull()
+  } else {
+    const other = within(table).getByRole('rowheader', { name: 'roof-east' }).closest('tr')
+    expect(candidateGuidance).toBeTruthy()
+    expect(within(other).queryByText(guidance)).toBeNull()
+    expect(within(other).getByRole('combobox').disabled).toBe(false)
+  }
+  expect(props.onProjectSubmit).not.toHaveBeenCalled()
 })
 
 it('shows saved drawing names for matched, unmatched and ambiguous roofs while submitting stable IDs', async () => {

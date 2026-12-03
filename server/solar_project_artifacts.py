@@ -116,7 +116,8 @@ class ProjectArtifactSink:
         self.prepared = prepared
         return prepared.ref
 
-    def commit(self):
+    def commit(self, *, repair_damaged_metadata=False):
+        """Persist output. Only a caller that authorized historical repair opts in."""
         prepared = self.prepared
         if prepared is None:
             return None
@@ -124,10 +125,16 @@ class ProjectArtifactSink:
             _fail("ARTIFACT_WRITES_DRAINED")
         backend = self.backend if self.backend is not None else _backend(self.binding["organization_id"])
         blob_key = _key(self.binding, prepared.meta["content_sha256"], blob=True)
+        meta_key = _key(self.binding, prepared.meta["artifact_id"])
         try:
-            backend.put_if_absent_or_verify(blob_key, prepared.content)
-            backend.put_if_absent_or_verify(
-                _key(self.binding, prepared.meta["artifact_id"]), prepared.meta_bytes)
+            already_published = False
+            if repair_damaged_metadata:
+                replace = getattr(backend, "replace_immutable_if_matches", None)
+                if replace is not None:
+                    already_published = self._repair_existing(backend, replace, meta_key, blob_key)
+            if not already_published:
+                backend.put_if_absent_or_verify(blob_key, prepared.content)
+                backend.put_if_absent_or_verify(meta_key, prepared.meta_bytes)
         except standalone.store.ImmutableConflict:
             _fail("ARTIFACT_CONFLICT")
         except Exception:
@@ -143,6 +150,38 @@ class ProjectArtifactSink:
         if type(published) is not bytes or published != prepared.content:
             _fail("ARTIFACT_CORRUPT")
         return prepared.ref
+
+    def _repair_existing(self, backend, replace, meta_key, blob_key):
+        prepared = self.prepared
+        try:
+            observed = backend.get(meta_key)
+        except KeyError:
+            return False
+        conflict = standalone.store.ImmutableConflict
+        if observed != prepared.meta_bytes:
+            scope = {key: self.binding[key] for key in _IDS}
+            try:
+                _metadata(observed, scope, prepared.meta["artifact_id"])
+            except GraphValidationError as exc:
+                if exc.code != "ARTIFACT_CORRUPT":
+                    raise
+            else:
+                raise conflict("artifact metadata already has a valid record")
+        try:
+            same_content = backend.get(blob_key) == prepared.content
+        except KeyError:
+            same_content = False
+        if not same_content:
+            raise conflict("existing artifact content differs or is missing")
+        if observed == prepared.meta_bytes or replace(meta_key, observed, prepared.meta_bytes):
+            return True
+        try:
+            winner = backend.get(meta_key)
+        except KeyError:
+            winner = None
+        if winner != prepared.meta_bytes:
+            raise conflict("artifact metadata changed during repair")
+        return True
 
 
 def _metadata(raw, scope, artifact_id):

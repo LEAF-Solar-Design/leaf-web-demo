@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import math
+import sys
 import time
 from typing import Callable
 from urllib.parse import quote
@@ -216,6 +217,13 @@ class StudioClient:
         return body
 
 
+# A cleanup DELETE the server deterministically refuses (403: the session is not the project
+# owner; 409: the project must be archived first) leaves the project active but does not
+# change what the grade measured. It is recorded here and reported, never raised.
+CLEANUP_REFUSAL_STATUSES = frozenset({403, 409})
+CLEANUP_REFUSALS = []
+
+
 @contextmanager
 def disposable_project(client, name):
     project = client.create_project(name)
@@ -228,4 +236,13 @@ def disposable_project(client, name):
             exc.add_note(f"Disposable project cleanup failed: {cleanup_error}")
         raise
     else:
-        client.delete_project(project["project_id"])
+        try:
+            client.delete_project(project["project_id"])
+        except StudioError as error:
+            if error.status not in CLEANUP_REFUSAL_STATUSES:
+                raise
+            refusal = {"project_id": str(project["project_id"]), "status": error.status,
+                       "error": str(error)}
+            CLEANUP_REFUSALS.append(refusal)
+            print(f"xbench: disposable project {refusal['project_id']} left active: "
+                  f"cleanup refused: {refusal['error']}", file=sys.stderr)

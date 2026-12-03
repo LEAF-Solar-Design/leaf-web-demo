@@ -4,7 +4,7 @@ import {
   emptyIosShipReadiness, fetchIosShipReadiness, getIosShipExecution,
   getIosShipReceipt, iosShipLaunchAffordance, makeIosShipLaunchKey,
   requestIosShipLaunch, fetchIosShipSources, requestIosShipApproval, iosSourceApprovalState,
-  IOS_SOURCE_FIELDS,
+  IOS_SOURCE_FIELDS, iosImportState, requestIosImportRetry,
 } from '../site/iosShipReadiness.js'
 
 const terminal = (execution) => ['succeeded', 'failed'].includes(execution?.status)
@@ -13,12 +13,15 @@ const message = (cause) => {
   return humanizeError(/\b\w+_\w+\b|\b\d{3}\b|field invalid|\n\s*at\b/.test(text) ? null : text)
 }
 const FOLLOW_LIMIT = 30 * 60 * 1000
-const SOURCE_DEFAULTS = Object.freeze({ sources: [], approvals: [], sync: null, canApprove: false, sourcesError: null })
+const SOURCE_DEFAULTS = Object.freeze({ sources: [], approvals: [], imports: [], sync: null, canApprove: false, sourcesError: null })
 const UNKNOWN_APPROVAL = "The last approval's outcome is unknown. Refresh the sources to confirm it before approving again."
 
 // Catalog reads belong to the project; approvals use the explicitly chosen revision label.
 function useShipSources({ projectId, tenantKey, enabled, sessionActive }) {
   const pendingApproval = useMemo(() => new Map(), [projectId, tenantKey])
+  const pendingRetries = useMemo(() => new Map(), [projectId, tenantKey])
+  const currentRetries = useRef(pendingRetries)
+  currentRetries.current = pendingRetries
   const scope = useMemo(() => ({}), [projectId, tenantKey, enabled, sessionActive])
   const current = useRef(scope)
   current.current = scope
@@ -46,7 +49,7 @@ function useShipSources({ projectId, tenantKey, enabled, sessionActive }) {
       for (const key of pendingApproval.keys()) {
         if (key.startsWith(`${projectId}\n`)) pendingApproval.delete(key)
       }
-      update({ ...next, sourcesError: null })
+      update({ ...next, imports: next.imports || [], sourcesError: null })
       return next
     } catch (cause) {
       if (!live() || generation !== sourcesGeneration.current) return null
@@ -55,7 +58,27 @@ function useShipSources({ projectId, tenantKey, enabled, sessionActive }) {
     }
   }, [enabled, sessionActive, projectId, live, update])
   useEffect(() => { refreshSources() }, [refreshSources])
-  return { ...(state.scope === scope ? state : SOURCE_DEFAULTS), refreshSources, update, pendingApproval }
+  const visible = state.scope === scope ? state : SOURCE_DEFAULTS
+  const retryImport = useCallback(async (sourceRevision) => {
+    if (!live() || !enabled || !sessionActive || !projectId) return undefined
+    if (pendingRetries.has(sourceRevision)) return null
+    const entry = visible.imports.find((item) => item.source_revision === sourceRevision)
+    if (!entry || !iosImportState(entry).canRetry) return undefined
+    pendingRetries.set(sourceRevision, true)
+    update({ sourcesError: null })
+    try {
+      await requestIosImportRetry({ projectId, sourceRevision })
+      if (live()) await refreshSources()
+    } catch (cause) {
+      update({ sourcesError: cause?.status === 409 ? 'This revision cannot be retried. Refresh imported sources.'
+        : cause?.status === 404 ? 'This revision is unavailable. Refresh imported sources.'
+          : 'Could not retry this import. Try again.' })
+    } finally {
+      pendingRetries.delete(sourceRevision)
+      if (mounted.current && currentRetries.current === pendingRetries) setState((old) => ({ ...old }))
+    }
+  }, [live, enabled, sessionActive, projectId, pendingRetries, visible.imports, update, refreshSources])
+  return { ...visible, refreshSources, update, pendingApproval, retryImport, retryingImports: [...pendingRetries.keys()] }
 }
 
 export function shipSetupState(readiness) {
@@ -362,7 +385,8 @@ export function useIosShipController({ projectId, revision: legacyRevision, sess
   return Object.freeze({ readiness, execution: visible.execution, receipt: visible.receipt, error: visible.error,
     revision, selectedSourceRevision: selected?.source_revision || null, selectedSourceAvailable: Boolean(selectedSource), selectSource, selectionLocked,
     busy: phase === 'launching', phase, launch, refresh, nextBuild, loading: visible.loading, followStopped: visible.followStopped === true,
-    sources: catalog.sources, approvals: catalog.approvals, sync: catalog.sync, canApprove: catalog.canApprove,
+    sources: catalog.sources, approvals: catalog.approvals, imports: catalog.imports, retryImport: catalog.retryImport,
+    retryingImports: catalog.retryingImports, sync: catalog.sync, canApprove: catalog.canApprove,
     sourcesError: catalog.sourcesError, approving: visible.approving, approve, refreshSources })
 }
 

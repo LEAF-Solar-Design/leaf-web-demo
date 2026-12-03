@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 import app as app_module
 import guest_uploads
+import dxf_extract_child
 import write_loop
 
 DXF = ("0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n5\nAB\n8\nL1\n70\n1\n"
@@ -202,7 +203,7 @@ def test_retry_landing_between_expiry_read_and_lock_survives(client, monkeypatch
     # the marker is 'failed' and expired shortly after.
     real_parse = dxf_intake.parse_dxf_file
     monkeypatch.setattr(
-        dxf_intake, "parse_dxf_file",
+        dxf_extract_child, "parse_file",
         lambda *a, **k: (_ for _ in ()).throw(
             guest_uploads._ExtractError("INTERNAL", "boom", retryable=True)))
     tenant, did = _upload(client)
@@ -211,7 +212,7 @@ def test_retry_landing_between_expiry_read_and_lock_survives(client, monkeypatch
     # The retry lands INSIDE purge's read->lock window: hook _read_expiry so
     # that, right after purge reads the STALE expiry for this drawing, the
     # same-bytes retry replaces the marker with a fresh 24h attempt.
-    monkeypatch.setattr(dxf_intake, "parse_dxf_file", real_parse)
+    monkeypatch.setattr(dxf_extract_child, "parse_file", real_parse)
     monkeypatch.setenv("LEAF_GUEST_RETENTION_HOURS", "24")
     real_read = guest_uploads._read_expiry
     fired = {"done": False}
@@ -378,7 +379,7 @@ def test_a_recorded_failure_is_written_inside_the_shared_lock(client, monkeypatc
     monkeypatch.setattr(store, "legacy_drawing_guard", spy_guard)
     monkeypatch.setattr(guest_uploads, "write_marker", spy_write)
     monkeypatch.setattr(
-        dxf_intake, "parse_dxf_file",
+        dxf_extract_child, "parse_file",
         lambda *a, **k: (_ for _ in ()).throw(
             guest_uploads._ExtractError("INTERNAL", "boom", retryable=True)))
 

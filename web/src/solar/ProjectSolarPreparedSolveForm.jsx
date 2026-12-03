@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useSubmission, Feedback } from './ProjectSolveReview.jsx'
 import { deriveProjectSolarGraphFormState } from './solarProjectGraphFormModel.js'
+import { PROJECT_SOLAR_WORKSPACE_LABELS } from './ProjectSolarReadPanel.jsx'
 
 const current = (guard) => { try { return guard?.() === true } catch { return false } }
 const code = (value) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,127}$/.test(value) ? value : null
@@ -24,8 +25,29 @@ function latestSolveLabel(history, available) {
   if (!available) return 'Unavailable'
   const label = solveHistoryLabels.get(history?.status)
   if (!label) return 'No matching solve'
-  const reason = history.status === 'failed' && code(history.reason_code)
-  return reason ? `${label} (${reason})` : label
+  return label
+}
+
+const recommendationReasons = [
+  'Review the finished proposal.',
+  'Check why the last solve failed.',
+  'Continue the partly covered group.',
+  'Start the group with no saved strings.',
+]
+
+function recommendGroups(frames) {
+  const recommendations = []
+  for (const frame of frames) {
+    if (!hasSavedCoverage(frame) || frame.remaining_panel_count === 0) continue
+    const status = frame.latest_solve?.status
+    if (status === 'queued' || status === 'running') continue
+    let priority = frame.committed_panel_count > 0 ? 2 : 3
+    if (status === 'succeeded') priority = 0
+    if (status === 'failed') priority = 1
+    recommendations.push({ frame, priority })
+  }
+  return recommendations.sort((left, right) =>
+    left.priority - right.priority || right.frame.remaining_panel_count - left.frame.remaining_panel_count)
 }
 
 export function ProjectSolarPreparedSolveForm(props) {
@@ -34,6 +56,8 @@ export function ProjectSolarPreparedSolveForm(props) {
   const [frame, setFrame] = useState(draft?.context?.frame_ref ?? '')
   const [phase, setPhase] = useState(draft?.context?.phase ?? 'initial')
   const [loaded, setLoaded] = useState(null)
+  const recommendationsId = useId()
+  const readinessId = useId()
   const run = useSubmission(props, 'solar-solve-proposal')
   useEffect(() => {
     const controller = new AbortController()
@@ -54,18 +78,38 @@ export function ProjectSolarPreparedSolveForm(props) {
     loaded.authorityKey === authorityKey && loaded.isCurrent === isCurrent && current(isCurrent) ? loaded.value : null
   const frames = preparation?.available ? preparation.frames : []
   const showHistory = typeof preparation?.solve_history_available === 'boolean'
+  const historyAvailable = preparation?.solve_history_available === true
+  const recommendations = historyAvailable ? recommendGroups(frames) : []
   const save = (nextConnection, nextFrame, nextPhase) => onDraftChange?.({
     params: { grant_ref: nextConnection }, context: { frame_ref: nextFrame, phase: nextPhase } })
-  const ready = /^[a-zA-Z0-9_-]{1,64}$/.test(connection) && frames.some((item) => item.id === frame)
+  const references = preparation?.solver_connection_refs
+  const listed = Array.isArray(references)
+  const selectedConnection = listed
+    ? references.includes(connection) ? connection : references.length === 1 ? references[0] : ''
+    : connection
+  let disabledReason
+  if (preparation?.available) {
+    if (listed && references.length === 0) {
+      disabledReason = 'No solver connection is available for this organization. Contact your workspace administrator.'
+    } else if (!/^[a-zA-Z0-9_-]{1,64}$/.test(selectedConnection)) {
+      disabledReason = listed ? 'Choose a solver connection.' : 'Enter a valid solver connection reference.'
+    } else if (!frames.some((item) => item.id === frame)) {
+      disabledReason = 'Choose a saved panel group.'
+    }
+  }
+  const ready = preparation?.available === true && !disabledReason
   return <form aria-label="Solve" onSubmit={(event) => {
     event.preventDefault()
-    if (ready) void run.submit({ grant_ref: connection }, {
+    if (ready) void run.submit({ grant_ref: selectedConnection }, {
       prepareFromGraph: true, solveContext: { frame_ref: frame, phase } })
   }}>
     <h3>Solve</h3>
     <p>Use the saved panel groups and confirmed string length. Review the proposal before saving strings.</p>
-    {!preparation && <p role="status">Reading saved panel groups.</p>}
-    {preparation?.available === false && <p role="status">This saved drawing cannot be prepared for Solve.{code(preparation.reason) && <> ({code(preparation.reason)})</>}</p>}
+    {!preparation && <p role="status" id={readinessId}>Reading saved panel groups and solver connections.</p>}
+    {preparation?.available === false && <>
+      <p role="status" id={readinessId}>This saved drawing cannot be prepared for Solve.</p>
+      {code(preparation.reason) && <details><summary>{PROJECT_SOLAR_WORKSPACE_LABELS.technical_details}</summary><code>{code(preparation.reason)}</code></details>}
+    </>}
     {frames.some(hasSavedCoverage) && <div className="table-scroll"><table>
       <caption>Saved panel group progress</caption>
       <thead><tr><th scope="col">Panel group</th><th scope="col">In saved strings</th><th scope="col">Remaining</th>
@@ -75,23 +119,48 @@ export function ProjectSolarPreparedSolveForm(props) {
         return <tr key={item.id}><th scope="row">{item.name}</th>
           <td>{known ? item.committed_panel_count : 'Unavailable'}</td>
           <td>{known ? item.remaining_panel_count : 'Unavailable'}</td>
-          {showHistory && <td>{latestSolveLabel(item.latest_solve, preparation.solve_history_available)}</td>}</tr>
+          {showHistory && <td>{latestSolveLabel(item.latest_solve, preparation.solve_history_available)}
+            {historyAvailable && item.latest_solve?.status === 'failed' && code(item.latest_solve.reason_code) &&
+              <details><summary>{PROJECT_SOLAR_WORKSPACE_LABELS.technical_details}</summary><code>{code(item.latest_solve.reason_code)}</code></details>}
+          </td>}</tr>
       })}</tbody>
     </table></div>}
+    {recommendations.length > 0 && <>
+      <h4 id={recommendationsId}>Recommended panel groups</h4>
+      <ol aria-labelledby={recommendationsId}>
+        {recommendations.map(({ frame, priority }) => <li key={frame.id}>
+          <strong>{frame.name}.</strong> {recommendationReasons[priority]}
+        </li>)}
+      </ol>
+    </>}
+    {historyAvailable && frames.some((item) => !hasSavedCoverage(item)) &&
+      <p>Some groups have no recommendation because their saved coverage is unavailable.</p>}
+    {preparation?.solve_history_available === false &&
+      frames.some((item) => !hasSavedCoverage(item) || item.remaining_panel_count > 0) &&
+      <p>Recommendations are unavailable because solve history is unavailable.</p>}
     <fieldset disabled={run.locked}>
-      <label>Solver connection<input value={connection} autoComplete="off" onChange={(event) => {
+      <label>Solver connection{!preparation ? <select value="" disabled>
+        <option value="">Loading connections…</option>
+      </select> : listed ? <select value={selectedConnection} disabled={references.length === 0}
+        onChange={(event) => {
+          setConnection(event.target.value); save(event.target.value, frame, phase)
+        }}>
+        <option value="">Choose a solver connection</option>
+        {references.map((reference) => <option key={reference} value={reference}>{reference}</option>)}
+      </select> : <input value={connection} autoComplete="off" onChange={(event) => {
         setConnection(event.target.value); save(event.target.value, frame, phase)
-      }} /></label>
-      <p>Use an existing connection verified for this project. This form does not create a connection.</p>
+      }} />}</label>
+      {preparation && !listed && <p>Use an existing connection verified for this project.</p>}
       <label>Panel group<select aria-label="Panel group" value={frame} onChange={(event) => {
-        setFrame(event.target.value); save(connection, event.target.value, phase)
+        setFrame(event.target.value); save(selectedConnection, event.target.value, phase)
       }}><option value="">Choose a panel group</option>{frames.map((item) => <option key={item.id} value={item.id}>
         {item.name} ({item.panel_count} panels)
       </option>)}</select></label>
       <label>Solve stage<select aria-label="Solve stage" value={phase} onChange={(event) => {
-        setPhase(event.target.value); save(connection, frame, event.target.value)
+        setPhase(event.target.value); save(selectedConnection, frame, event.target.value)
       }}><option value="initial">Initial search</option><option value="background">Background search</option></select></label>
-      <button type="submit" disabled={!ready}>Run solve</button>
+      {disabledReason && <p role="status" id={readinessId}>{disabledReason}</p>}
+      <button type="submit" disabled={!ready} aria-describedby={!ready ? readinessId : undefined}>Run solve</button>
     </fieldset>
     <Feedback value={run.feedback} />
     <button type="button" onClick={onClose}>Close</button>

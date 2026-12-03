@@ -162,3 +162,78 @@ it("per-turn authority is copied and cannot drift on the shared client", async (
     { tenant_id: "tenant", session_id: "other-session", turn_id: "changed" },
   ]);
 });
+
+const SAMPLE_PACKET = {
+  drawing: { id: "rooftop_demo", head_version: 1, layers: [{ name: "Panels", count: 4 }], entity_total: 4 },
+  drawing_source: { file_name: "rooftop_demo.dwg", version: 1, head_matches: true },
+  versions: [{ version: 1, ts: null, tool: "seed" }],
+  checkout: { held_by: null, expires_at: null },
+};
+function packetOf(prompt: string) {
+  const start = prompt.indexOf("\n{") + 1;
+  return JSON.parse(prompt.slice(start, prompt.indexOf("\n\n===", start)));
+}
+async function capturePrompt(reply: unknown, contextPacket: Record<string, unknown>) {
+  const client = new HttpAppRunClient({ baseUrl: "http://app", dispatchSecret: "synthetic",
+    fetchImpl: (async (url) => {
+      const path = new URL(String(url)).pathname;
+      if (path === "/internal/integrations/project-drawing-state") return Response.json(reply);
+      if (path === "/api/capabilities") return Response.json({ families: [{ capabilities: FAKE_CATALOG }] });
+      throw new Error("Unexpected request: " + path);
+    }) as typeof fetch });
+  const prompts: string[] = [];
+  const runner = {
+    async *run(input: ConverseRunInput): AsyncIterable<ConverseRunnerEvent> {
+      prompts.push(input.userMessage);
+      yield { type: "done", stopReason: "end_turn", sdkSessionId: "ctx-test" };
+    },
+  };
+  const adapter = new SpineTurnAdapter({ appRun: client, gate: new FakeGateClient(),
+    store: new FakeSessionStore(), oauth: new FakeOAuthGrantProvider(), runnerFor: () => runner });
+  for await (const _event of adapter.runTurn({ tenant_id: "tenant", session_id: "app-session",
+    turn_id: "app-turn", drawing_id: "rooftop_demo", messages: [], text: "what drawing is open?",
+    context_packet: contextPacket })) { /* drain */ }
+  expect(prompts).toHaveLength(1);
+  return prompts[0]!;
+}
+
+it("project-bound turn grounds the model on the bound drawing, never the session sample", async () => {
+  const bound = { ...state, summary: { entity_total: 9,
+    layers: [{ name: "SITE", count: 6 }, { name: "CONTEXT", count: 3 }] } };
+  // Both an app that already names the bound drawing and one still sending the sample digest.
+  for (const packet of [SAMPLE_PACKET, { ...SAMPLE_PACKET, drawing: { id: drawing, head_version: null,
+    layers: [], entity_total: 0 }, versions: [] }]) {
+    const prompt = await capturePrompt(bound, packet);
+    const json = packetOf(prompt);
+    expect(json.drawing).toEqual({ id: drawing, head_version: 3,
+      layers: [{ name: "SITE", count: 6 }, { name: "CONTEXT", count: 3 }], entity_total: 9 });
+    expect(json.drawing_id).toBe(drawing);
+    expect(json.project_execution_context).toEqual(state.binding);
+    expect(prompt).not.toContain("rooftop_demo");
+    expect(prompt).not.toContain("Panels");
+  }
+});
+it("project drawing digest caps layer rows and drops malformed ones", async () => {
+  const layers = [{ name: 7, count: 1 }, ...Array.from({ length: 25 }, (_v, i) => ({ name: "L" + i, count: 25 - i }))];
+  const prompt = await capturePrompt({ ...state, summary: { entity_total: "x", layers } }, {});
+  const json = packetOf(prompt);
+  expect(json.drawing.layers).toHaveLength(21);
+  expect(json.drawing.layers[0]).toEqual({ name: "L0", count: 25 });
+  expect(json.drawing.layers[20]).toEqual({ more: 5 });
+  expect(json.drawing.entity_total).toBe(0);
+});
+it("unbound sample session still names the sample drawing", async () => {
+  const prompt = await capturePrompt({ binding: null }, SAMPLE_PACKET);
+  expect(prompt).toContain("rooftop_demo");
+  expect(prompt).toContain("Panels");
+  expect(prompt).toContain("rooftop_demo.dwg");
+});
+it("project without a drawing gets a null drawing_id, never the session sample", async () => {
+  const prompt = await capturePrompt({ binding: null }, { drawing: null, project_drawing: "none",
+    versions: [], checkout: { held_by: null, expires_at: null } });
+  const packet = packetOf(prompt);
+  expect(packet.drawing_id).toBeNull();
+  expect(packet.drawing).toBeNull();
+  expect(packet.project_drawing).toBe("none");
+  expect(JSON.stringify(packet)).not.toContain("rooftop_demo");
+});

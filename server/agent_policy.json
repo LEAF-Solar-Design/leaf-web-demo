@@ -1049,6 +1049,47 @@
           },
           "confirmation_id": {
             "type": "string"
+          },
+          "project_execution_context": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "type": "string",
+                "const": "leaf.project-execution-context.v1"
+              },
+              "organization_id": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "drawing_id": {
+                "type": "string"
+              },
+              "input_version_id": {
+                "type": "string"
+              },
+              "intake_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "schema",
+              "organization_id",
+              "project_id",
+              "drawing_id",
+              "input_version_id",
+              "intake_sha256"
+            ],
+            "additionalProperties": false
+          },
+          "input_version_id": {
+            "type": "string"
+          },
+          "intake_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           }
         },
         "required": [
@@ -1107,6 +1148,47 @@
           },
           "confirmation_id": {
             "type": "string"
+          },
+          "project_execution_context": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "type": "string",
+                "const": "leaf.project-execution-context.v1"
+              },
+              "organization_id": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "drawing_id": {
+                "type": "string"
+              },
+              "input_version_id": {
+                "type": "string"
+              },
+              "intake_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "schema",
+              "organization_id",
+              "project_id",
+              "drawing_id",
+              "input_version_id",
+              "intake_sha256"
+            ],
+            "additionalProperties": false
+          },
+          "input_version_id": {
+            "type": "string"
+          },
+          "intake_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           }
         },
         "required": [
@@ -1166,6 +1248,47 @@
           },
           "confirmation_id": {
             "type": "string"
+          },
+          "project_execution_context": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "type": "string",
+                "const": "leaf.project-execution-context.v1"
+              },
+              "organization_id": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "drawing_id": {
+                "type": "string"
+              },
+              "input_version_id": {
+                "type": "string"
+              },
+              "intake_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "schema",
+              "organization_id",
+              "project_id",
+              "drawing_id",
+              "input_version_id",
+              "intake_sha256"
+            ],
+            "additionalProperties": false
+          },
+          "input_version_id": {
+            "type": "string"
+          },
+          "intake_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           }
         },
         "required": [
@@ -1252,6 +1375,47 @@
               "phase"
             ],
             "additionalProperties": false
+          },
+          "project_execution_context": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "type": "string",
+                "const": "leaf.project-execution-context.v1"
+              },
+              "organization_id": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "drawing_id": {
+                "type": "string"
+              },
+              "input_version_id": {
+                "type": "string"
+              },
+              "intake_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "schema",
+              "organization_id",
+              "project_id",
+              "drawing_id",
+              "input_version_id",
+              "intake_sha256"
+            ],
+            "additionalProperties": false
+          },
+          "input_version_id": {
+            "type": "string"
+          },
+          "intake_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           }
         },
         "required": [
@@ -1317,6 +1481,47 @@
           },
           "confirmation_id": {
             "type": "string"
+          },
+          "project_execution_context": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "type": "string",
+                "const": "leaf.project-execution-context.v1"
+              },
+              "organization_id": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "drawing_id": {
+                "type": "string"
+              },
+              "input_version_id": {
+                "type": "string"
+              },
+              "intake_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "schema",
+              "organization_id",
+              "project_id",
+              "drawing_id",
+              "input_version_id",
+              "intake_sha256"
+            ],
+            "additionalProperties": false
+          },
+          "input_version_id": {
+            "type": "string"
+          },
+          "intake_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           }
         },
         "required": [

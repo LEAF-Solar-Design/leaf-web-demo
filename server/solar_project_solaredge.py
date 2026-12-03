@@ -238,12 +238,12 @@ def _reserve(context, content_sha):
 _IMPORT_TRACE_STREAM = None  # Optional inert stream seam; resolve live stderr per event.
 
 
-def _emit_import_phase(attempt_id, phase, state, started):
-    # The existing application log driver collects stderr. No request identity,
-    # content, exception prose or new CloudWatch metric is emitted here.
+def _emit_import_phase(attempt_id, project_id, phase, state, started):
+    # The existing application log driver collects stderr. Correlate the
+    # project UUID without emitting drawing IDs, content or exception prose.
     try:
         event = {"event": "solar_pdf_intake_phase", "schema": "leaf.solar-pdf-intake-phase.v1",
-                 "attempt_id": attempt_id, "phase": phase, "state": state,
+                 "attempt_id": attempt_id, "project_id": str(project_id), "phase": phase, "state": state,
                  "elapsed_ms": max(0, round((monotonic() - started) * 1000))}
         stream = sys.stderr if _IMPORT_TRACE_STREAM is None else _IMPORT_TRACE_STREAM
         stream.write(json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n")
@@ -253,43 +253,43 @@ def _emit_import_phase(attempt_id, phase, state, started):
 
 
 @contextmanager
-def _import_phase(attempt_id, phase):
+def _import_phase(attempt_id, project_id, phase):
     started = monotonic()
-    _emit_import_phase(attempt_id, phase, "started", started)
+    _emit_import_phase(attempt_id, project_id, phase, "started", started)
     state = "failed"
     try:
         yield
         state = "completed"
     finally:
-        _emit_import_phase(attempt_id, phase, state, started)
+        _emit_import_phase(attempt_id, project_id, phase, state, started)
 
 
 def import_source(tenant, project_id, drawing_id, input_version_id, data):
     attempt_id = uuid4().hex
-    with _import_phase(attempt_id, "authorization"):
+    with _import_phase(attempt_id, project_id, "authorization"):
         context, denial = _authorized(tenant, project_id, drawing_id, input_version_id, "upload")
         if denial is not None:
             return denial
         if write_loop.drawing_mutations_refusal() is not None:
             _fail("IMPORT_WRITES_DRAINED")
-    with _import_phase(attempt_id, "inspection"):
+    with _import_phase(attempt_id, project_id, "inspection"):
         try:
-            page_count = sources.inspect_solaredge_pdf(data)
-        except sources.ImportSourceError as exc:
+            page_count = reports.inspect_import_source(data)
+        except reports.SolarEdgeReportError as exc:
             _fail(exc.code)
-    with _import_phase(attempt_id, "artifact_prepare"):
+    with _import_phase(attempt_id, project_id, "artifact_prepare"):
         content_sha = sha256(data).hexdigest()
         sink = _sink(context, sources.SOURCE_TOOL, content_sha)
         prepared = sink.prepare(solar_artifacts.ArtifactOutput(
             {"page_count": page_count}, sources.SOURCE_MEDIA_TYPE, sources.SOURCE_FILENAME, data))
-    with _import_phase(attempt_id, "authority_recheck"):
+    with _import_phase(attempt_id, project_id, "authority_recheck"):
         _recheck(tenant, context)
     # Conditional reservations survive store failures. Same bytes reuse the slot.
-    with _import_phase(attempt_id, "slot_reservation"):
+    with _import_phase(attempt_id, project_id, "slot_reservation"):
         _reserve(context, content_sha)
-    with _import_phase(attempt_id, "artifact_finish"):
+    with _import_phase(attempt_id, project_id, "artifact_finish"):
         sink.finish(prepared)
-    with _import_phase(attempt_id, "artifact_commit"):
+    with _import_phase(attempt_id, project_id, "artifact_commit"):
         ref = sink.commit()
     return with_envelope_fields({"schema": SOURCE_SCHEMA, "kind": sources.SOURCE_KIND,
         **_result_scope(context), "page_count": page_count, "source": ref})
@@ -521,7 +521,12 @@ def _validated_record(context, meta, report, *, review=False):
     matched, seen, frame_rows = set(), set(), []
     for match in matches:
         _check(type(match) is dict)
-        unresolved = review and set(match) == tracking._MATCH_KEYS | {"status"}
+        ranked = "candidate_overlap_permille" in match
+        unresolved_keys = tracking._MATCH_KEYS | {"status"}
+        if ranked:
+            unresolved_keys |= {"candidate_overlap_permille"}
+        unresolved = review and set(match) == unresolved_keys
+        _check(not ranked or (unresolved and req.get("matching_policy") == reports.RANKED_REVIEW_POLICY))
         _check(set(match) == tracking._MATCH_KEYS or unresolved)
         ref, candidates = match["frame_ref"], match["candidates"]
         _check(tracking._text(ref, 100) and ref in frame_ids and ref not in seen)
@@ -536,6 +541,13 @@ def _validated_record(context, meta, report, *, review=False):
                 and type(match["candidate_count"]) is int and match["candidate_count"] == len(candidates))
             _check((match["status"] == "unmatched" and not candidates)
                 or (match["status"] == "ambiguous" and bool(candidates)))
+            if ranked:
+                overlap = match["candidate_overlap_permille"]
+                _check(match["status"] == "ambiguous" and type(overlap) is list
+                    and len(overlap) == len(candidates) <= reports.si._REVIEW_MAX_CANDIDATES
+                    and all(tracking._int(score, reports.si._REVIEW_MIN_OVERLAP, 1000) for score in overlap)
+                    and list(zip(overlap, candidates)) == sorted(zip(overlap, candidates),
+                        key=lambda pair: (-pair[0], pair[1])))
             continue
         _check(tracking._int(match["pdf_grid"], 0, tracking.MAX_INDEX)
             and tracking._int(match["pdf_matrix"], 0, tracking.MAX_INDEX)
@@ -602,10 +614,10 @@ def _accepted_record(context, meta, report, matched_only=False):
             # Bind diagnostics only after the report's source and references validate.
             _record(context, meta, report, review=True)
             row = unresolved[0]
-            unmatched = row["status"] == "unmatched"
+            unmatched = row["status"] == "unmatched" or "candidate_overlap_permille" in row
             raise SolarEdgeGridRefusal(
                 "SOLAREDGE_GRID_UNMATCHED" if unmatched else "SOLAREDGE_GRID_AMBIGUOUS",
-                row["frame_ref"], row["candidates"],
+                row["frame_ref"], [] if unmatched else row["candidates"],
                 "redraw_frame" if unmatched else "pick_candidate")
         return _record(context, meta, report)
     record = _record(context, meta, report, review=True)

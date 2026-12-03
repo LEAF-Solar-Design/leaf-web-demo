@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -559,3 +560,191 @@ def test_failures_are_bounded_before_http_and_persistence():
     ])
     assert len(error.failures) == 50
     assert all(len(f["message"]) == 300 for f in error.failures)
+
+
+def _plan_mode(lane, monkeypatch, *, change_kind="create"):
+    """Plan mode with one consumed branch plan for NAME (R2-H)."""
+    plan = {
+        "schema": "leaf.build-plan.v1", "target": "branch", "change_kind": change_kind,
+        "tool_name": NAME, "title": "Panel gap check", "summary": "Check panel gaps.",
+        "behavior": ["Check each panel gap once."], "inputs": [], "output": "Gaps",
+        "capabilities": ["drawing.read"], "undo": "", "assumptions": [],
+        "acceptance": [], "answers": {},
+    }
+    if change_kind == "revise":
+        plan["target_tool_name"] = NAME
+    monkeypatch.setattr(customization_service.customization_flags, "plan_mode_enabled", lambda _: True)
+    monkeypatch.setattr(customization_service.agent_gate, "consumed_build_plan",
+                        lambda *_: {"args": {"plan": plan}, "confirmation_id": "plan-confirmation"})
+    return plan
+
+
+def _with_version(lane, version):
+    manifest = dict(json.loads(lane.files["tool.json"]), version=version)
+    lane.files["tool.json"] = json.dumps(manifest).encode()
+
+
+def test_planned_create_of_a_published_name_builds_as_a_revision_of_the_latest(lane, monkeypatch):
+    # R2-H: stall-fill 1.0.0 is published; a new create of the same name must not stage
+    # its own 1.0.0 and lose at publish. It builds as a revision seeded from 1.0.0.
+    _plan_mode(lane, monkeypatch)
+    _stored_branch(lane, "1.0.0")
+    latest = _stored_branch(lane, "1.1.0")
+    published_tree = _git(lane.bare, "rev-parse", f"{latest.staged_commit}:{PACKAGE}")
+    _with_version(lane, "1.1.1")
+    lane.files["main.csx"] += b"\n// the new build\n"
+    job = lane.service.enqueue_stage(**_request(lane))
+    change = _change(lane, job)
+    assert (change.change_kind, change.target_tool_name) == ("revise", NAME)
+    lane.service.execute_stage(change)
+    change = _change(lane, job)
+    assert change.state is ChangeState.STAGED
+    assert lane.wires[-1]["revisionBaseCommit"] == latest.staged_commit
+    assert lane.wires[-1]["toolName"] == NAME and lane.wires[-1]["targetToolName"] == NAME
+    staged = json.loads(customization_service._git_blob(lane.bare, f"{change.staged_commit}:{PACKAGE}/tool.json"))
+    assert staged["version"] == "1.1.1"
+    # The published versions stay untouched.
+    assert _git(lane.bare, "rev-parse", f"{latest.staged_commit}:{PACKAGE}") == published_tree
+
+
+def test_planned_create_that_reuses_the_published_version_is_refused_at_stage(lane, monkeypatch):
+    # The revision path requires a strictly greater version, so 1.0.0 over a published
+    # 1.0.0 fails as a bounded stage diagnostic instead of a terminal publish supersede.
+    _plan_mode(lane, monkeypatch)
+    _stored_branch(lane, "1.2.0")
+    lane.files["main.csx"] += b"\n// the new build\n"
+    job = lane.service.enqueue_stage(**_request(lane))
+    with pytest.raises(CustomizationServiceError) as caught:
+        lane.service.execute_stage(_change(lane, job))
+    assert (caught.value.code, caught.value.status_code) == ("branch_version_not_greater", 409)
+
+
+@pytest.mark.parametrize("source", ["none", "unpublished", "other-tenant", "invalid-latest"])
+def test_planned_create_without_a_seedable_publication_stays_a_create(lane, monkeypatch, source):
+    _plan_mode(lane, monkeypatch)
+    if source == "unpublished":
+        _stored_branch(lane, published=False)
+    elif source == "other-tenant":
+        _stored_branch(lane, tenant="tenant-b")
+    elif source == "invalid-latest":
+        _stored_branch(lane, "1.0.0")
+        _stored_branch(lane, manifest_edit={"entry": "wrong.csx"})
+    job = lane.service.enqueue_stage(**_request(lane))
+    change = _change(lane, job)
+    assert (change.change_kind, change.target_tool_name) == ("create", None)
+    lane.service.execute_stage(change)
+    assert _change(lane, job).state is ChangeState.STAGED
+    assert "revisionBaseCommit" not in lane.wires[-1] and "targetToolName" not in lane.wires[-1]
+
+
+def test_planned_create_replay_keeps_its_reserved_kind(lane, monkeypatch):
+    _plan_mode(lane, monkeypatch)
+    job = lane.service.enqueue_stage(**_request(lane))
+    assert _change(lane, job).change_kind == "create"
+    # The same name is published by another change before the client retries.
+    _stored_branch(lane, "1.0.0")
+    replay = lane.service.enqueue_stage(**_request(lane))
+    assert replay["change_set_id"] == job["change_set_id"]
+    assert _change(lane, replay).change_kind == "create"
+
+
+def test_planned_revision_is_unchanged(lane, monkeypatch):
+    _plan_mode(lane, monkeypatch, change_kind="revise")
+    latest = _stored_branch(lane, "1.1.0")
+    job = lane.service.enqueue_stage(**_request(lane))
+    change = _change(lane, job)
+    assert (change.change_kind, change.target_tool_name) == ("revise", NAME)
+    lane.service.execute_stage(change)
+    assert _change(lane, job).state is ChangeState.STAGED
+    assert lane.wires[-1]["revisionBaseCommit"] == latest.staged_commit
+
+
+def test_unplanned_create_is_unchanged(lane):
+    # Without a plan the tool name is unknown until the build, so a create stays a create.
+    _stored_branch(lane, "1.0.0")
+    response = lane.service.stage(**_request(lane))
+    change = _change(lane, response["receipt"])
+    assert (change.change_kind, change.target_tool_name, change.state) == ("create", None, ChangeState.STAGED)
+    assert "revisionBaseCommit" not in lane.wires[-1]
+
+
+@pytest.mark.parametrize(("reason", "expected"), [
+    ("branch_branch_version_conflict", "branch_branch_version_conflict"),
+    ("harness_stale_base", "harness_stale_base"),
+])
+def test_superseded_branch_publication_reports_its_reason(lane, reason, expected):
+    response = lane.service.stage(**_request(lane))
+    change = _change(lane, response["receipt"])
+    for state in (ChangeState.AWAITING_APPROVAL, ChangeState.APPROVED, ChangeState.PUBLISHING):
+        change = lane.store.transition(
+            tenant_id="tenant-a", change_set_id=change.change_set_id, expected_version=change.version,
+            next_state=state, idempotency_key=f"{state.value}-superseded",
+            approver_subject="reviewer" if state is ChangeState.APPROVED else None,
+        )
+    lane.store.supersede_publish(
+        tenant_id="tenant-a", change_set_id=change.change_set_id, expected_version=change.version,
+        idempotency_key="publish-superseded", reason_code=reason,
+    )
+    status = lane.service.stage_status(tenant=lane.tenant, change_set_id=change.change_set_id)
+    assert status["publication"] == {"state": "superseded", "reason_code": expected}
+
+
+def test_superseded_reason_is_omitted_when_the_audit_read_fails(lane, monkeypatch):
+    response = lane.service.stage(**_request(lane))
+    change = _change(lane, response["receipt"])
+    monkeypatch.setattr(lane.store, "audit_events", lambda **_: (_ for _ in ()).throw(OSError("down")))
+    assert lane.service._superseded_reason(change) is None
+
+
+def _in_planned_lookup():
+    frame = sys._getframe(2)
+    while frame is not None:
+        if frame.f_code.co_name == "_planned_create_is_published":
+            return True
+        frame = frame.f_back
+    return False
+
+
+@pytest.mark.parametrize("failure", ["git-dir-unset", "store-down", "listing-down"])
+def test_planned_create_lookup_that_cannot_run_stays_a_create(lane, monkeypatch, failure):
+    # The R2-H lookup never refuses a stage: an unconfigured or unavailable tenant
+    # repository, store or catalog reads as "not published".
+    _plan_mode(lane, monkeypatch)
+    _stored_branch(lane, "1.0.0")
+    calls = []
+    if failure == "git-dir-unset":
+        real = customization_service._bare_repo
+
+        def unset(tenant_id):
+            if _in_planned_lookup():
+                calls.append(tenant_id)
+                raise CustomizationServiceError("tenant_repository_unavailable", 503,
+                                                diagnostic_code="git_dir_unset")
+            return real(tenant_id)
+
+        monkeypatch.setattr(customization_service, "_bare_repo", unset)
+    elif failure == "store-down":
+        real_get = lane.store.get_change_set_by_idempotency
+
+        def down(**kwargs):
+            # Only the R2-H lookup sees the outage; admission's own reads stay healthy.
+            if _in_planned_lookup():
+                calls.append(kwargs)
+                raise OSError("store unavailable")
+            return real_get(**kwargs)
+
+        monkeypatch.setattr(lane.store, "get_change_set_by_idempotency", down)
+    else:
+        real_list = lane.store.list_published_branch_change_sets
+
+        def listing(**kwargs):
+            if _in_planned_lookup():
+                calls.append(kwargs)
+                raise RuntimeError("catalog unavailable")
+            return real_list(**kwargs)
+
+        monkeypatch.setattr(lane.store, "list_published_branch_change_sets", listing)
+    job = lane.service.enqueue_stage(**_request(lane))
+    assert calls
+    change = _change(lane, job)
+    assert (change.change_kind, change.target_tool_name) == ("create", None)

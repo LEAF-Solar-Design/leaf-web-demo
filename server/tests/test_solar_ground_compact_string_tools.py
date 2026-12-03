@@ -58,7 +58,7 @@ SITE = {
              "strings": 3, "touched": [2, 0], "unassigned": 579},
     "conductors": {"digest": "8679f518f44be9f38fc59100e5ef2017201326d2961819a4cb7510d14cff41f0",
                    "strings": 3, "touched": [0, 0], "unassigned": 579},
-    "rebuild": {"digest": "b5bf8b17a7c06722c44b826b7eaa91f22aefd77d4e6d41c196d8f37e2fb0cbc9"},
+    "rebuild": {"digest": "6891d471b4943b93c4e25648061d05568719d260b596747d438c3aec7af2dd95"},
     "data": {"digest": "04391aa011432292e8367a2ac95a027ba2786cfafacd391dbc3bae8265b060f9"},
 }
 VIEWS_SHA = "8823df153c7f81bffbac0a7d045005b89addb33aafb9ad65112a944e00b111ab"

@@ -9,6 +9,7 @@ import errno
 import json
 import logging
 import os
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,6 +20,7 @@ import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import tenant_mcp_egress
 import tenant_mcp_store
 from envelopes import install_error_handlers
 from routers import tenant_mcp
@@ -59,6 +61,13 @@ def client_real_gate() -> TestClient:
     app.include_router(tenant_mcp.router)
     install_error_handlers(app)
     return TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch):
+    monkeypatch.setattr(tenant_mcp_egress, "_getaddrinfo", lambda host, port, **kwargs: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", port)),
+    ])
 
 
 @pytest.fixture(autouse=True)
@@ -135,9 +144,12 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def fake_as():
+def fake_as(monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     base = f"http://127.0.0.1:{server.server_port}"
+    real_fake_peer = tenant_mcp._fake_peer
+    monkeypatch.setattr(tenant_mcp, "_fake_peer",
+                        lambda url: url == base or url.startswith(base + "/") or real_fake_peer(url))
     cfg = _FakeAsConfig(base)
     server.config = cfg  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -168,6 +180,16 @@ def _seed_record(tenant_id: str, url: str, label: str = "fixture server") -> dic
     "https://" + "a" * 3000,                   # over length bound
 ])
 def test_register_rejects_malformed_url(url):
+    resp = client().post("/api/tenant/mcp-servers", json={"url": url, "label": "svc"})
+    assert resp.status_code == 422
+    _assert_no_leak(resp.text)
+
+
+@pytest.mark.parametrize("url", [
+    "https://169.254.170.2/x", "https://127.0.0.1/x", "https://10.0.0.5/x",
+    "https://[::1]/x", "https://localhost/x", "https://metadata/x",
+])
+def test_register_rejects_private_and_dotless_hosts(url):
     resp = client().post("/api/tenant/mcp-servers", json={"url": url, "label": "svc"})
     assert resp.status_code == 422
     _assert_no_leak(resp.text)

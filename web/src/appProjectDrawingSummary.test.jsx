@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { render, screen, within } from '@testing-library/react'
-import { boardDrawingFacts } from './App.jsx'
+import { boardDrawingFacts, headerDrawingMetadata } from './App.jsx'
 import { BoardTiles } from './site/BoardTiles.jsx'
 import WorkspaceSummary from './components/WorkspaceSummary.jsx'
 
@@ -63,6 +63,20 @@ describe('project board drawing facts', () => {
     const tile = board(drawing)
     expect(tile.getByText('2345 polylines · 4 layers')).toBeTruthy()
     expect(tile.queryByText(/^Version/)).toBeNull()
+  })
+
+  it('header summary reports the project intake, never the standalone drawing', () => {
+    const shown = { polylines: [{}, {}], layers: ['a', 'b'] }
+    const intake = { polylines: Array.from({ length: 44 }, () => ({})), layers: ['a', 'b', 'c', 'd'] }
+    const sourceSummary = { entityCount: 9, countsByLayer: { a: 4, b: 5 } }
+    expect(headerDrawingMetadata({ projectMode: true, shown, projectIntake: intake })).toBe('44 polylines · 4 layers')
+    expect(headerDrawingMetadata({ projectMode: true, shown, projectIntake: null })).toBe('')
+    expect(headerDrawingMetadata({ projectMode: true, shown })).toBe('')
+    expect(headerDrawingMetadata({ projectMode: false, shown, projectIntake: intake })).toBe('2 polylines · 2 layers')
+    expect(headerDrawingMetadata({ projectMode: false, shown: null })).toBe('')
+    for (const projectMode of [true, false]) {
+      expect(headerDrawingMetadata({ projectMode, sourceSummary, shown, projectIntake: intake })).toBe('9 entities · 2 layers')
+    }
   })
 
   it('labels the canonical version selector with the version id the CAD tab shows', () => {

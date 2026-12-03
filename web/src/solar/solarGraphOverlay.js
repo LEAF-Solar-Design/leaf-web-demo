@@ -131,7 +131,8 @@ function project(graph, options) {
   }
   for (let index = 0; index < lists.strings.length; index += 1) {
     const string = lists.strings.list[index]
-    if (entityId(string) === null) return refused('invalid_graph')
+    const id = entityId(string)
+    if (id === null) return refused('invalid_graph')
     const refValues = string.ordered_panel_refs
     const refCount = lengthOf(refValues)
     if (refCount === null) return refused('invalid_graph')
@@ -158,8 +159,9 @@ function project(graph, options) {
           return x === centre[0] && y === centre[1]
         })
     }
-    if (route.pts.length && !copiedCentres) plans.push(planOf({ points: route.pts, color: '#22c55e' }))
-    else if (refs.length > 1) plans.push(planOf({ refs, color: '#22c55e' }))
+    const inspectable = { id, kind: 'string' }
+    if (route.pts.length && !copiedCentres) plans.push(planOf({ points: route.pts, color: '#22c55e', route: inspectable }))
+    else if (refs.length > 1) plans.push(planOf({ refs, color: '#22c55e', route: inspectable }))
     else if (refs.length === 1) plans.push(planOf({ marker: panels.get(refs[0]), color: '#22c55e' }))
   }
   for (let index = 0; index < lists.inverters.length; index += 1) {

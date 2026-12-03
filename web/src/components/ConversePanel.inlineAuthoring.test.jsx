@@ -1,16 +1,20 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
-import { listPendingApprovals, openStream, STREAM_EVENT_TYPES } from '../converse.js'
+import { listPendingApprovals, openStream, postMessage, STREAM_EVENT_TYPES } from '../converse.js'
 import { getAuthorStageSource, postReview } from '../api.js'
 import { track } from '../telemetry.js'
 import ConversePanel from './ConversePanel.jsx'
 
 // Exercise the real message, approval, polling, review and source transports.
 // Only the delivery of transcript envelopes and unrelated panel reads are stubbed.
-vi.mock('../converse.js', async original => ({
-  ...await original(), openStream: vi.fn(() => ({ close: vi.fn() })),
-  listPendingApprovals: vi.fn(async () => []),
-}))
+vi.mock('../converse.js', async original => {
+  const actual = await original()
+  return {
+    ...actual, openStream: vi.fn(() => ({ close: vi.fn() })),
+    postMessage: vi.fn(actual.postMessage),
+    listPendingApprovals: vi.fn(async () => []),
+  }
+})
 vi.mock('../engineChanges.js', () => ({ listEngineChanges: async () => ({ kind: 'forbidden' }) }))
 vi.mock('../telemetry.js', async original => ({ ...await original(), track: vi.fn() }))
 
@@ -219,6 +223,36 @@ it('settles the step on a foreign result and mounts the failed build only for th
   expect(build).toHaveTextContent('Attempt 1: refused, CS1026 main.csx:50')
   expect(within(build).getByRole('button', { name: 'Try the build again' })).toBeEnabled()
   expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+it.each([true, false])('retries with the same turn context as a normal turn with project binding=%s', async bound => {
+  const projectContext = bound ? { project_id: 'project', input_version_id: 'version' } : null
+  vi.stubGlobal('fetch', vi.fn(async () => response(200, { change_set_id: id, status: 'failed',
+    error: { reason_code: 'stage_grant_expired', retryable: true } })))
+  postMessage.mockResolvedValueOnce({ turn_id: 'normal' }).mockResolvedValueOnce({ turn_id: 'retry' })
+  render(<ConversePanel sessionId="session" projectContext={projectContext} />)
+  fireEvent.change(screen.getByRole('textbox', { name: 'Reply to the assistant' }), { target: { value: 'Count panels' } })
+  await act(async () => fireEvent.keyDown(screen.getByRole('textbox', { name: 'Reply to the assistant' }), { key: 'Enter' }))
+  await push(event('turn_started', 'normal'), event('tool_result', 'normal', {
+    tool: 'author_tool', result: { change_set_id: id },
+  }), event('turn_complete', 'normal'))
+  await click('Try the build again')
+  expect(postMessage).toHaveBeenCalledTimes(2)
+  const normalBody = postMessage.mock.calls[0][1]
+  const retryBody = postMessage.mock.calls[1][1]
+  expect(retryBody.text).toContain(`"retry_of_change_set_id":"${id}"`)
+  if (bound) {
+    expect(normalBody.projectContext).toEqual(projectContext)
+    expect(retryBody.projectContext).toEqual(normalBody.projectContext)
+  } else {
+    expect(normalBody).not.toHaveProperty('projectContext')
+    expect(retryBody).not.toHaveProperty('projectContext')
+  }
+  for (const body of [normalBody, retryBody]) {
+    expect(body).not.toHaveProperty('entity_scope')
+    expect(body).not.toHaveProperty('scope')
+  }
+  expect(screen.getByRole('button', { name: 'Retry requested' })).toBeDisabled()
 })
 
 it('reads only source bound to the staged commit and guards review comments at the wire', async () => {

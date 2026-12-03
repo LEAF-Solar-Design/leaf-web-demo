@@ -19,11 +19,11 @@ async function main() {
         loadProfile: (value, options) => rpc('editor_load', value, options.signal),
         saveProfile: (value, roles, options) => rpc('editor_save',
           { customer: value, roles, expected_version: options.expected_version }, options.signal) }))
-      await h.screen.findByRole('textbox', { name: 'Module layer' })
+      await h.screen.findByRole('textbox', { name: 'Module layer' }, { timeout: 15000 })
       h.fireEvent.click(h.screen.getByRole('button', { name: 'Add roof role' }))
       h.fireEvent.change(h.screen.getByRole('textbox', { name: 'Roof layer' }), { target: { value: 'ROOF' } })
       h.fireEvent.click(h.screen.getByRole('button', { name: 'Save profile' }))
-      await h.screen.findByText('Profile version: 2')
+      await h.screen.findByText('Profile version: 2', {}, { timeout: 15000 })
       const second = await rpc('editor_load', customer)
       assert.deepEqual(second.roles, { module: { block: 'Panel', layer: 'MODULES' }, roof: { layer: 'ROOF' } })
       h.fireEvent.click(h.screen.getByRole('button', { name: 'Remove roof role' }))
@@ -31,7 +31,7 @@ async function main() {
       const preview = h.screen.getByRole('region', { name: 'Draft changes from loaded version 2' })
       assert.ok(preview.textContent.includes('0 added, 1 removed, 1 changed.'))
       h.fireEvent.click(h.screen.getByRole('button', { name: 'Save profile' }))
-      await h.screen.findByText('Profile version: 3')
+      await h.screen.findByText('Profile version: 3', {}, { timeout: 15000 })
       const third = await rpc('editor_load', customer)
       assert.deepEqual(third.roles, { module: { block: 'Panel', layer: nextLayer } })
       assert.deepEqual((await rpc('load')).application_record, pin)

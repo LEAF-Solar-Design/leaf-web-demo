@@ -5,12 +5,14 @@ import socket
 import threading
 import time
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 import requests
 
 import envelopes
 import solar_module_catalog as catalog
+import string_sizer_egress
 from leaf_cloud_grants import CloudError, CloudGrant
 from routers import solar_modules as route
 from test_sip_r5_routes import lane  # noqa: F401
@@ -89,15 +91,11 @@ def test_valid_query(proxy):
     assert proxy.response.closed
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="CATALOG_URL host is denied by operator_egress_guard Layer 1; staging module search returns 502 (live 2026-11-04)",
-)
-def test_catalog_host_is_not_denied_by_operator_egress_guard(monkeypatch):
+@pytest.fixture
+def guard(monkeypatch):
     import importlib.util
     from pathlib import Path
     import sys
-    from urllib.parse import urlsplit
 
     # Audit hooks are permanent. Load the real guard privately and call its
     # callback directly so this pin cannot install a hook into other tests.
@@ -110,14 +108,33 @@ def test_catalog_host_is_not_denied_by_operator_egress_guard(monkeypatch):
     monkeypatch.setattr(guard, "_log_egress_denied", lambda *args: None)
     monkeypatch.setattr(guard, "_emit_egress_denied_event", lambda *args: None)
     monkeypatch.setattr(guard, "_emit_egress_denied_metric", lambda *args: None)
-    host = urlsplit(catalog.CATALOG_URL).hostname
-    assert host
-    denial = None
-    try:
-        guard._audit_hook("socket.getaddrinfo", (host, 443, 0, 0, 0))
-    except guard.OperatorEgressDenied as error:
-        denial = error
-    assert denial is None, str(denial)
+    return guard
+
+
+class _SizerTransportReached(Exception):
+    pass
+
+
+def _hook_calling_fake(guard, calls, denials):
+    def call(url, **kwargs):
+        calls.append(url)
+        try:
+            guard._audit_hook("socket.getaddrinfo", (urlsplit(url).hostname, 443, 0, 0, 0))
+        except guard.OperatorEgressDenied as error:
+            denials.append(error)
+        raise _SizerTransportReached()
+    return call
+
+
+def test_catalog_host_is_not_denied_by_operator_egress_guard(monkeypatch, guard):
+    calls, denials = [], []
+    monkeypatch.setattr(catalog, "CATALOG_URL", "https://api.leafdesign.ai/string-length/modules")
+    monkeypatch.setattr(catalog.requests, "get", _hook_calling_fake(guard, calls, denials))
+    grant = SimpleNamespace(access_token=BEARER)
+    with pytest.raises(_SizerTransportReached):
+        catalog._fetch("acme", 1, grant, time.monotonic() + 5)
+    assert not denials
+    assert calls == [catalog.CATALOG_URL]
 
 
 def test_valid_query_with_one_character_token_preserves_wire_query(proxy):
@@ -393,3 +410,85 @@ def test_sizer_base_url_rejects_disallowed_values(value):
 def test_sizer_module_defaults_preserve_production_urls():
     assert catalog.solar_sizing_client.SIZING_URL == "https://api.leafdesign.ai/string-length"
     assert catalog.CATALOG_URL == "https://api.leafdesign.ai/string-length/modules"
+
+
+def test_sizing_client_call_is_allowed(monkeypatch, guard):
+    client = catalog.solar_sizing_client
+    calls, denials = [], []
+    monkeypatch.setattr(client, "SIZING_URL", "https://api.leafdesign.ai/string-length")
+    monkeypatch.setattr(client.requests, "post", _hook_calling_fake(guard, calls, denials))
+    stub = SimpleNamespace(wire=lambda: {})
+    grant = SimpleNamespace(access_token=BEARER)
+    with pytest.raises(_SizerTransportReached):
+        client.post_string_length(stub, grant)
+    assert not denials
+    assert calls == [client.SIZING_URL]
+
+
+def test_non_sizer_call_to_production_host_is_still_denied(guard):
+    with pytest.raises(guard.OperatorEgressDenied):
+        guard._audit_hook("socket.getaddrinfo", ("api.leafdesign.ai", 443, 0, 0, 0))
+
+
+@pytest.mark.parametrize("url", [
+    "https://api.leafdesign.ai/deploy",
+    "https://api.leafdesign.ai/string-length/../deploy",
+    "https://api.leafdesign.ai/string-length/%2e%2e/deploy",
+    "https://api.leafdesign.ai/string-lengthx",
+    "http://api.leafdesign.ai/string-length",
+    "https://u:p@api.leafdesign.ai/string-length",
+    "https://api.leafdesign.ai:8443/string-length",
+    "https://leafdesign.ai/string-length",
+    "https://api.vercel.com/string-length",
+    "not a url", None,
+])
+def test_scope_with_non_sizer_url_grants_nothing(guard, url):
+    assert string_sizer_egress.sizer_route_host(url) is None
+    with string_sizer_egress.string_sizer_egress(url):
+        with pytest.raises(guard.OperatorEgressDenied):
+            guard._audit_hook("socket.getaddrinfo", ("api.leafdesign.ai", 443, 0, 0, 0))
+
+
+@pytest.mark.parametrize("host", ["api.vercel.com", "leafdesign.ai", "www.leafdesign.ai",
+                                  "169.254.169.254", "ecs.us-east-1.amazonaws.com"])
+def test_scope_does_not_open_other_deploy_routes(guard, host):
+    with string_sizer_egress.string_sizer_egress("https://api.leafdesign.ai/string-length"):
+        with pytest.raises(guard.OperatorEgressDenied):
+            guard._audit_hook("socket.getaddrinfo", (host, 443, 0, 0, 0))
+
+
+def test_scope_grants_nothing_to_an_armed_operator_handler(guard):
+    with string_sizer_egress.string_sizer_egress("https://api.leafdesign.ai/string-length"):
+        with guard.operator_execution():
+            with pytest.raises(guard.OperatorEgressDenied):
+                guard._audit_hook("socket.getaddrinfo", ("api.leafdesign.ai", 443, 0, 0, 0))
+
+
+def test_scope_does_not_allow_deploy_cli_spawn(guard):
+    with string_sizer_egress.string_sizer_egress("https://api.leafdesign.ai/string-length"):
+        with pytest.raises(guard.OperatorEgressDenied):
+            guard._audit_hook("subprocess.Popen", ("aws", ["aws", "ecs", "update-service"], None, None))
+
+
+def test_scope_is_reset_on_exit(guard):
+    args = ("api.leafdesign.ai", 443, 0, 0, 0)
+    with string_sizer_egress.string_sizer_egress("https://api.leafdesign.ai/string-length"):
+        guard._audit_hook("socket.getaddrinfo", args)
+    with pytest.raises(guard.OperatorEgressDenied):
+        guard._audit_hook("socket.getaddrinfo", args)
+    with pytest.raises(_SizerTransportReached):
+        with string_sizer_egress.string_sizer_egress("https://api.leafdesign.ai/string-length"):
+            guard._audit_hook("socket.getaddrinfo", args)
+            raise _SizerTransportReached()
+    with pytest.raises(guard.OperatorEgressDenied):
+        guard._audit_hook("socket.getaddrinfo", args)
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("https://api.leafdesign.ai/string-length", "api.leafdesign.ai"),
+    ("https://API.leafdesign.ai/string-length/modules", "api.leafdesign.ai"),
+    ("https://api.leafdesign.ai:443/string-length", "api.leafdesign.ai"),
+    ("https://staging-api.leafdesign.ai/string-length", None),
+])
+def test_valid_sizer_urls(url, expected):
+    assert string_sizer_egress.sizer_route_host(url) == expected

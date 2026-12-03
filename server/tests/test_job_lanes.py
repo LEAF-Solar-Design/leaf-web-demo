@@ -32,6 +32,8 @@ import tempfile  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
+import pytest  # noqa: E402
+
 SERVER_DIR = Path(__file__).resolve().parent.parent
 
 # route the jobs SQLite DB to a throwaway dir BEFORE `jobs` is imported anywhere
@@ -210,6 +212,67 @@ def test_sse_unknown_job_is_404_envelope():
     r = _client().get("/api/jobs/does-not-exist/stream", headers=HDRS)
     assert r.status_code == 404
     assert r.json()["error"]["error_code"] == "BAD_PARAMS"
+
+
+@pytest.mark.parametrize(
+    "result, expected_count, verdict",
+    [
+        ({"count": 7}, 7, {"verdict": "PASS", "observed": 7}),
+        ({"count": 8}, 7, {"verdict": "FAIL", "observed": 8}),
+        ({"count": 0}, 0, {"verdict": "PASS", "observed": 0}),
+        ({}, 0, {"verdict": "UNREADABLE", "reason": "count_missing"}),
+        ({"count": None}, 0, {"verdict": "UNREADABLE", "reason": "count_invalid"}),
+        ({"count": True}, 1, {"verdict": "UNREADABLE", "reason": "count_invalid"}),
+        ({"count": -1}, 0, {"verdict": "UNREADABLE", "reason": "count_invalid"}),
+        (None, 0, {"verdict": "UNREADABLE", "reason": "job_failed"}),
+    ],
+    ids=["match", "mismatch", "zero", "missing", "null", "boolean", "negative", "failed"],
+)
+def test_sse_reports_assertion_on_persisted_terminal_frame(monkeypatch, tmp_path, result,
+                                                          expected_count, verdict):
+    monkeypatch.setenv("LEAF_JOBS_STORE", "legacy")
+    monkeypatch.setenv("LEAF_BUILD_RECEIPTS_DIR", str(tmp_path / "receipts"))
+    monkeypatch.setattr(jobs, "DB_PATH", tmp_path / "jobs.db")
+    monkeypatch.setattr(jobs, "_conn", None)
+    monkeypatch.setattr(jobs, "_executors", {jobs.LANE_FAST: _RecordingExecutor()})
+    monkeypatch.setattr(jobs, "_reaper_started", True)
+    job_id = jobs.submit_job(HDRS["X-Tenant-Id"], READ_TOOL, {}, "rooftop_demo",
+                             aps_live=False, dwg_version=3)
+    assert jobs.claim_lease(job_id, "callback-worker") == 1
+    if result is None:
+        status = "failed"
+        callback = {"error": {"error_code": "BAD_PARAMS", "message": "count unavailable"}}
+    else:
+        status = "complete"
+        callback = {
+            "result_env": {"ok": True, "result": result},
+            "provenance": {"attempt": 1, "execution_path": "local"},
+        }
+    assert jobs.complete_callback(job_id, status, worker_id="callback-worker", **callback) == "applied"
+    jobs.reset_connection()
+
+    c = _client()
+    stream_url = f"/api/jobs/{job_id}/stream"
+    response = c.get(stream_url, params={"expected_count": expected_count}, headers=HDRS)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    (frame,) = response.text.splitlines()[::2]
+    assert frame.startswith("data: ")
+    terminal = json.loads(frame.removeprefix("data: "))
+    assert (terminal["job_id"], terminal["status"]) == (job_id, status)
+    assert terminal["error"] == callback.get("error")
+    assert terminal["deciding_assertion"] == {
+        "rule": "count", "expected": expected_count, **verdict,
+    }
+
+    if result == {"count": 7}:
+        denied = c.get(stream_url, params={"expected_count": expected_count},
+                       headers={"X-Tenant-Id": "other-tenant"})
+        assert denied.status_code == 404
+        assert "deciding_assertion" not in denied.text
+        invalid = c.get(stream_url, params={"expected_count": -1}, headers=HDRS)
+        assert 400 <= invalid.status_code < 500
+    jobs.reset_connection()
 
 
 def test_wait_fallback_still_returns_final_envelope(monkeypatch):

@@ -6,7 +6,7 @@
 // for staging is in force. Each test renders the real control and checks the
 // three things the mandate asks for: it is visibly off, it says why in the
 // manifest's own sentence, and it does nothing when pressed.
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({ navigate: vi.fn() }))
@@ -61,6 +61,19 @@ describe('the availability manifest on the staging host', () => {
     const generate = screen.getByRole('button', { name: 'Generate tool' })
     expect(generate.disabled).toBe(true)
     fireEvent.click(generate)
+    expect(onAuthor).not.toHaveBeenCalled()
+  })
+
+  it('leaves Generate on in the author panel on staging and hands off to Plan', async () => {
+    const onAuthor = vi.fn()
+    const handoff = vi.fn(() => Promise.resolve(true))
+    const { container } = render(<AuthorPanel onAuthor={onAuthor} planHandoff={handoff} buildEntitled />)
+    expect(container.querySelector('.author-gate[data-availability="unavailable"]')).toBeNull()
+    fireEvent.change(container.querySelector('textarea'), { target: { value: 'Count the panels on the roof.' } })
+    const generate = screen.getByRole('button', { name: 'Generate tool' })
+    expect(generate.disabled).toBe(false)
+    await act(async () => { fireEvent.click(generate) })
+    expect(handoff).toHaveBeenCalledExactlyOnceWith('Build a new tool: Count the panels on the roof.', undefined)
     expect(onAuthor).not.toHaveBeenCalled()
   })
 

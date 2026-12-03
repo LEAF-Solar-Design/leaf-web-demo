@@ -31,7 +31,7 @@ function groupMatches(bytes, report, binding, frameNames) {
       data.source?.artifact_id !== report.source_artifact_id || !Array.isArray(data.matches) ||
       data.matches.length > 10_000) throw new Error('Invalid report review')
   const matchingPolicy = data.request?.matching_policy === undefined ? 'atomic-v1' : data.request.matching_policy
-  if (!['atomic-v1', 'whole-matrix-v1'].includes(matchingPolicy)) throw new Error('Invalid matching policy')
+  if (!['atomic-v1', 'whole-matrix-v1', 'ranked-review-v1'].includes(matchingPolicy)) throw new Error('Invalid matching policy')
   const refs = new Set()
   const rows = data.matches.map((match) => {
     if (typeof match?.frame_ref !== 'string' || !match.frame_ref || match.frame_ref.length > 200 ||
@@ -50,8 +50,14 @@ function groupMatches(bytes, report, binding, frameNames) {
         (status === 'unmatched' && (match.pdf_grid !== null || match.candidates.length !== 0)) ||
         (status === 'ambiguous' && (match.pdf_grid !== null || match.candidates.length < 1)) ||
         !['matched', 'unmatched', 'ambiguous'].includes(status)) throw new Error('Invalid match status')
+    const overlap = match.candidate_overlap_permille
+    if (overlap !== undefined && (matchingPolicy !== 'ranked-review-v1' || status !== 'ambiguous' || !Array.isArray(overlap) ||
+        overlap.length !== match.candidates.length || overlap.length > 3 ||
+        overlap.some((score) => !Number.isSafeInteger(score) || score < 700 || score > 1000))) {
+      throw new Error('Invalid candidate overlap')
+    }
     return { ref: match.frame_ref, name: frameNames.get(match.frame_ref) || match.frame_ref,
-      status, grid: match.pdf_grid, candidates: match.candidates }
+      status, grid: match.pdf_grid, candidates: match.candidates, overlap }
   })
   return { rows, matchingPolicy }
 }
@@ -141,7 +147,7 @@ export default function ProjectSolarEdgePanel({ solarBinding, authorityKey, proj
       if (!saved || !current() || drawingId !== binding.drawing_id || projectId !== binding.project_id) return { ok: false, code: 'SIP_R7_SCOPE_STALE' }
       const requestKey = JSON.stringify([sourceArtifactId, alignmentTolerance, selectionOrder])
       const choices = scope.reviewRequest === requestKey ? { ...scope.choices } : {}
-      const matchingPolicy = scope.reviewRequest === requestKey ? scope.matchingPolicy : null
+      const matchingPolicy = (scope.reviewRequest === requestKey ? scope.matchingPolicy : null) ?? 'ranked-review-v1'
       const previousReport = scope.report, previousInspection = inspection
       scope.report = null
       setInspection(null)
@@ -149,7 +155,7 @@ export default function ProjectSolarEdgePanel({ solarBinding, authorityKey, proj
       try {
         outcome = await projectClient.reportSolarEdgePdf({ sourceArtifactId, alignmentTolerance, selectionOrder,
           ...(Object.keys(choices).length ? { associations: choices } : {}),
-          ...(matchingPolicy ? { matchingPolicy } : {}), signal })
+          matchingPolicy, signal })
       } catch { outcome = { ok: false, reason: 'SIP_R7_RESPONSE_INVALID' } }
       if (!current() || signal?.aborted) return { ok: false, code: 'SIP_R7_SCOPE_STALE' }
       if (!outcome.ok || !identity(outcome.data, binding) || outcome.data.graph_sha256 !== saved.graph || outcome.data.source_intake_sha256 !== saved.intake) {
@@ -275,7 +281,8 @@ export default function ProjectSolarEdgePanel({ solarBinding, authorityKey, proj
       {inspection.error && <p role="status">Group matches could not be verified. Try inspecting the report again.</p>}
       {inspection.rows && <>
         <p>These are report associations, not electrical design verification. Unmatched and ambiguous groups need correction before acceptance.</p>
-        <p>Choose a PDF candidate, then use Build report to review the correction. Clear choices and build again to restore automatic matching.</p>
+        {inspection.rows.some((row) => !row.overlap && row.candidates.length > 0) &&
+          <p>Choose a PDF candidate, then use Build report to review the correction. Clear choices and build again to restore automatic matching.</p>}
         <button type="button" disabled={busy || scope.accepting || inspection.pending || Object.keys(scope.choices).length === 0}
           onClick={() => { if (current() && !scope.accepting) { scope.choices = {}; setInspection({ ...inspection }) } }}>Clear association choices</button>
         <table aria-label="SolarEdge group matches"><thead><tr>
@@ -284,12 +291,13 @@ export default function ProjectSolarEdgePanel({ solarBinding, authorityKey, proj
           <th scope="row" title={row.ref}>{row.name}</th>
           <td>{row.status === 'matched' ? 'Matched' : row.status === 'unmatched' ? 'Unmatched' : 'Ambiguous'}</td>
           <td>{row.status === 'matched' ? `PDF grid ${row.grid}` : row.candidates.length
-            ? row.candidates.map((grid) => `PDF grid ${grid}`).join(', ') : 'No PDF grid matches'}</td>
+            ? row.candidates.map((grid, index) => row.overlap
+              ? `PDF grid ${grid} (${row.overlap[index] / 10}% footprint overlap)` : `PDF grid ${grid}`).join(', ') : 'No PDF grid matches'}</td>
           <td><select aria-label={`PDF choice for ${row.name === row.ref ? row.ref : `${row.name} (${row.ref})`}`}
             value={scope.choices[row.ref] ?? ''}
-            disabled={busy || scope.accepting || inspection.pending || row.candidates.length === 0}
+            disabled={busy || scope.accepting || inspection.pending || !!row.overlap || row.candidates.length === 0}
             onChange={(event) => {
-              if (!current() || scope.accepting || scope.report !== inspection.report || latest.current.busy) return
+              if (row.overlap || !current() || scope.accepting || scope.report !== inspection.report || latest.current.busy) return
               const choices = { ...scope.choices }, value = event.target.value
               if (value === '') delete choices[row.ref]
               else {
@@ -300,7 +308,10 @@ export default function ProjectSolarEdgePanel({ solarBinding, authorityKey, proj
               scope.choices = choices
               setInspection({ ...inspection })
             }}><option value="">Automatic review</option>{row.candidates.map((grid) =>
-              <option key={grid} value={grid} disabled={Object.entries(scope.choices).some(([ref, chosen]) => ref !== row.ref && chosen === grid)}>Candidate grid {grid}</option>)}</select></td>
+              <option key={grid} value={grid} disabled={Object.entries(scope.choices).some(([ref, chosen]) => ref !== row.ref && chosen === grid)}>Candidate grid {grid}</option>)}</select>
+            {(row.status === 'unmatched' || row.overlap) &&
+              <p>Compare this panel group with the PDF. Correct the drawing or upload a matching PDF, then build the report again.</p>}
+          </td>
         </tr>)}</tbody></table>
       </>}
     </section>}

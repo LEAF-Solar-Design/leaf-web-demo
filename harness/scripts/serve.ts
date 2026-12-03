@@ -126,7 +126,7 @@ const BROKER_URL = process.env.BROKER_URL ?? "http://127.0.0.1:8140";
 // Fixture used to auto-provision a brand-new tenant's repo. Absolute so it works both
 // compiled (dist/scripts/serve.js) and via strip-types (scripts/serve.ts).
 const TENANT_FIXTURE =
-  process.env.LEAF_TENANT_FIXTURE ?? join(REPO_ROOT, "harness", "test", "fixtures", "tenant-repo");
+  process.env.LEAF_TENANT_FIXTURE ?? join(REPO_ROOT, "harness", "tenant-starter");
 let sessionStoreHandle: SessionStoreHandle | null = null;
 let instantExecutorClient: HttpInstantExecutorClient | null = null;
 let tenantBrokerApprovalStoreHandle: TenantBrokerApprovalStoreHandle | null = null;
@@ -325,6 +325,9 @@ function buildPorts(standardServicesResolver: StandardServicesResolver | undefin
     tenantRepo,
     ...(labDocuments ? { labDocuments } : {}),
     broker,
+    // R2-G: the bundled AgentSdkRunner's provider auth refusals mark the grant account
+    // refused (operator 2026-11-30). Every other runner category stays untrusted.
+    trustRunnerAuthRefusals: authorRunnerMode() !== "fake",
     agentRunner: authorRunnerMode() === "fake"
       ? new FakeAgentRunner()
       : new AuthorStandardServicesRunner(

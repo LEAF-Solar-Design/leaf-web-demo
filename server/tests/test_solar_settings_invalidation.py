@@ -35,6 +35,7 @@ from test_w1_equipment import case, equipment, licensed  # noqa: F401
 from test_w1_local_graph_adapter import held
 from test_w1_sizing_groups import confirm, passing, service, sizing_params  # noqa: F401
 from test_w1_solve_commit import seed
+from test_solar_ground_graph_codec import b18, strung  # noqa: F401
 import test_solar_ground_route_kinds as route_kinds
 from test_solar_ground_topology import topology_of
 
@@ -170,7 +171,7 @@ def test_settings_invalidation_edit_stales_homeruns_and_schedule(graph):
     assert digest(after) == FIELD_EDITS["panels_in_sequence"][1]
 
 
-def manual_roof(graph, *, zoned=False):
+def confirm_saved_global_length(graph, *, zoned=False):
     if not zoned:
         graph["electrical_zones"] = []
         for frame in graph["frames"]:
@@ -184,7 +185,7 @@ def manual_roof(graph, *, zoned=False):
 
 @pytest.mark.parametrize("maxima", [(3,), (1,), (3, 2)], ids=["increase", "decrease", "restore"])
 def test_settings_refreshes_confirmed_manual_roof_maximum(graph, maxima):
-    current = manual_roof(graph)
+    current = confirm_saved_global_length(graph)
     for maximum in maxima:
         expected = require_sizing(current)
         after = edit(current, {"panels_in_sequence": maximum})
@@ -197,9 +198,41 @@ def test_settings_refreshes_confirmed_manual_roof_maximum(graph, maxima):
         current = after
 
 
+@pytest.mark.parametrize("maxima", [(18,), (16,), (16, 17)], ids=["increase", "decrease", "restore"])
+def test_settings_refreshes_confirmed_manual_compact_ground_maximum(graph, b18, maxima):
+    current = strung(graph, b18)
+    current["settings"]["panels_in_sequence"] = 17
+    confirm_saved_global_length(current)
+    for maximum in maxima:
+        expected = require_sizing(current)
+        after = edit(current, {"panels_in_sequence": maximum})
+        assert (after["rev"], after["parent_rev"]) == (current["rev"] + 1, current["rev"])
+        assert require_sizing(after) == {**expected, "panels_in_sequence": maximum}
+        assert after["strings"] == current["strings"]
+        assert after["frames"] == current["frames"]
+        current = after
+
+
+@pytest.mark.parametrize("case", ["stale", "mixed"])
+def test_settings_clears_ineligible_compact_ground_sizing(graph, b18, case):
+    current = confirm_saved_global_length(strung(graph, b18))
+    changes = {"panels_in_sequence": 16}
+    if case == "stale":
+        current["settings"]["extra"]["string_sizing"]["basis_sha256"] = "0" * 64
+    else:
+        changes["num_mppt"] = 2
+
+    after = edit(current, changes)
+    assert after["settings"]["global_string_sizing_confirmed"] is False
+    assert "string_sizing" not in after["settings"]["extra"]
+    assert after["strings"] == current["strings"]
+    with pytest.raises(GraphValidationError, match="SIZING_CONFIRMATION_REQUIRED"):
+        require_sizing(after)
+
+
 @pytest.mark.parametrize("case", ["stale", "missing", "mixed", "project", "electrical", "zoned", "equal"])
 def test_settings_does_not_refresh_ineligible_manual_sizing(graph, passing, service, case):
-    value = manual_roof(graph, zoned=case == "zoned")
+    value = confirm_saved_global_length(graph, zoned=case == "zoned")
     changes = {"panels_in_sequence": 3}
     extra = {}
     if case == "stale":

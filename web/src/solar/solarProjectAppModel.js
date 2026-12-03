@@ -20,7 +20,7 @@ export const PROJECT_SOLAR_APP_REASONS = Object.freeze({
   scope_stale: 'The project Solar scope changed. Refresh before continuing.',
   scope_pending: 'Project Solar is preparing this drawing version.',
   checkout_required: 'Take the project checkout before changing this drawing.',
-  checkout_held: 'Another session holds the project checkout.',
+  checkout_held: 'Another session holds the project checkout. If it was yours, choose Take over.',
   checkout_expired: 'The project checkout expired. Take it again before continuing.',
   checkout_pending: 'Wait for the project checkout request to finish.',
   checkout_unavailable: 'Project checkout details are unavailable. Refresh before continuing.',
@@ -125,7 +125,7 @@ export function deriveProjectSolarAppScope({ projectMode, runContext, authorityK
 
 export function projectSolarCheckoutState({ scope, snapshot, now = Date.now() }) {
   const empty = (reason, error = null) => Object.freeze({ checkout: null, ownsCheckout: false,
-    pending: false, error, leaseRevision: null, canTake: false, canRelease: false, reason })
+    pending: false, error, leaseRevision: null, canTake: false, canRelease: false, canTakeOver: false, reason })
   try {
     const inactiveReason = scope?.reason === 'project_required' ? 'project_required' :
       scope?.reason === 'sign_in_required' ? 'sign_in_required' :
@@ -161,6 +161,9 @@ export function projectSolarCheckoutState({ scope, snapshot, now = Date.now() })
     const owned = checkout !== null && !expired && ownsCheckout
     return Object.freeze({ checkout, ownsCheckout: owned, pending, error: null, leaseRevision,
       canTake: !pending && (checkout === null || expired), canRelease: !pending && owned,
+      // A live lease this tab cannot prove (another tab, possibly closed). The server grants
+      // the takeover only to the same signed-in user and refuses everyone else.
+      canTakeOver: !pending && checkout !== null && !expired && !owned,
       reason: pending ? 'checkout_pending' : checkout === null ? 'checkout_required' :
         expired ? 'checkout_expired' : owned ? null : 'checkout_held' })
   } catch { return empty('checkout_unavailable', 'checkout_unavailable') }

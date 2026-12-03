@@ -316,14 +316,42 @@ LEAF_DOCS_ONLY
   if [[ "$trusted_sha_override" != 1 && "${CODEBUILD_WEBHOOK_EVENT:-}" == PULL_REQUEST_* && "${LEAF_PR_MERGE:-1}" != 0 ]]; then
     if git --no-replace-objects merge-base --is-ancestor "$TRUSTED_SHA" "$HEAD_SHA"; then
       pr_merge_state=up_to_date
-    elif timeout 120 git -c user.name=leaf-ci -c user.email=leaf-ci@invalid -c commit.gpgsign=false \
-        merge --no-ff --no-edit --quiet "$TRUSTED_SHA" >/dev/null 2>&1; then
-      pr_merge_state=merged
     else
-      git merge --abort >/dev/null 2>&1 || true
-      echo "LEAF_PR_MERGE state=conflict head=$HEAD_SHA base=$TRUSTED_SHA"
-      echo "FATAL: this pull request does not merge cleanly with main $TRUSTED_SHA; merge or rebase main into it" >&2
-      exit 1
+      # Only exit 1 with unmerged paths is a PR conflict. A timeout or any other git failure is a CI
+      # fault: report git's own output, retry once with a longer bound, and never tell the PR to rebase.
+      pr_merge_log="$(mktemp)"
+      for pr_merge_timeout in "${LEAF_PR_MERGE_TIMEOUT:-120}" "${LEAF_PR_MERGE_RETRY_TIMEOUT:-600}"; do
+        pr_merge_rc=0
+        timeout "$pr_merge_timeout" git -c user.name=leaf-ci -c user.email=leaf-ci@invalid -c commit.gpgsign=false \
+          merge --no-ff --no-edit --quiet "$TRUSTED_SHA" >"$pr_merge_log" 2>&1 || pr_merge_rc=$?
+        if (( pr_merge_rc == 0 )); then
+          pr_merge_state=merged
+          break
+        fi
+        pr_merge_unmerged="$(git ls-files -u 2>/dev/null | wc -l | tr -d ' ')"
+        git merge --abort >/dev/null 2>&1 || true
+        if (( pr_merge_rc == 1 )) && [[ "$pr_merge_unmerged" != 0 ]]; then
+          pr_merge_state=conflict
+        elif (( pr_merge_rc == 124 )); then
+          pr_merge_state=timeout
+        else
+          pr_merge_state=error
+        fi
+        echo "LEAF_PR_MERGE state=$pr_merge_state head=$HEAD_SHA base=$TRUSTED_SHA rc=$pr_merge_rc timeout=$pr_merge_timeout"
+        tail -n 20 "$pr_merge_log" | sed 's/^/LEAF_PR_MERGE_GIT /'
+        [[ "$pr_merge_state" == conflict ]] && break
+        # A killed merge can leave a lock and a half-written tree; restore the PR head before the retry.
+        rm -f "$(git rev-parse --git-dir)/index.lock"
+        git reset -q --hard HEAD >/dev/null 2>&1 || true
+      done
+      rm -f "$pr_merge_log"
+      if [[ "$pr_merge_state" == conflict ]]; then
+        echo "FATAL: this pull request does not merge cleanly with main $TRUSTED_SHA; merge or rebase main into it" >&2
+        exit 1
+      elif [[ "$pr_merge_state" != merged ]]; then
+        echo "FATAL: the CI merge step failed ($pr_merge_state) on main $TRUSTED_SHA; this is a CI fault, not a PR conflict; rerun the same head" >&2
+        exit 1
+      fi
     fi
   fi
   if [[ "$pr_merge_state" != not_pr ]]; then
@@ -876,7 +904,9 @@ fi
 # Workflows still dark: speculate-platform-images, prewarm-staging-cutover,
 # the two PostgreSQL gates behind path filters, simulator-gate, the qualify-*
 # dispatch workflows, and dispatch-staging-deploys.
-npm i -g npm@10
+if [[ "$(npm -v 2>/dev/null || true)" != 10.* ]]; then
+  npm i -g npm@10
+fi
 echo "node=$(node -v 2>/dev/null || true) npm=$(npm -v 2>/dev/null || true) python=$(python --version 2>&1)"
 BASE_REF="${CODEBUILD_WEBHOOK_BASE_REF:-}"; BASE_REF="${BASE_REF##refs/heads/}"; BASE_REF="${BASE_REF:-main}"
 if git rev-parse --verify -q "origin/$BASE_REF" >/dev/null; then echo "origin/$BASE_REF"; elif git rev-parse --verify -q "$BASE_REF" >/dev/null; then echo "$BASE_REF"; else echo "FATAL: base ref $BASE_REF not in clone"; git branch -a | head -20; exit 1; fi > /tmp/base_ref
@@ -925,7 +955,9 @@ echo "LEAF_T start contract $(date +%s%3N)"
 echo "=== job contract ==="
 cd "$CODEBUILD_SRC_DIR"
 echo "--- 1/2 Install contract test dependencies"
-python -m pip install pytest "PyYAML>=6"
+if ! python -c 'import pytest, yaml' >/dev/null 2>&1; then
+  python -m pip install pytest "PyYAML>=6"
+fi
 cd "$CODEBUILD_SRC_DIR"
 echo "--- 2/2 Run workflow shape contract"
 PYTHONSAFEPATH=1 python -m pytest -q \

@@ -92,6 +92,57 @@ def _pdf(content, page_extra=b"", resources=b"", mediabox=b"0 0 200 100", indire
 HELVETICA = b"/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
 
 
+@pytest.mark.parametrize("set_width", [b"/Heavy gs", b"0.75 w"], ids=["extgstate", "operator"])
+def test_plot_pen_widths_use_physical_scale_and_restore_graphics_state(set_width):
+    data = _pdf(
+        b"1 0 0 RG 0.5 w 5 5 m 25 5 l S "
+        b"q 0 2 -2 0 100 0 cm " + set_width + b" 5 10 m 25 10 l S Q "
+        b"5 15 m 25 15 l S "
+        b"q /Invisible gs 5 20 m 25 20 l S Q",
+        resources=b"/ExtGState << /Heavy << /LW 0.75 >> /Invisible << /CA 0 >> >>",
+    )
+    result = pdf.audit_plot_pen_widths(data, [
+        pdf.PlotPenBand("module", (1, 0, 0), 0.17, 0.18),
+        pdf.PlotPenBand("tag", (0, 0, 1), 0.13, 0.18),
+    ])
+    assert result.missing_roles == ("tag",)
+    assert [(s.role, s.page, s.bounds, s.outcome) for s in result.strokes] == [
+        ("module", 1, (5, 5, 25, 5), "within_band"),
+        ("module", 1, (80, 10, 80, 50), "above_maximum"),
+        ("module", 1, (5, 15, 25, 15), "within_band"),
+    ]
+    assert [s.width_mm for s in result.strokes] == pytest.approx(
+        [points * 25.4 / 72 for points in (0.5, 1.5, 0.5)]
+    )
+
+
+def test_plot_pen_widths_use_the_paint_transform_for_inherited_form_width():
+    form_content = b"5 5 m 25 5 l S"
+    form = (b"<< /Type /XObject /Subtype /Form /BBox [0 0 30 10] "
+            b"/Matrix [3 0 0 3 0 0] /Length " + str(len(form_content)).encode()
+            + b" >>\nstream\n" + form_content + b"\nendstream")
+    data = _pdf(
+        b"1 0 0 RG 2 0 0 2 0 0 cm 0.5 w /Detail Do 5 20 m 25 20 l S",
+        resources=b"/XObject << /Detail 5 0 R >>",
+        indirect_objects=[form],
+    )
+    result = pdf.audit_plot_pen_widths(data, [pdf.PlotPenBand("module", (1, 0, 0), 0.17, 0.18)])
+    assert [s.bounds for s in result.strokes] == [(30, 30, 150, 30), (10, 40, 50, 40)]
+    assert [s.width_mm for s in result.strokes] == pytest.approx([3 * 25.4 / 72, 25.4 / 72])
+
+
+def test_plot_pen_widths_report_nonscalar_width_and_reject_ambiguous_roles():
+    data = _pdf(b"1 0 0 RG 0 w 5 5 m 25 5 l S 0.5 w 2 0 0 1 0 0 cm 5 10 m 25 10 l S")
+    band = pdf.PlotPenBand("module", (1, 0, 0), 0.17, 0.18)
+    report = pdf.audit_plot_pen_widths(data, [band])
+    assert [(s.width_mm, s.outcome) for s in report.strokes] == [
+        (None, "device_hairline"),
+        (None, "nonuniform_transform"),
+    ]
+    with pytest.raises(ValueError, match="distinct roles and RGB colors"):
+        pdf.audit_plot_pen_widths(data, [band, pdf.PlotPenBand("tag", band.rgb, 0.13, 0.18)])
+
+
 def test_page_schedule_uses_painted_glyph_order_and_preserves_repeats():
     data = _pdf(
         b"BT /F1 10 Tf "
@@ -113,6 +164,38 @@ def test_page_schedule_uses_painted_glyph_order_and_preserves_repeats():
         pdf.PageTagPlacement("S02", 40, 80),
         pdf.PageTagPlacement("S01(A)", 5, 80),
     )]
+
+
+@pytest.mark.parametrize(("media", "page_extra", "origin"), [
+    (b"0 0 200 100", b"/CropBox [10 20 180 90]", (20, 25)),
+    (b"0 0 200 100", b"/Rotate 90", (45, 170)),
+    (b"0 0 200 100", b"/Rotate 180", (170, 55)),
+    (b"0 0 200 100", b"/Rotate -90", (55, 30)),
+    (b"0 0 200 100", b"/CropBox [10 20 180 90] /Rotate 90", (25, 150)),
+    (b"10 15 200 100", b"/CropBox [0 0 180 90]", (20, 30)),
+    (b"0 0 200 100", b"/CropBox [10 20 180 90] /Rotate 90 /UserUnit 2", (50, 300)),
+    (b"0 0 200 100", b"/CropBox [10 20 180 90] /Rotate 180 /UserUnit 0.5", (75, 22.5)),
+    (b"10 15 200 100", b"/CropBox [0 0 180 90] /UserUnit 3", (60, 90)),
+])
+def test_page_schedule_measures_origins_from_visible_edges(media, page_extra, origin):
+    data = _pdf(b"BT /F1 10 Tf 30 45 Td (S01) Tj ET", resources=HELVETICA,
+                mediabox=media, page_extra=page_extra)
+    assert list(pdf.iter_page_placements(data, [("S01",)])) == [(
+        pdf.PageTagPlacement("S01", *origin),
+    )]
+
+
+@pytest.mark.parametrize(("page_extra", "code"), [
+    (b"/CropBox [210 0 300 80]", "PAGE_BOX_UNSUPPORTED"),
+    (b"/Rotate 45", "PAGE_ROTATION_UNSUPPORTED"),
+    (b"/UserUnit 0", "PAGE_UNIT_UNSUPPORTED"),
+    (b"/UserUnit -1", "PAGE_UNIT_UNSUPPORTED"),
+    (b"/UserUnit 75001", "PAGE_UNIT_UNSUPPORTED"),
+    (b"/UserUnit true", "PAGE_UNIT_UNSUPPORTED"),
+])
+def test_page_schedule_rejects_invalid_visible_frame(page_extra, code):
+    with pytest.raises(SolarEdgePdfError, match=code):
+        pdf.audit_page_schedule(_pdf(b"", page_extra=page_extra), [()])
 
 
 @pytest.mark.parametrize(("first_matrix", "second_matrix", "between", "observed"), [
@@ -153,6 +236,21 @@ def test_page_schedule_does_not_join_parent_and_form_text():
     )
     result, = pdf.audit_page_schedule(data, [("S01",)])
     assert result.observed == ()
+
+
+@pytest.mark.parametrize("clip_operator", [b"W n", b"W* S"])
+def test_page_schedule_excludes_clipped_text_and_restores_clip(clip_operator):
+    data = _pdf(
+        b"q 0 0 30 100 re " + clip_operator
+        + b" BT /F1 10 Tf 80 80 Td (S01) Tj ET "
+        b"BT /F1 10 Tf 5 60 Td (S02) Tj ET "
+        b"BT /F1 10 Tf 29 40 Td (S03) Tj ET Q "
+        b"BT /F1 10 Tf 80 20 Td (S04) Tj ET",
+        resources=HELVETICA,
+    )
+    result, = pdf.audit_page_schedule(data, [("S01", "S02", "S03", "S04")])
+    assert result.observed == ("S02", "S03", "S04")
+    assert len(pdf.extract_primitives(data).letters) == 12
 
 
 def test_page_schedule_tracks_fill_stroke_and_partial_opacity():

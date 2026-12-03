@@ -32,6 +32,7 @@ import io
 import itertools
 import math
 import os
+import re
 import zlib
 from bisect import bisect_left
 from dataclasses import dataclass, field
@@ -39,17 +40,19 @@ from dataclasses import dataclass, field
 from pdfminer.pdfdevice import PDFTextDevice
 from pdfminer.cmapdb import CMapParser, FileUnicodeMap
 from pdfminer.pdfdocument import PDFDocument, PDFStreamParser
-from pdfminer.pdffont import PDFCIDFont, PDFUnicodeNotDefined
+from pdfminer.pdffont import PDFCIDFont, PDFType3Font, PDFUnicodeNotDefined
 from pdfminer.pdfinterp import PDFContentParser, PDFPageInterpreter, PDFResourceManager
 from pdfminer.pdfpage import PDFPage
 from pdfminer.pdfparser import PDFParser
 from pdfminer.pdftypes import PDFObjRef, PDFStream, resolve1, stream_value
 from pdfminer.psparser import LIT, PSEOF, PSKeyword, PSLiteral, keyword_name, literal_name
 from pdfminer.utils import MATRIX_IDENTITY, apply_matrix_pt, decode_text, mult_matrix
+from solar_solaredge_parse_worker import MAX_REPLACEMENT_TAG_LENGTH, replacement_tag_family
 
 
 MAX_PDF_BYTES = 64 * 1024 * 1024
 MAX_PAGES = 1000
+MAX_SCHEDULE_USER_UNIT = 75_000
 MAX_ANNOTATIONS = 10_000
 MAX_CONTENT_BYTES = 256 * 1024 * 1024
 MAX_OPERATORS = 5_000_000
@@ -293,6 +296,75 @@ class StrokeInk:
 
 
 @dataclass(frozen=True)
+class PlotPenBand:
+    role: str
+    rgb: tuple[float, float, float]
+    minimum_mm: float
+    maximum_mm: float
+
+
+@dataclass(frozen=True)
+class PlotPenStroke:
+    role: str
+    page: int
+    bounds: tuple[float, float, float, float]
+    width_mm: float | None
+    outcome: str
+
+
+@dataclass(frozen=True)
+class PlotPenAudit:
+    strokes: tuple[PlotPenStroke, ...]
+    missing_roles: tuple[str, ...]
+
+
+class _PlotPenCollector:
+    def __init__(self, bands):
+        self.by_rgb = {}
+        self.strokes: list[PlotPenStroke] = []
+        self.roles: set[str] = set()
+        for band in bands:
+            if (not band.role or band.role in self.roles or band.rgb in self.by_rgb
+                    or len(band.rgb) != 3 or not all(0 <= value <= 1 for value in band.rgb)
+                    or not 0 < band.minimum_mm <= band.maximum_mm < math.inf):
+                raise ValueError("Expected distinct roles and RGB colors with positive finite pen limits")
+            self.roles.add(band.role)
+            self.by_rgb[band.rgb] = band
+        if not self.by_rgb:
+            raise ValueError("At least one pen role is required")
+
+    def record(self, rgb, page, bounds, linewidth, ctm):
+        band = self.by_rgb.get(rgb)
+        if band is None:
+            return
+        a, b, c, d, _, _ = ctm
+        sx, sy = math.hypot(a, b), math.hypot(c, d)
+        width_mm = None
+        if linewidth == 0:
+            outcome = "device_hairline"
+        elif (not 0 < sx < math.inf or not 0 < sy < math.inf
+                or not math.isclose(sx, sy, rel_tol=1e-9)
+                or abs((a / sx) * (c / sy) + (b / sx) * (d / sy)) > 1e-9):
+            outcome = "nonuniform_transform"
+        else:
+            width_mm = linewidth * (25.4 / 72) * sx
+            if not math.isfinite(width_mm) or width_mm == 0:
+                raise SolarEdgePdfError("BAD_OPERAND", "plot pen width outside finite positive range")
+            # PDF producers round the point operand before storage. Allow 0.1 nm in the comparison.
+            if width_mm < band.minimum_mm - 1e-7:
+                outcome = "below_minimum"
+            elif width_mm > band.maximum_mm + 1e-7:
+                outcome = "above_maximum"
+            else:
+                outcome = "within_band"
+        self.strokes.append(PlotPenStroke(band.role, page, bounds, width_mm, outcome))
+
+    def report(self):
+        observed = {stroke.role for stroke in self.strokes}
+        return PlotPenAudit(tuple(self.strokes), tuple(sorted(self.roles - observed)))
+
+
+@dataclass(frozen=True)
 class _Separation:
     colorant: str
 
@@ -446,10 +518,32 @@ def _cid_truetype_metrics(font):
     return units_per_em, advances, cid_to_gid
 
 
+_EMPTY_CLIP = (0, 0, 0, 0)
+
+
+def _transformed_bounds(matrix, left, bottom, right, top):
+    points = [apply_matrix_pt(matrix, (x, y)) for x in (left, right) for y in (bottom, top)]
+    xs, ys = zip(*points)
+    if all(math.isfinite(coord) for point in points for coord in point):
+        return min(xs), min(ys), max(xs), max(ys)
+    return None
+
+
+def _intersect_clip(parent, bounds):
+    if bounds is None:
+        return parent
+    if parent is not None:
+        bounds = (max(parent[0], bounds[0]), max(parent[1], bounds[1]),
+                  min(parent[2], bounds[2]), min(parent[3], bounds[3]))
+    if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+        return _EMPTY_CLIP
+    return bounds
+
+
 class _PrimitiveDevice(PDFTextDevice):
     """Collects painted paths (feed B) and letters (feed C)."""
 
-    def __init__(self, rsrcmgr, out, *, page=1, stroke_inks=None):
+    def __init__(self, rsrcmgr, out, *, page=1, stroke_inks=None, plot_pens=None):
         super().__init__(rsrcmgr)
         self.out = out
         self.segments = 0
@@ -457,10 +551,14 @@ class _PrimitiveDevice(PDFTextDevice):
         self.page = page
         self.stroke_inks = stroke_inks
         self.stroke_color = None
+        self.stroke_alpha = 1.0
+        self.plot_pens = plot_pens
         self.visible = True
         self._cid_metrics = {}
         self.text_characters = 0
         self.schedule_geometry = None
+        self.schedule_clip = None
+        self.schedule_run_visible = False
 
     def paint_path(self, graphicstate, stroke, fill, evenodd, path):
         paths = self.out.paths
@@ -522,6 +620,8 @@ class _PrimitiveDevice(PDFTextDevice):
             else:
                 ink = StrokeInk(self.page, bbox, space, None, components)
             self.stroke_inks.append(ink)
+        if stroke and bbox is not None and self.plot_pens is not None and self.stroke_alpha > 0:
+            self.plot_pens.record(stroke_rgb, self.page, bbox, graphicstate.linewidth, self.ctm)
 
     def render_char(self, matrix, font, fontsize, scaling, rise, cid, ncs, graphicstate):
         letters = self.out.letters
@@ -551,7 +651,27 @@ class _PrimitiveDevice(PDFTextDevice):
             direction = (dx / length, dy / length) if 0 < length < math.inf else None
             first, _ = self.schedule_geometry
             self.schedule_geometry = first or ((x, y), direction), ((x + dx, y + dy), direction)
+            if not self.schedule_run_visible:
+                self.schedule_run_visible = self._glyph_intersects_clip(
+                    (a, b, c, d, x, y), font, fontsize, scaling)
         return adv
+
+    def _glyph_intersects_clip(self, matrix, font, fontsize, scaling):
+        clip = self.schedule_clip
+        if clip is None:
+            return True
+        if clip == _EMPTY_CLIP:
+            return False
+        # Type 3 glyphs paint arbitrary PDF content in their own font matrix.
+        if isinstance(font, PDFType3Font):
+            return True
+        left, bottom, right, top = font.bbox
+        if left >= right or bottom >= top:
+            return True
+        sx = fontsize * scaling * font.hscale
+        sy = fontsize * font.vscale
+        bounds = _transformed_bounds(matrix, left * sx, bottom * sy, right * sx, top * sy)
+        return _intersect_clip(clip, bounds) != _EMPTY_CLIP
 
     def _glyph_width(self, font, cid):
         """Advance in text space per unit font size. PdfPig takes a CIDFontType2's advance from
@@ -582,6 +702,7 @@ _ARG_COUNTS = {"m": 2, "l": 2, "c": 6, "v": 4, "y": 4, "re": 4, "RG": 3, "rg": 3
                "Tc": 1, "Tw": 1, "Tz": 1, "TL": 1, "Ts": 1, "Tr": 1, "Tj": 1, "TJ": 1, "'": 1,
                '"': 3, "Do": 1, "w": 1, "gs": 1}
 _PAINT_OPS = {"S", "s", "f", "F", "f*", "B", "B*", "b", "b*"}
+_PATH_POINTS_OPS = {"m", "l", "c", "v", "y", "re"}
 
 
 @dataclass(frozen=True)
@@ -648,11 +769,16 @@ class PageScheduleMatch:
 
 
 class _PageScheduleAudit:
-    def __init__(self, approved_pages):
+    def __init__(self, approved_pages, *, include_replacements=False):
         self.approved_ids = frozenset(itertools.chain.from_iterable(approved_pages))
         self.sorted_ids = sorted(self.approved_ids)
+        self.replacement_families = (
+            {family for tag in self.approved_ids if (family := replacement_tag_family(tag))}
+            if include_replacements else set()
+        )
         self.placements: list[PageTagPlacement] = []
         self.pending = None
+        self.page_transform = MATRIX_IDENTITY
 
     def _has_longer_id(self, text):
         index = bisect_left(self.sorted_ids, text)
@@ -661,8 +787,10 @@ class _PageScheduleAudit:
         return index < len(self.sorted_ids) and self.sorted_ids[index].startswith(text)
 
     def _record(self, tag, position):
-        if tag in self.approved_ids:
-            self.placements.append(PageTagPlacement(tag, *position))
+        if tag in self.approved_ids or (
+                self.replacement_families and replacement_tag_family(tag) in self.replacement_families):
+            origin = apply_matrix_pt(self.page_transform, position)
+            self.placements.append(PageTagPlacement(tag, *origin))
 
     def break_run(self):
         if self.pending is not None:
@@ -672,6 +800,7 @@ class _PageScheduleAudit:
 
     def observe(self, letters, start, geometry):
         tag = "".join(letters[index][0] for index in range(start, len(letters)))
+        replacement_fragment = bool(self.replacement_families and re.fullmatch(r"[A-Za-z0-9_.-]+", tag))
         (position, direction), end = geometry
         if self.pending is not None:
             prefix, origin, (previous_end, previous_direction) = self.pending
@@ -681,14 +810,20 @@ class _PageScheduleAudit:
                           and math.dist(previous_end, position) <= 0.01)
             combined = prefix + tag
             separate_ids = prefix in self.approved_ids and tag in self.approved_ids
+            replacement_run = replacement_fragment and bool(
+                re.fullmatch(r"[A-Za-z0-9_.-]+", prefix))
             if continuous and not separate_ids and (
-                    combined in self.approved_ids or self._has_longer_id(combined)):
+                    combined in self.approved_ids or self._has_longer_id(combined) or replacement_run):
                 tag, position = combined, origin
                 self.pending = None
             else:
                 self.break_run()
         if self._has_longer_id(tag):
             self.pending = tag, position, end
+        elif replacement_fragment:
+            # Keep an invalid marker until the baseline breaks so an overlong
+            # run cannot be misread as a replacement starting midway through.
+            self.pending = tag[:MAX_REPLACEMENT_TAG_LENGTH + 1], position, end
         else:
             self._record(tag, position)
 
@@ -723,6 +858,11 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
         self.color = ("DeviceGray", (0.0,), "DeviceGray", (0.0,))
         self.text_alpha = (1.0, 1.0)  # fill, stroke
         self.paint_stack = []
+        self.schedule_clip = None
+        self.clip_path_bounds = None
+        self.clip_path_unknown = False
+        self.clip_pending = False
+        self.inherited_plot_width = None
         # Feed A state: never reset by q/Q, S or BT, exactly as the converter keeps it.
         self.raw_stroke = BLACK
         self.raw_point = None
@@ -735,8 +875,18 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
                                       copy_audit=self.copy_audit, schedule_audit=self.schedule_audit)
         child.color = self.color
         child.text_alpha = self.text_alpha
+        child.schedule_clip = self.schedule_clip
         child.replacement_span = self.replacement_span
+        if self.device.plot_pens is not None:
+            child.inherited_plot_width = self.graphicstate.linewidth
         return child
+
+    def init_state(self, ctm):
+        super().init_state(ctm)
+        if self.device.plot_pens is not None:
+            # pdfminer's default PDFGraphicState initializes line width to zero.
+            self.graphicstate.linewidth = (1.0 if self.inherited_plot_width is None
+                                           else self.inherited_plot_width)
 
     # ---- execution with bounds and strict operands ----
     def execute(self, streams):
@@ -745,6 +895,11 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
         for stream in streams:
             if not isinstance(stream, PDFStream):
                 raise SolarEdgePdfError("BAD_CONTENT_STREAM")
+            if self.schedule_audit is not None and self.depth and stream.get("Subtype") is LIT("Form"):
+                box = resolve1(stream.get("BBox"))
+                if isinstance(box, (list, tuple)) and len(box) == 4:
+                    bounds = _transformed_bounds(self.ctm, *(_num(resolve1(item)) for item in box))
+                    self.schedule_clip = _intersect_clip(self.schedule_clip, bounds)
             total += len(stream.get_data())
             if total > MAX_CONTENT_BYTES:
                 raise SolarEdgePdfError("CONTENT_TOO_LARGE", str(MAX_CONTENT_BYTES))
@@ -783,12 +938,39 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
                 raise SolarEdgePdfError("MISSING_OPERANDS", name)
             if name in _PAINT_OPS:
                 self._set_paint_colors()
+            path_length = len(self.curpath)
             func(*args)
+            if self.schedule_audit is not None:
+                if name in _PATH_POINTS_OPS and not self.clip_path_unknown:
+                    self._extend_clip_path(path_length)
+                elif name in ("W", "W*"):
+                    self.clip_pending = True
+                elif name in _PAINT_OPS or name == "n":
+                    if self.clip_pending and not self.clip_path_unknown:
+                        self.schedule_clip = _intersect_clip(self.schedule_clip, self.clip_path_bounds)
+                    self.clip_path_bounds = None
+                    self.clip_path_unknown = self.clip_pending = False
             if self.raw_pending is not None and (name in _PAINT_OPS or name == "n"):
                 self._finish_raw_path(name)
             self.argstack = []
         if self.marked_content:
             raise SolarEdgePdfError("BAD_OPTIONAL_CONTENT", "unclosed marked content")
+
+    def _extend_clip_path(self, path_length):
+        # A path's control-point bounds contain both fill rules and all its curves.
+        bounds = self.clip_path_bounds
+        for segment in self.curpath[path_length:]:
+            for index in range(1, len(segment), 2):
+                x, y = apply_matrix_pt(self.ctm, (segment[index], segment[index + 1]))
+                if not math.isfinite(x) or not math.isfinite(y):
+                    self.clip_path_unknown = True
+                    return
+                if bounds is None:
+                    bounds = (x, y, x, y)
+                else:
+                    bounds = (min(bounds[0], x), min(bounds[1], y),
+                              max(bounds[2], x), max(bounds[3], y))
+        self.clip_path_bounds = bounds
 
     @property
     def visible(self):
@@ -843,29 +1025,44 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
                                     s_comp if s_space == "DeviceRGB" else None)
         if self.device.stroke_inks is not None:
             self.device.stroke_color = (s_space, s_comp)
+        if self.device.plot_pens is not None:
+            self.device.stroke_alpha = self.text_alpha[1]
 
     def do_q(self):
         super().do_q()
-        self.paint_stack.append((self.color, self.text_alpha))
+        self.paint_stack.append((self.color, self.text_alpha, self.schedule_clip))
 
     def do_Q(self):
         super().do_Q()
         if self.paint_stack:
-            self.color, self.text_alpha = self.paint_stack.pop()
+            self.color, self.text_alpha, self.schedule_clip = self.paint_stack.pop()
 
     def do_gs(self, name):
-        if (self.copy_audit is None and self.schedule_audit is None) or not isinstance(name, PSLiteral):
+        if ((self.copy_audit is None and self.schedule_audit is None and self.device.plot_pens is None)
+                or not isinstance(name, PSLiteral)):
             return
         states = resolve1(self.resources.get("ExtGState"))
         state = resolve1(states.get(literal_name(name))) if isinstance(states, dict) else None
         if not isinstance(state, dict):
             return
+        if self.device.plot_pens is not None and "LW" in state:
+            self.do_w(resolve1(state["LW"]))
         fill, stroke = self.text_alpha
         fill = _num(resolve1(state.get("ca", fill)))
         stroke = _num(resolve1(state.get("CA", stroke)))
         if not (0 <= fill <= 1 and 0 <= stroke <= 1):
             raise SolarEdgePdfError("BAD_OPERAND", "text opacity outside [0, 1]")
         self.text_alpha = (fill, stroke)
+
+    def do_w(self, width):
+        if self.device.plot_pens is None:
+            super().do_w(width)
+            return
+        width = _num(width)
+        if width < 0:
+            raise SolarEdgePdfError("BAD_OPERAND", "negative plot pen width")
+        # The audit converts user-space width with the CTM at paint time.
+        self.graphicstate.linewidth = width
 
     def do_RG(self, r, g, b):
         rgb = (_num(r), _num(g), _num(b))
@@ -1042,15 +1239,23 @@ class _PrimitiveInterpreter(PDFPageInterpreter):
                   or (mode in (1, 2, 5, 6) and stroke > 0))
         if self.schedule_audit is not None and paints and self.visible:
             self.device.schedule_geometry = (None, None)
+            clip = self.schedule_clip
+            # Stroke joins can extend past font bounds. An empty clip still hides them.
+            if mode in (1, 2, 5, 6) and stroke > 0 and clip != _EMPTY_CLIP:
+                clip = None
+            self.device.schedule_clip = clip
         try:
             super().do_TJ(seq)
             geometry = self.device.schedule_geometry
+            run_visible = self.device.schedule_run_visible
         finally:
             self.device.schedule_geometry = None
+            self.device.schedule_clip = None
+            self.device.schedule_run_visible = False
         if not paints and self.replacement_span is not None and len(self.out.letters) > first_letter:
             self.replacement_span.nonpainting = True
         if self.schedule_audit is not None:
-            if not paints or not self.visible:
+            if not paints or not self.visible or not run_visible:
                 self.schedule_audit.break_run()
             elif len(self.out.letters) > first_letter:
                 self.schedule_audit.observe(self.out.letters, first_letter, geometry)
@@ -1197,28 +1402,33 @@ def audit_copy_text(pdf_bytes, approved_ids):
     return audit.findings
 
 
-def iter_page_placements(pdf_bytes, approved_pages):
-    """Return approved painted tag origins per page, in PDF content order and PDF points."""
-    audit = _PageScheduleAudit(approved_pages)
-    for _ in _iter_primitives(pdf_bytes, first_only=False, schedule_audit=audit):
+def iter_page_placements(pdf_bytes, approved_pages, *, include_replacements=False, sheet_numbers=None):
+    """Yield approved painted tag origins in content order, in PDF points from the visible lower left."""
+    audit = _PageScheduleAudit(approved_pages, include_replacements=include_replacements)
+    for _ in _iter_primitives(pdf_bytes, first_only=False, schedule_audit=audit, sheet_numbers=sheet_numbers):
         yield audit.finish_page()
 
 
-def audit_page_schedule(pdf_bytes, approved_pages):
+def audit_page_schedule(pdf_bytes, approved_pages, *, sheet_numbers=None):
     """Compare exact scheduled glyph IDs on each physical PDF page.
 
     An ID may span adjacent painting text shows on the same directed baseline.
-    Order follows the first glyph baseline, descending Y then ascending X in PDF
-    user space. The audit
-    follows default layers and includes forms in page content. Annotation
+    Order follows the first glyph baseline, descending Y then ascending X in the
+    rotated visible page frame. The audit follows default layers and includes
+    forms in page content. Annotation
     appearances, clipping and OCR are outside its scope. A missing page or
     schedule entry is None, while a present empty sequence is ().
     """
     expected = tuple(tuple(page) for page in approved_pages)
     observed = [
         tuple(item.tag for item in sorted(page, key=lambda item: (-item.y, item.x)))
-        for page in iter_page_placements(pdf_bytes, expected)
+        for page in iter_page_placements(pdf_bytes, expected, sheet_numbers=sheet_numbers)
     ]
+    if sheet_numbers is not None:
+        return [
+            PageScheduleMatch(number, expected[number - 1] if number <= len(expected) else None, painted)
+            for number, painted in zip(sheet_numbers, observed, strict=True)
+        ]
     return [
         PageScheduleMatch(page, approved, painted)
         for page, (approved, painted) in enumerate(itertools.zip_longest(expected, observed), start=1)
@@ -1237,7 +1447,40 @@ def audit_stroke_inks(pdf_bytes):
     return inks
 
 
-def _iter_primitives(pdf_bytes, *, first_only, copy_audit=None, stroke_inks=None, schedule_audit=None):
+def audit_plot_pen_widths(pdf_bytes, bands):
+    """Compare plotted vector strokes with the caller's explicit DeviceRGB pen key.
+
+    Widths are in physical millimeters for PDF pages with default user units.
+    Bounds locate path centerlines in page points. The audit follows default layers
+    and excludes zero-opacity strokes. It does not resolve clipping, overpaint,
+    raster marks, or DXF handles. Hairlines and direction-dependent widths have no
+    single reported millimeter value.
+    """
+    collector = _PlotPenCollector(bands)
+    for _ in _iter_primitives(pdf_bytes, first_only=False, plot_pens=collector):
+        pass
+    return collector.report()
+
+
+def _visible_page_transform(media, crop, rotation):
+    # Clip the page rectangle to the media before applying clockwise page rotation.
+    left, bottom = max(media[0], crop[0]), max(media[1], crop[1])
+    right, top = min(media[2], crop[2]), min(media[3], crop[3])
+    if not (0 < right - left < math.inf and 0 < top - bottom < math.inf):
+        raise SolarEdgePdfError("PAGE_BOX_UNSUPPORTED", f"{media} {crop}")
+    if rotation == 0:
+        return 1, 0, 0, 1, -left, -bottom
+    if rotation == 90:
+        return 0, -1, 1, 0, -bottom, right
+    if rotation == 180:
+        return -1, 0, 0, -1, right, top
+    if rotation == 270:
+        return 0, 1, -1, 0, top, -left
+    raise SolarEdgePdfError("PAGE_ROTATION_UNSUPPORTED", str(rotation))
+
+
+def _iter_primitives(pdf_bytes, *, first_only, copy_audit=None, stroke_inks=None, schedule_audit=None,
+                     plot_pens=None, sheet_numbers=None):
     if not isinstance(pdf_bytes, (bytes, bytearray)):
         raise SolarEdgePdfError("NOT_BYTES")
     if len(pdf_bytes) > MAX_PDF_BYTES:
@@ -1259,18 +1502,27 @@ def _iter_primitives(pdf_bytes, *, first_only, copy_audit=None, stroke_inks=None
         counter = [0, 0, 0]  # operators, decoded content bytes, annotation entries
         paths = segments = letters = text_characters = 0
         for page_number, page in enumerate(page_objects, start=1):
-            # Raw-coordinate parity is proven only for default units. Never silently scale labels.
+            if sheet_numbers is not None and page_number not in sheet_numbers:
+                continue
             unit = page.attrs.get("UserUnit", 1)
-            if type(unit) not in (int, float) or unit != 1:
+            if (type(unit) not in (int, float) or not 0 < unit <= MAX_SCHEDULE_USER_UNIT
+                    or (schedule_audit is None and unit != 1)):
                 raise SolarEdgePdfError("PAGE_UNIT_UNSUPPORTED")
             x0, y0, x1, y1 = (_num(v) for v in page.mediabox)
             crop = tuple(_num(v) for v in page.cropbox)
-            if (x0, y0) != (0.0, 0.0) or crop != (x0, y0, x1, y1):
-                raise SolarEdgePdfError("PAGE_BOX_UNSUPPORTED", f"{page.mediabox} {page.cropbox}")
-            if page.rotate % 360 != 0:
-                raise SolarEdgePdfError("PAGE_ROTATION_UNSUPPORTED", str(page.rotate))
+            if schedule_audit is not None:
+                transform = _visible_page_transform((x0, y0, x1, y1), crop, page.rotate % 360)
+                # Scale the visible origin and axes together. All raw primitives,
+                # clip regions and text-run thresholds stay in page user space.
+                schedule_audit.page_transform = tuple(unit * value for value in transform)
+            else:
+                if (x0, y0) != (0.0, 0.0) or crop != (x0, y0, x1, y1):
+                    raise SolarEdgePdfError("PAGE_BOX_UNSUPPORTED", f"{page.mediabox} {page.cropbox}")
+                if page.rotate % 360 != 0:
+                    raise SolarEdgePdfError("PAGE_ROTATION_UNSUPPORTED", str(page.rotate))
             out = PagePrimitives(page_width=x1 - x0, page_height=y1 - y0)
-            device = _PrimitiveDevice(rsrcmgr, out, page=page_number, stroke_inks=stroke_inks)
+            device = _PrimitiveDevice(rsrcmgr, out, page=page_number, stroke_inks=stroke_inks,
+                                      plot_pens=plot_pens)
             if copy_audit is not None:
                 copy_audit.page = page_number
             interpreter = _PrimitiveInterpreter(rsrcmgr, device, out, counter, layers,

@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 
@@ -36,11 +37,25 @@ def _timings(path, selected_ids):
                 return None
             if not math.isfinite(weight) or weight < 0:
                 return None
-        if any(suite_id not in seconds for suite_id in selected_ids):
+        resolved = dict(seconds)
+        for suite_id in selected_ids:
+            if suite_id in resolved:
+                continue
+            match = re.fullmatch(r"(.+)-([2-9]|[1-9][0-9]+)", suite_id)
+            if not match:
+                return None
+            base = match.group(1)
+            if base in seconds:
+                resolved[suite_id] = seconds[base]
+            else:
+                siblings = [v for k, v in seconds.items()
+                            if re.fullmatch(re.escape(base) + r"-[1-9][0-9]*", k)]
+                if not siblings:
+                    return None
+                resolved[suite_id] = sum(siblings) / len(siblings)
+        if not any(resolved[suite_id] > 0 for suite_id in selected_ids):
             return None
-        if not any(seconds[suite_id] > 0 for suite_id in selected_ids):
-            return None
-        return seconds
+        return resolved
     except (OSError, ValueError, TypeError, OverflowError):
         return None
 

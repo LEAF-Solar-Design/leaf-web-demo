@@ -679,8 +679,8 @@ def test_full_mode_keeps_async_proof(runner, monkeypatch, tmp_path, async_author
 
 
 DEFERRED_SUITES = {
-    "web-studio-panels-proof", "web-version-restore-proof", "studio-walk-regressions",
-    "harness-vitest", "server-lab-runs",
+    "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+    "web-author-quota-gate", "studio-walk-regressions", "harness-vitest", "server-lab-runs",
 }
 
 
@@ -714,9 +714,13 @@ def test_unrelated_pr_defers_only_five_suites(runner, monkeypatch, deferred_case
     ("web-studio-panels-proof", "web/e2e/campaign-panel.spec.mjs"),
     ("web-studio-panels-proof", "web/src/campaigns/CampaignPanel.jsx"),
     ("web-studio-panels-proof", "web/next.config.js"),
+    ("web-studio-panels-proof-2", "web/e2e/project-page-editor.spec.mjs"),
+    ("web-studio-panels-proof-2", "web/next.config.js"),
     ("web-version-restore-proof", "web/e2e/local/version-restore.spec.mjs"),
     ("web-version-restore-proof", "web/fixtures/version.json"),
-    ("web-version-restore-proof", "platform/migrations/0084_lab_runs.sql"),
+    ("web-version-restore-proof", "contract/version_restore.json"),
+    ("web-author-quota-gate", "web/e2e/author-quota-gate.spec.mjs"),
+    ("web-author-quota-gate", "contract/author_quota.json"),
     ("studio-walk-regressions", "web/e2e/regressions/runGate.mjs"),
     ("studio-walk-regressions", "dispatch/worker.py"),
     ("harness-vitest", "harness/test/operatorLoop.test.ts"),
@@ -737,7 +741,10 @@ def test_mixed_pr_paths_retain_only_affected_deferred_suites(runner, monkeypatch
     suites, document = deferred_case
     monkeypatch.setenv("LEAF_CHANGED_PATHS", '["docs/ci.md", "platform/migrations/0084_lab_runs.sql"]')
     selected = {s.id for s in runner.select_pr_tier(suites, document)}
-    assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {"web-studio-panels-proof"}
+    assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {
+        "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+        "web-author-quota-gate",
+    }
 
 
 @pytest.mark.parametrize("changed", [
@@ -767,7 +774,10 @@ def test_mixed_pr_paths_keep_only_related_deferred_suites(runner, monkeypatch, d
         "docs/ci.md", "platform/migrations/0084_lab_runs.sql", "tools/xbench/README.md",
     ]))
     selected = {s.id for s in runner.select_pr_tier(suites, document)}
-    assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {"web-studio-panels-proof"}
+    assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {
+        "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+        "web-author-quota-gate",
+    }
 
 
 @pytest.mark.parametrize("event", ["PULL_REQUEST_MERGED", "PULL_REQUEST_CLOSED", "BUILD", ""])
@@ -839,7 +849,7 @@ def test_non_web_pr_bounds_all_real_web_shards_without_changing_catalog(
     bounded = []
     for suite in observed:
         original = originals[suite.id]
-        if suite.id in {"web-vitest-1", "web-vitest-2", "web-vitest-3"}:
+        if suite.id in runner._WEB_VITEST_IDS:
             identities = [reason.removeprefix("fail30:") for reason in document["reasons"][suite.id]
                           if reason.startswith("fail30:")]
             paths = suite.argv[len(original.argv):]
@@ -852,7 +862,7 @@ def test_non_web_pr_bounds_all_real_web_shards_without_changing_catalog(
             bounded.append(suite.id)
         else:
             assert suite is original
-    assert len(bounded) == 3
+    assert len(bounded) == 6
     assert fingerprint == runner.catalog_fingerprint(suites)
 
 
@@ -1210,6 +1220,59 @@ def test_committed_historical_policy_is_enabled_and_compatible(generator, runner
     paths = [ROOT / name for name in ("pr-tier-proposal.json", "fail30.json", "sentinels-strict.json")]
     if all(path.is_file() for path in paths):
         assert generator.generate(*paths, catalog=catalog, enabled=True) == document
+
+
+def test_committed_pr_tier_covers_full_live_catalog_and_normalizes_owned_paths(runner):
+    suites = runner.build_suites()
+    live_ids = {s.id for s in suites}
+    document = json.loads((ROOT / "scripts/ci/pr-tier.json").read_text(encoding="utf-8"))
+    assert set(document["catalog_suite_ids"]) == live_ids
+    for row in runner.web_family_rows(suites):
+        owned = runner.pr_tier_owned_paths(row)
+        assert all(".." not in path.split("/") for path in owned), (row["id"], owned[:3])
+    x07_row = next(r for r in runner.web_family_rows(suites) if r["id"] == "server-x07-offline")
+    assert runner.pr_tier_owns(x07_row, "tools/xbench/tests/test_x07_audit_backup_restore.py")
+
+
+@pytest.mark.parametrize("changed_path,expected_sid", [
+    ("server/x04_intake.py", "server-x04-intake-selection"),
+    ("server/x04_intake.py", "server-x04-intake-selection-2"),
+    ("server/x04_intake.py", "server-x04-intake-selection-3"),
+    ("server/x04_intake.py", "server-x04-intake-selection-4"),
+    ("server/dxf_intake.py", "server-x04-intake-selection"),
+    ("tools/xbench/x07_profile_workflow.py", "server-x07-offline"),
+    ("tools/xbench/tests/x07_role_diff_adapter_dom.cjs", "server-x07-offline"),
+    ("tools/xbench/x12_layers.py", "tools-x12-offline"),
+    ("server/branch_tools/tenant_publish.py", "server-tenant-publish"),
+    ("scripts/investor_demo_link.py", "scripts-investor-demo-link"),
+])
+def test_committed_pr_tier_path_rules_select_heavy_and_new_suites(
+        runner, monkeypatch, changed_path, expected_sid):
+    suites = runner.build_suites()
+    document = json.loads((ROOT / "scripts/ci/pr-tier.json").read_text(encoding="utf-8"))
+    assert expected_sid not in document["suite_ids"]
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", "PULL_REQUEST_UPDATED")
+    monkeypatch.delenv("TRUSTED_SHA", raising=False)
+    monkeypatch.delenv("LEAF_PRIORITY_SUITES", raising=False)
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", '["docs/ci.md"]')
+    unrelated = {s.id for s in runner.select_pr_tier(suites, document)}
+    assert expected_sid not in unrelated
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps([changed_path]))
+    related = {s.id for s in runner.select_pr_tier(suites, document)}
+    assert expected_sid in related
+
+
+@pytest.mark.parametrize("bad_rules", [
+    [], {"absent-suite": ["server/a.py"]}, {"tier-member": []},
+    {"tier-member": ["/abs/path.py"]}, {"tier-member": ["server/../escape.py"]},
+])
+def test_load_pr_tier_rejects_invalid_path_rules(runner, tmp_path, bad_rules):
+    suites = stub_suites(runner)
+    document = policy_for(suites)
+    document["path_rules"] = bad_rules
+    path = tmp_path / "bad-tier.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert runner.load_pr_tier(path, quiet=True) is None
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="CI shell assertions require the Linux producer environment")
