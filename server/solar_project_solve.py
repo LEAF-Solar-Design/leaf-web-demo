@@ -543,6 +543,11 @@ def readonly_assembly_attribution(tenant, observed_job, input_version_id):
                 candidate, proof, _summary = _derive_split(
                     job, context, plan, projected, conn=conn, children=children)
             except GraphValidationError as exc:
+                if exc.code == "DISCONTIGUOUS_SOLVE_STRING" and exc.path == "solve.continuity":
+                    continuity = getattr(exc, "continuity_attribution", None)
+                    if continuity is not None:
+                        return {**result, **counts, "status": "attributed", "reason": exc.code,
+                                "validation_stage": exc.path, "continuity": continuity}
                 if exc.code == "INVALID_FINAL_GRID_ORDER" and exc.path in {
                     "split.restitch", "split.coverage", "split.string_length"
                 }:

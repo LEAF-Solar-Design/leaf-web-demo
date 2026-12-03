@@ -400,11 +400,16 @@ def _replace_frame_strings(before, result, frame, members, previous, ordered_lis
     # Normal Studio publication retains its physical step guard.
     if frame["installation_design"] == "Roof" and not plugin_parity:
         limit = 3 * max(frame["module_width_along_row"], frame["module_height_across_row"])
-        for ordered in ordered_lists:
-            for left, right in zip(ordered, ordered[1:]):
+        for string_ordinal, ordered in enumerate(ordered_lists, 1):
+            for edge_ordinal, (left, right) in enumerate(zip(ordered, ordered[1:]), 1):
                 distance = math.dist(centres[left][:2], centres[right][:2])
                 if distance > limit and not math.isclose(distance, limit, rel_tol=1e-9, abs_tol=1e-9):
-                    raise GraphValidationError("DISCONTIGUOUS_SOLVE_STRING", "solve.continuity")
+                    failure = GraphValidationError("DISCONTIGUOUS_SOLVE_STRING", "solve.continuity")
+                    failure.continuity_attribution = {
+                        "string_ordinal": string_ordinal, "edge_ordinal": edge_ordinal,
+                        "distance_m": distance, "limit_m": limit,
+                    }
+                    raise failure
     strings = []
     tags = {s["circuit_tag"] for s in result["strings"] if s["id"] not in previous_ids}
     number = result["settings"]["string_number"]
@@ -587,6 +592,45 @@ def _sequence_counts(responses):
             "repeated_positive_sequences": len(positive) - len(set(positive))}
 
 
+def _split_edge_attribution(binding, responses, ordered_lists, witness):
+    """Locate just the refused edge in verified children, with no carried cut lengths."""
+    try:
+        string_index = witness["string_ordinal"] - 1
+        edge_index = witness["edge_ordinal"] - 1
+        if not 0 <= string_index < len(ordered_lists):
+            raise ValueError("invalid string ordinal")
+        ordered = ordered_lists[string_index]
+        if not 0 <= edge_index < len(ordered) - 1:
+            raise ValueError("invalid edge ordinal")
+        edge = tuple(ref.upper() for ref in ordered[edge_index:edge_index + 2])
+        origins = {}
+        explicit = False
+        if len(binding["pieces"]) != len(responses):
+            raise ValueError("missing child data")
+        for index, (piece, response) in enumerate(zip(binding["pieces"], responses)):
+            for cell in _panels(piece["request"]["grid"]):
+                if cell["Code"] == 1 and cell["Id"].upper() in edge:
+                    origins[cell["Id"].upper()] = index
+            cells = sorted((_int(cell.get("Seq")), cell["Id"].upper())
+                           for cell in _panels(response["data"]["final_grid"])
+                           if cell.get("Id") and _int(cell.get("Seq")) > 0)
+            refs = [ref for _, ref in cells]
+            offset = 0
+            # A partial child without reported lengths has no explicit cut. In
+            # particular, never apply ordered_strings' last-length/default fallback.
+            for length in response["data"]["best_result"]["info"].get("sequence_length", []):
+                if type(length) is not int or length <= 0 or offset + length > len(refs):
+                    raise ValueError("invalid child cut")
+                cut = refs[offset:offset + length]
+                explicit = explicit or any(pair == edge for pair in zip(cut, cut[1:]))
+                offset += length
+        return {**witness, "origin_piece_indices": [origins.get(ref) for ref in edge],
+                "edge_in_explicit_child_cut": explicit}
+    except Exception:
+        # Diagnostics must never replace the production continuity refusal.
+        return {**witness, "attribution_incomplete": True}
+
+
 def accept_split_candidate(graph, candidate, *, expected_rev, plugin_parity=False):
     """The plugin's split commit: restitch the pieces, cut strings in final-grid Seq
     order (StringPlacement), then the same graph mutation as accept_candidate."""
@@ -635,8 +679,17 @@ def accept_split_candidate(graph, candidate, *, expected_rev, plugin_parity=Fals
         raise failure
     proofs = verified["proofs"]
     response_sha256 = digest([proof["response_sha256"] for proof in proofs])
-    _replace_frame_strings(before, result, frame, members, previous, ordered_lists, response_sha256,
-                           plugin_parity=plugin_parity)
+    try:
+        _replace_frame_strings(before, result, frame, members, previous, ordered_lists, response_sha256,
+                               plugin_parity=plugin_parity)
+    except GraphValidationError as exc:
+        if exc.code == "DISCONTIGUOUS_SOLVE_STRING" and exc.path == "solve.continuity":
+            try:
+                exc.continuity_attribution = _split_edge_attribution(
+                    binding, responses, ordered_lists, exc.continuity_attribution)
+            except Exception:
+                pass  # Keep the original refusal and its basic witness.
+        raise
     frame["extra"]["solve"] = {
         "initial_complete": True, "background_complete": verified["background_complete"],
         "accepted_phase": binding["phase"], "source_rev": before["rev"],
