@@ -38,6 +38,7 @@ from types import CodeType
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from envelopes import ErrorCode, err_envelope, error_obj, ok_envelope
+from tenant_starter_fixture import is_starter_identity, starter_fixture_root
 from tool_validate import validate_envelope, validate_params
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -62,33 +63,6 @@ BUILTIN_OPS: Dict[str, str] = {
 
 _MOD_CACHE: Dict[str, Any] = {}
 _STARTER_FALLBACK_LOGGED: set[Tuple[str, str]] = set()
-_STARTER_REGISTRY_ERRORS_LOGGED: set[Path] = set()
-
-
-@lru_cache(maxsize=32)
-def _starter_registry_ids(root: Path, mtime_ns: Optional[int],
-                          size: Optional[int]) -> frozenset[Tuple[str, str, str, str]]:
-    """Cache immutable starter identities by fixture root and registry revision.
-
-    Cache failures too; unreadable or malformed registries fail closed, with one
-    warning per fixture root rather than one warning per attempted run.
-    """
-    try:
-        raw = json.loads((root / "registry.json").read_text(encoding="utf-8"))
-        packages = raw.get("tools") if isinstance(raw, dict) else None
-        fields = ("name", "entry", "version", "engine_op")
-        if not isinstance(packages, list) or any(
-                not isinstance(row, dict) or
-                any(not isinstance(row.get(key), str) for key in fields)
-                for row in packages):
-            raise ValueError("invalid starter registry")
-        return frozenset(tuple(row[key] for key in fields) for row in packages)
-    except (OSError, ValueError):
-        if root not in _STARTER_REGISTRY_ERRORS_LOGGED:
-            _STARTER_REGISTRY_ERRORS_LOGGED.add(root)
-            logging.getLogger(__name__).warning(
-                "tool_loader: starter fallback disabled: unreadable or malformed registry")
-        return frozenset()
 
 
 @lru_cache(maxsize=1)
@@ -1106,18 +1080,9 @@ def resolve_local_file(tool: Dict[str, Any], tenant_id: Optional[str] = None) ->
         # their exact-or-miss boundary even if a fixture declares the same path.
         parts = PureWindowsPath(entry).parts
         if tenant_id and troot is not None and len(parts) > 1 and parts[0] != "authored":
-            fixture_root = Path(os.environ.get(
-                "LEAF_TENANT_FIXTURE", str(SERVER_DIR.parent / "harness" / "tenant-starter")))
-            if fixture_root.is_dir():
-                fixture_root = fixture_root.resolve()
-                try:
-                    stat = (fixture_root / "registry.json").stat()
-                    revision = (stat.st_mtime_ns, stat.st_size)
-                except OSError:
-                    revision = (None, None)
-                identity = tuple(tool.get(key) for key in ("name", "entry", "version", "engine_op"))
-                if (all(isinstance(value, str) for value in identity) and
-                        identity in _starter_registry_ids(fixture_root, *revision)):
+            fixture_root = starter_fixture_root()
+            if fixture_root is not None:
+                if is_starter_identity(fixture_root, tool):
                     hit = _resolve_within(fixture_root, entry)
                     if hit is not None:
                         log_key = (tenant_id, tool["name"])

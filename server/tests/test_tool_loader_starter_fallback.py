@@ -7,6 +7,7 @@ import pytest
 
 import customization_service
 import tenant_paths
+import tenant_starter_fixture
 import tool_loader
 
 
@@ -33,8 +34,8 @@ def starter(monkeypatch, tmp_path):
     monkeypatch.setattr(customization_service, "effective_catalog_pin", lambda _tid: None)
     monkeypatch.setattr(tenant_paths, "enabled", lambda *_args: False)
     monkeypatch.setattr(tool_loader, "_STARTER_FALLBACK_LOGGED", set())
-    monkeypatch.setattr(tool_loader, "_STARTER_REGISTRY_ERRORS_LOGGED", set())
-    tool_loader._starter_registry_ids.cache_clear()
+    monkeypatch.setattr(tenant_starter_fixture, "_STARTER_REGISTRY_ERRORS_LOGGED", set())
+    tenant_starter_fixture._starter_registry_ids.cache_clear()
     monkeypatch.setattr(tool_loader, "_sandbox_tier", lambda: "off")
     return tool, tenant, fixture
 
@@ -152,7 +153,7 @@ def test_registry_cache_reads_once_and_invalidates_on_revision(starter, monkeypa
     registry.write_text('{"tools": []}', encoding="utf-8")
     assert_missing(tool)
     assert reads == [registry, registry]
-    assert tool_loader._starter_registry_ids.cache_info().maxsize == 32
+    assert tenant_starter_fixture._starter_registry_ids.cache_info().maxsize == 32
 
 
 def test_fixture_without_body_is_an_honest_miss(starter):
