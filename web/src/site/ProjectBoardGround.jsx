@@ -79,7 +79,7 @@ export function ProjectBoardGround({
           <header className="ground-board-header">
             <div>
               <h1 ref={containedHeadingRef} tabIndex={-1}>{START_BOARD_COPY.heading}</h1>
-              <p>{state.kind === 'project' ? state.label : drawing?.name || state.drawingName}</p>
+              {state.kind !== 'project' && <p>{drawing?.name || state.drawingName}</p>}
               <WorkspaceProjectSlot state={state} onCreateProject={onCreateProject} studioPresentation={studioPresentation} mock={mock} />
             </div>
             {onReturnToDrawing && <button type="button" onClick={onReturnToDrawing}>{START_BOARD_COPY.returnToDrawing}</button>}

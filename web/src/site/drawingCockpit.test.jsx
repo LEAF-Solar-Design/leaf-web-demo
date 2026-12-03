@@ -802,10 +802,10 @@ describe('Back history scope reset (S3)', () => {
 // strip arranged by flex order". Two things have to hold for that to be true
 // rather than a restyle, and each is asserted here on the DOM itself:
 //
-//   ON  — the group is a real element that wraps exactly its own children,
+//   ON  · the group is a real element that wraps exactly its own children,
 //         so a region edge exists to style. A test that only read a class
 //         name would pass against a wrapper that grouped the wrong nodes.
-//   OFF — the wrapper contributes NO element at all. That is what keeps the
+//   OFF · the wrapper contributes NO element at all. That is what keeps the
 //         old shell's flat footer byte-identical, and "off renders a plain
 //         <span> with no class" would break it silently, so the assertion is
 //         on childElementCount, not on the class.
@@ -844,7 +844,7 @@ describe('FootRegion', () => {
 
   it('OFF is the default posture for a falsy gate, never a truthy-ish one', () => {
     // `on` reaches this from App.jsx as `Boolean(studioGround) && drafting`,
-    // so undefined/null/0 must all mean OFF — a region that appeared on a
+    // so undefined/null/0 must all mean OFF · a region that appeared on a
     // non-drafting surface would put a wrapper in the old shell's footer.
     for (const gate of [undefined, null, 0, '']) {
       const r = render(<FootRegion on={gate} name="docs"><span className="a">A</span></FootRegion>, { container: host() })
@@ -901,7 +901,7 @@ describe('CockpitStatus', () => {
     )
     const status = screen.getByTestId('cockpit-status')
     const [x, y] = status.querySelectorAll('.cockpit-coord b')
-    expect(x.textContent).toBe('N/A')
+    expect(x.textContent).toBe('·')
     expect(status.querySelector('.cockpit-count').textContent).toBe('1 layer')
     expect(status.textContent).toContain('sel A1')
 
@@ -967,14 +967,16 @@ describe('CockpitStatus', () => {
     expect(screen.getByTestId('cockpit-status').querySelector('.cockpit-count').textContent).toBe('1 layer')
   })
 
-  it('reads "no selection" with nothing selected and holds "N/A" without a viewer', async () => {
+  it('reads "no selection" with nothing selected and holds coordinate/scale placeholders without a viewer', async () => {
     const ground = document.createElement('div')
     document.body.appendChild(ground)
     render(<CockpitStatus ground={ground} viewerRef={{ current: null }} />)
     move(ground, 5, 5)
     await nextFrame()
     const status = screen.getByTestId('cockpit-status')
-    expect(status.querySelector('.cockpit-coord b').textContent).toBe('N/A')
+    expect(status.querySelector('.cockpit-coord b').textContent).toBe('·')
+    expect(status.querySelectorAll('.cockpit-coord b')[1].textContent).toBe('·')
+    expect(status.querySelector('.cockpit-scale b').textContent).toBe('·')
     expect(status.textContent).toContain('no selection')
     ground.remove()
   })

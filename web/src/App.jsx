@@ -26,7 +26,7 @@ import { useEstimatorSurfaceStatus } from './estimator/useEstimatorSurfaceStatus
 import { parseLabRoute } from './lab/labRoute.js'
 import { useRoute } from './site/router.js'
 import { START_BOARD_COPY } from './site/startBoardCopy.js'
-import { CockpitStatus, FootRegion, StatusTabs, ViewCluster, useViewNavigation } from './site/DrawingCockpit.jsx'
+import { CockpitStatus, FootRegion, StatusTabs, ViewCluster, drawingLayerNames, useViewNavigation } from './site/DrawingCockpit.jsx'
 import { createViewHistory } from './lib/viewHistory.js'
 // Slice 4a: the ONE shell wrapper both scenes mount, and the console nav
 // rail it used to spell inline. Every shared chrome gate lives there now.
@@ -413,11 +413,16 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
 
 // Mount the upload controller only on the live material pane. Its policy
 // request must not run when the drawing profiles or offline demo boot.
-function LiveProjectMaterialIntake({ project, artifacts, onAttachmentStarted, onAttached, onRunArlo }) {
+function LiveProjectMaterialIntake({ project, artifacts, onAttachmentStarted, onAttached, onAdopted, onRunArlo }) {
   const projectUpload = useDrawingUploadController()
   const attachmentRef = useRef(null)
   const materialIntake = useMaterialIntake({ upload: projectUpload,
-    onAttached: (row) => onAttached(row, attachmentRef.current) })
+    onAttached: (row) => {
+      const seated = onAttached(row, attachmentRef.current)
+      // Only a drawing the controller actually seated counts as adopted; the result is returned unchanged.
+      if (typeof onAdopted === 'function') Promise.resolve(seated).then(ok => { if (ok === true) onAdopted(row) }, () => {})
+      return seated
+    } })
   useEffect(() => () => attachmentRef.current?.dispose(), [])
   const startMaterialUpload = (file) => {
     if (!project?.project_id) return
@@ -577,9 +582,9 @@ export function headerDrawingMetadata({ projectMode, sourceSummary, projectIntak
   }
   if (projectMode) {
     return Array.isArray(projectIntake?.polylines) && Array.isArray(projectIntake?.layers)
-      ? `${projectIntake.polylines.length} polylines · ${projectIntake.layers.length} layers` : ''
+      ? `${projectIntake.polylines.length} polylines · ${drawingLayerNames(projectIntake).length} layers` : ''
   }
-  return shown ? `${shown.polylines.length} polylines · ${shown.layers.length} layers` : ''
+  return shown ? `${shown.polylines.length} polylines · ${drawingLayerNames(shown).length} layers` : ''
 }
 
 // The version buttons' first gate. In a project it is the selected project drawing version;
@@ -4573,6 +4578,10 @@ export default function App() {
   }, [projectMode, mock, surfaceSlots.toolbar.profile, catalogRunContext?.drawingId, catalogRunContext?.drawingVersion, catalogRunContext?.projectId])
   const boardVisible = !!studioGround && (startOpen || surfaceSlots.ground === 'board')
   const [browserPanel, setBrowserPanel] = useState('none')
+  // One key per seated adoption (the adopted version id), set only after rehydrate and version
+  // selection resolve. WorkspaceEnvironment consumes it as projectRequest and opens the Project
+  // sidebar, which holds the version picker; it is the only opener for an adoption.
+  const [projectAdoption, setProjectAdoption] = useState(null)
   const [browserHeaderActionsOpen, setBrowserHeaderActionsOpen] = useState(false)
   const transcriptDestination = resolveConversationDestination({
     hasDockHost: Boolean(commandTranscriptHost), agentMode, sessionId: agentSessionId,
@@ -5362,7 +5371,8 @@ export default function App() {
   mountedDrawingRef.current = { drawingState, requestedDrawingId: REQUESTED_DRAWING_ID,
     name: activeDrawingName, mounted: Boolean(shown) && !projectMode }
   const sourceDrawingSummary = drawingIntake?.sourceSummary
-  const drawingMetadata = headerDrawingMetadata({ projectMode, sourceSummary: sourceDrawingSummary, projectIntake: drawingIntake, shown })
+  const drawingMetadata = signedIn && !signedOut && drafting
+    ? headerDrawingMetadata({ projectMode, sourceSummary: sourceDrawingSummary, projectIntake: drawingIntake, shown }) : ''
   const paneDrawingFacts = useMemo(() => {
     if (!(studioGround && drafting && drawingIntake)) return null
     const source = drawingIntake.sourceSummary
@@ -5576,7 +5586,7 @@ export default function App() {
           routeActive={!!route}
           mcpDiscoveryEnabled={!mock && !knownGuest}
           liveCallsAllowed={signedIn && !mock && !knownGuest && !signedOut}
-          starter={signedIn && !mock && !knownGuest && !signedOut ? BUILD_TOOL_STARTER : null}
+          starter={signedIn && !mock && !knownGuest && !signedOut && drafting ? BUILD_TOOL_STARTER : null}
           mock={mock}
           onOpenAuthor={onOpenAuthor}
           // Slice 8a round 3: the bar has no guard of its own. This is the
@@ -5700,7 +5710,7 @@ export default function App() {
             orgId={orgId}
             projects={projects}
             openProjectId={openProjectId}
-            workspaceProject={workspaceProjectState}
+            workspaceProject={signedIn && !signedOut && drafting || workspaceProjectState.kind !== 'drawing-only' ? workspaceProjectState : deriveWorkspaceProjectState()}
             unavailable={projectsErr}
             loading={projectsLoading}
             orgBusy={orgBusy}
@@ -5714,7 +5724,7 @@ export default function App() {
           <span className="meta">
             {drawingMetadata
               ? drawingMetadata
-              : drawingLoadShown && (
+              : signedIn && !signedOut && drafting && drawingLoadShown && (
                 <span className="meta-loading" role="status">
                   <span className="dot hollow" aria-hidden="true" />Loading drawing
                 </span>
@@ -5955,6 +5965,7 @@ export default function App() {
             onDescribe={() => { setTimeout(() => barInputRef.current?.focus(), 0) }}
             onEnterWorkspace={returnToDrawing}
             sampleEntry={sampleEntry}
+            projectRequest={projectAdoption}
             surface={activeSurface}
             boardVisible={boardVisible}
             leavingGround={leavingGround}
@@ -6050,6 +6061,7 @@ export default function App() {
                       artifacts={workspace.drawing_artifacts || []}
                       onAttachmentStarted={() => captureProjectMaterialSelection(workspaceController, session.controller)}
                       onAttached={(row, capture) => seatAttachedProjectDrawing(workspaceController, row, capture)}
+                      onAdopted={(row) => setProjectAdoption(row.version_id)}
                       onRunArlo={onRunArloReference}
                     /> : <p>Material will be available after the project opens.</p>,
                   catalog: <ul>{railFamilies.map((family) => <li key={family.family_id}>{family.label}</li>)}</ul>,
@@ -6468,11 +6480,10 @@ export default function App() {
             {studioGround && drafting && (
               <button type="button" className="doc-tab-start" onClick={onOpenStart}>Start</button>
             )}
-            <div className="viewer-title">
-              {projectMode ? <>{projectDrawingName} <code>{projectSolar.scope.binding?.input_version_id}</code></> : <>
-              {/* One loading voice per pane — the pulse-dot line in the viewer
-                  announces loading; the title placeholder stays a muted dash. */}
-              {activeDrawingName || <span className="dim">—</span>}
+            <div className="viewer-title" data-empty={!activeDrawingName}>
+              {projectMode ? <>{projectDrawingName || 'No drawing'}</> : <>
+              {/* Loading is announced in the viewer; the tab names its empty state. */}
+              {activeDrawingName || 'No drawing'}
               {drawingMetadata && (
                 <span className="dim">
                   {' · '}{drawingMetadata}
@@ -6652,7 +6663,7 @@ export default function App() {
             {projectMode ? (
               <>
                 {(projectSolarRuntime.notice || projectDrawing.mode !== 'ready') && (
-                  <p role="status" aria-live="polite">
+                  <p className="project-solar-banner" role="status" aria-live="polite">
                     {projectSolarRuntime.notice || projectSolarAppReason(projectSolar.scope.reason || 'scope_pending')}
                     {projectSolarRuntime.publishedVersionId && <code>{projectSolarRuntime.publishedVersionId}</code>}
                     {projectSolarRuntime.canRetryReadback && <button type="button" className="chip-act" disabled={projectSolarRuntime.busy} onClick={projectSolarRuntime.retryReadback}>Retry</button>}
@@ -7202,7 +7213,7 @@ export default function App() {
             Restart guided tour
           </button>
         )}
-        <span style={{ marginLeft: 'auto' }}>Build <span style={{ fontFamily: 'var(--font-mono)' }}>{__BUILD_HASH__}</span></span>
+        <span style={{ marginLeft: 'auto' }}>Build <span style={{ fontFamily: 'var(--font-mono)' }}>{__BUILD_HASH__.slice(0, 7)}</span></span>
         </FootRegion>
         {/* The drawing instruments, anchored at the right edge like the
             reference's. They moved BELOW the build hash in the DOM so the

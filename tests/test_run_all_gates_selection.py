@@ -378,6 +378,13 @@ reporter.onEnd({status: 'passed'});
         self.assertEqual(set(mapping["mandatory_suite_ids"]), {suite.id for suite in RUNNER.build_suites()})
         self.assertEqual(mapping["unresolved_mandatory"], [])
 
+    def test_mandatory_suite_ids_have_no_duplicates(self):
+        mapping = json.loads((ROOT / "scripts/ci/test-selection-map.json").read_text(encoding="utf-8"))
+        ids = mapping["mandatory_suite_ids"]
+        duplicates = sorted({sid for sid in ids if ids.count(sid) > 1})
+        self.assertEqual(duplicates, [])
+        self.assertEqual(len(ids), len(set(ids)))
+
     def test_suite_environment_scrubs_pythonsafepath_and_keeps_pythonpath(self):
         suite = RUNNER.Suite("env-fixture", "environment fixture", "script", self.work,
                              [sys.executable, "-c", "pass"], None)

@@ -472,12 +472,17 @@ LEAF_SELECTION_INPUTS
           if [[ ! "${CODEBUILD_SOURCE_VERSION:-}" =~ ^pr/([1-9][0-9]*)$ && ( "${CODEBUILD_INITIATOR:-}" == "states/leaf-forge-ci-relay" || "${CODEBUILD_BUILD_ID:-}" =~ ^device:dv-[0-9a-f]{16}$ ) && "${CODEBUILD_WEBHOOK_HEAD_REF:-}" =~ ^refs/pull/([1-9][0-9]*)/head$ ]]; then
             pr_number="${BASH_REMATCH[1]}"
           fi
-          if python -I -B "$selection_dir/select_tests.py" decide \
+          # Bounded: a hung selector falls back to full with a visible reason.
+          decide_status=0
+          timeout 60 python -I -B "$selection_dir/select_tests.py" decide \
             --repo "$CODEBUILD_SRC_DIR" --trusted-sha "$TRUSTED_SHA" --head-sha "$HEAD_SHA" \
             --map "$selection_dir/test-selection-map.json" --out-dir "$selection_dir" \
             --event-evidence "$selection_dir/event.json" --catalog "$selection_dir/catalog.json" \
-            --repo-slug LEAF-Solar-Design/leaf-web-demo --pr-number "$pr_number" > "$selection_dir/decision-lines.txt"; then
+            --repo-slug LEAF-Solar-Design/leaf-web-demo --pr-number "$pr_number" > "$selection_dir/decision-lines.txt" || decide_status=$?
+          if [[ "$decide_status" == 0 ]]; then
             selection_ready=1
+          elif [[ "$decide_status" == 124 ]]; then
+            selection_bootstrap_reason=selector_timeout
           fi
         fi
     else
@@ -1243,17 +1248,41 @@ LEAF_AUTOFILL_EXTRACT
   if [[ -n "${LEAF_DEP_CACHE_HELPER:-}" && -n "${LEAF_CI_CACHE_DIR:-}" && "${LEAF_CI_CACHE_WRITABLE:-0}" == 1 ]]; then timeout --kill-after=5 30 python3 -I -B "$LEAF_DEP_CACHE_HELPER" publish --kind as --cache-dir "$LEAF_CI_CACHE_DIR" --writable 1 --run "${CODEBUILD_BUILD_ID:-local}" --revision "$autofill_solver_revision" --src "$work" >&2 || echo "LEAF_DEP_CACHE kind=as action=publish result=error" >&2; fi
   rm -rf "$work"
 }
+# A manual device capture (the same conditions the process-capture guard
+# accepts) may run without the solver; the solver suites then skip as absent.
+capture_solver_allowance() {
+  [[ "${CODEBUILD_BUILD_ID:-}" == device:* && "${LEAF_PROCESS_CAPTURE:-}" == 1 ]] || return 1
+  [[ -z "${CODEBUILD_WEBHOOK_EVENT:-}" && -z "${CODEBUILD_WEBHOOK_HEAD_REF:-}" \
+     && -z "${CODEBUILD_WEBHOOK_BASE_REF:-}" && -z "${CODEBUILD_WEBHOOK_TRIGGER:-}" \
+     && -z "${FORGE_CI_OPERATION:-}" && -z "${LEAF_RELAY_MANIFEST:-}" ]] || return 1
+  [[ "${CODEBUILD_INITIATOR:-}" != states/leaf-forge-ci-relay ]] || return 1
+  [[ "${CODEBUILD_SOURCE_VERSION:-}" != pr/* && "${CODEBUILD_SOURCE_VERSION:-}" != refs/pull/* ]] || return 1
+  [[ -z "${CI_SHARD_TOTAL:-}" || "${CI_SHARD_TOTAL}" == 1 ]] || return 1
+  return 0
+}
 autofill_solver_fatal=0
 if fetch_autofill_solver; then
   export AUTOFILL_SOLVER_ROOT=/tmp/autofill-solver AUTOFILL_SOLVER_REVISION="$autofill_solver_revision"
   echo "autofill-solver: pinned $autofill_solver_revision from relay snapshot $autofill_solver_key"
 else
-  if [[ "${CODEBUILD_BUILD_ID:-}" == device:* && "${LEAF_AUTOFILL_SOLVER_ABSENT_ALLOWED:-}" != 1 ]]; then
+  if [[ "${CODEBUILD_BUILD_ID:-}" == device:* && "${LEAF_AUTOFILL_SOLVER_ABSENT_ALLOWED:-}" != 1 ]] \
+      && ! capture_solver_allowance; then
     echo "FATAL: autofill-solver unavailable on this worker (dep-cache seed and S3 fetch both failed); seed the leaf-web-demo dep cache or run on a credentialed worker" >&2
     autofill_solver_fatal=1
   else
     if [[ "${CODEBUILD_BUILD_ID:-}" == device:* && "${LEAF_AUTOFILL_SOLVER_ABSENT_ALLOWED:-}" == 1 ]]; then
       echo "autofill-solver: absent allowed by LEAF_AUTOFILL_SOLVER_ABSENT_ALLOWED"
+    elif [[ "${CODEBUILD_BUILD_ID:-}" == device:* ]]; then
+      # Reached only when capture_solver_allowance held. The status write is
+      # best effort and never changes the build's outcome.
+      echo "LEAF_CAPTURE solver_absent"
+      capture_solver_revision=""
+      if [[ "${autofill_solver_revision:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        capture_solver_revision="$autofill_solver_revision"
+      fi
+      { mkdir -p /tmp/process-capture \
+          && printf '{"schema":"leaf.capture-solver-status.v1","solver":"absent","revision":"%s"}\n' \
+            "$capture_solver_revision" > /tmp/process-capture/solver-status.json; } 2>/dev/null || true
     fi
     export LEAF_AUTOFILL_SOLVER_ABSENT_OK=1
   fi

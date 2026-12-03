@@ -20,6 +20,7 @@ if str(SERVER_DIR) not in sys.path:
 import deps  # noqa: E402
 import platform_link  # noqa: E402
 from routers import sessions as sessions_router  # noqa: E402
+from _drawing_provision import drawing_store, provision_drawing  # noqa: E402
 
 
 ORG_ID = "11111111-1111-4111-8111-111111111111"
@@ -173,6 +174,7 @@ def test_project_create_derives_org_and_binds_project(monkeypatch):
 
 
 def test_legacy_create_response_does_not_gain_a_null_project_field(monkeypatch):
+    provision_drawing("legacy-tenant", "legacy-drawing")
     monkeypatch.setattr(sessions_router.request_journal, "enabled", lambda: False)
     monkeypatch.setattr(
         sessions_router.session_store,

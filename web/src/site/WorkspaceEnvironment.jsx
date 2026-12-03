@@ -19,7 +19,7 @@ export const ENVIRONMENT_OCCLUDERS = Object.freeze([
 
 // Session memory belongs to this mounted authority scope, never to storage.
 export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', profiles = [], onSelect,
-  panel = 'none', onPanel, hasContent = false, activation = 0, sampleEntry, chooseRequest = 0, onEnter, onDescribe, onSignIn,
+  panel = 'none', onPanel, hasContent = false, activation = 0, sampleEntry, chooseRequest = 0, projectRequest, onEnter, onDescribe, onSignIn,
   mock = true, canApplyLayout = false, children }) {
   const contract = useSurfaceContract(profile, mock)
   const externalLinks = PRODUCT_SURFACES.flatMap(item => {
@@ -53,7 +53,17 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
     ;(panel === 'project' ? projectToggle : studioToggle).current?.focus()
   }
   useEscapeOwner('workspace-environment', panel !== 'none', close, { layer: 'drawer' })
-  useLayoutEffect(() => { onPanel('none') }, [profile, scopeKey])
+  useLayoutEffect(() => {
+    onPanel('none')
+  }, [profile, scopeKey])
+  // Declared after the reset above, so a new adoption key opens the Project sidebar even
+  // when the scope changes in the same update. Consumed by value: mounts and repeats never open it.
+  const previousProjectRequest = useRef(projectRequest)
+  useLayoutEffect(() => {
+    if (!projectRequest || projectRequest === previousProjectRequest.current) return
+    previousProjectRequest.current = projectRequest
+    onPanel('project')
+  }, [projectRequest])
   useLayoutEffect(() => {
     if (focusChooser) chooser.current?.querySelector('button')?.focus()
   }, [focusChooser])
@@ -107,7 +117,7 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
         <button type="button" tabIndex={entered ? -1 : undefined} onClick={() => enter('project')}>Open project or material</button>
         <button type="button" tabIndex={entered ? -1 : undefined} onClick={() => { onDescribe?.(); enter('studio') }}>Describe what to create</button>
         {hasContent && <button type="button" tabIndex={entered ? -1 : undefined} onClick={() => enter()}>Continue workspace</button>}
-        {typeof onSignIn === 'function' && <button type="button" tabIndex={entered ? -1 : undefined} onClick={() => onSignIn()}>Sign in</button>}
+        {typeof onSignIn === 'function' && <button type="button" className="environment-signin" tabIndex={entered ? -1 : undefined} onClick={() => onSignIn()}>Sign in</button>}
       </div>
       <nav className="environment-strip" aria-label="Workspace controls">
         <button ref={projectToggle} type="button" aria-expanded={panel === 'project'} aria-controls="environment-project-panel"
@@ -127,7 +137,9 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
         }}>Choose</button>
         <button ref={studioToggle} type="button" aria-expanded={panel === 'studio'} aria-controls="project-workspace-activity"
           onClick={() => panel === 'studio' ? close() : enter('studio')}>Studio</button>
-        {layoutProfile(profile) && <button type="button" aria-expanded={activeLayout.open} onClick={() => activeLayout.open ? closeLayout() : setLayout({ scope: layoutScope, open: true, preview: null })}>Layout</button>}
+        <span className="environment-strip-end">
+          {layoutProfile(profile) && <button type="button" aria-expanded={activeLayout.open} onClick={() => activeLayout.open ? closeLayout() : setLayout({ scope: layoutScope, open: true, preview: null })}>Layout</button>}
+        </span>
       </nav>
       {layoutProfile(profile) && activeLayout.open && <WorkspaceLayoutAsk key={layoutScope} scopeKey={scopeKey} profile={profile}
         mock={mock} canApplyLayout={canApplyLayout} position={committedHeader} onClose={closeLayout}

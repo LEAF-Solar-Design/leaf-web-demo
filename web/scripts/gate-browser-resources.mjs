@@ -9,6 +9,7 @@ export const GATE_BROWSER_SUITES = Object.freeze([
   'web-async-author-stage',
   'web-lifecycle-panel-proof',
   'web-ios-ship-surface-proof',
+  'web-studio-panels-proof-2',
 ])
 
 const legacyRoots = {
@@ -39,7 +40,8 @@ export function gateBrowserResources(env = process.env, kind = 'base') {
   }
   const index = GATE_BROWSER_SUITES.indexOf(suite)
   if (index < 0) throw new Error(`Invalid LEAF_GATE_BROWSER_SUITE: ${JSON.stringify(suite)}`)
-  const expectedKind = index === 5 ? 'ios' : index === 4 ? 'lifecycle' : 'base'
+  const expectedKind = suite === 'web-ios-ship-surface-proof' ? 'ios'
+    : suite === 'web-lifecycle-panel-proof' ? 'lifecycle' : 'base'
   if (kind !== expectedKind) throw new Error(`LEAF_GATE_BROWSER_SUITE ${suite} requires ${expectedKind} config`)
   // Eight 100-port worker blocks; ten ports reserved per suite. Kept separate
   // from legacy 5185 + 100*w blocks and fixed 5275/8230/8240/8250 services.

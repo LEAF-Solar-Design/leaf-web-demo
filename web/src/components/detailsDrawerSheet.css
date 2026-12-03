@@ -46,8 +46,10 @@
     user-select: none;
   }
 
-  .drawer-sheet .drawer-body { min-height: 0; }
+  .drawer-sheet .drawer-body { min-height: 0; flex: 1; overflow-y: auto; }
   .drawer-sheet .drawer-foot { flex-shrink: 0; }
+  .drawer-sheet-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .drawer-sheet-actions .drawer-act { margin-top: 0; min-height: 44px; }
   .drawer-sheet .drawer-sheet-handle {
     position: absolute;
     top: 0;

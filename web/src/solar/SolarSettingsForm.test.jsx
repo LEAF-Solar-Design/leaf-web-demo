@@ -126,7 +126,7 @@ describe('Canonical Solar settings form through the merged project client', () =
     fireEvent.click(screen.getByRole('button', { name: 'Apply settings' }));
     const refusal = projectSolarWorkerRefusal('solar-settings');
     await waitFor(() => expect(screen.getByTestId('solar-settings-run').textContent).toBe(worker
-      ? `${refusal.message} (${refusal.reasonCode})` : `${PROJECT_SETTINGS_REASONS.preview_refused} (OTHER)`));
+      ? `${refusal.message}Technical details${refusal.reasonCode}` : `${PROJECT_SETTINGS_REASONS.preview_refused}Technical detailsOTHER`));
     expect(screen.getByLabelText('MPPT count').disabled).toBe(false);
     if (worker) {
       expect(screen.queryByText(/uncertain|outcome is unknown|retry the same request/i)).toBeNull();
@@ -435,7 +435,7 @@ describe('Canonical Solar settings form through the merged project client', () =
       const h = projectHarness({ preview: previewData([previewRow({}, { admission, runnable: false })]) });
       await editProject(h);
       await waitFor(() => expect(screen.getByTestId('solar-settings-run').textContent)
-        .toBe(PROJECT_SETTINGS_REASONS.preview_refused + ' (' + code + ')'));
+        .toBe(PROJECT_SETTINGS_REASONS.preview_refused + 'Technical details' + code));
       const outcome = await h.client.catalog.mock.results[0].value;
       expect(outcome.status).toBe(200);
       expect(outcome).not.toHaveProperty('reason');
@@ -455,7 +455,7 @@ describe('Canonical Solar settings form through the merged project client', () =
       authorization: 'hidden field' }, detail: { preserved: true } };
     const h = projectHarness({ previewResponses: [projectResponse(envelope, 409)] });
     await editProject(h);
-    await waitFor(() => expect(screen.getByTestId('solar-settings-run').textContent).toContain('(HTTP_ERROR)'));
+    await waitFor(() => expect(screen.getByTestId('solar-settings-run').textContent).toContain('Technical detailsHTTP_ERROR'));
     const outcome = await h.client.catalog.mock.results[0].value;
     expect(outcome).toEqual({ ok: false, status: 409, reason: 'HTTP_ERROR',
       envelope: { error: { error_code: 'BAD_PARAMS', message: envelope.error.message }, detail: { preserved: true } } });
@@ -469,7 +469,7 @@ describe('Canonical Solar settings form through the merged project client', () =
         message: 'Project Solar admission unavailable.' }, detail: { preserved: true }, authorization: 'hidden x' };
       const h = projectHarness({ previewResponses: [projectResponse(envelope, status)] });
       await editProject(h);
-      await waitFor(() => expect(screen.getByTestId('solar-settings-run').textContent).toContain('(' + code + ')'));
+      await waitFor(() => expect(screen.getByTestId('solar-settings-run').textContent).toContain('Technical details' + code));
       const outcome = await h.client.catalog.mock.results[0].value;
       expect(outcome.status).toBe(status);
       expect(outcome.reason).toBe(code);
@@ -1071,7 +1071,7 @@ describe('Solar project settings', () => {
     await waitForMode('edit');
     changeInput('Installation design', 'Ground');
     await waitFor(() => expect(screen.getByTestId('solar-settings-run').textContent)
-      .toBe(`${PROJECT_SETTINGS_REASONS.preview_refused} (INSTALLATION_DESIGN_MISMATCH)`));
+      .toBe(`${PROJECT_SETTINGS_REASONS.preview_refused}Technical detailsINSTALLATION_DESIGN_MISMATCH`));
     expect(applyButton().disabled).toBe(true);
     expect(h.props.onProjectSubmit).not.toHaveBeenCalled();
   });
@@ -1322,7 +1322,7 @@ describe('Solar settings form', () => {
     await waitForMode('edit');
     fireEvent.change(screen.getByLabelText('MPPT count'), { target: { value: '4' } });
     view.rerender(<SolarSettingsForm {...supplied} runMessage={{ text: M, code: 'INVALID_SEED_PARENT' }} />);
-    expect(screen.getByTestId('solar-settings-run').textContent).toBe(`${M} (INVALID_SEED_PARENT)`);
+    expect(screen.getByTestId('solar-settings-run').textContent).toBe(`${M}Technical detailsINVALID_SEED_PARENT`);
     expect(screen.getByTestId('solar-settings-run').getAttribute('role')).toBe('status');
     expect(screen.getByLabelText('MPPT count').value).toBe('4');
     expect(supplied.readIntake).toHaveBeenCalledTimes(1);
@@ -1342,7 +1342,7 @@ describe('Solar settings form', () => {
   it('reads the intake and versions for the context version and shows the graph revision', async () => {
     const supplied = props();
     render(<SolarSettingsForm {...supplied} />);
-    expect(screen.getByTestId('solar-settings-status').textContent).toBe('Reading the drawing.');
+    expect(screen.getByTestId('solar-settings-status').textContent).toBe('Loading the drawing…');
     await waitForMode('edit');
     expect(supplied.readIntake).toHaveBeenCalledWith('d1', 3);
     expect(supplied.readVersions).toHaveBeenCalledWith('d1');
@@ -1543,7 +1543,7 @@ describe('Solar settings form', () => {
     });
     expect(runMessage).toEqual({ text: 'Solar settings were not applied.', code });
     view.rerender(<SolarSettingsForm {...supplied} runMessage={runMessage} />);
-    expect(screen.getByTestId('solar-settings-run').textContent).toBe(`Solar settings were not applied. (${code})`);
+    expect(screen.getByTestId('solar-settings-run').textContent).toBe(`Solar settings were not applied.Technical details${code}`);
     expect(l2().checked).toBe(!saved);
     expect(screen.queryByTestId('solar-settings-reason')).toBeNull();
     expect(applyButton().disabled).toBe(false);

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { isValidDocId, labArtifactsClient } from './labArtifactsClient.js'
 
-export default function LabSaveBar({ document, ready, client = labArtifactsClient, onTakeTheirs }) {
+export default function LabSaveBar({ document, ready, client = labArtifactsClient, onTakeTheirs, onSaved }) {
   const [, refresh] = useState(0)
   const [pending, setPending] = useState(false)
   const [status, setStatus] = useState('')
@@ -65,7 +65,10 @@ export default function LabSaveBar({ document, ready, client = labArtifactsClien
     setPending(true)
     try {
       const result = await client.save(client.currentDocId(), graph, head)
-      if (valid()) setStatus(result.ok ? `Saved r${result.revision}` : result.conflict ? 'Save needs a choice.' : `Save failed: ${result.detail}`)
+      if (valid()) {
+        setStatus(result.ok ? `Saved r${result.revision}` : result.conflict ? 'Save needs a choice.' : `Save failed: ${result.detail}`)
+        if (result.ok) onSaved?.()
+      }
     } finally { if (valid()) setPending(false) }
   }
   function keepMine() {
@@ -87,7 +90,7 @@ export default function LabSaveBar({ document, ready, client = labArtifactsClien
       else setStatus(`Load failed: ${result.detail}`)
     } finally { if (token === operation.current && generation === client.currentGeneration()) setPending(false) }
   }
-  return <section aria-label="Save Strategy">
+  return <section className="lab-save-bar" aria-label="Save Strategy">
     <div>
       <label>Graph document <input type="text" maxLength={128} value={docId} onChange={event => setDocId(event.target.value)} /></label>
       <button type="button" disabled={!isValidDocId(docId) || pending} onClick={() => pickDocument('Open')}>Open</button>
@@ -97,14 +100,13 @@ export default function LabSaveBar({ document, ready, client = labArtifactsClien
     {state.headLookupFailed && <button type="button" onClick={() => client.head(client.currentDocId())}>Head unknown, retry</button>}
     <span>{state.head == null ? 'Unsaved' : `Head r${state.head}`}</span>
     {state.published != null && <span>Published r{state.published}</span>}
-    {state.lastSaved && <p>Saved r{state.lastSaved.revision} · {state.lastSaved.sha256?.slice(0, 8)}</p>}
     {state.conflict && <div>
       <p role="status">Someone saved r{state.conflict.serverHead} while you edited.</p>
       <button type="button" disabled={pending || state.conflict.serverHead == null} onClick={keepMine}>Keep mine</button>
       <button type="button" disabled={pending || state.conflict.serverHead == null} onClick={takeTheirs}>Take theirs</button>
       <button type="button" disabled={pending || !state.conflict.captured} onClick={() => { client.beginGraphOperation(); onTakeTheirs?.(state.conflict.mine); setStatus('Your edits restored.') }}>Restore my edits</button>
     </div>}
-    <p role="status">{status}</p>
-    <p>Save p50 {percentile(.5)} ms · p99 {percentile(.99)} ms</p>
+    <p role="status" className={status.includes('failed:') ? 'lab-error' : undefined}>{status || (state.lastSaved ? `Saved r${state.lastSaved.revision} · ${state.lastSaved.sha256?.slice(0, 8)}` : '')}</p>
+    <details><summary>Save timing</summary><p>Save p50 {percentile(.5)} ms · p99 {percentile(.99)} ms</p></details>
   </section>
 }

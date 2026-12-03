@@ -169,8 +169,8 @@
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] header.top .mark .mark-lockup-dark { display: block; }
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] header.top .proj { display: none; }
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] header.top .spacer { flex: 1; }
-.studio-shell .app[data-studio-shell="cockpit"][data-surface] header.top .who { gap: 4px; flex: 0 0 auto; }
-.studio-shell .app[data-studio-shell="cockpit"][data-surface] header.top :is(.chip-act, .tc-account-signout, .switch) {
+.studio-shell .app[data-studio-shell="cockpit"][data-surface] header.top .who { gap: 6px; flex: 0 0 auto; }
+.studio-shell .app[data-studio-shell="cockpit"][data-surface] header.top :is(.chip-act, .claude-trigger, .tc-account-signout, .switch) {
   height: 20px; padding: 0 8px; font: 500 var(--leaf-size-caption) var(--ck-font); line-height: 20px;
   background: var(--ck-title); border: 1px solid var(--leaf-line); border-radius: var(--leaf-radius-key); color: var(--ck-ink);
 }
@@ -376,7 +376,7 @@
     font-family: var(--ck-font);
   }
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] .bar-command-line .bar-input {
-    flex: 1 1 auto; min-width: 0; height: 23px; padding: 0 0 0 8px; gap: 6px; align-items: center;
+    flex: 1 1 auto; min-width: 0; height: 23px; padding: 0 0 0 8px; gap: 6px; align-items: flex-start;
   }
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] .bar-command-line .bar-caret {
     font: 400 var(--leaf-size-caption) var(--ck-font); letter-spacing: 0; text-transform: none; color: var(--ck-cmd); white-space: nowrap;
@@ -413,7 +413,7 @@
     font-variant-numeric: tabular-nums;
   }
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] :is(footer.foot-bar > :not(.foot-region), .foot-region > *) {
-    height: 29px; padding: 0 8px; gap: 5px; white-space: nowrap;
+    display: inline-flex; align-items: center; height: 29px; padding: 0 8px; gap: 5px; white-space: nowrap;
   }
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] .foot-region {
     display: flex; align-items: center; height: 29px; min-width: 0; padding: 0;

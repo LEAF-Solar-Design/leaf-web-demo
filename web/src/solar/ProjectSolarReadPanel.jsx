@@ -20,6 +20,7 @@ export const PROJECT_SOLAR_WORKSPACE_REASONS = Object.freeze({
   parameters_invalid: 'Check the read parameters before trying again.',
   idle: 'Read Solar output for the selected drawing version.',
   reading: 'Reading Solar output for the selected drawing version.',
+  loading_drawing: 'Loading the drawing…',
   read_refused: 'This Solar read could not finish. Your inputs are kept.',
   run_submitted: 'Solar run submitted.',
   run_published: 'Solar run published a drawing version.',
@@ -34,6 +35,19 @@ export const PROJECT_SOLAR_WORKSPACE_REASONS = Object.freeze({
 })
 
 export const PROJECT_SOLAR_WORKSPACE_LABELS = Object.freeze({
+  technical_details: 'Technical details',
+  'solar-panels-from-drawing': 'Import panels from drawing',
+  'solar-panel-groups': 'Panel groups',
+  'solar-homeruns': 'Homeruns',
+  'solar-schedule': 'Schedule',
+  'solar-feeders': 'Feeders',
+  'solar-solaredge-accept': 'Import SolarEdge design',
+  'solar-string-data': 'String data',
+  'solar-electrical-schedules': 'Electrical schedules',
+  'solar-cable-export': 'Cable export',
+  'solar-solaredge-tracking-read': 'SolarEdge tracking review',
+  'solar-takeoff': 'Material takeoff',
+  'solar-assignment-report': 'Equipment assignment report',
   read_action: 'Read project output',
   solve_action: 'Solve',
   correct_strings_action: 'Correct strings',
@@ -70,6 +84,7 @@ export function projectSolarWorkspaceReason(code) {
     case 'parameters_invalid': return PROJECT_SOLAR_WORKSPACE_REASONS.parameters_invalid
     case 'idle': return PROJECT_SOLAR_WORKSPACE_REASONS.idle
     case 'reading': return PROJECT_SOLAR_WORKSPACE_REASONS.reading
+    case 'loading_drawing': return PROJECT_SOLAR_WORKSPACE_REASONS.loading_drawing
     case 'read_refused': return PROJECT_SOLAR_WORKSPACE_REASONS.read_refused
     case 'run_submitted': return PROJECT_SOLAR_WORKSPACE_REASONS.run_submitted
     case 'run_published': return PROJECT_SOLAR_WORKSPACE_REASONS.run_published
@@ -333,11 +348,11 @@ export default function ProjectSolarReadPanel({ tool, solarBinding, authorityKey
           reportedValid.current = valid
           setForm((value) => value.valid === valid ? value : { ...value, valid })
         }} />
-      <p role="status" aria-live="polite">{reason === 'read_refused' && visible.code === 'REPORT_RESOURCE_LIMIT'
+      <div role="status" aria-live="polite">{reason === 'read_refused' && visible.code === 'REPORT_RESOURCE_LIMIT'
         ? 'This PDF exceeds the inspection limit. Try a smaller report. Your saved tracking is kept.'
         : projectSolarWorkspaceReason(reason)}
-        {reason === 'read_refused' && <> <code>{visible.code}</code></>}
-      </p>
+        {reason === 'read_refused' && <details><summary>{PROJECT_SOLAR_WORKSPACE_LABELS.technical_details}</summary><code>{visible.code}</code></details>}
+      </div>
       <button ref={readButton} type="submit" disabled={!!owner.reason || visible.phase === 'reading' || busy || !activeForm.valid}>
         {PROJECT_SOLAR_WORKSPACE_LABELS.read_action}
       </button>

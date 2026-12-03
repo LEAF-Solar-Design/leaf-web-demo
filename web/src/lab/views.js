@@ -11,8 +11,8 @@ const label = (id) => glossary.terms.find((term) => term.id === id).plain
 export const LAB_VIEWS = Object.freeze([
   { id: 'graph', label: label('strategy'), component: GraphView, path: '/app/lab' },
   { id: 'widgets', label: 'Widgets', component: WidgetsView, path: '/app/lab/widgets' },
-  { id: 'history', label: label('test'), component: HistoryView, path: '/app/lab/history' },
-  { id: 'runs', label: label('keeper'), component: RunsView, path: '/app/lab/runs' },
+  { id: 'history', label: label('history'), component: HistoryView, path: '/app/lab/history' },
+  { id: 'runs', label: label('runs'), component: RunsView, path: '/app/lab/runs' },
   { id: 'deploys', label: label('lane'), component: DeploysView, path: '/app/lab/deploys' },
   { id: 'test-trade', label: 'Test trade', component: TestTradePanel, path: '/app/lab/test-trade' },
 ].map(Object.freeze))

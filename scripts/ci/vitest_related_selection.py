@@ -51,16 +51,18 @@ def force_full(path):
             or p.suffix.lower() not in SOURCE_SUFFIXES)
 
 
-def select(base, changed, sources, *, error=None):
+def select(base, changed, sources, *, error=None, reader_scope=True):
     """sources maps EVERY tracked web source path to readable text.
 
     Missing inventory or deleted/unsafe inputs must never become a partial
     graph. Non-importable outside-web changes are covered by source readers.
+    reader_scope=False restores the unfiltered reader inputs.
     """
     decision = {"base": base if isinstance(base, str) and SHA.fullmatch(base) else None,
                 "mode": "full", "reason": error or "missing_base",
                 "changed_count": len(changed) if changed is not None else 0,
-                "reader_count": 0, "inputs": []}
+                "reader_count": 0, "reader_always_count": 0,
+                "reader_fixed_count": 0, "reader_fixed_selected": 0, "inputs": []}
     if error or decision["base"] is None:
         return decision
     if changed is None or not sources:
@@ -74,7 +76,206 @@ def select(base, changed, sources, *, error=None):
     readers = {p[4:] for p, text in sources.items()
                if p not in SETUP_FILES and IO_MARKERS.search(text)}
     decision["reader_count"] = len(readers)
-    inputs = set(readers)
+    scan_or_process = re.compile(
+        r"(?:readdir|opendir|glob|walk|exec|execFile|spawn)(?:Sync)?|execSync")
+    filesystem_name = re.compile(
+        r"(?:readFile\w*|readlink\w*|read(?:Sync|v|vSync)?|writeFile\w*|"
+        r"write(?:Sync|v|vSync)?|exists\w*|(?:[fl]?stat|f?statfs|access|open|close|realpath|"
+        r"mkdir|mkdtemp|rm|rmdir|unlink|rename|copyFile|cp|link|symlink|truncate|"
+        r"[fl]?utimes|[fl]?chmod|[fl]?chown|ftruncate|watch|watchFile|unwatchFile|"
+        r"appendFile)(?:Sync)?|create(?:Read|Write)Stream)")
+    lexical_token = re.compile(
+        r"//[^\n]*|/\*[\s\S]*?\*/|'(?:\\[\s\S]|[^'\\])*'|"
+        r'"(?:\\[\s\S]|[^"\\])*"|`(?:\\[\s\S]|[^`\\])*`|'
+        r"[A-Za-z_$][\w$]*|=>|\+\+|--|[^\s]")
+    regex_literal = re.compile(r"/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/[a-z]*")
+
+    def literal_basenames(text):
+        # Strings/comments/regexes are opaque: names and templates in assertions
+        # are not I/O. Only the supported path grammar below proves a fixed read.
+        tokens = []
+        spans = []
+        pos = 0
+        while pos < len(text):
+            match = lexical_token.search(text, pos)
+            if match is None:
+                break
+            token = match.group()
+            pos = match.end()
+            if token.startswith(("//", "/*")):
+                continue
+            if token == "/" and (not tokens or tokens[-1] in {
+                    "(", "[", "=", ",", ":", "return", "=>", "!", "&", "|", "?", ";", "{"}):
+                regex = regex_literal.match(text, match.start())
+                if regex:
+                    token, pos = regex.group(), regex.end()
+            tokens.append(token)
+            spans.append((match.start(), pos))
+
+        bases = set()
+        namespaces = {"fs"}
+        parens, enclosing, stack = {}, {}, []
+        for i, token in enumerate(tokens):
+            if stack:
+                enclosing[i] = stack[-1]
+            if token == "(":
+                stack.append(i)
+            elif token == ")" and stack:
+                parens[stack.pop()] = i
+
+        def stable_base(name, declaration):
+            for j, item in enumerate(tokens):
+                if item != name or j == declaration:
+                    continue
+                if (tokens[j - 1] in {"const", "let", "var", "function", "class", "++", "--"}
+                        or tokens[j + 1:j + 2] in (["="], ["++"], ["--"], ["=>"])
+                        or tokens[j + 1:j + 3] in (["+", "="], ["-", "="])):
+                    return False
+                opening = enclosing.get(j)
+                closing = parens.get(opening)
+                if closing is not None and tokens[closing + 1:closing + 2] in (["=>"], ["{"]):
+                    return False
+            return True
+
+        for name in ("__dirname", "__filename"):
+            if stable_base(name, None):
+                bases.add(name)
+
+        def expression(start, *, base=False, depth=0):
+            # Return the end and last literal segment; None means unproved.
+            if start >= len(tokens) or depth > 40:
+                return None
+            token = tokens[start]
+            if token[0] in "'\"`":
+                if (token[-1] != token[0] or "\\" in token
+                        or token[0] == "`" and "${" in token):
+                    return None
+                return start + 1, token[1:-1]
+            if base and token in bases:
+                return start + 1, None
+            if base and tokens[start:start + 5] == ["process", ".", "cwd", "(", ")"]:
+                return start + 5, None
+            if base and tokens[start:start + 5] == ["import", ".", "meta", ".", "url"]:
+                return start + 5, None
+            if tokens[start:start + 3] == ["new", "URL", "("]:
+                literal = expression(start + 3, depth=depth + 1)
+                if (literal and tokens[start + 3][0] in "'\"`"
+                        and tokens[literal[0]:literal[0] + 7] ==
+                        [",", "import", ".", "meta", ".", "url", ")"]):
+                    return literal[0] + 7, literal[1]
+                return None
+            call = start
+            if tokens[start:start + 2] == ["path", "."]:
+                call += 2
+            if call + 1 >= len(tokens) or tokens[call + 1] != "(":
+                return None
+            name = tokens[call]
+            if name not in {"resolve", "join"} and not (base and name in {"dirname", "fileURLToPath"}):
+                return None
+            cursor, last = call + 2, None
+            count = 0
+            while cursor < len(tokens):
+                arg = expression(cursor, base=True, depth=depth + 1)
+                if not arg:
+                    return None
+                cursor, segment = arg
+                count += 1
+                if segment is not None:
+                    last = segment
+                if cursor < len(tokens) and tokens[cursor] == ")":
+                    if name in {"dirname", "fileURLToPath"} and count != 1:
+                        return None
+                    return cursor + 1, None if name == "dirname" else last
+                if cursor >= len(tokens) or tokens[cursor] != ",":
+                    return None
+                cursor += 1
+            return None
+
+        # Only module-level, single-binding consts may supply a base. Ignore
+        # local declarations and reject writes/redeclarations/shadowed names.
+        nesting = 0
+        for i, token in enumerate(tokens):
+            if token == "const" and nesting == 0 and i + 3 < len(tokens):
+                name = tokens[i + 1]
+                if name.isidentifier() and tokens[i + 2] == "=":
+                    value = expression(i + 3, base=True)
+                    end = value[0] if value else i + 3
+                    complete = (end == len(tokens) or tokens[end] == ";"
+                                or "\n" in text[spans[end - 1][1]:spans[end][0]]
+                                and tokens[end].isidentifier()
+                                and tokens[end] not in {"in", "instanceof", "as", "satisfies"})
+                    if value and complete and stable_base(name, i + 1):
+                        bases.add(name)
+            if token in {"{", "(", "["}:
+                nesting += 1
+            elif token in {"}", ")", "]"}:
+                nesting -= 1
+
+        names = set()
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            if (scan_or_process.fullmatch(token) and tokens[i + 1:i + 2] == ["("]
+                    # RegExp.exec is common in source assertions. Process
+                    # namespace calls are covered by their module imports.
+                    and not (token == "exec" and i > 0 and tokens[i - 1] == ".")
+                    or token == "Worker" and i > 0 and tokens[i - 1] == "new"
+                    and tokens[i + 1:i + 2] == ["("]
+                    or token == "[" and i > 0 and tokens[i - 1] in namespaces):
+                return None
+            if token == "import" and i + 1 < len(tokens) and tokens[i + 1] not in {"(", "."}:
+                end = i + 1
+                while end < len(tokens) and tokens[end][0] not in "'\"`":
+                    end += 1
+                if end == len(tokens):
+                    return None
+                module = tokens[end][1:-1].removeprefix("node:")
+                if (module in {"child_process", "worker_threads", "glob"}
+                        or any(scan_or_process.fullmatch(t) for t in tokens[i + 1:end])
+                        or "fs" in module and any(tokens[j] == "as" and tokens[j - 1] != "*"
+                                                 for j in range(i + 1, end))):
+                    return None
+                if "fs" in module:
+                    namespaces.update(t for t in tokens[i + 1:end] if t.isidentifier())
+                i = end + 1
+                continue
+            if (token in {"require", "import"} and tokens[i + 1:i + 2] == ["("]
+                    and i + 2 < len(tokens) and tokens[i + 2][1:-1].removeprefix("node:")
+                    in {"child_process", "worker_threads", "glob"}):
+                return None
+            if filesystem_name.fullmatch(token):
+                if i + 1 >= len(tokens) or tokens[i + 1] != "(":
+                    return None
+                path_count = 2 if token in {
+                    "rename", "renameSync", "copyFile", "copyFileSync",
+                    "cp", "cpSync", "link", "linkSync", "symlink", "symlinkSync"} else 1
+                cursor = i + 2
+                for arg in range(path_count):
+                    value = expression(cursor)
+                    if not value:
+                        return None
+                    cursor, segment = value
+                    if (segment is None or cursor >= len(tokens)
+                            or tokens[cursor] not in {",", ")"}
+                            or arg < path_count - 1 and tokens[cursor] != ","):
+                        return None
+                    name = PurePosixPath(segment).name
+                    if not name or name in {".", ".."}:
+                        return None
+                    names.add(name)
+                    cursor += 1
+            i += 1
+        return names or None
+
+    fixed = {}
+    for path in readers:
+        if re.search(r"\.(?:test|spec)\.[^/]+$", path) or "__tests__" in PurePosixPath(path).parts:
+            names = literal_basenames(sources["web/" + path])
+            if names:
+                fixed[path] = names
+    decision["reader_fixed_count"] = len(fixed)
+    decision["reader_always_count"] = len(readers) - len(fixed)
+    inputs = readers - fixed.keys()
     outside_web_ignored = 0
     for path in changed:
         if not safe_path(path):
@@ -96,6 +297,13 @@ def select(base, changed, sources, *, error=None):
                 decision["reason"] = "outside_web"
                 return decision
             outside_web_ignored += 1
+    # A basename match deliberately suffices, including for relative or absolute
+    # literals with directories and for permitted changes outside web/.
+    changed_names = {PurePosixPath(path).name for path in changed}
+    selected_fixed = {path for path, names in fixed.items()
+                      if not reader_scope or path in inputs or names & changed_names}
+    inputs.update(selected_fixed)
+    decision["reader_fixed_selected"] = len(selected_fixed)
     if not inputs:
         decision["reason"] = "no_inputs"
         return decision
@@ -177,7 +385,8 @@ def collect(repo, env, *, run=None):
                 sources[path] = target.read_text(encoding="utf-8")
         if not sources:
             raise ValueError("empty source inventory")
-        return select(base, changed, sources)
+        return select(base, changed, sources,
+                      reader_scope=env.get("LEAF_VITEST_READER_SCOPE") != "0")
     except (OSError, ValueError, UnicodeError, RuntimeError, subprocess.SubprocessError):
         return select(base, changed, None, error="comparison_or_inventory_unavailable")
 
