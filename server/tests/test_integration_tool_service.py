@@ -488,7 +488,23 @@ def test_overall_timeout_cancels_and_closes_stream():
     assert state == {"cancelled": True, "closed": True}
 
 
+def _approve_integration_plan(state):
+    proposal = agent_gate.gate(
+        state.auth.tenant_id, state.auth.session_id, state.auth.turn_id,
+        "propose_build_plan", {"plan": {
+            "schema": "leaf.build-plan.v1", "target": "studio", "change_kind": "create",
+            "tool_name": "sales-view", "title": "Build sales view",
+            "summary": "Create a sales view", "behavior": ["Show sales"],
+            "inputs": [], "output": "Sales view", "capabilities": ["drawing.read"],
+            "undo": "", "assumptions": [], "acceptance": [], "answers": {},
+        }}, {"build": True, "converse": True}, subject=state.auth.subject)
+    assert proposal["decision"] == "awaiting_approval", proposal
+    assert agent_gate.grant_approval(proposal["confirmation_id"], by=state.auth.subject)[0]
+
+
 def test_real_gate_plan_first_replay_and_argument_drift(rig, tmp_path, monkeypatch):
+    from test_integration_element_save import recipe
+
     for env, path in {"LEAF_AGENT_KILL_FILE": "kill", "LEAF_AGENT_APPROVALS_DIR": "approvals",
                       "LEAF_AGENT_GRANTS_FILE": "grants.json", "LEAF_AGENT_RATE_FILE": "rate.json",
                       "LEAF_AGENT_AUDIT": "audit.jsonl", "LEAF_AGENT_LEDGER": "ledger.jsonl",
@@ -496,26 +512,47 @@ def test_real_gate_plan_first_replay_and_argument_drift(rig, tmp_path, monkeypat
         monkeypatch.setenv(env, str(tmp_path / path))
     monkeypatch.setenv("LEAF_AGENT_STORE", "legacy")
     monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
     monkeypatch.delenv("LEAF_AGENT_POLICY_FILE", raising=False)
     def policy(session, tenant):
         assert (session, tenant) == (rig.auth.session_id, rig.auth.tenant_id)
         return "plan_first"
     monkeypatch.setattr(session_policy, "get_policy", policy)
     rig.svc.gate = agent_gate.gate
-    pending = rig.call()["gate"]
+    # Queries are discovery and do not need a plan or an action approval.
+    assert rig.call()["gate"]["decision"] == "allow"
+    assert len(rig.requests) == 1
+    rig.requests.clear()
+    rig.svc.resolve_write = rig.svc.resolve
+    rig.response = {"element": recipe(), "revision": 1}
+    def save(value):
+        return rig.svc.execute("elements", value, rig.auth.tenant_id,
+                               rig.auth.session_id, rig.auth.turn_id)
+    original = {"recipe": recipe()}
+    blocked = save(original)["gate"]
+    assert blocked["decision"] == "deny" and blocked["reason"] == "plan_required"
+    assert not rig.requests
+    _approve_integration_plan(rig)
+    # Plan consent and an exact, single-use action confirmation are separate.
+    agent_policy.tenants_file().write_text(json.dumps({rig.auth.tenant_id: {
+        "overlay": {"save_integration_element": {"policy": "always-confirm"}}
+    }}), encoding="utf-8")
+    pending = save(original)["gate"]
     assert pending["decision"] == "awaiting_approval" and not rig.requests
     confirmation = pending["confirmation_id"]
     record = agent_gate.read_pending(confirmation)
-    assert record["args"] == {"operation": "query", "dataset_ref": REF, "query": QUERY}
+    assert record["action"] == "save_integration_element"
+    assert record["args"] == original
     ok, _, _ = agent_gate.grant_approval(confirmation, by=rig.auth.subject)
     assert ok
-    value = {"dataset_ref": REF, "query": QUERY, "confirmation_id": confirmation}
-    drift = {**value, "query": {**QUERY, "limit": 6}}
-    assert rig.call(drift)["gate"]["decision"] == "deny"
-    approved = rig.call(value)["gate"]
+    value = {**original, "confirmation_id": confirmation}
+    drift = {**value, "recipe": {**recipe(), "query": {**QUERY, "limit": 6}}}
+    assert save(drift)["gate"]["decision"] == "deny"
+    approved = save(value)["gate"]
     assert approved["decision"] == "allow"
     assert "confirmation_id" not in approved
-    assert rig.call(value)["gate"]["decision"] == "deny"
+    assert save(value)["gate"]["decision"] == "deny"
     assert len(rig.requests) == 1
 
 
@@ -529,6 +566,11 @@ def test_real_catalog_gate_approval_binds_limit_cursor_and_is_consumed_once(cata
     monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
     monkeypatch.delenv("LEAF_AGENT_POLICY_FILE", raising=False)
     monkeypatch.setattr(session_policy, "get_policy", lambda session, tenant: "plan_first")
+    # Discovery skips plan consent, but an explicit tenant policy can still
+    # require an exact, single-use approval for a catalog read.
+    agent_policy.tenants_file().write_text(json.dumps({catalog.auth.tenant_id: {
+        "overlay": {"read_integration_data": {"policy": "always-confirm"}}
+    }}), encoding="utf-8")
     calls = []
     def gate(*args, **kwargs):
         calls.append(deepcopy(args))

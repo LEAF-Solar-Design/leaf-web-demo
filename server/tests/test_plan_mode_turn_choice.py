@@ -1,12 +1,9 @@
 """Per-turn Plan choice narrows the tenant rollout on the live message path."""
-import uuid
-
 import pytest
 
 import context_packet
-import session_store
 from test_sessions_router import (  # noqa: F401 - shared real route/harness fixtures
-    agent_env, client, stub, wired, _wait_terminal,
+    agent_env, client, stub, wired, _h, _new_session, _wait_terminal,
 )
 
 
@@ -47,13 +44,13 @@ def test_messages_carry_plan_choice_into_harness_packet(client, wired, monkeypat
                                                        rollout, choice, expected):
     monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", rollout)
     _, state = wired
-    session = session_store.get_or_create_session("tenant-a", f"plan-choice-{uuid.uuid4()}")
+    session = _new_session()
     body = {"text": "inspect the drawing"}
     if choice is not None:
         body["plan_mode"] = choice
     response = client.post(
         f"/api/sessions/{session['session_id']}/messages",
-        json=body, headers={"X-Tenant-Id": "tenant-a"},
+        json=body, headers=_h(session["tenant_id"]),
     )
     assert response.status_code == 202, response.text
     _wait_terminal(session["session_id"])
@@ -66,11 +63,11 @@ def test_messages_carry_plan_choice_into_harness_packet(client, wired, monkeypat
 @pytest.mark.parametrize("choice", ["true", "false", 1, 0, [], {}])
 def test_messages_reject_non_boolean_plan_choice(client, wired, choice):
     _, state = wired
-    session = session_store.get_or_create_session("tenant-a", f"plan-invalid-{uuid.uuid4()}")
+    session = _new_session()
     response = client.post(
         f"/api/sessions/{session['session_id']}/messages",
         json={"text": "inspect the drawing", "plan_mode": choice},
-        headers={"X-Tenant-Id": "tenant-a"},
+        headers=_h(session["tenant_id"]),
     )
     assert response.status_code == 422, response.text
     assert response.json()["error"]["error_code"] == "BAD_PARAMS"
@@ -81,9 +78,9 @@ def test_messages_reject_non_boolean_plan_choice(client, wired, choice):
 def test_queued_message_keeps_plan_choice(client, wired, monkeypatch, choice):
     monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
     _, state = wired
-    session = session_store.get_or_create_session("tenant-a", f"plan-queue-{uuid.uuid4()}")
+    session = _new_session()
     path = f"/api/sessions/{session['session_id']}/messages"
-    headers = {"X-Tenant-Id": "tenant-a"}
+    headers = _h(session["tenant_id"])
     state.release.clear()
     try:
         first = client.post(path, json={"text": "first turn"}, headers=headers)
