@@ -42,6 +42,31 @@ export function scopeCacheIdentity(scope, generation) {
   return JSON.stringify([scope.tenantId, scope.projectId, scope.platformUserId, scope.bindingId, scope.projectRole, scope.externalAuthority, scope.externalSubject, generation])
 }
 
+function originalValueKind(value) {
+  if (typeof value === 'boolean') return 'boolean'
+  if (typeof value === 'number' && Number.isFinite(value)) return Number.isSafeInteger(value) && value >= 0 ? 'count' : 'number'
+  if (typeof value !== 'string') return 'unsupported'
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value) return 'date'
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value))) return 'instant'
+  return 'text'
+}
+
+function inferOriginalFields(rows, keys) {
+  let chosenKey = false
+  return [...keys].map((key) => {
+    const values = rows.map(row => row && typeof row === 'object' && !Array.isArray(row) && Object.hasOwn(row, key) ? row[key] : null)
+    const present = values.filter(value => value !== null)
+    const kinds = new Set(present.map(originalValueKind))
+    if (kinds.has('number')) kinds.delete('count')
+    const kind = kinds.size === 1 && !kinds.has('unsupported') ? [...kinds][0] : ''
+    const nullable = present.length !== rows.length
+    const unique = !nullable && present.length > 0 && new Set(present.map(value => JSON.stringify(value))).size === rows.length
+    const isKey = !chosenKey && unique && ['text', 'count'].includes(kind)
+    if (isKey) chosenKey = true
+    return { id: key, label: key, pointer: `/${key}`, kind, conversion: kind === 'instant' ? 'iso_instant' : 'identity', key: isKey, nullable }
+  })
+}
+
 function ProjectMaterialImport({ projectId, client, signal, guard, onImported, onForbidden }) {
   const [references, setReferences] = useState([])
   const [cursor, setCursor] = useState(null)
@@ -158,15 +183,33 @@ function ProjectMaterialImport({ projectId, client, signal, guard, onImported, o
       }
       if (keys.size === 100) break
     }
-    setFields([...keys].map((key, index) => ({
-      id: key, label: key, pointer: `/${key}`, kind: 'text', conversion: 'identity', key: index === 0, nullable: false,
-    })))
+    setFields(inferOriginalFields(rows, keys))
   }
   function updateField(index, key, value) { setFields((old) => old.map((field, position) => position === index ? { ...field, [key]: value } : field)) }
   function submit(event) {
     event.preventDefault()
     run(async (controller) => {
       if (!source || pointer === null || !Array.isArray(recordsAtOriginal(source.original, pointer))) throw new Error('Choose an original and records array.')
+      const ambiguous = fields.find(field => !field.kind)
+      if (ambiguous) throw new Error(`Field ${ambiguous.id}: choose a type and conversion or remove this ambiguous field.`)
+      const keyFields = fields.filter(field => field.key)
+      if (!keyFields.length) throw new Error('Choose non-null key fields that uniquely identify each record.')
+      const seen = new Set()
+      const rows = recordsAtOriginal(source.original, pointer)
+      for (let row = 0; row < rows.length; row += 1) {
+        const key = keyFields.map(field => {
+          let value
+          try { value = recordsAtOriginal(rows[row], field.pointer) }
+          catch { throw new Error(`Field ${field.id}, row ${row}: key is missing or its pointer is invalid.`) }
+          if (value === null || value === undefined) throw new Error(`Field ${field.id}, row ${row}: key is missing or null.`)
+          if (field.conversion === 'string_number') value = Number(value)
+          if (field.conversion === 'iso_instant' && Number.isFinite(Date.parse(value))) value = new Date(value).toISOString()
+          return value
+        })
+        const encoded = JSON.stringify(key)
+        if (seen.has(encoded)) throw new Error(`Key ${keyFields.map(field => field.id).join(', ')}, row ${row}: duplicate key. Choose different key fields.`)
+        seen.add(encoded)
+      }
       const definition = { schema_version: 1, id, version: Number(version), title, reporting_time_zone: 'UTC', retention_days: 365,
         fields: fields.map((field) => ({ id: field.id, label: field.label,
           type: field.kind === 'ratio' ? { kind: 'ratio', scale: field.ratioScale || 'percent' } : { kind: field.kind },
@@ -194,12 +237,14 @@ function ProjectMaterialImport({ projectId, client, signal, guard, onImported, o
         <option value="unselected">Select records array</option>{arrays.map((item) => <option key={item.pointer} value={item.pointer}>{item.pointer || '(root)'} · {item.count} records</option>)}
       </select></label>
       <form aria-label="Map project records" onSubmit={submit}><fieldset disabled={pending || pointer === null}>
+        {fields.length > 0 && !fields.some(field => field.key) && <p>Choose non-null key fields that uniquely identify each record. No unique key was inferred.</p>}
         <label>Import dataset ID<input required value={id} onChange={(event) => setId(event.target.value)} /></label>
         <label>Import dataset title<input required value={title} onChange={(event) => setTitle(event.target.value)} /></label>
         <label>Import dataset version<input required type="number" min="1" value={version} onChange={(event) => setVersion(event.target.value)} /></label>
         {fields.map((field, index) => <fieldset key={index}><legend>Import field {index + 1}</legend>
           {['id', 'label', 'pointer'].map((key) => <label key={key}>{`Field ${index + 1} ${key}`}<input required={key !== 'pointer'} placeholder={key === 'pointer' ? 'Blank maps the whole record' : undefined} value={field[key]} onChange={(event) => updateField(index, key, event.target.value)} /></label>)}
-          <label>{`Field ${index + 1} type`}<select value={field.kind} onChange={(event) => updateField(index, 'kind', event.target.value)}>{['text', 'identifier', 'count', 'number', 'ratio', 'boolean', 'date', 'instant'].map((kind) => <option key={kind}>{kind}</option>)}</select></label>
+          {!field.kind && <p>Field {field.id}: mixed, unsupported or only null values. Choose a type and conversion or remove this field.</p>}
+          <label>{`Field ${index + 1} type`}<select value={field.kind} onChange={(event) => updateField(index, 'kind', event.target.value)}><option value="">Choose type</option>{['text', 'identifier', 'count', 'number', 'ratio', 'boolean', 'date', 'instant'].map((kind) => <option key={kind}>{kind}</option>)}</select></label>
           {field.kind === 'ratio' && <label>{`Field ${index + 1} ratio scale`}<select value={field.ratioScale || 'percent'} onChange={(event) => updateField(index, 'ratioScale', event.target.value)}>
             <option value="percent">Percent (80 means 80%)</option><option value="fraction">Fraction (0.8 means 80%)</option>
           </select></label>}
