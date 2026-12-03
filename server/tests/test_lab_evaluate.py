@@ -528,7 +528,7 @@ def test_callback_exception_propagates():
         evaluate_graph(graph, registry, on_block=callback)
 
 
-@pytest.mark.parametrize("field", ["block_cpu_ms", "block_wall_ms", "block_output_bytes", "run_wall_s"])
+@pytest.mark.parametrize("field", ["block_cpu_ms", "block_wall_ms", "block_output_bytes", "run_wall_s", "corpus_job_wall_s"])
 @pytest.mark.parametrize("value", [0, -1, math.inf, math.nan, True, "1"])
 def test_invalid_budget(field, value):
     with pytest.raises(ValueError):

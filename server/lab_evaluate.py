@@ -380,6 +380,7 @@ class Budget:
     block_wall_ms: float = 1000
     block_output_bytes: float = 4194304
     run_wall_s: float = 600
+    corpus_job_wall_s: float = 600
 
     def __post_init__(self):
         for field in fields(self):
@@ -437,10 +438,11 @@ def evaluate_graph(graph, registry, *, budget=None, clock=time.monotonic,
         raise GraphRefused("lab_graph_cycle")
 
     values = {}
+    corpus_elapsed = 0
     for block_id in order:
         if cancelled is not None and cancelled():
             raise RunCancelled()
-        if clock() - started > budget.run_wall_s:
+        if clock() - started - corpus_elapsed > budget.run_wall_s:
             raise RunBudgetExceeded()
         wall_started, cpu_started = clock(), cpu_clock()
         block, manifest = blocks[block_id], manifests[block_id]
@@ -452,13 +454,17 @@ def evaluate_graph(graph, registry, *, budget=None, clock=time.monotonic,
         metadata = inherited(inputs.values())
         target = placement(manifest)
         remote = block_id in tool_blocks
+        corpus_block = remote and manifest['id'] == 'corpus-evaluator'
         if remote:
-            remaining_s = budget.run_wall_s - (clock() - started)
+            remaining_s = (budget.corpus_job_wall_s if corpus_block else
+                           budget.run_wall_s - (clock() - started - corpus_elapsed))
             if remaining_s <= 0:
                 raise RunBudgetExceeded()
             adapted = tool_adapter(block_id, tool_blocks[block_id], manifest, inputs, block["settings"],
                                    deadline_s=remaining_s)
-            if clock() - started >= budget.run_wall_s:
+            if corpus_block:
+                corpus_elapsed += max(0, clock() - wall_started)
+            elif clock() - started - corpus_elapsed >= budget.run_wall_s:
                 raise RunBudgetExceeded()
         elif target == "here" and manifest["id"] == SETTINGS_DIGEST_ID:
             result = runtime_value(hashlib.sha256(canonical_json(block["settings"]).encode("utf-8")).hexdigest(),
