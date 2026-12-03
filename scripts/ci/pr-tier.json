@@ -1068,6 +1068,9 @@
       "server/solar_sizing_client.py",
       "server/solar_solve_results.py"
     ],
+    "server-solar-tool-electrical-schedules": [
+      "server/solar_sizing_client.py"
+    ],
     "server-solar-tool-nec-conduit-fill": [
       "server/solar_nec.py"
     ],
