@@ -105,6 +105,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 import deps
+import drawing_access
 import emf_metrics
 import entitlements
 import entity_scope
@@ -1110,6 +1111,8 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
             org_id=org_id, project_id=project_id, **scope_kw,
         )
     else:
+        if not drawing_access.standalone_drawing_readable(tenant, req.drawing_id):
+            return _session_not_found("drawing")
         # Preserve the legacy call contract for existing adapters and tests.
         sess = session_store.get_or_create_session(
             str(tenant), req.drawing_id, req.model, **scope_kw,
@@ -1285,6 +1288,11 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
     except platform_link.ProjectSessionForbidden:
         return _project_forbidden_response()
     if session is None:
+        return _session_not_found(session_id)
+
+    if session.get("project_id") is None and not drawing_access.standalone_drawing_readable(
+        tenant, session.get("drawing_id"),
+    ):
         return _session_not_found(session_id)
 
     if turn_runner.is_stage_authority_hint(req.classifier_hint) and (

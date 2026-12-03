@@ -65,6 +65,8 @@ os.environ.setdefault("SESSIONS_APPROVAL_TTL_S", "600")
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+from _drawing_provision import drawing_store, provision_drawing  # noqa: E402
+
 REAL_DB_PATH = SERVER_DIR / "sessions.db"
 
 # The live :8130 stack legitimately owns a real server/sessions.db on a dev
@@ -211,6 +213,7 @@ def _h(tenant: str) -> Dict[str, str]:
 
 
 def _create_session(client, tenant: str, drawing_id: str) -> Dict[str, Any]:
+    provision_drawing(tenant, drawing_id)
     r = client.post("/api/sessions", json={"drawing_id": drawing_id}, headers=_h(tenant))
     assert r.status_code == 200, r.text
     return r.json()

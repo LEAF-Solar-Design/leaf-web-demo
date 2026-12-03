@@ -46,6 +46,7 @@ import session_policy  # noqa: E402
 import session_store  # noqa: E402
 import turn_runner  # noqa: E402
 from routers import sessions as sessions_router  # noqa: E402
+from _drawing_provision import drawing_store as drawing_env, provision_drawing  # noqa: E402
 
 
 class _TurnStub(http.server.BaseHTTPRequestHandler):
@@ -91,8 +92,9 @@ _counter = [0]
 
 def _new_session(tenant: str = "tenant-pf") -> Dict[str, Any]:
     _counter[0] += 1
-    return session_store.get_or_create_session(
-        tenant, f"dwg-pf-{_counter[0]}-{time.time()}")
+    drawing_id = f"dwg-pf-{_counter[0]}-{time.time_ns()}"
+    provision_drawing(tenant, drawing_id)
+    return session_store.get_or_create_session(tenant, drawing_id)
 
 
 def _wait_done(sid: str, timeout_s: float = 5.0) -> bool:
@@ -113,8 +115,10 @@ def test_plan_first_validates_and_persists():
     app.include_router(sessions_router.router)
     client = TestClient(app, raise_server_exceptions=False)
     _counter[0] += 1
+    drawing_id = f"dwg-pfr-{_counter[0]}"
+    provision_drawing("tenant-pfr", drawing_id)
     r = client.post("/api/sessions",
-                    json={"drawing_id": f"dwg-pfr-{_counter[0]}",
+                    json={"drawing_id": drawing_id,
                           "policy": "plan_first"},
                     headers={"X-Tenant-Id": "tenant-pfr"})
     assert r.status_code < 300, r.text

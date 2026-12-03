@@ -25,6 +25,7 @@ import session_store
 import turn_runner
 from envelopes import install_error_handlers
 from routers import sessions as sessions_router
+from _drawing_provision import drawing_store, provision_drawing
 
 
 # The FULL PNG signature. Signatures are now matched in full, so a four-byte
@@ -48,7 +49,9 @@ def client():
 
 
 def _session(client):
-    response = client.post("/api/sessions", json={"drawing_id": f"image-dwg-{uuid.uuid4()}"}, headers={"X-Tenant-Id": "image-tenant"})
+    drawing_id = f"image-dwg-{uuid.uuid4()}"
+    provision_drawing("image-tenant", drawing_id)
+    response = client.post("/api/sessions", json={"drawing_id": drawing_id}, headers={"X-Tenant-Id": "image-tenant"})
     assert response.status_code < 300, response.text
     return response.json()["session_id"]
 

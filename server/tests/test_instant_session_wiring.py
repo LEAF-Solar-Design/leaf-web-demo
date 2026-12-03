@@ -17,6 +17,7 @@ import instant_execution
 from instant_artifact_registry import FilesystemTrustedPlatformArtifactRegistry
 import turn_runner
 from routers import sessions as sessions_router
+from _drawing_provision import drawing_store, provision_drawing
 
 
 class _Response:
@@ -188,6 +189,7 @@ def test_tenant_authored_path_never_enters_the_instant_loader(monkeypatch):
 
 
 def test_create_session_returns_readiness_but_never_assignment_secret(monkeypatch):
+    provision_drawing("tenant-demo", "drawing-1")
     monkeypatch.setattr(
         sessions_router.session_store, "get_or_create_session",
         lambda *_args: {
