@@ -862,6 +862,9 @@
     "scripts-native-session-contract": [
       "scripts/native_preview_session_contract.py"
     ],
+    "scripts-proof-project-sizing": [
+      "server/solar_sizing_client.py"
+    ],
     "scripts-solar-w1-studio-solve": [
       "server/solar_sizing_client.py"
     ],

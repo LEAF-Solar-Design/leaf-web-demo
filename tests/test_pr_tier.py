@@ -1270,6 +1270,7 @@ def test_committed_pr_tier_path_rules_select_heavy_and_new_suites(
     ("server/solar_sizing_client.py", "server-w1-solve-split"),
     ("server/routers/sessions.py", "server-agent-e2e"),
     ("server/solar_sizing_client.py", "server-solar-tool-electrical-schedules"),
+    ("server/solar_sizing_client.py", "scripts-proof-project-sizing"),
 ])
 def test_tier_selects_suites_behind_known_train_breaks(runner, monkeypatch, changed_path, expected_sid):
     suites = runner.build_suites()
