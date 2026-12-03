@@ -6,6 +6,8 @@ import { projectSolarIntentExtras } from '../runIntent.js'
 export const PROJECT_SOLAR_RUN_POLL_MS = 1000
 export const PROJECT_SOLAR_RUN_BUDGET_MS = 120000
 export const PROJECT_SOLAR_RUN_FOLLOW_MS = 1800000
+export const PROJECT_SOLAR_STORE_UNAVAILABLE = 'SIP_R1_STORE_UNAVAILABLE'
+export const PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE = 'Solar storage was briefly unavailable. The server may still finish this step, so check the job before trying again.'
 
 const UUID = new RegExp('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 const CODE = new RegExp('^[A-Za-z][A-Za-z0-9_]{0,127}$')
@@ -34,6 +36,16 @@ const deferred = () => {
   return { promise, resolve }
 }
 
+export function readProjectSolarStoreUnavailable(value) {
+  try {
+    if (field(value, 'ok') !== false || field(value, 'status') !== 503) return false
+    const envelope = field(value, 'envelope')
+    const error = field(envelope, 'error', false)
+    const reason = error == null ? field(envelope, 'reason_code') : field(error, 'reason_code')
+    return reason === PROJECT_SOLAR_STORE_UNAVAILABLE
+  } catch { return false }
+}
+
 // Only the transport projection is inspected. Unrelated envelope data stays private to R7.
 function transport(value, submitting, tool) {
   let definiteFailure = false
@@ -41,6 +53,9 @@ function transport(value, submitting, tool) {
     const workerReason = submitting ? readProjectSolarWorkerRefusal(value) : null
     if (workerReason) return { kind: 'refused', status: 503, reason: workerReason,
       failure: projectSolarWorkerRefusal(tool) }
+    if (submitting && ['solar-solve-proposal', 'solar-commit-solve'].includes(tool) &&
+        readProjectSolarStoreUnavailable(value)) return { kind: 'unknown', status: 503,
+      reason: PROJECT_SOLAR_STORE_UNAVAILABLE }
     const ok = field(value, 'ok')
     assert(typeof ok === 'boolean')
     definiteFailure = ok === false
@@ -307,7 +322,7 @@ export function createProjectSolarRunController({
       if (submitted.kind === 'lost') {
         run.recovered = true
         submitted = await request(run, true)
-        if (submitted.kind !== 'accepted') submitted = { kind: 'unknown' }
+        if (submitted.kind !== 'accepted' && submitted.reason !== PROJECT_SOLAR_STORE_UNAVAILABLE) submitted = { kind: 'unknown' }
       }
       const stopped = check(run)
       if (stopped) throw stopped
@@ -324,8 +339,10 @@ export function createProjectSolarRunController({
         finish(run, outcome('refused', null, submitted.failure.reasonCode,
           submitted.reason === 'SIP_R7_REQUEST_INVALID' ? PROJECT_SOLAR_RUN_REASONS.request_invalid : submitted.failure.message))
       } else {
-        run.submission.resolve(local('SIP_R13B_OUTCOME_UNKNOWN'))
-        finish(run, unknown(run.jobId))
+        const storeUnavailable = submitted.reason === PROJECT_SOLAR_STORE_UNAVAILABLE
+        run.submission.resolve(storeUnavailable ? local(submitted.reason, submitted.status) : local('SIP_R13B_OUTCOME_UNKNOWN'))
+        finish(run, storeUnavailable ? outcome('outcome_unknown', run.jobId,
+          PROJECT_SOLAR_STORE_UNAVAILABLE, PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE) : unknown(run.jobId))
       }
     } catch (state) {
       const interruption = ['stale', 'aborted', 'outcome_unknown'].includes(state) ? state : 'outcome_unknown'

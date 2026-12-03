@@ -4,6 +4,8 @@ import { sameSolarDrawingBinding } from './solarDrawingBinding.js'
 import { deriveProjectSolarGraphFormState } from './solarProjectGraphFormModel.js'
 import { readSolarSolveProposal, readProjectSolarWorkerRefusal, projectSolarWorkerRefusal } from './solarProjectCompletion.js'
 import { PROJECT_SOLAR_WORKSPACE_LABELS, PROJECT_SOLAR_WORKSPACE_REASONS } from './ProjectSolarReadPanel.jsx'
+import { PROJECT_SOLAR_STORE_UNAVAILABLE, PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE,
+  readProjectSolarStoreUnavailable } from './createProjectSolarRunController.js'
 
 const code = (value) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,127}$/.test(value) ? value : null
 const current = (guard) => { try { return guard?.() === true } catch { return false } }
@@ -108,7 +110,11 @@ export function useSubmission(props, tool) {
           (responseRun.status == null && reason && !['SIP_R13B_OUTCOME_UNKNOWN', 'SIP_R7_TRANSPORT_FAILED',
             'SIP_R7_TIMEOUT', 'SIP_R7_RESPONSE_INVALID'].includes(reason)))
         owner.accepted = !definite
-        setFeedback({ state: definite ? 'refused' : 'outcome_unknown', reason })
+        const storeUnavailable = ['solar-solve-proposal', 'solar-commit-solve'].includes(tool) &&
+          (readProjectSolarStoreUnavailable(responseRun) || (responseRun?.ok === false &&
+            responseRun.status === 503 && responseRun.envelope === null && reason === PROJECT_SOLAR_STORE_UNAVAILABLE))
+        setFeedback({ state: definite ? 'refused' : 'outcome_unknown', reason,
+          ...(storeUnavailable ? { message: PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE } : {}) })
       }
     } catch {
       if (owner.alive && guard()) setFeedback({ state: handedOff ? 'outcome_unknown' : 'refused', reason: null })
