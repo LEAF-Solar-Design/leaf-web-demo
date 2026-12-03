@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Pool } from "pg";
 import type { PoolClient, PoolConfig } from "pg";
+import { logPgPoolErrors, withHeldPgClient } from "./pgSessionStore.js";
 import { HARNESS_IDENTITY } from "../../registry/registerTool.js";
 import type { ForgeRemoteAuthority } from "./forgeRemoteAuthority.js";
 import type {
@@ -116,6 +117,7 @@ export class TenantRepoLeaseHeldError extends Error {
 }
 
 export class TenantRepoLeaseLostError extends Error {
+  readonly code = "tenant_repo_lease_lost";
   constructor(readonly tenantId: string) {
     super(`tenant repo lease was lost: ${tenantId}`);
     this.name = "TenantRepoLeaseLostError";
@@ -162,6 +164,7 @@ export class PgTenantRepoLeaseCoordinator {
       throw new Error("PgTenantRepoLeaseCoordinator requires an explicit pool or poolConfig");
     }
     this.pool = opts.pool ?? new Pool(opts.poolConfig);
+    logPgPoolErrors(this.pool);
     this.ownsPool = !opts.pool;
     this.ttlMs = opts.ttlMs ?? 120_000;
     if (!Number.isFinite(this.ttlMs) || this.ttlMs < 250) {
@@ -176,21 +179,25 @@ export class PgTenantRepoLeaseCoordinator {
 
   private async transaction<T>(
     tenantId: string,
-    fn: (client: PoolClient) => Promise<T>,
+    fn: (client: PoolClient, assertConnected: () => void) => Promise<T>,
   ): Promise<T> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [tenantId]);
-      const result = await fn(client);
-      await client.query("COMMIT");
-      return result;
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
-    }
+    return withHeldPgClient(this.pool, () => new TenantRepoLeaseLostError(tenantId), async (client, assertConnected) => {
+      try {
+        await client.query("BEGIN");
+        assertConnected();
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [tenantId]);
+        assertConnected();
+        const result = await fn(client, assertConnected);
+        assertConnected();
+        await client.query("COMMIT");
+        assertConnected();
+        return result;
+      } catch (error) {
+        assertConnected();
+        await client.query("ROLLBACK").catch(() => undefined);
+        throw error;
+      }
+    });
   }
 
   private async acquire(tenantId: string): Promise<RepoLease> {
@@ -238,28 +245,36 @@ export class PgTenantRepoLeaseCoordinator {
 
   async runFenced<T>(lease: RepoLease, action: () => Promise<T>): Promise<T> {
     if (lease.lost) throw new TenantRepoLeaseLostError(lease.tenantId);
-    return this.transaction(lease.tenantId, async (client) => {
-      const current = await client.query(
-        `SELECT 1 FROM ${this.table}
+    try {
+      return await this.transaction(lease.tenantId, async (client, assertConnected) => {
+        const current = await client.query(
+          `SELECT 1 FROM ${this.table}
           WHERE tenant_id = $1 AND owner_token = $2 AND generation = $3
             AND expires_at > clock_timestamp()
           FOR UPDATE`,
-        [lease.tenantId, lease.ownerToken, lease.generation],
-      );
-      if (current.rowCount !== 1) {
-        lease.lost = true;
-        throw new TenantRepoLeaseLostError(lease.tenantId);
-      }
-      const result = await action();
-      await client.query(
-        `UPDATE ${this.table}
+          [lease.tenantId, lease.ownerToken, lease.generation],
+        );
+        if (current.rowCount !== 1) {
+          lease.lost = true;
+          throw new TenantRepoLeaseLostError(lease.tenantId);
+        }
+        assertConnected();
+        const result = await action();
+        assertConnected();
+        if (lease.lost) throw new TenantRepoLeaseLostError(lease.tenantId);
+        await client.query(
+          `UPDATE ${this.table}
             SET heartbeat_at = clock_timestamp(),
                 expires_at = clock_timestamp() + ($4 * interval '1 millisecond')
           WHERE tenant_id = $1 AND owner_token = $2 AND generation = $3`,
-        [lease.tenantId, lease.ownerToken, lease.generation, this.ttlMs],
-      );
-      return result;
-    });
+          [lease.tenantId, lease.ownerToken, lease.generation, this.ttlMs],
+        );
+        return result;
+      });
+    } catch (error) {
+      if (error instanceof TenantRepoLeaseLostError) lease.lost = true;
+      throw error;
+    }
   }
 
   async withLease<T>(tenantId: string, action: (lease: RepoLease) => Promise<T>): Promise<T> {

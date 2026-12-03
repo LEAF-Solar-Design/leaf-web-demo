@@ -171,7 +171,36 @@ it('aborts cold Solve observation when the drawing changes', async () => {
   h.unmount()
 })
 
-it('bounds the cold Solve observation and reports an unknown outcome', async () => {
+it('follows a recovered Solve past 120 seconds until it completes at 570 seconds', async () => {
+  vi.useFakeTimers()
+  try {
+    const h = await setup({ toolName: 'solar-solve-proposal' })
+    const completion = deferred()
+    h.client.observeJob = vi.fn(() => completion.promise)
+    h.ws.change({ workspace: { ...workspace(), jobs: [savedJobIndex({ status: 'running' })] } })
+    await act(async () => { h.result.current.onOpenTool(h.tool); await drain() })
+    const signal = h.client.observeJob.mock.calls[0][1].signal
+    await act(async () => { await vi.advanceTimersByTimeAsync(120000) })
+    expect(signal.aborted).toBe(false)
+    expect(h.result.current.busy).toBe(true)
+    expect(h.result.current.notice).toBeNull()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(450000)
+      completion.resolve(response(savedProposal()))
+      await drain()
+    })
+    expect(signal.aborted).toBe(false)
+    expect(h.result.current.projectOutcome?.outcome).toMatchObject({ state: 'proposal', jobId: J })
+    expect(h.result.current.busy).toBe(false)
+    expect(h.client.observeJob).toHaveBeenCalledOnce()
+    expect(h.client.submitRun).not.toHaveBeenCalled()
+    h.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('bounds the cold Solve observation at the follow budget and reports an unknown outcome', async () => {
   vi.useFakeTimers()
   try {
     const h = await setup({ toolName: 'solar-solve-proposal' })
@@ -181,7 +210,10 @@ it('bounds the cold Solve observation and reports an unknown outcome', async () 
     h.ws.change({ workspace: { ...workspace(), jobs: [savedJobIndex({ status: 'running' })] } })
     await act(async () => { h.result.current.onOpenTool(h.tool); await drain() })
     expect(h.result.current.busy).toBe(true)
-    await act(async () => { await vi.advanceTimersByTimeAsync(bridgeModule.PROJECT_SOLAR_RUN_BUDGET_MS) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(bridgeModule.PROJECT_SOLAR_RUN_FOLLOW_MS - 1) })
+    expect(h.result.current.busy).toBe(true)
+    expect(h.client.observeJob.mock.calls[0][1].signal.aborted).toBe(false)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
     expect(h.result.current.busy).toBe(false)
     expect(h.result.current.notice).toBe(PROJECT_SOLAR_RUN_REASONS.outcome_unknown)
     expect(h.client.submitRun).not.toHaveBeenCalled()
@@ -220,6 +252,26 @@ it('S03 does not resurrect an older proposal behind a newer solve or commit', as
     expect(h.client.submitRun).not.toHaveBeenCalled()
     h.unmount()
   }
+})
+
+it.each(['solar-solve-proposal', 'solar-commit-solve'])('keeps the storage-unavailable notice and uncertainty lock for %s', async (toolName) => {
+  const h = await setup({ toolName })
+  h.client.submitRun.mockResolvedValue({ ok: false, status: 503, reason: 'SIP_R1_STORE_UNAVAILABLE',
+    envelope: { error: { reason_code: 'SIP_R1_STORE_UNAVAILABLE', message: 'private server prose' } } })
+  const intent = { ...h.prepared, ...(toolName === 'solar-solve-proposal'
+    ? { solveContext: { frame_ref: 'frame-1', expected_rev: 0 } } : { proposalJobId: J }) }
+  await act(async () => {
+    expect(await h.result.current.onProjectSubmit(intent, h.options)).toEqual(local('SIP_R1_STORE_UNAVAILABLE', 503))
+    await drain()
+  })
+  expect(h.result.current.notice).toBe('Solar storage was briefly unavailable. The server may still finish this step, so check the job before trying again.')
+  expect(h.result.current.projectOutcome.outcome).toMatchObject({ state: 'outcome_unknown', reasonCode: 'SIP_R1_STORE_UNAVAILABLE' })
+  expect(h.result.current.busy).toBe(false)
+  expect(h.result.current.projectPending).toBeNull()
+  expect(await submitWith(h, intent)).toEqual(local('SIP_R13B_RUN_IN_PROGRESS'))
+  expect(h.client.submitRun).toHaveBeenCalledOnce()
+  expect(h.client.readJob).not.toHaveBeenCalled()
+  h.unmount()
 })
 
 it('G17 runtime worker refusal clears pending and run lock', async () => {

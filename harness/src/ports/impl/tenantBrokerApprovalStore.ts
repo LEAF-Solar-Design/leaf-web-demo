@@ -15,6 +15,7 @@ import type {
 import {
   validStandardServiceArtifactIds,
 } from "./standardServiceArtifactContract.js";
+import { logPgPoolErrors } from "./pgSessionStore.js";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const APPROVAL_ID = /^[A-Za-z0-9_-]{8,256}$/;
@@ -695,6 +696,7 @@ export function createTenantBrokerApprovalStore(env: NodeJS.ProcessEnv = process
     const connectionString = (env.LEAF_HARNESS_DATABASE_URL ?? env.DATABASE_URL ?? "").trim();
     if (!connectionString) throw new Error("tenant MCP approval store requires the harness PostgreSQL URL");
     const pool = new Pool({ connectionString, application_name: "leaf-tenant-mcp-approvals" });
+    logPgPoolErrors(pool);
     return { store: new PgTenantBrokerApprovalStore(pool), close: () => pool.end() };
   }
   const runtime = (env.LEAF_RUNTIME_ENV ?? "local").trim().toLowerCase();

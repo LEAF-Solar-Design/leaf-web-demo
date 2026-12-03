@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { createProjectSolarRunController, PROJECT_SOLAR_RUN_BUDGET_MS } from './createProjectSolarRunController.js'
+import { createProjectSolarRunController, PROJECT_SOLAR_RUN_BUDGET_MS, PROJECT_SOLAR_RUN_FOLLOW_MS } from './createProjectSolarRunController.js'
 import { createSolarDrawingBinding, sameSolarDrawingBinding } from './solarDrawingBinding.js'
 import { projectSolarAppReason } from './solarProjectAppModel.js'
-import { PROJECT_SOLAR_RUN_REASONS, readProjectSolarCompletion } from './solarProjectCompletion.js'
+import { PROJECT_SOLAR_RUN_REASONS, readProjectSolarCompletion,
+  PROJECT_SOLAR_STORE_UNAVAILABLE, PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE } from './solarProjectCompletion.js'
 import { projectSolarDrawingView } from './solarProjectDrawingModel.js'
 import { recordProjectSolarFlowRun } from './solarFlowModel.js'
 import { humanizeError } from '../errorHumanize.js'
@@ -181,7 +182,8 @@ export function useAppProjectSolarRuntime(props) {
         ...(outcome.reasonCode ? { reason_code: outcome.reasonCode } : {}),
       }) : previous.projectRunMemory,
       busy: outcome.state === 'succeeded', notice: outcome.state === 'outcome_unknown'
-        ? PROJECT_SOLAR_RUN_REASONS.outcome_unknown : outcome.state === 'unreadable'
+        ? outcome.reasonCode === PROJECT_SOLAR_STORE_UNAVAILABLE ? PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE
+          : PROJECT_SOLAR_RUN_REASONS.outcome_unknown : outcome.state === 'unreadable'
           ? PROJECT_SOLAR_RUN_REASONS.unreadable_output : outcome.message
             ? humanizeError(outcome.message) : outcome.reasonCode
               ? humanizeError('This solar request could not be completed. Check the inputs before trying again.') : null }))
@@ -426,7 +428,7 @@ export function useAppProjectSolarRuntime(props) {
     const abort = () => observation.abort()
     const ownerSignal = owner.abort.signal
     ownerSignal.addEventListener('abort', abort, { once: true })
-    const timer = setTimeout(abort, PROJECT_SOLAR_RUN_BUDGET_MS)
+    const timer = setTimeout(abort, PROJECT_SOLAR_RUN_FOLLOW_MS)
     const unknown = PROJECT_SOLAR_RUN_REASONS.outcome_unknown
     const unreadable = PROJECT_SOLAR_RUN_REASONS.unreadable_output
     publish(valid, { busy: true, notice: null })
