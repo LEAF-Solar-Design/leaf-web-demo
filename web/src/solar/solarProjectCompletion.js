@@ -6,7 +6,12 @@ export const PROJECT_SOLAR_RUN_REASONS = Object.freeze({
   outcome_unknown: 'The Solar run outcome is unknown. Check its job before submitting again.',
   run_in_progress: 'A Solar run is already in progress for this drawing version.',
   request_invalid: 'This Solar run request could not be prepared.',
+  store_unavailable_code: 'SIP_R1_STORE_UNAVAILABLE',
+  store_unavailable: 'Solar storage was briefly unavailable. The server may still finish this step, so check the job before trying again.',
 })
+
+export const PROJECT_SOLAR_STORE_UNAVAILABLE = PROJECT_SOLAR_RUN_REASONS.store_unavailable_code
+export const PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE = PROJECT_SOLAR_RUN_REASONS.store_unavailable
 
 const UUID = new RegExp('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 const CODE = new RegExp('^[A-Za-z][A-Za-z0-9_]{0,127}$')
@@ -27,6 +32,16 @@ function record(value) {
   return value
 }
 const present = (value, key) => !!Object.getOwnPropertyDescriptor(value, key)
+export function readProjectSolarStoreUnavailable(value) {
+  try {
+    if (field(value, 'ok') !== false || field(value, 'status') !== 503) return false
+    const envelope = field(value, 'envelope')
+    const error = field(envelope, 'error', false)
+    const reason = error == null ? field(envelope, 'reason_code') : field(error, 'reason_code')
+    return reason === PROJECT_SOLAR_STORE_UNAVAILABLE
+  } catch { return false }
+}
+
 const completion = (state, jobId, outputVersionId = null, reasonCode = null, message = null) =>
   Object.freeze({ state, jobId, outputVersionId, reasonCode, message })
 

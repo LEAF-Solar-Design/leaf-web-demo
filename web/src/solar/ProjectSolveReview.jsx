@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import SchemaForm, { defaultsOf } from '../components/SchemaForm.jsx'
 import { sameSolarDrawingBinding } from './solarDrawingBinding.js'
 import { deriveProjectSolarGraphFormState } from './solarProjectGraphFormModel.js'
-import { readSolarSolveProposal, readProjectSolarWorkerRefusal, projectSolarWorkerRefusal } from './solarProjectCompletion.js'
+import { readSolarSolveProposal, readProjectSolarWorkerRefusal, projectSolarWorkerRefusal,
+  PROJECT_SOLAR_STORE_UNAVAILABLE, PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE,
+  readProjectSolarStoreUnavailable } from './solarProjectCompletion.js'
 import { PROJECT_SOLAR_WORKSPACE_LABELS, PROJECT_SOLAR_WORKSPACE_REASONS } from './ProjectSolarReadPanel.jsx'
-import { PROJECT_SOLAR_STORE_UNAVAILABLE, PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE,
-  readProjectSolarStoreUnavailable } from './createProjectSolarRunController.js'
 
 const code = (value) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,127}$/.test(value) ? value : null
 const current = (guard) => { try { return guard?.() === true } catch { return false } }

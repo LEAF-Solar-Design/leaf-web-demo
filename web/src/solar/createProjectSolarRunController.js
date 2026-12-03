@@ -1,13 +1,12 @@
 import { createSolarDrawingBinding, sameSolarDrawingBinding } from './solarDrawingBinding.js'
 import { PROJECT_SOLAR_RUN_REASONS, projectSolarRunFailure, readProjectSolarCompletion,
-  readProjectSolarWorkerRefusal, projectSolarWorkerRefusal } from './solarProjectCompletion.js'
+  readProjectSolarWorkerRefusal, projectSolarWorkerRefusal, PROJECT_SOLAR_STORE_UNAVAILABLE,
+  PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE, readProjectSolarStoreUnavailable } from './solarProjectCompletion.js'
 import { projectSolarIntentExtras } from '../runIntent.js'
 
 export const PROJECT_SOLAR_RUN_POLL_MS = 1000
 export const PROJECT_SOLAR_RUN_BUDGET_MS = 120000
 export const PROJECT_SOLAR_RUN_FOLLOW_MS = 1800000
-export const PROJECT_SOLAR_STORE_UNAVAILABLE = 'SIP_R1_STORE_UNAVAILABLE'
-export const PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE = 'Solar storage was briefly unavailable. The server may still finish this step, so check the job before trying again.'
 
 const UUID = new RegExp('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 const CODE = new RegExp('^[A-Za-z][A-Za-z0-9_]{0,127}$')
@@ -34,16 +33,6 @@ const deferred = () => {
   let resolve
   const promise = new Promise((done) => { resolve = done })
   return { promise, resolve }
-}
-
-export function readProjectSolarStoreUnavailable(value) {
-  try {
-    if (field(value, 'ok') !== false || field(value, 'status') !== 503) return false
-    const envelope = field(value, 'envelope')
-    const error = field(envelope, 'error', false)
-    const reason = error == null ? field(envelope, 'reason_code') : field(error, 'reason_code')
-    return reason === PROJECT_SOLAR_STORE_UNAVAILABLE
-  } catch { return false }
 }
 
 // Only the transport projection is inspected. Unrelated envelope data stays private to R7.

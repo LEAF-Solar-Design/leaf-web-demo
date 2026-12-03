@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { createProjectSolarRunController, PROJECT_SOLAR_RUN_BUDGET_MS, PROJECT_SOLAR_RUN_FOLLOW_MS,
-  PROJECT_SOLAR_STORE_UNAVAILABLE, PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE } from './createProjectSolarRunController.js'
+import { createProjectSolarRunController, PROJECT_SOLAR_RUN_BUDGET_MS, PROJECT_SOLAR_RUN_FOLLOW_MS } from './createProjectSolarRunController.js'
 import { createSolarDrawingBinding, sameSolarDrawingBinding } from './solarDrawingBinding.js'
 import { projectSolarAppReason } from './solarProjectAppModel.js'
-import { PROJECT_SOLAR_RUN_REASONS, readProjectSolarCompletion } from './solarProjectCompletion.js'
+import { PROJECT_SOLAR_RUN_REASONS, readProjectSolarCompletion,
+  PROJECT_SOLAR_STORE_UNAVAILABLE, PROJECT_SOLAR_STORE_UNAVAILABLE_MESSAGE } from './solarProjectCompletion.js'
 import { projectSolarDrawingView } from './solarProjectDrawingModel.js'
 import { recordProjectSolarFlowRun } from './solarFlowModel.js'
 import { humanizeError } from '../errorHumanize.js'
