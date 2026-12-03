@@ -66,6 +66,7 @@ describe("operator wire vocabulary is pinned", () => {
       names.push(name);
       if (name === "author_tool") names.push("author_stage_status");
       if (name === "project_completion_status") names.push("view_control");
+      if (name === "integration_query") names.push("integration_inspect_original", "integration_import_original");
       return names;
     }, []));
     for (const name of SPINE_TOOL_NAMES) {
