@@ -22,7 +22,7 @@ const families = [{ capabilities: PROJECT_SOLAR_ROOFTOP_STAGES.flatMap((stage) =
     solar: { schema: 'leaf.solar-tool-view.v1', name, family: 'solar', wave: 1, order,
       entitlement: 'run_write', interaction: { mode: 'form' } } })) }]
 
-it.fails('every project rail step has a human label — defect: multi-tool stages fall back to raw solar-* ids', () => {
+it('every project rail step has a human label — defect: multi-tool stages fall back to raw solar-* ids', () => {
   const projectClient = { getSnapshot: () => ({ binding, authorityKey }) }
   const view = render(<SolarFlowRail solarBinding={binding} authorityKey={authorityKey} projectClient={projectClient}
     projectCatalog={{ client: projectClient, binding, authorityKey, families, isCurrent: () => true }}

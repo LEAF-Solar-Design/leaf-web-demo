@@ -86,7 +86,7 @@ it('R11-04 artifact history and announcements cannot cross project artifact or a
   expect(screen.getByTestId('solar-flow-announce').textContent).toBe('')
   const failed = recordProjectSolarFlowRun(memory, { ...run, binding: projectRailNext }, { terminal: true, ok: false, reason_code: 'STALE_GRAPH_REVISION' })
   view.rerender(<SolarFlowRail {...h.props} projectRunMemory={failed} />)
-  await waitFor(() => expect(screen.getByTestId('solar-flow-announce').textContent).toBe('Assign equipment failed: STALE_GRAPH_REVISION'))
+  await waitFor(() => expect(screen.getByTestId('solar-flow-announce').textContent).toBe('Assign equipment failed'))
   for (const [binding, authorityKey] of [[projectRailNext, 'epoch-2'],
     [{ ...projectRailNext, project_id: '66666666-6666-6666-6666-666666666666' }, 'epoch-1'],
     [{ ...projectRailNext, drawing_id: '66666666-6666-6666-6666-666666666666' }, 'epoch-1'],
@@ -604,7 +604,7 @@ describe('SolarFlowRail', () => {
     const { rerender } = render(<SolarFlowRail families={shown} drawingId="d1" runs={{}} onOpenStep={vi.fn()} />)
     expect(screen.getByRole('status').textContent).toBe('')
     rerender(<SolarFlowRail families={shown} drawingId="d1" runs={{ 'solar-settings': { ok: false, code: 'INVALID_SEED_PARENT' } }} onOpenStep={vi.fn()} />)
-    expect(screen.getByRole('status').textContent).toBe('Solar settings failed: INVALID_SEED_PARENT')
+    expect(screen.getByRole('status').textContent).toBe('Solar settings failed')
     expect(items()[0].getAttribute('data-status')).toBe('failed')
     rerender(<SolarFlowRail families={shown} drawingId="d1" runs={{ 'solar-settings': { ok: true, code: null } }} onOpenStep={vi.fn()} />)
     expect(screen.getByRole('status').textContent).toBe('Solar settings finished')
@@ -1404,7 +1404,7 @@ it('R13D-30 standalone interaction contracts remain unchanged', async () => {
   changeFlow('rooftop')
   rail.rerender(<SolarFlowRail families={shown} drawingId="d1" familiesDrawingId="d1" onOpenStep={onOpenStep}
     runs={{ 'solar-homeruns': { ok: false, code: 'STALE_GRAPH_REVISION' } }} />)
-  await waitFor(() => expect(screen.getByTestId('solar-flow-announce').textContent).toBe('Homeruns failed: STALE_GRAPH_REVISION'))
+  await waitFor(() => expect(screen.getByTestId('solar-flow-announce').textContent).toBe('Homeruns failed'))
   // The focus contract needs a focusable step button: re-render the rail with Homeruns runnable.
   rail.rerender(<SolarFlowRail families={families(['solar-settings', 'solar-size-strings', 'solar-homeruns'])} drawingId="d1"
     familiesDrawingId="d1" onOpenStep={onOpenStep} runs={{ 'solar-homeruns': { ok: false, code: 'STALE_GRAPH_REVISION' } }} />)

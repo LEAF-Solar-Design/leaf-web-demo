@@ -9,6 +9,27 @@ import { FLOW_PANELS } from './solarWorkspacePanels.js'
 import { createSolarDrawingBinding, sameSolarDrawingBinding, solarCheckoutBindingKey, solarDrawingBindingKey } from './solarDrawingBinding.js'
 import { deriveProjectSettingsState } from './solarSettingsModel.js'
 
+const SOLAR_TOOL_LABELS = Object.freeze({
+  'solar-panels-from-drawing': 'Import panels from drawing',
+  'solar-panel-groups': 'Panel groups',
+  'solar-settings': 'Solar settings',
+  'solar-size-strings': 'String sizing',
+  'solar-string-add': 'Add string',
+  'solar-string-multi-add': 'Add multiple strings',
+  'solar-string-conductors': 'String conductors',
+  'solar-assign-equipment': 'Assign equipment',
+  'solar-correct-string': 'Correct string',
+  'solar-solve-proposal': 'Solve proposal',
+  'solar-commit-solve': 'Apply solve proposal',
+})
+
+export function solarToolLabel(row) {
+  if (typeof row.label === 'string' && row.label) return row.label
+  if (Object.hasOwn(SOLAR_TOOL_LABELS, row.name)) return SOLAR_TOOL_LABELS[row.name]
+  const words = row.name.replace(/^solar-/, '').replaceAll('-', ' ')
+  return words.charAt(0).toUpperCase() + words.slice(1)
+}
+
 export const PROJECT_EQUIPMENT_TOOL = 'solar-assign-equipment'
 export const PROJECT_SOLAR_FLOW_REASONS = Object.freeze({
   binding_invalid: 'Open a project drawing version before assigning equipment.',
@@ -243,7 +264,7 @@ export function deriveProjectSolarFlowState({ steps, current, previousReady, pen
         : ready || seedOpenable ? 'ready' : enabled ? 'review' : 'blocked'
       if (enabled) resumeIndex = index
       if (!ready && firstBlocked === -1) firstBlocked = index
-      return { name: row.name, label: typeof row.label === 'string' && row.label ? row.label : row.name,
+      return { name: row.name, label: solarToolLabel(row),
         row, ready, enabled, status, codes: enabled ? [] : codes, runOutcome,
         skip: ready && firstBlocked !== -1 && firstBlocked < index,
         invalidated: !enabled && previousReady?.[row.name] === true && graphRefusal }
@@ -328,7 +349,7 @@ export function projectSolarFlowSelect(families, flowId) {
       let usable = false
       try { usable = matching.length > 0 && matching.every((row) => solarView(row).state === 'valid') } catch {}
       const label = matching[0]?.label
-      return { name, stage: stage.id, label: typeof label === 'string' && label ? label : names.length === 1 ? stage.label : name,
+      return { name, stage: stage.id, label: typeof label === 'string' && label ? label : names.length === 1 ? stage.label : solarToolLabel({ name }),
         row: matching[0] ?? null, rows: matching, usable,
         formUnavailable: stage.kind !== undefined || stage.capabilities.length === 0 }
     })

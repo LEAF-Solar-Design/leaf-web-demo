@@ -29,6 +29,24 @@
 .solar-workspace-panel { width: 100%; min-width: 0; padding: 6px; box-sizing: border-box; background: var(--accent-tint); }
 .solar-workspace-announce { margin: 0; min-height: 1em; font-size: var(--leaf-size-caption); color: var(--muted); }
 
+.studio-shell .workspace-card .solar-flow-seat .project-solar-workspace { display: flex; flex-direction: column; gap: 6px; }
+.studio-shell .workspace-card .solar-flow-seat fieldset { border: 1px solid var(--leaf-line); border-radius: var(--leaf-radius-key); }
+.studio-shell .workspace-card .solar-flow-seat fieldset > label { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.studio-shell .workspace-card .solar-flow-seat fieldset > label:has(> input[type="checkbox"]) { flex-direction: row; align-items: center; gap: 6px; }
+.studio-shell .workspace-card .solar-flow-seat :is(button, input, select, textarea) {
+  border: 1px solid var(--leaf-line); border-radius: var(--leaf-radius-key); padding: 4px 8px;
+  background: var(--leaf-hover-tint-strong); color: var(--leaf-ink); font: inherit;
+}
+.studio-shell .workspace-card .solar-flow-seat button + button { margin-inline-start: 6px; }
+.project-solar-workspace-editor button[hidden] { display: none; }
+.studio-shell .workspace-card .solar-flow-seat [data-testid="solar-settings-form"] > form.params { padding-bottom: 72px; scroll-padding-bottom: 72px; }
+.solar-settings-footer {
+  position: sticky; bottom: 0; z-index: calc(var(--leaf-layer-base) + 1);
+  width: 100%; box-sizing: border-box; border-top: 1px solid var(--leaf-line);
+  padding: 8px 0 4px; background: var(--cv-panel-glass);
+}
+.solar-settings-footer > button[type="submit"] { width: 100%; }
+
 @media (max-width: 599px) {
 /* The populated flow precedes the measured viewer toolbar. Keep its entire
    seat (including open forms) scrollable in a small band so Find still clears
@@ -76,17 +94,20 @@
 .studio-shell .workspace-card .solar-flow-seat :is(h3, legend, .solar-flow-label) { color: var(--leaf-ink); }
 .studio-shell .workspace-card .solar-flow-seat :is(p, label, span, dt, dd, li, th, td, .dim) { color: var(--leaf-ink-muted); }
 .studio-shell .workspace-card .solar-flow-seat :is(button, input, select, textarea) {
-  background: var(--leaf-hover-tint-strong); border-color: var(--leaf-line); color: var(--leaf-ink);
+  background: var(--leaf-hover-tint-strong); border: 1px solid var(--leaf-line); color: var(--leaf-ink);
 }
 .studio-shell .workspace-card .solar-flow-seat #solar-flow-select {
   background: var(--leaf-hover-tint-strong); color: var(--leaf-ink);
 }
 .studio-shell .workspace-card .solar-flow-seat option { background: var(--cv-panel-glass); color: var(--leaf-ink); }
-/* SEATSTART: Start stays visible at the bottom of the seat's scroll area; the fields scroll under it. */
+/* SEATSTART: Reserve scroll space and give Start an opaque, full-width sticky tray. */
 .studio-shell .workspace-card .solar-flow-seat [data-testid="solar-settings-form"] > form.params > button[type="submit"] {
   position: sticky;
   bottom: 0;
   z-index: calc(var(--leaf-layer-base) + 1);
-  background: linear-gradient(var(--leaf-hover-tint-strong), var(--leaf-hover-tint-strong)), var(--cv-panel, var(--leaf-raised));
+  width: 100%; margin-top: 8px; padding: 8px 0 4px;
+  border-top: 1px solid var(--leaf-line);
+  background: var(--cv-panel, var(--leaf-raised));
+  box-shadow: 0 -8px 0 var(--cv-panel, var(--leaf-raised)), 0 4px 0 var(--cv-panel, var(--leaf-raised));
 }
 }
