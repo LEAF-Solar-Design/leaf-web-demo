@@ -17,15 +17,10 @@
   overflow: visible;
 }
 .command-transcript-host:empty { display: none; }
-/* P1 (D01): the docked chat log grows with the screen instead of a fixed
-   420 px letterbox, so a tall plan card is mostly visible at desktop sizes.
-   The calc() term reserves the chrome above the dock (ribbon, tabs, the
-   assistant head) and the command bar and status bar below it, so the head
-   never rides up under the ribbon; the max() floor is the old cap, so no
-   screen gets a shorter log than before. Measured on the CAT fixture:
-   1920x1080 = 680 px, 1440x900 = 576 px. */
+/* Reserve the live header, environment strip, prompt dock, and Assistant
+   header so the conversation controls stay below the top chrome. */
 .command-transcript-host .converse-log {
-  max-height: max(min(40vh, 420px), min(64dvh, 680px, calc(100dvh - 320px)));
+  max-height: max(180px, calc(100dvh - var(--drawer-top, 44px) - var(--environment-strip-height, 50px) - var(--environment-controls-bottom, 140px) - 110px));
   overflow-y: auto;
 }
 .command-transcript-host .converse-input { display: none; }
@@ -200,13 +195,6 @@
   .studio-shell .app[data-surface="solar"] .solar-flow-seat { display: contents; }
   .studio-shell .app[data-surface="solar"] .solar-flow-seat-content { display: contents; }
   .studio-shell .app[data-surface="solar"] .solar-flow-seat-toggle { display: none; }
-  /* P1 (D01): below the 1024 px wide cockpit the tablet layout stacks about
-     320 px of header chrome (D13), so the docked chat log reserves more:
-     960x1040 = 480 px. Later than the base rule, so it wins at equal
-     specificity. */
-  .command-transcript-host .converse-log {
-    max-height: max(min(40vh, 420px), min(64dvh, 680px, calc(100dvh - 560px)));
-  }
 }
 .cockpit-quick button, .cockpit-strip button, .doc-tab-add, .cockpit-pane-tools button {
   width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--leaf-radius-key);
@@ -460,8 +448,8 @@
 /* The reference's tab carries a close glyph at its right edge. */
 /* Text on the accent is dark: --leaf-on-accent is #050706 (v1 :root); the console never carries .stage-root or .leaf-light, which re-alias it. Pinned in leafTokens.test.js. */
 .doc-tab-close {
-  order: 2; align-self: center; width: 18px; height: 18px; margin: 0 4px 0 -2px; padding: 0;
-  border: 0; border-radius: var(--leaf-radius-key); background: var(--ck-active); color: var(--leaf-on-accent);
+  order: 2; align-self: center; flex-shrink: 0; width: 24px; height: 30px; margin: 0; padding: 0;
+  border: 0; border-radius: 0; background: var(--ck-active); color: var(--leaf-on-accent);
   font: 400 var(--leaf-size-dense)/1 var(--ck-font); cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
 }
 .doc-tab-close:hover { background: var(--leaf-accent-hover); color: var(--leaf-on-accent); }
@@ -471,6 +459,9 @@
   background: var(--leaf-cad-overlay);
 }
 .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .viewer-toolbar .viewer-title .dim { display: none; }
+.studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .viewer-toolbar .viewer-title[data-empty="true"] {
+  background: var(--ck-title); color: var(--leaf-ink-muted); box-shadow: none;
+}
 .doc-tab-add { order: 3; width: 30px; height: 30px; margin-left: 2px; font: 400 var(--leaf-size-body)/1 var(--ck-font); color: var(--leaf-ink); align-self: center; }
 .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .viewer-toolbar .viewer-actions {
   order: 4; margin-left: auto; gap: 4px; flex-wrap: nowrap; padding-right: 6px; align-items: center;
@@ -480,7 +471,7 @@
 }
 .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .viewer-toolbar .project-checkout p[role="status"] {
   margin: 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  max-width: 320px; font: 400 var(--leaf-size-caption)/20px var(--ck-font);
+  max-width: min(560px, 42vw); font: 400 var(--leaf-size-caption)/20px var(--ck-font);
 }
 .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .viewer-toolbar .btn,
 .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .viewer-toolbar .btn.ghost,
@@ -491,6 +482,19 @@
 .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .viewer-toolbar :is(.version-note, .checkout-chip, .checkout-mine) { font: 400 var(--leaf-size-caption) var(--ck-font); }
 /* The card window under the band has no flow height of its own now. */
 .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .workspace-card > .viewer-wrap { height: 0; min-height: 0; }
+.project-solar-banner {
+  position: relative; z-index: calc(var(--leaf-layer-base) + 4);
+  margin: 12px; padding: 8px 12px; border: 1px solid var(--leaf-line);
+  border-radius: var(--leaf-radius-key); background: var(--leaf-surface); color: var(--leaf-ink);
+}
+@media (min-width: 1024px) {
+  .studio-shell .app[data-surface="solar"] .project-solar-banner {
+    position: fixed; top: calc(var(--ck-canvas-top-live) + 38px);
+    left: calc(var(--ck-pane) + var(--ck-spine) + 12px); right: 12px;
+    width: fit-content; max-width: calc(100vw - var(--ck-pane) - var(--ck-spine) - 48px);
+    margin: 0 auto; box-sizing: border-box;
+  }
+}
 
 /* ---- the canvas instruments ---------------------------------------------- */
 @media (min-width: 1024px) {
@@ -602,9 +606,9 @@
      import/result lane, below the viewport strip and the Find band. Fixed, so the dock and the toolbar can never
      cover it; one internal scrollbar. */
   .studio-shell .app[data-surface="solar"] .solar-flow-seat {
-    position: fixed; left: calc(var(--ck-pane) + 458px); top: calc(var(--ck-canvas-top-live) + 86px); z-index: calc(var(--leaf-layer-base) + 4);
-    width: 280px; max-width: calc(100vw - var(--ck-pane) - 470px);
-    max-height: calc(100dvh - var(--ck-canvas-top-live) - 86px - 122px);
+    position: fixed; left: auto; right: 12px; top: calc(var(--ck-canvas-top-live) + 156px); z-index: calc(var(--leaf-layer-base) + 4);
+    width: 280px; max-width: calc(100vw - var(--ck-pane) - 24px);
+    max-height: calc(100dvh - var(--ck-canvas-top-live) - 156px - 122px);
     box-sizing: border-box; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
     pointer-events: auto;
   }
@@ -766,7 +770,7 @@
   /* A SEGMENT is a leaf inside a region (studio) or a direct child of the
      bar (every other surface, where FootRegion renders no element). */
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) :is(footer.foot-bar > :not(.foot-region), .foot-region > *) {
-    height: 29px; padding: 0 8px; gap: 5px; white-space: nowrap;
+    display: inline-flex; align-items: center; height: 29px; padding: 0 8px; gap: 5px; white-space: nowrap;
   }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .foot-region {
     display: flex; align-items: center; height: 29px; min-width: 0; padding: 0;
@@ -1247,11 +1251,11 @@
 
 /* ---- W4e round 2: the pane's Drawing section (label | field rows) ---- */
 @media (min-width: 1024px) {
-  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .dock-drawing { display: grid; grid-template-columns: 104px 1fr; gap: 2px 6px; padding: 0 4px; margin: 0; }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .dock-drawing { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 2px 6px; padding: 0 4px; margin: 0; }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .dock-drawing dt { height: 20px; line-height: 20px; font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--leaf-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .dock-drawing dd {
     margin: 0; height: 20px; line-height: 20px; padding: 0 6px; font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--ck-ink);
-    background: var(--ck-field); border: 1px solid var(--leaf-line); border-radius: var(--leaf-radius-key); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    background: transparent; border: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
 }

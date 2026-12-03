@@ -6,9 +6,9 @@
 .cost-use { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: .5rem 1rem; }
 .cost-use dd { margin: 0; overflow-wrap: anywhere; }
 .cost-table-scroll { max-width: 100%; overflow-x: auto; }
-.cost-panel table { border-collapse: collapse; min-width: 1000px; width: 100%; font-variant-numeric: tabular-nums; }
+.cost-panel table { border-collapse: collapse; min-width: 860px; width: 100%; font-variant-numeric: tabular-nums; }
 .cost-panel th, .cost-panel td { padding: .65rem; border-bottom: 1px solid var(--border, var(--leaf-line)); text-align: left; vertical-align: top; }
-.cost-panel small { display: block; margin-top: .3rem; font-weight: normal; }
+.cost-panel small { display: block; margin-top: .3rem; font-size: var(--leaf-size-caption); font-weight: normal; }
 .cost-panel caption { text-align: left; margin-bottom: .5rem; }
 .cost-footnote { overflow-wrap: anywhere; font-size: var(--leaf-size-body); }
 @media (max-width: 599px) { .cost-panel { inset: 1rem; padding: 1rem; } .cost-close { float: none; margin: 0 0 1rem; } .cost-use { grid-template-columns: 1fr; } .cost-use dd { margin-bottom: .5rem; } }

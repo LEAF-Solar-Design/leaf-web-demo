@@ -690,7 +690,11 @@ describe('Strategy revision ledger', () => {
       save.rerender(<LabSaveBar document={second} ready client={client} />)
       fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }))
       await waitFor(() => expect(client.state.head).toBe(2))
-      expect(screen.getByText('Saved r2 · 22222222')).toBeVisible()
+      expect(screen.getByRole('status')).toHaveTextContent(/^Saved r2$/)
+      expect(screen.getByRole('status')).toBeVisible()
+      const timing = screen.getByText('Save timing')
+      expect(timing.closest('details')).not.toHaveAttribute('open')
+      fireEvent.click(timing)
       expect(screen.getByText('Save p50 0 ms · p99 0 ms')).toBeVisible()
       const saves = fetchImpl.mock.calls.filter(([url]) => url.endsWith('/save'))
       expect(saves.map(([, init]) => JSON.parse(init.body).expected_head)).toEqual([null, 1])
@@ -937,6 +941,9 @@ describe('Strategy revision ledger', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }))
       await waitFor(() => expect(client.state.head).toBe(revision))
     }
+    const timing = screen.getByText('Save timing')
+    expect(timing.closest('details')).not.toHaveAttribute('open')
+    fireEvent.click(timing)
     expect(screen.getByText('Save p50 20 ms · p99 30 ms')).toBeVisible()
   })
 

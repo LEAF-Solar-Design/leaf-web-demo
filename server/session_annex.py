@@ -23,10 +23,11 @@ The reasons that survive:
 
 1. The two authorities have DIFFERENT PREREQUISITES, and coupling would hide
    that. Sessions has a backfill command and a parity command. This annex has
-   NEITHER, and no reverse writer. On one selector, flipping sessions would
-   silently move an authority whose prerequisites are unmet, because there
-   would be no second decision to make. A separate selector forces that
-   decision to be taken explicitly and refused where it is not ready.
+   a dry-run-first backfill, but still lacks parity and a reverse writer. On one
+   selector, flipping sessions would silently move an authority whose
+   prerequisites are unmet, because there would be no second decision to make.
+   A separate selector forces that decision to be taken explicitly and refused
+   where it is not ready.
 2. ROLLBACK ASYMMETRY. The sessions rollback path is `postgres` -> `shadow` ->
    `legacy`. This annex cannot follow it: nothing writes PostgreSQL back to
    SQLite, and on staging the legacy target is an empty task-local file. Shared,
@@ -69,7 +70,7 @@ import importlib.util
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 SERVER_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT = SERVER_DIR.parent
@@ -84,6 +85,49 @@ SHADOW_READ_MODES = {"shadow", "dual_write_shadow"}
 
 PG_CHECKPOINTS_TABLE = "app_session_checkpoints"
 PG_POLICIES_TABLE = "app_session_policies"
+
+
+class AnnexColumn(NamedTuple):
+    name: str
+    pg_type: str
+    required: bool
+    constraint_note: str
+
+
+class AnnexManifest(NamedTuple):
+    source_table: str
+    target_table: str
+    primary_key: str
+    column_constraints: tuple[AnnexColumn, ...]
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return tuple(column.name for column in self.column_constraints)
+
+
+# Immutable migration contract, in INSERT/canonical-digest order. These are
+# deliberately independent of runtime getters (which omit/default values).
+CHECKPOINTS_MANIFEST = AnnexManifest(
+    "session_checkpoints", PG_CHECKPOINTS_TABLE, "checkpoint_id", (
+        AnnexColumn("checkpoint_id", "text", True, "sole primary key"),
+        AnnexColumn("session_id", "text", True, "no parent foreign key"),
+        AnnexColumn("tenant_id", "text", True, "not part of primary key"),
+        AnnexColumn("drawing_id", "text", False, "nullable, unchanged text"),
+        AnnexColumn("drawing_version", "text", False, "nullable text, not numeric"),
+        AnnexColumn("transcript_seq", "bigint", True, "integer >= 0; never default NULL"),
+        AnnexColumn("label", "text", False, "nullable, unchanged text"),
+        AnnexColumn("created_at", "double precision", True, "finite binary64, exact"),
+    ),
+)
+POLICIES_MANIFEST = AnnexManifest(
+    "session_policies", PG_POLICIES_TABLE, "session_id", (
+        AnnexColumn("session_id", "text", True, "sole primary key; no parent foreign key"),
+        AnnexColumn("tenant_id", "text", True, "not part of primary key"),
+        AnnexColumn("policy", "text", True, "confirm_all | auto_approve_reads | plan_first"),
+        AnnexColumn("updated_at", "double precision", False, "nullable finite binary64, exact"),
+    ),
+)
+ANNEX_MANIFESTS = (CHECKPOINTS_MANIFEST, POLICIES_MANIFEST)
 
 
 def store_mode() -> str:

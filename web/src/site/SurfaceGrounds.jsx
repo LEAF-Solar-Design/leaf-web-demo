@@ -194,7 +194,7 @@ export default function SurfaceGrounds({
   studioPresentation = false, studioShell = false,
   iosEnabled, iosContract, revision, ship, onLaunch,
   projectId, session, signedIn, accountScope,
-  browserPanel, onBrowserPanel, onSelectSurface, environmentProfiles, onDescribe, onEnterWorkspace, sampleEntry,
+  browserPanel, onBrowserPanel, onSelectSurface, environmentProfiles, onDescribe, onEnterWorkspace, sampleEntry, projectRequest,
   canApplyLayout = false,
 }) {
   // This component is also invoked directly by its prop-contract tests, so
@@ -215,7 +215,7 @@ export default function SurfaceGrounds({
         {...(studioShell ? {
           browserActive: surfaceGround(surface) === 'board', browserPanel, onBrowserPanel,
           projectId, signedIn, accountScope, canApplyLayout,
-          profile: surface, profiles: environmentProfiles, onSelect: onSelectSurface, onDescribe, onEnterWorkspace, sampleEntry,
+          profile: surface, profiles: environmentProfiles, onSelect: onSelectSurface, onDescribe, onEnterWorkspace, sampleEntry, projectRequest,
         } : {})}
         active={boardVisible ?? surfaceGround(surface) === 'board'}
         leavingGround={leavingGround}

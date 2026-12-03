@@ -34,8 +34,16 @@ const current = (predicate) => {
   try { return typeof predicate === 'function' && predicate() === true } catch { return false }
 }
 
-function FocusTrackedEditor({ bindingKey, toolName, onFocusedUnmount, children }) {
+function FocusTrackedEditor({ bindingKey, toolName, onFocusedUnmount, externalClose, children }) {
   const container = useRef(null)
+  useLayoutEffect(() => {
+    if (!externalClose) return undefined
+    // The disabled editor keeps its form mounted, while the workspace owns the usable exit.
+    const closes = [...container.current.querySelectorAll('fieldset button')]
+      .filter((button) => button.textContent.trim() === PROJECT_SOLAR_WORKSPACE_LABELS.close_action && !button.hidden)
+    for (const button of closes) button.hidden = true
+    return () => { for (const button of closes) button.hidden = false }
+  })
   useLayoutEffect(() => {
     const node = container.current
     return () => {
@@ -465,14 +473,14 @@ export default function ProjectSolarWorkspace(props) {
       onOpenStep={opening && !busy ? open : undefined} onFlowChange={(flow) => retire(flow, true)} />}
     {inspectionRows.map((row) => <button type="button" key={row.name}
       disabled={!opening || busy || hostFor(row, props) === 'host_unavailable'} onClick={() => open(row)}>
-      {typeof row.label === 'string' && row.label ? row.label : row.name}
+      {PROJECT_SOLAR_WORKSPACE_LABELS[row.name]}
     </button>)}
     {(reason || busy) && <p ref={recoveryStatus} tabIndex={-1} role="status"
       data-testid="project-solar-workspace-recovery">{projectSolarWorkspaceReason(reason || 'busy')}</p>}
     {editor && <FocusTrackedEditor key={generation} bindingKey={owner.bindingKey} toolName={selected.name}
-      onFocusedUnmount={recordFocusedRemoval}>
+      onFocusedUnmount={recordFocusedRemoval} externalClose={host === 'read' || !!reason || busy || !canWrite}>
       <fieldset disabled={!!reason || (host !== 'read' && (busy || !canWrite))}>{editor}</fieldset>
-      {(host === 'read' || reason || busy || !canWrite) && <button type="button" onClick={() => retire()}>Close</button>}
+      {(host === 'read' || reason || busy || !canWrite) && <button type="button" onClick={() => retire()}>{PROJECT_SOLAR_WORKSPACE_LABELS.close_action}</button>}
     </FocusTrackedEditor>}
   </section>
 }

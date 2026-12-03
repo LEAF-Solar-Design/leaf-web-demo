@@ -15,7 +15,10 @@ export default function nextConfig(phase) {
     // Independent flag proofs must not share Next's compiler cache or dev lock.
     ...(devInstance ? { distDir: `.next-dev-${devInstance}` } : {}),
     // Panels functional proofs use production-like single mount; other runs retain dev replay.
-    reactStrictMode: !(development && process.env.LEAF_READSET_SUITE === 'web-studio-panels-proof'),
+    reactStrictMode: !(development && (
+      process.env.LEAF_READSET_SUITE === 'web-studio-panels-proof'
+      || process.env.LEAF_READSET_SUITE === 'web-studio-panels-proof-2'
+    )),
     images: { unoptimized: true },
     poweredByHeader: false,
     webpack(config, { dev, webpack }) {

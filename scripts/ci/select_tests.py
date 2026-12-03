@@ -594,12 +594,12 @@ def decide(repo, trusted_sha, head_sha, map_path, event_evidence=None, policy_pa
         if isinstance(revoked, list) and decision["map_sha"] in revoked:
             raise InvalidInput("map_revoked")
         target_ref = event["target_ref"]
-        if event.get("provider") == "forge":
+        if event.get("provider") in ("forge", "forge-device"):
             target_ref = "refs/remotes/origin/" + target_ref[len("refs/heads/"):]
         try:
             target = git.resolve(target_ref + "^{commit}")
         except InvalidInput:
-            if event.get("provider") == "forge":
+            if event.get("provider") in ("forge", "forge-device"):
                 raise InvalidInput("target_mismatch")
             raise
         if event.get("target_sha") != target:

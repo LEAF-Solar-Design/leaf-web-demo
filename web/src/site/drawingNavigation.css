@@ -13,6 +13,12 @@
   font-size: var(--leaf-size-caption);
   pointer-events: none;
 }
+.drawing-navigation.drawing-left-rail { z-index: var(--leaf-layer-raised); }
+@media (max-width: 599px) {
+  .studio-shell:has(.workspace-environment:is([data-profile="cad"], [data-profile="solar"])) .app[data-studio-shell][data-drawer][data-surface][data-environment-panel] .drawing-navigation.drawing-left-rail[data-collapsed="true"] {
+    width: 44px;
+  }
+}
 .drawing-find-field, .drawing-find-status > *, .drawing-find-results {
   min-height: 0;
   padding: 0 4px;

@@ -134,6 +134,7 @@ export default function HistoryView({ hidden = false, client = labArtifactsClien
       rowSub={row => row.v === state.published ? `Published r${row.v}` : `${row.author} · ${row.sha?.slice(0, 8)}`}
       restore={{ run: v => run(() => client.restore(docId, v, state.head), 'Restore'), mode: 'restore',
         eligible: (row, isHead) => !isHead, disabled: busy }} rewind={null} />
+    <div className="lab-toolbar">
     <button type="button" disabled={busy || !rows.length} onClick={async () => {
       const token = ++loadOperation.current
       setLoading(true)
@@ -158,8 +159,10 @@ export default function HistoryView({ hidden = false, client = labArtifactsClien
         else setStatus(`Compare failed: ${result.detail}`)
       } finally { if (valid(token)) setPending(false) }
     }}>Compare</button>
+    </div>
     {diff && <LabDiffView {...diff} />}
     {!hidden && <ExportedRevisionCompare key={`export-compare-${generation}`} client={client} />}
+    <div className="lab-toolbar">
     <label>Export revision<select aria-label="Export revision" value={exportRevision || preview || state.head || ''}
       disabled={busy} onChange={event => setExportRevision(event.target.value)}>
       <option value="">Choose revision</option>{rows.map(row => <option key={row.v} value={row.v}>r{row.v}</option>)}
@@ -185,6 +188,7 @@ export default function HistoryView({ hidden = false, client = labArtifactsClien
       } catch { if (valid(token)) setStatus('Export failed: Could not download the bundle.') }
       finally { if (valid(token)) setPending(false) }
     }}>Export</button>
+    </div>
     <label>Reopen bundle<input type="file" accept="application/json,.json" aria-label="Reopen bundle" disabled={busy}
       onChange={async event => {
         const file = event.target.files?.[0]
@@ -209,7 +213,7 @@ export default function HistoryView({ hidden = false, client = labArtifactsClien
       }} /></label>
     {state.openedBundle && <OpenedBundle key={state.openedBundle.manifest.parts.evaluations} bundle={state.openedBundle} />}
     <button type="button" disabled={busy || state.head == null} onClick={() => run(() => client.publish(docId, state.head), 'Publish')}>Publish r{state.head ?? '?'}</button>
-    <p role="status">{status}</p>
+    <p role="status" className={status.includes('failed:') ? 'lab-error' : undefined}>{status}</p>
     <p>History p50 {percentile(.5)} ms · p99 {percentile(.99)} ms</p>
   </div>
 }

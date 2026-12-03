@@ -13,7 +13,7 @@ import { addBlock, emptyGraph } from './graphDoc.js'
 import { registry } from './registry.js'
 import { setLayoutEngineLoader } from './dependencyLayout.js'
 import { createLabArtifactsClient, labArtifactsClient } from '../history/labArtifactsClient.js'
-import { labValueStore } from '../runs/valueStore.js'
+import { createValueStore, labValueStore } from '../runs/valueStore.js'
 import { canonicalJSON } from '../contract.js'
 import { colorLiteralsIn, replacedWordsIn } from '../standardsChecks.js'
 import { sentence } from '../honesty.js'
@@ -73,6 +73,13 @@ const hostProvider = () => {
   provider.announce(rows)
   return provider
 }
+function openTelemetry() {
+  const summary = screen.getByText('Save and run telemetry')
+  expect(summary.closest('details')).not.toHaveAttribute('open')
+  fireEvent.click(summary)
+  expect(summary.closest('details')).toHaveAttribute('open')
+}
+
 const cards = () => within(screen.getByRole('region', { name: 'Values' }))
 const cardNamed = title => cards().getByRole('heading', { name: title }).closest('article')
 
@@ -141,6 +148,12 @@ describe('project corpus evaluation flow', () => {
     [1, project, 422],
     [0, '', 200],
   ])('waits for saved scope hydration before Runs discovery (%i corpus blocks, project %s, status %i)', async (count, savedProject, status) => {
+    // A confirmed submission creates a real stream and retains its run. Give
+    // this mounted view its own store so later capacity tests start clean.
+    const store = createValueStore()
+    for (const key of Object.keys(store)) {
+      if (typeof store[key] === 'function') vi.spyOn(labValueStore, key).mockImplementation(store[key])
+    }
     const response = options()
     let graph = emptyGraph()
     for (let i = 0; i < count; i += 1) graph = addBlock(graph, response.manifest)
@@ -160,12 +173,14 @@ describe('project corpus evaluation flow', () => {
       if (url.endsWith('/revisions/4')) { revisionRequested = true; return graphReply }
       return json({})
     }) })
-    client.setDocId('scope-hydration')
+    const docId = `scope-hydration-${count}-${savedProject}-${status}`
+    client.setDocId(docId)
     const discoveries = []
-    const fetchImpl = vi.fn(async url => {
+    const fetchImpl = vi.fn(async (url, init = {}) => {
       const parsed = new URL(url, window.location.origin)
       if (parsed.pathname.endsWith('/corpus-options')) return manifestReply
       if (parsed.pathname.endsWith('/runs')) {
+        if (init.method === 'POST') return json({ run_id: `${docId}-run`, state: 'finished' }, 202)
         discoveries.push(Object.fromEntries(parsed.searchParams))
         return json(status === 200 ? { runs: [] } : { detail: 'lab_run_project_mismatch' }, status)
       }
@@ -189,11 +204,29 @@ describe('project corpus evaluation flow', () => {
         await act(async () => { releaseManifest(json(response)) })
       }
       await waitFor(() => expect(discoveries.length).toBeGreaterThan(0))
-      expect(discoveries.every(query => query.doc_id === 'scope-hydration' && query.project_id === savedProject)).toBe(true)
+      expect(discoveries.every(query => query.doc_id === docId && query.project_id === savedProject)).toBe(true)
       if (status === 422) expect(await screen.findByText('Previous runs could not be checked. Recover before starting another run.')).toBeVisible()
       else expect(await screen.findByRole('button', { name: 'Run saved revision r4' })).toBeEnabled()
       expect(fetchImpl.mock.calls.every(([, init = {}]) => (init.method || 'GET') === 'GET')).toBe(true)
       expect(client.state.restoredGraph).toEqual(graph)
+      if (count && status === 200) {
+        const run = screen.getByRole('button', { name: 'Run saved revision r4' })
+        const posts = () => fetchImpl.mock.calls.filter(([, init]) => init?.method === 'POST')
+        fireEvent.click(run)
+        let panel = await screen.findByRole('region', { name: 'Confirm corpus evaluation' })
+        expect(within(panel).getAllByRole('listitem')).toHaveLength(count)
+        for (const row of within(panel).getAllByRole('listitem')) {
+          expect(row).toHaveTextContent(corpusId)
+          expect(row).toHaveTextContent(suiteId)
+        }
+        fireEvent.click(within(panel).getByRole('button', { name: 'Cancel' }))
+        expect(posts()).toHaveLength(0)
+        fireEvent.click(run)
+        panel = await screen.findByRole('region', { name: 'Confirm corpus evaluation' })
+        fireEvent.click(within(panel).getByRole('button', { name: 'Confirm evaluation' }))
+        await waitFor(() => expect(posts()).toHaveLength(1))
+        expect(JSON.parse(posts()[0][1].body)).toMatchObject({ graph_revision: 4, project_id: savedProject })
+      }
     } finally {
       view?.unmount()
       if (previousToken === null) localStorage.removeItem('leaf.jwt')
@@ -542,7 +575,7 @@ describe('project corpus evaluation flow', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Evaluate project corpus' }))
     await screen.findByRole('option', { name: 'Shared research project' })
     fireEvent.change(screen.getByLabelText('Project'), { target: { value: project } })
-    await screen.findByRole('option', { name: material.name })
+    await screen.findByRole('option', { name: `${material.name} · ${material.sha256.slice(0, 8)}` })
     fireEvent.change(screen.getByLabelText('Original corpus'), { target: { value: corpusId } })
     fireEvent.change(screen.getByLabelText('Evaluation suite'), { target: { value: suiteId } })
     expect(screen.getByLabelText('Project')).toHaveValue(project)
@@ -567,8 +600,8 @@ describe('project corpus evaluation flow', () => {
     view.unmount()
     render(<GraphView initialDocument={saved.graph} client={clientFor(saved.graph, {})} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Evaluate project corpus' }))
-    await waitFor(() => expect(screen.getByLabelText('Original corpus')).toHaveDisplayValue(material.name))
-    expect(screen.getByLabelText('Evaluation suite')).toHaveDisplayValue(suite.name)
+    await waitFor(() => expect(screen.getByLabelText('Original corpus')).toHaveDisplayValue(`${material.name} · ${material.sha256.slice(0, 8)}`))
+    expect(screen.getByLabelText('Evaluation suite')).toHaveDisplayValue(`${suite.name} · ${suite.sha256.slice(0, 8)}`)
     expect(screen.getByTestId('pipe-count')).toHaveTextContent('2')
     expect(screen.queryByRole('textbox', { name: /uuid/i })).toBeNull()
   })
@@ -584,8 +617,8 @@ describe('project corpus evaluation flow', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Evaluate project corpus' }))
     await screen.findByRole('option', { name: 'Shared research project' })
     fireEvent.change(screen.getByLabelText('Project'), { target: { value: project } })
-    const firstLabel = `${material.name} (SHA-256 ${material.sha256.slice(0, 12)}, ID ${material.material_id})`
-    const secondLabel = `${second.name} (SHA-256 ${second.sha256.slice(0, 12)}, ID ${second.material_id})`
+    const firstLabel = `${material.name} · ${material.sha256.slice(0, 8)}`
+    const secondLabel = `${second.name} · ${second.sha256.slice(0, 8)}`
     await screen.findByRole('option', { name: firstLabel })
     expect(screen.getByRole('option', { name: secondLabel })).toHaveValue(second.material_id)
     fireEvent.change(screen.getByLabelText('Original corpus'), { target: { value: second.material_id } })
@@ -606,7 +639,7 @@ describe('project corpus evaluation flow', () => {
     act(() => authLifecycle.logouts.forEach(logout => logout()))
     await act(async () => deliver({ ok: true, json: async () => options() }))
     expect(screen.queryByRole('region', { name: 'Project corpus evaluation' })).toBeNull()
-    expect(screen.queryByRole('option', { name: material.name })).toBeNull()
+    expect(screen.queryByRole('option', { name: `${material.name} · ${material.sha256.slice(0, 8)}` })).toBeNull()
   })
 })
 
@@ -668,6 +701,7 @@ describe('durable run recovery', () => {
     })
     vi.stubGlobal('fetch', fetchImpl)
     let view = render(<GraphView client={clientFor(docId, graph)} provider={provider} initialDocument={graph} />)
+    openTelemetry()
     const run = await screen.findByRole('button', { name: 'Run saved revision r9' })
     await waitFor(() => expect(run).toBeEnabled())
     fireEvent.click(run)
@@ -677,6 +711,7 @@ describe('durable run recovery', () => {
     expect(JSON.parse(localStorage.getItem(key))).toContainEqual({ id: posts[0].submission_id, graphRevision: 9 })
     view.unmount()
     view = render(<GraphView client={clientFor(docId, graph)} provider={provider} initialDocument={graph} />)
+    openTelemetry()
     await waitFor(() => expect(within(cardNamed('Count')).getByText('337')).toBeVisible())
     expect(posts).toHaveLength(2)
     expect(posts[1]).toEqual({ ...posts[0], reconcile_only: true })
@@ -702,6 +737,7 @@ describe('durable run recovery', () => {
     vi.stubGlobal('fetch', fetchImpl)
     const props = { client: clientFor(docId, graph), provider, initialDocument: graph }
     const view = render(<GraphView {...props} />)
+    openTelemetry()
     await waitFor(() => expect(within(cardNamed('Count')).getByText('349')).toBeVisible())
     first = false
     await act(async () => serviceIdentity(boundary === 'subject' ? 'other-owner' : 'service-recovery-owner',
@@ -730,6 +766,7 @@ describe('durable run recovery', () => {
     })
     vi.stubGlobal('fetch', fetchImpl)
     let view = render(<GraphView client={client} provider={provider} initialDocument={graph} />)
+    openTelemetry()
     const run = await screen.findByRole('button', { name: 'Run saved revision r9' })
     await waitFor(() => expect(run).toBeEnabled())
     fireEvent.click(run)
@@ -740,6 +777,7 @@ describe('durable run recovery', () => {
       view.unmount()
       client = clientFor(docId, graph)
       view = render(<GraphView client={client} provider={provider} initialDocument={graph} />)
+      openTelemetry()
     } else {
       act(() => { client.setDocId(`${docId}-away`); client.takeGraph(graph) })
       await waitFor(() => expect(fetchImpl.mock.calls.some(([url]) => url.includes(`doc_id=${docId}-away`))).toBe(true))
@@ -773,6 +811,7 @@ describe('durable run recovery', () => {
     })
     vi.stubGlobal('fetch', fetchImpl)
     const view = render(<GraphView {...props()} />)
+    openTelemetry()
     await waitFor(() => expect(within(cardNamed('Count')).getByText('241')).toBeVisible())
     const beforeSwitch = fetchImpl.mock.calls.length
     if (boundary === 'account') localStorage.setItem('leaf.jwt', token('different-owner'))
@@ -849,6 +888,7 @@ describe('durable run recovery', () => {
     })
     vi.stubGlobal('fetch', fetchImpl)
     render(<GraphView client={client} provider={provider} initialDocument={graph} />)
+    openTelemetry()
     await waitFor(() => expect(within(cardNamed('Count')).getByText('193')).toBeVisible())
     const recover = screen.getByRole('button', { name: 'Recover previous run' })
     await waitFor(() => expect(recover).toBeEnabled())
@@ -990,6 +1030,7 @@ describe('first-click live graph', () => {
     labValueStore.upsertRun('render-isolation', { state: 'running', doc_id: 'render-isolation', graph_revision: 4 })
     const renderProbe = vi.fn()
     const view = render(<GraphView client={client} provider={provider} initialDocument={graph} renderProbe={renderProbe} />)
+    openTelemetry()
     try {
       await waitFor(() => expect(screen.getByRole('button', { name: 'Run saved revision r4' })).toBeEnabled())
       await act(async () => {})
@@ -1010,6 +1051,7 @@ describe('first-click live graph', () => {
     client.setDocId(runId)
     labValueStore.upsertRun(runId, { state: 'running', doc_id: runId, graph_revision: 4 })
     const view = render(<GraphView client={client} provider={provider} initialDocument={graph} />)
+    openTelemetry()
     try {
       await waitFor(() => expect(screen.getByRole('button', { name: 'Run saved revision r4' })).toBeEnabled())
       act(() => labValueStore.apply(runId, { seq: 0, kind, block_id: 'count-1', payload: { reason: 'worker-refused' } }))
@@ -1147,6 +1189,7 @@ describe('first-click live graph', () => {
     const client = createLabArtifactsClient({ fetchImpl: () => new Promise(resolve => { resolveHead = resolve }) })
     const provider = hostProvider()
     render(<GraphView client={client} provider={provider} initialDocument={graphOf(provider, ['host-source', 'count'])} />)
+    openTelemetry()
     await waitFor(() => expect(cardNamed('Count')).toBeVisible())
     expect(screen.getByRole('button', { name: 'Run graph' })).toBeDisabled()
     await act(async () => resolveHead({ ok: false, status: 404, json: async () => ({}) }))
@@ -1183,6 +1226,7 @@ describe('first-click live graph', () => {
       } }) })
     vi.stubGlobal('fetch', fetchImpl)
     render(<GraphView client={client} provider={provider} initialDocument={graph} />)
+    openTelemetry()
     const run = await screen.findByRole('button', { name: 'Run saved revision r4' })
     await waitFor(() => expect(run).toBeEnabled())
     fireEvent.click(run)
@@ -1267,6 +1311,7 @@ describe('first-click live graph', () => {
           : { ok: true, status: 202, json: async () => ({ run_id: runId, state: 'queued' }) })
     vi.stubGlobal('fetch', fetchImpl)
     const view = render(<GraphView client={client} provider={provider} initialDocument={graph} />)
+    openTelemetry()
     const run = await screen.findByRole('button', { name: 'Run saved revision r8' })
     await waitFor(() => expect(run).toBeEnabled())
     fireEvent.click(run)
@@ -1312,6 +1357,7 @@ describe('first-click live graph', () => {
     const provider = hostProvider(), graph = graphOf(provider, ['host-source', 'count'])
     const client = createLabArtifactsClient({ fetchImpl: vi.fn().mockResolvedValue({ ok: false, status: 404 }) })
     render(<GraphView client={client} provider={provider} initialDocument={graph} />)
+    openTelemetry()
     await waitFor(() => expect(within(cardNamed('Count')).getByText('1')).toBeVisible())
     const original = labValueStore.getBlock('local', 'count-1').value.result
     expect(labValueStore.getRun('local').timing.times.length).toBeGreaterThan(0)
@@ -1412,6 +1458,7 @@ describe('first-click live graph', () => {
     const document = graphOf(provider, ['studio-jobs'])
     document.blocks.push(...graphOf(provider, ['studio-capabilities']).blocks)
     const view = render(<GraphView initialDocument={document} />)
+    openTelemetry()
     try {
       await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(3))
       for (const path of ['/api/jobs', '/api/capabilities']) {
@@ -1454,6 +1501,7 @@ describe('first-click live graph', () => {
     const provider = hostProvider()
     const document = graphOf(provider, ['host-source', 'latest', 'field'])
     const view = render(<GraphView provider={provider} revision={1} initialDocument={document} />)
+    openTelemetry()
     await waitFor(() => expect(within(cardNamed('Field')).getByText('42')).toBeVisible())
     act(() => provider.announce([{ ...rows[0], data: { price: 73, marker: 'updated' } }]))
     view.rerender(<GraphView provider={provider} revision={2} initialDocument={document} />)
@@ -1479,9 +1527,10 @@ describe('first-click live graph', () => {
       : { ok: true, json: async () => ({ jobs: ++sourceCalls === 1 ? [{ a: 7 }] : [123], as_of: now }) })
     vi.stubGlobal('fetch', fetchImpl)
     render(<GraphView initialDocument={graphOf(createHostProvider({ framed: false }), ['studio-jobs'])} />)
+    openTelemetry()
     await waitFor(() => expect(within(cardNamed('Jobs')).getByText('7')).toBeVisible())
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
-    await waitFor(() => expect(within(cardNamed('Jobs')).getByText('error: source-refused')).toBeVisible())
+    await waitFor(() => expect(within(cardNamed('Jobs')).getByText('Error: source refused')).toBeVisible())
     expect(within(cardNamed('Jobs')).queryByText('7')).toBeNull()
   })
 
@@ -1509,12 +1558,14 @@ describe('first-click live graph', () => {
     const document = graphOf(provider, ['host-source', 'latest', 'field'])
     document.blocks.at(-1).settings.field = 'active'
     render(<GraphView provider={provider} initialDocument={document} />)
+    openTelemetry()
     await waitFor(() => expect(within(cardNamed('Field')).getByText('true')).toBeVisible())
     expect(cardNamed('Field')).toHaveAttribute('data-value-kind', 'value')
   })
 
   it('offers Studio reads and transforms, four inspector tabs, and Save', async () => {
     render(<GraphView />)
+    openTelemetry()
     const palette = within(await screen.findByRole('region', { name: 'Strategy palette' }))
     for (const title of ['Jobs', 'Capabilities', 'Count', 'Latest', 'Field']) expect(palette.getByRole('button', { name: title })).toBeVisible()
     fireEvent.click(palette.getByRole('button', { name: 'Count' }))
@@ -1531,6 +1582,7 @@ describe('first-click live graph', () => {
       revision: 3, graph: theirs, sha256: 'a'.repeat(64), created_at: now / 1000,
     }) }) })
     render(<GraphView client={client} provider={provider} initialDocument={mine} />)
+    openTelemetry()
     await waitFor(() => expect(cardNamed('Field')).toBeVisible())
     const originalFlow = screen.getByTestId('flow')
     await act(async () => { await client.restore('strategy', 1, 2) })
@@ -1566,6 +1618,7 @@ describe('first-click live graph', () => {
       json: async () => ({ jobs: [{ a: 1 }, { a: 2 }], as_of: now - age }) }))
     const provider = createHostProvider({ framed: false })
     render(<GraphView initialDocument={graphOf(provider, ['studio-jobs', 'count'])} />)
+    openTelemetry()
     await waitFor(() => expect(within(cardNamed('Count')).getByText('2')).toBeVisible())
     expect(within(cardNamed('Count')).getByText(`as of ${age / 1000}s ago`)).toHaveAttribute('data-badge')
     expect(within(cardNamed('Count')).getByText(sentence('latency_not_measured'))).toHaveAttribute('data-badge')
@@ -1577,7 +1630,8 @@ describe('first-click live graph', () => {
     const document = graphOf(createHostProvider({ framed: false }), ['studio-jobs'])
     const createProvider = vi.spyOn(hostProviderModule, 'createHostProvider')
     render(<GraphView initialDocument={document} />)
-    await waitFor(() => expect(within(cardNamed('Jobs')).getByText('error: source-failed')).toBeVisible())
+    openTelemetry()
+    await waitFor(() => expect(within(cardNamed('Jobs')).getByText('Error: source failed')).toBeVisible())
     expect(cardNamed('Jobs')).toHaveAttribute('data-value-kind', 'empty')
     const provider = createProvider.mock.results[0].value
     expect(provider.sources(document)[document.blocks[0].id].error.code).toBe('source-failed')
@@ -1587,6 +1641,7 @@ describe('first-click live graph', () => {
   it('offers Dashboard source and evaluates its row count locally', async () => {
     const provider = hostProvider()
     render(<GraphView provider={provider} initialDocument={graphOf(provider, ['host-source', 'count'])} />)
+    openTelemetry()
     expect(await screen.findByRole('button', { name: 'Dashboard source' })).toBeVisible()
     await waitFor(() => expect(within(cardNamed('Count')).getByText('1')).toBeVisible())
     expect(screen.getByText('Dashboard sources: markets')).toBeVisible()
@@ -1596,6 +1651,7 @@ describe('first-click live graph', () => {
   it('renders latest price as a Value card retaining host provenance', async () => {
     const provider = hostProvider()
     render(<GraphView provider={provider} initialDocument={graphOf(provider, ['host-source', 'latest', 'field'])} />)
+    openTelemetry()
     await waitFor(() => expect(within(cardNamed('Field')).getByText('42')).toBeVisible())
     expect(cardNamed('Field')).toHaveAttribute('data-value-kind', 'value')
     expect(within(cardNamed('Field')).getByText('host data')).toHaveAttribute('data-badge')
@@ -1605,6 +1661,7 @@ describe('first-click live graph', () => {
   it('renders numeric row results with an inline Chart and the last value', async () => {
     const provider = hostProvider()
     render(<GraphView provider={provider} initialDocument={graphOf(provider, ['host-source'])} />)
+    openTelemetry()
     await waitFor(() => expect(cardNamed('Dashboard source')).toHaveAttribute('data-value-kind', 'chart'))
     expect(cardNamed('Dashboard source').querySelector('svg')).toHaveAttribute('width', '240')
     expect(within(cardNamed('Dashboard source')).getByText('42')).toBeVisible()

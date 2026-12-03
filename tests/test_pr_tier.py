@@ -679,8 +679,8 @@ def test_full_mode_keeps_async_proof(runner, monkeypatch, tmp_path, async_author
 
 
 DEFERRED_SUITES = {
-    "web-studio-panels-proof", "web-version-restore-proof", "web-author-quota-gate",
-    "studio-walk-regressions", "harness-vitest", "server-lab-runs",
+    "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+    "web-author-quota-gate", "studio-walk-regressions", "harness-vitest", "server-lab-runs",
 }
 
 
@@ -714,6 +714,8 @@ def test_unrelated_pr_defers_only_five_suites(runner, monkeypatch, deferred_case
     ("web-studio-panels-proof", "web/e2e/campaign-panel.spec.mjs"),
     ("web-studio-panels-proof", "web/src/campaigns/CampaignPanel.jsx"),
     ("web-studio-panels-proof", "web/next.config.js"),
+    ("web-studio-panels-proof-2", "web/e2e/project-page-editor.spec.mjs"),
+    ("web-studio-panels-proof-2", "web/next.config.js"),
     ("web-version-restore-proof", "web/e2e/local/version-restore.spec.mjs"),
     ("web-version-restore-proof", "web/fixtures/version.json"),
     ("web-version-restore-proof", "contract/version_restore.json"),
@@ -740,7 +742,8 @@ def test_mixed_pr_paths_retain_only_affected_deferred_suites(runner, monkeypatch
     monkeypatch.setenv("LEAF_CHANGED_PATHS", '["docs/ci.md", "platform/migrations/0084_lab_runs.sql"]')
     selected = {s.id for s in runner.select_pr_tier(suites, document)}
     assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {
-        "web-studio-panels-proof", "web-version-restore-proof", "web-author-quota-gate",
+        "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+        "web-author-quota-gate",
     }
 
 
@@ -772,7 +775,8 @@ def test_mixed_pr_paths_keep_only_related_deferred_suites(runner, monkeypatch, d
     ]))
     selected = {s.id for s in runner.select_pr_tier(suites, document)}
     assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {
-        "web-studio-panels-proof", "web-version-restore-proof", "web-author-quota-gate",
+        "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+        "web-author-quota-gate",
     }
 
 
@@ -1256,6 +1260,24 @@ def test_committed_pr_tier_path_rules_select_heavy_and_new_suites(
     monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps([changed_path]))
     related = {s.id for s in runner.select_pr_tier(suites, document)}
     assert expected_sid in related
+
+
+# Merge-train breaks of 2026-12-02 (#4023, #4028, #4033): tier mode skipped these suites
+# for the PRs that broke them, so each (changed path, suite) pair must select its suite.
+@pytest.mark.parametrize("changed_path,expected_sid", [
+    ("server/solar_nec.py", "server-solar-tool-nec-conduit-fill"),
+    ("server/solar_sizing_client.py", "scripts-solar-w1-studio-solve"),
+    ("server/solar_sizing_client.py", "server-w1-solve-split"),
+    ("server/routers/sessions.py", "server-agent-e2e"),
+])
+def test_tier_selects_suites_behind_known_train_breaks(runner, monkeypatch, changed_path, expected_sid):
+    suites = runner.build_suites()
+    document = json.loads((ROOT / "scripts/ci/pr-tier.json").read_text(encoding="utf-8"))
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", "PULL_REQUEST_UPDATED")
+    monkeypatch.delenv("TRUSTED_SHA", raising=False)
+    monkeypatch.delenv("LEAF_PRIORITY_SUITES", raising=False)
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps([changed_path]))
+    assert expected_sid in {s.id for s in runner.select_pr_tier(suites, document)}
 
 
 @pytest.mark.parametrize("bad_rules", [
