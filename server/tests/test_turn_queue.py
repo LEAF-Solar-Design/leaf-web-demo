@@ -61,6 +61,7 @@ import session_store  # noqa: E402
 import turn_runner  # noqa: E402
 from envelopes import ErrorCode  # noqa: E402
 from routers import sessions as sessions_router  # noqa: E402
+from _drawing_provision import drawing_store, provision_drawing  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -687,7 +688,9 @@ def _h(tenant: str) -> dict:
 
 def _route_session(client, tenant: str) -> str:
     _counter[0] += 1
-    r = client.post("/api/sessions", json={"drawing_id": f"dwg-rq-{_counter[0]}"},
+    drawing_id = f"dwg-rq-{_counter[0]}"
+    provision_drawing(tenant, drawing_id)
+    r = client.post("/api/sessions", json={"drawing_id": drawing_id},
                     headers=_h(tenant))
     assert r.status_code < 300, r.text
     return r.json()["session_id"]
