@@ -167,12 +167,14 @@ describe('project corpus evaluation flow', () => {
       if (url.endsWith('/revisions/4')) { revisionRequested = true; return graphReply }
       return json({})
     }) })
-    client.setDocId('scope-hydration')
+    const docId = `scope-hydration-${count}-${savedProject}-${status}`
+    client.setDocId(docId)
     const discoveries = []
-    const fetchImpl = vi.fn(async url => {
+    const fetchImpl = vi.fn(async (url, init = {}) => {
       const parsed = new URL(url, window.location.origin)
       if (parsed.pathname.endsWith('/corpus-options')) return manifestReply
       if (parsed.pathname.endsWith('/runs')) {
+        if (init.method === 'POST') return json({ run_id: `${docId}-run`, state: 'finished' }, 202)
         discoveries.push(Object.fromEntries(parsed.searchParams))
         return json(status === 200 ? { runs: [] } : { detail: 'lab_run_project_mismatch' }, status)
       }
@@ -196,7 +198,7 @@ describe('project corpus evaluation flow', () => {
         await act(async () => { releaseManifest(json(response)) })
       }
       await waitFor(() => expect(discoveries.length).toBeGreaterThan(0))
-      expect(discoveries.every(query => query.doc_id === 'scope-hydration' && query.project_id === savedProject)).toBe(true)
+      expect(discoveries.every(query => query.doc_id === docId && query.project_id === savedProject)).toBe(true)
       if (status === 422) expect(await screen.findByText('Previous runs could not be checked. Recover before starting another run.')).toBeVisible()
       else expect(await screen.findByRole('button', { name: 'Run saved revision r4' })).toBeEnabled()
       expect(fetchImpl.mock.calls.every(([, init = {}]) => (init.method || 'GET') === 'GET')).toBe(true)
