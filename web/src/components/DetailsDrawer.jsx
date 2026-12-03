@@ -166,6 +166,14 @@ export default function DetailsDrawer({ data, onClose }) {
   }
   if (!shown) return null
   const { title, rows = [], action, foot, diagnostics } = shown
+  const drawerActions = <>
+    {typeof diagnostics === 'string' && <button type="button" className="chip-act drawer-act" data-testid="copy-diagnostics" onClick={copy}>{copyLabel}</button>}
+    {action && (
+      <button type="button" className="chip-act drawer-act" disabled={action.disabled || jobCopyLabel === 'Copying...'} onClick={action.copyText != null ? copyJob : action.onClick} aria-live="polite">
+        {action.copyText != null ? jobCopyLabel || action.label : action.label}
+      </button>
+    )}
+  </>
   return (
     <div className={`drawer-layer${phone ? ' drawer-sheet-layer' : ''}`}>
       <dialog ref={drawerRef} className={`drawer ${exiting ? 'exit' : 'enter'}${phone ? ' drawer-sheet' : ''} details-dialog`} data-detent={phone ? detent : undefined} aria-modal={modal ? 'true' : undefined} aria-label={title} onKeyDown={ownKeyboard} onCancel={event => event.preventDefault()}>
@@ -180,16 +188,11 @@ export default function DetailsDrawer({ data, onClose }) {
           ))}
           {typeof diagnostics === 'string' && <>
             <pre className="drawer-mono drawer-diag" data-testid="diagnostics-block" tabIndex={0}
-              style={{ whiteSpace: 'pre-wrap', userSelect: 'text', margin: '8px 0' }}>{diagnostics}</pre>
-            <button type="button" className="chip-act drawer-act" data-testid="copy-diagnostics" onClick={copy}>{copyLabel}</button>
+              style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', userSelect: 'text', margin: '8px 0' }}>{diagnostics}</pre>
           </>}
-          {action && (
-            <button type="button" className="chip-act drawer-act" disabled={action.disabled || jobCopyLabel === 'Copying...'} onClick={action.copyText != null ? copyJob : action.onClick} aria-live="polite">
-              {action.copyText != null ? jobCopyLabel || action.label : action.label}
-            </button>
-          )}
+          {!phone && drawerActions}
         </div>
-        {foot && <div className="drawer-foot">{foot}</div>}
+        {(foot || (phone && (action || typeof diagnostics === 'string'))) && <div className="drawer-foot">{phone && <div className="drawer-sheet-actions">{drawerActions}</div>}{foot}</div>}
       </dialog>
     </div>
   )
