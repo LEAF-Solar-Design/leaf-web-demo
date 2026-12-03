@@ -7,7 +7,7 @@ import pytest
 
 from test_solar_ground_equipment import (
     graph, service, pinned, converted, sized, strung, equip, slots, lsha,
-    EQUIPPED_SHA, FixedDatetime, app_id,
+    FixedDatetime, app_id,
 )
 from test_w1_solve_commit import transfer
 from test_solar_tool_trackers_to_panel_groups import VIEW, small_doc, drawn
@@ -23,6 +23,11 @@ from solar_design_graph import GraphValidationError
 
 
 INV = "leaf:inverter:00000000-0000-4000-8000-0000000000e1"
+# Corrected cold-Voc accepts 26 rather than 27; explicit string runs remain [3, 2].
+# Compared with c07c7616: only settings.panels_in_sequence, voc_cold per_module /
+# string_voltage, and their sizing-record copies (plus accepted_string_length) move.
+# The settings tool drops the sizing record, leaving only the two voltage changes.
+EQUIPPED_SHA = "ea97d6fbde0d84e06388b9ab4b1312e7b214065d681a296ca3664d72fea34512"
 NEC_ROWS = [
     ("ampacity_correction", "C1_SHA"),
     ("ac_voltage_drop", "V1_SHA"),
@@ -90,13 +95,13 @@ def test_ground_admission_fixture_is_converted_and_equipped(admission_base, admi
 
 
 GRAPH_ROWS = [
-    ("settings", "d4e7aa701e8577ea5e78aed31083e5a1fecb57f2ad0af61495260fb06f2d4924"),
-    ("correct_string", "1cb21ed2b109bb675b748a66affccce77c9655389438ae50334fc99a76f17988"),
-    ("string_add", "e370249cf073df49fe3474009b4a82d5dc58993038caf0645fbfa61f03c7bcb2"),
-    ("string_multi_add", "6abeba90622a000fe6029a9b1fa11d27da3c9a4b097b739593318197a44a67fb"),
-    ("string_flip", "fe7dffe7d096ef0f1aceba10a66d7843337b13477f863eae4fd2d17fe9d3506f"),
-    ("string_swap", "4c2fb1101859a7a3a1c1d6a9d1e6f74bd7caef90a6e25ea032c3ce47494b3b2c"),
-    ("string_conductors", "4fd107efd85035f3ab9ed8ff01edc0d7c41d4a92248510a8947e975ada48cd81"),
+    ("settings", "e3b43e321d4fdcd45a8eaced50e6cdc67bb81caa17f2e83726cd9dbb23d19026"),
+    ("correct_string", "f395ee0fd3b585cb1176af4de7cd1cd7369f8929239720c3e538e7f4acaf066e"),
+    ("string_add", "a3ce4b17dcd410e11c53f0c74f9a331ec66710e710f5d3f0733e5a4063f0e23e"),
+    ("string_multi_add", "857553f63ba41a51ea9272931331f608ffabb11bb76e2df270b9aadf4d373c01"),
+    ("string_flip", "4b9af36f6696fc0c33c16f24477dfe06b5969bb828ca46574f5b8a04689829fc"),
+    ("string_swap", "7069e35a0b38d41aea315841e427bbd1d2d837f57c5798928e9e6cdc86f46252"),
+    ("string_conductors", "cabe29372ad943b750e6c7c6dd2056cb9478bddb39025e7f10e099f526125813"),
 ]
 
 
@@ -163,7 +168,7 @@ def test_ground_admission_string_delete(admission_base, pinned, monkeypatch):
     assert (g["rev"], out["rev"]) == (4, 5)
     assert len(out["strings"]) == 1
     assert [s["module_count"] for s in out["strings"]] == [3]
-    assert lsha(out) == "d57f5dddefdc59c6dee7048e0bc10ef2193e5da58a767d47796e3f21f9224eaf"
+    assert lsha(out) == "c9e45c92c7ce96782dc8bbd0cdf2da720cff5e3d688dae4ae13175e98a2aa6da"
 
 
 def test_ground_admission_string_midpoint(graph, service, monkeypatch):
@@ -174,7 +179,7 @@ def test_ground_admission_string_midpoint(graph, service, monkeypatch):
         g0, {"expected_rev": 0}, physical_state={
             "view": copy.deepcopy(VIEW), "document": small_doc([drawn(0., 0., 0., 12., 6)])})
     g = sized(g)
-    assert lsha(g) == "14b164c9931d12fa899326e8ff0378723d4952d140db3b3e06810c0ed458fbb7"
+    assert lsha(g) == "7b40f480ee76de2480922a5ae0b1b9c01492b41b9d209113665b043f2269a594"
     ids = slots(g)
     assert (ids[0], ids[-1]) == (
         "leaf:panel:a4e25cdd-6775-403d-9e0c-275400699308",
@@ -188,7 +193,7 @@ def test_ground_admission_string_midpoint(graph, service, monkeypatch):
     assert string["extra"]["midpoint"]["tag_index"] == 2
     assert string["extra"]["midpoint"]["label_height_m"] == 1.161958988686972
     assert string["length_ft"] == 32.808398950131235
-    assert lsha(out) == "c2e5b0d1edf1434a634aab90d3eaaa3f364a98f07f4150adc1467e56e294770b"
+    assert lsha(out) == "5b3a7f8d13eb1215d3ba06025fb09b38f1d5d159fc9089f715d330ebb87a7ce3"
 
 
 def test_ground_admission_string_midpoint_refuses_short_row(admission_base, monkeypatch):
@@ -216,7 +221,7 @@ def test_ground_admission_string_delete_after_equipment_prunes_the_request(admis
         assert all(assignment["string_ref"] != deleted_ref
                    for assignment in inverter["input_assignments"])
         assert inverter["validity"] == {"state": "stale", "reasons": ["upstream_corrected"]}
-    assert lsha(out) == "cdf2dcc14e65c2729a1e22e7731e5fddce39b4b50c23430d6e9b0da1a18ceeac"
+    assert lsha(out) == "a9095b89a14f6c6551ca94367ae0c79bd4347537b56e6580427ae594b07be73e"
 
 
 READ_ROWS = [
@@ -262,15 +267,16 @@ def test_ground_admission_nec_tools(admission_equipped, monkeypatch, suffix, pin
     assert lsha(out) == getattr(mod, pin)
 
 
+# Artifact bytes stay identical; graph-bound artifact_id and download follow EQUIPPED_SHA.
 ADAPTER_ROWS = [
     ("solar-string-rebuild", None,
      "5d4756f4d560961cf395e8d0991ea550a235239019389763a86b04faa9dba33a"),
     ("solar-string-data", None,
-     "232fe568b3a42ceab82bbd6b7419a8d360f5b64eaf761bbf8adf4add86473f19"),
+     "4cf9862997846d8ed5d56672c859fa335f738fbf77ac419a9659612c0b8238a1"),
     ("solar-cable-export", None,
-     "a955506ad3a105700d27b945c085df130276e7260a5e1e9c33288f8971586e1b"),
+     "11e157164df3da6d9a2c64b9cc0caa4f8293e246313868d2b079b88ce44d9c73"),
     ("solar-electrical-schedules", None,
-     "a1d61227cdbe4c1fb8d39cdf525efc4a75c96dee3d1c86e319f22ed0a02bc7a0"),
+     "7c161ca9e62e37902e34b0371288feadf02d63fd0a9b8ac92c347697e8781558"),
 ] + [(suffix, pin, None) for suffix, pin in NEC_ROWS]
 
 

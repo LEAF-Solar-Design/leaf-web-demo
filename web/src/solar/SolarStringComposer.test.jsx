@@ -464,7 +464,7 @@ describe('SolarStringComposer', () => {
     expect(props.readIntake).toHaveBeenLastCalledWith('d2', 7)
     expect(queueLabels()).toEqual([])
     expect(screen.getByLabelText('Search rows').value).toBe('')
-    expect(screen.getByLabelText('String length').value).toBe('27')
+    expect(screen.getByLabelText('String length').value).toBe('26')
     expect(screen.queryByLabelText('First slot')).toBeNull()
     click('Select row 1 Group 1')
     expect(screen.getByLabelText('First slot').value).toBe('')

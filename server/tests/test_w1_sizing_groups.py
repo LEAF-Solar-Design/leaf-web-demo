@@ -2,7 +2,7 @@
 
 The plugin fixture is the real cached StringSizer response; it fails the plugin's own
 cold-Voc guard at its recommended 28. Flows that must confirm use the SYNTHETIC passing
-variant (the same response with standard.string_length 27), named `passing` below.
+variant (the same response with standard.string_length 26), named `passing` below.
 """
 from __future__ import annotations
 
@@ -42,9 +42,8 @@ groups = builtin("solar_panel_groups")
 def project_zip(graph):
     graph["project"]["zip_code"] = "44224"
 
-# NecVocGate.ComputeVocCold on the real response: Voc 52.58 V, bvoc -0.13145 read as
-# %/degC, min_temp -2.700000047683716 degC, same operation order as the C#.
-PER_MODULE = 52.58 * (1.0 + -0.13145 / 100.0 * (-2.700000047683716 - 25.0))
+# StringSizerVocColdGuard converts service bvoc -0.13145 V/degC to %/degC first.
+PER_MODULE = 52.58 * (1.0 + (-0.13145 / 52.58 * 100.0) / 100.0 * (-2.700000047683716 - 25.0))
 
 
 @pytest.fixture(autouse=True)
@@ -63,6 +62,8 @@ def plugin():
 def passing():
     document = json.loads((SERVER / "tests/fixtures/w1_string_length_recorded_response.json").read_text())
     assert document["evidence_kind"] == "synthetic"
+    # The captured 27-module variant predates the service coefficient unit fix.
+    document["response"]["simulation_results"]["standard"]["string_length"] = 26.0
     return document
 
 
@@ -106,16 +107,16 @@ def test_plugin_guard_on_real_response(plugin):
     result = outcome(plugin)
     assert result["panels_in_sequence"] == 28
     assert result["voc_cold"] == {
-        "passes": False, "override_accepted": False, "suggested_string_length": 27,
+        "passes": False, "override_accepted": False, "suggested_string_length": 26,
         "per_module": PER_MODULE, "string_voltage": PER_MODULE * 28, "max_dc_voltage": 1500.0}
-    assert result["voc_cold"]["per_module"] == pytest.approx(54.4945246, abs=1e-6)
-    assert result["voc_cold"]["string_voltage"] == pytest.approx(1525.846689, abs=1e-5)
+    assert result["voc_cold"]["per_module"] == pytest.approx(56.22116500626802, abs=1e-6)
+    assert result["voc_cold"]["string_voltage"] == pytest.approx(1574.1926201755045, abs=1e-5)
 
 
 def test_plugin_guard_passes_on_synthetic_length(passing):
-    assert outcome(passing) == {"panels_in_sequence": 27, "voc_cold": {
+    assert outcome(passing) == {"panels_in_sequence": 26, "voc_cold": {
         "passes": True, "override_accepted": False, "suggested_string_length": 0,
-        "per_module": PER_MODULE, "string_voltage": PER_MODULE * 27, "max_dc_voltage": 1500.0}}
+        "per_module": PER_MODULE, "string_voltage": PER_MODULE * 26, "max_dc_voltage": 1500.0}}
 
 
 @pytest.mark.parametrize("length,expected", [(27.9, 27), (1.5, 1)])
@@ -160,7 +161,7 @@ def test_global_confirmation_and_reopen(graph, passing, service):
     assert result["confirmed"] is True
     assert restored["rev"] == 1 and restored["parent_rev"] == 0
     assert restored["settings"]["global_string_sizing_confirmed"] is True
-    assert restored["settings"]["panels_in_sequence"] == 27
+    assert restored["settings"]["panels_in_sequence"] == 26
     assert restored["settings"]["voc_cold"] == outcome(passing)["voc_cold"]
     evidence = cloud.require_sizing(restored)
     receipt = evidence["records"][graph["settings"]["id"]]
@@ -182,7 +183,7 @@ def test_complete_zone_confirmation(graph, passing, service):
     result = confirm(graph, sizing_params(graph, passing, "zones"))["graph"]
     assert result["settings"]["global_string_sizing_confirmed"] is False
     assert result["electrical_zones"][0]["voc_cold"] == outcome(passing)["voc_cold"]
-    assert result["electrical_zones"][0]["panels_in_sequence"] == 27
+    assert result["electrical_zones"][0]["panels_in_sequence"] == 26
     assert cloud.require_sizing(deserialize_graph(serialize_graph(result)))["mode"] == "zones"
 
 
@@ -230,7 +231,7 @@ def test_drawing_settings_invalidate_confirmation(graph, passing, service):
     changed = settings.run(current, {"expected_rev": 1, "changes": {"panels_in_sequence": 3}})
     assert changed["settings"]["panels_in_sequence"] == 3
     assert changed["settings"]["id"] == current["settings"]["id"]
-    assert current["settings"]["panels_in_sequence"] == 27
+    assert current["settings"]["panels_in_sequence"] == 26
     assert changed["rev"] == 2
     with pytest.raises(GraphValidationError, match="SIZING_CONFIRMATION_REQUIRED"):
         cloud.require_sizing(changed)
@@ -369,18 +370,34 @@ def test_direct_broker_accepted_length_requires_explicit_global(plugin, monkeypa
                     "accepted_string_length": 27}, "fixture-tenant", "fixture-job")
 
 
-@pytest.mark.parametrize("length", [1, 27, 28])
+@pytest.mark.parametrize("length", [1, 26, 27, 28])
 def test_recommend_accepted_length_guard(plugin, length):
     response = cloud.SizingResponse.model_validate(plugin["response"])
     sizing = cloud.recommend(response, length)
     assert sizing == {"panels_in_sequence": length, "voc_cold": {
-        "passes": length <= 27, "override_accepted": False,
-        "suggested_string_length": 0 if length <= 27 else 27,
+        "passes": length <= 26, "override_accepted": False,
+        "suggested_string_length": 0 if length <= 26 else 26,
         "per_module": PER_MODULE, "string_voltage": PER_MODULE * length,
         "max_dc_voltage": 1500.0}}
     assert cloud.recommend(response, None) == outcome(plugin)
     with pytest.raises(ValueError):
         cloud.recommend(response, 29)
+
+
+def test_service_bvoc_golden_vector_and_zero_voc_refusal(plugin):
+    response = copy.deepcopy(plugin["response"])
+    response.update(voc=49.0, bvoc=-0.15, min_temp=-15.0)
+    response["simulation_results"]["standard"].update(string_length=11, string_design_voltage=600)
+    coefficient = cloud.bvoc_percent_per_c(49.0, -0.15)
+    assert cloud.compute_voc_cold(49.0, coefficient, -15.0) == pytest.approx(55.0, rel=1e-12)
+    assert cloud.compute_voc_cold(49.0, -0.15, -15.0) * 11 < 600
+    result = cloud.validate_response(response)["voc_cold"]
+    assert result["per_module"] == pytest.approx(55.0, rel=1e-12)
+    assert result["passes"] is False and result["suggested_string_length"] == 10
+    assert cloud.bvoc_percent_per_c(0, -0.15) == 0.0
+    response["voc"] = 0
+    with pytest.raises(CloudError, match="^cloud_response_invalid$"):
+        cloud.validate_response(response)
 
 
 def test_partial_zone_service_failure_is_atomic(graph, passing, service, monkeypatch):
@@ -410,7 +427,7 @@ def test_stale_or_modified_sizing_evidence_blocks_progress(graph, passing, servi
     if defect == "geometry":
         result["panels"][0]["centre"][0] += 1
     elif defect == "response":
-        record["response"]["simulation_results"]["standard"]["string_length"] = 26.0
+        record["response"]["simulation_results"]["standard"]["string_length"] = 25.0
     elif defect == "sizing":
         record["sizing"]["voc_cold"]["passes"] = False
     elif defect == "length":

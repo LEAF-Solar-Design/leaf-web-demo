@@ -38,7 +38,8 @@ TOKEN = "fixture-token-must-not-persist"
 FIXTURES = SERVER / "tests" / "fixtures"
 RECORDED = json.loads((FIXTURES / "w1_string_length_recorded_response.json").read_text(encoding="utf-8"))
 PLUGIN = json.loads((FIXTURES / "w1_plugin_stringsizer_response.json").read_text(encoding="utf-8"))
-PER = 52.58 * (1 + (-0.13145 / 100) * (-2.700000047683716 - 25))
+BVOC_PCT = -0.13145 / 52.58 * 100.0
+PER = 52.58 * (1.0 + BVOC_PCT / 100.0 * (-2.700000047683716 - 25.0))
 DECLARATION = {
     "schema": "leaf.solar-tool.v1",
     "name": "solar-size-strings",
@@ -67,7 +68,10 @@ DECLARATION = {
 def service(monkeypatch):
     """The String Sizer, recorded: each call is kept and answered from reply['value']."""
     calls = []
-    reply = {"value": canonical_bytes(RECORDED["response"])}
+    response = copy.deepcopy(RECORDED["response"])
+    # SYNTHETIC: 26 modules fit under 1500 V with the corrected service Bvoc units.
+    response["simulation_results"]["standard"]["string_length"] = 26.0
+    reply = {"value": canonical_bytes(response)}
 
     def post(request, grant):
         calls.append(request.wire())
@@ -177,11 +181,11 @@ def test_dispatch_commits_the_sizing_evidence(graph, tmp_path, monkeypatch, gran
 
     stored = resolve_graph_context(backend, TENANT_ID, "solar", 2)["graph"]
     settings = stored["settings"]
-    assert settings["panels_in_sequence"] == 27
+    assert settings["panels_in_sequence"] == 26
     assert settings["voc_cold"] == {
         "passes": True, "override_accepted": False, "suggested_string_length": 0,
-        "per_module": PER, "string_voltage": PER * 27, "max_dc_voltage": 1500.0}
-    assert settings["voc_cold"]["string_voltage"] == 1471.3521631279848
+        "per_module": PER, "string_voltage": PER * 26, "max_dc_voltage": 1500.0}
+    assert settings["voc_cold"]["per_module"] == 56.22116500626802
     assert settings["global_string_sizing_confirmed"] is True
     evidence = settings["extra"]["string_sizing"]
     assert evidence["mode"] == "global"
@@ -235,7 +239,7 @@ def test_zones_commit(graph, tmp_path, monkeypatch, granted):
         result = dispatch(backend, fence, zone_params(graph), job_id="zones-job")
     assert result["after_rev"] == 1
     stored = resolve_graph_context(backend, TENANT_ID, "solar", 2)["graph"]
-    assert stored["electrical_zones"][0]["panels_in_sequence"] == 27
+    assert stored["electrical_zones"][0]["panels_in_sequence"] == 26
     assert stored["settings"]["global_string_sizing_confirmed"] is False
     assert stored["settings"]["panels_in_sequence"] == graph["settings"]["panels_in_sequence"] == 2
     assert len(calls) == 1

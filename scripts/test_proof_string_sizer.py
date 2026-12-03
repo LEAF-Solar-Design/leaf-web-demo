@@ -257,8 +257,9 @@ def test_g2a_03_real_size_through_replay(tmp_path, monkeypatch, fixture, wire):
                              "demo-tenant", "test-job")
         assert result["sizing"]["panels_in_sequence"] == 27
         cold = result["sizing"]["voc_cold"]
-        assert cold["passes"] is True
-        assert cold["string_voltage"] == pytest.approx(1471.352, abs=.001)
+        assert cold["passes"] is False
+        assert cold["string_voltage"] == pytest.approx(1517.97145517, abs=.001)
+        assert cold["suggested_string_length"] == 26
         assert cold["max_dc_voltage"] == 1500
         assert result["endpoint"] == server.url
         assert result["request_sha256"] == CANONICAL_SHA != digest(wire)
@@ -1070,7 +1071,7 @@ def test_sp21a_02_sizing_rooftop_profile_returns_14(sp_listeners, monkeypatch, t
     assert sizing["panels_in_sequence"] == 14
     assert sizing["voc_cold"] == {
         "passes": True, "override_accepted": False, "suggested_string_length": 0,
-        "per_module": 54.49452456029573, "string_voltage": 762.9233438441402,
+        "per_module": 56.22116500626802, "string_voltage": 787.0963100877523,
         "max_dc_voltage": 1500.0}
 
 

@@ -1,0 +1,31 @@
+{
+  "recording": "x11-e05-local/solar-local-graph-commit-receipt.json",
+  "recording_sha256": "eefc2575cdff5721b968c700b9434f293451989f82498e243bd443dc108516b8",
+  "receipt": {
+    "schema": "leaf.unified-surface-proof.v1",
+    "source_commit": "467074e5df6a7e41525102f39644cc122b47db51",
+    "assertions": [
+      "a real DXF upload produced one version with no embedded design graph",
+      "an ordinary solar-settings run on the graphless upload was refused graph_seed_required with no new version",
+      "the real checkout route issued a capability for the drawing",
+      "the initialize seed bound to version 1 intake sha256 answered leaf.solar-graph-seed.v1 at version 2, graph rev 1",
+      "an ordinary settings change at expected_rev 1 answered leaf.solar-graph-commit.v1 at version 3, graph rev 2",
+      "the same change at the stale expected_rev 1 failed STALE_GRAPH_REVISION and the head stayed at version 3",
+      "solar-correct-string was refused strings_required and the head stayed at version 3",
+      "the checkout was released with its capability",
+      "the rendered /try Solar surface named version 3 as the head in its header and version history"
+    ],
+    "result": {
+      "verdict": "pass",
+      "drawing_id": "dddc308c-5bb9-438b-9873-a460ce1cae20",
+      "source_sha": "467074e5df6a7e41525102f39644cc122b47db51",
+      "head": 3,
+      "graph_rev": 2
+    },
+    "limitations": [
+      "APS_LIVE=0: local graph commits never reach Autodesk APS by design.",
+      "LEAF_AUTH_LIVE=0 proves the account-scoped demo tenant, not a signed live-auth identity.",
+      "The runs are composed in the page request context because Studio ParamForm cannot build a solar-settings request."
+    ]
+  }
+}

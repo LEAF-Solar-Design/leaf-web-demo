@@ -125,8 +125,20 @@ def open_workspace(page, *, origin=STAGING_ORIGIN) -> dict:
     except Exception:
         # This readiness hint is best effort; the authenticated workspace is open.
         loading_timeout = True
-    build = re.search(r"\bBuild ([0-9a-f]{40})\b", page.locator("body").inner_text())
-    return {"web_build": build.group(1) if build else None,
+    builds = set(re.findall(r"\bBuild ([0-9a-f]{40})\b", page.locator("body").inner_text()))
+    details_prefix = "Session details · build "
+    titles = page.locator(f'button[title^="{details_prefix}"]').evaluate_all(
+        "buttons => buttons.map(button => button.title)"
+    )
+    for title in titles:
+        build = title.removeprefix(details_prefix)
+        if re.fullmatch(r"[0-9a-f]{40}", build):
+            builds.add(build)
+    if not builds:
+        raise SessionError("workspace build SHA is missing")
+    if len(builds) != 1:
+        raise SessionError("workspace build SHA sources disagree")
+    return {"web_build": builds.pop(),
             "projects_loading_timeout": loading_timeout,
             "landing_networkidle_timeout": landing_networkidle_timeout}
 
