@@ -238,6 +238,13 @@ def test_size_strings_commits_through_the_rail(api, graph, monkeypatch):
 
     recorded = json.loads((SERVER / "tests" / "fixtures" / "w1_string_length_recorded_response.json")
                           .read_text(encoding="utf-8"))
+    # This fixed synthetic response predates the Bvoco V/degC unit correction:
+    # 27 * 56.221165 V exceeds 1500 V. Keep the successful rail path at 26.
+    refused = sizing_client.validate_response(recorded["response"])
+    assert refused["panels_in_sequence"] == 27
+    assert refused["voc_cold"]["passes"] is False
+    assert refused["voc_cold"]["suggested_string_length"] == 26
+    recorded["response"]["simulation_results"]["standard"]["string_length"] = 26.0
     setup = api[0].post("/api/run?wait=1", json=body(api, "solar-settings", {
         "expected_rev": graph["rev"],
         "project_changes": {"zip_code": recorded["request"]["zip_code"]}}))
@@ -263,7 +270,10 @@ def test_size_strings_commits_through_the_rail(api, graph, monkeypatch):
     assert env["execution_provenance"]["execution_mode"] == "local_graph_commit"
     assert store.load_manifest(api[1], TENANT, "solar")["head"] == 3
     stored = resolve_graph_context(api[1], TENANT, "solar", 3)["graph"]
-    assert stored["settings"]["panels_in_sequence"] == 27
+    assert stored["settings"]["panels_in_sequence"] == 26
+    assert stored["settings"]["voc_cold"]["passes"] is True
+    assert stored["settings"]["voc_cold"]["per_module"] == pytest.approx(56.22116500626802)
+    assert stored["settings"]["voc_cold"]["string_voltage"] == pytest.approx(1461.7502901629687)
     assert len(calls) == 1
 
 
