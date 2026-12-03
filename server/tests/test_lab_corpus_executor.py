@@ -25,6 +25,26 @@ SECCOMP_REFRESH_ATTEMPTS = 3
 SECCOMP_REFRESH_BACKOFF_S = (2, 8)
 
 
+@pytest.mark.parametrize('mutation', ['bytes', 'size', 'digest'])
+def test_source_payload_identity_is_checked_in_worker(monkeypatch, mutation):
+    import project_reference_materials as originals
+    raw = b'original corpus'
+    descriptor = {'byte_size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+    context = {'org_id': 'tenant', 'project_id': 'project', 'corpus': descriptor}
+    material = dict(descriptor, name='original.gz', media_type='application/gzip')
+    if mutation == 'bytes':
+        raw = b'changed! corpus'
+    elif mutation == 'size':
+        descriptor['byte_size'] += 1
+    else:
+        descriptor['sha256'] = '0' * 64
+    monkeypatch.setattr(corpus, 'admit_sources', lambda scope: {'corpus': material})
+    monkeypatch.setattr(originals, 'read_content', lambda *args: raw)
+    monkeypatch.setattr(originals, 'validate', lambda *args, **kwargs: None)
+    with pytest.raises(ValueError, match='payload mismatch'):
+        corpus.read_sources(context)
+
+
 def job_private_pg16(directory, environment):
     """Pinned PGDG signature, private supply, <=3 packages/128MiB/120 seconds."""
     import re

@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from 'react'
 import { useSubmission, Feedback } from './ProjectSolveReview.jsx'
 import { deriveProjectSolarGraphFormState } from './solarProjectGraphFormModel.js'
+import { PROJECT_SOLAR_WORKSPACE_LABELS } from './ProjectSolarReadPanel.jsx'
 
 const current = (guard) => { try { return guard?.() === true } catch { return false } }
 const code = (value) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,127}$/.test(value) ? value : null
@@ -24,8 +25,7 @@ function latestSolveLabel(history, available) {
   if (!available) return 'Unavailable'
   const label = solveHistoryLabels.get(history?.status)
   if (!label) return 'No matching solve'
-  const reason = history.status === 'failed' && code(history.reason_code)
-  return reason ? `${label} (${reason})` : label
+  return label
 }
 
 const recommendationReasons = [
@@ -106,7 +106,10 @@ export function ProjectSolarPreparedSolveForm(props) {
     <h3>Solve</h3>
     <p>Use the saved panel groups and confirmed string length. Review the proposal before saving strings.</p>
     {!preparation && <p role="status" id={readinessId}>Reading saved panel groups and solver connections.</p>}
-    {preparation?.available === false && <p role="status" id={readinessId}>This saved drawing cannot be prepared for Solve.{code(preparation.reason) && <> ({code(preparation.reason)})</>}</p>}
+    {preparation?.available === false && <>
+      <p role="status" id={readinessId}>This saved drawing cannot be prepared for Solve.</p>
+      {code(preparation.reason) && <details><summary>{PROJECT_SOLAR_WORKSPACE_LABELS.technical_details}</summary><code>{code(preparation.reason)}</code></details>}
+    </>}
     {frames.some(hasSavedCoverage) && <div className="table-scroll"><table>
       <caption>Saved panel group progress</caption>
       <thead><tr><th scope="col">Panel group</th><th scope="col">In saved strings</th><th scope="col">Remaining</th>
@@ -116,7 +119,10 @@ export function ProjectSolarPreparedSolveForm(props) {
         return <tr key={item.id}><th scope="row">{item.name}</th>
           <td>{known ? item.committed_panel_count : 'Unavailable'}</td>
           <td>{known ? item.remaining_panel_count : 'Unavailable'}</td>
-          {showHistory && <td>{latestSolveLabel(item.latest_solve, preparation.solve_history_available)}</td>}</tr>
+          {showHistory && <td>{latestSolveLabel(item.latest_solve, preparation.solve_history_available)}
+            {historyAvailable && item.latest_solve?.status === 'failed' && code(item.latest_solve.reason_code) &&
+              <details><summary>{PROJECT_SOLAR_WORKSPACE_LABELS.technical_details}</summary><code>{code(item.latest_solve.reason_code)}</code></details>}
+          </td>}</tr>
       })}</tbody>
     </table></div>}
     {recommendations.length > 0 && <>
@@ -133,7 +139,9 @@ export function ProjectSolarPreparedSolveForm(props) {
       frames.some((item) => !hasSavedCoverage(item) || item.remaining_panel_count > 0) &&
       <p>Recommendations are unavailable because solve history is unavailable.</p>}
     <fieldset disabled={run.locked}>
-      <label>Solver connection{listed ? <select value={selectedConnection} disabled={references.length === 0}
+      <label>Solver connection{!preparation ? <select value="" disabled>
+        <option value="">Loading connections…</option>
+      </select> : listed ? <select value={selectedConnection} disabled={references.length === 0}
         onChange={(event) => {
           setConnection(event.target.value); save(event.target.value, frame, phase)
         }}>
@@ -142,7 +150,7 @@ export function ProjectSolarPreparedSolveForm(props) {
       </select> : <input value={connection} autoComplete="off" onChange={(event) => {
         setConnection(event.target.value); save(event.target.value, frame, phase)
       }} />}</label>
-      {!listed && <p>Use an existing connection verified for this project.</p>}
+      {preparation && !listed && <p>Use an existing connection verified for this project.</p>}
       <label>Panel group<select aria-label="Panel group" value={frame} onChange={(event) => {
         setFrame(event.target.value); save(selectedConnection, event.target.value, phase)
       }}><option value="">Choose a panel group</option>{frames.map((item) => <option key={item.id} value={item.id}>

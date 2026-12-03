@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { getCapabilities } from './api.js'
 import { useCatalogController } from './controllers/catalog/useCatalogController.js'
 import { createSolarProjectClient } from './solar/solarProjectClient.js'
+import { solarToolLabel } from './solar/solarFlowModel.js'
 import { useProjectSolarScope } from './solar/useProjectSolarScope.js'
 import SolarFlowRail from './solar/SolarFlowRail.jsx'
 
@@ -88,7 +89,7 @@ it.each(['take', 'read', 'release'])('W1C10 reopens Solve after a %s checkout ro
     expect(client.getSnapshot().leaseRevision).toBe(revision + 1)
     expect(receipt.isCurrent()).toBe(false)
     expect(screen.getByTestId('project-solar-flow-reason')).toHaveTextContent(pendingCopy)
-    expect(screen.getByRole('button', { name: /solar-solve-proposal Blocked/ })).toBeDisabled()
+    expect(screen.getByRole('button', { name: `${solarToolLabel({ name: 'solar-solve-proposal' })} Blocked` })).toBeDisabled()
     await waitFor(() => expect(catalogRequests).toHaveLength(before + 1))
     await act(async () => { catalogRequests[before].resolve(json(catalog)) })
     await waitFor(() => expect(screen.queryByText(pendingCopy)).not.toBeInTheDocument())

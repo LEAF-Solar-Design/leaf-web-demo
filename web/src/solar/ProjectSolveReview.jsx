@@ -135,7 +135,9 @@ export function Feedback({ value }) {
       : value.state === 'proposal' ? PROJECT_SOLAR_WORKSPACE_REASONS.proposal_ready
         : value.state === 'outcome_unknown' ? PROJECT_SOLAR_WORKSPACE_REASONS.run_outcome_unknown
           : PROJECT_SOLAR_WORKSPACE_REASONS.run_refused)
-  return <p role="status">{text}{value.reason && <> ({value.reason})</>}</p>
+  return <div role="status"><p>{text}</p>{value.reason && <details>
+    <summary>{PROJECT_SOLAR_WORKSPACE_LABELS.technical_details}</summary><code>{value.reason}</code>
+  </details>}</div>
 }
 
 export function ProjectSolarSchemaForm(props) {

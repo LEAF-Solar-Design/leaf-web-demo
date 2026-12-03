@@ -15,10 +15,115 @@ Three layers, all hermetic and none of them skipping:
      transcribed so this suite is hermetic on a runner that does not carry the
      capture; when the capture IS present, test_licensed_capture_reproduced
      re-reads all six files and requires the generated documents to equal them
-     exactly, so the transcription cannot drift away from the artifact.
+     after the three explicitly audited table corrections listed below.
 
 Nothing here feeds a lookup table back into the port: solar_nec.py computes
 every number and renders every string, and these are the assertions it must meet.
+
+2026-12-02 C# table comparison audit (all values, including unchanged cells).
+Each vector is ordered by the keys/columns stated below; "same" in the C#
+column means exactly the old Python vector. "none" means no cells changed;
+otherwise only the named columns changed. Sources are .pair-ref/ copies.
+
+CONDUIT_AREA columns: EMT, PvcSch40, PvcSch80, RMC, LFNC_B.
+Source: NecConduitFillEngine.cs:146-156.
+
+Table | Key | Old Python value | C# value | Changed columns
+--- | --- | --- | --- | ---
+CONDUIT_AREA | 1/2 | (.304,.285,.217,.314,.275) | same | none
+CONDUIT_AREA | 3/4 | (.533,.508,.409,.549,.494) | same | none
+CONDUIT_AREA | 1 | (.864,.832,.688,.887,.817) | same | none
+CONDUIT_AREA | 1-1/4 | (1.496,1.453,1.237,1.526,1.410) | same | none
+CONDUIT_AREA | 1-1/2 | (2.036,1.986,1.711,2.071,1.927) | same | none
+CONDUIT_AREA | 2 | (3.356,3.291,2.874,3.408,3.195) | same | none
+CONDUIT_AREA | 2-1/2 | (5.858,4.695,3.647,4.866,0) | same | none
+CONDUIT_AREA | 3 | (8.846,7.268,5.541,7.499,0) | same | none
+CONDUIT_AREA | 3-1/2 | (11.545,9.737,7.845,10.010,0) | same | none
+CONDUIT_AREA | 4 | (15.901,12.554,10.255,12.882,0) | (14.753,12.554,10.255,12.882,0) | EMT
+
+CONDUCTOR_AREA columns: THWN2, XHHW2, USE2, Bare.
+Source: NecConduitFillEngine.cs:169-189.
+
+Table | Key | Old Python value | C# value | Changed columns
+--- | --- | --- | --- | ---
+CONDUCTOR_AREA | 14 AWG | (.0097,.0085,.0097,.0042) | (.0097,.0139,.0097,.0042) | XHHW2
+CONDUCTOR_AREA | 12 AWG | (.0133,.0117,.0133,.0066) | (.0133,.0181,.0133,.0066) | XHHW2
+CONDUCTOR_AREA | 10 AWG | (.0211,.0176,.0211,.0106) | (.0211,.0243,.0211,.0106) | XHHW2
+CONDUCTOR_AREA | 8 AWG | (.0366,.0322,.0366,.0167) | (.0366,.0437,.0366,.0167) | XHHW2
+CONDUCTOR_AREA | 6 AWG | (.0507,.0459,.0507,.0266) | (.0507,.0590,.0507,.0266) | XHHW2
+CONDUCTOR_AREA | 4 AWG | (.0824,.0726,.0824,.0423) | (.0824,.0814,.0824,.0423) | XHHW2
+CONDUCTOR_AREA | 3 AWG | (.0973,.0869,.0973,.0530) | same | none
+CONDUCTOR_AREA | 2 AWG | (.1158,.1035,.1158,.0670) | (.1158,.1146,.1158,.0670) | XHHW2
+CONDUCTOR_AREA | 1 AWG | (.1562,.1399,.1562,.0845) | same | none
+CONDUCTOR_AREA | 1/0 AWG | (.1855,.1676,.1855,.1066) | (.1855,.1825,.1855,.1066) | XHHW2
+CONDUCTOR_AREA | 2/0 AWG | (.2223,.2027,.2223,.1344) | same | none
+CONDUCTOR_AREA | 3/0 AWG | (.2679,.2463,.2679,.1694) | same | none
+CONDUCTOR_AREA | 4/0 AWG | (.3237,.2996,.3237,.2136) | same | none
+CONDUCTOR_AREA | 250 kcmil | (.3970,.3700,.3970,0) | same | none
+CONDUCTOR_AREA | 300 kcmil | (.4608,.4290,.4608,0) | same | none
+CONDUCTOR_AREA | 350 kcmil | (.5242,.4880,.5242,0) | same | none
+CONDUCTOR_AREA | 400 kcmil | (.5863,.5460,.5863,0) | same | none
+CONDUCTOR_AREA | 500 kcmil | (.7073,.6619,.7073,0) | same | none
+CONDUCTOR_AREA | 600 kcmil | (.8676,.8163,.8676,0) | same | none
+CONDUCTOR_AREA | 750 kcmil | (1.0496,.9887,1.0496,0) | same | none
+CONDUCTOR_AREA | 1000 kcmil | (1.3478,1.2748,1.3478,0) | same | none
+
+EGC_TABLE columns: max OCPD amps, copper index, aluminum index.
+Source: NecOcpdSizing.cs:54-75.
+
+Table | Key | Old Python value | C# value | Changed columns
+--- | --- | --- | --- | ---
+EGC_TABLE | 15 | (15,0,1) | same | none
+EGC_TABLE | 20 | (20,1,2) | same | none
+EGC_TABLE | 30 | (30,2,3) | same | none
+EGC_TABLE | 40 | (40,2,3) | same | none
+EGC_TABLE | 60 | (60,2,3) | same | none
+EGC_TABLE | 100 | (100,3,4) | same | none
+EGC_TABLE | 200 | (200,4,5) | same | none
+EGC_TABLE | 300 | (300,5,6) | (300,5,7) | aluminum index
+EGC_TABLE | 400 | (400,6,8) | same | none
+EGC_TABLE | 500 | (500,7,9) | same | none
+EGC_TABLE | 600 | (600,8,10) | same | none
+EGC_TABLE | 800 | (800,9,11) | same | none
+EGC_TABLE | 1000 | (1000,10,12) | same | none
+EGC_TABLE | 1200 | (1200,11,13) | same | none
+EGC_TABLE | 1600 | (1600,12,15) | same | none
+EGC_TABLE | 2000 | (2000,13,16) | same | none
+EGC_TABLE | 2500 | (2500,15,17) | (2500,15,18) | aluminum index
+EGC_TABLE | 3000 | (3000,16,17) | (3000,16,18) | aluminum index
+EGC_TABLE | 4000 | (4000,17,19) | same | none
+EGC_TABLE | 5000 | (5000,19,20) | same | none
+EGC_TABLE | 6000 | (6000,19,20) | same | none
+
+Remaining vectors use zero-based index keys; all values are unchanged.
+Sources: NecCableSizingEngine.cs:110-122, NecOcpdSizing.cs:42-45,
+NecConduitFillEngine.cs:33-58,120-140,163,353-357;
+NecCableSizingEngine.cs:30 for material names.
+
+Table | Key | Old Python value | C# value | Changed columns
+--- | --- | --- | --- | ---
+WIRE_LABELS | 0..20 | (14,12,10,8,6,4,3,2,1,1/0,2/0,3/0,4/0,250,300,350,400,500,600,750,1000) strings | same | none
+WIRE_UNITS | 0..20 | (AWG,AWG,AWG,AWG,AWG,AWG,AWG,AWG,AWG,AWG,AWG,AWG,AWG,kcmil,kcmil,kcmil,kcmil,kcmil,kcmil,kcmil,kcmil) | same | none
+STANDARD_OCPD_SIZES | 0..36 | (15,20,25,30,35,40,45,50,60,70,80,90,100,110,125,150,175,200,225,250,300,350,400,450,500,600,700,800,1000,1200,1600,2000,2500,3000,4000,5000,6000) | same | none
+TRADE_SIZES | 0..9 | (1/2,3/4,1,1-1/4,1-1/2,2,2-1/2,3,3-1/2,4) strings | same | none
+CONDUIT_TYPES | 0..4 | (EMT,PvcSch40,PvcSch80,RMC,LFNC_B) | same | none
+INSULATION_TYPES | 0..3 | (THWN2,XHHW2,USE2,Bare) | same | none
+CONDUCTOR_MATERIALS | 0..1 | (Copper,Aluminum) | same | none
+conduit_type_label | EMT,PvcSch40,PvcSch80,RMC,LFNC_B | (EMT,PVC Sch 40,PVC Sch 80,RMC,LFNC-B) | same | none
+max_fill_fraction | <=0,1,2,>=3 | (0,.53,.31,.40) | same | none
+NIPPLE_FILL_FRACTION | constant | .60 | same | none
+TRADE_COUNT | constant | 10 | same | none
+CONDUCTOR_SIZE_COUNT | constant | 21 | same | none
+
+NecCitation.cs contains citation input dictionaries, not a numeric lookup table.
+No Python table without a C# twin was changed.
+
+Existing expectations changed (all others retained):
+  CONDUCTOR_AREA_EXPECTED[I5_10_XHHW2]: .0176 -> .0243
+  CONDUCTOR_AREA_EXPECTED[I5_1_0_XHHW2]: .1676 -> .1825
+  CONDUIT_AREA_EXPECTED[I7_4_EMT]: 15.901 -> 14.753
+The historical capture comparison applies exactly these three substitutions
+after asserting each old captured value; it retains every other captured field.
 """
 
 from __future__ import annotations
@@ -138,9 +243,9 @@ CONDUITFILL_MAXFILL_EXPECTED = {
 
 CONDUCTOR_AREA_EXPECTED = {
     "I5_14_THWN2": 0.0097, "I5_12_THWN2": 0.0133, "I5_10_THWN2": 0.0211,
-    "I5_10_XHHW2": 0.0176, "I5_10_USE2": 0.0211, "I5_10_Bare": 0.0106,
+    "I5_10_XHHW2": 0.0243, "I5_10_USE2": 0.0211, "I5_10_Bare": 0.0106,
     "I5_8_THWN2": 0.0366, "I5_6_THWN2": 0.0507, "I5_4_THWN2": 0.0824,
-    "I5_2_THWN2": 0.1158, "I5_1_0_XHHW2": 0.1676, "I5_4_0_THWN2": 0.3237,
+    "I5_2_THWN2": 0.1158, "I5_1_0_XHHW2": 0.1825, "I5_4_0_THWN2": 0.3237,
     "I5_250_THWN2": 0.397, "I5_500_XHHW2": 0.6619, "I5_1000_THWN2": 1.3478,
     "I5_unknown_gauge": 0.0, "I6_bare_250": 0.0, "I6_bare_500": 0.0,
     "I6_bare_1000": 0.0,
@@ -150,7 +255,7 @@ CONDUIT_AREA_EXPECTED = {
     "I7_half_EMT": 0.304, "I7_half_PVC40": 0.285, "I7_half_PVC80": 0.217,
     "I7_half_RMC": 0.314, "I7_half_LFNC": 0.275, "I7_1_EMT": 0.864,
     "I7_1q_EMT": 1.496, "I7_1h_EMT": 2.036, "I7_2_EMT": 3.356,
-    "I7_2_LFNC": 3.195, "I7_4_EMT": 15.901, "I7_unknown_trade": 0.0,
+    "I7_2_LFNC": 3.195, "I7_4_EMT": 14.753, "I7_unknown_trade": 0.0,
     "I8_LFNC_2h": 0.0, "I8_LFNC_3": 0.0, "I8_LFNC_3h": 0.0, "I8_LFNC_4": 0.0,
 }
 
@@ -215,6 +320,99 @@ def test_format_double_matches_csharp(value, expected):
 # --------------------------------------------------------------------------- #
 # 2. The plugin's own unit tests, ported
 # --------------------------------------------------------------------------- #
+def test_conduit_area_table_matches_csharp():
+    """NecConduitFillEngine.cs:146-156; 4-inch EMT corrected at line 156."""
+    assert nec.CONDUIT_AREA == (
+        (0.304, 0.285, 0.217, 0.314, 0.275),
+        (0.533, 0.508, 0.409, 0.549, 0.494),
+        (0.864, 0.832, 0.688, 0.887, 0.817),
+        (1.496, 1.453, 1.237, 1.526, 1.410),
+        (2.036, 1.986, 1.711, 2.071, 1.927),
+        (3.356, 3.291, 2.874, 3.408, 3.195),
+        (5.858, 4.695, 3.647, 4.866, 0),
+        (8.846, 7.268, 5.541, 7.499, 0),
+        (11.545, 9.737, 7.845, 10.010, 0),
+        (14.753, 12.554, 10.255, 12.882, 0),
+    )
+
+
+def test_conductor_area_table_matches_csharp():
+    """NecConduitFillEngine.cs:169-189; XHHW-2 corrections at 169-174,176,178."""
+    assert nec.CONDUCTOR_AREA == (
+        (0.0097, 0.0139, 0.0097, 0.0042),
+        (0.0133, 0.0181, 0.0133, 0.0066),
+        (0.0211, 0.0243, 0.0211, 0.0106),
+        (0.0366, 0.0437, 0.0366, 0.0167),
+        (0.0507, 0.0590, 0.0507, 0.0266),
+        (0.0824, 0.0814, 0.0824, 0.0423),
+        (0.0973, 0.0869, 0.0973, 0.0530),
+        (0.1158, 0.1146, 0.1158, 0.0670),
+        (0.1562, 0.1399, 0.1562, 0.0845),
+        (0.1855, 0.1825, 0.1855, 0.1066),
+        (0.2223, 0.2027, 0.2223, 0.1344),
+        (0.2679, 0.2463, 0.2679, 0.1694),
+        (0.3237, 0.2996, 0.3237, 0.2136),
+        (0.3970, 0.3700, 0.3970, 0),
+        (0.4608, 0.4290, 0.4608, 0),
+        (0.5242, 0.4880, 0.5242, 0),
+        (0.5863, 0.5460, 0.5863, 0),
+        (0.7073, 0.6619, 0.7073, 0),
+        (0.8676, 0.8163, 0.8676, 0),
+        (1.0496, 0.9887, 1.0496, 0),
+        (1.3478, 1.2748, 1.3478, 0),
+    )
+
+
+def test_egc_table_matches_csharp():
+    """NecOcpdSizing.cs:54-75; aluminum corrections at lines 61,71-72."""
+    assert nec.EGC_TABLE == (
+        (15, 0, 1), (20, 1, 2), (30, 2, 3), (40, 2, 3), (60, 2, 3),
+        (100, 3, 4), (200, 4, 5), (300, 5, 7), (400, 6, 8), (500, 7, 9),
+        (600, 8, 10), (800, 9, 11), (1000, 10, 12), (1200, 11, 13),
+        (1600, 12, 15), (2000, 13, 16), (2500, 15, 18), (3000, 16, 18),
+        (4000, 17, 19), (5000, 19, 20), (6000, 19, 20),
+    )
+
+
+def test_xhhw2_fill_requires_larger_conduit():
+    """NecConduitFillEngine.cs:171: .0243 replaces .0176 sq in per wire."""
+    # Six 10 AWG XHHW-2 wires formerly fit 1/2-inch EMT at 34.74%.
+    result = nec.size_for_circuit("10 AWG", 6, None, nec.EMT, nec.XHHW2)
+    assert result.success is True
+    assert result.trade_size == "3/4"
+    assert result.conductor_area_sq_in == pytest.approx(0.1458)
+    assert result.fill_pct == pytest.approx(0.1458 / 0.533 * 100.0)
+
+
+def test_four_inch_emt_rejects_previously_accepted_fill():
+    """NecConduitFillEngine.cs:156,181: EMT 14.753; 4/0 THWN-2 .3237."""
+    # 19 wires total 6.1503 sq in: >40% of 14.753, but <40% of 15.901.
+    result = nec.size_for_circuit("4/0 AWG", 19, None, nec.EMT)
+    assert result.success is False
+    assert result.conductor_area_sq_in == pytest.approx(6.1503)
+    assert result.max_fill_pct == 40.0
+    assert result.failure_reason == (
+        'No EMT trade size (up to 4") fits 19 conductors (6.1503 sq in total, 40% max fill).')
+    smaller = nec.size_for_circuit("4/0 AWG", 18, None, nec.EMT)
+    assert smaller.success is True
+    assert smaller.trade_size == "4"
+    assert smaller.conduit_area_sq_in == 14.753
+
+
+@pytest.mark.parametrize("current,ocpd,aluminum,copper", [
+    (240.0, 300.0, "2 AWG", "4 AWG"),
+    (2000.0, 2500.0, "600 kcmil", "350 kcmil"),
+    (2400.0, 3000.0, "600 kcmil", "400 kcmil"),
+])
+def test_feeder_egc_uses_corrected_aluminum_sizes(current, ocpd, aluminum, copper):
+    """NecOcpdSizing.cs:61,71-72: Al 3 AWG -> 2 AWG, 500 -> 600 kcmil."""
+    result = nec.size_feeder_ocpd(current, egc_material=nec.ALUMINUM)
+    assert result.ocpd_rating_a == ocpd
+    assert result.egc_gauge == aluminum
+    assert "EGC: " + aluminum + " per NEC 250.122" in result.note
+    assert nec.size_feeder_ocpd(current, egc_material=nec.COPPER).egc_gauge == copper
+
+
 @pytest.mark.parametrize("count,expected", [
     (1, 0.53), (2, 0.31), (3, 0.40), (4, 0.40), (10, 0.40), (0, 0.0),
 ])
@@ -552,10 +750,10 @@ def test_probe_files_are_written_and_round_trip(tmp_path):
 
 
 def test_licensed_capture_reproduced():
-    """Every probe in the six licensed files, when the capture is on this host.
+    """Compare all captured fields with the three audited table corrections.
 
-    The capture is not committed to this repo, so a hermetic runner does not
-    carry it. This test never skips: without the capture it asserts the capture
+    The default capture is committed; an override may be absent on this host.
+    This test never skips: without the capture it asserts the capture
     is absent as a WHOLE (a half-present directory is a broken reference, not a
     hermetic runner) and the transcribed expectations above carry the parity.
     """
@@ -569,6 +767,19 @@ def test_licensed_capture_reproduced():
         return
     for demo, path in sorted(names.items()):
         licensed = json.loads(path.read_text(encoding="utf-8"))
+        if demo == "leafconduitfill":
+            # Retain the 2026-09-23 artifact; reconcile only the three drifted
+            # fields against the newer C# tables, asserting the old values too.
+            # NecConduitFillEngine.cs:171,178,156 respectively.
+            corrections = (
+                ("conductorArea", "I5_10_XHHW2", 0.0176, 0.0243),
+                ("conductorArea", "I5_1_0_XHHW2", 0.1676, 0.1825),
+                ("conduitArea", "I7_4_EMT", 15.901, 14.753),
+            )
+            for section, label, old, corrected in corrections:
+                record = by_name(licensed[section], "label")[label]
+                assert record["csharpArea"] == old
+                record["csharpArea"] = corrected
         assert probes.build(demo) == licensed, demo
 
 
