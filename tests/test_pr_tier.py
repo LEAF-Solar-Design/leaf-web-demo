@@ -680,7 +680,8 @@ def test_full_mode_keeps_async_proof(runner, monkeypatch, tmp_path, async_author
 
 DEFERRED_SUITES = {
     "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
-    "web-author-quota-gate", "studio-walk-regressions", "harness-vitest", "server-lab-runs",
+    "web-version-restore-proof-2", "web-author-quota-gate", "studio-walk-regressions",
+    "harness-vitest", "server-lab-runs",
 }
 
 
@@ -719,6 +720,9 @@ def test_unrelated_pr_defers_only_five_suites(runner, monkeypatch, deferred_case
     ("web-version-restore-proof", "web/e2e/local/version-restore.spec.mjs"),
     ("web-version-restore-proof", "web/fixtures/version.json"),
     ("web-version-restore-proof", "contract/version_restore.json"),
+    ("web-version-restore-proof-2", "web/e2e/local/version-restore-2.spec.mjs"),
+    ("web-version-restore-proof-2", "web/fixtures/version.json"),
+    ("web-version-restore-proof-2", "contract/version_restore.json"),
     ("web-author-quota-gate", "web/e2e/author-quota-gate.spec.mjs"),
     ("web-author-quota-gate", "contract/author_quota.json"),
     ("studio-walk-regressions", "web/e2e/regressions/runGate.mjs"),
@@ -743,7 +747,7 @@ def test_mixed_pr_paths_retain_only_affected_deferred_suites(runner, monkeypatch
     selected = {s.id for s in runner.select_pr_tier(suites, document)}
     assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {
         "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
-        "web-author-quota-gate",
+        "web-version-restore-proof-2", "web-author-quota-gate",
     }
 
 
@@ -776,7 +780,7 @@ def test_mixed_pr_paths_keep_only_related_deferred_suites(runner, monkeypatch, d
     selected = {s.id for s in runner.select_pr_tier(suites, document)}
     assert selected & DEFERRED_SUITES == DEFERRED_SUITES - {
         "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
-        "web-author-quota-gate",
+        "web-version-restore-proof-2", "web-author-quota-gate",
     }
 
 
