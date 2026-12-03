@@ -862,6 +862,12 @@
     "scripts-native-session-contract": [
       "scripts/native_preview_session_contract.py"
     ],
+    "scripts-solar-w1-studio-solve": [
+      "server/solar_sizing_client.py"
+    ],
+    "server-agent-e2e": [
+      "server/routers/sessions.py"
+    ],
     "server-agent-gate-build-plan": [
       "server/agent_gate.py",
       "server/agent_policy.py",
@@ -1062,6 +1068,9 @@
       "server/solar_sizing_client.py",
       "server/solar_solve_results.py"
     ],
+    "server-solar-tool-nec-conduit-fill": [
+      "server/solar_nec.py"
+    ],
     "server-tenant-catalog": [
       "server/branch_tools/tenant_catalog.py",
       "server/routers/tools.py"
@@ -1085,6 +1094,9 @@
     "server-upload-extraction-concurrency": [
       "server/dxf_extract_child.py",
       "server/guest_uploads.py"
+    ],
+    "server-w1-solve-split": [
+      "server/solar_sizing_client.py"
     ],
     "server-workspace-identity-echo": [
       "server/investor_demo.py",
