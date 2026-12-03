@@ -54,9 +54,11 @@ describe('SiteRoot one-shell branch', () => {
     expect(src).toMatch(directStudioArm)
   })
 
-  it('mounts ONE console workspace provider — the factory literal, once', () => {
-    const mounts = src.match(/<WorkspaceControllerProvider \{\.\.\.consoleWorkspaceMount\(\)\}>/g) || []
+  it('mounts ONE console workspace provider through the identity wrapper', () => {
+    const mounts = src.match(/<WorkspaceControllerProvider \{\.\.\.consoleWorkspaceMount\(drawingId\)\}>/g) || []
     expect(mounts).toHaveLength(1)
+    expect(src.match(/<ConsoleWorkspaceMount>/g) || []).toHaveLength(1)
+    expect(studioArm(src)).toMatch(/<ConsoleWorkspaceMount>/)
   })
 
   it('the studio shell declares scene and mode for the route-matrix receipts', () => {

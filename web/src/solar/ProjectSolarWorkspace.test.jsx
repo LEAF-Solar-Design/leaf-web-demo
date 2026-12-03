@@ -235,7 +235,7 @@ function fixture(name = STEP[0], { code = null, realGraph = false, rows = null }
   h.mount = (changes = {}) => { h.props = { ...h.props, ...changes }; h.view = render(<ProjectSolarWorkspace {...h.props} />); return h.view }
   h.update = (changes = {}) => { h.props = { ...h.props, ...changes }; h.view.rerender(<ProjectSolarWorkspace {...h.props} />) }
   h.open = (row = h.row) => fireEvent.click(screen.getByRole('button', { name: 'Rail ' + row.name }))
-  h.inspect = (row = h.row) => fireEvent.click(screen.getByRole('button', { name: row.label || row.name }))
+  h.inspect = (row = h.row) => fireEvent.click(screen.getByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS[row.name] || row.label || row.name }))
   h.emit = () => { for (const listener of [...h.listeners]) listener() }
   return h
 }
@@ -1377,7 +1377,7 @@ describe('Project Solar workspace composition', () => {
     const code = 'EQUIPMENT_ASSIGNMENT_REQUIRED'
     const h = fixture('solar-homeruns', { code, realGraph: true })
     h.mount()
-    expect(screen.getByRole('button', { name: h.row.name }).disabled).toBe(false)
+    expect(screen.getByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS[h.row.name] }).disabled).toBe(false)
     h.inspect()
     expect(h.props.onOpenTool).toHaveBeenCalledWith(h.row)
     await expectGraphRefusal(h, code,
@@ -1524,7 +1524,7 @@ describe('Project Solar workspace composition', () => {
       noHost()
       expect(h.view.container.textContent).toContain(projectSolarWorkspaceReason(reason))
       if (last(h.rails)?.onOpenStep) act(() => last(h.rails).onOpenStep(h.props.openTool))
-      const inspection = screen.queryByRole('button', { name: h.row.name })
+      const inspection = screen.queryByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS[h.row.name] })
       if (inspection && h.props.openTool === h.row) fireEvent.click(inspection)
       noHost()
       expect(h.submit).not.toHaveBeenCalled()
@@ -1626,8 +1626,8 @@ describe('Project Solar workspace composition', () => {
     const noOpening = fixture('solar-homeruns')
     noOpening.mount({ onOpenTool: undefined })
     expect(last(noOpening.rails).onOpenStep).toBeUndefined()
-    expect(screen.getByRole('button', { name: noOpening.row.name }).disabled).toBe(true)
-    fireEvent.click(screen.getByRole('button', { name: noOpening.row.name }))
+    expect(screen.getByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS[noOpening.row.name] }).disabled).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS[noOpening.row.name] }))
     noHost()
     noOpening.view.unmount()
     for (const name of READ) {
@@ -2015,7 +2015,7 @@ describe('Project Solar workspace composition', () => {
       noHost()
       h.view.unmount()
     }
-    expect(Object.keys(PROJECT_SOLAR_WORKSPACE_REASONS)).toHaveLength(25)
+    expect(Object.keys(PROJECT_SOLAR_WORKSPACE_REASONS)).toHaveLength(26)
     expect(projectSolarWorkspaceReason('not_a_reason')).toBeNull()
   })
 
@@ -2024,7 +2024,7 @@ describe('Project Solar workspace composition', () => {
     const maps = { PROJECT_SOLAR_WORKSPACE_REASONS, PROJECT_SOLAR_WORKSPACE_LABELS }
     const references = [...source.matchAll(new RegExp('PROJECT_SOLAR_WORKSPACE_(REASONS|LABELS)\\.(\\w+)', 'g'))]
     for (const map of Object.values(maps)) expect(Object.isFrozen(map)).toBe(true)
-    expect(new Set(references.map((match) => match[0])).size).toBe(26)
+    expect(new Set(references.map((match) => match[0])).size).toBe(27)
     for (const [, kind, key] of references) {
       const map = maps[`PROJECT_SOLAR_WORKSPACE_${kind}`]
       expect(Object.hasOwn(map, key)).toBe(true)

@@ -15,8 +15,7 @@ Semantics, all three load-bearing:
 * **Source-only rows are the backfill's job.** They are what ``--mode backfill``
   inserts.
 * **A row present in both but disagreeing is reported, never clobbered.**
-  PostgreSQL may hold the newer value, so there is no update or delete path
-  anywhere in this file.
+  PostgreSQL may hold the newer value, so backfill never updates or deletes.
 
 Exit codes:
 
@@ -29,19 +28,52 @@ Exit codes:
 The command prints counts, reason tallies, hashed primary keys, and aggregate
 digests only. It never prints tenant identifiers, event payloads, approval
 params, approval payloads, or the database URL.
+
+``--mode backfill --scope annex`` uses a separate bounded, read-only-source
+path. It defaults to dry run; ``--apply`` inserts only after complete source
+validation and conflict comparison. Its receipt defaults to
+``annex-backfill-receipt.json`` (override with ``--receipt``). Production is
+refused until a later step supplies signed-card and maintained-fence checks.
+
+``--mode parity --scope all --require-exact`` is a separate, read-only gate
+over all five table pairs. Unlike the historical coverage check, it rejects
+target-only rows. JSON is read as text on both sides, decoded once with exact
+Decimal numbers, then encoded with recursively tagged types and sorted object
+keys (last duplicate key wins, as in JSONB). Text is unchanged UTF-8; SQL NULL
+is distinct from JSON null. Receipts contain hashed keys and column names only.
+
+``--mode reverse --scope all --plan PATH`` writes a private, deterministic
+plan containing row data. Add ``--apply --baseline RECEIPT --fence-file PATH``
+to execute that exact plan in one SQLite transaction. The operator must stop
+ALL session and annex writers, then close the shared drawing-style fence with
+``0`` (``1`` means open). Its matching ``.lock`` is held exclusively through
+commit. This operational assertion does not stop session writers by itself.
+Production additionally checks a JSON card with nonempty ``card_id`` and
+``signature`` strings; cryptographic verification belongs to the release step.
+Plans are written as ASCII bytes with LF records; CRLF records are also accepted
+with the same canonical hash on every platform.
 """
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import importlib.util
 import json
+import math
+import os
+import queue
+import re
 import sqlite3
+import struct
 import sys
+import tempfile
+import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterator, Mapping, Sequence
 
 
@@ -1206,9 +1238,1644 @@ def default_sqlite_path() -> Path:
     return Path(_session_store().DB_PATH)
 
 
+BASELINE_SELECTORS = ("LEAF_SESSIONS_STORE", "LEAF_SESSION_ANNEX_STORE")
+BASELINE_TABLES = tuple(TABLE_COLUMNS) + (
+    "app_session_checkpoints", "app_session_policies",
+)
+
+
+class BaselineError(RuntimeError):
+    """Safe to report: messages contain field names, never provider values."""
+
+
+def _baseline_call(field: str, operation: Any, deadline: float) -> Any:
+    """Bound even injected providers without waiting for a stuck worker on exit.
+
+    Providers must be read-only: a timed-out daemon may finish its read later.
+    Real network requests also have transport-level timeouts and no retries.
+    """
+    remaining = min(10.0, deadline - time.monotonic())
+    if remaining <= 0:
+        raise BaselineError(f"{field}: total timeout")
+    result: queue.Queue = queue.Queue(maxsize=1)
+
+    def run() -> None:
+        try:
+            result.put((True, operation()))
+        except Exception:  # Never propagate SDK/driver messages containing secrets.
+            result.put((False, None))
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        ok, value = result.get(timeout=remaining)
+    except queue.Empty:
+        raise BaselineError(f"{field}: timeout") from None
+    if not ok:
+        raise BaselineError(f"{field}: unreadable observation")
+    if time.monotonic() > deadline:
+        raise BaselineError(f"{field}: total timeout")
+    return value
+
+
+class LiveBaselineProvider:
+    """Read ECS/ECR/EFS/AWS Backup and the locally configured PostgreSQL.
+
+    Run in the app's database environment. Cluster/service/container are explicit
+    targets; no deployment or database bootstrap helper is ever invoked here.
+    """
+
+    def __init__(self, *, cluster: str, service: str, container: str, region: str | None):
+        self.cluster, self.service, self.container = cluster, service, container
+        self.region = region
+        self._clients: dict[str, Any] = {}
+
+    def _client(self, service: str) -> Any:
+        import boto3
+        from botocore.config import Config
+
+        if service not in self._clients:
+            self._clients[service] = boto3.client(
+                service, region_name=self.region,
+                config=Config(connect_timeout=5, read_timeout=5,
+                              retries={"total_max_attempts": 1}),
+            )
+        return self._clients[service]
+
+    def deployment(self) -> dict[str, Any]:
+        ecs = self._client("ecs")
+        response = ecs.describe_services(cluster=self.cluster, services=[self.service])
+        if response.get("failures") or len(response["services"]) != 1:
+            raise ValueError("service unavailable")
+        service = response["services"][0]
+        if (len(service["deployments"]) != 1 or service["pendingCount"] or
+                not service["runningCount"] or
+                service["desiredCount"] != service["runningCount"]):
+            raise ValueError("deployment not steady")
+        listing = ecs.list_tasks(cluster=self.cluster, serviceName=self.service,
+                                 desiredStatus="RUNNING", maxResults=100)
+        if listing.get("nextToken") or not listing["taskArns"]:
+            raise ValueError("task pagination bound")
+        tasks = ecs.describe_tasks(cluster=self.cluster, tasks=listing["taskArns"])
+        if tasks.get("failures") or len(tasks["tasks"]) != service["runningCount"]:
+            raise ValueError("incomplete tasks")
+        digests = set()
+        for task in tasks["tasks"]:
+            if task["taskDefinitionArn"] != service["taskDefinition"]:
+                raise ValueError("mixed revisions")
+            # Runtime overrides cannot be mistaken for task-definition defaults.
+            if any(c.get("environment") or c.get("environmentFiles")
+                   for c in task.get("overrides", {}).get("containerOverrides", [])):
+                raise ValueError("runtime environment override")
+            app = [c for c in task["containers"] if c["name"] == self.container]
+            if len(app) != 1 or app[0].get("lastStatus") != "RUNNING":
+                raise ValueError("missing running app")
+            digests.add(app[0]["imageDigest"])
+        if len(digests) != 1:
+            raise ValueError("mixed images")
+        self.task_definition = ecs.describe_task_definition(
+            taskDefinition=service["taskDefinition"])["taskDefinition"]
+        apps = [c for c in self.task_definition["containerDefinitions"]
+                if c["name"] == self.container]
+        if len(apps) != 1:
+            raise ValueError("app definition missing")
+        self.app = apps[0]
+        self._deployment = {"task_definition": service["taskDefinition"],
+                            "revision": self.task_definition["revision"],
+                            "image_digest": digests.pop(),
+                            "tasks": sorted(listing["taskArns"])}
+        return self._deployment
+
+    def configuration(self) -> dict[str, Any]:
+        """Fetch the config blob of the *running digest*, never a mutable tag."""
+        from urllib.request import urlopen
+
+        image = self.app["image"]
+        registry, repository = image.split("/", 1)
+        repository = repository.split("@", 1)[0].split(":", 1)[0]
+        digest = self._deployment["image_digest"]
+        manifest_response = self._client("ecr").batch_get_image(
+            registryId=registry.split(".")[0], repositoryName=repository,
+            imageIds=[{"imageDigest": digest}],
+            acceptedMediaTypes=["application/vnd.docker.distribution.manifest.v2+json",
+                                "application/vnd.oci.image.manifest.v1+json"],
+        )
+        if manifest_response.get("failures") or len(manifest_response["images"]) != 1:
+            raise ValueError("image manifest unavailable")
+        manifest_text = manifest_response["images"][0]["imageManifest"]
+        if "sha256:" + hashlib.sha256(manifest_text.encode()).hexdigest() != digest:
+            raise ValueError("manifest digest mismatch")
+        manifest = json.loads(manifest_text)
+        blob_digest = manifest["config"]["digest"]
+        download = self._client("ecr").get_download_url_for_layer(
+            registryId=registry.split(".")[0], repositoryName=repository,
+            layerDigest=blob_digest,
+        )
+        with urlopen(download["downloadUrl"], timeout=5) as response:
+            blob = response.read(1024 * 1024 + 1)
+        if len(blob) > 1024 * 1024 or "sha256:" + hashlib.sha256(blob).hexdigest() != blob_digest:
+            raise ValueError("config digest mismatch")
+        defaults = dict(item.split("=", 1) for item in json.loads(blob)["config"]["Env"])
+        environment = {item["name"]: item["value"] for item in self.app.get("environment", [])}
+        if len(environment) != len(self.app.get("environment", [])):
+            raise ValueError("duplicate environment entries")
+        names = (*BASELINE_SELECTORS, "SESSIONS_DB")
+        if self.app.get("environmentFiles") or any(
+            item["name"] in names for item in self.app.get("secrets", [])
+        ):
+            raise ValueError("unresolved configuration source")
+        effective = {}
+        for name in names:
+            if name in environment:
+                effective[name] = {"value": environment[name], "source": "task_definition"}
+            else:
+                effective[name] = {"value": defaults[name], "source": "image_default"}
+        self.environment = {**defaults, **environment}
+        return effective
+
+    def storage(self) -> dict[str, Any]:
+        path = self.environment["SESSIONS_DB"]
+        mounts = [m for m in self.app.get("mountPoints", [])
+                  if path.startswith(m["containerPath"].rstrip("/") + "/")]
+        if not mounts:
+            raise ValueError("sessions path has no mount")
+        mount = max(mounts, key=lambda m: len(m["containerPath"]))
+        volume = next(v for v in self.task_definition["volumes"]
+                      if v["name"] == mount["sourceVolume"])
+        efs = volume["efsVolumeConfiguration"]
+        access_point = efs["authorizationConfig"]["accessPointId"]
+        ap = self._client("efs").describe_access_points(AccessPointId=access_point)["AccessPoints"]
+        if len(ap) != 1 or ap[0]["FileSystemId"] != efs["fileSystemId"]:
+            raise ValueError("EFS access point mismatch")
+        fs = self._client("efs").describe_file_systems(FileSystemId=efs["fileSystemId"])["FileSystems"]
+        if len(fs) != 1 or fs[0]["LifeCycleState"] != "available":
+            raise ValueError("EFS unavailable")
+        self.resource_arn = fs[0]["FileSystemArn"]
+        return {"path": path, "file_system": efs["fileSystemId"],
+                "access_point": access_point, "mount": mount["containerPath"],
+                "root_directory": ap[0]["RootDirectory"]["Path"]}
+
+    def postgres(self) -> dict[str, Any]:
+        database = _platform_db()
+        # Bind the queried database to this deployment, rather than accepting an
+        # unrelated local DATABASE_URL as production evidence. Secrets stay in
+        # memory and are never included in an exception or observation.
+        deployed_url = self.environment.get("DATABASE_URL")
+        references = [s["valueFrom"] for s in self.app.get("secrets", [])
+                      if s["name"] == "DATABASE_URL"]
+        if references:
+            if len(references) != 1 or deployed_url:
+                raise ValueError("ambiguous database configuration")
+            reference = references[0]
+            if ":secretsmanager:" in reference:
+                parts = reference.split(":")
+                args = {"SecretId": ":".join(parts[:7])}
+                if len(parts) > 8 and parts[8]:
+                    args["VersionStage"] = parts[8]
+                if len(parts) > 9 and parts[9]:
+                    args["VersionId"] = parts[9]
+                deployed_url = self._client("secretsmanager").get_secret_value(**args)["SecretString"]
+                if len(parts) > 7 and parts[7]:
+                    deployed_url = json.loads(deployed_url)[parts[7]]
+            else:
+                deployed_url = self._client("ssm").get_parameter(
+                    Name=reference, WithDecryption=True)["Parameter"]["Value"]
+        if not deployed_url:
+            raise ValueError("DATABASE_URL must be available in deployment environment")
+        if deployed_url != database.get_database_url():
+            raise ValueError("local database does not match deployment")
+        with database.transaction(read_only=True, isolation="repeatable read") as conn:
+            conn.execute("SET LOCAL statement_timeout = '5s'")
+            conn.execute("SET LOCAL lock_timeout = '5s'")
+            identity = conn.execute(
+                "SELECT current_database() AS database, current_schema() AS schema, "
+                "current_user AS username"
+            ).fetchone()
+            migrations = conn.execute(
+                "SELECT name FROM leaf_schema_migrations ORDER BY name LIMIT 1001"
+            ).fetchall()
+            if len(migrations) > 1000:
+                raise ValueError("migration bound")
+            grants = {}
+            for table in BASELINE_TABLES:
+                grants[table] = {}
+                for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                    row = conn.execute(
+                        "SELECT has_table_privilege(current_user, %s, %s) AS allowed",
+                        (identity["schema"] + "." + table, privilege),
+                    ).fetchone()
+                    grants[table][privilege] = row["allowed"]
+            usage = conn.execute(
+                "SELECT has_schema_privilege(current_user, current_schema(), 'USAGE') AS allowed"
+            ).fetchone()["allowed"]
+            return {"host": conn.info.host, "database": identity["database"],
+                    "schema": identity["schema"], "user": identity["username"],
+                    "migrations": [r["name"] for r in migrations],
+                    "grants": grants, "schema_usage": usage,
+                    "pool_max_size": database.pool_max_size_from_env(self.environment)}
+
+    def backup(self) -> dict[str, Any]:
+        points = []
+        token = None
+        for _ in range(10):
+            args = {"ResourceArn": self.resource_arn, "MaxResults": 100}
+            if token:
+                args["NextToken"] = token
+            response = self._client("backup").list_recovery_points_by_resource(**args)
+            points.extend(p for p in response["RecoveryPoints"] if p["Status"] == "COMPLETED")
+            token = response.get("NextToken")
+            if not token:
+                break
+        if token or not points:
+            raise ValueError("backup unavailable or pagination exceeded")
+        latest = max(points, key=lambda p: p["CreationDate"])
+        return {"identity": latest["RecoveryPointArn"],
+                "time": latest["CreationDate"].astimezone(timezone.utc).isoformat()}
+
+
+def _baseline_path(value: Any) -> PurePosixPath | PureWindowsPath | None:
+    """Validate declared filesystem paths independently of the host OS."""
+    if (not isinstance(value, str) or not value or len(value) > 2048 or
+            "@" in value or "://" in value or re.search(r"[\x00-\x1f\x7f]", value)):
+        return None
+    windows = PureWindowsPath(value)
+    path = windows if windows.is_absolute() else PurePosixPath(value)
+    # The sole permitted colon belongs to an absolute Windows drive prefix.
+    remainder = value[2:] if re.match(r"^[A-Za-z]:[\\/]", value) else value
+    if not path.is_absolute() or ":" in remainder or ".." in path.parts:
+        return None
+    return path
+
+
+def _baseline_validate(field: str, value: Any) -> None:
+    """An exact output schema prevents accidental credential-bearing additions."""
+    shapes = {
+        "deployment": {"task_definition", "revision", "image_digest", "tasks"},
+        "configuration": {*BASELINE_SELECTORS, "SESSIONS_DB"},
+        "storage": {"path", "file_system", "access_point", "mount", "root_directory"},
+        "postgres": {"host", "database", "schema", "user", "migrations", "grants",
+                     "schema_usage", "pool_max_size"},
+        "backup": {"identity", "time"},
+    }
+    if not isinstance(value, dict) or set(value) != shapes[field]:
+        raise BaselineError(f"{field}: missing or unexpected fields")
+    migration_names = {p.name for p in (ROOT / "platform" / "migrations").glob("*.sql")}
+
+    path_fields = ({("SESSIONS_DB", "value")} if field == "configuration" else
+                   {("path",), ("mount",), ("root_directory",)} if field == "storage" else set())
+
+    def safe(item: Any, location: tuple = ()) -> bool:
+        if location in path_fields:
+            return _baseline_path(item) is not None
+        if isinstance(item, dict):
+            return all(safe(k) and safe(v, location + (k,)) for k, v in item.items())
+        if isinstance(item, list):
+            return bool(item) and all(safe(v) for v in item)
+        if isinstance(item, str):
+            # Names such as 0028_overlay_tokens.sql describe schema, not secrets.
+            if item in migration_names:
+                return True
+            return bool(item) and len(item) <= 2048 and bool(re.fullmatch(r"[\w./:@+ =-]+", item)) and not re.search(
+                r"(?i)(password|secret|token|credential|postgres(?:ql)?://|AKIA[0-9A-Z]{16})", item
+            ) and not re.fullmatch(r"[A-Za-z0-9_+=-]{40,}", item)
+        return isinstance(item, (bool, int))
+
+    if not safe(value):
+        raise BaselineError(f"{field}: invalid or credential-shaped value")
+    if field == "deployment":
+        if (type(value["revision"]) is not int or value["revision"] < 1 or
+                not isinstance(value["task_definition"], str) or
+                not isinstance(value["image_digest"], str) or
+                not isinstance(value["tasks"], list) or
+                not all(isinstance(task, str) for task in value["tasks"]) or
+                not re.fullmatch(r"sha256:[0-9a-f]{64}", value["image_digest"]) or
+                not value["task_definition"].endswith(":" + str(value["revision"]))):
+            raise BaselineError("deployment.revision: inconsistent identity")
+    if field == "configuration":
+        for name, selected in value.items():
+            if (not isinstance(selected, dict) or set(selected) != {"value", "source"} or
+                    selected["source"] not in ("task_definition", "image_default")):
+                raise BaselineError(f"configuration.{name}: missing source")
+            if name in BASELINE_SELECTORS and selected["value"] not in (
+                "legacy", "shadow", "dual_write", "dual_write_shadow", "postgres"
+            ):
+                raise BaselineError(f"configuration.{name}: invalid selector")
+            if name == "SESSIONS_DB" and _baseline_path(selected["value"]) is None:
+                raise BaselineError("configuration.SESSIONS_DB: invalid absolute path")
+    if field == "storage":
+        path, mount = _baseline_path(value["path"]), _baseline_path(value["mount"])
+        if (not all(isinstance(v, str) for v in value.values()) or
+                path is None or mount is None or mount not in path.parents or
+                _baseline_path(value["root_directory"]) is None or
+                not value["file_system"].startswith("fs-") or
+                not value["access_point"].startswith("fsap-")):
+            raise BaselineError("storage: inconsistent EFS mount")
+    if field == "postgres":
+        if (not all(isinstance(value[k], str) for k in ("host", "database", "schema", "user")) or
+                not isinstance(value["migrations"], list) or
+                not all(isinstance(m, str) for m in value["migrations"]) or
+                len(value["migrations"]) != len(set(value["migrations"])) or
+                not isinstance(value["grants"], dict)):
+            raise BaselineError("postgres: invalid identity or migration evidence")
+        grants = value["grants"]
+        if (value["schema_usage"] is not True or set(grants) != set(BASELINE_TABLES) or
+                any(set(g) != {"SELECT", "INSERT", "UPDATE", "DELETE"} or
+                    any(v is not True for v in g.values()) for g in grants.values())):
+            raise BaselineError("postgres.grants: missing effective grant")
+        applied = value["migrations"]
+        required = [name for name in migration_names
+                    if name[:4] in {"0012", "0035", "0039", "0053", "0029"}]
+        if not set(required).issubset(applied):
+            raise BaselineError("postgres.migrations: missing required migration")
+        if type(value["pool_max_size"]) is not int or value["pool_max_size"] < 1:
+            raise BaselineError("postgres.pool_max_size: invalid limit")
+    if field == "backup":
+        try:
+            if not isinstance(value["identity"], str):
+                raise ValueError("invalid backup identity")
+            stamp = datetime.fromisoformat(value["time"])
+            if stamp.tzinfo is None or stamp > datetime.now(timezone.utc):
+                raise ValueError("invalid backup time")
+        except (TypeError, ValueError):
+            raise BaselineError("backup.time: invalid timestamp") from None
+
+
+def baseline(*, provider: Any, expected: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Collect only allowlisted observations; compare every expected identity leaf.
+
+    Expected files are either a previous receipt or its flat observation values,
+    with operator-supplied ``rpo`` and ``rto`` (positive seconds). Timestamps and
+    the derived hash are excluded from comparisons and from the identity hash.
+    """
+    deadline = time.monotonic() + 120
+    values: dict[str, Any] = {}
+    observations = {}
+    for field in ("deployment", "configuration", "storage", "postgres", "backup"):
+        value = _baseline_call(field, getattr(provider, field), deadline)
+        _baseline_validate(field, value)
+        values[field] = value
+        observations[field] = {"value": value, "observed_at": datetime.now(timezone.utc).isoformat()}
+    again = _baseline_call("deployment", provider.deployment, deadline)
+    if again != values["deployment"]:
+        raise BaselineError("deployment: changed during observation")
+    if values["configuration"]["SESSIONS_DB"]["value"] != values["storage"]["path"]:
+        raise BaselineError("storage.path: inconsistent with configuration.SESSIONS_DB")
+    expected_values = {}
+    if expected is not None:
+        if not isinstance(expected, Mapping):
+            raise BaselineError("expected: invalid document")
+        source = expected.get("observations", expected)
+        if not isinstance(source, Mapping):
+            raise BaselineError("expected.observations: invalid document")
+        expected_values = {k: v["value"] if isinstance(v, dict) and
+                           set(v) == {"value", "observed_at"} else v
+                           for k, v in source.items() if k != "identity_hash"}
+    for field in ("rpo", "rto"):
+        value = expected_values.get(field)
+        if expected is not None and (type(value) is not int or value <= 0):
+            raise BaselineError(f"{field}: expected positive operator-supplied seconds")
+        values[field] = value
+        observations[field] = {"value": value, "observed_at": datetime.now(timezone.utc).isoformat()}
+    mismatches = []
+
+    def compare(path: str, actual: Any, wanted: Any) -> None:
+        if isinstance(actual, dict) and isinstance(wanted, dict):
+            for key in sorted(set(actual) | set(wanted)):
+                # Unknown expected keys are untrusted input, too.
+                label = key if key in actual else "unexpected_field"
+                child = f"{path}.{label}" if path else label
+                if key not in actual or key not in wanted:
+                    mismatches.append(child)
+                else:
+                    compare(child, actual[key], wanted[key])
+        elif actual != wanted:
+            mismatches.append(path)
+
+    if expected is not None:
+        compare("", values, expected_values)
+    # RPO is also a freshness bound on the source backup, not merely a label.
+    if values["rpo"] is not None:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(values["backup"]["time"])).total_seconds()
+        if age > values["rpo"]:
+            mismatches.append("backup.time: exceeds rpo")
+    encoded = json.dumps(values, sort_keys=True, separators=(",", ":"))
+    return {"observations": observations,
+            "identity_hash": hashlib.sha256(encoded.encode()).hexdigest(),
+            "mismatches": mismatches, "matched": not mismatches}
+
+
+ANNEX_BATCH_ROWS = 500
+ANNEX_BATCH_BYTES = 64 * 1024 * 1024
+_ANNEX_MAX_BYTES = ANNEX_BATCH_BYTES
+_ANNEX_DEADLINE_SECONDS = 15 * 60
+_ANNEX_POLICIES = frozenset(("confirm_all", "auto_approve_reads", "plan_first"))
+
+
+class AnnexError(RuntimeError):
+    """Only fixed messages/manifest identifiers may cross the CLI boundary."""
+
+
+def _annex_manifests() -> tuple:
+    server_dir = str(ROOT / "server")
+    if server_dir not in sys.path:
+        sys.path.insert(0, server_dir)
+    from session_annex import ANNEX_MANIFESTS
+
+    return ANNEX_MANIFESTS
+
+
+def _annex_check_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise AnnexError("annex: total deadline exceeded; transaction rolled back")
+
+
+def _annex_execute(connection: Any, deadline: float, sql: str, params: tuple = ()) -> Any:
+    _annex_check_deadline(deadline)
+    result = connection.execute(sql, params)
+    _annex_check_deadline(deadline)
+    return result
+
+
+def _annex_size_guard(byte_length: int) -> None:
+    # Reserve metadata space and charge for Unicode, encoding, both stores,
+    # serialization and iterator overlap, for individual rows AND whole batches.
+    if byte_length * 16 + 4096 > _annex_byte_budget():
+        raise AnnexError("annex: oversized row exceeds buffer budget")
+
+
+def _annex_byte_budget() -> int:
+    return min(ANNEX_BATCH_BYTES, _ANNEX_MAX_BYTES) - 1024 * 1024
+
+
+def _annex_row_size_guard(byte_length: int, manifest: Any, key: Any, side: str) -> None:
+    try:
+        _annex_size_guard(byte_length)
+    except AnnexError as exc:
+        # A huge primary key itself cannot be fetched just to diagnose it.
+        # Other oversized rows can still identify their (small) key safely.
+        exc.key_sample = {"table": manifest.target_table, "side": side,
+                          "key_sha256": (hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+                                         if key is not None else None)}
+        raise
+
+
+def _annex_sample(entry: dict, category: str, key: Any, columns: Sequence[str] = ()) -> None:
+    samples = entry["key_samples"][category]
+    if len(samples) < _KEY_SAMPLE_LIMIT:
+        encoded = b"NULL" if key is None else str(key).encode("utf-8")
+        samples.append({"key_sha256": hashlib.sha256(encoded).hexdigest(),
+                        "columns": list(columns)})
+
+
+def _annex_hash_value(digest: Any, value: Any, pg_type: str = "text") -> None:
+    if value is None:
+        tag, encoded = b"n", b""
+    elif pg_type == "double precision":
+        tag, encoded = b"f", struct.pack(">d", float(value))
+    elif pg_type == "bigint":
+        tag, encoded = b"i", str(value).encode("ascii")
+    else:
+        tag, encoded = b"s", value.encode("utf-8")
+    digest.update(tag)
+    digest.update(struct.pack(">Q", len(encoded)))
+    digest.update(encoded)
+
+
+def _annex_invalid(manifest: Any, row: Mapping) -> list[str]:
+    invalid = []
+    for column in manifest.column_constraints:
+        value = row[column.name]
+        if value is None:
+            bad = column.required
+        elif column.pg_type == "text":
+            # PostgreSQL text cannot represent NUL even though SQLite can.
+            bad = not isinstance(value, str) or "\x00" in value
+            if column.name == "policy":
+                bad = bad or value not in _ANNEX_POLICIES
+        elif column.pg_type == "bigint":
+            bad = type(value) is not int or not 0 <= value <= 2**63 - 1
+        else:
+            bad = type(value) not in (int, float) or not math.isfinite(value)
+        if bad:
+            invalid.append(column.name)
+    return invalid
+
+
+def _annex_source_execute(source: sqlite3.Connection, deadline: float,
+                         sql: str, params: tuple = ()) -> sqlite3.Cursor:
+    _annex_check_deadline(deadline)
+    statement_deadline = min(deadline, time.monotonic() + 5)
+    source.set_progress_handler(lambda: int(time.monotonic() >= statement_deadline), 1000)
+    return source.execute(sql, params)
+
+
+def _annex_source_schema(source: sqlite3.Connection, manifests: tuple, deadline: float) -> dict:
+    identities = {}
+    for manifest in manifests:
+        rows = _annex_source_execute(source, deadline, f"PRAGMA table_info({manifest.source_table})").fetchall()
+        present = {row["name"] for row in rows}
+        if not set(manifest.columns) <= present:
+            raise AnnexError(f"annex: SQLite {manifest.source_table} missing manifest columns")
+        primary = [row["name"] for row in rows if row["pk"]]
+        if primary != [manifest.primary_key]:
+            raise AnnexError(f"annex: SQLite {manifest.source_table} primary key differs")
+        types = {row["name"]: row["type"].upper() for row in rows}
+        expected_types = {"text": "TEXT", "bigint": "INTEGER", "double precision": "REAL"}
+        if any(types[c.name] != expected_types[c.pg_type] for c in manifest.column_constraints):
+            raise AnnexError(f"annex: SQLite {manifest.source_table} column types differ")
+        ddl = _annex_source_execute(source, deadline,
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (manifest.source_table,),
+        ).fetchone()
+        if not ddl:
+            raise AnnexError(f"annex: SQLite {manifest.source_table} is not a table")
+        identities[manifest.source_table] = hashlib.sha256(ddl[0].encode("utf-8")).hexdigest()
+    parent_columns = {row["name"] for row in _annex_source_execute(source, deadline, "PRAGMA table_info(sessions)")}
+    if parent_columns and "session_id" not in parent_columns:
+        raise AnnexError("annex: SQLite sessions parent schema unavailable")
+    # The independent legacy annex writers can create their own tables before
+    # any session exists. An absent parent table makes every annex row an
+    # orphan; it must not turn the corrected orphan rule back into an abort.
+    parent_ddl = _annex_source_execute(source, deadline,
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").fetchone()
+    identities["sessions"] = (hashlib.sha256(parent_ddl[0].encode("utf-8")).hexdigest()
+                               if parent_ddl else None)
+    return identities
+
+
+def _annex_batches(source: sqlite3.Connection, manifest: Any, deadline: float) -> Iterator[list[dict]]:
+    table, key = manifest.source_table, manifest.primary_key
+    size = " + ".join(f"coalesce(length(CAST({c} AS BLOB)), 0)" for c in manifest.columns)
+    # The CASE also prevents fetching an oversized PRIMARY KEY whole. Stream
+    # metadata so 500 individually legal large keys cannot overflow the budget.
+    last = None
+    while True:
+        _annex_check_deadline(deadline)
+        predicate = f"{key} IS NOT NULL"
+        params = ()
+        if last is not None:
+            predicate += f" AND {key} COLLATE BINARY > ?"
+            params = (last,)
+        metadata = _annex_source_execute(source, deadline,
+            f"SELECT CASE WHEN coalesce(length(CAST({key} AS BLOB)), 0) * 16 + 4096 <= ?"
+            f" THEN {key} END AS key,"
+            f" ({size}) AS byte_length FROM {table} WHERE {predicate}"
+            f" ORDER BY {key} COLLATE BINARY LIMIT {ANNEX_BATCH_ROWS}",
+            (_annex_byte_budget(),) + params,
+        )
+        keys, charged = [], 0
+        for item in metadata:
+            cost = item["byte_length"] * 16 + 4096
+            if keys and charged + cost > _annex_byte_budget():
+                break
+            _annex_row_size_guard(item["byte_length"], manifest, item["key"], "sqlite")
+            keys.append(item["key"])
+            charged += cost
+        metadata.close()
+        if not keys:
+            break
+        last = keys[-1]
+        rows = _annex_source_execute(source, deadline,
+            f"SELECT {','.join(manifest.columns)} FROM {table}"
+            f" WHERE {key} COLLATE BINARY IN ({','.join('?' for _ in keys)})"
+            f" ORDER BY {key} COLLATE BINARY", tuple(keys),
+        ).fetchall()
+        yield [dict(row) for row in rows]
+
+
+def _annex_rows(source: sqlite3.Connection, manifest: Any, deadline: float) -> Iterator[dict]:
+    for batch in _annex_batches(source, manifest, deadline):
+        yield from batch
+
+
+def _annex_target_schema(connection: Any, manifests: tuple, deadline: float) -> dict:
+    tables = [m.target_table for m in manifests]
+    columns = _annex_execute(connection, deadline,
+        "SELECT table_name, column_name, data_type, is_nullable"
+        " FROM information_schema.columns WHERE table_schema = current_schema()"
+        " AND table_name = ANY(%s) ORDER BY table_name, ordinal_position LIMIT 100",
+        (tables,)).fetchall()
+    constraints = _annex_execute(connection, deadline,
+        "SELECT t.relname AS table_name, c.contype, c.convalidated,"
+        " pg_get_constraintdef(c.oid) AS definition,"
+        " ARRAY(SELECT a.attname FROM unnest(c.conkey) WITH ORDINALITY AS k(num, ord)"
+        " JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.num"
+        " ORDER BY k.ord) AS columns"
+        " FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid"
+        " JOIN pg_namespace n ON n.oid = t.relnamespace"
+        " WHERE n.nspname = current_schema() AND t.relname = ANY(%s)"
+        " AND c.contype IN ('p', 'c', 'f') ORDER BY t.relname, c.conname LIMIT 100",
+        (tables,)).fetchall()
+    for manifest in manifests:
+        found = {r["column_name"]: r for r in columns if r["table_name"] == manifest.target_table}
+        for column in manifest.column_constraints:
+            actual = found.get(column.name)
+            if (not actual or actual["data_type"] != column.pg_type or
+                    actual["is_nullable"] != ("NO" if column.required else "YES")):
+                raise AnnexError(f"annex: PostgreSQL {manifest.target_table}.{column.name} schema differs; apply 0029")
+        checks = [r for r in constraints if r["table_name"] == manifest.target_table]
+        primary = [list(r["columns"]) for r in checks if r["contype"] == "p"]
+        if primary != [[manifest.primary_key]] or any(
+            r["contype"] == "f" or not r["convalidated"] for r in checks
+        ):
+            raise AnnexError(f"annex: PostgreSQL {manifest.target_table} constraints differ")
+        definitions = [re.sub(r'[\s()"]', '', r["definition"])
+                       for r in checks if r["contype"] == "c"]
+        if manifest.primary_key == "checkpoint_id":
+            valid_check = any(d in ("CHECKtranscript_seq>=0", "CHECKtranscript_seq>=0::bigint")
+                              for d in definitions)
+        else:
+            valid_check = any(
+                re.sub(r"'[^']*'::text", "V", d) == "CHECKpolicy=ANYARRAY[V,V,V]" and
+                set(re.findall(r"'([^']*)'", d)) == _ANNEX_POLICIES for d in definitions)
+        if not valid_check:
+            raise AnnexError(f"annex: PostgreSQL {manifest.target_table} CHECK unavailable")
+    identity = dict(_annex_execute(connection, deadline,
+        "SELECT current_database() AS database, current_schema() AS schema,"
+        " current_user AS role").fetchone())
+    identity["schema_sha256"] = hashlib.sha256(json.dumps(
+        {"columns": [dict(r) for r in columns], "constraints": [dict(r) for r in constraints]},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    return identity
+
+
+def _annex_target_batch(connection: Any, manifest: Any, keys: list[str], deadline: float) -> dict:
+    size = " + ".join(f"coalesce(octet_length({c}::text), 0)" for c in manifest.columns)
+    # The window total guards every payload column on the server, BEFORE the
+    # driver receives any full rows. Even an oversized target stays bounded.
+    payload_columns = [c for c in manifest.columns if c != manifest.primary_key]
+    columns = manifest.primary_key + ',' + ','.join(
+        f"CASE WHEN batch_bytes <= %s THEN {c} END AS {c}" for c in payload_columns)
+    rows = _annex_execute(connection, deadline,
+        f"SELECT byte_length,batch_bytes,{columns} FROM ("
+        f"SELECT {','.join(manifest.columns)}, ({size}) AS byte_length,"
+        f" sum(({size}) * 16 + 4096) OVER () AS batch_bytes"
+        f" FROM {manifest.target_table} WHERE {manifest.primary_key} = ANY(%s)"
+        f") AS bounded_annex", (_annex_byte_budget(),) * len(payload_columns) + (keys,)).fetchall()
+    result = {}
+    for row in rows:
+        key = row[manifest.primary_key]
+        _annex_row_size_guard(row["byte_length"], manifest, key or keys[0], "postgres")
+        if row["batch_bytes"] > _annex_byte_budget():
+            raise AnnexError("annex: oversized row exceeds buffer budget")
+        result[key] = {c: row[c] for c in manifest.columns}
+    return result
+
+
+def _annex_differences(manifest: Any, source: Mapping, target: Mapping) -> list[str]:
+    differences = []
+    for column in manifest.column_constraints:
+        left, right = source[column.name], target[column.name]
+        if column.pg_type == "double precision" and left is not None and right is not None:
+            equal = (type(right) is float and math.isfinite(right) and
+                     struct.pack(">d", float(left)) == struct.pack(">d", right))
+        else:
+            equal = type(left) is type(right) and left == right
+        if not equal:
+            differences.append(column.name)
+    return differences
+
+
+@contextmanager
+def _annex_transaction(database: Any, apply: bool, deadline: float) -> Iterator[Any]:
+    _annex_check_deadline(deadline)
+    # The general transaction helper uses the pool's default acquisition
+    # timeout. Bound acquisition too, without any background writer that could
+    # survive a timeout and commit after the caller has reported failure.
+    with database.get_pool().connection(timeout=min(5.0, deadline - time.monotonic())) as connection:
+        with connection.transaction():
+            connection.execute("SET TRANSACTION ISOLATION LEVEL " + (
+                "SERIALIZABLE READ WRITE" if apply else "REPEATABLE READ READ ONLY"))
+            connection.execute("SET LOCAL lock_timeout = '5s'")
+            connection.execute("SET LOCAL statement_timeout = '5s'")
+            yield connection
+            _annex_check_deadline(deadline)
+
+
+def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
+                    production: bool = False, signed_card: Path | None = None) -> dict:
+    """Frozen source, complete validation, complete comparison, then inserts.
+
+    Production remains refused even with every flag: this step has no card or
+    maintained-fence verifier. A non-production apply requires quiesced writers
+    operationally; its receipt is not proof of a production fence.
+    """
+    if production:
+        if not apply or not signed_card:
+            raise AnnexError("annex: production requires --apply --signed-card CARD")
+        raise AnnexError("annex: production refused; signed-card and fence checks are implemented by a later step")
+    deadline = time.monotonic() + _ANNEX_DEADLINE_SECONDS
+    manifests = _annex_manifests()
+    receipt = {"schema": "leaf.sessions-annex-backfill.v1", "mode": "backfill", "scope": "annex",
+               "dry_run": not apply, "success": False, "inserted_total": 0,
+               "source_digest": None, "schema_identities": {}, "tables": {}}
+    for manifest in manifests:
+        receipt["tables"][manifest.target_table] = {
+            "scanned": 0, "insert": 0, "equal": 0, "conflict": 0, "invalid": 0, "orphan": 0,
+            "inserted": 0, "key_samples": {k: [] for k in ("insert", "equal", "conflict", "invalid", "orphan")},
+        }
+    source = None
+    try:
+        _annex_check_deadline(deadline)
+        source = sqlite3.connect(sqlite_path.resolve().as_uri() + "?mode=ro", uri=True,
+                                timeout=min(5.0, max(0.0, deadline - time.monotonic())))
+        source.row_factory = sqlite3.Row
+        _annex_source_execute(source, deadline, "PRAGMA query_only = ON")
+        _annex_source_execute(source, deadline, "BEGIN")
+        receipt["schema_identities"]["sqlite"] = _annex_source_schema(source, manifests, deadline)
+        has_parents = receipt["schema_identities"]["sqlite"]["sessions"] is not None
+        digest = hashlib.sha256(b"leaf.annex.source.v1\x00")
+        for manifest in manifests:
+            entry = receipt["tables"][manifest.target_table]
+            digest.update(b"T")
+            _annex_hash_value(digest, manifest.source_table)
+            for column in manifest.columns:
+                _annex_hash_value(digest, column)
+            # SQLite TEXT PRIMARY KEY permits NULL. Count these explicitly;
+            # the ordered non-NULL keyset below must never skip them silently.
+            nulls = _annex_source_execute(source, deadline,
+                f"SELECT count(*) FROM {manifest.source_table} WHERE {manifest.primary_key} IS NULL"
+            ).fetchone()[0]
+            entry["scanned"] += nulls
+            entry["invalid"] += nulls
+            entry["orphan"] = _annex_source_execute(source, deadline,
+                f"SELECT count(*) FROM {manifest.source_table} AS annex" + (
+                    " WHERE NOT EXISTS (SELECT 1 FROM sessions"
+                    " WHERE sessions.session_id = annex.session_id)" if has_parents else "")
+            ).fetchone()[0]
+            if nulls:
+                _annex_sample(entry, "invalid", None, (manifest.primary_key,))
+            def validated_rows() -> Iterator[dict]:
+                for batch in _annex_batches(source, manifest, deadline):
+                    parents = set()
+                    if has_parents:
+                        parents = {r[0] for r in _annex_source_execute(source, deadline,
+                            "SELECT session_id FROM sessions WHERE session_id IN (" +
+                            ','.join('?' for _ in batch) + ")",
+                            tuple(r["session_id"] for r in batch))}
+                    for row in batch:
+                        if row["session_id"] not in parents:
+                            _annex_sample(entry, "orphan", row[manifest.primary_key])
+                        yield row
+
+            for row in validated_rows():
+                entry["scanned"] += 1
+                key = row[manifest.primary_key]
+                invalid = _annex_invalid(manifest, row)
+                if invalid:
+                    entry["invalid"] += 1
+                    _annex_sample(entry, "invalid", key, invalid)
+                    continue
+                digest.update(b"R")
+                for column in manifest.column_constraints:
+                    _annex_hash_value(digest, row[column.name], column.pg_type)
+            digest.update(b"E")
+            digest.update(struct.pack(">Q", entry["scanned"]))
+        if any(e["invalid"] for e in receipt["tables"].values()):
+            raise AnnexError("annex: invalid source rows; zero writes")
+        receipt["source_digest"] = digest.hexdigest()
+        _annex_check_deadline(deadline)
+        database = _platform_db()
+        # Disk-backed batches keep memory bounded without a third source scan.
+        # The spool is private, automatically removed, and never a receipt.
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as pending, \
+                _annex_transaction(database, apply, deadline) as connection:
+            if apply:
+                # Unlike an advisory lock, this protects against writers that
+                # do not cooperate with this tool. Lock before the PG snapshot.
+                _annex_execute(connection, deadline,
+                    "LOCK TABLE " + ",".join(m.target_table for m in manifests) +
+                    " IN SHARE ROW EXCLUSIVE MODE")
+            receipt["schema_identities"]["postgres"] = _annex_target_schema(connection, manifests, deadline)
+            for manifest_index, manifest in enumerate(manifests):
+                entry = receipt["tables"][manifest.target_table]
+                for batch in _annex_batches(source, manifest, deadline):
+                    targets = _annex_target_batch(connection, manifest,
+                        [r[manifest.primary_key] for r in batch], deadline)
+                    missing = []
+                    for row in batch:
+                        key = row[manifest.primary_key]
+                        target = targets.get(key)
+                        differences = _annex_differences(manifest, row, target) if target is not None else []
+                        category = "insert" if target is None else ("conflict" if differences else "equal")
+                        entry[category] += 1
+                        _annex_sample(entry, category, key, differences)
+                        if target is None and apply:
+                            missing.append(row)
+                    if missing:
+                        pending.write(json.dumps([manifest_index, missing], ensure_ascii=False) + "\n")
+                    del targets, missing, batch
+            if any(e["conflict"] for e in receipt["tables"].values()):
+                raise AnnexError("annex: target conflicts; whole transaction aborted; zero writes")
+            if apply:
+                pending.seek(0)
+                for line in pending:
+                    _annex_check_deadline(deadline)
+                    manifest_index, batch = json.loads(line)
+                    manifest = manifests[manifest_index]
+                    placeholders = ",".join("%s" for _ in manifest.columns)
+                    _annex_execute(connection, deadline,
+                        f"INSERT INTO {manifest.target_table} ({','.join(manifest.columns)})"
+                        " VALUES " + ','.join(f"({placeholders})" for _ in batch),
+                        tuple(row[c] for row in batch for c in manifest.columns))
+                    receipt["tables"][manifest.target_table]["inserted"] += len(batch)
+                    del line, batch
+            _annex_check_deadline(deadline)
+        # Only count committed inserts after the transaction context exits.
+        receipt["inserted_total"] = sum(e["inserted"] for e in receipt["tables"].values())
+        receipt["success"] = True
+    except Exception as exc:
+        receipt["error"] = str(exc) if isinstance(exc, AnnexError) else "annex: database operation failed; transaction rolled back"
+        if isinstance(exc, AnnexError) and hasattr(exc, "key_sample"):
+            receipt["failure_key"] = exc.key_sample
+        for entry in receipt["tables"].values():
+            entry["inserted"] = 0
+    finally:
+        if source is not None:
+            source.close()
+    return receipt
+
+
+_PARITY_MAX_BYTES = 64 * 1024 * 1024
+_PARITY_DEADLINE_SECONDS = 15 * 60
+_PARITY_ENCODING = "typed-length-prefixed-v1; json=tagged-decimal-sorted-keys-last-wins"
+
+
+class ParityError(RuntimeError):
+    """Fixed diagnostics only: never propagate database values or credentials."""
+
+
+def _parity_tables() -> dict[str, dict]:
+    tables = {
+        table: {"source": LEGACY_TABLES[table], "columns": dict(columns),
+                "keys": _PRIMARY_KEYS[table], "required": _TARGET_NOT_NULL[table]}
+        for table, columns in TABLE_COLUMNS.items()
+    }
+    kinds = {"text": TEXT, "bigint": INT, "double precision": FLOAT}
+    for manifest in _annex_manifests():
+        tables[manifest.target_table] = {
+            "source": manifest.source_table,
+            "columns": {c.name: kinds[c.pg_type] for c in manifest.column_constraints},
+            "keys": (manifest.primary_key,),
+            "required": tuple(c.name for c in manifest.column_constraints if c.required),
+        }
+    return tables
+
+
+def _parity_frame(value: bytes) -> bytes:
+    return struct.pack(">Q", len(value)) + value
+
+
+def _parity_raw(value: Any) -> bytes:
+    # Also frames invalid database values deterministically. No repr(), which
+    # could hide a type distinction or introduce a process-specific identity.
+    if value is None:
+        return b"n"
+    if type(value) is bool:
+        return b"b" + bytes((value,))
+    if type(value) is int:
+        return b"i" + str(value).encode("ascii")
+    if type(value) is float:
+        return b"f" + struct.pack(">d", value)
+    if type(value) is str:
+        return b"t" + value.encode("utf-8", errors="surrogatepass")
+    if isinstance(value, bytes):
+        return b"x" + value
+    raise ParityError("parity: unsupported database value type")
+
+
+def _parity_value(kind: str, value: Any) -> tuple[bytes, bool]:
+    """Canonical bytes and validity, without lossy coercions or tolerances."""
+    if value is None:
+        return b"n", True
+    if kind == TEXT and type(value) is str and "\x00" not in value:
+        return b"t" + value.encode("utf-8"), True
+    if kind == INT and type(value) is int and -2**63 <= value < 2**63:
+        return b"i" + str(value).encode("ascii"), True
+    if kind == BOOL and (type(value) is bool or type(value) is int and value in (0, 1)):
+        return b"b" + bytes((bool(value),)), True
+    if kind == FLOAT and type(value) in (int, float) and math.isfinite(value):
+        return b"f" + struct.pack(">d", float(value)), True
+    if kind == JSON and type(value) is str:
+        try:
+            canonical = _canonical_json(_json_scalars(value))
+            return b"j" + json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("ascii"), True
+        except (ValueError, TypeError, RecursionError):
+            pass
+    return b"!" + _parity_frame(kind.encode("ascii")) + _parity_raw(value), False
+
+
+def _parity_encode_row(spec: Mapping, row: Mapping) -> tuple[tuple[bytes, ...], list[str]]:
+    encoded, invalid = [], []
+    for column, kind in spec["columns"].items():
+        value = row[column]
+        canonical, valid = _parity_value(kind, value)
+        if not valid or value is None and column in spec["required"]:
+            invalid.append(column)
+        encoded.append(canonical)
+    for column in ("last_seq", "turn_count", "transcript_seq"):
+        if column in row and type(row[column]) is int and row[column] < 0:
+            invalid.append(column)
+    if "seq" in row and type(row["seq"]) is int and row["seq"] <= 0:
+        invalid.append("seq")
+    if row.get("consumed") in (1, True) and row.get("decided") not in (1, True):
+        invalid.append("consumed")
+    if "policy" in row and row["policy"] not in _ANNEX_POLICIES:
+        invalid.append("policy")
+    return tuple(encoded), invalid
+
+
+def _parity_key(spec: Mapping, row: Mapping) -> tuple:
+    # SQLite's storage-class order, then BINARY/C text order. Invalid keys must
+    # still be consumed, counted and hashed; Python cannot compare NULL to str.
+    def ordered(value: Any) -> tuple:
+        if value is None:
+            return (0, 0)
+        if type(value) in (int, float, bool):
+            return (1, value)
+        if type(value) is str:
+            return (2, value.encode("utf-8"))
+        if isinstance(value, bytes):
+            return (3, value)
+        raise ParityError("parity: unsupported primary key type")
+    return tuple(ordered(row[k]) for k in spec["keys"])
+
+
+def _parity_key_hash(spec: Mapping, row: Mapping) -> str:
+    digest = hashlib.sha256(b"leaf.parity.key.v1\x00")
+    for key in spec["keys"]:
+        digest.update(_parity_frame(_parity_raw(row[key])))
+    return digest.hexdigest()
+
+
+def _parity_size_guard(size: int) -> None:
+    # Two live rows, driver/UTF-8 copies, exact Decimal JSON trees, recursive
+    # type tags and encoded comparisons can coexist. Charge 512x on-disk bytes
+    # and reserve 2 MiB for cursors, schemas and bounded hashed-key samples.
+    # This deliberately rejects conservatively BEFORE fetching any row/key.
+    if size * 512 + 4096 > _PARITY_MAX_BYTES - 2 * 1024 * 1024:
+        raise ParityError("parity: oversized row exceeds buffer budget")
+
+
+def _parity_schema(source: sqlite3.Connection, connection: Any,
+                   tables: Mapping, deadline: float) -> None:
+    target_columns = _annex_execute(connection, deadline,
+        "SELECT table_name, column_name, data_type FROM information_schema.columns"
+        " WHERE table_schema = current_schema() AND table_name = ANY(%s)"
+        " ORDER BY table_name, ordinal_position LIMIT 200", (list(tables),)).fetchall()
+    target_keys = _annex_execute(connection, deadline,
+        "SELECT t.relname AS table_name, ARRAY(SELECT a.attname"
+        " FROM unnest(c.conkey) WITH ORDINALITY AS k(num, ord)"
+        " JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.num"
+        " ORDER BY k.ord) AS columns FROM pg_constraint c"
+        " JOIN pg_class t ON t.oid = c.conrelid"
+        " JOIN pg_namespace n ON n.oid = t.relnamespace"
+        " WHERE n.nspname = current_schema() AND t.relname = ANY(%s)"
+        " AND c.contype = 'p' ORDER BY t.relname LIMIT 10", (list(tables),)).fetchall()
+    # INT is a value contract: turn_count is PostgreSQL INTEGER, whereas seq,
+    # last_seq and transcript_seq are BIGINT. Both drivers return exact ints.
+    pg_types = {TEXT: ("text",), FLOAT: ("double precision",), INT: ("bigint", "integer"),
+                BOOL: ("boolean",), JSON: ("jsonb",)}
+    sqlite_types = {TEXT: "TEXT", FLOAT: "REAL", INT: "INTEGER", BOOL: "INTEGER", JSON: "TEXT"}
+    for table, spec in tables.items():
+        source_columns = _annex_source_execute(source, deadline,
+            f"PRAGMA table_info({spec['source']})").fetchmany(201)
+        found = {r["name"]: r for r in source_columns}
+        if any(c not in found or found[c]["type"].upper() != sqlite_types[k]
+               for c, k in spec["columns"].items()):
+            raise ParityError(f"parity: SQLite {spec['source']} missing columns or wrong types")
+        keys = tuple(r["name"] for r in sorted(source_columns, key=lambda r: r["pk"]) if r["pk"])
+        if keys != spec["keys"]:
+            raise ParityError(f"parity: SQLite {spec['source']} primary key differs")
+        found_pg = {r["column_name"]: r["data_type"] for r in target_columns if r["table_name"] == table}
+        if any(found_pg.get(c) not in pg_types[k] for c, k in spec["columns"].items()):
+            raise ParityError(f"parity: PostgreSQL {table} missing columns or wrong types")
+        if [tuple(r["columns"]) for r in target_keys if r["table_name"] == table] != [spec["keys"]]:
+            raise ParityError(f"parity: PostgreSQL {table} primary key differs")
+
+
+def _parity_rows(connection: Any, table: str, spec: Mapping,
+                 deadline: float, *, sqlite: bool) -> Iterator[dict]:
+    """One-row ordered keyset batches, size metadata before any payload fetch.
+
+    SQLite's rowid breaks ties for invalid NULL primary keys (SQLite permits
+    several), so even those rows cannot be silently skipped. It is a locator,
+    never a compared column. PostgreSQL enforces non-NULL unique primary keys.
+    """
+    execute = _annex_source_execute if sqlite else _annex_execute
+    name = spec["source"] if sqlite else table
+    mark = "?" if sqlite else "%s"
+    collate = "BINARY" if sqlite else '"C"'
+    keys = list(spec["keys"])
+    ordered = [f"{k} COLLATE {collate}" if spec["columns"][k] == TEXT else k for k in keys]
+    if sqlite:
+        ordered.append("rowid")
+    size = " + ".join(
+        f"coalesce(length(CAST({c} AS BLOB)), 0)" if sqlite else
+        f"coalesce(octet_length({c}::text), 0)" for c in spec["columns"])
+    # Guard keys too: fetching a huge key just to enforce a size bound is late.
+    selected_keys = ",".join(f"CASE WHEN ({size}) * 512 + 4096 <= {_PARITY_MAX_BYTES - 2 * 1024 * 1024}"
+                             f" THEN {k} END AS {k}" for k in keys)
+    last = None
+    while True:
+        _annex_check_deadline(deadline)
+        params, alternatives = [], []
+        if last is not None:
+            for i, expression in enumerate(ordered):
+                prefix = []
+                for j in range(i):
+                    prefix.append(f"{ordered[j]} " + (f"IS {mark}" if sqlite else f"IS NOT DISTINCT FROM {mark}"))
+                    params.append(last[j])
+                if last[i] is None:
+                    prefix.append(f"{expression} IS NOT NULL")
+                else:
+                    prefix.append(f"{expression} > {mark}")
+                    params.append(last[i])
+                alternatives.append("(" + " AND ".join(prefix) + ")")
+        where = " WHERE " + " OR ".join(alternatives) if alternatives else ""
+        metadata = execute(connection, deadline,
+            f"SELECT {selected_keys}, ({size}) AS byte_length" +
+            (", rowid AS locator" if sqlite else "") + f" FROM {name}{where}"
+            f" ORDER BY {','.join(ordered)} LIMIT 1", tuple(params)).fetchone()
+        if metadata is None:
+            return
+        _parity_size_guard(metadata["byte_length"])
+        last = tuple(metadata[k] for k in keys) + ((metadata["locator"],) if sqlite else ())
+        selected = ",".join(f"{c}::text AS {c}" if not sqlite and k == JSON else c
+                            for c, k in spec["columns"].items())
+        predicate = "rowid = ?" if sqlite else " AND ".join(f"{k} = %s" for k in keys)
+        row = execute(connection, deadline, f"SELECT {selected} FROM {name} WHERE {predicate} LIMIT 1",
+                      (metadata["locator"],) if sqlite else last).fetchone()
+        if row is None:
+            raise ParityError("parity: snapshot row unavailable")
+        yield dict(row)
+
+
+def _parity_merge(table: str, spec: Mapping, source: Iterator[Mapping],
+                  target: Iterator[Mapping], deadline: float) -> dict:
+    # missing = source keys absent in target; extra = target keys absent in
+    # source. Invalid counts are the union of invalid keys, with side counts
+    # as well; invalid values never become ordinary column differences.
+    entry = {"source_count": 0, "target_count": 0, "missing": 0, "extra": 0,
+             "differing": 0, "invalid": 0, "source_invalid": 0, "target_invalid": 0,
+             "column_differences": {c: 0 for c in spec["columns"]},
+             "key_samples": {c: [] for c in ("missing", "extra", "differing", "invalid")}}
+    digests = [hashlib.sha256(b"leaf.parity.table.v1\x00") for _ in range(2)]
+    for digest in digests:
+        digest.update(_parity_frame(table.encode("ascii")))
+        for column, kind in spec["columns"].items():
+            digest.update(_parity_frame(column.encode("ascii")))
+            digest.update(_parity_frame(kind.encode("ascii")))
+        for key in spec["keys"]:
+            digest.update(_parity_frame(key.encode("ascii")))
+
+    def sample(category: str, row: Mapping) -> None:
+        samples = entry["key_samples"][category]
+        if len(samples) < _KEY_SAMPLE_LIMIT:
+            samples.append(_parity_key_hash(spec, row))
+
+    def consume(row: Mapping, side: int) -> tuple:
+        _annex_check_deadline(deadline)
+        encoded, invalid = _parity_encode_row(spec, row)
+        label = "target" if side else "source"
+        entry[label + "_count"] += 1
+        digests[side].update(b"R")
+        for value in encoded:
+            digests[side].update(_parity_frame(value))
+        if invalid:
+            entry[label + "_invalid"] += 1
+        return encoded, invalid
+
+    left, right = next(source, None), next(target, None)
+    while left is not None or right is not None:
+        _annex_check_deadline(deadline)
+        order = (-1 if right is None else 1 if left is None else
+                 (_parity_key(spec, left) > _parity_key(spec, right)) -
+                 (_parity_key(spec, left) < _parity_key(spec, right)))
+        if order == 0:
+            a, bad_a = consume(left, 0)
+            b, bad_b = consume(right, 1)
+            if bad_a or bad_b:
+                entry["invalid"] += 1
+                sample("invalid", left)
+            else:
+                differences = [c for c, x, y in zip(spec["columns"], a, b) if x != y]
+                if differences:
+                    entry["differing"] += 1
+                    sample("differing", left)
+                    for column in differences:
+                        entry["column_differences"][column] += 1
+            left, right = next(source, None), next(target, None)
+        else:
+            row, side = (left, 0) if order < 0 else (right, 1)
+            _, invalid = consume(row, side)
+            category = "missing" if side == 0 else "extra"
+            entry[category] += 1
+            sample(category, row)
+            if invalid:
+                entry["invalid"] += 1
+                sample("invalid", row)
+            if side == 0:
+                left = next(source, None)
+            else:
+                right = next(target, None)
+    for side, label in enumerate(("source", "target")):
+        digests[side].update(b"E" + struct.pack(">Q", entry[label + "_count"]))
+        entry[label + "_digest"] = digests[side].hexdigest()
+    return entry
+
+
+def reconcile_parity(*, sqlite_path: Path) -> dict:
+    """Full history exact equality of two read-only, independently frozen stores.
+
+    Digest framing: domain, u64be-length-prefixed table/column/type/key names,
+    then R + length-prefixed typed values per ordered row, then E + u64be count.
+    Floats use their eight big-endian IEEE-754 bytes, including signed zero.
+    result_hash covers the deterministic receipt, excluding itself; no paths,
+    wall clocks, transaction IDs or credentials are included. Writer quiescence
+    is an operational prerequisite for using these independent snapshots as a
+    cutover proof; this command does not fence application writers.
+    """
+    sys.dont_write_bytecode = True
+    receipt = {"schema": "leaf.sessions-exact-parity.v1", "mode": "parity", "scope": "all",
+               "encoding": _PARITY_ENCODING, "completed": False, "success": False,
+               "exact_equal": False, "result_hash": None, "tables": {}}
+    source = None
+    deadline = time.monotonic() + _PARITY_DEADLINE_SECONDS
+    try:
+        _annex_check_deadline(deadline)
+        tables = _parity_tables()
+        source = sqlite3.connect(sqlite_path.resolve().as_uri() + "?mode=ro", uri=True,
+                                timeout=min(5.0, max(0.0, deadline - time.monotonic())))
+        source.row_factory = sqlite3.Row
+        _annex_source_execute(source, deadline, "PRAGMA query_only = ON")
+        _annex_source_execute(source, deadline, "PRAGMA cache_size = -1024")
+        _annex_source_execute(source, deadline, "BEGIN")
+        with _annex_transaction(_platform_db(), False, deadline) as connection:
+            _parity_schema(source, connection, tables, deadline)
+            for table, spec in tables.items():
+                receipt["tables"][table] = _parity_merge(table, spec,
+                    _parity_rows(source, table, spec, deadline, sqlite=True),
+                    _parity_rows(connection, table, spec, deadline, sqlite=False), deadline)
+        _annex_check_deadline(deadline)
+        receipt["completed"] = True
+        receipt["exact_equal"] = all(
+            not any(e[c] for c in ("missing", "extra", "differing", "invalid")) and
+            e["source_count"] == e["target_count"] and e["source_digest"] == e["target_digest"]
+            for e in receipt["tables"].values())
+        receipt["success"] = receipt["exact_equal"]
+        frozen = {k: v for k, v in receipt.items() if k != "result_hash"}
+        receipt["result_hash"] = hashlib.sha256(_parity_frame(json.dumps(
+            frozen, sort_keys=True, separators=(",", ":")).encode("utf-8"))).hexdigest()
+        _annex_check_deadline(deadline)
+    except Exception as exc:
+        receipt.update(completed=False, success=False, exact_equal=False, result_hash=None)
+        receipt["error"] = (str(exc) if isinstance(exc, ParityError) else
+                            "parity: deadline exceeded" if isinstance(exc, AnnexError) else
+                            "parity: store unreadable or database operation failed")
+    finally:
+        if source is not None:
+            source.close()
+    return receipt
+
+
+class ReverseError(RuntimeError):
+    """Fixed, credential-free reverse diagnostics."""
+
+
+_REVERSE_LINE_BYTES = 1024 * 1024
+
+
+def _reverse_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _reverse_document(path: Path) -> dict:
+    with path.open("rb") as stream:
+        content = stream.read(_REVERSE_LINE_BYTES + 1)
+    if len(content) > _REVERSE_LINE_BYTES:
+        raise ReverseError("reverse: document exceeds buffer budget")
+    value = json.loads(content)
+    if not isinstance(value, dict):
+        raise ReverseError("reverse: expected JSON object")
+    return value
+
+
+def _reverse_fence_state(path: Path) -> tuple:
+    # Match platform/mutation_fence.py: 1 admits writers; 0 closes the fence.
+    # Unlike runtime fail-closed reads, malformed state is not drain evidence.
+    try:
+        with path.open("rb") as stream:
+            state = stream.read(16)
+            stat = os.fstat(stream.fileno())
+    except OSError:
+        raise ReverseError("reverse: writer fence missing or unreadable") from None
+    if state.strip() != b"0" or stat.st_size > 16:
+        raise ReverseError("reverse: writer fence must exist and hold 0 (writers stopped)")
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def _reverse_fence_lock(lock: Any, *, unlock: bool = False) -> None:
+    """Lock the same byte on Windows, or the shared drawing flock on POSIX."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if not unlock and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise BlockingIOError(exc.errno, "writer fence lock busy") from None
+            raise
+    else:
+        import fcntl
+
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@contextmanager
+def _reverse_fence(path: Path | None, deadline: float) -> Iterator[Any]:
+    if path is None:
+        raise ReverseError("reverse: --fence-file is required; stop all application writers")
+    # The exclusive side of the shared drawing mutation lock drains admitted
+    # commits and prevents a cooperative controller reopening it until commit.
+    initial = _reverse_fence_state(path)
+    with Path(str(path) + ".lock").open("a+b") as lock:
+        lock_deadline = min(deadline, time.monotonic() + 5)
+        while True:
+            try:
+                _reverse_fence_lock(lock)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= lock_deadline:
+                    raise ReverseError("reverse: writer fence lock timeout") from None
+                time.sleep(0.01)
+        lock_stat = os.fstat(lock.fileno())
+
+        def check() -> None:
+            _annex_check_deadline(deadline)
+            try:
+                current_lock = Path(str(path) + ".lock").stat()
+            except OSError:
+                raise ReverseError("reverse: writer fence lock lost; transaction rolled back") from None
+            if (_reverse_fence_state(path) != initial or
+                    (current_lock.st_dev, current_lock.st_ino) != (lock_stat.st_dev, lock_stat.st_ino)):
+                raise ReverseError("reverse: writer fence lost; transaction rolled back")
+
+        try:
+            check()
+            yield check
+        finally:
+            _reverse_fence_lock(lock, unlock=True)
+
+
+def _reverse_identities(source: sqlite3.Connection, connection: Any,
+                        sqlite_path: Path, tables: Mapping, deadline: float) -> dict:
+    identity = _annex_execute(connection, deadline,
+        "SELECT current_database() AS database, current_schema() AS schema, "
+        "current_user AS username").fetchone()
+    postgres = {"host": connection.info.host, "database": identity["database"],
+                "schema": identity["schema"], "user": identity["username"]}
+    schema = {}
+    for spec in tables.values():
+        row = _annex_source_execute(source, deadline,
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (spec["source"],)).fetchone()
+        schema[spec["source"]] = hashlib.sha256(row[0].encode()).hexdigest()
+    stat = sqlite_path.stat()
+    return {"postgres": postgres,
+            "sqlite": {"path": str(sqlite_path), "device": stat.st_dev,
+                       "inode": stat.st_ino, "schema": schema}}
+
+
+def _reverse_baseline(path: Path | None, identities: Mapping) -> None:
+    if path is None:
+        raise ReverseError("reverse: --baseline receipt is required")
+    receipt = _reverse_document(path)
+    if receipt.get("matched") is not True or receipt.get("mismatches") != []:
+        raise ReverseError("reverse: baseline is not matched")
+    fields = ("deployment", "configuration", "storage", "postgres", "backup", "rpo", "rto")
+    observations = receipt.get("observations", {})
+    if set(observations) != set(fields):
+        raise ReverseError("reverse: invalid baseline observations")
+    values = {field: observations[field]["value"] for field in fields}
+    for field in fields[:5]:
+        _baseline_validate(field, values[field])
+    if hashlib.sha256(_reverse_json(values).encode()).hexdigest() != receipt.get("identity_hash"):
+        raise ReverseError("reverse: baseline identity hash mismatch")
+    target = identities["sqlite"]["path"]
+    if (str(Path(values["storage"]["path"]).resolve()) != target or
+            str(Path(values["configuration"]["SESSIONS_DB"]["value"]).resolve()) != target or
+            any(values["postgres"][k] != v for k, v in identities["postgres"].items())):
+        raise ReverseError("reverse: baseline does not match store identities")
+
+
+def _reverse_metadata(source: sqlite3.Connection, connection: Any,
+                      sqlite_path: Path, tables: Mapping, deadline: float) -> dict:
+    _parity_schema(source, connection, tables, deadline)
+    identities = _reverse_identities(source, connection, sqlite_path, tables, deadline)
+    entries = {}
+    for table, spec in tables.items():
+        entry = _parity_merge(table, spec,
+            _parity_rows(source, table, spec, deadline, sqlite=True),
+            _parity_rows(connection, table, spec, deadline, sqlite=False), deadline)
+        if entry["invalid"]:
+            raise ReverseError("reverse: invalid store rows; no mutations allowed")
+        entries[table] = {
+            "postgres_count": entry["target_count"], "sqlite_count": entry["source_count"],
+            "postgres_digest": entry["target_digest"], "sqlite_digest": entry["source_digest"],
+            "inserts": entry["extra"], "updates": entry["differing"], "deletes": entry["missing"],
+        }
+    digests = {}
+    for side in ("postgres", "sqlite"):
+        digest = hashlib.sha256(b"leaf.reverse.store.v1\x00")
+        for table, entry in entries.items():
+            digest.update(_parity_frame(table.encode("ascii")))
+            digest.update(bytes.fromhex(entry[side + "_digest"]))
+            digest.update(struct.pack(">Q", entry[side + "_count"]))
+        digests[side + "_digest"] = digest.hexdigest()
+    return {"schema": "leaf.sessions-reverse.v1", "mode": "reverse", "scope": "all",
+            "encoding": _PARITY_ENCODING, "identities": identities, "tables": entries, **digests}
+
+
+def _reverse_diff(source: sqlite3.Connection, connection: Any, table: str,
+                  spec: Mapping, deadline: float) -> Iterator[dict]:
+    left = iter(_parity_rows(source, table, spec, deadline, sqlite=True))
+    right = iter(_parity_rows(connection, table, spec, deadline, sqlite=False))
+    a, b = next(left, None), next(right, None)
+    while a is not None or b is not None:
+        _annex_check_deadline(deadline)
+        order = (-1 if b is None else 1 if a is None else
+                 (_parity_key(spec, a) > _parity_key(spec, b)) -
+                 (_parity_key(spec, a) < _parity_key(spec, b)))
+        operation = None
+        if order < 0:
+            operation = {"table": table, "action": "delete",
+                         "key": {k: a[k] for k in spec["keys"]}}
+            a = next(left, None)
+        elif order > 0:
+            operation = {"table": table, "action": "insert", "row": b}
+            b = next(right, None)
+        else:
+            if _parity_encode_row(spec, a)[0] != _parity_encode_row(spec, b)[0]:
+                operation = {"table": table, "action": "update", "row": b}
+            a, b = next(left, None), next(right, None)
+        if operation is not None:
+            yield operation
+
+
+def _reverse_operations(source: sqlite3.Connection, connection: Any,
+                        tables: Mapping, deadline: float) -> Iterator[dict]:
+    # Delete children before parents. Then insert/update parents before children.
+    # Annex tables and approvals deliberately have no parent FK.
+    for table in reversed(tables):
+        for operation in _reverse_diff(source, connection, table, tables[table], deadline):
+            if operation["action"] == "delete":
+                yield operation
+    for table, spec in tables.items():
+        for operation in _reverse_diff(source, connection, table, spec, deadline):
+            if operation["action"] != "delete":
+                yield operation
+
+
+def _reverse_hasher(metadata: Mapping) -> Any:
+    return hashlib.sha256(b"leaf.reverse.plan.v1\x00" +
+                          _parity_frame(_reverse_json(metadata).encode("ascii")))
+
+
+def _reverse_hash_operation(digest: Any, operation: Mapping) -> str:
+    encoded = _reverse_json(operation)
+    if len(encoded) > _REVERSE_LINE_BYTES - 2:
+        raise ReverseError("reverse: oversized plan row")
+    digest.update(_parity_frame(encoded.encode("ascii")))
+    return encoded
+
+
+def _reverse_read_plan(path: Path, deadline: float, visit: Any = None) -> tuple[dict, str]:
+    """Read our valid JSON envelope one bounded record at a time, never the plan.
+
+    Record delimiters accept LF or CRLF; other whitespace is fixed by this format.
+    Hashes cover canonical metadata and every ordered operation, not whitespace.
+    """
+    with path.open("rb") as stream:
+        def line() -> str:
+            _annex_check_deadline(deadline)
+            result = stream.readline(_REVERSE_LINE_BYTES + 1)
+            if not result or len(result) > _REVERSE_LINE_BYTES:
+                raise ReverseError("reverse: malformed or oversized plan record")
+            if result.endswith(b"\r\n"):
+                result = result[:-2] + b"\n"
+            return result.decode("ascii")
+
+        first = line()
+        suffix = ',"operations":[\n'
+        if not first.startswith('{"metadata":') or not first.endswith(suffix):
+            raise ReverseError("reverse: malformed plan envelope")
+        metadata = json.loads(first[:-len(suffix)] + "}")["metadata"]
+        if not isinstance(metadata, dict) or metadata.get("schema") != "leaf.sessions-reverse.v1":
+            raise ReverseError("reverse: unsupported plan schema")
+        digest = _reverse_hasher(metadata)
+        count = 0
+        while True:
+            record = line()
+            if record.startswith('],"plan_hash":'):
+                footer = json.loads("{" + record[2:])
+                if (set(footer) != {"plan_hash"} or footer["plan_hash"] != digest.hexdigest() or
+                        stream.read(1)):
+                    raise ReverseError("reverse: plan_hash mismatch")
+                return metadata, digest.hexdigest()
+            if bool(count) != record.startswith(","):
+                raise ReverseError("reverse: malformed operation delimiter")
+            operation = json.loads(record[1:] if count else record)
+            if not isinstance(operation, dict):
+                raise ReverseError("reverse: malformed plan operation")
+            _reverse_hash_operation(digest, operation)
+            if visit is not None:
+                visit(operation)
+            count += 1
+
+
+def _reverse_write_plan(path: Path, metadata: Mapping, operations: Iterator[dict],
+                        deadline: float) -> str:
+    temporary = None
+    try:
+        # NamedTemporaryFile uses mode 0600: plans contain private row values.
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent,
+                                         prefix=".sessions-reverse-", delete=False) as stream:
+            temporary = Path(stream.name)
+            header = '{"metadata":' + _reverse_json(metadata) + ',"operations":[\n'
+            if len(header) > _REVERSE_LINE_BYTES:
+                raise ReverseError("reverse: oversized plan metadata")
+            stream.write(header.encode("ascii"))
+            digest = _reverse_hasher(metadata)
+            for index, operation in enumerate(operations):
+                _annex_check_deadline(deadline)
+                encoded = _reverse_hash_operation(digest, operation)
+                stream.write((("," if index else "") + encoded + "\n").encode("ascii"))
+            stream.write(('],"plan_hash":' + json.dumps(digest.hexdigest()) + "}\n").encode("ascii"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        _annex_check_deadline(deadline)
+        os.replace(temporary, path)
+        temporary = None
+        return digest.hexdigest()
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _reverse_mutate(source: sqlite3.Connection, operation: Mapping,
+                    tables: Mapping, deadline: float) -> None:
+    table, action = operation["table"], operation["action"]
+    spec = tables[table]
+    row = operation["key"] if action == "delete" else operation["row"]
+    predicate = " AND ".join(f"{key} = ?" for key in spec["keys"])
+    keys = tuple(row[k] for k in spec["keys"])
+    if action == "delete":
+        sql, params = f"DELETE FROM {spec['source']} WHERE {predicate}", keys
+    elif action == "insert":
+        columns = list(spec["columns"])
+        sql = f"INSERT INTO {spec['source']} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})"
+        params = tuple(row[c] for c in columns)
+    elif action == "update":
+        columns = [c for c in spec["columns"] if c not in spec["keys"]]
+        sql = f"UPDATE {spec['source']} SET " + ",".join(f"{c} = ?" for c in columns) + f" WHERE {predicate}"
+        params = tuple(row[c] for c in columns) + keys
+    else:
+        raise ReverseError("reverse: invalid plan operation")
+    if _annex_source_execute(source, deadline, sql, params).rowcount != 1:
+        raise ReverseError("reverse: operation affected unexpected row count")
+
+
+def _reverse_protect_plan(plan: Path, sqlite_path: Path, inputs: Sequence[Path]) -> None:
+    protected = [sqlite_path, *(Path(str(sqlite_path) + s) for s in ("-wal", "-shm", "-journal")), *inputs]
+    if any(plan.resolve() == p.resolve() or plan.exists() and p.exists() and plan.samefile(p)
+           for p in protected):
+        raise ReverseError("reverse: plan must not overwrite a store, journal or guard input")
+
+
+def reconcile_reverse(*, sqlite_path: Path, plan_path: Path, apply: bool = False,
+                      baseline_path: Path | None = None, fence_file: Path | None = None,
+                      production: bool = False, signed_card: Path | None = None) -> dict:
+    """Plan-bound reverse; all SQLite mutations and exact parity precede COMMIT.
+
+    Stores and operations are streamed in one-row keyset batches (<=500).
+    The plan is valid JSON with bounded single-line records, so even a plan
+    larger than RAM never needs to be loaded as a document.
+    """
+    sys.dont_write_bytecode = True
+    deadline = time.monotonic() + _PARITY_DEADLINE_SECONDS
+    source = None
+    try:
+        sqlite_path = sqlite_path.resolve()
+        inputs = [p for p in (baseline_path, fence_file, signed_card) if p is not None]
+        if fence_file is not None:
+            inputs.append(Path(str(fence_file) + ".lock"))
+        _reverse_protect_plan(plan_path, sqlite_path, inputs)
+        if production:
+            if signed_card is None:
+                raise ReverseError("reverse: production requires --signed-card CARD")
+            card = _reverse_document(signed_card)
+            if any(not isinstance(card.get(k), str) or not card[k].strip() for k in ("card_id", "signature")):
+                raise ReverseError("reverse: signed-card requires card_id and signature strings")
+        expected_hash = None
+        write = False
+        if apply:
+            planned_metadata, expected_hash = _reverse_read_plan(plan_path, deadline)
+            write = any(e[k] for e in planned_metadata["tables"].values()
+                        for k in ("inserts", "updates", "deletes"))
+        tables = _parity_tables()
+
+        def run(check: Any = None) -> dict:
+            nonlocal source
+            # Even closing a writable WAL connection can checkpoint existing
+            # pages. A zero-change apply must use a genuinely read-only handle.
+            source = sqlite3.connect(sqlite_path.as_uri() + ("?mode=rw" if write else "?mode=ro"),
+                                     uri=True, timeout=min(5.0, max(0.0, deadline - time.monotonic())))
+            source.row_factory = sqlite3.Row
+            _annex_source_execute(source, deadline, "PRAGMA foreign_keys = ON")
+            _annex_source_execute(source, deadline, "PRAGMA cache_size = -1024")
+            _annex_source_execute(source, deadline, "PRAGMA query_only = " + ("OFF" if write else "ON"))
+            _annex_source_execute(source, deadline, "BEGIN IMMEDIATE" if write else "BEGIN")
+            with _annex_transaction(_platform_db(), False, deadline) as connection:
+                metadata = _reverse_metadata(source, connection, sqlite_path, tables, deadline)
+                operations = _reverse_operations(source, connection, tables, deadline)
+                if not apply:
+                    plan_hash = _reverse_write_plan(plan_path, metadata, operations, deadline)
+                else:
+                    _reverse_baseline(baseline_path, metadata["identities"])
+                    digest = _reverse_hasher(metadata)
+                    for operation in operations:
+                        _reverse_hash_operation(digest, operation)
+                    if digest.hexdigest() != expected_hash:
+                        raise ReverseError("reverse: stale plan; store identity or digest changed")
+                    check()
+                    _, applied_hash = _reverse_read_plan(plan_path, deadline,
+                        lambda op: _reverse_mutate(source, op, tables, deadline))
+                    if applied_hash != expected_hash:
+                        raise ReverseError("reverse: plan changed during apply")
+                    # Pair 3's comparison runs against this UNCOMMITTED SQLite
+                    # view and the same PG snapshot used to bind the plan.
+                    for table, spec in tables.items():
+                        entry = _parity_merge(table, spec,
+                            _parity_rows(source, table, spec, deadline, sqlite=True),
+                            _parity_rows(connection, table, spec, deadline, sqlite=False), deadline)
+                        if (any(entry[k] for k in ("missing", "extra", "differing", "invalid")) or
+                                entry["source_digest"] != entry["target_digest"]):
+                            raise ReverseError("reverse: exact parity failed; transaction rolled back")
+                    plan_hash = expected_hash
+            # Exit the PG snapshot first: its cleanup/deadline failures must
+            # still roll back SQLite. Keep the writer fence locked throughout.
+            if apply:
+                stat = sqlite_path.stat()
+                identity = metadata["identities"]["sqlite"]
+                if (stat.st_dev, stat.st_ino) != (identity["device"], identity["inode"]):
+                    raise ReverseError("reverse: target identity changed; transaction rolled back")
+                check()
+                _annex_source_execute(source, deadline, "COMMIT" if write else "ROLLBACK")
+            return {"mode": "reverse", "scope": "all", "success": True, "applied": apply,
+                    "plan_hash": plan_hash, "tables": metadata["tables"],
+                    "changes": sum(e[k] for e in metadata["tables"].values()
+                                   for k in ("inserts", "updates", "deletes"))}
+
+        if apply:
+            with _reverse_fence(fence_file, deadline) as check:
+                return run(check)
+        return run()
+    except Exception as exc:
+        if isinstance(exc, ReverseError):
+            raise
+        if isinstance(exc, ParityError):
+            raise ReverseError("reverse: " + str(exc)) from None
+        if isinstance(exc, AnnexError):
+            raise ReverseError("reverse: deadline exceeded; transaction rolled back") from None
+        if isinstance(exc, BaselineError):
+            raise ReverseError("reverse: baseline validation failed") from None
+        raise ReverseError("reverse: store, plan or guard unavailable; transaction rolled back") from None
+    finally:
+        if source is not None:
+            # close() rolls back on EVERY pre-commit exception, including fault
+            # injection, timeouts, invalid parity, and lost fences.
+            source.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("backfill", "parity"), required=True)
+    parser.add_argument("--mode", choices=("backfill", "parity", "baseline", "reverse"), required=True)
+    parser.add_argument("--scope", choices=("sessions", "annex", "all"), default="sessions")
+    parser.add_argument("--require-exact", action="store_true")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--production", action="store_true")
+    parser.add_argument("--signed-card", type=Path)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--fence-file", type=Path)
+    parser.add_argument("--expected", type=Path)
+    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--cluster", default=os.environ.get("LEAF_ECS_CLUSTER"))
+    parser.add_argument("--service", default=os.environ.get("LEAF_ECS_SERVICE", "leaf-platform"))
+    parser.add_argument("--container", default=os.environ.get("LEAF_ECS_CONTAINER", "app"))
+    parser.add_argument("--region", default=os.environ.get("AWS_REGION"))
     parser.add_argument(
         "--sqlite",
         type=Path,
@@ -1225,6 +2892,111 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    if args.mode == "reverse":
+        try:
+            if args.scope != "all" or args.plan is None:
+                raise ReverseError("reverse: use --mode reverse --scope all --plan PATH [--apply]")
+            sqlite_path = args.sqlite if args.sqlite is not None else Path(
+                os.environ.get("SESSIONS_DB", str(ROOT / "server" / "sessions.db")))
+            receipt = reconcile_reverse(sqlite_path=sqlite_path, plan_path=args.plan, apply=args.apply,
+                baseline_path=args.baseline, fence_file=args.fence_file,
+                production=args.production, signed_card=args.signed_card)
+            print(_reverse_json(receipt))
+            return 0
+        except Exception as exc:
+            print(str(exc) if isinstance(exc, ReverseError) else
+                  "reverse: operation failed; transaction rolled back", file=sys.stderr)
+            return 2
+    if args.scope == "all" or args.require_exact:
+        try:
+            if args.scope != "all" or args.mode != "parity" or args.apply:
+                raise ParityError("parity: use --mode parity --scope all [--require-exact] without --apply")
+            sqlite_path = args.sqlite if args.sqlite is not None else Path(
+                os.environ.get("SESSIONS_DB", str(ROOT / "server" / "sessions.db")))
+            output = args.receipt or Path("sessions-parity-receipt.json")
+            source_path = sqlite_path.resolve()
+            protected = (source_path, Path(str(source_path) + "-wal"),
+                         Path(str(source_path) + "-shm"), Path(str(source_path) + "-journal"))
+            if any(output.resolve() == path or output.exists() and path.exists() and output.samefile(path)
+                   for path in protected):
+                raise ParityError("parity: receipt must not overwrite SQLite or its journal")
+            with output.open("w", encoding="utf-8") as receipt_output:
+                receipt = reconcile_parity(sqlite_path=sqlite_path)
+                rendered = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+                print(rendered)
+                receipt_output.write(rendered + "\n")
+            return 0 if receipt["success"] else 1 if receipt["completed"] else 2
+        except Exception as exc:
+            print(str(exc) if isinstance(exc, ParityError) else
+                  "parity: receipt unavailable", file=sys.stderr)
+            return 2
+    if args.mode == "baseline":
+        try:
+            # Database helpers are imported lazily; baseline must not create
+            # Python bytecode files as an incidental effect of those imports.
+            sys.dont_write_bytecode = True
+            if not args.receipt or not args.cluster:
+                raise BaselineError("baseline: --receipt and --cluster are required")
+            if args.expected and args.expected.resolve() == args.receipt.resolve():
+                raise BaselineError("baseline: receipt must not overwrite expected")
+            expected = json.loads(args.expected.read_text(encoding="utf-8")) if args.expected else None
+            receipt = baseline(provider=LiveBaselineProvider(
+                cluster=args.cluster, service=args.service, container=args.container,
+                region=args.region), expected=expected)
+            args.receipt.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            for field in receipt["mismatches"]:
+                print(f"baseline mismatch: {field}", file=sys.stderr)
+            return 0 if receipt["matched"] else 1
+        except Exception as exc:
+            print(str(exc) if isinstance(exc, BaselineError) else
+                  "baseline: observation or receipt unavailable", file=sys.stderr)
+            return 2
+    if args.production:
+        # Flags alone never authorize production; refuse before opening either
+        # store or a receipt, including on the older default sessions scope.
+        if not args.apply or not args.signed_card:
+            print("annex: production requires --apply --signed-card CARD", file=sys.stderr)
+        else:
+            print("annex: production refused; signed-card and fence checks are implemented by a later step",
+                  file=sys.stderr)
+        return 2
+    if args.scope == "annex":
+        try:
+            if args.mode != "backfill":
+                raise AnnexError("annex: only --mode backfill is implemented")
+            sqlite_path = args.sqlite if args.sqlite is not None else Path(
+                os.environ.get("SESSIONS_DB", str(ROOT / "server" / "sessions.db")))
+            output = args.receipt or Path("annex-backfill-receipt.json")
+            source_path = sqlite_path.resolve()
+            if (output.resolve() in {source_path, Path(str(source_path) + "-wal"),
+                                     Path(str(source_path) + "-shm"), Path(str(source_path) + "-journal")} or
+                    (output.exists() and sqlite_path.exists() and output.samefile(sqlite_path))):
+                raise AnnexError("annex: receipt must not overwrite SQLite or its journal")
+            # Probe the destination before mutation, but preserve any previous
+            # receipt until a complete successful replacement is ready.
+            if output.is_dir():
+                raise OSError("receipt destination is a directory")
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                        dir=output.parent, prefix=".annex-receipt-", delete=False) as receipt_output:
+                    temporary = Path(receipt_output.name)
+                    receipt = reconcile_annex(sqlite_path=sqlite_path, apply=args.apply)
+                    rendered = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+                    print(rendered)
+                    receipt_output.write(rendered + "\n")
+                    receipt_output.flush()
+                    os.fsync(receipt_output.fileno())
+                if receipt["success"] or not output.exists():
+                    os.replace(temporary, output)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            return 0 if receipt["success"] else 2
+        except Exception as exc:
+            print(str(exc) if isinstance(exc, AnnexError) else
+                  "annex: receipt unavailable", file=sys.stderr)
+            return 2
     try:
         sqlite_path = args.sqlite if args.sqlite is not None else default_sqlite_path()
         receipt = reconcile(sqlite_path=sqlite_path, mode=args.mode)

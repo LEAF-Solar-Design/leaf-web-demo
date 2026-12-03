@@ -245,7 +245,7 @@ export default function Membership({
           const labelChanged = Object.hasOwn(labelDrafts, id) && labelDrafts[id].trim() !== label
           return (
             <li key={id} className="membership-row">
-              <span className="membership-member">{label}{member.created_at && ` · joined ${member.created_at.slice(0, 10)}`}</span>
+              <span className="membership-member">{`${label}${member.created_at ? ` · joined ${member.created_at.slice(0, 10)}` : ''}`}</span>
               {id === viewerId && <span className="membership-self"> (you)</span>}
               {canLabel && (
                 <>
@@ -277,14 +277,11 @@ export default function Membership({
                   <select
                     aria-label={`Role for ${label}`}
                     value={allowedRoles.includes(member.role) ? member.role : ''}
-                    ref={(select) => {
-                      // Do not display a permitted target as though it were the current role.
-                      if (select && !allowedRoles.includes(member.role)) select.selectedIndex = -1
-                    }}
                     disabled={roleBusy}
                     title={roleBusy ? 'Wait for the role change to finish.' : undefined}
                     onChange={(event) => changeRole(member, event.target.value)}
                   >
+                    <option value="" disabled>Change role…</option>
                     {allowedRoles.map((r) => <option key={r} value={r}>{r}</option>)}
                   </select>
                   <button

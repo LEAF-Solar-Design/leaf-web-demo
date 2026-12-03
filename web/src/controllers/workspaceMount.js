@@ -12,17 +12,10 @@
 //     because its drawing can legitimately be absent (empty operator session)
 //     and a retry loop against a drawing that does not exist is just latency.
 //
-//   * The console's converse session attaches CONSOLE_CONVERSE_DRAWING_ID,
-//     even under a `?drawing=` boot. PARITY, on purpose: App attached its
-//     module-const DEFAULT_DRAWING_ID from the day converse existed, and the
-//     provider mount ported that literal. Whether the console's agent session
-//     should follow the drawing identity instead is a REAL coherence question.
-//     The W3 MOUNT PR (studio ground portal) kept this parity ON PURPOSE: it
-//     moves only where the Viewer renders, never the drawing dataflow. The
-//     decision belongs to the W3 TAIL (retiring the console's inline render
-//     path and migrating drawing state onto the shared controller), where the
-//     drawing identity and the converse session are wired in one place with
-//     their own test. Do not change it as a side effect of a refactor.
+//   * The W3-tail decision is made by the console binding program
+//     (studio-console-binding-p3-1202): the console's converse session follows
+//     the canvas drawing identity, falling back to CONSOLE_CONVERSE_DRAWING_ID
+//     when absent. Version, undo and redo wiring is unchanged.
 //
 //   * drawingOptions are the OPERATOR's alone. The stage binds its loaders to
 //     the public-demo flag (the one reading SiteRoot made of `?demo`) and
@@ -42,17 +35,26 @@ import { humanizeError } from '../errorHumanize.js'
 
 export const CONSOLE_CONVERSE_DRAWING_ID = 'rooftop_demo'
 
-// Frozen module constant: the console mount has no per-render inputs, and a
-// stable drawingOptions identity keeps the provider's onVersionEvent/onError
-// callbacks (which depend on it) referentially stable across renders.
-const CONSOLE_MOUNT = Object.freeze({
-  drawingId: CONSOLE_CONVERSE_DRAWING_ID,
-  retryNotFound: true,
-  drawingOptions: Object.freeze({}),
-})
+// One frozen options object keeps the provider's onVersionEvent/onError
+// callbacks stable across drawing changes. Mounts are memoized per drawing,
+// with the oldest entry evicted once the cache exceeds 32 drawings.
+const CONSOLE_DRAWING_OPTIONS = Object.freeze({})
+const CONSOLE_MOUNTS = new Map()
+const CONSOLE_MOUNT_CACHE_LIMIT = 32
 
-export function consoleWorkspaceMount() {
-  return CONSOLE_MOUNT
+export function consoleWorkspaceMount(drawingId) {
+  const id = typeof drawingId === 'string' && drawingId ? drawingId : CONSOLE_CONVERSE_DRAWING_ID
+  if (!CONSOLE_MOUNTS.has(id)) {
+    CONSOLE_MOUNTS.set(id, Object.freeze({
+      drawingId: id,
+      retryNotFound: true,
+      drawingOptions: CONSOLE_DRAWING_OPTIONS,
+    }))
+    if (CONSOLE_MOUNTS.size > CONSOLE_MOUNT_CACHE_LIMIT) {
+      CONSOLE_MOUNTS.delete(CONSOLE_MOUNTS.keys().next().value)
+    }
+  }
+  return CONSOLE_MOUNTS.get(id)
 }
 
 export function operatorWorkspaceMount({

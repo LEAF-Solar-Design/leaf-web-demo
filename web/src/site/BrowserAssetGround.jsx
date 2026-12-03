@@ -82,7 +82,7 @@ async function retrieveAuthoredView(request, projectId, current, signal) {
 }
 
 export function BrowserAssetGround({ browserActive = false, browserPanel: controlledPanel, onBrowserPanel: setControlledPanel,
-  projectId, accountScope, signedIn, profile = 'browser', profiles, onSelect, onDescribe, onEnterWorkspace, sampleEntry, canApplyLayout = false, ...boardProps }) {
+  projectId, accountScope, signedIn, profile = 'browser', profiles, onSelect, onDescribe, onEnterWorkspace, sampleEntry, projectRequest, canApplyLayout = false, ...boardProps }) {
   const [localPanel, setLocalPanel] = useState('none')
   const browserPanel = controlledPanel ?? localPanel
   const onBrowserPanel = setControlledPanel || setLocalPanel
@@ -265,12 +265,12 @@ export function BrowserAssetGround({ browserActive = false, browserPanel: contro
     </section>
     <WorkspaceEnvironment scopeKey={currentScope} profile={profile} profiles={profiles} onSelect={onSelect} onDescribe={onDescribe}
       mock={boardProps.mock} canApplyLayout={signedIn === true && canApplyLayout}
-      panel={browserPanel} onPanel={onBrowserPanel} activation={activation} sampleEntry={sampleEntry}
+      panel={browserPanel} onPanel={onBrowserPanel} activation={activation} sampleEntry={sampleEntry} projectRequest={projectRequest}
       chooseRequest={boardProps.startFocusRequest} onEnter={onEnterWorkspace}
       onSignIn={showSignIn ? () => { void login() } : undefined}
       hasContent={profile === 'browser' ? Boolean(shown) : Boolean(boardProps.drawing
         || boardProps.workspace?.drawing_versions?.length || boardProps.workspace?.jobs?.length || boardProps.workspace?.built_tools?.length)}>
-      {signedIn && projectId && <ProjectPageEditor key={scopeKey} projectId={projectId} accountScope={accountScope}
+      {profile === 'browser' && signedIn && projectId && <ProjectPageEditor key={scopeKey} projectId={projectId} accountScope={accountScope}
         selectedField={selectedField} onPreview={previewPage} onSession={acceptSession} selectedElement={selectedElement} onSelectElement={setSelectedElement}
         incomingProposal={incomingProposal?.scope === currentScope ? incomingProposal : null} />}
       <ProjectBoardGround {...boardProps} active={browserPanel === 'project'} occluders={undefined} />

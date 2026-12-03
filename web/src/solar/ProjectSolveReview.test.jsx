@@ -57,7 +57,7 @@ it.each(['solar-solve-proposal', 'solar-correct-string'])('G20b %s releases a wo
   const button = screen.getByRole('button', { name: name === 'solar-solve-proposal' ? 'Run solve' : 'Correct strings' })
   fireEvent.click(button)
   const refusal = projectSolarWorkerRefusal(name)
-  await waitFor(() => expect(screen.getByRole('status').textContent).toBe(`${refusal.message} (${refusal.reasonCode})`))
+  await waitFor(() => expect(screen.getByRole('status').textContent).toBe(`${refusal.message}Technical details${refusal.reasonCode}`))
   expect(screen.queryByText(PROJECT_SOLAR_WORKSPACE_REASONS.run_outcome_unknown)).toBeNull()
   expect(screen.queryByRole('button', { name: /retry/i })).toBeNull()
   expect(button.disabled).toBe(false)
@@ -75,7 +75,7 @@ it.each([true, false])('G20b commit worker refusal classification: %s', async (w
   fireEvent.click(screen.getByRole('button', { name: 'Commit proposal' }))
   const refusal = projectSolarWorkerRefusal('solar-commit-solve')
   await waitFor(() => expect(screen.getByRole('status').textContent).toBe(worker
-    ? `${refusal.message} (${refusal.reasonCode})` : `${PROJECT_SOLAR_WORKSPACE_REASONS.run_outcome_unknown} (OTHER)`))
+    ? `${refusal.message}Technical details${refusal.reasonCode}` : `${PROJECT_SOLAR_WORKSPACE_REASONS.run_outcome_unknown}Technical detailsOTHER`))
   if (worker) {
     expect(screen.queryByText(PROJECT_SOLAR_WORKSPACE_REASONS.run_outcome_unknown)).toBeNull()
     expect(screen.queryByRole('button', { name: /retry/i })).toBeNull()
@@ -132,7 +132,7 @@ it.each(['SOLVE_PROPOSAL_STALE', 'SOLVE_PROPOSAL_NOT_SUCCEEDED'])('W1C5 shows %s
   render(<ProjectSolveReview {...h.props} />)
   fireEvent.click(screen.getByRole('button', { name: 'Commit proposal' }))
   await waitFor(() => expect(screen.getByRole('status').textContent).toContain(reason))
-  expect(screen.getByRole('status').textContent).toBe(`${PROJECT_SOLAR_WORKSPACE_REASONS.run_refused} (${reason})`)
+  expect(screen.getByRole('status').textContent).toBe(`${PROJECT_SOLAR_WORKSPACE_REASONS.run_refused}Technical details${reason}`)
   expect(screen.queryByText('private server prose')).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: PROJECT_SOLAR_WORKSPACE_LABELS.solve_again_action }))
   expect(h.props.onSolveAgain).toHaveBeenCalledOnce()
