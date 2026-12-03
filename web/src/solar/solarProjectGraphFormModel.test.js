@@ -581,6 +581,8 @@ it('R13C-14 freezes local and status sentences', () => {
     preview_required: 'Check this request before submitting it.',
     preview_refused: 'This Solar request could not be checked. Refresh before continuing.',
     request_refused: 'The server refused this Solar request. Review the reported code.',
+    invalid_source_intake: 'Panels could not be read from this drawing. Check the installation design (Roof or Ground) in Solar settings and the panel layer filter, then refresh the preview.',
+    no_panels_recognised: 'No panels matched the panel layer filter. Check the panel layer name and the installation design (Roof or Ground) in Solar settings, then refresh the preview.',
     equipment_assignment_required: 'This tool requires valid equipment assignments. Review the electrical reasons on the inverter.',
     homeruns_equipment_required: 'Homeruns require valid equipment assignments. Review the electrical reasons on the inverter.',
     equipment_voltage_unknown: 'The inverter has no verified string voltage.',

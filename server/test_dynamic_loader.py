@@ -178,6 +178,52 @@ def core_validates(env: dict) -> None:
     jsonschema.validate(core, ENGINE_SCHEMA)  # raises on failure
 
 
+def test_tenant_starter_python_entries_resolve(monkeypatch):
+    import tool_loader
+
+    repo = PROJECT_ROOT / "harness" / "tenant-starter"
+    registry = json.loads((repo / "registry.json").read_text(encoding="utf-8"))
+    monkeypatch.setattr(tool_loader, "_tenant_repo_root", lambda tid=None: repo)
+    for tool in registry["tools"]:
+        entry = tool.get("entry")
+        if isinstance(entry, str) and entry.lower().endswith(".py"):
+            resolved = tool_loader.resolve_local_file(tool, tenant_id="fixture-tenant")
+            assert resolved is not None, tool
+            assert resolved.is_file(), tool
+            assert resolved == (repo / entry).resolve(), tool
+
+
+@pytest.mark.parametrize("intake", [
+    {
+        "layers": ["Panels", {"name": "Empty"}],
+        "polylines": [{"layer": "Panels"}, {"layer": "Panels", "space": "paper"}, {}],
+        "inserts": [{"layer": "Panels", "space": "model"}, {"layer": "Equipment"}],
+        "faces3d": [{"layer": "Roof"}, {"layer": "Roof", "space": "paper"}],
+    },
+    {},
+    {"model_entity_counts": {"Panels": 12, "Roof": 3},
+     "polylines": [{"layer": "Ignored"}], "layers": [{"name": "Empty"}]},
+    {"model_entity_counts": {}, "polylines": [{"layer": "Ignored"}],
+     "inserts": None, "faces3d": None},
+])
+@pytest.mark.parametrize("params", [
+    None, {}, {"layer": "Panels"}, {"layer": "Empty"}, {"layer": ""},
+    {"layer": "Missing\n\x00" + "x" * 220},
+])
+def test_tenant_starter_count_by_layer_matches_fallback(intake, params):
+    import runpy
+    import tools_fallback
+
+    path = PROJECT_ROOT / "harness" / "tenant-starter" / "tools" / "count-by-layer" / "tool.py"
+    run = runpy.run_path(str(path))["run"]
+    assert run(intake, params) == tools_fallback.op_count_by_layer(intake, params or {})
+
+
+def test_tenant_repo_fixture_has_no_tools_directory():
+    repo = PROJECT_ROOT / "harness" / "test" / "fixtures" / "tenant-repo"
+    assert not (repo / "tools").exists()
+
+
 # --------------------------------------------------------------------------- #
 # ACCEPTANCE 7 (do it first): the 3 built-ins are byte-identical to baseline
 # --------------------------------------------------------------------------- #

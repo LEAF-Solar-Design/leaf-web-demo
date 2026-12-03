@@ -57,10 +57,14 @@ export default function ProjectSwitcher({
   const groups = useMemo(() => {
     const byId = new Map(projects.map((project) => [project.project_id || project.id, project]))
     const resolve = (ids) => ids.map((id) => byId.get(id)).filter(Boolean)
+    const pinned = principalId ? resolve(history.pinned) : []
+    const pinnedIds = new Set(pinned.map((project) => project.project_id || project.id))
+    const recent = principalId ? resolve(history.recent).filter((project) => !pinnedIds.has(project.project_id || project.id)) : []
+    const historyIds = new Set([...pinned, ...recent].map((project) => project.project_id || project.id))
     return [
-      { name: 'Pinned', projects: principalId ? resolve(history.pinned) : [] },
-      { name: 'Recent', projects: principalId ? resolve(history.recent) : [] },
-      { name: 'Projects', projects },
+      { name: 'Pinned', projects: pinned },
+      { name: 'Recent', projects: recent },
+      { name: 'Projects', projects: projects.filter((project) => !historyIds.has(project.project_id || project.id)) },
     ]
   }, [projects, history, principalId])
   const menuProjects = useMemo(() => groups.flatMap((group) => group.projects), [groups])
@@ -209,12 +213,12 @@ export default function ProjectSwitcher({
           data-project-id={exposeProjectId ? pid : undefined}
         >
           <span className="lbar" aria-hidden="true" />
-          <span className="label">{p.name}</span>
+          <span className="label" style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
           {isOpen && <span className="proj-mark">Open</span>}
           {isHi && <span className="key hot">Enter</span>}
         </button>
         {principalId && (
-          <button type="button" className="chip-act" style={{ flexShrink: 0 }} role="menuitemcheckbox" aria-checked={pinned}
+          <button type="button" className="chip-act" style={{ flexShrink: 0, minHeight: 24 }} role="menuitemcheckbox" aria-checked={pinned}
             aria-label={`${pinned ? 'Unpin' : 'Pin'} ${p.name}`}
             onClick={() => remember(togglePinnedProject(history, pid))}>
             {pinned ? 'Unpin' : 'Pin'}
@@ -286,12 +290,13 @@ export default function ProjectSwitcher({
                     <div key={group.name} role="group" aria-label={group.name}>
                       <div className="resolver-header">{group.name}</div>
                       <ul className="proj-list">
-                        {group.projects.map((p, i) => projectRow(p, i + (groupIndex === 1 ? groups[0].projects.length : 0)))}
+                        {group.projects.map((p, i) => projectRow(p, i + (groupIndex === 1 ? groups[0].projects.length : 0), true))}
                       </ul>
                     </div>
                   ))}
+                <div className="resolver-header">All projects</div>
                 <ul className="proj-list" role="group" aria-label="All projects">
-                  {projects.map((p, i) => projectRow(p, i + groups[0].projects.length + groups[1].projects.length, true))}
+                  {groups[2].projects.map((p, i) => projectRow(p, i + groups[0].projects.length + groups[1].projects.length, true))}
                   {projects.length === 0 && !loading && (!hasBootstrapState || projectsLoaded) && (
                     <li className="proj-note-li">No projects yet.</li>
                   )}

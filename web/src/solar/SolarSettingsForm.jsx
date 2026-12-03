@@ -459,6 +459,15 @@ function ProjectSettingsForContext(props) {
               </label>
             </fieldset>
           )}
+          {state.mode === 'edit' && state.units != null && (
+            <section>
+              <h3>Drawing coordinates</h3>
+              <p>Drawing units: {state.units.drawing_units}</p>
+              <p>Elevation datum: {state.units.elevation_datum}</p>
+              <p>Coordinate system: {state.units.crs || 'Not set'}</p>
+              <p>Set when the project started; fixed for this drawing.</p>
+            </section>
+          )}
           <button type="submit" data-seat-start="" disabled={Boolean(reason)}>{state.mode === 'edit' ? 'Apply settings' : 'Start Solar design'}</button>
         </form>
       )}
@@ -658,6 +667,15 @@ function SettingsForContext({ context, readIntake, readVersions, checkoutHeld, b
                 <input type="text" value={units.crs} onChange={(event) => setUnits({ ...units, crs: event.target.value })} />
               </label>
             </fieldset>
+          )}
+          {state.mode === 'edit' && state.units != null && (
+            <section>
+              <h3>Drawing coordinates</h3>
+              <p>Drawing units: {state.units.drawing_units}</p>
+              <p>Elevation datum: {state.units.elevation_datum}</p>
+              <p>Coordinate system: {state.units.crs || 'Not set'}</p>
+              <p>Set when the project started; fixed for this drawing.</p>
+            </section>
           )}
           <button type="submit" data-seat-start="" disabled={Boolean(reason)}>{state.mode === 'edit' ? 'Apply settings' : 'Start Solar design'}</button>
         </form>

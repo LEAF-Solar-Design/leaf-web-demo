@@ -172,7 +172,7 @@ function ReviewDetails({ plan, files, source, loadingSource, compile }) {
   </div>
 }
 
-export default function AuthoringCard({ sessionId, changeSetId, proposal, disabled, active = true, onRetry }) {
+export default function AuthoringCard({ sessionId, changeSetId, proposal, disabled, active = true, sendTurn, onRetry }) {
   const card = useRef(null)
   const inView = useCardVisibility(card)
   const visible = active && inView
@@ -363,7 +363,8 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       // Plan approvals are single use. A retry requires the same plan digest
       // and a fresh confirmation, even though it names the failed change set.
       const retryTarget = JSON.stringify({ retry_of_change_set_id: changeSetId })
-      const result = await postMessage(sessionId, { text: `Try the same build again. Re-propose the same build plan unchanged for approval, then retry author_tool with the new plan_confirmation_id and ${retryTarget}.` })
+      const text = `Try the same build again. Re-propose the same build plan unchanged for approval, then retry author_tool with the new plan_confirmation_id and ${retryTarget}.`
+      const result = await (sendTurn ? sendTurn(text) : postMessage(sessionId, { text }))
       setRetried(true)
       if (result?.turn_id) onRetry?.(result.turn_id)
     } catch (e) {

@@ -874,9 +874,17 @@ it('R13C-23 bounds unknown refusal display', async () => {
 })
 it('R13C-24 renders panel import refusals', async () => {
   for (const code of ['INVALID_PANEL_IMPORT_REQUEST', 'PANELS_ALREADY_PRESENT', 'PANEL_LAYER_FILTER_REQUIRED',
-    'SOURCE_INTAKE_REQUIRED', 'INVALID_SOURCE_INTAKE', 'AMBIGUOUS_PANEL_HANDLE', 'NO_PANELS_RECOGNISED',
+    'SOURCE_INTAKE_REQUIRED', 'AMBIGUOUS_PANEL_HANDLE',
     'PANEL_LIMIT_EXCEEDED', 'INVALID_PANEL_HANDLE', 'UNSUPPORTED_PANEL_OUTLINE']) {
     await assertRefusal('solar-panels-from-drawing', code, generic)
+  }
+  for (const [code, sentence] of [
+    ['INVALID_SOURCE_INTAKE', 'Panels could not be read from this drawing. Check the installation design (Roof or Ground) in Solar settings and the panel layer filter, then refresh the preview.'],
+    ['NO_PANELS_RECOGNISED', 'No panels matched the panel layer filter. Check the panel layer name and the installation design (Roof or Ground) in Solar settings, then refresh the preview.'],
+  ]) {
+    for (const reason of [code, code.toLowerCase()]) {
+      await assertRefusal('solar-panels-from-drawing', reason, sentence)
+    }
   }
 })
 it('keeps ambiguous panel import handles on the generic refusal message', async () => {

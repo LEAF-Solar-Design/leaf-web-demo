@@ -135,6 +135,11 @@ COPY harness/tsconfig.json harness/tsconfig.build.json /app/
 COPY harness/src/     /app/src/
 COPY harness/scripts/ /app/scripts/
 COPY harness/test/    /app/test/
+COPY harness/tenant-starter/ /app/tenant-starter/
+# Task definitions still name the legacy tenant fixture path.
+# Tests never run in this image because dev dependencies are pruned.
+# Remove once terraform points at /app/tenant-starter.
+RUN rm -rf /app/test/fixtures/tenant-repo && cp -a /app/tenant-starter /app/test/fixtures/tenant-repo
 COPY server/glug_adoption_manifest.json /app/glug/glug_adoption_manifest.json
 COPY --from=branch-compile /out/bin /opt/branch-compile/bin
 COPY --from=branch-compile /out/refs /opt/branch-compile/refs
@@ -225,7 +230,7 @@ ENV HARNESS_PORT=8150 \
     LEAF_HARNESS_AUTHORING_MODE=disabled \
     LEAF_HARNESS_SESSION_STORE=file \
     LEAF_REPO_ROOT=/app \
-    LEAF_TENANT_FIXTURE=/app/test/fixtures/tenant-repo \
+    LEAF_TENANT_FIXTURE=/app/tenant-starter \
     LEAF_TENANTS_DIR=/data/tenants \
     LEAF_GRANTS_DIR=/data/grants \
     LEAF_SOURCE_SHA=${LEAF_SOURCE_SHA} \

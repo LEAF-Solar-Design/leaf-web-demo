@@ -311,7 +311,7 @@ describe('recent and pinned projects', () => {
     expect(groups.map((group) => group.getAttribute('aria-label'))).toEqual(['Pinned', 'Recent', 'All projects'])
     expect(names(groups[0])).toEqual(['Oak'])
     expect(names(groups[1])).toEqual(['Birch', 'Maple'])
-    expect(names(groups[2])).toEqual(['Maple', 'Oak', 'Birch'])
+    expect(within(groups[2]).queryAllByRole('menuitem')).toHaveLength(0)
     expect(within(menu).queryByText('removed')).toBeNull()
   })
 
@@ -344,14 +344,15 @@ describe('recent and pinned projects', () => {
       projects={sameNamedProjects} onOpenProject={onOpenProject} />)
     fireEvent.click(chip())
 
-    for (const name of ['Pinned', 'Recent']) {
+    for (const name of ['Pinned']) {
       const historyRow = within(screen.getByRole('group', { name })).getByRole('menuitem', { name: /Maple/ })
-      expect(historyRow.hasAttribute('data-project-id')).toBe(false)
+      expect(historyRow.getAttribute('data-project-id')).toBe(targetId)
       expect(historyRow).toBeEnabled()
     }
     const group = screen.getByRole('group', { name: 'All projects', exact: true })
-    expect(within(group).getAllByRole('menuitem', { name: /Maple/ })).toHaveLength(2)
-    const matches = group.querySelectorAll(`button[data-project-id="${targetId}"]`)
+    expect(screen.queryByRole('group', { name: 'Recent' })).toBeNull()
+    expect(within(group).getAllByRole('menuitem', { name: /Maple/ })).toHaveLength(1)
+    const matches = screen.getByRole('menu').querySelectorAll(`button[data-project-id="${targetId}"]`)
     expect(matches).toHaveLength(1)
     fireEvent.click(matches[0])
     expect(onOpenProject).toHaveBeenCalledExactlyOnceWith(targetId)
@@ -415,7 +416,7 @@ describe('recent and pinned projects', () => {
     expect(readRecentProjects('alice', storage).pinned).toEqual(['p1'])
     rerender(<ProjectSwitcher {...props} principalId="alice" />)
     expect(names(screen.getByRole('group', { name: 'Pinned' }))).toEqual(['Maple'])
-    expect(names(screen.getByRole('group', { name: 'Recent' }))).toEqual(['Oak', 'Maple'])
+    expect(names(screen.getByRole('group', { name: 'Recent' }))).toEqual(['Oak'])
   })
 
   it('uses the mounted caller bearer without requiring a principal prop, and avoids anonymous persistence', () => {
@@ -444,7 +445,7 @@ describe('recent and pinned projects', () => {
     fireEvent.click(within(pinned).getByRole('menuitem', { name: /^Oak\b/ }))
     expect(onOpenProject).toHaveBeenCalledExactlyOnceWith('p2')
     fireEvent.click(chip())
-    expect(names(screen.getByRole('group', { name: 'Recent' }))).toEqual(['Oak'])
+    expect(screen.queryByRole('group', { name: 'Recent' })).toBeNull()
     expect(names(screen.getByRole('group', { name: 'Pinned' }))).toEqual(['Oak'])
   })
 

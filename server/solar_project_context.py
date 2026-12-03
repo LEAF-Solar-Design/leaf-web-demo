@@ -4,7 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
+import time
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -19,9 +22,11 @@ from leaf_platform.project_graph_store import (
 )
 
 _LOG = logging.getLogger(__name__)
+_sleep = time.sleep
+_INTAKE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
 
 
-def _log_intake_unavailable(key, error=None):
+def _log_intake_unavailable(key, error=None, *, attempts=None):
     # Never log exception text, object references, response bodies or tracebacks.
     status = None
     if error is not None:
@@ -33,10 +38,16 @@ def _log_intake_unavailable(key, error=None):
             pass
     if type(status) is not int or not 100 <= status <= 599:
         status = None
+    attempt_suffix = "" if attempts is None else " attempts=%s" % attempts
     _LOG.warning(
-        "solar_project_intake_unavailable exception_type=%s http_status=%s intake_key_sha256=%s",
+        "solar_project_intake_unavailable exception_type=%s http_status=%s intake_key_sha256=%s" + attempt_suffix,
         type(error).__name__ if error is not None else "NonBytesReturn",
         status, hashlib.sha256(key.encode("utf-8")).hexdigest())
+
+
+def _log_store_unavailable(site, error):
+    _LOG.warning("solar_project_store_unavailable site=%s exception_type=%s",
+                 site, type(error).__name__)
 
 
 @dataclass(frozen=True)
@@ -74,7 +85,8 @@ def _access(tenant, project_id, *, write):
             refuse("CONTEXT_NOT_FOUND")
         platform_link.resolve_project_authority(org_id, project_id)
         return org_id, binding.binding_id
-    except DemoActorUnavailable:
+    except DemoActorUnavailable as error:
+        _log_store_unavailable("access_demo_actor", error)
         refuse("STORE_UNAVAILABLE")
     except ProjectContextError:
         raise
@@ -88,7 +100,8 @@ def _access(tenant, project_id, *, write):
         refuse("CONTEXT_NOT_FOUND")
     except (ValueError, TypeError, AttributeError):
         refuse("INVALID_BINDING")
-    except Exception:
+    except Exception as error:
+        _log_store_unavailable("access", error)
         refuse("STORE_UNAVAILABLE")
 
 
@@ -222,15 +235,52 @@ def _publication_reference(binding):
 
 
 def _load_intake(org_id, key, expected_digest):
+    attempts = 0
     try:
-        raw = write_loop.upload_backend_for_tenant(str(org_id)).get(key)
+        backend = write_loop.upload_backend_for_tenant(str(org_id))
+        for attempt in range(len(_INTAKE_RETRY_DELAYS) + 1):
+            attempts += 1
+            try:
+                raw = backend.get(key)
+                break
+            except KeyError:
+                if attempt == len(_INTAKE_RETRY_DELAYS):
+                    raise
+                _sleep(_INTAKE_RETRY_DELAYS[attempt])
+                path_for_key = getattr(backend, "_path", None)
+                root = getattr(backend, "root", None)
+                if root is not None and callable(path_for_key):
+                    try:
+                        root = os.path.abspath(root)
+                        parent = os.path.dirname(os.path.abspath(path_for_key(key)))
+                        if os.path.commonpath((root, parent)) == root:
+                            ancestors = [parent]
+                            while ancestors[-1] != root:
+                                ancestors.append(os.path.dirname(ancestors[-1]))
+                            # Local directory mutations invalidate cached NFS lookups,
+                            # including misses for newly created intermediate directories.
+                            for ancestor in reversed(ancestors):
+                                try:
+                                    if os.path.isdir(ancestor):
+                                        fd, temp_path = tempfile.mkstemp(
+                                            prefix=".leaf-revalidate-", dir=ancestor)
+                                        try:
+                                            os.close(fd)
+                                        finally:
+                                            os.unlink(temp_path)
+                                except OSError:
+                                    pass
+                    except OSError:
+                        pass
         if not isinstance(raw, bytes):
             _log_intake_unavailable(key)
             refuse("INTAKE_UNAVAILABLE")
     except ProjectContextError:
         raise
     except Exception as error:
-        _log_intake_unavailable(key, error)
+        exhausted_attempts = (attempts if isinstance(error, KeyError)
+                              and attempts == len(_INTAKE_RETRY_DELAYS) + 1 else None)
+        _log_intake_unavailable(key, error, attempts=exhausted_attempts)
         refuse("INTAKE_UNAVAILABLE")
     digest = hashlib.sha256(raw).hexdigest()
     if digest != expected_digest:
@@ -271,7 +321,8 @@ def resolve_context(tenant, project_id, input_version_id, *, drawing_id=None, wr
             org_id, project_id, input_version_id, drawing_id=drawing_id)
     except ProjectContextError:
         raise
-    except Exception:
+    except Exception as error:
+        _log_store_unavailable("resolve_context", error)
         refuse("STORE_UNAVAILABLE")
     return _read_intake(binding)
 
@@ -322,7 +373,8 @@ def checkout_status(tenant, project_id, drawing_id):
         return graph_store().get_checkout(org_id, project_id, drawing_id)
     except ProjectContextError:
         raise
-    except Exception:
+    except Exception as error:
+        _log_store_unavailable("checkout_status", error)
         refuse("STORE_UNAVAILABLE")
 
 
@@ -376,7 +428,8 @@ def _mutation(operation):
             return platform_link.platform_db().run_transaction(operation)
     except ProjectContextError:
         raise
-    except Exception:
+    except Exception as error:
+        _log_store_unavailable("mutation", error)
         refuse("STORE_UNAVAILABLE")
 
 
@@ -398,5 +451,6 @@ def verify_at_admission(tenant, project_id, drawing_id, input_version_id, *, che
         return AdmissionContext(context, lease)
     except ProjectContextError:
         raise
-    except Exception:
+    except Exception as error:
+        _log_store_unavailable("verify_at_admission", error)
         refuse("STORE_UNAVAILABLE")

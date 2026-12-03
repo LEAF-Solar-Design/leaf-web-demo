@@ -195,18 +195,20 @@ it.each([
   const job = { job_id: JOB, org_id: B.organization_id, project_id: B.project_id,
     input_version_id: B.input_version_id, tool_name: tool, status: 'failed',
     execution_context: { schema: 'leaf.solar-project-graph-job.v1', drawing_id: B.drawing_id },
-    error: { error_code: 'GRAPH_JOB_FAILED', reason_code: 'CLOUD_UPSTREAM_FAILURE', retryable: false,
+    error: { error_code: 'GRAPH_JOB_FAILED', reason_code: 'CLOUD_REQUEST_REJECTED', retryable: false,
       solve_progress: progress, message: 'Raw upstream details' } }
   const outcome = readProjectSolarCompletion({ job, binding: B, jobId: JOB, tool })
   const meta = { tool, authorityKey: 'epoch', binding: B, isCurrent: () => true }
   view.rerender(<ProjectSolarPreparedSolveForm {...h.props} projectOutcome={{ outcome, meta }} />)
   const status = await screen.findByRole('status')
+  const reason = 'The solver rejected this request. Review the solve inputs (panel group and string sizing) before submitting again.'
   if (detail) {
-    expect(status).toHaveTextContent(detail + ' The drawing keeps the last saved strings.')
+    expect(status).toHaveTextContent(detail + ' The drawing keeps the last saved strings. ' + reason)
   } else {
-    expect(status).toHaveTextContent('cloud_upstream_failure')
+    expect(status).toHaveTextContent(reason)
     expect(status).not.toHaveTextContent('completed pieces')
   }
+  expect(status).toHaveTextContent('cloud_request_rejected')
   expect(status).not.toHaveTextContent('Raw upstream details')
   await waitFor(() => expect(button).toBeEnabled())
   expect(h.props.onProjectSubmit).toHaveBeenCalledOnce()

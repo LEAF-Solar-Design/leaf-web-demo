@@ -683,7 +683,7 @@ export function OpsWorkspaceGround({ active = false, projectId = null, projectLa
           {canEdit && context.current && <WorkflowScheduleDraftBrowser
             key={JSON.stringify(['schedule-drafts', identity.key, context.current.cacheIdentity])}
             contextKey={JSON.stringify([identity.key, context.current.cacheIdentity])} client={client} projectId={projectId}
-            signal={context.current.controller.signal} guard={guardWorkflow} mode={mode === 'light' || mode === 'dark' ? mode : undefined}
+            signal={context.current.controller.signal} guard={guardWorkflow} mode={mode === 'light' || mode === 'dark' ? mode : studioShell ? 'dark' : undefined}
             onForbidden={onForbidden} />}
           {canEdit && context.current && <WebhookReceiptPanel
             key={JSON.stringify(['webhook-receipt', identity.key, context.current.cacheIdentity])} client={client} projectId={projectId}

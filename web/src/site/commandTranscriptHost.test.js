@@ -25,9 +25,9 @@ describe('command transcript host styles', () => {
   })
   it('lets the log scroll within the host and hides only the reply composer', () => {
     const log = rule('.command-transcript-host .converse-log')
-    // P1: grows to 680 px at desktop heights, never below the old 420 px cap,
-    // and reserves the chrome so the assistant head stays on screen.
-    expect(log).toMatch(/max-height:\s*max\(min\(40vh,\s*420px\),\s*min\(64dvh,\s*680px,\s*calc\(100dvh - 320px\)\)\)\s*;/)
+    // Reserve the live header, environment strip, prompt dock, and Assistant
+    // header while retaining enough height for the scrolling log.
+    expect(log).toMatch(/max-height:\s*max\(180px,\s*calc\(100dvh - var\(--drawer-top,\s*44px\) - var\(--environment-strip-height,\s*50px\) - var\(--environment-controls-bottom,\s*140px\) - 110px\)\)\s*;/)
     expect(log).toMatch(/overflow-y:\s*auto\s*;/)
     expect(rule('.command-transcript-host .converse-input')).toMatch(/display:\s*none\s*;/)
     const hidden = css.split('}').filter(block => block.includes('.command-transcript-host') && /display:\s*none/.test(block))
