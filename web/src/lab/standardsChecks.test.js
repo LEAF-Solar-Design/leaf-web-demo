@@ -9,7 +9,7 @@ describe('Lab standards checks', () => {
   })
 
   it('uses the current browser glossary including its newer terms', () => {
-    expect(glossary.terms).toHaveLength(40)
+    expect(glossary.terms).toHaveLength(42)
     expect(replacedWordsIn('Runner release')).toEqual(['runner'])
     expect(replacedWordsIn('The bot ran a Test order')).toEqual([])
     expect(replacedWordsIn('probe settlement')).toEqual(['probe', 'settlement'])

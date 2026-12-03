@@ -19,7 +19,7 @@ const edgeTypes = { latency: LatencyPipe }
 const directionRefusal = 'Connect an output to an input'
 const asPipe = connection => ({ from: { node: connection.source, port: connection.sourceHandle }, to: { node: connection.target, port: connection.targetHandle } })
 
-function Editor({ initialDocument, onChange, entries, measurements, upstream, codeEvidence, tools, onLoadTools }) {
+function Editor({ initialDocument, onChange, entries, measurements, runId, upstream, codeEvidence, tools, onLoadTools }) {
   const [document, setDocument] = useState(() => roundTrip(initialDocument || emptyGraph()))
   const [initialLayoutDocument] = useState(document)
   const [layoutRunner] = useState(createDependencyLayoutRunner)
@@ -128,7 +128,7 @@ function Editor({ initialDocument, onChange, entries, measurements, upstream, co
     }
     return { id: block.id, type: 'block', position: positions[block.id] || { x: index * 370, y: 30 }, selected: selected === block.id,
       data: { manifest, unresolved: problem, missing: missingInputs(document, block, entries), settingsError,
-        measurement: measurements.blocks?.[block.id], pending, handleAllowed } }
+        measurement: measurements.blocks?.[block.id], runId, blockId: block.id, pending, handleAllowed } }
   })
   const edges = document.pipes.map(pipe => {
     const source = resolveManifest(document.blocks.find(block => block.id === pipe.from.node), entries)
@@ -148,7 +148,7 @@ function Editor({ initialDocument, onChange, entries, measurements, upstream, co
     <Palette entries={entries} onAdd={add} armed={armed} onArm={setArmed} searchRef={search} tools={tools} onLoadTools={onLoadTools} />
     <section className="lab-canvas-region" aria-label="Dependency canvas">
       <header><h2>Dependency canvas</h2><button type="button" disabled={layoutBusy} title={layoutBusy ? 'Arranging the blocks. Please wait.' : undefined} onClick={relayout}>Relayout</button>
-        <button type="button" onClick={() => flow.fitView({ padding: 0.2 })}>Fit cards</button></header>
+        <button type="button" onClick={() => flow.fitView({ maxZoom: 1, minZoom: 0.65, padding: 0.15 })}>Fit cards</button></header>
       <div className="lab-flow" ref={canvas} onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = 'copy' }}
         onDrop={event => {
           event.preventDefault()
@@ -157,7 +157,7 @@ function Editor({ initialDocument, onChange, entries, measurements, upstream, co
           else setMessage('Block kind is not in this canvas registry')
         }}>
         <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
-          minZoom={0.1} maxZoom={3} fitView nodesConnectable edgesReconnectable={false}
+          minZoom={0.1} maxZoom={3} fitView fitViewOptions={{ maxZoom: 1, minZoom: 0.65, padding: 0.15 }} nodesConnectable edgesReconnectable={false}
           onNodeClick={(_, node) => setSelected(node.id)} onPaneClick={event => {
             if (armed) { add(armed, flow.screenToFlowPosition({ x: event.clientX, y: event.clientY })); setArmed(null) }
             else setSelected(null)
@@ -232,6 +232,6 @@ function Editor({ initialDocument, onChange, entries, measurements, upstream, co
   </div>
 }
 
-export default function LabCanvas({ initialDocument, onChange, entries = registry, measurements = {}, upstream = {}, codeEvidence, tools = [], onLoadTools }) {
-  return <ReactFlowProvider><Editor initialDocument={initialDocument} onChange={onChange} entries={entries} measurements={measurements} upstream={upstream} codeEvidence={codeEvidence} tools={tools} onLoadTools={onLoadTools} /></ReactFlowProvider>
+export default function LabCanvas({ initialDocument, onChange, entries = registry, measurements = {}, runId = 'local', upstream = {}, codeEvidence, tools = [], onLoadTools }) {
+  return <ReactFlowProvider><Editor initialDocument={initialDocument} onChange={onChange} entries={entries} measurements={measurements} runId={runId} upstream={upstream} codeEvidence={codeEvidence} tools={tools} onLoadTools={onLoadTools} /></ReactFlowProvider>
 }
