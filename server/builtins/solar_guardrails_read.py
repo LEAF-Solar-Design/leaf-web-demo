@@ -57,7 +57,8 @@ def _sized_module(graph):
     if len(values) != 1:
         raise GraphValidationError("GUARDRAILS_SIZING_AMBIGUOUS")
     (voc, bvoc, pmp, vmp, imp, panels_in_sequence), = values
-    module = {"Voc": voc, "BVoc": bvoc, "Pmp": pmp, "Vmp": vmp, "Imp": imp,
+    module = {"Voc": voc, "BVoc": solar_sizing_client.bvoc_percent_per_c(voc, bvoc),
+              "Pmp": pmp, "Vmp": vmp, "Imp": imp,
               "NumPanelsInSequence": panels_in_sequence}
     return module, evidence["mode"]
 

@@ -13,8 +13,9 @@ def _cold_module_voltage(graph):
             return None, None, "global_module_voltage_required"
         record = next(iter(evidence["records"].values()))
         response = solar_sizing_client.SizingResponse.model_validate(record["response"])
-        voltage = solar_sizing_client.compute_voc_cold(response.voc, response.bvoc,
-                                                       response.min_temp)
+        voltage = solar_sizing_client.compute_voc_cold(
+            response.voc, solar_sizing_client.bvoc_percent_per_c(response.voc, response.bvoc),
+            response.min_temp)
     except GraphValidationError as error:
         return None, None, error.code.lower()
     except ValueError:

@@ -32,10 +32,10 @@ SMALL_DERIVED = {
     "panels_in_sequence": 10,
     "voc_cold": {
         "passes": True, "override_accepted": False, "suggested_string_length": 0,
-        "per_module": 52.5, "string_voltage": 525.0, "max_dc_voltage": 600.0,
+        "per_module": 55.00000000000001, "string_voltage": 550.0000000000001, "max_dc_voltage": 600.0,
     },
     "module_power_watts": 400.0,
-    "output_graph_sha256": "1847203a6e251c2781bab8cd70eacb71a353c11f4467efe84620033580671941",
+    "output_graph_sha256": "0066da643899636ce1bec5a7cd118752f8357661a9ec37c424b8a0543d0c00b1",
 }
 
 
@@ -384,14 +384,16 @@ def test_standalone_frozen_capture(source, recorded, monkeypatch):
     monkeypatch.setattr(cloud, "resolve_grant", lambda *args: SimpleNamespace(access_token="fixture-token"))
     monkeypatch.setattr(cloud.requests, "post", post)
     params = _params(source, recorded[0])
+    # Keep the frozen wire capture; explicitly accept the corrected safe length.
+    params["accepted_string_length"] = 26
     before = copy.deepcopy((source, params))
     result = _builtin().size_strings(source, params, tenant_id="fixture-org", job_id="fixture-job")
     assert len(captured) == 1 and captured[0][0] == cloud.SIZING_URL
     assert _sha(captured[0][1]["data"]) == "c2adcc2616b290a64eacbdc9f3857447d5de567a3d297bb23b87d7bdabe269b5"
     record = result["records"][source["settings"]["id"]]
-    assert cloud.digest(record) == "4d56af03ffa1412389d58db8224211e12f086b928698eddc47ba617057fe0fe8"
-    assert cloud.digest(result) == "2b3e9acadf244ffd4b67e6aa4623dfef2eb14899f05866969342758d7faa6859"
-    assert _sha(serialize_graph(result["graph"]).encode("utf-8")) == "c2aff55d208db02ca4294232649b5c85d9f819656225d1d2436736a1b9e59ac1"
+    assert cloud.digest(record) == "050857003e0340dec1eeb3156efcd86f4508487d4b54cc7990d271988ed84329"
+    assert cloud.digest(result) == "867f92c7214ba6c1a0f4dd0a92ad0679c26c21f085a6ef21e3e51423eea5a7c3"
+    assert _sha(serialize_graph(result["graph"]).encode("utf-8")) == "7d6e61130058ff1bd92f4ba499d3e5da25240476a4e16db410cf25b239382eaa"
     assert (source, params) == before
 
 

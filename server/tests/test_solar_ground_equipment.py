@@ -58,6 +58,10 @@ CONVERTED_BASIS = "fb773c11b8a39a7e5786b4301a4a3e66cb568fb6273214f4b92c6409e09a7
 SIZED_SHA = "aa7e815c169780207578046380c915903180340502f5c0071f623205b0e07fd8"
 STRUNG_SHA = "d9fbe549a60289ec083f339992f9bd580207c0bded2197535627df5dcf9e6717"
 EQUIPPED_SHA = "9f344ba1e0746ccf22364e550e5a0ae11f5564f35fda61bfacd70c165ee83b47"
+PER_MODULE_COLD = 56.22116500626802
+SAFE_SIZING = {"panels_in_sequence": 26, "voc_cold": {
+    "passes": True, "override_accepted": False, "suggested_string_length": 0,
+    "per_module": PER_MODULE_COLD, "string_voltage": 1461.7502901629687, "max_dc_voltage": 1500.0}}
 # The whole readiness map has 55 entries after X02's solar-add-all-inverters.
 # The PVcase readers require conversion on this W1 fixture.
 W1_READINESS_SHA = "be7f9ecd19cb8694fe3470b0c3beba834d86f3ee5e709c314ec78eaee74cfd2e"
@@ -73,6 +77,25 @@ class FixedDatetime:
 def lsha(value):
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                              allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def sizing_snapshot_sha(value):
+    """Pin corrected sizing exactly, then reuse the historical digest for every other graph field."""
+    value = copy.deepcopy(value)
+    settings = value["settings"]
+    record = settings["extra"]["string_sizing"]["records"][settings["id"]]
+    assert {key: settings[key] for key in SAFE_SIZING} == SAFE_SIZING
+    assert record["sizing"] == SAFE_SIZING
+    assert record.pop("accepted_string_length") == 26
+    # These values only restore the old snapshot's representation after the corrected fields
+    # above have been checked; they are not the expected outcome of the current cold-Voc guard.
+    historical = {"panels_in_sequence": 27, "voc_cold": {
+        "passes": True, "override_accepted": False, "suggested_string_length": 0,
+        "per_module": 54.49452456029573, "string_voltage": 1471.3521631279848,
+        "max_dc_voltage": 1500.0}}
+    settings.update(copy.deepcopy(historical))
+    record["sizing"] = historical
+    return lsha(value)
 
 
 def _code(fn, *args, **kwargs):
@@ -139,7 +162,8 @@ def size_params(g, mode="global", targets=None):
                 {} if mode == "global" else {"module_name": "fixture-module",
                                              "full_inverter_name": "fixture-inverter"}))
                 for ref in ids},
-            "grant_ref": "fixture-grant", "confirm": True}
+            "grant_ref": "fixture-grant", "confirm": True,
+            **({"accepted_string_length": 26} if mode == "global" else {})}
 
 
 def sized(g, mode="global", targets=None):
@@ -289,27 +313,52 @@ def test_ground_equipment_module_import_never_loads_the_codec():
 
 def test_ground_equipment_size_strings_commits_on_a_converted_design(graph, service):
     g = converted(graph)
+    # 52.58 + 0.13145 * (25 - -2.700000047683716) = 56.22116500626802 V/module.
+    assert cloud.recommend(cloud.SizingResponse.model_validate(RECORDED["response"])) == {
+        "panels_in_sequence": 27, "voc_cold": {
+            "passes": False, "override_accepted": False, "suggested_string_length": 26,
+            "per_module": PER_MODULE_COLD, "string_voltage": 1517.9714551692366,
+            "max_dc_voltage": 1500.0}}
+    params = size_params(g)
+    del params["accepted_string_length"]
+    before = copy.deepcopy(g)
+    assert _code(_fresh("solar_size_strings").run_bound, g, params,
+                 tenant_id=TENANT, job_id="size-job") == "COLD_VOLTAGE_FAILED"
+    assert g == before
     out = sized(g)
-    assert (out["rev"], out["parent_rev"], out["settings"]["panels_in_sequence"]) == (2, 1, 27)
+    assert (out["rev"], out["parent_rev"], out["settings"]["panels_in_sequence"]) == (2, 1, 26)
     assert [frame["module_power_watts"] for frame in out["frames"]] == [595.0, 595.0]
     assert out["settings"]["extra"]["string_sizing"]["basis_sha256"] == cloud.sizing_basis(out)
     assert out["settings"]["global_string_sizing_confirmed"] is True
     cloud.require_sizing(out)
     assert validate_graph(copy.deepcopy(out)) == out
-    assert lsha(out) == SIZED_SHA and len(service) == 1
+    assert sizing_snapshot_sha(out) == SIZED_SHA and len(service) == 2
     assert codec.expand_graph(out) == sized(codec.expand_graph(g))
 
 
-def test_ground_equipment_size_strings_zones_read_each_frames_slots(graph, service):
+def test_ground_equipment_size_strings_zones_read_each_frames_slots(graph, service, monkeypatch):
     g = zones_over(graph, converted(graph), ((0, 3), (3, 5)))
     zone_ids = [zone["id"] for zone in g["electrical_zones"]]
+    before = copy.deepcopy(g)
+    assert _code(sized, g, "zones", zone_ids) == "COLD_VOLTAGE_FAILED"
+    assert g == before and len(service) == 2
+    # Zones cannot accept a shorter length: use an explicitly synthetic safe service answer.
+    response = copy.deepcopy(RECORDED["response"])
+    response["simulation_results"]["standard"]["string_length"] = 26.0
+
+    def post(request, grant):
+        service.append(request.wire())
+        return canonical_bytes(response)
+
+    monkeypatch.setattr(cloud, "post_string_length", post)
     out = sized(g, "zones", zone_ids)
     # Each compact frame lies inside exactly one zone, so each takes that zone's recorded module power.
     assert [frame["module_power_watts"] for frame in out["frames"]] == [595.0, 595.0]
-    assert [zone["panels_in_sequence"] for zone in out["electrical_zones"]] == [27, 27]
+    assert [zone["panels_in_sequence"] for zone in out["electrical_zones"]] == [26, 26]
+    assert [{key: zone[key] for key in SAFE_SIZING} for zone in out["electrical_zones"]] == [SAFE_SIZING] * 2
     assert out["settings"]["global_string_sizing_confirmed"] is False
     cloud.require_sizing(out)
-    assert len(service) == 2
+    assert len(service) == 4
     assert codec.expand_graph(out) == sized(codec.expand_graph(g), "zones", zone_ids)
 
 
@@ -317,7 +366,7 @@ def test_ground_equipment_size_strings_zones_read_each_frames_slots(graph, servi
 
 def test_ground_equipment_assigns_slot_strings(graph, service, pinned):
     g = strung(sized(converted(graph)), pinned)
-    assert lsha(g) == STRUNG_SHA and [s["module_count"] for s in g["strings"]] == [3, 2]
+    assert sizing_snapshot_sha(g) == STRUNG_SHA and [s["module_count"] for s in g["strings"]] == [3, 2]
     out = equip(g)
     assert (out["rev"], out["parent_rev"]) == (5, 4)
     assert [s["inverter_ref"] for s in out["strings"]] == [INV, INV]
@@ -331,7 +380,7 @@ def test_ground_equipment_assigns_slot_strings(graph, service, pinned):
     assert [f["ground_slots"] for f in out["frames"]] == [f["ground_slots"] for f in g["frames"]]
     assert solar_equipment.equipment_ready(out) is True
     assert validate_graph(copy.deepcopy(out)) == out
-    assert lsha(out) == EQUIPPED_SHA
+    assert sizing_snapshot_sha(out) == EQUIPPED_SHA
 
 
 def test_ground_equipment_equals_the_expansion(graph, service, pinned):
@@ -356,7 +405,7 @@ def test_ground_equipment_power_reads_each_slot_frame(graph, service, pinned, li
 
 def test_ground_equipment_voltage_counts_slot_modules(graph, service, pinned):
     g = strung(sized(converted(graph)), pinned)
-    # 54.49452456029573 V cold per module: 3 modules are 163.48 V, 2 modules 108.99 V.
+    # 56.22116500626802 V cold per module: 3 modules are 168.66 V, 2 modules 112.44 V.
     out = equip(g, max_dc_voltage=150)
     assert [s["validity"] for s in out["strings"]] == [
         {"state": "invalid", "reasons": ["EQUIPMENT_VOLTAGE_EXCEEDED"]}, {"state": "valid", "reasons": []}]
@@ -411,12 +460,15 @@ def test_ground_equipment_b18_site(graph, service):
                               for n, s in enumerate(g["strings"])]}
     sdg._reset_validation_caches()
     out = solar_local_graph._load_builtin(EQUIPMENT).run(copy.deepcopy(g), params)
-    assert sum(s["validity"]["state"] == "valid" for s in out["strings"]) == 2607
+    assert sum(s["validity"]["state"] == "valid" for s in out["strings"]) == 237
+    assert sum(s["validity"] == {"state": "invalid", "reasons": ["EQUIPMENT_VOLTAGE_EXCEEDED"]}
+               for s in out["strings"]) == 2370
     assert [s["inverter_ref"] for s in out["strings"]] == [INV] * 2607
     assert len(out["inverters"][0]["input_assignments"]) == 2607
-    # 69,678 modules of 595 W: 41,458.41 kW on the one inverter, voltage 27 x 54.4945 V = 1,471.35 V.
-    assert out["inverters"][0]["validity"] == {"state": "valid", "reasons": []}
-    assert solar_equipment.equipment_ready(out) is True
+    # 69,678 modules of 595 W: 41,458.41 kW. Each frame has ten 27-module strings
+    # at 1,517.97 V (over 1500 V) and one safe 24-module remainder.
+    assert out["inverters"][0]["validity"] == {"state": "invalid", "reasons": ["EQUIPMENT_VOLTAGE_EXCEEDED"]}
+    assert solar_equipment.equipment_ready(out) is False
 
 
 # ------------------------------------------------------------------ readiness --

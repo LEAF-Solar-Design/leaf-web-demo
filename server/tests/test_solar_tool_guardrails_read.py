@@ -245,7 +245,7 @@ def test_guardrails_read_graph_cases(builtin, graph, passing, service, monkeypat
     g = make_graph(graph, passing, monkeypatch, case)
     validate_graph(g)
     if case == "G1":
-        assert digest(g) == "5127f9adc6ec07baa94ac19206973a2abc87746578b3519ecca8c56b606bb502"
+        assert digest(g) == "d35b88f7426964188feae69804cf1ff954905e655812afe428eafb617b0b0468"
     output = builtin.run(g, PARAMS.get(case, {}))
     assert (len(canonical_bytes(output)), digest(output)) == CANONICAL[case]
     assert solar_local_graph.stable_numbers(output)
@@ -298,6 +298,40 @@ def test_per_string_voltage_uses_saved_module_counts_and_inverter_limit(builtin,
     assert longer["cold_dc_limit"]["saved_inverter_max_dc_v"] == 75
     assert longer["cold_dc_limit"]["status"] == "fail"
     assert shorter["cold_dc_limit"]["status"] == "pass"
+
+
+def test_service_bvoc_is_converted_for_guardrails_and_string_voltage(builtin, g1, monkeypatch):
+    evidence = copy.deepcopy(solar_sizing_client.require_sizing(g1))
+    response = next(iter(evidence["records"].values()))["response"]
+    response.update(voc=49.0, bvoc=-0.15, min_temp=-15.0)
+    monkeypatch.setattr(solar_sizing_client, "require_sizing", lambda graph: evidence)
+    # The guardrails engine uses the project lookup, independently of service min_temp.
+    monkeypatch.setattr(solar_guardrails, "min_temp_c", lambda lat, lon: -15.0)
+    g1["inverters"][0]["max_dc_voltage"] = 600
+    g1["strings"][0]["module_count"] = 11
+    intake, _ = builtin.graph_intake(g1, None)
+    snapshot = solar_guardrails.build_snapshot(intake, "drawing")
+    assert snapshot["module_bvoc_pct"] == pytest.approx(-0.15 / 49 * 100, rel=1e-12)
+    cold = snapshot["module_voc"] * (1 + snapshot["module_bvoc_pct"] / 100 * (-15 - 25))
+    assert cold == pytest.approx(55.0, rel=1e-12)
+    snapshot["panels_in_sequence"] = 11
+    assert solar_guardrails.cold_voc(snapshot) == [solar_guardrails.CRITICAL]
+    result = builtin.run(g1, {"per_string_voltage": True})
+    row = result["rows"][0]["cold_dc_limit"]
+    assert row["voc_v"] / 11 == pytest.approx(55.0, rel=1e-12)
+    assert row["status"] == "fail"
+    assert 49 * (1 + -0.15 / 100 * (-15 - 25)) * 11 < 600
+
+
+def test_zero_service_voc_refuses_graph_voltage_inputs(builtin, g1, monkeypatch):
+    evidence = copy.deepcopy(solar_sizing_client.require_sizing(g1))
+    next(iter(evidence["records"].values()))["response"]["voc"] = 0
+    monkeypatch.setattr(solar_sizing_client, "require_sizing", lambda graph: evidence)
+    with pytest.raises(GraphValidationError, match="GUARDRAILS_SIZING_REQUIRED"):
+        builtin.graph_intake(g1, None)
+    result = builtin.run(g1, {"per_string_voltage": True})
+    assert all(row["cold_dc_limit"] == {"status": "unverified", "reason": "invalid_module_voltage"}
+               for row in result["rows"])
 
 
 @pytest.mark.parametrize(("case", "reason"), [

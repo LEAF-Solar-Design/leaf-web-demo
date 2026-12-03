@@ -11,9 +11,9 @@ from test_solar_ground_equipment import service, pinned  # noqa: F401
 from test_w1_design_graph import graph  # noqa: F401
 
 READY = {"input_ready": True, "input_reason": None}
-F_SHA = "9ca79e124fc98e024b65293fe28302dacd2ccbad7087012a1e8799a5b1ba9ac7"
-SUCCESS_SHA = "f3bf59e27d2dab5fd246f1a7cff37a1e715e3856429b55d36d5e5a515e727b5c"
-RAIL_SHA = "b2caa7915765e0014ea05f6bc3bb31214e4a0c8ee8087386277edaa4b38387c8"
+F_SHA = "44f9cf001fcf0e85408a10962810e68f9f348d6efc433079c947df8b29e0adde"
+SUCCESS_SHA = "db194b3fcb5569a9eeaf55545930027284776e282fa15407fa95da7bcda360f2"
+RAIL_SHA = "a4cc5866e745022e7de23996a700b2a8a77da060b2996b87fe1a9ff3c22edad0"
 GROUPS = [{"outlines": [[[1.0, 0.0], [-1.0, 0.0], [-1.0, 6.0], [1.0, 6.0]],
                          [[4.5, 0.0], [3.5, 0.0], [3.5, 10.0], [4.5, 10.0]]]}]
 
@@ -29,6 +29,21 @@ def mode(g):
         g, {"expected_rev": g["rev"], "changes": {"use_l2_collectors": True}})
 
 
+def assert_ground_sizing_and_membership(g):
+    # Both builders retain the same five Ground slots, strung as three and two.
+    # The corrected sizing limit changes neither membership nor footprints.
+    settings = g["settings"]
+    assert settings["panels_in_sequence"] == 26
+    assert settings["voc_cold"]["passes"] is True
+    assert settings["voc_cold"]["per_module"] == pytest.approx(56.22116500626802)
+    assert len(g["frames"]) == 2 and g["panels"] == []
+    ids = ge.slots(g)
+    assert len(ids) == 5
+    assert [s["module_count"] for s in g["strings"]] == [3, 2]
+    assert [s["ordered_panel_refs"] for s in g["strings"]] == [ids[:3], ids[3:5]]
+    assert t.builtin().ground_panel_groups(g) == GROUPS
+
+
 @pytest.fixture
 def ground_chain(graph, service, pinned):
     converted = ge.converted(graph)
@@ -37,6 +52,14 @@ def ground_chain(graph, service, pinned):
     equipped = ge.equip(strung)
     ground = mode(equipped)
     f = t.local._load_builtin("solar-central-inverter-add").run(ground, central_params(ground))
+    assert_ground_sizing_and_membership(f)
+    # Pin the complete pre-equipment graph against its historical golden after
+    # checking only the corrected sizing fields (including the accepted record).
+    assert ge.sizing_snapshot_sha(strung) == ge.STRUNG_SHA
+    for key in ("frames", "panels"):
+        assert {item["id"] for item in f[key]} == {item["id"] for item in strung[key]}
+    assert {s["id"]: (s["ordered_panel_refs"], s["module_count"]) for s in f["strings"]} == {
+        s["id"]: (s["ordered_panel_refs"], s["module_count"]) for s in strung["strings"]}
     assert f["rev"] == 7 and t.digest(f) == F_SHA
     return {"converted": converted, "sized": sized, "strung": strung,
             "equipped": equipped, "ground": ground, "F": f}
@@ -249,7 +272,15 @@ def walk(graph, pinned, monkeypatch, through=8):
 def test_feeders_ground_rail(graph, service, pinned, monkeypatch):
     backend, receipt = walk(graph, pinned, monkeypatch)
     out = t.head_graph(backend)
+    assert_ground_sizing_and_membership(out)
     assert out["rev"] == 8 and t.digest(out) == RAIL_SHA
+    route = feeder(out)
+    assert len(out["inverters"]) == 2 and len(out["routes"]) == 1
+    assert route["from_ref"] == next(i["id"] for i in out["inverters"] if not i["is_l2"])
+    assert route["to_ref"] == next(i["id"] for i in out["inverters"] if i["is_l2"])
+    assert len(route["points"]) == 3
+    for point, expected in zip(route["points"], [[5, 0], [5, 12], [2, 12]]):
+        assert point == pytest.approx(expected, abs=1e-9, rel=0)
     assert feeder(out)["length_ft"] == pytest.approx(49.21259842519686, abs=1e-9, rel=0)
     assert t.latest(backend) == 9
     replay = ge.dispatch(backend, t.TOOL, {"expected_rev": 7}, 8, "ground-feeders-8")

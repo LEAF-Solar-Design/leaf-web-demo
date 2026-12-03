@@ -121,7 +121,7 @@ def i8(graph, passing, service):
     return copy.deepcopy(_I8["graph"])
 
 
-I8_SHA = "0732c4c09af1b126ef18e2328fe4cdfd8fb80293ba891317fc03b7d206b80d83"
+I8_SHA = "99dc157588d73819e63103e8150974fa6e3d20887f5814ecce07079c42fe138e"
 
 
 def unsized(g):
@@ -188,6 +188,22 @@ def test_cable_export_i8_graph(i8):
     kinds = [r["route_kind"] for r in i8["routes"]]
     assert (len(i8["panels"]), len(i8["strings"]), len(i8["inverters"]), len(i8["routes"])) == (2345, 173, 22, 360)
     assert (kinds.count("start homerun"), kinds.count("end homerun"), kinds.count("feeder")) == (173, 173, 14)
+    # Cold-Voc correction changes the synthetic sizing evidence, not the captured
+    # cable topology: settings and record length 27 -> 26, per-module voltage
+    # ~54.49 -> ~56.22 V, string voltage and response/wire evidence hashes change.
+    # Every captured string retains its own module count and membership.
+    state = st.load_state(STATES / "state-i8.json")
+    expected_counts = {row["string"]: int(row["_detail"]["panel_count"])
+                       for row in state["rows"]["string-assignment"]}
+    assert {s["provenance"]["source_handle"]: s["module_count"] for s in i8["strings"]} == expected_counts
+    settings = i8["settings"]
+    record = settings["extra"]["string_sizing"]["records"][settings["id"]]
+    assert settings["panels_in_sequence"] == record["sizing"]["panels_in_sequence"] == 26
+    assert record["response"]["simulation_results"]["standard"]["string_length"] == 26.0
+    assert settings["voc_cold"] == record["sizing"]["voc_cold"]
+    assert settings["voc_cold"]["passes"] is True
+    assert settings["voc_cold"]["per_module"] == pytest.approx(56.22116500626802)
+    assert settings["voc_cold"]["string_voltage"] == pytest.approx(1461.7502901629687)
     assert (sha(i8), i8["rev"], i8["parent_rev"], i8["settings"]["use_l2_collectors"]) == (I8_SHA, 1, 0, True)
     assert require_current_export(i8) == i8
 

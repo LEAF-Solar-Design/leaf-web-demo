@@ -19,6 +19,15 @@ VALID = {"state": "valid", "reasons": []}
 STALE = {"state": "stale", "reasons": ["upstream_corrected"]}
 INVALID = {"state": "invalid", "reasons": ["upstream_corrected"]}
 
+# All graph goldens below retain admission_equipped's corrected sizing evidence:
+# settings.panels_in_sequence 27 -> 26; voc_cold.per_module
+# 54.49452456029573 -> 56.22116500626802 V; voc_cold.string_voltage
+# 1471.3521631279848 -> 1461.7502901629687 V. The stored sizing record has
+# the same changes and now records accepted_string_length=26.
+# Explicit module counts remain [3, 2] for swap/refresh, flip and conductors,
+# [3] for delete/refresh, [] for delete-all, and [1, 4] for correction/refresh.
+# Even delete-all retains settings and its sizing record, so its digest moves.
+
 
 def requests(g):
     return g["extra"]["equipment"]["assignment_requests"]
@@ -62,7 +71,7 @@ def test_delete_prunes_intent(admission_equipped, monkeypatch):
     assert_assignments(out, requests(g)[:1])
     assert out["inverters"][0]["validity"] == STALE
     assert solar_equipment.equipment_ready(out) is True
-    assert lsha(out) == "cdf2dcc14e65c2729a1e22e7731e5fddce39b4b50c23430d6e9b0da1a18ceeac"
+    assert lsha(out) == "a9095b89a14f6c6551ca94367ae0c79bd4347537b56e6580427ae594b07be73e"
 
 
 def test_equipment_refreshes_after_delete(admission_equipped, monkeypatch):
@@ -72,7 +81,7 @@ def test_equipment_refreshes_after_delete(admission_equipped, monkeypatch):
     assert out["rev"] == 7
     assert out["inverters"][0]["validity"] == VALID
     assert solar_equipment.equipment_ready(out) is True
-    assert lsha(out) == "800bb11c6d374fc68f65972feac12046ed7f31b1ed6a96c9e12af332f621b625"
+    assert lsha(out) == "01fb4e89638488a7a0e4aa297b2d3427486d3f7f6dd45fb8acaad1ab91d7afe9"
 
 
 def test_delete_every_string_prunes_every_request(admission_equipped, monkeypatch):
@@ -80,7 +89,7 @@ def test_delete_every_string_prunes_every_request(admission_equipped, monkeypatc
     assert out["rev"] == 6 and out["strings"] == []
     assert_assignments(out, [])
     assert solar_equipment.equipment_ready(out) is False
-    assert lsha(out) == "41e742be6b5dd0d93d61293b39d455273fbb536b70f2effc4d112f56e0a41e62"
+    assert lsha(out) == "73579e727382a7f4c4a60edb89b9f71f2e8fa589740587eaa78904256be09c2b"
 
 
 def test_swap_moves_intent_with_inputs(admission_equipped, monkeypatch):
@@ -92,7 +101,8 @@ def test_swap_moves_intent_with_inputs(admission_equipped, monkeypatch):
     assert_assignments(out, expected)
     assert out["inverters"][0]["validity"] == VALID
     assert solar_equipment.equipment_ready(out) is True
-    assert lsha(out) == "4c2fb1101859a7a3a1c1d6a9d1e6f74bd7caef90a6e25ea032c3ce47494b3b2c"
+    # Same fixture and swap as test_ground_admission_graph_tools[string_swap].
+    assert lsha(out) == "7069e35a0b38d41aea315841e427bbd1d2d837f57c5798928e9e6cdc86f46252"
 
 
 def test_equipment_preserves_swapped_inputs(admission_equipped, monkeypatch):
@@ -103,7 +113,7 @@ def test_equipment_preserves_swapped_inputs(admission_equipped, monkeypatch):
     assert [a["string_ref"] for a in out["inverters"][0]["input_assignments"]] == [
         s["id"] for s in admission_equipped["strings"]][::-1]
     assert solar_equipment.equipment_ready(out) is True
-    assert lsha(out) == "d56e44425fe021cd9a37092f5817bdd1d84542566161a03f8b303f7a17e91820"
+    assert lsha(out) == "ef9bcf694f384f8e3de6a37ea51e83fd62edc3696f39dbb95f89ea58964f059a"
 
 
 def test_correction_keeps_intent_and_stales_dependents(admission_equipped, monkeypatch):
@@ -114,7 +124,7 @@ def test_correction_keeps_intent_and_stales_dependents(admission_equipped, monke
     assert out["inverters"][0]["validity"] == STALE
     assert requests(out) == requests(admission_equipped)
     assert solar_equipment.equipment_ready(out) is False
-    assert lsha(out) == "1cb21ed2b109bb675b748a66affccce77c9655389438ae50334fc99a76f17988"
+    assert lsha(out) == "f395ee0fd3b585cb1176af4de7cd1cd7369f8929239720c3e538e7f4acaf066e"
 
 
 def test_equipment_refreshes_inverter_but_not_corrected_strings(admission_equipped, monkeypatch):
@@ -124,12 +134,12 @@ def test_equipment_refreshes_inverter_but_not_corrected_strings(admission_equipp
     assert [s["validity"] for s in out["strings"]] == [INVALID, INVALID]
     assert out["inverters"][0]["validity"] == VALID
     assert solar_equipment.equipment_ready(out) is False
-    assert lsha(out) == "119b130f05137fb02938468159a62d851d992d1dcc34353212e1082672fbc35b"
+    assert lsha(out) == "fc5beaa3d6391f87565acf7b481ab775fb47847a323bfb210108a311be3f3836"
 
 
 @pytest.mark.parametrize("tool,digest", [
-    ("solar-string-flip", "fe7dffe7d096ef0f1aceba10a66d7843337b13477f863eae4fd2d17fe9d3506f"),
-    ("solar-string-conductors", "4fd107efd85035f3ab9ed8ff01edc0d7c41d4a92248510a8947e975ada48cd81"),
+    ("solar-string-flip", "4b9af36f6696fc0c33c16f24477dfe06b5969bb828ca46574f5b8a04689829fc"),
+    ("solar-string-conductors", "cabe29372ad943b750e6c7c6dd2056cb9478bddb39025e7f10e099f526125813"),
 ], ids=["flip", "conductors"])
 def test_compatible_edits_keep_readiness(admission_equipped, monkeypatch, tool, digest):
     refs = [s["id"] for s in admission_equipped["strings"]]

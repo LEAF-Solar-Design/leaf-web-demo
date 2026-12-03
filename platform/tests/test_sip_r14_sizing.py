@@ -377,8 +377,11 @@ def test_success_chain(world, http, monkeypatch):
     g, e = context(s).graph, exchange(job)
     assert census(s) == (10, 9, 9, 1) and s.sends == [job.id]
     assert g["settings"]["panels_in_sequence"] == 10
+    bvoc_pct = SMALL["bvoc"] / SMALL["voc"] * 100.0
+    per_module = SMALL["voc"] * (1.0 + bvoc_pct / 100.0 * (SMALL["min_temp"] - 25.0))
     assert g["settings"]["voc_cold"] == {"passes": True, "override_accepted": False,
-        "suggested_string_length": 0, "per_module": 52.5, "string_voltage": 525.0, "max_dc_voltage": 600.0}
+        "suggested_string_length": 0, "per_module": per_module, "string_voltage": per_module * 10,
+        "max_dc_voltage": 600.0}
     assert len(s.jobs) == 9
     assert len(g["frames"]) == 1 and len(g["panels"]) == 10
     assert {p["frame_ref"] for p in g["panels"]} == {g["frames"][0]["id"]}
