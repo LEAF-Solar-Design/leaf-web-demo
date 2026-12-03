@@ -268,6 +268,7 @@ export default function GraphView({ hidden = false, initialDocument, entries, on
   const live = useLiveGraph({ provider, registry: toolEntries, revision: supplied ? revision : localRevision, artifacts: client })
   const [, refreshHead] = useState(0)
   const [runMessage, setRunMessage] = useState('')
+  const [confirmation, setConfirmation] = useState(null)
   const [reopenMessage, setReopenMessage] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const submissionPending = useRef(false)
@@ -561,7 +562,7 @@ export default function GraphView({ hidden = false, initialDocument, entries, on
     if (onRun || hidden || !live.ready || !runScopeReady || !savedCorpusAdmitted || !client.state.headLoaded || client.state.head == null || explicitlySignedOut.current) return
     void recoverRuns()
   }, [recoveryKey, hidden, live.ready, runScopeReady, savedCorpusAdmitted, client.state.headLoaded, onRun])
-  async function runSaved() {
+  async function runSaved(approved = null) {
     if (explicitlySignedOut.current || submissionPending.current || !runScopeReady || !savedCorpusAdmitted || !client.state.headLoaded || client.state.head == null || !live.ready) return
     submissionPending.current = true
     setSubmitting(true); setRunMessage('')
@@ -594,6 +595,14 @@ export default function GraphView({ hidden = false, initialDocument, entries, on
       }
       if (!submissionIntent.current?.unknown && !labValueStore.canAddRun()) { setRunMessage('Too many active runs (20). Wait for one to finish.'); return }
       if (scope !== currentRunScope()) return
+      const pairs = saved.graph.blocks.filter(block => block.registry.id === 'corpus-evaluator')
+      if (pairs.length && !submissionIntent.current?.unknown) {
+        const graphKey = canonicalJSON(saved.graph)
+        if (!approved || approved.scope !== scope || approved.graphKey !== graphKey) {
+          setConfirmation({ scope, graphKey, head, pairs })
+          return
+        }
+      }
       let intent = submissionIntent.current
       if (!intent || intent.scope !== scope) intent = { scope, id: newSubmissionId(), graphRevision: head, unknown: false }
       submissionIntent.current = intent
@@ -661,6 +670,12 @@ export default function GraphView({ hidden = false, initialDocument, entries, on
     && activeGraph.blocks.some(block => block.registry.id === 'corpus-evaluator')
   const savedCorpusError = currentAdmission?.error
   const validDocument = !waitingForCorpusManifest && live.ready ? live.draft.document : null
+  const showConfirmation = confirmation && !hidden && validDocument && !outcomeUnknown
+    && !recoveringRun && confirmation.scope === currentRunScope()
+    && confirmation.graphKey === canonicalJSON(validDocument)
+  useEffect(() => {
+    if (confirmation && !showConfirmation) setConfirmation(null)
+  }, [confirmation, showConfirmation])
   const pollers = useRef(new Map())
   const [sources] = useState(() => createStudioSources({
     fetchImpl: (path, init) => fetchWithBudget(globalThis.fetch, `${config.apiBase}${path}`, {
@@ -722,6 +737,22 @@ export default function GraphView({ hidden = false, initialDocument, entries, on
               else void runSaved()
             }}>
             {outcomeUnknown || recoveringRun || (receiptScope && recoveryReady !== recoveryKey && !onRun && client.state.head != null) ? 'Recover previous run' : onRun || client.state.head == null ? 'Run graph' : `Run saved revision r${client.state.head}`}</button>
+          {showConfirmation && <section aria-label="Confirm corpus evaluation">
+            <h3>Confirm evaluation of revision r{confirmation.head}</h3>
+            <ul>{confirmation.pairs.map(({ id, settings }) => <li key={id}>
+              <strong>{id}</strong>
+              {['corpus', 'suite'].map(kind => {
+                const reference = settings[kind]
+                const item = corpusOptions?.materials?.find(row => row.material_id === reference.material_id)
+                return <div key={kind}>{kind === 'corpus' ? 'Corpus' : 'Suite'}: {item?.name} {reference.material_id} ({reference.sha256.slice(0, 8)})</div>
+              })}
+            </li>)}</ul>
+            <button type="button" onClick={() => setConfirmation(null)}>Cancel</button>
+            <button type="button" disabled={submitting} onClick={() => {
+              setConfirmation(null)
+              void runSaved(confirmation)
+            }}>Confirm evaluation</button>
+          </section>}
           {(outcomeUnknown || recoveringRun) && <button type="button" disabled={submitting} onClick={() => {
             if (submissionIntent.current) forgetRunReceipt(receiptScope, submissionIntent.current.id)
             discovery.current = null
