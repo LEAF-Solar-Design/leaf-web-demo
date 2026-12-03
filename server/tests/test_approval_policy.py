@@ -116,8 +116,9 @@ _counter = [0]
 
 def _new_session(tenant_id: str = "tenant-p") -> Dict[str, Any]:
     _counter[0] += 1
-    return session_store.get_or_create_session(
-        tenant_id, f"dwg-policy-{_counter[0]}-{time.time()}")
+    drawing_id = f"dwg-policy-{_counter[0]}-{time.time_ns()}"
+    provision_drawing(tenant_id, drawing_id)
+    return session_store.get_or_create_session(tenant_id, drawing_id)
 
 
 def _wait_until(predicate, timeout_s: float = 5.0, poll_s: float = 0.02):

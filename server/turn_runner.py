@@ -81,6 +81,7 @@ import agent_ledger
 import broker_client
 import context_packet
 import deps
+import drawing_access
 import emf_metrics
 import entitlements
 import instant_execution
@@ -797,6 +798,12 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         entitlement_elevated = entitlement_elevated is True
     tenant_id = str(tenant_id)
     sess = _require_session(tenant_id, session_id)
+    if (sess.get("org_id") is None and sess.get("project_id") is None
+            and not drawing_access.standalone_drawing_readable(
+                sess["tenant_id"], sess.get("drawing_id"),
+            )):
+        raise TurnRejected(404, ErrorCode.SESSION_NOT_FOUND,
+                           f"unknown session_id {session_id!r}", pre_harness=True)
     if project_execution_context is not None:
         try:
             project_execution_context = project_context_binding.validate_binding(project_execution_context)

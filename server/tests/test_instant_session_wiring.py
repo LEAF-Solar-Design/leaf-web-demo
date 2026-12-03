@@ -393,6 +393,8 @@ def test_assignment_cache_evicts_oldest_entry_at_its_bound(monkeypatch):
 
 
 def test_turn_back_edge_receives_assignment_without_transcript_persistence(monkeypatch):
+    drawing_id = f"dwg-instant-{time.time_ns()}"
+    provision_drawing("tenant-demo", drawing_id)
     assignment = _assignment(session_id="session-1")
     captured = {"body": None, "headers": None}
     appended = []
@@ -400,7 +402,7 @@ def test_turn_back_edge_receives_assignment_without_transcript_persistence(monke
     monkeypatch.setenv("LEAF_CONVERSE_HARNESS_URL", "http://harness.internal")
     monkeypatch.setattr(
         turn_runner, "_require_session",
-        lambda *_args: {"drawing_id": "drawing-1", "model": None},
+        lambda *_args: {"tenant_id": "tenant-demo", "drawing_id": drawing_id, "model": None},
     )
     monkeypatch.setattr(turn_runner.session_store, "try_begin_turn", lambda *_a, **_k: True)
     monkeypatch.setattr(
