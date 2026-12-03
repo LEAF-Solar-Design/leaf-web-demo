@@ -90,7 +90,7 @@ describe('Lab issue sweep', () => {
     window.history.replaceState(null, '', '/app/lab')
     render(<LabWorkbench route={{ view: 'graph' }} status={{ state: 'on' }} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Draft blocks: 0' }))
-    fireEvent.click(screen.getByRole('link', { name: 'Test' }))
+    fireEvent.click(screen.getByRole('link', { name: 'History' }))
     expect(screen.getByText('History content')).toBeVisible()
     expect(window.location.pathname).toBe('/app/lab/history')
     fireEvent.click(screen.getByRole('link', { name: 'Strategy' }))
