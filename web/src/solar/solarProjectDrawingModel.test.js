@@ -125,6 +125,27 @@ describe('projectSolarDrawingView', () => {
     expect(projectSolarDrawingView({ ...input, solvePreview: null })).toEqual(saved)
   })
 
+  it('projects terminal groups only when they cover the entire selected frame', () => {
+    const input = fixture()
+    const graph = graphOf(input)
+    graph.rev = 3
+    graph.frames.push({ id: 'roof' }, { id: 'adjacent' })
+    graph.panels[0].frame_ref = 'roof'
+    graph.panels.push({ id: 'second', frame_ref: 'roof', centre: [6, 8] },
+      { id: 'adjacent-panel', frame_ref: 'adjacent', centre: [8, 10] })
+    freeze(input)
+    const saved = projectSolarDrawingView(input)
+    const solvePreview = freeze({ terminal: true, job_id: other, frame_id: 'roof', graph_revision: 3,
+      graph_sha256: input.contextView.intake.solar_design_graph_sha256, groups: [['second', 'panel']] })
+    const shown = projectSolarDrawingView({ ...input, solvePreview })
+    expect(shown.intake).toBe(saved.intake)
+    expect(shown.overlay.polylines).toEqual([...lines, { pts: [[3, 4], [1, 2]], color: '#60a5fa' }])
+    for (const groups of [[['second']], [['second', 'second']], [['second', 'adjacent-panel']]]) {
+      expect(projectSolarDrawingView({ ...input, solvePreview: { ...solvePreview, groups } })).toEqual(saved)
+    }
+    expect(projectSolarDrawingView({ ...input, solvePreview: { ...solvePreview, job_id: null } })).toEqual(saved)
+  })
+
   it('R13E-02 refuses missing or malformed canonical binding', () => {
     const good = fixture().solarBinding
     const cases = [

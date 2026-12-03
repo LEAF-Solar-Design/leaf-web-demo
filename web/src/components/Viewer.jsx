@@ -321,14 +321,20 @@ const Viewer = forwardRef(function Viewer(
   useEffect(() => { setInternalIntake(null); onIntakeOverrideRef.current?.(null, intake) }, [intake])
   const activeIntake = internalIntake || intake
   const sceneDrawingKey = activeIntake?.source === 'engine' ? `engine:${activeIntake.documentId}` : drawingKey
-  const { intake: overlayIntake, drawingKey: overlayDrawingKey, polylines: overlayLines } = solarOverlay ?? {}
+  const { intake: overlayIntake, drawingKey: overlayDrawingKey, polylines: overlayLines,
+    graphRev: overlayGraphRev, graphSha256: overlayGraphSha256 } = solarOverlay ?? {}
   const visibleSolarOverlay = useMemo(() => {
-    if (!overlayLines?.length || overlayIntake !== activeIntake || overlayDrawingKey !== sceneDrawingKey) return null
+    if (!Array.isArray(overlayLines) || overlayIntake !== activeIntake || overlayDrawingKey !== sceneDrawingKey) return null
     return {
       intake: overlayIntake, drawingKey: overlayDrawingKey,
+      graphRev: overlayGraphRev, graphSha256: overlayGraphSha256,
       polylines: overlayLines.filter(line => line.pts.length >= 2 && line.pts.every(finiteXY)),
     }
-  }, [overlayLines, overlayIntake, overlayDrawingKey, activeIntake, sceneDrawingKey])
+  }, [overlayLines, overlayIntake, overlayDrawingKey, overlayGraphRev, overlayGraphSha256, activeIntake, sceneDrawingKey])
+  const committedSolarOverlay = useRef(null)
+  useLayoutEffect(() => {
+    committedSolarOverlay.current = visibleSolarOverlay
+  }, [visibleSolarOverlay])
   const [solarRouteLayer, setSolarRouteLayer] = useState(null)
   const inspectorLayer = solarRouteLayer?.overlay === visibleSolarOverlay ? solarRouteLayer : null
   function selectSolarRoute(layer, id) {
@@ -703,6 +709,8 @@ const Viewer = forwardRef(function Viewer(
       pending: null, timer: null, history: [], committed: { version: 0, handles: [], entries: [], ms: null } }
     const observationCurrent = () => observation.alive && stateRef.current?.scene === scene
       && desiredSceneRef.current?.intake === activeIntake && desiredSceneRef.current?.drawingKey === sceneDrawingKey
+    const solarDrawListeners = new Set()
+    let solarDrawSerial = 0
     function invalidateObservation() {
       observation.generation++
       observation.pending = null
@@ -1079,13 +1087,42 @@ const Viewer = forwardRef(function Viewer(
     dom.addEventListener('pointermove', onPickMove)
 
     let raf
+    const renderScene = () => renderer.render(scene, camera)
+    function renderWithSolarObservation() {
+      if (!solarDrawListeners.size || !observationCurrent() ||
+          document.visibilityState !== 'visible' || !mount.isConnected ||
+          dom.clientWidth <= 0 || dom.clientHeight <= 0) return renderScene()
+      const overlay = committedSolarOverlay.current
+      const { solarLayer, solarOverlay: attachedOverlay } = stateRef.current
+      const graphRev = overlay?.graphRev ?? activeIntake.solar_design_graph?.rev
+      const graphSha256 = overlay?.graphSha256 ?? activeIntake.solar_design_graph_sha256
+      if (!overlay || renderer.getContext().isContextLost() ||
+          !Number.isSafeInteger(graphRev) || graphRev < 0 ||
+          typeof graphSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(graphSha256) ||
+          attachedOverlay !== overlay) return renderScene()
+      let memberships
+      if (solarLayer) memberships = solarLayer.captureStringDraws(renderScene)
+      else {
+        renderScene()
+        memberships = Object.freeze([])
+      }
+      if (memberships === null) return
+      const record = Object.freeze({
+        drawingKey: observationDrawingKey(sceneDrawingKey, activeIntake,
+          observationBindingRef.current.binding, observationBindingRef.current.parentDrawingKey),
+        graphRev, graphSha256, serial: ++solarDrawSerial, render_ms: performance.now(), memberships,
+      })
+      for (const listener of [...solarDrawListeners]) {
+        try { listener(record) } catch { solarDrawListeners.delete(listener) }
+      }
+    }
     function animate() {
       raf = requestAnimationFrame(animate)
       controls.update()
       // string-route draw-on animation (site stage); no-op when absent
       const sa = stateRef.current && stateRef.current.stringAnim
       if (sa) sa.tick()
-      renderer.render(scene, camera)
+      renderWithSolarObservation()
       observeRender()
     }
     animate()
@@ -1123,11 +1160,18 @@ const Viewer = forwardRef(function Viewer(
       stringGroup, rubberGroup, snapGroup, stringAnim: null,
       fitToBounds, dataSpan, tokens, sculpture, bridge,
       canRoll: () => !candidate && !marquee,
-      solarGroup, solarLayer: null,
+      solarGroup, solarLayer: null, solarOverlay: null,
       observation,
     }
     stateRef.current = sceneState
     const observationAPI = Object.freeze({
+      // The caller owns storage and the canvas evidence. This observes only
+      // viewport-intersecting geometry submitted by the mounted renderer.
+      subscribeSolarDraws(listener) {
+        if (!observationCurrent() || typeof listener !== 'function') return null
+        solarDrawListeners.add(listener)
+        return () => solarDrawListeners.delete(listener)
+      },
       snapshot() {
         if (!observationCurrent() || !observation.rendered) return null
         const rows = new Map()
@@ -1210,6 +1254,7 @@ const Viewer = forwardRef(function Viewer(
 
     return () => {
       observation.alive = false
+      solarDrawListeners.clear()
       invalidateObservation()
       if (mount.__leafViewerObservation === observationAPI) delete mount.__leafViewerObservation
       mount.removeEventListener('pointerdown', observePointerDown, true)
@@ -1260,10 +1305,15 @@ const Viewer = forwardRef(function Viewer(
 
   useEffect(() => {
     const s = stateRef.current
-    if (!s || !visibleSolarOverlay?.polylines.length || s.intake !== visibleSolarOverlay.intake
+    if (!s || !visibleSolarOverlay || s.intake !== visibleSolarOverlay.intake
       || s.drawingKey !== visibleSolarOverlay.drawingKey) {
       setSolarRouteLayer(null)
       return
+    }
+    s.solarOverlay = visibleSolarOverlay
+    if (!visibleSolarOverlay.polylines.length) {
+      setSolarRouteLayer(null)
+      return () => { s.solarOverlay = null }
     }
     const layer = buildSolarGraphOverlayLayer(visibleSolarOverlay.polylines, s.origin)
     s.solarGroup.add(layer.group)
@@ -1271,7 +1321,10 @@ const Viewer = forwardRef(function Viewer(
     setSolarRouteLayer(layer.pickObjects.length ? { layer, overlay: visibleSolarOverlay, id: null } : null)
     return () => {
       layer.dispose()
-      if (s.solarLayer === layer) s.solarLayer = null
+      if (s.solarLayer === layer) {
+        s.solarLayer = null
+        s.solarOverlay = null
+      }
     }
   }, [visibleSolarOverlay, buildTick])
 

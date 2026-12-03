@@ -464,9 +464,17 @@ export function useAppProjectSolarRuntime(props) {
   }
   const contextView = contextCurrent() ? state.context.data : null
   const preview = state.solvePreview
+  const { outcome, meta } = state.projectOutcome ?? {}
+  const membership = outcome?.terminalMembership
+  const terminalPreview = contextView && !m.run && outcome?.state === 'proposal' && membership &&
+    meta?.tool === 'solar-solve-proposal' && !meta.signal?.aborted && current(meta.isCurrent) &&
+    meta.authorityKey === a?.scope?.authorityKey &&
+    sameSolarDrawingBinding(meta.binding, binding)
+    ? { frame_id: outcome.frameId, graph_revision: membership.graphRevision,
+      graph_sha256: membership.graphSha256, groups: membership.groups, terminal: true, job_id: outcome.jobId } : null
   return { onProjectSubmit, complete, retryReadback, contextView,
     solvePreview: contextView && preview?.run === m.run && current(preview?.meta.isCurrent)
-      ? preview.preview : null,
+      ? preview.preview : terminalPreview,
     contextCurrent, openTool: selectionCurrent(state)
       ? catalogRows(inputs).find(row => row.name === state.openTool?.name) ?? state.openTool : null,
     onOpenTool, onClose, projectRunMemory: state.projectRunMemory,

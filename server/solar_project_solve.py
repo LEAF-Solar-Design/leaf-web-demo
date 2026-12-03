@@ -146,6 +146,15 @@ def _reservation(job, context, plan, classification):
         "frame_id": plan["binding"]["frame_ref"], "phase": plan["binding"]["phase"]}
 
 
+def _terminal_frame_membership(accepted, frame_id):
+    frame = next(frame for frame in accepted["frames"] if frame["id"] == frame_id)
+    members = set(kernel._frame_panel_ids(frame))
+    strings = kernel._previous_frame_strings(accepted, members)
+    # New graph string IDs are allocated on each pure acceptance. Panel order,
+    # unlike those IDs, is stable across a replay and the later explicit Apply.
+    return [string["ordered_panel_refs"] for string in strings]
+
+
 def _derive(job, context, plan, exchange):
     """Rebuild the kernel candidate from exact stored response bytes, without credentials."""
     reservation = _reservation(job, context, plan, exchange["classification"])
@@ -172,7 +181,8 @@ def _derive(job, context, plan, exchange):
         "proposal": response.model_dump(), "visited_path": response.original_visited_path(request)}
     candidate = kernel.complete_search(context.graph, plan["binding"], proposal)
     # Apply the same pure acceptance checks used by split proposals before publication.
-    kernel.accept_candidate(context.graph, candidate, expected_rev=context.graph["rev"])
+    accepted = kernel.accept_candidate(context.graph, candidate, expected_rev=context.graph["rev"])
+    membership = _terminal_frame_membership(accepted, exchange["frame_id"])
     scope = {"organization_id": str(context.organization_id), "project_id": str(context.project_id),
         "drawing_id": str(context.drawing_id), "input_version_id": str(context.parent_version_id),
         "parent_intake_sha256": context.intake_sha256, "job_id": str(job["job_id"]),
@@ -192,14 +202,17 @@ def _derive(job, context, plan, exchange):
         summary.append({"panel_count": count, "endpoints": [
             frame["matrix"][r][c]["panel_ref"] for r, c in (cells[0], cells[-1])]})
         offset += count
-    return cloud.canonical_bytes(envelope), cloud.canonical_bytes(proof), summary
+    return cloud.canonical_bytes(envelope), cloud.canonical_bytes(proof), summary, membership
 
 
-def _result(exchange, summary, provenance):
+def _result(exchange, summary, provenance, membership):
     return {"schema": RESULT_SCHEMA, "candidate_sha256": exchange["candidate_sha256"],
         "request_sha256": exchange["request_sha256"], "response_sha256": exchange["response_sha256"],
         "frame_id": exchange["frame_id"], "phase": exchange["phase"],
-        "candidate_summary": summary, "execution_provenance": provenance}
+        "candidate_summary": summary, "execution_provenance": provenance,
+        "terminal_frame_membership": {
+            "graph_revision": exchange["graph_revision"], "graph_sha256": exchange["graph_sha256"],
+            "groups": membership}}
 
 
 def _async_response(store, scope, lease, request, grant, guard, deadline):
@@ -461,14 +474,9 @@ def _derive_split(job, context, plan, exchange, *, conn=None, children=None):
     # Validate native restitch/cut semantics and exactly-once coverage before
     # publishing even a proposal. This is a pure graph calculation, no write.
     accepted = kernel.accept_split_candidate(context.graph, candidate, expected_rev=context.graph["rev"])
-    frame = next(frame for frame in context.graph["frames"]
-                 if frame["id"] == plan["binding"]["frame_ref"])
-    members = set(kernel._frame_panel_ids(frame))
+    membership = _terminal_frame_membership(accepted, plan["binding"]["frame_ref"])
     summary = []
-    for string in accepted["strings"]:
-        refs = string["ordered_panel_refs"]
-        if not members.intersection(refs):
-            continue
+    for refs in membership:
         if not 1 <= len(refs) <= plan["max_string_length"]:
             raise GraphValidationError("INVALID_FINAL_GRID_ORDER", "split.string_length")
         summary.append({"panel_count": len(refs), "endpoints": [refs[0], refs[-1]]})
@@ -483,7 +491,7 @@ def _derive_split(job, context, plan, exchange, *, conn=None, children=None):
     envelope = {"schema": "leaf.canonical-solve-candidate.v1", "scope": scope_value, "candidate": candidate}
     proof = {"scope": scope_value, "proposal_proofs": candidate["proofs"],
              "candidate_sha256": _sha(cloud.canonical_bytes(envelope))}
-    return cloud.canonical_bytes(envelope), cloud.canonical_bytes(proof), summary
+    return cloud.canonical_bytes(envelope), cloud.canonical_bytes(proof), summary, membership
 
 
 def readonly_assembly_attribution(tenant, observed_job, input_version_id):
@@ -540,7 +548,7 @@ def readonly_assembly_attribution(tenant, observed_job, input_version_id):
                       "piece_order": [row["piece_index"] for row in children[:32]],
                       "piece_order_truncated": count > 32}
             try:
-                candidate, proof, _summary = _derive_split(
+                candidate, proof, _summary, _membership = _derive_split(
                     job, context, plan, projected, conn=conn, children=children)
             except GraphValidationError as exc:
                 if exc.code == "INVALID_FINAL_GRID_ORDER" and exc.path in {
@@ -649,7 +657,7 @@ def _prepare_split(job, context, plan, exchange, scope, lease, guard):
     projected = {**exchange, "response_bytes": raw, "response_sha256": _sha(raw),
                  "solver_endpoint": cloud.SOLVER_URL, "solver_version": "1.0.0"}
     try:
-        candidate, proof, summary = _derive_split(job, context, plan, projected)
+        candidate, proof, summary, membership = _derive_split(job, context, plan, projected)
     except Exception as exc:
         exc.solve_progress = {"status": "partial", "completed_pieces": len(children),
                               "total_pieces": len(children), "phase": "assembly"}
@@ -679,7 +687,7 @@ def _prepare_split(job, context, plan, exchange, scope, lease, guard):
         "execution_path": "leaf_cloud_service", "classification": exchange["classification"],
         "tool_manifest_sha256": job["execution_context"]["tool_manifest_sha256"],
         "proof_sha256": exchange["proof_sha256"]}
-    return _result(exchange, summary, provenance)
+    return _result(exchange, summary, provenance, membership)
 
 
 def prepare_job(job, guard):
@@ -784,7 +792,7 @@ def _prepare_job(job, guard):
         return None
     exchange = store.get_exchange(scope, lease)
     try:
-        candidate, proof, summary = _derive(job, context, plan, exchange)
+        candidate, proof, summary, membership = _derive(job, context, plan, exchange)
     except (ValueError, KeyError, TypeError, GraphValidationError):
         if exchange["state"] != "completed":
             store.refuse_exchange(scope, lease, reason_code="cloud_response_invalid")
@@ -800,7 +808,7 @@ def _prepare_job(job, guard):
         "execution_path": "leaf_cloud_service", "classification": exchange["classification"],
         "tool_manifest_sha256": job["execution_context"]["tool_manifest_sha256"],
         "proof_sha256": exchange["proof_sha256"]}
-    return _result(exchange, summary, provenance)
+    return _result(exchange, summary, provenance, membership)
 
 
 def project_solve_job_provenance(job_id, result=None, *, conn):
@@ -815,9 +823,9 @@ def project_solve_job_provenance(job_id, result=None, *, conn):
     context = _job_context(job, conn)
     plan = _plan(job, context)
     if "split_binding" in plan:
-        candidate, proof, summary = _derive_split(job, context, plan, exchange, conn=conn)
+        candidate, proof, summary, membership = _derive_split(job, context, plan, exchange, conn=conn)
     else:
-        candidate, proof, summary = _derive(job, context, plan, exchange)
+        candidate, proof, summary, membership = _derive(job, context, plan, exchange)
     if (candidate != exchange["candidate_bytes"] or proof != exchange["proof_bytes"]
             or _sha(candidate) != exchange["candidate_sha256"] or _sha(proof) != exchange["proof_sha256"]):
         jobs._graph_binding_error()
@@ -827,8 +835,13 @@ def project_solve_job_provenance(job_id, result=None, *, conn):
         "execution_path": "leaf_cloud_service", "classification": exchange["classification"],
         "tool_manifest_sha256": deps.catalog_tool_digest(solar_tools.trusted_record(TOOL_NAME)),
         "proof_sha256": exchange["proof_sha256"]}
-    if result is not None and (provenance != expected or result != _result(exchange, summary, expected)):
-        jobs._graph_binding_error()
+    if result is not None:
+        projection = _result(exchange, summary, expected, membership)
+        if type(result) is dict and "terminal_frame_membership" not in result:
+            # Keep old workers and previously stored v1 results readable.
+            projection.pop("terminal_frame_membership")
+        if provenance != expected or result != projection:
+            jobs._graph_binding_error()
     return {"candidate": json.loads(candidate), "proof": json.loads(proof)}
 
 

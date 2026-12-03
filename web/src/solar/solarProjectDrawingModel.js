@@ -92,7 +92,11 @@ export function projectSolarDrawingView(options) {
         const preview = own(options, 'solvePreview')
         if (plain(preview) && own(preview, 'graph_sha256') === digest &&
             own(preview, 'graph_revision') === own(graph, 'rev')) {
-          projection = solarGraphOverlay(graph, { ...overlayOptions, completedPreview: preview })
+          const terminal = own(preview, 'terminal') === true
+          const terminalJobId = terminal ? own(preview, 'job_id') : undefined
+          if (!terminal || uuid(terminalJobId)) {
+            projection = solarGraphOverlay(graph, { ...overlayOptions, completedPreview: preview, terminalJobId })
+          }
         }
       } catch { /* An unreadable preview leaves the stored overlay available. */ }
       if (!projection || projection.refusal !== null) projection = solarGraphOverlay(graph, overlayOptions)

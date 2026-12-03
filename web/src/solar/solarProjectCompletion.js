@@ -117,7 +117,46 @@ export function projectSolarWorkerRefusal(tool) {
     message: `No worker was available to start ${WORKER_LABELS[tool]}.${next}` })
 }
 
-// Project proposals are nonpublishing results. Keep only the review projection, never the solver payload.
+const panelRef = (value) => typeof value === 'string' && value.length > 0 &&
+  value.length <= 256 && !/lco1\.[0-9a-f]{64}/.test(value)
+
+function denseArray(value, length) {
+  assert(Array.isArray(value) && value.length === length && Reflect.ownKeys(value).length === length + 1)
+}
+
+function arrayData(array, index) {
+  const descriptor = Object.getOwnPropertyDescriptor(array, String(index))
+  assert(descriptor && Object.hasOwn(descriptor, 'value'))
+  return descriptor.value
+}
+
+function readTerminalMembership(membership, summary) {
+  record(membership)
+  assert(Reflect.ownKeys(membership).length === 3)
+  const graphRevision = field(membership, 'graph_revision')
+  const graphSha256 = field(membership, 'graph_sha256')
+  const groups = field(membership, 'groups')
+  assert(Number.isSafeInteger(graphRevision) && graphRevision >= 0 && graphRevision <= 2147483647)
+  assert(typeof graphSha256 === 'string' && /^[0-9a-f]{64}$/.test(graphSha256))
+  assert(summary.length > 0 && summary.reduce((total, row) => total + row.panel_count, 0) <= 1_000_000)
+  denseArray(groups, summary.length)
+  const seen = new Set()
+  const orderedGroups = summary.map(({ panel_count }, index) => {
+    const string = arrayData(groups, index)
+    denseArray(string, panel_count)
+    const refs = []
+    for (let panel = 0; panel < panel_count; panel += 1) {
+      const ref = arrayData(string, panel)
+      assert(panelRef(ref) && !seen.has(ref))
+      seen.add(ref)
+      refs.push(ref)
+    }
+    return Object.freeze(refs)
+  })
+  return Object.freeze({ graphRevision, graphSha256, groups: Object.freeze(orderedGroups) })
+}
+
+// Project proposals expose the review projection and verified panel order.
 export function readSolarSolveProposal(result, jobId) {
   assert(uuid(jobId) && field(result, 'schema') === 'leaf.solar-solve-proposal.v1')
   const candidateSha256 = field(result, 'candidate_sha256')
@@ -127,26 +166,28 @@ export function readSolarSolveProposal(result, jobId) {
   assert(typeof frameId === 'string' && frameId.trim() && frameId.length <= 256 && !/lco1\.[0-9a-f]{64}/.test(frameId))
   assert(['initial', 'background'].includes(phase))
   const strings = field(result, 'candidate_summary')
-  assert(Array.isArray(strings) && strings.length <= 4096 && Reflect.ownKeys(strings).length === strings.length + 1)
+  assert(Array.isArray(strings) && strings.length <= 4096)
+  denseArray(strings, strings.length)
   const rows = []
   for (let index = 0; index < strings.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(strings, String(index))
-    assert(descriptor && Object.hasOwn(descriptor, 'value'))
-    const row = descriptor.value
+    const row = arrayData(strings, index)
     const panelCount = field(row, 'panel_count')
     const endpoints = field(row, 'endpoints')
     assert(Number.isSafeInteger(panelCount) && panelCount > 0 && Array.isArray(endpoints) && endpoints.length === 2)
     const copied = []
     for (let endpoint = 0; endpoint < 2; endpoint += 1) {
-      const entry = Object.getOwnPropertyDescriptor(endpoints, String(endpoint))
-      assert(entry && Object.hasOwn(entry, 'value') && typeof entry.value === 'string' &&
-        entry.value.length > 0 && entry.value.length <= 256 && !/lco1\.[0-9a-f]{64}/.test(entry.value))
-      copied.push(entry.value)
+      const ref = arrayData(endpoints, endpoint)
+      assert(panelRef(ref))
+      copied.push(ref)
     }
     rows.push(Object.freeze({ panel_count: panelCount, endpoints: Object.freeze(copied) }))
   }
-  return Object.freeze({ ...completion('proposal', jobId), candidateSha256, frameId, phase,
-    summary: Object.freeze(rows) })
+  const proposal = { ...completion('proposal', jobId), candidateSha256, frameId, phase,
+    summary: Object.freeze(rows) }
+  if (present(result, 'terminal_frame_membership')) {
+    proposal.terminalMembership = readTerminalMembership(field(result, 'terminal_frame_membership'), rows)
+  }
+  return Object.freeze(proposal)
 }
 
 export function projectSolarRunFailure(code) {
