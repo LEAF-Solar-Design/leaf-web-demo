@@ -393,6 +393,49 @@ function setup(value = scope) {
     options: { signal: new AbortController().signal } }
 }
 
+describe('project material import validation detail', () => {
+  const input = { ...registration, definition: { ...registration.definition,
+    lineage: { kind: 'project_material', material_id: projectId, sha256: 'b'.repeat(64), byte_length: 100 } } }
+  it.each([400, 422])('retains only bounded field, absolute row and reason for status %i', async status => {
+    const { client, fetchImpl, options } = setup()
+    fetchImpl.mockResolvedValueOnce(response({ message: 'private response', errors: [
+      { field: 'key', row: 12345, reason: 'duplicate key', value: 'private row', record: { secret: true } },
+      { field: 'draft', row: 10, reason: 'expected boolean' },
+    ] }, { status }))
+    const failure = await client.importProjectMaterial(projectId, input, options).catch(error => error)
+    expect(failure).toMatchObject({ status, dispatched: true, retryable: false,
+      errors: [{ field: 'key', row: 12345, reason: 'duplicate key' }, { field: 'draft', row: 10, reason: 'expected boolean' }] })
+    expect(failure.message).toBe('Field key, row 12345: duplicate key Field draft, row 10: expected boolean')
+    expect(JSON.stringify(failure)).not.toContain('private')
+    expect(JSON.stringify(failure)).not.toContain('secret')
+  })
+  it.each([
+    {}, { errors: [] }, { errors: 'private row' },
+    { errors: [{ field: 'key', row: -1, reason: 'duplicate key' }] },
+    { errors: [{ field: 'key', row: 1.5, reason: 'duplicate key' }] },
+    { errors: [{ field: 'key', row: '1', reason: 'duplicate key' }] },
+    { errors: [{ field: '__proto__', row: 1, reason: 'duplicate key' }] },
+    { errors: [{ field: 'key', row: 1, reason: 'x'.repeat(161) }] },
+    { errors: [{ field: 'key', row: 1, reason: 'unsafe\nreason' }] },
+  ])('falls back to generic validation copy for missing or malformed detail %j', async body => {
+    const { client, fetchImpl, options } = setup()
+    fetchImpl.mockResolvedValueOnce(response(body, { status: 400 }))
+    await expect(client.importProjectMaterial(projectId, input, options)).rejects.toMatchObject({
+      status: 400, message: 'Check the entered values before continuing.', dispatched: true,
+    })
+  })
+  it.each([{ raw: '{broken' }, { type: 'text/html' }, { length: '262145' }, { raw: 'x'.repeat(262145) }])('preserves the generic status when the error body cannot be safely read: %j', async patch => {
+    const { client, fetchImpl, options } = setup()
+    fetchImpl.mockResolvedValueOnce(response({}, { status: 400, ...patch }))
+    await expect(client.importProjectMaterial(projectId, input, options)).rejects.toMatchObject({ status: 400, message: 'Check the entered values before continuing.' })
+  })
+  it('does not render import detail on other endpoints', async () => {
+    const { client, fetchImpl, options } = setup()
+    fetchImpl.mockResolvedValueOnce(response({ errors: [{ field: 'key', row: 0, reason: 'private detail' }] }, { status: 400 }))
+    await expect(client.registerDataset(projectId, registration, options)).rejects.toMatchObject({ status: 400, message: 'Check the entered values before continuing.' })
+  })
+})
+
 describe('multi-operation connector grants', () => {
   it.each([2, 100])('publishes and creates a connection with %i distinct operations', async (count) => {
     const ids = Array.from({ length: count }, (_, index) => `operation-${index}`)
