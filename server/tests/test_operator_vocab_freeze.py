@@ -323,8 +323,12 @@ def test_roles_file_gained_no_operator_role():
 # CAD X1 adds the harness's three project pins (project_execution_context, input_version_id,
 # intake_sha256) to the five run-action args schemas; policies, routes and actions are unchanged.
 # Removing those properties restores the preceding 89a24b84 pin.
+# O02 F1 adds import_project_original: confirmation required, mutating, args carry only
+# material id, sha256, dataset id and version, field count and record pointer, never row
+# values; removing that entry restores the preceding fb2e01e3 pin. Every other action,
+# route and policy unchanged.
 FROZEN_TENANT_POLICY_SHA256 = (
-    "fb2e01e37a63e6ffa4e110f12267ce6dd2d0e5292b65d44344a2f6ccf42d6d44")
+    "afbd9bc35ff79169a71de62eb6087b16d3d401025e1fa7e4603ec1bb74c86778")
 
 FROZEN_TENANT_ACTIONS = {
     "request_confirmation": "always-confirm",
@@ -347,6 +351,7 @@ FROZEN_TENANT_ACTIONS = {
     "finish_project": "auto",
     "save_integration_element": "auto",
     "read_integration_data": "auto",
+    "import_project_original": "always-confirm",
 }
 
 
