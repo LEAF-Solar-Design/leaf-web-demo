@@ -370,41 +370,16 @@ it('does not reopen the Project sidebar when the same adoption key re-renders, a
   expect(projectSidebarOpen(container)).toBe(false)
 })
 
-it('keeps a key-driven Project sidebar open through the one scope change that follows it', () => {
+it.each([
+  { scope: 'account/other-project' },
+  { profile: 'cad' },
+])('closes a key-driven Project sidebar on the next project or profile change: %j', changed => {
   const { container, rerender } = render(<AdoptionHost />)
   rerender(<AdoptionHost adoption="version-1" />)
   expect(projectSidebarOpen(container)).toBe(true)
-  rerender(<AdoptionHost scope="account/adopted" adoption="version-1" />)
-  expect(projectSidebarOpen(container)).toBe(true)
-  expect(screen.getByLabelText('Project draft').value).toBe('Initial')
-  // Same when the key and a scope change land together, then the adoption's own scope change follows.
-  rerender(<AdoptionHost scope="account/next" adoption="version-2" />)
-  expect(projectSidebarOpen(container)).toBe(true)
-  rerender(<AdoptionHost scope="account/next-adopted" adoption="version-2" />)
-  expect(projectSidebarOpen(container)).toBe(true)
-})
-
-it('closes a key-driven Project sidebar on a second scope change, a profile change, or a switch after Close', () => {
-  const { container, rerender } = render(<AdoptionHost />)
-  rerender(<AdoptionHost adoption="version-1" />)
-  rerender(<AdoptionHost scope="account/adopted" adoption="version-1" />)
-  expect(projectSidebarOpen(container)).toBe(true)
-  rerender(<AdoptionHost scope="account/user-switch" adoption="version-1" />)
+  rerender(<AdoptionHost {...changed} adoption="version-1" />)
   expect(projectSidebarOpen(container)).toBe(false)
-  fireEvent.click(screen.getByRole('button', { name: 'Project' }))
-  rerender(<AdoptionHost scope="account/another-switch" adoption="version-1" />)
-  expect(projectSidebarOpen(container)).toBe(false)
-
-  rerender(<AdoptionHost scope="account/another-switch" adoption="version-2" />)
-  expect(projectSidebarOpen(container)).toBe(true)
-  rerender(<AdoptionHost scope="account/another-switch" profile="cad" adoption="version-2" />)
-  expect(projectSidebarOpen(container)).toBe(false)
-
-  rerender(<AdoptionHost scope="account/another-switch" profile="cad" adoption="version-3" />)
-  expect(projectSidebarOpen(container)).toBe(true)
-  fireEvent.click(screen.getByRole('button', { name: 'Close Project' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Project' }))
-  rerender(<AdoptionHost scope="account/after-close" profile="cad" adoption="version-3" />)
+  rerender(<AdoptionHost {...changed} adoption="version-1" />)
   expect(projectSidebarOpen(container)).toBe(false)
 })
 

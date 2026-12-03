@@ -367,11 +367,31 @@ it('forwards projectRequest to the environment, which opens the Project sidebar 
   expect(toggle.getAttribute('aria-expanded')).toBe('true')
   expect(screen.getByTestId('project-board-ground').hidden).toBe(false)
   fireEvent.click(screen.getByRole('button', { name: 'Close Project' }))
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
   rerender(<BrowserAssetGround {...props} projectRequest="version-1" />)
   expect(toggle.getAttribute('aria-expanded')).toBe('false')
-  // The adoption's own project scope change keeps the sidebar the new key opened.
   rerender(<BrowserAssetGround {...props} projectRequest="version-2" />)
-  rerender(<BrowserAssetGround {...props} projectId="project-two" projectRequest="version-2" />)
+  expect(toggle.getAttribute('aria-expanded')).toBe('true')
+})
+
+it.each([
+  { projectId: 'project-two' },
+  { profile: 'cad', browserActive: false },
+])('closes the adopted Project sidebar on the next project or profile change: %j', changed => {
+  const { rerender } = render(<BrowserAssetGround {...props} />)
+  const toggle = screen.getByRole('button', { name: 'Project' })
+  rerender(<BrowserAssetGround {...props} projectRequest="version-1" />)
+  expect(toggle.getAttribute('aria-expanded')).toBe('true')
+  rerender(<BrowserAssetGround {...props} {...changed} projectRequest="version-1" />)
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  rerender(<BrowserAssetGround {...props} {...changed} projectRequest="version-1" />)
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+})
+
+it('opens the Project sidebar when a new key and project scope arrive in the same update', () => {
+  const { rerender } = render(<BrowserAssetGround {...props} />)
+  const toggle = screen.getByRole('button', { name: 'Project' })
+  rerender(<BrowserAssetGround {...props} projectId="project-two" projectRequest="version-1" />)
   expect(toggle.getAttribute('aria-expanded')).toBe('true')
 })
 

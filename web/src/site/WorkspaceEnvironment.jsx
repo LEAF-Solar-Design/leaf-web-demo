@@ -53,26 +53,15 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
     ;(panel === 'project' ? projectToggle : studioToggle).current?.focus()
   }
   useEscapeOwner('workspace-environment', panel !== 'none', close, { layer: 'drawer' })
-  const resetBasis = useRef({ profile, scopeKey })
-  const spareScopeReset = useRef(false)
   useLayoutEffect(() => {
-    const previous = resetBasis.current
-    resetBasis.current = { profile, scopeKey }
-    const scopeOnly = previous.profile === profile && previous.scopeKey !== scopeKey
-    const spared = spareScopeReset.current && scopeOnly
-    spareScopeReset.current = false
-    // A key-driven open survives exactly one following scope-only change (the adoption's own); any later change closes it.
-    if (!spared) onPanel('none')
+    onPanel('none')
   }, [profile, scopeKey])
-  // Closing the sidebar forfeits the spared reset, so a later project switch closes as before.
-  useLayoutEffect(() => { if (panel !== 'project') spareScopeReset.current = false }, [panel])
   // Declared after the reset above, so a new adoption key opens the Project sidebar even
   // when the scope changes in the same update. Consumed by value: mounts and repeats never open it.
   const previousProjectRequest = useRef(projectRequest)
   useLayoutEffect(() => {
     if (!projectRequest || projectRequest === previousProjectRequest.current) return
     previousProjectRequest.current = projectRequest
-    spareScopeReset.current = true
     onPanel('project')
   }, [projectRequest])
   useLayoutEffect(() => {
