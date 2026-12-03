@@ -142,15 +142,16 @@
     top: calc(var(--ck-canvas-top-live) + 26px);
   }
 }
-.studio-shell .browser-project-panel button,
+/* The page editor owns its controls and measures its sticky save row. */
+.studio-shell .browser-project-panel button:not(:where(.project-page-editor *)),
 .studio-shell .browser-asset-empty button,
-.studio-shell .browser-project-panel input::file-selector-button {
+.studio-shell .browser-project-panel input:not(:where(.project-page-editor *))::file-selector-button {
   font: 500 var(--leaf-size-caption) var(--ck-font, var(--leaf-font-text));
   background: var(--ck-title, var(--leaf-surface)); color: var(--leaf-ink);
   border: 1px solid var(--leaf-line); border-radius: var(--leaf-radius-key);
   padding: 6px 10px; margin: 3px 6px 3px 0; cursor: pointer;
 }
-.studio-shell .browser-project-panel button:disabled,
+.studio-shell .browser-project-panel button:disabled:not(:where(.project-page-editor *)),
 .studio-shell .browser-asset-empty button:disabled {
   color: var(--leaf-ink-muted); cursor: default;
 }
