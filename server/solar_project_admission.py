@@ -24,6 +24,7 @@ import solar_project_context as project
 import solar_project_graph as graph
 import solar_project_jobs as service
 import solar_tools
+import tool_loader
 from envelopes import ErrorCode, err_envelope, with_envelope_fields
 from leaf_platform.entitlements import EntitlementDenied
 from solar_design_graph import GraphValidationError
@@ -365,19 +366,33 @@ def project_drawing_tool_availability(tool, tenant, *, read_tool, exact_version,
             entitlement_reason = "entitlement_required"
     except entitlements.EntitlementsError:
         entitlement_reason = "entitlement_policy_unavailable"
+    implemented = True
+    implementation_reason = None
+    try:
+        if tool_loader._declares_local_python(tool):
+            # The read executor uses str(tenant) for demos; otherwise its org_id
+            # is UUID(str(tenant)) (solar_project_context._access).
+            tenant_id = str(tenant) if is_demo_context(tenant) else str(UUID(str(tenant)))
+            implemented = tool_loader.resolve_local_file(tool, tenant_id) is not None
+            if not implemented:
+                implementation_reason = "tool_implementation_missing"
+    except Exception:
+        implemented = False
+        implementation_reason = "tool_implementation_unreadable"
     engine = bool(read_tool or write_tool)
     ready = engine and bool(exact_version)
     engine_reason = None if engine else "project_adapter_unavailable"
     input_reason = None if ready else (engine_reason or "project_request_required")
     reason = engine_reason or (None if ready else input_reason) or entitlement_reason
     return {
-        "entitled": entitled, "engine_ready": engine, "implemented": True,
+        "entitled": entitled, "engine_ready": engine, "implemented": implemented,
         "input_ready": ready, "input_reason": input_reason,
         "entitlement_reason": entitlement_reason, "engine_reason": engine_reason,
-        "implementation_reason": None, "refusal_reasons": [reason] if reason else [],
-        "runnable": entitled and ready, "admission_checked": False, "admission": None,
-        "project_read": ready and bool(read_tool),
-        "project_write": ready and bool(write_tool) and not read_tool,
+        "implementation_reason": implementation_reason,
+        "refusal_reasons": [value for value in (reason, implementation_reason) if value],
+        "runnable": implemented and entitled and ready, "admission_checked": False, "admission": None,
+        "project_read": implemented and ready and bool(read_tool),
+        "project_write": implemented and ready and bool(write_tool) and not read_tool,
     }
 
 

@@ -723,3 +723,129 @@ def test_an_explicit_null_measurement_is_reported_as_rejected_not_absent():
     # A capability with no key at all still reports absence.
     assert explicit_null["drawing.inspect"]["availability"]["reasonCode"] == \
         REASON_NO_MEASUREMENT
+
+
+@pytest.fixture
+def project_tool_catalog(monkeypatch, tmp_path):
+    import solar_project_admission as policy
+    import tool_loader
+
+    monkeypatch.setattr(policy.entitlements, "resolve_tier", lambda tenant: "pro")
+    monkeypatch.setattr(policy.entitlements, "resolve_roles", lambda tenant: ((), False))
+    monkeypatch.setattr(policy.entitlements, "tool_required_capability", lambda tool: "extract")
+    monkeypatch.setattr(policy.entitlements, "entitlements_for", lambda *args: {"extract": True})
+    monkeypatch.setattr(tool_loader, "_tenant_repo_root", lambda tenant: tmp_path / tenant)
+    tool = {"name": "count-by-layer", "engine_op": "count_by_layer",
+            "entry": "tools/catalog-implementation-test/tool.py"}
+    return policy, tool, tmp_path
+
+
+def test_project_read_implementation_tracks_tenant_entry(project_tool_catalog, monkeypatch):
+    import tool_loader
+
+    policy, tool, root = project_tool_catalog
+    tenant = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    resolve = tool_loader.resolve_local_file
+    calls = []
+
+    def resolve_once(package, tenant_id):
+        calls.append((package, tenant_id))
+        return resolve(package, tenant_id)
+
+    monkeypatch.setattr(tool_loader, "resolve_local_file", resolve_once)
+    missing = policy.project_drawing_tool_availability(
+        tool, tenant, read_tool=True, exact_version=True)
+    assert missing["implemented"] is False
+    assert missing["implementation_reason"] == "tool_implementation_missing"
+    assert missing["runnable"] is False
+    assert missing["project_read"] is False
+    assert missing["project_write"] is False
+    assert "tool_implementation_missing" in missing["refusal_reasons"]
+    assert calls == [(tool, tenant)]
+
+    entry = root / tenant / tool["entry"]
+    entry.parent.mkdir(parents=True)
+    entry.write_text("# tenant implementation\n", encoding="utf-8")
+    present = policy.project_drawing_tool_availability(
+        tool, tenant, read_tool=True, exact_version=True)
+    assert present["implemented"] is True
+    assert present["implementation_reason"] is None
+    assert present["runnable"] is True
+    assert present["project_read"] is True
+    assert present["refusal_reasons"] == []
+    assert calls == [(tool, tenant), (tool, tenant)]
+
+    other = policy.project_drawing_tool_availability(
+        tool, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", read_tool=True, exact_version=True)
+    assert other["implemented"] is False
+    assert other["implementation_reason"] == "tool_implementation_missing"
+    assert other["runnable"] is False
+    assert other["project_read"] is False
+
+
+@pytest.mark.parametrize("declaration", [{}, {"entry": "builtin-op"}, {"script": "tool.lsp"}])
+def test_project_builtin_without_local_entry_is_unchanged(project_tool_catalog, monkeypatch, declaration):
+    import tool_loader
+
+    policy, _, _ = project_tool_catalog
+
+    def unexpected_resolution(*args):
+        pytest.fail("a builtin without a local Python declaration needs no file resolution")
+
+    monkeypatch.setattr(tool_loader, "resolve_local_file", unexpected_resolution)
+    state = policy.project_drawing_tool_availability(
+        {"name": "builtin", **declaration}, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        read_tool=True, exact_version=True)
+    assert state["implemented"] is True
+    assert state["implementation_reason"] is None
+    assert state["runnable"] is True
+    assert state["project_read"] is True
+    assert state["refusal_reasons"] == []
+
+
+@pytest.mark.parametrize("field,value", [("entry", "tool.py"), ("script", " tool.PY ")])
+@pytest.mark.parametrize("read_tool", [True, False])
+def test_project_local_resolver_exception_fails_closed(project_tool_catalog, monkeypatch, field, value, read_tool):
+    import tool_loader
+
+    policy, _, _ = project_tool_catalog
+    calls = []
+
+    def unreadable(tool, tenant_id):
+        calls.append(tenant_id)
+        raise OSError("unreadable tenant repository")
+
+    monkeypatch.setattr(tool_loader, "resolve_local_file", unreadable)
+    state = policy.project_drawing_tool_availability(
+        {"name": "local", field: value}, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        read_tool=read_tool, write_tool=not read_tool, exact_version=True)
+    assert len(calls) == 1
+    assert state["implemented"] is False
+    assert state["implementation_reason"] == "tool_implementation_unreadable"
+    assert "tool_implementation_unreadable" in state["refusal_reasons"]
+    assert state["runnable"] is False
+    assert state["project_read"] is False
+    assert state["project_write"] is False
+
+
+@pytest.mark.parametrize("demo", [False, True])
+def test_project_implementation_uses_execution_tenant_identity(project_tool_catalog, monkeypatch, demo):
+    import deps
+    import tool_loader
+
+    policy, tool, _ = project_tool_catalog
+    tenant = deps.TenantContext(
+        "demo-session" if demo else "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA",
+        org_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", verified_demo=demo)
+    expected = "demo-session" if demo else "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    calls = []
+
+    def resolve(package, tenant_id):
+        calls.append(tenant_id)
+        return None
+
+    monkeypatch.setattr(tool_loader, "resolve_local_file", resolve)
+    state = policy.project_drawing_tool_availability(
+        tool, tenant, read_tool=True, exact_version=True)
+    assert calls == [expected]
+    assert state["implementation_reason"] == "tool_implementation_missing"
