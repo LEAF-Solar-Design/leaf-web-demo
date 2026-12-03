@@ -25,6 +25,7 @@ only while all of these hold:
   checks the queued-grant path uses (rollout on, ``authorize_stage``, the
   ``build`` entitlement of the CURRENT tier, project write access) still pass,
   so a downgrade or role change applies at once.
+- a standalone session's stored drawing remains readable to its tenant.
 
 It never widens an ended turn: the turn id itself stays inactive everywhere,
 and only the internal attachment exchange accepts a build id.
@@ -119,6 +120,29 @@ def _origin_turn_refusal(change: Any) -> Optional[str]:
     return "origin_turn_not_clean"
 
 
+def _require_drawing_access(change: Any) -> None:
+    """No standalone plan may fall back to another authority for an unreadable drawing."""
+    import drawing_access
+    import session_store
+
+    try:
+        session = session_store.get_session(change.authority_session_id)
+        if session is None:
+            raise BuildAuthorityDenied("drawing_unreadable")
+        # Standalone plans inherit their drawing from the durable session;
+        # project plans retain the project authorization in live_check.
+        if (session.get("org_id") is None and session.get("project_id") is None
+                and (str(session.get("tenant_id")) != change.tenant_id
+                     or not drawing_access.standalone_drawing_readable(
+                         session["tenant_id"], session.get("drawing_id"),
+                     ))):
+            raise BuildAuthorityDenied("drawing_unreadable")
+    except BuildAuthorityDenied:
+        raise
+    except Exception as exc:  # noqa: BLE001 - unreadable authority grants nothing
+        raise BuildAuthorityDenied("drawing_unreadable") from exc
+
+
 def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[str, str]:
     """Return (author_subject, current tier) or raise BuildAuthorityDenied."""
     import agent_gate
@@ -129,6 +153,8 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
 
     now = int(time.time() * 1000) if now_ms is None else now_ms
     try:
+        if change.plan_confirmation_id:
+            _require_drawing_access(change)
         if change.state is not ChangeState.STAGING:
             raise BuildAuthorityDenied("not_staging")
         if not (change.author_subject and change.authority_session_id
@@ -188,9 +214,12 @@ def mint(service: Any, change: Any) -> Optional[str]:
     """Name this exact claimed attempt's authority, or None to keep today's path.
 
     Re-reads the row so a stale claim snapshot (another attempt, a released
-    lease) can never mint.
+    lease) can never mint. An unreadable standalone drawing raises the existing
+    stage_authority_invalid refusal rather than allowing a fallback dispatch.
     """
     try:
+        if change.plan_confirmation_id:
+            _require_drawing_access(change)
         fresh = service.store.get_change_set(
             tenant_id=change.tenant_id, change_set_id=change.change_set_id)
         if (fresh.stage_attempt != change.stage_attempt
@@ -200,6 +229,14 @@ def mint(service: Any, change: Any) -> Optional[str]:
     except BuildAuthorityDenied as exc:
         _LOG.warning("build_stage_authority_not_minted change_set=%s attempt=%s %s",
                      change.change_set_id, change.stage_attempt, refusal_detail(exc))
+        if exc.code == "drawing_unreadable":
+            # A drawing refusal must not fall back to live-turn or queued
+            # authority, either of which could still dispatch this build.
+            from customization_service import CustomizationServiceError
+
+            refusal = CustomizationServiceError("stage_authority_invalid", 409)
+            refusal.harness_not_called = True
+            raise refusal from exc
         return None
     except Exception as exc:  # noqa: BLE001 - fail closed to today's path
         _LOG.warning("build_stage_authority_not_minted change_set=%s attempt=%s code=unavailable cause=%s",

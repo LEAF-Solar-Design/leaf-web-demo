@@ -23,6 +23,7 @@ from test_agent_gate import agent_env
 from test_agent_gate_postgres import _AtomicCounter, _AtomicDatabase, _database_row
 from test_build_plan import field, maximal, minimal
 from test_customization_async_stage import _admission_service
+from _drawing_provision import drawing_store as drawing_env, provision_drawing
 
 
 SUBJECT = "auth0|author"
@@ -33,6 +34,7 @@ TURN = "app-build-turn"
 
 @pytest.fixture(autouse=True)
 def plan_mode(agent_env, monkeypatch):
+    monkeypatch.setenv("LEAF_SESSIONS_STORE", "legacy")
     monkeypatch.setenv("LEAF_AGENT_STORE", "legacy")
     monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
     monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
@@ -174,12 +176,13 @@ def drawing_plan_gate(monkeypatch):
     monkeypatch.setattr(sessions, "active_turn_tier", lambda *_: "hosted_pro")
     monkeypatch.setattr(sessions, "active_turn_subject", lambda *_: SUBJECT)
 
-    def gate(plan, session):
+    def gate(plan, session, *, action="propose_build_plan", args=None):
         monkeypatch.setattr(sessions, "get_session", lambda _: session)
         request = agent_router.GateRequest(
             tenant_id=TENANT, session_id="loop-session", turn_id="loop-proposal-turn",
-            authority_session_id=SESSION, authority_turn_id="app-proposal-turn",
-            action="propose_build_plan", args={"plan": plan},
+            authority_session_id=(session.get("session_id", SESSION) if session else SESSION),
+            authority_turn_id="app-proposal-turn",
+            action=action, args={"plan": plan} if args is None else args,
         )
         return agent_router.internal_gate(request, x_dispatch_secret="test-secret")
 
@@ -202,16 +205,143 @@ def test_studio_plan_on_the_sample_drawing_is_allowed(drawing_plan_gate):
 
 
 def test_branch_plan_on_a_user_drawing_is_allowed(drawing_plan_gate):
+    provision_drawing(TENANT, "d-3f2a9c")
     result = drawing_plan_gate(
         dict(create_plan(), target="branch"), {"tenant_id": TENANT, "drawing_id": "d-3f2a9c"},
     )
     assert result["decision"] == "awaiting_approval"
 
 
-@pytest.mark.parametrize("session", [{"tenant_id": TENANT}, None])
-def test_branch_plan_without_a_session_drawing_is_allowed(drawing_plan_gate, session):
-    result = drawing_plan_gate(dict(create_plan(), target="branch"), session)
+def test_branch_plan_without_a_session_keeps_the_legacy_gate(drawing_plan_gate):
+    result = drawing_plan_gate(dict(create_plan(), target="branch"), None)
     assert result["decision"] == "awaiting_approval"
+
+
+def test_branch_plan_with_a_session_missing_its_drawing_is_refused(drawing_plan_gate):
+    result = drawing_plan_gate(dict(create_plan(), target="branch"), {"tenant_id": TENANT})
+    assert result.status_code == 404
+    assert json.loads(result.body)["error"]["error_code"] == "session_not_found"
+    assert not agent_gate.list_pending()
+
+
+@pytest.mark.parametrize("owner", ["tenant-b", None])
+@pytest.mark.parametrize("action", ["propose_build_plan", "author_tool"])
+def test_internal_gate_refuses_legacy_unreadable_drawing(drawing_plan_gate, owner, action):
+    sessions = agent_router.session_store
+    drawing = str(uuid4())
+    if owner is not None:
+        provision_drawing(owner, drawing)
+    session = sessions.get_or_create_session(TENANT, drawing)
+    cid = approve(session=session["session_id"])
+    before = sessions.recent_events(session["session_id"], 100)
+    result = drawing_plan_gate(
+        create_plan(), session, action=action,
+        args={"plan": create_plan()} if action == "propose_build_plan" else {
+            "plan_confirmation_id": cid, "mode": "build",
+        },
+    )
+    assert result.status_code == 404
+    assert json.loads(result.body)["error"]["error_code"] == "session_not_found"
+    assert sessions.recent_events(session["session_id"], 100) == before
+    assert "consumed_at" not in agent_gate.read_pending(cid)
+    assert len(agent_gate.list_pending()) == 0
+    assert not agent_gate.grants_file().exists()
+
+
+def _plan_card(drawing):
+    sessions = agent_router.session_store
+    session = sessions.get_or_create_session(TENANT, drawing)
+    cid = propose(session=session["session_id"])
+    sessions.create_approval(
+        cid, session["session_id"], TENANT, TURN, tool=None, params=None,
+        capability=None, rationale=None, kind="propose_build_plan", payload=None, ttl_s=1800,
+    )
+    return session, cid
+
+
+@pytest.mark.parametrize("drawing_id", [None, "rooftop_demo", "rooftop-demo", "demo"])
+def test_readable_drawing_plan_decision_and_build_gate(drawing_plan_gate, drawing_id):
+    drawing = drawing_id or str(uuid4())
+    if drawing_id is None:
+        provision_drawing(TENANT, drawing)
+    session, cid = _plan_card(drawing)
+    result = agent_router.decide_approval(
+        cid, agent_router.ApprovalDecisionRequest(approved=True),
+        tenant=deps.TenantContext(TENANT, subject=SUBJECT),
+    )
+    assert result["approved"] is True
+    result = drawing_plan_gate(create_plan(), session, action="author_tool", args={
+        "plan_confirmation_id": cid, "mode": "build",
+    })
+    assert result["decision"] == "allow"
+
+
+@pytest.mark.parametrize("owner", ["tenant-b", None])
+@pytest.mark.parametrize("gate_record", [True, False])
+def test_unreadable_plan_decision_changes_neither_store(owner, gate_record, monkeypatch):
+    drawing = str(uuid4())
+    if owner is not None:
+        provision_drawing(owner, drawing)
+    session, cid = _plan_card(drawing)
+    sessions = agent_router.session_store
+    before = sessions.recent_events(session["session_id"], 100)
+    pending_before = agent_gate.read_pending(cid)
+    with monkeypatch.context() as gate_read:
+        if not gate_record:
+            gate_read.setattr(agent_gate, "read_pending_strict", lambda _: (None, "absent"))
+        result = agent_router.decide_approval(
+            cid, agent_router.ApprovalDecisionRequest(approved=True),
+            tenant=deps.TenantContext(TENANT, subject=SUBJECT),
+        )
+    assert result.status_code == 404
+    assert json.loads(result.body)["error"]["error_code"] == "BAD_PARAMS"
+    assert not sessions.get_approval(cid)["decided"]
+    assert agent_gate.read_pending(cid) == pending_before
+    assert sessions.recent_events(session["session_id"], 100) == before
+    assert not agent_gate.grants_file().exists()
+
+
+@pytest.mark.parametrize("session_tenant", [None, "tenant-b"])
+@pytest.mark.parametrize("approved", [True, False])
+def test_unavailable_plan_session_keeps_existing_not_found(monkeypatch, session_tenant, approved):
+    session, cid = _plan_card(str(uuid4()))
+    sessions = agent_router.session_store
+    before = sessions.recent_events(session["session_id"], 100)
+    pending_before = agent_gate.read_pending(cid)
+    unavailable = None if session_tenant is None else dict(session, tenant_id=session_tenant)
+    monkeypatch.setattr(sessions, "get_session", lambda _: unavailable)
+    monkeypatch.setattr(agent_router.drawing_access, "standalone_drawing_readable",
+                        lambda *_: pytest.fail("drawing lookup on unavailable session"))
+    result = agent_router.decide_approval(
+        cid, agent_router.ApprovalDecisionRequest(approved=approved),
+        tenant=deps.TenantContext(TENANT, subject=SUBJECT),
+    )
+    assert result.status_code == 404
+    assert json.loads(result.body)["error"]["error_code"] == "BAD_PARAMS"
+    assert not sessions.get_approval(cid)["decided"]
+    assert agent_gate.read_pending(cid) == pending_before
+    assert sessions.recent_events(session["session_id"], 100) == before
+    assert not agent_gate.grants_file().exists()
+
+
+def test_project_plan_decision_keeps_project_authorization(monkeypatch):
+    session, cid = _plan_card(str(uuid4()))
+    project_session = dict(session, org_id=TENANT, project_id=str(uuid4()))
+    accesses = []
+
+    def project_access(row, tenant, *, write):
+        accesses.append((row["session_id"], str(tenant), write))
+        return project_session
+
+    monkeypatch.setattr(agent_router.platform_link, "require_project_session_access", project_access)
+    monkeypatch.setattr(agent_router.drawing_access, "standalone_drawing_readable",
+                        lambda *_: pytest.fail("standalone lookup on project plan"))
+    result = agent_router.decide_approval(
+        cid, agent_router.ApprovalDecisionRequest(approved=True),
+        tenant=deps.TenantContext(TENANT, subject=SUBJECT),
+    )
+    assert result["approved"] is True
+    assert accesses == [(session["session_id"], TENANT, True)]
 
 
 def test_sample_drawing_plan_refusal_never_raises():
@@ -260,6 +390,8 @@ PROJECT_SESSION = {
 
 @pytest.fixture
 def project_plan_gate(drawing_plan_gate, monkeypatch):
+    monkeypatch.setattr(agent_router.drawing_access, "standalone_drawing_readable",
+                        lambda *_: pytest.fail("standalone lookup on project gate"))
     monkeypatch.setattr(agent_router.platform_link, "require_project_session_access",
                         lambda *_a, **_kw: TENANT)
     sessions = agent_router.session_store
@@ -303,7 +435,7 @@ def test_branch_plan_without_a_valid_project_binding_is_still_refused(project_pl
 def test_plan_registers_the_app_authority_tuple(monkeypatch):
     monkeypatch.setenv("LEAF_APP_DISPATCH_SECRET", "test-secret")
     sessions = agent_router.session_store
-    monkeypatch.setattr(sessions, "get_session", lambda _: {"tenant_id": TENANT})
+    monkeypatch.setattr(sessions, "get_session", lambda _: {"tenant_id": TENANT, "drawing_id": "demo"})
     monkeypatch.setattr(sessions, "turn_started_data", lambda *_: {})
     monkeypatch.setattr(sessions, "active_turn_tier", lambda *_: "hosted_pro")
     monkeypatch.setattr(sessions, "active_turn_subject", lambda *_: SUBJECT)
@@ -329,7 +461,7 @@ def test_plan_registers_the_app_authority_tuple(monkeypatch):
 def test_plan_bound_build_takes_the_harness_binding_without_a_description(monkeypatch):
     monkeypatch.setenv("LEAF_APP_DISPATCH_SECRET", "test-secret")
     sessions = agent_router.session_store
-    monkeypatch.setattr(sessions, "get_session", lambda _: {"tenant_id": TENANT})
+    monkeypatch.setattr(sessions, "get_session", lambda _: {"tenant_id": TENANT, "drawing_id": "demo"})
     monkeypatch.setattr(sessions, "turn_started_data", lambda *_: {})
     monkeypatch.setattr(sessions, "active_turn_tier", lambda *_: "hosted_pro")
     monkeypatch.setattr(sessions, "active_turn_subject", lambda *_: SUBJECT)
@@ -354,6 +486,7 @@ def test_foreign_approver_cannot_mark_the_session_card_approved(monkeypatch):
     sessions = agent_router.session_store
     monkeypatch.setenv("LEAF_SESSIONS_STORE", "legacy")
     session = sessions.get_or_create_session(TENANT, str(uuid4()))
+    provision_drawing(TENANT, session["drawing_id"])
     session_id = session["session_id"]
     cid = propose(session=session_id)
     sessions.create_approval(cid, session_id, TENANT, TURN, tool=None, params=None,
@@ -414,6 +547,12 @@ def test_disabled_tenant_keeps_legacy_gate(monkeypatch):
 def author_api(tmp_path, monkeypatch):
     store = SQLiteCustomizationStore(tmp_path / "changes.db")
     service, tenant = _admission_service(store, monkeypatch)
+    drawing = str(uuid4())
+    provision_drawing(TENANT, drawing)
+    sessions = agent_router.session_store
+    session = dict(sessions.get_or_create_session(TENANT, drawing), session_id=SESSION)
+    real_get = sessions.get_session
+    monkeypatch.setattr(sessions, "get_session", lambda sid: session if sid == SESSION else real_get(sid))
     monkeypatch.setattr(author.CustomizationService, "configured", lambda: service)
     monkeypatch.setattr(deps, "auth_live", lambda: True)
     monkeypatch.setattr(deps, "active_stage_author_subject",

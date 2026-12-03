@@ -59,6 +59,7 @@ from pydantic import BaseModel
 import agent_audit
 import agent_gate
 import deps
+import drawing_access
 import drawing_identity
 import entitlements
 import entity_scope
@@ -197,6 +198,16 @@ def internal_gate(req: GateRequest,
                 ErrorCode.BAD_PARAMS, "current project role does not permit this action",
                 retryable=False, status_code=403,
             )
+    elif session is not None and (
+        str(session.get("tenant_id")) != req.tenant_id
+        or not drawing_access.standalone_drawing_readable(
+            session.get("tenant_id"), session.get("drawing_id"),
+        )
+    ):
+        return error_response(
+            ErrorCode.SESSION_NOT_FOUND, f"unknown session_id {authority_session_id!r}",
+            retryable=False, status_code=404,
+        )
     scope_refusal = (
         entity_scope.gate_scope_refusal(authority_session_id, authority_turn_id, req.tenant_id)
         if req.action in entity_scope.SCOPE_REFUSED_ACTIONS else None
@@ -364,6 +375,15 @@ def decide_approval(confirmation_id: str, req: ApprovalDecisionRequest,
             "approval decision not recorded (gate store unreadable) — retry",
             retryable=True, status_code=503,
         )
+    if (req.approved
+            and (approval.get("kind") == "propose_build_plan"
+                 or (gate_status == "ok" and gate_rec.get("action") == "propose_build_plan"))
+            and session is not None and str(session.get("tenant_id")) == str(tenant)
+            and session.get("org_id") is None and session.get("project_id") is None
+            and not drawing_access.standalone_drawing_readable(
+                session["tenant_id"], session.get("drawing_id"),
+            )):
+        return _not_found(confirmation_id)
     if gate_status == "ok":
         if gate_rec.get("action") == "propose_build_plan":
             if (gate_rec["tenant_id"] != str(tenant)

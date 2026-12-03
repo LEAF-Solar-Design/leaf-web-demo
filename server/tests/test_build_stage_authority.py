@@ -34,6 +34,7 @@ from customization_models import ChangeState
 from customization_service import CustomizationService, CustomizationServiceError
 from customization_store import SQLiteCustomizationStore
 from routers import mcp_gateway
+from _drawing_provision import drawing_store as drawing_env, provision_drawing
 
 TENANT = "tenant-a"
 SUBJECT = "auth0|author"
@@ -67,7 +68,7 @@ class FakeKms:
 
 
 @pytest.fixture
-def lane(tmp_path, monkeypatch):
+def lane(tmp_path, monkeypatch, request):
     monkeypatch.delenv("LEAF_STAGE_GRANT_TTL_S", raising=False)
     monkeypatch.setenv("LEAF_SESSIONS_STORE", "legacy")
     monkeypatch.setenv("DATABASE_URL", "")
@@ -92,7 +93,12 @@ def lane(tmp_path, monkeypatch):
     monkeypatch.setattr(session_store, "DB_PATH", tmp_path / "sessions.db")
     monkeypatch.setattr(session_store, "_conn", None)
     session_store.ensure_started()
-    session = session_store.get_or_create_session(TENANT, "drawing-a")
+    drawing = getattr(request, "param", "drawing-a")
+    if drawing == "foreign-drawing":
+        provision_drawing("tenant-b", drawing)
+    elif drawing not in {"missing-drawing", "rooftop_demo", "rooftop-demo", "demo"}:
+        provision_drawing(TENANT, drawing)
+    session = session_store.get_or_create_session(TENANT, drawing)
     store = SQLiteCustomizationStore(tmp_path / "customization.db")
     store.initialize()
     service = CustomizationService(store)
@@ -229,6 +235,98 @@ def test_active_origin_turn_also_uses_the_build_authority(lane, monkeypatch):
     token = calls[0]["headers"]["X-Authority-Turn-Id"]
     assert token.startswith("bsa.")
     assert exchange(lane, token).status_code == 200
+
+
+@pytest.mark.parametrize("lane", ["foreign-drawing", "missing-drawing"], indirect=True)
+@pytest.mark.parametrize("ended", [False, True])
+@pytest.mark.parametrize("approved", [False, True])
+def test_unreadable_drawing_never_authorizes_or_dispatches(lane, monkeypatch, ended, approved):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    if ended:
+        end_turn(lane)
+    lane.approvals["granted"] = approved
+    before = session_store.recent_events(lane.session_id, 100)
+    with pytest.raises(bsa.BuildAuthorityDenied) as caught:
+        bsa.check(change, service=lane.service)
+    assert caught.value.code == "drawing_unreadable"
+    _denied(lane, bsa.authority_id_for(change))
+    calls = fake_harness(monkeypatch, lambda headers: None)
+    with pytest.raises(CustomizationServiceError) as caught:
+        bsa.mint(lane.service, change)
+    assert caught.value.code == "stage_authority_invalid"
+    assert caught.value.harness_not_called is True
+    assert caught.value.__cause__.code == "drawing_unreadable"
+    with pytest.raises(CustomizationServiceError) as caught:
+        lane.service._harness_stage(TENANT, DESCRIPTION, change)
+    assert caught.value.code == "stage_authority_invalid"
+    assert caught.value.harness_not_called is True
+    assert calls == []
+    assert session_store.recent_events(lane.session_id, 100) == before
+    fresh = lane.store.get_change_set(tenant_id=TENANT, change_set_id=change.change_set_id)
+    assert fresh == change
+
+
+@pytest.mark.parametrize("source", ["store", "check"])
+def test_unrelated_not_found_in_mint_preserves_fallback(lane, monkeypatch, source):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    denied = Mock(side_effect=bsa.BuildAuthorityDenied("not_found"))
+    if source == "store":
+        monkeypatch.setattr(lane.store, "get_change_set", denied)
+    else:
+        monkeypatch.setattr(bsa, "check", denied)
+    assert bsa.mint(lane.service, change) is None
+    denied.assert_called_once()
+
+
+@pytest.mark.parametrize("session_tenant", [None, "tenant-b"])
+def test_unavailable_build_session_is_a_drawing_refusal(lane, monkeypatch, session_tenant):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    session = session_store.get_session(lane.session_id)
+    unavailable = None if session_tenant is None else dict(session, tenant_id=session_tenant)
+    monkeypatch.setattr(session_store, "get_session", lambda _: unavailable)
+    monkeypatch.setattr("drawing_access.standalone_drawing_readable",
+                        lambda *_: pytest.fail("drawing lookup on unavailable session"))
+    calls = fake_harness(monkeypatch, lambda headers: None)
+    with pytest.raises(bsa.BuildAuthorityDenied) as caught:
+        bsa.check(change, service=lane.service)
+    assert caught.value.code == "drawing_unreadable"
+    with pytest.raises(CustomizationServiceError) as caught:
+        lane.service._harness_stage(TENANT, DESCRIPTION, change)
+    assert caught.value.code == "stage_authority_invalid"
+    assert caught.value.harness_not_called is True
+    assert caught.value.__cause__.code == "drawing_unreadable"
+    assert calls == []
+
+
+def test_project_build_keeps_the_live_project_check(lane, monkeypatch):
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    real_get = session_store.get_session
+    monkeypatch.setattr(session_store, "get_session", lambda sid: dict(
+        real_get(sid), org_id=TENANT, project_id="project-a",
+    ))
+    monkeypatch.setattr("drawing_access.standalone_drawing_readable",
+                        lambda *_: pytest.fail("standalone lookup on project build"))
+    checked = []
+
+    def live_check(service, row):
+        checked.append((service, row))
+        return "hosted_pro"
+
+    monkeypatch.setattr(customization_stage_grants, "live_check", live_check)
+    assert bsa.check(change, service=lane.service) == (SUBJECT, "hosted_pro")
+    assert checked == [(lane.service, change)]
+
+
+@pytest.mark.parametrize("lane", ["rooftop_demo", "rooftop-demo", "demo"], indirect=True)
+def test_sample_alias_adds_no_build_authority_refusal(lane):
+    # The Branch sample refusal remains at proposal time in the agent gate.
+    begin_turn(lane)
+    change = claimed_plan_build(lane)
+    assert bsa.check(change, service=lane.service) == (SUBJECT, "hosted_pro")
 
 
 def test_non_plan_build_keeps_the_live_turn_rule(lane, monkeypatch):

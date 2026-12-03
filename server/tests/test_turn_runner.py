@@ -77,6 +77,7 @@ import session_store  # noqa: E402
 import turn_runner  # noqa: E402
 import deps  # noqa: E402
 from envelopes import ErrorCode  # noqa: E402
+from _drawing_provision import drawing_store as drawing_env, provision_drawing  # noqa: E402
 
 
 @pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-haiku-4-5"])
@@ -171,7 +172,8 @@ def _free_closed_port() -> int:
 
 
 def _new_session(tenant_id: str = "tenant-a", drawing_id: Optional[str] = None) -> Dict[str, Any]:
-    drawing_id = drawing_id or f"dwg-{threading.get_ident()}-{time.time()}"
+    drawing_id = drawing_id or f"dwg-{threading.get_ident()}-{time.time_ns()}"
+    provision_drawing(tenant_id, drawing_id)
     return session_store.get_or_create_session(tenant_id, drawing_id)
 
 
@@ -182,6 +184,55 @@ def _wait_until(predicate, timeout_s: float = 3.0, poll_s: float = 0.02):
             return True
         time.sleep(poll_s)
     return predicate()
+
+
+@pytest.mark.parametrize("owner", ["tenant-b", None])
+def test_legacy_unreadable_drawing_rejected_before_any_turn_effect(monkeypatch, owner):
+    drawing = f"unreadable-{owner or 'missing'}"
+    if owner is not None:
+        provision_drawing(owner, drawing)
+    sess = session_store.get_or_create_session("tenant-a", drawing)
+    sid = sess["session_id"]
+    before = session_store.recent_events(sid, 100)
+    monkeypatch.setattr(turn_runner.requests, "post",
+                        lambda *_a, **_k: pytest.fail("harness called"))
+    monkeypatch.setattr(turn_runner.context_packet, "build_packet",
+                        lambda *_a, **_k: pytest.fail("drawing context built"))
+    monkeypatch.setattr(session_store, "try_begin_turn",
+                        lambda *_a, **_k: pytest.fail("turn claimed"))
+    monkeypatch.setattr(turn_runner.request_journal, "begin_request_and_turn",
+                        lambda *_a, **_k: pytest.fail("journal turn claimed"))
+    with pytest.raises(turn_runner.TurnRejected) as caught:
+        turn_runner.start_turn("tenant-a", sid, text="make a tool")
+    assert caught.value.status_code == 404
+    assert caught.value.error_code == ErrorCode.SESSION_NOT_FOUND
+    assert caught.value.pre_harness is True
+    assert caught.value.turn_id is None
+    assert session_store.get_session(sid) == sess
+    assert session_store.recent_events(sid, 100) == before
+
+
+@pytest.mark.parametrize("drawing", ["owned-turn-drawing", "rooftop_demo", "rooftop-demo", "demo"])
+def test_readable_drawing_checked_once_and_forwarded(monkeypatch, turn_stub, drawing):
+    url, stub = turn_stub
+    monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", url)
+    stub.SCRIPT = [{"type": "turn_complete", "data": {"stop_reason": "end_turn"}}]
+    if drawing == "owned-turn-drawing":
+        provision_drawing("tenant-readable", drawing)
+    sess = session_store.get_or_create_session("tenant-readable", drawing)
+    real_check = turn_runner.drawing_access.standalone_drawing_readable
+    checks = []
+
+    def readable(*args):
+        checks.append(args)
+        return real_check(*args)
+
+    monkeypatch.setattr(turn_runner.drawing_access, "standalone_drawing_readable", readable)
+    turn = turn_runner.start_turn("tenant-readable", sess["session_id"], text="make a tool")
+    assert _wait_until(lambda: session_store.get_session(sess["session_id"])["active_turn_id"] is None)
+    assert checks == [("tenant-readable", drawing)]
+    assert stub.LAST_BODY["drawing_id"] == drawing
+    assert session_store.recent_events(sess["session_id"], 100)[-1]["turn_id"] == turn
 
 
 @pytest.fixture
@@ -604,6 +655,8 @@ def test_plan_proposed_in_project_turn_binds_project_context(monkeypatch, turn_s
         return row
 
     monkeypatch.setattr(session_store, "get_session", project_session)
+    monkeypatch.setattr(turn_runner.drawing_access, "standalone_drawing_readable",
+                        lambda *_: pytest.fail("standalone lookup on project turn"))
     monkeypatch.setattr(turn_runner.instant_execution, "project_assignment", lambda *_a: None)
 
     stub.SCRIPT = [
