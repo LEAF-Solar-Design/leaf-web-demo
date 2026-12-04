@@ -523,6 +523,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
         self, *, request_description: str, request_fingerprint: str,
         request_graph_input: Optional[str] = None,
         base_catalog_change_set_id: Optional[str] = None,
+        predecessor_base_verified: bool = False,
         **kwargs: object,
     ) -> tuple[ChangeSet, bool]:
         if kwargs.get("plan_json") is not None:
@@ -539,6 +540,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
             request_fingerprint=request_fingerprint,
             request_graph_input=request_graph_input,
             base_catalog_change_set_id=base_catalog_change_set_id,
+            predecessor_base_verified=predecessor_base_verified,
             **kwargs,
         )
 
@@ -565,6 +567,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
         authority_turn_id: Optional[str] = None,
         request_graph_input: Optional[str] = None,
         base_catalog_change_set_id: Optional[str] = None,
+        predecessor_base_verified: bool = False,
     ) -> tuple[ChangeSet, bool]:
         tenant_id = require_bounded(tenant_id, "tenant_id", 200)
         idempotency_key = require_bounded(idempotency_key, "idempotency_key", 200)
@@ -636,7 +639,9 @@ class SQLiteCustomizationStore(CustomizationRepository):
                 if predecessor_id == change_set_id:
                     raise ChangeSetConflictError("a change set cannot inherit from itself")
                 predecessor = self._find_change_set(conn, tenant_id, predecessor_id)
-                if (predecessor.staged_commit != base_commit or predecessor.state not in {
+                # The caller verified fixture-backfill descent with _base_descends_by_fixture_backfill.
+                if ((predecessor.staged_commit != base_commit and not predecessor_base_verified)
+                        or predecessor.state not in {
                     ChangeState.PUBLISHED, ChangeState.ROLLED_BACK,
                 }):
                     raise ChangeSetConflictError("predecessor does not match the reserved base")

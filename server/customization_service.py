@@ -973,7 +973,20 @@ class CustomizationService:
 
     def _reserve_stage(self, **kwargs: Any) -> ChangeSet:
         try:
-            change, _created = self.store.reserve_stage(**kwargs)
+            predecessor_base_verified = False
+            predecessor_id = kwargs.get("base_catalog_change_set_id")
+            if predecessor_id is not None:
+                predecessor = self._record_fields_change(kwargs["tenant_id"], predecessor_id)
+                base = kwargs["base_commit"]
+                predecessor_base_verified = (
+                    base != predecessor.staged_commit
+                    and _base_descends_by_fixture_backfill(
+                        _bare_repo(kwargs["tenant_id"]), predecessor.staged_commit, base
+                    )
+                )
+            change, _created = self.store.reserve_stage(
+                **kwargs, predecessor_base_verified=predecessor_base_verified,
+            )
             return change
         except RetryTargetInvalidError as exc:
             raise CustomizationServiceError("retry_target_invalid", 409) from exc

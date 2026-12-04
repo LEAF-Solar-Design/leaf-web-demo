@@ -8,10 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 import customization_service as service_module
-from customization_models import ChangeSetNotFoundError, ChangeState
+from customization_models import ChangeSetConflictError, ChangeSetNotFoundError, ChangeState
 from customization_service import (
     CustomizationService, CustomizationServiceError, _base_descends_by_fixture_backfill,
 )
+from customization_store import SQLiteCustomizationStore
 
 
 SUBJECT = "fixture backfill: add missing tenant fixture files"
@@ -245,4 +246,120 @@ def test_inherited_record_fields_accept_only_verified_backfill(repo, monkeypatch
     predecessor.staged_commit = "f" * 40
     with pytest.raises(CustomizationServiceError) as error:
         service._inherited_record_fields(change, set())
+    assert error.value.code == "record_fields_predecessor_mismatch"
+
+
+@pytest.fixture
+def reserved_predecessor(repo, tmp_path, monkeypatch):
+    store = SQLiteCustomizationStore(tmp_path / "customization.db")
+    store.initialize()
+    predecessor = store.create_change_set(
+        tenant_id="tenant-a", idempotency_key="predecessor", base_commit=repo.catalog,
+        desired_platform_release="release-a", workspace_contract_digest="d" * 64,
+        author_subject="author",
+    )
+    snapshot = json.dumps({"schema": "leaf.customization-record-fields.v1", "tools": {}})
+    with store._transaction() as conn:
+        conn.execute(
+            "UPDATE customization_change_sets SET state = ?, staged_commit = ?, "
+            "catalog_digest = ?, catalog_record_fields_json = ? WHERE change_set_id = ?",
+            (ChangeState.PUBLISHED.value, repo.catalog, "c" * 64, snapshot,
+             predecessor.change_set_id),
+        )
+        conn.execute(
+            "INSERT INTO effective_catalogs (tenant_id, change_set_id, catalog_commit, "
+            "catalog_digest, effective_platform_release, workspace_contract_digest) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("tenant-a", predecessor.change_set_id, repo.catalog, "c" * 64,
+             "release-a", "d" * 64),
+        )
+    service = CustomizationService(store)
+    monkeypatch.setattr(service, "_verified_record_fields", lambda *_args: snapshot)
+    release = SimpleNamespace(release_id="release-a", workspace_contract_sha256="d" * 64)
+    return service, predecessor.change_set_id, release
+
+
+def reserve_request(base, predecessor_id, *, tenant_id="tenant-a"):
+    return dict(
+        tenant_id=tenant_id, idempotency_key="new", base_commit=base,
+        desired_platform_release="release-a", workspace_contract_digest="d" * 64,
+        author_subject="author", request_description="build a tool",
+        request_fingerprint="e" * 64, base_catalog_change_set_id=predecessor_id,
+    )
+
+
+@pytest.mark.parametrize("state", [ChangeState.PUBLISHED, ChangeState.ROLLED_BACK])
+def test_admission_then_reserve_accepts_verified_backfill(repo, reserved_predecessor, state):
+    base = repo.backfill()
+    service, predecessor_id, release = reserved_predecessor
+    with service.store._transaction() as conn:
+        conn.execute(
+            "UPDATE customization_change_sets SET state = ? WHERE change_set_id = ?",
+            (state.value, predecessor_id),
+        )
+    admitted_base, admitted_predecessor = service._stage_admission_base(
+        "tenant-a", "new", None, release,
+    )
+    assert (admitted_base, admitted_predecessor) == (base, predecessor_id)
+    change = service._reserve_stage(**reserve_request(admitted_base, admitted_predecessor))
+    assert change.base_commit == base
+    assert change.base_catalog_change_set_id == predecessor_id
+    assert change.state is ChangeState.CREATED
+    assert service.store.get_change_set(
+        tenant_id="tenant-a", change_set_id=change.change_set_id,
+    ) == change
+
+
+@pytest.mark.parametrize("verification", [{}, {"predecessor_base_verified": False}])
+def test_reserve_rejects_unverified_mismatched_base(repo, reserved_predecessor, verification):
+    service, predecessor_id, _release = reserved_predecessor
+    with pytest.raises(ChangeSetConflictError, match="predecessor does not match"):
+        service.store.reserve_stage(
+            **reserve_request(repo.backfill(), predecessor_id), **verification,
+        )
+
+
+def test_verified_base_does_not_allow_unpublished_predecessor(repo, reserved_predecessor):
+    service, predecessor_id, _release = reserved_predecessor
+    with service.store._transaction() as conn:
+        conn.execute(
+            "UPDATE customization_change_sets SET state = ? WHERE change_set_id = ?",
+            (ChangeState.STAGED.value, predecessor_id),
+        )
+    with pytest.raises(ChangeSetConflictError, match="predecessor does not match"):
+        service.store.reserve_stage(
+            **reserve_request(repo.backfill(), predecessor_id), predecessor_base_verified=True,
+        )
+
+
+def test_verified_base_does_not_cross_tenants(repo, reserved_predecessor):
+    service, predecessor_id, _release = reserved_predecessor
+    with pytest.raises(ChangeSetNotFoundError):
+        service.store.reserve_stage(
+            **reserve_request(repo.backfill(), predecessor_id, tenant_id="tenant-b"),
+            predecessor_base_verified=True,
+        )
+
+
+def test_exact_match_predecessor_reserve_is_unchanged(repo, reserved_predecessor, monkeypatch):
+    service, predecessor_id, _release = reserved_predecessor
+    request = reserve_request(repo.catalog, predecessor_id)
+    change, created = service.store.reserve_stage(**request)
+    assert created
+    assert change.base_commit == repo.catalog
+    assert change.base_catalog_change_set_id == predecessor_id
+
+    def unexpected_backfill_check(*_args):
+        pytest.fail("exact-match reserve should not need fixture-backfill verification")
+
+    monkeypatch.setattr(service_module, "_base_descends_by_fixture_backfill", unexpected_backfill_check)
+    assert service._reserve_stage(**request) == change
+
+
+def test_service_reserve_does_not_verify_normal_main_advance(repo, reserved_predecessor):
+    service, predecessor_id, _release = reserved_predecessor
+    repo.fixture_file()
+    base = repo.commit({TOOL: CONTENT}, "ordinary addition")
+    with pytest.raises(CustomizationServiceError) as error:
+        service._reserve_stage(**reserve_request(base, predecessor_id))
     assert error.value.code == "record_fields_predecessor_mismatch"
