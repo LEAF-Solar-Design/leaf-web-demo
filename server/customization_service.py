@@ -602,6 +602,57 @@ def _git_blob(bare: Path, object_name: str) -> bytes:
     return result.stdout
 
 
+def _base_descends_by_fixture_backfill(bare: Path, catalog_commit: str, base: str) -> bool:
+    # A base past the effective catalog only by verified fixture-backfill additions
+    # is not stale; anything else fails closed.
+    if base == catalog_commit:
+        return True
+    if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value)
+           for value in (catalog_commit, base)):
+        return False
+    try:
+        fixture_name = os.environ.get("LEAF_TENANT_FIXTURE", "")
+        if not fixture_name:
+            return False
+        fixture = Path(fixture_name).resolve(strict=True)
+        if not fixture.is_dir():
+            return False
+        _git(bare, "merge-base", "--is-ancestor", catalog_commit, base)
+        commits = _git(bare, "rev-list", "--reverse", "--max-count=9",
+                       f"{catalog_commit}..{base}").splitlines()
+        if not 1 <= len(commits) <= 8:
+            return False
+        for commit in commits:
+            parents = _git(bare, "rev-list", "--parents", "-n", "1", commit).split()
+            if len(parents) != 2:
+                return False
+            subject = _git(bare, "show", "-s", "--format=%s", commit, strip=False)
+            if subject != "fixture backfill: add missing tenant fixture files\n":
+                return False
+            changes = _git(
+                bare, "diff-tree", "-r", "--no-commit-id", "--no-renames",
+                "--name-status", "-z", parents[1], commit, strip=False,
+            ).split("\0")
+            if changes[-1] != "" or len(changes) < 3 or len(changes) % 2 != 1:
+                return False
+            for status, path in zip(changes[0:-1:2], changes[1:-1:2]):
+                if status != "A":
+                    return False
+                source = (fixture / path).resolve(strict=True)
+                source.relative_to(fixture)
+                if not source.is_file():
+                    return False
+                object_name = f"{commit}:{path}"
+                if (_git(bare, "cat-file", "-t", object_name) != "blob"
+                        or _git(bare, "rev-parse", object_name)
+                        != _git(bare, "hash-object", "--no-filters", "--", str(source))):
+                    return False
+        return True
+    except (RuntimeError, OSError, ValueError,
+            subprocess.SubprocessError):
+        return False
+
+
 def _bare_repo(tenant_id: str) -> Path:
     tenant_id = _tenant_id(tenant_id)
     base = (
@@ -962,8 +1013,8 @@ class CustomizationService:
                 or predecessor.base_catalog_change_set_id is not None
                 or predecessor.catalog_record_fields_json is not None):
             if (pin.tenant_id != tenant_id or predecessor.tenant_id != tenant_id
-                    or predecessor.staged_commit != base
-                    or pin.catalog_commit != base
+                    or predecessor.staged_commit != pin.catalog_commit
+                    or not _base_descends_by_fixture_backfill(bare, pin.catalog_commit, base)
                     or predecessor.state not in {ChangeState.PUBLISHED, ChangeState.ROLLED_BACK}
                     or predecessor.catalog_digest != pin.catalog_digest
                     or predecessor.desired_platform_release != pin.effective_platform_release
@@ -1080,7 +1131,9 @@ class CustomizationService:
             raise CustomizationServiceError("record_fields_invalid", 503)
         predecessor = self._record_fields_change(change.tenant_id, predecessor_id)
         if (predecessor.tenant_id != change.tenant_id
-                or predecessor.staged_commit != change.base_commit
+                or (predecessor.staged_commit != change.base_commit
+                    and not _base_descends_by_fixture_backfill(
+                        _bare_repo(change.tenant_id), predecessor.staged_commit, change.base_commit))
                 or predecessor.state not in {ChangeState.PUBLISHED, ChangeState.ROLLED_BACK}
                 or predecessor.desired_platform_release != change.desired_platform_release
                 or predecessor.workspace_contract_digest != change.workspace_contract_digest):
@@ -3693,7 +3746,15 @@ class CustomizationService:
             effective = self.store.get_effective_catalog(tenant_id=change.tenant_id)
         except ChangeSetNotFoundError:
             return
-        if not hmac.compare_digest(change.base_commit, effective.catalog_commit):
+        compatible = hmac.compare_digest(change.base_commit, effective.catalog_commit)
+        if not compatible:
+            try:
+                compatible = _base_descends_by_fixture_backfill(
+                    _bare_repo(change.tenant_id), effective.catalog_commit, change.base_commit,
+                )
+            except (CustomizationServiceError, OSError):
+                compatible = False
+        if not compatible:
             raise CustomizationServiceError(
                 "stale_base", 409,
                 diagnostic_code="stale_base",
