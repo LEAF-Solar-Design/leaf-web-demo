@@ -246,6 +246,13 @@ class CustomizationServiceError(RuntimeError):
         ]
 
 
+class StageBaseMismatchError(CustomizationServiceError):
+    """The harness refused before creating a private change ref."""
+
+    def __init__(self) -> None:
+        super().__init__("customization_stage_base_mismatch", 409)
+
+
 def _stage_request_fingerprint(description: str, target: str | None = None) -> str:
     payload = description if target != "branch" else json.dumps(
         {"description": description, "target": "branch"}, sort_keys=True,
@@ -2410,8 +2417,19 @@ class CustomizationService:
                       **({"targetToolName": getattr(change, "target_tool_name", None)}
                          if getattr(change, "target_tool_name", None) else {})},
             )
+            if getattr(response, "status_code", None) == 409:
+                try:
+                    refusal = response.json()
+                except Exception:
+                    refusal = None
+                if (isinstance(refusal, dict)
+                        and isinstance(refusal.get("error"), dict)
+                        and refusal["error"].get("message") == "staging base no longer matches main"):
+                    raise StageBaseMismatchError()
             response.raise_for_status()
             body = response.json()
+        except StageBaseMismatchError:
+            raise
         except Exception as exc:
             response = getattr(exc, "response", None)
             # Class-qualified: _harness_stage is also exercised unbound

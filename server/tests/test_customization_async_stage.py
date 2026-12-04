@@ -1584,6 +1584,265 @@ def ag2a(tmp_path, store, monkeypatch):
     return catalog
 
 
+class _StageSuccessResponse:
+    status_code = 200
+
+    def __init__(self, body):
+        self.body = body
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.body
+
+
+def _base_move_http(ag2a, monkeypatch, *, move=True, outcomes=None):
+    """Use real receipt reconciliation and local Git, with only HTTP mocked."""
+    ag2a.request(enqueue=True, graph=None)
+    original = ag2a.change()
+    if move:
+        ag2a.git("commit", "--allow-empty", "-m", "fixture backfill")
+        customization_service._git(ag2a.bare, "fetch", str(ag2a.work), "HEAD:refs/heads/main")
+    new_base = ag2a.git("rev-parse", "HEAD")
+    monkeypatch.setattr(deps, "active_stage_author_subject", lambda *_args: ALICE)
+    ag2a.service._harness_stage = CustomizationService._harness_stage.__get__(ag2a.service)
+    calls = []
+    actions = list(outcomes or ["mismatch", "success"])
+
+    def post(_url, **kwargs):
+        calls.append(kwargs["json"])
+        action = actions.pop(0)
+        if callable(action):
+            action()
+            action = "mismatch"
+        if action == "transport":
+            import requests
+            raise requests.ConnectionError("connection lost")
+        if action != "success":
+            return _HarnessErrorResponse(409, {"error": {"message": (
+                "staging base no longer matches main" if action == "mismatch" else action
+            )}})
+        return _StageSuccessResponse(ag2a.body(ag2a.change()))
+
+    monkeypatch.setattr("requests.post", post)
+    return original, new_base, calls, actions
+
+
+def test_base_move_exact_mismatch_then_success_and_publish_agree(ag2a, monkeypatch):
+    original, new_base, calls, _ = _base_move_http(ag2a, monkeypatch)
+    reads = []
+    real_git = customization_stage_worker._git
+
+    def read_main(*args):
+        reads.append(args)
+        return real_git(*args)
+
+    monkeypatch.setattr(customization_stage_worker, "_git", read_main)
+    assert customization_stage_worker.run_once("base-worker", service=ag2a.service)
+    assert len(reads) == 1
+    corrected = ag2a.change()
+    assert corrected.state is ChangeState.STAGED
+    assert [call["expectedBaseSha"] for call in calls] == [original.base_commit, new_base]
+    assert {call["changeSetId"] for call in calls} == {original.change_set_id}
+    assert {call["idempotencyKey"] for call in calls} == {original.idempotency_key}
+    assert corrected.request_fingerprint == original.request_fingerprint
+    receipt = ag2a.service._raw_receipt(corrected)
+    assert ag2a.service._validate_receipt(receipt, corrected)["base_commit"] == new_base
+    with pytest.raises(CustomizationServiceError, match="invalid_staged_receipt"):
+        ag2a.service._validate_receipt({**receipt, "base_commit": original.base_commit}, corrected)
+
+    def publish_post(_url, **kwargs):
+        assert kwargs["json"]["expectedMainSha"] == new_base
+        assert kwargs["json"]["receipt"]["base_commit"] == new_base
+        return _StageSuccessResponse({"commit": corrected.staged_commit})
+
+    monkeypatch.setattr("requests.post", publish_post)
+    assert ag2a.service._harness_publish(corrected) == corrected.staged_commit
+    assert len(ag2a.charges) == 1
+    replay = ag2a.request(enqueue=True, graph=None)
+    assert replay["change_set_id"] == corrected.change_set_id
+    assert ag2a.change().base_commit == new_base
+    assert len(ag2a.charges) == 1
+
+
+@pytest.mark.parametrize("restart_outcome", ["success", "mismatch"])
+def test_base_move_correction_survives_replay_and_worker_restart(ag2a, monkeypatch, restart_outcome):
+    original, new_base, calls, actions = _base_move_http(
+        ag2a, monkeypatch, outcomes=["mismatch", "transport"],
+    )
+    assert customization_stage_worker.run_once("before-restart", service=ag2a.service)
+    assert ag2a.change().state is ChangeState.STAGING
+    assert ag2a.change().base_commit == new_base
+    ag2a.request(enqueue=True, graph=None)
+    reopened = SQLiteCustomizationStore(ag2a.store.database_path)
+    restarted = CustomizationService(reopened)
+    assert reopened.stage_base_correction_used(tenant_id="tenant-a", change_set_id=original.change_set_id)
+    with reopened._transaction() as conn:
+        conn.execute("UPDATE customization_change_sets SET stage_next_attempt_at = 0 WHERE change_set_id = ?",
+                     (original.change_set_id,))
+    actions.append(restart_outcome)
+    monkeypatch.setattr(customization_stage_worker, "_git", lambda *_args: pytest.fail("second base read"))
+    assert customization_stage_worker.run_once("after-restart", service=restarted)
+    assert len(calls) == 3
+    assert calls[-1]["expectedBaseSha"] == new_base
+    assert ag2a.change().state is (ChangeState.STAGED if restart_outcome == "success" else ChangeState.FAILED)
+    assert ag2a.change().base_commit == new_base
+
+
+@pytest.mark.parametrize("move,outcomes,count,state,corrected", [
+    (True, ["mismatch", "mismatch"], 2, ChangeState.FAILED, True),
+    (False, ["mismatch"], 1, ChangeState.FAILED, False),
+    (True, ["other conflict"], 1, ChangeState.FAILED, False),
+    (True, ["staging base no longer matches main "], 1, ChangeState.FAILED, False),
+    (True, ["transport"], 1, ChangeState.STAGING, False),
+])
+def test_base_move_fails_closed_or_preserves_existing_error_path(
+    ag2a, monkeypatch, move, outcomes, count, state, corrected,
+):
+    original, new_base, calls, _ = _base_move_http(ag2a, monkeypatch, move=move, outcomes=outcomes)
+    assert customization_stage_worker.run_once("base-worker", service=ag2a.service)
+    durable = ag2a.change()
+    assert len(calls) == count
+    assert durable.state is state
+    assert durable.base_commit == (new_base if corrected else original.base_commit)
+    assert ag2a.store.stage_base_correction_used(
+        tenant_id="tenant-a", change_set_id=original.change_set_id,
+    ) is corrected
+
+
+@pytest.mark.parametrize("winner", ["lease", "callback", "guard", "predecessor", "branch"])
+def test_base_move_does_not_redispatch_without_independent_live_claim(ag2a, monkeypatch, winner):
+    original, _new_base, calls, actions = _base_move_http(ag2a, monkeypatch)
+
+    def win():
+        if winner == "guard":
+            guards[0].lost.set()
+        elif winner == "callback":
+            body = ag2a.body(ag2a.change())
+            ag2a.service.record_staged_callback(tenant_id="tenant-a", receipt=body["receipt"])
+        else:
+            column, value = {
+                "lease": ("stage_lease_owner", "another-worker"),
+                "predecessor": ("base_catalog_change_set_id", "bound-predecessor"),
+                "branch": ("tool_target", "branch"),
+            }[winner]
+            with ag2a.store._transaction() as conn:
+                conn.execute(f"UPDATE customization_change_sets SET {column} = ? WHERE change_set_id = ?",
+                             (value, original.change_set_id))
+
+    guards = []
+    real_guard = customization_stage_worker.StageLeaseGuard
+
+    def guard(*args):
+        result = real_guard(*args)
+        guards.append(result)
+        return result
+
+    monkeypatch.setattr(customization_stage_worker, "StageLeaseGuard", guard)
+    monkeypatch.setattr(customization_stage_worker, "_git", lambda *_args: pytest.fail("ineligible base read"))
+    actions[:] = [win]
+    assert customization_stage_worker.run_once("base-worker", service=ag2a.service)
+    assert len(calls) == 1
+    assert ag2a.change().base_commit == original.base_commit
+    assert not ag2a.store.stage_base_correction_used(tenant_id="tenant-a", change_set_id=original.change_set_id)
+
+
+@pytest.mark.parametrize("status,body,code", [
+    (409, {"error": {"message": "staging base no longer matches main"}}, "customization_stage_base_mismatch"),
+    (500, {"error": {"message": "staging base no longer matches main"}}, "customization_author_job_failed"),
+    (409, {"message": "staging base no longer matches main"}, "customization_author_job_failed"),
+    (409, {"error": "staging base no longer matches main"}, "customization_harness_unavailable"),
+    (409, ValueError("invalid JSON"), "customization_harness_unavailable"),
+])
+def test_base_move_only_exact_http_conflict_is_dedicated(store, monkeypatch, status, body, code):
+    change = _authorized_stage_change(store, monkeypatch)
+    monkeypatch.setattr("requests.post", lambda *_a, **_k: _HarnessErrorResponse(status, body))
+    with pytest.raises(CustomizationServiceError) as caught:
+        CustomizationService(store)._harness_stage("tenant-a", DESCRIPTION, change)
+    assert caught.value.code == code
+    assert isinstance(caught.value, customization_service.StageBaseMismatchError) is (code == "customization_stage_base_mismatch")
+
+
+@pytest.mark.parametrize("column,value", [
+    ("stage_lease_owner", "another-worker"),
+    ("stage_attempt", 99),
+    ("version", 99),
+    ("base_commit", "e" * 40),
+    ("stage_lease_expires_at", 0),
+    ("staged_commit", STAGED),
+    ("state", ChangeState.FAILED.value),
+    ("base_catalog_change_set_id", "bound-predecessor"),
+    ("tool_target", "branch"),
+])
+def test_base_move_store_fences_every_claim_binding(store, column, value):
+    queued(store)
+    claim = store.claim_stage(owner="base-worker", lease_seconds=30)
+    with store._transaction() as conn:
+        conn.execute(f"UPDATE customization_change_sets SET {column} = ? WHERE change_set_id = ?",
+                     (value, claim.change_set_id))
+    before = store.get_change_set(tenant_id="tenant-a", change_set_id=claim.change_set_id)
+    assert store.rebase_unstaged_claim(claim, owner="base-worker", base_commit="f" * 40) is None
+    assert store.get_change_set(tenant_id="tenant-a", change_set_id=claim.change_set_id) == before
+    assert not store.stage_base_correction_used(tenant_id="tenant-a", change_set_id=claim.change_set_id)
+
+
+def test_base_move_store_marks_once_and_preserves_request_identity(store):
+    queued(store)
+    claim = store.claim_stage(owner="base-worker", lease_seconds=30)
+    corrected = store.rebase_unstaged_claim(claim, owner="base-worker", base_commit="e" * 40)
+    assert corrected is not None
+    assert corrected.version == claim.version + 1
+    assert corrected.base_commit == "e" * 40
+    assert (corrected.change_set_id, corrected.idempotency_key, corrected.request_fingerprint,
+            corrected.stage_attempt, corrected.stage_lease_owner) == (
+        claim.change_set_id, claim.idempotency_key, claim.request_fingerprint,
+        claim.stage_attempt, claim.stage_lease_owner,
+    )
+    assert store.rebase_unstaged_claim(corrected, owner="base-worker", base_commit="f" * 40) is None
+    assert store.rebase_unstaged_claim(claim, owner="base-worker", base_commit="f" * 40) is None
+    events = store.audit_events(tenant_id="tenant-a", change_set_id=claim.change_set_id)
+    assert len([event for event in events if event.reason_code == "stage_base_corrected"]) == 1
+    assert store.get_change_set(tenant_id="tenant-a", change_set_id=claim.change_set_id) == corrected
+
+
+@pytest.mark.parametrize("winner", ["lease", "callback"])
+@pytest.mark.parametrize("point", ["read", "reload"])
+def test_base_move_winner_during_correction_prevents_redispatch(ag2a, monkeypatch, winner, point):
+    original, new_base, calls, _ = _base_move_http(ag2a, monkeypatch)
+
+    def win():
+        if winner == "callback":
+            body = ag2a.body(ag2a.change())
+            ag2a.service.record_staged_callback(tenant_id="tenant-a", receipt=body["receipt"])
+        else:
+            with ag2a.store._transaction() as conn:
+                conn.execute("UPDATE customization_change_sets SET stage_lease_owner = ? WHERE change_set_id = ?",
+                             ("winner-worker", original.change_set_id))
+
+    if point == "read":
+        def read_main(*_args):
+            win()
+            return new_base
+        monkeypatch.setattr(customization_stage_worker, "_git", read_main)
+    else:
+        rebase = ag2a.store.rebase_unstaged_claim
+
+        def rebase_then_win(*args, **kwargs):
+            result = rebase(*args, **kwargs)
+            assert result is not None
+            win()
+            return result
+        monkeypatch.setattr(ag2a.store, "rebase_unstaged_claim", rebase_then_win)
+    assert customization_stage_worker.run_once("base-worker", service=ag2a.service)
+    assert len(calls) == 1
+    assert ag2a.change().base_commit == (original.base_commit if point == "read" else new_base)
+    if winner == "callback":
+        assert ag2a.change().state is ChangeState.STAGED
+    else:
+        assert ag2a.change().stage_lease_owner == "winner-worker"
+
+
 def _ag2a_refusal(code, status):
     return pytest.raises(CustomizationServiceError, match=f"^{code}$")
 

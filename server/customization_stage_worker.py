@@ -6,6 +6,7 @@ import math
 import os
 import socket
 import threading
+import time
 import uuid
 from typing import Any
 
@@ -13,7 +14,7 @@ import author_quota
 from customization_models import ChangeState
 from customization_service import (
     CustomizationService, CustomizationServiceError, finish_stage_authority_for_change,
-    refund_unstarted_build,
+    refund_unstarted_build, StageBaseMismatchError, _bare_repo, _git,
 )
 
 
@@ -164,7 +165,54 @@ def _run_claimed(service: CustomizationService, change: Any, owner: str, lease_s
     guard = StageLeaseGuard(service.store, change, owner, lease_seconds)
     guard.start()
     try:
-        body = service.dispatch_stage(change)
+        try:
+            body = service.dispatch_stage(change)
+        except StageBaseMismatchError:
+            # one fenced base correction for a fixture-backfill main move; never on any other 409
+            durable = service.store.get_change_set(
+                tenant_id=change.tenant_id, change_set_id=change.change_set_id,
+            )
+            if durable.state is ChangeState.STAGED or guard.lost.is_set():
+                return True
+            if (durable.state is not ChangeState.STAGING
+                    or durable.stage_lease_owner != owner
+                    or durable.stage_attempt != change.stage_attempt
+                    or durable.version != change.version
+                    or (durable.stage_lease_expires_at or 0) <= int(time.time() * 1000)):
+                return True
+            if (durable.staged_commit is not None
+                    or durable.tool_target not in {None, "studio"}
+                    or durable.base_catalog_change_set_id is not None
+                    or durable.base_commit != change.base_commit
+                    or service.store.stage_base_correction_used(
+                        tenant_id=change.tenant_id, change_set_id=change.change_set_id)):
+                raise
+            try:
+                base = _git(_bare_repo(change.tenant_id), "rev-parse", "refs/heads/main")
+                corrected = service.store.rebase_unstaged_claim(change, owner=owner, base_commit=base)
+            except Exception:
+                raise StageBaseMismatchError() from None
+            if corrected is None:
+                winner = service.store.get_change_set(
+                    tenant_id=change.tenant_id, change_set_id=change.change_set_id,
+                )
+                if (guard.lost.is_set() or winner.state is not ChangeState.STAGING
+                        or winner.stage_lease_owner != owner
+                        or winner.stage_attempt != change.stage_attempt
+                        or winner.version != change.version
+                        or (winner.stage_lease_expires_at or 0) <= int(time.time() * 1000)):
+                    return True
+                raise
+            change = service.store.get_change_set(
+                tenant_id=change.tenant_id, change_set_id=change.change_set_id,
+            )
+            if (guard.lost.is_set() or change.state is not ChangeState.STAGING
+                    or change.staged_commit is not None or change.stage_lease_owner != owner
+                    or change.stage_attempt != corrected.stage_attempt
+                    or change.version != corrected.version or change.base_commit != corrected.base_commit
+                    or (change.stage_lease_expires_at or 0) <= int(time.time() * 1000)):
+                return True
+            body = service.dispatch_stage(change)
         guard.close()
         durable = service.store.get_change_set(
             tenant_id=change.tenant_id, change_set_id=change.change_set_id
