@@ -10,6 +10,12 @@
 
 import type {
   AppRunClient,
+  IntegrationAuthority,
+  IntegrationInspectOriginalInput,
+  IntegrationInspectOriginalResult,
+  IntegrationImportOriginalInput,
+  IntegrationImportOriginalResult,
+  IntegrationToolResult,
   CapabilityEntry,
   ResultEnvelope,
   SubmitRunRequest,
@@ -77,6 +83,19 @@ function envelopeFor(tool: string): ResultEnvelope {
 }
 
 export class FakeAppRunClient implements AppRunClient {
+  readonly originalCalls: Array<{ operation: string; tenantId: string; input: unknown; authority: IntegrationAuthority }> = [];
+  originalInspectResult: IntegrationToolResult<IntegrationInspectOriginalResult> = { gate: { decision: "deny" } };
+  originalImportResult: IntegrationToolResult<IntegrationImportOriginalResult> = { gate: { decision: "deny" } };
+  async integrationInspectOriginal(tenantId: string, input: IntegrationInspectOriginalInput, authority: IntegrationAuthority) {
+    this.methodLog.push("integrationInspectOriginal");
+    this.originalCalls.push({ operation: "inspect", tenantId, input, authority });
+    return structuredClone(this.originalInspectResult);
+  }
+  async integrationImportOriginal(tenantId: string, input: IntegrationImportOriginalInput, authority: IntegrationAuthority) {
+    this.methodLog.push("integrationImportOriginal");
+    this.originalCalls.push({ operation: "import", tenantId, input, authority });
+    return structuredClone(this.originalImportResult);
+  }
   readonly photoInspectionCalls: Array<{ tenantId: string; sessionId: string;
     body: ProjectPhotoInspectionInput;
     authority: { sessionId: string; turnId: string } }> = [];

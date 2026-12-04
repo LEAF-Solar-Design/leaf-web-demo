@@ -184,7 +184,7 @@ def test_shipped_catalog_loads_with_v1_shape():
         "request_confirmation", "read_platform_state", "run_read_tool",
         "run_write_tool", "run_drawing_edit_tool", "run_solve_tool", "submit_live_solve", "undo_drawing_version",
         "author_tool", "request_publication", "register_tool", "customize_platform",
-        "propose_overlay", "propose_project_page", "propose_project_photo_assignments", "inspect_project_photo", "finish_project", "read_integration_data", "save_integration_element",
+        "propose_overlay", "propose_project_page", "propose_project_photo_assignments", "inspect_project_photo", "finish_project", "read_integration_data", "save_integration_element", "import_project_original",
     }
     assert pol.rate_limits == {"low": 120, "medium": 60, "high": 10}
     assert pol.approval_ttl_s == 300

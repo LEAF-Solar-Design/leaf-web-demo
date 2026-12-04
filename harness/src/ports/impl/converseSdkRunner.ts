@@ -13,6 +13,18 @@ import { AuthorStageStatusInput, ViewControlInput, SPINE_TOOL_NAMES, ProjectPhot
 import { ProjectPhotoInspectionShape, photoRequest, projectPhotoResult, PHOTO_FAILURE, type PhotoContent } from "../../agent/projectPhotoInspection.js";
 import { DEVICE_TOOL_INPUTS, DEVICE_TOOL_OPERATIONS } from "../../agent/deviceTools.js";
 import type { DeviceToolName } from "../../agent/deviceTools.js";
+import { IntegrationInspectOriginalInput, IntegrationImportOriginalInput } from "../index.js";
+
+const ORIGINAL_TOOLS = {
+  integration_inspect_original: {
+    schema: IntegrationInspectOriginalInput,
+    description: "Inspect a current-project JSON original by material_id. Returns only array pointers, record counts and field types, plus sha256 and byte_size for import lineage. A truncated flag signals omitted structure. No raw values. Available before plan approval.",
+  },
+  integration_import_original: {
+    schema: IntegrationImportOriginalInput,
+    description: "Import a current-project JSON original into an Ops dataset. Use the inspected material_id and sha256, a dataset definition with project_material lineage (byte_length from byte_size), mapping, and optional records_pointer selection. Gated by import_project_original: requires an approved plan in Plan mode and explicit import confirmation. Does not create a build.",
+  },
+} as const;
 
 export const SPINE_MCP_TOOL_NAMES = SPINE_TOOL_NAMES.map(name => `mcp__spine__${name}`);
 
@@ -84,6 +96,18 @@ export class ConverseSdkRunner {
               if (options.name !== "spine") return target.createSdkMcpServer(options);
               if (!Array.isArray(options.tools)) throw new Error("Invalid private tool catalog");
               const tools = [...options.tools];
+              for (const name of Object.keys(ORIGINAL_TOOLS) as (keyof typeof ORIGINAL_TOOLS)[]) {
+                if (tools.some(tool => tool?.name === name)) throw new Error("Duplicate project original tool");
+                if (!names.includes(name)) continue;
+                const { schema, description } = ORIGINAL_TOOLS[name];
+                tools.push(target.tool(name, description, schema.shape, async args => {
+                  const parsed = schema.safeParse(args);
+                  if (!parsed.success) return { content: [{ type: "text", text: "Invalid integration tool input" }], isError: true };
+                  const result = await input.tools.execute(name, parsed.data);
+                  return { content: [{ type: "text", text: result.content }],
+                    ...(result.isError !== undefined ? { isError: result.isError } : {}) };
+                }));
+              }
               if (tools.some(tool => tool?.name === "propose_project_photo_assignments")) throw new Error("Duplicate private photo assignment tool");
               if (names.includes("propose_project_photo_assignments")) tools.push(target.tool(
                 "propose_project_photo_assignments",

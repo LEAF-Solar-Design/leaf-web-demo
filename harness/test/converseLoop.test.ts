@@ -20,6 +20,9 @@ import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
 import { HttpGateClient } from "../src/ports/impl/gateClient.js";
 import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
+import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
+import { SPINE_TOOL_NAMES } from "../src/ports/index.js";
+import { z } from "zod";
 import type {
   ConverseEvent,
   ConverseRunInput,
@@ -41,6 +44,135 @@ const PACKET = {
 const APP_MINTED_CID = "app-minted-confirmation-1";
 
 describe("plan-first campaign dispatch", () => {
+  it("mounts both original tools for the live SDK with validated inputs and the loop permission bridge", async () => {
+    type Handler = (args: Record<string, unknown>) => Promise<unknown>;
+    const mounted = new Map<string, { shape: z.ZodRawShape; handler: Handler }>();
+    let permissionHook: ConverseRunInput["canUseTool"] | undefined;
+    const permission = vi.fn<ConverseRunInput["canUseTool"]>().mockResolvedValue({ behavior: "deny", message: "plan approval required" });
+    const execute = vi.fn(async () => ({ content: "import result", isError: true }));
+    const runner = new ConverseSdkRunner({
+      grant: { kind: "oauth", oauthToken: "fake-original-sdk-token" }, model: "claude-sonnet-5",
+      zodImport: () => import("zod"),
+      sdkImport: async () => ({
+        tool: (name: string, _description: string, shape: z.ZodRawShape, handler: Handler) => ({ name, shape, handler }),
+        createSdkMcpServer: (options: { name: string; tools: Array<{ name: string; shape: z.ZodRawShape; handler: Handler }> }) => {
+          if (options.name === "spine") for (const tool of options.tools) mounted.set(tool.name, tool);
+          return options;
+        },
+        async *query({ options }: { options: { canUseTool: ConverseRunInput["canUseTool"] } }) {
+          permissionHook = options.canUseTool;
+          yield { type: "result", subtype: "success", result: "done", session_id: "original-sdk-session",
+            total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 } };
+        },
+      }),
+    });
+    for await (const _event of runner.run({ systemPrompt: "test", userMessage: "inspect original",
+      tools: { list: () => SPINE_TOOL_NAMES, execute }, canUseTool: permission })) { /* drain */ }
+    expect(new Set(SPINE_TOOL_NAMES).size).toBe(SPINE_TOOL_NAMES.length);
+    const material_id = "33333333-3333-4333-8333-333333333333";
+    const sha256 = "a".repeat(64);
+    const importArgs = { material_id, sha256,
+      definition: { schema_version: 1, id: "uploaded", version: 1, title: "Uploaded original",
+        fields: [{ id: "id", label: "ID", type: { kind: "identifier" }, nullable: false, sensitivity: "internal" }],
+        key_fields: ["id"], reporting_time_zone: "UTC", retention_days: 30,
+        lineage: { kind: "project_material", material_id, sha256, byte_length: 123 } },
+      mapping: { schema_version: 1, fields: [{ field_id: "id", pointer: "/id", conversion: "identity" }] } };
+    for (const [name, args] of [
+      ["integration_inspect_original", { material_id }], ["integration_import_original", importArgs],
+    ] as const) {
+      const tool = mounted.get(name)!;
+      expect(tool).toBeDefined();
+      expect(z.strictObject(tool.shape).parse(args)).toEqual(args);
+      expect(await tool.handler({ material_id: "invalid" })).toMatchObject({ isError: true });
+      expect(await tool.handler(args)).toEqual({ content: [{ type: "text", text: "import result" }], isError: true });
+      expect(execute).toHaveBeenLastCalledWith(name, args);
+      expect(await permissionHook!("mcp__spine__" + name, args)).toMatchObject({ behavior: "deny" });
+      expect(permission).toHaveBeenLastCalledWith("mcp__spine__" + name, args);
+    }
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers original discovery and import in Plan, carrying inspected lineage only after approval", async () => {
+    const material = "33333333-3333-4333-8333-333333333333";
+    const digest = "a".repeat(64);
+    const appRun = new FakeAppRunClient();
+    appRun.originalInspectResult = { gate: { decision: "allow" }, result: {
+      material_id: material, sha256: digest, byte_size: 123, truncated: false,
+      arrays: [{ pointer: "/data", record_count: 2,
+        fields: [{ pointer: "/id", inferred_type: "string", nullable_seen: false }] }],
+    } };
+    appRun.originalImportResult = { gate: { decision: "allow" }, result: {
+      reference: { id: "uploaded", version: 1, digest: "b".repeat(64) }, revision: 1, rowCount: 2, status: "complete",
+    } };
+    const gate = new FakeGateClient();
+    vi.spyOn(gate, "check").mockImplementation(async action => action === "propose_build_plan"
+      ? { decision: "awaiting_approval", confirmation_id: "original-plan" } : { decision: "allow" });
+    let step: (input: ConverseRunInput) => Promise<void> = async () => {};
+    const runner: SpineConverseRunner = { async *run(input) {
+      await step(input);
+      yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+    } };
+    const loop = new ConverseLoop({ runner, appRun, gate, store: new FakeSessionStore() });
+    const session = await loop.createOrGetSession("tenant", "drawing");
+    const events: ConverseEvent[] = [];
+    const results: SpineToolResult[] = [];
+    let importArgs: Record<string, unknown> = {};
+    const turn = async (run: typeof step, confirm?: { confirmationId: string; approved: boolean }) => {
+      step = run;
+      const started = await loop.handleMessage({ sessionId: session.session_id, tenantId: "tenant",
+        contextPacket: { inline_authoring: { plan_mode: true } },
+        authoritySessionId: "app-session", authorityTurnId: "app-turn",
+        ...(confirm ? { confirm } : { text: "Import my original" }), onEvent: event => events.push(event) });
+      await started.done;
+    };
+    const attemptImport = async (input: ConverseRunInput) => {
+      expect(input.tools.list()).toContain("integration_inspect_original");
+      expect(input.tools.list()).toContain("integration_import_original");
+      results.push(await input.tools.execute("integration_import_original", importArgs));
+    };
+    await turn(async input => {
+      expect(input.tools.list()).toContain("integration_inspect_original");
+      expect(input.tools.list()).toContain("integration_import_original");
+      const inspected = await input.tools.execute("integration_inspect_original", { material_id: material });
+      expect(inspected.isError).not.toBe(true);
+      const source = JSON.parse(inspected.content);
+      expect(source.truncated).toBe(false);
+      importArgs = { material_id: source.material_id, sha256: source.sha256,
+        definition: { schema_version: 1, id: "uploaded", version: 1, title: "Uploaded original",
+          fields: [{ id: "id", label: "ID", type: { kind: "identifier" }, nullable: false, sensitivity: "internal" }],
+          key_fields: ["id"], reporting_time_zone: "UTC", retention_days: 30,
+          lineage: { kind: "project_material", material_id: source.material_id,
+            sha256: source.sha256, byte_length: source.byte_size } },
+        mapping: { schema_version: 1, fields: [{ field_id: "id", pointer: source.arrays[0].fields[0].pointer, conversion: "identity" }] },
+        selection: { records_pointer: source.arrays[0].pointer } };
+      await attemptImport(input);
+    });
+    expect(appRun.originalCalls.map(call => call.operation)).toEqual(["inspect"]);
+    await turn(async input => {
+      await input.tools.execute("propose_plan", { plan: {
+        schema: "leaf.build-plan.v1", target: "studio", change_kind: "create", tool_name: "project-report",
+        title: "Import original", summary: "Import the uploaded original", behavior: ["Create dataset"],
+        inputs: [], output: "dataset", capabilities: ["drawing.read"], undo: "", assumptions: [], acceptance: [], answers: {},
+      } });
+    });
+    await turn(attemptImport);
+    expect(appRun.originalCalls.map(call => call.operation)).toEqual(["inspect"]);
+    await turn(attemptImport, { confirmationId: "original-plan", approved: true });
+    expect(results.map(result => result.isError === true)).toEqual([true, true, false]);
+    expect(appRun.originalCalls.map(call => call.operation)).toEqual(["inspect", "import"]);
+    expect(appRun.originalCalls[1]).toEqual({ operation: "import", tenantId: "tenant", input: importArgs,
+      authority: { sessionId: "app-session", turnId: "app-turn" } });
+    expect(JSON.parse(results[2]!.content)).toMatchObject({ rowCount: 2, status: "complete" });
+    expect(events.filter(event => event.type === "error")).toEqual([]);
+    const summaries = events.filter(event => event.type === "tool_call").map(event => event.data.args_summary);
+    expect(summaries).toContain("inspect project original");
+    expect(summaries).toContain("import project original");
+    expect(appRun.methodLog).not.toContain("authorTool");
+    appRun.originalImportResult = { gate: { decision: "deny", reason: "plan_not_approved" } };
+    await turn(attemptImport);
+    expect(results.at(-1)?.isError).toBe(true);
+  });
+
   it.each(["dashboard", "report", "workflow"])("requires approval before creating a %s, including retries", async kind => {
     for (const approved of [false, true]) {
       const store = new FakeSessionStore();

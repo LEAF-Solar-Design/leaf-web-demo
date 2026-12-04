@@ -35,6 +35,49 @@ import type {
   IntegrationToolResult,
 } from "./integrationTools.js";
 export * from "./integrationTools.js";
+import { z } from "zod";
+import { INTEGRATION_TOOL_INPUTS as BASE_INTEGRATION_TOOL_INPUTS } from "./integrationTools.js";
+import { DatasetDefinitionV1, TransformMappingV1, IntegrationRefV1 } from "../contracts/integration.js";
+
+export const IntegrationInspectOriginalInput = z.strictObject({
+  material_id: z.string().uuid(),
+  confirmation_id: z.string().regex(/^[a-f0-9]{16}$/).optional(),
+});
+export type IntegrationInspectOriginalInput = z.infer<typeof IntegrationInspectOriginalInput>;
+export const IntegrationImportOriginalInput = IntegrationInspectOriginalInput.extend({
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  definition: DatasetDefinitionV1,
+  mapping: TransformMappingV1,
+  selection: z.strictObject({ records_pointer: z.string().max(1024) }).optional(),
+}).refine(({ definition, mapping, material_id, sha256 }) =>
+  "kind" in definition.lineage && definition.lineage.kind === "project_material" && definition.lineage.material_id === material_id &&
+  definition.lineage.sha256 === sha256 && definition.fields.length === mapping.fields.length &&
+  definition.fields.every(field => mapping.fields.some(entry => entry.field_id === field.id)));
+export type IntegrationImportOriginalInput = z.infer<typeof IntegrationImportOriginalInput>;
+const OriginalPointer = z.string().max(2064).refine(pointer =>
+  (pointer === "" || pointer.startsWith("/")) && !/~(?:[^01]|$)/.test(pointer) &&
+  !/[\u0000-\u001f\u007f-\u009f]/.test(pointer) &&
+  (pointer === "" || pointer.slice(1).split("/").every(part =>
+    part.replace(/~1/g, "/").replace(/~0/g, "~").length <= 128)));
+export const IntegrationInspectOriginalResult = z.strictObject({
+  material_id: z.string().uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  byte_size: z.number().int().min(1).max(8 * 1024 * 1024),
+  truncated: z.boolean(),
+  arrays: z.array(z.strictObject({ pointer: OriginalPointer, record_count: z.number().int().nonnegative(),
+    fields: z.array(z.strictObject({ pointer: OriginalPointer,
+      inferred_type: z.enum(["string", "number", "integer", "boolean", "date-like", "object"]),
+      nullable_seen: z.boolean() })).max(64) })).max(20),
+});
+export type IntegrationInspectOriginalResult = z.infer<typeof IntegrationInspectOriginalResult>;
+export const IntegrationImportOriginalResult = z.strictObject({
+  reference: IntegrationRefV1, revision: z.number().int().positive().refine(Number.isSafeInteger),
+  rowCount: z.number().int().nonnegative().refine(Number.isSafeInteger), status: z.literal("complete"),
+});
+export type IntegrationImportOriginalResult = z.infer<typeof IntegrationImportOriginalResult>;
+export const INTEGRATION_TOOL_INPUTS = { ...BASE_INTEGRATION_TOOL_INPUTS,
+  integration_inspect_original: IntegrationInspectOriginalInput,
+  integration_import_original: IntegrationImportOriginalInput,
+} as const;
 
 /** JSON Schema fragment (structural — we validate the fields we depend on). */
 export interface JsonSchema {
@@ -912,6 +955,12 @@ export interface PlatformSourceRange {
 }
 
 export interface AppRunClient {
+  integrationInspectOriginal?(
+    tenantId: string, input: IntegrationInspectOriginalInput, authority: IntegrationAuthority,
+  ): Promise<IntegrationToolResult<IntegrationInspectOriginalResult>>;
+  integrationImportOriginal?(
+    tenantId: string, input: IntegrationImportOriginalInput, authority: IntegrationAuthority,
+  ): Promise<IntegrationToolResult<IntegrationImportOriginalResult>>;
   /** Read-only action configuration discovery; requires the host's explicit action_discovery grant. */
   integrationActionCatalog?(
     tenantId: string,

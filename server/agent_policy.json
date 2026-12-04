@@ -8,6 +8,32 @@
     "high_per_hour": 10
   },
   "actions": {
+    "import_project_original": {
+      "description": "Import a project JSON original into an Ops dataset using verified material lineage.",
+      "rung": 3,
+      "required_capability": "converse",
+      "policy": "always-confirm",
+      "enabled": true,
+      "tenant_tightenable": true,
+      "dispatch": {"kind": "app_api", "routes": ["POST /internal/integrations/original-import"]},
+      "rate_limit_category": "medium",
+      "timeout_s": 10,
+      "audit_extra": ["material_id", "sha256", "dataset_id", "dataset_version", "field_count", "record_pointer"],
+      "args_schema": {
+        "type": "object",
+        "properties": {
+          "material_id": {"type": "string", "format": "uuid"},
+          "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
+          "dataset_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "dataset_version": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+          "field_count": {"type": "integer", "minimum": 1, "maximum": 100},
+          "record_pointer": {"type": "string", "maxLength": 1024},
+          "confirmation_id": {"type": "string", "pattern": "^[a-f0-9]{16}(?![\\s\\S])"}
+        },
+        "required": ["material_id", "sha256", "dataset_id", "dataset_version", "field_count", "record_pointer"],
+        "additionalProperties": false
+      }
+    },
     "save_integration_element": {
       "description": "Create or replace a native table, line chart or inert action form in the current project using revision checks.",
       "rung": 3,

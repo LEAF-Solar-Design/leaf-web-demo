@@ -21,6 +21,10 @@ import type {
   SubmitRunRequest,
   SubmitRunResponse,
   IntegrationAuthority,
+  IntegrationInspectOriginalInput,
+  IntegrationInspectOriginalResult,
+  IntegrationImportOriginalInput,
+  IntegrationImportOriginalResult,
   IntegrationActionCatalogInput,
   IntegrationDatasetsInput,
   IntegrationDatasetsResult,
@@ -32,6 +36,7 @@ import type {
   PlatformSourceRange,
 } from "../index.js";
 import { CanonicalChangeSetId, INTEGRATION_TOOL_INPUTS, ProjectPhotoAssignmentRequest, PHOTO_ASSIGNMENT_FAILURE, type ProjectPhotoAssignmentInput } from "../index.js";
+import { IntegrationInspectOriginalResult as InspectOriginalResult, IntegrationImportOriginalResult as ImportOriginalResult } from "../index.js";
 import { z } from "zod";
 import { photoRequest, PHOTO_FAILURE, PHOTO_MAX_RESPONSE, type PhotoReadFailureClass, type ProjectPhotoInspectionInput } from "../../agent/projectPhotoInspection.js";
 import {
@@ -80,12 +85,16 @@ function validatePlatformSourceRange(result: Record<string, unknown>, path: stri
 
 export type IntegrationTool = keyof typeof INTEGRATION_TOOL_INPUTS;
 type IntegrationInputs = {
+  integration_inspect_original: IntegrationInspectOriginalInput;
+  integration_import_original: IntegrationImportOriginalInput;
   integration_action_catalog: IntegrationActionCatalogInput;
   integration_datasets: IntegrationDatasetsInput;
   integration_query: IntegrationQueryInput;
   integration_save_element: IntegrationSaveElementInput;
 };
 type IntegrationResults = {
+  integration_inspect_original: IntegrationInspectOriginalResult;
+  integration_import_original: IntegrationImportOriginalResult;
   integration_action_catalog: IntegrationActionCatalogV1;
   integration_datasets: IntegrationDatasetsResult;
   integration_query: DatasetReadV1;
@@ -163,11 +172,23 @@ export function validateIntegrationResponse<K extends IntegrationTool>(
   const { rung, ...metadata } = gate;
   const portGate = { ...metadata, ...(rung !== undefined ? { rung: typeof rung === "number" ? `R${rung}` : rung } : {}) };
   if (gate.decision !== "allow") return { gate: portGate };
-  const schema = tool === "integration_action_catalog" ? IntegrationActionCatalogV1
+  const schema = tool === "integration_inspect_original" ? InspectOriginalResult
+    : tool === "integration_import_original" ? ImportOriginalResult
+    : tool === "integration_action_catalog" ? IntegrationActionCatalogV1
     : tool === "integration_datasets" ? DiscoveryResult : tool === "integration_query" ? DatasetReadV1 : SaveResult;
   const checked = schema.safeParse(result);
   if (!checked.success) throw new IntegrationClientError("invalid_response");
-  if (tool === "integration_datasets") {
+  if (tool === "integration_inspect_original") {
+    if ((checked.data as IntegrationInspectOriginalResult).material_id !== (input as IntegrationInspectOriginalInput).material_id) {
+      throw new IntegrationClientError("invalid_response");
+    }
+  } else if (tool === "integration_import_original") {
+    const reference = (checked.data as IntegrationImportOriginalResult).reference;
+    const definition = (input as IntegrationImportOriginalInput).definition;
+    if (reference.id !== definition.id || reference.version !== definition.version) {
+      throw new IntegrationClientError("invalid_response");
+    }
+  } else if (tool === "integration_datasets") {
     if ((checked.data as IntegrationDatasetsResult).datasets.length > (input as IntegrationDatasetsInput).limit) {
       throw new IntegrationClientError("invalid_response");
     }
@@ -603,6 +624,14 @@ export class HttpAppRunClient implements AppRunClient {
     return this.integrationRequest("integration_query", tenantId, input, authority);
   }
 
+  integrationInspectOriginal(tenantId: string, input: IntegrationInspectOriginalInput, authority: IntegrationAuthority) {
+    return this.integrationRequest("integration_inspect_original", tenantId, input, authority);
+  }
+
+  integrationImportOriginal(tenantId: string, input: IntegrationImportOriginalInput, authority: IntegrationAuthority) {
+    return this.integrationRequest("integration_import_original", tenantId, input, authority);
+  }
+
   integrationSaveElement(tenantId: string, input: IntegrationSaveElementInput, authority: IntegrationAuthority) {
     return this.integrationRequest("integration_save_element", tenantId, input, authority);
   }
@@ -619,7 +648,10 @@ export class HttpAppRunClient implements AppRunClient {
       throw new IntegrationClientError("invalid_input");
     }
     if (!this.secret) throw new IntegrationClientError("unavailable");
+    const saving = tool === "integration_save_element" || tool === "integration_import_original";
     const paths = {
+      integration_inspect_original: "/internal/integrations/original-inspect",
+      integration_import_original: "/internal/integrations/original-import",
       integration_datasets: "/internal/integrations/datasets",
       integration_action_catalog: "/internal/integrations/action-catalog",
       integration_query: "/internal/integrations/query",
@@ -641,7 +673,7 @@ export class HttpAppRunClient implements AppRunClient {
       timer = setTimeout(() => {
         timedOut = true;
         cancel();
-        reject(new IntegrationClientError(tool === "integration_save_element" ? "outcome_unknown" : "timeout"));
+        reject(new IntegrationClientError(saving ? "outcome_unknown" : "timeout"));
       }, 15_000);
     });
     try {
@@ -692,13 +724,13 @@ export class HttpAppRunClient implements AppRunClient {
       failed = false;
       return result;
     } catch (error) {
-      if (timedOut) throw new IntegrationClientError(tool === "integration_save_element" ? "outcome_unknown" : "timeout");
+      if (timedOut) throw new IntegrationClientError(saving ? "outcome_unknown" : "timeout");
       // Once submitted, malformed or lost success cannot prove no save occurred.
-      if (tool === "integration_save_element" && !definiteFailure) {
+      if (saving && !definiteFailure) {
         throw new IntegrationClientError("outcome_unknown");
       }
       if (error instanceof IntegrationClientError) throw error;
-      throw new IntegrationClientError(tool === "integration_save_element" ? "outcome_unknown" : "unavailable");
+      throw new IntegrationClientError(saving ? "outcome_unknown" : "unavailable");
     } finally {
       clearTimeout(timer);
       if (failed) cancel();

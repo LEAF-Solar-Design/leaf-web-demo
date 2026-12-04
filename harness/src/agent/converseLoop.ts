@@ -18,7 +18,7 @@ import { z } from "zod";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt } from "./spineSystemPrompt.js";
 import { BuildPlan, PLAN_CONFIRMATION_TTL_S, PlanBuildRequest, Questions, TurnAnswers, planDigest, planModeEnabled } from "../ports/index.js";
 import { ProjectPhotoInspection, photoRequest, PHOTO_FAILURE } from "./projectPhotoInspection.js";
-import { INTEGRATION_TOOL_INPUTS, SPINE_TOOL_NAMES, ViewControlInput, ProjectPhotoAssignmentRequest, PHOTO_ASSIGNMENT_FAILURE, PHOTO_ASSIGNMENT_SUMMARY, type ProjectPhotoAssignmentInput } from "../ports/index.js";
+import { INTEGRATION_TOOL_INPUTS, SPINE_TOOL_NAMES as BASE_SPINE_TOOL_NAMES, ViewControlInput, ProjectPhotoAssignmentRequest, PHOTO_ASSIGNMENT_FAILURE, PHOTO_ASSIGNMENT_SUMMARY, type ProjectPhotoAssignmentInput } from "../ports/index.js";
 import {
   DEVICE_TOOL_GUIDANCE, DEVICE_TOOL_INPUTS, DEVICE_TOOL_OPERATIONS,
   DeviceToolResponse, deviceToolError, isDeviceTool,
@@ -44,7 +44,6 @@ import type {
   GateClient,
   SessionRecord,
   SessionStore,
-  SpineToolName,
   SpineToolResult,
   ToolExecutor,
   InstantDrawingContext,
@@ -55,11 +54,16 @@ import type {
   IntegrationDatasetsInput,
   IntegrationActionCatalogInput,
   IntegrationQueryInput,
+  IntegrationInspectOriginalInput,
+  IntegrationImportOriginalInput,
   IntegrationSaveElementInput,
   IntegrationToolResult,
   PlatformSourceRange,
   StoredEvent,
 } from "../ports/index.js";
+
+const SPINE_TOOL_NAMES = BASE_SPINE_TOOL_NAMES;
+type SpineToolName = (typeof SPINE_TOOL_NAMES)[number];
 
 // --------------------------------------------------------------------------- //
 // Structured errors (the HTTP shell maps these onto section-18 status codes).
@@ -677,7 +681,7 @@ export class ConverseLoop {
       const canUseTool: CanUseTool = async (toolName, toolInput) => {
         const name = baseToolName(toolName);
         if (name === "propose_plan" && !planMode) return { behavior: "deny", message: "plan mode is off" };
-        if (name === "finish_project" && planMode && !planApproved) {
+        if ((name === "finish_project" || name === "integration_import_original") && planMode && !planApproved) {
           return { behavior: "deny", message: "propose a plan first and wait for approval" };
         }
         if (isSpineTool(name)) {
@@ -903,6 +907,8 @@ export class ConverseLoop {
         case "integration_datasets":
         case "integration_action_catalog":
         case "integration_query":
+        case "integration_inspect_original":
+        case "integration_import_original":
         case "integration_save_element":
           throw new IntegrationClientError("unavailable");
         case "catalog_search":
@@ -1183,7 +1189,7 @@ export class ConverseLoop {
         return err(`unknown tool: ${toolName}`);
       }
       if (tool === "propose_plan" && !instant.planMode) return err("plan mode is off");
-      if (tool === "finish_project" && instant.planMode && (!instant.planApproved || planProposed)) {
+      if ((tool === "finish_project" || tool === "integration_import_original") && instant.planMode && (!instant.planApproved || planProposed)) {
         return err("propose a plan first and wait for approval");
       }
       await emit("tool_call", { tool, args_summary: argsSummary(tool, args) });
@@ -1267,6 +1273,14 @@ export class ConverseLoop {
           }
           const authority = { sessionId: instant.authoritySessionId, turnId: instant.authorityTurnId };
           switch (tool) {
+            case "integration_inspect_original":
+              if (!appRun.integrationInspectOriginal) throw new IntegrationClientError("unavailable");
+              hosted = await appRun.integrationInspectOriginal(tenantId, args as IntegrationInspectOriginalInput, authority);
+              break;
+            case "integration_import_original":
+              if (!appRun.integrationImportOriginal) throw new IntegrationClientError("unavailable");
+              hosted = await appRun.integrationImportOriginal(tenantId, args as IntegrationImportOriginalInput, authority);
+              break;
             case "integration_datasets":
               if (!appRun.integrationDatasets) throw new IntegrationClientError("unavailable");
               hosted = await appRun.integrationDatasets(tenantId, args as IntegrationDatasetsInput, authority);
@@ -1286,7 +1300,8 @@ export class ConverseLoop {
           }
           hosted = validateIntegrationResponse(tool, parsed.data, hosted);
           verdict = hosted.gate;
-          consult = { action: tool, args };
+          consult = { action: tool === "integration_import_original" ? "import_project_original" :
+            tool === "integration_inspect_original" ? "read_integration_data" : tool, args };
         } else {
           consult = await gateConsultFor(tool, args);
           if (tool === "propose_plan") {
@@ -1547,6 +1562,8 @@ export class ConverseLoop {
       case "integration_datasets":
       case "integration_action_catalog":
       case "integration_query":
+      case "integration_inspect_original":
+      case "integration_import_original":
       case "integration_save_element":
         return err(integrationErrorMessage("unavailable"));
       case "catalog_search": {
@@ -2088,7 +2105,7 @@ function isSpineTool(name: string): name is SpineToolName {
 }
 
 function isIntegrationTool(name: string): name is IntegrationTool {
-  return name === "integration_datasets" || name === "integration_action_catalog" || name === "integration_query" || name === "integration_save_element";
+  return name === "integration_datasets" || name === "integration_action_catalog" || name === "integration_query" || name === "integration_save_element" || name === "integration_inspect_original" || name === "integration_import_original";
 }
 
 function authorStageStatusId(args: Record<string, unknown>): string {
@@ -2215,6 +2232,10 @@ function argsSummary(tool: SpineToolName, args: Record<string, unknown>): string
       return "discover action forms";
     case "integration_query":
       return "query dataset";
+    case "integration_inspect_original":
+      return "inspect project original";
+    case "integration_import_original":
+      return "import project original";
     case "integration_save_element":
       return "save dataset element";
     case "catalog_search":
@@ -2650,6 +2671,8 @@ function resultSummary(tool: SpineToolName, result: SpineToolResult): string {
     if (tool === "integration_datasets") return `${Array.isArray(parsed.datasets) ? parsed.datasets.length : 0} datasets`;
     if (tool === "integration_action_catalog") return `${Array.isArray(parsed.actions) ? parsed.actions.length : 0} action forms`;
     if (tool === "integration_query") return `${Array.isArray(parsed.rows) ? parsed.rows.length : 0} rows (${String(parsed.status)})`;
+    if (tool === "integration_inspect_original") return `${Array.isArray(parsed.arrays) ? parsed.arrays.length : 0} original arrays`;
+    if (tool === "integration_import_original") return `${String(parsed.rowCount)} imported rows (${String(parsed.status)})`;
     if (tool === "integration_save_element") return `element ${String(asRecord(parsed.element).id)} revision ${String(parsed.revision)}`;
     if (typeof parsed.job_id === "string" && parsed.job_id) {
       return `job ${parsed.job_id} ${String(parsed.status ?? "")}`.trim();
