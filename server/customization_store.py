@@ -1028,6 +1028,60 @@ class SQLiteCustomizationStore(CustomizationRepository):
                                f"stage-retry:{change_set_id}:{expected_version}:{expected_attempt}")
             return result
 
+    def stage_base_correction_used(self, *, tenant_id: str, change_set_id: str) -> bool:
+        with self._connection() as conn:
+            return conn.execute(
+                "SELECT 1 FROM customization_audit_events "
+                "WHERE tenant_id = ? AND change_set_id = ? AND reason_code = ?",
+                (tenant_id, change_set_id, "stage_base_corrected"),
+            ).fetchone() is not None
+
+    def rebase_unstaged_claim(
+        self, change: ChangeSet, *, owner: str, base_commit: str,
+    ) -> Optional[ChangeSet]:
+        """Atomically correct one live, independent Studio claim and mark it durably."""
+        base_commit = require_sha(base_commit, 40, "base_commit")
+        with self._transaction() as conn:
+            row = self._find_change_set(conn, change.tenant_id, change.change_set_id)
+            if (row.state is not ChangeState.STAGING or row.staged_commit is not None
+                    or row.tool_target not in {None, "studio"}
+                    or row.base_catalog_change_set_id is not None
+                    or row.stage_lease_owner != owner or change.stage_lease_owner != owner
+                    or row.stage_attempt != change.stage_attempt
+                    or row.version != change.version or row.base_commit != change.base_commit
+                    or (row.stage_lease_expires_at or 0) <= int(time.time() * 1000)
+                    or base_commit == row.base_commit):
+                return None
+            if conn.execute(
+                "SELECT 1 FROM customization_audit_events "
+                "WHERE tenant_id = ? AND change_set_id = ? AND reason_code = ?",
+                (row.tenant_id, row.change_set_id, "stage_base_corrected"),
+            ).fetchone() is not None:
+                return None
+            if conn.execute(
+                "SELECT 1 FROM customization_removal_requests WHERE tenant_id = ? AND change_set_id = ?",
+                (row.tenant_id, row.change_set_id),
+            ).fetchone() is not None:
+                return None
+            result = conn.execute(
+                "UPDATE customization_change_sets SET base_commit = ?, version = version + 1, "
+                "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+                "WHERE tenant_id = ? AND change_set_id = ? AND state = ? "
+                "AND staged_commit IS NULL AND stage_lease_owner = ? AND stage_attempt = ? "
+                "AND version = ? AND base_commit = ? AND stage_lease_expires_at > ?",
+                (base_commit, row.tenant_id, row.change_set_id, ChangeState.STAGING.value,
+                 owner, change.stage_attempt, change.version, change.base_commit,
+                 int(time.time() * 1000)),
+            )
+            if result.rowcount != 1:
+                return None
+            corrected = self._find_change_set(conn, row.tenant_id, row.change_set_id)
+            self._append_audit(
+                conn, corrected, ChangeState.STAGING, ChangeState.STAGING,
+                f"stage-base-corrected:{row.change_set_id}", "stage_base_corrected",
+            )
+            return corrected
+
     def heartbeat_stage(
         self, *, tenant_id: str, change_set_id: str, owner: str,
         lease_seconds: float = 30.0,
