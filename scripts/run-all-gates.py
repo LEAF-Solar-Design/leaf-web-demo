@@ -3020,7 +3020,8 @@ def build_suites() -> List[Suite]:
         # change set on attempt 1 with the harness's reason readable from stage
         # status). Was never registered, so none of it ran in CI.
         Suite("server-customization-async-stage", "server customization async stage", "pytest",
-              SERVER, _py_pytest("tests/test_customization_async_stage.py"), 82),
+              SERVER, _py_pytest("tests/test_customization_async_stage.py",
+                                 "tests/test_publish_backfill_base.py"), 101),
         Suite("server-customization-stage-grants", "server customization stage grants", "pytest",
               SERVER, _py_pytest("tests/test_customization_stage_grants.py"), None),
         Suite("server-build-stage-authority", "server build-scoped stage authority", "pytest",
