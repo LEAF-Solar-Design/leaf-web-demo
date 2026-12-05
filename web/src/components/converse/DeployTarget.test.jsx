@@ -18,12 +18,13 @@ const mount = async () => {
   await act(async () => { view = render(<dl><DeployTarget now={now} /></dl>) })
   return view
 }
+const advance = async ms => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 
 beforeEach(() => {
   useAccountIdentity.mockReturnValue({ email, workspace: null })
   getTenantToolStatus.mockResolvedValue(null)
 })
-afterEach(() => { cleanup(); vi.resetAllMocks() })
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.resetAllMocks() })
 
 it.each([
   [{ id: workspaceId, name: 'Roof team' }, null, 'Deployed to workspace Roof team (12345678).'],
@@ -123,7 +124,7 @@ it('compares workspace ids without case sensitivity', async () => {
   expect(screen.getByText('AutoCAD last checked this workspace 5 minutes ago.')).toBeVisible()
 })
 
-it('reads status once per mount even when identity and now change', async () => {
+it('does not restart the status read when identity and now change', async () => {
   const view = await mount()
   useAccountIdentity.mockReturnValue({ email: null, workspace: { id: workspaceId, name: null } })
   view.rerender(<dl><DeployTarget now={() => currentTime + 60000} /></dl>)
@@ -132,6 +133,49 @@ it('reads status once per mount even when identity and now change', async () => 
   view.unmount()
   await mount()
   expect(getTenantToolStatus).toHaveBeenCalledTimes(2)
+})
+
+it('refreshes status at 30 seconds and clears polling on unmount', async () => {
+  vi.useFakeTimers()
+  getTenantToolStatus.mockResolvedValueOnce({ lastPluginCheckAt: stamp(60) })
+    .mockResolvedValue({ lastPluginCheckAt: stamp(5) })
+  const view = await mount()
+  expect(screen.getByText('AutoCAD last checked this workspace 1 hour ago.')).toBeVisible()
+  await advance(29999)
+  expect(getTenantToolStatus).toHaveBeenCalledTimes(1)
+  await advance(1)
+  expect(getTenantToolStatus).toHaveBeenCalledTimes(2)
+  expect(screen.getByText('AutoCAD last checked this workspace 5 minutes ago.')).toBeVisible()
+  view.unmount()
+  await advance(60000)
+  expect(getTenantToolStatus).toHaveBeenCalledTimes(2)
+})
+
+it('skips polling while the tab is hidden', async () => {
+  vi.useFakeTimers()
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  await mount()
+  hidden.mockReturnValue(true)
+  await advance(60000)
+  expect(getTenantToolStatus).toHaveBeenCalledTimes(1)
+  hidden.mockReturnValue(false)
+  await advance(30000)
+  expect(getTenantToolStatus).toHaveBeenCalledTimes(2)
+})
+
+it('skips polling while a status request is in flight and resumes when it finishes', async () => {
+  vi.useFakeTimers()
+  await mount()
+  let finish
+  getTenantToolStatus.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  await advance(30000)
+  expect(getTenantToolStatus).toHaveBeenCalledTimes(2)
+  await advance(60000)
+  expect(getTenantToolStatus).toHaveBeenCalledTimes(2)
+  await act(async () => finish({ lastPluginCheckAt: stamp(5) }))
+  expect(screen.getByText('AutoCAD last checked this workspace 5 minutes ago.')).toBeVisible()
+  await advance(30000)
+  expect(getTenantToolStatus).toHaveBeenCalledTimes(3)
 })
 
 it('ignores status that resolves after unmount', async () => {

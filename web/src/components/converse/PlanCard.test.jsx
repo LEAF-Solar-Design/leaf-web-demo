@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { useLayoutEffect } from 'react'
+import * as converse from '../../converse.js'
 import { track } from '../../telemetry.js'
 import PlanCard from './PlanCard.jsx'
 
@@ -14,7 +16,7 @@ const plan = { title: 'Label the roof', target: 'branch', change_kind: 'revise',
 const props = { sessionId: 'session', proposal: { confirmation_id: 'plan', revision: 2, plan } }
 const response = (status, data) => ({ status, ok: status < 300, json: async () => data })
 const button = name => screen.getByRole('button', { name })
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.clearAllMocks() })
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.clearAllMocks(); vi.restoreAllMocks() })
 
 it('renders the plan contract as plain text and reports the replaced revision', () => {
   const view = render(<PlanCard {...props} />)
@@ -77,6 +79,73 @@ it.each([
       { confirm: { confirmationId: 'plan', approved, ...(feedback ? { feedback } : {}) } }]])
   expect(track.mock.calls).toContainEqual(approved ? [event, { revision: 2 }] : [event])
   expect(screen.queryByRole('button')).toBeNull()
+})
+
+it('approves on the first click before passive mount effects', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(response(200, { resolved: true }))
+    .mockResolvedValueOnce(response(202, { turn_id: 'next' }))
+  vi.stubGlobal('fetch', fetch)
+  const onResumed = vi.fn()
+  function ClickOnMount() {
+    useLayoutEffect(() => {
+      button('Approve and build').click()
+      expect(fetch).toHaveBeenCalledTimes(1)
+    }, [])
+    return <PlanCard {...props} onResumed={onResumed} />
+  }
+  render(<ClickOnMount />)
+  expect(await screen.findByText('Approved')).toBeVisible()
+  expect(onResumed).toHaveBeenCalledExactlyOnceWith('next', true)
+})
+
+it('shows the saved approval and auto-resumes once under rapid clicks', async () => {
+  let finishResume
+  const confirm = new Promise(resolve => { finishResume = resolve })
+  const resolveApproval = vi.spyOn(converse, 'resolveApproval')
+    .mockResolvedValueOnce({ held: true, recorded: true })
+    .mockReturnValueOnce(confirm)
+  const onResumed = vi.fn()
+  render(<PlanCard {...props} onResumed={onResumed} />)
+  const approve = button('Approve and build')
+  await act(async () => {
+    approve.click()
+    approve.click()
+  })
+  expect(screen.getByRole('status')).toHaveTextContent('Approval saved. Continuing...')
+  expect(screen.queryByRole('button', { name: 'Resume approval' })).toBeNull()
+  expect(resolveApproval.mock.calls.map(args => args.slice(0, 4))).toEqual([
+    ['plan', 'session', true, false], ['plan', 'session', true, true],
+  ])
+  await act(async () => finishResume({ turn_id: 'next' }))
+  expect(screen.getByRole('status')).toHaveTextContent('Approved')
+  expect(onResumed).toHaveBeenCalledExactlyOnceWith('next', true)
+  expect(resolveApproval).toHaveBeenCalledTimes(2)
+})
+
+it('keeps manual resume available with a reason when automatic resume is held', async () => {
+  const resolveApproval = vi.spyOn(converse, 'resolveApproval')
+    .mockResolvedValueOnce({ held: true, recorded: true })
+    .mockResolvedValueOnce({ held: true, recorded: true })
+    .mockResolvedValueOnce({ turn_id: 'next' })
+  render(<PlanCard {...props} />)
+  await act(async () => button('Approve and build').click())
+  expect(screen.getByRole('alert')).toHaveTextContent('The saved decision could not continue. Try resuming it.')
+  expect(resolveApproval).toHaveBeenCalledTimes(2)
+  await act(async () => button('Resume approval').click())
+  expect(resolveApproval.mock.calls.map(args => args[3])).toEqual([false, true, true])
+  expect(screen.getByRole('status')).toHaveTextContent('Approved')
+})
+
+it('explains an expired click before the expiration timer runs', () => {
+  vi.useFakeTimers()
+  const fetch = vi.fn()
+  vi.stubGlobal('fetch', fetch)
+  const deadline = Date.now() + 1000
+  render(<PlanCard {...props} expiresAt={deadline} />)
+  vi.setSystemTime(deadline)
+  fireEvent.click(button('Approve and build'))
+  expect(screen.getByRole('alert')).toHaveTextContent('Expired, ask to re-propose')
+  expect(fetch).not.toHaveBeenCalled()
 })
 
 it('retries only the missing confirm turn with the original feedback', async () => {

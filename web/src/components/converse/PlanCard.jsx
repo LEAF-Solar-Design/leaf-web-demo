@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { resolveApproval } from '../../converse.js'
 import { track } from '../../telemetry.js'
 import './inlineAuthoring.css'
@@ -30,6 +30,8 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
   const [editing, setEditing] = useState(false)
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
+  const [continuing, setContinuing] = useState(false)
   const [recorded, setRecorded] = useState(null)
   const [done, setDone] = useState(null)
   const [expired, setExpired] = useState(false)
@@ -47,37 +49,59 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
     const timer = setTimeout(() => setExpired(true), remaining)
     return () => clearTimeout(timer)
   }, [deadline])
-  const live = useRef(false)
-  useEffect(() => {
-    live.current = !replacedBy && !expired
-    return () => { live.current = false }
-  }, [replacedBy, expired])
+  const live = !replacedBy && !expired
+  const currentPlan = useRef({ live, deadline })
+  // An in-flight decision must check the latest committed plan before posting.
+  useLayoutEffect(() => {
+    currentPlan.current = { live, deadline }
+    return () => { currentPlan.current = null }
+  }, [live, deadline])
+  const isCurrent = () => currentPlan.current?.live && !(Date.now() >= currentPlan.current.deadline)
   const resume = recorded || (pending?.resume_required ? { approved: pending.approved } : null)
   const decision = done ?? (!resume ? resolved?.approved : null)
+  const expiredReason = 'Expired, ask to re-propose'
+  const busyReason = 'Please wait for the current action to finish.'
+  const state = replacedBy ? `Replaced by revision ${replacedBy}` : decision != null
+    ? (decision ? 'Approved' : 'Denied') : expired ? expiredReason : null
   const decide = async (approved, note) => {
-    if (busy || disabled || !live.current || Date.now() >= deadline || decision != null) return
+    const blocked = state || (Date.now() >= deadline ? expiredReason : '') ||
+      (busyRef.current || disabled ? busyReason : '')
+    if (blocked) {
+      setError(blocked)
+      return
+    }
+    busyRef.current = true
     setBusy(true)
     setError('')
     try {
-      const result = await resolveApproval(id, sessionId, approved, !!resume, {
+      let result = await resolveApproval(id, sessionId, approved, !!resume, {
         feedback: note,
         onRecorded: () => setRecorded({ approved, feedback: note }),
-        isCurrent: () => live.current && !(Date.now() >= deadline),
+        isCurrent,
       })
-      if (result.held) return
+      if (result.held && !resume) {
+        setRecorded({ approved, feedback: note })
+        setError('')
+        setContinuing(true)
+        result = await resolveApproval(id, sessionId, approved, true, { feedback: note, isCurrent })
+      }
+      if (result.held) {
+        setError('The saved decision could not continue. Try resuming it.')
+        return
+      }
       setDone(approved)
-      if (live.current && result.turn_id) onResumed?.(result.turn_id, approved)
+      if (currentPlan.current?.live && result.turn_id) onResumed?.(result.turn_id, approved)
       if (approved) track('plan.approved', { revision })
       else track(result.planRevised ? 'plan.revised' : 'plan.cancelled')
     } catch (e) {
       if (e.status === 410) setExpired(true)
       else setError(e.secretRefused ? e.message : decisionErrorText(e))
     } finally {
+      busyRef.current = false
       setBusy(false)
+      setContinuing(false)
     }
   }
-  const state = replacedBy ? `Replaced by revision ${replacedBy}` : decision != null
-    ? (decision ? 'Approved' : 'Denied') : expired ? 'Expired, ask to re-propose' : null
   return <section className="inline-authoring" aria-label="Build plan" data-converse-role="plan">
     <header><small>Plan · Revision {revision}</small><h4>{plan.title}</h4>
       <p>{plan.target === 'branch' ? 'Runs inside AutoCAD' : 'Runs in Studio'}</p>
@@ -99,7 +123,8 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       note={plan.target === 'branch' ? 'Studio compiles this tool but does not run it. Its first run is in AutoCAD, on your drawing.' : undefined} />
     {Object.keys(plan.answers || {}).length > 0 && <Items title="Your answers" items={Object.values(plan.answers).map(answer =>
       answer.other ?? answer.labels?.join(', '))} />}
-    {state ? <p role="status">{state}</p> : resume
+    {state ? <p role="status">{state}</p> : continuing
+      ? <p role="status">{resume.approved ? 'Approval saved. Continuing...' : 'Denial saved. Continuing...'}</p> : resume
       ? <button type="button" className="chip-act" disabled={busy || disabled}
         onClick={() => decide(resume.approved, resume.feedback)}>Resume {resume.approved ? 'approval' : 'denial'}</button>
       : <div className="inline-actions">
@@ -113,6 +138,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
             onClick={() => decide(false, feedback.trim())}>Send feedback</button>
         </div>}
       </div>}
+    {!state && !continuing && !error && (busy || disabled) && <p role="status">{busyReason}</p>}
     {error && !state && <p role="alert">{error}</p>}
   </section>
 }
