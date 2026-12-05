@@ -30,6 +30,8 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
   const [editing, setEditing] = useState(false)
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
+  // Which decision this card's own in-flight request carries; read only while busy.
+  const [busyApproved, setBusyApproved] = useState(true)
   const busyRef = useRef(false)
   const [continuing, setContinuing] = useState(false)
   const [recorded, setRecorded] = useState(null)
@@ -61,6 +63,8 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
   const decision = done ?? (!resume ? resolved?.approved : null)
   const expiredReason = 'Expired, ask to re-propose'
   const busyReason = 'Please wait for the current action to finish.'
+  // While this card's own request runs, show progress, never a Resume button.
+  const inFlightText = busyApproved ? 'Approving and starting the build...' : 'Saving your answer...'
   const state = replacedBy ? `Replaced by revision ${replacedBy}` : decision != null
     ? (decision ? 'Approved' : 'Denied') : expired ? expiredReason : null
   const decide = async (approved, note) => {
@@ -71,6 +75,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       return
     }
     busyRef.current = true
+    setBusyApproved(approved)
     setBusy(true)
     setError('')
     try {
@@ -124,7 +129,8 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
     {Object.keys(plan.answers || {}).length > 0 && <Items title="Your answers" items={Object.values(plan.answers).map(answer =>
       answer.other ?? answer.labels?.join(', '))} />}
     {state ? <p role="status">{state}</p> : continuing
-      ? <p role="status">{resume.approved ? 'Approval saved. Continuing...' : 'Denial saved. Continuing...'}</p> : resume
+      ? <p role="status">{resume.approved ? 'Approval saved. Continuing...' : 'Denial saved. Continuing...'}</p> : resume && busy
+      ? null : resume
       ? <button type="button" className="chip-act" disabled={busy || disabled}
         onClick={() => decide(resume.approved, resume.feedback)}>Resume {resume.approved ? 'approval' : 'denial'}</button>
       : <div className="inline-actions">
@@ -138,7 +144,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
             onClick={() => decide(false, feedback.trim())}>Send feedback</button>
         </div>}
       </div>}
-    {!state && !continuing && !error && (busy || disabled) && <p role="status">{busyReason}</p>}
+    {!state && !continuing && !error && (busy || disabled) && <p role="status">{busy ? inFlightText : busyReason}</p>}
     {error && !state && <p role="alert">{error}</p>}
   </section>
 }

@@ -136,6 +136,73 @@ it('keeps manual resume available with a reason when automatic resume is held', 
   expect(screen.getByRole('status')).toHaveTextContent('Approved')
 })
 
+it('shows build progress, not Resume approval, while the recorded approval posts its confirm turn', async () => {
+  let finishConfirm
+  const confirm = new Promise(resolve => { finishConfirm = resolve })
+  const resolveApproval = vi.spyOn(converse, 'resolveApproval')
+    .mockImplementationOnce((id, session, approved, recorded, { onRecorded }) => { onRecorded(); return confirm })
+  const onResumed = vi.fn()
+  render(<PlanCard {...props} onResumed={onResumed} />)
+  await act(async () => button('Approve and build').click())
+  expect(screen.getByRole('status')).toHaveTextContent('Approving and starting the build...')
+  expect(screen.queryByRole('button', { name: 'Resume approval' })).toBeNull()
+  expect(screen.queryByText('Please wait for the current action to finish.')).toBeNull()
+  await act(async () => finishConfirm({ turn_id: 'next' }))
+  expect(screen.getByRole('status')).toHaveTextContent('Approved')
+  expect(onResumed).toHaveBeenCalledExactlyOnceWith('next', true)
+  expect(resolveApproval).toHaveBeenCalledTimes(1)
+})
+
+it('shows saving progress, not Resume denial, while a recorded denial posts its confirm turn', async () => {
+  let finishConfirm
+  const confirm = new Promise(resolve => { finishConfirm = resolve })
+  vi.spyOn(converse, 'resolveApproval')
+    .mockImplementationOnce((id, session, approved, recorded, { onRecorded }) => { onRecorded(); return confirm })
+  render(<PlanCard {...props} />)
+  await act(async () => button('Cancel').click())
+  expect(screen.getByRole('status')).toHaveTextContent('Saving your answer...')
+  expect(screen.queryByRole('button', { name: 'Resume denial' })).toBeNull()
+  await act(async () => finishConfirm({ turn_id: 'next' }))
+  expect(screen.getByRole('status')).toHaveTextContent('Denied')
+})
+
+it('shows progress during the first click and before any decision is recorded', async () => {
+  let finishFirst
+  vi.spyOn(converse, 'resolveApproval').mockReturnValueOnce(new Promise(resolve => { finishFirst = resolve }))
+  render(<PlanCard {...props} />)
+  await act(async () => button('Approve and build').click())
+  expect(screen.getByRole('status')).toHaveTextContent('Approving and starting the build...')
+  expect(screen.queryByRole('button', { name: 'Resume approval' })).toBeNull()
+  expect(button('Approve and build')).toBeDisabled()
+  await act(async () => finishFirst({ turn_id: 'next' }))
+  expect(screen.getByRole('status')).toHaveTextContent('Approved')
+})
+
+it.each([
+  ['rejects', finish => finish.reject(new Error('offline')), 'Could not complete the plan decision. Try again.'],
+  ['is held again', finish => finish.resolve({ held: true, recorded: true }), 'The saved decision could not continue. Try resuming it.'],
+])('offers an enabled Resume approval only after the auto-resume %s', async (_, settle, alertText) => {
+  const finish = {}
+  const autoResume = new Promise((resolve, reject) => Object.assign(finish, { resolve, reject }))
+  vi.spyOn(converse, 'resolveApproval')
+    .mockResolvedValueOnce({ held: true, recorded: true })
+    .mockReturnValueOnce(autoResume)
+  render(<PlanCard {...props} />)
+  await act(async () => button('Approve and build').click())
+  expect(screen.getByRole('status')).toHaveTextContent(/Approval saved\. Continuing\.\.\.|Approving and starting the build\.\.\./)
+  expect(screen.queryByRole('button', { name: 'Resume approval' })).toBeNull()
+  expect(screen.queryByText('Please wait for the current action to finish.')).toBeNull()
+  await act(async () => settle(finish))
+  expect(screen.getByRole('alert')).toHaveTextContent(alertText)
+  expect(button('Resume approval')).toBeEnabled()
+})
+
+it('keeps the wait reason and a disabled Resume button when another action holds the card', () => {
+  render(<PlanCard {...props} pending={{ approved: true, resume_required: true }} disabled />)
+  expect(button('Resume approval')).toBeDisabled()
+  expect(screen.getByRole('status')).toHaveTextContent('Please wait for the current action to finish.')
+})
+
 it('explains an expired click before the expiration timer runs', () => {
   vi.useFakeTimers()
   const fetch = vi.fn()
