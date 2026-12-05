@@ -227,11 +227,18 @@ function positiveGroupNumber(input, maximum = Infinity) {
   return Number.isFinite(value) && value > 0 && value <= maximum ? value : null
 }
 
-function panelRectangle(panel, width, height) {
+function panelCentreInDrawingUnits(panel, scale) {
   const centre = panel.centre
   if (!Array.isArray(centre) || (centre.length !== 2 && centre.length !== 3)
       || !centre.every(Number.isFinite)) return null
-  const radians = (panel.angle % 360) * Math.PI / 180
+  if (panel.provenance?.created_by !== 'solar-panels-from-drawing' || panel.extra?.centre_units !== 'm') return centre
+  if (!Number.isFinite(scale) || scale <= 0) return null
+  const drawingCentre = centre.map((value) => value / scale)
+  return drawingCentre.every(Number.isFinite) ? drawingCentre : null
+}
+
+function panelRectangle(centre, angle, width, height) {
+  const radians = (angle % 360) * Math.PI / 180
   const cos = Math.cos(radians), sin = Math.sin(radians)
   const points = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, y]) => [
     centre[0] + x * width / 2 * cos - y * height / 2 * sin,
@@ -272,7 +279,7 @@ function rectanglesWithinGap(a, b, gap) {
   return false
 }
 
-function panelIslands(panels, rectangles, gap, measurement) {
+function panelIslands(panels, centres, rectangles, gap, measurement) {
   const parents = panels.map((_, index) => index)
   const root = (index) => {
     while (parents[index] !== index) {
@@ -289,7 +296,7 @@ function panelIslands(panels, rectangles, gap, measurement) {
   const cellSize = extent + gap + 1e-9 * Math.max(extent, gap)
   const cells = new Map()
   for (let index = 0; index < panels.length; index += 1) {
-    const [x, y] = panels[index].centre.map((value) => Math.floor(value / cellSize))
+    const [x, y] = centres[index].map((value) => Math.floor(value / cellSize))
     for (let dx = -1; dx <= 1; dx += 1) {
       for (let dy = -1; dy <= 1; dy += 1) {
         const neighbours = cells.get(`${x + dx},${y + dy}`)
@@ -298,8 +305,8 @@ function panelIslands(panels, rectangles, gap, measurement) {
           const a = root(index), b = root(neighbour)
           if (a !== b) {
             const connected = measurement === 'centers'
-              ? Math.hypot(panels[index].centre[0] - panels[neighbour].centre[0],
-                panels[index].centre[1] - panels[neighbour].centre[1]) <= gap + 1e-9 * gap
+              ? Math.hypot(centres[index][0] - centres[neighbour][0],
+                centres[index][1] - centres[neighbour][1]) <= gap + 1e-9 * gap
               : rectanglesWithinGap(rectangles[index], rectangles[neighbour], gap)
             if (connected) parents[b] = a
           }
@@ -345,6 +352,7 @@ export function proposePanelGroups(graph, numbers) {
   const width = hasGap ? positiveGroupNumber(numbers?.module_width_along_row, 1e6) : null
   const height = hasGap ? positiveGroupNumber(numbers?.module_height_across_row, 1e6) : null
   if (hasGap && (width === null || height === null)) return result('group_numbers_invalid')
+  const scale = hasGap ? graph?.project?.units?.meters_per_unit : undefined
   let singletons = 0
   const proposals = []
   const seenHandles = new Set()
@@ -353,9 +361,11 @@ export function proposePanelGroups(graph, numbers) {
     let islands = [panels]
     if (hasGap) panels.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
     if (hasGap && panels.length <= 4096) {
-      const rectangles = panels.map((panel) => panelRectangle(panel, width, height))
+      const centres = panels.map((panel) => panelCentreInDrawingUnits(panel, scale))
+      if (centres.includes(null)) return result('group_geometry_invalid')
+      const rectangles = panels.map((panel, index) => panelRectangle(centres[index], panel.angle, width, height))
       if (rectangles.includes(null)) return result('group_geometry_invalid')
-      islands = panelIslands(panels, rectangles, gap, measurement)
+      islands = panelIslands(panels, centres, rectangles, gap, measurement)
     }
     for (const island of islands) {
       if (island.length === 1) { singletons += 1; continue }
