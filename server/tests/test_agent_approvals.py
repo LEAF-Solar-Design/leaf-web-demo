@@ -511,6 +511,150 @@ def test_decide_gate_expired_answers_410_and_records_nothing(client, tmp_path, m
     assert gate_rec["denied"] is True  # the auto-deny stands
 
 
+def _pending_ids(client, tenant_id: str, session_id: str) -> list:
+    r = client.get(f"/api/agent/approvals/pending?session_id={session_id}",
+                   headers=_h(tenant_id))
+    assert r.status_code == 200, r.text
+    return [a["confirmation_id"] for a in r.json()["approvals"]]
+
+
+def test_pending_omits_gate_expired_approval_before_and_after_its_410(client, tmp_path, monkeypatch):
+    """The gate deadline (300 s) is shorter than the session row's (600 s): a
+    gate-backed approval past its gate deadline answers 410 on decide, so the
+    pending list must stop offering it, both before the click and after the
+    410 (staging 2026-12-05: the row kept Approve/Deny on every 5 s poll)."""
+    tenant = "tenant-bridge-xp"
+    cid = _seed_both_stores(tmp_path, monkeypatch, tenant, gate_ttl_s=-1)
+    session_id = session_store.get_approval(cid)["session_id"]
+    assert session_store.get_approval(cid)["expired"] is False  # session row still live
+
+    assert cid not in _pending_ids(client, tenant, session_id)
+
+    r = client.post(f"/api/agent/approvals/{cid}", headers=_h(tenant), json={"approved": True})
+    assert r.status_code == 410, r.text
+    assert cid not in _pending_ids(client, tenant, session_id)
+
+
+def test_pending_keeps_gate_backed_approval_while_its_gate_deadline_is_live(client, tmp_path, monkeypatch):
+    tenant = "tenant-bridge-live"
+    cid = _seed_both_stores(tmp_path, monkeypatch, tenant)
+    session_id = session_store.get_approval(cid)["session_id"]
+    assert _pending_ids(client, tenant, session_id) == [cid]
+
+
+def test_pending_session_only_approval_lists_until_its_own_deadline(client, tmp_path, monkeypatch):
+    """No gate record: the session deadline alone decides."""
+    monkeypatch.setenv("LEAF_AGENT_APPROVALS_DIR", str(tmp_path / "gate-approvals-none"))
+    monkeypatch.setenv("LEAF_AGENT_AUDIT", str(tmp_path / "gate-audit.jsonl"))
+    seed = _seed_approval(tenant_id="tenant-session-only", ttl_s=0.3)
+    assert agent_gate.read_pending(seed["confirmation_id"]) is None
+    assert seed["confirmation_id"] in _pending_ids(client, seed["tenant_id"], seed["session_id"])
+    time.sleep(0.45)
+    assert seed["confirmation_id"] not in _pending_ids(client, seed["tenant_id"], seed["session_id"])
+
+
+def test_pending_limit_applies_after_dropping_gate_expired_rows(client, tmp_path, monkeypatch):
+    """limit=1 with a NEWER gate-expired row and an OLDER live one: the live
+    one is listed (the limit must not be spent on a row the filter drops)."""
+    tenant = "tenant-limit-after-filter"
+    live = _seed_both_stores(tmp_path, monkeypatch, tenant)
+    time.sleep(0.02)  # created_at orders newest first
+    expired = _seed_both_stores(tmp_path, monkeypatch, tenant, gate_ttl_s=-1)
+    session_id = session_store.get_approval(live)["session_id"]
+    assert session_store.get_approval(expired)["session_id"] == session_id
+    r = client.get(f"/api/agent/approvals/pending?session_id={session_id}&limit=1",
+                   headers=_h(tenant))
+    assert r.status_code == 200, r.text
+    assert [a["confirmation_id"] for a in r.json()["approvals"]] == [live]
+    assert r.json()["count"] == 1
+
+
+class _CountingCursor:
+    def __init__(self, queries: list):
+        self.queries = queries
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        self.queries.append((sql, params))
+
+    def fetchall(self):
+        return []
+
+    def fetchone(self):
+        return None
+
+
+class _CountingDb:
+    def __init__(self):
+        self.queries: list = []
+
+    def cursor(self):
+        return _CountingCursor(self.queries)
+
+
+def test_pending_reads_every_candidate_gate_record_in_one_query(client, monkeypatch):
+    """Postgres gate store: several listed rows cost ONE gate query, not one
+    query and pool checkout per row on every 5 s poll."""
+    import types
+    db = _CountingDb()
+    fake_store = types.SimpleNamespace(
+        _load_platform=lambda: (db, None),
+        _approval_record=lambda row: dict(row) if row else None,
+    )
+    monkeypatch.setattr(agent_gate, "_using_postgres", lambda: True)
+    monkeypatch.setattr(agent_gate, "_pg_store", lambda: fake_store)
+    tenant = "tenant-batch-gate-read"
+    sess = session_store.get_or_create_session(tenant, "drawing-appr-batch-gate-read")
+    cids = [f"confirm-appr-batch-{i}" for i in range(4)]
+    for cid in cids:
+        session_store.create_approval(
+            cid, sess["session_id"], tenant, "turn-appr-batch",
+            tool="add-panel", params={"col": 1}, capability="drawing.write",
+            rationale="batch", kind="run_capability", payload=None, ttl_s=300,
+        )
+    assert sorted(_pending_ids(client, tenant, sess["session_id"])) == sorted(cids)
+    assert len(db.queries) == 1, db.queries
+    sql, params = db.queries[0]
+    assert "ANY" in sql
+    assert sorted(params[0]) == sorted(cids)
+
+
+def test_approval_event_carries_the_earlier_of_gate_and_session_deadlines(tmp_path, monkeypatch):
+    """A live proposed_run / confirmation_required event gets the effective
+    decision deadline, so a reload after it lapsed renders Expired."""
+    import turn_runner
+    tenant = "tenant-event-deadline"
+    cid = _seed_both_stores(tmp_path, monkeypatch, tenant, gate_ttl_s=60)
+    gate_deadline = agent_gate._parse_iso(agent_gate.read_pending(cid)["expires_at"]).timestamp()
+    session_deadline = session_store.get_approval(cid)["expires_at"]
+    assert gate_deadline < session_deadline
+    data = {"confirmation_id": cid, "tool": "add-panel"}
+    out = turn_runner.approval_event_with_deadline(tenant, data)
+    assert out["expires_at"] == gate_deadline
+    assert out["tool"] == "add-panel"
+    assert "expires_at" not in data  # the harness event is never mutated
+    # Another tenant's id never lends its deadline.
+    assert turn_runner.approval_event_with_deadline("tenant-event-other", data) == data
+    # Malformed payloads pass through untouched.
+    assert turn_runner.approval_event_with_deadline(tenant, {"tool": "x"}) == {"tool": "x"}
+    assert turn_runner.approval_event_with_deadline(tenant, ["x"]) == ["x"]
+
+
+def test_approval_event_without_gate_record_carries_the_session_deadline(tmp_path, monkeypatch):
+    import turn_runner
+    monkeypatch.setenv("LEAF_AGENT_APPROVALS_DIR", str(tmp_path / "gate-approvals-none"))
+    monkeypatch.setenv("LEAF_AGENT_AUDIT", str(tmp_path / "gate-audit.jsonl"))
+    seed = _seed_approval(tenant_id="tenant-event-session-only", ttl_s=120)
+    out = turn_runner.approval_event_with_deadline(
+        seed["tenant_id"], {"confirmation_id": seed["confirmation_id"]})
+    assert out["expires_at"] == session_store.get_approval(seed["confirmation_id"])["expires_at"]
+
+
 def test_decide_contradicting_gate_decision_409_leaves_session_untouched(client, tmp_path, monkeypatch):
     """The gate already recorded denied: an approve click must refuse (409)
     rather than let the session row diverge; the SAME-direction retry then

@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import hmac
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -288,6 +288,39 @@ def _pending_projection(approval: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_PENDING_MAX = 100
+
+
+def _live_pending_rows(rows: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+    """The first `limit` rows that are not past their GATE deadline.
+
+    The session row carries its own (longer) deadline, which the store's
+    pending query already applies; a gate-minted approval is live only until
+    the EARLIER of the two, because the decision route answers 410 on the
+    gate deadline. Listing it past that point offers an Approve/Deny that can
+    only fail. A session-only approval (no gate record) keeps the session
+    deadline alone. An unreadable or corrupt gate record keeps the row: the
+    decision route answers that case itself (503 retryable / session-only),
+    so hiding a possibly live approval here would be the wrong direction.
+    One batched gate read for all candidates (never one per row), and the
+    limit applies AFTER the filter so a newer expired row never displaces an
+    older live one.
+    """
+    try:
+        gate = agent_gate.read_pending_many([row["confirmation_id"] for row in rows])
+    except Exception:  # noqa: BLE001 - an unreadable gate store keeps every row
+        gate = {}
+    live: List[Dict[str, Any]] = []
+    for row in rows:
+        record, status = gate.get(str(row["confirmation_id"]), (None, "absent"))
+        if status == "ok" and record is not None and agent_gate._is_expired(record):
+            continue
+        live.append(row)
+        if len(live) >= limit:
+            break
+    return live
+
+
 def _decision_actor(tenant: Any) -> str:
     subject = getattr(tenant, "subject", None)
     return subject if isinstance(subject, str) and subject else str(tenant)
@@ -311,9 +344,12 @@ def pending_approvals(session_id: str, limit: int = 100,
             ErrorCode.SESSION_NOT_FOUND, f"unknown session_id {session_id!r}",
             retryable=False, status_code=404,
         )
+    # Read the full bounded candidate window, then apply the caller's limit
+    # after the gate-deadline filter.
+    bounded = max(1, min(int(limit), _PENDING_MAX))
     rows = session_store.list_pending_approvals(
-        str(tenant), session_id, _decision_actor(tenant), limit=limit)
-    approvals = [_pending_projection(row) for row in rows]
+        str(tenant), session_id, _decision_actor(tenant), limit=_PENDING_MAX)
+    approvals = [_pending_projection(row) for row in _live_pending_rows(rows, bounded)]
     return deps.tenant_echo(
         with_envelope_fields({"approvals": approvals, "count": len(approvals)}),
         tenant,
