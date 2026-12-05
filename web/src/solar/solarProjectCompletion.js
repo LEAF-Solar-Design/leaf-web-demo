@@ -271,6 +271,7 @@ export function projectSolarRunFailure(code) {
     case 'electrical_zones_required': return Object.freeze({ reasonCode: key, message: SOLAR_REFUSAL_REASONS.electrical_zones_required })
     case 'panels_already_present': return Object.freeze({ reasonCode: key, message: SOLAR_REFUSAL_REASONS.panels_already_present })
     case 'panel_layer_filter_required': return Object.freeze({ reasonCode: key, message: SOLAR_REFUSAL_REASONS.panel_layer_filter_required })
+    case 'branch_graph_not_empty': return Object.freeze({ reasonCode: key, message: SOLAR_REFUSAL_REASONS.branch_graph_not_empty })
     case 'rooftop_required': return Object.freeze({ reasonCode: key, message: SOLAR_REFUSAL_REASONS.rooftop_required })
     case 'drawing_units_unsupported': return Object.freeze({ reasonCode: key, message: SOLAR_REFUSAL_REASONS.drawing_units_unsupported })
     case 'guardrails_sizing_required': return Object.freeze({ reasonCode: key, message: SOLAR_REFUSAL_REASONS.guardrails_sizing_required })

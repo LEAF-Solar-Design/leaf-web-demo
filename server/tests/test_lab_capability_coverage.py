@@ -18,7 +18,7 @@ from lab_registry import KASHBOT_CLASSES
 
 ROOT = Path(__file__).resolve().parents[2]
 PATH = ROOT / "contract/lab-capability-coverage.v1.json"
-COVERAGE_SHA256 = "ec7ead42c67438676cad305e5be69d971b295754124387ea034edab19ae1b606"
+COVERAGE_SHA256 = "0e6764780bbb7b80e12746b21b9a11254aa388d923a87d146fce60bc7f369b66"
 STATUSES = {"runnable", "readable", "explicit-handoff", "unavailable-with-reason"}
 
 
