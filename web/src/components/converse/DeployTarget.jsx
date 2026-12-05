@@ -1,19 +1,34 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { getTenantToolStatus } from '../../api.js'
 import { useAccountIdentity } from '../../auth/accountIdentity.js'
 
-export default function DeployTarget({ now = () => Date.now() }) {
+const statusPollInterval = 30_000
+
+export default function DeployTarget({ now = () => Date.now(), renderAutoCADRow }) {
   const { email, workspace } = useAccountIdentity()
   const [status, setStatus] = useState(null)
-  useEffect(() => {
-    let mounted = true
-    const read = async () => {
+  const mounted = useRef(false)
+  const inFlight = useRef(false)
+  const read = useCallback(async () => {
+    if (document.hidden || inFlight.current) return
+    inFlight.current = true
+    try {
       const result = await getTenantToolStatus()
-      if (mounted) setStatus(result)
+      if (mounted.current) setStatus(result)
+    } finally {
+      inFlight.current = false
     }
-    void read()
-    return () => { mounted = false }
   }, [])
+
+  useEffect(() => {
+    mounted.current = true
+    void read()
+    const interval = setInterval(read, statusPollInterval)
+    return () => {
+      mounted.current = false
+      clearInterval(interval)
+    }
+  }, [read])
 
   const target = workspace || (status?.workspaceId ? { id: status.workspaceId, name: status.workspaceName } : null)
   const destination = target
@@ -39,7 +54,7 @@ export default function DeployTarget({ now = () => Date.now() }) {
     }
   }
 
-  return <><dt>Target</dt><dd>
+  return <>{renderAutoCADRow?.(mismatch ? null : status?.lastPluginCheckAt)}<dt>Target</dt><dd>
     <span>{destination}</span>{' '}<span>{account}</span>
     {mismatch ? <p role="alert">This card's workspace and the signed-in Studio workspace differ. Reload Studio before deploying again.</p> : activity}
   </dd></>
