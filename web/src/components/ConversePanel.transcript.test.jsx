@@ -156,6 +156,72 @@ describe('durable user text replay', () => {
   })
 })
 
+describe('an approval that answered 410 stays expired', () => {
+  const EXPIRED = 'Expired. Ask the assistant to propose it again.'
+  const proposal = [
+    event('turn_started', 'stale-turn', { text: 'Move the panel.' }),
+    event('proposed_run', 'stale-turn', {
+      confirmation_id: 'expired-approval', tool: 'move_panel',
+      capability: 'drawing.write', params: { handle: 'A100' },
+    }),
+    event('turn_complete', 'stale-turn', { stop_reason: 'awaiting_approval' }),
+  ]
+  const stalePending = {
+    confirmation_id: 'expired-approval', session_id: 'session-1', turn_id: 'stale-turn',
+    tool: 'move_panel', params: { handle: 'A100' }, capability: 'drawing.write',
+    rationale: 'moves a panel', kind: 'proposed_run', payload: null,
+    decided: false, approved: null, resume_required: false,
+  }
+  const tick = (ms) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  const region = () => screen.queryByRole('region', { name: 'Pending approvals' })
+  const noDecisionButtons = () => {
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Deny' })).toBeNull()
+  }
+
+  it('offers no Approve or Deny after a stale poll and a replay', async () => {
+    vi.useFakeTimers()
+    const expired = Object.assign(new Error('confirmation expired'), { status: 410 })
+    converse.resolveApproval.mockRejectedValueOnce(expired)
+    converse.classifyAgentError.mockImplementation((e) => (e?.status === 410 ? 'confirmation_expired' : 'unreachable'))
+    try {
+      await setup(proposal)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Approve' })) })
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(1)
+      expect(screen.getByText(/That confirmation expired/)).toBeInTheDocument()
+      noDecisionButtons()
+      expect(log()).toHaveTextContent(EXPIRED)
+
+      // The next poll still returns the id (the server's view lagged).
+      converse.listPendingApprovals.mockResolvedValue([stalePending])
+      await tick(5000)
+      expect(converse.listPendingApprovals.mock.calls.length).toBeGreaterThanOrEqual(2)
+      expect(region()).not.toBeNull()
+      expect(region()).toHaveTextContent(EXPIRED)
+      expect(region().querySelectorAll('button')).toHaveLength(0)
+      noDecisionButtons()
+
+      // The transcript replays the proposal from seq 0.
+      await push(...proposal)
+      await tick(5000)
+      noDecisionButtons()
+      expect(screen.getAllByText(EXPIRED).length).toBeGreaterThanOrEqual(1)
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(1)
+
+      // The server drops the id: the timeline card keeps the terminal state.
+      converse.listPendingApprovals.mockResolvedValue([])
+      await tick(5000)
+      expect(region()).toBeNull()
+      expect(log()).toHaveTextContent(EXPIRED)
+      noDecisionButtons()
+    } finally {
+      converse.listPendingApprovals.mockImplementation(() => Promise.resolve([]))
+      converse.classifyAgentError.mockImplementation(() => 'unreachable')
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('tool steps render as ledger rows with a state word', () => {
   it.each(['{"contract":"x"}', '  [1,2]'])('keeps a structured summary out of the done chip: %s', async (summary) => {
     await setup([

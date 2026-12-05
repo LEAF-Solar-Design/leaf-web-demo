@@ -511,6 +511,48 @@ def test_decide_gate_expired_answers_410_and_records_nothing(client, tmp_path, m
     assert gate_rec["denied"] is True  # the auto-deny stands
 
 
+def _pending_ids(client, tenant_id: str, session_id: str) -> list:
+    r = client.get(f"/api/agent/approvals/pending?session_id={session_id}",
+                   headers=_h(tenant_id))
+    assert r.status_code == 200, r.text
+    return [a["confirmation_id"] for a in r.json()["approvals"]]
+
+
+def test_pending_omits_gate_expired_approval_before_and_after_its_410(client, tmp_path, monkeypatch):
+    """The gate deadline (300 s) is shorter than the session row's (600 s): a
+    gate-backed approval past its gate deadline answers 410 on decide, so the
+    pending list must stop offering it, both before the click and after the
+    410 (staging 2026-12-05: the row kept Approve/Deny on every 5 s poll)."""
+    tenant = "tenant-bridge-xp"
+    cid = _seed_both_stores(tmp_path, monkeypatch, tenant, gate_ttl_s=-1)
+    session_id = session_store.get_approval(cid)["session_id"]
+    assert session_store.get_approval(cid)["expired"] is False  # session row still live
+
+    assert cid not in _pending_ids(client, tenant, session_id)
+
+    r = client.post(f"/api/agent/approvals/{cid}", headers=_h(tenant), json={"approved": True})
+    assert r.status_code == 410, r.text
+    assert cid not in _pending_ids(client, tenant, session_id)
+
+
+def test_pending_keeps_gate_backed_approval_while_its_gate_deadline_is_live(client, tmp_path, monkeypatch):
+    tenant = "tenant-bridge-live"
+    cid = _seed_both_stores(tmp_path, monkeypatch, tenant)
+    session_id = session_store.get_approval(cid)["session_id"]
+    assert _pending_ids(client, tenant, session_id) == [cid]
+
+
+def test_pending_session_only_approval_lists_until_its_own_deadline(client, tmp_path, monkeypatch):
+    """No gate record: the session deadline alone decides."""
+    monkeypatch.setenv("LEAF_AGENT_APPROVALS_DIR", str(tmp_path / "gate-approvals-none"))
+    monkeypatch.setenv("LEAF_AGENT_AUDIT", str(tmp_path / "gate-audit.jsonl"))
+    seed = _seed_approval(tenant_id="tenant-session-only", ttl_s=0.3)
+    assert agent_gate.read_pending(seed["confirmation_id"]) is None
+    assert seed["confirmation_id"] in _pending_ids(client, seed["tenant_id"], seed["session_id"])
+    time.sleep(0.45)
+    assert seed["confirmation_id"] not in _pending_ids(client, seed["tenant_id"], seed["session_id"])
+
+
 def test_decide_contradicting_gate_decision_409_leaves_session_untouched(client, tmp_path, monkeypatch):
     """The gate already recorded denied: an approve click must refuse (409)
     rather than let the session row diverge; the SAME-direction retry then

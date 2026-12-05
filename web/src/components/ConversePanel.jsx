@@ -208,6 +208,10 @@ const STOP_NOTES = {
   timeout: 'The reply took too long. Try again.',
 }
 
+// The terminal state of a decision whose approval answered 410: shown in place
+// of Approve/Deny on both the Pending approvals row and the timeline card.
+const EXPIRED_APPROVAL = 'Expired. Ask the assistant to propose it again.'
+
 // Local send/approve failure -> the same calm degraded copy the App banner uses.
 function bannerFor(e) {
   const kind = classifyAgentError(e)
@@ -290,6 +294,10 @@ export default function ConversePanel({
   const [deciding, setDeciding] = useState(null)   // confirmation_id with an approve/deny in flight
   const [pendingApprovals, setPendingApprovals] = useState([])
   const [pendingApprovalsError, setPendingApprovalsError] = useState(false)
+  // confirmation_id -> true once its decision answered 410 confirmation_expired.
+  // Sticky for the session: a stale pending poll or a transcript replay that
+  // still carries the id can never bring its Approve/Deny back.
+  const [expiredApprovals, setExpiredApprovals] = useState({})
   const [questionChoices, setQuestionChoices] = useState({ sendingQuestionIds: [] })
   const [stopping, setStopping] = useState(false)  // an interrupt is in flight
   const [connectionState, setConnectionState] = useState('connecting')
@@ -404,7 +412,7 @@ export default function ConversePanel({
   useEffect(() => {
     if (!sessionId) return undefined
     setEvents([]); setLocalTurns([]); setSendErr(null); clearAttachments()
-    setDecidedLocal({}); setDeciding(null)
+    setDecidedLocal({}); setDeciding(null); setExpiredApprovals({})
     setConnectionState('connecting'); setStoppedTurns(new Set())
     setEndedTurns(new Set())
     setQuestionChoices({ sendingQuestionIds: [] })
@@ -1150,6 +1158,9 @@ export default function ConversePanel({
     } catch (e) {
       setSendErr(bannerFor(e))
       const kind = classifyAgentError(e)
+      if (kind === 'confirmation_expired' && sessionIdRef.current === owningSessionId) {
+        setExpiredApprovals((m) => ({ ...m, [confirmationId]: true }))
+      }
       if (kind === 'approval_stale' || kind === 'confirmation_expired' || kind === 'not_found') {
         setPendingApprovals((current) => current.filter(
           (approval) => approval.confirmation_id !== confirmationId))
@@ -1175,8 +1186,9 @@ export default function ConversePanel({
     const hold = writeHold(isWrite)
     const summary = paramsSummary(approval.params)
     const resumeRequired = approval.resume_required === true
+    const expired = expiredApprovals[approval.confirmation_id] === true
     return (
-      <div key={approval.confirmation_id} className="strip-decision converse-confirm" data-converse-role="decision" data-ink={resumeRequired ? (approval.approved ? 'approved' : 'denied') : 'needs-ok'} data-element-id={formatElementId('approval', approval.confirmation_id) || undefined}>
+      <div key={approval.confirmation_id} className="strip-decision converse-confirm" data-converse-role="decision" data-ink={expired ? 'expired' : resumeRequired ? (approval.approved ? 'approved' : 'denied') : 'needs-ok'} data-element-id={formatElementId('approval', approval.confirmation_id) || undefined}>
         <span className="dot square" aria-hidden="true" />
         <span className="strip-sentence">
           {approval.kind === 'customize_platform' ? (
@@ -1192,7 +1204,9 @@ export default function ConversePanel({
           </>
           )}
         </span>
-        {resumeRequired ? (
+        {expired ? (
+          <span className="dim">{EXPIRED_APPROVAL}</span>
+        ) : resumeRequired ? (
           <button
             type="button"
             className="chip-act"
@@ -1365,13 +1379,14 @@ export default function ConversePanel({
       const localPick = decidedLocal[item.id]
       const settled = resolved || localPick != null
       const settledOk = resolved ? resolved.approved : localPick
+      const expired = !settled && expiredApprovals[item.id] === true
       const isWrite = item.capability === 'drawing.write'
       const hold = writeHold(isWrite)
       const summary = item.kind === 'proposal' ? paramsSummary(item.params) : null
       if (!settled && pendingApprovals.some(
         (approval) => approval.confirmation_id === item.id)) return null
       return (
-        <div key={i} className="strip-decision converse-confirm" data-converse-role="decision" data-ink={settled ? (settledOk ? 'approved' : 'denied') : 'needs-ok'} data-element-id={formatElementId('item', item.id) || undefined}>
+        <div key={i} className="strip-decision converse-confirm" data-converse-role="decision" data-ink={settled ? (settledOk ? 'approved' : 'denied') : expired ? 'expired' : 'needs-ok'} data-element-id={formatElementId('item', item.id) || undefined}>
           <span className="dot square" aria-hidden="true" />
           <span className="strip-sentence">
             {item.kind === 'proposal' ? (
@@ -1400,6 +1415,8 @@ export default function ConversePanel({
           </span>
           {settled ? (
             <span className="dim">{settledOk ? 'Approved' : 'Denied'}{resolved?.by ? ` · ${resolved.by}` : ''}</span>
+          ) : expired ? (
+            <span className="dim">{EXPIRED_APPROVAL}</span>
           ) : (
             <>
               <button
@@ -1480,11 +1497,13 @@ export default function ConversePanel({
   }
 
   const otherPendingApprovals = pendingApprovals.filter(approval => !model.plans.has(approval.confirmation_id))
+  const livePendingCount = otherPendingApprovals.filter(approval => expiredApprovals[approval.confirmation_id] !== true).length
   const showStopNote = (t) => {
     if (!t.stopReason || !STOP_NOTES[t.stopReason]) return false
     if (t.stopReason !== 'awaiting_approval') return true
     const cards = t.feed.filter(item => ['plan', 'confirm', 'proposal'].includes(item.kind))
-    return cards.length === 0 || cards.some(item => !model.decisions.has(item.id) && decidedLocal[item.id] === undefined)
+    return cards.length === 0 || cards.some(item => !model.decisions.has(item.id) && decidedLocal[item.id] === undefined
+      && expiredApprovals[item.id] !== true)
   }
   const conversation = (
     <>
@@ -1540,7 +1559,7 @@ export default function ConversePanel({
         <section className="converse-pending" aria-label="Pending approvals">
           <div className="converse-pending-head">
             <span className="converse-title">Pending approvals</span>
-            {otherPendingApprovals.length > 0 && <span className="chip-neutral">{otherPendingApprovals.length}</span>}
+            {livePendingCount > 0 && <span className="chip-neutral">{livePendingCount}</span>}
             {pendingApprovalsError && <span className="dim">Could not refresh</span>}
           </div>
           {otherPendingApprovals.map(renderPendingApproval)}

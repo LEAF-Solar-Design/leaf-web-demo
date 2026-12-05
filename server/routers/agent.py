@@ -288,6 +288,28 @@ def _pending_projection(approval: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _gate_deadline_passed(confirmation_id: str) -> bool:
+    """True when a gate-backed approval is past its GATE deadline.
+
+    The session row carries its own (longer) deadline, which the store's
+    pending query already applies; a gate-minted approval is live only until
+    the EARLIER of the two, because the decision route answers 410 on the
+    gate deadline. Listing it past that point offers an Approve/Deny that can
+    only fail. A session-only approval (no gate record) keeps the session
+    deadline alone. An unreadable or corrupt gate record keeps the row: the
+    decision route answers that case itself (503 retryable / session-only),
+    so hiding a possibly live approval here would be the wrong direction.
+    Bounded: one gate read per listed row, and the list is capped at 100.
+    """
+    try:
+        record, status = agent_gate.read_pending_strict(confirmation_id)
+        if status != "ok" or record is None:
+            return False
+        return agent_gate._is_expired(record)
+    except Exception:  # noqa: BLE001 - an unreadable gate store keeps the row
+        return False
+
+
 def _decision_actor(tenant: Any) -> str:
     subject = getattr(tenant, "subject", None)
     return subject if isinstance(subject, str) and subject else str(tenant)
@@ -313,7 +335,8 @@ def pending_approvals(session_id: str, limit: int = 100,
         )
     rows = session_store.list_pending_approvals(
         str(tenant), session_id, _decision_actor(tenant), limit=limit)
-    approvals = [_pending_projection(row) for row in rows]
+    approvals = [_pending_projection(row) for row in rows
+                 if not _gate_deadline_passed(row["confirmation_id"])]
     return deps.tenant_echo(
         with_envelope_fields({"approvals": approvals, "count": len(approvals)}),
         tenant,
