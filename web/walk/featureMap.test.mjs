@@ -1027,6 +1027,7 @@ const KNOWN_SNAPSHOT_GAP = {
   'tool:solar-central-inverter-add': 'absent from the catalog snapshot; validateOverrides rejects it',
   'tool:solar-combiner-comparison': 'absent from the catalog snapshot; validateOverrides rejects it',
   'tool:solar-feeders': 'absent from the catalog snapshot; validateOverrides rejects it',
+  'tool:solar-import-branch-design': 'absent from the catalog snapshot; validateOverrides rejects it',
   'tool:solar-physical-export': 'absent from the catalog snapshot; validateOverrides rejects it',
   'tool:solar-physical-shade': 'absent from the catalog snapshot; validateOverrides rejects it',
   'tool:solar-pvcase-convert': 'absent from the catalog snapshot; validateOverrides rejects it',
@@ -1036,11 +1037,11 @@ const KNOWN_SNAPSHOT_GAP = {
   'tool:solar-terrain-read': 'absent from the catalog snapshot; validateOverrides rejects it',
 }
 
-test('Solar descriptor census pins 57 tools, each mapped, exempted or a known snapshot gap', () => {
+test('Solar descriptor census pins 58 tools, each mapped, exempted or a known snapshot gap', () => {
   const directory = new URL('../../server/solar_tools/', import.meta.url)
   const descriptors = readdirSync(directory).filter((name) => name.endsWith('.json')).sort()
   // Move this pin only in a PR that adds or removes a descriptor file.
-  assert.equal(descriptors.length, 57, 'Solar descriptor count changed; review the census pin')
+  assert.equal(descriptors.length, 58, 'Solar descriptor count changed; review the census pin')
   const covered = new Set(map.entries.map((entry) => entry.id))
   const exempted = new Set(map.exemptions.filter((entry) =>
     typeof entry.reason === 'string' && entry.reason.trim().length > 0).map((entry) => entry.id))

@@ -540,7 +540,8 @@ def test_sip_r3e_readiness(monkeypatch):
     assert reasons.pop("solar-add-all-inverters") == "valid_settings_required"
     assert reasons.pop("solar-assignment-report") is None
     assert reasons["solar-assign-strings"] == "electrical_zones_unsupported"
-    assert local.digest(reasons) == "ddf17a13b6c27bae2113d96ef094815e9cde9d391b62cd251f1a8cf1eedf6cad"
+    # Adds solar-import-branch-design: branch_graph_not_empty (was ddf17a13... without it).
+    assert local.digest(reasons) == "3c2d84eb3b2a96c1f4dd2f70ec71d2b37471f4867e080e9d0ede01fe4708d9b2"
     ground = deepcopy(ctx.graph)
     ground["project"]["installation_design"] = "Ground"
     assert availability.w1_graph_readiness(ground)[TOOL]["input_ready"] is False

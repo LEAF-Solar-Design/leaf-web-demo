@@ -1,5 +1,5 @@
 """Import the solved Branch design stored with the drawing version."""
-from solar_branch_import import NONEMPTY, TOOL, derive_branch_design, has_content
+from solar_branch_import import TOOL, derive_branch_design, has_content
 from solar_design_graph import GraphValidationError, _bounded_json, validate_graph
 from solar_sizing_client import checked_graph
 
@@ -7,8 +7,10 @@ INVALID_REQUEST = "INVALID_BRANCH_IMPORT_REQUEST"
 
 
 def input_readiness(graph):
+    # Literal reason code: the ribbon copy scanner (RC6) reads it from this source.
+    # It is solar_branch_import.NONEMPTY in readiness case; run() still refuses with NONEMPTY.
     if has_content(graph):
-        return {"input_ready": False, "input_reason": NONEMPTY.lower()}
+        return {"input_ready": False, "input_reason": "branch_graph_not_empty"}
     return {"input_ready": True, "input_reason": None}
 
 

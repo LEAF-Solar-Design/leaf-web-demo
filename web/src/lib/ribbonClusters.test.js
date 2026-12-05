@@ -1815,7 +1815,7 @@ describe('solar refusal copy', () => {
 
   it('RC7 every sentence follows the map voice', () => {
     const MAP_KEYS = [
-      'broker_adapter_unavailable', 'capability_availability_unavailable', 'capability_not_ready',
+      'branch_graph_not_empty', 'broker_adapter_unavailable', 'capability_availability_unavailable', 'capability_not_ready',
       'complete_routing_required', 'degenerate_route', 'drawing_context_required',
       'drawing_units_unsupported', 'electrical_zones_required', 'electrical_zones_unsupported',
       'entitlement_policy_unavailable', 'entitlement_required', 'equipment_assignment_required',
