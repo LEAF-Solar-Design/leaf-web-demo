@@ -779,6 +779,46 @@ def test_postgres_redeem_requires_the_approving_subject(postgres_agent_store):
     assert accepted[2] == "allow_via_approval"
 
 
+def test_postgres_author_tool_confirm_once_grant_is_scoped_to_app_session(
+    postgres_agent_store, monkeypatch,
+):
+    db, tenant = postgres_agent_store
+    migrations = PROJECT_ROOT / "platform" / "migrations"
+    db.apply_migration(migrations / "0020_customization_authority.sql")
+    db.apply_migration(migrations / "0110_customization_change_set_plan.sql")
+    monkeypatch.delenv("LEAF_AGENT_POLICY_FILE", raising=False)
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
+    monkeypatch.setattr(agent_gate, "_plan_first_session", lambda *_: False)
+    subject = "auth0|alice"
+    args = {"description": "Build a report tool"}
+
+    def call(app_session, turn, **extra_args):
+        return agent_gate.gate(
+            tenant, "s-shared", turn, "author_tool", {**args, **extra_args},
+            {"build": True}, subject=subject, policy_session_id=app_session, plan_mode=False,
+        )
+
+    first = call("app-a", "a-request")
+    assert first["decision"] == "awaiting_approval"
+    first_id = first["confirmation_id"]
+    assert agent_gate.grant_approval(first_id, by=subject)[0]
+    resumed = call("app-a", "a-resume", confirmation_id=first_id)
+    assert (resumed["decision"], resumed["reason"]) == ("allow", "allow_via_approval")
+    repeat = call("app-a", "a-repeat")
+    assert (repeat["decision"], repeat["reason"]) == ("allow", "allow_via_session_grant")
+
+    second = call("app-b", "b-request")
+    assert second["decision"] == "awaiting_approval"
+    second_id = second["confirmation_id"]
+    assert second_id != first_id
+    assert agent_gate.grant_approval(second_id, by=subject)[0]
+    resumed = call("app-b", "b-resume", confirmation_id=second_id)
+    assert (resumed["decision"], resumed["reason"]) == ("allow", "allow_via_approval")
+    repeat = call("app-b", "b-repeat")
+    assert (repeat["decision"], repeat["reason"]) == ("allow", "allow_via_session_grant")
+
+
 def test_two_writers_share_one_rate_limit(postgres_agent_store):
     _db, prefix = postgres_agent_store
     with ThreadPoolExecutor(max_workers=2) as pool:
