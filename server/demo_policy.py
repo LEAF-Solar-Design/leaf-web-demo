@@ -4,6 +4,7 @@ from demo_actor import is_demo_context
 
 DEMO_SOLAR_TOOLS = frozenset({
     "solar-settings", "solar-panels-from-drawing", "solar-size-strings",
+    "solar-import-branch-design",
     "solar-combiners", "solar-feeders", "solar-homeruns", "solar-schedule",
     "solar-string-add", "solar-assign-equipment", "solar-string-multi-add",
     "solar-string-conductors", "solar-panel-groups", "solar-correct-string",

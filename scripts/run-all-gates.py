@@ -4622,6 +4622,8 @@ def build_suites() -> List[Suite]:
         # 2026-10-13: R3e-2 canonical grouping acceptance: twelve server and six PostgreSQL rows.
         Suite("server-sip-r3e-groups", "server canonical Solar grouping",
               "pytest", SERVER, _py_pytest("tests/test_sip_r3e_groups.py"), 12),
+        Suite("server-sip-r3f-branch-import", "server canonical Solar Branch import",
+              "pytest", SERVER, _py_pytest("tests/test_sip_r3f_branch_import.py"), 4),
         Suite("platform-sip-r3e-groups", "platform canonical Solar grouping",
               "pytest", REPO / "platform", _py_pytest("tests/test_sip_r3e_groups.py"), 6,
               uses_database=True, db_gated=True,

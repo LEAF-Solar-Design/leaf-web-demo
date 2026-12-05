@@ -175,6 +175,24 @@ def annotate_w1_availability(families, tenant, drawing_id=None, *,
 
 
 NO_SEED_REQUEST = object()
+BRANCH_IMPORT_TOOL = "solar-import-branch-design"
+
+
+def _raw_head_has_branch_records(backend, tenant, drawing_id, version):
+    import store
+    import write_loop
+
+    try:
+        resolved, key, entry = store.resolve_version_entry(backend, tenant, drawing_id, version)
+        if not backend.get(key).startswith(write_loop.DWG_MAGIC):
+            return False
+        _, intake = write_loop.read_intake(
+            backend, tenant, drawing_id, resolved, expected_source_sha256=entry["sha256"])
+        head, _ = store.resolve_version(backend, tenant, drawing_id, "head")
+        return resolved == head and isinstance(intake.get("leaf_records"), dict)
+    except Exception:
+        # Storage and intake proofs are advisory here. Keep the graph refusal on failure.
+        return False
 
 
 def w1_input_readiness(tenant, drawing_id=None, *, project_id=None, version="head",
@@ -226,6 +244,11 @@ def w1_input_readiness(tenant, drawing_id=None, *, project_id=None, version="hea
                 if seed_request is not NO_SEED_REQUEST:
                     reason = "seed_project_scope_unsupported"
             else:
+                if seed_request is NO_SEED_REQUEST and _raw_head_has_branch_records(
+                        backend, str(tenant), drawing_id, version):
+                    for name in (solar_tools.seed_tool(), BRANCH_IMPORT_TOOL):
+                        readiness[name] = {"input_ready": False, "input_reason": "canonical_project_required"}
+                    return readiness
                 # The seed probe is advisory: it may only IMPROVE on the answer this function gave before a seed existed.
                 # Any failure inside it, of any class (a storage driver's own exception included), leaves that answer
                 # and never becomes a 500. Fails closed.

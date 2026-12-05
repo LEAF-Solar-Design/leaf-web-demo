@@ -263,7 +263,8 @@ def _candidate(context, tool, params, initialized, job_id, *, conn=None, trusted
         from solar_project_solve import commit_candidate
         trusted["candidate"] = commit_candidate(context, trusted_proposal, conn=conn)
     if not initialized and tool not in ("solar-settings", "solar-design-presets",
-                                       "solar-trackers-to-panel-groups", "solar-panels-from-drawing", SIZING_TOOL):
+                                       "solar-trackers-to-panel-groups", "solar-panels-from-drawing",
+                                       "solar-import-branch-design", SIZING_TOOL):
         require_project_sizing(context, conn=conn)
     if tool == "solar-solaredge-accept":
         from solar_project_solaredge import accept
