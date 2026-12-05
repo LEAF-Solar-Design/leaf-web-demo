@@ -1,3 +1,4 @@
+import json
 from uuid import uuid4
 
 import pytest
@@ -11,6 +12,7 @@ import customization_service
 import customization_stage_grants as grants
 import deps
 import session_policy
+import turn_runner
 from _drawing_provision import drawing_store as drawing_env  # noqa: F401 - shared fixture
 from customization_flags import plan_mode_enabled as _plan_mode_enabled
 from customization_store import SQLiteCustomizationStore
@@ -312,3 +314,172 @@ def test_stage_grant_and_retry_use_change_authority(
         assert result["job"]["status"] == "queued"
         assert lane.service.retry_author_stage(**retry) == result
         lane.charges.assert_called_once()
+
+
+NEW_TOOL = "count-short-fence-temp2-polylines"
+EXISTING_TOOL = "count-by-layer"
+
+
+def _plan_off_stage(monkeypatch, tmp_path, *, choice=False, registry=None, read_error=None):
+    """Plan rollout on, recorded turn choice applied, real admission and reservation."""
+    monkeypatch.delenv("LEAF_TENANT_MCP_BROKER_URL", raising=False)
+    monkeypatch.delenv("LEAF_STAGE_GRANT_TTL_S", raising=False)
+    store = SQLiteCustomizationStore(tmp_path / "plan-off-changes.db")
+    store.initialize()
+    service, tenant = _admission_service(store, monkeypatch)
+    monkeypatch.setattr(turn_runner, "turn_plan_choice", lambda *_: choice)
+    monkeypatch.setattr(customization_service, "_bare_repo", lambda _tenant: object())
+    tools = [{"name": EXISTING_TOOL, "version": "1.0.0"}] if registry is None else registry
+    reads = []
+
+    def blob(_bare, object_name):
+        reads.append(object_name)
+        if read_error is not None:
+            raise read_error
+        return json.dumps({"tools": tools}).encode()
+
+    monkeypatch.setattr(customization_service, "_git_blob", blob)
+    charges = []
+    monkeypatch.setattr(
+        author_quota, "enforce", lambda *_, idempotency_key: charges.append(idempotency_key),
+    )
+    return store, service, tenant, reads, charges
+
+
+def _enqueue(service, tenant, **kwargs):
+    return service.enqueue_stage(
+        tenant=tenant, description=DESCRIPTION, mode="build", idempotency_key="plan-off-build",
+        **kwargs,
+    )
+
+
+def _reserved(store, job):
+    return store.get_change_set(tenant_id=TENANT, change_set_id=job["change_set_id"])
+
+
+def _reservation_count(store):
+    with store._connection() as conn:
+        return conn.execute("SELECT count(*) FROM customization_change_sets").fetchone()[0]
+
+
+def test_plan_off_build_naming_a_new_tool_stages_a_create(monkeypatch, tmp_path):
+    store, service, tenant, reads, charges = _plan_off_stage(monkeypatch, tmp_path)
+    job = _enqueue(service, tenant, target_tool_name=NEW_TOOL)
+    assert job["status"] == "queued"
+    change = _reserved(store, job)
+    # Exactly what a Plan-on create reserves: create, no revise target.
+    assert (change.change_kind, change.target_tool_name) == ("create", None)
+    assert change.request_description == DESCRIPTION
+    assert change.plan_json is None and change.plan_confirmation_id is None
+    assert reads == [f"{change.base_commit}:registry.json"]
+    assert charges == [change.change_set_id]
+
+    # A replay keeps the kind it was first reserved with, even after the name is published.
+    monkeypatch.setattr(
+        customization_service, "_git_blob",
+        lambda *_: json.dumps({"tools": [{"name": NEW_TOOL, "version": "1.0.0"}]}).encode(),
+    )
+    replay = _enqueue(service, tenant, target_tool_name=NEW_TOOL)
+    assert replay["change_set_id"] == job["change_set_id"]
+    assert (_reserved(store, replay).change_kind, _reserved(store, replay).target_tool_name) == ("create", None)
+    assert charges == [change.change_set_id]
+
+
+def test_plan_off_branch_build_naming_a_new_tool_stages_a_create(monkeypatch, tmp_path):
+    store, service, tenant, reads, _charges = _plan_off_stage(monkeypatch, tmp_path)
+    job = _enqueue(service, tenant, target="branch", target_tool_name=NEW_TOOL)
+    change = _reserved(store, job)
+    assert (change.change_kind, change.target_tool_name, change.tool_target) == ("create", None, "branch")
+    # Branch existence reads the base tree and the published change sets, not registry.json.
+    assert reads == []
+
+
+def test_plan_off_build_naming_an_existing_tool_stays_a_revise(monkeypatch, tmp_path):
+    store, service, tenant, reads, charges = _plan_off_stage(monkeypatch, tmp_path)
+    job = _enqueue(service, tenant, target_tool_name=EXISTING_TOOL)
+    change = _reserved(store, job)
+    assert (change.change_kind, change.target_tool_name) == ("revise", EXISTING_TOOL)
+    assert reads == [f"{change.base_commit}:registry.json"]
+    assert charges == [change.change_set_id]
+
+
+def test_plan_off_build_without_a_name_is_a_create_without_a_catalog_read(monkeypatch, tmp_path):
+    store, service, tenant, reads, _charges = _plan_off_stage(monkeypatch, tmp_path)
+    change = _reserved(store, _enqueue(service, tenant))
+    assert (change.change_kind, change.target_tool_name) == ("create", None)
+    assert reads == []
+
+
+@pytest.mark.parametrize("failure", [
+    customization_service.CustomizationServiceError(
+        "tenant_repository_unavailable", 503, diagnostic_code="git_show_failed"),
+    OSError("catalog unavailable"),
+    "malformed",
+])
+def test_plan_off_catalog_read_error_is_retryable_and_never_guesses(monkeypatch, tmp_path, failure):
+    if failure == "malformed":
+        store, service, tenant, _reads, charges = _plan_off_stage(monkeypatch, tmp_path)
+        monkeypatch.setattr(customization_service, "_git_blob", lambda *_: b"{not json")
+    else:
+        store, service, tenant, _reads, charges = _plan_off_stage(
+            monkeypatch, tmp_path, read_error=failure,
+        )
+    with pytest.raises(customization_service.CustomizationServiceError) as caught:
+        _enqueue(service, tenant, target_tool_name=NEW_TOOL)
+    assert (caught.value.code, caught.value.status_code) == ("customization_stage_queue_unavailable", 503)
+    assert _reservation_count(store) == 0
+    assert not charges
+    response = author._customization_error(caught.value)
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "60"
+    assert json.loads(response.body)["error"]["retryable"] is True
+
+
+def test_plan_off_branch_store_read_error_is_retryable(monkeypatch, tmp_path):
+    store, service, tenant, _reads, charges = _plan_off_stage(monkeypatch, tmp_path)
+
+    def unavailable(**_):
+        raise OSError("store unavailable")
+
+    monkeypatch.setattr(store, "list_published_branch_change_sets", unavailable)
+    with pytest.raises(customization_service.CustomizationServiceError) as caught:
+        _enqueue(service, tenant, target="branch", target_tool_name=NEW_TOOL)
+    assert (caught.value.code, caught.value.status_code) == ("customization_stage_queue_unavailable", 503)
+    assert _reservation_count(store) == 0
+    assert not charges
+
+
+@pytest.mark.parametrize("choice", [True, None])
+def test_plan_on_build_keeps_the_plan_kind_without_the_plan_off_lookup(monkeypatch, tmp_path, choice):
+    store, service, tenant, reads, _charges = _plan_off_stage(monkeypatch, tmp_path, choice=choice)
+    plan = create_plan()
+    confirmation_id = str(uuid4())
+    monkeypatch.setattr(
+        agent_gate, "consumed_build_plan",
+        lambda *_: {"args": {"plan": plan}, "confirmation_id": confirmation_id},
+    )
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("a Plan-on build ran the Plan-off catalog lookup")
+
+    monkeypatch.setattr(service, "_plan_off_revise_target_exists", unexpected)
+    change = _reserved(store, _enqueue(service, tenant))
+    assert (change.change_kind, change.target_tool_name) == ("create", None)
+    assert json.loads(change.plan_json)["tool_name"] == plan["tool_name"]
+    assert change.plan_confirmation_id == confirmation_id
+    assert reads == []
+    # A request name that disagrees with the plan is still a binding mismatch.
+    with pytest.raises(customization_service.CustomizationServiceError) as caught:
+        service.enqueue_stage(
+            tenant=tenant, description=DESCRIPTION, mode="build",
+            idempotency_key="plan-on-mismatch", target_tool_name=NEW_TOOL,
+        )
+    assert (caught.value.code, caught.value.status_code) == ("plan_binding_mismatch", 422)
+
+
+def test_plan_rollout_off_keeps_a_named_build_a_revise(monkeypatch, tmp_path):
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "off")
+    store, service, tenant, reads, _charges = _plan_off_stage(monkeypatch, tmp_path, registry=[])
+    change = _reserved(store, _enqueue(service, tenant, target_tool_name=NEW_TOOL))
+    assert (change.change_kind, change.target_tool_name) == ("revise", NEW_TOOL)
+    assert reads == []

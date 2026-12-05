@@ -1375,6 +1375,7 @@ class CustomizationService:
             raise CustomizationServiceError("customization_stage_disabled", 404)
         plan_fields = {}
         planned_tool_name = None
+        plan_applied = False
         change_kind = "revise" if target_tool_name else "create"
         # The authority turn is app-owned. A choice in the stage request body
         # cannot relax the plan requirement.
@@ -1382,6 +1383,7 @@ class CustomizationService:
 
         turn_choice = turn_plan_choice(tenant_id, authority_session_id, authority_turn_id)
         if agent_gate.author_plan_mode(tenant_id, authority_session_id, turn_choice):
+            plan_applied = True
             record = agent_gate.consumed_build_plan(
                 tenant_id, authority_session_id, authority_turn_id,
                 getattr(tenant, "subject", None), plan_confirmation_id,
@@ -1455,7 +1457,18 @@ class CustomizationService:
             tenant_id, idempotency_key, graph_input, release,
             check_harness=True,
         )
-        if target == "branch" and target_tool_name:
+        if (not plan_applied and target_tool_name is not None
+                and customization_flags.plan_mode_enabled(tenant_id)
+                and not self._plan_off_revise_target_exists(
+                    tenant_id, base, target, target_tool_name, idempotency_key)):
+            # A Plan-off build names its tool in target_tool_name whether or not the
+            # tool exists. A name the tenant's catalog does not hold is a NEW tool:
+            # stage it as the same create a Plan-on create stages, never as a revise
+            # of a missing tool (which the harness fails at once).
+            _LOG.info("plan_off_stage_named_create: tenant_id=%s target=%s",
+                      tenant_id, target or "studio")
+            change_kind, planned_tool_name, target_tool_name = "create", target_tool_name, None
+        elif target == "branch" and target_tool_name:
             self._branch_revision_base(tenant_id, base, target_tool_name)
         elif (target == "branch" and change_kind == "create" and planned_tool_name is not None
               and self._planned_create_is_published(tenant_id, base, planned_tool_name, idempotency_key)):
@@ -2745,6 +2758,52 @@ class CustomizationService:
                 return row.change_set_id, row.staged_commit
             raise missing
         raise missing
+
+    def _plan_off_revise_target_exists(
+        self, tenant_id: str, base: str, target: str | None, name: str, idempotency_key: str,
+    ) -> bool:
+        """Whether a Plan-off target_tool_name names a tool the tenant's catalog holds.
+
+        Reads only, before any reservation or charge. A Studio tool exists when the base
+        registry.json lists it (the catalog a revise is validated against); a Branch tool
+        exists when the base tree holds its package or a published change set carries it
+        (the reads _branch_revision_base makes). A replay keeps the kind it was first
+        reserved with. Fails closed: any read failure raises the retryable
+        customization_stage_queue_unavailable, never a guessed create.
+        """
+        try:
+            try:
+                reserved = self.store.get_change_set_by_idempotency(
+                    tenant_id=tenant_id, idempotency_key=idempotency_key,
+                )
+            except ChangeSetNotFoundError:
+                reserved = None
+            if reserved is not None:
+                return reserved.change_kind == "revise" and reserved.target_tool_name == name
+            bare = _bare_repo(tenant_id)
+            if target == "branch":
+                path = f"branch-tools/{name}/tool.json"
+                entry = _git(bare, "ls-tree", base, "--", path)
+                if re.fullmatch(r"[0-7]+ blob [0-9a-f]+\t" + re.escape(path), entry):
+                    return True
+                published = self.store.list_published_branch_change_sets(tenant_id=tenant_id, tool_name=name)
+                return any(row.tenant_id == tenant_id for row in published)
+            registry = json.loads(_git_blob(bare, f"{base}:registry.json"))
+            tools = registry.get("tools") if isinstance(registry, dict) else None
+            if not isinstance(tools, list):
+                raise ValueError("base registry has no tools list")
+            return any(isinstance(item, dict) and item.get("name") == name for item in tools)
+        except (CustomizationServiceError, ToolRecordFieldError, sqlite3.DatabaseError, PostgresError,
+                OSError, RuntimeError, ValueError, RecursionError) as exc:
+            code = getattr(exc, "diagnostic_code", None)
+            _LOG.warning(
+                "plan_off_catalog_read_failed: tenant_id=%s detail=%s exception=%s",
+                tenant_id, code if isinstance(code, str) else "-", type(exc).__name__,
+            )
+            raise CustomizationServiceError(
+                "customization_stage_queue_unavailable", 503,
+                diagnostic_code=code if isinstance(code, str) else None, cause=exc,
+            ) from exc
 
     def _planned_create_is_published(self, tenant_id: str, base: str, name: str, idempotency_key: str) -> bool:
         """Whether a planned branch create names a tool already published for the tenant.
