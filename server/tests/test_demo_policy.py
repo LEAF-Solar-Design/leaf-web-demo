@@ -10,6 +10,7 @@ import solar_project_admission as admission
 
 TOOLS = frozenset({
     "solar-settings", "solar-panels-from-drawing", "solar-size-strings",
+    "solar-import-branch-design",
     "solar-combiners", "solar-feeders", "solar-homeruns", "solar-schedule",
     "solar-string-add", "solar-assign-equipment", "solar-string-multi-add",
     "solar-string-conductors", "solar-panel-groups", "solar-correct-string",
