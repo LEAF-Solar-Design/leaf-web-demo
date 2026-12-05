@@ -301,6 +301,97 @@ it('keeps the generic text for a network failure', async () => {
   expect(alert).toHaveTextContent('Could not complete the plan decision. Try again.')
 })
 
+// A stand-in for ConversePanel's planConfirmGate: one in-flight claim per id,
+// a per-id send count, and turn waits the test ends by hand.
+const makeGate = () => {
+  const inFlight = new Set()
+  const sends = new Map()
+  const waits = []
+  return {
+    waits,
+    claim: vi.fn(id => (inFlight.has(id) ? false : !!inFlight.add(id))),
+    release: vi.fn(id => { inFlight.delete(id) }),
+    countSend: id => { sends.set(id, (sends.get(id) || 0) + 1); return sends.get(id) },
+    mark: () => 0,
+    waitForTurn: vi.fn(() => new Promise(resolve => waits.push(resolve))),
+  }
+}
+const turnBusy = () => response(409, { error: { error_code: 'turn_in_progress', message: 'A reply is running', retryable: true } })
+const posted = fetch => fetch.mock.calls.map(([url, opts]) => [new URL(url, 'http://test').pathname, JSON.parse(opts.body)])
+const expectWaiting = () => {
+  expect(screen.getByRole('status')).toHaveTextContent('Waiting for the current reply to finish...')
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull()
+}
+
+it('waits for the active reply and sends the refused plan confirm once more when it ends', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(response(200, { resolved: true }))
+    .mockResolvedValueOnce(turnBusy()).mockResolvedValueOnce(response(202, { turn_id: 'next' }))
+  vi.stubGlobal('fetch', fetch)
+  const gate = makeGate()
+  const onResumed = vi.fn()
+  render(<PlanCard {...props} confirmGate={gate} onResumed={onResumed} />)
+  await act(async () => button('Approve and build').click())
+  expectWaiting()
+  expect(fetch).toHaveBeenCalledTimes(2)
+  expect(gate.waitForTurn).toHaveBeenCalledTimes(1)
+  await act(async () => gate.waits[0](true))
+  const confirm = ['/api/sessions/session/messages', { confirm: { confirmationId: 'plan', approved: true } }]
+  expect(posted(fetch)).toEqual([['/api/agent/approvals/plan', { approved: true }], confirm, confirm])
+  expect(screen.getByRole('status')).toHaveTextContent('Approved')
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(onResumed).toHaveBeenCalledExactlyOnceWith('next', true)
+  expect(gate.claim).toHaveBeenCalledTimes(1)
+  expect(gate.release).toHaveBeenCalledExactlyOnceWith('plan')
+})
+
+it('offers Resume only after three plan confirm sends are refused while a reply runs', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(response(200, { resolved: true }))
+    .mockResolvedValueOnce(turnBusy()).mockResolvedValueOnce(turnBusy()).mockResolvedValueOnce(turnBusy())
+  vi.stubGlobal('fetch', fetch)
+  const gate = makeGate()
+  render(<PlanCard {...props} confirmGate={gate} />)
+  await act(async () => button('Approve and build').click())
+  expectWaiting()
+  await act(async () => gate.waits[0](true))
+  expectWaiting()
+  await act(async () => gate.waits[1](true))
+  expect(fetch).toHaveBeenCalledTimes(4)
+  expect(gate.waitForTurn).toHaveBeenCalledTimes(2)
+  expect(screen.getByRole('alert')).toHaveTextContent('Could not complete the plan decision: A reply is running (HTTP 409).')
+  expect(button('Resume approval')).toBeEnabled()
+})
+
+it('sends denial feedback once after waiting for the active reply', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(response(200, { resolved: true }))
+    .mockResolvedValueOnce(turnBusy()).mockResolvedValueOnce(response(202, { turn_id: 'next' }))
+  vi.stubGlobal('fetch', fetch)
+  const gate = makeGate()
+  render(<PlanCard {...props} confirmGate={gate} />)
+  fireEvent.click(button('Keep planning'))
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Use green labels' } })
+  await act(async () => fireEvent.click(button('Send feedback')))
+  expectWaiting()
+  await act(async () => gate.waits[0](true))
+  const confirm = ['/api/sessions/session/messages',
+    { confirm: { confirmationId: 'plan', approved: false, feedback: 'Use green labels' } }]
+  expect(posted(fetch)).toEqual([['/api/agent/approvals/plan', { approved: false }], confirm, confirm])
+  expect(track.mock.calls.filter(([event]) => event === 'plan.revised')).toHaveLength(1)
+  expect(screen.getByRole('status')).toHaveTextContent('Denied')
+  expect(Object.keys(sessionStorage).some(key => sessionStorage.getItem(key).includes('Use green labels'))).toBe(false)
+})
+
+it('does not post a plan decision while the shared guard holds its confirmation', async () => {
+  const fetch = vi.fn()
+  vi.stubGlobal('fetch', fetch)
+  const gate = makeGate()
+  gate.claim('plan')
+  render(<PlanCard {...props} confirmGate={gate} />)
+  await act(async () => button('Approve and build').click())
+  expect(fetch).not.toHaveBeenCalled()
+  expect(screen.getByRole('alert')).toHaveTextContent('Please wait for the current action to finish.')
+})
+
 it('cuts a long reason', async () => {
   const alert = await refuseConfirm(response(409, { error: { error_code: 'BAD_PARAMS', message: 'a'.repeat(300), retryable: false } }))
   expect(alert.textContent).toContain('a'.repeat(200) + '...')
