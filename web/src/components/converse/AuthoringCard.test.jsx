@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { getAuthorStage, getAuthorStageSource, postReview, reviewContext, withdrawAuthorStage } from '../../api.js'
+import { getAuthorStage, getAuthorStageSource, getTenantToolStatus, postReview, reviewContext, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
 import AuthoringCard, { publishLabel } from './AuthoringCard.jsx'
@@ -658,6 +658,24 @@ const runAt = '2026-11-27T15:31:00Z'
 const localTime = at => new Date(at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
 const fingerprint = 'roof.dwg | sent copy abcdef12 | 2 layers | 4 objects in model space'
 const receiptError = { code: 'denied', message: 'The tool was refused.' }
+
+it('shows a check-in only after the plugin check is newer than the publish timestamp', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date(runAt))
+  getAuthorStage.mockResolvedValue({ ...staged, status: 'published', publication: publishedPackage })
+  getTenantToolStatus.mockResolvedValueOnce({ lastPluginCheckAt: '2026-11-21T03:15:46Z' })
+    .mockResolvedValueOnce({ lastPluginCheckAt: publishedPackage.published_at })
+    .mockResolvedValueOnce({ lastPluginCheckAt: receiptAt })
+  await mount()
+  const row = screen.getByText('AutoCAD').nextElementSibling
+  const notSeen = 'Not seen in AutoCAD yet. Check that the plugin is signed in to this workspace.'
+  expect(row).toHaveTextContent(notSeen)
+  await advance(30000)
+  expect(row).toHaveTextContent(notSeen)
+  await advance(30000)
+  expect(row).toHaveTextContent(`AutoCAD checked in at ${localTime(receiptAt)}, no run yet`)
+  expect(row.querySelector('time')).toHaveAttribute('datetime', receiptAt)
+})
 
 it.each([
   ['waiting', undefined, 60000, 'Deployed. AutoCAD picks it up within a minute.'],

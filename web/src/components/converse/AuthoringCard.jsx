@@ -101,7 +101,7 @@ function ReceiptError({ error }) {
   return error ? <><code>{string(error.code)}</code>, {string(error.message)}</> : null
 }
 
-function AutoCADStatus({ report, published, publishedAt }) {
+function AutoCADStatus({ report, published, publishedAt, lastPluginCheckAt }) {
   if (report?.arrived_at || report?.verify_failed || report?.last_run) {
     if (report.last_event === 'verify_failed' && report.verify_failed) return <>
       AutoCAD could not load it (<ReceiptTime at={report.verify_failed.at} />): <ReceiptError error={report.verify_failed.error} />
@@ -124,7 +124,10 @@ function AutoCADStatus({ report, published, publishedAt }) {
   const legacy = branchSummary(report)
   if (legacy) return legacy
   if (!published) return 'Not deployed yet'
-  const stamp = new Date(publishedAt).getTime()
+  const stamp = publishedAt == null ? NaN : new Date(publishedAt).getTime()
+  if (!report && Date.parse(lastPluginCheckAt) > stamp) {
+    return <>AutoCAD checked in at <ReceiptTime at={lastPluginCheckAt} />, no run yet</>
+  }
   return !report && Number.isFinite(stamp) && Date.now() - stamp > 10 * 60 * 1000
     ? 'Not seen in AutoCAD yet. Check that the plugin is signed in to this workspace.'
     : 'Deployed. AutoCAD picks it up within a minute.'
@@ -329,6 +332,10 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const failedCompile = ['refused', 'failed', 'compile_failed'].includes(resultLabel(latest))
     || /compile/.test(string(stage?.error?.reason_code))
   const published = publicationState === 'published'
+  const autoCADRow = lastPluginCheckAt => <>
+    <dt>AutoCAD</dt><dd><AutoCADStatus report={stage?.branch} published={published}
+      publishedAt={publication?.published_at ?? stage?.updated_at} lastPluginCheckAt={lastPluginCheckAt} /></dd>
+  </>
   // A self approval is a one-click deploy: approving publishes the tool to the tenant catalog.
   const selfDeploy = review
     ? review.decision === 'approve' && (review.approval_kind === 'self' || (!!decision && self))
@@ -449,9 +456,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
           </span>}</>
         : publishLabel(publicationState, stage?.publication?.reason_code)
           || (['queued', 'running', 'staged'].includes(stage?.status) ? 'Not yet' : notReported)}</dd>
-      <dt>AutoCAD</dt><dd><AutoCADStatus report={stage?.branch} published={published}
-        publishedAt={publication?.published_at ?? stage?.updated_at} /></dd>
-      {published && <DeployTarget />}
+      {published ? <DeployTarget renderAutoCADRow={autoCADRow} /> : autoCADRow()}
     </dl>
     {branchBuild && ['staged', 'published'].includes(stage?.status) && Array.isArray(plan?.acceptance) && plan.acceptance.length > 0
       && <details className="inline-review-details"><summary>What to check after you run it</summary>
