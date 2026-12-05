@@ -98,14 +98,24 @@ def sample_drawing_plan_refusal(action, args, session, *, project_bound: bool = 
     return None
 
 
-def _turn_has_project_binding(session_id, turn_id, tenant_id) -> bool:
-    """True only when the turn stored a valid project drawing binding; any read or validation error is False (fails closed to the sample refusal)."""
+def _turn_has_project_binding(data) -> bool:
+    """An unavailable or invalid turn record cannot establish a project binding."""
     try:
         import project_execution_context
-        data = session_store.turn_started_data(session_id, turn_id, tenant_id)
         return project_execution_context.stored_binding(data) is not None
     except Exception:
         return False
+
+
+def _turn_scope_refusal(started: Optional[dict]) -> Optional[str]:
+    if started is None:
+        return "entity_scope_unavailable: the turn's start record is unavailable; start a new turn"
+    try:
+        if entity_scope.stored_binding(started) is not None:
+            return f"{entity_scope.SCOPED_MUTATION_REASON}: {entity_scope.SCOPED_MUTATION_MESSAGE}"
+    except entity_scope.ScopeError:
+        return "entity_scope_invalid: invalid stored entity_scope; request a new approval"
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -209,21 +219,25 @@ def internal_gate(req: GateRequest,
             ErrorCode.SESSION_NOT_FOUND, f"unknown session_id {authority_session_id!r}",
             retryable=False, status_code=404,
         )
-    scope_refusal = (
-        entity_scope.gate_scope_refusal(authority_session_id, authority_turn_id, req.tenant_id)
-        if req.action in entity_scope.SCOPE_REFUSED_ACTIONS else None
+    scope_checked = (
+        req.action in entity_scope.SCOPE_REFUSED_ACTIONS and session is not None
+        and bool(authority_session_id and authority_turn_id)
     )
+    # Share the same turn-start record across the scope, project and plan checks.
+    started = None
+    if scope_checked or req.plan_turn or req.action in {"author_tool", "propose_build_plan"}:
+        started = turn_runner.read_turn_start(req.tenant_id, authority_session_id, authority_turn_id)
+    scope_refusal = _turn_scope_refusal(started) if scope_checked else None
     if scope_refusal is None:
         scope_refusal = sample_drawing_plan_refusal(
             req.action, req.args, session,
-            # Only a plan proposal can be refused here, so only it pays the binding read.
-            project_bound=req.action == "propose_build_plan" and _turn_has_project_binding(
-                authority_session_id, authority_turn_id, req.tenant_id),
+            project_bound=req.action == "propose_build_plan" and _turn_has_project_binding(started),
         )
     result = agent_gate.gate(req.tenant_id, req.session_id, req.turn_id,
                              req.action, req.args, tier_caps, tier=tier,
                              subject=turn_subject,
                              plan_turn=req.plan_turn,
+                             plan_mode=turn_runner.recorded_plan_choice(started),
                              scope_refusal=scope_refusal,
                              # The APP-owned session the client stored its
                              # approval policy against — req.session_id is the

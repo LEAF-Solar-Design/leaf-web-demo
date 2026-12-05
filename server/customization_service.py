@@ -1376,7 +1376,12 @@ class CustomizationService:
         plan_fields = {}
         planned_tool_name = None
         change_kind = "revise" if target_tool_name else "create"
-        if customization_flags.plan_mode_enabled(tenant_id):
+        # The authority turn is app-owned. A choice in the stage request body
+        # cannot relax the plan requirement.
+        from turn_runner import turn_plan_choice
+
+        turn_choice = turn_plan_choice(tenant_id, authority_session_id, authority_turn_id)
+        if agent_gate.author_plan_mode(tenant_id, authority_session_id, turn_choice):
             record = agent_gate.consumed_build_plan(
                 tenant_id, authority_session_id, authority_turn_id,
                 getattr(tenant, "subject", None), plan_confirmation_id,

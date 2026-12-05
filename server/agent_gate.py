@@ -929,6 +929,15 @@ def _plan_first_session(tenant_id: str, session_id: str) -> bool:
         return True
 
 
+def author_plan_mode(tenant_id: str, session_id: Optional[str],
+                     turn_choice: Optional[bool]) -> bool:
+    """Require an exact authoring plan for plan-first sessions in the rollout."""
+    return customization_flags.effective_plan_mode(tenant_id, turn_choice) or (
+        turn_choice is False and customization_flags.plan_mode_enabled(tenant_id)
+        and bool(session_id) and _plan_first_session(tenant_id, session_id)
+    )
+
+
 def _plan_refusal(record, tenant_id, session_id, subject, expired):
     if not record or record["action"] != "propose_build_plan" or record["tenant_id"] != tenant_id:
         return "plan_not_approved"
@@ -1036,6 +1045,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
          policy_session_id: Optional[str] = None,
          authority_turn_id: Optional[str] = None,
          plan_turn: bool = False,
+         plan_mode: Optional[bool] = None,
          scope_refusal: Optional[str] = None) -> Dict[str, Any]:
     """Run the full gate chain for one proposed agent action.
 
@@ -1096,8 +1106,8 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
     except PolicyError as exc:
         return _deny(f"policy_load_failed: {type(exc).__name__}",
                      extra={"gate": "catalog"})
-    plan_mode = customization_flags.plan_mode_enabled(str(tenant_id))
-    if act is None or (action == "propose_build_plan" and not plan_mode):
+    plan_rollout = customization_flags.plan_mode_enabled(str(tenant_id))
+    if act is None or (action == "propose_build_plan" and not plan_rollout):
         return _deny("unknown_action", extra={"gate": "catalog"})
     if not act.enabled:
         return _deny("action_disabled", act=act, extra={"gate": "catalog"})
@@ -1105,6 +1115,10 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
     if scope_refusal is not None:
         return _deny(scope_refusal, act=act, extra={"gate": "entity_scope"})
 
+    turn_plan_mode = customization_flags.effective_plan_mode(str(tenant_id), plan_mode)
+    author_requires_plan = action == "author_tool" and author_plan_mode(
+        str(tenant_id), policy_session_id or session_id, plan_mode,
+    )
     # 3. args-schema validation — fail fast before any budget/approval work.
     if action == "propose_build_plan":
         if "confirmation_id" in args:
@@ -1117,7 +1131,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
             return _deny("invalid_args: <root>: additionalProperties", act=act)
         if not subject:
             return _deny("plan_subject_mismatch", act=act)
-    schema_error = _validate_args(act, args, plan_mode=plan_mode)
+    schema_error = _validate_args(act, args, plan_mode=author_requires_plan)
     if schema_error is not None:
         return _deny(f"invalid_args: {schema_error}", act=act, extra={"gate": "args_schema"})
 
@@ -1141,7 +1155,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
                      extra={"gate": "revalidate"})
     if act is None or not act.enabled:
         return _deny("action_disabled", act=act, extra={"gate": "revalidate"})
-    schema_error = _validate_args(act, args, plan_mode=plan_mode)
+    schema_error = _validate_args(act, args, plan_mode=author_requires_plan)
     if schema_error is not None:
         return _deny(f"invalid_args: {schema_error}", act=act, extra={"gate": "revalidate"})
     if not _has_capability(tier_caps, act.required_capability):
@@ -1271,11 +1285,11 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
         "read_platform_state", "run_read_tool", "inspect_project_photo",
         "ask_user", "request_confirmation", "read_integration_data",
     }
-    requires_plan = not discovery and ((plan_mode and plan_turn) or _plan_first_session(
-        tenant_id, policy_session_id or session_id))
     # Authoring redeems its exact build plan below. Publication loads the
     # durable staged change and enforces its own publication approval policy.
-    if requires_plan and not (plan_mode and action in {"author_tool", "request_publication"}):
+    if (not discovery and not (plan_rollout and action in {"author_tool", "request_publication"})
+            and ((turn_plan_mode and plan_turn)
+                 or _plan_first_session(tenant_id, policy_session_id or session_id))):
         reason = _session_plan_refusal(tenant_id, policy_session_id or session_id, subject)
         if reason:
             # Older drawing clients still render their initial consent chip.
@@ -1286,7 +1300,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
                 return _create_and_await()
             return _deny(reason, act=act, extra={"gate": "policy"})
 
-    if plan_mode and action == "author_tool":
+    if author_requires_plan:
         plan_id = args.get("plan_confirmation_id")
         if not isinstance(plan_id, str) or not plan_id:
             return _deny("plan_required", act=act, extra={"gate": "policy"})
