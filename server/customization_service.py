@@ -1944,9 +1944,23 @@ class CustomizationService:
         tenant_id = _tenant_id(tenant)
         keep_authority = False
         try:
-            if customization_flags.plan_mode_enabled(tenant_id):
-                # Plan retries are new, separately approved enqueue requests.
-                raise CustomizationServiceError("plan_required", 409)
+            failed = self.store.get_change_set(tenant_id=tenant_id, change_set_id=change_set_id)
+
+            def admit_retry() -> None:
+                # The store calls this only for a new retry, before replacing the
+                # failed attempt's authority tuple. Replays skip admission.
+                if (failed.version, failed.stage_attempt) != (expected_version, expected_attempt):
+                    raise ChangeSetConflictError("request changed before retry admission")
+                if agent_gate.recorded_author_plan_mode(
+                    failed.tenant_id, failed.authority_session_id, failed.authority_turn_id,
+                ):
+                    # Plan retries are new, separately approved enqueue requests.
+                    raise CustomizationServiceError("plan_required", 409)
+                author_quota.enforce(
+                    tenant_id, entitlements.resolve_tier(tenant),
+                    idempotency_key=f"stage-retry:{change_set_id}:{expected_version}:{expected_attempt}",
+                )
+
             self._authority().authorize_stage(
                 binding=binding,
                 builder_entitlement=BuilderEntitlement(tenant_id, binding.subject, True, True),
@@ -1958,10 +1972,7 @@ class CustomizationService:
                 author_subject=binding.subject, expected_version=expected_version,
                 expected_attempt=expected_attempt, authority_session_id=authority_session_id,
                 authority_turn_id=authority_turn_id,
-                admit=lambda: author_quota.enforce(
-                    tenant_id, entitlements.resolve_tier(tenant),
-                    idempotency_key=f"stage-retry:{change_set_id}:{expected_version}:{expected_attempt}",
-                ),
+                admit=admit_retry,
             )
             keep_authority = (change.authority_session_id, change.authority_turn_id) == (
                 authority_session_id, authority_turn_id)

@@ -938,6 +938,14 @@ def author_plan_mode(tenant_id: str, session_id: Optional[str],
     )
 
 
+def recorded_author_plan_mode(tenant_id: str, session_id: Optional[str],
+                              turn_id: Optional[str]) -> bool:
+    """Apply the author plan rule to a recorded app authority turn."""
+    from turn_runner import turn_plan_choice
+
+    return author_plan_mode(tenant_id, session_id, turn_plan_choice(tenant_id, session_id, turn_id))
+
+
 def _plan_refusal(record, tenant_id, session_id, subject, expired):
     if not record or record["action"] != "propose_build_plan" or record["tenant_id"] != tenant_id:
         return "plan_not_approved"

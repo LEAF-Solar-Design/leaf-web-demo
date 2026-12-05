@@ -7,14 +7,18 @@ from fastapi.testclient import TestClient
 import agent_gate
 import author_quota
 import context_packet
+import customization_service
+import customization_stage_grants as grants
 import deps
 import session_policy
 from _drawing_provision import drawing_store as drawing_env  # noqa: F401 - shared fixture
+from customization_flags import plan_mode_enabled as _plan_mode_enabled
 from customization_store import SQLiteCustomizationStore
 from routers import agent as agent_router, author
 from test_agent_gate import FULL_CAPS, agent_env  # noqa: F401 - shared fixture
 from test_agent_gate_build_plan import create_plan
 from test_customization_async_stage import _admission_service
+from test_customization_stage_grants import lane, queue  # noqa: F401 - shared fixture
 from test_sessions_router import (  # noqa: F401 - shared router and harness fixtures
     _h, _new_session, _wait_terminal, client, stub, wired,
 )
@@ -184,7 +188,10 @@ def test_stage_reserve_uses_recorded_plan_choice(
     service, tenant = _admission_service(store, monkeypatch)
     monkeypatch.setattr(author.CustomizationService, "configured", lambda: service)
     monkeypatch.setattr(deps, "auth_live", lambda: True)
-    monkeypatch.delenv("LEAF_STAGE_GRANT_TTL_S", raising=False)
+    monkeypatch.setenv("LEAF_STAGE_GRANT_TTL_S", "600")
+    monkeypatch.setattr(
+        deps, "resolve_active_platform_tenant_authority", lambda _: (TENANT, "hosted_pro"),
+    )
     charges = []
     monkeypatch.setattr(
         author_quota, "enforce", lambda *_, idempotency_key: charges.append(idempotency_key),
@@ -223,9 +230,85 @@ def test_stage_reserve_uses_recorded_plan_choice(
         change_id = job["change_set_id"]
         change = store.get_change_set(tenant_id=TENANT, change_set_id=change_id)
         assert change.plan_confirmation_id is None
+        assert change.plan_digest is None
         assert change.tool_target == "branch"
         assert change.request_description == DESCRIPTION
+        grant = store.get_stage_grant(TENANT, change_id)
+        assert grant is not None
+        assert grant["expires_ms"] - grant["issued_ms"] == 600_000
         replay = http.post("/api/author", json=payload, headers=headers)
         assert replay.status_code == 202, replay.text
         assert replay.json()["change_set_id"] == change_id
         assert charges == [change_id]
+        sessions.append_event(session_id, TURN, "turn_complete", {"stop_reason": "end_turn"})
+        claimed = store.claim_stage(owner="worker")
+        assert claimed.change_set_id == change_id
+        grants.admit(service, claimed, "worker")
+        assert store.get_stage_grant(TENANT, change_id)["dispatches"] == 1
+
+
+@pytest.mark.parametrize("choice,policy,record,requires_plan", [
+    pytest.param(False, "confirm_all", "readable", False, id="recorded-off"),
+    pytest.param(None, "confirm_all", "readable", True, id="no-choice"),
+    pytest.param(True, "confirm_all", "readable", True, id="recorded-on"),
+    pytest.param(False, "confirm_all", "unreadable", True, id="unreadable"),
+    pytest.param(False, "confirm_all", "missing-id", True, id="missing-id"),
+    pytest.param(False, "plan_first", "readable", True, id="plan-first"),
+])
+def test_stage_grant_and_retry_use_change_authority(
+    lane, monkeypatch, choice, policy, record, requires_plan,
+):
+    monkeypatch.setenv("LEAF_STAGE_GRANT_TTL_S", "600")
+    # The shared grant fixture disables Plan mode. Restore the real rollout rule.
+    monkeypatch.setattr(customization_service.customization_flags, "plan_mode_enabled", _plan_mode_enabled)
+    monkeypatch.setattr(customization_service, "_harness_misconfigured", lambda: False)
+    monkeypatch.setattr(deps, "stage_author_identity", lambda *_: lane.tenant)
+    sessions = agent_router.session_store
+    retry_turn = "retry-turn"
+    retry_session = sessions.get_or_create_session(TENANT, "retry-drawing")["session_id"]
+    # The fresh turn carries the opposite choice so it cannot accidentally
+    # authorize or veto a retry of the failed attempt.
+    sessions.append_event(retry_session, retry_turn, "turn_started", {"plan_mode": not requires_plan})
+    sessions.append_event(
+        lane.session_id, lane.turn_id, "turn_started", {} if choice is None else {"plan_mode": choice},
+    )
+    session_policy.set_policy(lane.session_id, TENANT, policy)
+    if record == "unreadable":
+        read_started = sessions.turn_started_data
+
+        def read(session_id, turn_id, tenant_id):
+            if (session_id, turn_id, tenant_id) == (lane.session_id, lane.turn_id, TENANT):
+                raise OSError("turn record unavailable")
+            return read_started(session_id, turn_id, tenant_id)
+
+        monkeypatch.setattr(sessions, "turn_started_data", read)
+    elif record == "missing-id":
+        lane.turn_id = None
+
+    change = queue(lane)
+    assert change.plan_digest is None
+    assert grants.live_check(lane.service, change) == (None if requires_plan else "hosted_pro")
+    assert grants.issue(lane.service, change) is (not requires_plan)
+    assert (lane.store.get_stage_grant(TENANT, change.change_set_id) is None) is requires_plan
+
+    claimed = lane.store.claim_stage(owner="worker")
+    failed = lane.store.fail_stage_claim(
+        tenant_id=TENANT, change_set_id=claimed.change_set_id, owner="worker",
+        reason_code="author_job_failed", retryable=True,
+    )
+    retry = dict(
+        tenant=lane.tenant, change_set_id=failed.change_set_id,
+        expected_version=failed.version, expected_attempt=failed.stage_attempt,
+        authority_session_id=retry_session, authority_turn_id=retry_turn,
+    )
+    if requires_plan:
+        with pytest.raises(customization_service.CustomizationServiceError, match="plan_required"):
+            lane.service.retry_author_stage(**retry)
+        assert lane.store.get_change_set(tenant_id=TENANT, change_set_id=failed.change_set_id) == failed
+        lane.charges.assert_not_called()
+    else:
+        result = lane.service.retry_author_stage(**retry)
+        assert result["job"]["change_set_id"] == failed.change_set_id
+        assert result["job"]["status"] == "queued"
+        assert lane.service.retry_author_stage(**retry) == result
+        lane.charges.assert_called_once()
