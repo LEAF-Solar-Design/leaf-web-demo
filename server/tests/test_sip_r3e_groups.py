@@ -602,7 +602,7 @@ def test_discovery_preserves_measured_panel_sizes(monkeypatch, first_size, secon
     for index, outline in enumerate(intake["polylines"]):
         width, height = first_size if index < 5 else second_size
         outline["pts"] = [[x, 0], [x+width, 0], [x+width, height], [x, height]]
-        expected.setdefault((width, height), set()).add(outline["handle"])
+        expected.setdefault((width * .3048, height * .3048), set()).add(outline["handle"])
         x += width
     monkeypatch.setitem(globals(), "source", lambda: deepcopy(intake))
     w, ctx = world(monkeypatch, manual=True)

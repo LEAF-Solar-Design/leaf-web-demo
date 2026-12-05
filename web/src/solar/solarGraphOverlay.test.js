@@ -154,10 +154,12 @@ describe('solarGraphOverlay', () => {
   it('SGO03 converts metres into feet at double precision', () => {
     expect(solarGraphOverlay(roofAt(.3048), { metersPerUnit: .3048 })).toEqual(OK(footLines))
   })
-  it('centres an inch drawing marker on the saved imported panel', () => {
-    const centre = [222.5, 333.25]
+  it.each([false, true])('projects a copied native centre with the metre marker set to %s', marked => {
+    const drawingCentre = [222.5, 333.25]
+    const centre = marked ? drawingCentre.map(axis => axis * .0254) : drawingCentre
     const graph = roofAt(.0254)
     graph.panels = [importedPanel(1, centre)]
+    if (marked) graph.panels[0].extra.centre_units = 'm'
     graph.strings = [panelCentreRoute([1], [centre])]
     graph.inverters = []
     graph.routes = []
@@ -169,10 +171,22 @@ describe('solarGraphOverlay', () => {
     expect(color).toBe(green)
     expect(pts).toHaveLength(5)
     expect(pts[0]).toEqual(pts[4])
-    for (const [axis, coordinate] of centre.entries()) {
+    for (const [axis, coordinate] of drawingCentre.entries()) {
       expect((pts[0][axis] + pts[2][axis]) / 2).toBeCloseTo(coordinate)
       expect((pts[2][axis] - pts[0][axis]) * .0254).toBeCloseTo(.5)
     }
+  })
+  it('draws a copied metre route across marked and legacy native panels', () => {
+    const graph = roofAt(.3048)
+    const marked = importedPanel(1, [3.048, 6.096])
+    marked.extra.centre_units = 'm'
+    const legacy = importedPanel(2, [20, -10])
+    graph.panels = [marked, legacy]
+    graph.strings = [panelCentreRoute([1, 2], [marked.centre, legacy.centre])]
+    graph.inverters = []
+    graph.routes = []
+    expect(solarGraphOverlay(freeze(graph), { metersPerUnit: .3048 }))
+      .toEqual(OK([LS([[3.048 / .3048, 6.096 / .3048], [20, -10]])]))
   })
   it.each([
     ['a stored copy of the centres', [[20, -10], [-.6096, 1.2192], [-5, 8]]],

@@ -129,12 +129,14 @@ def version_count(backend, count):
     assert manifest["head"] == count
 
 
-def expected_panel(graph, handle, centre, angle):
+def expected_panel(graph, handle, drawing_centre, angle):
     normalized = handle.upper().lstrip("0") or "0"
     raw = hashlib.sha256((graph["source_hash"] + ":panel:" + normalized).encode()).digest()[:16]
+    centre = [value * graph["project"]["units"]["meters_per_unit"] for value in drawing_centre]
     return {
         "id": "leaf:panel:" + str(UUID(bytes=raw, version=4)), "kind": "panel",
-        "rev": graph["rev"] + 1, "extra": {}, "validity": {"state": "valid", "reasons": []},
+        "rev": graph["rev"] + 1, "extra": {"centre_units": "m"},
+        "validity": {"state": "valid", "reasons": []},
         "provenance": {
             "created_by": TOOL, "created_at": graph["project"]["provenance"]["created_at"],
             "last_writer": TOOL, "source_rev": graph["rev"],
@@ -192,9 +194,20 @@ def test_portrait_outline_keeps_long_axis_orientation(builtin, g1):
     before = copy.deepcopy(intake)
     result = builtin.run(g1, {"expected_rev": g1["rev"]}, source_intake=intake)
     assert result["panels"][0]["angle"] == 90.0
-    assert result["panels"][0]["centre"] == [.5, 1.0]
+    assert result["panels"][0]["centre"] == [.1524, .3048]
     assert result["panels"][0]["provenance"]["source_handle"] == "A1"
     assert intake == before
+
+
+@pytest.mark.parametrize("unit,scale", [("ft", .3048), ("in", .0254), ("m", 1)])
+def test_native_panel_centres_are_stored_in_metres(builtin, g1, unit, scale):
+    g1["project"]["units"].update(drawing_units=unit, meters_per_unit=scale,
+                                  drawing_unit_is_feet=unit == "ft")
+    after = builtin.run(g1, {"expected_rev": g1["rev"]}, source_intake={"polylines": FIX})
+    assert_panels(after, g1)
+    if unit == "m":
+        assert json.dumps([p["centre"] for p in after["panels"]]) == (
+            "[[38.5, 19.25], [80.75, 38.5], [238.5, 19.25]]")
 
 
 def large_panel_intake(kind, count):
