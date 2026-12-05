@@ -131,6 +131,7 @@ export const SOLAR_REFUSAL_REASONS = Object.freeze({
   electrical_zones_required: 'Create electrical zones first',
   panels_already_present: 'This design already has its panels',
   panel_layer_filter_required: 'Set Panel layer contains in Solar settings first',
+  branch_graph_not_empty: 'This drawing already has a solar design, so start from an empty design to import the Branch layout',
   rooftop_required: 'This solar tool works on rooftop designs only',
   drawing_units_unsupported: 'This solar tool needs drawing units of in, ft, mm, cm or m',
   guardrails_sizing_required: 'Size strings before reading guardrails',

@@ -296,6 +296,12 @@
       "host": "production"
     },
     {
+      "source": "studio-tool:solar-import-branch-design",
+      "status": "explicit-handoff",
+      "adapter_owner": "solar_tools",
+      "host": "production"
+    },
+    {
       "source": "studio-tool:solar-nec-ac-voltage-drop",
       "status": "readable",
       "adapter_owner": "solar_tools",

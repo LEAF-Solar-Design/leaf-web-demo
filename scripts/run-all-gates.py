@@ -814,6 +814,9 @@ def build_suites() -> List[Suite]:
         # MEASURED floor pending planner verification: 64 parametrized cases.
         Suite("server-solar-tool-panels-from-drawing", "server tests/test_solar_tool_solar_panels_from_drawing.py",
               "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_panels_from_drawing.py"), 64),
+        Suite("server-solar-branch-import", "server Branch design graph derivation and local commit",
+              "pytest", SERVER, _py_pytest("tests/test_solar_branch_import.py",
+                                          "tests/test_solar_tool_solar_import_branch_design.py"), 28),
         Suite("server-w22c2-block-panels", "server tests/test_w22c2_block_panels.py",
               "pytest", SERVER, _py_pytest("tests/test_w22c2_block_panels.py"), 24),
         Suite("server-solar-tool-solar-schedule", "server tests/test_solar_tool_solar_schedule.py", "pytest", SERVER,

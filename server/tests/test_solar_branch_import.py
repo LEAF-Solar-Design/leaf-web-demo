@@ -1,0 +1,333 @@
+"""Branch writer records, graph relationships, and import bounds."""
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import tracemalloc
+from uuid import UUID
+
+import pytest
+
+SERVER = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SERVER))
+
+import dxf_intake
+from solar_branch_import import derive_branch_design
+from solar_design_graph import GraphValidationError, validate_graph
+from solar_graph_seed import new_empty_graph
+
+FIXTURE = SERVER / "tests" / "fixtures" / "branch_solved" / "branch_solved_min.dxf"
+UNITS = {"drawing_units": "in", "wcs_to_ucs": [1, 0, 0, 0, 0, 1, 0, 0,
+                                                    0, 0, 1, 0, 0, 0, 0, 1],
+         "elevation_datum": "unknown", "crs": None}
+MODEL = "SMA Sunny Tripower CORE1 STP 62-US-41"
+
+
+def fixture_intake():
+    return dxf_intake.parse_dxf_file(FIXTURE)
+
+
+def empty_graph():
+    return new_empty_graph(tenant_id="fixture-tenant", drawing_id="solar",
+                           source_hash="a" * 64, units=UNITS, created_at="2026-12-04T00:00:00Z")
+
+
+def properties(intake):
+    return json.loads("".join(intake["leaf_records"]["objects"]["LEAF-PROPERTIES"]))
+
+
+def write_properties(intake, values):
+    raw = json.dumps(values)
+    intake["leaf_records"]["objects"]["LEAF-PROPERTIES"] = [
+        raw[i:i + 240] for i in range(0, len(raw), 240)
+    ]
+
+
+def xdata(intake, handle):
+    return next(row["regapps"]["LEAF"] for row in intake["leaf_records"]["entities"]
+                if row["handle"] == handle)
+
+
+def by_handle(rows):
+    return {row["provenance"]["source_handle"]: row for row in rows}
+
+
+def test_s1_fixture_preserves_order_links_and_settings():
+    before, intake = empty_graph(), fixture_intake()
+    original_graph = copy.deepcopy(before)
+    # If anyone reads the display label, the label and the circuit will disagree.
+    intake["texts"][0]["text"] = "+99/99z"
+    expected_intake = copy.deepcopy(intake)
+    graph = derive_branch_design(before, intake)
+    assert validate_graph(graph) == graph
+    assert (before, intake) == (original_graph, expected_intake)
+    assert (graph["parent_rev"], graph["rev"]) == (0, 1)
+    assert graph["project"]["installation_design"] == "Ground"
+    assert graph["project"]["units"] == before["project"]["units"]
+    assert graph["settings"]["panels_in_sequence"] == 19
+    assert graph["settings"]["panel_layer_contains"] == "Panels"
+    assert graph["settings"]["voc_cold"]["max_dc_voltage"] == 1000
+    panels, strings, inverters, routes = (by_handle(graph[field]) for field in
+                                         ("panels", "strings", "inverters", "routes"))
+    assert (len(panels), len(strings), len(inverters), len(routes)) == (6, 2, 1, 4)
+    assert panels["394"]["centre"] == pytest.approx([3047.9, 884.85])
+    assert panels["394"]["angle"] == 0
+    lead = strings["72C"]
+    ordered = [panels[h]["id"] for h in ("394", "393", "392")]
+    assert lead["ordered_panel_refs"] == ordered
+    assert (lead["from_ref"], lead["to_ref"], lead["tag_text_ref"]) == (ordered[0], ordered[-1], None)
+    assert lead["circuit_tag"] == "+2/1a"
+    assert lead["extra"]["branch"] == {
+        "from_handle": "72D", "to_handle": "72E", "tag_handle": "72F", "string_number": 2}
+    assert panels["393"]["assignment"] == {"string_ref": lead["id"], "seq": 1}
+    for kind, rows in (("panel", panels), ("string", strings), ("inverter", inverters), ("route", routes)):
+        for handle, entity in rows.items():
+            digest = hashlib.sha256(f"{before['source_hash']}:{kind}:{handle}".encode()).digest()
+            assert entity["id"] == f"leaf:{kind}:{UUID(bytes=digest[:16], version=4)}"
+            assert entity["provenance"]["source_hash"] == before["source_hash"]
+    inverter = inverters["760"]
+    assert lead["inverter_ref"] == inverter["id"]
+    assert inverter["model"] == MODEL
+    assert (inverter["type_key"], inverter["number"], inverter["mppt_count"],
+            inverter["total_dc_inputs"]) == ("A", 1, 6, 12)
+    assert inverter["extra"]["branch_plan"] == {"zone_name": "Zone 1", "string_count": 12, "module_count": 225}
+    assert inverter["input_assignments"] == [
+        {"string_ref": strings["738"]["id"], "mppt_letter": "a", "input_number": 0, "branch_terminal_number": 1},
+        {"string_ref": lead["id"], "mppt_letter": "a", "input_number": 1, "branch_terminal_number": 1},
+    ]
+    route = routes["77B"]
+    assert route["route_kind"] == "start homerun"
+    assert (route["from_ref"], route["to_ref"]) == (strings["738"]["id"], inverter["id"])
+    assert route["points"][0] == pytest.approx([2639.3 * .0254, 644.85 * .0254])
+    assert (route["wire_gauge"], route["point_units"], route["length_units"]) == ("12 AWG", "m", "ft")
+    assert route["length_ft"] == pytest.approx(179.1265210473853)
+    assert properties(intake)["InverterTypes"] == {}
+
+
+def test_tag_fields_override_display_and_preserve_explicit_terminals():
+    intake = fixture_intake()
+    label = xdata(intake, "72F")
+    label[4][1], label[6][1] = "B", "2"
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    inverter, = graph["inverters"]
+    assert inverter["input_assignments"][1] == {
+        "string_ref": by_handle(graph["strings"])["72C"]["id"], "mppt_letter": "b",
+        "input_number": 1, "branch_terminal_number": 2,
+    }
+
+
+def test_chunked_membership_joins_literal_chunks_before_reading_sizing():
+    intake = fixture_intake()
+    xdata(intake, "72C")[6:] = [
+        [1000, "LEAF_PANEL_HANDLES_CHUNKED:3"], [1000, "394,39"], [1000, "3, "], [1000, "392"],
+        [1000, "14 AWG"], [1040, "13.5"],
+    ]
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    lead = by_handle(graph["strings"])["72C"]
+    panels = by_handle(graph["panels"])
+    assert lead["ordered_panel_refs"] == [panels[h]["id"] for h in ("394", "393", "392")]
+    assert (lead["wire_gauge"], lead["length_ft"]) == ("14 AWG", 13.5)
+
+
+def test_model_join_uses_type_key_and_number_before_legacy_config():
+    intake = fixture_intake()
+    values = properties(intake)
+    alternate = {"ModelName": "Fallback", "NumMpptTrackers": 6, "TotalDcInputs": 12,
+                 "MaxDcVoltage": 850, "MaxAcPowerKw": 45, "IsSolarEdge": False}
+    values["InverterTypes"] = {"A": alternate}
+    # Zone order and another zone's valid A plan must not change the A1 join.
+    values["ElectricalZones"].insert(0, {"Name": "Elsewhere", "InverterModelName": "Other model"})
+    values["DesignContracts"]["Elsewhere"] = {"InverterPlans": [{"InverterNumber": 9, "TypeKey": "A"}]}
+    write_properties(intake, values)
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    assert graph["inverters"][0]["model"] == MODEL
+    del values["DesignContracts"]["Zone 1"]
+    write_properties(intake, values)
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    inverter, = graph["inverters"]
+    assert (inverter["model"], inverter["max_dc_voltage"], inverter["max_ac_power_kw"]) == ("Fallback", 850, 45)
+
+
+def test_type_b_uses_zone_b_model():
+    intake = fixture_intake()
+    values = properties(intake)
+    zone, = values["ElectricalZones"]
+    zone["InverterModelNameB"] = zone["InverterModelName"]
+    zone["InverterModelName"] = "Different type A model"
+    values["DesignContracts"]["Zone 1"]["InverterPlans"][0]["TypeKey"] = "B"
+    write_properties(intake, values)
+    xdata(intake, "760")[1][1] = "B"
+    row = next(row for row in intake["leaf_records"]["entities"] if row["handle"] == "760")
+    row["attribs"]["Number"] = "B1"
+    inverter, = validate_graph(derive_branch_design(empty_graph(), intake))["inverters"]
+    assert (inverter["type_key"], inverter["model"], inverter["extra"]["branch_plan"]["zone_name"]) == (
+        "B", MODEL, "Zone 1")
+
+
+def test_zone_hardware_can_be_recovered_for_other_models():
+    intake = fixture_intake()
+    values = properties(intake)
+    zone, = values["ElectricalZones"]
+    zone["InverterModelName"] = "Different model"
+    zone["VocColdMaxDcVoltage"] = 900
+    zone["ModulesForA"] = 600
+    zone["InverterCountA"] = 4
+    zone["DcAcRatioA"] = 1.2
+    zone["StringSizerResponse"] = '{"pmp":400}'
+    write_properties(intake, values)
+    inverter, = validate_graph(derive_branch_design(empty_graph(), intake))["inverters"]
+    assert (inverter["model"], inverter["max_dc_voltage"], inverter["max_ac_power_kw"]) == (
+        "Different model", 900, 50)
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("missing", "BRANCH_RECORDS_UNAVAILABLE"),
+    ("dropped", "BRANCH_RECORDS_UNAVAILABLE"),
+    ("overflow", "BRANCH_RECORDS_UNAVAILABLE"),
+    ("type", "BRANCH_INVERTER_TYPE_MISSING"),
+    ("missing_inverter_xdata", "BRANCH_INVERTER_TYPE_MISSING"),
+    ("unresolved", "BRANCH_STRING_PANEL_UNRESOLVED"),
+    ("bad_chunk_count", "BRANCH_STRING_PANEL_UNRESOLVED"),
+    ("duplicates", "BRANCH_DUPLICATE_STRING_MEMBERSHIP"),
+    ("inblock", "BRANCH_INBLOCK_PANEL_REF_UNSUPPORTED"),
+    ("l2_settings", "BRANCH_L2_UNSUPPORTED"),
+    ("l2_insert", "BRANCH_L2_UNSUPPORTED"),
+    ("l2_marker", "BRANCH_L2_UNSUPPORTED"),
+    ("nonempty", "BRANCH_GRAPH_NOT_EMPTY"),
+])
+def test_typed_refusals(case, code):
+    graph, intake = empty_graph(), fixture_intake()
+    if case == "missing":
+        del intake["leaf_records"]
+    elif case == "dropped":
+        intake["leaf_records_dropped"] = 1
+    elif case == "overflow":
+        intake["leaf_records_error"] = "too_large"
+    elif case == "missing_inverter_xdata":
+        xdata(intake, "760").clear()
+    elif case in ("type", "l2_settings"):
+        values = properties(intake)
+        if case == "type":
+            values["ElectricalZones"][0]["InverterModelName"] = ""
+        else:
+            values["UseL2Collectors"] = True
+        write_properties(intake, values)
+    elif case == "unresolved":
+        xdata(intake, "72C")[6][1] = "BAD,393,392"
+    elif case == "bad_chunk_count":
+        xdata(intake, "72C")[6][1] = "LEAF_PANEL_HANDLES_CHUNKED:100000"
+    elif case == "duplicates":
+        xdata(intake, "738")[6][1] = "0393,394,323"
+    elif case == "inblock":
+        xdata(intake, "72C")[6][1] = "LEAFPANELREF:BA:0,393,392"
+    elif case == "l2_insert":
+        xdata(intake, "760")[0][1] = "L2"
+    elif case == "l2_marker":
+        xdata(intake, "760").append([1000, "FIXED_L2"])
+    elif case == "nonempty":
+        graph = derive_branch_design(graph, intake)
+    with pytest.raises(GraphValidationError) as exc:
+        derive_branch_design(graph, intake)
+    assert exc.value.code == code
+    if case == "duplicates":
+        assert exc.value.path == "393,394"
+
+
+def test_stable_output_across_input_order_and_hash_seeds():
+    script = """
+import json
+import os
+import sys
+sys.path[:0] = sys.argv[1:]
+from test_solar_branch_import import derive_branch_design, empty_graph, fixture_intake
+intake = fixture_intake()
+if os.environ["PYTHONHASHSEED"] == "42":
+    intake["polylines"].reverse()
+    intake["inserts"].reverse()
+    intake["leaf_records"]["entities"].reverse()
+print(json.dumps(derive_branch_design(empty_graph(), intake), separators=(",", ":")))
+"""
+    cmd = [sys.executable, "-B", "-c", script, str(SERVER), str(SERVER / "tests")]
+    results = [subprocess.check_output(cmd, env={**os.environ, "PYTHONHASHSEED": seed})
+               for seed in ("7", "42")]
+    assert results[0] == results[1]
+
+
+def solved_array():
+    """Generate the S0 census distribution with independent synthetic geometry."""
+    intake = {"polylines": [], "inserts": [], "leaf_records": {
+        "version": 1, "entities": [], "objects": {}}}
+    rows = intake["leaf_records"]["entities"]
+    plans = []
+    values = {
+        "InstallationDesign": "Ground", "PanelLayerContains": "Panels", "InverterTypes": {},
+        "NumMppt": 3, "StringPerMppt": 3, "PanelsInSequence": 19,
+        "ElectricalZones": [{"Name": "Zone 1", "InverterModelName": MODEL}],
+        "DesignContracts": {"Zone 1": {"TotalModules": 712, "InverterPlans": plans}},
+    }
+
+    def record(handle, values, kind="LWPOLYLINE", attribs=None):
+        rows.append({"handle": handle, "type": kind, "regapps": {"LEAF": values},
+                     "attribs": attribs or {}})
+
+    next_panel = 0x1000
+    ordinal = 0
+    for number, (full, short) in enumerate(((9, 3), (9, 3), (10, 2), (0, 2)), 1):
+        plans.append({"TypeKey": "A", "InverterNumber": number, "FullStringLength": 19,
+                      "FullStringCount": full, "ShortStringLength": 18,
+                      "ShortStringCount": short, "StringsPerInverter": 12})
+        inverter = f"{0x9000 + number:X}"
+        intake["inserts"].append({"handle": inverter, "name": "Inverter", "x": number, "y": -10})
+        record(inverter, [[1000, ""], [1000, "A"], [1070, "0"]], "INSERT", {"Number": f"A{number}"})
+        for index, length in enumerate([19] * full + [18] * short):
+            ordinal += 1
+            handles = []
+            cable = f"{0x2000 + ordinal * 8:X}"
+            start, end, tag, route_start, route_end = (f"{int(cable, 16) + i:X}" for i in range(1, 6))
+            letter = chr(ord("a") + index // 2)
+            circuit = f"+{ordinal}/{number}{letter}"
+            for offset in range(length):
+                handle = f"{next_panel:X}"
+                next_panel += 1
+                handles.append(handle)
+                x, y = 3 * offset, 3 * ordinal
+                intake["polylines"].append({
+                    "handle": handle, "layer": "Panels", "closed": True,
+                    "pts": [[x, y], [x + 1, y], [x + 1, y + 2], [x, y + 2]],
+                })
+            intake["polylines"].append({"handle": cable, "pts": [[0, 3 * ordinal], [54, 3 * ordinal]]})
+            record(cable, [[1000, "String"], [1000, circuit], [1005, start], [1005, end],
+                           [1005, tag], [1000, str(length)], [1000, ",".join(handles)],
+                           [1000, "NA"], [1040, "0"]])
+            record(tag, [[1070, "6"], [1070, "2"], [1070, str(ordinal)], [1070, str(number)],
+                         [1000, letter], [1070, "12"], [1070, "1"], [1070, "150"]], "MTEXT")
+            for handle, marker in ((route_start, "Start Homerun"), (route_end, "End Homerun")):
+                intake["polylines"].append({"handle": handle, "pts": [[0, 3 * ordinal], [number, -10]]})
+                record(handle, [[1000, marker], [1000, circuit], [1005, cable], [1005, inverter],
+                                [1005, tag], [1000, "NA"], [1000, "NA"], [1000, "12 AWG"], [1040, "42"]])
+    write_properties(intake, values)
+    return intake
+
+
+def test_census_size_derivation_time_and_memory():
+    before, intake = empty_graph(), solved_array()
+    tracemalloc.start()
+    start = time.perf_counter()
+    try:
+        graph = derive_branch_design(before, intake)
+        elapsed = time.perf_counter() - start
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert elapsed < 2, elapsed
+    assert peak < 2 * 1024 * 1024, peak
+    assert validate_graph(graph) == graph
+    assert [len(graph[key]) for key in ("panels", "strings", "inverters", "routes")] == [712, 38, 4, 76]
+    assert [len(inverter["input_assignments"]) for inverter in graph["inverters"]] == [12, 12, 12, 2]
+    plans = [inverter["extra"]["branch_plan"] for inverter in graph["inverters"]]
+    assert sum(plan["string_count"] for plan in plans) == 38
+    assert sum(plan["module_count"] for plan in plans) == 712
