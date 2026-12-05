@@ -163,6 +163,61 @@ it('replays submitted answers and supersession with only the current inline deci
   expect(within(screen.getByRole('region', { name: 'Planning questions' })).getByText('Panels')).toBeVisible()
 })
 
+it('replays an expired plan without a pending row', async () => {
+  // The server stamped the effective deadline; the event ts is recent enough
+  // that the ts + 30 min estimate would still be in the future.
+  const now = Date.now()
+  const ts = new Date(now - 60_000).toISOString()
+  render(<ConversePanel sessionId="session" />)
+  await push({ ...event('turn_started', 'plan'), ts },
+    { ...event('plan_proposed', 'plan', { ...proposed, expires_at: Math.floor((now - 30_000) / 1000) }), ts },
+    { ...event('turn_complete', 'plan', { stop_reason: 'awaiting_approval' }), ts })
+  const card = screen.getByRole('region', { name: 'Build plan' })
+  expect(card).toHaveTextContent('Expired, ask to re-propose')
+  expect(within(card).queryByRole('button')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Approve and build' })).toBeNull()
+  expect(screen.queryByRole('region', { name: 'Pending approvals' })).toBeNull()
+  expect(screen.queryByText('Waiting on your decision above.')).toBeNull()
+})
+
+it('prefers the stamped plan deadline over a later pending-row deadline', async () => {
+  const now = Date.now()
+  listPendingApprovals.mockResolvedValueOnce([{ kind: 'propose_build_plan', session_id: 'session',
+    confirmation_id: 'p1', expires_at: Math.floor((now + 600_000) / 1000) }])
+  render(<ConversePanel sessionId="session" />)
+  await push(event('plan_proposed', 'plan', { ...proposed, expires_at: new Date(now - 30_000).toISOString() }),
+    event('turn_complete', 'plan', { stop_reason: 'awaiting_approval' }))
+  const card = screen.getByRole('region', { name: 'Build plan' })
+  expect(card).toHaveTextContent('Expired, ask to re-propose')
+  expect(within(card).queryByRole('button')).toBeNull()
+})
+
+it('enables the new plan after its turn completes with an older plan still pending', async () => {
+  const older = { kind: 'propose_build_plan', session_id: 'session', confirmation_id: 'p1', rationale: 'Older plan' }
+  listPendingApprovals.mockImplementation(async () => [older])
+  try {
+    // 'ghost' is an older tracked turn whose events never arrived: the
+    // composer's awaitingTurn latch stays set for it.
+    render(<ConversePanel sessionId="session" userTurns={[{ turnId: 'ghost', text: 'Count panels' }]} />)
+    await push(event('turn_started', 'old'), event('plan_proposed', 'old', proposed),
+      event('turn_complete', 'old', { stop_reason: 'awaiting_approval' }))
+    await push(event('turn_started', 'new', { text: 'Draw roof labels instead' }),
+      event('plan_proposed', 'new', { ...proposed, confirmation_id: 'p2', revision: 2,
+        plan: { ...plan, title: 'Draw roof labels' } }))
+    const newCard = () => screen.getAllByRole('region', { name: 'Build plan' })
+      .find(region => region.textContent.includes('Draw roof labels'))
+    // Disabled while its own turn streams.
+    expect(within(newCard()).getByRole('button', { name: 'Approve and build' })).toBeDisabled()
+    await push(event('turn_complete', 'new', { stop_reason: 'awaiting_approval' }))
+    // Enabled as soon as that turn completes, before the next poll.
+    expect(within(newCard()).getByRole('button', { name: 'Approve and build' })).toBeEnabled()
+    expect(within(newCard()).queryByText('Please wait for the current action to finish.')).toBeNull()
+    expect(listPendingApprovals).toHaveBeenCalled()
+  } finally {
+    listPendingApprovals.mockImplementation(async () => [])
+  }
+})
+
 it('keeps a pending plan outside replay history actionable when the poll returns after replay', async () => {
   let finishPoll
   listPendingApprovals.mockReturnValueOnce(new Promise(resolve => { finishPoll = resolve }))

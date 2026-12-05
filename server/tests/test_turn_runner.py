@@ -626,6 +626,13 @@ def test_plan_proposed_creates_plan_approval_row(monkeypatch, turn_stub):
 
     _wait_until(lambda: session_store.get_session(session_id)["active_turn_id"] is None)
 
+    # The persisted plan event carries the effective decision deadline, so a
+    # reload after it lapsed renders Expired instead of a ts + 30 min guess.
+    plans = [e for e in session_store.recent_events(session_id, 100) if e["type"] == "plan_proposed"]
+    assert len(plans) == 1, [e["type"] for e in session_store.recent_events(session_id, 100)]
+    assert plans[0]["data"]["expires_at"] == approval["expires_at"], plans[0]["data"]
+    assert plans[0]["data"]["confirmation_id"] == "cid-plan-1"
+
 
 def test_plan_proposed_in_project_turn_binds_project_context(monkeypatch, turn_stub):
     """R2-F (staging 2026-11-29): the plan row was created with payload=None, so
