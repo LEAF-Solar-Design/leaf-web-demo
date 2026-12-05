@@ -54,7 +54,7 @@ def test_launcher_project_worker_selection(monkeypatch):
     configured = {"DATABASE_URL": "postgresql://local/leaf"}
     tools = _server_graph_tools()
     assert tools == frozenset((
-        "solar-settings", "solar-panels-from-drawing", "solar-size-strings",
+        "solar-settings", "solar-import-branch-design", "solar-panels-from-drawing", "solar-size-strings",
         "solar-design-presets", "solar-trackers-to-panel-groups",
         "solar-combiners", "solar-feeders", "solar-homeruns", "solar-schedule",
         "solar-string-add", "solar-assign-equipment", "solar-string-multi-add",
