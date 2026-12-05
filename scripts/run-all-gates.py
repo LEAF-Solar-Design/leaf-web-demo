@@ -2268,6 +2268,8 @@ def build_suites() -> List[Suite]:
                   "tests/test_x04_operand_binding_substitution.py",
                   "tests/test_x04_operand_binding_precedence.py",
         ))),
+        Suite("server-dxf-intake-leaf-records", "server DXF intake of Branch LEAF records",
+              "pytest", SERVER, _py_pytest("tests/test_dxf_intake_leaf_records.py"), 8),
         Suite("server-dxf-intake-lines-text", "server DXF intake and offline drawing authoring",
               "pytest", SERVER, _py_pytest("tests/test_dxf_intake_lines_text.py") + [
                   "tests/test_x03_offline_drawing_author.py", "tests/test_x03_beam_author_product.py", "tests/test_x06_layer_subtotals.py",
