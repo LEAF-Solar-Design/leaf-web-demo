@@ -1,7 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { resolveApproval } from '../../converse.js'
+import { classifyAgentError, resolveApproval } from '../../converse.js'
 import { track } from '../../telemetry.js'
 import './inlineAuthoring.css'
+
+// Shown in place of the decision buttons while a recorded decision's confirm
+// message waits for the session's active turn to end (409 turn_in_progress).
+export const WAITING_FOR_TURN = 'Waiting for the current reply to finish...'
+
+// A confirm refused with 409 turn_in_progress is sent at most this many times
+// in total (the click plus automatic retries), then the card offers Resume.
+export const MAX_CONFIRM_SENDS = 3
 
 export const capabilityLabel = (value) => value === 'drawing.write' ? 'Changes your drawing'
   : value === 'drawing.read' ? 'Reads your drawing' : value
@@ -25,7 +33,12 @@ function decisionErrorText(e) {
     : `Could not complete the plan decision (HTTP ${e.status}). Try again.`
 }
 
-export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, resolved, pending, disabled, onResumed }) {
+// confirmGate (ConversePanel's, shared with its decision rows): claim/release
+// is the one in-flight guard per confirmation id, countSend the per-id confirm
+// send count, mark/waitForTurn park a confirm refused with 409
+// turn_in_progress until the active turn ends (resolves false when it never
+// may retry). Without a gate a busy refusal falls back to Resume at once.
+export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, resolved, pending, disabled, onResumed, confirmGate }) {
   const { confirmation_id: id, revision, plan } = proposal
   const [editing, setEditing] = useState(false)
   const [feedback, setFeedback] = useState('')
@@ -34,6 +47,8 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
   const [busyApproved, setBusyApproved] = useState(true)
   const busyRef = useRef(false)
   const [continuing, setContinuing] = useState(false)
+  // A recorded decision's confirm parked on 409 turn_in_progress.
+  const [waiting, setWaiting] = useState(false)
   const [recorded, setRecorded] = useState(null)
   const [done, setDone] = useState(null)
   const [expired, setExpired] = useState(false)
@@ -74,21 +89,52 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       setError(blocked)
       return
     }
+    // One decision per confirmation at a time, shared with the panel's rows.
+    if (confirmGate && !confirmGate.claim(id)) {
+      setError(busyReason)
+      return
+    }
     busyRef.current = true
     setBusyApproved(approved)
     setBusy(true)
     setError('')
+    // A busy refusal can only come from the confirm once the decision is recorded.
+    let decisionRecorded = !!resume
+    // Posts one confirm attempt. A 409 turn_in_progress after the decision is
+    // recorded parks it until the active turn ends and sends it again, at most
+    // MAX_CONFIRM_SENDS sends in total, then rethrows so the card offers Resume.
+    const sendConfirm = async (attempt) => {
+      for (;;) {
+        const mark = confirmGate?.mark()
+        try {
+          return await attempt()
+        } catch (e) {
+          if (!confirmGate || !decisionRecorded || classifyAgentError(e) !== 'busy') throw e
+          if (confirmGate.countSend(id) >= MAX_CONFIRM_SENDS) throw e
+          setWaiting(true)
+          const retry = await confirmGate.waitForTurn(mark)
+          setWaiting(false)
+          // A wait that may not retry leaves the recorded decision on Resume.
+          if (!retry || !isCurrent()) return { held: true, recorded: true, parked: true }
+          attempt = () => resolveApproval(id, sessionId, approved, true, { feedback: note, isCurrent })
+        }
+      }
+    }
     try {
-      let result = await resolveApproval(id, sessionId, approved, !!resume, {
+      let result = await sendConfirm(() => resolveApproval(id, sessionId, approved, !!resume, {
         feedback: note,
-        onRecorded: () => setRecorded({ approved, feedback: note }),
+        onRecorded: () => {
+          decisionRecorded = true
+          setRecorded({ approved, feedback: note })
+        },
         isCurrent,
-      })
-      if (result.held && !resume) {
+      }))
+      if (result.held && !result.parked && !resume) {
+        decisionRecorded = true
         setRecorded({ approved, feedback: note })
         setError('')
         setContinuing(true)
-        result = await resolveApproval(id, sessionId, approved, true, { feedback: note, isCurrent })
+        result = await sendConfirm(() => resolveApproval(id, sessionId, approved, true, { feedback: note, isCurrent }))
       }
       if (result.held) {
         setError('The saved decision could not continue. Try resuming it.')
@@ -102,9 +148,11 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       if (e.status === 410) setExpired(true)
       else setError(e.secretRefused ? e.message : decisionErrorText(e))
     } finally {
+      confirmGate?.release(id)
       busyRef.current = false
       setBusy(false)
       setContinuing(false)
+      setWaiting(false)
     }
   }
   return <section className="inline-authoring" aria-label="Build plan" data-converse-role="plan">
@@ -128,7 +176,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       note={plan.target === 'branch' ? 'Studio compiles this tool but does not run it. Its first run is in AutoCAD, on your drawing.' : undefined} />
     {Object.keys(plan.answers || {}).length > 0 && <Items title="Your answers" items={Object.values(plan.answers).map(answer =>
       answer.other ?? answer.labels?.join(', '))} />}
-    {state ? <p role="status">{state}</p> : continuing
+    {state ? <p role="status">{state}</p> : continuing && !waiting
       ? <p role="status">{resume.approved ? 'Approval saved. Continuing...' : 'Denial saved. Continuing...'}</p> : resume && busy
       ? null : resume
       ? <button type="button" className="chip-act" disabled={busy || disabled}
@@ -144,7 +192,8 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
             onClick={() => decide(false, feedback.trim())}>Send feedback</button>
         </div>}
       </div>}
-    {!state && !continuing && !error && (busy || disabled) && <p role="status">{busy ? inFlightText : busyReason}</p>}
+    {!state && (!continuing || waiting) && !error && (busy || disabled) && <p role="status">
+      {waiting ? WAITING_FOR_TURN : busy ? inFlightText : busyReason}</p>}
     {error && !state && <p role="alert">{error}</p>}
   </section>
 }

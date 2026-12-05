@@ -35,7 +35,7 @@ import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { isSecretRefused } from '../lib/secretGuardTransport.js'
 import Markdown from './Markdown.jsx'
 import QuestionsCard from './converse/QuestionsCard.jsx'
-import PlanCard from './converse/PlanCard.jsx'
+import PlanCard, { MAX_CONFIRM_SENDS, WAITING_FOR_TURN } from './converse/PlanCard.jsx'
 import AuthoringCard from './converse/AuthoringCard.jsx'
 import LiveRegion from './LiveRegion.jsx'
 import { contextPct, fmtDetail, modelBadge, orDash, usageCost, usageCostLabel, usageModel } from '../usage.js'
@@ -212,13 +212,9 @@ const STOP_NOTES = {
 // of Approve/Deny on both the Pending approvals row and the timeline card.
 const EXPIRED_APPROVAL = 'Expired. Ask the assistant to propose it again.'
 
-// Shown in place of the decision buttons while a recorded decision's confirm
-// message waits for the session's active turn to end (409 turn_in_progress).
-const WAITING_FOR_TURN = 'Waiting for the current reply to finish...'
-
-// A confirm refused with 409 turn_in_progress is sent at most this many times
-// in total (the click plus automatic retries), then the row offers Resume.
-const MAX_CONFIRM_SENDS = 3
+// WAITING_FOR_TURN and MAX_CONFIRM_SENDS (imported from PlanCard.jsx) are the
+// one wait text and send cap for confirms parked on 409 turn_in_progress, on
+// the decision rows and on the plan card alike.
 
 // The same object when key is absent, so a no-op update does not re-render.
 function withoutKey(map, key) {
@@ -1316,6 +1312,48 @@ export default function ConversePanel({
       entry.isWrite, entry.tool, entry.isSolve, true)
   }, [waitingConfirms, model.active, deciding, approvalsPollTick]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // PlanCard confirms parked on 409 turn_in_progress. They share the rows'
+  // in-flight guard and send count per confirmation id, and wake on the same
+  // signals: the blocking turn seen and ended (a turn that ended while the
+  // refused request was in flight counts as seen), or the next completed
+  // approvals poll. A waiter from an older session lifetime resolves false, so
+  // its card falls back to Resume instead of posting into another session.
+  const turnWaitersRef = useRef([])
+  const [turnWaiterTick, setTurnWaiterTick] = useState(0)
+  const planConfirmGate = useMemo(() => ({
+    claim: (id) => {
+      if (confirmInFlightRef.current.has(id)) return false
+      confirmInFlightRef.current.add(id)
+      return true
+    },
+    release: (id) => { confirmInFlightRef.current.delete(id) },
+    countSend: (id) => {
+      const sends = (confirmSendsRef.current.get(id) || 0) + 1
+      confirmSendsRef.current.set(id, sends)
+      return sends
+    },
+    mark: () => turnCompletionsRef.current,
+    waitForTurn: (mark) => new Promise((resolve) => {
+      turnWaitersRef.current.push({
+        resolve, lifetime: sessionLifetimeRef.current,
+        sawActive: modelActiveRef.current || turnCompletionsRef.current > mark,
+        armedTick: approvalsPollTickRef.current,
+      })
+      setTurnWaiterTick((n) => n + 1)
+    }),
+  }), [])
+  useEffect(() => {
+    if (!turnWaitersRef.current.length) return
+    const keep = []
+    for (const waiter of turnWaitersRef.current) {
+      if (waiter.lifetime !== sessionLifetimeRef.current) waiter.resolve(false)
+      else if (model.active) keep.push({ ...waiter, sawActive: true })
+      else if (waiter.sawActive || approvalsPollTick > waiter.armedTick) waiter.resolve(true)
+      else keep.push(waiter)
+    }
+    turnWaitersRef.current = keep
+  }, [model.active, approvalsPollTick, turnWaiterTick, sessionId])
+
   // Removes the panel from view (the server-side conversation is untouched —
   // "Hide" is the closest panel-level analog to the server's conversation.deleted).
   const dismiss = () => {
@@ -1424,7 +1462,7 @@ export default function ConversePanel({
       const pending = pendingApprovals.find(approval => approval.confirmation_id === item.id)
       return <PlanCard key={`plan-${sessionId}-${item.id}`} sessionId={sessionId} proposal={item.proposal}
         resolved={model.decisions.get(item.id)} pending={pending} expiresAt={pending?.expires_at ?? item.expiresAt}
-        replacedBy={item.replacedBy} disabled={busy} onResumed={(turnId, approved) =>
+        replacedBy={item.replacedBy} disabled={busy} confirmGate={planConfirmGate} onResumed={(turnId, approved) =>
           rememberInlineTurn(turnId, approved ? item.id : null)} />
     }
     if (item.kind === 'authoring') {
