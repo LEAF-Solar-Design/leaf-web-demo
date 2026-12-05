@@ -210,7 +210,9 @@ export function savedReconciliationValues(graph) {
       : 'Saved panel union is invalid, or string IDs, positive module counts and ordered panel references disagree.')
   const devices = uniqueIds(graph.inverters, 'inverter')
   const types = ['string_inverter', 'central_inverter', 'combiner_box']
-  values[2] = devices && graph.inverters.every((item) => types.includes(item.equipment_type))
+  const l1 = graph.settings?.use_l2_collectors === false
+  values[2] = devices && graph.inverters.every((item) => types.includes(item.equipment_type) ||
+    (l1 && item.is_l2 === false && !('equipment_type' in item)))
     ? available(BigInt(graph.inverters.filter((item) => item.equipment_type !== 'combiner_box').length) * SCALE)
     : unavailable('Saved device IDs or equipment types are missing, unknown or duplicated.')
   let dcValid = panelValid && panels.size > 0 && uniqueIds(graph.frames, 'frame') !== null

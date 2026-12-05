@@ -676,6 +676,32 @@ describe('saved engineering reconciliation', () => {
       expect(savedReconciliationValues(saved)[2].value).toBeNull()
     }
   })
+  function l1Graph() {
+    const saved = graph()
+    saved.settings.use_l2_collectors = false
+    saved.inverters = [1, 2, 3, 4].map(n => ({ id: id('inverter', n), is_l2: false }))
+    return saved
+  }
+  it('counts four untyped L1 inverters with unique IDs', () => {
+    expect(reconciliationRows(l1Graph(), ['2', '0', '4', '1', '0.8'])[2])
+      .toMatchObject({ metric: 'Inverters', studio: '4', delta: '0', verdict: 'PASS', reason: '' })
+  })
+  it.each([
+    ['a duplicate ID', saved => { saved.inverters[1].id = saved.inverters[0].id }],
+    ['a missing is_l2 flag', saved => { delete saved.inverters[0].is_l2 }],
+  ])('marks untyped L1 inverters unavailable with %s', (problem, mutate) => {
+    const saved = l1Graph()
+    mutate(saved)
+    expect(savedReconciliationValues(saved)[2]).toEqual({ value: null,
+      reason: 'Saved device IDs or equipment types are missing, unknown or duplicated.' })
+  })
+  it('marks an untyped inverter unavailable in an L2 graph', () => {
+    const saved = graph()
+    saved.settings.use_l2_collectors = true
+    saved.inverters[0] = { id: id('inverter', 1), is_l2: false }
+    expect(savedReconciliationValues(saved)[2]).toEqual({ value: null,
+      reason: 'Saved device IDs or equipment types are missing, unknown or duplicated.' })
+  })
   it('allows empty counts but never fabricates DC evidence', () => {
     const rows = reconciliationRows({ frames: [], panels: [], strings: [], inverters: [] }, ['0', '0', '0', '0', '0'])
     expect(rows.map(row => row.studio)).toEqual(['0', '', '0', '0', ''])
