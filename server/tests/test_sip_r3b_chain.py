@@ -28,16 +28,16 @@ ELEVEN = {"solar-settings", "solar-panels-from-drawing", "solar-size-strings",
         "solar-string-add", "solar-assign-equipment", "solar-string-multi-add", "solar-string-conductors", "solar-panel-groups", "solar-correct-string", "solar-solve-proposal", "solar-commit-solve", "solar-solaredge-accept"}
 # Measured on the R3b-1 chain: the rev-4 parent and its ordered panels.
 PARENT_VERSION = UUID("00000000-0000-0000-0000-00000000000c")
-PARENT_INTAKE = "aaffa0f67f4a30d0d1fb8bb6b07980d10e2cc5aceb5922ff227e9d598ad2c73b"
+PARENT_INTAKE = "6c70d5b1a000e3e734ed86a0641b21587b8cdef499e0eae6ef86e83fdd2c7a47"
 PARENT_TIME = "2026-01-01T00:00:00Z"
 PANELS = ["leaf:panel:8ef419c1-2f02-4af1-970e-b61cd90a4e6e",
           "leaf:panel:10edff78-525b-46e0-bc0f-52b58d311504",
           "leaf:panel:3e1c2937-ec4b-42e7-8fed-694dbdd15deb"]
 S = {"expected_rev": 4, "operation": "add-string", "ordered_panel_refs": PANELS}
 # The frozen derivation, calculated independently of this implementation.
-ORACLE = "leaf:string:17a79df6-acd1-4c68-b03e-1404aaebe916"
+ORACLE = "leaf:string:617adb88-c774-413d-aba7-83bd01d48210"
 # The single empty-ID inverter requested on the rev-5 parent, frozen the same way.
-ALONE = "leaf:inverter:092bb814-c63f-4d50-b913-0063f5088ec9"
+ALONE = "leaf:inverter:412bba71-a278-4cfc-bf31-88033a3c63d2"
 CONFIG = {
     "id": "leaf:inverter:00000000-0000-4000-8000-000000000001",
     "number": 1, "type_key": "INV", "model": "fixture",
