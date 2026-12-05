@@ -192,7 +192,7 @@ def approval_ttl_s() -> float:
 def approval_event_with_deadline(tenant_id: str, data: Any) -> Any:
     """`data` plus `expires_at`: the effective decision deadline in epoch seconds.
 
-    The harness's proposed_run / confirmation_required events carry no expiry,
+    The harness's proposed_run / confirmation_required / plan_proposed events carry no expiry,
     so a reloaded card could not tell it had lapsed. The effective deadline is
     the EARLIER of the session approval row's and, when the gate minted the id
     for this tenant, the gate record's (the decision route answers 410 on
@@ -2626,7 +2626,7 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                 # a SECOND terminal event, so the transcript ended twice.
                 # The decision card's effective deadline rides on its event, so
                 # a reload after it lapsed renders Expired, not Approve/Deny.
-                if ev_type in ("proposed_run", "confirmation_required"):
+                if ev_type in ("proposed_run", "confirmation_required", "plan_proposed"):
                     data = approval_event_with_deadline(tenant_id, data)
                 terminal_data: Optional[Dict[str, Any]] = None
                 with terminal_lock:

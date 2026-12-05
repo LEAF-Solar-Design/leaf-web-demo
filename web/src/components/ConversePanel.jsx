@@ -212,6 +212,10 @@ const STOP_NOTES = {
 // of Approve/Deny on both the Pending approvals row and the timeline card.
 const EXPIRED_APPROVAL = 'Expired. Ask the assistant to propose it again.'
 
+// The terminal state of a decision whose approval answered 409 already
+// decided: shown in place of Approve/Deny on both surfaces, like Expired.
+const STALE_APPROVAL = 'That request was already decided. Ask the assistant to propose it again.'
+
 // WAITING_FOR_TURN and MAX_CONFIRM_SENDS (imported from PlanCard.jsx) are the
 // one wait text and send cap for confirms parked on 409 turn_in_progress, on
 // the decision rows and on the plan card alike.
@@ -318,6 +322,11 @@ export default function ConversePanel({
   // Sticky for the session: a stale pending poll or a transcript replay that
   // still carries the id can never bring its Approve/Deny back.
   const [expiredApprovals, setExpiredApprovals] = useState({})
+  // confirmation_id -> true once its decision answered 409 already-decided
+  // (approval_stale). Sticky for the session like expiredApprovals, so a later
+  // poll or replay never restores Approve/Deny; a real confirmation_resolved
+  // event still wins on the timeline card.
+  const [staleApprovals, setStaleApprovals] = useState({})
   // confirmation_id -> the decide() arguments of a confirm that answered 409
   // turn_in_progress, plus phase 'waiting' (until the active turn ends) or
   // 'retrying' (its one automatic retry is in flight).
@@ -457,7 +466,7 @@ export default function ConversePanel({
   useEffect(() => {
     if (!sessionId) return undefined
     setEvents([]); setLocalTurns([]); setSendErr(null); clearAttachments()
-    setDecidedLocal({}); setDeciding(null); setExpiredApprovals({})
+    setDecidedLocal({}); setDeciding(null); setExpiredApprovals({}); setStaleApprovals({})
     setWaitingConfirms({}); confirmSendsRef.current = new Map()
     confirmedApprovalsRef.current = new Set(); sessionLifetimeRef.current += 1
     setConnectionState('connecting'); setStoppedTurns(new Set())
@@ -893,9 +902,13 @@ export default function ConversePanel({
       } else if (type === 'plan_proposed' && data.confirmation_id && data.plan) {
         const prior = plans.get(data.supersedes)
         if (prior) prior.replacedBy = data.revision
+        // The server-stamped expires_at is the effective decision deadline and
+        // is authoritative; ts + 30 min is only an estimate for older events.
         const proposedAt = Date.parse(env.ts)
+        const stamped = expiryMs(data.expires_at)
         const item = { kind: 'plan', id: data.confirmation_id, proposal: data,
-          expiresAt: data.expires_at ?? (proposedAt + 1800 * 1000) }
+          authoritativeExpiry: stamped != null,
+          expiresAt: stamped ?? (Number.isFinite(proposedAt) ? proposedAt + 1800 * 1000 : null) }
         plans.set(item.id, item)
         t.feed.push(item)
       } else if (type === 'turn_usage') {
@@ -979,6 +992,11 @@ export default function ConversePanel({
   const lastUser = allUserTurns[allUserTurns.length - 1] || null
   const awaitingTurn = !!(lastUser && lastUser.turnId && !model.completed.has(lastUser.turnId) && !stoppedTurns.has(lastUser.turnId))
   const busy = sending || model.active || awaitingTurn
+  // A plan card waits only on a send or a streaming turn. The awaitingTurn
+  // latch is the composer's pre-stream guard; a tracked turn whose events never
+  // settle must not keep a newer plan's Approve disabled. PlanCard keeps its
+  // own in-flight guard and the 409 turn_in_progress retry.
+  const planBusy = sending || model.active
 
   useEffect(() => {
     if (wasBusyRef.current && !busy) restoreComposerFocus()
@@ -1251,6 +1269,9 @@ export default function ConversePanel({
       if (kind === 'confirmation_expired') {
         setExpiredApprovals((m) => ({ ...m, [confirmationId]: true }))
       }
+      if (kind === 'approval_stale') {
+        setStaleApprovals((m) => ({ ...m, [confirmationId]: true }))
+      }
       if (kind === 'approval_stale' || kind === 'confirmation_expired' || kind === 'not_found') {
         setPendingApprovals((current) => current.filter(
           (approval) => approval.confirmation_id !== confirmationId))
@@ -1371,8 +1392,9 @@ export default function ConversePanel({
     const summary = paramsSummary(approval.params)
     const resumeRequired = approval.resume_required === true
     const expired = expiredApprovals[approval.confirmation_id] === true
+    const stale = !expired && staleApprovals[approval.confirmation_id] === true
     return (
-      <div key={approval.confirmation_id} className="strip-decision converse-confirm" data-converse-role="decision" data-ink={expired ? 'expired' : resumeRequired ? (approval.approved ? 'approved' : 'denied') : 'needs-ok'} data-element-id={formatElementId('approval', approval.confirmation_id) || undefined}>
+      <div key={approval.confirmation_id} className="strip-decision converse-confirm" data-converse-role="decision" data-ink={expired || stale ? 'expired' : resumeRequired ? (approval.approved ? 'approved' : 'denied') : 'needs-ok'} data-element-id={formatElementId('approval', approval.confirmation_id) || undefined}>
         <span className="dot square" aria-hidden="true" />
         <span className="strip-sentence">
           {approval.kind === 'customize_platform' ? (
@@ -1390,6 +1412,8 @@ export default function ConversePanel({
         </span>
         {expired ? (
           <span className="dim">{EXPIRED_APPROVAL}</span>
+        ) : stale ? (
+          <span className="dim">{STALE_APPROVAL}</span>
         ) : waitingConfirms[approval.confirmation_id] ? (
           <span className="dim">{WAITING_FOR_TURN}</span>
         ) : resumeRequired ? (
@@ -1449,9 +1473,19 @@ export default function ConversePanel({
   // A decision card is expired once its decision answered 410, or when its
   // (replayed) event recorded an expiry that has already passed. An event
   // with no expiry keeps the click-and-410 path.
-  const cardExpired = (item) => expiredApprovals[item.id] === true
-    || ((item.kind === 'proposal' || item.kind === 'confirm')
-      && item.expiresAt != null && Date.now() >= item.expiresAt)
+  // A plan card's deadline: the event's authoritative expiry wins over the
+  // pending row's (the longer session deadline) and the ts + 30 min estimate.
+  const planDeadline = (item, pending) => (item.authoritativeExpiry
+    ? item.expiresAt : (pending?.expires_at ?? item.expiresAt))
+  const cardExpired = (item) => {
+    if (expiredApprovals[item.id] === true) return true
+    const at = item.kind === 'plan'
+      ? expiryMs(planDeadline(item, pendingApprovals.find(approval => approval.confirmation_id === item.id)))
+      : (item.kind === 'proposal' || item.kind === 'confirm') ? item.expiresAt : null
+    return at != null && Date.now() >= at
+  }
+  // Expired, or answered 409 already decided: either way no decision remains.
+  const cardRetired = (item) => cardExpired(item) || staleApprovals[item.id] === true
 
   const renderFeedItem = (item, i, turnId) => {
     if (item.kind === 'questions') return <QuestionsCard key={`questions-${sessionId}-${item.id}`}
@@ -1461,8 +1495,8 @@ export default function ConversePanel({
     if (item.kind === 'plan') {
       const pending = pendingApprovals.find(approval => approval.confirmation_id === item.id)
       return <PlanCard key={`plan-${sessionId}-${item.id}`} sessionId={sessionId} proposal={item.proposal}
-        resolved={model.decisions.get(item.id)} pending={pending} expiresAt={pending?.expires_at ?? item.expiresAt}
-        replacedBy={item.replacedBy} disabled={busy} confirmGate={planConfirmGate} onResumed={(turnId, approved) =>
+        resolved={model.decisions.get(item.id)} pending={pending} expiresAt={planDeadline(item, pending)}
+        replacedBy={item.replacedBy} disabled={planBusy} confirmGate={planConfirmGate} onResumed={(turnId, approved) =>
           rememberInlineTurn(turnId, approved ? item.id : null)} />
     }
     if (item.kind === 'authoring') {
@@ -1578,6 +1612,9 @@ export default function ConversePanel({
       // A replayed card whose recorded expiry passed is terminal too: no
       // Approve/Deny the decision route would only answer 410 for.
       const expired = confirmExpired || (!settled && cardExpired(item))
+      // A decision that answered 409 already decided with no resolved event
+      // here: terminal, never Approve/Deny again.
+      const stale = !settled && !expired && staleApprovals[item.id] === true
       const waiting = !!waitingConfirms[item.id]
       const isWrite = item.capability === 'drawing.write'
       const hold = writeHold(isWrite)
@@ -1585,7 +1622,7 @@ export default function ConversePanel({
       if (!settled && pendingApprovals.some(
         (approval) => approval.confirmation_id === item.id)) return null
       return (
-        <div key={i} className="strip-decision converse-confirm" data-converse-role="decision" data-ink={settled ? (settledOk ? 'approved' : 'denied') : expired ? 'expired' : 'needs-ok'} data-element-id={formatElementId('item', item.id) || undefined}>
+        <div key={i} className="strip-decision converse-confirm" data-converse-role="decision" data-ink={settled ? (settledOk ? 'approved' : 'denied') : expired || stale ? 'expired' : 'needs-ok'} data-element-id={formatElementId('item', item.id) || undefined}>
           <span className="dot square" aria-hidden="true" />
           <span className="strip-sentence">
             {item.kind === 'proposal' ? (
@@ -1616,6 +1653,8 @@ export default function ConversePanel({
             <span className="dim">{settledOk ? 'Approved' : 'Denied'}{resolved?.by ? ` · ${resolved.by}` : ''}{waiting ? ` · ${WAITING_FOR_TURN}` : ''}</span>
           ) : expired ? (
             <span className="dim">{EXPIRED_APPROVAL}</span>
+          ) : stale ? (
+            <span className="dim">{STALE_APPROVAL}</span>
           ) : waiting ? (
             <span className="dim">{WAITING_FOR_TURN}</span>
           ) : (
@@ -1698,13 +1737,14 @@ export default function ConversePanel({
   }
 
   const otherPendingApprovals = pendingApprovals.filter(approval => !model.plans.has(approval.confirmation_id))
-  const livePendingCount = otherPendingApprovals.filter(approval => expiredApprovals[approval.confirmation_id] !== true).length
+  const livePendingCount = otherPendingApprovals.filter(approval => expiredApprovals[approval.confirmation_id] !== true
+    && staleApprovals[approval.confirmation_id] !== true).length
   const showStopNote = (t) => {
     if (!t.stopReason || !STOP_NOTES[t.stopReason]) return false
     if (t.stopReason !== 'awaiting_approval') return true
     const cards = t.feed.filter(item => ['plan', 'confirm', 'proposal'].includes(item.kind))
     return cards.length === 0 || cards.some(item => !model.decisions.has(item.id) && decidedLocal[item.id] === undefined
-      && !cardExpired(item))
+      && !cardRetired(item))
   }
   const conversation = (
     <>
