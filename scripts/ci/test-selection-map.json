@@ -662,6 +662,7 @@
     "server-solar-tool-nec-feeder-ocpd",
     "server-solar-tool-panel-groups",
     "server-solar-tool-panels-from-drawing",
+    "server-solar-branch-import",
     "server-solar-tool-select-by-zone",
     "server-solar-tool-solar-assign-equipment",
     "server-solar-tool-solar-assign-strings",

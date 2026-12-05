@@ -1,0 +1,43 @@
+{
+  "schema": "leaf.solar-tool.v1",
+  "name": "solar-import-branch-design",
+  "builtin": "builtins/solar_import_branch_design.py",
+  "family": "placement",
+  "adapter": "local-graph-commit",
+  "entitlement": "run_write",
+  "requires_persisted_graph": true,
+  "seedable": false,
+  "invalid_request_code": "INVALID_BRANCH_IMPORT_REQUEST",
+  "readiness": {"kind": "hook"},
+  "engine": "server-builtin",
+  "interaction": {"mode": "form"},
+  "record_store": "registry",
+  "ledger": [],
+  "trusted_inputs": ["source_intake"],
+  "maturity": "preview",
+  "wave": 1,
+  "order": 16,
+  "scenario": "graph-origin",
+  "record": {
+    "name": "solar-import-branch-design",
+    "version": "1.0.0",
+    "description": "Import panels, assigned strings, inverters, homeruns, and settings from a Branch-solved drawing.",
+    "kind": "script",
+    "family_id": "placement",
+    "engine_op": "solar_import_branch_design",
+    "entry": "builtins/solar_import_branch_design.py",
+    "params": {
+      "type": "object",
+      "properties": {
+        "drawing_id": {"type": "string", "maxLength": 128},
+        "expected_rev": {"type": "integer", "minimum": 0},
+        "cancel": {"type": "boolean"}
+      },
+      "required": ["expected_rev"],
+      "additionalProperties": false
+    },
+    "returns": {"type": "object"},
+    "capabilities": ["drawing.write"],
+    "allow_local_fallback": false
+  }
+}
