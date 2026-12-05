@@ -212,6 +212,26 @@ const STOP_NOTES = {
 // of Approve/Deny on both the Pending approvals row and the timeline card.
 const EXPIRED_APPROVAL = 'Expired. Ask the assistant to propose it again.'
 
+// Shown in place of the decision buttons while a recorded decision's confirm
+// message waits for the session's active turn to end (409 turn_in_progress).
+const WAITING_FOR_TURN = 'Waiting for the current reply to finish...'
+
+// The same object when key is absent, so a no-op update does not re-render.
+function withoutKey(map, key) {
+  if (!Object.prototype.hasOwnProperty.call(map, key)) return map
+  const next = { ...map }
+  delete next[key]
+  return next
+}
+
+// A replayed card's expiry as epoch ms, or null when the event carried none.
+// Accepts epoch seconds, epoch ms or an ISO string; anything else is no expiry.
+function expiryMs(value) {
+  const ms = typeof value === 'number' ? (value < 1e12 ? value * 1000 : value)
+    : typeof value === 'string' ? Date.parse(value) : NaN
+  return Number.isFinite(ms) ? ms : null
+}
+
 // Local send/approve failure -> the same calm degraded copy the App banner uses.
 function bannerFor(e) {
   const kind = classifyAgentError(e)
@@ -298,6 +318,19 @@ export default function ConversePanel({
   // Sticky for the session: a stale pending poll or a transcript replay that
   // still carries the id can never bring its Approve/Deny back.
   const [expiredApprovals, setExpiredApprovals] = useState({})
+  // confirmation_id -> the decide() arguments of a confirm that answered 409
+  // turn_in_progress, plus phase 'waiting' (until the active turn ends) or
+  // 'retrying' (its one automatic retry is in flight).
+  const [waitingConfirms, setWaitingConfirms] = useState({})
+  // Confirmation ids that already spent their one automatic retry.
+  const retriedConfirmsRef = useRef(new Set())
+  // Confirmation ids with a decide() in flight: a retry racing a manual click
+  // never sends the confirm twice.
+  const confirmInFlightRef = useRef(new Set())
+  // Completed pending-approval polls; wakes a waiting confirm whose blocking
+  // turn the panel had not seen yet.
+  const [approvalsPollTick, setApprovalsPollTick] = useState(0)
+  const approvalsPollTickRef = useRef(0)
   const [questionChoices, setQuestionChoices] = useState({ sendingQuestionIds: [] })
   const [stopping, setStopping] = useState(false)  // an interrupt is in flight
   const [connectionState, setConnectionState] = useState('connecting')
@@ -413,6 +446,7 @@ export default function ConversePanel({
     if (!sessionId) return undefined
     setEvents([]); setLocalTurns([]); setSendErr(null); clearAttachments()
     setDecidedLocal({}); setDeciding(null); setExpiredApprovals({})
+    setWaitingConfirms({}); retriedConfirmsRef.current = new Set()
     setConnectionState('connecting'); setStoppedTurns(new Set())
     setEndedTurns(new Set())
     setQuestionChoices({ sendingQuestionIds: [] })
@@ -550,6 +584,8 @@ export default function ConversePanel({
         if (!closed) {
           setPendingApprovals(approvals)
           setPendingApprovalsError(false)
+          approvalsPollTickRef.current += 1
+          setApprovalsPollTick(approvalsPollTickRef.current)
         }
       } catch {
         if (!closed) setPendingApprovalsError(true)
@@ -827,10 +863,11 @@ export default function ConversePanel({
         t.feed.push({
           kind: 'proposal', id: data.confirmation_id, tool: data.tool,
           params: data.params || {}, capability: data.capability || null,
-          rationale: data.rationale || '',
+          rationale: data.rationale || '', expiresAt: expiryMs(data.expires_at),
         })
       } else if (type === 'confirmation_required') {
-        t.feed.push({ kind: 'confirm', id: data.confirmation_id, confirmKind: data.kind || null, payload: data.payload || null })
+        t.feed.push({ kind: 'confirm', id: data.confirmation_id, confirmKind: data.kind || null, payload: data.payload || null,
+          expiresAt: expiryMs(data.expires_at) })
       } else if (type === 'question_required') {
         t.feed.push({ kind: 'question', id: data.question_id, question: data.question || '', options: data.options || [] })
       } else if (type === 'questions_required' && data.question_id && Array.isArray(data.questions)
@@ -1114,9 +1151,15 @@ export default function ConversePanel({
   // accepts no other spelling.
   const decide = async (
     confirmationId, ok, blocked = false, owningSessionId = sessionId,
-    decisionRecorded = false, isWrite = false, tool = null, isSolve = false,
+    decisionRecorded = false, isWrite = false, tool = null, isSolve = false, autoRetry = false,
   ) => {
     if (deciding || (ok && blocked)) return
+    // One decide() per confirmation at a time: the automatic retry and a
+    // manual click can never both post the confirm.
+    if (confirmInFlightRef.current.has(confirmationId)) return
+    confirmInFlightRef.current.add(confirmationId)
+    // A manual decision supersedes any confirm still waiting on the turn.
+    if (!autoRetry) setWaitingConfirms((m) => withoutKey(m, confirmationId))
     const requestedContext = projectContext
     const requestedRevision = approvalScopeRef.current.revision
     const prepare = prepareApprovedProjectRunRef.current
@@ -1156,8 +1199,22 @@ export default function ConversePanel({
         setLocalTurns((prev) => [...prev, { turnId: res.turn_id, text: null }])
       }
     } catch (e) {
-      setSendErr(bannerFor(e))
       const kind = classifyAgentError(e)
+      // 409 turn_in_progress: the decision is recorded, only the confirm
+      // message was refused while a turn runs. Wait for that turn to end and
+      // retry the confirm once, instead of parking the row on Resume.
+      if (kind === 'busy' && !autoRetry && !retriedConfirmsRef.current.has(confirmationId)
+        && sessionIdRef.current === owningSessionId) {
+        setWaitingConfirms((m) => ({
+          ...m,
+          [confirmationId]: {
+            phase: 'waiting', ok, blocked, owningSessionId, isWrite, tool, isSolve,
+            sawActive: model.active, armedTick: approvalsPollTickRef.current,
+          },
+        }))
+        return
+      }
+      setSendErr(bannerFor(e))
       if (kind === 'confirmation_expired' && sessionIdRef.current === owningSessionId) {
         setExpiredApprovals((m) => ({ ...m, [confirmationId]: true }))
       }
@@ -1166,9 +1223,43 @@ export default function ConversePanel({
           (approval) => approval.confirmation_id !== confirmationId))
       }
     } finally {
+      confirmInFlightRef.current.delete(confirmationId)
+      if (autoRetry) setWaitingConfirms((m) => withoutKey(m, confirmationId))
       setDeciding(null)
     }
   }
+
+  // Wakes confirms parked on 409 turn_in_progress. The trigger is the panel's
+  // own turn-completion signal (model.active going false) once the blocking
+  // turn has been seen, or, when the panel never saw that turn, the next
+  // completed 5 s approvals poll. Each confirmation retries exactly once; a
+  // retry that fails falls back to the Resume row.
+  useEffect(() => {
+    const ids = Object.keys(waitingConfirms)
+    if (!ids.length) return
+    if (model.active) {
+      if (ids.some((id) => waitingConfirms[id].phase === 'waiting' && !waitingConfirms[id].sawActive)) {
+        setWaitingConfirms((m) => {
+          const next = { ...m }
+          for (const id of Object.keys(next)) {
+            if (next[id].phase === 'waiting' && !next[id].sawActive) next[id] = { ...next[id], sawActive: true }
+          }
+          return next
+        })
+      }
+      return
+    }
+    if (deciding) return
+    const id = ids.find((key) => waitingConfirms[key].phase === 'waiting'
+      && !confirmInFlightRef.current.has(key)
+      && (waitingConfirms[key].sawActive || approvalsPollTick > waitingConfirms[key].armedTick))
+    if (!id) return
+    const entry = waitingConfirms[id]
+    retriedConfirmsRef.current.add(id)
+    setWaitingConfirms((m) => (m[id] ? { ...m, [id]: { ...m[id], phase: 'retrying' } } : m))
+    void decide(id, entry.ok, entry.blocked, entry.owningSessionId, true,
+      entry.isWrite, entry.tool, entry.isSolve, true)
+  }, [waitingConfirms, model.active, deciding, approvalsPollTick]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Removes the panel from view (the server-side conversation is untouched —
   // "Hide" is the closest panel-level analog to the server's conversation.deleted).
@@ -1206,6 +1297,8 @@ export default function ConversePanel({
         </span>
         {expired ? (
           <span className="dim">{EXPIRED_APPROVAL}</span>
+        ) : waitingConfirms[approval.confirmation_id] ? (
+          <span className="dim">{WAITING_FOR_TURN}</span>
         ) : resumeRequired ? (
           <button
             type="button"
@@ -1259,6 +1352,13 @@ export default function ConversePanel({
       setLocalTurns(prev => [...prev, { turnId, text: null, approvedPlanId }])
     }
   }
+
+  // A decision card is expired once its decision answered 410, or when its
+  // (replayed) event recorded an expiry that has already passed. An event
+  // with no expiry keeps the click-and-410 path.
+  const cardExpired = (item) => expiredApprovals[item.id] === true
+    || ((item.kind === 'proposal' || item.kind === 'confirm')
+      && item.expiresAt != null && Date.now() >= item.expiresAt)
 
   const renderFeedItem = (item, i, turnId) => {
     if (item.kind === 'questions') return <QuestionsCard key={`questions-${sessionId}-${item.id}`}
@@ -1379,7 +1479,10 @@ export default function ConversePanel({
       const localPick = decidedLocal[item.id]
       const settled = resolved || localPick != null
       const settledOk = resolved ? resolved.approved : localPick
-      const expired = !settled && expiredApprovals[item.id] === true
+      // A replayed card whose recorded expiry passed is terminal too: no
+      // Approve/Deny the decision route would only answer 410 for.
+      const expired = !settled && cardExpired(item)
+      const waiting = !!waitingConfirms[item.id]
       const isWrite = item.capability === 'drawing.write'
       const hold = writeHold(isWrite)
       const summary = item.kind === 'proposal' ? paramsSummary(item.params) : null
@@ -1414,9 +1517,11 @@ export default function ConversePanel({
             )}
           </span>
           {settled ? (
-            <span className="dim">{settledOk ? 'Approved' : 'Denied'}{resolved?.by ? ` · ${resolved.by}` : ''}</span>
+            <span className="dim">{settledOk ? 'Approved' : 'Denied'}{resolved?.by ? ` · ${resolved.by}` : ''}{waiting ? ` · ${WAITING_FOR_TURN}` : ''}</span>
           ) : expired ? (
             <span className="dim">{EXPIRED_APPROVAL}</span>
+          ) : waiting ? (
+            <span className="dim">{WAITING_FOR_TURN}</span>
           ) : (
             <>
               <button
@@ -1503,7 +1608,7 @@ export default function ConversePanel({
     if (t.stopReason !== 'awaiting_approval') return true
     const cards = t.feed.filter(item => ['plan', 'confirm', 'proposal'].includes(item.kind))
     return cards.length === 0 || cards.some(item => !model.decisions.has(item.id) && decidedLocal[item.id] === undefined
-      && expiredApprovals[item.id] !== true)
+      && !cardExpired(item))
   }
   const conversation = (
     <>
