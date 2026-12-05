@@ -23,6 +23,7 @@ from solar_graph_seed import new_empty_graph
 from solar_sizing_client import manual_sizing_evidence, manual_voltage
 
 FIXTURE = SERVER / "tests" / "fixtures" / "branch_solved" / "branch_solved_min.dxf"
+GROUPS_FIXTURE = FIXTURE.with_name("branch_solved_groups.dxf")
 UNITS = {"drawing_units": "in", "wcs_to_ucs": [1, 0, 0, 0, 0, 1, 0, 0,
                                                     0, 0, 1, 0, 0, 0, 0, 1],
          "elevation_datum": "unknown", "crs": None}
@@ -137,6 +138,38 @@ def test_s1_fixture_replays_canonical_inverter_slots():
     assert (inverter["max_dc_voltage"], inverter["max_ac_power_kw"],
             inverter["max_dc_power_kw"]) == (1000.0, 62.5, 93.75)
     assert_equipment_replays(graph)
+
+
+def test_grouped_fixture_preserves_source_matrices_and_solved_census():
+    intake = dxf_intake.parse_dxf_file(GROUPS_FIXTURE)
+    objects = intake["leaf_records"]["objects"]
+    # Source DXF group-1000 chunks for the seven matrices and LEAF-PROPERTIES.
+    source_digest = "d69f3e9a96e5dd53c1ebda095b8851b4409e98ff4e63e22633cf691b3051c7de"
+    assert hashlib.sha256(json.dumps(objects, sort_keys=True).encode()).hexdigest() == source_digest
+    shapes = {}
+    grouped_handles = []
+    for key, chunks in objects.items():
+        if not key.startswith("LEAF-PANELGROUP:"):
+            continue
+        payload = "".join(chunks)
+        matrix, end = json.JSONDecoder().raw_decode(payload)
+        group = json.loads(payload[end:])
+        rows = [row["Panels"] for row in matrix["Rows"]]
+        handles = [cell["Id"].upper() for row in rows for cell in row if cell["Code"] == 1]
+        assert sorted(handles) == sorted(group["PanelHandlesList"])
+        shapes[key.split(":")[1]] = (len(rows), len(rows[0]), len(handles))
+        grouped_handles.extend(handles)
+    assert shapes == {
+        "748": (1, 76, 76), "749": (2, 89, 95), "74A": (2, 76, 76),
+        "74B": (3, 88, 95), "74C": (2, 89, 95), "74D": (2, 89, 91),
+        "74E": (3, 89, 184),
+    }
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    assert [len(graph[key]) for key in ("panels", "strings", "inverters", "routes")] == [712, 38, 4, 76]
+    assert sorted(grouped_handles) == sorted(by_handle(graph["panels"]))
+    route_kinds = [route["route_kind"] for route in graph["routes"]]
+    assert route_kinds.count("start homerun") == route_kinds.count("end homerun") == 38
+    assert len(graph["extra"]["equipment"]["assignment_requests"]) == 38
 
 
 def assert_equipment_replays(graph):
