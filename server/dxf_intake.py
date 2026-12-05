@@ -25,6 +25,7 @@ extracts through APS.
 from __future__ import annotations
 
 from decimal import Decimal, DecimalException
+import json
 import math
 import re
 from pathlib import Path
@@ -32,6 +33,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 BINARY_SENTINEL = b"AutoCAD Binary DXF"
 MAX_POINTS_PER_ENTITY = 10_000
+MAX_LEAF_RECORD_ENTITIES = 100_000
+MAX_LEAF_RECORD_BYTES = 4 * 1024 * 1024
+_MAX_LEAF_STRING_CHARS = 4096
+_LEAF_XDATA_STRINGS = frozenset({1000, 1001, 1002, 1005})
+_LEAF_XDATA_CODES = _LEAF_XDATA_STRINGS | {1040, 1070, 1071}
+_LEAF_CHUNK_CODES = frozenset({1, 90, 300, 1000})
+_LEAF_LITERAL_CODES = _LEAF_XDATA_CODES | _LEAF_CHUNK_CODES | {0, 2, 5, 8, 330}
+_INVALID_UTF8 = re.compile(r"[\udc80-\udcff]")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Group 410 uses the same name bound as the DXF writer's MAX_LAYER_CHARS.
 _LAYOUT_NAME_MAX_CHARS = 255
@@ -701,7 +710,189 @@ def parse_dxf_bytes(
         locations = _paper_entity_locations(pairs)
         if locations:
             out["paper_entity_locations"] = list(locations.values())
+    if b"LEAF" in raw:
+        # Surrogate escapes distinguish invalid bytes from a literal U+FFFD.
+        leaf_literals = {}
+        leaf_pairs = _group_pairs(raw.decode("utf-8-sig", errors="surrogateescape"),
+                                  leaf_literals=leaf_literals)
+        out.update(_leaf_intake_fields(leaf_pairs, leaf_literals))
     return out
+
+
+def _leaf_string(value):
+    if _INVALID_UTF8.search(value):
+        raise UnicodeError("invalid UTF-8 in LEAF record")
+    return value[:_MAX_LEAF_STRING_CHARS]
+
+
+def _leaf_record_end(pairs, start):
+    end = start + 1
+    while end < len(pairs) and pairs[end][0] != 0:
+        end += 1
+    return end
+
+
+def _leaf_entity(pairs, literals, start, end):
+    regapps = {}
+    current = None
+    for index in range(start + 1, end):
+        code, value = pairs[index]
+        if code == 1001:
+            name = literals.get(index, value)
+            current = regapps.setdefault(_leaf_string(name), []) if name.startswith("LEAF") else None
+        elif current is not None and code in _LEAF_XDATA_CODES:
+            literal = literals.get(index, value)
+            if code not in _LEAF_XDATA_STRINGS:
+                literal = literal.strip()
+            current.append([code, _leaf_string(literal)])
+    if not regapps:
+        return None
+
+    def first(code, begin, stop, default, strip=True):
+        for index in range(begin, stop):
+            if pairs[index][0] == code:
+                value = literals.get(index, pairs[index][1])
+                return _leaf_string(value.strip() if strip else value)
+        return default
+
+    kind = _leaf_string(literals.get(start, pairs[start][1]).strip())
+    handle = first(5, start + 1, end, "")
+    attribs = {}
+    if kind == "INSERT":
+        child = end
+        while child < len(pairs) and pairs[child] == (0, "ATTRIB"):
+            child_end = _leaf_record_end(pairs, child)
+            owner = first(330, child + 1, child_end, "")
+            if owner and owner.upper() != handle.upper():
+                break
+            tag = first(2, child + 1, child_end, "")
+            if tag:
+                attribs[tag] = first(1, child + 1, child_end, "", strip=False)
+            child = child_end
+    # Keep the exact layer spelling already resolved by _group_pairs.
+    for index in range(start + 1, end):
+        if pairs[index][0] == 8:
+            _leaf_string(literals.get(index, pairs[index][1]))
+            layer = _leaf_string(pairs[index][1])
+            break
+    else:
+        layer = "0"
+    return {"handle": handle, "type": kind, "layer": layer, "regapps": regapps,
+            "attribs": attribs}
+
+
+def _leaf_object_names(pairs):
+    from authored_dynamic_visibility import _records
+
+    objects = {}
+    section = None
+    for kind, record in _records(pairs):
+        if kind == "SECTION":
+            section = record[0][1].upper() if record and record[0][0] == 2 else None
+        elif kind == "ENDSEC":
+            section = None
+        elif section == "OBJECTS":
+            handle = next((value.upper() for code, value in record if code == 5), "")
+            if handle:
+                objects[handle] = (kind.upper(), record)
+
+    names = {}
+    for kind, record in objects.values():
+        if kind not in ("DICTIONARY", "ACDBDICTIONARYWDFLT"):
+            continue
+        for (code, name), (ref_code, ref) in zip(record, record[1:]):
+            if code != 3 or ref_code not in (350, 360):
+                continue
+            ref = ref.upper()
+            if name == "LEAF-PROPERTIES":
+                names.setdefault(ref, []).append(name)
+            elif name == "LEAF-PANELGROUP":
+                names.setdefault(ref, []).append(f"{name}:{ref}")
+    return names
+
+
+def _leaf_xrecord_chunks(pairs, literals, start, end):
+    data = []
+    for index in range(start + 1, end):
+        code, value = pairs[index]
+        if code in _LEAF_CHUNK_CODES:
+            data.append((code, _leaf_string(literals.get(index, value))))
+    # A group 90 before a run of that many text chunks is Branch's length
+    # prefix. Other group 90 payloads are retained as ordered strings.
+    chunks = []
+    next_count = len(data)
+    for index in range(len(data) - 1, -1, -1):
+        code, value = data[index]
+        run_length = next_count - index - 1
+        if code != 90 or not run_length or value.strip().lstrip("0") != str(run_length):
+            chunks.append(value)
+        if code == 90:
+            next_count = index
+    return chunks[::-1]
+
+
+def _leaf_intake_fields(pairs, literals):
+    entities = []
+    chunks_by_name = {}
+    names = _leaf_object_names(pairs)
+    seen_xrecords = set()
+    count = dropped = 0
+    # Match the default JSON encoding used for the persisted intake. Charge
+    # each accepted item and its separator before retaining it.
+    size = len(json.dumps({"version": 1, "entities": [], "objects": {}}))
+    too_large = False
+    section = None
+    i = 0
+    while i < len(pairs):
+        code, kind = pairs[i]
+        if code != 0:
+            i += 1
+            continue
+        end = _leaf_record_end(pairs, i)
+        try:
+            if kind == "SECTION":
+                section = pairs[i + 1][1].upper() if i + 1 < end and pairs[i + 1][0] == 2 else None
+            elif kind == "ENDSEC":
+                section = None
+            elif section in ("ENTITIES", "BLOCKS"):
+                entity = _leaf_entity(pairs, literals, i, end)
+                if entity is not None:
+                    count += 1
+                    if not too_large:
+                        size += len(json.dumps(entity)) + (2 if entities else 0)
+                        too_large = count > MAX_LEAF_RECORD_ENTITIES or size > MAX_LEAF_RECORD_BYTES
+                        if not too_large:
+                            entities.append(entity)
+            elif section == "OBJECTS" and kind == "XRECORD" and names:
+                ref_index = next((j for j in range(i + 1, end) if pairs[j][0] == 5), None)
+                ref = pairs[ref_index][1].upper() if ref_index is not None else ""
+                if ref in names and ref not in seen_xrecords:
+                    seen_xrecords.add(ref)
+                    _leaf_string(literals.get(ref_index, ref))
+                    chunks = _leaf_xrecord_chunks(pairs, literals, i, end)
+                    for name in names[ref]:
+                        name = _leaf_string(name)
+                        if name not in chunks_by_name and not too_large:
+                            size += len(json.dumps({name: chunks})) - 2 + (2 if chunks_by_name else 0)
+                            too_large = size > MAX_LEAF_RECORD_BYTES
+                            if not too_large:
+                                chunks_by_name[name] = chunks
+        except UnicodeError:
+            dropped += 1
+        i = end
+
+    fields = {}
+    if too_large:
+        fields.update(leaf_records_error="too_large", count=count)
+    elif entities or chunks_by_name:
+        fields["leaf_records"] = {
+            "version": 1,
+            "entities": sorted(entities, key=lambda entity: entity["handle"]),
+            "objects": dict(sorted(chunks_by_name.items())),
+        }
+    if dropped:
+        fields["leaf_records_dropped"] = dropped
+    return fields
 
 
 def _mleader_block_content(context, top, matrix, callout_blocks):
@@ -1530,7 +1721,7 @@ def _finish_entity(entity: Dict[str, Any], seq: int, layers: List[str],
         properties[entity["handle"]] = props
 
 
-def _group_pairs(text: str, *, literal_text=None) -> List[Tuple[int, str]]:
+def _group_pairs(text: str, *, literal_text=None, leaf_literals=None) -> List[Tuple[int, str]]:
     """DXF is (code line, value line) pairs. Tolerates \r\n and blank tail."""
     # DXF records end at CR, LF or CRLF. Other separators belong to the value.
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -1542,8 +1733,19 @@ def _group_pairs(text: str, *, literal_text=None) -> List[Tuple[int, str]]:
     expect_layer_name = False
     padded_layer_names: set[str] = set()
     padded_layer_refs: list[tuple[int, str]] = []
-    for k in range(0, len(lines) - 1, 2):
-        code_raw = lines[k].strip()
+    indexed_lines = iter(enumerate(lines))
+    for k, code_line in indexed_lines:
+        if k + 1 == len(lines):
+            break
+        code_raw = code_line.strip()
+        raw_value = lines[k + 1]
+        if (leaf_literals is not None and code_raw == "1000" and raw_value.strip() == "0"
+                and k + 2 < len(lines) and lines[k + 2].strip() == "ENDSEC"):
+            # An omitted empty XData line leaves the unambiguous 0/ENDSEC
+            # boundary in the value position. Leave it for the next pair.
+            raw_value = ""
+        else:
+            next(indexed_lines)
         try:
             code = int(code_raw)
         except ValueError:
@@ -1552,8 +1754,9 @@ def _group_pairs(text: str, *, literal_text=None) -> List[Tuple[int, str]]:
             # with a stray blank line â€” real writers do not produce these, but
             # a hand-edited demo file might.)
             continue
-        raw_value = lines[k + 1]
         value = raw_value.strip()
+        if leaf_literals is not None and code in _LEAF_LITERAL_CODES and raw_value != value:
+            leaf_literals[len(pairs)] = raw_value
         if code == 0:
             if value in {"SECTION", "ENDSEC"}:
                 in_tables = False
