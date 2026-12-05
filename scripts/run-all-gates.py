@@ -4624,8 +4624,6 @@ def build_suites() -> List[Suite]:
         # 2026-10-13: R3e-2 canonical grouping acceptance: twelve server and six PostgreSQL rows.
         Suite("server-sip-r3e-groups", "server canonical Solar grouping",
               "pytest", SERVER, _py_pytest("tests/test_sip_r3e_groups.py"), 12),
-        Suite("server-sip-r3f-branch-import", "server canonical Solar Branch import",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r3f_branch_import.py"), 4),
         Suite("platform-sip-r3e-groups", "platform canonical Solar grouping",
               "pytest", REPO / "platform", _py_pytest("tests/test_sip_r3e_groups.py"), 6,
               uses_database=True, db_gated=True,
@@ -4640,6 +4638,10 @@ def build_suites() -> List[Suite]:
               "pytest", SERVER, _py_pytest("tests/test_sip_r14_worker.py"), 34),
         Suite("server-sip-r14-proof", "server canonical Solar sizing custody proof",
               "pytest", SERVER, _py_pytest("tests/test_sip_r14_proof.py"), 36),
+        # 2026-12-04: S3 project-scope Branch import, four server rows; placed after the
+        # r14 block so the frozen r3e and r14 registration orders stay contiguous.
+        Suite("server-sip-r3f-branch-import", "server canonical Solar Branch import",
+              "pytest", SERVER, _py_pytest("tests/test_sip_r3f_branch_import.py"), 4),
         Suite("server-solar-module-catalog", "server authenticated Solar module catalog proxy",
               "pytest", SERVER, _py_pytest("tests/test_solar_module_catalog.py"), 56),
         Suite("server-w1c-solve-proposal", "server canonical Solar solve proposal",

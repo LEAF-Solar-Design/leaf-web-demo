@@ -37,7 +37,7 @@ from test_sip_r14_evidence import SMALL
 
 TOOL = "solar-panel-groups"
 SUPPORTED = frozenset((
-    "solar-settings", "solar-design-presets", "solar-trackers-to-panel-groups",
+    "solar-settings", "solar-import-branch-design", "solar-design-presets", "solar-trackers-to-panel-groups",
     "solar-panels-from-drawing", "solar-size-strings",
     "solar-combiners", "solar-feeders", "solar-homeruns", "solar-schedule",
     "solar-string-add", "solar-assign-equipment", "solar-string-multi-add",

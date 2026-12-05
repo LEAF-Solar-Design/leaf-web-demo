@@ -25,8 +25,8 @@ from test_w1_equipment import case, equipment, licensed  # noqa: F401
 from test_project_drawing_editor import lane, private_pg  # noqa: F401
 from test_project_solar_materialization import fresh  # noqa: F401
 
-# Canonical Solar includes tracking acceptance; creation tools remain unchanged.
-TOOLS = {"solar-settings", "solar-design-presets", "solar-trackers-to-panel-groups", "solar-panels-from-drawing", "solar-size-strings",
+# Canonical Solar includes tracking acceptance and Branch import; creation tools remain unchanged.
+TOOLS = {"solar-settings", "solar-import-branch-design", "solar-design-presets", "solar-trackers-to-panel-groups", "solar-panels-from-drawing", "solar-size-strings",
          "solar-combiners", "solar-feeders", "solar-homeruns", "solar-schedule",
          "solar-string-add", "solar-assign-equipment", "solar-string-multi-add", "solar-string-conductors", "solar-panel-groups", "solar-correct-string", "solar-solve-proposal", "solar-commit-solve", "solar-solaredge-accept", "solar-add-all-inverters"}
 HASHES = (
