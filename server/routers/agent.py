@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import hmac
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -288,8 +288,11 @@ def _pending_projection(approval: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _gate_deadline_passed(confirmation_id: str) -> bool:
-    """True when a gate-backed approval is past its GATE deadline.
+_PENDING_MAX = 100
+
+
+def _live_pending_rows(rows: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+    """The first `limit` rows that are not past their GATE deadline.
 
     The session row carries its own (longer) deadline, which the store's
     pending query already applies; a gate-minted approval is live only until
@@ -299,15 +302,23 @@ def _gate_deadline_passed(confirmation_id: str) -> bool:
     deadline alone. An unreadable or corrupt gate record keeps the row: the
     decision route answers that case itself (503 retryable / session-only),
     so hiding a possibly live approval here would be the wrong direction.
-    Bounded: one gate read per listed row, and the list is capped at 100.
+    One batched gate read for all candidates (never one per row), and the
+    limit applies AFTER the filter so a newer expired row never displaces an
+    older live one.
     """
     try:
-        record, status = agent_gate.read_pending_strict(confirmation_id)
-        if status != "ok" or record is None:
-            return False
-        return agent_gate._is_expired(record)
-    except Exception:  # noqa: BLE001 - an unreadable gate store keeps the row
-        return False
+        gate = agent_gate.read_pending_many([row["confirmation_id"] for row in rows])
+    except Exception:  # noqa: BLE001 - an unreadable gate store keeps every row
+        gate = {}
+    live: List[Dict[str, Any]] = []
+    for row in rows:
+        record, status = gate.get(str(row["confirmation_id"]), (None, "absent"))
+        if status == "ok" and record is not None and agent_gate._is_expired(record):
+            continue
+        live.append(row)
+        if len(live) >= limit:
+            break
+    return live
 
 
 def _decision_actor(tenant: Any) -> str:
@@ -333,10 +344,12 @@ def pending_approvals(session_id: str, limit: int = 100,
             ErrorCode.SESSION_NOT_FOUND, f"unknown session_id {session_id!r}",
             retryable=False, status_code=404,
         )
+    # Read the full bounded candidate window, then apply the caller's limit
+    # after the gate-deadline filter.
+    bounded = max(1, min(int(limit), _PENDING_MAX))
     rows = session_store.list_pending_approvals(
-        str(tenant), session_id, _decision_actor(tenant), limit=limit)
-    approvals = [_pending_projection(row) for row in rows
-                 if not _gate_deadline_passed(row["confirmation_id"])]
+        str(tenant), session_id, _decision_actor(tenant), limit=_PENDING_MAX)
+    approvals = [_pending_projection(row) for row in _live_pending_rows(rows, bounded)]
     return deps.tenant_echo(
         with_envelope_fields({"approvals": approvals, "count": len(approvals)}),
         tenant,

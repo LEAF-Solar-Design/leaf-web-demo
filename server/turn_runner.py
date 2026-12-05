@@ -189,6 +189,43 @@ def approval_ttl_s() -> float:
     return float(os.environ.get("SESSIONS_APPROVAL_TTL_S", "600"))
 
 
+def approval_event_with_deadline(tenant_id: str, data: Any) -> Any:
+    """`data` plus `expires_at`: the effective decision deadline in epoch seconds.
+
+    The harness's proposed_run / confirmation_required events carry no expiry,
+    so a reloaded card could not tell it had lapsed. The effective deadline is
+    the EARLIER of the session approval row's and, when the gate minted the id
+    for this tenant, the gate record's (the decision route answers 410 on
+    either). Both reads are by primary key. Never raises and never blocks
+    publication: anything unreadable returns `data` unchanged, and the input
+    dict is never mutated.
+    """
+    if not isinstance(data, dict):
+        return data
+    cid = data.get("confirmation_id")
+    if not isinstance(cid, str) or not cid:
+        return data
+    deadlines: List[float] = []
+    try:
+        row = session_store.get_approval(cid)
+        if row and row.get("tenant_id") == tenant_id and isinstance(row.get("expires_at"), (int, float)):
+            deadlines.append(float(row["expires_at"]))
+    except Exception:  # noqa: BLE001 - a display deadline never blocks publication
+        pass
+    try:
+        record = agent_gate.read_pending(cid)
+        if record and record.get("tenant_id") == tenant_id:
+            expires = agent_gate._parse_iso(record.get("expires_at"))
+            if expires is not None:
+                deadlines.append(expires.timestamp())
+    except Exception:  # noqa: BLE001
+        pass
+    finite = [d for d in deadlines if math.isfinite(d)]
+    if not finite:
+        return data
+    return dict(data, expires_at=min(finite))
+
+
 def _harness_url() -> str:
     """§2.1 env contract (census #12 chip 2): prefer LEAF_CONVERSE_HARNESS_URL
     (scripts/start-leaf.py exports both vars to the app), fall back to
@@ -2587,6 +2624,10 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                 # that publishes it. Publishing first and claiming after left a
                 # gap in which a cancel (or the watchdog) could claim and append
                 # a SECOND terminal event, so the transcript ended twice.
+                # The decision card's effective deadline rides on its event, so
+                # a reload after it lapsed renders Expired, not Approve/Deny.
+                if ev_type in ("proposed_run", "confirmation_required"):
+                    data = approval_event_with_deadline(tenant_id, data)
                 terminal_data: Optional[Dict[str, Any]] = None
                 with terminal_lock:
                     if terminal_flag.is_set():

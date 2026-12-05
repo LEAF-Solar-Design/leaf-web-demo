@@ -216,6 +216,10 @@ const EXPIRED_APPROVAL = 'Expired. Ask the assistant to propose it again.'
 // message waits for the session's active turn to end (409 turn_in_progress).
 const WAITING_FOR_TURN = 'Waiting for the current reply to finish...'
 
+// A confirm refused with 409 turn_in_progress is sent at most this many times
+// in total (the click plus automatic retries), then the row offers Resume.
+const MAX_CONFIRM_SENDS = 3
+
 // The same object when key is absent, so a no-op update does not re-render.
 function withoutKey(map, key) {
   if (!Object.prototype.hasOwnProperty.call(map, key)) return map
@@ -322,8 +326,20 @@ export default function ConversePanel({
   // turn_in_progress, plus phase 'waiting' (until the active turn ends) or
   // 'retrying' (its one automatic retry is in flight).
   const [waitingConfirms, setWaitingConfirms] = useState({})
-  // Confirmation ids that already spent their one automatic retry.
-  const retriedConfirmsRef = useRef(new Set())
+  // confirmation_id -> confirm sends so far (the click plus automatic retries);
+  // a confirm parked on 409 turn_in_progress is sent at most
+  // MAX_CONFIRM_SENDS times in total before the row falls back to Resume.
+  const confirmSendsRef = useRef(new Map())
+  // Confirmation ids whose confirm succeeded in this session: a pending poll
+  // read before that success can never bring their Resume back.
+  const confirmedApprovalsRef = useRef(new Set())
+  // Bumped on every session switch: a decide() that started under an older
+  // lifetime never touches the current session's banner, deciding or rows.
+  const sessionLifetimeRef = useRef(0)
+  // The current render's turn activity, read by a decide() whose closure is
+  // older than the 409 it is handling.
+  const modelActiveRef = useRef(false)
+  const turnCompletionsRef = useRef(0)
   // Confirmation ids with a decide() in flight: a retry racing a manual click
   // never sends the confirm twice.
   const confirmInFlightRef = useRef(new Set())
@@ -446,7 +462,8 @@ export default function ConversePanel({
     if (!sessionId) return undefined
     setEvents([]); setLocalTurns([]); setSendErr(null); clearAttachments()
     setDecidedLocal({}); setDeciding(null); setExpiredApprovals({})
-    setWaitingConfirms({}); retriedConfirmsRef.current = new Set()
+    setWaitingConfirms({}); confirmSendsRef.current = new Map()
+    confirmedApprovalsRef.current = new Set(); sessionLifetimeRef.current += 1
     setConnectionState('connecting'); setStoppedTurns(new Set())
     setEndedTurns(new Set())
     setQuestionChoices({ sendingQuestionIds: [] })
@@ -582,7 +599,8 @@ export default function ConversePanel({
       try {
         const approvals = await listPendingApprovals(sessionId)
         if (!closed) {
-          setPendingApprovals(approvals)
+          setPendingApprovals(Array.isArray(approvals) ? approvals.filter(
+            (approval) => !confirmedApprovalsRef.current.has(approval?.confirmation_id)) : approvals)
           setPendingApprovalsError(false)
           approvalsPollTickRef.current += 1
           setApprovalsPollTick(approvalsPollTickRef.current)
@@ -938,6 +956,8 @@ export default function ConversePanel({
     return { turns, decisions, plans, completed, quota, quotaRetry, grant, grantRefused, active, latestUsage,
              activeTurnId: activeTurn ? activeTurn.turnId : null }
   }, [sessionId, events, stoppedTurns, endedTurns])
+  modelActiveRef.current = model.active
+  turnCompletionsRef.current = model.completed.size
 
   // Durable turn text survives remounts. Current App-dispatched turns and
   // panel-sent follow-ups retain their existing precedence, keyed by turn_id.
@@ -1162,17 +1182,27 @@ export default function ConversePanel({
     if (!autoRetry) setWaitingConfirms((m) => withoutKey(m, confirmationId))
     const requestedContext = projectContext
     const requestedRevision = approvalScopeRef.current.revision
+    const lifetime = sessionLifetimeRef.current
+    // This request still belongs to the session lifetime it started in. A late
+    // answer from an older session never touches the current one's state.
+    const live = () => sessionLifetimeRef.current === lifetime && sessionIdRef.current === owningSessionId
     const prepare = prepareApprovedProjectRunRef.current
     const current = () => approvalScopeRef.current.revision === requestedRevision
-      && sessionIdRef.current === owningSessionId
+      && live()
       && projectContextRef.current?.project_id === requestedContext?.project_id
       && projectContextRef.current?.input_version_id === requestedContext?.input_version_id
       && !(ok && isWrite && (writeLockedRef.current || engineDirtyRef.current))
+    const completionsAtSend = turnCompletionsRef.current
+    confirmSendsRef.current.set(confirmationId, (confirmSendsRef.current.get(confirmationId) || 0) + 1)
     setDeciding(confirmationId); setSendErr(null)
     try {
       if (ok && isWrite && !(writeLockedRef.current || engineDirtyRef.current)) onBeforeWriteApprovalRef.current?.()
       const res = await resolveApproval(
         confirmationId, owningSessionId, ok, decisionRecorded, {
+          // A denial confirm is never posted once the panel left the session
+          // or scope it was decided in; approvals get the same check from
+          // beforeResume below, which resolveApproval runs at the same point.
+          ...(ok ? {} : { isCurrent: current }),
           beforeResume: async () => {
             if (!current()) return false
             if (!ok || !(isWrite || isSolve) || !requestedContext
@@ -1188,10 +1218,12 @@ export default function ConversePanel({
             return true
           },
         })
+      if (!live()) return
       if (res.held) {
         await refreshApprovalsRef.current?.()
         return
       }
+      confirmedApprovalsRef.current.add(confirmationId)
       setDecidedLocal((m) => ({ ...m, [confirmationId]: ok }))
       setPendingApprovals((current) => current.filter(
         (approval) => approval.confirmation_id !== confirmationId))
@@ -1199,23 +1231,28 @@ export default function ConversePanel({
         setLocalTurns((prev) => [...prev, { turnId: res.turn_id, text: null }])
       }
     } catch (e) {
+      if (!live()) return
       const kind = classifyAgentError(e)
       // 409 turn_in_progress: the decision is recorded, only the confirm
-      // message was refused while a turn runs. Wait for that turn to end and
-      // retry the confirm once, instead of parking the row on Resume.
-      if (kind === 'busy' && !autoRetry && !retriedConfirmsRef.current.has(confirmationId)
-        && sessionIdRef.current === owningSessionId) {
+      // message was refused while a turn runs. Park it and retry when that
+      // turn ends (or on the next approvals poll), up to MAX_CONFIRM_SENDS
+      // sends in total, instead of parking the row on Resume. A turn that
+      // started AND finished while this request was in flight counts as seen,
+      // so the retry fires at once rather than waiting for a poll.
+      if (kind === 'busy' && (confirmSendsRef.current.get(confirmationId) || 0) < MAX_CONFIRM_SENDS) {
+        const turnEnded = turnCompletionsRef.current > completionsAtSend
         setWaitingConfirms((m) => ({
           ...m,
           [confirmationId]: {
             phase: 'waiting', ok, blocked, owningSessionId, isWrite, tool, isSolve,
-            sawActive: model.active, armedTick: approvalsPollTickRef.current,
+            lifetime, revision: requestedRevision,
+            sawActive: modelActiveRef.current || turnEnded, armedTick: approvalsPollTickRef.current,
           },
         }))
         return
       }
       setSendErr(bannerFor(e))
-      if (kind === 'confirmation_expired' && sessionIdRef.current === owningSessionId) {
+      if (kind === 'confirmation_expired') {
         setExpiredApprovals((m) => ({ ...m, [confirmationId]: true }))
       }
       if (kind === 'approval_stale' || kind === 'confirmation_expired' || kind === 'not_found') {
@@ -1224,19 +1261,38 @@ export default function ConversePanel({
       }
     } finally {
       confirmInFlightRef.current.delete(confirmationId)
-      if (autoRetry) setWaitingConfirms((m) => withoutKey(m, confirmationId))
-      setDeciding(null)
+      // Only the request that owns the current state settles it: an older
+      // session's late finally never re-enables this session's buttons.
+      if (live()) {
+        if (autoRetry) {
+          setWaitingConfirms((m) => (m[confirmationId]?.phase === 'retrying' ? withoutKey(m, confirmationId) : m))
+        }
+        setDeciding((d) => (d === confirmationId ? null : d))
+      }
     }
   }
+
+  // A parked confirm may only retry for the session lifetime and approval
+  // scope it was decided in.
+  const parkedIsCurrent = (entry) => entry.lifetime === sessionLifetimeRef.current
+    && entry.owningSessionId === sessionIdRef.current
+    && entry.revision === approvalScopeRef.current.revision
 
   // Wakes confirms parked on 409 turn_in_progress. The trigger is the panel's
   // own turn-completion signal (model.active going false) once the blocking
   // turn has been seen, or, when the panel never saw that turn, the next
-  // completed 5 s approvals poll. Each confirmation retries exactly once; a
-  // retry that fails falls back to the Resume row.
+  // completed 5 s approvals poll. A retry refused again with 409 re-parks
+  // until MAX_CONFIRM_SENDS sends; any other failure falls back to the Resume
+  // row. An entry from another session lifetime or approval scope is dropped
+  // unsent, so its row falls back to Resume in the scope it belongs to.
   useEffect(() => {
     const ids = Object.keys(waitingConfirms)
     if (!ids.length) return
+    const stale = ids.filter((id) => waitingConfirms[id].phase === 'waiting' && !parkedIsCurrent(waitingConfirms[id]))
+    if (stale.length) {
+      setWaitingConfirms((m) => stale.reduce((next, id) => withoutKey(next, id), m))
+      return
+    }
     if (model.active) {
       if (ids.some((id) => waitingConfirms[id].phase === 'waiting' && !waitingConfirms[id].sawActive)) {
         setWaitingConfirms((m) => {
@@ -1255,7 +1311,6 @@ export default function ConversePanel({
       && (waitingConfirms[key].sawActive || approvalsPollTick > waitingConfirms[key].armedTick))
     if (!id) return
     const entry = waitingConfirms[id]
-    retriedConfirmsRef.current.add(id)
     setWaitingConfirms((m) => (m[id] ? { ...m, [id]: { ...m[id], phase: 'retrying' } } : m))
     void decide(id, entry.ok, entry.blocked, entry.owningSessionId, true,
       entry.isWrite, entry.tool, entry.isSolve, true)
@@ -1477,11 +1532,14 @@ export default function ConversePanel({
       if (model.plans.has(item.id)) return null
       const resolved = model.decisions.get(item.id)
       const localPick = decidedLocal[item.id]
-      const settled = resolved || localPick != null
+      // A confirm that answered 410 is Expired even when the recorded decision's
+      // confirmation_resolved event arrives: that decision can never run.
+      const confirmExpired = expiredApprovals[item.id] === true
+      const settled = !confirmExpired && (resolved || localPick != null)
       const settledOk = resolved ? resolved.approved : localPick
       // A replayed card whose recorded expiry passed is terminal too: no
       // Approve/Deny the decision route would only answer 410 for.
-      const expired = !settled && cardExpired(item)
+      const expired = confirmExpired || (!settled && cardExpired(item))
       const waiting = !!waitingConfirms[item.id]
       const isWrite = item.capability === 'drawing.write'
       const hold = writeHold(isWrite)

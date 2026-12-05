@@ -220,6 +220,25 @@ describe('an approval that answered 410 stays expired', () => {
       vi.useRealTimers()
     }
   })
+
+  it('keeps Expired when the recorded decision resolves after the confirm answered 410', async () => {
+    // The decision was recorded just before the deadline, the confirm landed
+    // just after it: the 410 wins over the confirmation_resolved event.
+    const expired = Object.assign(new Error('confirmation expired'), { status: 410 })
+    converse.resolveApproval.mockRejectedValueOnce(expired)
+    converse.classifyAgentError.mockImplementation((e) => (e?.status === 410 ? 'confirmation_expired' : 'unreachable'))
+    try {
+      await setup(proposal)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Approve' })) })
+      expect(log()).toHaveTextContent(EXPIRED)
+      await push({ type: 'confirmation_resolved', data: { confirmation_id: 'expired-approval', approved: true, by: 'operator' } })
+      expect(log()).toHaveTextContent(EXPIRED)
+      expect(log()).not.toHaveTextContent('Approved')
+      noDecisionButtons()
+    } finally {
+      converse.classifyAgentError.mockImplementation(() => 'unreachable')
+    }
+  })
 })
 
 describe('a replayed card past its recorded expiry stays expired', () => {
@@ -351,7 +370,9 @@ describe('an Approve that lands during an active turn retries once when the turn
     vi.useFakeTimers()
     try {
       await approveDuringTurn()
-      converse.resolveApproval.mockRejectedValueOnce(busyError())
+      // A failure other than 409 turn_in_progress ends the automatic retries
+      // at once (a 409 re-parks; see the three-send test below).
+      converse.resolveApproval.mockRejectedValueOnce(new Error('network down'))
       await push(event('turn_complete', 'live-turn', { stop_reason: 'end_turn' }))
       await settle()
       expect(converse.resolveApproval).toHaveBeenCalledTimes(2)
@@ -366,6 +387,190 @@ describe('an Approve that lands during an active turn retries once when the turn
       await tick(10000)
       expect(converse.resolveApproval).toHaveBeenCalledTimes(2)
       expect(screen.getByRole('button', { name: 'Resume approved request' })).toBeInTheDocument()
+    } finally {
+      restore()
+    }
+  })
+
+  it('re-parks a retry the server still refuses with 409 and retries on the next poll', async () => {
+    vi.useFakeTimers()
+    try {
+      await approveDuringTurn()
+      // The browser saw turn_complete, but the server has not released the
+      // turn lock yet: the retry answers 409 again.
+      converse.resolveApproval.mockRejectedValueOnce(busyError())
+      await push(event('turn_complete', 'live-turn', { stop_reason: 'end_turn' }))
+      await settle()
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(2)
+      expect(screen.getAllByText(WAITING).length).toBeGreaterThanOrEqual(1)
+      expect(resumeButton()).toBeNull()
+
+      converse.resolveApproval.mockResolvedValueOnce({ turn_id: 'resume-turn', status: 'started' })
+      await tick(5000)
+      await settle()
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(3)
+      expect(converse.resolveApproval.mock.calls[2].slice(0, 4)).toEqual(['busy-approval', 'session-1', true, true])
+      expect(screen.queryByText(WAITING)).toBeNull()
+      expect(resumeButton()).toBeNull()
+      expect(log()).toHaveTextContent('Approved')
+    } finally {
+      restore()
+    }
+  })
+
+  it('stops after three confirm sends that all answer 409 and offers Resume', async () => {
+    vi.useFakeTimers()
+    try {
+      await approveDuringTurn()
+      converse.resolveApproval.mockRejectedValueOnce(busyError()).mockRejectedValueOnce(busyError())
+      await push(event('turn_complete', 'live-turn', { stop_reason: 'end_turn' }))
+      await settle()
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(2)
+      expect(resumeButton()).toBeNull()
+
+      await tick(5000)
+      await settle()
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(3)
+      expect(screen.queryByText(WAITING)).toBeNull()
+      expect(screen.getByRole('button', { name: 'Resume approved request' })).toBeInTheDocument()
+
+      // Three sends in total: later polls and turns send nothing more.
+      await push(
+        event('turn_started', 'other-turn', { text: 'Something else.' }),
+        event('turn_complete', 'other-turn', { stop_reason: 'end_turn' }),
+      )
+      await tick(15000)
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(3)
+    } finally {
+      restore()
+    }
+  })
+
+  it('a poll read before the retry succeeded never brings Resume back', async () => {
+    vi.useFakeTimers()
+    try {
+      await approveDuringTurn()
+      let releasePoll
+      converse.listPendingApprovals.mockImplementationOnce(() => new Promise((resolve) => { releasePoll = resolve }))
+      await tick(5000)
+      expect(typeof releasePoll).toBe('function')
+
+      converse.resolveApproval.mockResolvedValueOnce({ turn_id: 'resume-turn', status: 'started' })
+      await push(event('turn_complete', 'live-turn', { stop_reason: 'end_turn' }))
+      await settle()
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(2)
+
+      // The stale poll (still resume_required) lands after the success.
+      await act(async () => { releasePoll([resumeRow]) })
+      await settle()
+      expect(resumeButton()).toBeNull()
+      await tick(10000)
+      expect(resumeButton()).toBeNull()
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(2)
+    } finally {
+      restore()
+    }
+  })
+
+  it('retries at once when a turn started and finished between the click and its 409', async () => {
+    vi.useFakeTimers()
+    converse.classifyAgentError.mockImplementation((e) => (e?.errorCode === 'turn_in_progress' ? 'busy' : 'unreachable'))
+    // Every approvals poll fails: only the panel's own turn signal can wake it.
+    converse.listPendingApprovals.mockRejectedValue(new Error('poll down'))
+    try {
+      let rejectClick
+      converse.resolveApproval.mockImplementationOnce(() => new Promise((_, reject) => { rejectClick = reject }))
+      await setup([
+        event('turn_started', 'idle-turn', { text: 'Count the panels.' }),
+        event('proposed_run', 'idle-turn', {
+          confirmation_id: 'busy-approval', tool: 'count_panels',
+          capability: 'drawing.read', params: { layer: 'roof' },
+        }),
+        event('turn_complete', 'idle-turn', { stop_reason: 'awaiting_approval' }),
+      ])
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Approve' })) })
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(1)
+
+      // Another turn starts and finishes before the 409 reaches the panel.
+      await push(
+        event('turn_started', 'other-turn', { text: 'Something else.' }),
+        event('turn_complete', 'other-turn', { stop_reason: 'end_turn' }),
+      )
+      converse.resolveApproval.mockResolvedValueOnce({ turn_id: 'resume-turn', status: 'started' })
+      await act(async () => { rejectClick(busyError()) })
+      await settle()
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(2)
+      expect(converse.resolveApproval.mock.calls[1].slice(0, 4)).toEqual(['busy-approval', 'session-1', true, true])
+      expect(screen.queryByText(WAITING)).toBeNull()
+    } finally {
+      restore()
+    }
+  })
+})
+
+describe('a decision from an earlier session never touches the next one', () => {
+  const proposalIn = (turnId, confirmationId) => [
+    event('turn_started', turnId, { text: 'Count the panels.' }),
+    event('proposed_run', turnId, {
+      confirmation_id: confirmationId, tool: 'count_panels',
+      capability: 'drawing.read', params: { layer: 'roof' },
+    }),
+    event('turn_complete', turnId, { stop_reason: 'awaiting_approval' }),
+  ]
+  const restore = () => {
+    converse.resolveApproval.mockReset()
+    converse.postMessage.mockReset()
+  }
+
+  it('never posts a denial confirm for session A after the panel moved to B', async () => {
+    try {
+      let releaseA
+      // The real resolveApproval: record, then the isCurrent hold, then the
+      // approval-only beforeResume hold, then the confirm message.
+      converse.resolveApproval.mockImplementationOnce(async (id, sid, approved, recorded, opts = {}) => {
+        await new Promise((resolve) => { releaseA = resolve })
+        if (opts.isCurrent && !opts.isCurrent()) return { held: true, recorded: true }
+        if (approved && opts.beforeResume && (await opts.beforeResume()) === false) return { held: true, recorded: true }
+        return converse.postMessage(sid, { confirm: { confirmationId: id, approved: !!approved } })
+      })
+      const view = render(<ConversePanel sessionId="session-a" onDismiss={vi.fn()} />)
+      await push(...proposalIn('a-turn', 'a-approval'))
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Deny' })) })
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(1)
+
+      view.rerender(<ConversePanel sessionId="session-b" onDismiss={vi.fn()} />)
+      await act(async () => { releaseA() })
+      expect(converse.postMessage).not.toHaveBeenCalled()
+    } finally {
+      restore()
+    }
+  })
+
+  it("a late error and finally from session A leave B's banner and deciding alone", async () => {
+    try {
+      let rejectA
+      converse.resolveApproval
+        .mockImplementationOnce(() => new Promise((_, reject) => { rejectA = reject }))
+        .mockImplementationOnce(() => new Promise(() => {}))
+      const view = render(<ConversePanel sessionId="session-a" onDismiss={vi.fn()} />)
+      await push(...proposalIn('a-turn', 'a-approval'))
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Approve' })) })
+
+      view.rerender(<ConversePanel sessionId="session-b" onDismiss={vi.fn()} />)
+      await push(...proposalIn('b-turn', 'b-approval'))
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Approve' })) })
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(2)
+      expect(converse.resolveApproval.mock.calls[1][0]).toBe('b-approval')
+      // B is deciding: its Approve reads Sending… and both buttons are disabled.
+      expect(screen.getByRole('button', { name: 'Sending…' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Deny' })).toBeDisabled()
+
+      await act(async () => { rejectA(new Error('network down')) })
+      expect(screen.queryByText(/reach the assistant/)).toBeNull()
+      // A's finally must not clear B's deciding state.
+      expect(screen.getByRole('button', { name: 'Sending…' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Deny' })).toBeDisabled()
+      expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
     } finally {
       restore()
     }

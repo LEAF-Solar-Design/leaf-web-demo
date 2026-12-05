@@ -390,6 +390,47 @@ def read_pending_strict(confirmation_id: str) -> tuple:
     return record, "ok"
 
 
+READ_PENDING_MANY_MAX = 100
+
+
+def read_pending_many(confirmation_ids: Any) -> Dict[str, tuple]:
+    """{confirmation_id: (record, status)} for every id, with the same statuses
+    as read_pending_strict().
+
+    One store read for the whole batch: a single `= ANY(...)` query on
+    Postgres (never one query and pool checkout per id), per-file reads on the
+    legacy store, which makes no database round trip at all. Bounded: more
+    than READ_PENDING_MANY_MAX distinct ids is a caller bug and raises
+    ValueError rather than issuing an unbounded query.
+    """
+    ids = list(dict.fromkeys(str(cid) for cid in confirmation_ids))
+    if len(ids) > READ_PENDING_MANY_MAX:
+        raise ValueError(f"read_pending_many accepts at most {READ_PENDING_MANY_MAX} ids")
+    if not ids:
+        return {}
+    if not _using_postgres():
+        return {cid: read_pending_strict(cid) for cid in ids}
+    db, _ = _pg_store()._load_platform()
+    with db.cursor() as cur:
+        cur.execute("SELECT * FROM agent_approvals WHERE confirmation_id = ANY(%s)", (ids,))
+        rows = cur.fetchall()
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        record = _pg_approval_record(row)
+        if record is not None:
+            by_id[str(row["confirmation_id"])] = record
+    result: Dict[str, tuple] = {}
+    for cid in ids:
+        record = by_id.get(cid)
+        if record is None:
+            result[cid] = (None, "absent")
+        elif not _record_is_wellformed(record, cid):
+            result[cid] = (None, "corrupt")
+        else:
+            result[cid] = (record, "ok")
+    return result
+
+
 def _write_pending(record: Dict[str, Any]) -> None:
     """Atomic publish (tmp file + os.replace), never an in-place rewrite.
 
