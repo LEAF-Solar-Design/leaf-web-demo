@@ -12,8 +12,9 @@ import os
 import re
 import time
 
+import agent_gate
 import build_plan
-import customization_flags
+import customization_flags as customization_flags
 import deps
 import entitlements
 import platform_link
@@ -85,7 +86,9 @@ def live_check(service, change) -> str | None:
         )
         if not enabled(5, change.tenant_id):
             return None
-        if customization_flags.plan_mode_enabled(change.tenant_id) and change.plan_digest is None:
+        if agent_gate.recorded_author_plan_mode(
+            change.tenant_id, change.authority_session_id, change.authority_turn_id,
+        ) and change.plan_digest is None:
             return None
         binding = _binding(identity)
         build = entitlements.entitlements_for(tier, [], False).get("build", False)

@@ -28,6 +28,7 @@ from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
 
+import agent_gate
 import author_quota
 import catalog
 import customization_flags
@@ -43,6 +44,7 @@ from deps import fb
 from envelopes import ErrorCode, error_obj, with_envelope_fields
 from tenant_id_validator import is_valid_tenant_id
 import tool_record_fields
+import turn_runner
 from tool_record_fields import ToolRecordFieldError
 from tool_validate import static_scan
 
@@ -836,7 +838,9 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     authority_turn_id = (
         authority_turn_id if isinstance(authority_turn_id, str) else None
     )
-    plan_mode = customization_flags.plan_mode_enabled(str(tenant).strip())
+    tenant_id = str(tenant).strip()
+    turn_choice = turn_runner.turn_plan_choice(tenant_id, authority_session_id, authority_turn_id)
+    plan_mode = agent_gate.author_plan_mode(tenant_id, authority_session_id, turn_choice)
     if not plan_mode and "description" not in req.model_fields_set:
         return _customization_error(CustomizationServiceError("description_required", 422))
     if plan_mode and not (authority_session_id and authority_turn_id):
@@ -981,13 +985,16 @@ def stage(
     try:
         service = CustomizationService.configured()
         enqueue = getattr(service, "enqueue_stage", service.stage)
+        tenant_id = str(tenant).strip()
+        turn_choice = turn_runner.turn_plan_choice(tenant_id, authority_session_id, authority_turn_id)
+        plan_mode = agent_gate.author_plan_mode(tenant_id, authority_session_id, turn_choice)
         result = enqueue(
             tenant=tenant, description=req.description, mode=req.mode, idempotency_key=req.idempotency_key,
             **({
                 "authority_session_id": authority_session_id,
                 "authority_turn_id": authority_turn_id,
             } if authority_session_id and authority_turn_id else {}),
-            **_stage_targets(req, customization_flags.plan_mode_enabled(str(tenant))),
+            **_stage_targets(req, plan_mode),
             **({"graph_input": req.graph_input} if req.graph_input is not None else {}),
         )
         if result.get("contract") == "leaf.customization-stage-job.v1":

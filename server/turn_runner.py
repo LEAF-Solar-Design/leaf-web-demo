@@ -257,6 +257,28 @@ def is_stage_authority_hint(hint: Any) -> bool:
             and hint.get("purpose") == "stage_authority")
 
 
+def read_turn_start(tenant_id: str, session_id: Optional[str],
+                    turn_id: Optional[str]) -> Optional[dict]:
+    """Read the tenant's app-owned turn start, if available."""
+    if not session_id or not turn_id:
+        return None
+    try:
+        return session_store.turn_started_data(session_id, turn_id, tenant_id)
+    except Exception:  # noqa: BLE001 - callers retain their defaults on an unavailable record
+        return None
+
+
+def recorded_plan_choice(started: Optional[dict]) -> Optional[bool]:
+    choice = (started or {}).get("plan_mode")
+    return choice if isinstance(choice, bool) else None
+
+
+def turn_plan_choice(tenant_id: str, session_id: Optional[str],
+                     turn_id: Optional[str]) -> Optional[bool]:
+    """Read the composer choice from the tenant's app-owned turn."""
+    return recorded_plan_choice(read_turn_start(tenant_id, session_id, turn_id))
+
+
 def finish_stage_authority(tenant_id: str, session_id: Optional[str],
                            turn_id: Optional[str], subject: Optional[str], *,
                            stop_reason: str = "stage_complete") -> bool:
@@ -814,6 +836,20 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         except project_context_binding.ContextError as exc:
             raise TurnRejected(exc.status_code, ErrorCode.BAD_PARAMS, str(exc), pre_harness=True) from exc
 
+    # The approval resume continues the author action on a new app turn.
+    if plan_mode is None and confirm and confirm.get("approved") is True:
+        confirmation_id = confirm.get("confirmation_id")
+        if isinstance(confirmation_id, str):
+            try:
+                approval = session_store.get_approval(confirmation_id)
+            except Exception:  # noqa: BLE001 - unreadable choice retains the rollout default
+                approval = None
+            if (approval and approval.get("kind") == "author_tool"
+                    and approval.get("tenant_id") == tenant_id
+                    and approval.get("session_id") == session_id
+                    and turn_plan_choice(tenant_id, session_id, approval.get("turn_id")) is False):
+                plan_mode = False
+
     authority_only = is_stage_authority_hint(classifier_hint)
     if authority_only and (not subject or confirm is not None or images or answers is not None
                            or credential_grant is not None or queued_id is not None):
@@ -879,6 +915,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         # (sol-critic PR #123 round 8, blocker 1.)
 
     user_data: Dict[str, Any] = {}
+    if plan_mode is not None:
+        user_data["plan_mode"] = plan_mode
     if entity_scope is not None:
         user_data["entity_scope"] = deepcopy(entity_scope)
     if project_execution_context is not None:
