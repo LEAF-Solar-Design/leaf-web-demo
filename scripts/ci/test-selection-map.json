@@ -197,6 +197,7 @@
     "server-agent-e2e",
     "server-agent-gate",
     "server-agent-gate-build-plan",
+    "server-agent-gate-plan-off",
     "server-cost-direct-use",
     "server-agent-gate-postgres",
     "server-agent-ledger-unreadable",

@@ -62,6 +62,10 @@ def plan_mode_enabled(tenant_id: str) -> bool:
     return enabled(5, tenant_id) and _tenant_mode_enabled("LEAF_STUDIO_PLAN_MODE", tenant_id)
 
 
+def effective_plan_mode(tenant_id: str, turn_choice: bool | None) -> bool:
+    return plan_mode_enabled(tenant_id) and turn_choice is not False
+
+
 def inline_review_enabled(tenant_id: str) -> bool:
     """Inline review rollout gate, never a security control."""
     return enabled(6, tenant_id) and _tenant_mode_enabled("LEAF_STUDIO_INLINE_REVIEW", tenant_id)
