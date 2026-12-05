@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { createSolarDrawingBinding, sameSolarDrawingBinding, solarDrawingBindingKey } from './solarDrawingBinding.js'
-import SolarSettingsForm from './SolarSettingsForm.jsx'
+import SolarSettingsForm, { BRANCH_IMPORT_TOOL } from './SolarSettingsForm.jsx'
 import { canOpenSolarSettingsForm } from './solarSettingsWire.js'
 import ProjectSolarReadPanel, { PROJECT_SOLAR_WORKSPACE_LABELS, projectSolarWorkspaceReason } from './ProjectSolarReadPanel.jsx'
 import ProjectSolveReview, { ProjectSolarSchemaForm } from './ProjectSolveReview.jsx'
@@ -17,8 +17,8 @@ const GRAPH_TOOLS = ['solar-panels-from-drawing', 'solar-panel-groups', 'solar-h
 const READ_TOOLS = ['solar-string-data', 'solar-electrical-schedules', 'solar-cable-export', 'solar-solaredge-tracking-read', 'solar-takeoff', 'solar-assignment-report']
 const SOLVE_TOOLS = ['solar-solve-proposal', 'solar-commit-solve', 'solar-correct-string']
 // App remounts this workspace when Settings publishes a new drawing version.
-// Carry only the latest submitted maximum edit across that remount.
-let maximumSettingsJob = null
+// Carry the latest Settings job with a follow-up across that remount.
+let settingsFollowupJob = null
 const DIGEST = new RegExp('^sha256:[0-9a-f]{64}$')
 const TOOL_NAME = new RegExp('^[a-z0-9][a-z0-9-]{0,127}$')
 export const PROJECT_SOLAR_WORKSPACE_SUBMIT_CODES = Object.freeze(Object.fromEntries([
@@ -145,7 +145,7 @@ function describeScope(props) {
       catalogEmpty = collected.length === 0
       rows = collected.filter((row) => {
         if (!plain(row) || typeof row.name !== 'string' || !TOOL_NAME.test(row.name)) throw new TypeError('Invalid catalog row')
-        return hostFor(row, props) !== 'unsupported'
+        return row.name === BRANCH_IMPORT_TOOL || hostFor(row, props) !== 'unsupported'
       })
       const declarations = new Map()
       const keys = rows.map((row) => {
@@ -276,8 +276,8 @@ export default function ProjectSolarWorkspace(props) {
   }, [props.projectClient])
 
   function retire(flow, changingFlow = false) {
-    if (sameSolarDrawingBinding(maximumSettingsJob?.binding, owner.binding) &&
-        maximumSettingsJob?.authorityKey === owner.authorityKey) maximumSettingsJob = null
+    if (sameSolarDrawingBinding(settingsFollowupJob?.binding, owner.binding) &&
+        settingsFollowupJob?.authorityKey === owner.authorityKey) settingsFollowupJob = null
     presentation.current = { ...presentation.current, retired: true, generation: presentation.current.generation + 1, drafts: new Map() }
     const close = latest.current.onClose, change = latest.current.onFlowChange
     notifications.current.push(() => {
@@ -286,10 +286,11 @@ export default function ProjectSolarWorkspace(props) {
     })
     repaint((value) => value + 1)
   }
-  function admitted(row) {
+  function admitted(row, settingsAction = false) {
     const next = describeScope(latest.current)
     return scope.alive && sameScope(owner, next) && !next.reason && !!latest.current.FlowRail &&
-      next.rows.includes(row) && !['unsupported', 'host_unavailable'].includes(hostFor(row, latest.current))
+      next.rows.includes(row) && ((settingsAction && row.name === BRANCH_IMPORT_TOOL) ||
+        !['unsupported', 'host_unavailable'].includes(hostFor(row, latest.current)))
   }
   function open(row) {
     if (latest.current.busy || typeof latest.current.onOpenTool !== 'function' || !admitted(row)) return
@@ -335,9 +336,11 @@ export default function ProjectSolarWorkspace(props) {
       const liveRow = next.rows.find((row) => row.name === runRow?.name)
       if (!next.reason && (!liveSelected || !liveRow)) return workspaceRefusal('ROW_NOT_ADMITTED')
       if (!admitted(liveSelected) || schemaDeclaration(liveSelected) !== view.schemaKey) return workspaceRefusal('NOT_ADMITTED')
-      if (!admitted(liveRow)) return workspaceRefusal('ROW_NOT_ADMITTED')
+      const branchImportFromSettings = liveRow.name === BRANCH_IMPORT_TOOL && selected?.name === 'solar-settings'
+      if (!admitted(liveRow, branchImportFromSettings)) return workspaceRefusal('ROW_NOT_ADMITTED')
       const crossToolAllowed = (liveRow.name === 'solar-commit-solve' && selected?.name === 'solar-solve-proposal')
         || (liveRow.name === 'solar-size-strings' && selected?.name === 'solar-panel-groups')
+        || branchImportFromSettings
       if (liveRow.name !== selected.name && !crossToolAllowed) return workspaceRefusal('ROW_MISMATCH')
       if (runRow.name === 'solar-commit-solve' && (!proposal || !validProposal(proposalReceipt) ||
           prepared?.proposalJobId !== proposal.jobId)) return workspaceRefusal('PROPOSAL_REQUIRED')
@@ -373,19 +376,25 @@ export default function ProjectSolarWorkspace(props) {
     catalogDigest: editorRow?.catalog_digest, newProjectIntentKey, onProjectSubmit: canWrite ? submit : undefined,
     busy, onClose: () => retire() }
   const sizingRow = owner.rows.find((row) => row.name === 'solar-size-strings')
+  const branchImportRow = owner.rows.find((row) => row.name === BRANCH_IMPORT_TOOL)
   const opening = !owner.reason && !!FlowRail && typeof props.onOpenTool === 'function'
   const panelGroupSizingProps = editorRow?.name === 'solar-panel-groups' ? {
     sizingCatalogDigest: sizingRow?.catalog_digest,
     onConfirmSizing: canWrite && sizingRow ? (prepared, options) => submit(prepared, options, sizingRow) : undefined,
     onOpenSizing: opening && sizingRow ? () => open(sizingRow) : undefined,
   } : {}
+  function followSettingsJob(jobId, tool) {
+    if (scope.isCurrent()) {
+      settingsFollowupJob = { jobId, tool, binding: createSolarDrawingBinding(owner.binding), authorityKey: owner.authorityKey }
+    }
+  }
   let editor = null
   if (host === 'settings') editor = <SolarSettingsForm {...shared}
-    onMaximumSubmitted={jobId => {
-      if (scope.isCurrent()) {
-        maximumSettingsJob = { jobId, binding: createSolarDrawingBinding(owner.binding), authorityKey: owner.authorityKey }
-      }
-    }} />
+    branchImportDigest={branchImportRow?.catalog_digest}
+    projectOutcome={projectOutcome}
+    onBranchImportSubmit={canWrite && branchImportRow ? (prepared, options) => submit(prepared, options, branchImportRow) : undefined}
+    onBranchSeedSubmitted={jobId => followSettingsJob(jobId, 'solar-settings')}
+    onMaximumSubmitted={jobId => followSettingsJob(jobId, 'solar-solve-proposal')} />
   if (host === 'step') editor = <StepEditor {...shared} row={editorRow} />
   if (host === 'graph') editor = <GraphForm {...shared} {...panelGroupSizingProps} tool={editorRow} isCurrent={scope.isCurrent}
     projectOutcome={projectOutcome} submissionSignal={submissionSignal} />
@@ -400,19 +409,21 @@ export default function ProjectSolarWorkspace(props) {
   const solveRow = owner.rows.find((row) => row.name === 'solar-solve-proposal')
   const commitRow = owner.rows.find((row) => row.name === 'solar-commit-solve')
   useLayoutEffect(() => {
-    const pending = maximumSettingsJob
+    const pending = settingsFollowupJob
     const { outcome, meta } = projectOutcome ?? {}
     if (!pending || outcome?.jobId !== pending.jobId || meta?.tool !== 'solar-settings' ||
         meta.authorityKey !== pending.authorityKey || !sameSolarDrawingBinding(meta.binding, pending.binding)) return
     if (outcome.state !== 'succeeded') {
-      maximumSettingsJob = null
+      settingsFollowupJob = null
       return
     }
     const output = { ...pending.binding, input_version_id: outcome.outputVersionId }
-    if (busy || !sameSolarDrawingBinding(output, owner.binding) || !solveRow || !admitted(solveRow) ||
+    const followup = owner.rows.find((row) => row.name === pending.tool)
+    if (busy || pending.authorityKey !== owner.authorityKey || !sameSolarDrawingBinding(output, owner.binding) ||
+        !followup || !admitted(followup) ||
         typeof props.onOpenTool !== 'function') return
-    maximumSettingsJob = null
-    if (!openTool || openTool.name === 'solar-settings') open(solveRow)
+    settingsFollowupJob = null
+    if (!openTool || (openTool.name === 'solar-settings' && pending.tool !== openTool.name)) open(followup)
   })
   if (host === 'solve') {
     if (selected.name === 'solar-correct-string' || (selected.name === 'solar-solve-proposal' && !proposal)) {

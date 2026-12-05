@@ -1278,6 +1278,78 @@ describe('Project Solar workspace composition', () => {
     expect(h.submit).not.toHaveBeenCalled()
   })
 
+  it('reopens Settings on the seeded Branch head and submits import through the workspace', async () => {
+    const settings = Row('solar-settings', 'project_request_required')
+    settings.label = 'Settings'
+    settings.solar = { schema: 'leaf.solar-tool-view.v1', name: settings.name, family: 'settings',
+      wave: 1, order: 10, entitlement: 'run_write', interaction: { mode: 'form' } }
+    settings.availability = { ...settings.availability, entitled: false, admission_checked: false, admission: null }
+    const importTool = 'solar-import-branch-design'
+    const importDigest = 'sha256:' + 'd'.repeat(64)
+    const importRow = { ...Row(importTool, 'project_request_required'), catalog_digest: importDigest,
+      availability: { ...settings.availability } }
+    const h = fixture(settings.name, { rows: [settings, importRow] })
+    const leafRecords = { objects: { 'LEAF-PROPERTIES': ['{}'] }, entities: [] }
+    const action = () => screen.queryByRole('button', { name: 'Import Branch design' })
+    let drawingContext = context(true)
+    drawingContext.intake.leaf_records = leafRecords
+    h.client.readContext.mockImplementation(async () => ({ ok: true, status: 200, data: drawingContext }))
+    h.client.prepareRun.mockImplementation((request) => Object.freeze({ ...request, ...h.snapshot }))
+    h.client.catalog.mockImplementation(async ({ intents }) => ({ ok: true, status: 200,
+      data: { families: [{ capabilities: intents.map(({ tool, catalogDigest }) => ({
+        ...Row(tool), catalog_digest: catalogDigest,
+      })) }] } }))
+
+    h.mount({ FlowRail: SolarFlowRail })
+    fireEvent.click(screen.getByRole('button', { name: /Settings/ }))
+    await waitFor(() => expect(screen.getByTestId('solar-settings-form')).toHaveAttribute('data-mode', 'initialize'))
+    expect(action()).toBeNull()
+    fireEvent.change(screen.getByLabelText('Panels in sequence'), { target: { value: '3' } })
+    fireEvent.change(screen.getByLabelText('Drawing units'), { target: { value: 'ft' } })
+    const start = screen.getByRole('button', { name: 'Start Solar design' })
+    await waitFor(() => expect(start).toBeEnabled())
+    fireEvent.click(start)
+    await screen.findByText('Solar settings submitted.')
+    expect(action()).toBeNull()
+    expect(h.submit).toHaveBeenCalledOnce()
+
+    const output = { ...B, input_version_id: '66666666-6666-4666-8666-666666666666' }
+    drawingContext = context()
+    Object.assign(drawingContext.context, { input_version_id: output.input_version_id, head_version_id: output.input_version_id })
+    drawingContext.intake.leaf_records = leafRecords
+    const graph = drawingContext.intake.solar_design_graph
+    Object.assign(graph, { rev: 1, electrical_zones: [], frames: [], panels: [], strings: [], inverters: [], routes: [],
+      schedules: [], opaque_stores: {}, orphaned_xdata: [] })
+    h.snapshot = { ...h.snapshot, binding: output }
+    const reopen = vi.fn()
+    h.view.unmount()
+    h.mount({ solarBinding: output, projectCatalog: { ...h.catalog, binding: output }, openTool: null,
+      onOpenTool: reopen, projectOutcome: { meta: { tool: settings.name, binding: B, authorityKey: 'epoch-1' },
+        outcome: { state: 'succeeded', jobId: JOB, outputVersionId: output.input_version_id } } })
+    expect(reopen).toHaveBeenCalledExactlyOnceWith(settings)
+    h.update({ openTool: settings })
+    fireEvent.click(await screen.findByRole('button', { name: 'Import Branch design' }))
+    await screen.findByText('Branch design import submitted.')
+    expect(h.submit).toHaveBeenCalledTimes(2)
+    const [intent, handoff] = h.submit.mock.calls[1]
+    expect(intent).toMatchObject({ binding: output, authorityKey: 'epoch-1', tool: importTool, catalogDigest: importDigest,
+      params: { drawing_id: output.drawing_id, expected_rev: 1 } })
+    expect(h.client.catalog.mock.lastCall[0].intents).toEqual([intent])
+    expect(handoff).toMatchObject({ binding: output, authorityKey: 'epoch-1', signal: h.scopeController.signal })
+
+    const imported = { ...output, input_version_id: '77777777-7777-4777-8777-777777777777' }
+    drawingContext.context = { ...drawingContext.context,
+      input_version_id: imported.input_version_id, head_version_id: imported.input_version_id }
+    graph.panels = [{ id: 'imported-panel' }]
+    graph.rev = 2
+    h.snapshot = { ...h.snapshot, binding: imported }
+    h.view.unmount()
+    h.mount({ solarBinding: imported, projectCatalog: { ...h.catalog, binding: imported }, openTool: settings,
+      projectOutcome: null })
+    await waitFor(() => expect(screen.getByTestId('solar-settings-form')).toHaveAttribute('data-mode', 'edit'))
+    expect(action()).toBeNull()
+  })
+
   it('R13E-31 sizing dispatches to the manual-global R9 project host', () => {
     const h = fixture('solar-size-strings')
     h.mount()

@@ -12,6 +12,39 @@ const projectReasonCode = new RegExp('^[A-Za-z][A-Za-z0-9_]{0,127}$');
 const projectJobId = new RegExp('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$');
 const panelsInSequenceHelp = 'For manual Roof sizing, this is the maximum number of panels per string for layout. Electrical sizing is checked separately.';
 const settingsSizingNotice = 'Some settings changes require string sizing again.';
+export const BRANCH_IMPORT_TOOL = 'solar-import-branch-design';
+const branchImportCollections = ['electrical_zones', 'frames', 'panels', 'strings', 'inverters', 'routes', 'schedules', 'orphaned_xdata'];
+const branchImportReasons = Object.freeze({
+  branch_records_unavailable: 'This drawing is missing usable Branch design records.',
+  branch_inverter_type_missing: 'A Branch inverter is missing its model. Set the model in Branch and upload the drawing again.',
+  branch_string_panel_unresolved: 'A Branch string refers to a panel that could not be found in the drawing.',
+  branch_graph_not_empty: 'Branch design can only be imported into an empty Solar design.',
+  branch_l2_unsupported: 'Branch designs with L2 collectors cannot be imported.',
+  branch_inblock_panel_ref_unsupported: 'This drawing has Branch strings that refer to panels inside blocks. Those references cannot be imported.',
+  branch_duplicate_string_membership: 'A panel belongs to more than one Branch string.',
+  invalid_branch_import_request: 'The Branch import request was invalid. Refresh the drawing and try again.',
+  graph_not_embedded: 'Start the Solar design before importing the Branch design.',
+  stale_graph_revision: 'The Solar design changed. Open the current drawing version and try again.',
+  sip_r1_stale_version: 'Open the current drawing version to import the Branch design.',
+  sip_r1_checkout_required: 'Take the drawing checkout before importing the Branch design.',
+  sip_r1_checkout_expired: 'The drawing checkout expired. Take the checkout again to import the Branch design.',
+  sip_r7_checkout_not_held: 'Take the drawing checkout before importing the Branch design.',
+  sip_r4_worker_unavailable: 'The Branch import worker is unavailable. Try again later.',
+});
+
+function branchImportFeedback(outcome, admission = null, reason = null) {
+  const code = admission?.error?.reason_code ?? outcome?.envelope?.error?.reason_code ?? reason ?? outcome?.reason;
+  const key = typeof code === 'string' && projectReasonCode.test(code) ? code.toLowerCase() : null;
+  return { text: key && Object.hasOwn(branchImportReasons, key) ? branchImportReasons[key]
+    : 'The Branch design could not be imported.', code: key ? code : null };
+}
+
+// Mirror the content check in solar_branch_import.has_content for the action's visibility.
+function emptyBranchImportGraph(graph) {
+  return branchImportCollections.every((key) => Array.isArray(graph?.[key]) && graph[key].length === 0)
+    && graph.opaque_stores && typeof graph.opaque_stores === 'object' && !Array.isArray(graph.opaque_stores)
+    && Object.keys(graph.opaque_stores).length === 0;
+}
 
 function projectFeedback(outcome, admission = null) {
   const code = admission?.error?.reason_code ?? outcome?.envelope?.error?.reason_code ?? outcome?.reason;
@@ -19,10 +52,10 @@ function projectFeedback(outcome, admission = null) {
     code: typeof code === 'string' && projectReasonCode.test(code) ? code : null };
 }
 
-function exactSettingsPreview(outcome, digest) {
+function exactProjectPreview(outcome, digest, tool) {
   if (!outcome?.ok || !Array.isArray(outcome.data?.families)) return { accepted: false, admission: null };
   const rows = outcome.data.families.flatMap((family) => Array.isArray(family?.capabilities) ? family.capabilities : [])
-    .filter((row) => row?.name === 'solar-settings');
+    .filter((row) => row?.name === tool);
   const accepted = (row) => {
     const view = row.availability;
     return row.catalog_digest === digest && view?.admission_checked === true
@@ -30,12 +63,14 @@ function exactSettingsPreview(outcome, digest) {
       && ['entitled', 'engine_ready', 'implemented', 'input_ready', 'runnable'].every((key) => view[key] === true)
       && Array.isArray(view.refusal_reasons) && view.refusal_reasons.length === 0;
   };
-  return { accepted: rows.length > 0 && rows.every(accepted),
-    admission: rows.find((row) => !accepted(row))?.availability?.admission ?? null };
+  const refusal = rows.find((row) => !accepted(row))?.availability;
+  return { accepted: rows.length > 0 && rows.every(accepted), admission: refusal?.admission ?? null,
+    reason: refusal?.refusal_reasons?.[0] };
 }
 
 function ProjectSettingsForContext(props) {
-  const { solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey, onProjectSubmit, busy, onClose } = props;
+  const { solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey, onProjectSubmit,
+    branchImportDigest, onBranchImportSubmit, projectOutcome, busy, onClose } = props;
   const panelsInSequenceHelpId = useId();
   const installationDesignHelpId = useId();
   let binding = null;
@@ -68,6 +103,7 @@ function ProjectSettingsForContext(props) {
   const [units, setUnits] = useState({ drawing_units: '', elevation_datum: 'unknown', crs: '' });
   const [publication, setPublication] = useState(null);
   const [feedback, setFeedback] = useState(null);
+  const [branchFeedback, setBranchFeedback] = useState(null);
   const [submitTrace, setSubmitTrace] = useState({ seq: 0, exit: null });
   const submitSequence = useRef(0);
   const submitScope = useRef(null);
@@ -109,6 +145,7 @@ function ProjectSettingsForContext(props) {
     setUnits({ drawing_units: '', elevation_datum: 'unknown', crs: '' });
     setPublication(null);
     setFeedback(null);
+    setBranchFeedback(null);
     setSubmitting(false);
     if (!dependencies) return () => { scope.alive = false; };
     const snapshot = projectClient.getSnapshot();
@@ -128,8 +165,12 @@ function ProjectSettingsForContext(props) {
           const outcome = await projectClient.readContext({ signal: current.signal });
           if (!current.isCurrent()) return;
           contextSettled = true;
-          setLoaded({ scope, state: outcome.ok ? deriveProjectSettingsState({ binding, contextView: outcome.data })
-            : { mode: 'refused', reason: 'context_unreadable' } });
+          const state = outcome.ok ? deriveProjectSettingsState({ binding, contextView: outcome.data })
+            : { mode: 'refused', reason: 'context_unreadable' };
+          const intake = outcome.data?.intake;
+          const records = intake?.leaf_records;
+          setLoaded({ scope, state, hasBranchRecords: records && typeof records === 'object' && !Array.isArray(records),
+            emptyBranchGraph: state.mode === 'edit' && emptyBranchImportGraph(intake.solar_design_graph) });
           if (!outcome.ok) setFeedback({ scope, generation: scope.generation, ...projectFeedback(outcome) });
         } catch {
           if (current.isCurrent()) {
@@ -208,7 +249,7 @@ function ProjectSettingsForContext(props) {
       try {
         const outcome = await projectClient.catalog({ intents: [candidate.intent], signal: preview.signal });
         if (!preview.isCurrent()) return;
-        const exact = exactSettingsPreview(outcome, catalogDigest);
+        const exact = exactProjectPreview(outcome, catalogDigest, 'solar-settings');
         if (exact.accepted) {
           // Keep the predicate after settlement: checkout rotation invalidates an armed preview too.
           scope.armed = { candidate, generation: scope.generation, isCurrent: preview.isCurrent };
@@ -268,6 +309,59 @@ function ProjectSettingsForContext(props) {
       : { [key]: projectDrafts[key] });
     return patch.ok || ['units_required', 'invalid_elevation_datum', 'invalid_crs'].includes(patch.reason);
   }));
+  const showBranchImport = state?.mode === 'edit' && loaded?.hasBranchRecords && loaded.emptyBranchGraph
+    && typeof branchImportDigest === 'string';
+  const branchAttempt = branchFeedback?.scope === scope && branchFeedback.digest === branchImportDigest
+    ? branchFeedback : null;
+  const failedBranchJob = branchAttempt?.jobId && projectOutcome?.outcome?.jobId === branchAttempt.jobId
+    && projectOutcome.outcome.state === 'failed' && projectOutcome.meta?.tool === BRANCH_IMPORT_TOOL
+    && projectOutcome.meta.authorityKey === authorityKey && sameSolarDrawingBinding(projectOutcome.meta.binding, binding);
+  const currentBranchFeedback = failedBranchJob ? branchImportFeedback(null, null, projectOutcome.outcome.reasonCode)
+    : branchAttempt;
+
+  async function importBranchDesign() {
+    if (!showBranchImport || !available || currentBranchFeedback?.jobId || scope.lock || latest.current.busy || !isScopeCurrent()
+        || typeof latest.current.onBranchImportSubmit !== 'function') return;
+    const pending = operation(false);
+    const isCurrent = () => pending.isCurrent() && latest.current.branchImportDigest === branchImportDigest;
+    const lock = {};
+    scope.lock = lock;
+    setSubmitting(true);
+    setBranchFeedback(null);
+    const showFeedback = (message) => {
+      if (isCurrent()) setBranchFeedback({ scope, digest: branchImportDigest, ...message });
+    };
+    try {
+      if (!isCurrent()) return;
+      if (failedBranchJob || scope.branchIntent?.catalogDigest !== branchImportDigest) {
+        scope.branchIntent = projectClient.prepareRun({ tool: BRANCH_IMPORT_TOOL,
+          params: { drawing_id: binding.drawing_id, expected_rev: state.rev },
+          catalogDigest: branchImportDigest, idempotencyKey: latest.current.newProjectIntentKey() });
+      }
+      const intent = scope.branchIntent;
+      const preview = await projectClient.catalog({ intents: [intent], signal: pending.signal });
+      if (!isCurrent()) return;
+      const exact = exactProjectPreview(preview, branchImportDigest, BRANCH_IMPORT_TOOL);
+      if (!exact.accepted) {
+        showFeedback(branchImportFeedback(preview, exact.admission, exact.reason));
+        return;
+      }
+      if (latest.current.busy || typeof latest.current.onBranchImportSubmit !== 'function') return;
+      const result = await latest.current.onBranchImportSubmit(intent, { binding, authorityKey, signal: pending.signal, isCurrent });
+      if (result?.ok && result.status === 202 && result.data?.status === 'submitted'
+          && typeof result.data.job_id === 'string' && projectJobId.test(result.data.job_id)) {
+        showFeedback({ text: 'Branch design import submitted.', jobId: result.data.job_id });
+      } else {
+        showFeedback(branchImportFeedback(result));
+      }
+    } catch {
+      showFeedback(branchImportFeedback(null));
+    } finally {
+      scope.lock = null;
+      if (isScopeCurrent()) setSubmitting(false);
+      pending.finish();
+    }
+  }
 
   async function submit(event) {
     const seq = ++submitSequence.current;
@@ -339,6 +433,9 @@ function ProjectSettingsForContext(props) {
         traceExit('submitted');
         if (accepted.candidate.maximumOnly) {
           latest.current.onMaximumSubmitted?.(result.data.job_id);
+        }
+        if (state.mode === 'initialize' && loaded?.hasBranchRecords && typeof latest.current.branchImportDigest === 'string') {
+          latest.current.onBranchSeedSubmitted?.(result.data.job_id);
         }
       } else {
         setFeedback({ scope, generation: scope.generation, ...projectFeedback(result) });
@@ -479,6 +576,15 @@ function ProjectSettingsForContext(props) {
         setPublication(null);
         setRefresh((value) => value + 1);
       }}>Refresh preview</button>}
+      {showBranchImport && <button type="button" onClick={importBranchDesign}
+        disabled={!available || typeof onBranchImportSubmit !== 'function' || busy || submitting || Boolean(currentBranchFeedback?.jobId)}>
+        Import Branch design
+      </button>}
+      {currentBranchFeedback && <div className="solar-settings-run" role="status">
+        {currentBranchFeedback.text}
+        {currentBranchFeedback.code && <details><summary>{PROJECT_SOLAR_WORKSPACE_LABELS.technical_details}</summary>
+          <code>{currentBranchFeedback.code}</code></details>}
+      </div>}
       <button type="button" onClick={() => onClose?.()}>Close</button>
     </section>
   );
@@ -487,11 +593,14 @@ function ProjectSettingsForContext(props) {
 
 export default function SolarSettingsForm(props) {
   const { context, readIntake, readVersions, checkoutHeld, busy, onSubmit, onClose, runMessage,
-    solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey, onProjectSubmit, onMaximumSubmitted } = props;
+    solarBinding, authorityKey, projectClient, catalogDigest, newProjectIntentKey, onProjectSubmit, onMaximumSubmitted,
+    branchImportDigest, onBranchImportSubmit, onBranchSeedSubmitted, projectOutcome } = props;
   if (Object.prototype.hasOwnProperty.call(props, 'solarBinding') || context?.projectId != null || context?.project_id != null) {
     return <ProjectSettingsForContext solarBinding={solarBinding} authorityKey={authorityKey}
       projectClient={projectClient} catalogDigest={catalogDigest} newProjectIntentKey={newProjectIntentKey}
-      onProjectSubmit={onProjectSubmit} onMaximumSubmitted={onMaximumSubmitted} busy={busy} onClose={onClose} />;
+      onProjectSubmit={onProjectSubmit} onMaximumSubmitted={onMaximumSubmitted}
+      branchImportDigest={branchImportDigest} onBranchImportSubmit={onBranchImportSubmit}
+      onBranchSeedSubmitted={onBranchSeedSubmitted} projectOutcome={projectOutcome} busy={busy} onClose={onClose} />;
   }
   return (
     <SettingsForContext

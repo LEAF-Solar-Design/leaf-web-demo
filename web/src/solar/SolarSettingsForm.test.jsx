@@ -91,8 +91,81 @@ function rerenderProject(view, harness, changes) {
   view.rerender(<SolarSettingsForm {...harness.props} />);
 }
 const previewCalls = (harness) => harness.fetchImpl.mock.calls.filter(([url]) => url.includes('/api/capabilities?'));
+function seededBranchIntake(leafRecords) {
+  return { ...IE.intake, ...(leafRecords ? { leaf_records: leafRecords } : {}), solar_design_graph: {
+    ...IE.intake.solar_design_graph, rev: 1, electrical_zones: [], frames: [], panels: [], strings: [],
+    inverters: [], routes: [], schedules: [], opaque_stores: {}, orphaned_xdata: [],
+  } };
+}
 
 describe('Canonical Solar settings form through the merged project client', () => {
+  it('shows Branch import only after the seeded head with Branch records is loaded', async () => {
+    const leafRecords = { objects: { 'LEAF-PROPERTIES': ['{}'] }, entities: [] };
+    const h = projectHarness({ intake: { ...IG.intake, leaf_records: leafRecords } });
+    const branchImportDigest = 'sha256:' + 'b'.repeat(64);
+    const onBranchImportSubmit = vi.fn((intent, options) => h.real.submitRun(intent, { signal: options.signal }));
+    Object.assign(h.props, { branchImportDigest, onBranchImportSubmit });
+    await h.real.acquireCheckout();
+    const view = render(<SolarSettingsForm {...h.props} />);
+    const branchAction = () => screen.queryByRole('button', { name: 'Import Branch design' });
+    await waitForMode('initialize');
+    expect(branchAction()).toBeNull();
+    changeInput('Panels in sequence', '3');
+    changeInput('Drawing units', 'ft');
+    await readyProject('Start Solar design');
+    fireEvent.click(screen.getByRole('button', { name: 'Start Solar design' }));
+    await screen.findByText('Solar settings submitted.');
+    expect(branchAction()).toBeNull();
+
+    h.intake = seededBranchIntake(leafRecords);
+    h.preview = previewData([previewRow({ name: 'solar-import-branch-design', catalog_digest: branchImportDigest })]);
+    const seededBinding = { ...projectBinding, input_version_id: '66666666-6666-6666-6666-666666666666' };
+    rerenderProject(view, h, { solarBinding: seededBinding });
+    await waitForMode('edit');
+    fireEvent.click(branchAction());
+    await screen.findByText('Branch design import submitted.');
+    const intent = onBranchImportSubmit.mock.calls[0][0];
+    expect(intent).toMatchObject({ binding: seededBinding, tool: 'solar-import-branch-design',
+      params: { drawing_id: seededBinding.drawing_id, expected_rev: 1 }, catalogDigest: branchImportDigest });
+    expect(h.client.catalog.mock.calls.at(-1)[0].intents).toEqual([intent]);
+
+    h.intake = seededBranchIntake();
+    rerenderProject(view, h, { solarBinding: { ...projectBinding, input_version_id: '77777777-7777-7777-7777-777777777777' } });
+    await waitForMode('edit');
+    expect(branchAction()).toBeNull();
+  });
+
+  it('explains a typed Branch import refusal before submitting a job', async () => {
+    const h = projectHarness({ intake: seededBranchIntake({ objects: {}, entities: [] }) });
+    const onBranchImportSubmit = vi.fn();
+    h.preview = previewData([previewRow({ name: 'solar-import-branch-design' }, {
+      admission: { status_code: 409, error: { reason_code: 'BRANCH_INVERTER_TYPE_MISSING' } },
+      input_ready: false, runnable: false, refusal_reasons: ['capability_not_ready'],
+    })]);
+    render(<SolarSettingsForm {...h.props} branchImportDigest={projectDigest} onBranchImportSubmit={onBranchImportSubmit} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Import Branch design' }));
+    expect(await screen.findByText('A Branch inverter is missing its model. Set the model in Branch and upload the drawing again.')).toBeTruthy();
+    expect(screen.getByText('BRANCH_INVERTER_TYPE_MISSING')).toBeTruthy();
+    expect(onBranchImportSubmit).not.toHaveBeenCalled();
+  });
+
+  it('explains a matched Branch worker refusal and enables a new attempt', async () => {
+    const h = projectHarness({ intake: seededBranchIntake({ objects: {}, entities: [] }),
+      preview: previewData([previewRow({ name: 'solar-import-branch-design' })]) });
+    const onBranchImportSubmit = vi.fn((intent, options) => h.real.submitRun(intent, { signal: options.signal }));
+    Object.assign(h.props, { branchImportDigest: projectDigest, onBranchImportSubmit });
+    await h.real.acquireCheckout();
+    const view = render(<SolarSettingsForm {...h.props} />);
+    const action = await screen.findByRole('button', { name: 'Import Branch design' });
+    fireEvent.click(action);
+    await screen.findByText('Branch design import submitted.');
+    expect(action).toBeDisabled();
+    rerenderProject(view, h, { projectOutcome: { meta: { binding: projectBinding, authorityKey: 'epoch-1',
+      tool: 'solar-import-branch-design' }, outcome: { jobId: projectJob, state: 'failed', reasonCode: 'sip_r1_checkout_expired' } } });
+    expect(await screen.findByText('The drawing checkout expired. Take the checkout again to import the Branch design.')).toBeTruthy();
+    expect(action).toBeEnabled();
+  });
+
   it.each(['EPSG:2227', null])('shows saved drawing coordinates read-only with CRS %s', async (crs) => {
     const units = { drawing_units: 'in', elevation_datum: 'local', crs };
     const h = projectHarness({ intake: { ...IE.intake, solar_design_graph: {

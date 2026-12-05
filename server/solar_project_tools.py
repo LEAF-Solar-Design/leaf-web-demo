@@ -2,6 +2,7 @@
 
 SUPPORTED_TOOLS = frozenset((
     "solar-settings",
+    "solar-import-branch-design",
     "solar-design-presets",
     "solar-trackers-to-panel-groups",
     "solar-panels-from-drawing",

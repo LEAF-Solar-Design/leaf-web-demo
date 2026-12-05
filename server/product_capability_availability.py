@@ -175,6 +175,25 @@ def annotate_w1_availability(families, tenant, drawing_id=None, *,
 
 
 NO_SEED_REQUEST = object()
+BRANCH_IMPORT_TOOL = "solar-import-branch-design"
+
+
+def _raw_head_has_branch_records(backend, tenant, drawing_id, version_entry):
+    """`version_entry` is the caller's already-resolved (version, key, entry): no second version read."""
+    import store
+    import write_loop
+
+    try:
+        resolved, key, entry = version_entry
+        if not backend.get(key).startswith(write_loop.DWG_MAGIC):
+            return False
+        _, intake = write_loop.read_intake(
+            backend, tenant, drawing_id, resolved, expected_source_sha256=entry["sha256"])
+        head, _ = store.resolve_version(backend, tenant, drawing_id, "head")
+        return resolved == head and isinstance(intake.get("leaf_records"), dict)
+    except Exception:
+        # Storage and intake proofs are advisory here. Keep the graph refusal on failure.
+        return False
 
 
 def w1_input_readiness(tenant, drawing_id=None, *, project_id=None, version="head",
@@ -226,14 +245,30 @@ def w1_input_readiness(tenant, drawing_id=None, *, project_id=None, version="hea
                 if seed_request is not NO_SEED_REQUEST:
                     reason = "seed_project_scope_unsupported"
             else:
+                # One version-entry read serves both advisory probes (Branch records, then the seed probe), so a
+                # readiness pass makes no more store reads than before the Branch-import check existed. A failed
+                # read is kept and re-raised inside the seed probe, whose containment below decides the answer.
+                version_entry = None
+                if seed_request is NO_SEED_REQUEST:
+                    try:
+                        version_entry = store.resolve_version_entry(backend, str(tenant), drawing_id, version)
+                    except Exception as read_error:
+                        version_entry = read_error
+                    if not isinstance(version_entry, BaseException) and _raw_head_has_branch_records(
+                            backend, str(tenant), drawing_id, version_entry):
+                        for name in (solar_tools.seed_tool(), BRANCH_IMPORT_TOOL):
+                            readiness[name] = {"input_ready": False, "input_reason": "canonical_project_required"}
+                        return readiness
                 # The seed probe is advisory: it may only IMPROVE on the answer this function gave before a seed existed.
                 # Any failure inside it, of any class (a storage driver's own exception included), leaves that answer
                 # and never becomes a 500. Fails closed.
                 try:
                     if seed_request is not NO_SEED_REQUEST:
                         solar_graph_seed.validate_seed_request(seed_request)
-                    resolved, _, entry = store.resolve_version_entry(
-                        backend, str(tenant), drawing_id, version)
+                    if isinstance(version_entry, BaseException):
+                        raise version_entry
+                    resolved, _, entry = (version_entry if version_entry is not None
+                                          else store.resolve_version_entry(backend, str(tenant), drawing_id, version))
                     source_hash = (entry["sha256"] if seed_request is NO_SEED_REQUEST
                                    else seed_request["source_intake_sha256"])
                     seed = solar_graph_seed.resolve_seed_context(
