@@ -9,19 +9,28 @@ import solar_solaredge_report as reports
 
 
 ANGLE = math.radians(17.2)
+METERS_PER_UNIT = 0.0254
+
+
+def drawing_centroids():
+    centres = []
+    for row in range(3):
+        for col in range(3):
+            x, y = col * 50, row * 90
+            centres.append([round(x * math.cos(ANGLE) - y * math.sin(ANGLE), 3),
+                            round(x * math.sin(ANGLE) + y * math.cos(ANGLE), 3)])
+    return centres
 
 
 def imported_graph():
     panels = []
-    for row in range(3):
-        for col in range(3):
-            x, y = col * 50, row * 90
-            panels.append({"id": str(len(panels)), "angle": math.degrees(ANGLE),
-                "centre": [round(x * math.cos(ANGLE) - y * math.sin(ANGLE), 3),
-                           round(x * math.sin(ANGLE) + y * math.cos(ANGLE), 3)],
-                "provenance": {"source_handle": f"A{len(panels):X}",
-                               "created_by": "solar-panels-from-drawing"}})
-    return {"project": {"units": {"drawing_units": "in", "meters_per_unit": 0.0254,
+    for i, (x, y) in enumerate(drawing_centroids()):
+        panels.append({"id": str(i), "angle": math.degrees(ANGLE),
+            "centre": [x * METERS_PER_UNIT, y * METERS_PER_UNIT],
+            "extra": {"centre_units": "m"},
+            "provenance": {"source_handle": f"A{i:X}",
+                           "created_by": "solar-panels-from-drawing"}})
+    return {"project": {"units": {"drawing_units": "in", "meters_per_unit": METERS_PER_UNIT,
                                   "compute_units": "m", "drawing_unit_is_feet": False}},
             "panels": panels, "frames": [{"id": "roof", "panel_refs": [p["id"] for p in panels],
                 "extra": {"grouping_basis": "geometry-only"},
@@ -41,10 +50,20 @@ def test_rounded_import_uses_recorded_rotation_without_graph_mutation(monkeypatc
     graph = imported_graph()
     before = copy.deepcopy(graph)
     with pytest.raises(importer.SolarEdgeImportError, match="lattice-angle-ambiguous"):
-        importer.lattice_row_angle([p["centre"] for p in graph["panels"]])
+        importer.lattice_row_angle(drawing_centroids())
     result = report(monkeypatch, graph)
     assert math.isclose(result["row_angle"], ANGLE, abs_tol=1e-12)
     assert graph == before
+
+
+def test_report_refuses_unmarked_native_centres_in_drawing_units():
+    graph = imported_graph()
+    for panel, centre in zip(graph["panels"], drawing_centroids()):
+        panel["centre"] = centre
+        del panel["extra"]
+    with pytest.raises(reports.SolarEdgeReportError, match="^NATIVE_PANEL_UNITS_STALE$"):
+        reports.report_from_matrices(graph, [], alignment_tolerance=0.01,
+                                     selection_order="unknown")
 
 
 @pytest.mark.parametrize("damage", ["skew", "producer", "frame-producer", "not-geometry",
@@ -52,7 +71,7 @@ def test_rounded_import_uses_recorded_rotation_without_graph_mutation(monkeypatc
 def test_rounding_correction_refuses_unsupported_or_inconsistent_evidence(monkeypatch, damage):
     graph = imported_graph()
     if damage == "skew":
-        graph["panels"][0]["centre"][1] += 0.1
+        graph["panels"][0]["centre"][1] += 0.1 * METERS_PER_UNIT
     elif damage == "producer":
         graph["panels"][0]["provenance"]["created_by"] = "fixture"
     elif damage == "frame-producer":
