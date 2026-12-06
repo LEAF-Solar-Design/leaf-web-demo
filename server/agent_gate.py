@@ -635,7 +635,8 @@ def _subject_bound_grants_required(subject: Optional[str]) -> bool:
 
 
 def grant_target(args: Optional[Dict[str, Any]],
-                 subject: Optional[str] = None) -> List[str]:
+                 subject: Optional[str] = None,
+                 policy_session_id: Optional[str] = None) -> List[str]:
     """The target a grant authorizes, as a two-element form so an action with NO
     target tool can never share a key with one whose tool is literally named
     "none".
@@ -648,12 +649,17 @@ def grant_target(args: Optional[Dict[str, Any]],
     is always ["none"]. Appending the subject binds the grant to the person who
     answered the chip. It rides `target`, which both the file and Postgres grant
     stores already carry end to end, so neither backend can bind while the other
-    does not. A caller that cannot resolve a subject keeps the old shared key,
-    and a key that stops matching costs one extra confirmation, never access.
+    does not. Where subjectless grants are allowed, the target omits the
+    subject. A key that stops matching requires a fresh confirmation.
+
+    App sessions can share a harness session and a subject. Include the app
+    session when supplied so each project requires its own consent.
     """
     target = ["tool", str(args["tool"])] if args and "tool" in args else ["none"]
     if subject:
         target = target + ["subject", str(subject)]
+    if policy_session_id is not None:
+        target = target + ["app_session", str(policy_session_id)]
     return target
 
 
@@ -1440,7 +1446,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
                 subject_match_required=subject_match_required,
                 audit_event=allow_event,
                 session_grant_target=(
-                    grant_target(args, subject)
+                    grant_target(args, subject, policy_session_id)
                     if act.policy == "confirm-once"
                     and not _subject_bound_grants_required(subject) else None),
                 rate_category=rate_category,
@@ -1522,7 +1528,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
             if (act.policy == "confirm-once"
                     and not _subject_bound_grants_required(subject)):
                 record_session_grant(tenant_id, session_id, act.name,
-                                     grant_target(args, subject))
+                                     grant_target(args, subject, policy_session_id))
             return _allow("allow_via_approval", confirmation_id=str(confirmation_id))
         return _awaiting(record)
 
@@ -1538,7 +1544,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
         if _subject_bound_grants_required(subject):
             return _create_and_await()
         if has_session_grant(tenant_id, session_id, act.name,
-                             grant_target(args, subject)):
+                             grant_target(args, subject, policy_session_id)):
             return _allow("allow_via_session_grant")
         return _create_and_await()
 
