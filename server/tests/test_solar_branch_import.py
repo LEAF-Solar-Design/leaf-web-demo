@@ -18,7 +18,9 @@ sys.path.insert(0, str(SERVER))
 import dxf_intake
 from solar_branch_import import derive_branch_design
 from solar_design_graph import GraphValidationError, validate_graph
+from solar_equipment import FIELDS as EQUIPMENT_FIELDS, equipment_candidate
 from solar_graph_seed import new_empty_graph
+from solar_sizing_client import manual_sizing_evidence, manual_voltage
 
 FIXTURE = SERVER / "tests" / "fixtures" / "branch_solved" / "branch_solved_min.dxf"
 UNITS = {"drawing_units": "in", "wcs_to_ucs": [1, 0, 0, 0, 0, 1, 0, 0,
@@ -96,9 +98,10 @@ def test_s1_fixture_preserves_order_links_and_settings():
             inverter["total_dc_inputs"]) == ("A", 1, 6, 12)
     assert inverter["extra"]["branch_plan"] == {"zone_name": "Zone 1", "string_count": 12, "module_count": 225}
     assert inverter["input_assignments"] == [
-        {"string_ref": strings["738"]["id"], "mppt_letter": "a", "input_number": 0, "branch_terminal_number": 1},
-        {"string_ref": lead["id"], "mppt_letter": "a", "input_number": 1, "branch_terminal_number": 1},
+        {"string_ref": strings["738"]["id"], "mppt_letter": "a", "input_number": 0},
+        {"string_ref": lead["id"], "mppt_letter": "a", "input_number": 1},
     ]
+    assert [strings[h]["provenance"]["branch_terminal_number"] for h in ("738", "72C")] == [1, 1]
     route = routes["77B"]
     assert route["route_kind"] == "start homerun"
     assert (route["from_ref"], route["to_ref"]) == (strings["738"]["id"], inverter["id"])
@@ -114,10 +117,50 @@ def test_tag_fields_override_display_and_preserve_explicit_terminals():
     label[4][1], label[6][1] = "B", "2"
     graph = validate_graph(derive_branch_design(empty_graph(), intake))
     inverter, = graph["inverters"]
+    string = by_handle(graph["strings"])["72C"]
     assert inverter["input_assignments"][1] == {
-        "string_ref": by_handle(graph["strings"])["72C"]["id"], "mppt_letter": "b",
-        "input_number": 1, "branch_terminal_number": 2,
+        "string_ref": string["id"], "mppt_letter": "b", "input_number": 1,
     }
+    assert string["provenance"]["branch_terminal_number"] == 2
+
+
+def test_s1_fixture_replays_canonical_inverter_slots():
+    intake = fixture_intake()
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    inverter, = graph["inverters"]
+    insert = next(row for row in intake["inserts"] if row["handle"] == "760")
+    assert inverter["position"] == pytest.approx([insert[axis] * .0254 for axis in ("x", "y", "z")])
+    assert inverter["rotation"] == 0.0
+    assert inverter["scale"] == insert["scale"]
+    assert (inverter["block_name"], inverter["layer"]) == ("Inverter", "Inverter")
+    assert inverter["mppt_inputs"] == dict.fromkeys("abcdef", 2)
+    assert (inverter["max_dc_voltage"], inverter["max_ac_power_kw"],
+            inverter["max_dc_power_kw"]) == (1000.0, 62.5, 93.75)
+    assert_equipment_replays(graph)
+
+
+def assert_equipment_replays(graph):
+    inverters = graph["inverters"]
+    requests = graph["extra"]["equipment"]["assignment_requests"]
+    assert requests == [{**assignment, "inverter_ref": inverter["id"]}
+                        for inverter in inverters
+                        for assignment in inverter["input_assignments"]]
+
+    # Provide sizing evidence so the canonical candidate can replay the slots.
+    settings = graph["settings"]
+    settings.update(voc_cold=manual_voltage(), global_string_sizing_confirmed=True)
+    settings["extra"]["string_sizing"] = manual_sizing_evidence(graph)
+    replay = equipment_candidate(graph, {
+        "expected_rev": graph["rev"],
+        "equipment": [{key: inverter[key] for key in EQUIPMENT_FIELDS} for inverter in inverters],
+        "assignments": requests,
+    })
+    assert {row["id"]: row["input_assignments"] for row in replay["inverters"]} == {
+        row["id"]: row["input_assignments"] for row in inverters
+    }
+    assert [row["inverter_ref"] for row in replay["strings"]] == [
+        row["inverter_ref"] for row in graph["strings"]
+    ]
 
 
 def test_chunked_membership_joins_literal_chunks_before_reading_sizing():
@@ -137,7 +180,7 @@ def test_model_join_uses_type_key_and_number_before_legacy_config():
     intake = fixture_intake()
     values = properties(intake)
     alternate = {"ModelName": "Fallback", "NumMpptTrackers": 6, "TotalDcInputs": 12,
-                 "MaxDcVoltage": 850, "MaxAcPowerKw": 45, "IsSolarEdge": False}
+                 "MaxDcVoltage": 850, "MaxAcPowerKw": 45, "MaxDcPowerKw": 65, "IsSolarEdge": False}
     values["InverterTypes"] = {"A": alternate}
     # Zone order and another zone's valid A plan must not change the A1 join.
     values["ElectricalZones"].insert(0, {"Name": "Elsewhere", "InverterModelName": "Other model"})
@@ -178,10 +221,87 @@ def test_zone_hardware_can_be_recovered_for_other_models():
     zone["InverterCountA"] = 4
     zone["DcAcRatioA"] = 1.2
     zone["StringSizerResponse"] = '{"pmp":400}'
+    values["InverterTypes"] = {"A": {"ModelName": "Different model", "MaxDcPowerKw": 75}}
     write_properties(intake, values)
     inverter, = validate_graph(derive_branch_design(empty_graph(), intake))["inverters"]
     assert (inverter["model"], inverter["max_dc_voltage"], inverter["max_ac_power_kw"]) == (
         "Different model", 900, 50)
+    assert inverter["max_dc_power_kw"] == 75
+
+
+def test_unknown_model_without_dc_power_keeps_main_import():
+    intake = fixture_intake()
+    values = properties(intake)
+    model = "Model without DC power"
+    values["ElectricalZones"][0]["InverterModelName"] = model
+    values["InverterTypes"] = {"A": {"ModelName": model, "MaxAcPowerKw": 45}}
+    write_properties(intake, values)
+
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    assert [len(graph[key]) for key in ("panels", "strings", "inverters", "routes")] == [6, 2, 1, 4]
+    inverter, = graph["inverters"]
+    assert set(inverter) == {
+        "id", "kind", "rev", "extra", "validity", "provenance", "number", "type_key", "is_l2",
+        "position", "model", "mppt_count", "total_dc_inputs", "max_dc_voltage", "max_ac_power_kw",
+        "is_solaredge", "input_assignments",
+    }
+    assert (inverter["model"], inverter["max_dc_voltage"], inverter["max_ac_power_kw"]) == (model, 1000, 45)
+    assert (inverter["mppt_count"], inverter["total_dc_inputs"], inverter["is_solaredge"]) == (6, 12, False)
+    insert = next(row for row in intake["inserts"] if row["handle"] == "760")
+    assert inverter["position"] == pytest.approx([insert[axis] * .0254 for axis in ("x", "y")])
+    strings = by_handle(graph["strings"])
+    assert inverter["input_assignments"] == [
+        {"string_ref": strings["738"]["id"], "mppt_letter": "a", "input_number": 0, "branch_terminal_number": 1},
+        {"string_ref": strings["72C"]["id"], "mppt_letter": "a", "input_number": 1, "branch_terminal_number": 1},
+    ]
+    assert all(string["inverter_ref"] == inverter["id"] for string in strings.values())
+    assert all(route["to_ref"] == inverter["id"] for route in graph["routes"])
+    assert "assignment_requests" not in graph["extra"].get("equipment", {})
+
+
+@pytest.mark.parametrize("tags", ["disagree", "without_layout"])
+def test_unknown_model_without_uniform_layout_imports_without_replay(tags):
+    intake = fixture_intake()
+    values = properties(intake)
+    model = "Model without layout"
+    values["ElectricalZones"][0]["InverterModelName"] = model
+    values["InverterTypes"] = {"A": {"ModelName": model, "MaxAcPowerKw": 45, "MaxDcPowerKw": 75,
+                                     "NumMpptTrackers": 6, "TotalDcInputs": 12}}
+    write_properties(intake, values)
+    if tags == "disagree":
+        xdata(intake, "72F")[1][1] = "3"
+    else:
+        xdata(intake, "72F")[1][1] = "0"
+        xdata(intake, xdata(intake, "738")[4][1])[1][1] = "0"
+
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    inverter, = graph["inverters"]
+    assert len(inverter["input_assignments"]) == 2
+    assert "mppt_inputs" not in inverter
+    assert "assignment_requests" not in graph["extra"].get("equipment", {})
+
+
+@pytest.mark.parametrize("incomplete", ["rotation", "scale"])
+def test_incomplete_replay_transform_preserves_main_placement(incomplete):
+    intake = fixture_intake()
+    insert = next(row for row in intake["inserts"] if row["handle"] == "760")
+    if incomplete == "rotation":
+        del insert["rot"]
+    else:
+        insert["scale"][0] = 0
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    inverter, = graph["inverters"]
+    assert len(inverter["position"]) == 2
+    assert "assignment_requests" not in graph["extra"].get("equipment", {})
+
+
+def test_nonfinite_inverter_elevation_refuses():
+    intake = fixture_intake()
+    insert = next(row for row in intake["inserts"] if row["handle"] == "760")
+    insert["z"] = float("inf")
+    with pytest.raises(GraphValidationError) as exc:
+        derive_branch_design(empty_graph(), intake)
+    assert (exc.value.code, exc.value.path) == ("BRANCH_INVERTER_TYPE_MISSING", "760")
 
 
 @pytest.mark.parametrize(("case", "code"), [
@@ -281,7 +401,8 @@ def solved_array():
                       "FullStringCount": full, "ShortStringLength": 18,
                       "ShortStringCount": short, "StringsPerInverter": 12})
         inverter = f"{0x9000 + number:X}"
-        intake["inserts"].append({"handle": inverter, "name": "Inverter", "x": number, "y": -10})
+        intake["inserts"].append({"handle": inverter, "name": "Inverter", "layer": "Inverter",
+                                  "x": number, "y": -10, "z": 0, "rot": 0, "scale": [1, 1, 1]})
         record(inverter, [[1000, ""], [1000, "A"], [1070, "0"]], "INSERT", {"Number": f"A{number}"})
         for index, length in enumerate([19] * full + [18] * short):
             ordinal += 1
@@ -331,3 +452,29 @@ def test_census_size_derivation_time_and_memory():
     plans = [inverter["extra"]["branch_plan"] for inverter in graph["inverters"]]
     assert sum(plan["string_count"] for plan in plans) == 38
     assert sum(plan["module_count"] for plan in plans) == 712
+
+
+def test_census_assignments_replay_across_all_inverters():
+    graph = derive_branch_design(empty_graph(), solved_array())
+    assert len(graph["extra"]["equipment"]["assignment_requests"]) == 38
+    assert_equipment_replays(graph)
+
+
+def test_census_omits_replay_when_one_inverter_lacks_dc_power():
+    intake = solved_array()
+    values = properties(intake)
+    model = "Model without DC power"
+    values["ElectricalZones"][0]["InverterModelNameB"] = model
+    values["InverterTypes"]["B"] = {"ModelName": model, "MaxDcVoltage": 1000, "MaxAcPowerKw": 45}
+    values["DesignContracts"]["Zone 1"]["InverterPlans"][-1]["TypeKey"] = "B"
+    write_properties(intake, values)
+    xdata(intake, "9004")[1][1] = "B"
+    row = next(row for row in intake["leaf_records"]["entities"] if row["handle"] == "9004")
+    row["attribs"]["Number"] = "B4"
+
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    assert [len(graph[key]) for key in ("panels", "strings", "inverters", "routes")] == [712, 38, 4, 76]
+    assert [inverter["model"] for inverter in graph["inverters"]] == [MODEL, MODEL, MODEL, model]
+    assert [len(inverter["input_assignments"]) for inverter in graph["inverters"]] == [12, 12, 12, 2]
+    assert all("mppt_inputs" not in inverter for inverter in graph["inverters"])
+    assert "assignment_requests" not in graph["extra"].get("equipment", {})

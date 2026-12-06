@@ -16,6 +16,7 @@ from dxf_intake import (
 )
 from intake_dxf import MAX_COORDINATE, MAX_POINTS
 from solar_design_graph import COLLECTIONS, GraphValidationError
+from solar_equipment import FIELDS as EQUIPMENT_FIELDS, _configuration
 from solar_project import INSTALLATION_DESIGNS, project_validity
 
 TOOL = "solar-import-branch-design"
@@ -63,8 +64,8 @@ _PROJECT = {
     "InstallationDesign": "installation_design",
 }
 # Branch Data/inverter_database_2026.db, Inverters row for STP 62-US-41.
-# The sample stores the model and wiring plan but omits its nameplate ratings.
-_NAMEPLATE = {"SMA Sunny Tripower CORE1 STP 62-US-41": (1000.0, 62.5)}
+# DC volts, AC kW, DC kW, uniform MPPT layout (6 trackers, 12 total inputs), SolarEdge flag.
+_NAMEPLATE = {"SMA Sunny Tripower CORE1 STP 62-US-41": (1000.0, 62.5, 93.75, (6, 2), False)}
 
 
 def has_content(graph):
@@ -431,6 +432,40 @@ def _tag(records, handle):
             "terminal": _uint(terminal), "mppt_count": _uint(mppt), "per_mppt": _uint(per_mppt)}
 
 
+def _replay_fields(inverter, geometry, scale, tags, layout, dc_power, is_solaredge, handle):
+    z, rotation, insert_scale = geometry.get("z"), geometry.get("rot"), geometry.get("scale")
+    if ((z is not None and (not _finite(z) or abs(z) > MAX_COORDINATE))
+            or (rotation is not None and not _finite(rotation))
+            or (type(insert_scale) is list and not all(_finite(value) for value in insert_scale))):
+        raise GraphValidationError(TYPE_MISSING, handle)
+    if z is None or rotation is None or type(insert_scale) is not list:
+        return None
+
+    # A known catalog layout or agreeing Branch tag fields identify the inputs
+    # per tracker. Aggregate tracker and input counts alone do not specify it.
+    if layout is None:
+        layouts = {(tag["mppt_count"], tag["per_mppt"]) for tag in tags}
+        if len(layouts) != 1:
+            return None
+        layout, = layouts
+    mppt, per_mppt = layout
+    if (not 1 <= mppt <= 26 or mppt != inverter["mppt_count"] or per_mppt <= 0
+            or mppt * per_mppt != inverter["total_dc_inputs"]):
+        return None
+    fields = {
+        "mppt_inputs": {chr(ord("a") + index): per_mppt for index in range(mppt)},
+        "max_dc_power_kw": dc_power, "is_solaredge": is_solaredge,
+        "position": [*inverter["position"], z * scale], "rotation": math.degrees(rotation),
+        "scale": insert_scale.copy(), "block_name": geometry.get("name"), "layer": geometry.get("layer"),
+    }
+    config = {key: fields[key] if key in fields else inverter[key] for key in EQUIPMENT_FIELDS}
+    try:
+        _configuration(config)
+    except GraphValidationError:
+        return None
+    return fields
+
+
 def _inverter(graph, handle, row, geometry, key, plans, configs, tags, scale, pmp_cache):
     type_key, number = key
     zone_name, zone, contract, plan = plans.get(key, (None, {}, {}, {}))
@@ -441,7 +476,7 @@ def _inverter(graph, handle, row, geometry, key, plans, configs, tags, scale, pm
         raise GraphValidationError(TYPE_MISSING, handle)
     if config.get("ModelName") != model:
         config = {}
-    dc, ac = _NAMEPLATE.get(model, (None, None))
+    dc, ac, dc_power, layout, is_solaredge = _NAMEPLATE.get(model, (None, None, None, None, None))
     dc = config.get("MaxDcVoltage") or dc
     if not dc and type_key == "A":
         # This zone field is the voltage used by the Type A cold-Voc check.
@@ -449,13 +484,13 @@ def _inverter(graph, handle, row, geometry, key, plans, configs, tags, scale, pm
     ac = config.get("MaxAcPowerKw") or ac or _zone_ac_power(zone, type_key, pmp_cache)
     if not _positive(dc) or not _positive(ac):
         raise GraphValidationError(TYPE_MISSING, handle)
+    branch_is_solaredge = config.get("IsSolarEdge", contract.get("IsSolarEdge"))
     mppt, total = _hardware(config, plan, graph["settings"], tags)
     inverter = _entity(graph, "inverter", handle, row["handle"])
     inverter.update(number=number, type_key=type_key, is_l2=False,
                     position=_xy((geometry.get("x"), geometry.get("y")), scale, UNAVAILABLE),
                     model=model, mppt_count=mppt, total_dc_inputs=total, max_dc_voltage=dc,
-                    max_ac_power_kw=ac, is_solaredge=config.get("IsSolarEdge", contract.get("IsSolarEdge")) is True,
-                    input_assignments=[])
+                    max_ac_power_kw=ac, is_solaredge=branch_is_solaredge is True, input_assignments=[])
     if plan:
         full_length, full_count, short_length, short_count = (
             _uint(plan.get(field, 0), code=TYPE_MISSING)
@@ -465,7 +500,9 @@ def _inverter(graph, handle, row, geometry, key, plans, configs, tags, scale, pm
             "zone_name": zone_name, "string_count": full_count + short_count,
             "module_count": full_length * full_count + short_length * short_count,
         }
-    return inverter
+    replay = _replay_fields(inverter, geometry, scale, tags, layout, config.get("MaxDcPowerKw") or dc_power,
+                            config.get("IsSolarEdge", contract.get("IsSolarEdge", is_solaredge)), handle)
+    return inverter, replay
 
 
 def _assign_terminals(inverter, strings):
@@ -608,15 +645,32 @@ def derive_branch_design(graph, source_intake):
     plans = _plan_index(properties)
     configs = _mapping(properties.get("InverterTypes") or {})
     inverter_ids, pmp_cache = {}, {}
+    replay_fields = {}
     for handle, (row, insert, key) in inverter_rows.items():
         assigned = assignments[handle]
-        inverter = _inverter(result, handle, row, insert, key, plans, configs,
-                             [tag for _, tag in assigned], scale, pmp_cache)
+        inverter, replay = _inverter(result, handle, row, insert, key, plans, configs,
+                                     [tag for _, tag in assigned], scale, pmp_cache)
         _assign_terminals(inverter, [(string["id"], tag) for string, tag in assigned])
         for string, _ in assigned:
             string["inverter_ref"] = inverter["id"]
         inverter_ids[handle] = inverter["id"]
         result["inverters"].append(inverter)
+        if replay is not None and all(
+                slot["input_number"] < replay["mppt_inputs"].get(slot["mppt_letter"], 0)
+                for slot in inverter["input_assignments"]):
+            replay_fields[inverter["id"]] = replay
+    # Equipment replay loads every inverter together. Keep the original records
+    # and terminal fields when the complete configuration cannot be replayed.
+    if replay_fields and len(replay_fields) == len(result["inverters"]):
+        requests = []
+        for inverter in result["inverters"]:
+            inverter.update(replay_fields[inverter["id"]])
+            for slot in inverter["input_assignments"]:
+                del slot["branch_terminal_number"]
+                requests.append({**slot, "inverter_ref": inverter["id"]})
+        for handle, (string, _) in strings_by_handle.items():
+            string["provenance"]["branch_terminal_number"] = string_tags[handle]["terminal"]
+        result["extra"]["equipment"] = {"assignment_requests": requests}
 
     for handle, source_handle, app, marker, string_id, target in resolved_routes:
         _fields(app, (1000, 1000), 5)
