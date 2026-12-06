@@ -72,6 +72,27 @@ def test_author_gate_plan_requirement(monkeypatch, rollout, choice, requires_pla
         assert result["decision"] == "allow", result
 
 
+def test_plan_off_author_requires_a_single_use_approval_for_each_build():
+    args = {"description": DESCRIPTION}
+    first_id = None
+    for _ in range(2):
+        pending = gate("author_tool", args, False)
+        assert pending["decision"] == "awaiting_approval"
+        assert pending["policy"] == "always-confirm"
+        cid = pending["confirmation_id"]
+        assert cid and cid != first_id
+        assert agent_gate.grant_approval(cid, by=SUBJECT)[0]
+
+        approved_args = dict(args, confirmation_id=cid)
+        resumed = gate("author_tool", approved_args, False)
+        assert (resumed["decision"], resumed["reason"]) == ("allow", "allow_via_approval")
+        replay = gate("author_tool", approved_args, False)
+        assert (replay["decision"], replay["reason"]) == ("deny", "approval_consumed")
+        first_id = cid
+
+    assert not agent_gate.grants_file().exists()
+
+
 def test_stored_plan_first_wins_over_off():
     session_policy.set_policy(SESSION, TENANT, "plan_first")
     result = gate("author_tool", {"description": DESCRIPTION}, False)

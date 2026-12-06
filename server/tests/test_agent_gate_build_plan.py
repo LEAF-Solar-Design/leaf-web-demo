@@ -156,6 +156,25 @@ def test_author_requires_an_approved_plan_even_with_an_ordinary_confirmation():
     assert redeem(cid)["reason"] == "plan_not_approved"
 
 
+def test_plan_approval_allows_one_build_and_the_next_requires_a_new_plan():
+    first_id = approve(turn="first-proposal")
+    first = redeem(first_id, turn="first-build")
+    assert (first["decision"], first["reason"]) == ("allow", "allow_via_approval")
+
+    second = call("author_tool", {"description": "model"}, turn="second-build")
+    assert (second["decision"], second["reason"]) == ("deny", "plan_required")
+    replay = redeem(first_id, turn="second-build")
+    assert (replay["decision"], replay["reason"]) == ("deny", "plan_consumed")
+
+    second_id = propose(turn="second-proposal")
+    assert second_id != first_id
+    assert redeem(second_id, turn="second-build")["reason"] == "plan_not_approved"
+    assert agent_gate.grant_approval(second_id, by=SUBJECT)[0]
+    second = redeem(second_id, turn="second-build")
+    assert (second["decision"], second["reason"]) == ("allow", "allow_via_approval")
+    assert not agent_gate.grants_file().exists()
+
+
 def test_concurrent_redemptions_authorize_once_without_a_grant_or_second_card():
     cid = approve(turn="proposal-turn")
     with ThreadPoolExecutor(max_workers=2) as pool:

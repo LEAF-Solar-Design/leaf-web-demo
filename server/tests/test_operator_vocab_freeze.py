@@ -328,7 +328,7 @@ def test_roles_file_gained_no_operator_role():
 # values; removing that entry restores the preceding fb2e01e3 pin. Every other action,
 # route and policy unchanged.
 FROZEN_TENANT_POLICY_SHA256 = (
-    "afbd9bc35ff79169a71de62eb6087b16d3d401025e1fa7e4603ec1bb74c86778")
+    "70135e22b04a2fd2c821767164f502b7334f6b45e4d005cc8ded84e138165cb8")
 
 FROZEN_TENANT_ACTIONS = {
     "request_confirmation": "always-confirm",
@@ -339,7 +339,7 @@ FROZEN_TENANT_ACTIONS = {
     "run_solve_tool": "always-confirm",
     "submit_live_solve": "confirm-once",
     "undo_drawing_version": "auto",
-    "author_tool": "confirm-once",
+    "author_tool": "always-confirm",
     "propose_build_plan": "always-confirm",
     "request_publication": "auto",
     "register_tool": "always-confirm",
