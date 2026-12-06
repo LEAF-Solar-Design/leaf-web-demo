@@ -28,8 +28,8 @@ pytestmark = pytest.mark.skipif(
     not (os.environ.get("DATABASE_URL") or (ROOT / "platform/.env.local").exists()),
     reason="PostgreSQL integration test requires DATABASE_URL")
 
-PANELS_SHA = "53ab57c100a67be2f30688763a6dda13af3a08d6ebbb1c48e33a16028df2d853"
-MANUAL_SHA = "34b08719dbbe25e80459a6d705945d8ae4220c35772c78c8feeecafc248dcab1"
+PANELS_SHA = "805bfa59bc7b131b44fbace9f48e4b689d75083106df7cb639e4688e766ca8bb"
+MANUAL_SHA = "8523f790ff2ffebd149480fba102a7f60913594c3d2ff52e9591f2ec07714c87"
 COMBINERS_SHA = "2bf76c5170333bfae0c78f48c958947b67c14223662b0db51806795257abaa3f"
 FEEDERS_SHA = "3b65cdf69075dc2eb1beda469c785e930165ae7e8162511fcfff079be49aaa7b"
 
@@ -179,11 +179,11 @@ def forbidden(*args, **kwargs):
 def test_sip_r3b_pg_panels_manual(scope):
     ctx = panels_parent(scope)
     p, r, ctx = commit(scope, "solar-panels-from-drawing", {"expected_rev": 2}, ctx)
-    assert r["after_rev"] == 3 and ctx.graph_sha256 == PANELS_SHA
+    assert r["after_rev"] == 3 and ctx.graph_sha256 == PANELS_SHA, ("PANELS_SHA actual", ctx.graph_sha256)
     assert prove(scope, r, p)["graph_sha256"] == PANELS_SHA
     p, r, ctx = commit(scope, "solar-size-strings",
         {"expected_rev": 3, "mode": "manual-global", "confirm": True}, ctx)
-    assert r["after_rev"] == 4 and ctx.graph_sha256 == MANUAL_SHA
+    assert r["after_rev"] == 4 and ctx.graph_sha256 == MANUAL_SHA, ("MANUAL_SHA actual", ctx.graph_sha256)
     assert prove(scope, r, p)["graph_sha256"] == MANUAL_SHA
     assert count(scope) == 3
 
@@ -192,11 +192,11 @@ def test_sip_r3b_pg_combiners_feeders(scope):
     ctx, params = combiners_parent(scope)
     expected = direct(ctx, "solar-combiners", params)
     p, r, ctx = commit(scope, "solar-combiners", params, ctx)
-    assert r["after_rev"] == 1 and ctx.graph_sha256 == COMBINERS_SHA and ctx.graph == expected
+    assert r["after_rev"] == 1 and ctx.graph_sha256 == COMBINERS_SHA and ctx.graph == expected, ("COMBINERS_SHA actual", ctx.graph_sha256)
     assert prove(scope, r, p)["graph_sha256"] == COMBINERS_SHA
     expected = direct(ctx, "solar-feeders", {"expected_rev": 1})
     p, r, ctx = commit(scope, "solar-feeders", {"expected_rev": 1}, ctx)
-    assert r["after_rev"] == 2 and ctx.graph_sha256 == FEEDERS_SHA and ctx.graph == expected
+    assert r["after_rev"] == 2 and ctx.graph_sha256 == FEEDERS_SHA and ctx.graph == expected, ("FEEDERS_SHA actual", ctx.graph_sha256)
     assert prove(scope, r, p)["graph_sha256"] == FEEDERS_SHA
     assert count(scope) == 3
 

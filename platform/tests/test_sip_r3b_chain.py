@@ -36,7 +36,7 @@ def manual(s):
     _, _, ctx = commit(s, "solar-panels-from-drawing", {"expected_rev": 2}, ctx)
     _, _, ctx = commit(s, "solar-size-strings",
         {"expected_rev": 3, "mode": "manual-global", "confirm": True}, ctx)
-    assert ctx.graph_sha256 == MANUAL_SHA
+    assert ctx.graph_sha256 == MANUAL_SHA, ("MANUAL_SHA actual", ctx.graph_sha256)
     return ctx
 
 
