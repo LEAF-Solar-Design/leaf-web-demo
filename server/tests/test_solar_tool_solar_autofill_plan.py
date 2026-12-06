@@ -92,9 +92,23 @@ def plan_api(autofill_api, monkeypatch):
     return autofill_api
 
 
-@pytest.fixture(scope="module")
-def plan_p(captured_graph):
-    return plan_builtin.run(copy.deepcopy(captured_graph[0]), P)
+@pytest.fixture
+def plan_p(graph):
+    return plan_builtin.run(copy.deepcopy(graph), P)
+
+
+def store_geometry_in_metres(graph):
+    """Convert legacy fixture geometry from drawing units to graph metres."""
+    scale = graph["project"]["units"]["meters_per_unit"]
+    for panel in graph["panels"]:
+        panel["centre"] = [coordinate * scale for coordinate in panel["centre"]]
+        panel["extra"]["centre_units"] = "m"
+    for frame in graph["frames"]:
+        frame["insertion_point"] = [coordinate * scale for coordinate in frame["insertion_point"]]
+        for row in frame["matrix"]:
+            for cell in row:
+                cell["x"] *= scale
+                cell["y"] *= scale
 
 
 def post_plan(client, params):
@@ -213,7 +227,8 @@ def test_autofill_plan_c1(graph, captured_graph):
     projected = port_corrections(out, captured_graph[2], captured_graph[3])
     assert projected == [{"chain": "direct", "from": DONOR, "panels": [MOVED_PANEL], "to": RECEIVER}]
     assert sha(projected) == "87285589060e862c3904d80bb9fce72737b841fc19205f81d14e3fb247089d52"
-    assert abs(out["corrections"][0]["distance"] - 1026.7857530610381) < 1e-9
+    scale = graph["project"]["units"]["meters_per_unit"]
+    assert abs(out["corrections"][0]["distance"] - 1026.7857530610381 * scale) < 1e-9
     expected = dict(as_request(graph, captured_graph[1]["corrections"],
                                captured_graph[2], captured_graph[3]),
                     operation="apply-corrections", alignment_tolerance=12.0)
@@ -279,6 +294,7 @@ def test_autofill_plan_edited_group_scans_last():
     value, panel_ids, frame_ids = committed([
         group("c", 72, (0.0, 1200.0)), group("a", 137, (0.0, 0.0)),
         group("b", 134, (0.0, 600.0))])
+    store_geometry_in_metres(value)
     remover = solar_local_graph._load_builtin("solar-panel-remove")
     value = remover.remove_panels(value, {"expected_rev": 0, "frame_ref": frame_ids["c"],
                                          "panel_refs": [panel_ids["c-71"]]})["graph"]
@@ -287,7 +303,8 @@ def test_autofill_plan_edited_group_scans_last():
     assert port_order(out, frame_ids) == ["a", "b", "c"]
     assert port_corrections(out, panel_ids, frame_ids) == [
         {"from": "c", "to": "a", "panels": ["c-0"], "chain": "direct"}]
-    assert abs(out["corrections"][0]["distance"] - 1062.875267235485) < 1e-9
+    scale = value["project"]["units"]["meters_per_unit"]
+    assert abs(out["corrections"][0]["distance"] - 1062.875267235485 * scale) < 1e-9
     assert port_counts(out["counts_after"], frame_ids) == {"a": 138, "b": 134, "c": 70}
     assert out["feasible"] is True and out["valid"] is True
     assert out["violations"] == [] and out["disruption"] == 2
@@ -318,6 +335,7 @@ def product_graph():
         value = remover.remove_panels(value, {"expected_rev": value["rev"],
                                              "frame_ref": frame_id, "panel_refs": refs})["graph"]
         rebuilt.append(frame_id)
+    store_geometry_in_metres(value)
     return af, value, geometry, rebuilt
 
 
@@ -338,8 +356,9 @@ def test_autofill_plan_product_parity(product_graph):
     assert port_corrections(out, panel_ids, frame_ids) == [
         {"from": DONOR, "to": RECEIVER, "panels": [MOVED_PANEL], "chain": "direct"}]
     distance = out["corrections"][0]["distance"]
-    assert distance == reference["corrections"][0]["distance"]
-    assert abs(distance - 1026.7857530610381) < 1e-9
+    scale = value["project"]["units"]["meters_per_unit"]
+    assert abs(distance - reference["corrections"][0]["distance"] * scale) < 1e-9
+    assert abs(distance - 1026.7857530610381 * scale) < 1e-9
     assert port_order(out, frame_ids)[-1] == DONOR
     assert sha(port_counts(out["counts_after"], frame_ids)) == AFTER_COUNTS
     assert out["apply"]["status"] == "ready"
@@ -359,8 +378,9 @@ def test_autofill_plan_multi_correction(graph, captured_graph, tolerance):
     assert [(r["from"], r["to"], r["panels"]) for r in projected] == [
         ("group:87F1", "group:84EC", ["8891", "8884", "8883", "8882", "8881", "8880", "887F"]),
         ("group:87F1", "group:81E1", ["8877", "8876", "8875", "8874", "8873", "8872", "8871"])]
-    for row, distance in zip(out["corrections"], [2402.3453454966875, 2665.9671565072563]):
-        assert abs(row["distance"] - distance) < 1e-9
+    scale = graph["project"]["units"]["meters_per_unit"]
+    for row, distance_inches in zip(out["corrections"], [2402.3453454966875, 2665.9671565072563]):
+        assert abs(row["distance"] - distance_inches * scale) < 1e-9
     assert sha(port_counts(out["counts_after"], captured_graph[3])) == (
         "cdd10f83726c225a44cddbe343538fe833aeafc59b6f726cff8914e0f5fe6fde")
     assert out["apply"]["status"] == "ready"
@@ -450,7 +470,7 @@ def test_autofill_plan_request_refusals(graph, params, code):
 
 
 def test_autofill_plan_kernel_refusal(graph, monkeypatch):
-    def refuse(*args):
+    def refuse(*args, **kwargs):
         raise AutofillError("x")
     monkeypatch.setattr(plan_builtin, "autofill", refuse)
     with pytest.raises(GraphValidationError) as error:
