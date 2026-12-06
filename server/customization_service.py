@@ -31,7 +31,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -2030,24 +2030,25 @@ class CustomizationService:
                 pass
         return result
 
-    def stage_source(self, *, tenant: Any, change_set_id: str) -> tuple[bytes, dict[str, str]]:
-        """Read only the original author's active, receipt-bound tool source."""
-        def eligible() -> ChangeSet:
+    def stage_source(
+        self, *, tenant: Any, change_set_id: str, admit_review_call: Callable[[str], bool],
+    ) -> tuple[bytes, dict[str, str]]:
+        """Read active staged source for its author or an eligible reviewer."""
+        def eligible() -> tuple[ChangeSet, str | None]:
             tenant_id = _tenant_id(tenant)
             if not enabled(5, tenant_id):
                 raise CustomizationServiceError("customization_stage_disabled", 404)
             binding = _binding(tenant)
-            if not isinstance(binding.subject, str) or not binding.subject.strip():
+            if (not binding or binding.verified is not True or binding.tenant_id != tenant_id
+                    or not isinstance(binding.subject, str) or not binding.subject.strip()
+                    or binding.subject != getattr(tenant, "subject", None)):
                 raise CustomizationServiceError("tenant_identity_binding_unavailable", 403)
-            if binding.role not in {"owner", "editor"}:
+            if binding.role not in {"owner", "editor", "reviewer"}:
                 raise CustomizationServiceError("tenant_role_denied", 403)
-            tier = entitlements.resolve_tier(tenant)
-            roles, elevated = entitlements.resolve_roles(tenant)
-            if not entitlements.entitlements_for(tier, roles, elevated).get("build", False):
-                raise CustomizationServiceError("builder_entitlement_missing", 403)
-            change = self.store.get_change_set(tenant_id=tenant_id, change_set_id=change_set_id)
+            key = {"tenant_id": tenant_id, "change_set_id": change_set_id}
+            change = self.store.get_change_set(**key)
             if (change.tenant_id != tenant_id or change.change_set_id != change_set_id
-                    or not change.author_subject or change.author_subject != binding.subject
+                    or not change.author_subject
                     or change.state is not ChangeState.STAGED
                     or change.change_kind not in {"create", "revise"}
                     or not isinstance(change.staged_commit, str)
@@ -2055,7 +2056,21 @@ class CustomizationService:
                     or not isinstance(change.catalog_digest, str)
                     or not re.fullmatch(r"[a-f0-9]{64}", change.catalog_digest)):
                 raise CustomizationServiceError("stage_source_not_available", 404)
-            return change
+            if binding.role in {"owner", "editor"} and change.author_subject == binding.subject:
+                tier = entitlements.resolve_tier(tenant)
+                roles, elevated = entitlements.resolve_roles(tenant)
+                if not entitlements.entitlements_for(tier, roles, elevated).get("build", False):
+                    raise CustomizationServiceError("builder_entitlement_missing", 403)
+                return change, None
+            if binding.role == "editor" or not customization_flags.inline_review_enabled(tenant_id):
+                raise CustomizationServiceError("stage_source_not_available", 404)
+            review = self.store.get_review_decision(**key, staged_commit=change.staged_commit)
+            request = self.store.get_publication_request(**key)
+            self._review_eligibility(
+                binding, change, review, request, gate_open=enabled(6, tenant_id),
+                staged_commit=change.staged_commit, catalog_digest=change.catalog_digest,
+            )
+            return change, binding.subject
 
         def declaration(change: ChangeSet) -> tuple[str, str]:
             if change.tool_target == "branch":
@@ -2074,18 +2089,34 @@ class CustomizationService:
                 raise CustomizationServiceError("stage_source_not_available", 404)
             return slug, tool["entry"]
 
-        change = eligible()
+        change, reviewer_subject = eligible()
+        if reviewer_subject is not None:
+            if not admit_review_call(reviewer_subject):
+                raise CustomizationServiceError("review_rate_limited", 429)
+            # A Branch commit can share the catalog digest of another revision.
+            # Compare both values with the durable staging transition before reading.
+            staged = {
+                (event.staged_commit, event.catalog_digest)
+                for event in self.store.audit_events(
+                    tenant_id=change.tenant_id, change_set_id=change.change_set_id,
+                )
+                if event.tenant_id == change.tenant_id and event.change_set_id == change.change_set_id
+                and event.prior_state is ChangeState.STAGING and event.next_state is ChangeState.STAGED
+            }
+            if staged != {(change.staged_commit, change.catalog_digest)}:
+                raise CustomizationServiceError("stage_source_not_available", 404)
+            self._verify_catalog(change.tenant_id, change.staged_commit, change.catalog_digest)
         slug, path = declaration(change)
         # Metadata reads can block too. Recheck before crossing the private hop.
-        if eligible() != change:
+        if eligible() != (change, reviewer_subject):
             raise CustomizationServiceError("stage_source_not_available", 404)
         if change.tool_target == "branch":
             data, headers = self._branch_staged_source(change, path)
         else:
             data, headers = self._harness_staged_source(change, slug)
-        if eligible() != change or declaration(change) != (slug, path):
+        if eligible() != (change, reviewer_subject) or declaration(change) != (slug, path):
             raise CustomizationServiceError("stage_source_not_available", 404)
-        if eligible() != change:
+        if eligible() != (change, reviewer_subject):
             raise CustomizationServiceError("stage_source_not_available", 404)
         return data, {**headers, "X-Leaf-Source-Path": path}
 

@@ -139,6 +139,34 @@ def test_self_refused_in_all_mode_and_a_different_owner_can_publish(review, monk
     assert review.post().json()["approval_kind"] == "independent"
 
 
+def test_independent_reviewer_reads_exact_branch_source_then_approves(review):
+    url = f"/api/author/stages/{review.change.change_set_id}?view=source"
+    review.viewer("auth0|author", "owner")
+    author_source = review.client.get(url)
+    assert author_source.status_code == 200, author_source.text
+    review.viewer("auth0|reviewer", "reviewer")
+    assert review.context().json()["viewer_may_approve"] is True
+    source = review.client.get(url)
+    assert source.status_code == 200, source.text
+    assert source.content == author_source.content == review.files["main.csx"]
+    assert source.headers["x-leaf-source-commit"] == review.body["staged_commit"]
+    result = review.post()
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "published"
+    refused(review.client.get(url), 404, "stage_source_not_available")
+
+
+def test_reviewer_of_another_pending_change_cannot_read_decided_source(review):
+    result = review.post(decision="request_changes", comment="Needs changes")
+    assert result.status_code == 200, result.text
+    pending = staged_change(review.store)
+    context = review.client.get(REVIEWS + "/context", params={"change_set_id": pending.change_set_id})
+    assert context.status_code == 200, context.text
+    assert context.json()["viewer_may_approve"] is True
+    url = f"/api/author/stages/{review.change.change_set_id}?view=source"
+    refused(review.client.get(url), 409, "review_already_decided")
+
+
 def test_studio_approval_advances_effective_catalog(review, monkeypatch):
     change = staged_change(review.store)
     monkeypatch.setattr(review.service, "_verify_catalog", lambda *args: None)
@@ -421,6 +449,15 @@ def test_rate_limit_is_per_subject(review):
     refused(review.post(), 429, "review_rate_limited")
     review.viewer("auth0|different", "owner")
     assert review.post().status_code == 200
+
+
+def test_reviewer_source_read_shares_review_rate_limit(review):
+    url = f"/api/author/stages/{review.change.change_set_id}?view=source"
+    for _ in range(29):
+        refused(review.post(catalog_digest="old"), 409, "review_target_stale")
+    source = review.client.get(url)
+    assert source.status_code == 200, source.text
+    refused(review.client.get(url), 429, "review_rate_limited")
 
 
 @pytest.mark.parametrize(("kind", "approver", "staff"), [

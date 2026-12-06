@@ -28,6 +28,51 @@ from pathlib import Path
 import pytest
 
 
+def test_cross_tenant_reviewer_cannot_read_staged_source(monkeypatch, tmp_path):
+    import json
+    from unittest.mock import Mock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import deps
+    from customization_service import CustomizationService
+    from customization_store import SQLiteCustomizationStore
+    from routers.author import router
+    from test_customization_runtime import staged_change
+
+    store = SQLiteCustomizationStore(tmp_path / "staged-catalog.db")
+    store.initialize()
+    change = staged_change(store, tenant_id="tenant-a")
+    own_change = staged_change(store, tenant_id="tenant-b", suffix="b")
+    reviewer = deps.TenantContext("tenant-b", subject="auth0|reviewer")
+    monkeypatch.setattr(deps, "auth_live", lambda: True)
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_ALLOW_STATIC_BINDINGS", "1")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_TENANT_BINDINGS", json.dumps({
+        "tenant-b": {"subject": reviewer.subject, "role": "reviewer"},
+    }))
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R6_MODE", "all")
+    monkeypatch.setenv("LEAF_STUDIO_INLINE_REVIEW", "all")
+    service = CustomizationService(store)
+    monkeypatch.setattr(service, "_publication_policy_state", lambda _: (True, True))
+    monkeypatch.setattr(CustomizationService, "configured", classmethod(lambda cls: service))
+    source_hop = Mock()
+    monkeypatch.setattr(service, "_harness_staged_source", source_hop)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[deps.require_tenant] = lambda: reviewer
+    with TestClient(app) as client:
+        context = client.get("/api/author/reviews/context", params={"change_set_id": own_change.change_set_id})
+        assert context.json()["viewer_may_approve"] is True
+        response = client.get(f"/api/author/stages/{change.change_set_id}?view=source")
+    assert response.status_code == 404, response.text
+    assert response.json()["reason_code"] == "stage_source_not_available"
+    assert "x-leaf-source-commit" not in response.headers
+    source_hop.assert_not_called()
+
+
 @pytest.fixture
 def authored_view_lane(monkeypatch, tmp_path):
     """Independent published Git + durable pin lane; never the template fixture.

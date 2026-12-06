@@ -364,12 +364,17 @@ it('offers no deploy for a self-built tool whose compile failed, only the retry'
   expect(postReview).not.toHaveBeenCalled()
 })
 
-it('keeps the independent review buttons for a reviewer who is not the author', async () => {
+it('shows the staged source and decision buttons to an independent reviewer', async () => {
   reviewContext.mockResolvedValue({ viewer_may_approve: true, approval_kind_if_approved: 'independent', review: null })
   await mount()
   expect(button('Approve')).toBeEnabled()
   expect(button('Request changes')).toBeEnabled()
   expect(screen.getByText('Review')).toBeVisible()
+  expect(getAuthorStageSource).toHaveBeenCalledWith('change', receipt.staged_commit, expect.any(AbortSignal))
+  const source = screen.getByText(/main\.csx · 2 lines/)
+  fireEvent.click(source)
+  expect(source.closest('details')).toHaveAttribute('open')
+  expect(screen.getByText(/<img src=x>/)).toBeVisible()
   expect(screen.queryByRole('button', { name: 'Deploy to AutoCAD' })).toBeNull()
   expect(screen.queryByText('What will be deployed')).toBeNull()
 })
