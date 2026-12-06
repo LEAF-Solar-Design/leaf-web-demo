@@ -1121,7 +1121,7 @@ def stage_status_route(
                 or request.query_params.multi_items() != [("view", "source")]):
             raise CustomizationServiceError("invalid_stage_source_request", 422)
         data, binding = CustomizationService.configured().stage_source(
-            tenant=tenant, change_set_id=change_set_id)
+            tenant=tenant, change_set_id=change_set_id, admit_review_call=_admit_review_call)
         return Response(data, media_type="application/octet-stream", headers={**binding, **headers})
     except ChangeSetNotFoundError:
         response = _customization_error(CustomizationServiceError("stage_source_not_available", 404))

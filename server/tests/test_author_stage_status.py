@@ -172,6 +172,18 @@ def test_missing_owned_stage_is_not_fabricated(status_api):
     assert _snapshot(status_api.store) == before
 
 
+def test_stage_source_does_not_accept_the_subjectless_status_backedge(status_api, monkeypatch):
+    _seed(status_api, "staged")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R6_MODE", "all")
+    monkeypatch.setenv("LEAF_STUDIO_INLINE_REVIEW", "all")
+    before = _snapshot(status_api.store)
+    response = status_api.client.get(f"{PATH}?view=source", headers=_headers())
+    assert response.status_code == 403, response.text
+    assert response.json()["reason_code"] == "tenant_identity_binding_unavailable"
+    assert "no-store" in response.headers["cache-control"]
+    assert _snapshot(status_api.store) == before
+
+
 def test_jwt_uses_server_authority_instead_of_caller_tenant(status_api):
     _seed(status_api, "queued")
     before = _snapshot(status_api.store)

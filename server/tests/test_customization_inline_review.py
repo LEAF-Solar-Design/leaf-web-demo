@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import sqlite3
 from threading import Event
+from unittest.mock import Mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -137,6 +138,34 @@ def test_self_refused_in_all_mode_and_a_different_owner_can_publish(review, monk
     assert decisions(review) == ([], [])
     review.viewer("auth0|other", "owner")
     assert review.post().json()["approval_kind"] == "independent"
+
+
+def test_independent_reviewer_reads_exact_branch_source_then_approves(review):
+    url = f"/api/author/stages/{review.change.change_set_id}?view=source"
+    review.viewer("auth0|author", "owner")
+    author_source = review.client.get(url)
+    assert author_source.status_code == 200, author_source.text
+    review.viewer("auth0|reviewer", "reviewer")
+    assert review.context().json()["viewer_may_approve"] is True
+    source = review.client.get(url)
+    assert source.status_code == 200, source.text
+    assert source.content == author_source.content == review.files["main.csx"]
+    assert source.headers["x-leaf-source-commit"] == review.body["staged_commit"]
+    result = review.post()
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "published"
+    refused(review.client.get(url), 404, "stage_source_not_available")
+
+
+def test_reviewer_of_another_pending_change_cannot_read_decided_source(review):
+    result = review.post(decision="request_changes", comment="Needs changes")
+    assert result.status_code == 200, result.text
+    pending = staged_change(review.store)
+    context = review.client.get(REVIEWS + "/context", params={"change_set_id": pending.change_set_id})
+    assert context.status_code == 200, context.text
+    assert context.json()["viewer_may_approve"] is True
+    url = f"/api/author/stages/{review.change.change_set_id}?view=source"
+    refused(review.client.get(url), 409, "review_already_decided")
 
 
 def test_studio_approval_advances_effective_catalog(review, monkeypatch):
@@ -421,6 +450,56 @@ def test_rate_limit_is_per_subject(review):
     refused(review.post(), 429, "review_rate_limited")
     review.viewer("auth0|different", "owner")
     assert review.post().status_code == 200
+
+
+def test_reviewer_source_read_shares_review_rate_limit(review):
+    url = f"/api/author/stages/{review.change.change_set_id}?view=source"
+    for _ in range(29):
+        refused(review.post(catalog_digest="old"), 409, "review_target_stale")
+    source = review.client.get(url)
+    assert source.status_code == 200, source.text
+    refused(review.client.get(url), 429, "review_rate_limited")
+
+
+@pytest.mark.parametrize("target", ["nonexistent", "foreign", "decided"])
+def test_exhausted_reviewer_source_budget_precedes_target_refusals(review, target):
+    subject = "auth0|reviewer"
+    change_set_id = review.change.change_set_id
+    if target == "nonexistent":
+        change_set_id = "00000000-0000-0000-0000-000000000000"
+    elif target == "foreign":
+        review.viewer(subject, "reviewer", "tenant-b")
+    else:
+        result = review.post(decision="request_changes", comment="Needs changes")
+        assert result.status_code == 200, result.text
+
+    for _ in range(29 if target == "decided" else 30):
+        assert author._admit_review_call(subject)
+
+    url = f"/api/author/stages/{change_set_id}?view=source"
+    refused(review.client.get(url), 429, "review_rate_limited")
+
+
+def test_missing_reviewer_source_charges_once(review, monkeypatch):
+    admit = Mock(wraps=author._admit_review_call)
+    monkeypatch.setattr(author, "_admit_review_call", admit)
+    url = "/api/author/stages/00000000-0000-0000-0000-000000000000?view=source"
+
+    refused(review.client.get(url), 404, "stage_source_not_available")
+    admit.assert_called_once_with("auth0|reviewer")
+
+
+@pytest.mark.parametrize("role", ["owner", "editor"])
+def test_author_source_read_skips_exhausted_review_budget(review, monkeypatch, role):
+    review.viewer(review.change.author_subject, role)
+    admit = Mock(return_value=False)
+    monkeypatch.setattr(author, "_admit_review_call", admit)
+    url = f"/api/author/stages/{review.change.change_set_id}?view=source"
+
+    source = review.client.get(url)
+    assert source.status_code == 200, source.text
+    assert source.content == review.files["main.csx"]
+    admit.assert_not_called()
 
 
 @pytest.mark.parametrize(("kind", "approver", "staff"), [

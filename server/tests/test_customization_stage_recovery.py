@@ -55,6 +55,7 @@ def recovery(tmp_path, monkeypatch):
     state = SimpleNamespace(store=store, service=service)
     monkeypatch.setenv("DATABASE_URL", "")
     monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.setenv("LEAF_STUDIO_INLINE_REVIEW", "off")
     monkeypatch.setenv("LEAF_CUSTOMIZATION_ALLOW_STATIC_BINDINGS", "1")
     monkeypatch.setenv("LEAF_TENANT_MCP_BROKER_URL", "")
     monkeypatch.setattr(deps, "auth_live", lambda: True)
@@ -98,7 +99,7 @@ def live_turn(tmp_path, monkeypatch):
     session_store._conn.close()
 
 
-def _reserve(recovery, *, state=ChangeState.STAGING, authority=None):
+def _reserve(recovery, *, state=ChangeState.STAGING, authority=None, catalog_digest=DIGEST):
     session_id, turn_id = authority or (_key(), _key())
     change, created = recovery.store.reserve_stage(
         tenant_id=str(recovery.tenant), idempotency_key=_key(),
@@ -120,7 +121,7 @@ def _reserve(recovery, *, state=ChangeState.STAGING, authority=None):
         return recovery.store.record_staged(
             tenant_id=change.tenant_id, change_set_id=change.change_set_id,
             expected_version=change.version, idempotency_key=_key(),
-            staged_commit=STAGED, catalog_digest=DIGEST,
+            staged_commit=STAGED, catalog_digest=catalog_digest,
             platform_release="release-a", workspace_contract_digest=WORKSPACE,
         )
     if state is ChangeState.FAILED:
@@ -630,6 +631,110 @@ def test_source_identity_refusals(recovery, monkeypatch, identity, status, reaso
     _assert_refusal(response, status, reason)
     reader.assert_not_called()
     post.assert_not_called()
+
+
+@pytest.fixture
+def source_for_review(recovery, monkeypatch):
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R6_MODE", "all")
+    monkeypatch.setenv("LEAF_STUDIO_INLINE_REVIEW", "all")
+    monkeypatch.setattr(recovery.service, "_publication_policy_state", lambda _: (True, True))
+    registry = b'{"tools":[]}'
+    monkeypatch.setattr(customization_service, "_bare_repo", lambda tenant: tenant)
+    monkeypatch.setattr(customization_service, "_git_blob", Mock(return_value=registry))
+    _source_tool(monkeypatch)
+    return _reserve(recovery, state=ChangeState.STAGED, catalog_digest=hashlib.sha256(registry).hexdigest())
+
+
+@pytest.mark.parametrize("role", ["reviewer", "owner"])
+def test_source_allows_awaiting_reviewer_without_build(recovery, source_for_review, monkeypatch, role):
+    change = source_for_review
+    _source_hop(monkeypatch)
+    author = _source_response(recovery, change)
+    assert author.status_code == 200
+    recovery.identity(subject=MALLORY, role=role, tier="restricted")
+    _source_hop(monkeypatch)
+    before = _snapshot(recovery.store)
+    response = _source_response(recovery, change)
+    assert response.status_code == 200
+    assert response.content == author.content == SOURCE
+    assert response.headers["x-leaf-source-commit"] == change.staged_commit
+    assert _snapshot(recovery.store) == before
+
+
+@pytest.mark.parametrize("fields,status,code", [
+    (None, 403, "tenant_identity_binding_unavailable"),
+    ({"verified": False}, 403, "tenant_identity_binding_unavailable"),
+    ({"tenant_id": None}, 403, "tenant_identity_binding_unavailable"),
+    ({"tenant_id": "tenant-b"}, 403, "tenant_identity_binding_unavailable"),
+    ({"role": None}, 403, "tenant_role_denied"),
+])
+def test_source_review_requires_verified_binding(recovery, source_for_review, monkeypatch, fields, status, code):
+    recovery.identity(subject=MALLORY, role="reviewer", tier="restricted")
+    binding = customization_service._binding(recovery.tenant)
+    monkeypatch.setattr(customization_service, "_binding", lambda _: None if fields is None else replace(binding, **fields))
+    post, _ = _source_hop(monkeypatch)
+    _assert_refusal(_source_response(recovery, source_for_review), status, code)
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("assignment", [
+    f"staged_commit = '{BASE}'", f"catalog_digest = '{DIGEST}'",
+    "catalog_digest = NULL", "state = 'rejected'",
+])
+def test_source_review_refuses_changed_or_inactive_stage(recovery, source_for_review, monkeypatch, assignment):
+    recovery.identity(subject=MALLORY, role="reviewer", tier="restricted")
+    _set_columns(recovery, source_for_review, assignment)
+    post, _ = _source_hop(monkeypatch)
+    _assert_refusal(_source_response(recovery, source_for_review), 404, "stage_source_not_available")
+    customization_service._git_blob.assert_not_called()
+    post.assert_not_called()
+
+
+def test_source_review_requires_matching_git_catalog(recovery, source_for_review, monkeypatch):
+    recovery.identity(subject=MALLORY, role="reviewer", tier="restricted")
+    customization_service._git_blob.return_value = b'{"tools": [], "changed": true}'
+    post, _ = _source_hop(monkeypatch)
+    _assert_refusal(_source_response(recovery, source_for_review), 409, "catalog_digest_mismatch")
+    post.assert_not_called()
+
+
+def test_source_review_cannot_reuse_a_different_change_set(recovery, source_for_review, monkeypatch):
+    other = _reserve(recovery, state=ChangeState.STAGED, catalog_digest=source_for_review.catalog_digest)
+    recovery.identity(subject=MALLORY, role="reviewer", tier="restricted")
+    monkeypatch.setattr(recovery.store, "get_change_set", Mock(return_value=other))
+    post, _ = _source_hop(monkeypatch)
+    _assert_refusal(_source_response(recovery, source_for_review), 404, "stage_source_not_available")
+    customization_service._git_blob.assert_not_called()
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["staged_commit", "catalog_digest", "decision"])
+def test_source_review_rechecks_after_read(recovery, source_for_review, monkeypatch, field):
+    change = source_for_review
+    recovery.identity(subject=MALLORY, role="reviewer", tier="restricted")
+    post, upstream = _source_hop(monkeypatch)
+
+    def mutate(*_args, **_kwargs):
+        if field == "decision":
+            recovery.store.record_review_decision(
+                tenant_id=change.tenant_id, change_set_id=change.change_set_id,
+                staged_commit=change.staged_commit, catalog_digest=change.catalog_digest,
+                decision="request_changes", approval_kind="independent", approver_subject=MALLORY,
+                approver_role="reviewer", comment="Needs changes", confirmation_id=None,
+            )
+        else:
+            value = BASE if field == "staged_commit" else DIGEST
+            _set_columns(recovery, change, f"{field} = '{value}'")
+        return upstream
+
+    post.side_effect = mutate
+    response = _source_response(recovery, change)
+    if field == "decision":
+        _assert_refusal(response, 409, "review_already_decided")
+    else:
+        _assert_refusal(response, 404, "stage_source_not_available")
+    assert SOURCE not in response.content
+    upstream.close.assert_called_once()
 
 
 @pytest.mark.parametrize("state", [state.value for state in ChangeState if state is not ChangeState.STAGED])
