@@ -179,11 +179,11 @@ def forbidden(*args, **kwargs):
 def test_sip_r3b_pg_panels_manual(scope):
     ctx = panels_parent(scope)
     p, r, ctx = commit(scope, "solar-panels-from-drawing", {"expected_rev": 2}, ctx)
-    assert r["after_rev"] == 3 and ctx.graph_sha256 == PANELS_SHA
+    assert r["after_rev"] == 3 and ctx.graph_sha256 == PANELS_SHA, ("PANELS_SHA actual", ctx.graph_sha256)
     assert prove(scope, r, p)["graph_sha256"] == PANELS_SHA
     p, r, ctx = commit(scope, "solar-size-strings",
         {"expected_rev": 3, "mode": "manual-global", "confirm": True}, ctx)
-    assert r["after_rev"] == 4 and ctx.graph_sha256 == MANUAL_SHA
+    assert r["after_rev"] == 4 and ctx.graph_sha256 == MANUAL_SHA, ("MANUAL_SHA actual", ctx.graph_sha256)
     assert prove(scope, r, p)["graph_sha256"] == MANUAL_SHA
     assert count(scope) == 3
 
@@ -192,11 +192,11 @@ def test_sip_r3b_pg_combiners_feeders(scope):
     ctx, params = combiners_parent(scope)
     expected = direct(ctx, "solar-combiners", params)
     p, r, ctx = commit(scope, "solar-combiners", params, ctx)
-    assert r["after_rev"] == 1 and ctx.graph_sha256 == COMBINERS_SHA and ctx.graph == expected
+    assert r["after_rev"] == 1 and ctx.graph_sha256 == COMBINERS_SHA and ctx.graph == expected, ("COMBINERS_SHA actual", ctx.graph_sha256)
     assert prove(scope, r, p)["graph_sha256"] == COMBINERS_SHA
     expected = direct(ctx, "solar-feeders", {"expected_rev": 1})
     p, r, ctx = commit(scope, "solar-feeders", {"expected_rev": 1}, ctx)
-    assert r["after_rev"] == 2 and ctx.graph_sha256 == FEEDERS_SHA and ctx.graph == expected
+    assert r["after_rev"] == 2 and ctx.graph_sha256 == FEEDERS_SHA and ctx.graph == expected, ("FEEDERS_SHA actual", ctx.graph_sha256)
     assert prove(scope, r, p)["graph_sha256"] == FEEDERS_SHA
     assert count(scope) == 3
 
