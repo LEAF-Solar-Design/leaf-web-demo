@@ -1332,6 +1332,20 @@ def test_sip_r6_string_edge_clearance(monkeypatch, variant, expected_drawing_gap
     assert center["summary"]["gap_count"] == 2
 
 
+@pytest.mark.parametrize(("drawing_units", "scale"), [("m", 1.0), ("ft", 0.3048), ("in", 0.0254)])
+def test_sip_r6_string_edge_clearance_native_centres(monkeypatch, drawing_units, scale):
+    monkeypatch.setattr(tools_cases, "UNITS", {**tools_cases.UNITS, "drawing_units": drawing_units})
+    s = clearance_lane(monkeypatch, "separated")
+    assert s.ctx.graph["project"]["units"]["meters_per_unit"] == scale
+    assert {panel["extra"]["centre_units"] for panel in s.ctx.graph["panels"]} == {"m"}
+
+    result = output(s, "solar-string-data", {"format": "edge-clearance-json", "max_panel_edge_gap_m": 5 * scale})
+    _, content = read.artifacts.read_project_artifact(
+        s.tenant, s.project, s.drawing, result["artifact"]["artifact_id"])
+    string, = json.loads(content)["strings"]
+    assert [gap["distance_m"] / scale for gap in string["gaps"]] == pytest.approx([23, 23])
+
+
 def test_sip_r6_string_edge_clearance_refuses_unverified_outline(monkeypatch):
     s = clearance_lane(monkeypatch, "curved")
     before = list(s.writes)
