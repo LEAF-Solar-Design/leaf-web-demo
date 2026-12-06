@@ -164,10 +164,12 @@ def test_author_tool_accepts_the_branch_target_and_still_refuses_unknown_fields(
     assert unknown["decision"] == "deny" and unknown["reason"].startswith("invalid_args")
 
 
-def test_shipped_and_hardcoded_author_tool_schemas_match():
+def test_shipped_and_hardcoded_author_tool_policy_and_schema_match():
     shipped = json.loads((SERVER_DIR / "agent_policy.json").read_text(encoding="utf-8"))
-    hardcoded = agent_policy._HARDCODED_DEFAULTS["actions"]["author_tool"]["args_schema"]
-    assert shipped["actions"]["author_tool"]["args_schema"] == hardcoded
+    action = shipped["actions"]["author_tool"]
+    hardcoded = agent_policy._HARDCODED_DEFAULTS["actions"]["author_tool"]
+    assert action["args_schema"] == hardcoded["args_schema"]
+    assert action["policy"] == hardcoded["policy"] == "always-confirm"
 
 
 def test_invalid_args_reason_never_embeds_raw_values():
@@ -679,17 +681,15 @@ def test_confirm_once_flow_and_session_grant_persists():
     assert other["confirmation_id"] != cid
 
 
-def test_author_tool_confirm_once_grant_is_scoped_to_app_session(monkeypatch):
+def test_confirm_once_grant_is_scoped_to_app_session(monkeypatch):
     monkeypatch.setenv("LEAF_AGENT_STORE", "legacy")
-    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
-    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
     monkeypatch.setattr(agent_gate, "_plan_first_session", lambda *_: False)
     subject = "auth0|alice"
-    args = {"description": "Build a report tool"}
+    args = {"tool": "add-panel"}
 
     def call(app_session, turn, **extra_args):
         return agent_gate.gate(
-            "t-gate", "s-shared", turn, "author_tool", {**args, **extra_args},
+            "t-gate", "s-shared", turn, "submit_live_solve", {**args, **extra_args},
             FULL_CAPS, subject=subject, policy_session_id=app_session, plan_mode=False,
         )
 

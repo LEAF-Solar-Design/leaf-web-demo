@@ -779,7 +779,7 @@ def test_postgres_redeem_requires_the_approving_subject(postgres_agent_store):
     assert accepted[2] == "allow_via_approval"
 
 
-def test_postgres_author_tool_confirm_once_grant_is_scoped_to_app_session(
+def test_postgres_confirm_once_grant_is_scoped_to_app_session(
     postgres_agent_store, monkeypatch,
 ):
     db, tenant = postgres_agent_store
@@ -787,16 +787,14 @@ def test_postgres_author_tool_confirm_once_grant_is_scoped_to_app_session(
     db.apply_migration(migrations / "0020_customization_authority.sql")
     db.apply_migration(migrations / "0110_customization_change_set_plan.sql")
     monkeypatch.delenv("LEAF_AGENT_POLICY_FILE", raising=False)
-    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
-    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
     monkeypatch.setattr(agent_gate, "_plan_first_session", lambda *_: False)
     subject = "auth0|alice"
-    args = {"description": "Build a report tool"}
+    args = {"tool": "add-panel"}
 
     def call(app_session, turn, **extra_args):
         return agent_gate.gate(
-            tenant, "s-shared", turn, "author_tool", {**args, **extra_args},
-            {"build": True}, subject=subject, policy_session_id=app_session, plan_mode=False,
+            tenant, "s-shared", turn, "submit_live_solve", {**args, **extra_args},
+            {"run_write": True}, subject=subject, policy_session_id=app_session, plan_mode=False,
         )
 
     first = call("app-a", "a-request")
@@ -982,6 +980,7 @@ def test_postgres_high_rate_limit_exempt_skips_rate_counter_but_audits(
     )
     assert resumed["decision"] == "allow"
     assert len(redeem_calls) == 1 and redeem_calls[0].get("skip_rate") is True
+    assert redeem_calls[0]["session_grant_target"] is None
 
     # Non-high categories still consume the Postgres rate counter for exempt tenants.
     med = agent_gate.gate(
