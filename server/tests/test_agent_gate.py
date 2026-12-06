@@ -679,6 +679,66 @@ def test_confirm_once_flow_and_session_grant_persists():
     assert other["confirmation_id"] != cid
 
 
+def test_author_tool_confirm_once_grant_is_scoped_to_app_session(monkeypatch):
+    monkeypatch.setenv("LEAF_AGENT_STORE", "legacy")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
+    monkeypatch.setattr(agent_gate, "_plan_first_session", lambda *_: False)
+    subject = "auth0|alice"
+    args = {"description": "Build a report tool"}
+
+    def call(app_session, turn, **extra_args):
+        return agent_gate.gate(
+            "t-gate", "s-shared", turn, "author_tool", {**args, **extra_args},
+            FULL_CAPS, subject=subject, policy_session_id=app_session, plan_mode=False,
+        )
+
+    first = call("app-a", "a-request")
+    assert first["decision"] == "awaiting_approval"
+    first_id = first["confirmation_id"]
+    assert agent_gate.grant_approval(first_id, by=subject)[0]
+    resumed = call("app-a", "a-resume", confirmation_id=first_id)
+    assert (resumed["decision"], resumed["reason"]) == ("allow", "allow_via_approval")
+    repeat = call("app-a", "a-repeat")
+    assert (repeat["decision"], repeat["reason"]) == ("allow", "allow_via_session_grant")
+
+    second = call("app-b", "b-request")
+    assert second["decision"] == "awaiting_approval"
+    second_id = second["confirmation_id"]
+    assert second_id != first_id
+    assert agent_gate.grant_approval(second_id, by=subject)[0]
+    resumed = call("app-b", "b-resume", confirmation_id=second_id)
+    assert (resumed["decision"], resumed["reason"]) == ("allow", "allow_via_approval")
+    repeat = call("app-b", "b-repeat")
+    assert (repeat["decision"], repeat["reason"]) == ("allow", "allow_via_session_grant")
+
+
+def test_confirm_once_without_app_session_keeps_legacy_grant_target(monkeypatch):
+    monkeypatch.setenv("LEAF_AGENT_STORE", "legacy")
+    monkeypatch.setattr(agent_gate, "_plan_first_session", lambda *_: False)
+    action = "submit_live_solve"
+    args = {"tool": "add-panel"}
+    subject = "auth0|alice"
+    first = _gate(action, args, subject=subject)
+    assert first["decision"] == "awaiting_approval"
+    cid = first["confirmation_id"]
+    assert agent_gate.grant_approval(cid, by=subject)[0]
+    resumed = _gate(action, dict(args, confirmation_id=cid), subject=subject)
+    assert (resumed["decision"], resumed["reason"]) == ("allow", "allow_via_approval")
+    assert agent_gate.has_session_grant(
+        "t-gate", "s-1", action, ["tool", "add-panel", "subject", subject],
+    )
+
+    repeat = _gate(action, args, subject=subject)
+    assert (repeat["decision"], repeat["reason"]) == ("allow", "allow_via_session_grant")
+    scoped = agent_gate.gate(
+        "t-gate", "s-1", "scoped-turn", action, args, FULL_CAPS,
+        subject=subject, policy_session_id="app-a", plan_mode=False,
+    )
+    assert scoped["decision"] == "awaiting_approval"
+    assert scoped["confirmation_id"] != cid
+
+
 def test_granted_approval_redeems_exactly_once_always_confirm():
     """Single-use pin: within the 300s TTL a granted always-confirm approval
     must not be replayable — one human click authorizes ONE execution, not a

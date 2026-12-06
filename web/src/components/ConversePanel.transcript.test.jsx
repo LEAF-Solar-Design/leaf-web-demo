@@ -241,6 +241,94 @@ describe('an approval that answered 410 stays expired', () => {
   })
 })
 
+describe('an approval that answered 409 already decided is retired', () => {
+  const STALE = 'That request was already decided. Ask the assistant to propose it again.'
+  // Stored before #4102: no expires_at, and no confirmation_resolved event.
+  const legacy = [
+    event('turn_started', 'legacy-turn', { text: 'Publish it.' }),
+    event('confirmation_required', 'legacy-turn', {
+      confirmation_id: 'legacy-confirm', kind: 'publish', payload: { name: 'x' },
+    }),
+    event('turn_complete', 'legacy-turn', { stop_reason: 'awaiting_approval' }),
+  ]
+  const stalePending = {
+    confirmation_id: 'legacy-confirm', session_id: 'session-1', turn_id: 'legacy-turn',
+    tool: null, params: null, capability: null, rationale: 'publish it', kind: 'publish',
+    payload: { name: 'x' }, decided: false, approved: null, resume_required: false,
+  }
+  const tick = (ms) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  const region = () => screen.queryByRole('region', { name: 'Pending approvals' })
+  const decisionRows = () => [...document.querySelectorAll('[data-converse-role="decision"]')]
+  const noDecisionButtons = () => {
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Deny' })).toBeNull()
+  }
+  const alreadyDecided = () => Object.assign(new Error('approval not resolvable'), {
+    status: 409, errorCode: 'bad_params',
+  })
+  const classify = (e) => (e?.status === 409 && e?.errorCode === 'bad_params' ? 'approval_stale'
+    : e?.status === 410 ? 'confirmation_expired' : 'unreachable')
+
+  it('retires a replayed legacy confirmation after an already-decided 409', async () => {
+    vi.useFakeTimers()
+    converse.resolveApproval.mockRejectedValueOnce(alreadyDecided())
+    converse.classifyAgentError.mockImplementation(classify)
+    try {
+      await setup(legacy)
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Approve' })) })
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(1)
+      noDecisionButtons()
+      expect(decisionRows()).toHaveLength(1)
+      expect(decisionRows()[0]).toHaveTextContent(STALE)
+      expect(decisionRows()[0].querySelectorAll('button')).toHaveLength(0)
+      expect(screen.queryByText('Waiting on your decision above.')).toBeNull()
+
+      // A later poll still lists the id (the server's view lagged).
+      converse.listPendingApprovals.mockResolvedValue([stalePending])
+      await tick(5000)
+      expect(converse.listPendingApprovals.mock.calls.length).toBeGreaterThanOrEqual(2)
+      expect(region()).not.toBeNull()
+      expect(region()).toHaveTextContent(STALE)
+      expect(region().querySelectorAll('button')).toHaveLength(0)
+      noDecisionButtons()
+
+      // The transcript replays the legacy card from seq 0.
+      await push(...legacy)
+      await tick(5000)
+      noDecisionButtons()
+      expect(converse.resolveApproval).toHaveBeenCalledTimes(1)
+
+      // The server drops the id: the timeline card keeps the terminal state.
+      converse.listPendingApprovals.mockResolvedValue([])
+      await tick(5000)
+      expect(region()).toBeNull()
+      expect(log()).toHaveTextContent(STALE)
+      noDecisionButtons()
+    } finally {
+      converse.listPendingApprovals.mockImplementation(() => Promise.resolve([]))
+      converse.classifyAgentError.mockImplementation(() => 'unreachable')
+      vi.useRealTimers()
+    }
+  })
+
+  it('lets a real resolved event win over an already-decided 409', async () => {
+    converse.resolveApproval.mockRejectedValueOnce(alreadyDecided())
+    converse.classifyAgentError.mockImplementation(classify)
+    try {
+      await setup(legacy)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Approve' })) })
+      expect(decisionRows()[0]).toHaveTextContent(STALE)
+      await push({ type: 'confirmation_resolved', data: { confirmation_id: 'legacy-confirm', approved: false, by: 'operator' } })
+      expect(decisionRows()[0]).toHaveTextContent('Denied · operator')
+      expect(decisionRows()[0]).not.toHaveTextContent(STALE)
+      noDecisionButtons()
+    } finally {
+      converse.classifyAgentError.mockImplementation(() => 'unreachable')
+    }
+  })
+})
+
 describe('a replayed card past its recorded expiry stays expired', () => {
   const EXPIRED = 'Expired. Ask the assistant to propose it again.'
   const noDecisionButtons = () => {
