@@ -28,7 +28,7 @@ pytestmark = pytest.mark.skipif(
     not (os.environ.get("DATABASE_URL") or (ROOT / "platform/.env.local").exists()),
     reason="PostgreSQL integration test requires DATABASE_URL")
 
-PANELS_SHA = "53ab57c100a67be2f30688763a6dda13af3a08d6ebbb1c48e33a16028df2d853"
+PANELS_SHA = "805bfa59bc7b131b44fbace9f48e4b689d75083106df7cb639e4688e766ca8bb"
 MANUAL_SHA = "8523f790ff2ffebd149480fba102a7f60913594c3d2ff52e9591f2ec07714c87"
 COMBINERS_SHA = "2bf76c5170333bfae0c78f48c958947b67c14223662b0db51806795257abaa3f"
 FEEDERS_SHA = "3b65cdf69075dc2eb1beda469c785e930165ae7e8162511fcfff079be49aaa7b"
