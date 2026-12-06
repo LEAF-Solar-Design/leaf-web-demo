@@ -37,8 +37,8 @@ HOMERUN_KINDS = ("start homerun", "end homerun")
 def require_native_panel_metres(graph):
     """Reject pre-conversion native panels on drawings whose units differ from metres."""
     if graph["project"]["units"]["meters_per_unit"] != 1 and any(
-        panel["provenance"]["created_by"] == "solar-panels-from-drawing"
-        and panel["extra"].get("centre_units") != "m" for panel in graph["panels"]
+        (panel.get("provenance") or {}).get("created_by") == "solar-panels-from-drawing"
+        and (panel.get("extra") or {}).get("centre_units") != "m" for panel in graph["panels"]
     ):
         raise GraphValidationError("NATIVE_PANEL_UNITS_STALE")
 
