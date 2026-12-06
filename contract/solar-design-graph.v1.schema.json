@@ -1119,6 +1119,33 @@
       ],
       "additionalProperties": true
     },
+    "branch_frame_source": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "leaf.branch-panelgroup.v1"
+        },
+        "source_handle": {
+          "type": "string",
+          "pattern": "^[0-9A-Fa-f]{1,32}$"
+        },
+        "source_intake_sha256": {
+          "$ref": "#/$defs/hash",
+          "maxLength": 64
+        },
+        "group_index": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "schema",
+        "source_handle",
+        "source_intake_sha256",
+        "group_index"
+      ],
+      "additionalProperties": false
+    },
     "frame": {
       "type": "object",
       "properties": {
@@ -1221,7 +1248,10 @@
           "$ref": "#/$defs/ground_slots"
         },
         "captured_matrix": {
-          "const": "pvcase-g33"
+          "enum": [
+            "pvcase-g33",
+            "branch-panelgroup"
+          ]
         }
       },
       "required": [
@@ -1278,23 +1308,66 @@
               }
             ]
           },
-          "properties": {
-            "provenance": {
-              "required": [
-                "pvcase"
-              ],
+          "oneOf": [
+            {
               "properties": {
-                "pvcase": {
-                  "$ref": "#/$defs/pvcase_frame_source"
+                "captured_matrix": {
+                  "const": "pvcase-g33"
+                },
+                "provenance": {
+                  "required": [
+                    "pvcase"
+                  ],
+                  "not": {
+                    "required": [
+                      "branch"
+                    ]
+                  },
+                  "properties": {
+                    "pvcase": {
+                      "$ref": "#/$defs/pvcase_frame_source"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "captured_matrix": {
+                  "const": "branch-panelgroup"
+                },
+                "provenance": {
+                  "required": [
+                    "branch"
+                  ],
+                  "not": {
+                    "required": [
+                      "pvcase"
+                    ]
+                  },
+                  "properties": {
+                    "branch": {
+                      "$ref": "#/$defs/branch_frame_source"
+                    }
+                  }
                 }
               }
             }
-          }
+          ]
         },
         "else": {
           "required": [
             "tracker"
-          ]
+          ],
+          "properties": {
+            "provenance": {
+              "not": {
+                "required": [
+                  "branch"
+                ]
+              }
+            }
+          }
         }
       },
       "else": {

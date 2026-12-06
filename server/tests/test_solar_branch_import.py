@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -16,13 +17,19 @@ SERVER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVER))
 
 import dxf_intake
+from product_capability_availability import w1_graph_readiness
 from solar_branch_import import derive_branch_design
 from solar_design_graph import GraphValidationError, validate_graph
 from solar_equipment import FIELDS as EQUIPMENT_FIELDS, equipment_candidate
 from solar_graph_seed import new_empty_graph
-from solar_sizing_client import manual_sizing_evidence, manual_voltage
+from solar_sizing_client import (
+    SizingRequest, apply_sizing_records, manual_sizing_evidence, manual_voltage,
+    parse_response_bytes, prepare_graph_sizing, sizing_record,
+)
+from solar_solve_results import require_current_export
 
 FIXTURE = SERVER / "tests" / "fixtures" / "branch_solved" / "branch_solved_min.dxf"
+GROUPS_FIXTURE = FIXTURE.with_name("branch_solved_groups.dxf")
 UNITS = {"drawing_units": "in", "wcs_to_ucs": [1, 0, 0, 0, 0, 1, 0, 0,
                                                     0, 0, 1, 0, 0, 0, 0, 1],
          "elevation_datum": "unknown", "crs": None}
@@ -31,6 +38,11 @@ MODEL = "SMA Sunny Tripower CORE1 STP 62-US-41"
 
 def fixture_intake():
     return dxf_intake.parse_dxf_file(FIXTURE)
+
+
+@pytest.fixture(scope="module")
+def grouped_intake():
+    return dxf_intake.parse_dxf_file(GROUPS_FIXTURE)
 
 
 def empty_graph():
@@ -70,13 +82,15 @@ def test_s1_fixture_preserves_order_links_and_settings():
     assert (graph["parent_rev"], graph["rev"]) == (0, 1)
     assert graph["project"]["installation_design"] == "Ground"
     assert graph["project"]["units"] == before["project"]["units"]
+    assert graph["frames"] == []
+    assert all(panel["frame_ref"] is None and panel["matrix_cell"] is None for panel in graph["panels"])
     assert graph["settings"]["panels_in_sequence"] == 19
     assert graph["settings"]["panel_layer_contains"] == "Panels"
     assert graph["settings"]["voc_cold"]["max_dc_voltage"] == 1000
     panels, strings, inverters, routes = (by_handle(graph[field]) for field in
                                          ("panels", "strings", "inverters", "routes"))
     assert (len(panels), len(strings), len(inverters), len(routes)) == (6, 2, 1, 4)
-    assert panels["394"]["centre"] == pytest.approx([3047.9, 884.85])
+    assert panels["394"]["centre"] == pytest.approx([3047.9 * .0254, 884.85 * .0254])
     assert panels["394"]["angle"] == 0
     lead = strings["72C"]
     ordered = [panels[h]["id"] for h in ("394", "393", "392")]
@@ -137,6 +151,205 @@ def test_s1_fixture_replays_canonical_inverter_slots():
     assert (inverter["max_dc_voltage"], inverter["max_ac_power_kw"],
             inverter["max_dc_power_kw"]) == (1000.0, 62.5, 93.75)
     assert_equipment_replays(graph)
+
+
+def read_group(chunks):
+    payload = "".join(chunks)
+    matrix, end = json.JSONDecoder().raw_decode(payload)
+    return matrix, json.loads(payload[end:])
+
+
+def test_grouped_fixture_preserves_source_matrices_and_solved_census(grouped_intake):
+    intake = grouped_intake
+    objects = intake["leaf_records"]["objects"]
+    # Source DXF group-1000 chunks for the seven matrices and LEAF-PROPERTIES.
+    source_digest = "d69f3e9a96e5dd53c1ebda095b8851b4409e98ff4e63e22633cf691b3051c7de"
+    assert hashlib.sha256(json.dumps(objects, sort_keys=True).encode()).hexdigest() == source_digest
+    shapes = {}
+    grouped_handles = []
+    for key, chunks in objects.items():
+        if not key.startswith("LEAF-PANELGROUP:"):
+            continue
+        matrix, group = read_group(chunks)
+        rows = [row["Panels"] for row in matrix["Rows"]]
+        handles = [cell["Id"].upper() for row in rows for cell in row if cell["Code"] == 1]
+        assert sorted(handles) == sorted(group["PanelHandlesList"])
+        shapes[key.split(":")[1]] = (len(rows), len(rows[0]), len(handles))
+        grouped_handles.extend(handles)
+    assert shapes == {
+        "748": (1, 76, 76), "749": (2, 89, 95), "74A": (2, 76, 76),
+        "74B": (3, 88, 95), "74C": (2, 89, 95), "74D": (2, 89, 91),
+        "74E": (3, 89, 184),
+    }
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    assert [len(graph[key]) for key in ("panels", "strings", "inverters", "routes")] == [712, 38, 4, 76]
+    assert sorted(grouped_handles) == sorted(by_handle(graph["panels"]))
+    route_kinds = [route["route_kind"] for route in graph["routes"]]
+    assert route_kinds.count("start homerun") == route_kinds.count("end homerun") == 38
+    assert len(graph["extra"]["equipment"]["assignment_requests"]) == 38
+
+
+def test_grouped_frames_match_saved_orders_and_cells(grouped_intake):
+    graph = validate_graph(derive_branch_design(empty_graph(), grouped_intake))
+    scale = graph["project"]["units"]["meters_per_unit"]
+    assert scale == .0254
+    panels = by_handle(graph["panels"])
+    outlines = {row["handle"]: row["pts"] for row in grouped_intake["polylines"]}
+    zone, = properties(grouped_intake)["ElectricalZones"]
+    pmp = json.loads(zone["StringSizerResponse"])["pmp"]
+    frames = by_handle(graph["frames"])
+    assert len(graph["frames"]) == 7
+    assert list(frames) == ["748", "749", "74A", "74B", "74C", "74D", "74E"]
+    memberships = []
+    for index, (handle, frame) in enumerate(frames.items()):
+        matrix, group = read_group(grouped_intake["leaf_records"]["objects"][f"LEAF-PANELGROUP:{handle}"])
+        assert frame["provenance"]["branch"] == {
+            "schema": "leaf.branch-panelgroup.v1", "source_handle": handle,
+            "source_intake_sha256": graph["source_hash"], "group_index": index,
+        }
+        assert (frame["installation_design"], frame["captured_matrix"]) == ("Ground", "branch-panelgroup")
+        assert frame["module_power_watts"] == pmp
+        assert frame["panel_refs"] == [panels[ref]["id"] for ref in group["PanelHandlesList"]]
+        first_handle = group["PanelHandlesList"][0]
+        assert frame["insertion_point"] == panels[first_handle]["centre"]
+        a, b, c, _ = outlines[first_handle][:4]
+        width, height = sorted((math.dist(a[:2], b[:2]), math.dist(b[:2], c[:2])))
+        assert (frame["module_width_along_row"], frame["module_height_across_row"]) == pytest.approx(
+            (width * scale, height * scale))
+        memberships.extend(frame["panel_refs"])
+        for row, (cells, source_row) in enumerate(zip(frame["matrix"], matrix["Rows"], strict=True)):
+            for col, (cell, source) in enumerate(zip(cells, source_row["Panels"], strict=True)):
+                if source["Code"] == 0:
+                    assert (cell["code"], cell["panel_ref"]) == ("empty", None)
+                    continue
+                panel_handle = source["Id"].upper()
+                panel = panels[panel_handle]
+                assert (cell["code"], cell["panel_ref"]) == ("panel", panel["id"])
+                assert panel["frame_ref"] == frame["id"]
+                assert panel["matrix_cell"] == {"row": row, "col": col}
+                points = outlines[panel_handle][:4]
+                assert panel["centre"] == pytest.approx(
+                    [sum(point[axis] for point in points) / 4 * scale for axis in (0, 1)])
+                assert [cell["x"], cell["y"], cell["angle"]] == [*panel["centre"], panel["angle"]]
+    assert sorted(memberships) == sorted(panel["id"] for panel in panels.values())
+
+    reordered = copy.deepcopy(grouped_intake)
+    records = reordered["leaf_records"]
+    records["objects"] = dict(reversed(records["objects"].items()))
+    for rows in (records["entities"], reordered["polylines"], reordered["inserts"]):
+        rows.reverse()
+    assert json.dumps(derive_branch_design(empty_graph(), reordered)) == json.dumps(graph)
+
+
+def test_grouped_strings_and_panel_centres_share_metre_space(grouped_intake):
+    graph = derive_branch_design(empty_graph(), grouped_intake)
+    centres = {panel["id"]: panel["centre"] for panel in graph["panels"]}
+    for string in graph["strings"]:
+        refs = string["ordered_panel_refs"]
+        assert min(math.dist(centres[ref], point) for ref in (refs[0], refs[-1])
+                   for point in string["route"]) < 5, string["provenance"]["source_handle"]
+
+
+def test_grouped_frame_converts_saved_module_dimensions_to_metres(grouped_intake):
+    intake = copy.deepcopy(grouped_intake)
+    objects = intake["leaf_records"]["objects"]
+    key = "LEAF-PANELGROUP:748"
+    matrix, group = read_group(objects[key])
+    group.update(ModuleWidthAlongRow=45.0, ModuleHeightAcrossRow=89.0)
+    payload = json.dumps(matrix) + json.dumps(group)
+    objects[key] = [payload[i:i + 240] for i in range(0, len(payload), 240)]
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    frame = by_handle(graph["frames"])["748"]
+    assert (frame["module_width_along_row"], frame["module_height_across_row"]) == pytest.approx(
+        (45.0 * .0254, 89.0 * .0254))
+
+
+def test_grouped_frames_admit_homeruns_and_current_export(grouped_intake):
+    intake = copy.deepcopy(grouped_intake)
+    values = properties(intake)
+    values.update(ProjectName="Grouped Branch fixture", ProjectZipCode="44224")
+    write_properties(intake, values)
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    zone, = values["ElectricalZones"]
+    request = SizingRequest.model_validate({
+        "module_name": zone["ModuleName"], "full_inverter_name": MODEL,
+        "bifacial": False, "bifacial_coefficient": ".7",
+        "racking_params": {"racking_type": "fixed_tilt", "surface_tilt": "5",
+                           "surface_azimuth": "180", "albedo": ".25"},
+        "max_voltage": "1000", "thermal_model_type": "close mount glass glass",
+        "open_circuit_rise": False, "zip_code": values["ProjectZipCode"],
+    })
+    settings_id = graph["settings"]["id"]
+    length = graph["settings"]["panels_in_sequence"]
+    prepared = prepare_graph_sizing(graph, {
+        "expected_rev": graph["rev"], "mode": "global", "grant_ref": "fixture-grant",
+        "requests": {settings_id: request.wire()}, "confirm": True, "accepted_string_length": length,
+    })
+    response = parse_response_bytes(zone["StringSizerResponse"].encode())
+    record = sizing_record(request, response, "fixture-tenant", "branch-fixture-sizing",
+                           accepted_string_length=length)
+    graph = apply_sizing_records(prepared, {settings_id: record})["graph"]
+    assert w1_graph_readiness(graph)["solar-homeruns"] == {"input_ready": True, "input_reason": None}
+    assert require_current_export(graph) == graph
+
+
+@pytest.mark.parametrize("case", ["pvcase", "tracker", "unmarked-tracker", "ground_slots", "malformed", "extra"])
+def test_branch_captured_matrix_schema_refuses_conflicting_or_malformed_source(grouped_intake, case):
+    graph = derive_branch_design(empty_graph(), grouped_intake)
+    frame = graph["frames"][0]
+    assert validate_graph(graph) == graph
+    if case == "pvcase":
+        frame["provenance"]["pvcase"] = {
+            "schema": "leaf.pvcase-g33.v1", "conversion_schema": "leaf.pvcase-g33-conversion.v1",
+            "source_artifact_id": "a" * 64, "source_sha256": "b" * 64,
+            "normalized_intake_sha256": "c" * 64, "group_index": 0,
+            "source_row_lengths": [76], "source_sequences": [], "source_row_angle_rad": 0,
+        }
+    elif case in ("tracker", "unmarked-tracker"):
+        frame["tracker"] = {
+            "tracker_model": "single_axis_tracker", "axis_start": [0, 0], "axis_end": [1, 0],
+            "axis_units": "drawing", "module_slots": frame["module_slots"], "row_index": 0,
+            "length_m": 1, "rail_overhang_m": 0, "cross_axis_width_m": None, "max_tilt_deg": None,
+            "source": {"entity_kind": "tracker", "handle": None, "layer": None,
+                       "block_name": None, "source_command": None},
+        }
+        if case == "unmarked-tracker":
+            del frame["captured_matrix"]
+    elif case == "ground_slots":
+        panel = graph["panels"][0]
+        frame["ground_slots"] = {
+            "codec": "leaf.solar-ground-slots.v1", "count": 1, "angle": 0,
+            "panel_ids": "AAAAAAAAAAAAAAAAAAAAAA==", "centres": "AAAAAAAAAAAAAAAAAAAAAA==",
+            "panel": {key: panel[key] for key in ("rev", "provenance", "validity", "extra")},
+        }
+    elif case == "malformed":
+        frame["provenance"]["branch"]["source_intake_sha256"] = "short"
+    else:
+        frame["provenance"]["branch"]["unexpected"] = True
+    with pytest.raises(GraphValidationError) as caught:
+        validate_graph(graph)
+    assert caught.value.code == "INVALID_GRAPH_SCHEMA"
+
+
+@pytest.mark.parametrize("case", ["missing-group", "missing-metadata", "duplicate-cell"])
+def test_grouped_import_refuses_missing_or_inconsistent_group_data(grouped_intake, case):
+    intake = copy.deepcopy(grouped_intake)
+    objects = intake["leaf_records"]["objects"]
+    key = "LEAF-PANELGROUP:748"
+    if case == "missing-group":
+        del objects[key]
+    else:
+        matrix, group = read_group(objects[key])
+        if case == "missing-metadata":
+            del group["PanelHandlesList"]
+        else:
+            cells = matrix["Rows"][0]["Panels"]
+            cells[1]["Id"] = cells[0]["Id"]
+        payload = json.dumps(matrix) + json.dumps(group)
+        objects[key] = [payload[i:i + 240] for i in range(0, len(payload), 240)]
+    with pytest.raises(GraphValidationError) as caught:
+        derive_branch_design(empty_graph(), intake)
+    assert caught.value.code == "BRANCH_RECORDS_UNAVAILABLE"
 
 
 def assert_equipment_replays(graph):

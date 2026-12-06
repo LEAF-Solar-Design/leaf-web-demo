@@ -31,6 +31,7 @@ _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _INVERTER_NUMBER = re.compile(r"([A-Za-z]?)([0-9]{1,7})")
 _MPPT = re.compile(r"[A-Za-z]{1,32}")
 _CHUNK_MARKER = "LEAF_PANEL_HANDLES_CHUNKED:"
+_GROUP_RECORD = "LEAF-PANELGROUP"
 _CABLE_HEADER = (1000, 1000, 1005, 1005, 1005)
 _TAG_CODES = (1070, 1070, 1070, 1070, 1000, 1070, 1070, 1070)
 _ROUTES = {"Start Homerun": "start homerun", "End Homerun": "end homerun"}
@@ -117,19 +118,32 @@ def _json_object(value):
         raise GraphValidationError(UNAVAILABLE) from None
 
 
+def _record_payload(chunks, byte_count):
+    chunks = _list(chunks)
+    for chunk in chunks:
+        byte_count += len(_text(chunk).encode("utf-8"))
+        if byte_count > MAX_LEAF_RECORD_BYTES:
+            raise GraphValidationError(UNAVAILABLE)
+    return "".join(chunks), byte_count
+
+
 def _branch_records(intake):
     if type(intake) is not dict or intake.get("leaf_records_error") or intake.get("leaf_records_dropped"):
         raise GraphValidationError(UNAVAILABLE)
     records = _mapping(intake.get("leaf_records"))
     if type(records.get("version")) is not int or records["version"] != 1:
         raise GraphValidationError(UNAVAILABLE)
-    chunks = _list(_mapping(records.get("objects")).get("LEAF-PROPERTIES"))
-    byte_count = 0
-    for chunk in chunks:
-        byte_count += len(_text(chunk).encode("utf-8"))
-        if byte_count > MAX_LEAF_RECORD_BYTES:
-            raise GraphValidationError(UNAVAILABLE)
-    return _list(records.get("entities")), _json_object("".join(chunks)), byte_count
+    objects = _mapping(records.get("objects"))
+    properties, byte_count = _record_payload(objects.get("LEAF-PROPERTIES"), 0)
+    groups = {}
+    for key, chunks in objects.items():
+        name, _, source_handle = _text(key).partition(":")
+        if name == _GROUP_RECORD:
+            handle = _handle(source_handle)
+            if handle == "0" or handle in groups:
+                raise GraphValidationError(UNAVAILABLE, _GROUP_RECORD)
+            groups[handle], byte_count = _record_payload(chunks, byte_count)
+    return _list(records.get("entities")), _json_object(properties), groups, byte_count
 
 
 def _geometry(intake):
@@ -226,7 +240,7 @@ def _plan_index(properties):
             if key in plans:
                 raise GraphValidationError(TYPE_MISSING)
             plans[key] = (name, zones.get(name, {}), contract, plan)
-    return plans
+    return zones, plans
 
 
 def _inverter_identity(row, app):
@@ -252,11 +266,9 @@ def _positive(value):
     return _finite(value) and value > 0
 
 
-def _zone_ac_power(zone, type_key, cache):
-    fields = (zone.get("ModulesFor" + type_key), zone.get("InverterCount" + type_key),
-              zone.get("DcAcRatio" + type_key))
+def _zone_module_power(zone, cache):
     response = zone.get("StringSizerResponse")
-    if not all(_positive(value) for value in fields) or not isinstance(response, str) or not response:
+    if not isinstance(response, str) or not response:
         return None
     if len(response) > MAX_LEAF_RECORD_BYTES:
         raise GraphValidationError(UNAVAILABLE)
@@ -264,7 +276,16 @@ def _zone_ac_power(zone, type_key, cache):
     if response not in cache:
         cache[response] = _json_object(response).get("pmp")
     pmp = cache[response]
-    if not _positive(pmp):
+    return pmp if _positive(pmp) else None
+
+
+def _zone_ac_power(zone, type_key, cache):
+    fields = (zone.get("ModulesFor" + type_key), zone.get("InverterCount" + type_key),
+              zone.get("DcAcRatio" + type_key))
+    if not all(_positive(value) for value in fields):
+        return None
+    pmp = _zone_module_power(zone, cache)
+    if pmp is None:
         return None
     modules, count, ratio = fields
     power = modules * pmp / 1000 / count / ratio
@@ -389,7 +410,7 @@ def _route_points(geometry, handle, scale):
     return [_xy(point, scale, UNAVAILABLE) for point in points]
 
 
-def _panel(graph, intake, geometry, handle, member):
+def _panel(graph, intake, geometry, handle, member, dimensions):
     entry = geometry.get(handle)
     if entry is None:
         raise GraphValidationError(PANEL_UNRESOLVED, handle)
@@ -410,10 +431,14 @@ def _panel(graph, intake, geometry, handle, member):
     selected = kernel.panel_from_polyline(outline, design)
     if len(points) != 4 or selected is None:
         raise GraphValidationError(PANEL_UNRESOLVED, handle)
+    if dimensions is not None:
+        dimensions[handle] = (selected["column_dim"], selected["row_dim"])
     string_id, seq = member
     panel = _entity(graph, "panel", handle, outline["handle"])
+    # Validate the outline in drawing units before converting its centre to graph metres.
+    scale = graph["project"]["units"]["meters_per_unit"]
     panel.update(frame_ref=None, matrix_cell=None,
-                 centre=[sum(point[axis] for point in points) / 4 for axis in (0, 1)],
+                 centre=[sum(point[axis] for point in points) / 4 * scale for axis in (0, 1)],
                  angle=math.degrees(selected["angle"] if design == "Roof" else math.atan2(
                      points[1][1] - points[0][1], points[1][0] - points[0][0])),
                  assignment={"string_ref": string_id, "seq": seq})
@@ -533,14 +558,119 @@ def _assign_terminals(inverter, strings):
         raise GraphValidationError(UNAVAILABLE)
 
 
+def _group_payload(payload):
+    # The XRecord contains two consecutive JSON objects, the matrix and its group metadata.
+    raw = payload.lstrip()
+    try:
+        matrix, end = json.JSONDecoder().raw_decode(raw)
+    except (ValueError, RecursionError):
+        raise GraphValidationError(UNAVAILABLE) from None
+    return _mapping(matrix), _json_object(raw[end:])
+
+
+def _group_number(group, key, handle):
+    value = group.get(key, 0)
+    if not _finite(value) or value < 0:
+        raise GraphValidationError(UNAVAILABLE, handle)
+    return value
+
+
+def _add_frames(graph, groups, panels, dimensions, zones, pmp_cache):
+    if graph["project"]["installation_design"] != "Ground":
+        raise GraphValidationError(UNAVAILABLE, _GROUP_RECORD)
+    scale = graph["project"]["units"]["meters_per_unit"]
+    inputs = {slot["string_ref"]: (inverter["id"], slot["input_number"])
+              for inverter in graph["inverters"] for slot in inverter["input_assignments"]}
+    for index, handle in enumerate(sorted(groups)):
+        source_matrix, group = _group_payload(groups[handle])
+        if group.get("InstallationDesign") != "Ground" or group.get("TrackerHandle") is not None:
+            raise GraphValidationError(UNAVAILABLE, handle)
+        handles = [_handle(ref) for ref in _list(group.get("PanelHandlesList"))]
+        member_handles = set(handles)
+        if not handles or len(member_handles) != len(handles) or not member_handles <= panels.keys():
+            raise GraphValidationError(UNAVAILABLE, handle)
+        rows = [_list(_mapping(row).get("Panels"), limit=10_000)
+                for row in _list(source_matrix.get("Rows"), limit=10_000)]
+        if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
+            raise GraphValidationError(UNAVAILABLE, handle)
+        power = _group_number(group, "ModulePowerWatts", handle)
+        if not power:
+            zone_name = _text(group.get("ElectricalZoneName"))
+            power = _zone_module_power(zones.get(zone_name, {}), pmp_cache)
+        if power is None:
+            raise GraphValidationError(UNAVAILABLE, handle)
+        outline_width, outline_height = dimensions[handles[0]]
+        # Saved Branch dimensions and the outline fallback describe drawing geometry.
+        width = (_group_number(group, "ModuleWidthAlongRow", handle) or outline_width) * scale
+        height = (_group_number(group, "ModuleHeightAcrossRow", handle) or outline_height) * scale
+        if not _positive(width) or not _positive(height):
+            raise GraphValidationError(UNAVAILABLE, handle)
+        frame = _entity(graph, "frame", handle, handle)
+        frame["provenance"]["branch"] = {
+            "schema": "leaf.branch-panelgroup.v1", "source_handle": handle,
+            # The seed binds source_hash to the original drawing intake.
+            "source_intake_sha256": graph["source_hash"], "group_index": index,
+        }
+        matrix, assignments = [], {}
+        for row_index, row in enumerate(rows):
+            cells = []
+            for col_index, source_cell in enumerate(row):
+                source_cell = _mapping(source_cell)
+                code, ref = source_cell.get("Code"), source_cell.get("Id")
+                if type(code) is not int or code not in (0, 1):
+                    raise GraphValidationError(UNAVAILABLE, handle)
+                if code == 0:
+                    if ref != "":
+                        raise GraphValidationError(UNAVAILABLE, handle)
+                    cells.append({"code": "empty", "panel_ref": None, "seq": None,
+                                  "inverter_id": None, "string_input_number": None,
+                                  "x": 0.0, "y": 0.0, "angle": 0.0})
+                    continue
+                ref = _handle(ref)
+                if ref not in member_handles or panels[ref]["frame_ref"] is not None:
+                    raise GraphValidationError(UNAVAILABLE, handle)
+                panel = panels[ref]
+                panel.update(frame_ref=frame["id"], matrix_cell={"row": row_index, "col": col_index})
+                # Branch can save zeroed geometry and legacy sequence/input fields in occupied cells.
+                # Use the panel outline and the imported string and inverter links for those values.
+                link = panel["assignment"]
+                inverter_id, input_number = inputs.get(link["string_ref"], (None, None))
+                slot = {"panel_ref": panel["id"], "seq": link["seq"], "inverter_id": inverter_id,
+                        "string_input_number": input_number}
+                assignments[ref] = {**slot, "string_ref": link["string_ref"]}
+                x, y = panel["centre"]
+                cells.append({**slot, "code": "panel", "x": x, "y": y, "angle": panel["angle"]})
+            matrix.append(cells)
+        if assignments.keys() != member_handles:
+            raise GraphValidationError(UNAVAILABLE, handle)
+        ordered = [assignments[ref] for ref in handles]
+        portions = defaultdict(list)
+        for assignment in ordered:
+            portions[assignment["string_ref"]].append((assignment["seq"], assignment["panel_ref"]))
+        frame.update(
+            name=f"Branch group {handle}", insertion_point=panels[handles[0]]["centre"].copy(),
+            installation_design="Ground", captured_matrix="branch-panelgroup",
+            panel_refs=[assignment["panel_ref"] for assignment in ordered],
+            module_rows=len(rows), module_columns=len(rows[0]), module_slots=len(rows) * len(rows[0]),
+            module_power_watts=power, module_width_along_row=width, module_height_across_row=height,
+            electrical_zone_ref=None, matrix=matrix, panel_assignments=ordered,
+            sequences=[{"string_ref": ref, "ordered_panel_refs": [panel for _, panel in sorted(portion)]}
+                       for ref, portion in portions.items()],
+        )
+        graph["frames"].append(frame)
+    if any(panel["frame_ref"] is None for panel in panels.values()):
+        raise GraphValidationError(UNAVAILABLE, _GROUP_RECORD)
+
+
 def derive_branch_design(graph, source_intake):
     """Return an isolated next graph for a checked, empty parent and its stored intake.
 
-    Panels enter the graph through the saved string membership lists.
+    Panels enter through the saved string membership lists. When panel groups
+    are present, their saved matrices must account for all of those panels.
     """
     if has_content(graph):
         raise GraphValidationError(NONEMPTY)
-    rows, properties, byte_count = _branch_records(source_intake)
+    rows, properties, groups, byte_count = _branch_records(source_intake)
     if (properties.get("UseL2Collectors") is True or any(properties.get(field) for field in (
             "L1ToL2Assignments", "L1ToL2InputAssignments", "StringToL1CombinerAssignments"))):
         raise GraphValidationError(L2_UNSUPPORTED)
@@ -602,7 +732,8 @@ def derive_branch_design(graph, source_intake):
     if duplicate_handles:
         raise GraphValidationError("BRANCH_DUPLICATE_STRING_MEMBERSHIP", ",".join(sorted(duplicate_handles)))
 
-    panels = {handle: _panel(result, source_intake, geometry, handle, members[handle])
+    dimensions = {} if groups else None
+    panels = {handle: _panel(result, source_intake, geometry, handle, members[handle], dimensions)
               for handle in sorted(members)}
     result["panels"] = list(panels.values())
     for string, panel_handles in strings_by_handle.values():
@@ -642,7 +773,7 @@ def derive_branch_design(graph, source_intake):
                 raise GraphValidationError(TYPE_MISSING, handle)
             target = candidates[0]
         assignments[target].append((strings_by_handle[handle][0], tag))
-    plans = _plan_index(properties)
+    zones, plans = _plan_index(properties)
     configs = _mapping(properties.get("InverterTypes") or {})
     inverter_ids, pmp_cache = {}, {}
     replay_fields = {}
@@ -671,6 +802,9 @@ def derive_branch_design(graph, source_intake):
         for handle, (string, _) in strings_by_handle.items():
             string["provenance"]["branch_terminal_number"] = string_tags[handle]["terminal"]
         result["extra"]["equipment"] = {"assignment_requests": requests}
+
+    if groups:
+        _add_frames(result, groups, panels, dimensions, zones, pmp_cache)
 
     for handle, source_handle, app, marker, string_id, target in resolved_routes:
         _fields(app, (1000, 1000), 5)
