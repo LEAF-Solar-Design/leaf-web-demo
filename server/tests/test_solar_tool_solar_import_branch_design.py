@@ -72,7 +72,12 @@ def test_commit_and_terminal_proof_rederive_from_the_seeded_parent(seeded, monke
     committed = stored(seeded, 3)
     graph = validate_graph(committed["solar_design_graph"])
     assert graph["source_hash"] == parent["solar_design_graph"]["source_hash"]
-    assert graph["inverters"][0]["model"] == MODEL
+    inverter, = graph["inverters"]
+    assert inverter["model"] == MODEL
+    assert graph["extra"]["equipment"]["assignment_requests"] == [
+        {**assignment, "inverter_ref": inverter["id"]} for assignment in inverter["input_assignments"]
+    ]
+    assert [string["provenance"]["branch_terminal_number"] for string in graph["strings"]] == [1, 1]
     assert len(graph["routes"]) == 4
     for key in parent.keys() - {"solar_design_graph", "solar_design_graph_sha256"}:
         assert committed[key] == parent[key]
