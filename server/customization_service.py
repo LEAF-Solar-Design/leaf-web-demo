@@ -2034,7 +2034,7 @@ class CustomizationService:
         self, *, tenant: Any, change_set_id: str, admit_review_call: Callable[[str], bool],
     ) -> tuple[bytes, dict[str, str]]:
         """Read active staged source for its author or an eligible reviewer."""
-        def eligible() -> tuple[ChangeSet, str | None]:
+        def eligible(*, charge_review: bool = False) -> tuple[ChangeSet, str | None]:
             tenant_id = _tenant_id(tenant)
             if not enabled(5, tenant_id):
                 raise CustomizationServiceError("customization_stage_disabled", 404)
@@ -2046,7 +2046,14 @@ class CustomizationService:
             if binding.role not in {"owner", "editor", "reviewer"}:
                 raise CustomizationServiceError("tenant_role_denied", 403)
             key = {"tenant_id": tenant_id, "change_set_id": change_set_id}
-            change = self.store.get_change_set(**key)
+            is_author = False
+            try:
+                change = self.store.get_change_set(**key)
+                is_author = binding.role in {"owner", "editor"} and change.author_subject == binding.subject
+            finally:
+                # A failed lookup still costs a token on the initial check.
+                if charge_review and not is_author and not admit_review_call(binding.subject):
+                    raise CustomizationServiceError("review_rate_limited", 429)
             if (change.tenant_id != tenant_id or change.change_set_id != change_set_id
                     or not change.author_subject
                     or change.state is not ChangeState.STAGED
@@ -2056,7 +2063,7 @@ class CustomizationService:
                     or not isinstance(change.catalog_digest, str)
                     or not re.fullmatch(r"[a-f0-9]{64}", change.catalog_digest)):
                 raise CustomizationServiceError("stage_source_not_available", 404)
-            if binding.role in {"owner", "editor"} and change.author_subject == binding.subject:
+            if is_author:
                 tier = entitlements.resolve_tier(tenant)
                 roles, elevated = entitlements.resolve_roles(tenant)
                 if not entitlements.entitlements_for(tier, roles, elevated).get("build", False):
@@ -2089,10 +2096,8 @@ class CustomizationService:
                 raise CustomizationServiceError("stage_source_not_available", 404)
             return slug, tool["entry"]
 
-        change, reviewer_subject = eligible()
+        change, reviewer_subject = eligible(charge_review=True)
         if reviewer_subject is not None:
-            if not admit_review_call(reviewer_subject):
-                raise CustomizationServiceError("review_rate_limited", 429)
             # A Branch commit can share the catalog digest of another revision.
             # Compare both values with the durable staging transition before reading.
             staged = {
