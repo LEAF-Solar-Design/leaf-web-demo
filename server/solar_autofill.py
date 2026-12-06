@@ -239,7 +239,7 @@ def _read_groups(groups: Sequence[Mapping[str, Any]]) -> list:
 # ----------------------------------------------------------------- clustering
 
 
-def _estimate_pitch(groups: Sequence[_Group]) -> float:
+def _estimate_pitch(groups: Sequence[_Group], meters_per_unit: float = 1.0) -> float:
     """OptimalPlanSolver.EstimatePitch (:912-926): mean span over sqrt(count)."""
     pitch_sum, pitch_count = 0.0, 0
     for group in groups:
@@ -250,10 +250,11 @@ def _estimate_pitch(groups: Sequence[_Group]) -> float:
                    max(p.y for p in panels) - min(p.y for p in panels))
         pitch_sum += span / max(1.0, math.sqrt(len(panels)))
         pitch_count += 1
-    return pitch_sum / pitch_count if pitch_count else FALLBACK_PITCH
+    return pitch_sum / pitch_count if pitch_count else FALLBACK_PITCH * meters_per_unit
 
 
-def _build_spatial_clusters(groups: Sequence[_Group], margin_pitches: float) -> list:
+def _build_spatial_clusters(groups: Sequence[_Group], margin_pitches: float,
+                            meters_per_unit: float = 1.0) -> list:
     """BuildSpatialClusters (:249-299): single-linkage union-find on grown bounding boxes.
 
     Cluster lists keep the caller's group order, exactly as the C# byRoot dictionary
@@ -293,7 +294,7 @@ def _build_spatial_clusters(groups: Sequence[_Group], margin_pitches: float) -> 
             span = max(mxx - mnx, mxy - mny)
             pitch_sum += span / max(1.0, math.sqrt(len(panels)))
             pitch_count += 1
-    pitch = pitch_sum / pitch_count if pitch_count else FALLBACK_PITCH
+    pitch = pitch_sum / pitch_count if pitch_count else FALLBACK_PITCH * meters_per_unit
     margin = pitch * margin_pitches
 
     for i in range(n):
@@ -421,7 +422,7 @@ def _solve_zone(groups: Sequence[_Group], total: int, n: int) -> dict:
                             f"per group (non-conserving)."]}
 
 
-def solve_targets(groups: Sequence[_Group], panels_per_string: int) -> dict:
+def solve_targets(groups: Sequence[_Group], panels_per_string: int, *, meters_per_unit: float = 1.0) -> dict:
     """SolveTargets (:154-238): per zone, per spatial cluster, merging on infeasibility."""
     result = {"feasible": True, "targets": {}, "disruption": 0, "diagnostics": []}
     if not groups:
@@ -431,7 +432,7 @@ def solve_targets(groups: Sequence[_Group], panels_per_string: int) -> dict:
     for group in groups:
         zones.setdefault(group.zone, []).append(group)
     for zone_groups in zones.values():
-        clusters = _build_spatial_clusters(zone_groups, CLUSTER_MARGIN_PITCHES)
+        clusters = _build_spatial_clusters(zone_groups, CLUSTER_MARGIN_PITCHES, meters_per_unit)
         safety = len(zone_groups) + 2
         solved = None
         while safety > 0:
@@ -468,7 +469,7 @@ def solve_targets(groups: Sequence[_Group], panels_per_string: int) -> dict:
 # ------------------------------------------------------- panel dimensions, graph
 
 
-def estimate_panel_dimensions(groups: Sequence[_Group]) -> tuple:
+def estimate_panel_dimensions(groups: Sequence[_Group], *, meters_per_unit: float = 1.0) -> tuple:
     """EstimatePanelDimensions (:933-964): the smallest same-row and same-column gaps.
 
     Bounded: each group is sorted once and each panel looks at the next 29 panels,
@@ -476,6 +477,8 @@ def estimate_panel_dimensions(groups: Sequence[_Group]) -> tuple:
     """
     h_pitch = math.inf
     v_pitch = math.inf
+    cross_tolerance = _DIMENSION_CROSS_TOL * meters_per_unit
+    min_gap = _DIMENSION_MIN_GAP * meters_per_unit
     for group in groups:
         panels = group.panels
         if len(panels) < 2:
@@ -485,11 +488,11 @@ def estimate_panel_dimensions(groups: Sequence[_Group]) -> tuple:
             for j in range(i + 1, min(len(ordered), i + _DIMENSION_WINDOW)):
                 dx = abs(ordered[j].x - ordered[i].x)
                 dy = abs(ordered[j].y - ordered[i].y)
-                if dy < _DIMENSION_CROSS_TOL and dx > _DIMENSION_MIN_GAP and dx < h_pitch:
+                if dy < cross_tolerance and min_gap < dx < h_pitch:
                     h_pitch = dx
-                if dx < _DIMENSION_CROSS_TOL and dy > _DIMENSION_MIN_GAP and dy < v_pitch:
+                if dx < cross_tolerance and min_gap < dy < v_pitch:
                     v_pitch = dy
-    fallback = _estimate_pitch(groups)
+    fallback = _estimate_pitch(groups, meters_per_unit)
     if h_pitch == math.inf:
         h_pitch = fallback
     if v_pitch == math.inf:
@@ -993,14 +996,14 @@ def realize_trades(groups: Sequence[_Group], targets: Mapping[str, int],
     return corrections
 
 
-def run_solver(groups: Sequence[_Group], panels_per_string: int) -> dict:
+def run_solver(groups: Sequence[_Group], panels_per_string: int, *, meters_per_unit: float = 1.0) -> dict:
     """RunSolver (:981-1015): solve targets, realize trades, report the plan.
 
     BuildGrid (:987) is deliberately not ported: GridRow and GridCol are read only
     by the heuristic strategies AUTOFILL does not run on this path.
     """
-    solver = solve_targets(groups, panels_per_string)
-    panel_width, panel_height = estimate_panel_dimensions(groups)
+    solver = solve_targets(groups, panels_per_string, meters_per_unit=meters_per_unit)
+    panel_width, panel_height = estimate_panel_dimensions(groups, meters_per_unit=meters_per_unit)
     corrections = realize_trades(groups, solver["targets"], panel_width, panel_height)
     violations = list(solver["diagnostics"])
     valid = True
@@ -1019,15 +1022,16 @@ def run_solver(groups: Sequence[_Group], panels_per_string: int) -> dict:
     }
 
 
-def autofill(groups: Sequence[Mapping[str, Any]], panels_per_string: int) -> dict:
+def autofill(groups: Sequence[Mapping[str, Any]], panels_per_string: int, *, meters_per_unit: float = 1.0) -> dict:
     """The LOCAL auto-fill answer for one drawing: corrections in plugin order.
 
     `groups` is ``[{"id", "zone", "panels": [{"id", "x", "y", "angle", "row", "col"}]}]``
     in the plugin's SCAN ORDER (module docstring), and `panels_per_string` is
     ``mSettings.NumPanelsInSequence`` (BranchCmd.cs:3617). Pure: the caller's
-    mappings are never mutated.
+    mappings are never mutated. When coordinates are stored in metres, supply
+    the drawing scale so the port's drawing-unit distances can be converted.
     """
     if type(panels_per_string) is not int or isinstance(panels_per_string, bool) \
             or not 1 <= panels_per_string <= MAX_STRING_LENGTH:
         raise AutofillError("panels per string must be a positive integer")
-    return run_solver(_read_groups(groups), panels_per_string)
+    return run_solver(_read_groups(groups), panels_per_string, meters_per_unit=meters_per_unit)

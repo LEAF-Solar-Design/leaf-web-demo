@@ -19,6 +19,7 @@ import entitlements
 import jobs
 import product_capability_availability as availability
 import solar_local_graph
+import solar_local_read
 import solar_tools
 import store
 from solar_design_graph import GraphValidationError
@@ -26,7 +27,7 @@ from solar_graph_context import resolve_graph_context
 from solar_sizing_client import digest
 from test_solar_autofill import (
     STRING_LENGTH, DONOR, RECEIVER, MOVED_PANEL, captured_groups, captured,
-    captured_graph, membership, as_request,
+    captured_graph, membership, as_request, committed,
 )
 from test_w1_local_graph_jobs import isolated_jobs, no_network  # noqa: F401
 from test_w1_local_graph_rail import api, body  # noqa: F401
@@ -44,7 +45,18 @@ AFTER_MEMBERS = "50a82656160bc19eb87dcf017b3fc9bf770eecb774c008b6835cda2549bab77
 
 @pytest.fixture
 def graph(captured_graph):
-    return copy.deepcopy(captured_graph[0])
+    value = copy.deepcopy(captured_graph[0])
+    # The capture supplies CAD coordinates in inches. Store graph geometry in metres.
+    scale = value["project"]["units"]["meters_per_unit"]
+    for panel in value["panels"]:
+        panel["centre"] = [coordinate * scale for coordinate in panel["centre"]]
+    for frame in value["frames"]:
+        frame["insertion_point"] = [coordinate * scale for coordinate in frame["insertion_point"]]
+        for row in frame["matrix"]:
+            for cell in row:
+                cell["x"] *= scale
+                cell["y"] *= scale
+    return value
 
 
 @pytest.fixture
@@ -329,10 +341,10 @@ def test_autofill_tool_integer_tolerance_converted(graph, plan_request, monkeypa
     original = builtin._regrid
     seen = []
 
-    def regrid(frame, panels, tolerance):
+    def regrid(frame, panels, tolerance, meters_per_unit):
         seen.append(tolerance)
         assert type(tolerance) is float
-        return original(frame, panels, tolerance)
+        return original(frame, panels, tolerance, meters_per_unit)
 
     monkeypatch.setattr(builtin, "_regrid", regrid)
     builtin.run(graph, dict(plan_request, alignment_tolerance=12))
@@ -349,7 +361,7 @@ def test_autofill_tool_unstable_regrid_contained(graph, plan_request, monkeypatc
     builtin = solar_local_graph._load_builtin(TOOL)
     before = copy.deepcopy(graph)
 
-    def unstable(frame, panels, tolerance):
+    def unstable(frame, panels, tolerance, meters_per_unit):
         raise exception(0)
 
     monkeypatch.setattr(builtin, "_regrid", unstable)
@@ -357,6 +369,45 @@ def test_autofill_tool_unstable_regrid_contained(graph, plan_request, monkeypatc
         builtin.run(graph, dict(plan_request, alignment_tolerance=12))
     assert error.value.code == "REGRID_TOLERANCE_UNSTABLE"
     assert graph == before
+
+
+def test_autofill_plan_and_regrid_match_on_metre_and_foot_drawings():
+    entries = [
+        {"id": name, "zone": "|", "panels": [
+            {"id": f"{name}-{i}", "x": float(start + i), "y": 0.0, "angle": 0.0}
+            for i in range(count)]}
+        for name, start, count in (("a", 0, 11), ("b", 11, 13))
+    ]
+    graph, panels, frames = committed(entries)
+    planner = solar_local_read._load_builtin("solar-autofill-plan")
+    results = []
+    for unit, scale in (("m", 1), ("ft", 0.3048)):
+        value = copy.deepcopy(graph)
+        value["project"]["units"].update(drawing_units=unit, meters_per_unit=scale,
+                                         drawing_unit_is_feet=unit == "ft")
+        for panel in value["panels"]:
+            panel["provenance"]["created_by"] = "solar-panels-from-drawing"
+            panel["extra"]["centre_units"] = "m"
+        plan = planner.run(value, {"panels_per_string": 14, "alignment_tolerance": 0.5 / scale})
+        assert plan["apply"]["status"] == "ready"
+        assert plan["total_moved"] == 1
+        assert plan["corrections"][0]["from_ref"] == frames["b"]
+        assert plan["corrections"][0]["panel_refs"] == [panels["b-0"]]
+        filled = run(value, plan["apply"]["request"])
+        assert [(f["module_rows"], f["module_columns"]) for f in filled["frames"]] == [(1, 12), (1, 12)]
+        results.append((plan["corrections"], placements(filled), [f["matrix"] for f in filled["frames"]]))
+    assert results[0] == results[1]
+
+
+def test_autofill_plan_and_apply_refuse_stale_native_centres(graph, plan_request):
+    graph["project"]["units"].update(drawing_units="ft", meters_per_unit=0.3048,
+                                     drawing_unit_is_feet=True)
+    graph["panels"][0]["provenance"]["created_by"] = "solar-panels-from-drawing"
+    planner = solar_local_read._load_builtin("solar-autofill-plan")
+    with pytest.raises(GraphValidationError, match="NATIVE_PANEL_UNITS_STALE"):
+        planner.run(graph, {"panels_per_string": 14})
+    with pytest.raises(GraphValidationError, match="NATIVE_PANEL_UNITS_STALE"):
+        run(graph, plan_request)
 
 
 def test_autofill_tool_integer_tolerance_route(autofill_api, plan_request, captured_graph):

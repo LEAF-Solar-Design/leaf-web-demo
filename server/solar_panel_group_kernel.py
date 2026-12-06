@@ -172,15 +172,16 @@ def grow_offset(branch_max_offset: float) -> float:
     return (branch_max_offset / 2) * GROW_FACTOR
 
 
-def find_side(c: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> int:
+def find_side(c: tuple[float, float], a: tuple[float, float], b: tuple[float, float],
+              *, tolerance: float = VCLOSE_DEFAULT_TOL) -> int:
     """PointExtensions.FindSide (PointExtensions.cs:109-156), ported literally."""
-    if v_close(b[0], a[0]):
+    if v_close(b[0], a[0], tolerance):
         if c[0] < b[0]:
             return 1 if b[1] > a[1] else -1
         if c[0] > b[0]:
             return -1 if b[1] > a[1] else 1
         return 0
-    if v_close(b[1], a[1]):
+    if v_close(b[1], a[1], tolerance):
         if c[1] < b[1]:
             return -1 if b[0] > a[0] else 1
         if c[1] > b[1]:
@@ -741,11 +742,12 @@ def island_partition(panels: Sequence[Mapping[str, Any]], branch_max_offset: flo
 
 def group_matrix(
     panels: Sequence[Mapping[str, Any]], row_angle: float, alignment_tolerance: float,
-    *, max_cells: int | None = None,
+    *, max_cells: int | None = None, side_tolerance: float = VCLOSE_DEFAULT_TOL,
 ) -> list[list[str | None]]:
     """PrecomputeGroup matrix (BranchCmdCore.cs:192-266); cells hold the handle or None.
 
     max_cells bounds the allocation; the check runs before the matrix exists.
+    Both tolerances use the same units as the panel centres.
     """
     if max_cells is not None and (type(max_cells) is not int or max_cells < 0):
         raise PanelGroupKernelError("max_cells must be a nonnegative int or None")
@@ -763,8 +765,8 @@ def group_matrix(
     dist_y = []
     for p in panels:
         c = p["centre"]
-        dist_x.append(segment_distance(c, *x_axis) * find_side(c, *x_axis))
-        dist_y.append(segment_distance(c, *y_axis) * find_side(c, *y_axis) * -1)
+        dist_x.append(segment_distance(c, *x_axis) * find_side(c, *x_axis, tolerance=side_tolerance))
+        dist_y.append(segment_distance(c, *y_axis) * find_side(c, *y_axis, tolerance=side_tolerance) * -1)
     idx = list(range(len(panels)))
     x_buckets, sorted_x = bucket_by_distance(idx, dist_x, alignment_tolerance)
     y_buckets, sorted_y = bucket_by_distance(idx, dist_y, alignment_tolerance)

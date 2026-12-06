@@ -70,6 +70,26 @@ def group(group_id, count, origin, zone="|"):
     return {"id": group_id, "zone": zone, "panels": panels(group_id, count, origin)}
 
 
+@pytest.mark.parametrize("scale", [1, 0.3048])
+def test_autofill_dimension_thresholds_follow_drawing_scale(scale):
+    points = [(0, 0), (2, 0), (0.25, 0), (1.5, 6)]
+    groups = [{"id": "a", "zone": "|", "panels": [
+        {"id": str(i), "x": x * scale, "y": y * scale, "angle": 0.0}
+        for i, (x, y) in enumerate(points)]}]
+    assert estimate_panel_dimensions(_read_groups(groups), meters_per_unit=scale) == pytest.approx(
+        (1.75 * scale, 6 * scale))
+
+
+@pytest.mark.parametrize("scale", [1, 0.3048])
+def test_autofill_singleton_fallback_pitch_and_clusters_follow_drawing_scale(scale):
+    groups = [group(name, 1, (x * scale, 0.0))
+              for name, x in (("a", 0), ("b", 150), ("c", 400))]
+    plan = autofill(groups, 2, meters_per_unit=scale)
+    assert (plan["panel_width"], plan["panel_height"]) == pytest.approx((100 * scale, 100 * scale))
+    assert plan["violations"] == ["Zone solved as 2 spatial cluster(s); trades confined within each cluster."]
+    assert plan["corrections"] == []
+
+
 # Three groups 600 in apart along Y: close enough that single-linkage bbox clustering
 # puts all three in ONE cluster, so the DP solves them together.
 def three_groups(order):
