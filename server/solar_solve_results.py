@@ -34,6 +34,15 @@ SETTINGS_FIELDS = {
 HOMERUN_KINDS = ("start homerun", "end homerun")
 
 
+def require_native_panel_metres(graph):
+    """Reject pre-conversion native panels on drawings whose units differ from metres."""
+    if graph["project"]["units"]["meters_per_unit"] != 1 and any(
+        (panel.get("provenance") or {}).get("created_by") == "solar-panels-from-drawing"
+        and (panel.get("extra") or {}).get("centre_units") != "m" for panel in graph["panels"]
+    ):
+        raise GraphValidationError("NATIVE_PANEL_UNITS_STALE")
+
+
 def _is_design_graph(value):
     return (type(value) is dict
             and type(value.get("graph_schema_version")) is int
@@ -181,6 +190,7 @@ def bind_request(graph, request, *, expected_rev, frame_ref, tenant_id, job_id,
     A background search is submitted against the committed initial graph.
     """
     graph = checked_graph(graph, expected_rev)
+    require_native_panel_metres(graph)
     _bounded_json(request)
     if (phase not in ("initial", "background")
             or any(type(v) is not str or not 1 <= len(v) <= 256
@@ -330,6 +340,7 @@ def finish_mutation(before, after, tool):
 def accept_candidate(graph, candidate, *, expected_rev, plugin_parity=False):
     """Build one graph version; publication remains the write owner's job."""
     before = checked_graph(graph, expected_rev)
+    require_native_panel_metres(before)
     _bounded_json(candidate)
     if type(candidate) is not dict or "binding" not in candidate or "proposal" not in candidate:
         raise GraphValidationError("INVALID_SOLVE_CANDIDATE")
@@ -519,6 +530,7 @@ def bind_split_request(graph, pieces, *, expected_rev, frame_ref, tenant_id, job
                        split_state, phase="initial"):
     """bind_request for a frame the plugin splits: one bound request per piece."""
     graph = checked_graph(graph, expected_rev)
+    require_native_panel_metres(graph)
     _bounded_json(pieces)
     _bounded_json(split_state)
     if (phase not in ("initial", "background")
@@ -635,6 +647,7 @@ def accept_split_candidate(graph, candidate, *, expected_rev, plugin_parity=Fals
     """The plugin's split commit: restitch the pieces, cut strings in final-grid Seq
     order (StringPlacement), then the same graph mutation as accept_candidate."""
     before = checked_graph(graph, expected_rev)
+    require_native_panel_metres(before)
     _bounded_json(candidate)
     if type(candidate) is not dict or "binding" not in candidate or "proposals" not in candidate:
         raise GraphValidationError("INVALID_SOLVE_CANDIDATE")
@@ -831,6 +844,7 @@ def require_current_export(graph):
     """Export adapters must call this before labelling output current. A compact graph and its
     expansion get the same answer; slots are decoded once and never expanded."""
     graph = validate_graph(graph)
+    require_native_panel_metres(graph)
     tables = _slot_tables(graph)
     if (any(e["validity"]["state"] != "valid" for e in entities(graph))
             or not _slot_templates_valid(graph)

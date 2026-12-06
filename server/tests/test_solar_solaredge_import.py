@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+import solar_panel_group_kernel as kernel
 import solar_solaredge_import as si
 from solar_solaredge_import import SolarEdgeImportError
 from solar_solaredge_parse import parse_primitives
@@ -99,6 +100,20 @@ def plain_grid(seqs, inv=1):
     cells = [cell(1, s, inv, 1, f"{i:04x}") if s else cell(0) for i, s in enumerate(seqs)]
     return {"Dwgname": "g", "Sequences": [sum(1 for s in seqs if s)], "Rows": [{"Panels": cells}],
             "SubGrids": [{"Id": 0, "Cells": []}], "BridgeConnections": []}
+
+
+@pytest.mark.parametrize("scale", [1, 0.3048])
+def test_grid_side_tolerance_matches_drawing_unit_kernel(scale):
+    drawing = [{"handle": "A", "centre": (-0.0004, -0.0004)},
+               {"handle": "B", "centre": (0.0004, 0.0004)}]
+    metres = [{**panel, "centre": tuple(value * scale for value in panel["centre"])}
+              for panel in drawing]
+    angle, tolerance = math.pi / 4, 0.00001
+    expected = kernel.group_matrix(drawing, angle, tolerance)
+    actual = kernel.group_matrix(metres, angle, tolerance * scale,
+                                 side_tolerance=kernel.VCLOSE_DEFAULT_TOL * scale)
+    assert actual == expected
+    assert sorted(handle for row in actual for handle in row if handle) == ["A", "B"]
 
 
 def two_block_grid():

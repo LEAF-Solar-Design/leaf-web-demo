@@ -267,6 +267,44 @@ const positionedPanel = (id, x, y, angle = 0) => panel(id, angle, { centre: [x, 
 const islandGraph = () => ({ panels: [positionedPanel('a', 0, 0), positionedPanel('b', 3, 0),
   positionedPanel('c', 20, 0), positionedPanel('d', 23, 0)], frames: [] })
 
+const nativeRooftopGraph = (scale, marked) => {
+  const graph = islandGraph()
+  return { ...graph, project: { installation_design: 'Roof', units: { meters_per_unit: scale, compute_units: 'm' } },
+    panels: graph.panels.map((panel) => ({ ...panel,
+      centre: marked ? panel.centre.map((value) => value * scale) : panel.centre,
+      extra: marked ? { centre_units: 'm' } : {},
+      provenance: { ...panel.provenance, created_by: 'solar-panels-from-drawing' },
+    })) }
+}
+
+it.each([['feet', 0.3048], ['metre', 1]])('matches legacy rooftop grouping on a %s drawing', (_units, scale) => {
+  const legacy = nativeRooftopGraph(scale, false)
+  const marked = nativeRooftopGraph(scale, true)
+  for (const gap_measurement of ['outlines', 'centers']) {
+    const numbers = { ...gapNumbers('6'), gap_measurement }
+    const expected = proposePanelGroups(legacy, numbers)
+    expect(expected.proposals.map(({ panel_refs }) => panel_refs)).toEqual([['a', 'b'], ['c', 'd']])
+    expect(proposePanelGroups(marked, numbers)).toEqual(expected)
+    const names = expected.proposals.map(({ key }, index) => ({ key, name: `Island ${index + 1}` }))
+    const validated = validatePanelGroups(legacy, names, numbers)
+    expect(validated.ok).toBe(true)
+    expect(validatePanelGroups(marked, names, numbers)).toEqual(validated)
+  }
+})
+
+it('refuses marked native grouping without a positive finite drawing scale', () => {
+  const marked = nativeRooftopGraph(0.3048, true)
+  for (const scale of [undefined, null, 0, -1, Infinity, NaN, '0.3048']) {
+    const graph = { ...marked, project: { ...marked.project,
+      units: { ...marked.project.units, meters_per_unit: scale } } }
+    for (const gap_measurement of ['outlines', 'centers']) {
+      const numbers = { ...gapNumbers('6'), gap_measurement }
+      expect(proposePanelGroups(graph, numbers).refused).toBe('group_geometry_invalid')
+      expect(validatePanelGroups(graph, [], numbers)).toEqual({ ok: false, reason: 'group_geometry_invalid' })
+    }
+  }
+})
+
 it('partitions an angle bucket by edge gap and submits the named islands through normal validation', () => {
   const graph = islandGraph()
   const split = proposePanelGroups(graph, gapNumbers('1'))

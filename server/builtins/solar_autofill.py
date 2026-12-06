@@ -65,6 +65,7 @@ import math
 from solar_design_graph import GraphValidationError, _bounded_json
 import solar_panel_group_kernel as kernel
 from solar_sizing_client import advance, checked_graph
+from solar_solve_results import require_native_panel_metres
 
 TOOL = "solar-autofill"
 # The schema's expected_rev maximum; Draft7 admits an integral float such as 0.0 as an integer.
@@ -243,14 +244,15 @@ def _receive(frame, arriving, inputs, strings):
             sequence["ordered_panel_refs"] = ordered
 
 
-def _regrid(frame, panels, tolerance):
+def _regrid(frame, panels, tolerance, meters_per_unit):
     """Rebuild one frame's matrix from its panel list the way RebuildPanelGroupBlockFromPgd does: list order,
     the frame's row angle, the kernel's PanelGroupCreate bucketing. Every panel keeps its assignment fields;
     dimensions and each member's matrix cell follow the new grid. Refuses two panels in one cell."""
     members = [panels[ref] for ref in frame["panel_refs"]]
     row_angle = float(frame["provenance"].get("row_angle", 0.0))
     grid = kernel.group_matrix([{"centre": tuple(p["centre"]), "handle": p["id"]} for p in members],
-                               row_angle, tolerance)
+                               row_angle, tolerance * meters_per_unit,
+                               side_tolerance=kernel.VCLOSE_DEFAULT_TOL * meters_per_unit)
     placed = sum(1 for row in grid for cell in row if cell is not None)
     if placed != len(members):
         raise GraphValidationError("REGRID_CELL_COLLISION")
@@ -280,6 +282,8 @@ def apply_corrections(graph, params):
     if not _valid_request(params):
         raise GraphValidationError("INVALID_AUTOFILL_REQUEST")
     result = checked_graph(graph, _revision(params["expected_rev"]))
+    require_native_panel_metres(result)
+    meters_per_unit = result["project"]["units"]["meters_per_unit"]
     frames = {frame["id"]: frame for frame in result["frames"]}
     panels = {panel["id"]: panel for panel in result["panels"]}
     corrections = params["corrections"]
@@ -308,7 +312,7 @@ def apply_corrections(graph, params):
         if "alignment_tolerance" in params:
             for frame in (source, target):
                 try:
-                    _regrid(frame, panels, float(params["alignment_tolerance"]))
+                    _regrid(frame, panels, float(params["alignment_tolerance"]), meters_per_unit)
                 except (KeyError, IndexError, ZeroDivisionError) as exc:
                     raise GraphValidationError("REGRID_TOLERANCE_UNSTABLE") from exc
                 changed.update({ref: panels[ref] for ref in frame["panel_refs"]})

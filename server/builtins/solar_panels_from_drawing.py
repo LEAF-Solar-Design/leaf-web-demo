@@ -61,6 +61,7 @@ def run(graph, params, *, source_intake=None):
         for entity in source_intake.get(kind, []):
             if isinstance(entity, Mapping) and isinstance(entity.get("handle"), str):
                 by_handle.setdefault(entity["handle"].upper(), []).append((kind, entity))
+    scale = graph["project"]["units"]["meters_per_unit"]
     panels, seen = [], set()
     for selected in recognised:
         handle = selected["handle"]
@@ -88,14 +89,15 @@ def run(graph, params, *, source_intake=None):
         raw = hashlib.sha256((graph["source_hash"] + ":panel:" + normalized).encode()).digest()[:16]
         panels.append({
             "id": "leaf:panel:" + str(UUID(bytes=raw, version=4)), "kind": "panel",
-            "rev": graph["rev"], "extra": {}, "validity": {"state": "valid", "reasons": []},
+            "rev": graph["rev"], "extra": {"centre_units": "m"},
+            "validity": {"state": "valid", "reasons": []},
             "provenance": {
                 "created_by": TOOL, "created_at": graph["project"]["provenance"]["created_at"],
                 "last_writer": TOOL, "source_rev": graph["rev"],
                 "source_hash": graph["source_hash"], "source_handle": polyline["handle"],
             },
             "frame_ref": None, "matrix_cell": None,
-            "centre": [sum(p[i] for p in points) / 4 for i in (0, 1)],
+            "centre": [(sum(p[i] for p in points) / 4) * scale for i in (0, 1)],
             # Roof grouping uses the recognised module axis. Ground imports
             # retain their outline angle; the kernel swaps its row/column axis.
             "angle": math.degrees(selected["angle"]

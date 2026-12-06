@@ -59,7 +59,12 @@ def panel_outlines(graph, refs, intake):
             if outline is None or ref in outlines:
                 raise GraphValidationError("STRING_EDGE_OUTLINE_UNAVAILABLE")
             centre = tuple(sum(point[axis] for point in outline) / 4 for axis in (0, 1))
-            if math.dist(centre, panels[ref]["centre"]) * scale > 1e-8:
+            panel = panels[ref]
+            if panel.get("extra", {}).get("centre_units") == "m":
+                distance_m = math.dist(tuple(coordinate * scale for coordinate in centre), panel["centre"])
+            else:
+                distance_m = math.dist(centre, panel["centre"]) * scale
+            if distance_m > 1e-8:
                 raise GraphValidationError("STRING_EDGE_OUTLINE_UNAVAILABLE")
             outlines[ref] = outline
     if len(outlines) != len(refs):

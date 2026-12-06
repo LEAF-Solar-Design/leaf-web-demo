@@ -750,6 +750,23 @@ def test_cable_export_readiness(graph, i8):
         "input_ready": False, "input_reason": "unresolved_units"}
 
 
+@pytest.mark.parametrize("unit,scale", [("m", 1), ("ft", .3048)])
+def test_cable_export_refuses_unmarked_native_panels_only_on_nonmetre_drawings(graph, unit, scale):
+    graph["project"]["units"].update(drawing_units=unit, meters_per_unit=scale,
+                                     drawing_unit_is_feet=unit == "ft")
+    expected = builtin().run(graph, {})
+    graph["panels"][0]["provenance"]["created_by"] = "solar-panels-from-drawing"
+    if unit == "m":
+        assert require_current_export(graph) == graph
+        assert builtin().run(graph, {}).content == expected.content
+    else:
+        for export in (require_current_export, lambda value: builtin().run(value, {})):
+            with pytest.raises(GraphValidationError, match="NATIVE_PANEL_UNITS_STALE"):
+                export(graph)
+        with pytest.raises(GraphValidationError, match="NATIVE_PANEL_UNITS_STALE"):
+            local._load_builtin("solar-string-data").run(graph, {"format": "design-json"})
+
+
 READINESS_REASONS = {"unresolved_units", "solar_output_not_current", "sizing_confirmation_required",
                      "schedules_optimizers_unsupported", "schedules_zone_sizing_unsupported",
                      "schedules_mapping_failed", "schedules_kernel_refused", "schedules_input_unsupported"}

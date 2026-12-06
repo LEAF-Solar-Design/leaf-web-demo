@@ -9,7 +9,7 @@ from solar_design_graph import GraphValidationError, _bounded_json, entities
 from solar_joint_homerun_routing import MAX_KEEP_OUTS
 from solar_saved_aisle_routing import route_saved_aisles
 from solar_sizing_client import advance, checked_graph
-from solar_solve_results import HOMERUN_KINDS
+from solar_solve_results import HOMERUN_KINDS, require_native_panel_metres
 from solar_wiring_client import licensed_preview, local_routes
 
 _KEEP_OUT_LAYER = re.compile(r"(?<![A-Z0-9])keep[ _-]*outs?(?![A-Z0-9])", re.IGNORECASE)
@@ -103,6 +103,7 @@ def create_homeruns(intake, params, *, licensed_write=None):
     graph = checked_graph(intake, params.get("expected_rev"))
     if params.get("cancel", False):
         return {"graph": graph, "cancelled": True}
+    require_native_panel_metres(graph)
     routes = _routes(graph, intake, params)
     # Replace only the terminal leads (feeders and trenches stay) and invalidate derived tables.
     dropped = _replace_homeruns(graph, routes)
@@ -121,6 +122,7 @@ def run(intake, params, *, source_intake=None):
     graph = checked_graph(intake, params.get("expected_rev"))
     if params.get("cancel", False):
         return graph
+    require_native_panel_metres(graph)
 
     import product_capability_availability as availability
 

@@ -138,6 +138,44 @@ def test_run_routes_both_leads_of_every_string_to_its_assigned_input(assigned):
     assert_leads(output)
 
 
+def test_native_homerun_endpoints_and_lengths_match_in_feet_and_metres(assigned):
+    routes = []
+    for unit, scale in (("m", 1), ("ft", .3048), ("in", .0254)):
+        source = copy.deepcopy(assigned)
+        source["project"]["units"].update(drawing_units=unit, meters_per_unit=scale,
+                                          drawing_unit_is_feet=unit == "ft")
+        unassigned = copy.deepcopy(source)
+        for key in ("panels", "frames", "strings", "inverters", "routes", "schedules", "electrical_zones"):
+            unassigned[key] = []
+        outlines = {"polylines": [
+            {"handle": f"{n:X}", "layer": "Panels", "closed": True,
+             "pts": [[a / scale, b / scale] for a, b in
+                     ((x-.4, -.2), (x+.4, -.2), (x+.4, .2), (x-.4, .2))]}
+            for n, (x, _) in enumerate((p["centre"] for p in source["panels"]), 1)]}
+        imported = solar_local_graph._load_builtin("solar-panels-from-drawing").run(
+            unassigned, {"expected_rev": unassigned["rev"]}, source_intake=outlines)
+        for panel, native in zip(source["panels"], imported["panels"], strict=True):
+            panel.update(centre=native["centre"], extra=native["extra"])
+            panel["provenance"]["created_by"] = native["provenance"]["created_by"]
+            cell = source["frames"][0]["matrix"][0][panel["matrix_cell"]["col"]]
+            cell["x"], cell["y"] = panel["centre"]
+        source["settings"]["extra"]["string_sizing"]["basis_sha256"] = sizing_basis(source)
+        request = {"expected_rev": source["rev"]}
+        routes.append(builtin().run(source, request)["routes"])
+        source["panels"][0]["extra"].pop("centre_units")
+        if unit == "m":
+            assert builtin().run(source, request)["routes"] == routes[-1]
+        else:
+            with pytest.raises(GraphValidationError, match="NATIVE_PANEL_UNITS_STALE"):
+                builtin().run(source, request)
+    for scaled_routes in routes[1:]:
+        for metre, scaled in zip(routes[0], scaled_routes, strict=True):
+            assert metre["from_ref"] == scaled["from_ref"]
+            assert metre["route_kind"] == scaled["route_kind"]
+            assert metre["points"][0] == pytest.approx(scaled["points"][0])
+            assert metre["length_ft"] == pytest.approx(scaled["length_ft"], rel=1e-6)
+
+
 def test_run_is_deterministic_and_reuses_prior_lead_ids(assigned):
     before = copy.deepcopy(assigned)
     first = builtin().run(copy.deepcopy(assigned), {"expected_rev": 1})

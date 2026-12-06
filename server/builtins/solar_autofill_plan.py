@@ -41,6 +41,7 @@ import solar_panel_group_kernel as kernel
 from solar_autofill import AutofillError, autofill
 from solar_design_graph import GraphValidationError, _bounded_json, validate_graph
 from solar_sizing_client import units_resolved
+from solar_solve_results import require_native_panel_metres
 
 TOOL = "solar-autofill-plan"
 PLAN_SCHEMA = "leaf.solar-autofill-plan.v1"
@@ -124,6 +125,7 @@ def run(graph, params):
     result = validate_graph(graph)
     if not units_resolved(result):
         raise GraphValidationError("UNRESOLVED_UNITS")
+    require_native_panel_metres(result)
     source = "request"
     if length is None:
         length, source = result["settings"]["panels_in_sequence"], "settings"
@@ -131,7 +133,8 @@ def run(graph, params):
             raise GraphValidationError("STRING_LENGTH_NOT_SIZED")
     frames = scan_order(result)
     try:
-        plan = autofill(solver_groups(result), length)
+        plan = autofill(solver_groups(result), length,
+                        meters_per_unit=result["project"]["units"]["meters_per_unit"])
     except AutofillError:
         raise GraphValidationError("AUTOFILL_PLAN_REFUSED") from None
     except ArithmeticError:

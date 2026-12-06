@@ -35,6 +35,7 @@ from leaf_cloud_client import canonical_bytes
 from solar_design_graph import GraphValidationError
 from solar_graph_context import resolve_graph_context
 from solar_sizing_client import digest, units_resolved
+from solar_solve_results import require_native_panel_metres
 
 REPORT_TOOL = "solar-solaredge-report"
 REPORT_SCHEMA = "leaf.solar-solaredge-report.v1"
@@ -76,6 +77,13 @@ class SolarEdgeReportError(ValueError):
     def __init__(self, code):
         self.code = code
         super().__init__(code)
+
+
+def _require_report_panel_metres(graph):
+    try:
+        require_native_panel_metres(graph)
+    except GraphValidationError as exc:
+        raise SolarEdgeReportError(exc.code) from None
 
 
 def _artifact_refusal(code):
@@ -149,6 +157,8 @@ def report_from_matrices(graph, matrices, *, alignment_tolerance, selection_orde
     """
     if not units_resolved(graph):
         raise SolarEdgeReportError("REPORT_UNITS_UNRESOLVED")
+    _require_report_panel_metres(graph)
+    meters_per_unit = graph["project"]["units"]["meters_per_unit"]
     if type(matching_policy) is not str or matching_policy not in MATCHING_POLICIES:
         raise SolarEdgeReportError("REPORT_REQUEST_INVALID")
     frames = graph["frames"]
@@ -180,14 +190,21 @@ def report_from_matrices(graph, matrices, *, alignment_tolerance, selection_orde
         groups.append({"block": frame["id"], "panels": handles})
     try:
         parse_worker._validate_identities(matrices)
+        # The inferred angle has no drawing-unit tolerance. The recorded-angle
+        # check and the grid use drawing coordinates, as does raw CAD intake.
         centres = [(p["x"], p["y"]) for p in kernel_panels]
+        if meters_per_unit != 1:
+            for p in kernel_panels:
+                p["x"] /= meters_per_unit
+                p["y"] /= meters_per_unit
         try:
             row_angle = si.lattice_row_angle(centres)
         except si.SolarEdgeImportError as exc:
             angle = _recorded_import_angle(frames, [panels[ref_of[p["handle"]]] for p in kernel_panels])
             if exc.code != "lattice-angle-ambiguous" or angle is None:
                 raise
-            row_angle = si.lattice_row_angle(centres, recorded_angle=angle,
+            row_angle = si.lattice_row_angle(
+                [(p["x"], p["y"]) for p in kernel_panels], recorded_angle=angle,
                 coordinate_tolerance=panel_kernel.INTAKE_COORD_QUANTUM)
         whole = {"allow_whole_matrices": True} if matching_policy != ATOMIC_POLICY else {}
         if matching_policy == RANKED_REVIEW_POLICY:
@@ -564,6 +581,7 @@ def build_solaredge_report(backend, tenant_id, drawing_id, request):
         raise SolarEdgeReportError("REPORT_WRITES_DRAINED")
     req = validate_request(request)
     context = _drawing_context(backend, tenant_id, drawing_id, req["project_id"])
+    _require_report_panel_metres(context["graph"])
     # Hex spellings among panels sent to the kernel are ambiguous evidence.
     # Refuse before source I/O; numeric ties in the kernel's set ordering would
     # otherwise make immutable report bytes depend on the process hash seed.

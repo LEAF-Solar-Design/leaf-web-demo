@@ -19,16 +19,19 @@ sys.path.insert(0, str(SERVER / "tests"))
 
 import deps
 import jobs
+import leaf_cloud_client as cloud
 import product_capability_availability as availability
 import solar_design_graph
 import solar_local_graph as local
 import solar_panel_group_kernel as kernel
+import solar_solve_results as solve
 import solar_project_graph as adapter
 import solar_tools
 import store
 import write_loop
 from solar_design_graph import GraphValidationError, validate_graph
 from solar_graph_context import resolve_graph_context
+from leaf_cloud_grants import CloudGrant
 from solar_graph_seed import new_empty_graph
 from solar_project import project_validity
 from solar_solve_request import build_stringer_request
@@ -446,17 +449,108 @@ def test_run_is_deterministic(u):
 
 def discovery_source(value):
     outlines = []
+    scale = value["project"]["units"]["meters_per_unit"]
     for panel in value["panels"]:
         x, y = panel["centre"]
         outlines.append({"handle": panel["provenance"]["source_handle"],
             "layer": value["settings"]["panel_layer_contains"] or "Panels", "closed": True,
-            "pts": [[x-1, y-.5], [x+1, y-.5], [x+1, y+.5], [x-1, y+.5]]})
+            "pts": [[a / scale, b / scale]
+                    for a, b in ((x-1, y-.5), (x+1, y-.5), (x+1, y+.5), (x-1, y+.5))]})
     return {"polylines": outlines}
 
 
 def discovery_params(value):
+    scale = value["project"]["units"]["meters_per_unit"]
     return {"expected_rev": value["rev"], "discover": {
-        "BranchMaxOffset": .1, "AlignmentTolerance": .1, "InstallationDesign": "Roof"}}
+        "BranchMaxOffset": .1 / scale, "AlignmentTolerance": .1 / scale,
+        "InstallationDesign": "Roof"}}
+
+
+def native_layout(template, unit, centres):
+    units = {key: template["project"]["units"][key] for key in (
+        "wcs_to_ucs", "elevation_datum", "crs")}
+    value = new_empty_graph(tenant_id=TENANT, drawing_id="native-layout",
+        source_hash=template["source_hash"], units=dict(units, drawing_units=unit),
+        created_at="2026-11-15T00:00:00Z")
+    value = local._load_builtin("solar-settings").run(value,
+        {"expected_rev": value["rev"], "changes": {"panel_layer_contains": "Panels"}})
+    intake = discovery_source({**value, "panels": [
+        {"centre": centre, "provenance": {"source_handle": f"{n:X}"}}
+        for n, centre in enumerate(centres, 1)]})
+    value = local._load_builtin("solar-panels-from-drawing").run(
+        value, {"expected_rev": value["rev"]}, source_intake=intake)
+    request = dict(discovery_params(value), geometry_only=True)
+    return value, request, intake
+
+
+def test_native_discovery_geometry_and_order_match_in_feet_and_metres(graph):
+    centres = [(4, 3), (6.05, 3.04), (4, 4.05), (6.05, 4.09), (30, 3)]
+    results = []
+    for unit in ("m", "ft", "in"):
+        value, request, intake = native_layout(graph, unit, centres)
+        result = builtin().run(value, request, source_intake=intake)
+        results.append(result)
+        frame, island = result["frames"]
+        assert frame["insertion_point"] == pytest.approx([4, 3])
+        assert (frame["module_width_along_row"], frame["module_height_across_row"]) == pytest.approx((2, 1))
+        assert (frame["module_rows"], frame["module_columns"]) == (2, 2)
+        assert (island["module_rows"], island["module_columns"]) == (1, 1)
+        expected = dict(zip((p["id"] for p in result["panels"]), centres, strict=True))
+        for grouped in result["frames"]:
+            for row in grouped["matrix"]:
+                for cell in row:
+                    assert (cell["x"], cell["y"]) == pytest.approx(expected[cell["panel_ref"]])
+    for result in results[1:]:
+        for metre, scaled in zip(results[0]["frames"], result["frames"], strict=True):
+            assert metre["panel_refs"] == scaled["panel_refs"]
+            assert [[c["panel_ref"] for c in row] for row in metre["matrix"]] == [
+                [c["panel_ref"] for c in row] for row in scaled["matrix"]]
+
+
+@pytest.mark.parametrize("unit,scale", [("m", 1), ("ft", .3048)])
+def test_discovery_refuses_unmarked_native_panels_only_on_nonmetre_drawings(graph, unit, scale):
+    value, request, intake = native_layout(graph, unit, [(4, 3), (6.05, 3)])
+    panel = value["panels"][0]
+    del panel["extra"]["centre_units"]
+    panel["centre"] = [axis / scale for axis in panel["centre"]]
+    if unit == "m":
+        assert len(builtin().run(value, request, source_intake=intake)["frames"]) == 1
+    else:
+        with pytest.raises(GraphValidationError, match="NATIVE_PANEL_UNITS_STALE"):
+            builtin().run(value, request, source_intake=intake)
+
+
+def test_native_solve_commits_physical_string_length_in_feet_and_metres(graph, monkeypatch):
+    lengths = []
+    for unit in ("m", "ft", "in"):
+        value, request, intake = native_layout(graph, unit, [(4, 3), (6.05, 3)])
+        if unit == "m":
+            value["panels"][0]["extra"].pop("centre_units")
+        grouped = builtin().run(value, request, source_intake=intake)
+        frame, = grouped["frames"]
+        wire = build_stringer_request(grouped, frame["id"], max_string_length=2, dwgname="native")
+        binding_args = {"expected_rev": grouped["rev"], "frame_ref": frame["id"],
+                        "tenant_id": TENANT, "job_id": "native-solve"}
+        if unit == "ft":
+            stale = copy.deepcopy(grouped)
+            stale["panels"][0]["extra"].pop("centre_units")
+            with pytest.raises(GraphValidationError, match="NATIVE_PANEL_UNITS_STALE"):
+                solve.bind_request(stale, wire, **binding_args)
+        binding = solve.bind_request(grouped, wire, **binding_args)
+        response = json.loads((SERVER / "tests/fixtures/w1_stringer_response_real.json").read_bytes())
+        response["data"]["final_grid"] = copy.deepcopy(wire["grid"])
+        for seq, cell in enumerate(response["data"]["final_grid"]["Rows"][0]["Panels"], 1):
+            cell["Seq"] = seq
+        response["data"]["best_result"]["info"].update(
+            sequence_length=[2], num_panels=2, steps_taken=2, visited_path=[[1, 1], [1, 2]])
+        monkeypatch.setattr(cloud, "resolve_grant", lambda *_: CloudGrant(TENANT, ""))
+        monkeypatch.setattr(cloud, "post_stringer", lambda *_: cloud.canonical_bytes(response))
+        proposal = cloud.proposal({"grant_ref": "fixture-grant", "request": wire}, TENANT, "native-solve")
+        candidate = solve.complete_search(grouped, binding, proposal)
+        committed = solve.accept_candidate(grouped, candidate, expected_rev=grouped["rev"])
+        lengths.append(committed["strings"][0]["length_ft"])
+    assert lengths == pytest.approx([2.05 / .3048] * 3, rel=1e-6)
+    assert lengths[1:] == pytest.approx([lengths[0]] * 2, rel=1e-6)
 
 
 def test_discovery_partitions_islands_and_keeps_singletons(u):
@@ -511,7 +605,7 @@ def test_discovery_refuses_unbound_or_ambiguous_input(u, fault, code):
 def test_discovery_offset_controls_islands_without_changing_geometry(u):
     value = u(centres=((0, 0), (2.05, 0), (30, 0)))
     source, request = discovery_source(value), discovery_params(value)
-    request["discover"]["BranchMaxOffset"] = .01
+    request["discover"]["BranchMaxOffset"] = .01 / value["project"]["units"]["meters_per_unit"]
     result = builtin().run(value, request, source_intake=source)
     assert [frame["panel_refs"] for frame in result["frames"]] == [[P1], [P2], [P3]]
     assert [panel["centre"] for panel in result["panels"]] == [panel["centre"] for panel in value["panels"]]
@@ -967,6 +1061,8 @@ def test_group_creation_cancel(u):
 @pytest.fixture(params=["named", "seed-defaults"])
 def manual_roof(graph, request):
     value = copy.deepcopy(graph)
+    value["project"]["units"].update(drawing_units="m", meters_per_unit=1,
+                                      drawing_unit_is_feet=False)
     for key in ("frames", "strings", "inverters", "routes", "schedules", "electrical_zones"):
         value[key] = []
     value["project"]["zip_code"] = ""

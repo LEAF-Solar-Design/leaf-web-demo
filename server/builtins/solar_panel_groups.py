@@ -16,6 +16,7 @@ from solar_design_graph import MAX_NODES, GraphValidationError, _bounded_json, e
 import solar_panel_group_kernel as kernel
 from solar_sizing_client import advance, checked_graph, require_sizing
 from solar_sizing_power import frame_module_power
+from solar_solve_results import require_native_panel_metres
 
 
 _CELL_KEYS = ("code", "panel_ref", "seq", "inverter_id", "string_input_number", "x", "y", "angle")
@@ -32,6 +33,7 @@ def create_groups(graph, params, *, drawing_intake, licensed_matrix=None):
     result = checked_graph(graph, params.get("expected_rev"))
     if params.get("cancel", False):
         return {"graph": result, "mutations": {}, "plan": None, "cancelled": True}
+    require_native_panel_metres(result)
     require_sizing(result)
     groups = params.get("groups")
     if type(groups) is not list or not 1 <= len(groups) <= 128:
@@ -148,6 +150,7 @@ def _discover_groups(graph, settings, source_intake):
         layer_contains=graph["settings"]["panel_layer_contains"],
         installation_design=settings["InstallationDesign"])
     source = {panel["handle"].upper(): panel for panel in recognised}
+    scale = graph["project"]["units"]["meters_per_unit"]
     available, by_handle, graph_handles = [], {}, set()
     for panel in graph["panels"]:
         handle = panel["provenance"].get("source_handle")
@@ -156,7 +159,7 @@ def _discover_groups(graph, settings, source_intake):
             raise GraphValidationError("AMBIGUOUS_PANEL_HANDLE")
         graph_handles.add(key)
         geometry = source[key]
-        if (any(not math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+        if (any(not math.isclose(a * scale, b, rel_tol=1e-9, abs_tol=1e-9 * scale)
                 for a, b in zip(geometry["centre"], panel["centre"], strict=True))
                 or kernel.angle_key(geometry["angle"]) != kernel.angle_key(math.radians(panel["angle"]))):
             raise GraphValidationError("GROUP_GEOMETRY_MISMATCH")
@@ -169,6 +172,7 @@ def _discover_groups(graph, settings, source_intake):
     available.sort(key=lambda panel: kernel.handle_sort_key(panel["handle"]))
     discovered = []
     # Defer matrix allocation to run(), where the cumulative graph budget applies.
+    # Measurement bands and island spacing use only drawing-unit inputs.
     for widths in _measurement_bands(available, "column_dim"):
         for size in _measurement_bands(widths, "row_dim"):
             # A panel of a different size cannot bridge two otherwise separate islands.
@@ -222,6 +226,7 @@ def run(graph, params, *, _creation=None, source_intake=None):
         result = checked_graph(graph, params.get("expected_rev"))
         if params.get("cancel", False):
             return result
+        require_native_panel_metres(result)
         explicit_geometry = params.get("geometry_only", False)
         if explicit_geometry and result["project"]["installation_design"] != "Roof":
             raise GraphValidationError("GEOMETRY_GROUPS_REQUIRE_ROOF_DESIGN")
@@ -299,10 +304,16 @@ def run(graph, params, *, _creation=None, source_intake=None):
         for index, (group, members, angle_key, row_angle) in enumerate(prepared):
             refs = group["panel_refs"]
             by_handle = {panel["provenance"]["source_handle"]: panel for panel in members}
+            # Discovery measures outlines in drawing units. Explicit native groups also
+            # supply drawing dimensions and tolerance, while other groups use graph metres.
+            scale = (result["project"]["units"]["meters_per_unit"]
+                     if "discover" in params or all(
+                         panel["provenance"]["created_by"] == "solar-panels-from-drawing"
+                         for panel in members) else 1)
             try:
                 placed = kernel.group_matrix(
                     [{"handle": panel["provenance"]["source_handle"], "centre": panel["centre"]}
-                     for panel in members], row_angle, group["alignment_tolerance"],
+                     for panel in members], row_angle, group["alignment_tolerance"] * scale,
                     max_cells=_MAX_MATRIX_CELLS - cells_used)
             except kernel.PanelGroupMatrixLimitError:
                 raise GraphValidationError("GRAPH_LIMIT_EXCEEDED") from None
@@ -365,8 +376,8 @@ def run(graph, params, *, _creation=None, source_intake=None):
                 "module_slots": len(matrix) * len(matrix[0]),
                 "module_power_watts": (0.0 if geometry_only
                                        else frame_module_power(result, refs, zone_ref)),
-                "module_width_along_row": group["module_width_along_row"],
-                "module_height_across_row": group["module_height_across_row"],
+                "module_width_along_row": group["module_width_along_row"] * scale,
+                "module_height_across_row": group["module_height_across_row"] * scale,
                 "electrical_zone_ref": zone_ref, "matrix": matrix,
                 "sequences": sequences[index], "panel_assignments": assignments,
                 "provenance": {

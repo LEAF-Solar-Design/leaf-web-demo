@@ -590,6 +590,56 @@ def core(graph=None, matrices=None, order="recorded"):
                                        alignment_tolerance=1.0, selection_order=order)
 
 
+def test_solaredge_report_grid_matches_on_metre_and_foot_drawings():
+    panels = row_panels("A", 2, pitch=3) + row_panels("B", 2, y=0.75, pitch=3)
+    groups = [{"block": "C1", "panels": [p["handle"] for p in panels]}]
+    graph = design_graph(groups, panels, 0.5)
+    matrix = plain_grid([1, 2])
+    matrix["Rows"].extend(plain_grid([3, 4])["Rows"])
+    matrix["Sequences"] = [4]
+    results = []
+    for unit, scale in (("m", 1), ("ft", 0.3048)):
+        graph["project"]["units"].update(drawing_units=unit, meters_per_unit=scale,
+                                         drawing_unit_is_feet=unit == "ft")
+        results.append(report.report_from_matrices(graph, [matrix], alignment_tolerance=0.5 / scale,
+                                                   selection_order="recorded"))
+    assert results[0]["counts"]["assigned_panels"] == 4
+    assert results[0] == results[1]
+
+
+def test_solaredge_report_lattice_rounding_uses_drawing_units():
+    graph, matrices = unique_shapes()
+    for frame in graph["frames"]:
+        frame["provenance"]["created_by"] = "solar-panel-groups"
+        frame["extra"]["grouping_basis"] = "geometry-only"
+    for panel in graph["panels"]:
+        panel["provenance"]["created_by"] = "solar-panels-from-drawing"
+        panel["extra"]["centre_units"] = "m"
+    graph["panels"][1]["centre"][1] = 0.0003
+    results = []
+    for unit, scale in (("m", 1), ("ft", 0.3048)):
+        graph["project"]["units"].update(drawing_units=unit, meters_per_unit=scale,
+                                         drawing_unit_is_feet=unit == "ft")
+        results.append(report.report_from_matrices(graph, matrices, alignment_tolerance=1 / scale,
+                                                   selection_order="recorded"))
+    assert results[0] == results[1] == MATCHED_CORE
+    graph["panels"][1]["centre"][1] = 0.001
+    refusal("REPORT_ROW_ANGLE_UNRESOLVED", core, graph, matrices)
+    graph["project"]["units"].update(drawing_units="m", meters_per_unit=1, drawing_unit_is_feet=False)
+    assert core(graph, matrices) == MATCHED_CORE
+
+
+def test_solaredge_report_builders_refuse_stale_native_centres(monkeypatch):
+    graph = small_graph()
+    graph["project"]["units"].update(drawing_units="ft", meters_per_unit=0.3048,
+                                     drawing_unit_is_feet=True)
+    graph["panels"][0]["provenance"]["created_by"] = "solar-panels-from-drawing"
+    refusal("NATIVE_PANEL_UNITS_STALE", core, graph)
+    monkeypatch.setattr(report, "_drawing_context", lambda *args: {"graph": graph})
+    refusal("NATIVE_PANEL_UNITS_STALE", report.build_solaredge_report, None, TENANT, "solar",
+            {"source_artifact_id": SRC1, "alignment_tolerance": 1})
+
+
 def unique_shapes():
     """Keep the same memberships, but make B vertical so neither match needs an order."""
     panels = A + [{**p, "x": 500.0, "y": 20.0 - i * 10.0} for i, p in enumerate(B)]

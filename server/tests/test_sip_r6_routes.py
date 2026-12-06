@@ -819,7 +819,7 @@ def test_sip_r6_existing_responses_unchanged(http, monkeypatch):
 _R1_JSON_HEADERS = {"cache-control": "no-store", "content-type": "application/json"}
 _R1_ON_MAIN = [
     # project context GET
-    (200, "94f85a53f91439091f37640396e96b17be525ce37041590ad4dd2ea01c564fd0",
+    (200, "18e41b206eb7f3c92668530352099ae525a2c87c4eb55ff8c28dad4511123d79",
      _R1_JSON_HEADERS),
     # checkout GET
     (200, "f8b011d6fe81ff3dd7cf998b0a35903a97cd69a16d65857fed7ff73dbbec23d4",
@@ -838,7 +838,7 @@ _R1_ON_MAIN = [
         "content-type": "application/json",
         "etag": "\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"",
         "x-content-type-options": "nosniff",
-        "x-leaf-artifact-id": "6c2072cec098e1982c7e5b0d5d56e30578a2cb088c5234c35c0b29e4e215b430",
+        "x-leaf-artifact-id": "b0cb7196277f3688211aa488740fac4de9f0b85d9369a2cb59a70abf10a65355",
         "x-leaf-source-version": "1"}),
 ]
 

@@ -31,10 +31,10 @@ from test_solar_ground_graph_codec import b18, ground_graph, slot_ids  # noqa: F
 TOOL = "solar-string-multi-add"
 M = {"expected_rev": 4, "operation": "add-strings", "string_length": 2,
      "ordered_panel_refs": PANELS}
-IDS = ["leaf:string:bb85f3ba-958a-4740-8720-0a175f1ee27d",
-       "leaf:string:100fd959-8d6f-4df6-9b70-bbd019918bcd"]
-GRAPH_SHA = "7bdf60c961ea2ad58e45c73a50198c9ce51b5162301ca2a4c46fdfe4f53a44cf"
-INTAKE_SHA = "278b4800db7e5e49d7c3e3c36fcc2f6f40a8bb5c67d81ab488ef287e1e7be63e"
+IDS = ["leaf:string:b75f7e89-a969-42db-a67a-36b627e61e80",
+       "leaf:string:f90febad-9366-4161-9588-a5138336da9f"]
+GRAPH_SHA = "0dc620f01e99708604f8a674fbf9fdebe2437f3105ffbc7716de294cca4b68ce"
+INTAKE_SHA = "bbd40463c91327e7d80f7d492d92a927bcf5f3b35b0e3799e023a8f7fc6e3d09"
 UNSUPPORTED = ("solar-assign-strings", "solar-pvcase-convert",
                "solar-string-delete")
 

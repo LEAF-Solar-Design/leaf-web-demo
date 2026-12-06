@@ -30,6 +30,32 @@ it('joins graph metadata to its handle and separates physical and electrical mem
   expect(index.byId.get('h:823B').path).toContain('Roof frame')
 })
 
+it.each([1, 0.3048])('unions graph and intake bounds in drawing units at scale %s', (scale) => {
+  const source = { source_handle: 'A', created_by: 'solar-panels-from-drawing' }
+  const index = build({
+    intake: { polylines: [{ handle: 'A', pts: [[10 / scale, 12 / scale], [11 / scale, 13 / scale]] }] },
+    solarGraph: graph({
+      project: object('project', 'project', { units: { meters_per_unit: scale, compute_units: 'm' } }),
+      frames: [object('f', 'frame', { insertion_point: [9, 8, 0], panel_refs: ['native', 'canonical', 'legacy'] })],
+      panels: [
+        object('native', 'panel', { centre: [12, 14], extra: { centre_units: 'm' }, provenance: source }),
+        object('canonical', 'panel', { centre: [13, 15] }),
+        object('legacy', 'panel', { centre: [11 / scale, 12 / scale],
+          provenance: { created_by: source.created_by } }),
+      ],
+    }),
+  })
+  expect(index.byHandle.get('A').bounds).toEqual({
+    minX: 10 / scale, minY: 12 / scale, maxX: 12 / scale, maxY: 14 / scale,
+  })
+  expect(index.byId.get('g:f').bounds).toEqual({
+    minX: 9 / scale, minY: 8 / scale, maxX: 13 / scale, maxY: 15 / scale,
+  })
+  expect(index.byId.get('g:legacy').bounds).toEqual({
+    minX: 11 / scale - 0.5, minY: 12 / scale - 0.5, maxX: 11 / scale + 0.5, maxY: 12 / scale + 0.5,
+  })
+})
+
 it('resolves duplicate names ambiguously, ids before aliases, and rejects cross-drawing metadata', () => {
   const solarGraph = graph({ frames: [object('f1', 'frame', { name: 'Roof' }), object('f2', 'frame', { name: 'Roof' })] })
   expect(build({ solarGraph }).resolve('go to roof').status).toBe('ambiguous')

@@ -55,9 +55,10 @@ def upload_blocks(tmp_path, monkeypatch, source):
 def assert_geometry(after, before, handles, centres, angles):
     assert len(after["panels"]) == len(handles)
     for panel, handle, centre, angle in zip(after["panels"], handles, centres, angles):
-        assert panel["centre"] == pytest.approx(centre, abs=1e-9, rel=0)
+        expected = expected_panel(before, handle, centre, panel["angle"])
+        assert panel["centre"] == pytest.approx(expected["centre"], abs=1e-9, rel=0)
         assert panel["angle"] == pytest.approx(angle, abs=1e-9, rel=0)
-        expected = expected_panel(before, handle, panel["centre"], panel["angle"])
+        expected["centre"] = panel["centre"]
         assert panel == expected
     assert after["rev"] == before["rev"] + 1
     assert after["parent_rev"] == before["rev"]

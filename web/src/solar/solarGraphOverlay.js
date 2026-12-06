@@ -67,7 +67,7 @@ function project(graph, options) {
   const panels = new Map()
   const frameByPanel = options?.completedPreview ? new Map() : null
   const frameIds = frameByPanel ? new Set() : null
-  const drawingCentres = new Map()
+  const nativeCentres = new Map()
   // Plans retain copied geometry only. No viewer output is allocated until every
   // entity and the aggregate read-point bound have been checked.
   const plans = []
@@ -122,11 +122,11 @@ function project(graph, options) {
     const centre = pointOf(panel.centre)
     frameByPanel?.set(id, own(panel, 'frame_ref'))
     if (centre === null) return refused('invalid_graph')
-    // The drawing importer stores its source outline centres in drawing units.
-    // Canonical panels and decoded Ground slots already use compute metres.
     const provenance = own(panel, 'provenance')
-    if (own(provenance, 'created_by') === 'solar-panels-from-drawing') {
-      drawingCentres.set(id, centre)
+    const native = own(provenance, 'created_by') === 'solar-panels-from-drawing'
+    if (native) nativeCentres.set(id, centre)
+    // Older drawing imports stored the source outline centres in drawing units.
+    if (native && own(own(panel, 'extra'), 'centre_units') !== 'm') {
       panels.set(id, [centre[0] * scale, centre[1] * scale])
     } else {
       panels.set(id, centre)
@@ -150,7 +150,7 @@ function project(graph, options) {
     const route = path(string.route)
     if (route.error) return refused(route.error)
     let copiedCentres = false
-    if (route.pts.length && route.pts.length === refs.length && refs.some(ref => drawingCentres.has(ref))) {
+    if (route.pts.length && route.pts.length === refs.length && refs.some(ref => nativeCentres.has(ref))) {
       const provenance = own(own(string, 'extra'), 'length_provenance')
       // Several tools copy the centres directly into a derived route. Use the
       // normalized panel positions only when the stored route matches that copy.
@@ -158,7 +158,7 @@ function project(graph, options) {
         own(provenance, 'rule') === 'panel-centre-path' &&
         route.pts.every(([x, y], index) => {
           const ref = refs[index]
-          const centre = drawingCentres.get(ref) || panels.get(ref)
+          const centre = nativeCentres.get(ref) || panels.get(ref)
           return x === centre[0] && y === centre[1]
         })
     }

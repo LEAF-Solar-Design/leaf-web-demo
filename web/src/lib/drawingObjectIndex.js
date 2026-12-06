@@ -22,15 +22,17 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
     records.push(record); byId.set(id, record)
     return record
   }
-  const boundsOf = (object) => {
+  const boundsOf = (object, scaledPoint, scale = 1) => {
     if (object.bounds != null) {
       if (validObjectBounds(object.bounds)) return { ...object.bounds }
       issue('invalid-bounds'); return null
     }
     let bounds = null, invalid = false
-    const grow = (p) => {
+    const grow = (p, divisor = 1) => {
       if (p == null) return
-      const x = Array.isArray(p) ? p[0] : p.x, y = Array.isArray(p) ? p[1] : p.y
+      const rawX = Array.isArray(p) ? p[0] : p.x, rawY = Array.isArray(p) ? p[1] : p.y
+      if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) { invalid = true; return }
+      const x = rawX / divisor, y = rawY / divisor
       if (!Number.isFinite(x) || !Number.isFinite(y)) { invalid = true; return }
       bounds = union(bounds, { minX: x, minY: y, maxX: x, maxY: y })
     }
@@ -38,7 +40,9 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
       if (p == null) invalid = true
       else grow(p)
     }
-    for (const key of ['pt', 'p1', 'p2', 'p3', 'p4', 'centre', 'position', 'insertion_point']) grow(object[key])
+    for (const key of ['pt', 'p1', 'p2', 'p3', 'p4', 'centre', 'position', 'insertion_point']) {
+      grow(object[key], key === scaledPoint ? scale : 1)
+    }
     if (invalid) { issue('invalid-bounds'); return null }
     return bounds
   }
@@ -98,6 +102,8 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
   }
   let graph = solarGraph?.graph
   if (solarGraph && solarGraph.drawingKey !== drawingKey) { issue('drawing-key-mismatch'); graph = null }
+  const scale = graph?.project?.units?.meters_per_unit
+  const drawingScale = Number.isFinite(scale) && scale > 1e-12 ? scale : 1
   const objects = graph ? [graph.project, ...['frames', 'panels', 'strings', 'electrical_zones', 'inverters', 'routes', 'schedules']
     .flatMap((key) => list(graph[key]))].filter((o) => o && typeof o.id === 'string') : []
   for (const object of objects) {
@@ -112,7 +118,11 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
     record.aliases.push(object.id)
     const name = String(object.name || object.circuit_tag || '')
     if (name && name !== record.name) { record.aliases.push(record.name, name); record.name = name }
-    record.bounds = union(record.bounds, boundsOf(object))
+    const legacyNative = object.provenance?.created_by === 'solar-panels-from-drawing'
+      && object.extra?.centre_units !== 'm'
+    const scaledPoint = object.kind === 'frame' ? 'insertion_point'
+      : object.kind === 'panel' && !legacyNative ? 'centre' : undefined
+    record.bounds = union(record.bounds, boundsOf(object, scaledPoint, drawingScale))
     graphIds.set(object.id, record)
   }
   const reference = (id) => {

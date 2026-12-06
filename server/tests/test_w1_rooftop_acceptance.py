@@ -340,11 +340,19 @@ def rooftop(tmp_path_factory):
         by_handle = {normalized_handle(p["provenance"]["source_handle"]): p for p in graph["panels"]}
         outlines = rectangles(uploaded["intake"])
         assert len(graph["panels"]) == len(by_handle) == 882 and by_handle.keys() == outlines.keys()
+        scale = graph["project"]["units"]["meters_per_unit"]
         for handle, panel in by_handle.items():
             pts = outlines[handle]["pts"]
-            assert panel["centre"] == [sum(p[i] for p in pts) / 4 for i in (0, 1)]
+            assert panel["centre"] == [(sum(p[i] for p in pts) / 4) * scale for i in (0, 1)]
+            assert panel["extra"]["centre_units"] == "m"
             assert panel["angle"] == math.degrees(math.atan2(pts[1][1] - pts[0][1], pts[1][0] - pts[0][0]))
         responses = replay_responses({"responses": [g["response"] for g in recordings]}, by_handle)
+        # The recording echoes inch coordinates. Preserve its identities, placement and sequence.
+        for response in responses:
+            for row in response["data"]["final_grid"]["Rows"]:
+                for cell in row["Panels"]:
+                    cell["X"] *= scale
+                    cell["Y"] *= scale
 
         def solve(request, resolved):
             solve_calls.append(request.wire_payload())
