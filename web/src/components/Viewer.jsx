@@ -321,21 +321,22 @@ const Viewer = forwardRef(function Viewer(
   useEffect(() => { setInternalIntake(null); onIntakeOverrideRef.current?.(null, intake) }, [intake])
   const activeIntake = internalIntake || intake
   const sceneDrawingKey = activeIntake?.source === 'engine' ? `engine:${activeIntake.documentId}` : drawingKey
-  const { intake: overlayIntake, drawingKey: overlayDrawingKey, polylines: overlayLines,
+  const { intake: overlayIntake, drawingKey: overlayDrawingKey, polylines: offeredOverlayLines,
     graphRev: overlayGraphRev, graphSha256: overlayGraphSha256, proof: overlayProof } = solarOverlay ?? {}
   // An overlay admitted over the engine copy by the observation proof draws only while
-  // this render still holds that exact proof (a revoked proof hides it at once).
+  // this render still holds that exact proof (a revoked proof hides it at once): without
+  // it the lines are withheld, so the memo below sees no lines and returns null.
   const overlayProofHeld = overlayProof === undefined || (overlayProof !== null
     && overlayProof === engineObservationBinding && engineObservationBinding.drawingKey === drawingKey)
+  const overlayLines = overlayProofHeld ? offeredOverlayLines : null
   const visibleSolarOverlay = useMemo(() => {
-    if (!Array.isArray(overlayLines) || !overlayProofHeld || overlayIntake !== activeIntake
-      || overlayDrawingKey !== sceneDrawingKey) return null
+    if (!Array.isArray(overlayLines) || overlayIntake !== activeIntake || overlayDrawingKey !== sceneDrawingKey) return null
     return {
       intake: overlayIntake, drawingKey: overlayDrawingKey,
       graphRev: overlayGraphRev, graphSha256: overlayGraphSha256,
       polylines: overlayLines.filter(line => line.pts.length >= 2 && line.pts.every(finiteXY)),
     }
-  }, [overlayLines, overlayProofHeld, overlayIntake, overlayDrawingKey, overlayGraphRev, overlayGraphSha256, activeIntake, sceneDrawingKey])
+  }, [overlayLines, overlayIntake, overlayDrawingKey, overlayGraphRev, overlayGraphSha256, activeIntake, sceneDrawingKey])
   const committedSolarOverlay = useRef(null)
   useLayoutEffect(() => {
     committedSolarOverlay.current = visibleSolarOverlay
