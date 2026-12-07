@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 
 vi.mock('../../telemetry.js', () => ({ track: vi.fn(), trackErrorShown: vi.fn() }))
 
-import { createCatalogController } from './createCatalogController.js'
+import { createCatalogController, isQuestionPrompt } from './createCatalogController.js'
 import { createSolarProjectClient } from '../../solar/solarProjectClient.js'
 import { getCapabilities } from '../../api.js'
 import { SecretRefusedError } from '../../lib/secretGuardTransport.js'
@@ -360,6 +360,66 @@ describe('standalone solar refusal handoff', () => {
   })
 })
 
+describe('command-bar questions are never chip-only (cmdbar-questions-1207 fix 1)', () => {
+  it.each([
+    ['How many panels are on this roof?', true],
+    ['how many panels', true],
+    ['What layers are here', true],
+    ['  which inverter fits  ', true],
+    ['Is this roof flat', true],
+    ['count the panels?', true],
+    ['count the panels', false],
+    ['Size the strings for me.', false],
+    ['/count-modules', false],
+    ['Howdy, count modules', false],
+    ['Whatever works', false],
+    ['', false],
+    ['   ', false],
+    [null, false],
+    [42, false],
+  ])('isQuestionPrompt(%j) is %s', (text, expected) => {
+    expect(isQuestionPrompt(text)).toBe(expected)
+  })
+
+  function questionSetup(context = {}) {
+    const run = setup()
+    run.decision = { lane: 'run', tool: 'count-modules', confidence: 0.95 }
+    run.services.routePrompt.mockResolvedValue(run.decision)
+    run.controller.setContext({ agentDisabled: false, ...context })
+    return run
+  }
+
+  it('a high-confidence run decision for a question commits the route and starts the assistant', async () => {
+    const run = questionSetup()
+    await run.load()
+    const prompt = 'How many panels are on this roof?'
+    expect(await run.controller.actions.dispatch(prompt)).toEqual(run.decision)
+    expect(run.adapters.commitDecision).toHaveBeenCalledExactlyOnceWith(run.decision)
+    expect(run.adapters.startAgentTurn).toHaveBeenCalledOnce()
+    expect(run.adapters.startAgentTurn.mock.calls[0][0]).toBe(prompt)
+    expect(run.adapters.startAgentTurn.mock.calls[0][1]).toMatchObject({ lane: 'run', tool: 'count-modules', confidence: 0.95 })
+    expect(run.controller.getState()).toMatchObject({ route: run.decision, routeError: null, agentMode: 'race', prompt: '' })
+  })
+
+  it.each(['count the panels', 'Size the strings for me.'])('the same decision for imperative %j stays chip-only', async (prompt) => {
+    const run = questionSetup()
+    await run.load()
+    await run.controller.actions.dispatch(prompt)
+    expect(run.adapters.commitDecision).toHaveBeenCalledExactlyOnceWith(run.decision)
+    expect(run.adapters.startAgentTurn).not.toHaveBeenCalled()
+    expect(run.controller.getState()).toMatchObject({ route: run.decision, routeError: null, agentMode: null })
+  })
+
+  it('a question with the assistant disabled stays chip-only', async () => {
+    const run = questionSetup({ agentDisabled: true })
+    await run.load()
+    await run.controller.actions.dispatch('How many panels are on this roof?')
+    expect(run.adapters.commitDecision).toHaveBeenCalledExactlyOnceWith(run.decision)
+    expect(run.adapters.startAgentTurn).not.toHaveBeenCalled()
+    expect(run.controller.getState()).toMatchObject({ route: run.decision, agentMode: null })
+  })
+})
+
 describe('W1 catalog gates', () => {
   it('preserves all four states and reconciles visible counts', async () => {
     const { controller, load } = setup()
@@ -645,8 +705,41 @@ describe('non-executable project prompt routing', () => {
       await run.controller.actions.loadCatalog()
       await run.controller.actions.dispatch(prompt)
       expect(run.adapters.commitDecision).not.toHaveBeenCalled()
+      // cmdbar-questions-1207 fix 2: project_request_required alone goes to the assistant, never arms the tool.
+      expect(run.adapters.startAgentTurn).toHaveBeenCalledOnce()
+      expect(run.controller.getState()).toMatchObject({ route: null, routeError: null, agentMode: 'primary' })
+    } finally { retireReceipt(run) }
+  })
+
+  it('cmdbar-questions-1207 fix 2: project_request_required alone starts the assistant and publishes no route error', async () => {
+    const run = promptSetup('solar-size-strings')
+    const sizing = 'Size the strings for me.'
+    const routeErrors = []
+    const unsubscribe = run.controller.subscribe(() => { routeErrors.push(run.controller.getState().routeError) })
+    try {
+      await run.controller.actions.loadCatalog()
+      expect(await run.controller.actions.dispatch(sizing)).toEqual(run.decision)
+      expect(run.adapters.startAgentTurn).toHaveBeenCalledExactlyOnceWith(sizing, {
+        lane: 'run', tool: 'solar-size-strings', confidence: 1,
+        rationale: 'solar-size-strings is not ready here: project_request_required',
+      }, { allowSecretOnce: false, plan_mode: false })
+      expect(run.adapters.commitDecision).not.toHaveBeenCalled()
+      expect(routeErrors.every((value) => value === null)).toBe(true)
+      expect(run.controller.getState()).toMatchObject({ route: null, routeError: null, agentMode: 'primary', prompt: '' })
+    } finally { unsubscribe(); retireReceipt(run) }
+  })
+
+  it('cmdbar-questions-1207 fix 2: any other project refusal code still commits the refusal', async () => {
+    const run = receiptSetup(receiptCatalog({ admission: { status_code: 403, error: { reason_code: 'SIP_R1_CHECKOUT_DENIED' } } }))
+    run.controller.setContext({ projectIntents: [], agentDisabled: false })
+    run.services.routePrompt.mockResolvedValue({ lane: 'run', tool: 'solar-settings', params: {}, confidence: 1, alternatives: [] })
+    run.adapters.startAgentTurn = vi.fn(async () => undefined)
+    try {
+      await run.controller.actions.loadCatalog()
+      await run.controller.actions.dispatch('Size the strings for me.')
       expect(run.adapters.startAgentTurn).not.toHaveBeenCalled()
-      expect(run.controller.getState()).toMatchObject({ route: null, routeError: 'project_request_required' })
+      expect(run.adapters.commitDecision).not.toHaveBeenCalled()
+      expect(run.controller.getState()).toMatchObject({ route: null, routeError: 'SIP_R1_CHECKOUT_DENIED' })
     } finally { retireReceipt(run) }
   })
 

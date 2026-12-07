@@ -50,6 +50,24 @@ const defaultHumanize = (error) => String(error?.message || error || 'Something 
 const defaultUnauthorized = (error) =>
   error?.status === 401 || / -> 401$/.test(String(error?.message || ''))
 
+const QUESTION_LEAD = /^(how|what|which|why|where|when|who|is|are|does|do|can|could|should|will)\b/i
+
+/**
+ * Pure: true when the prompt reads as a question (ends in "?" or opens with a
+ * question word). A question is never chip-only: it also starts the assistant,
+ * so the user gets an answer in text instead of a result in a hidden panel.
+ * Non-string input is not a question.
+ */
+export function isQuestionPrompt(text) {
+  if (typeof text !== 'string') return false
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  return trimmed.endsWith('?') || QUESTION_LEAD.test(trimmed)
+}
+
+const onlyProjectRequestRequired = (reason) =>
+  typeof reason === 'string' && reason.split('; ').every((code) => code === 'project_request_required')
+
 /**
  * Framework-neutral catalog and routing controller.
  *
@@ -639,7 +657,10 @@ export function createCatalogController({ services, adapters: baseAdapters = {},
       const planMode = current.planMode === true && !current.agentDisabled
       const reason = decision.lane === 'run' && !unmatched && solarRefusal(decision.tool, decision.params)
       if (reason && !planMode) {
-        if (current.agentDisabled || projectScope() || typeof adapters.startAgentTurn !== 'function' ||
+        // project_request_required alone in project scope goes to the assistant (it can
+        // still answer); any other project-scope refusal commits the refusal as before.
+        if (current.agentDisabled || (projectScope() && !onlyProjectRequestRequired(reason)) ||
+            typeof adapters.startAgentTurn !== 'function' ||
             reason.split('; ').some((code) => code === 'entitlement_required' || code === 'entitlement_policy_unavailable')) {
           return commitDecision(decision, { requestText: text })
         }
@@ -672,7 +693,8 @@ export function createCatalogController({ services, adapters: baseAdapters = {},
         if (handled) return decision
       }
       const chipOnly = current.agentDisabled ||
-        (!planMode && decision.lane === 'run' && !unmatched && !!decision.tool && confidence >= thresholds.CHIP_ONLY)
+        (!planMode && decision.lane === 'run' && !unmatched && !!decision.tool && confidence >= thresholds.CHIP_ONLY &&
+          !(isQuestionPrompt(originalText) && typeof adapters.startAgentTurn === 'function'))
 
       if (chipOnly) {
         commitDecision(decision, { requestText: text })
