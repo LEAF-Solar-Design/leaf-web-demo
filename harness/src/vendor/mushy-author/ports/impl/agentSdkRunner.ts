@@ -323,6 +323,11 @@ result["mutations"]["added"]. Do not emit result["mutations"]["transforms"] for
 a live drawing write. Live transforms and non-planar individual polylines are not
 supported yet and will fail before any paid CAD work starts.
 
+Do not add text, labels, notes or MTEXT entities to the drawing;
+text entities are not supported in a live drawing write and fail at run time.
+When the user asks for a note, count or label, return it in the result table and
+summary instead, and add geometry only when geometry is requested.
+
 Every drawing.write params schema must include:
   "drawing_id": string, default "cat-workbench"
   "dry_run": boolean, default false
