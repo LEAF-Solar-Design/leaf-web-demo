@@ -99,12 +99,18 @@ describe('project requests on surfaces without tool families', () => {
 
       // Neither Solar's declared families nor an unrestricted null list may
       // bypass project tool admission. Explicit slash commands also retain it.
-      adapters.startAgentTurn.mockClear()
       for (const manifest of [surface('solar'), { familyIds: null }]) {
+        adapters.startAgentTurn.mockClear()
         controller.setContext(catalogContextForSurface(manifest))
         await controller.actions.dispatch(prompt)
-        expect(controller.getState()).toMatchObject({ route: null, routeError: 'project_request_required' })
+        // cmdbar-questions-1207 fix 2: project_request_required alone goes to the assistant, never arms the tool.
+        expect(adapters.startAgentTurn).toHaveBeenCalledExactlyOnceWith(prompt, {
+          lane: 'run', tool: decision.tool, confidence: 0.99,
+          rationale: `${decision.tool} is not ready here: project_request_required`,
+        }, { allowSecretOnce: false, plan_mode: false })
+        expect(controller.getState()).toMatchObject({ route: null, routeError: null, agentMode: 'primary' })
       }
+      adapters.startAgentTurn.mockClear()
       controller.setContext(catalogContextForSurface(surface('ops')))
       await controller.actions.dispatch(`/${decision.tool}`)
       expect(controller.getState()).toMatchObject({ route: null, routeError: 'project_request_required' })
