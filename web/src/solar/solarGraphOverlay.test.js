@@ -188,6 +188,47 @@ describe('solarGraphOverlay', () => {
     expect(solarGraphOverlay(freeze(graph), { metersPerUnit: .3048 }))
       .toEqual(OK([LS([[3.048 / .3048, 6.096 / .3048], [20, -10]])]))
   })
+  // The committed solve shape from server/solar_solve_results.py _replace_frame_strings: route is
+  // the ordered panel centres copied verbatim, length_provenance panel-centre-path in metres. Native
+  // panels come from server/builtins/solar_panels_from_drawing.py: centre = outline centre *
+  // meters_per_unit with extra.centre_units 'm'. The inch values are panels 840B and its neighbour
+  // in data/rooftop_unsplit.dwg from the 12-06 staging walk (committed rev 6, string S1).
+  it.each([
+    ['inch', .0254, [[17225.956630688663, 2932.2011107049543], [17154.608087683322, 2896.9539574721784],
+      [17083.25954467797, 2861.706804239403]]],
+    ['feet', .3048, [[1435.4963858907219, 244.35009255874619], [1429.5506739736102, 241.41282978934820],
+      [1423.6049620564975, 238.47556701995024]]],
+    ['metre', 1, [[437.539298419492, 74.47790821190584], [435.7270454271564, 73.58263051979333],
+      [433.9147924348208, 72.68735282768082]]],
+  ])('draws a committed solve string over native metre panels on a %s drawing', (_name, scale, outlineCentres) => {
+    const graph = roofAt(scale)
+    graph.panels = outlineCentres.map((centre, index) => {
+      const panel = importedPanel(index + 1, centre.map(axis => axis * scale))
+      panel.extra.centre_units = 'm'
+      return panel
+    })
+    const refs = graph.panels.map(panel => panel.id)
+    graph.strings = [{ ...S(1, [1, 2, 3], graph.panels.map(panel => [...panel.centre])),
+      from_ref: refs[0], to_ref: refs[2],
+      validity: { state: 'valid', reasons: [] },
+      extra: {
+        polarity: { source: 'derived', rule: 'ordered-final-grid-first-negative-last-positive',
+          negative_panel_ref: refs[0], positive_panel_ref: refs[2], source_rev: 5, response_sha256: 'b'.repeat(64) },
+        length_provenance: { source: 'derived', rule: 'panel-centre-path', point_units: 'm',
+          length_units: 'ft', includes_home_runs: false },
+      } }]
+    graph.inverters = []
+    graph.routes = []
+    const result = solarGraphOverlay(freeze(graph), { metersPerUnit: scale })
+    expect(result).toEqual(OK([LS(graph.panels.map(panel => panel.centre.map(axis => axis / scale)))]))
+    const [{ pts }] = result.polylines
+    expect(solarStringMembershipOf(result.polylines[0])).toEqual({ phase: 'saved', stringId: U('string', 1), panelRefs: refs })
+    // Each vertex lands on its panel's outline centre in drawing units.
+    for (const [index, centre] of outlineCentres.entries()) {
+      expect(Math.abs(pts[index][0] - centre[0])).toBeLessThan(1e-9 * Math.max(1, Math.abs(centre[0])))
+      expect(Math.abs(pts[index][1] - centre[1])).toBeLessThan(1e-9 * Math.max(1, Math.abs(centre[1])))
+    }
+  })
   it.each([
     ['a stored copy of the centres', [[20, -10], [-.6096, 1.2192], [-5, 8]]],
     ['panel references only', []],

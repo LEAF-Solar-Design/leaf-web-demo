@@ -22,7 +22,9 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
     records.push(record); byId.set(id, record)
     return record
   }
-  const boundsOf = (object, scaledPoint, scale = 1) => {
+  // scaledPoint names the one point field stored in graph metres; pathScale divides
+  // the object's path (pts, points, route) when that path is stored in graph metres.
+  const boundsOf = (object, scaledPoint, scale = 1, pathScale = 1) => {
     if (object.bounds != null) {
       if (validObjectBounds(object.bounds)) return { ...object.bounds }
       issue('invalid-bounds'); return null
@@ -38,7 +40,7 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
     }
     for (const p of list(object.pts || object.points || object.route || object.vertices)) {
       if (p == null) invalid = true
-      else grow(p)
+      else grow(p, pathScale)
     }
     for (const key of ['pt', 'p1', 'p2', 'p3', 'p4', 'centre', 'position', 'insertion_point']) {
       grow(object[key], key === scaledPoint ? scale : 1)
@@ -104,8 +106,47 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
   if (solarGraph && solarGraph.drawingKey !== drawingKey) { issue('drawing-key-mismatch'); graph = null }
   const scale = graph?.project?.units?.meters_per_unit
   const drawingScale = Number.isFinite(scale) && scale > 1e-12 ? scale : 1
+  const collectionOf = new Map()
   const objects = graph ? [graph.project, ...['frames', 'panels', 'strings', 'electrical_zones', 'inverters', 'routes', 'schedules']
-    .flatMap((key) => list(graph[key]))].filter((o) => o && typeof o.id === 'string') : []
+    .flatMap((key) => list(graph[key]).map((o) => { if (o && typeof o === 'object') collectionOf.set(o, key); return o }))]
+    .filter((o) => o && typeof o.id === 'string') : []
+  const legacyNativePanel = (object) => object.provenance?.created_by === 'solar-panels-from-drawing'
+    && object.extra?.centre_units !== 'm'
+  // Raw stored centres by panel id, as the Solar overlay reads them.
+  const panelCentres = new Map()
+  for (const panel of graph ? list(graph.panels) : []) {
+    const centre = panel?.centre
+    if (typeof panel?.id === 'string' && Array.isArray(centre) && Number.isFinite(centre[0]) && Number.isFinite(centre[1])) {
+      panelCentres.set(panel.id, { centre, native: panel.provenance?.created_by === 'solar-panels-from-drawing',
+        legacy: legacyNativePanel(panel) })
+    }
+  }
+  // A panel centre in drawing units: legacy native imports stored drawing units, all others graph metres.
+  const panelDrawingCentre = ({ centre, legacy }) => legacy ? centre : [centre[0] / drawingScale, centre[1] / drawingScale]
+  // String routes, cable route points and equipment positions are graph metres. A derived
+  // panel-centre-path route that copies the native centres verbatim is measured from the
+  // panels instead, so a legacy import's drawing-unit copy is not divided again (the overlay's rule).
+  const graphBounds = (object) => {
+    const collection = collectionOf.get(object)
+    if (collection === 'strings') {
+      const refs = list(object.ordered_panel_refs), route = list(object.route)
+      const provenance = object.extra?.length_provenance
+      const copied = route.length > 1 && route.length === refs.length
+        && provenance?.source === 'derived' && provenance?.rule === 'panel-centre-path'
+        && refs.some((ref) => panelCentres.get(ref)?.native)
+        && route.every((p, i) => {
+          const stored = panelCentres.get(refs[i])
+          return Array.isArray(p) && stored !== undefined && p[0] === stored.centre[0] && p[1] === stored.centre[1]
+        })
+      if (copied) return boundsOf({ pts: refs.map((ref) => panelDrawingCentre(panelCentres.get(ref))) })
+      return boundsOf(object, undefined, 1, drawingScale)
+    }
+    if (collection === 'routes') return boundsOf(object, undefined, 1, drawingScale)
+    if (collection === 'inverters') return boundsOf(object, 'position', drawingScale)
+    const scaledPoint = object.kind === 'frame' ? 'insertion_point'
+      : object.kind === 'panel' && !legacyNativePanel(object) ? 'centre' : undefined
+    return boundsOf(object, scaledPoint, drawingScale)
+  }
   for (const object of objects) {
     const handle = handleOf(object.provenance?.source_handle)
     let record = byHandle.get(handle)
@@ -118,11 +159,7 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
     record.aliases.push(object.id)
     const name = String(object.name || object.circuit_tag || '')
     if (name && name !== record.name) { record.aliases.push(record.name, name); record.name = name }
-    const legacyNative = object.provenance?.created_by === 'solar-panels-from-drawing'
-      && object.extra?.centre_units !== 'm'
-    const scaledPoint = object.kind === 'frame' ? 'insertion_point'
-      : object.kind === 'panel' && !legacyNative ? 'centre' : undefined
-    record.bounds = union(record.bounds, boundsOf(object, scaledPoint, drawingScale))
+    record.bounds = union(record.bounds, graphBounds(object))
     graphIds.set(object.id, record)
   }
   const reference = (id) => {

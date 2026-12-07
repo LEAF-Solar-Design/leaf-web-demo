@@ -321,8 +321,14 @@ const Viewer = forwardRef(function Viewer(
   useEffect(() => { setInternalIntake(null); onIntakeOverrideRef.current?.(null, intake) }, [intake])
   const activeIntake = internalIntake || intake
   const sceneDrawingKey = activeIntake?.source === 'engine' ? `engine:${activeIntake.documentId}` : drawingKey
-  const { intake: overlayIntake, drawingKey: overlayDrawingKey, polylines: overlayLines,
-    graphRev: overlayGraphRev, graphSha256: overlayGraphSha256 } = solarOverlay ?? {}
+  const { intake: overlayIntake, drawingKey: overlayDrawingKey, polylines: offeredOverlayLines,
+    graphRev: overlayGraphRev, graphSha256: overlayGraphSha256, proof: overlayProof } = solarOverlay ?? {}
+  // An overlay admitted over the engine copy by the observation proof draws only while
+  // this render still holds that exact proof (a revoked proof hides it at once): without
+  // it the lines are withheld, so the memo below sees no lines and returns null.
+  const overlayProofHeld = overlayProof === undefined || (overlayProof !== null
+    && overlayProof === engineObservationBinding && engineObservationBinding.drawingKey === drawingKey)
+  const overlayLines = overlayProofHeld ? offeredOverlayLines : null
   const visibleSolarOverlay = useMemo(() => {
     if (!Array.isArray(overlayLines) || overlayIntake !== activeIntake || overlayDrawingKey !== sceneDrawingKey) return null
     return {
@@ -344,6 +350,14 @@ const Viewer = forwardRef(function Viewer(
   const observationBindingRef = useRef(null)
   observationBindingRef.current = { binding: engineObservationBinding, parentDrawingKey: drawingKey }
   desiredSceneRef.current = { intake: activeIntake, drawingKey: sceneDrawingKey }
+  // The owner reads the held proof through getDrawingScene during its own render, one
+  // render behind this prop; tell it once when the proof changes over a ready scene.
+  const heldProofRef = useRef(engineObservationBinding)
+  useEffect(() => {
+    if (heldProofRef.current === engineObservationBinding) return
+    heldProofRef.current = engineObservationBinding
+    if (sceneReady()) onSceneReadyRef.current?.()
+  }, [engineObservationBinding])
 
   // Bumped at the end of each scene build so the dynamic-overlay effects
   // (highlight/markers/overlay/selection/pending) re-apply against the fresh
@@ -1355,7 +1369,8 @@ const Viewer = forwardRef(function Viewer(
   useImperativeHandle(ref, () => ({
     subscribeCamera: (listener) => channel().subscribe(listener),
     getDrawingScene: () => ({ ...desiredSceneRef.current, ready: sceneReady(),
-      renderStats: sceneReady() ? stateRef.current.renderStats : null }),
+      renderStats: sceneReady() ? stateRef.current.renderStats : null,
+      engineObservationBinding: observationBindingRef.current?.binding ?? null }),
     canSetFocusMarker: (bounds) => sceneReady() && validObjectBounds(bounds),
     setFocusMarker,
     fit: () => stateRef.current?.fitToBounds(),

@@ -2690,9 +2690,12 @@ export default function App() {
     contextView: projectContextView,
     solvePreview: projectSolvePreview,
     current: projectContextCurrent,
-    scene: { intake: projectSceneIntake, drawingKey: projectSceneKey, current: projectSceneReady },
+    // engineObservationBinding (below) as the Viewer holds it: the proof that an engine
+    // scene is the clean engine copy of the selected canonical version.
+    scene: { intake: projectSceneIntake, drawingKey: projectSceneKey, current: projectSceneReady,
+      engineObservationBinding: projectScene?.engineObservationBinding ?? null },
   }), [projectDrawingBinding, projectContextView, projectSolvePreview, projectContextCurrent,
-    projectSceneIntake, projectSceneKey, projectSceneReady])
+    projectSceneIntake, projectSceneKey, projectSceneReady, projectScene?.engineObservationBinding])
   const [projectStringFocus, setProjectStringFocus] = useState(null)
   const currentStringIds = projectContextCurrent && projectStringFocus
     && projectStringFocus.authorityKey === projectSolar.scope.authorityKey

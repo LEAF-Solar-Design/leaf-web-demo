@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
+import { Group, OrthographicCamera, Scene } from 'three'
+import { drawingOrigin } from '../components/viewerLocalFrame.js'
 import { solarGraphOverlay } from './solarGraphOverlay.js'
+import { buildSolarGraphOverlayLayer } from './solarGraphOverlayLayer.js'
 import {
   focusProjectSolarStrings, projectSolarDrawingView, SOLAR_PROJECT_DRAWING_CODES,
 } from './solarProjectDrawingModel.js'
@@ -76,6 +79,15 @@ function expectRefused(input, reason) {
     mode: 'refused', intake: null, drawingKey: null, overlay: null, reason,
   })
 }
+// A ready engine scene as Viewer.getDrawingScene reports it, holding by default the
+// frozen projectEngineObservationBinding shape for that document and the fixture key.
+function engineScene(intake, ...proof) {
+  return {
+    intake, drawingKey: `engine:${intake.documentId}`, current: true,
+    engineObservationBinding: proof.length ? proof[0]
+      : Object.freeze({ documentId: intake.documentId, drawingKey: key }),
+  }
+}
 function expectBase(input, reason) {
   const result = projectSolarDrawingView(input)
   expect(result).toEqual({
@@ -97,6 +109,154 @@ describe('projectSolarDrawingView', () => {
     expect(result.overlay.intake).toBe(input.contextView.intake)
     expect(SOLAR_PROJECT_DRAWING_CODES).toEqual(codes)
     expect(Object.isFrozen(SOLAR_PROJECT_DRAWING_CODES)).toBe(true)
+  })
+
+  it.each([['in', .0254], ['ft', .3048], ['m', 1]])(
+    'puts a committed native rooftop string over its panel outlines in %s',
+    (drawingUnits, scale) => {
+      const source = JSON.parse(readFileSync(
+        `${process.cwd()}/../data/rooftop_unsplit.intake.json`, 'utf8',
+      ))
+      const input = fixture()
+      const { intake } = input.contextView
+      const graph = graphOf(input)
+      graph.rev = 6
+      graph.project.units = { drawing_units: drawingUnits, meters_per_unit: scale, compute_units: 'm' }
+      intake.polylines = ['840B', '8408'].map(handle => {
+        const outline = source.polylines.find(polyline => polyline.handle === handle)
+        return { ...outline, pts: outline.pts.map(point => point.map(axis => axis * .0254 / scale)) }
+      })
+      const centres = intake.polylines.map(({ pts }) => [0, 1].map(axis =>
+        pts.reduce((sum, point) => sum + point[axis], 0) / pts.length))
+      // Mirror the geometry written by solar-panels-from-drawing and solar-commit-solve.
+      graph.panels = centres.map((centre, index) => ({
+        id: `panel-${index}`, kind: 'panel', centre: centre.map(axis => axis * scale),
+        extra: { centre_units: 'm' },
+        provenance: { created_by: 'solar-panels-from-drawing', source_handle: intake.polylines[index].handle },
+      }))
+      const refs = graph.panels.map(panel => panel.id)
+      const route = graph.panels.map(panel => [...panel.centre])
+      graph.strings = [{
+        id: 'string', kind: 'string', circuit_tag: 'S1', circuit_kind: 'String',
+        ordered_panel_refs: refs, module_count: refs.length, from_ref: refs[0], to_ref: refs.at(-1),
+        route, length_ft: Math.hypot(route[1][0] - route[0][0], route[1][1] - route[0][1]) / .3048,
+        extra: { length_provenance: {
+          source: 'derived', rule: 'panel-centre-path', point_units: 'm',
+          length_units: 'ft', includes_home_runs: false,
+        } },
+      }]
+
+      const view = projectSolarDrawingView(freeze(input))
+      expect(view.reason).toBe('READY')
+      expect(view.overlay.polylines).toHaveLength(1)
+      // The same saved version opened in the CAD engine: a clean engine copy carrying
+      // the App's observation proof draws the same strings over the engine scene.
+      const engine = freeze({ source: 'engine', documentId: 'rooftop_unsplit.dxf', polylines: intake.polylines })
+      const engineView = projectSolarDrawingView({ ...input, scene: engineScene(engine) })
+      expect(engineView.reason).toBe('READY')
+      expect(engineView.intake).toBe(intake)
+      expect(engineView.drawingKey).toBe(key)
+      expect(engineView.overlay.intake).toBe(engine)
+      expect(engineView.overlay.drawingKey).toBe('engine:rooftop_unsplit.dxf')
+      expect(engineView.overlay.polylines).toEqual(view.overlay.polylines)
+      for (const { overlay } of [view, engineView]) drawsOverPanels(overlay, intake, centres, refs)
+    },
+  )
+
+  // The Viewer line builder places the overlay's string over its panel centres and draws it.
+  function drawsOverPanels(overlay, intake, centres, refs) {
+    {
+      const origin = drawingOrigin(intake.polylines)
+      const layer = buildSolarGraphOverlayLayer(overlay.polylines, origin)
+      try {
+        const scene = new Scene()
+        const root = new Group()
+        root.position.set(origin.x, origin.y, 0)
+        scene.add(root)
+        root.add(layer.group)
+        scene.updateMatrixWorld(true)
+        const [mesh] = layer.group.children
+        const vertices = mesh.geometry.getAttribute('position')
+        expect(vertices.count).toBe(2)
+        for (const [index, [x, y]] of centres.entries()) {
+          expect(vertices.getX(index) + origin.x).toBeCloseTo(x, 4)
+          expect(vertices.getY(index) + origin.y).toBeCloseTo(y, 4)
+        }
+        const extent = Math.hypot(centres[1][0] - centres[0][0], centres[1][1] - centres[0][1])
+        const camera = new OrthographicCamera(-extent, extent, extent, -extent, 0, 200)
+        camera.position.set(origin.x, origin.y, 100)
+        camera.updateMatrixWorld(true)
+        expect(layer.captureStringDraws(() => mesh.onAfterRender(null, scene, camera))).toEqual([
+          { phase: 'saved', stringId: 'string', panelRefs: refs },
+        ])
+      } finally {
+        layer.dispose()
+      }
+    }
+  }
+
+  it('reports a pending overlay when the engine override owns the ready scene', () => {
+    const input = fixture()
+    const documentId = 'rooftop_unsplit.dxf'
+    const intake = { source: 'engine', documentId }
+    expect(projectSolarDrawingView(input).reason).toBe('READY')
+    expectBase({ ...input, scene: { intake, drawingKey: `engine:${documentId}`, current: true } }, 'SCENE_PENDING')
+  })
+
+  it('draws saved strings over the proven clean engine copy of the selected version', () => {
+    const input = fixture()
+    const engine = { source: 'engine', documentId: 'project.dxf' }
+    const scene = engineScene(engine)
+    const result = projectSolarDrawingView({ ...input, scene })
+    expect(result).toEqual({
+      mode: 'ready', intake: input.contextView.intake, drawingKey: key,
+      overlay: { intake: engine, drawingKey: 'engine:project.dxf', polylines: lines, proof: scene.engineObservationBinding },
+      reason: 'READY',
+    })
+    expect(result.intake).toBe(input.contextView.intake)
+    expect(result.overlay.intake).toBe(engine)
+    expect(result.overlay.proof).toBe(scene.engineObservationBinding)
+  })
+
+  it('keeps the overlay pending over an engine scene without the exact proof', () => {
+    const input = fixture()
+    const engine = { source: 'engine', documentId: 'project.dxf' }
+    const proof = (patch = {}) => Object.freeze({ documentId: 'project.dxf', drawingKey: key, ...patch })
+    const otherVersionKey = 'project:' + [...ids.slice(0, 3), other].join(':')
+    const unproven = engineScene(engine)
+    delete unproven.engineObservationBinding
+    const cases = [
+      unproven,
+      engineScene(engine, null),
+      engineScene(engine, undefined),
+      engineScene(engine, proof({ documentId: 'other.dxf' })),
+      engineScene(engine, proof({ drawingKey: otherVersionKey })),
+      engineScene(engine, proof({ drawingKey: `engine:project.dxf` })),
+      engineScene(engine, { documentId: 'project.dxf', drawingKey: key }),
+      engineScene(engine, Object.freeze({ documentId: 'project.dxf', drawingKey: key, extra: true })),
+      engineScene(engine, Object.freeze(held({ documentId: 'project.dxf', drawingKey: key }, 'documentId'))),
+      { ...engineScene(engine), drawingKey: 'engine:other.dxf' },
+      { ...engineScene(engine), drawingKey: key },
+      { ...engineScene(engine), current: false },
+      { ...engineScene(engine), current: 1 },
+      engineScene({ ...engine, source: 'canonical' }),
+      engineScene({ ...engine, documentId: '' }, proof({ documentId: '' })),
+      engineScene({ source: 'engine', documentId: 7 }, proof({ documentId: 7 })),
+    ]
+    for (const scene of cases) expectBase({ ...input, scene }, 'SCENE_PENDING')
+    const accessor = engineScene(engine)
+    getter(accessor, 'engineObservationBinding')
+    expectBase({ ...input, scene: accessor }, 'SCENE_PENDING')
+  })
+
+  it('keeps the canonical scene path unchanged when a proof is also present', () => {
+    const input = fixture()
+    const proof = Object.freeze({ documentId: 'project.dxf', drawingKey: key })
+    const result = projectSolarDrawingView({ ...input, scene: { ...input.scene, engineObservationBinding: proof } })
+    expect(result.overlay).toEqual({ intake: input.contextView.intake, drawingKey: key, polylines: lines })
+    expect(result.overlay).not.toHaveProperty('proof')
+    expectBase({ ...input, scene: { ...input.scene, intake: { ...input.contextView.intake },
+      engineObservationBinding: proof } }, 'SCENE_PENDING')
   })
 
   it('draws a completed group beside saved strings only while the exact preview is present', () => {
