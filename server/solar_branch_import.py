@@ -17,9 +17,9 @@ from dxf_intake import (
 from intake_dxf import MAX_COORDINATE, MAX_POINTS
 from solar_design_graph import COLLECTIONS, GraphValidationError
 from solar_equipment import FIELDS as EQUIPMENT_FIELDS, _configuration
-from solar_project import INSTALLATION_DESIGNS, project_validity
+from solar_project import BRANCH_IMPORT_TOOL, INSTALLATION_DESIGNS, project_validity
 
-TOOL = "solar-import-branch-design"
+TOOL = BRANCH_IMPORT_TOOL
 UNAVAILABLE = "BRANCH_RECORDS_UNAVAILABLE"
 TYPE_MISSING = "BRANCH_INVERTER_TYPE_MISSING"
 PANEL_UNRESOLVED = "BRANCH_STRING_PANEL_UNRESOLVED"
@@ -331,6 +331,11 @@ def _update_settings(graph, properties):
             elif value is not None and (not _finite(value) or value < 0):
                 raise GraphValidationError(UNAVAILABLE)
             settings["voc_cold"][dest] = value
+    # Branch saves "" for an unset project name or ZIP and 0, 0 for unset coordinates. Those
+    # never replace what Solar settings already holds (the seed form's name and ZIP), so cloud
+    # sizing, which needs the ZIP, stays available after the import.
+    unset_coordinates = all(properties.get(field, 0) in (0, None)
+                            for field in ("ProjectLatitude", "ProjectLongitude"))
     for source, dest in _PROJECT.items():
         if source in properties:
             value = properties[source]
@@ -338,8 +343,12 @@ def _update_settings(graph, properties):
                 limit = 90 if dest == "latitude" else 180
                 if value is not None and (not _finite(value) or abs(value) > limit):
                     raise GraphValidationError(UNAVAILABLE)
+                if unset_coordinates:
+                    continue
             else:
                 value = _text(value)
+                if dest in ("name", "zip_code") and not value.strip():
+                    continue
             project[dest] = value
     if project["installation_design"] not in INSTALLATION_DESIGNS:
         raise GraphValidationError(UNAVAILABLE)

@@ -21,6 +21,13 @@ SEED_VOC_COLD = {
     "passes": None, "override_accepted": False, "suggested_string_length": None,
     "per_module": None, "string_voltage": None, "max_dc_voltage": None,
 }
+# The Branch import tool (solar_branch_import.TOOL). Its strings and inverters record the drawing's
+# own Branch stringing and equipment, not a solve keyed to the project.
+BRANCH_IMPORT_TOOL = "solar-import-branch-design"
+# Kinds whose Branch-imported records a project change leaves as they are: their electrical check
+# (string voltage, power and inputs against the inverter) is recomputed from the current sizing by
+# solar_equipment.equipment_ready on every readiness read, and no tool can re-derive them.
+_BRANCH_RETAINED_KINDS = frozenset({"string", "inverter"})
 
 
 def _coordinates_valid(latitude, longitude):
@@ -102,7 +109,14 @@ def invalidate_project_dependents(graph):
     """The project-change rule, in place: sizing confirmation cleared, settings.extra.string_sizing
     dropped, voc_cold reseeded on the settings and every electrical zone, and every derived entity
     not already stale marked stale with the one reason "project_changed" (an entity already stale
-    keeps its first cause). One pass over the entities, no I/O."""
+    keeps its first cause). One pass over the entities, no I/O.
+
+    Branch-imported strings and inverters (created by BRANCH_IMPORT_TOOL) keep their validity:
+    their membership and equipment come from the drawing, nothing re-derives them, and the
+    sizing cleared here gates them anyway, because equipment readiness replays their persisted
+    assignments against the re-run sizing (EQUIPMENT_VOLTAGE_* and EQUIPMENT_POWER_* there).
+    Marking them stale left a Branch design no path back to Homeruns after entering the
+    project name or ZIP."""
     settings = graph["settings"]
     settings["global_string_sizing_confirmed"] = False
     settings["extra"].pop("string_sizing", None)
@@ -110,7 +124,9 @@ def invalidate_project_dependents(graph):
         target["voc_cold"] = copy.deepcopy(SEED_VOC_COLD)
     for entity in entities(graph):
         if (entity["kind"] in DERIVED_KINDS
-                and entity["validity"]["state"] != "stale"):
+                and entity["validity"]["state"] != "stale"
+                and not (entity["kind"] in _BRANCH_RETAINED_KINDS
+                         and entity["provenance"].get("created_by") == BRANCH_IMPORT_TOOL)):
             entity["validity"] = {"state": "stale", "reasons": ["project_changed"]}
 
 
