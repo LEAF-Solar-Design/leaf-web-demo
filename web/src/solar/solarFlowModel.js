@@ -187,7 +187,12 @@ export function recordProjectSolarFlowRun(previous, run, settlement) {
       || !plainObject(settlement) || settlement.terminal !== true || typeof settlement.ok !== 'boolean'
       || (Object.hasOwn(settlement, 'reason_code') && (typeof settlement.reason_code !== 'string'
         || !PROJECT_FLOW_CODE.test(settlement.reason_code)))) return previous
-  const base = plainObject(previous) && previous.artifactKey === scope.artifactKey && plainObject(previous.runs) ? previous.runs : {}
+  let base = plainObject(previous) && previous.artifactKey === scope.artifactKey && plainObject(previous.runs) ? previous.runs : {}
+  const position = settlement.ok === true && !PROJECT_SOLAR_NON_COMMITTING_TOOLS.has(tool) ? projectRooftopToolIndex(tool) : -1
+  if (position !== -1) {
+    base = Object.fromEntries(Object.entries(base).filter(([name, entry]) =>
+      !(plainObject(entry) && entry.ok === true && projectRooftopToolIndex(name) > position)))
+  }
   return { artifactKey: scope.artifactKey, runs: { ...base, [tool]: {
     binding, authorityKey,
     ok: settlement.ok, code: settlement.ok ? null : settlement.reason_code ?? null,
@@ -206,6 +211,29 @@ const PROJECT_GRAPH_CODES = new Set([
   'EQUIPMENT_VOLTAGE_UNKNOWN', 'EQUIPMENT_POWER_UNKNOWN', 'EQUIPMENT_VOLTAGE_EXCEEDED', 'EQUIPMENT_POWER_EXCEEDED',
   'valid_settings_required', 'sizing_confirmation_required', 'unresolved_units', 'equipment_required',
 ])
+
+// The run settled successfully for this drawing's checkout (any input version of it: the commit
+// itself moved the head) under this authority.
+function projectRunCommitted(run, binding, authorityKey) {
+  if (!plainObject(run) || run.ok !== true || run.authorityKey !== authorityKey) return false
+  const runScope = projectSolarFlowScope(run.binding, run.authorityKey)
+  const scope = projectSolarFlowScope(binding, authorityKey)
+  return !!runScope && !!scope && runScope.artifactKey === scope.artifactKey
+}
+
+// Rooftop tools in flow order. A committed run of one invalidates the recorded successes of every
+// tool after it (they ran against the graph it replaced). A proposal commits nothing.
+const PROJECT_SOLAR_NON_COMMITTING_TOOLS = new Set(['solar-solve-proposal'])
+function projectRooftopToolIndex(tool) {
+  let index = 0
+  for (const stage of PROJECT_SOLAR_ROOFTOP_STAGES) {
+    for (const name of stage.capabilities) {
+      if (name === tool) return index
+      index += 1
+    }
+  }
+  return -1
+}
 
 export function deriveProjectSolarFlowState({ steps, current, previousReady, pending, runs, binding, authorityKey, openSettingsForm } = {}) {
   if (current !== true || !projectSolarFlowScope(binding, authorityKey)) return { items: [], resumeIndex: -1 }
@@ -260,12 +288,19 @@ export function deriveProjectSolarFlowState({ steps, current, previousReady, pen
       const runOutcome = ownValue(runs, row.name) ?? null
       const sameRun = runOutcome?.authorityKey === authorityKey && sameSolarDrawingBinding(runOutcome?.binding, binding)
       const pendingHere = pending?.tool === row.name && pending.authorityKey === authorityKey && sameSolarDrawingBinding(pending.binding, binding)
-      const status = pendingHere ? 'pending' : sameRun && runOutcome.ok === false ? 'failed'
+      // A committed run moves the head to a new input version, and the ordinary project catalog
+      // for that version lists unadmitted rows (project_request_required), so the catalog alone
+      // can never say the step finished. The step's latest settled run, on this artifact under
+      // this authority, says it did; a checked server refusal of the row now outranks that history.
+      const checkedRefusal = !ready && matching.some((entry) => entry.availability?.admission_checked === true)
+      const done = !pendingHere && !(sameRun && runOutcome.ok === false) && !checkedRefusal
+        && projectRunCommitted(runOutcome, binding, authorityKey)
+      const status = pendingHere ? 'pending' : sameRun && runOutcome.ok === false ? 'failed' : done ? 'done'
         : ready || seedOpenable ? 'ready' : enabled ? 'review' : 'blocked'
       if (enabled) resumeIndex = index
-      if (!ready && firstBlocked === -1) firstBlocked = index
+      if (!ready && !done && firstBlocked === -1) firstBlocked = index
       return { name: row.name, label: solarToolLabel(row),
-        row, ready, enabled, status, codes: enabled ? [] : codes, runOutcome,
+        row, ready, enabled, status, codes: enabled || done ? [] : codes, runOutcome,
         skip: ready && firstBlocked !== -1 && firstBlocked < index,
         invalidated: !enabled && previousReady?.[row.name] === true && graphRefusal }
     })
@@ -378,11 +413,22 @@ export function projectSolarFlowDisplay({ selection, current, binding, authority
   const byName = new Map(derived.items.map((item) => [item.name, item]))
   const usableNames = new Set((selection?.positions ?? [])
     .filter((position) => position.usable && !position.formUnavailable).map((position) => position.name))
-  const resumeName = [...derived.items].reverse().find((item) => item.enabled && usableNames.has(item.name))?.name
+  // Resume never points behind a step whose run already committed: the furthest done step's
+  // successors are where the design continues.
+  const positions = selection?.positions ?? []
+  const shown = (position) => active && position.usable && !position.formUnavailable ? byName.get(position.name) : null
+  let lastDone = -1
+  const positionIndex = new Map()
+  positions.forEach((position, index) => {
+    if (!positionIndex.has(position.name)) positionIndex.set(position.name, index)
+    if (shown(position)?.status === 'done') lastDone = index
+  })
+  const resumeName = [...derived.items].reverse().find((item) => item.enabled && item.status !== 'done'
+    && usableNames.has(item.name) && positionIndex.get(item.name) > lastDone)?.name
   let gap = false
   let resumeIndex = -1
-  const items = (selection?.positions ?? []).map((position, index) => {
-    const source = active && position.usable && !position.formUnavailable ? byName.get(position.name) : null
+  const items = positions.map((position, index) => {
+    const source = shown(position)
     const item = source ? { ...source, label: position.label, skip: source.ready && gap } : {
       name: position.name, label: position.label, row: position.row, ready: false, enabled: false,
       status: 'blocked', codes: active ? byName.get(position.name)?.codes ?? [] : [],
@@ -391,11 +437,12 @@ export function projectSolarFlowDisplay({ selection, current, binding, authority
     item.reasonKey = !scope ? 'binding_invalid' : current !== true ? 'catalog_pending'
       : selection.reasonKey === 'catalog_unreadable' ? 'catalog_unreadable'
         : position.formUnavailable ? 'form_unavailable' : !position.row ? 'stage_missing'
-          : !item.enabled ? 'stage_refused' : busy ? 'run_in_progress'
-            : item.status === 'review' ? 'review_required' : null
+          : item.status === 'done' && !item.enabled ? null
+            : !item.enabled ? 'stage_refused' : busy ? 'run_in_progress'
+              : item.status === 'review' ? 'review_required' : null
     item.enabled = item.enabled && !busy && !!position.row
     if (item.enabled && item.name === resumeName) resumeIndex = index
-    if (!item.ready) gap = true
+    if (!item.ready && item.status !== 'done') gap = true
     return item
   })
   return { items, resumeIndex }

@@ -1458,6 +1458,39 @@ it('R13D-10 graph invalidation and historical success remain separate', () => {
   }
 })
 
+it('committed runs mark project steps done on the successor revision until refused or superseded upstream', () => {
+  const homeruns = 'solar-homeruns'
+  const record = (memory, tool, ok = true, binding = equipmentBinding) =>
+    recordProjectSolarFlowRun(memory, { binding, authorityKey: 'epoch-1', tool }, { terminal: true, ok, ...(ok ? {} : { reason_code: 'STALE_GRAPH_REVISION' }) })
+  const committed = record(null, homeruns)
+  const runs = projectSolarFlowRunsFor(committed, equipmentSuccessor, 'epoch-1')
+  const rows = [r13dRow(PROJECT_EQUIPMENT_TOOL), r13dRow(homeruns)]
+  const selection = projectSolarFlowSelect([{ capabilities: rows }], 'rooftop')
+  const display = r13dDisplay(selection, { binding: equipmentSuccessor, runs })
+  const byName = (state, name) => state.items.find((item) => item.name === name)
+  expect(byName(display, homeruns)).toMatchObject({ status: 'done', enabled: false, codes: [], reasonKey: null })
+  expect(byName(display, PROJECT_EQUIPMENT_TOOL)).toMatchObject({ status: 'review', enabled: true })
+  expect(display.resumeIndex).toBe(-1)
+  // Without the run the same catalog still reads blocked, with Equipment the step to resume.
+  const fresh = r13dDisplay(selection, { binding: equipmentSuccessor })
+  expect(byName(fresh, homeruns)).toMatchObject({ status: 'blocked', reasonKey: 'stage_refused' })
+  expect(fresh.items[fresh.resumeIndex].name).toBe(PROJECT_EQUIPMENT_TOOL)
+  // Another authority or drawing never inherits the history.
+  expect(equipmentFlow([r13dRow(homeruns)], { binding: equipmentSuccessor, runs, authorityKey: 'epoch-2' }).items[0].status).toBe('blocked')
+  // A checked server refusal of the row now outranks the history.
+  const refused = { ...r13dRow(homeruns), availability: { ...READY, runnable: false, admission_checked: true,
+    admission: { status_code: 409, error: { reason_code: 'CHECKOUT_REQUIRED' } }, refusal_reasons: ['CHECKOUT_REQUIRED'] } }
+  expect(equipmentFlow([refused], { binding: equipmentSuccessor, runs }).items[0].status).toBe('blocked')
+  // A later failure of the same step on this version reads failed.
+  const failed = projectSolarFlowRunsFor(record(committed, homeruns, false, equipmentSuccessor), equipmentSuccessor, 'epoch-1')
+  expect(equipmentFlow([r13dRow(homeruns)], { binding: equipmentSuccessor, runs: failed }).items[0].status).toBe('failed')
+  // An upstream commit drops downstream successes; a proposal or an upstream failure does not.
+  expect(Object.keys(record(committed, PROJECT_EQUIPMENT_TOOL).runs)).toEqual([PROJECT_EQUIPMENT_TOOL])
+  expect(record(committed, 'solar-solve-proposal').runs[homeruns]).toBe(committed.runs[homeruns])
+  expect(record(committed, PROJECT_EQUIPMENT_TOOL, false).runs[homeruns]).toBe(committed.runs[homeruns])
+  expect(record(committed, 'solar-schedule').runs[homeruns]).toBe(committed.runs[homeruns])
+})
+
 it('R13D-11 duplicate refusal codes retain the server reason', () => {
   const first = r13dRow(PROJECT_EQUIPMENT_TOOL, true)
   const later = { ...first, availability: { ...first.availability, runnable: false,
