@@ -1906,7 +1906,12 @@ def run_write_mock(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
                 containment.REASON_PARENT,
                 "This change was prepared for a different version of the drawing. Nothing was published."),
                 tool=name, version=tool_version)
-        return (err_envelope(ErrorCode.INTERNAL, f"write persist failed: {type(exc).__name__}: {exc}",
+        # INTERNAL guidance tells the user to quote the displayed error id, so
+        # the fallback must show one and log the same id (envelopes.py pattern).
+        error_id = secrets.token_hex(8)
+        LOGGER.exception("write persist failed [error_id=%s] tool=%s: %s", error_id, name, exc)
+        return (err_envelope(ErrorCode.INTERNAL,
+                             f"write persist failed: {type(exc).__name__}: {exc} (error_id: {error_id})",
                              retryable=False, tool=name, version=tool_version),
                 DEFAULT_HTTP_STATUS[ErrorCode.INTERNAL])
 
