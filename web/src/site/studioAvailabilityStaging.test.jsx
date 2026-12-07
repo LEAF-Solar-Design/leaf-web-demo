@@ -32,7 +32,7 @@ afterEach(() => {
 
 describe('the availability manifest on the staging host', () => {
   it('is running on the host the staging rows speak for', () => {
-    expect(availabilityEnv()).toEqual({ hostname: 'platform-staging.leafdesign.ai', walk: false, investorDemo: false })
+    expect(availabilityEnv()).toEqual({ hostname: 'platform-staging.leafdesign.ai', walk: false, investorDemo: false, demoProfile: null })
   })
 
   it('disables the landing sheet tabs with one visible sentence and keeps Cover and the entry buttons', () => {
@@ -142,6 +142,29 @@ describe('the availability manifest on the staging host', () => {
     const connect = screen.getByTestId('local-cad-connect')
     expect(connect.disabled).toBe(false)
     expect(connect.getAttribute('title')).toBe(STUDIO_AVAILABILITY['cad.connect-autocad'].note)
+  })
+})
+
+describe('the authoring demo profile on the staging host', () => {
+  afterEach(() => { window.sessionStorage.removeItem('leaf.demoProfile') })
+
+  it('turns Generate on in the author panel, because authoring is the demo', () => {
+    window.sessionStorage.setItem('leaf.demoProfile', 'authoring')
+    const { container } = render(<AuthorPanel onAuthor={() => {}} buildEntitled />)
+    expect(container.querySelector('.author-gate[data-availability="unavailable"]')).toBeNull()
+    fireEvent.change(container.querySelector('textarea'), { target: { value: 'Count the panels on the roof.' } })
+    expect(screen.getByRole('button', { name: 'Generate tool' }).disabled).toBe(false)
+  })
+
+  it('takes Connect AutoCAD away with its coming-soon note and never connects', () => {
+    window.sessionStorage.setItem('leaf.demoProfile', 'authoring')
+    const onConnect = vi.fn()
+    render(<LocalCadConnect status="stopped" onConnect={onConnect} onDisconnect={() => {}} />)
+    const connect = screen.getByTestId('local-cad-connect')
+    expect(connect.getAttribute('aria-disabled')).toBe('true')
+    expect(connect.getAttribute('title')).toBe(sentence('profile.cad.connect-autocad'))
+    fireEvent.click(connect)
+    expect(onConnect).not.toHaveBeenCalled()
   })
 })
 
