@@ -19,6 +19,7 @@ import {
   SURFACE_RAIL_PROBES,
   EXTERNAL_SURFACE_LINKS,
   externalSurfaceHref,
+  profileSurfaceDisclaimer,
 } from './productSurfaces.js'
 import { groundShowsDrawing } from './SurfaceGrounds.jsx'
 import ProductSurfaceTabs from '../components/ProductSurfaceTabs.jsx'
@@ -164,6 +165,68 @@ describe('product surface contract', () => {
     for (const { id, contract } of PRODUCT_SURFACES) {
       expect(normalizeProductSurface(id, null) === id)
         .toBe(contract.chrome.tab && surfaceRailState(id, null) && !Object.hasOwn(EXTERNAL_SURFACE_LINKS, id))
+    }
+  })
+
+  it('the authoring demo profile normalizes every hidden surface to CAD, and nothing changes without it', () => {
+    const authoring = { hostname: 'platform-staging.leafdesign.ai', walk: false, demoProfile: 'authoring' }
+    const none = { hostname: 'platform-staging.leafdesign.ai', walk: false, demoProfile: null }
+    const labOn = { state: 'on' }
+    for (const id of ['lab', 'solar', 'ios', 'ops', 'browser', 'estimator']) {
+      expect(normalizeProductSurface(id, labOn, authoring), id).toBe(DEFAULT_PRODUCT_SURFACE)
+      expect(profileSurfaceDisclaimer(id, authoring), id).toMatch(/^Coming soon: /)
+    }
+    expect(normalizeProductSurface('cad', labOn, authoring)).toBe('cad')
+    expect(profileSurfaceDisclaimer('cad', authoring)).toBeNull()
+    expect(SURFACE_RAIL_PROBES.lab(labOn, authoring)).toBe(false)
+    // Without the profile every surface resolves exactly as before.
+    for (const id of ['lab', 'solar', 'ios', 'ops', 'browser', 'cad']) {
+      expect(normalizeProductSurface(id, labOn, none), id).toBe(normalizeProductSurface(id, labOn))
+      expect(profileSurfaceDisclaimer(id, none), id).toBeNull()
+    }
+    expect(normalizeProductSurface('solar', labOn, none)).toBe('solar')
+    // The walk override lifts the lock like any other manifest row.
+    expect(normalizeProductSurface('solar', labOn, { ...authoring, walk: true })).toBe('solar')
+  })
+
+  it('a demo link in the address bar reaches no hidden surface, and profile=off restores it', () => {
+    const originalUrl = window.location.href
+    try {
+      window.history.replaceState({}, '', '/app?profile=authoring&surface=solar')
+      expect(productSurfaceFromSearch(window.location.search)).toBe(DEFAULT_PRODUCT_SURFACE)
+      window.history.replaceState({}, '', '/app?surface=browser')
+      expect(productSurfaceFromSearch(window.location.search)).toBe(DEFAULT_PRODUCT_SURFACE)
+      expect(new URLSearchParams(searchForProductSurface('', 'ios')).get('surface')).toBe(DEFAULT_PRODUCT_SURFACE)
+      window.history.replaceState({}, '', '/app?profile=off&surface=solar')
+      expect(productSurfaceFromSearch(window.location.search)).toBe('solar')
+    } finally {
+      window.sessionStorage.removeItem('leaf.demoProfile')
+      window.history.replaceState({}, '', originalUrl)
+    }
+  })
+
+  it('the authoring demo profile renders the hidden tabs disabled with their note and drops the Estimator link', () => {
+    const originalUrl = window.location.href
+    window.history.replaceState({}, '', '/app?profile=authoring')
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    try {
+      host.innerHTML = renderToStaticMarkup(createElement(ProductSurfaceTabs, {
+        activeSurface: 'cad', states: productSurfaceStates(), onSelect: () => {}, mock: true,
+      }))
+      expect(host.querySelector('#product-surface-link-estimator')).toBeNull()
+      for (const id of ['browser', 'solar', 'ios', 'ops', 'lab']) {
+        const tab = host.querySelector(`#product-surface-tab-${id}`)
+        expect(tab, id).not.toBeNull()
+        expect(tab.getAttribute('aria-disabled'), id).toBe('true')
+        expect(tab.getAttribute('title'), id).toBe(profileSurfaceDisclaimer(id))
+      }
+      const cad = host.querySelector('#product-surface-tab-cad')
+      expect(cad.getAttribute('aria-disabled')).toBeNull()
+    } finally {
+      host.remove()
+      window.sessionStorage.removeItem('leaf.demoProfile')
+      window.history.replaceState({}, '', originalUrl)
     }
   })
 

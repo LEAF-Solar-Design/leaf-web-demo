@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { humanizeError } from '../errorHumanize.js'
-import { studioFeatureNote } from '../site/studioAvailability.js'
+import { availabilityProps, studioFeatureNote } from '../site/studioAvailability.js'
 
 // LCERR: the browser's own words for "nothing answered on this port" (Chromium, Firefox, Safari). Unreachable already
 // says AutoCAD was not found, so these add nothing. Other failures use the shared error copy.
@@ -22,6 +22,10 @@ export default function LocalCadConnect({ status = 'stopped', drawing, summary, 
     return () => { live = false; permission?.removeEventListener?.('change', update) }
   }, [status])
   const connect = status === 'stopped'
+  // The authoring demo profile takes Connect AutoCAD away with its note (an
+  // empty object everywhere else, so the button is untouched). Disconnect stays.
+  const connectLock = availabilityProps('profile.cad.connect-autocad')
+  const connectLocked = connectLock['aria-disabled'] === true
   const label = status === 'connected' ? `Connected to AutoCAD · ${drawing ?? ''}`
     : status === 'connecting' ? 'AutoCAD: connecting'
       : status === 'waiting' ? 'AutoCAD: waiting for a drawing'
@@ -32,13 +36,14 @@ export default function LocalCadConnect({ status = 'stopped', drawing, summary, 
     <button type="button" className="chip-act" data-testid="local-cad-connect"
       style={{ flexShrink: 0 }}
       title={connect ? studioFeatureNote('cad.connect-autocad') || undefined : undefined}
-      onClick={connect ? onConnect : onDisconnect}>{connect ? 'AutoCAD live view' : 'Disconnect'}</button>
+      {...(connect ? connectLock : {})}
+      onClick={connect ? (connectLocked ? undefined : onConnect) : onDisconnect}>{connect ? 'AutoCAD live view' : 'Disconnect'}</button>
     <span aria-live="polite" style={{ fontSize: 'var(--leaf-size-caption)', minWidth: 0, whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
       <span data-testid="local-cad-status" title={connect ? 'AutoCAD: not connected' : undefined}>{label}</span>
       {error && !(status === 'unreachable' && UNREACHED.test(error)) && <span>{`. The last update failed: ${humanizeError(error)}`}</span>}
       {(textPending || (error && /text|font|glyph|label/i.test(error))) && <span> · labels unavailable</span>}
       <span data-testid="local-cad-summary" style={{ marginLeft: summary || truncated ? 6 : 0 }}>{summary ?? ''}{truncated ? ' (showing the first 200,000 points)' : ''}</span>
     </span>
-    {error && onConnect && status !== 'connecting' && <button type="button" className="chip-act" onClick={onConnect}>Retry AutoCAD</button>}
+    {error && onConnect && !connectLocked && status !== 'connecting' && <button type="button" className="chip-act" onClick={onConnect}>Retry AutoCAD</button>}
   </div>
 }

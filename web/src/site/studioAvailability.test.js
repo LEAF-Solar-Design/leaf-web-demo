@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { APP_ONLY_HOSTS } from './appHosts.js'
 import {
   AVAILABILITY_STATUSES,
+  DEMO_PROFILES,
   NOT_YET_AVAILABLE,
   STAGING_HOST,
   STUDIO_AVAILABILITY,
@@ -17,6 +18,7 @@ import {
   availabilityEnv,
   availabilityProps,
   catalogToolDisclaimer,
+  demoProfile,
   guardUnavailable,
   listStudioAvailability,
   notYetAvailable,
@@ -27,7 +29,15 @@ import {
 
 const WEB_ROOT = process.cwd()
 const SRC_ROOT = join(WEB_ROOT, 'src')
-const WORKSPACES = ['site', 'sign-in', 'browser', 'cad', 'solar', 'ios', 'ops', 'lab', 'project', 'ask', 'shared']
+const WORKSPACES = ['site', 'sign-in', 'browser', 'cad', 'solar', 'ios', 'ops', 'lab', 'project', 'ask', 'shared', 'profile']
+// Demo-profile rows open with the operator's own words (demo scope 12-07); the
+// rest of the sentence keeps the copy law like every other row.
+const PROFILE_LEAD = 'Coming soon: '
+const PROFILE_ROW_IDS = [
+  'profile.surface.browser', 'profile.surface.solar', 'profile.surface.ios', 'profile.surface.ops',
+  'profile.surface.lab', 'profile.surface.estimator', 'profile.addons', 'profile.account-panels',
+  'profile.cad.drawing-sync', 'profile.cad.connect-autocad', 'profile.cad.open-dxf', 'profile.cad.save-version',
+]
 const rows = Object.entries(STUDIO_AVAILABILITY)
 // Where each adopted row's sentence lives. Kept HERE, never in the manifest:
 // a source path in a shipped module trips the production bundle's source fence.
@@ -62,7 +72,11 @@ describe('STUDIO_AVAILABILITY', () => {
   })
 
   it.each(rows)('%s is a complete row', (id, row) => {
-    expect(id).toMatch(/^[a-z][a-z-]*\.[a-z0-9][a-z0-9-]*$/)
+    expect(id).toMatch(/^[a-z][a-z-]*(?:\.[a-z0-9][a-z0-9-]*)+$/)
+    if (row.profiles !== undefined) {
+      expect(row.profiles.length).toBeGreaterThan(0)
+      for (const profile of row.profiles) expect(DEMO_PROFILES).toContain(profile)
+    }
     expect(WORKSPACES).toContain(row.workspace)
     expect(id.startsWith(`${row.workspace}.`)).toBe(true)
     expect(typeof row.label).toBe('string')
@@ -94,6 +108,12 @@ describe('STUDIO_AVAILABILITY', () => {
       for (const host of row.hosts) expect(APP_ONLY_HOSTS.has(host)).toBe(true)
     }
     if (row.adopted) return
+    if (row.profiles) {
+      expect(row.disclaimer.startsWith(PROFILE_LEAD)).toBe(true)
+      expect(row.disclaimer.length).toBeGreaterThan(PROFILE_LEAD.length + 12)
+      expect(row.disclaimer).toMatch(/\.$/)
+      return
+    }
     expect(row.disclaimer.toLowerCase()).toContain(NOT_YET_AVAILABLE)
     expect(row.disclaimer).toMatch(/^[A-Z]/)
     expect(row.disclaimer).toMatch(/\.$/)
@@ -124,7 +144,8 @@ describe('STUDIO_AVAILABILITY', () => {
 
   it('keeps every visitor-facing string inside the copy law', () => {
     for (const [, row] of rows) {
-      for (const text of [row.label, row.disclaimer, row.note].filter(Boolean)) {
+      const disclaimer = row.profiles && row.disclaimer?.startsWith(PROFILE_LEAD) ? row.disclaimer.slice(PROFILE_LEAD.length) : row.disclaimer
+      for (const text of [row.label, disclaimer, row.note].filter(Boolean)) {
         expect(text).not.toMatch(DASH)
         expect(text).not.toMatch(/LEAF Automation|Leaf automation|leaf automation/)
         expect(text).not.toMatch(DATE_PROMISE)
@@ -210,7 +231,7 @@ describe('reading the manifest', () => {
   })
 
   it('reads the override from the address bar or storage, and nothing by default', () => {
-    expect(availabilityEnv()).toEqual({ hostname: window.location.hostname, walk: false, investorDemo: false })
+    expect(availabilityEnv()).toEqual({ hostname: window.location.hostname, walk: false, investorDemo: false, demoProfile: null })
     window.localStorage.setItem('leaf.availability.walk', '1')
     try {
       expect(availabilityEnv().walk).toBe(true)
@@ -289,5 +310,107 @@ describe('reading the manifest', () => {
     expect(list.every((feature) => feature.declared)).toBe(true)
     // The list is the table, on no host: a staging-only row still reads unavailable.
     expect(list.filter((feature) => !feature.available).length).toBe(unavailable.length)
+  })
+})
+
+function fakeWindow(search, stored = null) {
+  const store = new Map(stored === null ? [] : [['leaf.demoProfile', stored]])
+  const sessionStorage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => { store.set(key, String(value)) },
+    removeItem: (key) => { store.delete(key) },
+  }
+  return { location: { search }, sessionStorage, store }
+}
+
+const AUTHORING = Object.freeze({ hostname: STAGING_HOST, walk: false, demoProfile: 'authoring' })
+const AUTHORING_PRODUCTION = Object.freeze({ hostname: 'platform.leafdesign.ai', walk: false, demoProfile: 'authoring' })
+const AUTHORING_WALK = Object.freeze({ hostname: STAGING_HOST, walk: true, demoProfile: 'authoring' })
+
+describe('the authoring demo profile', () => {
+  it('is switched on by the link, remembered for the tab and switched off by profile=off', () => {
+    const on = fakeWindow('?profile=authoring')
+    expect(demoProfile(on)).toBe('authoring')
+    expect(on.store.get('leaf.demoProfile')).toBe('authoring')
+    // A later page in the same tab, with no parameter, stays in the profile.
+    const later = fakeWindow('', 'authoring')
+    expect(demoProfile(later)).toBe('authoring')
+    const off = fakeWindow('?profile=off', 'authoring')
+    expect(demoProfile(off)).toBeNull()
+    expect(off.store.has('leaf.demoProfile')).toBe(false)
+  })
+
+  it('fails closed to no profile', () => {
+    expect(demoProfile(fakeWindow(''))).toBeNull()
+    expect(demoProfile(fakeWindow('?profile=admin'))).toBeNull()
+    expect(demoProfile(fakeWindow('', 'admin'))).toBeNull()
+    // ?demo= is mock mode, never a profile.
+    expect(demoProfile(fakeWindow('?demo=authoring'))).toBeNull()
+    expect(demoProfile(null)).toBeNull()
+    const blocked = { location: { search: '' }, sessionStorage: { getItem: () => { throw new Error('blocked') } } }
+    expect(demoProfile(blocked)).toBeNull()
+    const blockedWrite = { location: { search: '?profile=authoring' }, sessionStorage: { setItem: () => { throw new Error('blocked') } } }
+    expect(demoProfile(blockedWrite)).toBeNull()
+  })
+
+  it('carries the profile in the env read from this tab', () => {
+    const before = window.location.href
+    window.history.replaceState({}, '', '/app?profile=authoring')
+    try {
+      expect(availabilityEnv().demoProfile).toBe('authoring')
+      window.history.replaceState({}, '', '/app')
+      expect(availabilityEnv().demoProfile).toBe('authoring')
+      window.history.replaceState({}, '', '/app?profile=off')
+      expect(availabilityEnv().demoProfile).toBeNull()
+    } finally {
+      window.sessionStorage.removeItem('leaf.demoProfile')
+      window.history.replaceState({}, '', before)
+    }
+  })
+
+  it('declares every row the profile locks', () => {
+    for (const id of PROFILE_ROW_IDS) {
+      expect(studioFeature(id).declared, id).toBe(true)
+      expect(STUDIO_AVAILABILITY[id].status, id).toBe('unavailable')
+      expect(STUDIO_AVAILABILITY[id].profiles, id).toEqual(['authoring'])
+    }
+    expect(rows.filter(([, row]) => row.profiles).map(([id]) => id).sort()).toEqual([...PROFILE_ROW_IDS].sort())
+  })
+
+  it('leaves every profile row inert with no profile, on every host', () => {
+    for (const env of [STAGING, PRODUCTION, LOCAL, { ...STAGING, demoProfile: null }, { ...STAGING, demoProfile: 'admin' }]) {
+      for (const id of PROFILE_ROW_IDS) {
+        expect(studioFeatureAvailable(id, env), id).toBe(true)
+        expect(availabilityProps(id, env), id).toEqual({})
+      }
+    }
+  })
+
+  it('takes every profile row away inside the profile, on every host', () => {
+    for (const env of [AUTHORING, AUTHORING_PRODUCTION, { ...AUTHORING, hostname: 'localhost' }]) {
+      for (const id of PROFILE_ROW_IDS) {
+        expect(notYetAvailable(id, env), id).toBe(STUDIO_AVAILABILITY[id].disclaimer)
+        expect(availabilityProps(id, env)['aria-disabled'], id).toBe(true)
+      }
+    }
+  })
+
+  it('turns authoring and running on whatever the host, and leaves the other rows as they were', () => {
+    expect(notYetAvailable('shared.author-tool', STAGING)).not.toBeNull()
+    expect(notYetAvailable('shared.author-tool', AUTHORING)).toBeNull()
+    expect(studioFeatureAvailable('shared.catalog-run', AUTHORING)).toBe(true)
+    // Rows the profile does not name keep their own answer.
+    expect(notYetAvailable('site.sheets', AUTHORING)).toBe(STUDIO_AVAILABILITY['site.sheets'].disclaimer)
+    expect(notYetAvailable('solar.arlo-design', AUTHORING)).toBe(STUDIO_AVAILABILITY['solar.arlo-design'].disclaimer)
+    // The investor message stays investor-only.
+    expect(catalogToolDisclaimer('count-by-layer', { ...AUTHORING, investorDemo: false })).toBeNull()
+    expect(catalogToolDisclaimer('count-by-layer', { ...AUTHORING, investorDemo: true })).toBe('Not available in the view-only demo')
+  })
+
+  it('lets the walk override lift the profile rows too', () => {
+    for (const id of PROFILE_ROW_IDS) {
+      expect(studioFeatureAvailable(id, AUTHORING_WALK), id).toBe(true)
+      expect(studioFeature(id, AUTHORING_WALK).disclaimer).toBe(STUDIO_AVAILABILITY[id].disclaimer)
+    }
   })
 })

@@ -46,6 +46,7 @@ import { isPointExpression } from './pointExpression.js'
 import { parseDimension } from './numericExpression.js'
 import { resolvePromptInputs } from './promptInputs.js'
 import ObjectSnapMenu from './ObjectSnapMenu.jsx'
+import { availabilityEnv, notYetAvailable } from '../site/studioAvailability.js'
 import ScriptPanel from './ScriptPanel.jsx'
 
 // W4f-6: the store's own number reading (a field the store would take as a
@@ -275,6 +276,13 @@ export default function EngineRibbonClusters({ importOpen = false, onToggleImpor
   const property = held || propertyReason(session, reach)
   const draw = held || drawReason(session, reach)
   const save = saveReason(session, canSave)
+  // The authoring demo profile (read once per mount): Open DXF would make tools
+  // read a different drawing than the one shown, and Save version would
+  // overwrite the shared default drawing. Both null outside the profile.
+  const [profileLocks] = useState(() => {
+    const env = availabilityEnv()
+    return { openDxf: notYetAvailable('profile.cad.open-dxf', env), saveVersion: notYetAvailable('profile.cad.save-version', env) }
+  })
   const [downloading, setDownloading] = useState(false)
   const projectDownloadRef = useRef(projectDownload)
   projectDownloadRef.current = projectDownload
@@ -883,6 +891,7 @@ export default function EngineRibbonClusters({ importOpen = false, onToggleImpor
       expanded: !!importOpen,
       controls: 'cockpit-import-pane',
       onClick: () => onToggleImport?.(),
+      ...(profileLocks.openDxf ? { disabled: true, reason: profileLocks.openDxf, onClick: () => {} } : {}),
     },
     {
       id: 'save-version',
@@ -891,9 +900,10 @@ export default function EngineRibbonClusters({ importOpen = false, onToggleImpor
       icon: 'save',
       size: 'large',
       title: !canSave ? 'Download the drawing to keep your changes' : held ? 'Save the edits to the previous drawing as a new version' : 'Save the drawing to the project as a new version',
-      disabled: !!save,
-      reason: save,
+      disabled: !!(profileLocks.saveVersion || save),
+      reason: profileLocks.saveVersion || save,
       onClick: () => {
+        if (profileLocks.saveVersion) return
         if (canSave) { session.actions.save(); return }
         if (!session.savedBytes) return
         let url

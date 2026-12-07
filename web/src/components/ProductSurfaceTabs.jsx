@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import ServiceSessionRenew from './ServiceSessionRenew.jsx'
 import { formatAccountLine, useAccountIdentity } from '../auth/accountIdentity.js'
-import { PRODUCT_SURFACES, SHARED_WORKSPACE_CAPABILITIES, externalSurfaceHref, productSurface, productSurfaceStates, surfaceContract, surfaceRailState } from '../site/productSurfaces.js'
+import { PRODUCT_SURFACES, PROFILE_SURFACE_ROWS, SHARED_WORKSPACE_CAPABILITIES, externalSurfaceHref, productSurface, productSurfaceStates, profileSurfaceTab, surfaceContract, surfaceRailState } from '../site/productSurfaces.js'
+import { availabilityEnv, availabilityProps } from '../site/studioAvailability.js'
 import { useLabSurfaceStatus } from '../lab/useLabSurfaceStatus.js'
 import { useEstimatorSurfaceStatus } from '../estimator/useEstimatorSurfaceStatus.js'
 import { isLabEmbedded, parseLabRoute } from '../lab/labRoute.js'
@@ -109,6 +110,9 @@ export default function ProductSurfaceTabs({ activeSurface, states, onSelect, mo
   const overlay = { ...useSurfaceConfigOverlay(mock), estimator: undefined }
   const labStatus = useLabSurfaceStatus(mock)
   useEstimatorSurfaceStatus(mock)
+  // The authoring demo profile (operator 12-07): read once per render, so a
+  // locked tab and its note come from the same answer.
+  const availability = availabilityEnv()
   // Layout effect: the host is in place before paint, in the same commit the
   // frame publishes (also a layout effect, and an ancestor's, so it runs
   // after this one). On unmount the host is detached with its children
@@ -131,12 +135,19 @@ export default function ProductSurfaceTabs({ activeSurface, states, onSelect, mo
             Sheets can be a manifest row without appearing here. All four
             studio surfaces declare true, so this renders what it rendered. */}
         {PRODUCT_SURFACES
-          .filter((surface) => mergeSurfaceContract(surface.id, overlay).chrome.tab && surfaceRailState(surface.id, labStatus, scene))
+          .filter((surface) => {
+            if (!mergeSurfaceContract(surface.id, overlay).chrome.tab) return false
+            // A surface the demo profile hides keeps a disabled tab (or none
+            // for the Estimator link); its rail no longer decides.
+            const locked = profileSurfaceTab(surface.id, availability, scene)
+            return locked ? locked.render : surfaceRailState(surface.id, labStatus, scene)
+          })
           .map((surface) => {
+            const locked = profileSurfaceTab(surface.id, availability, scene)
             // A hosted-app surface (the Estimator) is a plain link that opens
             // in a new browser tab: no role="tab", so the roving arrow-key
             // handler never focuses or clicks it, and no onSelect.
-            const href = externalSurfaceHref(surface.id)
+            const href = locked ? null : externalSurfaceHref(surface.id)
             if (typeof href === 'string' && href) {
               return (
                 <a
@@ -157,7 +168,8 @@ export default function ProductSurfaceTabs({ activeSurface, states, onSelect, mo
             }
             const contract = mergeSurfaceContract(surface.id, overlay)
             const selected = surface.id === activeSurface
-            const status = surface.contract.chrome.rail ? productSurfaceStates({ labStatus })[surface.id] : states[surface.id]
+            const status = locked ? { state: 'unavailable', label: 'Coming soon' }
+              : surface.contract.chrome.rail ? productSurfaceStates({ labStatus })[surface.id] : states[surface.id]
             // aria-controls points at #product-surface-panel, which is the
             // ProductSurfaceFrame — and a surface that declares no frame
             // renders no such element. A tab whose aria-controls names a
@@ -186,7 +198,8 @@ export default function ProductSurfaceTabs({ activeSurface, states, onSelect, mo
                 aria-controls={controlsPanel ? 'product-surface-panel' : undefined}
                 tabIndex={selected ? 0 : -1}
                 data-surface={surface.id}
-                onClick={() => onSelect(surface.id)}
+                {...(locked ? availabilityProps(PROFILE_SURFACE_ROWS[surface.id], availability) : {})}
+                onClick={locked ? undefined : () => onSelect(surface.id)}
               >
                 <span>{surface.label}</span>
                 <small id={`product-surface-tab-${surface.id}-status`} data-state={status.state}>{status.label}</small>
