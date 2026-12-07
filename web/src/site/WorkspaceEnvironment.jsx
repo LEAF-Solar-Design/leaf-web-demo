@@ -4,7 +4,8 @@ import { STUDIO_DRAWING_OCCLUDERS } from './drawingOccluders.js'
 import WorkspaceLayoutAsk from '../components/WorkspaceLayoutAsk.jsx'
 import { useSurfaceContract } from './useSurfaceContract.js'
 import { headerPosition, layoutProfile } from './workspaceLayout.js'
-import { PRODUCT_SURFACES, externalSurfaceHref, surfaceRailState } from './productSurfaces.js'
+import { PRODUCT_SURFACES, externalSurfaceHref, profileSurfaceDisclaimer, surfaceRailState } from './productSurfaces.js'
+import { availabilityEnv } from './studioAvailability.js'
 import './workspaceEnvironment.css'
 import './workspaceLayout.css'
 
@@ -24,7 +25,9 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
   const contract = useSurfaceContract(profile, mock)
   const externalLinks = PRODUCT_SURFACES.flatMap(item => {
     const href = externalSurfaceHref(item.id)
-    return typeof href === 'string' && href && surfaceRailState(item.id) ? [{ id: item.id, label: item.label, href }] : []
+    // The authoring demo profile hides an external link it marks coming soon (#4121 walk D1).
+    return typeof href === 'string' && href && surfaceRailState(item.id) && !profileSurfaceDisclaimer(item.id, availabilityEnv())
+      ? [{ id: item.id, label: item.label, href }] : []
   })
   const committedHeader = headerPosition(contract?.toolbar?.workspaceHeader)
   const layoutScope = JSON.stringify([scopeKey, profile])
