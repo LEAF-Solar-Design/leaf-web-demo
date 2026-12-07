@@ -41,6 +41,20 @@ function bindingOf(value) {
   return Object.freeze(binding)
 }
 
+// The engine scene stands in for the canonical one only with the shell's observation
+// proof (projectEngineObservationBinding: clean, head-origin engine document committed
+// at the selected canonical version) naming this scene's document and this drawing key.
+// Returns that proof object, or null; fails closed on any other shape.
+function engineCopyProof(scene, sceneIntake, sceneKey, drawingKey) {
+  if (!plain(sceneIntake) || own(sceneIntake, 'source') !== 'engine') return null
+  const documentId = own(sceneIntake, 'documentId')
+  if (typeof documentId !== 'string' || !documentId || sceneKey !== `engine:${documentId}`) return null
+  const proof = own(scene, 'engineObservationBinding')
+  if (!plain(proof) || !Object.isFrozen(proof) || Reflect.ownKeys(proof).length !== 2 ||
+      own(proof, 'documentId') !== documentId || own(proof, 'drawingKey') !== drawingKey) return null
+  return proof
+}
+
 const refused = reason => ({
   mode: 'refused', intake: null, drawingKey: null, overlay: null, reason,
 })
@@ -108,14 +122,23 @@ export function projectSolarDrawingView(options) {
         projection.refusal === 'overlay_limit' ? 'OVERLAY_LIMIT' : 'INVALID_GRAPH'
       return ready(reason)
     }
+    let overlay
     try {
       const scene = own(options, 'scene')
-      if (own(scene, 'intake') !== intake || own(scene, 'drawingKey') !== drawingKey ||
-          own(scene, 'current') !== true) return ready('SCENE_PENDING')
+      const sceneIntake = own(scene, 'intake')
+      const sceneKey = own(scene, 'drawingKey')
+      if (own(scene, 'current') !== true) return ready('SCENE_PENDING')
+      if (sceneIntake === intake && sceneKey === drawingKey) {
+        overlay = { intake, drawingKey, polylines: projection.polylines }
+      } else {
+        const proof = engineCopyProof(scene, sceneIntake, sceneKey, drawingKey)
+        if (!proof) return ready('SCENE_PENDING')
+        overlay = { intake: sceneIntake, drawingKey: sceneKey, polylines: projection.polylines, proof }
+      }
     } catch {
       return ready('SCENE_PENDING')
     }
-    return ready('READY', { intake, drawingKey, polylines: projection.polylines })
+    return ready('READY', overlay)
   } catch {
     return refused(failure)
   }
