@@ -1,4 +1,5 @@
 """Branch writer records, graph relationships, and import bounds."""
+from collections import defaultdict
 import copy
 import hashlib
 import json
@@ -17,10 +18,11 @@ SERVER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVER))
 
 import dxf_intake
+import solar_local_graph
 from product_capability_availability import w1_graph_readiness
 from solar_branch_import import derive_branch_design
 from solar_design_graph import GraphValidationError, validate_graph
-from solar_equipment import FIELDS as EQUIPMENT_FIELDS, equipment_candidate
+from solar_equipment import FIELDS as EQUIPMENT_FIELDS, equipment_candidate, equipment_ready
 from solar_graph_seed import new_empty_graph
 from solar_sizing_client import (
     SizingRequest, apply_sizing_records, manual_sizing_evidence, manual_voltage,
@@ -264,12 +266,8 @@ def test_grouped_frame_converts_saved_module_dimensions_to_metres(grouped_intake
         (45.0 * .0254, 89.0 * .0254))
 
 
-def test_grouped_frames_admit_homeruns_and_current_export(grouped_intake):
-    intake = copy.deepcopy(grouped_intake)
-    values = properties(intake)
-    values.update(ProjectName="Grouped Branch fixture", ProjectZipCode="44224")
-    write_properties(intake, values)
-    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+def cloud_size(graph, values):
+    """Global cloud sizing with the Branch zone's saved StringSizer response as the reply."""
     zone, = values["ElectricalZones"]
     request = SizingRequest.model_validate({
         "module_name": zone["ModuleName"], "full_inverter_name": MODEL,
@@ -277,7 +275,7 @@ def test_grouped_frames_admit_homeruns_and_current_export(grouped_intake):
         "racking_params": {"racking_type": "fixed_tilt", "surface_tilt": "5",
                            "surface_azimuth": "180", "albedo": ".25"},
         "max_voltage": "1000", "thermal_model_type": "close mount glass glass",
-        "open_circuit_rise": False, "zip_code": values["ProjectZipCode"],
+        "open_circuit_rise": False, "zip_code": graph["project"]["zip_code"],
     })
     settings_id = graph["settings"]["id"]
     length = graph["settings"]["panels_in_sequence"]
@@ -288,9 +286,107 @@ def test_grouped_frames_admit_homeruns_and_current_export(grouped_intake):
     response = parse_response_bytes(zone["StringSizerResponse"].encode())
     record = sizing_record(request, response, "fixture-tenant", "branch-fixture-sizing",
                            accepted_string_length=length)
-    graph = apply_sizing_records(prepared, {settings_id: record})["graph"]
+    return apply_sizing_records(prepared, {settings_id: record})["graph"]
+
+
+def test_grouped_frames_admit_homeruns_and_current_export(grouped_intake):
+    intake = copy.deepcopy(grouped_intake)
+    values = properties(intake)
+    values.update(ProjectName="Grouped Branch fixture", ProjectZipCode="44224")
+    write_properties(intake, values)
+    graph = validate_graph(derive_branch_design(empty_graph(), intake))
+    graph = cloud_size(graph, values)
     assert w1_graph_readiness(graph)["solar-homeruns"] == {"input_ready": True, "input_reason": None}
     assert require_current_export(graph) == graph
+
+
+def settings_run(graph, project_changes):
+    return solar_local_graph._load_builtin("solar-settings").run(
+        copy.deepcopy(graph), {"expected_rev": graph["rev"], "project_changes": project_changes})
+
+
+def run_homeruns(graph):
+    """Run Homeruns and check every string reaches its imported inverter over a measured route."""
+    routed = solar_local_graph._load_builtin("solar-homeruns").run(
+        copy.deepcopy(graph), {"expected_rev": graph["rev"]})
+    homeruns = defaultdict(list)
+    for route in routed["routes"]:
+        if route["route_kind"] in ("start homerun", "end homerun"):
+            homeruns[route["from_ref"]].append(route)
+    for string in routed["strings"]:
+        assert string["validity"]["state"] == "valid"
+        assert homeruns[string["id"]], string["id"]
+        for route in homeruns[string["id"]]:
+            assert route["to_ref"] == string["inverter_ref"]
+            assert route["validity"]["state"] == "valid"
+            assert math.isfinite(route["length_ft"]) and route["length_ft"] > 0
+            # Points are graph metres, so the length in feet is their run over 0.3048.
+            run = sum(math.dist(a, b) for a, b in zip(route["points"], route["points"][1:]))
+            assert route["length_ft"] == pytest.approx(run / .3048)
+    return routed
+
+
+# Studio walk 12-06 (Standard-Array-Demo.dwg, the grouped fixture's census): Solar settings,
+# Import Branch design, Size strings, then Homeruns refused EQUIPMENT_ASSIGNMENT_REQUIRED.
+def test_grouped_import_keeps_seed_project_details_and_reaches_homeruns(grouped_intake):
+    seeded = settings_run(empty_graph(), {"name": "Standard Array Demo", "zip_code": "44224"})
+    values = properties(grouped_intake)
+    # Branch saves an unset project as empty text and 0, 0 coordinates.
+    assert (values["ProjectName"], values["ProjectZipCode"]) == ("", "")
+    assert (values["ProjectLatitude"], values["ProjectLongitude"]) == (0, 0)
+    graph = validate_graph(derive_branch_design(seeded, grouped_intake))
+    project = graph["project"]
+    assert (project["name"], project["zip_code"]) == ("Standard Array Demo", "44224")
+    assert (project["latitude"], project["longitude"]) == (None, None)
+    assert project["validity"] == {"state": "valid", "reasons": []}
+    graph = cloud_size(graph, values)
+    assert w1_graph_readiness(copy.deepcopy(graph))["solar-homeruns"] == {
+        "input_ready": True, "input_reason": None}
+    run_homeruns(graph)
+
+
+def test_grouped_import_then_project_details_keeps_imported_equipment(grouped_intake):
+    values = properties(grouped_intake)
+    imported = validate_graph(derive_branch_design(empty_graph(), grouped_intake))
+    assert imported["project"]["validity"]["state"] != "valid"
+    graph = settings_run(imported, {"name": "Standard Array Demo", "zip_code": "44224"})
+    # The project change clears sizing and stales the imported routes; Branch's own strings and
+    # inverters stay as imported, with the replayable assignment requests they were written with.
+    assert graph["settings"]["global_string_sizing_confirmed"] is False
+    assert "string_sizing" not in graph["settings"]["extra"]
+    assert all(item["validity"] == {"state": "valid", "reasons": []}
+               for item in graph["strings"] + graph["inverters"])
+    assert all(route["validity"] == {"state": "stale", "reasons": ["project_changed"]}
+               for route in graph["routes"])
+    assert graph["extra"]["equipment"] == imported["extra"]["equipment"]
+    assert [item["input_assignments"] for item in graph["inverters"]] == [
+        item["input_assignments"] for item in imported["inverters"]]
+    # Until strings are sized again, the imported equipment cannot be verified.
+    assert not equipment_ready(graph)
+    assert w1_graph_readiness(copy.deepcopy(graph))["solar-homeruns"]["input_ready"] is False
+    graph = cloud_size(graph, values)
+    assert equipment_ready(graph)
+    assert w1_graph_readiness(copy.deepcopy(graph))["solar-homeruns"] == {
+        "input_ready": True, "input_reason": None}
+    run_homeruns(graph)
+
+
+def test_grouped_import_manual_sizing_names_the_missing_string_voltage(grouped_intake):
+    # Manual sizing records a string length but no cold voltage, so the imported equipment cannot
+    # be verified until strings are sized with the project ZIP. That prerequisite is genuine.
+    graph = validate_graph(derive_branch_design(empty_graph(), grouped_intake))
+    settings = graph["settings"]
+    settings.update(voc_cold=manual_voltage(), global_string_sizing_confirmed=True)
+    settings["extra"]["string_sizing"] = manual_sizing_evidence(graph)
+    assert not equipment_ready(graph)
+    candidate = equipment_candidate(graph, {
+        "expected_rev": graph["rev"],
+        "equipment": [{key: item[key] for key in EQUIPMENT_FIELDS} for item in graph["inverters"]],
+        "assignments": graph["extra"]["equipment"]["assignment_requests"],
+    })
+    assert {reason for string in candidate["strings"] for reason in string["validity"]["reasons"]} == {
+        "EQUIPMENT_VOLTAGE_UNKNOWN"}
+    assert w1_graph_readiness(copy.deepcopy(graph))["solar-homeruns"]["input_ready"] is False
 
 
 @pytest.mark.parametrize("case", ["pvcase", "tracker", "unmarked-tracker", "ground_slots", "malformed", "extra"])
