@@ -599,3 +599,66 @@ def test_cross_tenant_checkout_does_not_block_a_write(stack):
     r = run_wait_as(stack, WRITE_TOOL, {"drawing_id": "demo"}, mine, holder="sess-b")
     assert r.status_code == 200, r.text
     assert r.json()["result"]["new_version"]["version"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# persist fallback: INTERNAL carries a support error id, logged with the same id
+# --------------------------------------------------------------------------- #
+def test_persist_failure_shows_and_logs_a_support_error_id(monkeypatch, caplog):
+    """INTERNAL guidance tells the user to quote the displayed error id, so the
+    blanket persist fallback must show one and log the same id (in process)."""
+    import logging
+    import re
+
+    da_dir = str(PROJECT_ROOT / "da")
+    if da_dir not in sys.path:
+        sys.path.append(da_dir)
+
+    import store  # noqa: E402  (needs the da/ path appended above)
+    import write_loop
+    from envelopes import DEFAULT_HTTP_STATUS, ErrorCode
+
+    backend = store.InMemoryBackend()
+    tenant, drawing = "wl-persist-err", "drawing-err"
+    payload = json.dumps({"layers": [], "polylines": []}).encode()
+    backend.put(store.drawing_version_key(tenant, drawing, 1), payload)
+    backend.put(store.manifest_key(tenant, drawing), json.dumps({
+        "schema": 1, "tenant_id": tenant, "drawing_id": drawing,
+        "head": 1, "latest": 1,
+        "versions": [{"v": 1, "parent": None, "created": "now",
+                      "bytes": len(payload), "sha256": "source",
+                      "workitem_id": None, "tool": None, "note": None}],
+        "checkout": None,
+    }).encode())
+
+    def boom(*_args, **_kwargs):
+        raise ValueError("added entity at index 0 has unknown fields")
+
+    monkeypatch.setattr(write_loop, "apply_mutations", boom)
+
+    def run():
+        return write_loop.run_write_mock(
+            {"name": "writer", "version": "1.0.0"}, {"drawing_id": drawing}, tenant,
+            backend=backend, t0=0.0,
+            run_tool_dynamic_fn=lambda *_a, **_k: {
+                "ok": True, "result": {"mutations": {"added": [{}], "removed": []}}})
+
+    prefix = "write persist failed: ValueError: added entity at index 0 has unknown fields (error_id: "
+    ids = []
+    with caplog.at_level(logging.ERROR, logger="write_loop"):
+        for _ in range(2):
+            env, status = run()
+            assert status == DEFAULT_HTTP_STATUS[ErrorCode.INTERNAL]
+            err = env["error"]
+            assert err["error_code"] == ErrorCode.INTERNAL
+            assert err["retryable"] is False
+            assert env["tool"] == "writer" and env["version"] == "1.0.0"
+            assert err["message"].startswith(prefix), err["message"]
+            m = re.search(r"\(error_id: ([0-9a-f]{16})\)$", err["message"])
+            assert m, err["message"]
+            ids.append(m.group(1))
+    assert ids[0] != ids[1]
+    logged = [rec.getMessage() for rec in caplog.records if rec.name == "write_loop"]
+    for error_id in ids:
+        assert any(error_id in line for line in logged), logged
+    assert store.load_manifest(backend, tenant, drawing)["latest"] == 1
