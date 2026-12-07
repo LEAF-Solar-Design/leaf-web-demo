@@ -227,6 +227,15 @@ const offTool = ({ id, label, icon, reason = NOT_IN_ENGINE }, size = 'small') =>
   id, label, text: label, icon, size, title: label, disabled: true, reason, onClick: () => {},
 })
 
+// The authoring demo profile's two File locks (studioAvailability.js rows
+// profile.cad.open-dxf and profile.cad.save-version). A reasons map, so the
+// honesty ladder reads each sentence; keep every value identical to its row's
+// disclaimer. Whether the lock applies stays the manifest's answer.
+const PROFILE_LOCK_REASONS = Object.freeze({
+  openDxf: 'Coming soon: opening your own DXF drawing in the demo.',
+  saveVersion: 'Coming soon: saving your edits as a new version of the drawing.',
+})
+
 // The one reason the download tool is ever disabled for. A reasons map, so the honesty ladder reads it.
 const PROJECT_DXF_DOWNLOAD_REASONS = Object.freeze({
   unsaved: 'Save your edits as a version first, then download the saved version.',
@@ -281,7 +290,10 @@ export default function EngineRibbonClusters({ importOpen = false, onToggleImpor
   // overwrite the shared default drawing. Both null outside the profile.
   const [profileLocks] = useState(() => {
     const env = availabilityEnv()
-    return { openDxf: notYetAvailable('profile.cad.open-dxf', env), saveVersion: notYetAvailable('profile.cad.save-version', env) }
+    return {
+      openDxf: notYetAvailable('profile.cad.open-dxf', env) !== null,
+      saveVersion: notYetAvailable('profile.cad.save-version', env) !== null,
+    }
   })
   const [downloading, setDownloading] = useState(false)
   const projectDownloadRef = useRef(projectDownload)
@@ -891,7 +903,7 @@ export default function EngineRibbonClusters({ importOpen = false, onToggleImpor
       expanded: !!importOpen,
       controls: 'cockpit-import-pane',
       onClick: () => onToggleImport?.(),
-      ...(profileLocks.openDxf ? { disabled: true, reason: profileLocks.openDxf, onClick: () => {} } : {}),
+      ...(profileLocks.openDxf ? { disabled: true, reason: PROFILE_LOCK_REASONS.openDxf, onClick: () => {} } : {}),
     },
     {
       id: 'save-version',
@@ -900,10 +912,9 @@ export default function EngineRibbonClusters({ importOpen = false, onToggleImpor
       icon: 'save',
       size: 'large',
       title: !canSave ? 'Download the drawing to keep your changes' : held ? 'Save the edits to the previous drawing as a new version' : 'Save the drawing to the project as a new version',
-      disabled: !!(profileLocks.saveVersion || save),
-      reason: profileLocks.saveVersion || save,
+      disabled: !!save,
+      reason: save,
       onClick: () => {
-        if (profileLocks.saveVersion) return
         if (canSave) { session.actions.save(); return }
         if (!session.savedBytes) return
         let url
@@ -922,6 +933,9 @@ export default function EngineRibbonClusters({ importOpen = false, onToggleImpor
           if (url) setTimeout(() => URL.revokeObjectURL(url), 0)
         }
       },
+      // The authoring demo profile takes Save version (and the download that
+      // stands in for it) away: it would overwrite the shared default drawing.
+      ...(profileLocks.saveVersion ? { disabled: true, reason: PROFILE_LOCK_REASONS.saveVersion, onClick: () => {} } : {}),
     },
     ...(projectDownload ? [{
       id: 'download-dxf',
