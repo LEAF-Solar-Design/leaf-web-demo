@@ -14,6 +14,8 @@ const STATUS_TEXT = Object.freeze({
   failed: 'Failed',
   ready: 'Ready',
   blocked: 'Blocked',
+  // Project mode only: the step's latest run committed on this drawing (solarFlowModel projectRunCommitted).
+  done: 'Done',
 })
 
 function runAnnouncement(item, run) {
