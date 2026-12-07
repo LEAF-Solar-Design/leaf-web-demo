@@ -348,11 +348,11 @@
   "next": {
     "framework": "next@16.4.6",
     "method": "gzip-9 of every emitted JS/CSS asset in the enabled static export",
-    "total": 1924027,
+    "total": 1957838,
     "startup": 259826,
     "files": 61,
-    "source_head": "d4bfa56fc8ff6c70bb192d8f25b463bee5ee6f88",
-    "basis": "Exact main production export after merged Studio changes exceeded the previous ceiling. Keep the 32768-byte growth allowance and full-export accounting.",
+    "source_head": "e3e541d9dfdf8622c6dab5f472ac9409eca03bd1",
+    "basis": "Reseeded 2026-12-07 to the device-CI measured total of PR #4121 head e3e541d9 (authoring demo profile, operator ask; +1,043 B over the prior ceiling 1956795). Keep the 32768-byte growth allowance and full-export accounting.",
     "re_anchor": {
       "previous_source_head": "220a8bf928cb1ae91e83c4f1050768584966583e",
       "previous_measurement_job": "7c8ad755211b49c39da1a8ef0b02a69c",
