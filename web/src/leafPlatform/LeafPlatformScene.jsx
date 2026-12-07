@@ -591,8 +591,8 @@ export default function LeafPlatformScene() {
             <button type="button" disabled={!selectedTarget || !!working} onClick={() => runAction(() => bridge.focusObject(selectedTarget, 'focus'), 'focus')}>{working === 'focus' ? 'Zooming...' : 'Zoom to'}</button>
           </div>
           {boundDetail?.identity === boundIdentity && boundDetail.project &&
-            (studioFeatureAvailable('cad.drawing-sync')
-              ? <DrawingSyncRow key={boundIdentity} project={boundDetail.project} ready={state.ready} bridge={bridge} working={working} setWorking={setWorking} />
+            (studioFeatureAvailable('cad.drawing-sync') && studioFeatureAvailable('profile.cad.drawing-sync')
+              ?<DrawingSyncRow key={boundIdentity} project={boundDetail.project} ready={state.ready} bridge={bridge} working={working} setWorking={setWorking} />
               : <div className="leaf-platform-summary" aria-label="Drawing sync"><h2>Drawing sync</h2><p>Sync back to AutoCAD is coming soon.</p></div>)}
           {state.ready?.capabilities?.runTool === true &&
             <BranchToolsPanel key={boundIdentity + ':' + state.ready.sessionId} bridge={bridge} working={working} setWorking={setWorking} />}

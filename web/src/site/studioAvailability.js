@@ -44,6 +44,16 @@
 // for that browser, so the verifier sees the raw product. It is a walking
 // aid, never a grant: the server still decides what runs.
 //
+// DEMO PROFILES (operator 2026-12-07). The plugin-authoring demo link carries
+// `?profile=authoring`, which this browser tab remembers (sessionStorage) until
+// `?profile=off`. A row with `profiles` applies ONLY inside one of those
+// profiles, so a visitor with no profile sees no change at all. Inside
+// 'authoring', Studio is locked to CAD, authoring and running tools; every
+// other surface and the controls that would leave that purpose show a short
+// "Coming soon:" note instead. Presentation only, never a security control:
+// the server still decides what runs, and the walk override lifts these rows
+// like any other.
+//
 // Pure on purpose: plain frozen data plus pure functions, no React, and one
 // import (the app host list), so the landing bundle, the console, a plain Node
 // walker and a test can all read the same table.
@@ -82,14 +92,16 @@ const STAGING_ONLY = Object.freeze([STAGING_HOST])
 const PRODUCTION_HOSTS = Object.freeze([...APP_ONLY_HOSTS].filter((host) => host !== STAGING_HOST))
 const APP_HOSTS = Object.freeze([...APP_ONLY_HOSTS])
 
-// Every row: { workspace, label, status, disclaimer, evidence, hosts?, tool?, note?, adopted? }.
+// Every row: { workspace, label, status, disclaimer, evidence, hosts?, profiles?, tool?, note?, adopted? }.
 //   workspace  site | sign-in | browser | cad | solar | ios | ops | lab |
-//              project | ask | shared
+//              project | ask | shared | profile
 //   label      the visible name of the control or panel
 //   evidence   audit:<path> under EVIDENCE_ROOTS.audit, capability:<gap key or
 //              class> under EVIDENCE_ROOTS.capability, or source:<the control>
 //              for one the code itself has always shipped disabled
 //   hosts      the hostnames an UNAVAILABLE row applies on; absent = everywhere
+//   profiles   the demo profiles an UNAVAILABLE row applies in; absent = applies
+//              with or without a profile (DEMO_PROFILES below)
 //   tool       the catalog tool name this row speaks for (catalogToolDisclaimer)
 //   note       an ENABLED feature's standing prerequisite, shown as a hint
 //   adopted    true when the control already shows this exact sentence on its
@@ -255,6 +267,104 @@ export const STUDIO_AVAILABILITY = freezeDeep({
     adopted: true,
     evidence: 'source:drawing status bar toggles',
   },
+  // -- demo profile 'authoring' (operator demo scope 12-07) -----------------
+  // Inert unless the demo link switched the profile on (rowApplies).
+  'profile.surface.browser': {
+    workspace: 'profile',
+    label: 'Browser (project board)',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: the project board, where files, drawings and conversations live together.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.surface.solar': {
+    workspace: 'profile',
+    label: 'Solar CAD',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: Solar CAD, which lays out and strings solar arrays on a rooftop.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.surface.ios': {
+    workspace: 'profile',
+    label: 'iOS',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: iOS, which builds and ships an iPhone app from this workspace.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.surface.ops': {
+    workspace: 'profile',
+    label: 'Ops',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: Ops, which shows the jobs, runs and receipts behind this workspace.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.surface.lab': {
+    workspace: 'profile',
+    label: 'Lab',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: Lab, for experimental graphs and widgets on your project.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.surface.estimator': {
+    workspace: 'profile',
+    label: 'Estimator',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: the Estimator, which prices a design from its drawing.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.addons': {
+    workspace: 'profile',
+    label: 'Add-ons',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: add-ons that extend Studio with more tools.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.account-panels': {
+    workspace: 'profile',
+    label: 'Claude accounts, Costs and the session Details chip',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: account, cost and session details for your workspace.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.cad.drawing-sync': {
+    workspace: 'profile',
+    label: 'Drawing sync (Pull and Publish) in the AutoCAD palette',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: syncing this drawing back to AutoCAD.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.cad.connect-autocad': {
+    workspace: 'profile',
+    label: 'Connect AutoCAD',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: a live view of the drawing open in your desktop AutoCAD.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.cad.open-dxf': {
+    workspace: 'profile',
+    label: 'Open DXF',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: opening your own DXF drawing in the demo.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
+  'profile.cad.save-version': {
+    workspace: 'profile',
+    label: 'Save version',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: saving your edits as a new version of the drawing.',
+    profiles: ['authoring'],
+    evidence: 'source:operator demo scope 12-07, sweep-1207',
+  },
 })
 
 const UNDECLARED = Object.freeze({
@@ -265,30 +375,75 @@ export const WALK_OVERRIDE_PARAM = 'availability'
 export const WALK_OVERRIDE_VALUE = 'walk'
 export const WALK_OVERRIDE_STORAGE_KEY = 'leaf.availability.walk'
 
+// The demo profiles a link can switch on. NOT `?demo=`, which already means
+// mock mode (demoState.js).
+export const DEMO_PROFILES = Object.freeze(['authoring'])
+export const DEMO_PROFILE_PARAM = 'profile'
+export const DEMO_PROFILE_OFF = 'off'
+export const DEMO_PROFILE_STORAGE_KEY = 'leaf.demoProfile'
+
+// Rows a profile turns ON whatever the host says: authoring and running tools
+// ARE the authoring demo. The investor view-only message is not a row and is
+// untouched (catalogToolDisclaimer).
+const PROFILE_ENABLED = Object.freeze({
+  authoring: Object.freeze(['shared.author-tool', 'shared.catalog-run']),
+})
+
 /**
- * Where this code is running: the hostname a row's `hosts` is matched against
- * and whether the walk override is on. Read fresh when a reader needs it and
- * was not handed one; every reader below takes it as an optional argument, so
- * a test or a Node walker states its own host instead of faking a window.
+ * The demo profile this tab is in, or null. `?profile=authoring` switches it on
+ * and remembers it for the tab (sessionStorage), `?profile=off` forgets it,
+ * anything else reads the remembered value. Fails closed: a blocked storage
+ * read, an unknown value or no window is null (no profile, normal Studio).
+ */
+export function demoProfile(win = typeof window === 'undefined' ? undefined : window) {
+  if (!win) return null
+  try {
+    const asked = new URLSearchParams(win.location?.search || '').get(DEMO_PROFILE_PARAM)
+    if (asked === DEMO_PROFILE_OFF) {
+      win.sessionStorage?.removeItem(DEMO_PROFILE_STORAGE_KEY)
+      return null
+    }
+    if (DEMO_PROFILES.includes(asked)) {
+      win.sessionStorage?.setItem(DEMO_PROFILE_STORAGE_KEY, asked)
+      return asked
+    }
+    const stored = win.sessionStorage?.getItem(DEMO_PROFILE_STORAGE_KEY)
+    return DEMO_PROFILES.includes(stored) ? stored : null
+  } catch { return null }
+}
+
+/**
+ * Where this code is running: the hostname a row's `hosts` is matched against,
+ * whether the walk override is on and which demo profile is active. Read fresh
+ * when a reader needs it and was not handed one; every reader below takes it
+ * as an optional argument, so a test or a Node walker states its own host
+ * instead of faking a window.
  */
 export function availabilityEnv() {
-  if (typeof window === 'undefined') return { hostname: '', walk: false, investorDemo: false }
+  if (typeof window === 'undefined') return { hostname: '', walk: false, investorDemo: false, demoProfile: null }
   let walk = false
   try {
     walk = new URLSearchParams(window.location.search || '').get(WALK_OVERRIDE_PARAM) === WALK_OVERRIDE_VALUE
       || window.localStorage?.getItem(WALK_OVERRIDE_STORAGE_KEY) === '1'
   } catch { /* a blocked storage read means no override */ }
   return { hostname: String(window.location.hostname || '').toLowerCase(), walk,
-    investorDemo: isInvestorSession() && !serviceState().mode }
+    investorDemo: isInvestorSession() && !serviceState().mode, demoProfile: demoProfile(window) }
 }
 
 // `env` is resolved LAZILY: an enabled row and a tool no row names never read
 // the address bar or walk override. After the memoized investor check, a
 // per-tool call in a 67 tool ribbon needs only an own-property check for a miss.
-function rowApplies(row, env) {
+function rowApplies(id, row, env) {
   if (row.status !== 'unavailable') return false
   const here = env || availabilityEnv()
   if (here.walk === true) return false
+  const profile = typeof here.demoProfile === 'string' ? here.demoProfile : null
+  if (row.profiles) {
+    // A profile row is inert outside its profiles: no profile, no change.
+    if (!profile || !row.profiles.includes(profile)) return false
+  } else if (profile && Object.hasOwn(PROFILE_ENABLED, profile) && PROFILE_ENABLED[profile].includes(id)) {
+    return false
+  }
   return !row.hosts || row.hosts.includes(String(here.hostname || '').toLowerCase())
 }
 
@@ -303,7 +458,7 @@ function rowApplies(row, env) {
 export function studioFeature(id, env) {
   const row = Object.prototype.hasOwnProperty.call(STUDIO_AVAILABILITY, id) ? STUDIO_AVAILABILITY[id] : null
   if (!row) return UNDECLARED
-  return { id, note: null, ...row, available: !rowApplies(row, env), declared: true }
+  return { id, note: null, ...row, available: !rowApplies(id, row, env), declared: true }
 }
 
 /** True unless the manifest declares the feature unavailable. */

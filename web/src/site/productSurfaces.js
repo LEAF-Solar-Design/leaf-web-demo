@@ -1,5 +1,6 @@
 import { sceneForPath } from './routeScene.js'
 import { estimatorLaunchUrl } from '../estimator/estimatorOrigins.js'
+import { notYetAvailable } from './studioAvailability.js'
 
 export const DEFAULT_PRODUCT_SURFACE = 'cad'
 
@@ -736,8 +737,43 @@ export function setEstimatorSurfaceStatus(status) {
   estimatorSurfaceStatus = status
 }
 
+// The authoring demo profile (studioAvailability.js, operator 12-07) hides
+// every surface but CAD: each hidden surface maps to its manifest row, so no
+// profile leaves every surface as it was and the walk override lifts the lock.
+// A lookup keyed by surface id, never an id comparison (surfaceGates).
+export const PROFILE_SURFACE_ROWS = Object.freeze({
+  browser: 'profile.surface.browser',
+  solar: 'profile.surface.solar',
+  ios: 'profile.surface.ios',
+  ops: 'profile.surface.ops',
+  lab: 'profile.surface.lab',
+  estimator: 'profile.surface.estimator',
+})
+
+/** The coming-soon note for a surface the active demo profile hides, or null. */
+export function profileSurfaceDisclaimer(id, env) {
+  return typeof id === 'string' && Object.hasOwn(PROFILE_SURFACE_ROWS, id)
+    ? notYetAvailable(PROFILE_SURFACE_ROWS[id], env) : null
+}
+
+/**
+ * How the tab band shows a surface the profile hides: null when the profile
+ * does not touch it, else `{ note, render }`. A tab is still rendered, disabled
+ * with its note, so the visitor sees what is coming; an external-link tab (the
+ * Estimator) and a railed tab off its own scene are not rendered at all.
+ */
+export function profileSurfaceTab(id, env,
+  scene = typeof window === 'undefined' ? 'app' : sceneForPath(window.location.pathname)) {
+  const note = profileSurfaceDisclaimer(id, env)
+  if (!note) return null
+  const contract = productSurface(id).contract
+  const render = !Object.hasOwn(EXTERNAL_SURFACE_LINKS, id) && (!contract.chrome.rail || contract.scene === scene)
+  return { note, render }
+}
+
 export const SURFACE_RAIL_PROBES = Object.freeze({
-  lab: (status) => {
+  lab: (status, env) => {
+    if (profileSurfaceDisclaimer('lab', env)) return false
     const labDeepLink = typeof window !== 'undefined' && /^\/app\/lab(?:\/(?:graph|widgets|history|runs|deploys))?\/?$/.test(window.location.pathname)
     return status?.state === 'on' || labDeepLink
   },
@@ -767,18 +803,20 @@ export function setLabSurfaceStatus(status) {
 // A pending probe is hidden just like an off or unavailable rail.
 // URL selection uses the route scene; mounted tabs supply their frame's scene.
 export function surfaceRailState(id, status = labSurfaceStatus,
-  scene = typeof window === 'undefined' ? 'app' : sceneForPath(window.location.pathname)) {
+  scene = typeof window === 'undefined' ? 'app' : sceneForPath(window.location.pathname), env = undefined) {
   const contract = productSurface(id).contract
   const rail = contract.chrome.rail
   return rail ? contract.scene === scene && Object.hasOwn(SURFACE_RAIL_PROBES, rail)
-    && SURFACE_RAIL_PROBES[rail](status) : true
+    && SURFACE_RAIL_PROBES[rail](status, env) : true
 }
 
 // An external-link surface is never selectable: `?surface=estimator` must not
-// mount the embedded ground the tab no longer opens.
-export function normalizeProductSurface(value, status = labSurfaceStatus) {
+// mount the embedded ground the tab no longer opens. A surface the active demo
+// profile hides is not selectable either, so no address reaches it.
+export function normalizeProductSurface(value, status = labSurfaceStatus, env = undefined) {
   if (typeof value === 'string' && Object.hasOwn(EXTERNAL_SURFACE_LINKS, value)) return DEFAULT_PRODUCT_SURFACE
-  return SELECTABLE_SURFACE_IDS.has(value) && surfaceRailState(value, status) ? value : DEFAULT_PRODUCT_SURFACE
+  if (profileSurfaceDisclaimer(value, env)) return DEFAULT_PRODUCT_SURFACE
+  return SELECTABLE_SURFACE_IDS.has(value) && surfaceRailState(value, status, undefined, env) ? value : DEFAULT_PRODUCT_SURFACE
 }
 
 export function productSurfaceFromSearch(search = '', status = labSurfaceStatus) {
@@ -789,9 +827,9 @@ export function productSurfaceFromSearch(search = '', status = labSurfaceStatus)
   }
 }
 
-export function searchForProductSurface(search, surfaceId) {
+export function searchForProductSurface(search, surfaceId, status = labSurfaceStatus) {
   const params = new URLSearchParams(search || '')
-  params.set('surface', normalizeProductSurface(surfaceId))
+  params.set('surface', normalizeProductSurface(surfaceId, status))
   const encoded = params.toString()
   return encoded ? `?${encoded}` : ''
 }

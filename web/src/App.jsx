@@ -154,8 +154,10 @@ import {
   surfaceGround,
   surfaceRailState,
   EXTERNAL_SURFACE_LINKS,
+  profileSurfaceDisclaimer,
 } from './site/productSurfaces.js'
 import { useSurfaceContract } from './site/useSurfaceContract.js'
+import { availabilityEnv, notYetAvailable } from './site/studioAvailability.js'
 import { fetchIosSurfaceStatus } from './ios/iosSurfaceStatus.js'
 // `logout` is no longer imported here: the session controller owns ending a
 // session (useSessionController defaults endSession to auth.js logout).
@@ -853,9 +855,25 @@ function LocalCadEngineHold({ active }) {
   return null
 }
 
+// A Lab deep link selects Lab unless the authoring demo profile hides it: the
+// search normalizer answers, with Lab's rail counted on (the path is its
+// evidence), so only the profile can turn the link to the default.
 function appSurfaceFromLocation(location, labStatus) {
   return location.pathname.startsWith('/app/lab') && parseLabRoute(location.pathname, location.search)
+    && productSurfaceFromSearch('?surface=lab', { state: 'on' }) === 'lab'
     ? 'lab' : productSurfaceFromSearch(location.search, labStatus)
+}
+
+// The authoring demo profile's locks on the board quick bar
+// (studioAvailability.js rows): Open DXF would make tools read a different
+// drawing than the one shown, Save version would overwrite the shared default.
+const PROFILE_QUICK_ROWS = Object.freeze({
+  'quick-import-dxf': 'profile.cad.open-dxf',
+  'quick-save-version': 'profile.cad.save-version',
+})
+function profileLockedQuickTool(tool, env) {
+  const note = Object.hasOwn(PROFILE_QUICK_ROWS, tool.id) ? notYetAvailable(PROFILE_QUICK_ROWS[tool.id], env) : null
+  return note ? { ...tool, disabled: true, reason: note, onClick: undefined } : tool
 }
 
 export function RunningJobStrip({ jobId, runProgress, runStatus, toolName, runElapsedMs, onStop }) {
@@ -873,12 +891,13 @@ export function RunningJobStrip({ jobId, runProgress, runStatus, toolName, runEl
   )
 }
 
-export function headerChromeFor({ studioGround, surface }) {
+export function headerChromeFor({ studioGround, surface, profileLocked = false }) {
   // The drafting toolbar marks the CAD drawing surface (surface contract, never a surface-id literal).
   const drawing = studioGround && surfaceContract(surface).toolbar.profile === 'drafting'
   // The Claude accounts control stays on every surface: after a link it is the user's
   // confirmation ("1 linked") and the way to add or remove accounts (rehearsal issue 26).
-  return { cost: !drawing, accounts: true }
+  // The authoring demo profile alone takes both away (profile.account-panels).
+  return { cost: !drawing && !profileLocked, accounts: !profileLocked }
 }
 
 function storedPlanMode(sessionId) {
@@ -972,6 +991,9 @@ export default function App() {
   // null only until SiteRoot's ground attaches on the first render
   // (studioGround.js); there is no old shell.
   const studioGround = useStudioGround()
+  // The authoring demo profile (studioAvailability.js), read once per mount.
+  // Presentation only: the server still decides what runs.
+  const [demoEnv] = useState(availabilityEnv)
   const [activeSurface, setActiveSurface] = useState(() => {
     try { return appSurfaceFromLocation(window.location) } catch { return 'cad' }
   })
@@ -980,7 +1002,10 @@ export default function App() {
   // Explicit sample opens enter once, only after the fenced intake load succeeds.
   const sampleEntryPending = useRef(new URLSearchParams(window.location.search).get('demo') === '1')
   const [sampleEntry, setSampleEntry] = useState(null)
-  const onCommit = useCallback((id) => {
+  const onCommit = useCallback((requested) => {
+    // A surface the authoring demo profile hides commits as the default, so it
+    // never reaches the address bar (Lab's rail counted on: only the profile refuses it).
+    const id = new URLSearchParams(searchForProductSurface('', requested, { state: 'on' })).get('surface')
     committedSurfaceRef.current = id
     setActiveSurface(id)
     try {
@@ -4394,7 +4419,11 @@ export default function App() {
   // A signed-out visitor's catalog read can only 401; SignedOutGate already tells them to sign in.
   const visibleCatalogErr = signedOut ? null : catalogErr
   // Take-3 film cleanup: which account chips the CAD drawing header keeps (see headerChromeFor).
-  const headerChrome = headerChromeFor({ studioGround, surface: activeSurface, grant, signedOut, grantLoading, grantErr })
+  // The authoring demo profile takes the account panels (Claude accounts, Costs,
+  // session Details) and Add-ons away; both null outside the profile.
+  const accountPanelsLocked = notYetAvailable('profile.account-panels', demoEnv) !== null
+  const addonsLocked = notYetAvailable('profile.addons', demoEnv) !== null
+  const headerChrome = headerChromeFor({ studioGround, surface: activeSurface, grant, signedOut, grantLoading, grantErr, profileLocked: accountPanelsLocked })
 
   // Product-surface navigation (Browser / CAD / Solar CAD / iOS). 'cad' is the
   // module default, so the drawing workspace renders exactly as before unless
@@ -5768,7 +5797,7 @@ export default function App() {
             engine's Open/Save portal into the band's slot. Every other
             surface: nothing here. */}
         {studioShell && surfaceSlots.toolbar.ribbon && (
-          <CockpitTopBand tabs={profileTabs} tab={activeRibbonTab} onTab={setRibbonTab} before={ribbon.quickBefore} after={ribbon.quickAfter} />
+          <CockpitTopBand tabs={profileTabs} tab={activeRibbonTab} onTab={setRibbonTab} before={ribbon.quickBefore.map((tool) => profileLockedQuickTool(tool, demoEnv))} after={ribbon.quickAfter} />
         )}
         {projectMode && (
           <>
@@ -5839,7 +5868,7 @@ export default function App() {
                 {pendingApprovalsUnavailable && <span className="dot red approvals-dot" aria-hidden="true" />}
               </button>
             )}
-            <button type="button" className="chip-act" onClick={openSessionDetails} title={`Session details · build ${__BUILD_HASH__}`}>Details</button>
+            {!accountPanelsLocked && <button type="button" className="chip-act" onClick={openSessionDetails} title={`Session details · build ${__BUILD_HASH__}`}>Details</button>}
             {devControls && (
               <label className="switch">
                 <input
@@ -5870,7 +5899,9 @@ export default function App() {
                 onUnlink={onUnlinkClaude}
               />
             )}
-            {!mock && !knownGuest && !signedOut && signedIn && <AddonsPanel mock={mock} orgId={orgId} open={addonsOpen} onToggle={setAddonsOpen} />}
+            {!addonsLocked && (
+              <>{!mock && !knownGuest && !signedOut && signedIn && <AddonsPanel mock={mock} orgId={orgId} open={addonsOpen} onToggle={setAddonsOpen} />}</>
+            )}
           </div>
         </div>
       </header>
@@ -6033,7 +6064,7 @@ export default function App() {
             browserPanel={browserPanel}
             onBrowserPanel={setBrowserPanel}
             onSelectSurface={onSelectSurface}
-            environmentProfiles={PRODUCT_SURFACES.filter(item => item.contract.scene === 'app' && item.contract.chrome.shell === 'cockpit' && item.contract.chrome.tab && surfaceRailState(item.id, labStatus, 'app') && !Object.hasOwn(EXTERNAL_SURFACE_LINKS, item.id))}
+            environmentProfiles={PRODUCT_SURFACES.filter(item => item.contract.scene === 'app' && item.contract.chrome.shell === 'cockpit' && item.contract.chrome.tab && surfaceRailState(item.id, labStatus, 'app') && !Object.hasOwn(EXTERNAL_SURFACE_LINKS, item.id) && !profileSurfaceDisclaimer(item.id, demoEnv))}
             onDescribe={() => { setTimeout(() => barInputRef.current?.focus(), 0) }}
             onEnterWorkspace={returnToDrawing}
             sampleEntry={sampleEntry}

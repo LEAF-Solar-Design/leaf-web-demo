@@ -46,6 +46,7 @@ import { isPointExpression } from './pointExpression.js'
 import { parseDimension } from './numericExpression.js'
 import { resolvePromptInputs } from './promptInputs.js'
 import ObjectSnapMenu from './ObjectSnapMenu.jsx'
+import { availabilityEnv, notYetAvailable } from '../site/studioAvailability.js'
 import ScriptPanel from './ScriptPanel.jsx'
 
 // W4f-6: the store's own number reading (a field the store would take as a
@@ -226,6 +227,15 @@ const offTool = ({ id, label, icon, reason = NOT_IN_ENGINE }, size = 'small') =>
   id, label, text: label, icon, size, title: label, disabled: true, reason, onClick: () => {},
 })
 
+// The authoring demo profile's two File locks (studioAvailability.js rows
+// profile.cad.open-dxf and profile.cad.save-version). A reasons map, so the
+// honesty ladder reads each sentence; keep every value identical to its row's
+// disclaimer. Whether the lock applies stays the manifest's answer.
+const PROFILE_LOCK_REASONS = Object.freeze({
+  openDxf: 'Coming soon: opening your own DXF drawing in the demo.',
+  saveVersion: 'Coming soon: saving your edits as a new version of the drawing.',
+})
+
 // The one reason the download tool is ever disabled for. A reasons map, so the honesty ladder reads it.
 const PROJECT_DXF_DOWNLOAD_REASONS = Object.freeze({
   unsaved: 'Save your edits as a version first, then download the saved version.',
@@ -275,6 +285,16 @@ export default function EngineRibbonClusters({ importOpen = false, onToggleImpor
   const property = held || propertyReason(session, reach)
   const draw = held || drawReason(session, reach)
   const save = saveReason(session, canSave)
+  // The authoring demo profile (read once per mount): Open DXF would make tools
+  // read a different drawing than the one shown, and Save version would
+  // overwrite the shared default drawing. Both null outside the profile.
+  const [profileLocks] = useState(() => {
+    const env = availabilityEnv()
+    return {
+      openDxf: notYetAvailable('profile.cad.open-dxf', env) !== null,
+      saveVersion: notYetAvailable('profile.cad.save-version', env) !== null,
+    }
+  })
   const [downloading, setDownloading] = useState(false)
   const projectDownloadRef = useRef(projectDownload)
   projectDownloadRef.current = projectDownload
@@ -883,6 +903,7 @@ export default function EngineRibbonClusters({ importOpen = false, onToggleImpor
       expanded: !!importOpen,
       controls: 'cockpit-import-pane',
       onClick: () => onToggleImport?.(),
+      ...(profileLocks.openDxf ? { disabled: true, reason: PROFILE_LOCK_REASONS.openDxf, onClick: () => {} } : {}),
     },
     {
       id: 'save-version',
@@ -912,6 +933,9 @@ export default function EngineRibbonClusters({ importOpen = false, onToggleImpor
           if (url) setTimeout(() => URL.revokeObjectURL(url), 0)
         }
       },
+      // The authoring demo profile takes Save version (and the download that
+      // stands in for it) away: it would overwrite the shared default drawing.
+      ...(profileLocks.saveVersion ? { disabled: true, reason: PROFILE_LOCK_REASONS.saveVersion, onClick: () => {} } : {}),
     },
     ...(projectDownload ? [{
       id: 'download-dxf',
