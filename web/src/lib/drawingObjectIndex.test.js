@@ -56,6 +56,41 @@ it.each([1, 0.3048])('unions graph and intake bounds in drawing units at scale %
   })
 })
 
+// solar_solve_results._replace_frame_strings: route = the panel centres verbatim, point_units 'm'.
+const solvedProvenance = { source: 'derived', rule: 'panel-centre-path', point_units: 'm', length_units: 'ft', includes_home_runs: false }
+
+it.each([0.0254, 0.3048, 1])('places committed string and cable route bounds in drawing units at scale %s', (scale) => {
+  const native = (id, centre) => object(id, 'panel', { centre, extra: { centre_units: 'm' },
+    provenance: { created_by: 'solar-panels-from-drawing' } })
+  const panels = [native('p1', [437.539298419492, 74.47790821190584]), native('p2', [435.7270454271564, 73.58263051979333])]
+  const index = build({ solarGraph: graph({
+    project: object('project', 'project', { units: { meters_per_unit: scale, compute_units: 'm' } }),
+    panels,
+    strings: [object('s', 'string', { circuit_tag: 'S1', ordered_panel_refs: ['p1', 'p2'],
+      route: panels.map((p) => [...p.centre]), extra: { length_provenance: solvedProvenance } })],
+    routes: [object('r', 'route', { route_kind: 'feeder', points: [[2, 4], [6, 8]] })],
+    inverters: [object('i', 'inverter', { position: [3, 5] })],
+  }) })
+  const [a, b] = panels.map((p) => p.centre.map((v) => v / scale))
+  expect(index.byId.get('g:s').bounds).toEqual({ minX: Math.min(a[0], b[0]), minY: Math.min(a[1], b[1]),
+    maxX: Math.max(a[0], b[0]), maxY: Math.max(a[1], b[1]) })
+  expect(index.byId.get('g:r').bounds).toEqual({ minX: 2 / scale, minY: 4 / scale, maxX: 6 / scale, maxY: 8 / scale })
+  expect(index.byId.get('g:i').bounds).toEqual({ minX: 3 / scale - 0.5, minY: 5 / scale - 0.5,
+    maxX: 3 / scale + 0.5, maxY: 5 / scale + 0.5 })
+})
+
+it('keeps a legacy native import route copy in drawing units', () => {
+  const legacy = (id, centre) => object(id, 'panel', { centre, provenance: { created_by: 'solar-panels-from-drawing' } })
+  const panels = [legacy('p1', [100, 200]), legacy('p2', [140, 260])]
+  const index = build({ solarGraph: graph({
+    project: object('project', 'project', { units: { meters_per_unit: 0.0254, compute_units: 'm' } }),
+    panels,
+    strings: [object('s', 'string', { ordered_panel_refs: ['p1', 'p2'], route: [[100, 200], [140, 260]],
+      extra: { length_provenance: solvedProvenance } })],
+  }) })
+  expect(index.byId.get('g:s').bounds).toEqual({ minX: 100, minY: 200, maxX: 140, maxY: 260 })
+})
+
 it('resolves duplicate names ambiguously, ids before aliases, and rejects cross-drawing metadata', () => {
   const solarGraph = graph({ frames: [object('f1', 'frame', { name: 'Roof' }), object('f2', 'frame', { name: 'Roof' })] })
   expect(build({ solarGraph }).resolve('go to roof').status).toBe('ambiguous')
