@@ -50,11 +50,13 @@ const defaultHumanize = (error) => String(error?.message || error || 'Something 
 const defaultUnauthorized = (error) =>
   error?.status === 401 || / -> 401$/.test(String(error?.message || ''))
 
-const QUESTION_LEAD = /^(how|what|which|why|where|when|who|is|are|does|do|can|could|should|will)\b/i
+// Only wh-words mark a question without "?". Auxiliaries (is, do, can, ...) also
+// open imperatives ("Do the panel count"), so they count only via a trailing "?".
+const QUESTION_LEAD = /^(how|what|which|why|where|when|who)\b/i
 
 /**
  * Pure: true when the prompt reads as a question (ends in "?" or opens with a
- * question word). A question is never chip-only: it also starts the assistant,
+ * wh-question word). A question is never chip-only: it also starts the assistant,
  * so the user gets an answer in text instead of a result in a hidden panel.
  * Non-string input is not a question.
  */

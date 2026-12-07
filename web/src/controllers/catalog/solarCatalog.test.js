@@ -366,7 +366,12 @@ describe('command-bar questions are never chip-only (cmdbar-questions-1207 fix 1
     ['how many panels', true],
     ['What layers are here', true],
     ['  which inverter fits  ', true],
-    ['Is this roof flat', true],
+    // Auxiliary leads count only with a trailing "?" (review RED on PR #4120).
+    ['Is this roof flat', false],
+    ['Is this roof flat?', true],
+    ['Do the panel count', false],
+    ['Can you size the strings', false],
+    ['Can you size the strings?', true],
     ['count the panels?', true],
     ['count the panels', false],
     ['Size the strings for me.', false],
@@ -401,7 +406,7 @@ describe('command-bar questions are never chip-only (cmdbar-questions-1207 fix 1
     expect(run.controller.getState()).toMatchObject({ route: run.decision, routeError: null, agentMode: 'race', prompt: '' })
   })
 
-  it.each(['count the panels', 'Size the strings for me.'])('the same decision for imperative %j stays chip-only', async (prompt) => {
+  it.each(['count the panels', 'Size the strings for me.', 'Do the panel count'])('the same decision for imperative %j stays chip-only', async (prompt) => {
     const run = questionSetup()
     await run.load()
     await run.controller.actions.dispatch(prompt)
