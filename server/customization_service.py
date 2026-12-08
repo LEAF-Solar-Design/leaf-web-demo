@@ -101,6 +101,10 @@ CUSTOMIZATION_ERROR_MESSAGES = {
     "idempotency_key_required": (
         "Tool authoring requires a request identity. The approved request was not executed."
     ),
+    "idempotency_replay": (
+        "This build request matches an earlier one that is still running or used different details. "
+        "Open the existing build, or ask for the build again in different words."
+    ),
     "tenant_identity_binding_unavailable": (
         "Tool authoring requires a verified workspace identity for the requester. "
         "The approved request was not executed."
@@ -122,6 +126,7 @@ CUSTOMIZATION_ERROR_MESSAGES = {
 }
 
 MAX_STAGED_SOURCE_BYTES = 256 * 1024
+_FAILED_RETRY_MAX_HOPS = 32
 DEFAULT_DB = Path(__file__).resolve().parent / "customization.db"
 _configured_lock = threading.Lock()
 _configured_services: dict[str, "CustomizationService"] = {}
@@ -199,6 +204,11 @@ _DIAGNOSTIC_CODES = frozenset({
     "authority_tuple_rejected",
     "customization_unexpected_failure",
     "change_set_not_found",
+    "idempotency_subject_mismatch",
+    "idempotency_graph_input_mismatch",
+    "idempotency_request_mismatch",
+    "idempotency_plan_spent",
+    "idempotency_retry_chain_exhausted",
 })
 
 
@@ -259,6 +269,11 @@ def _stage_request_fingerprint(description: str, target: str | None = None) -> s
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _after_failed_key(key: str, change_set_id: str) -> str:
+    payload = json.dumps([key, change_set_id], separators=(",", ":"))
+    return "after-failed:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _valid_compile_attempts(attempts: Any) -> bool:
@@ -962,7 +977,10 @@ class CustomizationService:
                 if prior.author_subject == subject:
                     return candidate
                 if candidate == scoped:
-                    raise CustomizationServiceError("idempotency_replay", 409)
+                    raise CustomizationServiceError(
+                        "idempotency_replay", 409,
+                        diagnostic_code="idempotency_subject_mismatch",
+                    )
         except ToolRecordFieldError as exc:
             raise CustomizationServiceError("record_fields_invalid", 503) from exc
         except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
@@ -970,6 +988,49 @@ class CustomizationService:
                 raise
             raise CustomizationServiceError("record_fields_read_failed", 503) from exc
         return scoped
+
+    def _failed_retry_key(
+        self, tenant_id: str, key: str, subject: str,
+        authority_session_id: str | None, authority_turn_id: str | None,
+        request_fingerprint: str, graph_input: Any,
+    ) -> str:
+        """Advance past failed reservations from earlier authority turns."""
+        if not authority_session_id or not authority_turn_id:
+            return key
+        try:
+            for _ in range(_FAILED_RETRY_MAX_HOPS):
+                try:
+                    prior = self.store.get_change_set_by_idempotency(
+                        tenant_id=tenant_id, idempotency_key=key,
+                    )
+                except ChangeSetNotFoundError:
+                    return key
+                if prior.author_subject != subject:
+                    raise CustomizationServiceError(
+                        "idempotency_replay", 409,
+                        diagnostic_code="idempotency_subject_mismatch",
+                    )
+                if prior.state is not ChangeState.FAILED:
+                    return key
+                if (prior.authority_session_id, prior.authority_turn_id) == (
+                    authority_session_id, authority_turn_id,
+                ):
+                    return key
+                if (prior.request_fingerprint != request_fingerprint
+                        or type(prior.request_graph_input) is not type(graph_input)
+                        or prior.request_graph_input != graph_input):
+                    return key
+                key = _after_failed_key(key, prior.change_set_id)
+        except ToolRecordFieldError as exc:
+            raise CustomizationServiceError("record_fields_invalid", 503) from exc
+        except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
+            if isinstance(exc, CustomizationServiceError):
+                raise
+            raise CustomizationServiceError("record_fields_read_failed", 503) from exc
+        raise CustomizationServiceError(
+            "idempotency_replay", 409,
+            diagnostic_code="idempotency_retry_chain_exhausted",
+        )
 
     def _reserve_stage(self, **kwargs: Any) -> ChangeSet:
         try:
@@ -991,7 +1052,13 @@ class CustomizationService:
         except RetryTargetInvalidError as exc:
             raise CustomizationServiceError("retry_target_invalid", 409) from exc
         except IdempotencyReplayError as exc:
-            raise CustomizationServiceError("idempotency_replay", 409) from exc
+            raise CustomizationServiceError(
+                "idempotency_replay", 409,
+                diagnostic_code=(
+                    "idempotency_plan_spent" if str(exc) == "plan already reserved a change set"
+                    else "idempotency_request_mismatch"
+                ),
+            ) from exc
         except (ChangeSetConflictError, ChangeSetNotFoundError) as exc:
             raise CustomizationServiceError("record_fields_predecessor_mismatch", 409) from exc
         except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
@@ -1014,7 +1081,10 @@ class CustomizationService:
         if prior is not None:
             if (type(graph_input) is not type(prior.request_graph_input)
                     or graph_input != prior.request_graph_input):
-                raise CustomizationServiceError("idempotency_replay", 409)
+                raise CustomizationServiceError(
+                    "idempotency_replay", 409,
+                    diagnostic_code="idempotency_graph_input_mismatch",
+                )
             return prior.base_commit, prior.base_catalog_change_set_id
         if graph_input is not None:
             validate_graph_input(graph_input)
@@ -1307,6 +1377,11 @@ class CustomizationService:
         idempotency_key = self._author_stage_key(
             tenant_id, idempotency_key, binding.subject
         )
+        idempotency_key = self._failed_retry_key(
+            tenant_id, idempotency_key, binding.subject,
+            authority_session_id, authority_turn_id,
+            _stage_request_fingerprint(description, target), graph_input,
+        )
         base, predecessor = self._stage_admission_base(
             tenant_id, idempotency_key, graph_input, release
         )
@@ -1453,6 +1528,12 @@ class CustomizationService:
         idempotency_key = self._author_stage_key(
             tenant_id, idempotency_key, binding.subject
         )
+        if not plan_fields:
+            idempotency_key = self._failed_retry_key(
+                tenant_id, idempotency_key, binding.subject,
+                authority_session_id, authority_turn_id,
+                _stage_request_fingerprint(description, target), graph_input,
+            )
         base, predecessor = self._stage_admission_base(
             tenant_id, idempotency_key, graph_input, release,
             check_harness=True,
@@ -1895,6 +1976,19 @@ class CustomizationService:
                 change = self.store.get_change_set_by_idempotency(
                     tenant_id=tenant_id, idempotency_key=idempotency_key
                 )
+                for _ in range(_FAILED_RETRY_MAX_HOPS):
+                    if change.state is not ChangeState.FAILED:
+                        break
+                    successor_key = _after_failed_key(idempotency_key, change.change_set_id)
+                    try:
+                        successor = self.store.get_change_set_by_idempotency(
+                            tenant_id=tenant_id, idempotency_key=successor_key
+                        )
+                    except ChangeSetNotFoundError:
+                        break
+                    if successor.author_subject != binding.subject:
+                        break
+                    change, idempotency_key = successor, successor_key
         except ChangeSetNotFoundError:
             return not_found
         except CustomizationServiceError as exc:
