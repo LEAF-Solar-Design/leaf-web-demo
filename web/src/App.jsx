@@ -66,6 +66,8 @@ import { resolvePublishedCatalogTool } from './site/publishedCatalogTool.js'
 import { entityGeometry } from './lib/entityMetrics.js'
 import { setCredentialMountAvailable } from './lib/secretGuardTransport.js'
 import { loadDemoSolve } from './site/intakeCache.js'
+import usePickerRegistry from './lib/usePickerRegistry.js'
+import { useCatalogPublicationRefresh } from './lib/catalogPublications.js'
 const DRAWER_FRAME_QUERY = '(max-width: 599px), (max-width: 1023px) and (min-height: 500px)'
 // The 3D viewer drags in `three`; loading it lazily (mirroring the auth.js
 // dynamic-import pattern) keeps first paint off the critical path.
@@ -206,7 +208,7 @@ import ProjectSourceCandidateReview from './site/ProjectSourceCandidateReview.js
 import ProjectLifecyclePanel from './projects/ProjectLifecyclePanel.jsx'
 import { ENV_LIFECYCLE_UI } from './projects/flag.js'
 import {
-  PLAN_MODE_CONTEXT_KEY, THRESHOLDS, classifyAgentError, fetchRegistry, fetchSkills, listPendingApprovals,
+  PLAN_MODE_CONTEXT_KEY, THRESHOLDS, classifyAgentError, fetchSkills, listPendingApprovals,
 } from './converse.js'
 import { useWorkspaceControllers } from './controllers/WorkspaceControllerProvider.jsx'
 import { entitlementAllowed } from './controllers/platform/index.js'
@@ -1400,17 +1402,12 @@ export default function App() {
   const lastRunRef = useRef(null)       // {tool, params} for the retry affordance
   const barInputRef = useRef(null)      // ⌘K focuses the command bar input
 
-  // Slash-menu registry: commands + skills + tools in one tenant-scoped
-  // catalog. Fetched once; resolves to [] on any failure, in which case the
-  // picker falls back to the catalog lane's runnable tools — today's
-  // behaviour exactly, so a registry outage costs the menu nothing.
-  // The demo never asks the server for the registry; the picker falls back to the catalog lane as on a registry outage.
-  const [registryEntries, setRegistryEntries] = useState([])
+  // Slash-menu skills, fetched once. The registry (commands + skills + tools)
+  // is usePickerRegistry below, which follows the catalog's tool list.
   const [catalogSkills, setCatalogSkills] = useState([])
   useEffect(() => {
-    if (mock || knownGuest) { setRegistryEntries([]); setCatalogSkills([]); return undefined }
+    if (mock || knownGuest) { setCatalogSkills([]); return undefined }
     let live = true
-    fetchRegistry().then((r) => { if (live) setRegistryEntries(r.entries || []) })
     fetchSkills().then((r) => { if (live) setCatalogSkills(r.skills || []) })
     return () => { live = false }
   }, [mock, knownGuest])
@@ -1883,6 +1880,13 @@ export default function App() {
     runnableTools: slashTools,
     capabilityCount: capCount,
   } = catalogState
+  // Slash-menu registry: commands + skills + tools in one tenant-scoped
+  // catalog. Refetched whenever the catalog's tool list changes, so a tool
+  // published mid-session reaches the picker without a page reload. Resolves
+  // to [] on any failure, in which case the picker falls back to the catalog
+  // lane's runnable tools, so a registry outage costs the menu nothing.
+  // The demo never asks the server for the registry; the picker falls back to the catalog lane as on a registry outage.
+  const registryEntries = usePickerRegistry(!mock && !knownGuest, tools)
   // Initialize before the catalog's passive startup, and follow every manifest
   // surface change. An empty family list admits project conversation fallback;
   // null keeps the surface's normal named-tool admission.
@@ -1921,6 +1925,10 @@ export default function App() {
     pickAlternative: onPickAlternative,
     clearRouteError,
   } = catalogActions
+  // A build the transcript's AuthoringCard watched publish (its Deploy click or
+  // the stage read) refreshes the catalog once; the controller's claim dedupes
+  // it against ConversePanel's request_publication path.
+  useCatalogPublicationRefresh(catalogController.consumeCatalogPublication, refreshCatalog)
 
   // Claude account (Concern 2) authoring gate. Only fires when we DEFINITELY know
   // the tenant has no linked Claude grant (live + grant read + linked === false).

@@ -4729,9 +4729,12 @@ describe('W4g S08-a: an explicit demo starts in mock', () => {
     assert.ok(start >= 0 && end > start)
     const effect = appSource.slice(start, end + '}, [mock, knownGuest])'.length)
     const guard = effect.indexOf('if (mock || knownGuest)')
-    assert.ok(guard >= 0 && guard < effect.indexOf('fetchRegistry('))
-    assert.ok(guard < effect.indexOf('fetchSkills('))
+    assert.ok(guard >= 0 && guard < effect.indexOf('fetchSkills('))
     assert.ok(effect.endsWith('}, [mock, knownGuest])'))
+    // The registry follows the catalog's tool list and is disabled on mock and for known guests.
+    assert.equal(appSource.split('usePickerRegistry(').length - 1, 1)
+    assert.ok(appSource.includes('const registryEntries = usePickerRegistry(!mock && !knownGuest, tools)'))
+    assert.ok(!appSource.includes('fetchRegistry('))
   })
   it('gates PromptBox MCP discovery on mock', () => {
     const promptBox = appSource.match(/<PromptBox\s[\s\S]*?\/>/)?.[0]

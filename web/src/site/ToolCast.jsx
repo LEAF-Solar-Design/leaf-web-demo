@@ -28,6 +28,7 @@ import AuthorPanel from '../components/AuthorPanel.jsx'
 import CapabilityCatalog from '../components/CapabilityCatalog.jsx'
 import ClaudeAccountPanel from '../components/ClaudeAccountPanel.jsx'
 import useTenantMcpRegistry from '../useTenantMcpRegistry.js'
+import { useCatalogPublicationRefresh } from '../lib/catalogPublications.js'
 import CheckoutControls from '../components/CheckoutControls.jsx'
 import DetailsDrawer from '../components/DetailsDrawer.jsx'
 import DrawingUploadControl from '../components/DrawingUploadControl.jsx'
@@ -945,6 +946,9 @@ export default function ToolCast({
       agentDisabled: transportMock || !platform.isEntitled('converse'),
     },
   })
+  // A build the transcript's AuthoringCard watched publish refreshes the
+  // catalog once, so the "/" picker lists the new tool without a page reload.
+  useCatalogPublicationRefresh(catalog.controller.consumeCatalogPublication, catalog.actions.refreshCatalog)
 
   const composerProjectScopeRef = useRef(null)
   const standaloneCatalogDrawingId = workspace.openProjectId || !(MODE_DRAWING_ID || drawingId)

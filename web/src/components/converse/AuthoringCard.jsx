@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { getAuthorStage, getAuthorStageSource, postReview, reviewContext, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
+import { announceCatalogPublication } from '../../lib/catalogPublications.js'
 import { capabilityLabel } from './PlanCard.jsx'
 import DeployTarget from './DeployTarget.jsx'
 import './inlineAuthoring.css'
@@ -200,6 +201,8 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const publishedPollUntil = useRef(null)
   const pollStopped = useRef(false)
   const forceStageRead = useRef(false)
+  const sawUnpublished = useRef(false)
+  const announcedPublication = useRef(false)
   const refreshStage = () => {
     forceStageRead.current = true
     pollAfter.current = 0
@@ -332,6 +335,22 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const failedCompile = ['refused', 'failed', 'compile_failed'].includes(resultLabel(latest))
     || /compile/.test(string(stage?.error?.reason_code))
   const published = publicationState === 'published'
+  // Tell the catalog owners (App, ToolCast) when this card sees the tool reach
+  // the catalog, so the "/" picker lists it without a page reload. Only a
+  // publication watched here, or one younger than the poll window, counts: an
+  // old published card replayed from history must not refetch the catalog.
+  const publishedAt = Date.parse(publication?.published_at ?? publication?.decided_at ?? stage?.updated_at)
+  useEffect(() => {
+    if (!stage || announcedPublication.current) return
+    if (!published) {
+      sawUnpublished.current = true
+      return
+    }
+    const recent = Number.isFinite(publishedAt) && Date.now() - publishedAt < stagedPollWindow
+    if (!sawUnpublished.current && !recent) return
+    announcedPublication.current = true
+    announceCatalogPublication({ sessionId, changeSetId })
+  }, [stage, published, publishedAt, sessionId, changeSetId])
   const autoCADRow = lastPluginCheckAt => <>
     <dt>AutoCAD</dt><dd><AutoCADStatus report={stage?.branch} published={published}
       publishedAt={publication?.published_at ?? stage?.updated_at} lastPluginCheckAt={lastPluginCheckAt} /></dd>
