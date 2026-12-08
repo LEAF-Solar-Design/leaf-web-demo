@@ -3410,6 +3410,109 @@ def test_gate_dsn_reaches_only_database_suites_and_revokes_the_no_database_skip(
     assert other_result.status == "PASS", other_result.note
 
 
+def test_pg_slot_count_needs_a_gate_database_parallel_jobs_and_memory(monkeypatch):
+    g = _load_runner()
+    _clear_gate_database_env(monkeypatch)
+    monkeypatch.delenv("LEAF_PG_SLOTS", raising=False)
+    gib = 1024 ** 3
+    # No gate-owned database: never a pool, whatever the host.
+    assert g.resolve_pg_slot_count(8, 64 * gib) == 1
+    monkeypatch.setenv("LEAF_GATE_DATABASE_URL", _GATE_DSN)
+    assert g.resolve_pg_slot_count(1, 64 * gib) == 1      # serial run
+    assert g.resolve_pg_slot_count(8, 64 * gib) == 4      # min(4, jobs // 2)
+    assert g.resolve_pg_slot_count(4, 64 * gib) == 2
+    assert g.resolve_pg_slot_count(8, 6 * gib) == 2       # one slot per 2 GiB past 2
+    assert g.resolve_pg_slot_count(8, 3 * gib) == 1
+    assert g.resolve_pg_slot_count(8, None) == 4
+    monkeypatch.setenv("LEAF_PG_SLOTS", "3")
+    assert g.resolve_pg_slot_count(8, 3 * gib) == 3       # explicit wins over memory
+    assert g.resolve_pg_slot_count(2, 64 * gib) == 2      # never above jobs
+    for bad in ("0", "5", "two", "-1"):
+        monkeypatch.setenv("LEAF_PG_SLOTS", bad)
+        assert g.resolve_pg_slot_count(8, 64 * gib) == 1, bad
+
+
+def test_pg_slot_provisioning_clones_the_template_and_falls_back_to_one_slot(monkeypatch):
+    g = _load_runner()
+    _clear_gate_database_env(monkeypatch)
+    calls: list = []
+    reply = {"stdout": "", "code": 0}
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv[3:], kwargs["env"].get("LEAF_PG_CLONE_DSN")))
+        return subprocess.CompletedProcess(argv, reply["code"], reply["stdout"], "boom")
+
+    monkeypatch.setattr(g.subprocess, "run", fake_run)
+    assert g.provision_pg_slots(4) == [] and calls == []  # no gate database
+    monkeypatch.setenv("LEAF_GATE_DATABASE_URL", _GATE_DSN)
+    assert g.provision_pg_slots(1) == [_GATE_DSN] and calls == []
+    base = "postgresql://postgres@127.0.0.1:5432/leaf_gate_fixture"
+    names = ["leaf_gate_fixture_s1", "leaf_gate_fixture_s2", "leaf_gate_fixture_s3"]
+    reply["stdout"] = json.dumps({"max_connections": 120, "made": names}) + "\n"
+    slots = g.provision_pg_slots(4)
+    # The DSN travels by environment, never argv; the template is the gate database.
+    assert calls == [(["leaf_gate_fixture", *names], _GATE_DSN)]
+    assert slots == [base] + [base.rsplit("/", 1)[0] + "/" + n for n in names]
+    # max_connections / 30 caps the pool: 60 connections hold two slots.
+    reply["stdout"] = json.dumps({"max_connections": 60, "made": names}) + "\n"
+    assert g.provision_pg_slots(4) == slots[:2]
+    # A failed clone never fails the run: one slot, the original database.
+    reply.update(stdout="", code=1)
+    assert g.provision_pg_slots(4) == [_GATE_DSN]
+    # Only a plain postgresql:// URL with a plain database name is cloned.
+    calls.clear()
+    for dsn in ("host=127.0.0.1 dbname=leaf_gate", "postgresql://h/Leaf-Gate"):
+        monkeypatch.setenv("LEAF_GATE_DATABASE_URL", dsn)
+        assert g.provision_pg_slots(4) == [dsn]
+    assert calls == []
+
+
+def test_pg_slots_spread_eligible_suites_and_pin_canonical_producer_checks(
+        monkeypatch, tmp_path):
+    g = _load_runner()
+    pinned = tmp_path / "test_pinned.py"
+    pinned.write_text("canonical_ci_pg\n", encoding="utf-8")
+    plain = tmp_path / "test_plain.py"
+    plain.write_text("pass\n", encoding="utf-8")
+    monkeypatch.setattr(g, "_pg_slot_pinned_files", lambda: frozenset({pinned.resolve()}))
+    monkeypatch.setattr(g, "_PG_SLOT_BY_SUITE", {})
+
+    def suite(sid, target, **flags):
+        return g.Suite(sid, sid, "pytest", tmp_path,
+                       [sys.executable, "-m", "pytest", target, "-q"], 1, **flags)
+
+    suites = [suite("heavy", "test_plain.py", uses_database=True),
+              suite("light", "test_plain.py", db_gated=True),
+              suite("pinned", "test_pinned.py::test_x", uses_database=True),
+              suite("whole-dir", ".", uses_database=True),
+              suite("free", "test_plain.py")]
+    locks = [frozenset({"postgres"})] * 4 + [frozenset()]
+    weight = [100.0, 10.0, 50.0, 40.0, 1.0]
+    # One slot: nothing changes.
+    monkeypatch.setattr(g, "_PG_SLOT_DSNS", [_GATE_DSN])
+    assert g.assign_pg_slots(suites, locks, weight) == locks
+    assert g._PG_SLOT_BY_SUITE == {}
+    clone = _GATE_DSN + "_s1"
+    monkeypatch.setattr(g, "_PG_SLOT_DSNS", [_GATE_DSN, clone])
+    out = g.assign_pg_slots(suites, locks, weight)
+    # pinned and whole-dir (whose directory holds the pinned file) stay on slot 0
+    # with 90 s; heavy (100 s) takes the clone, light balances onto slot 0.
+    assert out == [frozenset({"postgres-1"}), frozenset({"postgres"}),
+                   frozenset({"postgres"}), frozenset({"postgres"}), frozenset()]
+    assert g._PG_SLOT_BY_SUITE == {"heavy": clone}
+
+    # run_suite hands the moved suite its clone's DSN and the rest the original.
+    _clear_gate_database_env(monkeypatch)
+    monkeypatch.setenv("LEAF_GATE_DATABASE_URL", _GATE_DSN)
+    monkeypatch.setattr(g, "probe_platform_db", lambda: (True, "REACHABLE", _GATE_DSN))
+    moved, moved_seen = _database_suite(g, tmp_path, "heavy")
+    stayed, stayed_seen = _database_suite(g, tmp_path, "light")
+    g.run_suite(moved, tmp_path)
+    g.run_suite(stayed, tmp_path)
+    assert moved_seen.read_text(encoding="utf-8") == clone + "|False"
+    assert stayed_seen.read_text(encoding="utf-8") == _GATE_DSN + "|False"
+
+
 def test_required_database_that_is_unreachable_fails_loudly_never_skips(
         monkeypatch, tmp_path):
     g = _load_runner()
