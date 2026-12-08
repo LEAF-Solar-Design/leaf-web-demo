@@ -1,3 +1,4 @@
+// @vitest-environment node
 // W4g-7a: the prompt's effective inputs, extracted from the ribbon so the
 // script runner shares it. These rows pin the behaviour the ribbon had.
 import { describe, expect, it } from 'vitest'

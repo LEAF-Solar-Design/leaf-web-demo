@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 
 import { compactRefusal, errorActorLabel, errorPresentation, PLAN_REQUIRED_MESSAGE, requiresReconciliation } from './errorPresentation.js'

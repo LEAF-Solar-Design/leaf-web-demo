@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it } from 'vitest'
 import { humanizeError, MSG_GENERIC, MSG_NETWORK, MSG_SERVICE } from './errorHumanize.js'
 

@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Source-shape contract for standardization slice 5a: the stage's command bar
 // is the console's PromptBox. ToolCast.jsx is too large to mount here (same
 // rationale as toolCastCatalogGating.test.js), so these rows read the source

@@ -1,3 +1,4 @@
+// @vitest-environment node
 // W4g-6: the intersection kernel behind TRIM / EXTEND / FILLET / CHAMFER,
 // pure rows. Every expected number is derived by hand in the comment beside it.
 import { describe, expect, it } from 'vitest'

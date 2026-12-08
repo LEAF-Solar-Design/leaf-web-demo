@@ -1,3 +1,4 @@
+// @vitest-environment node
 // The authoring demo profile's first screen is wired in App.jsx, which no unit
 // test renders. Pin each gate in the source: every one reads
 // profileHidesChrome (inert with no profile), so the default app is unchanged.

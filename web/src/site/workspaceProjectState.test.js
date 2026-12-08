@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * F-9 acceptance: the ONE derivation that resolves the 2026-09-01 production
  * contradiction — header "Project rooftop_demo" over three cards saying

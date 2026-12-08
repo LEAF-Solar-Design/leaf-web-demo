@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { FetchTimeoutError } from '../fetchBudget.js'
 import { classifyDrawingLoadFailure } from './loadFailure.js'

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { bundleGraph } from '../../scripts/bundle-assets.mjs'
 import { nextFenceDirectory, NEXT_FENCE_TIMEOUT } from '../../scripts/next-fence-fixtures.mjs'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'

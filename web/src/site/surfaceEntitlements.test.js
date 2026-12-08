@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { PRODUCT_SURFACES, surfaceContract } from './productSurfaces.js'
 import { familiesForSurface, PENDING_UPSTREAM_ENTITLEMENT_EXEMPTIONS } from '../lib/surfaceRails.js'

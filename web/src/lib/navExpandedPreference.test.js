@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { NAV_EXPANDED_KEY, readNavExpanded, writeNavExpanded } from './navExpandedPreference.js'
 import { surfaceContract } from '../site/productSurfaces.js'

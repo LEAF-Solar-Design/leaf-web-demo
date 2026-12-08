@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 import { INVESTOR_LINK_CAPTURE_SOURCE, INVESTOR_LINK_GLOBAL, takeInvestorLink } from './investorLinkCapture.js'
 

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { vertexZ, vertexSegments } from './viewerVertexZ.js'
 import { bridgeToIntake } from '../localCad/bridgeIntake.js'

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { confirmedLayout, headerField, headerPosition, patchHeader, requestedHeaderPosition, sameHeaderField } from './workspaceLayout.js'
 

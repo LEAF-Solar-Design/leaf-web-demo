@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * /try's version affordances are read-only while a preview is seated
  * (standardization slice 6a).

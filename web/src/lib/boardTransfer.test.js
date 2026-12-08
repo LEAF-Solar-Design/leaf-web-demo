@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { parse } from '@babel/parser'

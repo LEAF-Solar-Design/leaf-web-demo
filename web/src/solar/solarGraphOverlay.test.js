@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { solarGraphOverlay, solarStringMembershipOf } from './solarGraphOverlay.js'
 import { decodeGroundFrameSlots } from './solarGroundSlots.js'

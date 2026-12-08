@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { SINGLE_KEY_SHORTCUTS_KEY, readSingleKeyShortcuts, writeSingleKeyShortcuts } from './singleKeyPreference.js'
 

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import glossary from './contract/sources/leaf-glossary.v1.json'
 import { VIEW_STATES, replacedWordsIn, colorLiteralsIn } from './standardsChecks.js'

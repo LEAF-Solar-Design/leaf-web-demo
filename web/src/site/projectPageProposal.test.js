@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash, webcrypto } from 'node:crypto'
 import { loadProjectPage, portfolioTextChanges, proposeProjectPage, validateProjectPageProposal, validateProjectPhotoAssignmentProposal } from './projectPageClient.js'

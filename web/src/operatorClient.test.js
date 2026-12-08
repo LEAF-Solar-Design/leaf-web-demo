@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * operatorClient.js — the transport seam every operator call rides.
  *

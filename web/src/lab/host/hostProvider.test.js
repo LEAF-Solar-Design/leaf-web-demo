@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { canonicalJSON } from '../contract.js';
 import { contract as canvasContract, registry, resolveManifest } from '../canvas/registry.js';

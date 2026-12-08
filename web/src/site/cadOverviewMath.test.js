@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { aggregateOverview, fromOverviewPoint, overviewBounds, overviewMap, overviewRect, toOverviewPoint } from './cadOverviewMath.js'
 

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * THE GUARD ON THE WIRE (standardization slice 8a, round 3).
  *

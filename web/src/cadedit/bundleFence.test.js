@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { resolve } from 'node:path'

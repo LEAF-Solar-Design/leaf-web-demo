@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { explainTool, NOT_PROVIDED } from './toolExplanation.js'
 import { WRITE_CAPABILITY } from './toolRecord.js'

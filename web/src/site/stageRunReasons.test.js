@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Standardization slice 5a: the stage's Run ladder as exact sentences.
 //
 // The old ToolCast predicate was one boolean OR of six rungs; the PromptBox
