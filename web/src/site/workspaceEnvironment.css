@@ -29,7 +29,7 @@
 /* Only activity is an edge panel. Hidden preserves mounted conversation drafts. */
 .studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity {
   position: fixed; inset: var(--ck-canvas-top-live) 0 calc(80px + env(safe-area-inset-bottom, 0px)) auto;
-  display: flex; flex-direction: column; width: 300px; max-width: calc(100vw - 24px); height: auto; min-height: 0; max-height: none;
+  display: flex; flex-direction: column; width: clamp(320px, var(--leaf-chat-width, 640px), min(45vw, calc(100vw - 24px))); max-width: calc(100vw - 24px); min-width: 320px; height: auto; min-height: 0; max-height: none;
   box-sizing: border-box; overflow: auto; overscroll-behavior: contain;
   background: var(--ck-chrome); color: var(--ck-ink); border-left: 1px solid var(--ck-edge); z-index: 14; pointer-events: auto;
 }
@@ -44,6 +44,18 @@
 /* Target activity cards only: drawing instruments keep their positioning. */
 .studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity :is(aside.nav, aside.rail, .result-block, .converse-card, .studio-profile-info) {
   position: relative; inset: auto; transform: none; width: 100%; max-width: 100%; height: auto; max-height: none; margin: 0; box-sizing: border-box;
+}
+.studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity .environment-activity-host {
+  display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 240px; overflow-wrap: anywhere;
+}
+.studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity .converse-card {
+  flex: 1 1 auto; min-height: 240px; height: var(--leaf-chat-height, auto); overflow: hidden;
+}
+.studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity .converse-card[data-resized-height="true"] {
+  flex: 0 0 auto; height: var(--leaf-chat-height);
+}
+.studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity .converse-card .converse-log {
+  flex: 1 1 auto; min-height: 120px; max-height: none;
 }
 .studio-shell .app[data-environment-panel] .environment-activity-host { min-width: 0; overflow-wrap: anywhere; }
 .studio-shell .app[data-environment-panel] > .rail-stack .link-svc .claude-pop { position: relative; inset: auto; width: 100%; max-width: 100%; box-sizing: border-box; transform: none; }
@@ -86,7 +98,7 @@
   .environment-strip label { flex: 1; }
   .environment-strip select { max-width: none; }
   .studio-shell .app[data-studio-shell][data-surface][data-environment-panel] header.top { min-height: 88px; }
-  .studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity { bottom: calc(148px + env(safe-area-inset-bottom, 0px)); }
+  .studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity { bottom: calc(148px + env(safe-area-inset-bottom, 0px)); width: min(480px, calc(100vw - 24px)); min-width: min(320px, calc(100vw - 24px)); }
   .studio-shell .app[data-environment-panel] > .studio-profile-info { display: block !important; position: fixed; top: var(--ck-canvas-top-live); left: 0; right: auto; bottom: auto; width: min(250px, calc(100vw - 24px)); max-height: calc(100dvh - var(--ck-canvas-top-live) - 148px); overflow: auto; }
   .studio-shell:has(.workspace-environment) .browser-project-panel { bottom: calc(148px + env(safe-area-inset-bottom, 0px)); }
   .studio-shell .app[data-environment-panel] .bar-command-line .bar-controls { flex-shrink: 1; min-width: 0; overflow-x: auto; }
@@ -133,6 +145,9 @@
   --ck-canvas-top-live: max(var(--ck-canvas-top), var(--cockpit-band-bottom, 0px), var(--environment-strip-bottom));
 }
 @media (min-width: 1024px) {
+  .studio-shell .app[data-studio-shell="cockpit"]:is([data-surface="cad"], [data-surface="solar"])[data-environment-panel="studio"] {
+    --ck-rail-width: clamp(320px, var(--leaf-chat-width, 640px), min(45vw, calc(100vw - 24px)));
+  }
   .studio-shell:has(.browser-project-panel:not([hidden])) .browser-asset-viewport {
     left: min(300px, calc(100vw - 24px)); width: auto;
   }

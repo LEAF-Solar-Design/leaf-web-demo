@@ -670,7 +670,13 @@
     background: var(--leaf-ground); border: 1px solid var(--leaf-line); border-radius: 0; color: var(--leaf-ink); resize: none; overflow: hidden;
   }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .bar-command-line .bar-controls {
-    flex: 0 0 auto; height: 23px; padding: 0 3px 0 0; gap: 3px; align-items: center;
+    flex: 0 1 auto; min-width: 0; max-width: 65%; height: 23px; padding: 0 3px 0 0; gap: 3px; align-items: center; overflow: hidden;
+  }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .bar-command-line .bar-controls .bar-context-list {
+    max-width: 220px; min-width: 0; flex: 0 1 auto;
+  }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .bar-command-line .bar-controls .bar-context {
+    height: 18px; line-height: 18px; padding: 0 6px; font-size: var(--leaf-size-caption); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   /* The starter chip never wraps onto two lines, and it steps aside once a
      selection chip claims the 720 px bar (it overlapped the input). */
@@ -944,7 +950,7 @@
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .legend-title { display: none; }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .legend { display: flex; flex-direction: column; gap: 0; }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .legend-row {
-    display: grid; grid-template-columns: 14px 1fr auto; align-items: center; gap: 8px;
+    display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; gap: 8px;
     height: 26px; padding: 0 6px; margin: 0; border: 0; border-radius: var(--leaf-radius-key); background: transparent;
     font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--ck-ink); text-align: left; cursor: pointer;
   }
@@ -960,18 +966,18 @@
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .sel-clear {
     height: 18px; padding: 0 6px; font: 400 var(--leaf-size-caption) var(--ck-font); background: var(--ck-title); border: 1px solid var(--leaf-line); border-radius: var(--leaf-radius-key); color: var(--ck-ink); cursor: pointer;
   }
-  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .sel-fields { display: grid; gap: 2px; margin: 2px 0 0; }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .sel-fields { display: grid; gap: 2px; margin: 2px 0 0; min-width: 0; }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .sel-field {
-    display: grid; grid-template-columns: 104px 1fr; align-items: center; gap: 6px; height: 26px; padding: 0 4px;
+    display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: center; gap: 6px; height: 26px; padding: 0 4px; min-width: 0;
   }
-  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .sel-field dt { font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--leaf-ink); }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .sel-field dt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--leaf-ink); }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .sel-field dd {
-    margin: 0; height: 20px; line-height: 20px; padding: 0 6px; font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--ck-ink);
+    margin: 0; min-width: 0; height: 20px; line-height: 20px; padding: 0 6px; box-sizing: border-box; font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--ck-ink);
     background: var(--ck-field); border: 1px solid var(--leaf-line); border-radius: var(--leaf-radius-key); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .dock-geometry { display: grid; grid-template-columns: 104px 1fr; gap: 2px 6px; padding: 0 4px; margin-top: 2px; }
-  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .dock-geometry dt { height: 20px; line-height: 20px; font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--leaf-ink); }
-  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .dock-geometry dd { height: 20px; line-height: 20px; padding: 0 6px; font: 400 var(--leaf-size-caption) var(--ck-font); }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .dock-geometry { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 2px 6px; padding: 0 4px; margin-top: 2px; min-width: 0; }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .dock-geometry dt { min-width: 0; height: 20px; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--leaf-ink); }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .dock-geometry dd { min-width: 0; height: 20px; line-height: 20px; padding: 0 6px; box-sizing: border-box; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 var(--leaf-size-caption) var(--ck-font); }
 }
 
 /* ---- the tool rail, expanded, on drafting surfaces ---------------------
@@ -1548,11 +1554,11 @@
 /* Align Properties rows, hide repeated prompt text, and keep the command dock clear of the pane. */
 @media (min-width: 1024px) {
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .dock-properties {
-    display: grid; grid-template-columns: 104px 1fr; grid-auto-rows: 26px; align-items: center;
-    gap: 2px 6px; padding: 0 4px; margin: 2px 0 0;
+    display: grid; grid-template-columns: 88px minmax(0, 1fr); grid-auto-rows: 26px; align-items: center;
+    gap: 2px 6px; padding: 0 4px; margin: 2px 0 0; min-width: 0;
   }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .dock-properties dt {
-    margin: 0; font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--leaf-ink);
+    margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 var(--leaf-size-caption) var(--ck-font); color: var(--leaf-ink);
   }
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .properties-dock .dock-properties dd {
     margin: 0; min-width: 0; height: 20px; line-height: 20px; padding: 0 6px; box-sizing: border-box;

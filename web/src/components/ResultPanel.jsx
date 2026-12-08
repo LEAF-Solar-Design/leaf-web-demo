@@ -650,7 +650,9 @@ export default function ResultPanel({ running, error, result, tool, onRetry, not
       {/* Live progress rides the SB3 running strip above the docked bar
           (App-level) — nothing renders here while a run is in flight. */}
       {/* transport-level error (network / submit failure) — always retryable */}
-      {error && !running && <ErrorLine err={error} onRetry={onRetry} retry toolName={tool?.name} />}
+      {error && !running && !(result && !result.ok && result.error) && (
+        <ErrorLine err={error} onRetry={onRetry} retry toolName={tool?.name} />
+      )}
       {result && !running && (
         <div className="result-card">
           <div className="result-head">

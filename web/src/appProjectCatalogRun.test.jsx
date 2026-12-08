@@ -74,6 +74,27 @@ describe('confirmed project catalog runs', () => {
     lane.client.dispose()
   })
 
+  it('auto-takes the project edit lock for drawing.write tools when unlocked and surfaces top-level server error messages', async () => {
+    const lane = await setup({ take: false })
+    lane.respond({ ok: true, tool: 'delete-marked-panel', result: { deleted_handle: 'ABCD' }, project_context: projectContext,
+      version: { version_id: N, org_id: O, project_id: P, drawing_id: D, seq: 2 } })
+    const envelope = await lane.run('delete-marked-panel', {
+      tool: { name: 'delete-marked-panel', capabilities: ['drawing.write'] },
+    })
+    expect(envelope.ok).toBe(true)
+    const [sent] = lane.runCalls()
+    expect(sent.init.headers['X-Checkout-Capability']).toBe(proof)
+
+    lane.respond({ error_code: 'BAD_PARAMS', message: 'an active checkout is required to publish a version' }, 400)
+    const refused = await lane.run('delete-marked-panel')
+    expect(refused).toMatchObject({
+      ok: false,
+      version: null,
+      error: { message: 'an active checkout is required to publish a version' },
+    })
+    lane.client.dispose()
+  })
+
   it('a changed project version or a result for another context dispatches or completes nothing', async () => {
     const lane = await setup()
     const stale = await lane.run('delete-marked-panel', { context: { ...context, drawingId: N } })

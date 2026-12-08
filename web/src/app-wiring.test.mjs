@@ -32,6 +32,8 @@ import { drawingHeaderSource } from './site/drawingHeaderName.js'
 import { SOLAR_SETTINGS_TOOL_NAME } from './solar/solarSettingsWire.js'
 import { projectSolarAppReason } from './solar/solarProjectAppModel.js'
 import { requiresReconciliation } from './errorPresentation.js'
+import { humanizeError } from './errorHumanize.js'
+import { ensureWriteCheckout, runFailureMessage, writeLockRefusalMessage } from './lib/writeRunLock.js'
 
 it('every solar panel module is mounted from App or explicitly API-only or tutorial-only', () => {
   const exceptions = {
@@ -667,6 +669,9 @@ function r13Fixture({ project = true, context = null, rows = null } = {}) {
     getDrawingIntake: record('head', envelope), saveEditedDrawingVersion: record('saveEdited'),
     saveDrawingVersionPlan: record('savePlan'),
     checkout: { actions: { getCapability: record('capability', 'standalone-capability'), refresh: record('checkoutRefresh') } },
+    lock: { lockedByOther: null, unknown: false },
+    ownHolder: 'own-holder',
+    humanizeError, ensureWriteCheckout, runFailureMessage, writeLockRefusalMessage,
     drawingVersionForRun: (_tool, runContext) => runContext.drawingVersion,
     getTools: record('getTools', Promise.resolve(catalogRows)),
     attachSharedJob: record('attach', Promise.resolve(envelope)),
@@ -895,7 +900,7 @@ describe('R13F project Solar execution and form ingresses', () => {
         }
       }
     }
-    assert.equal(r13Hash(r13Text(r13Callback('onRun'))), '09289e9426a9e9d36c84fe9d583a340e386b9bb0a420e1bde5df952bcf980bf8')
+    assert.equal(r13Hash(r13Text(r13Callback('onRun'))), '2d54a7aae9322566a16b411c576222673a55540e4611d7287e42d4c56b004e46')
   })
 
   it('R13F-20 App retains one refusal helper and admits the project workspace', () => {

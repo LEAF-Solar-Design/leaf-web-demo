@@ -25,7 +25,7 @@ export default function SelectionReadout({ selection, onDeselect }) {
   return (
     <div className="selection-readout">
       <div className="sel-head">
-        <span className="sel-kind">{kind}</span>
+        <span className="sel-kind" title={kind}>{kind}</span>
         <button type="button" className="sel-clear" onClick={onDeselect}>
           Deselect
         </button>
@@ -33,16 +33,16 @@ export default function SelectionReadout({ selection, onDeselect }) {
       <dl className="sel-fields">
         <div className="sel-field">
           <dt>Handle</dt>
-          <dd className="sel-handle">{selection.handle}</dd>
+          <dd className="sel-handle" title={selection.handle || undefined}>{selection.handle}</dd>
         </div>
         <div className="sel-field">
           <dt>Layer</dt>
-          <dd>{selection.layer || '·'}</dd>
+          <dd title={selection.layer || undefined}>{selection.layer || '·'}</dd>
         </div>
         {selection.name && (
           <div className="sel-field">
             <dt>Block</dt>
-            <dd>{selection.name}</dd>
+            <dd title={selection.name}>{selection.name}</dd>
           </div>
         )}
       </dl>

@@ -9,7 +9,7 @@
 // Styling stays in the panel's existing vocabulary (`converse-*`, `route-tool`,
 // `dim`) rather than introducing a parallel type scale.
 
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { parseMarkdown } from '../markdown.js'
 
 function CodeBlock({ lang, text }) {
@@ -66,8 +66,8 @@ function Spans({ spans }) {
   })
 }
 
-export default function Markdown({ text }) {
-  const blocks = parseMarkdown(text)
+const Markdown = memo(function Markdown({ text }) {
+  const blocks = useMemo(() => parseMarkdown(text), [text])
   if (blocks.length === 0) return null
 
   return blocks.map((block, i) => {
@@ -117,4 +117,6 @@ export default function Markdown({ text }) {
       </p>
     )
   })
-}
+})
+
+export default Markdown

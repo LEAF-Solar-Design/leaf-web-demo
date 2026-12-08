@@ -245,16 +245,50 @@ export default function PromptBox({
     if (typeof inputRef === 'function') inputRef(node)
     else if (inputRef) inputRef.current = node
   }, [inputRef])
+  const fieldLineHeightRef = useRef(null)
+  const fieldMeasureRef = useRef({ length: 0, lines: 1, height: '' })
   useLayoutEffect(() => {
     const field = fieldRef.current
     if (!field) return
-    const baseline = autoGrowHeight(value)
-    field.style.height = baseline || ''
-    const computedLineHeight = getComputedStyle(field).lineHeight
-    const parsedLineHeight = computedLineHeight.endsWith('px') ? Number.parseFloat(computedLineHeight) : NaN
-    const lineHeight = Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : LINE_PX
-    const needsGrowth = Boolean(value.trim()) && field.scrollHeight > field.clientHeight + 1
-    if (needsGrowth) field.style.height = `${Math.min(field.scrollHeight, MAX_ROWS * lineHeight)}px`
+    const text = String(value ?? '')
+    if (!text) {
+      if (fieldMeasureRef.current.height !== '') field.style.height = ''
+      fieldMeasureRef.current = { length: 0, lines: 1, height: '' }
+      setWrapped(false)
+      return
+    }
+    const lines = text.split('\n').length
+    const baseline = autoGrowHeight(text) || ''
+    let lineHeight = fieldLineHeightRef.current
+    if (!lineHeight) {
+      const computedLineHeight = getComputedStyle(field).lineHeight
+      const parsedLineHeight = computedLineHeight.endsWith('px') ? Number.parseFloat(computedLineHeight) : NaN
+      lineHeight = Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : LINE_PX
+      fieldLineHeightRef.current = lineHeight
+    }
+    const maxHeight = MAX_ROWS * lineHeight
+    const prev = fieldMeasureRef.current
+    const shrank = text.length < prev.length || lines < prev.lines
+    let nextHeight = prev.height
+    let needsGrowth = false
+    if (shrank || !prev.height) {
+      field.style.height = baseline
+      needsGrowth = Boolean(text.trim()) && field.scrollHeight > field.clientHeight + 1
+      nextHeight = needsGrowth ? `${Math.min(field.scrollHeight, maxHeight)}px` : baseline
+    } else {
+      if (baseline && Number.parseFloat(baseline) > Number.parseFloat(prev.height)) {
+        field.style.height = baseline
+        nextHeight = baseline
+      }
+      if (Boolean(text.trim()) && field.scrollHeight > field.clientHeight + 1) {
+        needsGrowth = true
+        nextHeight = `${Math.min(field.scrollHeight, maxHeight)}px`
+      } else {
+        needsGrowth = Boolean(nextHeight)
+      }
+    }
+    if (field.style.height !== nextHeight) field.style.height = nextHeight
+    fieldMeasureRef.current = { length: text.length, lines, height: nextHeight }
     setWrapped(Boolean(baseline) || needsGrowth)
   }, [value])
   const scopeMenu = useExit(scopeOpen) // 180 ms M1 exit fade
@@ -287,10 +321,12 @@ export default function PromptBox({
   useEffect(() => { setRemovedContext({ key: selectionKey, ids: [] }) }, [selectionKey])
   // Resolve only the selection in this drawing's index, and send this exact
   // bounded, visible list. A removed chip stays removed until selection changes.
-  const contextChips = [...new Set((drawingObjects?.selectedHandles || []).map((handle) =>
+  const uniqueSelected = [...new Set((drawingObjects?.selectedHandles || []).map((handle) =>
     drawingObjects?.index?.byHandle.get(String(handle).replace(/^0x/i, '').toUpperCase()),
-  ).filter(Boolean))].slice(0, MAX_ARTIFACT_ROWS_PER_KIND)
-    .filter((record) => removedContext.key !== selectionKey || !removedContext.ids.includes(record.id))
+  ).filter(Boolean))]
+  const isContextVisible = (record) => removedContext.key !== selectionKey || !removedContext.ids.includes(record.id)
+  const totalSelectedCount = uniqueSelected.filter(isContextVisible).length
+  const contextChips = uniqueSelected.slice(0, MAX_ARTIFACT_ROWS_PER_KIND).filter(isContextVisible)
   const removeContext = (id) => setRemovedContext((current) => ({ key: selectionKey,
     ids: [...(current.key === selectionKey ? current.ids : []), id] }))
   // Enrich the host callback with the visible selection while keeping the
@@ -1013,7 +1049,7 @@ export default function PromptBox({
               : scopeMenuOpen && scopeRows[paletteIdxClamped]
                 ? scopeRows[paletteIdxClamped].kind === 'ask' ? 'ask-opt' : `${activeScope === 'act' ? 'act-opt' : 'find-opt'}-${paletteIdxClamped}`
                 : undefined}
-            style={{ height: autoGrowHeight(value), resize: 'none', overflowY: 'auto' }}
+            style={{ resize: 'none', overflowY: 'auto' }}
           />
         </div>
         {starter && !value.trim() && (
@@ -1091,18 +1127,28 @@ export default function PromptBox({
           >
             +
           </button>
-          {contextChips.map((record) => (
-            <button type="button" key={record.id} className="chip-neutral bar-context"
-              style={{ background: 'var(--surface-2, rgba(128,128,128,.12))' }}
-              aria-label={`Remove context: ${record.name}`}
-              onClick={() => removeContext(record.id)}
-              onKeyDown={(e) => {
-                if (e.key !== 'Backspace') return
-                e.preventDefault(); e.stopPropagation(); removeContext(record.id)
-                rootRef.current?.querySelector('.bar-field')?.focus()
-              }}
-            >{record.name}</button>
-          ))}
+          {contextChips.length > 0 && (
+            <div className="bar-context-list">
+              {totalSelectedCount > 1 && (
+                <span className="bar-context-count" data-testid="bar-context-count" title={`${totalSelectedCount} selected`}>
+                  {totalSelectedCount} selected
+                </span>
+              )}
+              {contextChips.map((record) => (
+                <button type="button" key={record.id} className="chip-neutral bar-context"
+                  style={{ background: 'var(--surface-2, rgba(128,128,128,.12))' }}
+                  title={record.name}
+                  aria-label={`Remove context: ${record.name}`}
+                  onClick={() => removeContext(record.id)}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Backspace') return
+                    e.preventDefault(); e.stopPropagation(); removeContext(record.id)
+                    rootRef.current?.querySelector('.bar-field')?.focus()
+                  }}
+                >{record.name}</button>
+              ))}
+            </div>
+          )}
           <button
             type="button"
             className="bar-scope"

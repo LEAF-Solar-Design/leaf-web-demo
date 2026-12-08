@@ -391,7 +391,13 @@
     background: var(--leaf-ground); border: 1px solid var(--leaf-line); border-radius: 0; color: var(--leaf-ink); resize: none; overflow: hidden;
   }
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] .bar-command-line .bar-controls {
-    flex: 0 0 auto; height: 23px; padding: 0 3px 0 0; gap: 3px; align-items: center;
+    flex: 0 1 auto; min-width: 0; max-width: 65%; height: 23px; padding: 0 3px 0 0; gap: 3px; align-items: center; overflow: hidden;
+  }
+.studio-shell .app[data-studio-shell="cockpit"][data-surface] .bar-command-line .bar-controls .bar-context-list {
+    max-width: 220px; min-width: 0; flex: 0 1 auto;
+  }
+.studio-shell .app[data-studio-shell="cockpit"][data-surface] .bar-command-line .bar-controls .bar-context {
+    height: 18px; line-height: 18px; padding: 0 6px; font-size: var(--leaf-size-caption); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] .bar-command-line .bar-controls :is(.bar-add, .bar-scope, .bar-proj, .key, .chip-act, .bar-lanes) {
     height: 18px; padding: 0 6px; font: 400 var(--leaf-size-caption)/18px var(--ck-font); border-radius: var(--leaf-radius-key);

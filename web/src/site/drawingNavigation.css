@@ -62,9 +62,9 @@
 .drawing-find-results p { margin: 4px 0; }
 .drawing-find-results li { padding: 6px; cursor: pointer; overflow-wrap: anywhere; }
 .drawing-find-results [aria-selected="true"] { background: #364e68; }
-.drawing-focus { display: flex; align-items: center; gap: 6px; flex: 1; }
+.drawing-focus { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; overflow: hidden; }
 .drawing-navigation .drawing-focus button { flex-shrink: 0; min-width: 24px; min-height: 24px; height: 24px; box-sizing: border-box; font: inherit; line-height: 16px; padding: 0 4px; }
-.drawing-focus > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drawing-focus > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (min-width: 1024px) {
   .drawing-navigation {
     position: fixed;

@@ -1800,7 +1800,7 @@
   color: var(--studio-dock-ink, color-mix(in srgb, var(--leaf-ink) 92%, transparent));
   pointer-events: auto;
 }
-.dock-section { position: relative; border: 1px solid var(--cv-border); border-radius: var(--leaf-radius-control); }
+.dock-section { position: relative; border: 1px solid var(--cv-border); border-radius: var(--leaf-radius-control); min-width: 0; max-width: 100%; box-sizing: border-box; }
 .dock-section::before {
   content: ''; position: absolute; inset: 0; z-index: calc(var(--leaf-layer-base) - 1);
   border-radius: inherit;
@@ -1814,14 +1814,14 @@
 }
 .dock-section-head:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 1px; }
 .dock-chev { color: color-mix(in srgb, var(--leaf-ink) 55%, transparent); }
-.dock-section-body { padding: 0 10px 8px; }
+.dock-section-body { padding: 0 10px 8px; min-width: 0; max-width: 100%; overflow: hidden; box-sizing: border-box; }
 /* The hosted Legend/readout drop their own floating placement inside the
    dock: they become flow content of their section. */
 .properties-dock .legend,
 .properties-dock .selection-readout,
 .properties-dock .ent-panel {
-  position: static; margin: 0; min-width: 0; max-width: none; box-shadow: none;
-  border: 0; background: transparent; backdrop-filter: none; padding: 0;
+  position: static; margin: 0; min-width: 0; max-width: 100%; width: 100%; box-sizing: border-box; box-shadow: none;
+  border: 0; background: transparent; backdrop-filter: none; padding: 0; overflow: hidden;
 }
 /* The hosted plan rows take the dock's dark ink (the panel paints paper ink
    on its own surface; inherited colour never beats a declared one). */
@@ -1831,11 +1831,11 @@
 }
 .properties-dock .ent-panel :is(.dim, .muted, small) { color: color-mix(in srgb, var(--leaf-ink) 60%, transparent); }
 .dock-geometry {
-  display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 8px 0 0;
-  font: 400 var(--leaf-size-caption) var(--font-mono);
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 10px; margin: 8px 0 0;
+  font: 400 var(--leaf-size-caption) var(--font-mono); min-width: 0; max-width: 100%;
 }
-.dock-geometry dt { color: color-mix(in srgb, var(--leaf-ink) 55%, transparent); }
-.dock-geometry dd { margin: 0; color: color-mix(in srgb, var(--leaf-ink) 92%, transparent); text-align: right; font-variant-numeric: tabular-nums; }
+.dock-geometry dt { color: color-mix(in srgb, var(--leaf-ink) 55%, transparent); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dock-geometry dd { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: color-mix(in srgb, var(--leaf-ink) 92%, transparent); text-align: right; font-variant-numeric: tabular-nums; }
 /* <=980px App renders the inline arm instead (wideViewport gate) - no
    CSS hide needed, the tools stay reachable in the stacked layout. */
 /* ----------------------------------------------------------------------- */
