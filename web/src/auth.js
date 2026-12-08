@@ -32,6 +32,10 @@ const JWT_KEY = 'leaf.jwt'
 const INFLIGHT_AUTHOR_KEY = 'leaf.inflightAuthor.v1'
 const AUTH_SEEN_KEY = 'leaf.auth.completed_before'
 const SERVICE_REAUTH_RETURN_KEY = 'leaf.service.reauth_return'
+const SERVICE_RENEW_WINDOW = 'leaf-service-renew'
+const SERVICE_RENEW_MESSAGE = 'leaf.service.renewed'
+// The approval challenge lives 120 s; give the operator that plus slack, then fail closed.
+const SERVICE_RENEW_TIMEOUT_MS = 180000
 
 // P2 wave C-2: both outcomes of the redirect callback. The failure branch was
 // invisible before (silently swallowed into the signed-out gate); this makes
@@ -79,9 +83,26 @@ serviceSession().subscribe(() => {
   if (typeof window !== 'undefined') window.dispatchEvent(new window.Event('leaf:active-scope'))
 })
 
+// The same-origin opener of this window when it is a Renew session popup, else null.
+function renewalOpener(win) {
+  try {
+    if (win.name !== SERVICE_RENEW_WINDOW || !win.opener || win.opener === win) return null
+    return win.opener.location.origin === win.location.origin ? win.opener : null
+  } catch { return null }
+}
+
 export async function bootstrapServiceAuth() {
   if (typeof window === 'undefined') return false
   const url = new URL(window.location.href)
+  // A Renew session popup lands here after approval. It only relays the new public selector to
+  // the tab that asked (which proves and adopts it itself) and closes; it never boots Studio, so
+  // it cannot touch the tab's storage, jobs or checkout.
+  const opener = url.searchParams.has('service_session') ? renewalOpener(window) : null
+  if (opener) {
+    opener.postMessage({ type: SERVICE_RENEW_MESSAGE, selector: url.searchParams.get('service_session') }, window.location.origin)
+    window.close()
+    return new Promise(() => {})
+  }
   if (isAuthRedirectCallback(url.search)) { serviceSession().human(); return false }
   if (url.searchParams.has('service_session')) {
     serviceSession().select(url.searchParams.get('service_session'))
@@ -126,6 +147,54 @@ export function serviceReauth({ isCurrent = () => true } = {}) {
   stageCheckoutAuthReturn()
   window.location.assign('/api/auth/agent/login')
   return true
+}
+
+// Renew session, in place. The approval page opens in a popup, so this tab, its route and any
+// running solve keep going on the current binding. The popup relays the approved selector back
+// (bootstrapServiceAuth above) and the session adopts it only after the server proves the same
+// principal. A blocked popup falls back to the full-page serviceReauth. Resolves true when the
+// tab is renewed; a refused, abandoned or timed-out renewal resolves false and signs out only if
+// the current binding was rejected meanwhile (fail closed).
+export function serviceRenew({
+  win = window, session = serviceSession(), fallback = serviceReauth,
+  timeoutMs = SERVICE_RENEW_TIMEOUT_MS, pollMs = 500,
+} = {}) {
+  if (!serviceState().mode) return Promise.resolve(false)
+  const ticket = session.beginRenewal()
+  if (!ticket) return Promise.resolve(false)
+  let popup = null
+  try { popup = win.open('/api/auth/agent/login', SERVICE_RENEW_WINDOW, 'popup,width=560,height=640') } catch { popup = null }
+  if (!popup) {
+    session.endRenewal(ticket)
+    fallback()
+    return Promise.resolve(false)
+  }
+  return new Promise(resolve => {
+    let settled = false
+    const finish = (selector) => {
+      if (settled) return
+      settled = true
+      win.removeEventListener('message', onMessage)
+      clearInterval(watch)
+      clearTimeout(deadline)
+      try { if (!popup.closed) popup.close() } catch { /* already gone */ }
+      if (selector === undefined) { resolve(session.endRenewal(ticket)); return }
+      session.renew(ticket, selector, { apiBase: API_BASE, origin: win.location.origin })
+        .then(resolve, () => resolve(session.endRenewal(ticket)))
+    }
+    const onMessage = (event) => {
+      if (event.origin !== win.location.origin || event.source !== popup) return
+      if (event.data?.type !== SERVICE_RENEW_MESSAGE) return
+      finish(typeof event.data.selector === 'string' ? event.data.selector : null)
+    }
+    win.addEventListener('message', onMessage)
+    const watch = setInterval(() => {
+      let closed = true
+      try { closed = popup.closed } catch { /* unreadable reads as closed */ }
+      if (closed) finish(undefined)
+    }, pollMs)
+    const deadline = setTimeout(() => finish(undefined), timeoutMs)
+  })
 }
 
 export function subscribeBeforeLogout(listener) {

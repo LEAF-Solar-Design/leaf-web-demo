@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ServiceSessionRenew from './ServiceSessionRenew.jsx'
 
-vi.mock('../auth.js', () => ({ serviceReauth: vi.fn() }))
+vi.mock('../auth.js', () => ({ serviceReauth: vi.fn(), serviceRenew: vi.fn(async () => false) }))
 
 const MINUTE = 60 * 1000
 const NOW = 1_800_000_000_000
@@ -62,9 +62,34 @@ describe('ServiceSessionRenew', () => {
     expect(screen.getByRole('button', { name: 'Renew session' })).not.toBeNull()
   })
 
-  it('calls onRenew once and stays disabled until unmount', () => {
+  it('defaults to the in-place renewal, never the full-page reauth', async () => {
+    const auth = await import('../auth.js')
+    auth.serviceRenew.mockClear()
+    auth.serviceReauth.mockClear()
+    render(<ServiceSessionRenew session={fakeSession()} now={now} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Renew session' }))
+    expect(auth.serviceRenew).toHaveBeenCalledOnce()
+    expect(auth.serviceReauth).not.toHaveBeenCalled()
+  })
+
+  it('re-arms after a renewal settles so the next expiry window can renew again', async () => {
+    let settle
+    const onRenew = vi.fn(() => new Promise(resolve => { settle = resolve }))
+    render(<ServiceSessionRenew session={fakeSession()} now={now} onRenew={onRenew} />)
+    const button = screen.getByRole('button', { name: 'Renew session' })
+    fireEvent.click(button)
+    fireEvent.click(button)
+    expect(onRenew).toHaveBeenCalledTimes(1)
+    expect(button.disabled).toBe(true)
+    await act(async () => { settle(true) })
+    expect(button.disabled).toBe(false)
+    fireEvent.click(button)
+    expect(onRenew).toHaveBeenCalledTimes(2)
+  })
+
+  it('calls onRenew once and stays disabled while the renewal is pending', () => {
     const session = fakeSession()
-    const onRenew = vi.fn()
+    const onRenew = vi.fn(() => new Promise(() => {}))
     render(<ServiceSessionRenew session={session} now={now} onRenew={onRenew} />)
     const button = screen.getByRole('button', { name: 'Renew session' })
     fireEvent.click(button)

@@ -3,6 +3,9 @@ const MODE = 'leaf.service.mode'
 const SELECTOR = 'leaf.service.selector'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const validSelector = value => typeof value === 'string' && value.length === 36 && UUID.test(value)
+// Header name kept in a constant so the proof request reads as one shared shape.
+const AUTH_HEADER = 'Authorization'
+const IDENTITY_FIELDS = ['subject', 'sub', 'iss', 'org_id', 'principal_type', 'tenant_id']
 const responses = new WeakMap()
 const managedStorages = new WeakSet()
 let authoritySequence = 0
@@ -44,15 +47,66 @@ export function createServiceAuthSession({ storage = tabStorage(), now = () => D
     if (identity && expiresAt <= now()) { clear(); publish() }
     return { mode, selector, identity, expiresAt, generation, authority }
   }
+  // In-place renewal of the same principal onto a new binding. The approval popup replaces the
+  // browser-wide session cookie before this tab can adopt the new selector, so while a renewal is
+  // in flight a 401 on the current selector is not yet proof the principal is gone. It is
+  // deferred, never dropped: only a verified same-principal adoption discards it, and every other
+  // settlement replays it as a sign-out (fail closed).
+  let renewal = null
   const invalidate = (expected) => {
     const current = snapshot()
     if (!expected || expected.authority !== authority || !current.mode
       || expected.selector !== selector || expected.generation !== generation) return false
+    if (renewal && renewal.generation === generation) { renewal.deferred = true; return false }
     clear()
     selector = null
     persist()
     publish()
     return true
+  }
+  const settleRenewal = (ticket) => {
+    if (!ticket || ticket !== renewal) return false
+    renewal = null
+    if (ticket.deferred) invalidate(snapshot())
+    return false
+  }
+  // Bounded joint-session proof for one selector; throws on any non-2xx, timeout or abort.
+  const requestProof = async (value, { fetchImpl, apiBase, timeoutMs }) => {
+    const controller = new AbortController()
+    let deadlineTimer
+    try {
+      const deadline = new Promise((_, reject) => {
+        deadlineTimer = setTimeout(() => { controller.abort(); reject(new Error('Service session proof timed out')) }, timeoutMs)
+      })
+      return await Promise.race([(async () => {
+        const response = await fetchImpl(`${apiBase}/api/auth/agent/session`, {
+          credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
+          headers: { [AUTH_HEADER]: `LeafServiceSession ${value}` },
+        })
+        if (!response.ok) throw new Error(`Service session proof failed (${response.status})`)
+        return response.json()
+      })(), deadline])
+    } finally { clearTimeout(deadlineTimer) }
+  }
+  // Sanitized identity and expiry from a proof body; throws on anything malformed or expired.
+  const provenIdentity = (body) => {
+    const value = body?.identity
+    const expiry = Date.parse(body?.expires_at)
+    if (body?.authenticated !== true || !value || value.sub !== value.subject
+      || typeof value.sub !== 'string' || !value.sub || typeof value.iss !== 'string' || !value.iss
+      || typeof value.tenant_id !== 'string' || !value.tenant_id
+      || typeof value.principal_type !== 'string' || !value.principal_type
+      || !(value.org_id === null || typeof value.org_id === 'string')
+      || !validSelector(body.binding_id) || !Number.isFinite(expiry) || expiry <= now()) throw new Error('Invalid service identity proof')
+    return {
+      identity: Object.freeze(Object.fromEntries(IDENTITY_FIELDS.map(key => [key, value[key]]))),
+      expiry,
+    }
+  }
+  const arm = () => {
+    const verified = snapshot()
+    timer = setTimeout(() => invalidate(verified), Math.min(expiresAt - now(), 2147483647))
+    timer?.unref?.()
   }
   return {
     snapshot,
@@ -70,7 +124,8 @@ export function createServiceAuthSession({ storage = tabStorage(), now = () => D
       clear(); mode = false; selector = null; persist(); publish()
     },
     invalidate,
-    logout() { const current = snapshot(); invalidate(current); return current },
+    // An explicit sign-out is never deferred by a pending renewal.
+    logout() { const current = snapshot(); renewal = null; invalidate(current); return current },
     async probe({ fetchImpl = globalThis.fetch, apiBase = '', origin = globalThis.location?.origin, timeoutMs = 4000 } = {}) {
       const expected = snapshot()
       if (!expected.mode) return false
@@ -78,40 +133,57 @@ export function createServiceAuthSession({ storage = tabStorage(), now = () => D
         if (!origin || new URL(apiBase || '/', origin).origin !== origin) throw new Error('Service browser login requires a same-origin API_BASE')
       } catch (error) { invalidate(expected); throw error }
       if (!expected.selector) { invalidate(expected); return false }
-      const controller = new AbortController()
-      let deadlineTimer
       try {
-        const deadline = new Promise((_, reject) => {
-          deadlineTimer = setTimeout(() => { controller.abort(); reject(new Error('Service session proof timed out')) }, timeoutMs)
-        })
-        const body = await Promise.race([(async () => {
-          const response = await fetchImpl(`${apiBase}/api/auth/agent/session`, {
-            credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
-            headers: { Authorization: `LeafServiceSession ${expected.selector}` },
-          })
-          if (!response.ok) throw new Error(`Service session proof failed (${response.status})`)
-          return response.json()
-        })(), deadline])
+        const body = await requestProof(expected.selector, { fetchImpl, apiBase, timeoutMs })
         const current = snapshot()
         if (current.generation !== expected.generation || current.selector !== expected.selector || !current.mode) return false
-        const value = body?.identity
-        const expiry = Date.parse(body?.expires_at)
-        if (body?.authenticated !== true || !value || value.sub !== value.subject
-          || typeof value.sub !== 'string' || !value.sub || typeof value.iss !== 'string' || !value.iss
-          || typeof value.tenant_id !== 'string' || !value.tenant_id
-          || typeof value.principal_type !== 'string' || !value.principal_type
-          || !(value.org_id === null || typeof value.org_id === 'string')
-          || !validSelector(body.binding_id) || !Number.isFinite(expiry) || expiry <= now()) throw new Error('Invalid service identity proof')
+        const proven = provenIdentity(body)
         clear()
-        identity = Object.freeze(Object.fromEntries(['subject', 'sub', 'iss', 'org_id', 'principal_type', 'tenant_id'].map(key => [key, value[key]])))
-        expiresAt = expiry
-        const verified = snapshot()
-        timer = setTimeout(() => invalidate(verified), Math.min(expiry - now(), 2147483647))
-        timer?.unref?.()
+        identity = proven.identity
+        expiresAt = proven.expiry
+        arm()
         publish()
         return true
       } catch { invalidate(expected); return false }
-      finally { clearTimeout(deadlineTimer) }
+    },
+    // Start an in-place renewal of the current verified session. Returns a ticket, or null when
+    // there is nothing to renew or a renewal is already in flight.
+    beginRenewal() {
+      const current = snapshot()
+      if (!current.mode || !current.identity || !current.selector || renewal) return null
+      renewal = { generation, selector, deferred: false }
+      return renewal
+    },
+    // Abandon a renewal (popup closed, timed out, refused). Signs out iff the current binding
+    // was rejected meanwhile. Always resolves to false: nothing was renewed.
+    endRenewal: settleRenewal,
+    // Adopt `next` only when the server proves it is the SAME principal and tenant as the current
+    // identity. The swap is atomic: no observer ever sees this tab without an identity.
+    async renew(ticket, next, { fetchImpl = globalThis.fetch, apiBase = '', origin = globalThis.location?.origin, timeoutMs = 4000 } = {}) {
+      if (!ticket || ticket !== renewal) return false
+      const before = snapshot()
+      let proven = null
+      try {
+        if (!validSelector(next) || next === before.selector || !before.identity || before.generation !== ticket.generation) throw new Error('Stale service renewal')
+        if (!origin || new URL(apiBase || '/', origin).origin !== origin) throw new Error('Service browser login requires a same-origin API_BASE')
+        const body = await requestProof(next, { fetchImpl, apiBase, timeoutMs })
+        const candidate = provenIdentity(body)
+        if (body.binding_id !== next || IDENTITY_FIELDS.some(key => candidate.identity[key] !== before.identity[key])) throw new Error('Service renewal changed principal')
+        proven = candidate
+      } catch { proven = null }
+      const current = snapshot()
+      if (ticket !== renewal) return false
+      if (!proven || current.generation !== ticket.generation || current.selector !== ticket.selector || !current.identity) return settleRenewal(ticket)
+      renewal = null
+      clearTimeout(timer)
+      selector = next
+      identity = proven.identity
+      expiresAt = proven.expiry
+      generation += 1
+      persist()
+      arm()
+      publish()
+      return true
     },
   }
 }

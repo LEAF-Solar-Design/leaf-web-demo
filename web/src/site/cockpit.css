@@ -609,12 +609,13 @@
     position: fixed; left: auto; right: 12px; top: calc(var(--ck-canvas-top-live) + 156px); z-index: calc(var(--leaf-layer-base) + 4);
     width: 280px; max-width: calc(100vw - var(--ck-pane) - 24px);
     max-height: calc(100dvh - var(--ck-canvas-top-live) - 156px - 122px);
-    box-sizing: border-box; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
+    box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden;
     pointer-events: auto;
   }
+  /* The content is the ONE scrollbar: it fills exactly the space under the toggle. A separate content
+     max-height overshot the seat by ~57px at 1440x900 and hid the saved totals table below the fold. */
   .studio-shell .app[data-surface="solar"] .solar-flow-seat-content {
-    overflow-y: auto; overscroll-behavior: contain;
-    max-height: calc(100dvh - var(--ck-canvas-top-live) - 86px - 176px);
+    flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   }
   .studio-shell .app[data-surface="solar"] .solar-flow-seat[data-expanded="false"] .solar-flow-seat-content { display: none; }
   .studio-shell .app[data-surface="solar"] .solar-flow-seat-toggle {
