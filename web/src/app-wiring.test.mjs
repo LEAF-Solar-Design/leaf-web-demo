@@ -5037,7 +5037,7 @@ describe('Start is a view inside the current workspace profile', () => {
     const runEnd = appNoComments.indexOf('const onConfirmCatalogRun =', runStart)
     assert.notEqual(runStart, -1)
     assert.notEqual(runEnd, -1)
-    assert.match(appNoComments.slice(runStart, runEnd), /if\s*\(writeLocked && isWrite\)\s*return null\s+closeStartForChange\(\)/)
+    assert.match(appNoComments.slice(runStart, runEnd), /if\s*\(writeLocked && isWrite\)\s*\{\s*setRunErr\(writeLockRefusalMessage\(lock, ownHolder\)\)\s*return null\s*\}\s*closeStartForChange\(\)/)
     for (const [name, target] of [
       ['onPreviewVersionTracked', 'onPreviewVersion'],
       ['onBackToHeadTracked', 'onBackToHead'],
