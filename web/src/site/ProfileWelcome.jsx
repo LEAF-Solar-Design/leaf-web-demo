@@ -16,6 +16,8 @@ export default function ProfileWelcome({ onSignIn = null, onDemo }) {
           {typeof onSignIn === 'function' && <button type="button" className="btn primary" onClick={() => onSignIn()}>Sign in</button>}
           <button type="button" className={typeof onSignIn === 'function' ? 'btn ghost' : 'btn primary'} onClick={() => onDemo?.()}>Explore the demo</button>
         </div>
+        <a className="profile-welcome-starter" href="/sample.dxf" download="leaf-starter-rooftop.dxf"
+          style={{ display: 'inline-block', marginTop: 12, fontSize: 13, color: 'var(--accent, #38bdf8)' }}>Download starter CAD (.dxf)</a>
       </div>
     </section>
   )

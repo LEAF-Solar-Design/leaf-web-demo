@@ -1,0 +1,171 @@
+/* Authoring guide dock: fixed bottom-right, no backdrop, no modal lock.
+   Sits under Studio menus (z-index 45) and never covers the header,
+   the left sidebar or the chat composer. */
+.authoring-guide-dock,
+.authoring-guide-pill {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 45;
+  font: inherit;
+  color: var(--ink, #e6edf3);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.authoring-guide-dock {
+  width: 320px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 14px 16px 12px;
+  border: 1px solid var(--line, #2d3643);
+  border-radius: 12px;
+  background: var(--panel, var(--surface, var(--bg, #12161c)));
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.authoring-guide-pill {
+  padding: 8px 14px;
+  border: 1px solid var(--accent, #38bdf8);
+  border-radius: 999px;
+  background: var(--surface, var(--bg, #12161c));
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  max-width: calc(100vw - 32px);
+}
+
+.authoring-guide-pill:hover,
+.authoring-guide-pill:focus-visible { background: var(--panel, #1a2029); outline: none; box-shadow: 0 0 0 2px var(--accent, #38bdf8); }
+
+.authoring-guide-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+.authoring-guide-kicker {
+  color: var(--accent, #38bdf8);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.authoring-guide-icon {
+  border: 0;
+  background: transparent;
+  color: var(--muted, #8b949e);
+  font-size: 14px;
+  line-height: 1;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.authoring-guide-icon:hover,
+.authoring-guide-icon:focus-visible { color: var(--ink, #e6edf3); background: rgba(255, 255, 255, 0.06); outline: none; }
+
+.authoring-guide-title { margin: 6px 0 4px; font-size: 15px; font-weight: 600; color: var(--ink, #e6edf3); }
+
+.authoring-guide-hint { margin: 0 0 10px; color: var(--muted, #8b949e); }
+
+.authoring-guide-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.authoring-guide-actions:empty { display: none; }
+
+.authoring-guide-secondary,
+.authoring-guide-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 10px;
+  border: 1px solid var(--line, #2d3643);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink, #e6edf3);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.authoring-guide-secondary:hover,
+.authoring-guide-link:hover,
+.authoring-guide-secondary:focus-visible,
+.authoring-guide-link:focus-visible { border-color: var(--accent, #38bdf8); outline: none; }
+
+.authoring-guide-primary {
+  display: block;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--accent, #38bdf8);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent, #38bdf8);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.authoring-guide-primary.is-ready,
+.authoring-guide-primary:hover,
+.authoring-guide-primary:focus-visible { background: var(--accent, #38bdf8); color: var(--bg, #12161c); outline: none; }
+
+.authoring-guide-finish { display: flex; flex-direction: column; gap: 8px; }
+
+.authoring-guide-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line, #2d3643);
+}
+
+.authoring-guide-dots { display: flex; gap: 4px; }
+
+.authoring-guide-dot {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--line, #2d3643);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted, #8b949e);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.authoring-guide-dot.is-done { border-color: var(--accent, #38bdf8); color: var(--ink, #e6edf3); }
+.authoring-guide-dot.is-current { background: var(--accent, #38bdf8); border-color: var(--accent, #38bdf8); color: var(--bg, #12161c); font-weight: 700; }
+.authoring-guide-dot:focus-visible { outline: 2px solid var(--accent, #38bdf8); outline-offset: 1px; }
+
+.authoring-guide-safety { display: flex; gap: 4px; }
+
+.authoring-guide-text {
+  border: 0;
+  background: transparent;
+  color: var(--muted, #8b949e);
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.authoring-guide-text:hover,
+.authoring-guide-text:focus-visible { color: var(--ink, #e6edf3); background: rgba(255, 255, 255, 0.06); outline: none; }
+
+@media (max-width: 640px) {
+  .authoring-guide-dock { right: 8px; bottom: 8px; max-width: calc(100vw - 16px); }
+  .authoring-guide-pill { right: 8px; bottom: 8px; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .authoring-guide-dock { animation: authoring-guide-in 160ms ease-out; }
+}
+
+@keyframes authoring-guide-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
