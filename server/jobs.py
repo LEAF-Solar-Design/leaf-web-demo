@@ -1601,6 +1601,7 @@ def complete_callback(job_id: str, status: str, *, result_env: Optional[Dict[str
             # transaction, atomically with the authority row. Only the in-process
             # correlation housekeeping is left to do here.
             platform_link.forget(job_id)
+            _release_run_lease(durable)
             _emit_job_terminal(status)
             _emit_job_terminal_event(job_id, status, error, provenance)
             _write_terminal_receipt(job_id)
@@ -1618,6 +1619,7 @@ def complete_callback(job_id: str, status: str, *, result_env: Optional[Dict[str
         # Captured under the lock for the post-lock telemetry emit: no
         # connection may cross the lock boundary (review #420 round 1).
         event_tenant_id, event_tool = durable["tenant_id"], durable["tool"]
+        lease_context = _durable_lease_context(durable)
         _validate_terminal_context(
             status, result_env, provenance, durable_attempt,
             json.loads(durable["execution_json"] or "{}"),
@@ -1693,12 +1695,39 @@ def complete_callback(job_id: str, status: str, *, result_env: Optional[Dict[str
                       f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
             else:
                 _clear_platform_mirror_pending(job_id)
+        _release_run_lease(lease_context)
         _emit_job_terminal(status)
         _emit_job_terminal_event(job_id, status, error, provenance,
                                  tenant_id=event_tenant_id, tool=event_tool)
         _write_terminal_receipt(job_id)
         return "applied"
     return "not_owner"  # pragma: no cover - defensive
+
+
+def _durable_lease_context(row: Any) -> Optional[Dict[str, Any]]:
+    """{tenant_id, params, execution} from a SQLite durable row; None if unreadable."""
+    try:
+        return {"tenant_id": row["tenant_id"],
+                "params": json.loads(row["params_json"] or "{}"),
+                "execution": json.loads(row["execution_json"] or "{}")}
+    except (ValueError, TypeError, KeyError, IndexError):
+        return None
+
+
+def _release_run_lease(durable: Optional[Dict[str, Any]]) -> None:
+    """Release an assistant run lease once its job's terminal outcome APPLIED.
+
+    Only a job submitted under the app's reserved run-lease holder is touched,
+    and only that exact lease generation is cleared (assistant_run_lease.py).
+    Best effort by contract, like the receipt: the lease TTL is the backstop.
+    """
+    try:
+        import assistant_run_lease  # noqa: PLC0415 - lazy, keeps jobs importable alone
+
+        assistant_run_lease.release_for_durable(durable)
+    except Exception as exc:  # noqa: BLE001 - a release must never break the job
+        print(f"[leaf-jobs] run lease release skipped: {type(exc).__name__}",
+              file=sys.stderr, flush=True)
 
 
 def _write_terminal_receipt(job_id: str) -> None:

@@ -24,7 +24,7 @@ import {
   DeviceToolResponse, deviceToolError, isDeviceTool,
 } from "./deviceTools.js";
 import {
-  IntegrationClientError, integrationErrorMessage, validateIntegrationResponse,
+  AppRunClientError, IntegrationClientError, integrationErrorMessage, validateIntegrationResponse,
   ProjectPageProposalRequest,
 } from "../ports/impl/appRunClient.js";
 import type { IntegrationTool } from "../ports/impl/appRunClient.js";
@@ -1668,6 +1668,26 @@ export class ConverseLoop {
           args.drawing_version >= 0
             ? args.drawing_version
             : undefined;
+        // Write identity pins come from this turn's server-issued catalog entry
+        // and the drawing head the gate consult resolved, never from model args.
+        // The app refuses a back-edge write without them.
+        let writePins: {
+          expectedDrawingHead?: number; catalogCommit: string;
+          effectiveCatalogDigest: string; toolManifestSha256: string;
+        } | undefined;
+        if (capability !== "drawing.read") {
+          const commit = catalogEntry?.catalog_commit;
+          const effective = catalogEntry?.effective_catalog_digest;
+          const manifest = catalogEntry?.tool_manifest_sha256;
+          if (typeof commit !== "string" || !commit || typeof effective !== "string" || !effective
+              || typeof manifest !== "string" || !manifest) {
+            return err("write run requires an effective catalog generation; refresh tools and try again");
+          }
+          writePins = {
+            ...(drawingVersion !== undefined ? { expectedDrawingHead: drawingVersion } : {}),
+            catalogCommit: commit, effectiveCatalogDigest: effective, toolManifestSha256: manifest,
+          };
+        }
         if (catalogEntry?.execution_class === "instant") {
           const batchFallback = async (reason: string): Promise<SpineToolResult> => {
             const readRun = await ctx.capabilityOf(target) === "drawing.read"
@@ -1681,10 +1701,11 @@ export class ConverseLoop {
                 authoritySessionId: ctx.authoritySessionId,
                 authorityTurnId: ctx.authorityTurnId,
                 ...(readRun ? { idempotencyKey: readRun.key } : {}),
+                ...(writePins ?? {}),
                 wait: false,
               });
-            } catch {
-              return err("job dispatch was not accepted");
+            } catch (error) {
+              return dispatchRefusal(error);
             }
             await ctx.emit("job_linked", {
               job_id: fallback.job_id, tool: target, route: "batch_fallback", reason,
@@ -1739,10 +1760,6 @@ export class ConverseLoop {
             return batchFallback("instant_transport_failure");
           }
         }
-        const expectedDrawingHead = Number(args.expected_drawing_head);
-        const catalogCommit = args.catalog_commit;
-        const effectiveCatalogDigest = args.effective_catalog_digest;
-        const toolManifestSha256 = args.tool_manifest_sha256;
         // Read tools may wait inline (fast path); writes are long jobs — async row.
         const readRun = capability === "drawing.read"
           ? this.readInvocation(ctx, target, params, dwg, drawingVersion, catalogDigest)
@@ -1761,23 +1778,12 @@ export class ConverseLoop {
             ...(drawingVersion !== undefined
               ? { drawingVersion }
               : {}),
-            ...(capability !== "drawing.read" && Number.isInteger(expectedDrawingHead)
-              ? { expectedDrawingHead }
-              : {}),
-            ...(capability !== "drawing.read" && typeof catalogCommit === "string"
-              ? { catalogCommit }
-              : {}),
-            ...(capability !== "drawing.read" && typeof effectiveCatalogDigest === "string"
-              ? { effectiveCatalogDigest }
-              : {}),
-            ...(capability !== "drawing.read" && typeof toolManifestSha256 === "string"
-              ? { toolManifestSha256 }
-              : {}),
+            ...(writePins ?? {}),
             ...(capability === "solve" ? { solveContext: canonicalSolveContext(args.solve_context) } : {}),
             wait: false,
           });
-        } catch {
-          return err("job dispatch was not accepted");
+        } catch (error) {
+          return dispatchRefusal(error);
         }
         await ctx.emit("job_linked", { job_id: res.job_id, tool: target });
         if (capability === "drawing.read") {
@@ -2048,6 +2054,28 @@ function ok(content: string): SpineToolResult {
 }
 function err(content: string): SpineToolResult {
   return { content, isError: true };
+}
+
+/**
+ * A refused or failed POST /api/run, as a bounded result the model can relay
+ * and the UI chip can show. Carries the app's own status, error/reason code and
+ * message (server copy, never a credential: the checkout capability is a header
+ * this process never holds). A transport failure names no internal address.
+ */
+function dispatchRefusal(error: unknown): SpineToolResult {
+  if (error instanceof AppRunClientError) {
+    const reason = error.message.replace(/[\p{C}]+/gu, " ").trim().slice(0, 300);
+    return err(JSON.stringify({
+      error: "job_dispatch_refused",
+      ...(error.errorCode ? { code: error.errorCode.slice(0, 80) } : {}),
+      status: error.status,
+      reason: reason || "the app refused the run",
+    }));
+  }
+  return err(JSON.stringify({
+    error: "job_dispatch_failed",
+    reason: "the app did not answer the run request; try again",
+  }));
 }
 
 /** Strip an MCP server prefix (mcp__spine__catalog_search -> catalog_search). */

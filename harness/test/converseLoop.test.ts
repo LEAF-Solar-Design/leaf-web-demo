@@ -15,6 +15,7 @@ import {
   TurnInProgressError,
 } from "../src/agent/converseLoop.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
+import { AppRunClientError } from "../src/ports/impl/appRunClient.js";
 import { SPINE_SYSTEM_PROMPT } from "../src/agent/spineSystemPrompt.js";
 import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
@@ -1375,6 +1376,39 @@ it("dispatches a registered standalone drawing edit with its version pins and no
     tool: "add-panel", params: { drawing_id: "rooftop_demo" }, drawingVersion: 3, expectedDrawingHead: 3,
   });
   expect(ofType(await store.eventsAfter(session.session_id, 0), "proposed_run")).toHaveLength(0);
+});
+
+it("an assistant drawing edit carries harness-derived write identity pins", async () => {
+  const { loop, appRun } = makeLoop();
+  appRun.drawingHead = 7;
+  const session = await loop.createOrGetSession("demo-tenant", "demo");
+  await sendText(loop, session, "RUN:add-panel");
+  expect(appRun.submitCalls).toHaveLength(1);
+  expect(appRun.submitCalls[0]).toMatchObject({
+    tool: "add-panel", dwg: "demo", params: { drawing_id: "demo" },
+    drawingVersion: 7, expectedDrawingHead: 7,
+    catalogCommit: "a".repeat(40),
+    effectiveCatalogDigest: "b".repeat(64),
+    toolManifestSha256: `sha256:${"3".repeat(64)}`,
+  });
+});
+
+it("a refused assistant drawing edit relays the app's code and reason, not a bare dispatch error", async () => {
+  const { loop, appRun, store } = makeLoop();
+  appRun.submitRun = async () => {
+    throw new AppRunClientError(
+      "drawing is checked out by 'cad-edit-save'; release the edit lock (or wait for it to expire), then run the tool again",
+      409, "checkout_held");
+  };
+  const session = await loop.createOrGetSession("demo-tenant", "demo");
+  await sendText(loop, session, "RUN:add-panel");
+  const result = ofType(await store.eventsAfter(session.session_id, 0), "tool_result")
+    .find(event => event.data.tool === "run_capability");
+  expect(result?.data).toMatchObject({ ok: false });
+  const summary = String(result?.data.summary);
+  expect(summary).not.toContain("job dispatch was not accepted");
+  expect(summary).toContain("job_dispatch_refused");
+  expect(summary).toContain("checkout_held");
 });
 
 it("rejects an unknown drawing tool before consulting the gate without a catalog digest", async () => {

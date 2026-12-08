@@ -291,6 +291,7 @@
     "server-catalog-version-pin",
     "server-change-classifier",
     "server-checkout-capability",
+    "server-assistant-drawing-write-run",
     "server-checkout-crossproc",
     "server-checkpoints",
     "server-cost-storage",

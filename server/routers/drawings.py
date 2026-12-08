@@ -2536,6 +2536,14 @@ def acquire_checkout_route(drawing_id: str, req: Optional[CheckoutRequest] = Non
 
     holder = (req.holder if req else None) or str(tenant_id)
     ttl_s = (req.ttl_s if req and req.ttl_s is not None else None) or DEFAULT_CHECKOUT_TTL_S
+    import assistant_run_lease
+
+    if assistant_run_lease.is_reserved_holder(holder):
+        # Only the app stamps run leases; the terminal release keys on the label.
+        return error_response(
+            ErrorCode.BAD_PARAMS,
+            f"holder label prefix {assistant_run_lease.HOLDER_PREFIX!r} is reserved",
+            retryable=False, status_code=400)
 
     # The shared cutover fence is held across the whole acquire. `_mutation_gate`
     # above is the deployment default; this is the LIVE drain, so a cutover that
