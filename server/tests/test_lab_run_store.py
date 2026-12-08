@@ -15,8 +15,18 @@ import lab_registry
 import lab_run_store as store
 
 
+@pytest.fixture(scope="module")
+def lab_prepared_dsns():
+    """Effective DSNs whose migration AND schema check both passed in this module.
+
+    Importers of ``authority`` must import this fixture too. Keyed by DSN because
+    a module may swap ``DATABASE_URL`` (e.g. the corpus lane's private PG).
+    """
+    return set()
+
+
 @pytest.fixture(params=["sqlite", "postgres"])
-def authority(request, monkeypatch, tmp_path):
+def authority(request, monkeypatch, tmp_path, lab_prepared_dsns):
     monkeypatch.setenv("LEAF_RUNTIME_ENV", "test")
     monkeypatch.setenv("LEAF_PLATFORM_POSTGRES_REQUIRED", "0")
     monkeypatch.setenv("LEAF_LAB_RUN_STORE", request.param)
@@ -29,8 +39,13 @@ def authority(request, monkeypatch, tmp_path):
         # migration or schema into a skip when PostgreSQL was supplied.
         monkeypatch.setenv("LEAF_LAB_RUN_STORE", "postgres_required")
         db = store.platform_link.platform_db()
-        db.apply_migration()
-        db.assert_schema_current()
+        dsn = db.get_database_url()
+        if dsn not in lab_prepared_dsns:
+            # First PostgreSQL use of this DSN in the module: migrate and fail
+            # closed on schema drift; cache only after both succeed.
+            db.apply_migration()
+            db.assert_schema_current()
+            lab_prepared_dsns.add(dsn)
     yield tenant
     if request.param == "postgres":
         try:

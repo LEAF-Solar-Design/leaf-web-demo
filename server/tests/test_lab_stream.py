@@ -14,7 +14,7 @@ from starlette.requests import Request
 import deps
 import lab_run_store as store
 from routers import lab_router, lab_stream as stream
-from test_lab_run_store import authority, create  # noqa: F401 -- PostgreSQL twin
+from test_lab_run_store import authority, lab_prepared_dsns, create  # noqa: F401 -- PostgreSQL twin
 
 
 class Clock:

@@ -11,7 +11,7 @@ import lab_activation as activation
 import lab_artifacts
 import lab_registry
 import lab_run_store as runs
-from test_lab_run_store import authority  # noqa: F401 -- SQLite/PostgreSQL twin
+from test_lab_run_store import authority, lab_prepared_dsns  # noqa: F401 -- SQLite/PostgreSQL twin
 
 
 @pytest.fixture

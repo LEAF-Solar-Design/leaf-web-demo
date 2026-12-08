@@ -18,11 +18,10 @@ Acceptance proven here (binary):
   * org-scoping is preserved (soft_delete cannot cross tenants; store-guard stays green);
   * lane 1B's constant-time admin-token compare + live-auth gate survive on api.offboard.
 
-Migration ordering: conftest applies 0001 only, and the store reads now reference
-`deleted_at`, so 0002 must be applied before any read runs. This module sorts first
-alphabetically (test_deletion_3d) and its session-autouse fixture applies 0002 (after
-0001, idempotently) before its first test — and the Neon branch is persistent, so the
-columns then exist for the whole session.
+Migration ordering: the store reads reference `deleted_at`, so 0002 must be applied
+before any read runs. conftest's session-autouse `_migrate` applies EVERY shipped
+migration (0001, 0002, ...) before the first DB test, so this module needs no
+migration fixture of its own; the idempotency test below re-applies 0002 explicitly.
 
 Run:  cd C:/tmp && python -m pytest C:/tmp/leaf-web-demo/platform/tests -q
 """
@@ -30,8 +29,6 @@ from __future__ import annotations
 
 import pathlib
 import uuid
-
-import pytest
 
 import leaf_platform.db as db
 import leaf_platform.store as store
@@ -42,19 +39,6 @@ _MIG_0002 = _PKG_DIR / "migrations" / "0002_deletion_columns.sql"
 
 _TABLES = ("orgs", "projects", "drawing_versions", "jobs", "built_tools")
 _COLS = ("deleted_at", "purge_requested_at", "purge_completed_at")
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _apply_0002():
-    """Ensure the deletion columns exist before any store read references them.
-
-    Self-sufficient: applies 0001 (idempotent CREATE TABLE IF NOT EXISTS) then 0002
-    (idempotent ADD COLUMN IF NOT EXISTS), independent of conftest's own migrate
-    fixture ordering.
-    """
-    db.apply_migration()             # 0001 — guarantees the five tables exist
-    db.apply_migration(_MIG_0002)    # 0002 — the deletion/compliance columns
-    yield
 
 
 def _columns(table: str) -> dict:
@@ -71,7 +55,7 @@ def _columns(table: str) -> dict:
 # migration idempotency — 5 tables gain the 3 columns; re-apply is clean
 # --------------------------------------------------------------------------- #
 def test_migration_0002_idempotent_five_tables_gain_columns():
-    # apply a SECOND time on top of the fixture's apply -> must be a clean no-op
+    # apply a SECOND time on top of conftest's full migrate -> must be a clean no-op
     db.apply_migration(_MIG_0002)
     db.apply_migration(_MIG_0002)  # and a third, to be sure
 

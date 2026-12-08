@@ -183,10 +183,21 @@ def source(tmp_path) -> Source:
     return Source(tmp_path / "sessions.db")
 
 
+@pytest.fixture(scope="module")
+def target_ready():
+    """(database identity, effective DSN) pairs whose readiness preflight passed."""
+    return set()
+
+
 @pytest.fixture
-def target():
+def target(target_ready):
     database = RECONCILE._platform_db()
-    database.assert_schema_current()
+    key = (id(database), os.environ.get("DATABASE_URL"))
+    if key not in target_ready:
+        # Base readiness once per module and DSN; cached only after it passes.
+        # Schema-drift cases still run a fresh preflight themselves.
+        database.assert_schema_current()
+        target_ready.add(key)
     return database
 
 
@@ -794,6 +805,9 @@ def test_trap7_a_target_behind_its_migration_names_the_migration(
     source, target, column, migration
 ):
     """TRAP 7: fail with the migration to apply, not a driver error."""
+    # Fresh preflight per drift case: proves the prior case's restore left the
+    # target current before this one drops a column.
+    target.assert_schema_current()
     source.session()
     scope_column = migration == SCOPE_MIGRATION_NAME
     with target.transaction() as conn:
@@ -1445,13 +1459,30 @@ def test_a_database_error_exits_two_not_one(source, tmp_path):
     environment["DATABASE_URL"] = (
         "postgresql://postgres:postgres@127.0.0.1:59999/leaf_absent"
     )
+    # Same script, argv and script-dir sys.path in a separate process; only the
+    # real pool's default acquisition timeout drops from 30 s to 1 s so the
+    # unreachable port fails fast through the identical PoolTimeout path.
     proc = subprocess.run(
-        [sys.executable, str(RECONCILE_PATH), "--mode", "parity",
+        [sys.executable, "-c", _BOUNDED_POOL_RUNNER, str(RECONCILE_PATH), "--mode", "parity",
          "--sqlite", str(source.path)],
         capture_output=True, text=True, env=environment,
     )
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert "sessions authority reconciliation failed" in proc.stderr
+
+
+_BOUNDED_POOL_RUNNER = """
+import os, runpy, sys
+import psycopg_pool
+class _BoundedPool(psycopg_pool.ConnectionPool):
+    def __init__(self, *args, timeout=1.0, **kwargs):
+        super().__init__(*args, timeout=timeout, **kwargs)
+psycopg_pool.ConnectionPool = _BoundedPool
+script = os.path.abspath(sys.argv[1])
+sys.argv = sys.argv[1:]
+sys.path[0] = os.path.dirname(script)
+runpy.run_path(script, run_name="__main__")
+"""
 
 
 # --------------------------------------------------------------------------- #

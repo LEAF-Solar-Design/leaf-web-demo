@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import uuid
 
 import pytest
@@ -674,16 +675,38 @@ def test_ephemeral_seccomp_refresh_timeout(tmp_path, ephemeral_seccomp_commands,
     assert calls[-1][0][-1] == 'update'
 
 
+@pytest.fixture(scope='module')
+def installed_template(tmp_path_factory):
+    """One digest-verified ``corpus.install()`` per module; never handed out directly."""
+    return corpus.install(tmp_path_factory.mktemp('corpus-install-template') / 'package')
+
+
 @pytest.fixture
-def installed(tmp_path, monkeypatch, kernel_filter):
+def installed(tmp_path, monkeypatch, kernel_filter, installed_template):
     monkeypatch.setattr(corpus, 'KERNEL_FILTER', kernel_filter)
-    path = corpus.install(tmp_path / 'package')
+    # Private per-case copy: a case may overwrite modules (suite.py tamper) and
+    # require_executor() still re-verifies every pinned digest on this copy.
+    path = Path(shutil.copytree(installed_template, tmp_path / 'package'))
     monkeypatch.setattr(corpus, 'INSTALLED', path)
     corpus.require_executor()
     return path
 
 
+_SYNTHETIC_CACHE = []
+
+
 def synthetic_inputs():
+    """Build the 6,001-row corpus once per module; callers get private row copies.
+
+    Row values are immutable scalars, so a per-row ``dict`` copy is a full deep copy.
+    """
+    if not _SYNTHETIC_CACHE:
+        _SYNTHETIC_CACHE.append(_build_synthetic_inputs())
+    rows, raw, suite = _SYNTHETIC_CACHE[0]
+    return [dict(row) for row in rows], raw, suite
+
+
+def _build_synthetic_inputs():
     rows = [{'market_id': f'market-{i // 1000}', 'close_ms': (i // 1000 + 1) * 900000,
              'boundary': 'gt', 'symbol': 'SYNTHETIC', 'k': 10, 'pre_window_s': 0,
              'strike': 100, 'sum_k': 1000, 'last': 100, 'outcome': i % 2,
@@ -828,11 +851,17 @@ def test_running_child_is_killed_reaped_and_stage_removed(lane, monkeypatch, rea
         return child
     monkeypatch.setattr(corpus.subprocess, 'Popen', start)
     started = time.monotonic()
+    if reason == 'deadline':
+        # Hold corpus's clock before spawn so pre-spawn hashing on loaded CI hosts
+        # cannot trip the pre-spawn guard before Popen runs; expire once running.
+        monkeypatch.setattr(corpus, 'time', types.SimpleNamespace(
+            monotonic=lambda: started + 31.0 if children else started,
+            sleep=time.sleep))
     with pytest.raises(ValueError, match='lease or execution budget'):
         corpus.run(str(uuid.uuid4()), 'worker', 1, context,
             lambda: reason != 'lease' or not children,
             lambda: reason == 'cancel' and bool(children),
-            started + (0.3 if reason == 'deadline' else 30))
+            started + 30)
     assert children and children[0].poll() is not None
     with pytest.raises(ProcessLookupError):
         os.kill(children[0].pid, 0)
