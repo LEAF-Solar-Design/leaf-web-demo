@@ -3430,14 +3430,12 @@ export default function App() {
     const merged = intentConfirmed ? params : prepareRunParams(tool, params)
     const executionContext = runContext || catalogRunContext
     lastRunRef.current = { tool, params: merged }
-    let autoCapability = null
     if (isWrite && !mock && !executionContext.projectId && !checkout.actions.getCapability()) {
       const taken = await ensureWriteCheckout({ checkout, lock, ownHolder, formatError: humanizeError })
       if (!taken.ok) {
         setRunErr(taken.message)
         return null
       }
-      autoCapability = taken.capability || null
     }
 
     const envelope = await runJob({
@@ -3457,7 +3455,7 @@ export default function App() {
           idempotencyKey: idempotencyKey || undefined,
           catalogDigest: (runContext?.toolSnapshot?.catalogDigest
             || createCatalogToolSnapshot(tool).catalogDigest || undefined),
-          checkoutCapability: autoCapability || checkout.actions.getCapability() || undefined,
+          checkoutCapability: checkout.actions.getCapability() || undefined,
           onSubmit,
           onStatus,
           signal,
