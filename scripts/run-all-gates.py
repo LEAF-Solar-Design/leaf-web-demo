@@ -4155,6 +4155,12 @@ def build_suites() -> List[Suite]:
               ["node", "--test", "scripts/elk_rank.test.mjs"], None),
         Suite("web-ci-prebuilt-contract", "web node --test scripts/ci-prebuilt.test.mjs", "script", WEB,
               ["node", "--test", "scripts/ci-prebuilt.test.mjs"], None),
+        # Proof-bundle content key and the persistent LEAF_CI_CACHE_DIR cache:
+        # reads web/ and vendor/ to hash them, writes only under os.tmpdir(). It holds
+        # web-tree (see _SERIAL_SUITE_REASONS) so a concurrent build cannot race the hash.
+        Suite("web-proof-preview-contract",
+              "web node --test scripts/proof-preview.test.mjs scripts/proof-bundle-cache.test.mjs", "script", WEB,
+              ["node", "--test", "scripts/proof-preview.test.mjs", "scripts/proof-bundle-cache.test.mjs"], None),
         # Standardization slice 13d. ribbonClusters.js has carried an HONESTY
         # CONTRACT in its file header since W4d ("a greyed control with no
         # reason is the gap ToolsPanel's lock-note closed"), and nothing
@@ -7910,6 +7916,7 @@ _SERIAL_SUITE_REASONS = {
     ), "shared PostgreSQL schema"),
     "server-sessions-e2e": "rebuilds shared harness/dist with npm",
     "web-demo-gate": "nested runner rebuilds web/dist and may unpack node_modules",
+    "web-proof-preview-contract": "hashes the live web/ tree that web builds rewrite (public/engine, out)",
     "studio-walk-regressions": "nested stack boots services and rebuilds shared production bundle",
     "harness-container-smoke": "fixed compose project and container ports 8130/8150",
     "scripts-proof-project": "inspects harness/dist/scripts/serve.js",

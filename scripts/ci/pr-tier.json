@@ -784,6 +784,7 @@
     "web-build",
     "web-checkout-identity-check",
     "web-ci-prebuilt-contract",
+    "web-proof-preview-contract",
     "web-collect-staging-auth0-principal-b",
     "web-composer-contract",
     "web-customization-check",
@@ -835,6 +836,13 @@
     }
   },
   "path_rules": {
+    "web-proof-preview-contract": [
+      "web/scripts/proof-preview.mjs",
+      "web/scripts/proof-bundle-cache.mjs",
+      "web/scripts/next-runtime.mjs",
+      "web/scripts/next-build.mjs",
+      "scripts/ci/dep_cache.py"
+    ],
     "scripts-ci-run-all-gates-selection": [
       "scripts/ci/",
       "scripts/run-all-gates.py",
