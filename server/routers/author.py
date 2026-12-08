@@ -650,6 +650,7 @@ def _customization_error(
     exc: CustomizationServiceError, *, cause: BaseException | None = None,
     from_authority: bool = False,
     tenant: Any = None, authority_session_id: str | None = None,
+    route: str | None = None,
 ) -> JSONResponse:
     """Answer with the opaque reason code, and record why in the log.
 
@@ -686,6 +687,12 @@ def _customization_error(
             logging.INFO,
             "customization_refused: code=plan_required detail=%s exception_type=%s tenant_id=%s project_id=%s",
             diagnostic.diagnostic_code, exception_type, tenant_id, project_id,
+        )
+    elif route is not None:
+        _LOG.log(
+            level, "customization_refused: code=%s detail=%s exception_type=%s route=%s",
+            exc.code, diagnostic.diagnostic_code, exception_type,
+            route if re.fullmatch(r"[A-Za-z0-9_./:-]{1,128}", route) else "invalid",
         )
     else:
         _LOG.log(
@@ -842,15 +849,17 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     turn_choice = turn_runner.turn_plan_choice(tenant_id, authority_session_id, authority_turn_id)
     plan_mode = agent_gate.author_plan_mode(tenant_id, authority_session_id, turn_choice)
     if not plan_mode and "description" not in req.model_fields_set:
-        return _customization_error(CustomizationServiceError("description_required", 422))
+        return _customization_error(
+            CustomizationServiceError("description_required", 422), route="author",
+        )
     if plan_mode and not (authority_session_id and authority_turn_id):
         return _customization_error(
             CustomizationServiceError("plan_required", 409),
-            tenant=tenant, authority_session_id=authority_session_id,
+            tenant=tenant, authority_session_id=authority_session_id, route="author",
         )
     if bool(authority_session_id) != bool(authority_turn_id):
         return _customization_error(
-            CustomizationServiceError("invalid_stage_authority", 422)
+            CustomizationServiceError("invalid_stage_authority", 422), route="author",
         )
     try:
         tool_record_fields.validate_optional_fields({"icon": req.icon, "placement": req.placement})
@@ -860,7 +869,9 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
         "mode": req.mode, "desc_len": len(req.description or "")})
     if not deps.auth_live() and not customization_enabled(5, str(tenant).strip()):
         if req.target == "branch":
-            return _customization_error(CustomizationServiceError("branch_target_unavailable", 422))
+            return _customization_error(
+                CustomizationServiceError("branch_target_unavailable", 422), route="author",
+            )
         try:
             _validated_record_fields(req)
         except ToolRecordFieldError as exc:
@@ -887,14 +898,14 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
         if plan_mode:
             return _customization_error(
                 CustomizationServiceError("plan_required", 409),
-                tenant=request_tenant, authority_session_id=authority_session_id,
+                tenant=request_tenant, authority_session_id=authority_session_id, route="author",
             )
         return _customization_error(
             CustomizationServiceError(
                 "stage_authority_invalid", 409,
                 diagnostic_code=_stage_authority_refusal_detail(
                     authority_session_id, authority_turn_id),
-            )
+            ), route="author",
         )
     denied = _customization_gate(5, tenant)
     if denied is not None:
@@ -902,7 +913,7 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
         return denied
     if not idempotency_key or not idempotency_key.strip():
         return _customization_error(
-            CustomizationServiceError("idempotency_key_required", 422)
+            CustomizationServiceError("idempotency_key_required", 422), route="author",
         )
     try:
         service = CustomizationService.configured()
@@ -934,12 +945,16 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     except (CustomizationServiceError, AuthorityError) as exc:
         if isinstance(exc, AuthorityError):
             return _customization_error(
-                CustomizationServiceError(exc.reason_code, 403), from_authority=True
+                CustomizationServiceError(exc.reason_code, 403),
+                from_authority=True, route="author",
             )
-        return _customization_error(exc, tenant=tenant, authority_session_id=authority_session_id)
+        return _customization_error(
+            exc, tenant=tenant, authority_session_id=authority_session_id, route="author",
+        )
     except Exception as exc:
         return _customization_error(
-            CustomizationServiceError("customization_stage_failed", 503), cause=exc
+            CustomizationServiceError("customization_stage_failed", 503),
+            cause=exc, route="author",
         )
 
 
@@ -962,7 +977,7 @@ def stage(
     )
     if bool(authority_session_id) != bool(authority_turn_id):
         return _customization_error(
-            CustomizationServiceError("invalid_stage_authority", 422)
+            CustomizationServiceError("invalid_stage_authority", 422), route="author_stage",
         )
     try:
         tool_record_fields.validate_optional_fields({"icon": req.icon, "placement": req.placement})
@@ -980,7 +995,7 @@ def stage(
                 "stage_authority_invalid", 409,
                 diagnostic_code=_stage_authority_refusal_detail(
                     authority_session_id, authority_turn_id),
-            )
+            ), route="author_stage",
         )
     try:
         service = CustomizationService.configured()
@@ -1011,12 +1026,16 @@ def stage(
     except (CustomizationServiceError, AuthorityError) as exc:
         if isinstance(exc, AuthorityError):
             return _customization_error(
-                CustomizationServiceError(exc.reason_code, 403), from_authority=True
+                CustomizationServiceError(exc.reason_code, 403),
+                from_authority=True, route="author_stage",
             )
-        return _customization_error(exc, tenant=tenant, authority_session_id=authority_session_id)
+        return _customization_error(
+            exc, tenant=tenant, authority_session_id=authority_session_id, route="author_stage",
+        )
     except Exception as exc:
         return _customization_error(
-            CustomizationServiceError("customization_stage_failed", 503), cause=exc
+            CustomizationServiceError("customization_stage_failed", 503),
+            cause=exc, route="author_stage",
         )
 
 
