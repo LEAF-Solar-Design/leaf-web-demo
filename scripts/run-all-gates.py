@@ -6672,6 +6672,20 @@ PR_TIER_DEFERRED_SCOPES = {
          "server/", "platform/"), ()),
     "server-lab-runs": (
         ("server/", "platform/", "contract/", "executor/", "engine/", "data/"), ()),
+    # Python chain only (scripts/solar_w1_* -> server/solar_*; data/rooftop_demo*,
+    # docs/parity replay). No web/ or harness/ reads. Its main-broke trigger
+    # (#3332) touched server/ only. scripts/ diffs fall outside PR_TIER_SCOPED_ROOTS
+    # and keep every deferred suite.
+    "scripts-solar-w1-studio-autofill-solve": (
+        ("server/", "platform/", "contract/", "vendor/", "engine/", "executor/",
+         "dispatch/", "data/", "auth0/", "deploy/", "device-agent/", "da/",
+         "docs/parity/"), ()),
+    # Full-stack OAuth flow (start-leaf.py: broker, app, harness, web); same
+    # code roots as the full-stack studio-walk-regressions above.
+    "web-link-service-flow": (
+        ("web/", "server/", "platform/", "harness/", "vendor/", "engine/",
+         "executor/", "dispatch/", "contract/", "data/", "auth0/", "deploy/",
+         "device-agent/", "da/"), ()),
 }
 PR_TIER_SCOPED_ROOTS = frozenset({
     "web", "server", "platform", "harness", "vendor", "engine", "executor",
@@ -8870,9 +8884,13 @@ def device_verdict_problem(data: dict) -> str:
     if not re.fullmatch(r"[0-9a-fA-F]{64}", verdict["sha256"]):
         return "device_verdict.sha256 must be 64 hex characters"
     total = verdict["shard_total"]
-    required_total = 3 if coverage == "selected" else 6
-    if type(total) is not int or total != required_total:
-        return f"device_verdict.shard_total must be integer {required_total} for coverage {coverage}"
+    # The device CI registry decides how many shards a selected run enqueues
+    # (1 to 3); full coverage stays exactly 6. Every shard must still succeed.
+    if coverage == "selected":
+        if type(total) is not int or not 1 <= total <= 3:
+            return "device_verdict.shard_total must be integer 1 to 3 for coverage selected"
+    elif type(total) is not int or total != 6:
+        return f"device_verdict.shard_total must be integer 6 for coverage {coverage}"
     shards = verdict["shards"]
     if not isinstance(shards, list) or len(shards) != total:
         return "device_verdict.shards must be a list matching shard_total"

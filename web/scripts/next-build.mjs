@@ -18,12 +18,24 @@ function nextChildEnv(env) {
   return { ...env, NODE_OPTIONS: `${rest} --max-old-space-size=${NEXT_HEAP_FLOOR_MB}`.trim() }
 }
 const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+// Fails closed: only a staging directory directly under web/.proof-bundles.
+function proofExportDir(raw) {
+  if (raw === undefined || raw === '') return null
+  const resolved = path.resolve(raw)
+  if (path.dirname(resolved) !== path.join(webRoot, '.proof-bundles')) throw new Error('LEAF_NEXT_EXPORT_DIR must be a direct child of web/.proof-bundles')
+  return resolved
+}
 const { loadEnvConfig } = require('@next/env')
 loadEnvConfig(webRoot, false)
 // Keep the exact same source identity in DefinePlugin and the export manifest.
 process.env.LEAF_SOURCE_SHA = sourceIdentity(webRoot)
 const reuseCiPrebuilt = process.argv.slice(2).includes('--reuse-ci-prebuilt')
 const buildArgs = process.argv.slice(2).filter(arg => arg !== '--reuse-ci-prebuilt')
+// Proof bundles (scripts/proof-preview.mjs) publish under web/.proof-bundles
+// and never touch web/dist, the CI prebuilt receipt or dev engine copies that
+// a concurrent `next dev` proof server may still be serving.
+const exportDir = proofExportDir(process.env.LEAF_NEXT_EXPORT_DIR)
+if (exportDir && reuseCiPrebuilt) throw new Error('LEAF_NEXT_EXPORT_DIR cannot reuse the CI prebuilt bundle')
 const prebuiltOptions = {
   webRoot, receiptPath: process.env.LEAF_WEB_PREBUILT_RECEIPT,
   sourceSha: process.env.LEAF_SOURCE_SHA, env: process.env, args: buildArgs,
@@ -38,7 +50,7 @@ if (reuseCiPrebuilt) {
 }
 // Dev copies must never become production inputs. Production engine staging
 // remains the separate scripts/stage_cad_engine.mjs deployment step.
-for (const name of ['engine.js', 'engine_bg.wasm']) rmSync(path.join(webRoot, 'public/engine', name), { force: true })
+if (!exportDir) for (const name of ['engine.js', 'engine_bg.wasm']) rmSync(path.join(webRoot, 'public/engine', name), { force: true })
 rmSync(path.join(webRoot, 'out'), { recursive: true, force: true })
 const result = spawnSync(process.execPath, [require.resolve('next/dist/bin/next'), 'build', '--webpack', ...buildArgs], {
   cwd: webRoot, stdio: 'inherit', env: nextChildEnv(process.env),
@@ -50,6 +62,11 @@ const outDir = path.join(webRoot, 'out')
 if (!existsSync(path.join(outDir, 'index.html'))) throw new Error('Next did not emit out/index.html')
 const manifest = bundleManifest(outDir, process.env.LEAF_SOURCE_SHA)
 writeFileSync(path.join(outDir, 'web-build-manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
+if (exportDir) {
+  rmSync(exportDir, { recursive: true, force: true })
+  renameSync(outDir, exportDir)
+  process.exit(0)
+}
 rmSync(path.join(webRoot, 'dist'), { recursive: true, force: true })
 renameSync(outDir, path.join(webRoot, 'dist'))
 if (process.env.LEAF_WEB_PREBUILT_RECEIPT) {

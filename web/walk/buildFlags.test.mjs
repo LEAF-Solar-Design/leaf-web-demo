@@ -9,7 +9,7 @@ import { shippedViteFlags, productionBundleCacheKey, PRODUCTION_BUNDLE_INPUTS, P
 
 const dockerfile = await readFile(new URL('../../deploy/Dockerfile.web', import.meta.url), 'utf8')
 
-test('production builds require a cold Next compiler directory', () => {
+test('a requested cold build clears exactly the Next compiler directory', () => {
   assert.deepEqual(PRODUCTION_BUILD_COLD_DIRS, ['.next'])
   assert.ok(Object.isFrozen(PRODUCTION_BUILD_COLD_DIRS))
 })
@@ -62,6 +62,26 @@ test('production bundle markers preserve existing fields and record build and re
     assert.equal(productionBundleMarker({ ...existing, provenance: 'reused', at }).builtAt, null)
     assert.equal(productionBundleMarker({ ...reused, provenance: 'built', at: reused.lastUsedAt }).builtAt, reused.lastUsedAt)
   }
+})
+
+test('a rebuild keeps the flag-keyed Next cache unless a cold build is requested', async (t) => {
+  const repo = await mkdtemp(join(tmpdir(), 'leaf-walk-warm-'))
+  t.after(() => rm(repo, { recursive: true, force: true }))
+  const webRoot = join(repo, 'web')
+  for (const directory of [join(repo, 'deploy'), join(webRoot, 'node_modules'), join(webRoot, 'dist'), join(webRoot, '.next', 'cache')]) await mkdir(directory, { recursive: true })
+  await writeFile(join(repo, 'deploy', 'Dockerfile.web'), 'ARG VITE_CAD_EDIT=0\n')
+  const warm = join(webRoot, '.next', 'cache', 'warm.txt')
+  await writeFile(warm, 'cached')
+  let builds = 0
+  const options = { webRoot, ensureEngine: async () => { throw new Error('engine disabled') },
+    runBuild: async () => { builds++; await writeFile(join(webRoot, 'dist', 'index.html'), '<html></html>') } }
+  await prepareProductionBundle(options)
+  assert.equal(builds, 1)
+  assert.equal(await readFile(warm, 'utf8'), 'cached')
+  await rm(join(webRoot, 'dist', '.leaf-walk-build.json'))
+  await prepareProductionBundle({ ...options, coldBuild: true })
+  assert.equal(builds, 2)
+  await assert.rejects(readFile(warm, 'utf8'), { code: 'ENOENT' })
 })
 
 test('production bundle hashes staged bytes on build and reuse and rebuilds missing or tampered artifacts', async (t) => {

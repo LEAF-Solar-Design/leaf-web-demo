@@ -1,5 +1,6 @@
 node_modules
 dist
+.proof-bundles
 .env.local
 *.local
 dist-demo/

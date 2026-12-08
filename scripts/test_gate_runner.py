@@ -6170,6 +6170,44 @@ def test_device_verdict_gate_proof_refuses_coverage_mode_mismatch(tmp_path, caps
     assert f"device_verdict.mode must be {coverage}" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("total", [1, 2, 3])
+def test_device_verdict_gate_proof_accepts_selected_one_to_three_shards(tmp_path, capsys, total):
+    # The device CI registry sets the selected shard count; 1 shard is a valid PR run.
+    g = _load_runner()
+    data = _device_verdict_gate_proof("selected")
+    data["device_verdict"]["shard_total"] = total
+    data["device_verdict"]["shards"] = data["device_verdict"]["shards"][:total]
+    proof = tmp_path / "gate-proof.json"
+    proof.write_text(json.dumps(data), encoding="utf-8")
+    assert g.verify_gate_proof(proof, data["tree"], allow_device_verdict=True) == 0
+    assert capsys.readouterr().out == "VERIFIED mode: device-verdict coverage=selected\n"
+
+
+@pytest.mark.parametrize("total", [0, 4, 6, -1, True, 1.0, "1"])
+def test_device_verdict_gate_proof_refuses_selected_outside_one_to_three(tmp_path, capsys, total):
+    g = _load_runner()
+    data = _device_verdict_gate_proof("selected")
+    data["device_verdict"]["shard_total"] = total
+    if type(total) is int and total > 0:
+        data["device_verdict"]["shards"] = [{"shard": i, "run_id": f"dv-{i:016x}", "state": "success"}
+                                            for i in range(total)]
+    proof = tmp_path / "gate-proof.json"
+    proof.write_text(json.dumps(data), encoding="utf-8")
+    assert g.verify_gate_proof(proof, data["tree"], allow_device_verdict=True) == 1
+    assert "shard_total must be integer 1 to 3 for coverage selected" in capsys.readouterr().out
+
+
+def test_device_verdict_gate_proof_refuses_selected_with_failed_single_shard(tmp_path, capsys):
+    g = _load_runner()
+    data = _device_verdict_gate_proof("selected")
+    data["device_verdict"]["shard_total"] = 1
+    data["device_verdict"]["shards"] = [{"shard": 0, "run_id": "dv-0000000000000000", "state": "failure"}]
+    proof = tmp_path / "gate-proof.json"
+    proof.write_text(json.dumps(data), encoding="utf-8")
+    assert g.verify_gate_proof(proof, data["tree"], allow_device_verdict=True) == 1
+    assert "state must be success" in capsys.readouterr().out
+
+
 def test_device_verdict_gate_proof_refuses_full_with_three_shards(tmp_path, capsys):
     g = _load_runner()
     data = _device_verdict_gate_proof("full")
