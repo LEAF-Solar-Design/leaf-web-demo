@@ -144,6 +144,8 @@ def validate_links(links):
 
 
 def key_inputs(args):
+    """Keys hash dependency inputs only; --day is accepted for old callers and ignored,
+    so entries survive the 00:00 UTC rollover instead of missing fleet-wide."""
     repo = Path(args.repo)
     if args.kind == "dl":
         files = {}
@@ -153,16 +155,14 @@ def key_inputs(args):
         major = re.match(r"v?(\d+)", args.node_version)
         return {"schema": "leaf.dep-cache.dl.v1", "files": files,
                 "python": f"{sys.version_info.major}.{sys.version_info.minor}",
-                "platform": sysconfig.get_platform(), "node": major[1] if major else "absent",
-                "day": args.day}
+                "platform": sysconfig.get_platform(), "node": major[1] if major else "absent"}
     if args.kind == "as":
         if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
             raise ValueError("invalid revision")
         return {"schema": "leaf.dep-cache.as.v1", "revision": args.revision}
     if args.kind == "nx":
-        if (not re.fullmatch(r"v\d+\.\d+\.\d+", args.node_version)
-                or not re.fullmatch(r"\d{8}", args.day)):
-            raise ValueError("invalid Next.js node version or day")
+        if not re.fullmatch(r"v\d+\.\d+\.\d+", args.node_version):
+            raise ValueError("invalid Next.js node version")
         lock, config = repo / "web/package-lock.json", repo / "web/next.config.mjs"
         if not lock.is_file() or not config.is_file():
             raise ValueError("missing Next.js inputs")
@@ -170,7 +170,7 @@ def key_inputs(args):
                 "lock": hashlib.sha256(lock.read_bytes()).hexdigest(),
                 "config": hashlib.sha256(config.read_bytes()).hexdigest(),
                 "node": args.node_version, "platform": sysconfig.get_platform(),
-                "arch": platform.machine(), "day": args.day}
+                "arch": platform.machine()}
     release = {}
     for line in Path(args.os_release).read_text().splitlines():
         if "=" in line:
@@ -192,8 +192,8 @@ def key_inputs(args):
                 "platform": sysconfig.get_platform(), "arch": platform.machine(), "os": os_version}
     if args.kind == "py":
         prefix = args.src if args.action == "publish" else args.dest
-        if not prefix or not Path(prefix).is_absolute() or not re.fullmatch(r"\d{8}", args.day):
-            raise ValueError("invalid Python prefix or day")
+        if not prefix or not Path(prefix).is_absolute():
+            raise ValueError("invalid Python prefix")
         files = {}
         for rel in DEPENDENCY_FILES[2:]:
             path = repo / rel
@@ -205,7 +205,7 @@ def key_inputs(args):
         return {"schema": "leaf.dep-cache.py.v1", "files": files,
                 "python": platform.python_version(), "implementation": sys.implementation.name,
                 "executable": os.path.realpath(sys.executable), "prefix": prefix,
-                "platform": sysconfig.get_platform(), "os": os_version, "day": args.day, "base": base}
+                "platform": sysconfig.get_platform(), "os": os_version, "base": base}
     lock = json.loads((repo / "web/package-lock.json").read_text())
     core = lock["packages"]["node_modules/playwright-core"]
     requirement = "absent"
@@ -251,7 +251,9 @@ def excluded(part, rel):
     if part == "next-cache":
         return names[0] not in ("webpack", "swc")
     if part == "venv":
-        return (rel == "pyvenv.cfg" or "__pycache__" in names
+        # Keep __pycache__: the key pins interpreter and prefix, and copy_file keeps
+        # mtimes, so restored .pyc files stay valid and skip a cold recompile.
+        return (rel == "pyvenv.cfg"
                 or re.fullmatch(r"bin/python(?:3(?:\.\d+)?)?", rel) is not None)
     return names[0] not in ("manifest.json", "snapshot.bundle")
 
@@ -326,8 +328,14 @@ def regular_source(root, rel):
 
 
 def copy_file(source_root, rel, destination, row, verify):
+    """Copy, hash and keep mtime (timestamp .pyc validation needs the source mtime).
+
+    Copies, never hardlinks: /cache is its own bind mount (read-only on PR lanes), so
+    link() fails with EXDEV, and a shared inode would let workspace writes reach the cache.
+    """
     try:
         source = regular_source(source_root, rel)
+        info = os.fstat(source.fileno())
     except (OSError, Corrupt) as exc:
         raise Corrupt("unreadable payload") from exc
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -349,6 +357,7 @@ def copy_file(source_root, rel, destination, row, verify):
         raise Corrupt("payload mismatch")
     row[2] = hasher.hexdigest()
     destination.chmod(0o755 if row[3] else 0o644)
+    os.utime(destination, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
 def load_meta(entry, kind, key=None):

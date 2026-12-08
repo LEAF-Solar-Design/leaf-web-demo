@@ -95,6 +95,11 @@ def sources(fixture, kind="dl"):
               "repository": "LEAF-Solar-Design/autofill-solver"}).encode())
 
 
+def bump(fixture, tag):
+    """Change a dependency input; the key no longer carries a UTC day to vary."""
+    (fixture[0] / "repo/scripts/requirements-ci.txt").write_text(f"pytest>=8\n# {tag}\n")
+
+
 def entry_for(fixture, kind="dl", **changes):
     args = arguments(fixture, kind=kind, **changes)
     return Path(args.cache_dir) / f"{kind}-v1-{cache.digest(cache.key_inputs(args))}"
@@ -121,9 +126,17 @@ def test_dl_key_stable_and_sensitive(fixture):
         path.write_bytes(content)
     write(Path(args.repo) / "unrelated")
     assert cache.key_inputs(args) == original
-    assert cache.key_inputs(arguments(fixture, day="20261112")) != original
     assert cache.key_inputs(arguments(fixture, node_version="v20.0.0")) != original
     assert cache.key_inputs(arguments(fixture, node_version="v22.9.9")) == original
+
+
+@pytest.mark.parametrize("kind", ["dl", "py", "nx"])
+def test_keys_survive_utc_day_rollover(fixture, capsys, kind):
+    """ci.sh still passes --day; it must not reach the key, so 00:00 UTC is not a fleet-wide miss."""
+    days = ("20261111", "20261112", "", "2026-11-11", "not-a-day")
+    keys = {cache.digest(cache.key_inputs(arguments(fixture, kind=kind, day=day))) for day in days}
+    assert len(keys) == 1
+    assert all("day" not in cache.key_inputs(arguments(fixture, kind=kind, day=day)) for day in days)
 
 
 def test_nm_key_stable_and_sensitive(fixture):
@@ -304,7 +317,7 @@ def test_nx_key_stable_and_sensitive(fixture, monkeypatch):
         "lock": hashlib.sha256((Path(args.repo) / "web/package-lock.json").read_bytes()).hexdigest(),
         "config": hashlib.sha256((Path(args.repo) / "web/next.config.mjs").read_bytes()).hexdigest(),
         "node": "v22.1.0", "platform": cache.sysconfig.get_platform(),
-        "arch": cache.platform.machine(), "day": "20261111",
+        "arch": cache.platform.machine(),
     }
     for rel in ("web/package-lock.json", "web/next.config.mjs"):
         path = Path(args.repo) / rel
@@ -312,8 +325,7 @@ def test_nx_key_stable_and_sensitive(fixture, monkeypatch):
         path.write_bytes(content + b"x")
         assert cache.key_inputs(args) != original
         path.write_bytes(content)
-    for changes in ({"node_version": "v22.1.1"}, {"day": "20261112"}):
-        assert cache.key_inputs(arguments(fixture, kind="nx", **changes)) != original
+    assert cache.key_inputs(arguments(fixture, kind="nx", node_version="v22.1.1")) != original
     for module, name in ((cache.sysconfig, "get_platform"), (cache.platform, "machine")):
         with monkeypatch.context() as context:
             context.setattr(module, name, lambda: "fixture-other")
@@ -324,7 +336,6 @@ def test_nx_key_stable_and_sensitive(fixture, monkeypatch):
 
 
 @pytest.mark.parametrize("field,value", [
-    ("day", ""), ("day", "2026-11-11"), ("day", "2026111"), ("day", "20261111\n"),
     ("node_version", "22.1.0"), ("node_version", "v22"),
     ("node_version", "v22.1.0-extra"), ("node_version", "v22.1.0\n"),
 ])
@@ -363,7 +374,7 @@ def test_nx_round_trip_excludes_other_cache_data(fixture, capsys):
     assert result["result"] == "exact" and result["next-cache"] == "seeded"
     assert {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()} == payloads
     assert snapshot(entry.parent) == before
-    assert invoke(fixture, capsys, kind="nx", writable="0", day="20261112")["result"] == "miss"
+    assert invoke(fixture, capsys, kind="nx", writable="0", day="20261112")["result"] == "exact"
 
 
 def test_py_key_stable_and_sensitive(fixture, monkeypatch):
@@ -387,15 +398,13 @@ def test_py_key_stable_and_sensitive(fixture, monkeypatch):
         path.unlink()
         assert cache.key_inputs(args)["files"][rel] == "absent"
         path.write_bytes(content)
-    for changes in ({"day": "20261112"}, {"dest": fixture[0] / "other-venv"}):
-        assert cache.key_inputs(arguments(fixture, kind="py", **changes)) != original
+    assert cache.key_inputs(arguments(fixture, kind="py", dest=fixture[0] / "other-venv")) != original
     assert cache.key_inputs(arguments(fixture, "publish", "py", src=args.dest)) == original
     (base / "new.dist-info").mkdir()
     assert cache.key_inputs(args) != original
 
 
 @pytest.mark.parametrize("changes", [
-    {"day": ""}, {"day": "2026-11-11"}, {"day": "20261111\n"},
     {"dest": ""}, {"dest": "relative/venv"},
 ])
 def test_py_invalid_inputs_fail_open(fixture, capsys, changes):
@@ -406,21 +415,53 @@ def test_py_installed_tree_round_trip(fixture, capsys):
     root = fixture[0] / "venv"
     write(root / "pyvenv.cfg")
     write(root / "lib/python/site-packages/tool.py", b"tool = 1\n")
-    write(root / "lib/python/site-packages/__pycache__/tool.pyc")
+    write(root / "lib/python/site-packages/__pycache__/tool.cpython-312.pyc", b"bytecode")
     write(root / "__pycache__/root.pyc")
     write(root / "bin/pytest", b"#!/venv/bin/python\n", executable=True)
     for name in ("python", "python3", "python3.12"):
         (root / "bin" / name).symlink_to("/usr/bin/python3")
+    stamps = {}
+    for index, path in enumerate(sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink())):
+        os.utime(path, ns=(1_700_000_000_000_000_000 + index, 1_600_000_000_123_456_789 + index))
+        stamps[path.relative_to(root).as_posix()] = path.stat().st_mtime_ns
     assert invoke(fixture, capsys, "publish", "py", src=root)["result"] == "published"
     cache.shutil.rmtree(root)
     result = invoke(fixture, capsys, kind="py", dest=root, writable="0")
     assert result["result"] == "exact" and result["venv"] == "seeded"
     assert (root / "lib/python/site-packages/tool.py").read_bytes() == b"tool = 1\n"
+    assert (root / "lib/python/site-packages/__pycache__/tool.cpython-312.pyc").read_bytes() == b"bytecode"
     assert (root / "bin/pytest").stat().st_mode & 0o111
-    assert {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()} == {
-        "lib/python/site-packages/tool.py", "bin/pytest"}
-    assert not any(p.is_symlink() or p.name == "__pycache__" for p in root.rglob("*"))
-    assert invoke(fixture, capsys, kind="py", dest=root, day="20261112", writable="0")["result"] == "miss"
+    restored = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    assert restored == {"lib/python/site-packages/tool.py", "bin/pytest", "__pycache__/root.pyc",
+                        "lib/python/site-packages/__pycache__/tool.cpython-312.pyc"}
+    assert not any(p.is_symlink() for p in root.rglob("*"))
+    # Timestamp .pyc validation compares the source mtime, so it must survive publish and seed.
+    assert {rel: (root / rel).stat().st_mtime_ns for rel in restored} == {rel: stamps[rel] for rel in restored}
+    cache.shutil.rmtree(root)
+    assert invoke(fixture, capsys, kind="py", dest=root, day="20261112", writable="0")["result"] == "exact"
+
+
+def test_py_restored_bytecode_is_valid_for_import(fixture, capsys):
+    """A real timestamp .pyc restored from the cache still matches its source header."""
+    import importlib.util as util
+    import py_compile
+    root = fixture[0] / "venv"
+    source = root / "lib/python/site-packages/leaf_fixture_mod.py"
+    write(source, b"VALUE = 41 + 1\n")
+    os.utime(source, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))
+    compiled = Path(py_compile.compile(str(source), cfile=util.cache_from_source(str(source)), doraise=True,
+                                       invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP))
+    original = compiled.read_bytes()
+    assert invoke(fixture, capsys, "publish", "py", src=root)["result"] == "published"
+    cache.shutil.rmtree(root)
+    assert invoke(fixture, capsys, kind="py", dest=root, writable="0")["venv"] == "seeded"
+    restored_pyc = Path(util.cache_from_source(str(source)))
+    assert restored_pyc.read_bytes() == original
+    stats = util.spec_from_file_location("leaf_fixture_mod", source).loader.path_stats(str(source))
+    header = original[:16]
+    assert int.from_bytes(header[4:8], "little") == 0
+    assert int.from_bytes(header[8:12], "little") == int(stats["mtime"]) & 0xFFFFFFFF
+    assert int.from_bytes(header[12:16], "little") == stats["size"] & 0xFFFFFFFF
 
 
 @pytest.mark.parametrize("kind", ["dl", "pw", "as", "nm", "py", "nx"])
@@ -556,30 +597,38 @@ def test_readonly_never_writes(fixture, capsys, monkeypatch):
     monkeypatch.setattr(os, "mkdir", guard(os.mkdir))
     monkeypatch.setattr(builtins, "open", guard(builtins.open,
                         lambda a, kw: any(c in str(a[0] if a else kw.get("mode", "r")) for c in "wax+")))
-    for day, node, expected in (("20261111", "v22", "exact"), ("20261112", "v22", "nearest"),
-                                ("20261112", "v20", "miss")):
-        result = invoke(fixture, capsys, writable="0", day=day, node_version=node,
-                        pip_cache=fixture[0] / day / node / "pip", npm_cache="")
+    for tag, node, expected in (("same", "v22", "exact"), ("changed", "v22", "nearest"),
+                                ("changed", "v20", "miss")):
+        if tag == "changed":
+            bump(fixture, tag)
+        result = invoke(fixture, capsys, writable="0", node_version=node,
+                        pip_cache=fixture[0] / tag / node / "pip", npm_cache="")
         assert result["result"] == expected
+    (fixture[0] / "repo/scripts/requirements-ci.txt").write_text("pytest>=8\n")
     (entry_for(fixture) / "pip/http/body").write_bytes(b"bad")
     assert invoke(fixture, capsys, writable="0", pip_cache=fixture[0] / "corrupt", npm_cache="")["result"] == "corrupt"
 
 
 def test_nearest_only_for_readonly_dl(fixture, capsys, monkeypatch):
     sources(fixture)
-    for day, stamp, node in (("20261109", 10, "v22"), ("20261110", 20, "v22"), ("20261108", 30, "v20")):
-        invoke(fixture, capsys, "publish", day=day, node_version=node)
-        os.utime(entry_for(fixture, day=day, node_version=node), (stamp, stamp))
+    for tag, stamp, node in (("a", 10, "v22"), ("b", 20, "v22"), ("c", 30, "v20")):
+        bump(fixture, tag)
+        invoke(fixture, capsys, "publish", node_version=node)
+        os.utime(entry_for(fixture, node_version=node), (stamp, stamp))
     with monkeypatch.context() as context:
         context.setattr(cache.sysconfig, "get_platform", lambda: "other-platform")
-        invoke(fixture, capsys, "publish", day="20261107")
-        os.utime(entry_for(fixture, day="20261107"), (40, 40))
+        bump(fixture, "d")
+        invoke(fixture, capsys, "publish")
+        os.utime(entry_for(fixture), (40, 40))
+    bump(fixture, "b")
+    newest = entry_for(fixture).name
+    bump(fixture, "current")
     root = fixture[0] / "cache"
     (root / "dl-v1-bad").mkdir()
     (root / ("dl-v1-" + "f" * 64 + ".tmp-run")).mkdir()
     result = invoke(fixture, capsys, writable="0", pip_cache="", npm_cache="")
     assert result["result"] == "nearest"
-    assert result["entry"] == entry_for(fixture, day="20261110").name
+    assert result["entry"] == newest
     assert invoke(fixture, capsys, writable="1")["result"] == "miss"
     assert invoke(fixture, capsys, kind="pw", writable="0")["result"] == "miss"
 
@@ -595,14 +644,17 @@ def test_existing_destination_untouched(fixture, capsys):
 
 def test_readonly_nearest_after_invalid_exact_metadata(fixture, capsys):
     sources(fixture)
-    invoke(fixture, capsys, "publish", day="20261110")
+    bump(fixture, "older")
+    invoke(fixture, capsys, "publish")
+    older = entry_for(fixture).name
+    (fixture[0] / "repo/scripts/requirements-ci.txt").write_text("pytest>=8\n")
     invoke(fixture, capsys, "publish")
     (entry_for(fixture) / "meta.json").write_text("{}")
     before = snapshot(fixture[0] / "cache")
     result = invoke(fixture, capsys, writable="0", pip_cache=fixture[0] / "out/pip",
                     npm_cache=fixture[0] / "out/npm")
     assert result["result"] == "nearest"
-    assert result["entry"] == entry_for(fixture, day="20261110").name
+    assert result["entry"] == older
     assert (fixture[0] / "out/pip/http/body").read_bytes() == b"wheel"
     assert snapshot(fixture[0] / "cache") == before
 
@@ -918,7 +970,8 @@ def test_bounds_fail_closed(fixture, capsys, monkeypatch, cap):
     result = invoke(fixture, capsys, writable="0", pip_cache=fixture[0] / "out/pip", npm_cache=fixture[0] / "out/npm")
     assert result["result"] == "error"
     assert not (fixture[0] / "out").exists()
-    assert invoke(fixture, capsys, "publish", day="20261112")["result"] == "error"
+    bump(fixture, "new-key")
+    assert invoke(fixture, capsys, "publish")["result"] == "error"
     assert not list((fixture[0] / "cache").glob("*.tmp-*"))
 
 

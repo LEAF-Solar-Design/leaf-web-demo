@@ -2734,3 +2734,51 @@ def test_opt_in_overlay_runs_migration_before_services_without_startup_ddl():
         dockerfile = _read(path)
         assert "apply_migration" not in dockerfile
         assert "CREATE TABLE" not in dockerfile
+
+
+def test_test_suites_and_ci_data_never_enter_the_build_context():
+    """Test trees and CI-only data stay out of every build context, and no image
+    may depend on them: each rule below must name a path no Dockerfile COPYs from.
+    harness/test/ is the exception that proves the check, since Dockerfile.harness
+    copies it, so it must never be added here.
+    """
+    lines = [line.strip() for line in _read(".dockerignore").splitlines()]
+    rules = ("server/tests/", "platform/tests/", "tests/", ".codebuild/", "deploy/shots/")
+    for rule in rules:
+        assert rule in lines, rule
+    assert "harness/test/" not in lines
+
+    sources = []
+    for dockerfile in sorted((REPO_ROOT / "deploy").glob("Dockerfile.*")):
+        for line in dockerfile.read_text(encoding="utf-8").splitlines():
+            words = line.split()
+            if not words or words[0] not in ("COPY", "ADD"):
+                continue
+            operands = [word for word in words[1:] if not word.startswith("--")]
+            if any(word.startswith("--from=") for word in words[1:]):
+                continue
+            sources.extend((dockerfile.name, source) for source in operands[:-1])
+    assert sources
+    for dockerfile, source in sources:
+        if "://" in source:
+            continue
+        normalized = source.removeprefix("./")
+        for rule in rules:
+            # Copying a PARENT (COPY server/) is the point of the rule; copying
+            # from inside an excluded tree is what would break.
+            assert not (normalized.rstrip("/") + "/").startswith(rule), (
+                f"{dockerfile} COPYs {source}, which .dockerignore rule {rule} removes "
+                "from the build context; the build would fail or ship nothing."
+            )
+
+    # A runtime module that read its own test fixtures would lose them in the image.
+    # cat_oracle is the one module that does; it must stay test-only.
+    importers = []
+    for root in ("server", "platform", "da", "engine", "contract"):
+        for path in sorted((REPO_ROOT / root).rglob("*.py")):
+            relative = path.relative_to(REPO_ROOT).as_posix()
+            if relative.startswith(("server/tests/", "platform/tests/")) or relative == "server/cat_oracle.py":
+                continue
+            if re.search(r"^\s*(from\s+cat_oracle\b|import\s+cat_oracle\b)", path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE):
+                importers.append(relative)
+    assert importers == [], importers

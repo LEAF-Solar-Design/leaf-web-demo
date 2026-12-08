@@ -103,6 +103,21 @@ engine/appbundle-write/bin/
 engine/appbundle-write/obj/
 engine/appbundle-write/build/
 
+# Test suites and CI-only data. App, broker and canonical-worker COPY server/
+# and platform/ wholesale, so without these lines about 24 MB of tests and
+# fixtures ride into each image. Nothing at runtime reads them: the authority
+# parity commands in platform/authority-inventory.json run from a source
+# checkout, and server/cat_oracle.py (which reads server/tests/fixtures) is
+# imported only by its test. .codebuild/ (suite-reads.json alone is 2.4 MB),
+# the root tests/ and deploy/shots/ are never a COPY source. harness/test/ is
+# deliberately absent: deploy/Dockerfile.harness copies it.
+# test_test_suites_and_ci_data_never_enter_the_build_context guards this block.
+server/tests/
+platform/tests/
+tests/
+.codebuild/
+deploy/shots/
+
 # Local env / secrets — must never enter an image layer
 **/.env.local
 # Vite's other local-env files. The line above is one exact name; Vite also
