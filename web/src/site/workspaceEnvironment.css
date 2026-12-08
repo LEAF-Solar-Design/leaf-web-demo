@@ -46,7 +46,7 @@
   position: relative; inset: auto; transform: none; width: 100%; max-width: 100%; height: auto; max-height: none; margin: 0; box-sizing: border-box;
 }
 .studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity .environment-activity-host {
-  display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 240px; overflow-wrap: anywhere;
+  display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto; overflow-wrap: anywhere;
 }
 .studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity .converse-card {
   flex: 1 1 auto; min-height: 240px; height: var(--leaf-chat-height, auto); overflow: hidden;

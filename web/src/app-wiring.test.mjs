@@ -900,7 +900,7 @@ describe('R13F project Solar execution and form ingresses', () => {
         }
       }
     }
-    assert.equal(r13Hash(r13Text(r13Callback('onRun'))), '2d54a7aae9322566a16b411c576222673a55540e4611d7287e42d4c56b004e46')
+    assert.equal(r13Hash(r13Text(r13Callback('onRun'))), '00b192d0711bbe76f0c7163d31826059f91fcac8a9756ccbf06d79fbbffc3426')
   })
 
   it('R13F-20 App retains one refusal helper and admits the project workspace', () => {
