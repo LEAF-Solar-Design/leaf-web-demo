@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * The consent rail (slice 13c).
  *

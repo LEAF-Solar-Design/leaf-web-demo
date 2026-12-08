@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { summarizeTourResult } from './tourResult.js'
 import { TOUR_STEPS } from './tourScript.js'

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * ONE named engine-session boundary (convergence W1,
  * docs/convergence/ACCEPTANCE.md flag matrix + "Engine-session ownership").

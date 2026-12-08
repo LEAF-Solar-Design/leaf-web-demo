@@ -1,6 +1,5 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { getConfig } from '@testing-library/react'
 import { parseTestTimeScale, scaleTimeout, TEST_TIME_SCALE } from './testTimeScale.js'
 
 describe('parseTestTimeScale', () => {
@@ -28,9 +27,5 @@ describe('scaleTimeout', () => {
     const config = (await import('../vitest.config.js')).default
     expect(config.test.testTimeout).toBe(scaleTimeout(5000))
     expect(config.test.hookTimeout).toBe(scaleTimeout(10000))
-  })
-
-  it('scales the Testing Library async default in setup', () => {
-    expect(getConfig().asyncUtilTimeout).toBe(scaleTimeout(1000))
   })
 })

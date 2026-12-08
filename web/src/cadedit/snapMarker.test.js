@@ -1,3 +1,4 @@
+// @vitest-environment node
 // B1b: the snap marker glyphs. Every row pins the measured segments at
 // (10, 20), size 2, from the record's numerical contract (section 6): a path
 // is listed point by point and every adjacent pair is one segment.

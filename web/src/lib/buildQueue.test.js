@@ -1,3 +1,4 @@
+// @vitest-environment node
 // The build queue record (slice 11a): every source's mapping against the
 // SHARED cases the server mirror is pinned to, the two-stage terminal rules,
 // and the fail-closed validator on malformed input.

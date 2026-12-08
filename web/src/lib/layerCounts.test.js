@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * W2a mechanical dedupe: pins the layer entity-count behavior shared by
  * App.jsx's and site/ToolCast.jsx's `layerCounts` useMemo — confirmed

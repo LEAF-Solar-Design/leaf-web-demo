@@ -1,3 +1,4 @@
+// @vitest-environment node
 // W4g-3c: a live plan save resolves only when its job carries a receipt.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 

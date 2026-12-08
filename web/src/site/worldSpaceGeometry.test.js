@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { worldToScreen, screenToWorld, boundsOfRects, fitCameraToBounds } from './worldSpaceGeometry.js'
 

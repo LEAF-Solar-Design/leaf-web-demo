@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 
 import { VIEW_HISTORY_LIMIT, createViewHistory, layerBounds } from './viewHistory.js'

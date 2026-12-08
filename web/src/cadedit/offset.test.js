@@ -1,3 +1,4 @@
+// @vitest-environment node
 // W4g-5 OFFSET: the parallel copy's geometry, pure rows.
 import { describe, expect, it } from 'vitest'
 

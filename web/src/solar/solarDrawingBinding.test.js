@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 import { createSolarDrawingBinding, solarDrawingBindingFromRunContext, sameSolarDrawingBinding,
   sameSolarCheckoutBinding, solarDrawingBindingKey, solarCheckoutBindingKey } from './solarDrawingBinding.js'

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * W2a mechanical dedupe: pins the exact banner copy each shell shipped
  * before the extraction (App.jsx's `agentBannerFor` vs site/ToolCast.jsx's),

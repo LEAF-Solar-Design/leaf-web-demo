@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { OrthographicCamera, Plane, Raycaster, Vector2, Vector3 } from 'three'
 import { marqueeMode, worldRect, marqueeHandles, marqueeMapping } from './marqueeSelection.js'

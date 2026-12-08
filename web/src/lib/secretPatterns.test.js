@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * The credential-shape table (standardization slice 8a).
  *

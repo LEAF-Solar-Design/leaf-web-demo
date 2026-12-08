@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * The credential refusal AT THE FUNNEL (standardization slice 8a, round 3).
  *

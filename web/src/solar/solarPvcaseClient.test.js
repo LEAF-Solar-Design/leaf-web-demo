@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { scaleTimeout } from '../testTimeScale.js'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'

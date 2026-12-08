@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { gzipSync } from 'node:zlib'
 import { listProjectReferences, readProjectReferenceOriginal, uploadProjectReference } from './api.js'

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { deliverVercelCallback, parseVercelCallback } from '../../public/vercel-callback.js'

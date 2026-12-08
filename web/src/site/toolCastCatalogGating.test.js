@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Source-shape contract for the no-drawing Catalog browse (reconciliation row
 // B2: the continuity rail advertises "44 tools" before a drawing exists, so
 // the Catalog tab must be openable then; Author and Project stay gated on a

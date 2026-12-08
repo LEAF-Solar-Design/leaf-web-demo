@@ -1,3 +1,4 @@
+// @vitest-environment node
 // W4g-3b: the browser edit as a plan (mutationDiff.js), pure rows.
 import { describe, expect, it } from 'vitest'
 import { COORDINATE_EPSILON, MAX_PLAN_OPERATIONS, diffPlan, planGeometry } from './mutationDiff.js'

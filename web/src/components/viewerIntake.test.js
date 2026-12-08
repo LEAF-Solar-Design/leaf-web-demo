@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it } from 'vitest'
 import { blockDefinitions, MAX_GLYPH_CHARS, textGlyphPolylines } from './viewerIntake.js'
 

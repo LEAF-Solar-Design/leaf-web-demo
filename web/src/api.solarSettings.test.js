@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { getCapabilities, runToolAsync } from './api.js'
 import { solarFlowRunOutcome } from './solar/solarFlowModel.js'
