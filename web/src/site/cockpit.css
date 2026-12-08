@@ -672,6 +672,14 @@
   .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .bar-command-line .bar-controls {
     flex: 0 0 auto; height: 23px; padding: 0 3px 0 0; gap: 3px; align-items: center;
   }
+  /* The starter chip never wraps onto two lines, and it steps aside once a
+     selection chip claims the 720 px bar (it overlapped the input). */
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .bar-command-line [data-testid="prompt-starter"] {
+    flex: 0 0 auto; white-space: nowrap;
+  }
+  .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .bar-command-line:has(.bar-context) [data-testid="prompt-starter"] {
+    display: none;
+  }
   .studio-shell .app:is([data-studio-shell="cockpit"][data-surface], [data-surface="cad"], [data-surface="solar"]) .bar.bar-command-line[data-wrapped="true"] {
     height: auto; min-height: 25px; align-items: flex-start;
   }
