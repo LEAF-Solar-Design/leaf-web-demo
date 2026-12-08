@@ -264,6 +264,7 @@ def _capabilities(x_internal_role, x_ops_secret, tenant, drawing_id, project_id,
                 "drawing_version applies only to legacy versioned drawings",
                 retryable=False, status_code=400)
         raw_by_name = {tool.get("name"): tool for tool in raw_tools}
+        source_by_name = {t.get("name"): s for t, s in zip(raw_tools, tool_sources)}
         names = {row.get("name") for family in families
                  for row in family.get("capabilities") or []
                  if row.get("name") in availability.SOLAR_CAPABILITIES}
@@ -351,7 +352,8 @@ def _capabilities(x_internal_role, x_ops_secret, tenant, drawing_id, project_id,
                     drawing_states[name] = solar_project_admission.project_drawing_tool_availability(
                         tool, tenant, read_tool=jobs_router._is_project_read_tool(tool),
                         exact_version=exact_version,
-                        write_tool=jobs_router._is_project_write_tool(tool))
+                        write_tool=jobs_router._is_project_write_tool(
+                            tool, tenant, source_by_name.get(name)))
                 row["availability"] = deepcopy(drawing_states[name])
     else:
         families = availability.annotate_w1_availability(

@@ -1,0 +1,559 @@
+"""Authored project drawing.write producer: a tenant-repo tool commits one project version.
+
+Two layers. The pure unit tests (splice_authored, authored_entry, the run-route
+predicate and the out-of-process sandbox seam) need no database and run on any
+host. The integration tests drive POST /api/run with X-Org-Id / X-Project-Id on
+a private PostgreSQL project (the same fixtures as test_project_drawing_write.py)
+and skip off a canonical or job-private PostgreSQL host.
+
+Tenant catalog setup copies the environment of
+test_authored_tenant_isolation.py::authored_view_lane (customization store
+sqlite on a fresh path, R5/R6 rollout off) and the raw ``registry.json`` tenant
+repo of test_wave4.py (``$LEAF_TENANTS_DIR/<tenant>/registry.json``).
+
+Readback scope: the AutoCAD LEAFPLATFORM Pull (web/src/leafPlatform/drawingSync.js)
+reads the legacy per-tenant drawing store (/api/drawings/{drawingStoreId}/versions
+and /versions/{v}/plan), which canonical project publications do not write. These
+tests therefore prove canonical readback only, through
+GET /api/projects/{project}/drawings/{drawing}/versions/{version}/dxf.
+"""
+from copy import deepcopy
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from uuid import uuid4
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+import deps
+import dxf_intake
+import entitlements
+import mutation_plan
+import product_capability_availability as capability_catalog
+import project_drawing_write as producer
+import solar_project_admission
+import tool_loader
+from envelopes import install_error_handlers
+from routers import jobs as route
+from routers import project_drawings
+from test_lab_corpus_executor import private_pg  # noqa: F401  job-private PG16 supply
+from test_project_drawing_editor import checkout, db, lane, store, versions  # noqa: F401
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _record(path, name):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rows = data["tools"] if isinstance(data, dict) else data
+    return deepcopy(next(row for row in rows if row.get("name") == name))
+
+
+DELETE = _record(ROOT / "server" / "write_tools.json", "delete-marked-panel")
+AUTHORED = {"name": "lot-area-colors", "version": "1.0.0", "kind": "script",
+            "entry": "tools/lot-area-colors/tool.py", "capabilities": ["drawing.write"],
+            "params": {"type": "object", "properties": {"aci": {"type": "integer"}},
+                       "additionalProperties": True},
+            "description": "Colour lot outlines"}
+SHIFT = {**AUTHORED, "name": "lot-shift", "entry": "tools/lot-shift/tool.py",
+         "description": "Shift one lot outline"}
+OUTSIDE = {**AUTHORED, "name": "lot-area-outside", "entry": "builtins/delete_marked_panel.py"}
+FOREIGN = {**AUTHORED, "name": "lot-area-colors-foreign", "entry": "tools/lot-area-colors-foreign/tool.py"}
+SOLAR_NAME = sorted(capability_catalog.SOLAR_CAPABILITIES)[0]
+
+LOT_BODY = '''import os
+
+
+def run(intake, params):
+    handles = [row["handle"] for row in intake.get("polylines") or [] if row.get("layer") == "Panels"]
+    aci = params.get("aci", 1)
+    return ({"mutations": {"set_color": [{"handle": h, "aci": aci} for h in handles]},
+             "counts": {"Panels": len(handles)}, "pid": os.getpid()}, None)
+'''
+SHIFT_BODY = '''def run(intake, params):
+    handles = [row["handle"] for row in intake.get("polylines") or [] if row.get("layer") == "Panels"]
+    return ({"mutations": {"transforms": [{"handle": h, "dx": 5, "dy": 0} for h in handles[:1]]}}, None)
+'''
+
+
+def _groups(*pairs):
+    return "".join(f"{code}\n{value}\n" for code, value in pairs).encode()
+
+
+HEADER = b"9\n$ACADVER\n1\nAC1015\n9\n$HANDSEED\n5\n200\n9\n$INSUNITS\n70\n1\n"
+PANELS_LAYER = b"0\nLAYER\n5\n10\n2\nPanels\n70\n0\n62\n3\n6\nCONTINUOUS\n"
+NOTES_LAYER = b"0\nLAYER\n5\n11\n2\nNotes\n70\n0\n62\n1\n6\nDASHED\n"
+SPLINE = _groups((0, "SPLINE"), (5, "C100"), (330, "1F"), (100, "AcDbEntity"), (8, "Notes"),
+                 (100, "AcDbSpline"), (70, 8), (71, 3), (72, 8), (73, 4),
+                 *[(40, k) for k in (0, 0, 0, 0, 1, 1, 1, 1)],
+                 (10, 0), (20, 0), (30, 0), (10, 1), (20, 2), (30, 0), (10, 2), (20, 2), (30, 0),
+                 (10, 3), (20, 0), (30, 0))
+TEXT = _groups((0, "TEXT"), (5, "B100"), (8, "Notes"), (10, 0), (20, 650), (40, 8), (1, "Keep me"))
+DEFAULT = {"aci": 256, "rgb": None, "linetype": "ByLayer", "lineweight": -1}
+
+
+def _poly(handle, x, *style, layer="Panels"):
+    return _groups((0, "LWPOLYLINE"), (5, handle), (330, "1F"), (100, "AcDbEntity"), (8, layer), *style,
+                   (100, "AcDbPolyline"), (90, 4), (70, 1), (10, x), (20, 0), (10, x + 40), (20, 0),
+                   (10, x + 40), (20, 78), (10, x), (20, 78))
+
+
+BLOCKS = (b"0\nTABLE\n2\nBLOCK_RECORD\n5\n1\n70\n1\n"
+          b"0\nBLOCK_RECORD\n5\n1F\n330\n1\n100\nAcDbSymbolTableRecord\n100\nAcDbBlockTableRecord\n"
+          b"2\n*Model_Space\n0\nENDTAB\n")
+
+
+def _dxf(*panels, header=HEADER, layers=b"", tail=b"", blocks=b""):
+    """HEADER with $HANDSEED, a LAYER table, three panels, a SPLINE and a TEXT."""
+    panels = panels or (_poly("A100", 0), _poly("A101", 60, (62, 3), (420, 255)), _poly("A102", 120))
+    return (b"0\nSECTION\n2\nHEADER\n" + header + b"0\nENDSEC\n"
+            b"0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n5\n2\n70\n2\n" + PANELS_LAYER + NOTES_LAYER
+            + layers + b"0\nENDTAB\n" + blocks + b"0\nENDSEC\n0\nSECTION\n2\nENTITIES\n" + b"".join(panels)
+            + SPLINE + TEXT + tail + b"0\nENDSEC\n0\nEOF\n")
+
+
+def _rich(aci=None):
+    style = ((62, aci),) if aci is not None else ()
+    return _dxf(_poly("A100", 0, *style), _poly("A101", 60, *style), _poly("A102", 120, *style))
+
+
+def _intake(raw):
+    return dxf_intake.parse_dxf_bytes(raw, source_name="source")
+
+
+def _plan(raw, mutations):
+    intake = _intake(raw)
+    return intake, mutation_plan.validate_mutations(
+        intake, mutations, allow_transforms=True, allow_xdata=True, reject_noop=True)
+
+
+def _catalog_env(monkeypatch, tmp_path):
+    # Copied from test_authored_tenant_isolation.py::authored_view_lane: no durable
+    # pin, rollout off, so the raw tenant repo registry is the tenant tier.
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_DB", str(tmp_path / "catalog.db"))
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_STORE", "sqlite")
+    monkeypatch.setenv("LEAF_TENANT_GIT_DIR", str(tmp_path / "bare"))
+    monkeypatch.setenv("LEAF_EFFECTIVE_TENANTS_DIR", str(tmp_path / "effective"))
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "off")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R6_MODE", "off")
+    monkeypatch.setenv("LEAF_TENANTS_DIR", str(tmp_path / "tenants"))
+    monkeypatch.delenv("LEAF_TENANT_REPO", raising=False)
+    for key in ("LEAF_TOOL_SANDBOX_PROVIDER", "LEAF_SANDBOX", "LEAF_RUNTIME_ENV",
+                "LEAF_AUTHORED_EXECUTION"):
+        monkeypatch.delenv(key, raising=False)
+    return tmp_path / "tenants"
+
+
+def _install(base, tenant, tools, bodies):
+    repo = base / tenant
+    repo.mkdir(parents=True)
+    (repo / "registry.json").write_text(json.dumps({"tools": tools}), encoding="utf-8")
+    for entry, body in bodies.items():
+        path = repo / entry
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    return repo
+
+
+# ---- A. pure unit tests -------------------------------------------------------------------
+
+def test_splice_set_color_changes_only_group_62():
+    raw = _dxf()
+    intake, canonical = _plan(raw, {"set_color": [{"handle": "A100", "aci": 5},
+                                                  {"handle": "A101", "aci": 5}]})
+    out = producer.splice_authored(raw, intake, canonical)
+    # Every other record, the header ($HANDSEED unchanged) and the tables are byte-identical;
+    # A100 gains group 62, A101's 62 is replaced in place and its true colour 420 is dropped.
+    assert out == _dxf(_poly("A100", 0, (62, 5)), _poly("A101", 60, (62, 5)), _poly("A102", 120))
+    for unrelated in (HEADER, PANELS_LAYER + NOTES_LAYER, SPLINE, TEXT, _poly("A102", 120)):
+        assert unrelated in out
+    after = _intake(out)["properties"]
+    assert after["A100"] == {**DEFAULT, "aci": 5}
+    assert after["A101"] == {**DEFAULT, "aci": 5}
+    assert "A102" not in after
+
+
+def test_splice_set_linetype_and_lineweight():
+    raw = _dxf()
+    intake, canonical = _plan(raw, {"set_linetype": [{"handle": "A101", "name": "continuous"}],
+                                    "set_lineweight": [{"handle": "A102", "weight": 25}]})
+    out = producer.splice_authored(raw, intake, canonical)
+    assert out == _dxf(_poly("A100", 0), _poly("A101", 60, (6, "Continuous"), (62, 3), (420, 255)),
+                       _poly("A102", 120, (370, 25)))
+    after = _intake(out)["properties"]
+    assert after["A101"] == {"aci": 3, "rgb": [0, 0, 255], "linetype": "Continuous", "lineweight": -1}
+    assert after["A102"] == {**DEFAULT, "lineweight": 25}
+
+
+def test_splice_set_layer_existing_and_new_layer_registered_once():
+    raw = _dxf()
+    intake, canonical = _plan(raw, {"set_layer": [{"handle": "A100", "layer": "Notes"},
+                                                  {"handle": "A101", "layer": "Lots"},
+                                                  {"handle": "A102", "layer": "Lots"}]})
+    out = producer.splice_authored(raw, intake, canonical)
+    lots = b"0\nLAYER\n5\nC101\n2\nLots\n70\n0\n62\n3\n6\nCONTINUOUS\n"
+    assert out == _dxf(_poly("A100", 0, layer="Notes"), _poly("A101", 60, (62, 3), (420, 255), layer="Lots"),
+                       _poly("A102", 120, layer="Lots"), layers=lots,
+                       header=HEADER.replace(b"5\n200\n", b"5\nC102\n"))
+    assert out.count(b"\n2\nLots\n") == 1
+    parsed = _intake(out)
+    assert {row["handle"]: row["layer"] for row in parsed["polylines"]} == {
+        "A100": "Notes", "A101": "Lots", "A102": "Lots"}
+    assert "Lots" in parsed["layers"]
+
+
+def test_splice_removes_one_lwpolyline_record():
+    raw = _dxf()
+    intake, canonical = _plan(raw, {"removed": ["A101"]})
+    out = producer.splice_authored(raw, intake, canonical)
+    assert out == _dxf(_poly("A100", 0), _poly("A102", 120))
+    parsed = _intake(out)
+    assert [row["handle"] for row in parsed["polylines"]] == ["A100", "A102"]
+    assert "A101" not in (parsed.get("properties") or {})
+
+
+ADD_LOT = {"added": [{"handle": "lot-1", "layer": "Panels", "closed": True,
+                      "pts": [[0, 200], [40, 200], [40, 240]]}]}
+FRESH_LOT = _groups((0, "LWPOLYLINE"), (5, "C101"), (330, "1F"), (100, "AcDbEntity"), (8, "Panels"),
+                    (100, "AcDbPolyline"), (90, 3), (70, 1), (10, "0.0"), (20, "200.0"),
+                    (10, "40.0"), (20, "200.0"), (10, "40.0"), (20, "240.0"))
+
+
+def test_splice_adds_one_fresh_lwpolyline():
+    raw = _dxf(blocks=BLOCKS)
+    intake, canonical = _plan(raw, ADD_LOT)
+    out = producer.splice_authored(raw, intake, canonical)
+    assert out == _dxf(tail=FRESH_LOT, header=HEADER.replace(b"5\n200\n", b"5\nC102\n"), blocks=BLOCKS)
+    parsed = _intake(out)
+    assert parsed["polylines"][-1] == {"layer": "Panels", "closed": True, "xdata": None, "handle": "C101",
+                                       "pts": [[0.0, 200.0, 0.0], [40.0, 200.0, 0.0], [40.0, 240.0, 0.0]]}
+    assert parsed["polylines"][:-1] == intake["polylines"]
+
+
+def test_splice_added_owner_is_the_model_space_block_record_not_a_reactor():
+    # The first entity carries a reactor brace whose 330 comes first; the new record's
+    # owner must still be the *Model_Space BLOCK_RECORD handle.
+    reactor = _groups((0, "LWPOLYLINE"), (5, "A100"), (102, "{ACAD_REACTORS"), (330, "99"), (102, "}"),
+                      (330, "1F"), (100, "AcDbEntity"), (8, "Panels"), (100, "AcDbPolyline"), (90, 4),
+                      (70, 1), (10, 0), (20, 0), (10, 40), (20, 0), (10, 40), (20, 78), (10, 0), (20, 78))
+    panels = (reactor, _poly("A101", 60, (62, 3), (420, 255)), _poly("A102", 120))
+    raw = _dxf(*panels, blocks=BLOCKS)
+    intake, canonical = _plan(raw, ADD_LOT)
+    out = producer.splice_authored(raw, intake, canonical)
+    assert out == _dxf(*panels, tail=FRESH_LOT, header=HEADER.replace(b"5\n200\n", b"5\nC102\n"),
+                       blocks=BLOCKS)
+    assert _intake(out)["polylines"][-1]["handle"] == "C101"
+
+
+def test_splice_add_without_model_space_block_record_is_not_representable():
+    raw = _dxf()
+    intake, canonical = _plan(raw, ADD_LOT)
+    with pytest.raises(producer.ProducerRefused) as refused:
+        producer.splice_authored(raw, intake, canonical)
+    assert (refused.value.code, refused.value.status) == ("PROJECT_WRITE_SOURCE_NOT_REPRESENTABLE", 409)
+
+
+@pytest.mark.parametrize("raw,canonical,expected", [
+    (_dxf(), {"transforms": [{"handle": "A100", "dx": 1.0, "dy": 0.0, "rotation_deg": 0.0}]},
+     ("PROJECT_WRITE_MUTATION_UNSUPPORTED", 422)),
+    (_dxf(), {"set_points": [{"handle": "A100", "closed": True,
+                              "pts": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]}]},
+     ("PROJECT_WRITE_MUTATION_UNSUPPORTED", 422)),
+    (_dxf(), {"block_defs": [{"name": "B", "base": [0.0, 0.0, 0.0], "members": ["A100"], "insert": 0}]},
+     ("PROJECT_WRITE_MUTATION_UNSUPPORTED", 422)),
+    (_dxf(), {"added": [{"handle": "n1", "kind": "LINE", "layer": "Panels",
+                         "pts": [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]]}]},
+     ("PROJECT_WRITE_MUTATION_UNSUPPORTED", 422)),
+    (_dxf(), {"removed": ["B100"], "removed_kinds": {"B100": "TEXT"}},
+     ("PROJECT_WRITE_MUTATION_UNSUPPORTED", 422)),
+    (_dxf(_poly("A100", 0, (62, 1), (62, 2)), _poly("A101", 60, (62, 3), (420, 255)), _poly("A102", 120)),
+     {"set_color": [{"handle": "A100", "aci": 5}]},
+     ("PROJECT_WRITE_SOURCE_NOT_REPRESENTABLE", 409)),
+], ids=["transforms", "set_points", "block_defs", "added_line", "removed_text", "two_62_groups"])
+def test_splice_refuses_unsupported_and_unrepresentable(raw, canonical, expected):
+    intake = _intake(raw)
+    with pytest.raises(producer.ProducerRefused) as refused:
+        producer.splice_authored(raw, intake, canonical)
+    assert (refused.value.code, refused.value.status) == expected
+
+
+@pytest.fixture
+def tenant_repo(tmp_path, monkeypatch):
+    base = _catalog_env(monkeypatch, tmp_path)
+    tenant, other = str(uuid4()), str(uuid4())
+    repo = _install(base, tenant, [AUTHORED], {AUTHORED["entry"]: LOT_BODY})
+    _install(base, other, [], {})
+    return SimpleNamespace(base=base, tenant=tenant, other=other, repo=repo)
+
+
+def test_authored_entry_eligible_for_its_own_tenant_repo_body(tenant_repo):
+    local = producer.authored_entry(AUTHORED, tenant_repo.tenant, deps.TOOL_SOURCE_TENANT_REPO)
+    assert local is not None
+    assert Path(local).resolve() == (tenant_repo.repo / AUTHORED["entry"]).resolve()
+    assert producer.authored_source(AUTHORED, tenant_repo.tenant) == deps.TOOL_SOURCE_TENANT_REPO
+    assert producer.authored_source({**AUTHORED, "version": "9.9.9"}, tenant_repo.tenant) is None
+
+
+@pytest.mark.parametrize("changes,source,tenant", [
+    ({}, deps.TOOL_SOURCE_AUTHORED, "tenant"),
+    ({}, None, "tenant"),
+    ({"name": "delete-marked-panel"}, deps.TOOL_SOURCE_TENANT_REPO, "tenant"),
+    ({"capabilities": ["drawing.write", "drawing.read"]}, deps.TOOL_SOURCE_TENANT_REPO, "tenant"),
+    ({"kind": "appbundle"}, deps.TOOL_SOURCE_TENANT_REPO, "tenant"),
+    ({"canonical_only": True}, deps.TOOL_SOURCE_TENANT_REPO, "tenant"),
+    ({"solar": {}}, deps.TOOL_SOURCE_TENANT_REPO, "tenant"),
+    ({"graph_input": {}}, deps.TOOL_SOURCE_TENANT_REPO, "tenant"),
+    ({"name": SOLAR_NAME}, deps.TOOL_SOURCE_TENANT_REPO, "tenant"),
+    ({"entry": "builtins/delete_marked_panel.py"}, deps.TOOL_SOURCE_TENANT_REPO, "tenant"),
+    ({}, deps.TOOL_SOURCE_TENANT_REPO, "other"),
+], ids=["source-authored", "source-none", "builtin-name", "read-and-write", "appbundle",
+        "canonical-only", "solar-key", "graph-input", "solar-name", "entry-outside-repo",
+        "other-tenant-repo"])
+def test_authored_entry_refuses_ineligible_shapes(tenant_repo, changes, source, tenant):
+    tool = {**AUTHORED, **changes}
+    assert producer.authored_entry(tool, getattr(tenant_repo, tenant), source) is None
+
+
+def test_project_write_predicate_without_tenant_is_builtin_only(tenant_repo):
+    assert route._is_project_write_tool(AUTHORED) is False
+    assert route._is_project_write_tool(DELETE) is True
+    assert route._is_project_write_tool(AUTHORED, tenant_repo.tenant, deps.TOOL_SOURCE_TENANT_REPO) is True
+    assert route._is_project_write_tool(AUTHORED, tenant_repo.tenant, deps.TOOL_SOURCE_AUTHORED) is False
+    assert producer.producer_entry(AUTHORED) is None
+
+
+def _sandbox_spy(monkeypatch):
+    """Wrap the subprocess source sandbox; record (source, filename) of every call."""
+    real, calls = tool_loader._run_source_in_sandbox, []
+
+    def spy(source, filename, *args, **kwargs):
+        calls.append((source, filename))
+        return real(source, filename, *args, **kwargs)
+    monkeypatch.setattr(tool_loader, "_run_source_in_sandbox", spy)
+    return calls
+
+
+@pytest.mark.parametrize("env", [
+    {"LEAF_RUNTIME_ENV": "production"},
+    {"LEAF_RUNTIME_ENV": "production", "LEAF_AUTHORED_EXECUTION": "1", "LEAF_SANDBOX": "e2b"},
+    {"LEAF_RUNTIME_ENV": "production", "LEAF_AUTHORED_EXECUTION": "1", "LEAF_SANDBOX": "e2b-microvm"},
+], ids=["production-flag-unset", "production-flag-on-subprocess", "production-microvm-not-e2b-provider"])
+def test_production_refuses_authored_run_without_e2b_microvm(tenant_repo, monkeypatch, env):
+    local = producer.authored_entry(AUTHORED, tenant_repo.tenant, deps.TOOL_SOURCE_TENANT_REPO)
+    assert local is not None
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    calls = _sandbox_spy(monkeypatch)
+    microvm = []
+    monkeypatch.setattr(tool_loader, "_run_source_in_sandbox_e2b",
+                        lambda *args, **kwargs: microvm.append(args) or ("infra_error", "spy"))
+    with pytest.raises(producer.ProducerRefused) as refused:
+        producer._run_authored(AUTHORED, local, _intake(_dxf()), {"aci": 4}, tenant_repo.tenant)
+    assert (refused.value.code, refused.value.status) == ("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 503)
+    assert calls == [] and microvm == []
+
+
+@pytest.mark.parametrize("env", [
+    {"LEAF_AUTHORED_EXECUTION": "0"},
+    {"LEAF_RUNTIME_ENV": "production"},
+], ids=["flag-off", "production-default-off"])
+def test_authored_entry_none_when_authored_execution_disabled(tenant_repo, monkeypatch, env):
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert producer.authored_entry(AUTHORED, tenant_repo.tenant, deps.TOOL_SOURCE_TENANT_REPO) is None
+    assert route._is_project_write_tool(AUTHORED, tenant_repo.tenant, deps.TOOL_SOURCE_TENANT_REPO) is False
+
+
+def test_authored_entry_refuses_the_legacy_shared_single_repo(tenant_repo, monkeypatch):
+    # Legacy single-repo mode: LEAF_TENANT_REPO alone serves every tenant, so it is not
+    # tenant-specific and never hosts an authored project producer.
+    monkeypatch.delenv("LEAF_TENANTS_DIR", raising=False)
+    monkeypatch.setenv("LEAF_TENANT_REPO", str(tenant_repo.repo))
+    assert tool_loader._tenant_repo_root(tenant_repo.other) is not None
+    assert producer.authored_entry(AUTHORED, tenant_repo.other, deps.TOOL_SOURCE_TENANT_REPO) is None
+    assert producer.authored_entry(AUTHORED, "shared", deps.TOOL_SOURCE_TENANT_REPO) is None
+
+
+def test_authored_body_runs_only_out_of_process(tenant_repo, monkeypatch):
+    def in_process(*_args, **_kwargs):
+        raise AssertionError("authored code must never load in the server process")
+    monkeypatch.setattr(tool_loader, "_load_module", in_process)
+    monkeypatch.setattr(tool_loader, "run_tool_dynamic", in_process)
+    calls = _sandbox_spy(monkeypatch)
+    local = producer.authored_entry(AUTHORED, tenant_repo.tenant, deps.TOOL_SOURCE_TENANT_REPO)
+    result, overlay, provenance, tier, executed = producer._run_authored(
+        AUTHORED, local, _intake(_dxf()), {"aci": 4}, tenant_repo.tenant)
+    assert calls == [(LOT_BODY, Path(local).name)]
+    assert executed == hashlib.sha256(LOT_BODY.encode("utf-8")).hexdigest()
+    assert (overlay, provenance, tier) == (None, None, "subprocess")
+    assert isinstance(result["pid"], int) and result["pid"] != os.getpid()
+    assert result["mutations"] == {"set_color": [{"handle": h, "aci": 4} for h in ("A100", "A101", "A102")]}
+    body = os.path.realpath(str(local))
+    assert not any(os.path.realpath(getattr(module, "__file__", None) or os.devnull) == body
+                   for module in list(sys.modules.values()))
+
+
+# ---- B. PostgreSQL integration through POST /api/run ---------------------------------------
+
+@pytest.fixture
+def authored(lane, monkeypatch, tmp_path):
+    granted = entitlements.entitlements_for
+    monkeypatch.setattr(entitlements, "entitlements_for", lambda *args, **kwargs: {
+        **granted(*args, **kwargs), "run_read": True, "run_write": True})
+    monkeypatch.setattr(deps, "backedge_run_identity", lambda tenant, *_: tenant)
+    base = _catalog_env(monkeypatch, tmp_path)
+    _install(base, str(lane.tenant), [AUTHORED, SHIFT, OUTSIDE],
+             {AUTHORED["entry"]: LOT_BODY, SHIFT["entry"]: SHIFT_BODY})
+    other = str(uuid4())
+    _install(base, other, [FOREIGN], {FOREIGN["entry"]: LOT_BODY})
+    app = FastAPI()
+    install_error_handlers(app)
+    app.include_router(route.router)
+    app.include_router(project_drawings.router)
+    app.dependency_overrides[deps.require_tenant] = lambda: lane.tenant
+    app.dependency_overrides[deps.require_active_tenant] = lambda: lane.tenant
+    with TestClient(app) as http:
+        def post(tool=AUTHORED, *, version=None, params=None, key=None, cap=None, digest=None,
+                 client=None):
+            if digest is None:
+                digest = deps.catalog_tool_digest(deps.find_tool(tool["name"], str(lane.tenant)))
+            body = {"tool": tool["name"], "params": params or {},
+                    "dwg": str(version or lane.parent.version_id), "catalog_digest": digest}
+            headers = {"X-Org-Id": str(lane.org), "X-Project-Id": str(lane.project),
+                       "Idempotency-Key": key or str(uuid4())}
+            if cap is not None:
+                headers["X-Checkout-Capability"] = cap
+            return (client or http).post("/api/run", json=body, headers=headers)
+        yield SimpleNamespace(post=post, app=app, other=other, monkeypatch=monkeypatch)
+
+
+def _parent(lane, raw, cap):
+    saved = lane.http.post(lane.base + f"/versions/{lane.parent.version_id}/editor", content=raw,
+                           headers={"Content-Type": "application/dxf", "Idempotency-Key": str(uuid4()),
+                                    "X-Checkout-Capability": cap})
+    assert saved.status_code == 200, saved.text
+    return saved.json()["drawing_version"]
+
+
+def test_eligible_authored_tool_commits_one_spliced_version(lane, authored):
+    cap = checkout(lane)
+    parent = _parent(lane, _rich(), cap)
+    response = authored.post(version=parent["version_id"], params={"aci": 5}, cap=cap)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    child = body["version"]
+    assert child["seq"] == parent["seq"] + 1 and len(versions(lane)) == 3
+    assert body["producer"]["source_mutation"] == "authored-splice"
+    assert body["producer"]["authored"] is True
+    assert body["producer"]["sandbox_tier"] == "subprocess"
+    assert body["result"]["counts"] == {"Panels": 3}
+    out = lane.http.get(lane.base + f"/versions/{child['version_id']}/dxf").content
+    # Header, tables, SPLINE and TEXT byte-identical; each panel changed only by group 62.
+    assert out == _rich(5)
+    assert out.replace(b"62\n5\n", b"") == _rich()
+
+
+def test_other_tenants_authored_tool_does_not_publish(lane, authored):
+    cap = checkout(lane)
+    foreign = deps.find_tool(FOREIGN["name"], authored.other)
+    assert foreign is not None and deps.find_tool(FOREIGN["name"], str(lane.tenant)) is None
+    response = authored.post(FOREIGN, params={"aci": 5}, cap=cap,
+                             digest=deps.catalog_tool_digest(foreign))
+    assert 400 <= response.status_code < 500, response.text
+    assert len(versions(lane)) == 1
+
+
+def test_viewer_role_does_not_publish(lane, authored):
+    cap = checkout(lane)
+    subject = "auth0|project-viewer-" + uuid4().hex
+    viewer = store.create_identity_binding(lane.org, "auth0", subject, role="read_only")
+    with db.cursor() as cur:
+        cur.execute("INSERT INTO project_member_bindings "
+                    "(membership_id,org_id,project_id,binding_id,role,invited_by_binding_id) "
+                    "VALUES (%s,%s,%s,%s,'read_only',%s)",
+                    (uuid4(), lane.org, lane.project, viewer.binding_id, lane.actor))
+    context = deps.TenantContext(str(lane.org), org_id=str(lane.org), subject=subject,
+                                 authority_resolved=True)
+    authored.app.dependency_overrides[deps.require_tenant] = lambda: context
+    calls = _sandbox_spy(authored.monkeypatch)
+    response = authored.post(params={"aci": 5}, cap=cap)
+    assert response.status_code == 403, response.text
+    assert len(versions(lane)) == 1
+    assert calls == []
+
+
+def test_missing_checkout_does_not_publish(lane, authored):
+    calls = _sandbox_spy(authored.monkeypatch)
+    response = authored.post(params={"aci": 5})
+    assert response.status_code == 409, response.text
+    assert "CHECKOUT_REQUIRED" in response.text
+    assert len(versions(lane)) == 1
+    assert calls == []
+
+
+def test_stale_catalog_digest_does_not_publish(lane, authored):
+    row = deps.find_tool(AUTHORED["name"], str(lane.tenant))
+    response = authored.post(params={"aci": 5}, cap=checkout(lane),
+                             digest=deps.catalog_tool_digest({**row, "version": "9.9.9"}))
+    assert response.status_code == 409, response.text
+    assert ("catalog tool changed or confirmation digest is missing; refresh tools and confirm again"
+            in response.text)
+    assert len(versions(lane)) == 1
+
+
+def test_replay_returns_one_version_and_changed_params_conflict(lane, authored):
+    cap, key = checkout(lane), str(uuid4())
+    first = authored.post(params={"aci": 5}, key=key, cap=cap)
+    assert first.status_code == 200, first.text
+    replay = authored.post(params={"aci": 5}, key=key, cap=cap)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["version"] == first.json()["version"]
+    assert len(versions(lane)) == 2
+    changed = authored.post(params={"aci": 6}, key=key, cap=cap)
+    assert changed.status_code == 409, changed.text
+    assert len(versions(lane)) == 2
+
+
+def test_transforms_are_unsupported_and_do_not_publish(lane, authored):
+    response = authored.post(SHIFT, cap=checkout(lane))
+    assert response.status_code == 422, response.text
+    assert response.json()["reason_code"] == "PROJECT_WRITE_MUTATION_UNSUPPORTED"
+    assert len(versions(lane)) == 1
+
+
+def test_availability_and_ineligible_shape(lane, authored):
+    rows = {tool["name"]: (tool, source)
+            for tool, source in deps.effective_tools_with_provenance(str(lane.tenant))}
+
+    def availability(name):
+        tool, source = rows[name]
+        return solar_project_admission.project_drawing_tool_availability(
+            tool, lane.tenant, read_tool=route._is_project_read_tool(tool), exact_version=True,
+            write_tool=route._is_project_write_tool(tool, lane.tenant, source))
+
+    eligible = availability(AUTHORED["name"])
+    assert rows[AUTHORED["name"]][1] == deps.TOOL_SOURCE_TENANT_REPO
+    assert eligible["engine_ready"] is True and eligible["project_write"] is True
+    ineligible = availability(OUTSIDE["name"])
+    assert ineligible["engine_ready"] is False
+    assert ineligible["refusal_reasons"] == ["project_adapter_unavailable"]
+    with TestClient(authored.app, raise_server_exceptions=False) as client:
+        response = authored.post(OUTSIDE, params={"aci": 5}, cap=checkout(lane), client=client)
+    assert response.status_code != 200 or "producer" not in response.json(), response.text
+    assert len(versions(lane)) == 1
+
+
+def test_created_version_reads_back_byte_exact(lane, authored):
+    cap = checkout(lane)
+    parent = _parent(lane, _rich(), cap)
+    response = authored.post(version=parent["version_id"], params={"aci": 7}, cap=cap)
+    assert response.status_code == 200, response.text
+    child = response.json()["version"]["version_id"]
+    got = lane.http.get(f"/api/projects/{lane.project}/drawings/{lane.drawing}/versions/{child}/dxf")
+    assert got.status_code == 200, got.text
+    assert got.content == _rich(7)
+    assert hashlib.sha256(got.content).hexdigest() == response.json()["producer"]["output_source_sha256"]
