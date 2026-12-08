@@ -235,6 +235,55 @@ describe("converse inline authoring", () => {
     });
   });
 
+  // Studio demo Dec 7 2026: "build it, then run it" ended at Built with no next step. The build
+  // outlives the turn, so the turn must end by telling the user how to run the new tool.
+  it("ends a turn whose build is still in flight with the next step to run the new tool", async () => {
+    const { turn, authorToolFromPlan } = await setup();
+    await turn({ text: "Plan" }, async ({ tools }) => {
+      await tools.execute("propose_plan", { plan });
+    });
+    authorToolFromPlan.mockResolvedValueOnce({
+      contract: "leaf.customization-stage-job.v1", change_set_id: "f88b5f37-653a-492b-a217-299ad5d5320b",
+      plan_confirmation_id: "plan-1", status: "queued",
+      plan: { title: "Count lines", tool_name: "count-lines", target: "branch", change_kind: "create", digest: goldenDigest },
+    });
+    const events = await turn({ confirm: { confirmationId: "plan-1", approved: true } }, async input => {
+      await input.tools.execute("author_tool", { plan_confirmation_id: "plan-1", mode: "build" });
+    });
+    const types = events.map(e => e.type);
+    const next = events.filter(e => e.type === "text_delta");
+    expect(next).toHaveLength(1);
+    expect(String(next[0]?.data.text)).toContain('say "run it" and I will run count-lines on this drawing');
+    expect(types.indexOf("text_delta")).toBeGreaterThan(types.indexOf("tool_result"));
+    expect(types.indexOf("text_delta")).toBeLessThan(types.indexOf("turn_complete"));
+    expect(events.find(e => e.type === "turn_complete")?.data).toEqual({ stop_reason: "end_turn" });
+  });
+
+  it("adds no next step when the build finished in the turn or publication took over", async () => {
+    const { turn, authorToolFromPlan } = await setup();
+    await turn({ text: "Plan" }, async ({ tools }) => {
+      await tools.execute("propose_plan", { plan });
+    });
+    authorToolFromPlan.mockResolvedValueOnce({
+      contract: "leaf.customization-stage-job.v1", change_set_id: "f88b5f37-653a-492b-a217-299ad5d5320b",
+      plan_confirmation_id: "plan-1", status: "staged",
+    });
+    const staged = await turn({ confirm: { confirmationId: "plan-1", approved: true } }, async input => {
+      await input.tools.execute("author_tool", { plan_confirmation_id: "plan-1", mode: "build" });
+    });
+    expect(staged.filter(e => e.type === "text_delta")).toHaveLength(0);
+
+    const legacy = await setup();
+    const handled = await legacy.turn({ text: "Build", contextPacket: {} }, async ({ tools }) => {
+      legacy.appRun.authorTool = async () => ({
+        contract: "leaf.customization-stage-job.v1", change_set_id: "c1", status: "running",
+      });
+      await tools.execute("author_tool", { description: "count lines", mode: "build" });
+      await tools.execute("request_publication", { change_set_id: "c1" });
+    });
+    expect(handled.filter(e => e.type === "text_delta")).toHaveLength(0);
+  });
+
   // F3b: staging Nov 27 2026 narrated "queued at position 1 ... hasn't been built" after the card showed it published.
   it("never hands the model a stale queue position or in-progress status from author_tool", async () => {
     const job = {

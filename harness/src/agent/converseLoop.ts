@@ -228,6 +228,8 @@ interface TurnState {
   questionAsked: boolean;
   catalog: CapabilityEntry[] | null;
   catalogFetched: boolean;
+  /** A build author_tool started this turn that had not finished when its result returned. */
+  pendingBuild: PendingBuild | null;
 }
 
 export class ConverseLoop {
@@ -640,6 +642,7 @@ export class ConverseLoop {
       questionAsked: false,
       catalog: null,
       catalogFetched: false,
+      pendingBuild: null,
     };
     let stopReason: ConverseStopReason = "error";
     let sdkSessionId: string | null = null;
@@ -781,6 +784,17 @@ export class ConverseLoop {
         });
       } catch {
         // the transcript append itself failed; finalization below must still run
+      }
+    }
+
+    // The build outlives the turn (it is an async stage job), so no tool result in
+    // this turn can continue to the run the user asked for. End with the next step
+    // instead of stopping at the build card. Never runs anything itself.
+    if (state.pendingBuild && (stopReason === "end_turn" || stopReason === "cap_hit")) {
+      try {
+        await emit("text_delta", { text: pendingBuildNextStep(state.pendingBuild) });
+      } catch {
+        // the transcript append failed; finalization below must still run
       }
     }
 
@@ -1830,6 +1844,7 @@ export class ConverseLoop {
           })).digest("hex");
           const authored = await appRun.authorToolFromPlan(tenantId, binding, key,
             { sessionId: ctx.authoritySessionId, turnId: ctx.authorityTurnId });
+          ctx.turnState.pendingBuild = pendingBuildOf(authored) ?? ctx.turnState.pendingBuild;
           return ok(JSON.stringify(authorStageModelView(authored)));
         }
         const description = String(args.description ?? "").trim();
@@ -1861,6 +1876,7 @@ export class ConverseLoop {
           targetToolName,
           target,
         );
+        ctx.turnState.pendingBuild = pendingBuildOf(authored) ?? ctx.turnState.pendingBuild;
         return ok(JSON.stringify(authorStageModelView(authored)));
       }
 
@@ -1869,6 +1885,8 @@ export class ConverseLoop {
         if (!changeSetId) {
           return err("request_publication requires args.change_set_id");
         }
+        // The model is following the publication flow itself; its guidance owns the reply.
+        if (ctx.turnState.pendingBuild?.changeSetId === changeSetId) ctx.turnState.pendingBuild = null;
         const publication = await appRun.requestPublication(tenantId, changeSetId);
         if (publication.status === "published") {
           ctx.invalidateCatalog();
@@ -2596,7 +2614,36 @@ export const AUTHOR_STAGE_MODEL_GUIDANCE =
   "The build card in this conversation shows build, compile and publish progress live. " +
   "Do not state queue position, wait time, or build, compile or publish status, and do not promise to check later. " +
   "This result is a snapshot: it never means the build is still running on a later turn. " +
-  "Before declining a new build because of this one, read author_stage_status for this change_set_id.";
+  "Before declining a new build because of this one, read author_stage_status for this change_set_id. " +
+  "If the build is still in progress when your turn ends, the platform adds the next step for running the new tool; do not add your own.";
+
+interface PendingBuild {
+  changeSetId: string;
+  toolName?: string;
+}
+
+/** Bounded so server text can never inject markup or prose into the chat line. */
+const PENDING_BUILD_TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/;
+
+/** A stage job that is still queued or running when author_tool returns; null otherwise. */
+function pendingBuildOf(authored: Record<string, unknown>): PendingBuild | null {
+  if (authored?.contract !== "leaf.customization-stage-job.v1") return null;
+  if (authored.status !== "queued" && authored.status !== "running") return null;
+  const changeSetId = authored.change_set_id;
+  if (typeof changeSetId !== "string" || !changeSetId) return null;
+  const plan = authored.plan && typeof authored.plan === "object" && !Array.isArray(authored.plan)
+    ? authored.plan as Record<string, unknown> : {};
+  const name = [plan.tool_name, authored.target_tool_name]
+    .find((value): value is string => typeof value === "string" && PENDING_BUILD_TOOL_NAME.test(value));
+  return { changeSetId, ...(name ? { toolName: name } : {}) };
+}
+
+/** The line a build turn ends with: how to run the tool once the card shows it published. */
+function pendingBuildNextStep(build: PendingBuild): string {
+  const tool = build.toolName ?? "the new tool";
+  const run = build.toolName ? `run ${build.toolName}` : "run it";
+  return `\n\nNext step: when the build card shows ${tool} published, say "run it" and I will ${run} on this drawing.`;
+}
 
 /**
  * The job answer is a snapshot taken at enqueue time. Queue position and a
