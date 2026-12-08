@@ -793,6 +793,74 @@ def _run_project_write(tool, tenant, headers, req, params, *, idempotency_key, c
     return JSONResponse(status_code=200, content=body, headers={"Cache-Control": "no-store"})
 
 
+def _assistant_run_lease_eligible(tenant_id: Any, session_id: Optional[str],
+                                  turn_id: Optional[str],
+                                  idempotency_key: Optional[str]) -> bool:
+    """Only a FRESH conversational run from the verified back-edge gets a lease.
+
+    The turn authority was already resolved to the turn's own subject by
+    `deps.backedge_run_identity` at the top of the route. A direct caller keeps
+    taking its own checkout through POST /api/drawings/{id}/checkout. An
+    idempotent replay may name a job that already finished, which would never
+    release a new lease, so it keeps the existing refusal.
+    """
+    if not (isinstance(session_id, str) and session_id
+            and isinstance(turn_id, str) and turn_id):
+        return False
+    if isinstance(idempotency_key, str) and idempotency_key:
+        return False
+    if not deps.auth_live():
+        return True
+    return (isinstance(tenant_id, deps.TenantContext)
+            and getattr(tenant_id, "backedge", False) is True
+            and bool(getattr(tenant_id, "subject", None)))
+
+
+def _take_assistant_run_lease(store: Any, backend: Any, tenant_id: Any,
+                              drawing_id: str):
+    """Take a run-scoped lease or return the refusal to send. Never steals one."""
+    import assistant_run_lease
+
+    def refusal(status_code: int, message: str, reason: str, *, retryable: bool):
+        return JSONResponse(status_code=status_code, content=with_envelope_fields({
+            "error": error_obj(ErrorCode.FORBIDDEN if status_code == 403 else ErrorCode.BAD_PARAMS,
+                               message, retryable=retryable),
+            "reason_code": reason,
+        }))
+
+    try:
+        with write_loop.drawing_mutation_refusal_guard() as blocked:
+            if blocked is not None:
+                return JSONResponse(status_code=503, content=write_loop.mutation_refusal_envelope(
+                    blocked, error_code=ErrorCode.INTERNAL))
+            lease = assistant_run_lease.acquire(store, backend, str(tenant_id), drawing_id)
+    except (KeyError, ValueError, TypeError, OSError, RuntimeError):
+        return refusal(409, "drawing checkout state unavailable; reopen the drawing and try again",
+                       "checkout_unavailable", retryable=True)
+    if lease is None:
+        holder = None
+        try:
+            holder = (store.load_manifest(backend, str(tenant_id), drawing_id)
+                      .get("checkout") or {}).get("holder")
+        except Exception:  # noqa: BLE001 - the label is display only
+            holder = None
+        who = f" by {holder!r}" if isinstance(holder, str) and holder else ""
+        return refusal(
+            409,
+            f"drawing is checked out{who}; release the edit lock (or wait for it to expire), "
+            "then run the tool again",
+            "checkout_held", retryable=True)
+    return lease
+
+
+def _release_assistant_run_lease(tenant_id: Any, lease) -> None:
+    """Release a lease no job owns. Never raises; the lease TTL is the backstop."""
+    import assistant_run_lease
+
+    store, backend, drawing_id, holder, fence = lease
+    assistant_run_lease.release(store, backend, str(tenant_id), drawing_id, holder, fence)
+
+
 def _checkout_identity(tenant_id: Any, drawing_id: str,
                        capability: Optional[str]) -> Tuple[str, Optional[int]]:
     """Exchange the presented capability for the (holder, fence) the write path
@@ -1285,6 +1353,9 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
         dwg_version = availability_version
 
     aps_live_authorized = False
+    # A run lease taken below is released here unless a job now owns it.
+    assistant_lease = None
+    job_id = None
     try:
         platform_context = jobs.platform_link.resolve_submission_context(
             x_org_id, x_project_id, authorization,
@@ -1393,6 +1464,16 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
                     # its first-write bootstrap and unlocked-write contract.
                     backend = write_loop.backend_for_tenant(
                         str(tenant_id), aps_live=False, da=None)
+                    if (_assistant_run_lease_eligible(
+                            tenant_id, session_id, turn_id, idempotency_key)
+                            and checkout_fence is None
+                            and checkout_holder == store.ANONYMOUS_HOLDER):
+                        lease = _take_assistant_run_lease(
+                            store, backend, tenant_id, target_drawing_id)
+                        if isinstance(lease, JSONResponse):
+                            return lease
+                        assistant_lease = (store, backend, target_drawing_id) + lease
+                        checkout_holder, checkout_fence = lease
                     try:
                         store.authorize_checkout(
                             backend, str(tenant_id), target_drawing_id,
@@ -1466,6 +1547,9 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
             ErrorCode.BAD_PARAMS, message, retryable=False,
             status_code=400 if "required" in message else 409,
         )
+    finally:
+        if assistant_lease is not None and job_id is None:
+            _release_assistant_run_lease(tenant_id, assistant_lease)
 
     if wait:
         if platform_context is None:

@@ -1995,6 +1995,8 @@ def build_suites() -> List[Suite]:
         # those suites run against the LEAF_AUTH_LIVE=0 header stub.
         Suite("server-checkout-capability", "server tests/test_checkout_capability.py",
               "pytest", SERVER, _py_pytest("tests/test_checkout_capability.py"), 29),
+        Suite("server-assistant-drawing-write-run", "server tests/test_assistant_drawing_write_run.py",
+              "pytest", SERVER, _py_pytest("tests/test_assistant_drawing_write_run.py"), 8),
         # The legacy checkout's CROSS-PROCESS acceptance. Spawns real OS
         # processes, so it is the only suite that can catch the ownership bypass
         # a per-process threading lock cannot see. No skipif: `fcntl` is the
