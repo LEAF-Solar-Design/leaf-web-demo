@@ -189,6 +189,8 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState(false)
   const [retried, setRetried] = useState(false)
+  const [autocadRequested, setAutocadRequested] = useState(false)
+  const autocadRequestStarted = useRef(false)
   const [readError, setReadError] = useState('')
   const [reviewError, setReviewError] = useState('')
   const [actionError, setActionError] = useState('')
@@ -306,6 +308,9 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
 
   const plan = reviewPlan(stage, proposal)
   const branchBuild = plan?.target === 'branch' || stage?.target === 'branch'
+  // A Studio build is a Python tool that runs only in Studio; AutoCAD syncs Branch packages only.
+  const studioBuild = !branchBuild
+    && [stage?.target, stage?.plan?.target, plan?.target, proposal?.plan?.target].includes('studio')
   const startedAt = Date.parse(stage?.stage_started_at)
   const elapsed = Date.now() - startedAt
   const runningLabel = Number.isFinite(startedAt) && elapsed >= 0
@@ -399,6 +404,26 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       setBusy(false)
     }
   }
+  const requestAutoCAD = async () => {
+    if (busy || autocadRequested || disabled || autocadRequestStarted.current) return
+    autocadRequestStarted.current = true
+    setBusy(true)
+    setActionError('')
+    const text = 'Build the same tool for AutoCAD. Re-propose this build plan unchanged except target "branch", for approval, then build it.'
+    let result
+    try {
+      result = await (sendTurn ? sendTurn(text) : postMessage(sessionId, { text }))
+      setAutocadRequested(true)
+    } catch (e) {
+      autocadRequestStarted.current = false
+      setActionError(e.secretRefused ? e.message : 'Could not send the AutoCAD build request. Try again.')
+      return
+    } finally {
+      setBusy(false)
+    }
+    if (result?.turn_id) onRetry?.(result.turn_id)
+    track('build.autocad_requested')
+  }
   const queue = stage?.status === 'queued' && stage.queue && typeof stage.queue === 'object'
     && !Array.isArray(stage.queue) && Number.isInteger(stage.queue.ahead) && stage.queue.ahead >= 0 ? stage.queue : null
   const waiting = queue ? `Waiting, ${queue.ahead === 0 ? 'next in line' : `${queue.ahead} ahead`}${
@@ -440,16 +465,19 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
           <button type="button" className="chip-neutral" disabled={busy || retried || disabled} onClick={retry}>
             {retried ? 'Retry requested' : 'Try the build again'}</button></div>}</dd>
       <dt>{selfDeploy ? 'Deploy' : 'Review'}</dt><dd>{selfDeploy ? review ? <p>
-        {published ? <>Deployed to AutoCAD<DecisionTime at={publication?.published_at ?? review.decided_at} /></>
+        {published ? <>{studioBuild ? 'Added to your Studio tools' : 'Deployed to AutoCAD'}<DecisionTime at={publication?.published_at ?? review.decided_at} /></>
           : publicationState === 'rolled_back' ? 'Rolled back'
-            : ['superseded', 'denied'].includes(publicationState) ? 'Not deployed' : 'Deploying to AutoCAD...'}</p> : <>
+            : ['superseded', 'denied'].includes(publicationState) ? (studioBuild ? 'Not added' : 'Not deployed')
+              : studioBuild ? 'Adding to your Studio tools...' : 'Deploying to AutoCAD...'}</p> : <>
         {checksPassed ? <div className="inline-deploy-block">
           {branchBuild && <p className="inline-note">It compiled. It has not run on a drawing yet. Its first run is in AutoCAD.</p>}
           <div className="inline-actions">
             <button type="button" className="chip-act" disabled={busy || !visible}
-              onClick={() => { track('deploy.clicked'); void decide('approve') }}>{busy ? 'Deploying...' : 'Deploy to AutoCAD'}</button>
+              onClick={() => { track('deploy.clicked'); void decide('approve') }}>
+              {studioBuild ? (busy ? 'Adding...' : 'Add to Studio tools') : (busy ? 'Deploying...' : 'Deploy to AutoCAD')}</button>
           </div>
-        </div> : <p>{branchBuild ? 'Deploy is available once it compiles. It has not run on a drawing yet.' : 'Deploy is available once the checks pass.'}</p>}
+        </div> : <p>{branchBuild ? 'Deploy is available once it compiles. It has not run on a drawing yet.'
+          : studioBuild ? 'Adding is available once the checks pass.' : 'Deploy is available once the checks pass.'}</p>}
         <details><summary>What will be deployed</summary>
           <ReviewDetails plan={plan} files={files} source={sourceReady && source.file} loadingSource={!sourceReady} compile={compile} />
         </details></> : review ? <p>
@@ -471,16 +499,23 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         </div></> : awaitingApprover ? <>Waiting for an account owner or reviewer{refusalNote && <p>{refusalNote}</p>}</>
           : ['queued', 'running'].includes(stage?.status) ? 'Not yet' : notReported}</dd>
       <dt>Publish</dt><dd>{published
-        ? <>Published to your plugin catalog<DecisionTime at={publication?.published_at ?? decision?.decided_at
+        ? <>{studioBuild ? 'Published to your Studio tools' : 'Published to your plugin catalog'}<DecisionTime at={publication?.published_at ?? decision?.decided_at
           ?? (stage?.status === 'published' ? stage.updated_at : null)} />
           {validPackage && <span title={packageDigest}> · v{packageVersion} · {packageDigest.slice(0, 12)}{' '}
             <button type="button" className="chip-neutral" aria-label="Copy package digest" title={packageDigest}
               onClick={() => navigator.clipboard?.writeText(packageDigest)?.catch(() => {})}>Copy</button>
           </span>}</>
-        : publishLabel(publicationState, stage?.publication?.reason_code)
+        : studioBuild && publicationState === 'rolled_back' ? 'Rolled back from your Studio tools'
+          : publishLabel(publicationState, stage?.publication?.reason_code)
           || (['queued', 'running', 'staged'].includes(stage?.status) ? 'Not yet' : notReported)}</dd>
-      {published ? <DeployTarget renderAutoCADRow={autoCADRow} /> : autoCADRow()}
+      {studioBuild ? <><dt>AutoCAD</dt><dd>Runs in Studio. AutoCAD needs its own build.</dd></>
+        : published ? <DeployTarget renderAutoCADRow={autoCADRow} /> : autoCADRow()}
     </dl>
+    {studioBuild && (['staged', 'published'].includes(stage?.status) || published) && <div className="inline-actions">
+      <p>The AutoCAD build requires a new plan approval.</p>
+      <button type="button" className="chip-neutral" disabled={busy || autocadRequested || disabled} onClick={requestAutoCAD}>
+        {autocadRequested ? 'AutoCAD build requested' : 'Build it for AutoCAD'}</button>
+    </div>}
     {branchBuild && ['staged', 'published'].includes(stage?.status) && Array.isArray(plan?.acceptance) && plan.acceptance.length > 0
       && <details className="inline-review-details"><summary>What to check after you run it</summary>
         <ul>{plan.acceptance.map((check, i) => <li key={i}>{check}</li>)}</ul></details>}

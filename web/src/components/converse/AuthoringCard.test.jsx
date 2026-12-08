@@ -26,6 +26,7 @@ const mount = async (props = {}) => {
 }
 const button = name => screen.getByRole('button', { name })
 const retryMessage = 'Try the same build again. Re-propose the same build plan unchanged for approval, then retry author_tool with the new plan_confirmation_id and {"retry_of_change_set_id":"change"}.'
+const autocadRequest = 'Build the same tool for AutoCAD. Re-propose this build plan unchanged except target "branch", for approval, then build it.'
 const advance = async ms => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 beforeEach(() => {
   getAuthorStage.mockResolvedValue(staged)
@@ -108,7 +109,65 @@ it.each(['branch', 'studio'])('explains the deploy gate for a %s build', async t
   await mount()
   expect(screen.getByText(target === 'branch'
     ? 'Deploy is available once it compiles. It has not run on a drawing yet.'
-    : 'Deploy is available once the checks pass.')).toBeVisible()
+    : 'Adding is available once the checks pass.')).toBeVisible()
+})
+
+it('offers to add a staged Studio build to Studio tools', async () => {
+  getAuthorStage.mockResolvedValue({ ...staged, plan: { target: 'studio' } })
+  const { container } = await mount()
+  expect(button('Add to Studio tools')).toBeEnabled()
+  expect(screen.queryByRole('button', { name: 'Deploy to AutoCAD' })).toBeNull()
+  expect(screen.getByText('AutoCAD').nextElementSibling).toHaveTextContent(/^Runs in Studio\. AutoCAD needs its own build\.$/)
+  expect(container).not.toHaveTextContent('AutoCAD picks it up')
+})
+
+it('sends one AutoCAD build request for a Studio proposal', async () => {
+  let finishRequest
+  const sendTurn = vi.fn(() => new Promise(resolve => { finishRequest = resolve }))
+  const onRetry = vi.fn()
+  await mount({ proposal: { ...proposal, plan: { ...proposal.plan, target: 'studio' } }, sendTurn, onRetry })
+  const request = button('Build it for AutoCAD')
+  fireEvent.click(request)
+  expect(request).toBeDisabled()
+  fireEvent.click(request)
+  await act(async () => finishRequest({ turn_id: 't1' }))
+  expect(sendTurn).toHaveBeenCalledExactlyOnceWith(autocadRequest)
+  expect(postMessage).not.toHaveBeenCalled()
+  expect(onRetry).toHaveBeenCalledExactlyOnceWith('t1')
+  expect(track).toHaveBeenCalledExactlyOnceWith('build.autocad_requested')
+  expect(button('AutoCAD build requested')).toBeDisabled()
+})
+
+it('posts the AutoCAD build request when no sender is provided', async () => {
+  getAuthorStage.mockResolvedValue({ ...staged, plan: { target: 'studio' } })
+  postMessage.mockResolvedValue({ turn_id: 't1' })
+  await mount()
+  await act(async () => fireEvent.click(button('Build it for AutoCAD')))
+  expect(postMessage).toHaveBeenCalledExactlyOnceWith('session', { text: autocadRequest })
+  expect(button('AutoCAD build requested')).toBeDisabled()
+})
+
+it('makes the AutoCAD build request available again after a send fails', async () => {
+  getAuthorStage.mockResolvedValue({ ...staged, plan: { target: 'studio' } })
+  postMessage.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue({ turn_id: 't1' })
+  await mount()
+  await act(async () => fireEvent.click(button('Build it for AutoCAD')))
+  expect(screen.getByRole('alert')).toHaveTextContent('Could not send the AutoCAD build request. Try again.')
+  expect(button('Build it for AutoCAD')).toBeEnabled()
+  await act(async () => fireEvent.click(button('Build it for AutoCAD')))
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(button('AutoCAD build requested')).toBeDisabled()
+})
+
+it('disables AutoCAD build requests when the card is disabled', async () => {
+  getAuthorStage.mockResolvedValue({ ...staged, plan: { target: 'studio' } })
+  await mount({ disabled: true })
+  expect(button('Build it for AutoCAD')).toBeDisabled()
+})
+
+it('withholds the AutoCAD build request for an untargeted build', async () => {
+  await mount()
+  expect(screen.queryByRole('button', { name: 'Build it for AutoCAD' })).toBeNull()
 })
 
 it.each(['staged', 'published'])('lists checks for a built Branch tool with status %s', async status => {
@@ -640,6 +699,50 @@ it('discloses the number of HTML escapes Studio decoded in an accepted source', 
 const packageDigest = '0123456789abcdef'.repeat(4)
 const publishedPackage = { state: 'published', published_at: '2026-11-21T03:15:47Z',
   name: 'roof', version: '1.2.0', package_digest: packageDigest }
+
+it('publishes a self-approved Studio build to Studio tools', async () => {
+  const studioStage = { ...staged, plan: { target: 'studio' } }
+  getAuthorStage.mockResolvedValueOnce(studioStage).mockResolvedValue({ ...studioStage,
+    status: 'published', review: selfReview, publication: publishedPackage })
+  let finishApproval
+  postReview.mockReturnValue(new Promise(resolve => { finishApproval = resolve }))
+  const { container } = await mount()
+  fireEvent.click(button('Add to Studio tools'))
+  expect(button('Adding...')).toBeDisabled()
+  await act(async () => finishApproval({ change_set_id: 'change', ...selfReview, status: 'published' }))
+  expect(postReview).toHaveBeenCalledExactlyOnceWith({ change_set_id: 'change', staged_commit: receipt.staged_commit,
+    catalog_digest: receipt.catalog_digest, decision: 'approve' })
+  expect(track).toHaveBeenCalledWith('deploy.clicked')
+  expect(screen.getByText(/Added to your Studio tools/).querySelector('time'))
+    .toHaveAttribute('datetime', new Date(publishedPackage.published_at).toISOString())
+  expect(screen.getByText(/Published to your Studio tools/)).toHaveTextContent(' · v1.2.0 · 0123456789ab')
+  expect(button('Copy package digest')).toHaveAttribute('title', packageDigest)
+  expect(button('Build it for AutoCAD')).toBeEnabled()
+  expect(container).not.toHaveTextContent(/plugin catalog|Deployed to AutoCAD|AutoCAD picks it up|Not seen in AutoCAD/)
+  expect(Array.from(container.querySelectorAll('dt'), row => row.textContent)).not.toContain('Target')
+})
+
+it.each([
+  ['rolled_back', 'Rolled back', 'Rolled back from your Studio tools'],
+  ['denied', 'Not added', 'Not published: changes were requested'],
+  ['superseded', 'Not added', 'Not published: another change was published first'],
+  ['publishing', 'Adding to your Studio tools...', 'Publishing...'],
+])('shows Studio approval and publication copy in state %s', async (state, approval, publish) => {
+  getAuthorStage.mockResolvedValue({ ...staged, plan: { target: 'studio' }, review: selfReview, publication: { state } })
+  await mount()
+  expect(screen.getByText('Deploy').nextElementSibling.textContent).toBe(approval)
+  expect(screen.getByText('Publish').nextElementSibling.textContent).toBe(publish)
+  expect(screen.getByText('AutoCAD').nextElementSibling.textContent).toBe('Runs in Studio. AutoCAD needs its own build.')
+})
+
+it('keeps the AutoCAD delivery copy for a published Branch build', async () => {
+  getAuthorStage.mockResolvedValue({ ...staged, target: 'branch', status: 'published',
+    review: selfReview, publication: publishedPackage })
+  await mount()
+  expect(screen.getByText(/Deployed to AutoCAD/)).toBeVisible()
+  expect(screen.getByText(/Published to your plugin catalog/)).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Build it for AutoCAD' })).toBeNull()
+})
 
 it('shows the Target row after the AutoCAD row for a published card', async () => {
   getAuthorStage.mockResolvedValue({ ...staged, review: selfReview, publication: publishedPackage })
