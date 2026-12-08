@@ -9,9 +9,13 @@ import {
 
 const base = { VITE_MOCK: '0', VITE_CAT_PROOF: '1', VITE_API_BASE: 'http://leaf-proof.invalid', VITE_TENANT_ID: 'cat-litmus-tenant' }
 
-test('preview is opt-in and rejects ambiguous values', () => {
+test('preview defaults on in CI, off locally, and respects explicit overrides', () => {
   assert.equal(previewEnabled({}), false)
+  assert.equal(previewEnabled({ CI: '0' }), false)
+  assert.equal(previewEnabled({ CI: '1' }), true)
+  assert.equal(previewEnabled({ CI: 'true' }), true)
   assert.equal(previewEnabled({ LEAF_PW_PREVIEW: '0' }), false)
+  assert.equal(previewEnabled({ CI: '1', LEAF_PW_PREVIEW: '0' }), false)
   assert.equal(previewEnabled({ LEAF_PW_PREVIEW: '1' }), true)
   assert.throws(() => previewEnabled({ LEAF_PW_PREVIEW: 'yes' }), /must be 0 or 1/)
 })
@@ -38,7 +42,13 @@ test('web server stays on next dev unless preview is enabled', () => {
   assert.equal(preview.command, 'node scripts/proof-preview.mjs --port 15010')
   assert.equal(preview.preview, true)
   assert.ok(preview.timeout >= 300_000)
+  const ciPreview = proofWebServer({ port: 15020, env: base, processEnv: { CI: '1', LEAF_GATE_BROWSER_SUITE: 'web-author-quota-gate' } })
+  assert.equal(ciPreview.command, 'node scripts/proof-preview.mjs --port 15020')
+  assert.equal(ciPreview.preview, true)
+  const ciOptOut = proofWebServer({ port: 15020, env: base, processEnv: { CI: '1', LEAF_PW_PREVIEW: '0', LEAF_GATE_BROWSER_SUITE: 'web-author-quota-gate' } })
+  assert.equal(ciOptOut.preview, false)
   for (const suite of DEV_SERVER_SUITES) {
+    assert.equal(proofWebServer({ port: 15000, env: base, processEnv: { CI: '1', LEAF_GATE_BROWSER_SUITE: suite } }).preview, false)
     assert.equal(proofWebServer({ port: 15000, env: base, processEnv: { LEAF_PW_PREVIEW: '1', LEAF_GATE_BROWSER_SUITE: suite } }).preview, false)
   }
   assert.throws(() => proofWebServer({ port: 0, env: base, processEnv: {} }), /Invalid preview port/)

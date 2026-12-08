@@ -2,7 +2,8 @@
 // env, built once and served by the static preview server, in place of one
 // `next dev --webpack` compiler per suite (1.5 to 2.5 GiB anonymous RSS each).
 //
-// Opt-in with LEAF_PW_PREVIEW=1. Flags such as VITE_LIFECYCLE_UI and
+// Default-on under CI (CI=1/true) and opt-in locally via LEAF_PW_PREVIEW=1;
+// LEAF_PW_PREVIEW=0 forces `next dev` anywhere. Flags such as VITE_LIFECYCLE_UI and
 // VITE_IOS_SURFACE are folded at build time, so the bundle key covers every
 // browser-visible env value plus the source identity. Builds serialize on one
 // cross-process lock because `next build` shares web/.next and web/out.
@@ -30,7 +31,8 @@ export const DEV_SERVER_SUITES = Object.freeze(['web-studio-panels-proof'])
 
 export function previewEnabled(env = process.env) {
   const raw = env.LEAF_PW_PREVIEW
-  if (raw === undefined || raw === '' || raw === '0') return false
+  if (raw === undefined || raw === '') return env.CI === '1' || env.CI === 'true'
+  if (raw === '0') return false
   if (raw === '1') return true
   throw new Error('LEAF_PW_PREVIEW must be 0 or 1')
 }
