@@ -34,7 +34,7 @@ async function newest(path) {
 
 // Call in global setup, before stack boot timing. Engine preparation also
 // creates the deployment's pkg-web artifacts when the toolchain is available.
-export async function prepareProductionBundle({ webRoot = web, ensureEngine = ensureEngineArtifacts, runBuild = null, stageEngine = null, at = () => new Date().toISOString() } = {}) {
+export async function prepareProductionBundle({ webRoot = web, ensureEngine = ensureEngineArtifacts, runBuild = null, stageEngine = null, at = () => new Date().toISOString(), coldBuild = process.env.LEAF_WALK_COLD_BUILD === '1' } = {}) {
   if (building) return building
   building = (async () => {
     const web = webRoot
@@ -72,8 +72,14 @@ export async function prepareProductionBundle({ webRoot = web, ensureEngine = en
       return dist
     }
     if (!await exists(join(web, 'node_modules'))) throw new Error('Production bundle needs web/node_modules; install the web prerequisites first')
-    for (const path of PRODUCTION_BUILD_COLD_DIRS) {
-      await rm(join(web, path), { recursive: true, force: true })
+    // WL65 forced a cold .next so folded flags could not leak between builds.
+    // WL66 keys the production webpack cache on those flags (next.config.mjs
+    // flagAwareCacheVersion), so the warm cache is now safe and shared with
+    // the CI web-build. A cold rebuild stays available by explicit request.
+    if (coldBuild) {
+      for (const path of PRODUCTION_BUILD_COLD_DIRS) {
+        await rm(join(web, path), { recursive: true, force: true })
+      }
     }
     // npm's Windows shim needs cmd.exe; no user-controlled command is interpolated.
     const command = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : 'npm'

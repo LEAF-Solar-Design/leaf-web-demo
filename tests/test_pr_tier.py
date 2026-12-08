@@ -682,6 +682,7 @@ DEFERRED_SUITES = {
     "web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
     "web-version-restore-proof-2", "web-author-quota-gate", "studio-walk-regressions",
     "harness-vitest", "server-lab-runs",
+    "scripts-solar-w1-studio-autofill-solve", "web-link-service-flow",
 }
 
 
@@ -731,6 +732,15 @@ def test_unrelated_pr_defers_only_five_suites(runner, monkeypatch, deferred_case
     ("harness-vitest", "platform/migrations/0084_lab_runs.sql"),
     ("server-lab-runs", "server/tests/test_lab_runs.py"),
     ("server-lab-runs", "platform/migrations/0084_lab_runs.sql"),
+    # The #3332 main break that earned autofill-solve its main-broke membership.
+    ("scripts-solar-w1-studio-autofill-solve", "server/solar_project_solve.py"),
+    ("scripts-solar-w1-studio-autofill-solve", "data/rooftop_demo.v2.intake.json"),
+    ("scripts-solar-w1-studio-autofill-solve",
+     "docs/parity/evidence/auto-fill-then-solve/rooftop-demo/studio-responses.json"),
+    ("scripts-solar-w1-studio-autofill-solve", "scripts/solar_w1_studio_solve.py"),
+    ("web-link-service-flow", "web/e2e/local/link-service-flow.spec.mjs"),
+    ("web-link-service-flow", "harness/src/server.ts"),
+    ("web-link-service-flow", "server/site.py"),
 ])
 def test_related_pr_keeps_deferred_suite(runner, monkeypatch, deferred_case, sid, path):
     suites, document = deferred_case
@@ -739,6 +749,16 @@ def test_related_pr_keeps_deferred_suite(runner, monkeypatch, deferred_case, sid
     assert sid in {s.id for s in selected}
     original = next(s for s in suites if s.id == sid)
     assert next(s for s in selected if s.id == sid) is original
+
+
+@pytest.mark.parametrize("changed", [
+    ["web/src/App.jsx"], ["harness/src/server.ts"], ["docs/ci.md", "web/src/api.js"],
+])
+def test_web_or_harness_pr_defers_python_autofill_chain(runner, monkeypatch, deferred_case, changed):
+    # The autofill chain reads scripts/, server/, data/ and docs/parity only.
+    suites, document = deferred_case
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps(changed))
+    assert "scripts-solar-w1-studio-autofill-solve" not in {s.id for s in runner.select_pr_tier(suites, document)}
 
 
 def test_mixed_pr_paths_retain_only_affected_deferred_suites(runner, monkeypatch, deferred_case):

@@ -97,7 +97,11 @@ export default defineConfig({
     } : {}),
     browserName: 'chromium',
     headless: true,
-    video: 'on',
+    // Operator proof receipts (e2e/local/*.spec.mjs) list video.webm, so local
+    // runs keep every video. CI keeps only failure videos: no green-run disk or
+    // upload. Playwright still records each test in this mode, so the encoder
+    // cost remains; LEAF_PROOF_VIDEO=on restores full recording in CI.
+    video: (process.env.CI || process.env.CODEBUILD_BUILD_ID) && process.env.LEAF_PROOF_VIDEO !== 'on' ? 'retain-on-failure' : 'on',
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
     viewport: { width: 1600, height: 1000 },

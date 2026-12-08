@@ -1105,12 +1105,15 @@ def test_browser_config_uses_private_worker_port(tmp_path, worker):
     (package / "index.mjs").write_text('export const defineConfig = value => value;')
     config = tmp_path / "playwright.config.mjs"
     config.write_bytes((Path(__file__).resolve().parents[1] / "web/playwright.config.mjs").read_bytes())
-    # The config imports ./scripts/gate-browser-resources.mjs (node builtins only); copy it beside the config.
+    # The config imports these scripts (node builtins only); copy them beside the config.
     (tmp_path / "scripts").mkdir()
-    (tmp_path / "scripts/gate-browser-resources.mjs").write_bytes(
-        (Path(__file__).resolve().parents[1] / "web/scripts/gate-browser-resources.mjs").read_bytes())
+    for name in ("gate-browser-resources.mjs", "proof-preview.mjs", "next-runtime.mjs"):
+        (tmp_path / "scripts" / name).write_bytes(
+            (Path(__file__).resolve().parents[1] / "web/scripts" / name).read_bytes())
     env = dict(os.environ)
     env.pop("LEAF_NATIVE_GATE_WORKER", None)
+    env.pop("LEAF_PW_PREVIEW", None)
+    env.pop("LEAF_GATE_BROWSER_SUITE", None)
     if worker is not None:
         env["LEAF_NATIVE_GATE_WORKER"] = worker
     result = subprocess.run(["node", "--input-type=module", "-e",
@@ -1127,6 +1130,17 @@ def test_browser_config_uses_private_worker_port(tmp_path, worker):
     assert value["webServer"]["url"] == f"http://127.0.0.1:{port}/app"
     assert value["webServer"]["command"] == f"npm run dev -- --hostname 127.0.0.1 --port {port}"
     assert value["webServer"]["reuseExistingServer"] is False
+    if worker is None:
+        # Opt-in shared proof export: same port and readiness URL, no next dev.
+        env["LEAF_PW_PREVIEW"] = "1"
+        result = subprocess.run(["node", "--input-type=module", "-e",
+            "import c from './playwright.config.mjs'; console.log(JSON.stringify(c));"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        preview = json.loads(result.stdout)["webServer"]
+        assert preview["command"] == f"node scripts/proof-preview.mjs --port {port}"
+        assert preview["url"] == f"http://127.0.0.1:{port}/app"
+        assert preview["timeout"] >= 300_000
 
 
 @pytest.mark.parametrize("count", [True, False, 0, 3, 5, 16, 4.0, "4", None])

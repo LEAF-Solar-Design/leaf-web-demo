@@ -96,16 +96,25 @@ export function bundleManifest(distDir, sourceSha) {
   }
 }
 
-// Static exports cannot use `next start`. Preview the emitted Next bundle
-// with the same root-shell fallback as nginx, without a Vite runtime.
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) && process.argv.includes('--preview')) {
-  const distDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../dist')
-  if (!existsSync(path.join(distDir, 'index.html'))) throw new Error('Run npm run build before preview')
-  const portIndex = process.argv.indexOf('--port')
-  const port = Number(portIndex === -1 ? 5175 : process.argv[portIndex + 1])
+export const DEFAULT_PREVIEW_DIST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../dist')
+
+export function previewPort(raw) {
+  const port = Number(raw)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid preview port')
-  const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.wasm': 'application/wasm', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.ico': 'image/x-icon' }
-  createServer((request, response) => {
+  return port
+}
+
+const PREVIEW_TYPES = Object.freeze({ '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.wasm': 'application/wasm', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.ico': 'image/x-icon' })
+
+// Static exports cannot use `next start`. Preview the emitted Next bundle
+// with the same root-shell fallback as nginx, without a Vite runtime. One
+// Node process, no compiler: tens of MiB instead of a 2 GiB `next dev`.
+export function startPreviewServer({ distDir = DEFAULT_PREVIEW_DIST, port = 5175, host = '127.0.0.1', label = 'Next static export preview' } = {}) {
+  distDir = path.resolve(distDir)
+  if (!existsSync(path.join(distDir, 'index.html'))) throw new Error('Run npm run build before preview')
+  previewPort(port)
+  const types = PREVIEW_TYPES
+  return createServer((request, response) => {
     try {
       const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
       const requested = path.resolve(distDir, `.${pathname}`)
@@ -123,5 +132,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     } catch {
       response.writeHead(400).end()
     }
-  }).listen(port, '127.0.0.1', () => console.log(`Next static export preview: http://127.0.0.1:${port}`))
+  }).listen(port, host, () => console.log(`${label}: http://${host}:${port}`))
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) && process.argv.includes('--preview')) {
+  const portIndex = process.argv.indexOf('--port')
+  const dirIndex = process.argv.indexOf('--dir')
+  startPreviewServer({
+    port: previewPort(portIndex === -1 ? 5175 : process.argv[portIndex + 1]),
+    distDir: dirIndex === -1 ? DEFAULT_PREVIEW_DIST : path.resolve(process.argv[dirIndex + 1]),
+  })
 }

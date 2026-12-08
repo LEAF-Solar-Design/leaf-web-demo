@@ -1,6 +1,7 @@
 import { defineConfig } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
+import { proofWebServer } from './scripts/proof-preview.mjs'
 
 const worker = process.env.LEAF_NATIVE_GATE_WORKER ?? '0'
 if (!/^[0-7]$/.test(worker)) throw new Error('Invalid native gate worker')
@@ -14,6 +15,17 @@ const python = process.env.LEAF_PAGE_SMOKE_PYTHON || 'python3'
 // The worker already retains this namespace on failure. Keep textual reports
 // before optional binary attachments within its existing per-job size limits.
 const reports = `/tmp/gate-results/page-service-smoke/w${worker}-${randomUUID()}`
+// The browser still talks to the real Python service above; only the web
+// shell changes. LEAF_PW_PREVIEW=1 serves the shared prebuilt proof export.
+const web = proofWebServer({
+  port,
+  env: {
+    VITE_MOCK: '0', VITE_CAT_PROOF: '1',
+    VITE_API_BASE: 'http://leaf-proof.invalid',
+    VITE_INTEGRATIONS_API_ORIGIN: 'https://ops-proof.invalid',
+    VITE_TENANT_ID: 'cat-litmus-tenant',
+  },
+})
 
 export default defineConfig({
   testDir: './e2e',
@@ -38,16 +50,11 @@ export default defineConfig({
     stdout: 'ignore', stderr: 'pipe', reuseExistingServer: false,
     gracefulShutdown: { signal: 'SIGTERM', timeout: 15_000 },
   }, {
-    command: `npm run dev -- --hostname 127.0.0.1 --port ${port}`,
+    command: web.command,
     url: `${baseURL}/app`,
-    timeout: 120_000,
+    timeout: web.timeout,
     stdout: 'ignore', stderr: 'pipe', reuseExistingServer: false,
     gracefulShutdown: { signal: 'SIGTERM', timeout: 15_000 },
-    env: {
-      VITE_MOCK: '0', VITE_CAT_PROOF: '1',
-      VITE_API_BASE: 'http://leaf-proof.invalid',
-      VITE_INTEGRATIONS_API_ORIGIN: 'https://ops-proof.invalid',
-      VITE_TENANT_ID: 'cat-litmus-tenant',
-    },
+    env: web.env,
   }],
 })
