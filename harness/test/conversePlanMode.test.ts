@@ -523,4 +523,96 @@ describe("converse inline authoring", () => {
       expect(offWire.tools.find((tool: { name: string }) => tool.name === name)?.parameters).toEqual(mounted.get(name));
     }
   });
+
+  it("dispatches author_tool exactly once when the model ends an approved plan turn without calling it", async () => {
+    const { turn, authorToolFromPlan } = await setup();
+    await turn({ text: "Plan" }, async ({ tools }) => {
+      await tools.execute("propose_plan", { plan });
+    });
+    authorToolFromPlan.mockResolvedValueOnce({
+      contract: "leaf.customization-stage-job.v1",
+      change_set_id: "11111111-1111-4111-8111-111111111111",
+      plan_confirmation_id: "plan-1",
+      status: "queued",
+      plan: { tool_name: plan.tool_name },
+    });
+    const events = await turn({ confirm: { confirmationId: "plan-1", approved: true } }, async () => {
+      // Model says nothing and makes no tool calls.
+    });
+    expect(authorToolFromPlan).toHaveBeenCalledTimes(1);
+    expect(authorToolFromPlan.mock.calls[0]![1]).toEqual({ plan_confirmation_id: "plan-1", mode: "build" });
+    const toolResult = events.find(e => e.type === "tool_result" && e.data.tool === "author_tool");
+    expect(toolResult?.data).toMatchObject({
+      ok: true,
+      result: { change_set_id: "11111111-1111-4111-8111-111111111111", plan_confirmation_id: "plan-1" },
+    });
+    const text = events.filter(e => e.type === "text_delta").map(e => String(e.data.text)).join("");
+    expect(text).toContain("Next step: when the build card shows");
+  });
+
+  it("supplies the approved plan_confirmation_id when the model omits it on an approved plan turn", async () => {
+    const { turn, authorToolFromPlan } = await setup();
+    await turn({ text: "Plan" }, async ({ tools }) => {
+      await tools.execute("propose_plan", { plan });
+    });
+    await turn({ confirm: { confirmationId: "plan-1", approved: true } }, async ({ tools }) => {
+      const res = await tools.execute("author_tool", { mode: "build", description: "Count panels" });
+      expect(res.isError).not.toBe(true);
+    });
+    expect(authorToolFromPlan).toHaveBeenCalledTimes(1);
+    expect(authorToolFromPlan.mock.calls[0]![1]).toEqual({ plan_confirmation_id: "plan-1", mode: "build" });
+  });
+
+  it("explains clearly when an approved plan's fallback build is denied by the gate", async () => {
+    const { turn, check, authorToolFromPlan } = await setup();
+    await turn({ text: "Plan" }, async ({ tools }) => {
+      await tools.execute("propose_plan", { plan });
+    });
+    check.mockResolvedValueOnce({ decision: "deny", reason: "rate_limit_exceeded: high (10/10)" });
+    const events = await turn({ confirm: { confirmationId: "plan-1", approved: true } }, async () => {});
+    expect(authorToolFromPlan).not.toHaveBeenCalled();
+    const text = events.filter(e => e.type === "text_delta").map(e => String(e.data.text)).join("");
+    expect(text).toContain("hourly build rate limit");
+    expect(text).not.toMatch(/[—–]/);
+  });
+
+  it("recovers an approved plan confirmation across harness store loss and builds exactly once", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async url => Response.json(
+      String(url).endsWith("/project-drawing-state")
+        ? { binding: null }
+        : {
+            contract: "leaf.customization-stage-job.v1",
+            change_set_id: "22222222-2222-4222-8222-222222222222",
+            plan_confirmation_id: "plan-lost",
+            status: "queued",
+            plan: { tool_name: plan.tool_name },
+          },
+    ));
+    const appRun = new HttpAppRunClient({ baseUrl: "http://app.test", dispatchSecret: "test", fetchImpl });
+    const runner: SpineConverseRunner = { async *run() {
+      yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+    } };
+    // Fresh store: simulates a harness restart/store wipe between propose and approve,
+    // and also omits context_packet to verify plan confirm still stays in plan mode.
+    const adapter = new SpineTurnAdapter({
+      store: new FakeSessionStore(), oauth: new FakeOAuthGrantProvider(), appRun, runnerFor: () => runner,
+      gate: { check: async () => ({ decision: "allow" }) },
+    });
+    const events: Array<{ type: string; data: Record<string, unknown> }> = [];
+    for await (const event of adapter.runTurn({
+      tenant_id: "tenant", session_id: "app-session", drawing_id: "drawing", messages: [], turn_id: "build-after-restart",
+      confirm: {
+        confirmation_id: "plan-lost",
+        approved: true,
+        kind: "propose_build_plan",
+        proposal: { tool: null as unknown as string, params: null as unknown as Record<string, unknown> },
+      } as ConverseTurnInput["confirm"],
+    })) {
+      events.push(event);
+    }
+    expect(events.map(e => e.type)).not.toContain("error");
+    const authorCalls = fetchImpl.mock.calls.filter(([url]) => String(url).endsWith("/api/author"));
+    expect(authorCalls).toHaveLength(1);
+    expect(JSON.parse(String(authorCalls[0]![1]?.body))).toEqual({ plan_confirmation_id: "plan-lost", mode: "build" });
+  });
 });

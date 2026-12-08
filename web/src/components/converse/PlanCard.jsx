@@ -38,7 +38,7 @@ function decisionErrorText(e) {
 // send count, mark/waitForTurn park a confirm refused with 409
 // turn_in_progress until the active turn ends (resolves false when it never
 // may retry). Without a gate a busy refusal falls back to Resume at once.
-export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, resolved, pending, disabled, onResumed, confirmGate }) {
+export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, resolved, pending, disabled, onResumed, confirmGate, buildFailure = '' }) {
   const { confirmation_id: id, revision, plan } = proposal
   const [editing, setEditing] = useState(false)
   const [feedback, setFeedback] = useState('')
@@ -52,6 +52,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
   const [recorded, setRecorded] = useState(null)
   const [done, setDone] = useState(null)
   const [expired, setExpired] = useState(false)
+  const [staleResume, setStaleResume] = useState(false)
   const [error, setError] = useState('')
   const lastDeadline = useRef(NaN)
   const suppliedDeadline = typeof expiresAt === 'number'
@@ -146,7 +147,12 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       else track(result.planRevised ? 'plan.revised' : 'plan.cancelled')
     } catch (e) {
       if (e.status === 410) setExpired(true)
-      else setError(e.secretRefused ? e.message : decisionErrorText(e))
+      else {
+        if (decisionRecorded && (classifyAgentError(e) === 'approval_stale' || e.body?.approval_recovered === false)) {
+          setStaleResume(true)
+        }
+        setError(e.secretRefused ? e.message : decisionErrorText(e))
+      }
     } finally {
       confirmGate?.release(id)
       busyRef.current = false
@@ -180,7 +186,8 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       answer.other ?? answer.labels?.join(', '))} />}
     {state ? <p className="inline-status" role="status">{state}</p> : continuing && !waiting
       ? <p className="inline-status" role="status">{resume.approved ? 'Approval saved. Continuing...' : 'Denial saved. Continuing...'}</p> : resume && busy
-      ? null : resume
+      ? null : resume && staleResume
+      ? <p className="inline-status" role="status">This approval can no longer be resumed. Ask to re-propose the plan.</p> : resume
       ? <div className="inline-actions"><button type="button" className="chip-act" disabled={busy || disabled}
         onClick={() => decide(resume.approved, resume.feedback)}>Resume {resume.approved ? 'approval' : 'denial'}</button></div>
       : <div className="inline-actions">
@@ -196,6 +203,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
           </div>
         </div>}
       </div>}
+    {state && decision === true && buildFailure && <p className="inline-alert" role="alert">{buildFailure}</p>}
     {!state && (!continuing || waiting) && !error && (busy || disabled) && <p className="inline-status" role="status">
       {waiting ? WAITING_FOR_TURN : busy ? inFlightText : busyReason}</p>}
     {error && !state && <p className="inline-alert" role="alert">{error}</p>}

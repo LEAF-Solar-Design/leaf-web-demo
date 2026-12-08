@@ -824,6 +824,8 @@ export default function ConversePanel({
     const byId = new Map()
     const decisions = new Map() // confirmation_id -> {approved, by}
     const plans = new Map()
+    const approvedConfirmTurns = new Map() // confirmation_id -> approved confirm turn
+    const planAuthoring = new Map() // plan confirmation_id -> change_set_id
     const changeSets = new Set()
     const questionCards = new Map()
     let openQuestions = []
@@ -879,7 +881,11 @@ export default function ConversePanel({
             answered.closed = true
             answered.answers = data.answers.answers
           }
-          if (data.confirm?.approved) t.planId = data.confirm.confirmation_id || data.confirm.confirmationId
+          const confirmCid = data.confirm?.confirmation_id || data.confirm?.confirmationId
+          if (data.confirm?.approved && confirmCid) {
+            t.planId = confirmCid
+            approvedConfirmTurns.set(confirmCid, t)
+          }
           for (const earlier of turns) {
             if (earlier !== t && earlier.started && !earlier.stopReason) {
               earlier.stopReason = 'superseded'
@@ -916,6 +922,7 @@ export default function ConversePanel({
           if (typeof id === 'string' && id && !changeSets.has(id)) {
             changeSets.add(id)
             const planId = data.result?.plan_confirmation_id || open?.args?.plan_confirmation_id || t.planId
+            if (planId) planAuthoring.set(planId, id)
             t.feed.push({ kind: 'authoring', id, planId })
           }
         }
@@ -1001,7 +1008,7 @@ export default function ConversePanel({
     // reading, not a per-turn one, so the newest turn_usage is the truth.
     let latestUsage = null
     for (const t of turns) if (t.usage) latestUsage = t.usage
-    return { turns, decisions, plans, completed, quota, quotaRetry, grant, grantRefused, active, latestUsage,
+    return { turns, decisions, plans, approvedConfirmTurns, planAuthoring, completed, quota, quotaRetry, grant, grantRefused, active, latestUsage,
              activeTurnId: activeTurn ? activeTurn.turnId : null }
   }, [sessionId, events, stoppedTurns, endedTurns])
   modelActiveRef.current = model.active
@@ -1440,6 +1447,11 @@ export default function ConversePanel({
             // A reloaded self-edit chip must carry the SAME facts the live one
             // did; the generic "Run requested tool" line judged nothing.
             <CustomizeChipBody payload={approval.payload} />
+          ) : approval.kind === 'propose_build_plan' && !approval.tool ? (
+          <>
+          Approve <span className="route-tool">build plan</span>
+          <span className="dim"> · {approval.rationale || 'waiting for your decision'}</span>
+          </>
           ) : (
           <>
           Run <span className="route-tool">{approval.tool || 'requested tool'}</span>
@@ -1528,6 +1540,36 @@ export default function ConversePanel({
   // Expired, or answered 409 already decided: either way no decision remains.
   const cardRetired = (item) => cardExpired(item) || staleApprovals[item.id] === true
 
+  const planBuildFailure = (item) => {
+    if (model.decisions.get(item.id)?.approved === false) return ''
+    const localResume = localTurns.find(turn => turn.approvedPlanId === item.id)
+    const confirmTurn = model.approvedConfirmTurns.get(item.id)
+      || (localResume ? model.turns.find(turn => turn.turnId === localResume.turnId) : null)
+    if (!confirmTurn) return ''
+    const turnDone = model.completed.has(confirmTurn.turnId) || stoppedTurns.has(confirmTurn.turnId)
+    if (!turnDone) return ''
+    if (model.planAuthoring.has(item.id)) return ''
+    if (confirmTurn.feed.some(f => f.kind === 'authoring')) return ''
+    if (confirmTurn.feed.some(f => f.kind === 'tool' && f.chip.ok === true
+      && ['finish_project', 'integration_import_original', 'run_capability'].includes(f.chip.tool))) {
+      return ''
+    }
+    const failedAuthor = [...confirmTurn.feed].reverse()
+      .find(f => f.kind === 'tool' && f.chip.tool === 'author_tool' && f.chip.ok === false)
+    if (failedAuthor?.chip.result) {
+      const detail = String(failedAuthor.chip.result).trim().replace(/\s+/g, ' ').slice(0, 180)
+      return `Build did not start: ${detail}. Ask to re-propose the plan to try again.`
+    }
+    const turnErr = confirmTurn.feed.find(f => f.kind === 'error')
+    if (turnErr?.message) {
+      return `Build did not start: ${turnErr.message} Ask to re-propose the plan to try again.`
+    }
+    if (stoppedTurns.has(confirmTurn.turnId) || confirmTurn.stopReason === 'interrupted') {
+      return 'Build was stopped before it started. Ask to re-propose the plan to try again.'
+    }
+    return 'Build did not start after approval. Ask to re-propose the plan to try again.'
+  }
+
   const renderFeedItem = (item, i, turnId) => {
     if (item.kind === 'questions') return <QuestionsCard key={`questions-${sessionId}-${item.id}`}
       sessionId={sessionId} questionId={item.id} questions={item.questions}
@@ -1537,8 +1579,13 @@ export default function ConversePanel({
       const pending = pendingApprovals.find(approval => approval.confirmation_id === item.id)
       return <PlanCard key={`plan-${sessionId}-${item.id}`} sessionId={sessionId} proposal={item.proposal}
         resolved={model.decisions.get(item.id)} pending={pending} expiresAt={planDeadline(item, pending)}
-        replacedBy={item.replacedBy} disabled={planBusy} confirmGate={planConfirmGate} onResumed={(turnId, approved) =>
-          rememberInlineTurn(turnId, approved ? item.id : null)} />
+        replacedBy={item.replacedBy} disabled={planBusy} confirmGate={planConfirmGate}
+        buildFailure={planBuildFailure(item)}
+        onResumed={(resumedTurnId, approved) => {
+          confirmedApprovalsRef.current.add(item.id)
+          setPendingApprovals(prev => prev.filter(approval => approval?.confirmation_id !== item.id))
+          rememberInlineTurn(resumedTurnId, approved ? item.id : null)
+        }} />
     }
     if (item.kind === 'authoring') {
       const resume = localTurns.find(turn => turn.turnId === turnId && turn.approvedPlanId)
