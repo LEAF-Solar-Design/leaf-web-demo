@@ -700,7 +700,87 @@ table.counts td, table.kv td { padding: 6px; border-bottom: 1px solid var(--hair
   overflow-y: auto;
   border-left: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
-  padding: 12px 16px;
+  padding: 10px 12px;
+  box-sizing: border-box;
+}
+.conversation-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: var(--leaf-size-dense);
+}
+.conversation-list-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.conversation-list-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--leaf-radius-control);
+  background: transparent;
+  color: var(--foreground);
+  text-align: left;
+  box-sizing: border-box;
+}
+@media (hover: hover) and (pointer: fine) {
+  .conversation-list-item:hover:not(:disabled) {
+    background: var(--hover-tint);
+  }
+}
+.conversation-list-item[aria-pressed="true"] {
+  background: var(--accent-tint);
+  border-color: color-mix(in srgb, var(--primary) 30%, var(--border));
+  color: var(--foreground);
+}
+.conversation-list-item:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.conversation-row-scope {
+  font-size: var(--leaf-size-caption);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.conversation-row-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--leaf-size-dense);
+  font-weight: 500;
+}
+.conversation-row-when {
+  white-space: nowrap;
+  font-size: var(--leaf-size-caption);
+  font-variant-numeric: tabular-nums;
+}
+.conversation-list-empty {
+  padding: 6px 2px;
+  font-size: var(--leaf-size-caption);
+}
+.conversation-list-older {
+  margin-top: 8px;
+}
+.conversation-list-error {
+  margin: 8px 0 0;
+  padding: 6px 9px;
+  border-radius: var(--leaf-radius-control);
+  background: var(--danger-tint);
+  color: var(--status-danger);
+  font-size: var(--leaf-size-caption);
 }
 aside.rail {
   border-left: 1px solid var(--border);
@@ -2049,74 +2129,405 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
 /* SB3: the bar never carries a drop halo — the focused-composer ring is the only pop */
 .bar .primary, .bar-dock .primary { box-shadow: none; }
 
-/* ---------------- Converse panel (agent tier — ADDITIVE ONLY) ----------------
-   The tier-2 conversational surface, styled inside the identity: paper card
-   + hairline border like every pane; assistant text is plain ink prose;
-   tool activity is quiet mono chips; confirm cards reuse .strip-decision /
-   .cap / .chip-act verbatim (RoutePanel's language). */
+/* ---------------- Converse panel (chat window) ----------------
+   Modern assistant chat layout built on existing light/dark CSS tokens:
+   single-row header, independently scrolling transcript with floating jump pill,
+   right-aligned tinted user bubbles, full-width left-aligned assistant prose
+   with compact attribution, unified inline cards, and a pinned auto-growing
+   composer frame. */
 .converse-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   background: var(--card);
   border: 1px solid var(--border);
-  border-radius: var(--leaf-radius-key);
+  border-radius: var(--leaf-radius-card);
   margin-top: 14px;
   overflow: hidden;
   box-shadow: 0 1px 3px rgba(25, 29, 26, .06);
 }
 .converse-head {
-  display: flex; align-items: center; gap: 9px;
-  padding: 10px 14px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   font-size: var(--leaf-size-dense);
+  box-sizing: border-box;
 }
-.converse-title { font-weight: 600; color: var(--foreground); }
-.converse-head .dim { font-size: var(--leaf-size-caption); }
-.converse-spacer { flex: 1; }
-.converse-card .banner { margin-top: 0; } /* banners dock flush under the head */
+.converse-title {
+  font-weight: 600;
+  color: var(--foreground);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.converse-spacer { flex: 1 1 auto; min-width: 4px; }
+.converse-head button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 5px 10px;
+  border-radius: var(--leaf-radius-control);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--leaf-size-caption);
+  font-weight: 500;
+}
+@media (hover: hover) and (pointer: fine) {
+  .converse-head button:hover:not(:disabled) {
+    background: var(--hover-tint);
+    color: var(--foreground);
+  }
+}
+.converse-card :is(button, a, summary, textarea, input):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* Compact inline banners docked cleanly below the header */
+.converse-card .banner,
+.converse-banner {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 8px 12px 0;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border));
+  border-radius: var(--leaf-radius-control);
+  background: var(--warn-tint);
+  color: var(--foreground);
+  font-size: var(--leaf-size-caption);
+  line-height: 1.45;
+  box-shadow: none;
+}
+.converse-banner::before { display: none; }
+.converse-banner-error {
+  border-color: color-mix(in srgb, var(--status-danger) 35%, var(--border));
+  background: var(--danger-tint);
+}
+.converse-banner a {
+  color: var(--primary);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.converse-banner details {
+  flex: 1 1 100%;
+  font-size: var(--leaf-size-caption);
+  color: var(--muted);
+}
+.converse-banner summary { cursor: pointer; }
+
+/* Transcript viewport + floating Jump to latest overlay */
+.converse-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
 .converse-log {
-  padding: 12px 14px;
-  display: flex; flex-direction: column; gap: 12px;
-  max-height: 420px; overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 200px;
+  max-height: min(460px, 60dvh);
+  padding: 14px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
 }
-.converse-turn { display: flex; flex-direction: column; gap: 8px; }
-.converse-msg { font-size: var(--leaf-size-dense); line-height: 1.5; white-space: pre-wrap; }
+
+/* Empty state: centered welcome + clickable CAD tool authoring starters */
+.converse-empty {
+  margin: auto;
+  padding: 20px 8px;
+  width: 100%;
+  max-width: 380px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+  box-sizing: border-box;
+}
+.converse-empty-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--accent-tint);
+  color: var(--primary);
+  margin-bottom: 4px;
+}
+.converse-empty-mark svg { width: 16px; height: 16px; }
+.converse-empty-title {
+  margin: 0;
+  font-size: var(--leaf-size-body);
+  font-weight: 600;
+  color: var(--foreground);
+  line-height: 1.35;
+}
+.converse-empty-sub {
+  margin: 0 0 10px;
+  font-size: var(--leaf-size-dense);
+  color: var(--muted);
+  line-height: 1.45;
+}
+.converse-starter-list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.converse-starter-btn {
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--leaf-radius-control);
+  background: var(--sheet);
+  color: var(--foreground);
+  font-size: var(--leaf-size-dense);
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+@media (hover: hover) and (pointer: fine) {
+  .converse-starter-btn:hover {
+    border-color: var(--primary);
+    background: var(--accent-tint);
+  }
+}
+
+/* Turns & messages */
+.converse-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.converse-msg {
+  font-size: var(--leaf-size-body);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  min-width: 0;
+  overflow-wrap: break-word;
+  box-sizing: border-box;
+}
 .converse-msg[data-converse-role="user"] {
   align-self: flex-end;
   max-width: 85%;
   color: var(--foreground);
   background: var(--accent-tint);
+  border: 1px solid color-mix(in srgb, var(--primary) 18%, var(--border));
+  border-radius: var(--leaf-radius-sheet) var(--leaf-radius-sheet) var(--leaf-radius-key) var(--leaf-radius-sheet);
+  padding: 9px 13px;
+  overflow-wrap: anywhere;
+}
+.converse-user-images {
+  align-self: flex-end;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 85%;
+}
+.converse-user-images img {
+  object-fit: cover;
   border-radius: var(--leaf-radius-control);
-  padding: 8px 12px;
+  border: 1px solid var(--border);
+  display: block;
+}
+.converse-user-note {
+  align-self: flex-end;
+}
+.converse-assistant-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.converse-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--accent-tint);
+  color: var(--primary);
+  flex: none;
+}
+.converse-author {
+  font-size: var(--leaf-size-caption);
+  font-weight: 600;
+  color: var(--muted);
+  line-height: 1.2;
 }
 .converse-msg[data-converse-role="assistant"] {
-  align-self: stretch; width: 100%;
-  color: var(--foreground); background: transparent;
+  align-self: stretch;
+  width: 100%;
+  max-width: 65ch;
+  color: var(--foreground);
+  background: transparent;
   font-size: var(--leaf-size-body);
+  line-height: 1.5;
+  white-space: normal;
 }
-.converse-msg[data-converse-role="user"]::before,
-.converse-confirm[data-converse-role="decision"]::before,
-.converse-question[data-converse-role="question"]::before {
-  display: block;
-  font-size: calc(var(--leaf-size-caption) - 1px);
-  font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em;
+
+/* Assistant Markdown typography & code blocks */
+.converse-md-p {
+  margin: 0;
+  white-space: pre-wrap;
 }
-.converse-msg[data-converse-role="user"]::before { content: "You"; }
-/* Assistant turns carry no per-turn label: the panel head already says
-   Assistant, and repeating it on every reply was noise (P8, D21). */
+.converse-md-p + .converse-md-p,
+.converse-md-p + .converse-md-list,
+.converse-md-list + .converse-md-p {
+  margin-top: 8px;
+}
+.converse-md-h {
+  margin: 12px 0 4px;
+  font-weight: 600;
+  color: var(--foreground);
+  line-height: 1.35;
+}
+.converse-md-h:first-child { margin-top: 0; }
+.converse-md-list {
+  margin: 6px 0;
+  padding-left: 1.35em;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.converse-md-code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--leaf-radius-key);
+  padding: 1px 5px;
+  overflow-wrap: anywhere;
+}
+.converse-md-codeblock {
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--leaf-radius-control);
+  background: var(--code-bg);
+  overflow: hidden;
+  max-width: 100%;
+}
+.converse-md-codehead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--leaf-size-caption);
+  color: var(--muted);
+}
+.converse-md-lang {
+  font-family: var(--font-mono);
+  font-size: var(--leaf-size-caption);
+  text-transform: lowercase;
+}
+.converse-md-copy {
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--leaf-radius-key);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--leaf-size-caption);
+  font-weight: 500;
+  cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) {
+  .converse-md-copy:hover {
+    background: var(--hover-tint);
+    border-color: var(--border);
+    color: var(--foreground);
+  }
+}
+.converse-md-pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--leaf-size-dense);
+  line-height: 1.54;
+  color: var(--foreground);
+  background: transparent;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.converse-md-table-wrap {
+  margin: 8px 0;
+  overflow-x: auto;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--leaf-radius-control);
+}
+.converse-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--leaf-size-dense);
+  text-align: left;
+}
+.converse-md-table th,
+.converse-md-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.converse-md-table th {
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--code-bg);
+}
+.converse-md-table tr:last-child td { border-bottom: 0; }
+.converse-msg a {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Tool activity rows */
 .converse-tool-row[data-converse-role="tool"] {
-  display: flex; gap: 8px; flex-direction: column;
-  list-style: none; margin: 0; padding: 0;
+  display: flex;
+  gap: 8px;
+  flex-direction: column;
+  list-style: none;
+  margin: 0;
+  padding: 0;
 }
 .converse-tool-chip {
-  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 7px;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   align-self: stretch;
   font: 500 var(--leaf-size-dense) var(--font-mono);
-  color: var(--foreground);
-  background: var(--card);
+  color: var(--muted);
+  background: var(--sheet);
   border: 1px solid var(--border);
-  /* control radius, not a 999px pill: a wrapped multi-line chip stays a
-     rounded box instead of an ellipse that clips its text (P4, D07) */
   border-radius: var(--leaf-radius-control);
-  padding: 3px 9px;
+  padding: 5px 10px;
   box-sizing: border-box;
   min-width: 0;
   max-width: 100%;
@@ -2124,12 +2535,14 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
   overflow-wrap: anywhere;
 }
 .converse-tool-chip[data-state] > .dot { display: none; }
-.converse-tool-chip[data-state="running"]::before { content: "◌"; }
+.converse-tool-chip[data-state="running"]::before { content: "◌"; color: var(--primary); }
 .converse-tool-chip[data-state="done"]::before { content: "✓"; color: var(--status-success); }
 .converse-tool-chip[data-state="failed"]::before { content: "✕"; color: var(--status-danger); }
 .converse-tool-chip[data-state="failed"] > .converse-step-state { font-size: 0; }
 .converse-tool-chip[data-state="failed"] > .converse-step-state::before {
-  content: "Failed"; font-size: var(--leaf-size-dense);
+  content: "Failed";
+  font-size: var(--leaf-size-dense);
+  color: var(--status-danger);
 }
 @media (prefers-reduced-motion: no-preference) {
   .converse-tool-chip[data-state="running"]::before {
@@ -2141,11 +2554,14 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
   }
 }
 .converse-tool-chip > * {
-  box-sizing: border-box; min-width: 0; max-width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
 }
 .converse-tool-chip > .dot,
 .converse-tool-chip > .converse-step-state {
-  flex: none; white-space: nowrap;
+  flex: none;
+  white-space: nowrap;
 }
 .converse-tool-chip > .converse-tool-toggle,
 .converse-tool-chip > .converse-step-verb,
@@ -2158,32 +2574,83 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
 .converse-tool-chip .converse-tool-toggle {
   color: inherit;
 }
+.converse-tool-chip .route-tool {
+  color: var(--foreground);
+}
 .converse-tool-chip .converse-tool-toggle {
-  font: inherit; text-align: left;
-  background: transparent; border: 0; padding: 2px 0;
-  white-space: normal; overflow-wrap: anywhere; cursor: pointer;
+  font: inherit;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  padding: 2px 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
 }
 .converse-tool-chip .converse-step-object { display: block; }
 .converse-tool-chip .converse-tool-toggle:focus-visible {
-  outline: 2px solid currentColor; outline-offset: 2px;
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.converse-tool-chip .converse-tool-detail {
+  padding-top: 4px;
+  border-top: 1px solid var(--hairline);
+  margin-top: 2px;
 }
 .converse-tool-chip .converse-tool-detail pre {
-  box-sizing: border-box; min-width: 0; max-width: 100%;
-  margin: 0; white-space: pre-wrap; overflow-wrap: anywhere;
-  color: inherit; background: transparent;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 6px 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--foreground);
+  background: var(--code-bg);
+  border-radius: var(--leaf-radius-key);
 }
 .converse-tool-chip .dim { font-family: var(--sans); }
 .converse-jobrow {
-  display: flex; align-items: center; gap: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--leaf-radius-control);
+  background: var(--sheet);
   font-size: var(--leaf-size-caption);
 }
-.converse-confirm { align-self: stretch; } /* the strip-decision confirm card spans the log */
+
+/* Unified inline assistant cards (decision, question) */
+.converse-confirm { align-self: stretch; }
 .converse-confirm[data-converse-role="decision"],
 .converse-question[data-converse-role="question"] {
-  display: flex; flex-wrap: wrap; gap: 8px; align-self: stretch;
-  border: 1px solid var(--border); border-left-width: 3px;
-  border-radius: var(--leaf-radius-control);
-  background: var(--card); padding: 10px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  align-self: stretch;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--leaf-radius-card);
+  background: var(--card);
+  padding: 12px 14px;
+  box-shadow: none;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+}
+.converse-confirm[data-converse-role="decision"] > .dot,
+.converse-question[data-converse-role="question"] > .dot {
+  display: none;
+}
+.converse-confirm[data-converse-role="decision"] .strip-sentence,
+.converse-question[data-converse-role="question"] .strip-sentence {
+  flex: 1 1 100%;
+  font-size: var(--leaf-size-dense);
+  line-height: 1.5;
+  color: var(--foreground);
 }
 .converse-confirm[data-converse-role="decision"][data-ink="needs-ok"],
 .converse-question[data-converse-role="question"][data-ink="question"] {
@@ -2191,66 +2658,227 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
 }
 .converse-confirm[data-converse-role="decision"][data-ink="approved"],
 .converse-confirm[data-converse-role="decision"][data-ink="denied"],
+.converse-confirm[data-converse-role="decision"][data-ink="expired"],
 .converse-question[data-converse-role="question"][data-ink="answered"] {
   border-left-color: var(--border);
 }
 .converse-confirm[data-converse-role="decision"]::before,
-.converse-question[data-converse-role="question"]::before { flex-basis: 100%; }
-.converse-confirm[data-converse-role="decision"][data-ink="needs-ok"]::before { content: "NEEDS YOUR OK"; }
-.converse-question[data-converse-role="question"][data-ink="question"]::before { content: "QUESTION"; }
+.converse-question[data-converse-role="question"]::before {
+  display: block;
+  flex-basis: 100%;
+  font-size: calc(var(--leaf-size-caption) - 1px);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+.converse-confirm[data-converse-role="decision"][data-ink="needs-ok"]::before {
+  content: "NEEDS YOUR OK";
+  color: var(--status-warning);
+}
+.converse-question[data-converse-role="question"][data-ink="question"]::before {
+  content: "QUESTION";
+  color: var(--status-warning);
+}
 .converse-confirm[data-converse-role="decision"][data-ink="approved"]::before { content: "APPROVED"; }
 .converse-confirm[data-converse-role="decision"][data-ink="denied"]::before { content: "DENIED"; }
 .converse-question[data-converse-role="question"][data-ink="answered"]::before { content: "ANSWERED"; }
+.converse-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-direction: row-reverse;
+  gap: 8px;
+  width: 100%;
+  margin-top: 2px;
+}
 .converse-question[data-converse-role="question"] .converse-question-options {
-  display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; max-width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 2px;
 }
 .converse-confirm[data-converse-role="decision"] button,
 .converse-question[data-converse-role="question"] button {
-  min-height: 44px; min-width: 120px; max-width: 100%;
-  white-space: normal; overflow-wrap: break-word; word-break: normal;
+  min-height: 36px;
+  max-width: 100%;
+  padding: 6px 14px;
+  border-radius: var(--leaf-radius-control);
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
+@media (pointer: coarse) {
+  .converse-confirm[data-converse-role="decision"] button,
+  .converse-question[data-converse-role="question"] button {
+    min-height: 44px;
+  }
+}
+
+/* Primary & secondary button hierarchy inside the chat surface */
+.converse-card .chip-act {
+  background: var(--primary);
+  color: var(--on-accent);
+  font-weight: 600;
+  border: 1px solid transparent;
+  border-radius: var(--leaf-radius-control);
+  padding: 6px 14px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .converse-card .chip-act:hover:not(:disabled) {
+    background: var(--primary-hover);
+  }
+}
+.converse-card .chip-act:disabled {
+  background: var(--bar-chip);
+  color: var(--muted-2);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+.converse-card .chip-neutral {
+  background: transparent;
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--leaf-radius-control);
+  padding: 6px 12px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .converse-card .chip-neutral:hover:not(:disabled) {
+    background: var(--hover-tint);
+  }
+}
+.converse-card .chip-neutral:disabled {
+  color: var(--muted-2);
+  cursor: not-allowed;
+}
+
+/* Inline error banner */
 .converse-note[data-converse-role="error"] {
-  border-left: 3px solid var(--status-danger); padding: 8px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--status-danger) 30%, var(--border));
+  border-left: 3px solid var(--status-danger);
+  border-radius: var(--leaf-radius-control);
+  background: var(--danger-tint);
+  padding: 8px 12px;
+  font-size: var(--leaf-size-dense);
+  color: var(--foreground);
 }
-/* Platform self-edit chip: one line per file so the paths are readable at a
-   glance — they are what tells an approver a file they never asked about is
-   in the change. */
+.converse-note[data-converse-role="error"] .dim { color: var(--foreground); }
+.converse-note[data-converse-role="error"] details {
+  flex: 1 1 100%;
+  font-size: var(--leaf-size-caption);
+  color: var(--muted);
+}
+.converse-note[data-converse-role="error"] summary { cursor: pointer; }
+
+/* Platform self-edit chip: one line per file so paths are readable at a glance */
 .customize-edit-list { display: block; margin: 4px 0 2px; }
-/* A clipped or reordered path is an unseen path, so nothing here may hide
-   characters: wrap anywhere rather than overflow, and isolate each path from
-   the surrounding text direction. */
 .customize-edit {
-  display: block; font-size: var(--leaf-size-caption); line-height: 1.5;
-  overflow-wrap: anywhere; word-break: break-all; white-space: normal;
-  max-width: 100%; overflow: visible;
+  display: block;
+  font-size: var(--leaf-size-caption);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  white-space: normal;
+  max-width: 100%;
+  overflow: visible;
 }
 .customize-edit code {
   font-family: var(--mono, ui-monospace, monospace);
-  unicode-bidi: isolate; direction: ltr;
+  unicode-bidi: isolate;
+  direction: ltr;
 }
-/* Only shown when the chip could not list every changed path — an incomplete
-   chip cannot be judged, so it reads as a refusal, not an overflow count. */
 .customize-incomplete {
-  display: block; margin-top: 4px; font-size: var(--leaf-size-caption); font-weight: 600;
+  display: block;
+  margin-top: 4px;
+  font-size: var(--leaf-size-caption);
+  font-weight: 600;
   color: var(--danger, #b42318);
 }
+
+/* Pending approvals section: flat inset list without double shadows */
 .converse-pending {
-  display: grid;
-  gap: 6px;
-  padding: 8px 10px;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--border);
-  background: var(--accent-tint);
+  background: var(--sheet);
 }
-.converse-pending-head { display: flex; align-items: center; gap: 8px; }
-/* The assistant's tabs and detail actions must sit above drawing instruments
-   (levels 3–5), while headers, command controls and drawers stay above it. */
-.engine-changes-assistant { position: relative; z-index: calc(var(--leaf-layer-base) + 6); display: flex; flex-direction: column; min-height: 0; }
-.engine-changes-assistant > .converse-head, .engine-changes-tabs { flex-shrink: 0; }
+.converse-pending-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--leaf-size-caption);
+}
+.converse-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-tint);
+  color: var(--primary);
+  font-size: var(--leaf-size-caption);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Engine changes tab bar */
+.engine-changes-assistant {
+  position: relative;
+  z-index: calc(var(--leaf-layer-base) + 6);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.engine-changes-assistant > .converse-head,
+.engine-changes-tabs { flex-shrink: 0; }
+.engine-changes-conversation {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
 .engine-changes-panel { min-height: 0; overflow-y: auto; }
-.engine-changes-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
-.engine-changes-tabs [aria-selected="true"] { color: var(--primary); background: var(--accent-tint); }
-.engine-changes-badge { margin-left: 6px; font: 500 var(--leaf-size-caption) var(--font-mono); }
-.engine-changes-panel[hidden], .engine-changes-conversation[hidden] { display: none; }
+.engine-changes-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.engine-changes-tabs button {
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--leaf-radius-control);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--leaf-size-caption);
+  font-weight: 500;
+}
+.engine-changes-tabs [aria-selected="true"] {
+  color: var(--primary);
+  background: var(--accent-tint);
+  border-color: color-mix(in srgb, var(--primary) 25%, transparent);
+}
+.engine-changes-badge {
+  margin-left: 6px;
+  font: 500 var(--leaf-size-caption) var(--font-mono);
+}
+.engine-changes-panel[hidden],
+.engine-changes-conversation[hidden] { display: none; }
 .engine-changes-body { height: clamp(280px, 55vh, 520px); box-sizing: border-box; overflow-y: auto; padding: 12px 14px; color: var(--foreground); font-size: var(--leaf-size-dense); overflow-wrap: anywhere; }
 .engine-changes-status { min-height: 22px; color: var(--muted-2); }
 .engine-changes-list { list-style: none; padding: 0; margin: 0; max-width: 640px; }
@@ -2273,46 +2901,230 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
 @media (max-width: 599px) {
   .engine-changes-facts { grid-template-columns: minmax(70px, 90px) minmax(0, 1fr); gap: 6px 8px; }
 }
+
+/* Typing indicator (animated 3-dot wave in assistant position) */
 .converse-note { display: flex; align-items: center; gap: 8px; font-size: var(--leaf-size-caption); }
+.converse-typing {
+  padding: 4px 0;
+}
+.converse-typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.converse-typing-dots .dot,
+.converse-typing-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+  display: inline-block;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .converse-typing-dots .dot,
+  .converse-typing-dot {
+    animation: converse-typing-wave 1.2s ease-in-out infinite;
+  }
+  .converse-typing-dots > :nth-child(2) { animation-delay: 0.16s; }
+  .converse-typing-dots > :nth-child(3) { animation-delay: 0.32s; }
+  @keyframes converse-typing-wave {
+    0%, 80%, 100% { opacity: 0.3; transform: translateY(0); }
+    40% { opacity: 1; transform: translateY(-2px); }
+  }
+}
+
+/* Turn metadata footer: small and muted */
 .converse-turnfoot {
-  display: flex; align-items: center; gap: 10px;
-  font-size: var(--leaf-size-caption); color: var(--muted-2);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--leaf-size-caption);
+  color: var(--muted-2);
 }
 .converse-model-badge {
-  display: inline-flex; align-items: center;
-  padding: 1px 8px; border-radius: 999px;
-  border: 1px solid var(--border); color: var(--muted-2);
-  font-size: var(--leaf-size-caption); white-space: nowrap;
-  max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted-2);
+  font-size: var(--leaf-size-caption);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .converse-model-badge.local { border-color: var(--primary); color: var(--primary); }
 .converse-usage {
   margin-left: auto;
-  font-size: var(--leaf-size-caption); color: var(--muted-2);
+  font-size: var(--leaf-size-caption);
+  color: var(--muted-2);
   font-variant-numeric: tabular-nums;
 }
+
+/* Floating "Jump to latest" pill overlaid cleanly above composer */
+.converse-jump {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  z-index: calc(var(--leaf-layer-base) + 2);
+  pointer-events: none;
+}
+.converse-jump-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--foreground);
+  font-size: var(--leaf-size-caption);
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--leaf-shadow-raised);
+  white-space: nowrap;
+}
+@media (hover: hover) and (pointer: fine) {
+  .converse-jump-btn:hover {
+    border-color: var(--primary);
+    background: var(--sheet);
+  }
+}
+
+/* Pinned bottom composer with rounded frame and focus ring */
 .converse-input {
-  display: flex; align-items: center; gap: 9px;
-  padding: 10px 14px;
+  flex: 0 0 auto;
+  padding: 10px 12px 12px;
   border-top: 1px solid var(--border);
+  background: var(--card);
+  box-sizing: border-box;
 }
-.converse-input input {
-  flex: 1; border: 0; outline: 0; background: transparent;
-  font-family: var(--sans); font-size: var(--leaf-size-dense); color: var(--foreground);
+.converse-composer-frame {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--leaf-radius-card);
+  background: var(--input);
+  box-sizing: border-box;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
 }
-.converse-input input::placeholder { color: var(--muted-2); }
-.converse-input input:disabled { color: var(--muted-2); }
-/* The reply box's credential refusal (slice 8a): the same danger-strip grammar
-   the command bar uses, one row above the input it refuses for. */
-.converse-secret-notice {
-  display: flex; align-items: center; gap: 8px;
-  margin: 10px 14px 0; padding: 7px 9px;
-  border: 1px solid color-mix(in srgb, var(--status-danger) 45%, transparent);
+.converse-composer-frame:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--bar-focus-ring);
+}
+.converse-composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: var(--leaf-size-caption);
+}
+.converse-composer-att-err {
+  color: var(--status-danger);
+  flex: 1 1 100%;
+}
+.converse-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 3px;
+  border: 1px solid var(--border);
   border-radius: var(--leaf-radius-control);
-  background: color-mix(in oklab, var(--status-danger) 10%, var(--card));
-  font-size: var(--leaf-size-caption); color: var(--foreground);
+  background: var(--sheet);
+  max-width: 100%;
 }
-.converse-secret-notice .strip-sentence { flex: 1; }
+.converse-att-chip img {
+  display: block;
+  object-fit: cover;
+  border-radius: var(--leaf-radius-key);
+}
+.converse-att-remove {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--leaf-radius-key);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--leaf-size-caption);
+  cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) {
+  .converse-att-remove:hover {
+    background: var(--hover-tint);
+    color: var(--foreground);
+  }
+}
+.converse-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+.converse-textarea {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 22px;
+  max-height: 168px;
+  padding: 4px 2px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-family: var(--sans);
+  font-size: var(--leaf-size-body);
+  line-height: 1.45;
+  color: var(--foreground);
+  resize: none;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.converse-card .converse-textarea:focus-visible { outline: none; }
+.converse-textarea::placeholder { color: var(--muted-2); }
+.converse-textarea:disabled,
+.converse-textarea[readonly] { color: var(--muted-2); }
+.converse-send-btn,
+.converse-stop-btn {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 6px 14px;
+  border-radius: var(--leaf-radius-control);
+  font-size: var(--leaf-size-dense);
+  white-space: nowrap;
+}
+.converse-card .converse-stop-btn {
+  background: var(--danger-tint);
+  border-color: color-mix(in srgb, var(--status-danger) 40%, var(--border));
+  color: var(--status-danger);
+  font-weight: 600;
+}
+@media (hover: hover) and (pointer: fine) {
+  .converse-card .converse-stop-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--status-danger) 16%, var(--card));
+  }
+}
+
+/* Credential refusal notice docked cleanly above the composer */
+.converse-secret-notice {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 8px 12px 0;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--status-danger) 40%, var(--border));
+  border-radius: var(--leaf-radius-control);
+  background: var(--danger-tint);
+  font-size: var(--leaf-size-caption);
+  color: var(--foreground);
+}
+.converse-secret-notice .strip-sentence { flex: 1 1 180px; line-height: 1.45; }
 .converse-secret-notice .dim { font-variant-numeric: tabular-nums; }
 /* The Author-a-tool description's credential refusal (slice 8a round 3): the
    description reaches the authoring agent, so it refuses in the same danger-

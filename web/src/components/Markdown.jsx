@@ -9,7 +9,43 @@
 // Styling stays in the panel's existing vocabulary (`converse-*`, `route-tool`,
 // `dim`) rather than introducing a parallel type scale.
 
+import { useEffect, useRef, useState } from 'react'
 import { parseMarkdown } from '../markdown.js'
+
+function CodeBlock({ lang, text }) {
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef(null)
+  useEffect(() => () => clearTimeout(timerRef.current), [])
+
+  const copy = () => {
+    const write = navigator.clipboard?.writeText?.(text)
+    if (!write) return
+    Promise.resolve(write)
+      .then(() => {
+        setCopied(true)
+        clearTimeout(timerRef.current)
+        timerRef.current = setTimeout(() => setCopied(false), 1800)
+      })
+      .catch(() => {})
+  }
+
+  return (
+    <div className="converse-md-codeblock">
+      <div className="converse-md-codehead">
+        <span className="converse-md-lang">{lang || 'code'}</span>
+        <button
+          type="button"
+          className="converse-md-copy"
+          onClick={copy}
+          aria-label={copied ? 'Copied code' : 'Copy code'}
+        >
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <pre className="converse-md-pre"><code>{text}</code></pre>
+    </div>
+  )
+}
 
 function Spans({ spans }) {
   return spans.map((span, i) => {
@@ -36,12 +72,7 @@ export default function Markdown({ text }) {
 
   return blocks.map((block, i) => {
     if (block.type === 'code') {
-      return (
-        <pre key={i} className="converse-md-pre">
-          {block.lang && <span className="converse-md-lang dim">{block.lang}</span>}
-          <code>{block.text}</code>
-        </pre>
-      )
+      return <CodeBlock key={i} lang={block.lang} text={block.text} />
     }
     if (block.type === 'heading') {
       // Headings inside a chat bubble stay visually modest: the panel already

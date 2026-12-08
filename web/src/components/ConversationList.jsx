@@ -212,7 +212,7 @@ export default function ConversationList({
         {loading && <span className="dim">Loading…</span>}
       </div>
 
-      <ul className="conversation-list-rows" style={{ listStyle: 'none', padding: 0, display: 'grid', gap: 6 }}>
+      <ul className="conversation-list-rows">
         {rows.map((row) => {
           const when = fmtWhen(row.updated_at);
           return (
@@ -220,7 +220,6 @@ export default function ConversationList({
               <button
                 type="button"
                 className="chip-neutral conversation-list-item"
-                style={{ display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr) auto', alignItems: 'center', gap: 6, textAlign: 'left', width: '100%', minWidth: 0, minHeight: 32 }}
                 aria-pressed={row.id === activeSessionId}
                 disabled={resuming === row.id}
                 onClick={() => {
@@ -230,10 +229,10 @@ export default function ConversationList({
                 <span className="conversation-row-scope">
                   {scopeLabel(row.scope)}
                 </span>
-                <span className="conversation-row-title" style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <span className="conversation-row-title">
                   {row.title || UNTITLED}
                 </span>
-                <span className="dim conversation-row-when" style={{ whiteSpace: 'nowrap' }}>
+                <span className="dim conversation-row-when">
                   {resuming === row.id ? "Opening" : when ? when.rel : "·"}
                 </span>
               </button>
@@ -241,14 +240,14 @@ export default function ConversationList({
           );
         })}
         {rows.length === 0 && !loading && !error && (
-          <li className="dim">No conversations.</li>
+          <li className="dim conversation-list-empty">No conversations.</li>
         )}
       </ul>
 
       {cursor && pages < MAX_PAGES && (
         <button
           type="button"
-          className="chip-act"
+          className="chip-act conversation-list-older"
           disabled={loading}
           onClick={() => {
             void load(cursor, generationRef.current);

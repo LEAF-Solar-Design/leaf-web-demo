@@ -80,8 +80,8 @@ export default function QuestionsCard({ sessionId, questionId, questions, closed
         <p>{recorded?.[question.id]?.other || recorded?.[question.id]?.labels?.join(', ') || 'No answer recorded'}</p></div>
       : <Question key={question.id} question={question} answer={draft[question.id]} disabled={sending || disabled}
         onChange={(value) => setDraft((prev) => ({ ...prev, [question.id]: value }))} />)}
-    {!closed && !recorded && <button type="button" className="chip-act" disabled={!complete || sending || disabled}
-      onClick={submit}>{sending ? 'Sending…' : 'Submit'}</button>}
-    {error && !closed && <p role="alert">{error}</p>}
+    {!closed && !recorded && <div className="inline-actions"><button type="button" className="chip-act" disabled={!complete || sending || disabled}
+      onClick={submit}>{sending ? 'Sending…' : 'Submit'}</button></div>}
+    {error && !closed && <p className="inline-alert" role="alert">{error}</p>}
   </section>
 }

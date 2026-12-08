@@ -34,27 +34,19 @@ function blockAt(start) {
 }
 
 describe('ConversePanel V2 attribute styles', () => {
-  it('distinguishes user bubbles from full-width assistant prose with a You label only', () => {
+  it('distinguishes user bubbles from full-width assistant prose without redundant speaker labels', () => {
     expect(declarations(user)).toMatch(/align-self:\s*flex-end\s*;/)
     expect(declarations(user)).toMatch(/max-width:\s*85%\s*;/)
     expect(declarations(user)).toMatch(/background:\s*var\(--accent-tint\)\s*;/)
-    expect(declarations(user)).toMatch(/border-radius:\s*var\(--leaf-radius-control\)\s*;/)
-    expect(declarations(user)).toMatch(/padding:\s*8px 12px\s*;/)
+    expect(declarations(user)).toMatch(/border-radius:\s*var\(--leaf-radius-sheet\) var\(--leaf-radius-sheet\) var\(--leaf-radius-key\) var\(--leaf-radius-sheet\)\s*;/)
+    expect(declarations(user)).toMatch(/padding:\s*9px 13px\s*;/)
     expect(declarations(assistant)).toMatch(/width:\s*100%\s*;/)
     expect(declarations(assistant)).toMatch(/background:\s*transparent\s*;/)
     expect(declarations(assistant)).toMatch(/font-size:\s*var\(--leaf-size-body\)\s*;/)
-    // P8: the panel head already says Assistant, so assistant turns carry no
-    // per-turn label; user turns keep "You".
+    // Neither role repeats a pseudo-element speaker label; user bubbles are
+    // right-aligned and tinted while assistant turns use the inline byline.
     expect(rules.some(([selectors]) => selectors.split(',').some((value) => value.trim() === `${assistant}::before`))).toBe(false)
-    for (const [selector, label] of [[user, 'You']]) {
-      const body = declarations(`${selector}::before`)
-      expect(body).toContain(`content: "${label}"`)
-      expect(body).toMatch(/display:\s*block\s*;/)
-      expect(body).toMatch(/font-size:\s*calc\(var\(--leaf-size-caption\) - 1px\)\s*;/)
-      expect(body).toMatch(/font-weight:\s*600\s*;/)
-      expect(body).toMatch(/text-transform:\s*uppercase\s*;/)
-      expect(body).toMatch(/letter-spacing:\s*0\.08em\s*;/)
-    }
+    expect(rules.some(([selectors]) => selectors.split(',').some((value) => value.trim() === `${user}::before`))).toBe(false)
   })
 
   it('lays out tool chips with state glyphs and the failed label', () => {
@@ -116,8 +108,8 @@ describe('ConversePanel V2 attribute styles', () => {
   it('keeps card buttons readable and touchable and marks errors with critical ink', () => {
     for (const selector of [decision, question]) {
       const body = declarations(`${selector} button`)
+      expect(body).toMatch(/min-height:\s*36px\s*;/)
       expect(body).toMatch(/min-height:\s*44px\s*;/)
-      expect(body).toMatch(/min-width:\s*120px\s*;/)
       expect(body).toMatch(/white-space:\s*normal\s*;/)
       expect(body).toMatch(/overflow-wrap:\s*break-word\s*;/)
       expect(body).toMatch(/word-break:\s*normal\s*;/)
