@@ -1,4 +1,5 @@
 """Leased worker integration proofs on independent SQLite/PostgreSQL handles."""
+from concurrent.futures import wait as futures_wait
 from datetime import timedelta
 import threading
 import time
@@ -12,7 +13,7 @@ import lab_run_store as store
 import lab_worker as worker
 from lab_evaluate import RunCancelled, runtime_value
 from test_lab_evaluate import case
-from test_lab_run_store import authority  # noqa: F401 -- shared two-authority fixture
+from test_lab_run_store import authority, lab_prepared_dsns  # noqa: F401 -- shared two-authority fixture
 
 
 def eventually(predicate, timeout=30):
@@ -56,8 +57,16 @@ def rig(authority, monkeypatch):
                           projection_registry_for=projection_registry_for)
     for instance in workers:
         instance.stop()
-    eventually(lambda: all(run.future is None or run.future.done()
-                           for instance in workers for run in instance._runs.values()))
+    # Block on the run futures themselves (bounded at 30 s) instead of 10 ms polling;
+    # re-collect after each wait so a future assigned late is still awaited.
+    deadline = time.monotonic() + 30
+    while True:
+        running = {run.future for instance in workers for run in instance._runs.values()
+                   if run.future is not None and not run.future.done()}
+        if not running:
+            break
+        _, pending = futures_wait(running, timeout=max(0.0, deadline - time.monotonic()))
+        assert not pending, "worker did not reach expected state"
     store.set_paused(prior_pause, "", "test")
 
 

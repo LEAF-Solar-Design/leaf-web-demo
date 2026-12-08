@@ -674,16 +674,38 @@ def test_ephemeral_seccomp_refresh_timeout(tmp_path, ephemeral_seccomp_commands,
     assert calls[-1][0][-1] == 'update'
 
 
+@pytest.fixture(scope='module')
+def installed_template(tmp_path_factory):
+    """One digest-verified ``corpus.install()`` per module; never handed out directly."""
+    return corpus.install(tmp_path_factory.mktemp('corpus-install-template') / 'package')
+
+
 @pytest.fixture
-def installed(tmp_path, monkeypatch, kernel_filter):
+def installed(tmp_path, monkeypatch, kernel_filter, installed_template):
     monkeypatch.setattr(corpus, 'KERNEL_FILTER', kernel_filter)
-    path = corpus.install(tmp_path / 'package')
+    # Private per-case copy: a case may overwrite modules (suite.py tamper) and
+    # require_executor() still re-verifies every pinned digest on this copy.
+    path = Path(shutil.copytree(installed_template, tmp_path / 'package'))
     monkeypatch.setattr(corpus, 'INSTALLED', path)
     corpus.require_executor()
     return path
 
 
+_SYNTHETIC_CACHE = []
+
+
 def synthetic_inputs():
+    """Build the 6,001-row corpus once per module; callers get private row copies.
+
+    Row values are immutable scalars, so a per-row ``dict`` copy is a full deep copy.
+    """
+    if not _SYNTHETIC_CACHE:
+        _SYNTHETIC_CACHE.append(_build_synthetic_inputs())
+    rows, raw, suite = _SYNTHETIC_CACHE[0]
+    return [dict(row) for row in rows], raw, suite
+
+
+def _build_synthetic_inputs():
     rows = [{'market_id': f'market-{i // 1000}', 'close_ms': (i // 1000 + 1) * 900000,
              'boundary': 'gt', 'symbol': 'SYNTHETIC', 'k': 10, 'pre_window_s': 0,
              'strike': 100, 'sum_k': 1000, 'last': 100, 'outcome': i % 2,

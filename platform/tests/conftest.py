@@ -120,17 +120,29 @@ def make_org():
     return _make
 
 
-@pytest.fixture
-def client():
-    """A TestClient over a minimal app that mounts ONLY the platform router.
+@pytest.fixture(scope="module")
+def _platform_app():
+    """A minimal app that mounts ONLY the platform router, built once per module.
 
     This also demonstrates the documented one-line integration mount.
     """
     from fastapi import FastAPI
-    from fastapi.testclient import TestClient
 
     from leaf_platform.api import router
 
     app = FastAPI()
     app.include_router(router)
-    return TestClient(app)
+    return app
+
+
+@pytest.fixture
+def client(_platform_app):
+    """A fresh TestClient (independent cookies/state) per test over the module app."""
+    from fastapi.testclient import TestClient
+
+    try:
+        yield TestClient(_platform_app)
+    finally:
+        # Each test starts like a fresh app even if a fixture aborted before
+        # removing its dependency override.
+        _platform_app.dependency_overrides.clear()

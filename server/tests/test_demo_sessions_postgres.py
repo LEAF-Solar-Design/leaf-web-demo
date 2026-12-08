@@ -78,9 +78,15 @@ def postgres_registry(monkeypatch):
     try:
         with connect() as conn:
             migrations = Path(__file__).resolve().parents[2] / "platform/migrations"
-            for migration in sorted(migrations.glob("[0-9][0-9][0-9][0-9]_*.sql")):
-                conn.execute(translate_migration_sql(
-                    migration.name, migration.read_text(), schema), prepare=False)
+            files = sorted(migrations.glob("[0-9][0-9][0-9][0-9]_*.sql"))
+            if not files:
+                raise AssertionError("no shipped migrations found under " + str(migrations))
+            # One simple-query round trip in the same sorted order, connection and
+            # transaction as per-file execution; "\n;\n" closes any trailing comment
+            # or unterminated final statement without merging adjacent files.
+            conn.execute("\n;\n".join(translate_migration_sql(
+                migration.name, migration.read_text(), schema) for migration in files),
+                prepare=False)
         monkeypatch.setenv("LEAF_DEMO_LIVE_ENABLED", "1")
         monkeypatch.setenv("LEAF_DEMO_SESSION_SECRET", "postgres-test-signing")
         monkeypatch.setenv("LEAF_DEMO_IP_HASH_SECRET", "postgres-test-address")

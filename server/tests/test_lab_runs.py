@@ -15,14 +15,22 @@ import lab_run_store as store
 from lab_canonical import graph_digest
 from routers import lab_router, lab_runs
 from test_lab_evaluate import case
-from test_lab_run_store import authority  # noqa: F401 -- PostgreSQL twin
-from test_lab_corpus_executor import private_pg, installed, kernel_filter, lane as producer_lane  # noqa: F401
+from test_lab_run_store import authority, lab_prepared_dsns  # noqa: F401 -- PostgreSQL twin
+from test_lab_corpus_executor import private_pg, installed, installed_template, kernel_filter, lane as producer_lane  # noqa: F401
 
 EVENT_WAIT_S = 30  # hang guard only; every wait below is on a real event, never a timing claim
 
 
+@pytest.fixture(scope="module")
+def lab_app():
+    """One constant router mount per module; per-case state lives in ``rig``."""
+    app = FastAPI()
+    app.include_router(lab_router.router)
+    return app
+
+
 @pytest.fixture
-def rig(authority, monkeypatch):
+def rig(authority, monkeypatch, lab_app):
     monkeypatch.setenv("LEAF_LAB_STORE", store.store_mode())
     monkeypatch.setenv("LEAF_LAB_SURFACE_ENABLED", "1")
     monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
@@ -34,9 +42,10 @@ def rig(authority, monkeypatch):
     monkeypatch.setattr(lab_runs.lab_tool_manifests, "registry_for", lambda tenant: registry)
     artifact = ledger.save(authority, "doc", graph, None, "member")
     context = deps.TenantContext(authority, tier="hosted_pro", subject="run-actor")
-    app = FastAPI()
-    app.include_router(lab_router.router)
-    app.dependency_overrides[deps.require_tenant] = lambda: context
+    app = lab_app
+    assert not app.dependency_overrides, "a prior case leaked a dependency override"
+    # setitem undo removes the entry even after a case assigns a different override.
+    monkeypatch.setitem(app.dependency_overrides, deps.require_tenant, lambda: context)
     prior = store.paused()
     with TestClient(app, raise_server_exceptions=False) as http:
         yield SimpleNamespace(http=http, tenant=authority, context=context, app=app,
@@ -580,12 +589,31 @@ def test_corpus_closed_intent_waits_actual_reap_not_generic_terminal(corpus_join
             else 1.0 + time.monotonic() - deadline_started[0])
     children, stages = [], []
     reaped, acknowledge = threading.Event(), threading.Event()
+    started = threading.Event()
+    # Raised once the adapter re-reads the real cleanup store AFTER the generic
+    # terminal callback, finds no receipt, and reaches its next cleanup wait.
+    terminal_posted, rechecked, cleanup_waiting = threading.Event(), threading.Event(), threading.Event()
     real_popen, terminate = subprocess.Popen, corpus._terminate
+    real_cleanup, real_sleep = lane.jobs.corpus_cleanup, adapter.sleep
     def start(argv, **kwargs):
         stages.append(kwargs['cwd'])
         child = real_popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'], **kwargs)
         children.append(child)
+        started.set()
         return child
+    def observed_cleanup(job_id, tenant):
+        posted = terminal_posted.is_set()
+        receipt = real_cleanup(job_id, tenant)
+        if posted and not receipt:
+            rechecked.set()
+        return receipt
+    def observed_sleep(seconds):
+        if rechecked.is_set():
+            cleanup_waiting.set()
+        return real_sleep(seconds)
+    assert lane.jobs is sys.modules['jobs']  # the module the adapter's cleanup loop reads
+    monkeypatch.setattr(lane.jobs, 'corpus_cleanup', observed_cleanup)
+    adapter.sleep = observed_sleep
     def held_cleanup(child):
         terminate(child)
         reaped.set()
@@ -597,9 +625,10 @@ def test_corpus_closed_intent_waits_actual_reap_not_generic_terminal(corpus_join
         try:
             future = pool.submit(adapter, 'corpus-evaluator-1', trusted, lane.manifest, {},
                 lane.graph['blocks'][0]['settings'], deadline_s=0.3 if reason == 'deadline' else 30)
-            stop = time.monotonic() + EVENT_WAIT_S
-            while not children and not future.done() and time.monotonic() < stop:
-                time.sleep(0.01)
+            # Wake on child startup or on early adapter completion (errors surface below).
+            future.add_done_callback(lambda _: started.set())
+            future.add_done_callback(lambda _: cleanup_waiting.set())
+            started.wait(EVENT_WAIT_S)
             if not children and future.done():
                 future.result()
                 pytest.fail('Corpus adapter returned before child startup.')
@@ -618,8 +647,9 @@ def test_corpus_closed_intent_waits_actual_reap_not_generic_terminal(corpus_join
             lane.jobs.complete_callback(job_id, 'failed',
                 error=error_obj(ErrorCode.INTERNAL, 'synthetic generic reaper', False),
                 provenance={'attempt': current['attempt'], 'execution_path': 'local'}, _allow_closed=True)
-            time.sleep(0.3)
-            assert not future.done()
+            terminal_posted.set()
+            assert cleanup_waiting.wait(EVENT_WAIT_S)
+            assert rechecked.is_set() and not future.done()
             acknowledge.set()
             with pytest.raises(RunBudgetExceeded if reason == 'deadline' else RunCancelled):
                 future.result(timeout=EVENT_WAIT_S)
@@ -636,24 +666,25 @@ def test_corpus_stale_lab_owner_does_not_cancel_successor_intent(corpus_join, mo
     import sys
     import time
     import lab_corpus_executor as corpus
+    import threading
     from lab_evaluate import RunCancelled
     lane = corpus_join
     run_id, _ = corpus_admit(lane)
     _, lease, adapter = corpus_adapter(lane, run_id)
     children = []
+    started = threading.Event()
     real_popen = subprocess.Popen
     def start(argv, **kwargs):
         child = real_popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'], **kwargs)
         children.append(child)
+        started.set()
         return child
     monkeypatch.setattr(corpus.subprocess, 'Popen', start)
     trusted = lab_runs.lab_tool_manifests.corpus_capability()[1]
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(adapter, 'corpus-evaluator-1', trusted, lane.manifest, {},
             lane.graph['blocks'][0]['settings'], deadline_s=30)
-        stop = time.monotonic() + EVENT_WAIT_S
-        while not children and time.monotonic() < stop:
-            time.sleep(0.01)
+        started.wait(EVENT_WAIT_S)
         assert children
         job_id = lane.jobs.list_jobs(str(lane.tenant), 200)[0]['job_id']
         store._run(str(lane.tenant), lambda sql: sql.execute(
