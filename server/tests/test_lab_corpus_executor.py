@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import uuid
 
 import pytest
@@ -850,11 +851,17 @@ def test_running_child_is_killed_reaped_and_stage_removed(lane, monkeypatch, rea
         return child
     monkeypatch.setattr(corpus.subprocess, 'Popen', start)
     started = time.monotonic()
+    if reason == 'deadline':
+        # Hold corpus's clock before spawn so pre-spawn hashing on loaded CI hosts
+        # cannot trip the pre-spawn guard before Popen runs; expire once running.
+        monkeypatch.setattr(corpus, 'time', types.SimpleNamespace(
+            monotonic=lambda: started + 31.0 if children else started,
+            sleep=time.sleep))
     with pytest.raises(ValueError, match='lease or execution budget'):
         corpus.run(str(uuid.uuid4()), 'worker', 1, context,
             lambda: reason != 'lease' or not children,
             lambda: reason == 'cancel' and bool(children),
-            started + (0.3 if reason == 'deadline' else 30))
+            started + 30)
     assert children and children[0].poll() is not None
     with pytest.raises(ProcessLookupError):
         os.kill(children[0].pid, 0)
