@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { getAuthorStage, getAuthorStageSource, getTenantToolStatus, postReview, reviewContext, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
+import { announceCatalogPublication } from '../../lib/catalogPublications.js'
 import AuthoringCard, { publishLabel } from './AuthoringCard.jsx'
 
 vi.mock('../../api.js', () => ({
@@ -12,6 +13,7 @@ vi.mock('../../api.js', () => ({
 }))
 vi.mock('../../converse.js', () => ({ postMessage: vi.fn(), resolveApproval: vi.fn() }))
 vi.mock('../../telemetry.js', () => ({ track: vi.fn() }))
+vi.mock('../../lib/catalogPublications.js', () => ({ announceCatalogPublication: vi.fn() }))
 const receipt = { change_set_id: 'change', staged_commit: 'a'.repeat(40), catalog_digest: 'b'.repeat(64),
   package_files: ['branch-tools/roof/main.csx', 'branch-tools/roof/tool.json'] }
 const staged = { change_set_id: 'change', status: 'staged', receipt, compile_attempts: [{ attempt: 2, status: 'passed' }] }
@@ -815,3 +817,35 @@ it.each(['awaiting_approval', 'publishing', 'denied', 'superseded', 'rolled_back
     expect(screen.queryByText(/0123456789ab/)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Copy package digest' })).toBeNull()
   })
+
+// Studio demo 2026-12-07: a tool built and published from the chat never
+// reached the "/" picker until a page reload, because nothing told the catalog
+// owners that the card had watched it publish.
+it('announces a publication it watched happen so the tool picker refreshes', async () => {
+  postReview.mockResolvedValue({ change_set_id: 'change', decision: 'approve', approval_kind: 'self',
+    approver_role: 'owner', decided_at: new Date().toISOString(), status: 'published' })
+  await mount()
+  expect(announceCatalogPublication).not.toHaveBeenCalled()
+  await act(async () => fireEvent.click(button('Deploy to AutoCAD')))
+  expect(screen.getByText(/Published to your plugin catalog/)).toBeVisible()
+  expect(announceCatalogPublication).toHaveBeenCalledExactlyOnceWith({ sessionId: 'session', changeSetId: 'change' })
+})
+
+it('announces a build that published moments ago even when the first read is already published', async () => {
+  getAuthorStage.mockResolvedValue({ ...staged, status: 'published',
+    publication: { state: 'published', published_at: new Date().toISOString() } })
+  await mount()
+  expect(announceCatalogPublication).toHaveBeenCalledExactlyOnceWith({ sessionId: 'session', changeSetId: 'change' })
+})
+
+it.each([
+  ['an old published build replayed from history', { ...staged, status: 'published',
+    publication: { state: 'published', published_at: '2026-11-21T03:15:00Z' } }],
+  ['a staged build', staged],
+  ['a build still publishing', { ...staged, publication: { state: 'publishing' } }],
+  ['a failed build', { change_set_id: 'change', status: 'failed' }],
+])('does not announce %s', async (_label, stage) => {
+  getAuthorStage.mockResolvedValue(stage)
+  await mount()
+  expect(announceCatalogPublication).not.toHaveBeenCalled()
+})
