@@ -7,6 +7,21 @@
 # docker-compose passes the app's published host port as a build arg.
 # The header Mock toggle still lets a viewer flip to client-side data at runtime.
 
+# ---- wasm-pack stage: pinned prebuilt release, verified by SHA-256 -----------
+# `cargo install wasm-pack` compiled the tool from source on every cache miss of
+# the engine stage, and rust:1 moves every six weeks. The release ships static
+# musl binaries, so this stage fetches the one for the build platform and fails
+# closed on any byte that differs from the pinned digest (both digests match the
+# asset digests GitHub publishes for v0.15.1). It runs on node:22-slim, already
+# this file's build base, because rust:1-slim has no curl or wget and its apt
+# sources are port 80, which the build runner's VPC does not allow.
+# `ADD https://` is not an option: the release fingerprint
+# (scripts/platform_release_manifest.py) admits only repository COPY sources.
+# An unlisted architecture writes no binary and the engine stage compiles the
+# same pinned version instead. Raise the version and both digests together.
+FROM node:22-slim AS wasm-pack
+RUN mkdir -p /out && node -e '   const pins = {     x64: ["x86_64-unknown-linux-musl", "410101009739b9d01c7d5affaaad6e9c9a24b4cba6791a4805db8e89b9bf7af2"],     arm64: ["aarch64-unknown-linux-musl", "7004853c7925ae1984033b5f25866ec604bbc921ef956d5e6c5595bc5af6d30c"] };   const pin = pins[process.arch];   if (!pin) { console.log(`wasm-pack: no prebuilt for ${process.arch}; the engine stage compiles it`); process.exit(0); }   const url = `https://github.com/wasm-bindgen/wasm-pack/releases/download/v0.15.1/wasm-pack-v0.15.1-${pin[0]}.tar.gz`;   fetch(url, { signal: AbortSignal.timeout(120000) }).then(async response => {     if (!response.ok) throw new Error(`wasm-pack download: HTTP ${response.status}`);     const body = Buffer.from(await response.arrayBuffer());     const digest = require("node:crypto").createHash("sha256").update(body).digest("hex");     if (digest !== pin[1]) throw new Error(`wasm-pack digest mismatch: ${digest}`);     require("node:fs").writeFileSync("/out/wasm-pack.tar.gz", body);   }).catch(error => { console.error(error); process.exit(1); });'  && if [ -f /out/wasm-pack.tar.gz ]; then       tar -xzf /out/wasm-pack.tar.gz -C /out --strip-components=1 --wildcards '*/wasm-pack'       && rm /out/wasm-pack.tar.gz && chmod 0755 /out/wasm-pack;     fi
+
 # ---- engine stage: compile the CAD engine wasm (card F-3) -------------------
 # Builds the rev-pinned, unmodified MPL-2.0 engine crate (vendor pin +
 # license posture: docs/CAD-ENGINE-LICENSE-REVIEW.md) to a browser wasm the
@@ -14,7 +29,8 @@
 # machine-local artifact is ever committed. Cargo fetch is network-bound and
 # rev-pinned, so the layer caches on the vendor dir's content.
 FROM rust:1-slim AS engine
-RUN cargo install wasm-pack --locked
+COPY --from=wasm-pack /out/ /opt/wasm-pack/
+RUN if [ -x /opt/wasm-pack/wasm-pack ]; then       install -m 0755 /opt/wasm-pack/wasm-pack /usr/local/cargo/bin/wasm-pack;     else       cargo install wasm-pack --locked --version 0.15.1;     fi  && wasm-pack --version | grep -qx 'wasm-pack 0.15.1'
 WORKDIR /engine-src
 COPY vendor/acadrust-worker/ /engine-src/
 # --out-name engine: the artifacts are BORN crate-name-free, and — load-
