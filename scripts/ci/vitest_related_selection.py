@@ -14,15 +14,46 @@ OUTSIDE_FULL_PREFIXES = (".codebuild/", ".leaf-ci/", ".github/", "scripts/ci/", 
 # already, so including them as artificial reader inputs selects the full suite.
 SETUP_FILES = {"web/vitest.setup.js"}
 SHA = re.compile(r"[0-9a-fA-F]{40}")
-# Deliberately lexical, including comments/strings: false positives cost work,
-# false negatives lose source-reading contracts. Module markers cover aliases,
-# destructured require(), and fs/promises without needing a JavaScript parser.
-IO_MARKERS = re.compile(
-    r"\b(?:fs|child_process|worker_threads|subprocess)\b|"
+# A reader is a file whose tests can observe files outside the Vitest module
+# graph. Node file and process access needs a quoted module specifier in the
+# file itself, or in a helper it imports (that helper is then a reader, and
+# `vitest related` reruns its importers). Aliases, destructuring, require(),
+# dynamic import() and vi.importActual() all carry the quoted specifier, so no
+# JavaScript parser is needed. Lexical on purpose, comments and strings included:
+# a false positive costs work, a false negative loses a source-reading contract.
+# Bare words do not count: production UI matched "Worker" (Web Workers), "exists",
+# "file:" and "import.meta.url", which made 477 always-on inputs (App.jsx, api.js)
+# and pulled about 19,000 tests into every PR.
+IO_MODULES = re.compile(
+    # Bare 'module' is a solar-panel noun and a Web Worker type; only the
+    # node: form names Node's module loader.
+    r"""['"`](?:(?:node:)?(?:fs|fs/promises|child_process|worker_threads|"""
+    r"""fs-extra|graceful-fs|glob|fast-glob|globby|tinyglobby|execa|cross-spawn)|"""
+    r"""node:module)['"`]""")
+# Vite and Node reads that bypass a module specifier: glob and ?raw imports read
+# arbitrary files at transform time, createRequire/getBuiltinModule reach fs.
+BUILD_READS = re.compile(
+    r"""import\.meta\.glob|\?(?:raw|url|inline)['"`]|"""
+    r"""\b(?:createRequire|getBuiltinModule)\b|\bprocess\.binding\b""")
+# Test files also count on call-shaped I/O APIs, which keeps a test that reaches
+# fs through a global or injected binding always-on. A test input selects only
+# itself, so this conservative margin is cheap; on production files it is not.
+TEST_IO_CALLS = re.compile(
     r"\b(?:readFile\w*|readdir\w*|exists\w*|statSync|lstatSync|"
     r"createReadStream|readlink\w*|realpath\w*|opendir\w*|"
-    r"execFile\w*|execSync|spawn\w*|Worker|fileURLToPath)\b|"
-    r"import\.meta\.url|file:")
+    r"execFile\w*|execSync|spawn\w*|fileURLToPath)\s*\(|\bnew\s+Worker\s*\(")
+TEST_PATH = re.compile(r"\.(?:test|spec)\.[^/]+$")
+
+
+def is_test_path(path):
+    return bool(TEST_PATH.search(path)) or "__tests__" in PurePosixPath(path).parts
+
+
+def is_reader(path, text):
+    """True when tests touching `path` can read files outside the module graph."""
+    if IO_MODULES.search(text) or BUILD_READS.search(text):
+        return True
+    return is_test_path(path) and TEST_IO_CALLS.search(text) is not None
 
 
 def safe_path(path):
@@ -74,7 +105,7 @@ def select(base, changed, sources, *, error=None, reader_scope=True):
         decision["reason"] = "inventory_unavailable"
         return decision
     readers = {p[4:] for p, text in sources.items()
-               if p not in SETUP_FILES and IO_MARKERS.search(text)}
+               if p not in SETUP_FILES and is_reader(p, text)}
     decision["reader_count"] = len(readers)
     scan_or_process = re.compile(
         r"(?:readdir|opendir|glob|walk|exec|execFile|spawn)(?:Sync)?|execSync")
@@ -269,7 +300,7 @@ def select(base, changed, sources, *, error=None, reader_scope=True):
 
     fixed = {}
     for path in readers:
-        if re.search(r"\.(?:test|spec)\.[^/]+$", path) or "__tests__" in PurePosixPath(path).parts:
+        if is_test_path(path):
             names = literal_basenames(sources["web/" + path])
             if names:
                 fixed[path] = names

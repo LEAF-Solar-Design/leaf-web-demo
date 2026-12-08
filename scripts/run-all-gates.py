@@ -94,6 +94,7 @@ emit per-test skip reasons.
 from __future__ import annotations
 
 import argparse
+import copy
 import fnmatch
 import hashlib
 import importlib.util
@@ -151,6 +152,29 @@ def load_vitest_related_selection():
             return None
         vitest_related_selection = module
     return vitest_related_selection
+
+
+_VITEST_SELECTION_CACHE: dict = {}
+_VITEST_SELECTION_LOCK = threading.Lock()
+
+
+def collect_vitest_selection_once(policy):
+    """policy.collect() once per runner process, not once per web-vitest shard.
+
+    Each call lexes about 1,800 web sources; six shards and their retries
+    repeated identical work. The key holds the collector and the whole
+    environment, so a changed input recomputes. Callers get a deep copy
+    because run_suite edits the decision in place.
+    """
+    key = (id(policy), getattr(policy, "collect", None), str(REPO),
+           tuple(sorted(os.environ.items())))
+    with _VITEST_SELECTION_LOCK:
+        cached = _VITEST_SELECTION_CACHE.get(key)
+        if cached is None:
+            cached = policy.collect(REPO, os.environ)
+            _VITEST_SELECTION_CACHE.clear()
+            _VITEST_SELECTION_CACHE[key] = cached
+        return copy.deepcopy(cached)
 
 # Defensive: never let the repo root shadow the stdlib `platform` module inside
 # THIS process. The runner only shells out, so it needs no repo imports.
@@ -405,6 +429,29 @@ def resolve_vitest_max_workers(
 
 def _apply_vitest_max_workers(argv: List[str], workers: int) -> List[str]:
     return [f"--maxWorkers={workers}" if arg.startswith("--maxWorkers=") else arg for arg in argv]
+
+
+# harness-vitest ran with Vitest's default worker count (one per core) beside
+# web Vitest and Playwright, peaking near 1.5 GiB on its own. Capped at 3, and at
+# 2 below 10 GiB or when memory is unreadable. Applied at run time, so the
+# catalog argv and fingerprint are unchanged.
+_HARNESS_VITEST_ID = "harness-vitest"
+_HARNESS_VITEST_MAX_WORKERS_CAP = 3
+
+
+def resolve_harness_vitest_max_workers(cpus: float, mem_bytes: Optional[int]) -> int:
+    workers = min(_HARNESS_VITEST_MAX_WORKERS_CAP, resolve_vitest_max_workers(cpus, mem_bytes))
+    if mem_bytes is None or mem_bytes < 10 * 2 ** 30:
+        workers = min(workers, 2)
+    return workers
+
+
+def _with_vitest_max_workers(argv: List[str], workers: int) -> List[str]:
+    """Replace an existing --maxWorkers=, or append one after the npm `--` separator."""
+    if any(arg.startswith("--maxWorkers=") for arg in argv):
+        return _apply_vitest_max_workers(argv, workers)
+    tail = [] if "--" in argv else ["--"]
+    return [*argv, *tail, f"--maxWorkers={workers}"]
 
 
 def _x04_intake_selection_suites(files: tuple[str, ...]) -> List[Suite]:
@@ -6188,6 +6235,9 @@ def _run_suite_attempt(suite: Suite, log_dir: Path, attempt: int = 1,
     t0 = time.perf_counter()
     argv = [os.fsdecode(a) for a in suite.argv]
     vitest_selection = {}
+    if suite.id == _HARNESS_VITEST_ID and suite.kind == "vitest":
+        argv = _with_vitest_max_workers(
+            argv, resolve_harness_vitest_max_workers(_effective_cpus(), _effective_mem_bytes()))
     if suite.id in _WEB_VITEST_IDS and suite.kind == "vitest" and suite.cwd == WEB:
         argv = _apply_vitest_max_workers(
             argv, resolve_vitest_max_workers(_effective_cpus(), _effective_mem_bytes()))
@@ -6197,7 +6247,7 @@ def _run_suite_attempt(suite: Suite, log_dir: Path, attempt: int = 1,
                         "reason": "full_override" if os.environ.get("LEAF_CI_FULL") == "1"
                         else "helper_unavailable", "changed_count": 0, "reader_count": 0}
         else:
-            decision = policy.collect(REPO, os.environ)
+            decision = collect_vitest_selection_once(policy)
         if decision["mode"] == "related":
             try:
                 argv = policy.related_argv(argv, decision["inputs"])
@@ -7721,11 +7771,15 @@ def browser_suite_env(suite: Suite) -> dict:
     return {"LEAF_GATE_BROWSER_SUITE": suite.id} if isolated_browser_suite(suite) else {}
 
 
+_BROWSER_TWO_LANE_MIN_BYTES = 10 * 2 ** 30
+
+
 def browser_memory_resource(suite: Suite) -> str:
-    # Historical browser peaks reached 3 GiB. Keep unknown/small hosts serial;
-    # two existing conflict lanes may overlap only with at least 6 GiB visible.
+    # Historical browser peaks reached 3 GiB per lane, and two next dev plus
+    # Chromium stacks together reached 8.5 GiB beside web Vitest. Keep unknown
+    # and sub-10 GiB hosts to one browser lane; two lanes need 10 GiB visible.
     memory = _effective_mem_bytes()
-    lanes = 2 if memory is not None and memory >= 6 * 2 ** 30 else 1
+    lanes = 2 if memory is not None and memory >= _BROWSER_TWO_LANE_MIN_BYTES else 1
     return "browser-memory-" + str(_BROWSER_MEMORY_ORDER.index(suite.id) % lanes)
 
 
