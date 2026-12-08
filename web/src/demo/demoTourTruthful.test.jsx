@@ -13,6 +13,7 @@ import useJobController from '../controllers/useJobController.js'
 import useDrawingVersionController from '../controllers/useDrawingVersionController.js'
 import useAuthorStageController from '../controllers/useAuthorStageController.js'
 import { humanizeError } from '../errorHumanize.js'
+import { ensureWriteCheckout, runFailureMessage, writeLockRefusalMessage } from '../lib/writeRunLock.js'
 import { matchPrompt } from '../mock/mockNlPrompt.js'
 import { runMock } from '../mock/mockEngine.js'
 import * as mockVersions from '../mock/mockVersions.js'
@@ -117,6 +118,8 @@ function mountBeat(id, { runTool = vi.fn(), stageAuthorTool = vi.fn(), publish =
       confirmEmitRef, dismissRoute, track, TOUR_STEPS, authorStage,
       confirmRunIntent, createCatalogToolSnapshot, dismissRunIntent, stageRunIntent,
       isWriteTool, humanizeError, setRunErr: jobs.reportError,
+      ensureWriteCheckout, runFailureMessage, writeLockRefusalMessage,
+      lock: null, ownHolder: null, checkout: { actions: { getCapability: () => null, refresh: noop } },
       running: jobs.running, routing: false, previewing: false, writeLocked: false,
       canRunWrite: true, engineDirty: false, engineDirtyRef: { current: false },
       refuseProjectSolar: () => false, catalogRunContext: context,
