@@ -2969,7 +2969,7 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
   left: 50%;
   bottom: 10px;
   transform: translateX(-50%);
-  z-index: 2;
+  z-index: calc(var(--leaf-layer-base) + 2);
   pointer-events: none;
 }
 .converse-jump-btn {
