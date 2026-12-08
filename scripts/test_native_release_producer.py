@@ -1111,6 +1111,7 @@ def test_browser_config_uses_private_worker_port(tmp_path, worker):
         (tmp_path / "scripts" / name).write_bytes(
             (Path(__file__).resolve().parents[1] / "web/scripts" / name).read_bytes())
     env = dict(os.environ)
+    env.pop("CI", None)
     env.pop("LEAF_NATIVE_GATE_WORKER", None)
     env.pop("LEAF_PW_PREVIEW", None)
     env.pop("LEAF_GATE_BROWSER_SUITE", None)
@@ -1131,8 +1132,8 @@ def test_browser_config_uses_private_worker_port(tmp_path, worker):
     assert value["webServer"]["command"] == f"npm run dev -- --hostname 127.0.0.1 --port {port}"
     assert value["webServer"]["reuseExistingServer"] is False
     if worker is None:
-        # Opt-in shared proof export: same port and readiness URL, no next dev.
-        env["LEAF_PW_PREVIEW"] = "1"
+        # CI defaults to the shared proof export; LEAF_PW_PREVIEW=0 opts back into next dev.
+        env["CI"] = "1"
         result = subprocess.run(["node", "--input-type=module", "-e",
             "import c from './playwright.config.mjs'; console.log(JSON.stringify(c));"],
             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
@@ -1141,6 +1142,13 @@ def test_browser_config_uses_private_worker_port(tmp_path, worker):
         assert preview["command"] == f"node scripts/proof-preview.mjs --port {port}"
         assert preview["url"] == f"http://127.0.0.1:{port}/app"
         assert preview["timeout"] >= 300_000
+        env["LEAF_PW_PREVIEW"] = "0"
+        result = subprocess.run(["node", "--input-type=module", "-e",
+            "import c from './playwright.config.mjs'; console.log(JSON.stringify(c));"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        fallback = json.loads(result.stdout)["webServer"]
+        assert fallback["command"] == f"npm run dev -- --hostname 127.0.0.1 --port {port}"
 
 
 @pytest.mark.parametrize("count", [True, False, 0, 3, 5, 16, 4.0, "4", None])
