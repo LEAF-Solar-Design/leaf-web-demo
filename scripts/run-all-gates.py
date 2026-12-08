@@ -6907,9 +6907,9 @@ PR_TIER_SCOPED_ROOTS = frozenset({
 })
 
 
-def pr_tier_changes_scoped(changed) -> bool:
+def pr_tier_changed_scoped(changed) -> bool:
     """True only for a nonempty diff of canonical paths under scoped roots."""
-    if not changed:
+    if not isinstance(changed, (list, tuple, set, frozenset)) or not changed:
         return False
     for path in changed:
         if not isinstance(path, str):
@@ -6923,18 +6923,48 @@ def pr_tier_changes_scoped(changed) -> bool:
     return True
 
 
-def pr_tier_deferred_required(rows, changed):
-    """Fail closed on shared or ambiguous paths; direct ownership is additive."""
-    if not pr_tier_changes_scoped(changed):
-        return set(PR_TIER_DEFERRED_SCOPES)
+pr_tier_changes_scoped = pr_tier_changed_scoped
+
+
+def pr_tier_scope_matches(patterns, path: str) -> bool:
+    """Gitignore-style: the last matching pattern wins; "!pattern" excludes."""
+    matched = False
+    for pattern in patterns:
+        if pattern.startswith("!"):
+            if matched and pr_tier_path_rule_matches(pattern[1:], path):
+                matched = False
+        elif not matched and pr_tier_path_rule_matches(pattern, path):
+            matched = True
+    return matched
+
+
+def pr_tier_deferred_required(rows, changed, scopes=None, path_rules=None):
+    """Fail closed on shared or ambiguous paths; direct ownership is additive.
+
+    A tier ``pr_scopes`` entry supersedes the built-in PR_TIER_DEFERRED_SCOPES
+    entry for the same suite; a suite with neither is not deferred.
+    """
+    scopes = scopes or {}
+    path_rules = path_rules or {}
+    deferred = set(PR_TIER_DEFERRED_SCOPES) | set(scopes)
+    if not pr_tier_changed_scoped(changed):
+        return deferred
     required = set()
     for row in rows:
-        if row["id"] not in PR_TIER_DEFERRED_SCOPES:
+        sid = row["id"]
+        if sid in scopes:
+            rules = path_rules.get(sid, ())
+            if any(pr_tier_scope_matches(scopes[sid], path) or pr_tier_owns(row, path)
+                   or any(pr_tier_path_rule_matches(rule, path) for rule in rules)
+                   for path in changed):
+                required.add(sid)
             continue
-        prefixes, files = PR_TIER_DEFERRED_SCOPES[row["id"]]
+        if sid not in PR_TIER_DEFERRED_SCOPES:
+            continue
+        prefixes, files = PR_TIER_DEFERRED_SCOPES[sid]
         if any(path.startswith(prefixes) or path in files or pr_tier_owns(row, path)
                for path in changed):
-            required.add(row["id"])
+            required.add(sid)
     return required
 
 
@@ -7139,6 +7169,16 @@ def load_pr_tier(path: str, *, quiet: bool = False):
                               or "\\" in p or ".." in p.split("/") for p in v)
                        for k, v in path_rules.items())):
             raise ValueError("invalid path_rules")
+        scopes = data.get("pr_scopes", {})
+        if (not isinstance(scopes, dict)
+                or not set(scopes) <= set(data["catalog_suite_ids"])
+                or any(not isinstance(v, list) or not v
+                       or not any(isinstance(p, str) and not p.startswith("!") for p in v)
+                       or any(not isinstance(p, str) or not p.lstrip("!") or p.startswith("!!")
+                              or p.lstrip("!").startswith("/") or "\\" in p
+                              or ".." in p.lstrip("!").split("/") for p in v)
+                       for v in scopes.values())):
+            raise ValueError("invalid pr_scopes")
         return data
     except (OSError, ValueError, UnicodeError) as exc:
         if not quiet:
@@ -7296,6 +7336,10 @@ def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
     selected = set(tier["suite_ids"]) & ids
     new = ids - set(tier["catalog_suite_ids"])
     family_excluded = False
+    scopes = tier.get("pr_scopes") or {}
+    # Scoped suites kept on a PR only because their scope matched a real diff.
+    # Those must run their full command rather than the bounded fail30 catchers.
+    scope_retained = set()
     selected.update(new)
     if new:
         print("INFO: mode=tier including new catalog suites: " + ", ".join(sorted(new)))
@@ -7326,17 +7370,19 @@ def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
                     or suite.id in owned):
                 selected.add(suite.id)
         event = os.environ.get("CODEBUILD_WEBHOOK_EVENT")
-        deferred = set(PR_TIER_DEFERRED_SCOPES) & ids
+        deferred = (set(PR_TIER_DEFERRED_SCOPES) | set(scopes)) & ids
         overlay = event in {"PULL_REQUEST_CREATED", "PULL_REQUEST_UPDATED", "PULL_REQUEST_REOPENED"}
         main = (event == "PUSH"
                 and os.environ.get("CODEBUILD_WEBHOOK_HEAD_REF") == "refs/heads/main")
+        required = set()
         if overlay:
+            required = pr_tier_deferred_required(rows, changed, scopes, path_rules) & ids
             selected.difference_update(deferred)
-            selected.update(pr_tier_deferred_required(rows, changed) & ids)
+            selected.update(required)
             if os.environ.get("LEAF_PR_FAMILY_FILTER") != "0":
                 try:
                     records, run_all = load_pr_tier_suite_reads()
-                    deferrable = pr_tier_read_deferrable(tier, ids, records) - owned
+                    deferrable = pr_tier_read_deferrable(tier, ids, records) - owned - set(scopes)
                     keep = pr_tier_read_deferred_required(deferrable, records, run_all, changed)
                     skipped = deferrable - keep
                     selected.difference_update(skipped)
@@ -7347,9 +7393,20 @@ def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
                     print(f"INFO: mode=tier read-record deferral unavailable ({type(exc).__name__}); "
                           "keeping the tier")
             selected.update(new | (ids & set(priority)))
+            if pr_tier_changed_scoped(changed):
+                scope_retained = required & set(scopes)
         elif main:
-            selected.update(deferred)
+            # Main keeps every deferred tier member; a PR scope never narrows main.
+            selected.update(deferred & (set(PR_TIER_DEFERRED_SCOPES) | set(tier["suite_ids"])))
         selected = pr_tier_closure(selected, ids, tier.get("prerequisites"))
+        if overlay:
+            # The closure re-adds every unconditional prerequisite. A PR-scoped
+            # one (web-build) whose scope this diff misses is dropped again unless
+            # a selected suite declares it, or it is new or a priority suite.
+            dependencies = tier.get("prerequisites") or {}
+            declared = {dep for sid in selected for dep in dependencies.get(sid, ())}
+            selected -= ((set(PR_TIER_PREREQUISITES) & set(scopes)) - required - declared
+                         - new - set(priority))
         try:
             family = {row["id"] for row in rows if row["cwd"] == "web"
                       or row["id"] in {"studio-walk-regressions", "web-demo-gate"}}
@@ -7386,7 +7443,8 @@ def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
         print("INFO: mode=tier omitting catalog suites outside tier and changed tests: " + ", ".join(omitted))
     selected_suites = [s for s in suites if s.id in selected]
     if pr_tier_outside_web_closure(changed):
-        selected_suites = [pr_tier_web_catchers(s, tier) for s in selected_suites]
+        selected_suites = [s if s.id in scope_retained else pr_tier_web_catchers(s, tier)
+                           for s in selected_suites]
     for suite in selected_suites:
         suite.web_family_safe_exclusion = family_excluded
     return selected_suites

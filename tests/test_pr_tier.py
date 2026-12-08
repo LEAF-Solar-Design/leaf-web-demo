@@ -699,7 +699,7 @@ def deferred_case(runner, monkeypatch):
 @pytest.mark.parametrize("event", [
     "PULL_REQUEST_CREATED", "PULL_REQUEST_UPDATED", "PULL_REQUEST_REOPENED",
 ])
-def test_unrelated_pr_defers_only_five_suites(runner, monkeypatch, deferred_case, event):
+def test_unrelated_pr_defers_every_pr_scoped_suite(runner, monkeypatch, deferred_case, event):
     # Read-record deferral has its own tests below; this pins the scope table.
     suites, document = deferred_case
     monkeypatch.setenv("LEAF_PR_FAMILY_FILTER", "0")
@@ -708,10 +708,12 @@ def test_unrelated_pr_defers_only_five_suites(runner, monkeypatch, deferred_case
     baseline = runner.select_pr_tier(suites, document)
     monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", event)
     selected = runner.select_pr_tier(suites, document)
+    scoped = DEFERRED_SUITES | set(document["pr_scopes"])
     assert DEFERRED_SUITES <= {s.id for s in baseline}
-    assert not DEFERRED_SUITES & {s.id for s in selected}
-    assert selected == [s for s in baseline if s.id not in DEFERRED_SUITES]
-    assert set(runner.PR_TIER_PREREQUISITES) <= {s.id for s in selected}
+    assert not scoped & {s.id for s in selected}
+    assert selected == [s for s in baseline if s.id not in scoped]
+    # web-build is PR-scoped; the other unconditional prerequisites still run.
+    assert set(runner.PR_TIER_PREREQUISITES) - {"web-build"} <= {s.id for s in selected}
 
 
 @pytest.mark.parametrize("sid,path", [
@@ -866,6 +868,12 @@ def _ids(runner, suites, document):
     return {s.id for s in runner.select_pr_tier(suites, document)}
 
 
+def _without_pr_scopes(document):
+    copy = dict(document)
+    copy.pop("pr_scopes", None)
+    return copy
+
+
 @pytest.mark.parametrize("changed", [
     ["web/src/components/converse/PlanCard.jsx"],
     ["harness/src/agent/converseLoop.ts"],
@@ -873,6 +881,7 @@ def _ids(runner, suites, document):
 ])
 def test_frontend_pr_defers_backend_suites_by_read_record(runner, monkeypatch, deferred_case, changed):
     suites, document = deferred_case
+    document = _without_pr_scopes(document)
     monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps(changed))
     monkeypatch.setenv("LEAF_PR_FAMILY_FILTER", "0")
     before = _ids(runner, suites, document)
@@ -897,6 +906,7 @@ def test_frontend_pr_defers_backend_suites_by_read_record(runner, monkeypatch, d
 ])
 def test_backend_pr_keeps_suites_whose_record_reads_it(runner, monkeypatch, deferred_case, changed):
     suites, document = deferred_case
+    document = _without_pr_scopes(document)
     monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps(changed))
     after = _ids(runner, suites, document)
     records, _ = runner.load_pr_tier_suite_reads()
@@ -914,6 +924,7 @@ def test_backend_pr_keeps_suites_whose_record_reads_it(runner, monkeypatch, defe
 def test_run_all_shared_or_unscoped_paths_keep_every_read_deferrable_suite(
         runner, monkeypatch, deferred_case, changed):
     suites, document = deferred_case
+    document = _without_pr_scopes(document)
     monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps(changed))
     assert READ_DEFERRED_ON_FRONTEND <= _ids(runner, suites, document)
 
@@ -921,6 +932,7 @@ def test_run_all_shared_or_unscoped_paths_keep_every_read_deferrable_suite(
 def test_read_deferral_off_switch_main_push_and_unreadable_records_keep_tier(
         runner, monkeypatch, deferred_case):
     suites, document = deferred_case
+    document = _without_pr_scopes(document)
     monkeypatch.setenv("LEAF_CHANGED_PATHS", '["web/src/App.jsx"]')
     monkeypatch.setenv("LEAF_PR_FAMILY_FILTER", "0")
     assert READ_DEFERRED_ON_FRONTEND <= _ids(runner, suites, document)
@@ -942,6 +954,7 @@ def test_read_deferral_off_switch_main_push_and_unreadable_records_keep_tier(
 def test_read_deferral_keeps_owned_priority_dependency_and_wildcard_suites(
         runner, monkeypatch, deferred_case):
     suites, document = deferred_case
+    document = _without_pr_scopes(document)
     records, run_all = runner.load_pr_tier_suite_reads()
     sid = "server-sip-r3a-graph"
     test_file = next(p for p in runner.pr_tier_owned_paths(next(
@@ -1476,3 +1489,259 @@ def test_owned_ci_tests_pass_with_ambient_explicit_full():
         cwd=ROOT, env=dict(os.environ, LEAF_CI_FULL="1"),
         capture_output=True, text=True, timeout=600)
     assert result.returncode == 0, result.stdout[-10000:] + result.stderr[-10000:]
+
+
+# --------------------------------------------------------------------------- #
+# Wave 5A: PR-only scopes. Heavy family suites keep tier membership (main and
+# every fallback still run them) but a PR runs them only when its diff reaches
+# their family. Each archetype replays the committed tier with and without
+# pr_scopes, so the before/after delta is measured on the real catalog.
+
+WEB_VITEST = {f"web-vitest-{shard}" for shard in range(1, 7)}
+MOCKED_BROWSER = {"web-studio-panels-proof", "web-studio-panels-proof-2", "web-version-restore-proof",
+                  "web-version-restore-proof-2", "web-author-quota-gate", "web-async-author-stage"}
+FULL_STACK = {"studio-walk-regressions", "web-link-service-flow", "web-demo-gate"}
+HEAVY_WEB_CHECKS = {"web-staging-fixes-check", "web-app-wiring", "web-walk-unit"}
+HARNESS_FAMILY = {"harness-vitest", "harness-tsc-noemit", "harness-audit-high",
+                  "harness-project-photo-assignment-caller"}
+PLATFORM_FAMILY = {"platform", "platform-static"}
+HEAVY_BACKEND = {"server-lab-worker", "server-lab-runs", "server-solar-frames-piles", "server-sip-r3b-tools",
+                 "server-entity-scope-binding", "server-native-preview-remote",
+                 "scripts-solar-w1-studio-string-delete", "gate-runner-selftest", "executor"}
+# PR #4139: Vitest specs only plus the Vitest-only setup file.
+PR4139_LIKE = ["web/src/api.planJob.test.js", "web/src/cadedit/offset.test.js",
+               "web/src/components/AddonsPanel.test.jsx", "web/src/site/drawingCockpit.test.jsx",
+               "web/vitest.setup.js"]
+
+
+@pytest.fixture
+def committed_pr(runner, monkeypatch):
+    suites = runner.build_suites()
+    document = json.loads((ROOT / "scripts/ci/pr-tier.json").read_text(encoding="utf-8"))
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", "PULL_REQUEST_UPDATED")
+    monkeypatch.setenv("LEAF_PR_FAMILY_FILTER", "0")
+    for key in ("TRUSTED_SHA", "LEAF_PRIORITY_SUITES", "CODEBUILD_WEBHOOK_HEAD_REF"):
+        monkeypatch.delenv(key, raising=False)
+
+    def select(changed, *, scoped=True):
+        policy = json.loads(json.dumps(document))
+        if not scoped:
+            policy.pop("pr_scopes")
+        monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps(changed))
+        return {s.id for s in runner.select_pr_tier(suites, policy)}
+
+    unconditional = (set(document["suite_ids"]) - set(document["pr_scopes"])
+                     - set(runner.PR_TIER_DEFERRED_SCOPES))
+    return document, select, unconditional
+
+
+def test_committed_tier_scopes_heavy_families_but_keeps_membership(runner, generator):
+    document = json.loads((ROOT / "scripts/ci/pr-tier.json").read_text(encoding="utf-8"))
+    scopes = document["pr_scopes"]
+    families = (WEB_VITEST | MOCKED_BROWSER | FULL_STACK | HEAVY_WEB_CHECKS | HARNESS_FAMILY
+                | PLATFORM_FAMILY | HEAVY_BACKEND | {"web-build"})
+    assert families <= set(scopes)
+    # Membership is unchanged: main and every fallback still run each one.
+    assert families - {"web-async-author-stage"} <= set(document["suite_ids"])
+    assert set(scopes) - set(document["suite_ids"]) == {"web-async-author-stage"}
+    reasons = document["reasons"]
+    assert not [sid for sid in scopes if {"main-broke", "contract-keep"} & set(reasons.get(sid, ()))]
+    assert all(scopes[sid] == list(generator.PR_SCOPE_FAMILIES[family])
+               for sid, family in generator.PR_SCOPED_SUITES.items())
+    # Every hard-harm sentinel left unconditional is cheap; heavy ones are scoped.
+    timings = json.loads((ROOT / "scripts/ci/selected-suite-seconds.json").read_text(encoding="utf-8"))["seconds"]
+    heavy = [sid for sid, why in reasons.items() if "hard-harm-sentinel" in why
+             and sid not in scopes and (timings.get(sid) or 0) > 5]
+    assert not heavy, heavy
+
+
+def test_pr4139_web_test_only_diff_runs_web_vitest_and_sentinels_only(committed_pr):
+    document, select, unconditional = committed_pr
+    before, after = select(PR4139_LIKE, scoped=False), select(PR4139_LIKE)
+    assert WEB_VITEST <= after
+    assert unconditional <= after
+    assert not (MOCKED_BROWSER | FULL_STACK | HEAVY_WEB_CHECKS | HARNESS_FAMILY | PLATFORM_FAMILY
+                | HEAVY_BACKEND | {"web-build"}) & after
+    assert (MOCKED_BROWSER - {"web-async-author-stage"}) | FULL_STACK | {"web-build", "harness-vitest"} <= before
+    assert len(before) - len(after) >= 45, (len(before), len(after))
+
+
+def test_web_component_diff_runs_build_and_browser_proofs_but_no_backend(committed_pr):
+    _, select, unconditional = committed_pr
+    after = select(["web/src/components/AddonsPanel.jsx"])
+    assert WEB_VITEST | {"web-build"} | MOCKED_BROWSER | FULL_STACK | HEAVY_WEB_CHECKS <= after
+    assert unconditional <= after
+    assert not (HARNESS_FAMILY | PLATFORM_FAMILY | HEAVY_BACKEND) & after
+
+
+def test_server_only_diff_skips_web_unit_build_mocked_proofs_harness_and_platform(committed_pr):
+    _, select, unconditional = committed_pr
+    before, after = select(["server/broker.py"], scoped=False), select(["server/broker.py"])
+    assert not (WEB_VITEST | {"web-build", "web-stage-source-contracts"} | MOCKED_BROWSER
+                | HEAVY_WEB_CHECKS | HARNESS_FAMILY | PLATFORM_FAMILY) & after
+    # Unmocked full-stack walks and the backend family still run.
+    assert FULL_STACK | (HEAVY_BACKEND - {"executor"}) <= after
+    assert unconditional <= after
+    assert len(after) < len(before)
+
+
+def test_platform_only_diff_stays_on_platform_and_its_server_importers(committed_pr):
+    _, select, unconditional = committed_pr
+    after = select(["platform/access.py"])
+    assert PLATFORM_FAMILY | {"server-lab-worker"} <= after
+    assert not (WEB_VITEST | {"web-build"} | MOCKED_BROWSER | HEAVY_WEB_CHECKS | HARNESS_FAMILY) & after
+    assert unconditional <= after
+
+
+def test_harness_only_diff_stays_on_harness(committed_pr):
+    _, select, unconditional = committed_pr
+    after = select(["harness/src/redact.ts"])
+    assert HARNESS_FAMILY <= after
+    assert not (WEB_VITEST | {"web-build"} | MOCKED_BROWSER | HEAVY_WEB_CHECKS | PLATFORM_FAMILY
+                | HEAVY_BACKEND) & after
+    assert unconditional <= after
+
+
+@pytest.mark.parametrize("changed", [
+    ["package.json"], ["requirements.txt"], [".codebuild/ci.sh"], ["scripts/ci/pr-tier.json"],
+    ["scripts/run-all-gates.py"], ["contract/assistant.schema.json"], ["unknown/file.py"],
+    ["README.md"], ["web/src/App.jsx", "package.json"], ["server/broker.py", "scripts/start-leaf.py"],
+])
+def test_root_ci_contract_and_unknown_diffs_keep_every_scoped_suite(committed_pr, changed):
+    document, select, _ = committed_pr
+    after = select(changed)
+    members = set(document["suite_ids"])
+    assert (set(document["pr_scopes"]) & members) | DEFERRED_SUITES <= after
+    assert after == select(changed, scoped=False) | ({"web-async-author-stage"} & after)
+
+
+@pytest.mark.parametrize("changed", [PR4139_LIKE, ["server/broker.py"], ["harness/src/redact.ts"]])
+def test_pr_scopes_never_narrow_main(runner, committed_pr, monkeypatch, changed):
+    _, select, _ = committed_pr
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", "PUSH")
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_HEAD_REF", "refs/heads/main")
+    monkeypatch.setattr(runner, "pr_tier_changed_paths", lambda: list(changed))
+    assert select(changed) == select(changed, scoped=False)
+
+
+def test_scope_retained_web_vitest_runs_full_command_not_catchers(runner, monkeypatch):
+    # web/src/solar/solarFlowModel.test.js reads this server test, so a server diff
+    # that touches it must run the full shards rather than the bounded fail30 catchers.
+    suites = runner.build_suites()
+    document = json.loads((ROOT / "scripts/ci/pr-tier.json").read_text(encoding="utf-8"))
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", "PULL_REQUEST_UPDATED")
+    monkeypatch.delenv("TRUSTED_SHA", raising=False)
+    monkeypatch.delenv("LEAF_PRIORITY_SUITES", raising=False)
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", '["server/tests/test_solar_solaredge_flow.py"]')
+    originals = {s.id: s for s in suites}
+    selected = {s.id: s for s in runner.select_pr_tier(suites, document)}
+    assert WEB_VITEST <= selected.keys()
+    assert all(selected[sid] is originals[sid] for sid in WEB_VITEST)
+
+
+@pytest.mark.parametrize("patterns,path,expected", [
+    (["web/"], "web/src/App.jsx", True),
+    (["web/", "!web/**/*.test.js"], "web/src/a/b.test.js", False),
+    (["web/", "!web/**/*.test.js"], "web/a.test.js", False),
+    (["web/", "!web/**/*.test.js"], "web/src/App.jsx", True),
+    (["web/", "!web/**/*.test.mjs", "web/src/app-wiring.test.mjs"], "web/src/app-wiring.test.mjs", True),
+    (["web/", "!web/**/*.test.mjs", "web/src/app-wiring.test.mjs"], "web/src/other.test.mjs", False),
+    (["web/", "!web/vitest.*"], "web/vitest.setup.js", False),
+    (["web/", "!web/**/__snapshots__/*"], "web/src/x/__snapshots__/a.snap", False),
+    (["!web/"], "web/src/App.jsx", False),
+    (["server/tests/test_solar_ground_*"], "server/tests/test_solar_ground_admission.py", True),
+    (["server/tests/test_solar_ground_*"], "server/tests/test_solar_project_solve.py", False),
+])
+def test_pr_scope_matching_is_last_match_wins(runner, patterns, path, expected):
+    assert runner.pr_tier_scope_matches(patterns, path) is expected
+
+
+@pytest.mark.parametrize("bad_scopes", [
+    [], {"absent-suite": ["server/"]}, {"tier-member": []}, {"tier-member": "server/"},
+    {"tier-member": ["!server/"]}, {"tier-member": ["/abs/"]}, {"tier-member": ["server/../x"]},
+    {"tier-member": ["server\\x"]}, {"tier-member": ["server/", "!!x"]}, {"tier-member": ["server/", ""]},
+    {"tier-member": ["server/", 7]},
+])
+def test_load_pr_tier_rejects_invalid_pr_scopes(runner, tmp_path, bad_scopes):
+    suites = stub_suites(runner)
+    document = policy_for(suites)
+    document["pr_scopes"] = bad_scopes
+    path = tmp_path / "bad-tier.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert runner.load_pr_tier(path, quiet=True) is None
+    document["pr_scopes"] = {"tier-member": ["server/", "!server/tests/"]}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert runner.load_pr_tier(path, quiet=True) == document
+
+
+def test_pr_scoped_prerequisite_is_dropped_unless_declared(runner, monkeypatch):
+    suites = stub_suites(runner)
+    document = policy_for(suites)
+    document["pr_scopes"] = {"web-build": ["web/"]}
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", "PULL_REQUEST_UPDATED")
+    monkeypatch.delenv("LEAF_PRIORITY_SUITES", raising=False)
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", '["server/tests/test_changed.py"]')
+    assert "web-build" not in {s.id for s in runner.select_pr_tier(suites, document)}
+    document["prerequisites"] = {"tier-member": ["web-build"]}
+    assert "web-build" in {s.id for s in runner.select_pr_tier(suites, document)}
+    document["prerequisites"] = {}
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", '["web/src/App.jsx"]')
+    assert "web-build" in {s.id for s in runner.select_pr_tier(suites, document)}
+    monkeypatch.delenv("CODEBUILD_WEBHOOK_EVENT")
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", '["server/tests/test_changed.py"]')
+    assert "web-build" in {s.id for s in runner.select_pr_tier(suites, document)}
+
+
+def test_refresh_adds_new_suites_keeps_rules_and_scopes_by_root(generator, generation_inputs):
+    _, _, _, catalog = generation_inputs
+    rows = [r for r in catalog["suites"] if r["id"] not in ("healthy",)]
+    tier = dict(schema=generator.SCHEMA, enabled=True,
+                generated_from={"input_sha256s": {"proposal": "c" * 64}, "catalog_sha256": "0" * 64},
+                catalog_suite_ids=sorted(r["id"] for r in rows) + ["gone"],
+                suite_ids=["catcher", "gone"], reasons={"catcher": ["main-broke"], "gone": ["proposal"]},
+                prerequisites={}, path_rules={"catcher": ["server/x.py"], "gone": ["server/y.py"]})
+    scoped = {"web-build": "web-runtime", "web-version-restore-proof": "web-runtime"}
+    original = generator.PR_SCOPED_SUITES
+    generator.PR_SCOPED_SUITES = scoped
+    try:
+        document = generator.refresh_document(tier, catalog)
+    finally:
+        generator.PR_SCOPED_SUITES = original
+    assert document["catalog_suite_ids"] == sorted(r["id"] for r in catalog["suites"])
+    assert "gone" not in document["suite_ids"] and "gone" not in document["path_rules"]
+    assert document["reasons"]["healthy"] == ["new-catalog-suite"]
+    assert document["path_rules"] == {"catcher": ["server/x.py"]}
+    assert document["pr_scopes"]["healthy"] == list(generator.PR_SCOPE_FAMILIES["server"])
+    assert document["pr_scopes"]["web-build"] == list(generator.PR_SCOPE_FAMILIES["web-runtime"])
+    assert "catcher" not in document["pr_scopes"]
+    assert document["generated_from"] == {"input_sha256s": {"proposal": "c" * 64}, "catalog_sha256": "a" * 64}
+
+
+def test_generator_refuses_to_scope_a_main_broke_suite(generator):
+    with pytest.raises(ValueError, match="refusing to PR-scope web-build"):
+        generator.pr_scopes_for({"web-build": ["main-broke"]}, {"web-build": {"cwd": "web"}})
+
+
+def test_committed_tier_matches_refresh_of_itself(generator):
+    path = ROOT / "scripts/ci/pr-tier.json"
+    committed = path.read_text(encoding="utf-8")
+    document = generator.refresh_document(json.loads(committed), generator.live_catalog())
+    # The catalog fingerprint is provenance and differs by producer platform.
+    document["generated_from"]["catalog_sha256"] = json.loads(committed)["generated_from"]["catalog_sha256"]
+    assert json.dumps(document, indent=2, sort_keys=True) + "\n" == committed
+
+
+def test_pr_scopes_and_read_record_deferral_compose_on_pr4139(runner, monkeypatch):
+    suites = runner.build_suites()
+    document = json.loads((ROOT / "scripts/ci/pr-tier.json").read_text(encoding="utf-8"))
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", "PULL_REQUEST_UPDATED")
+    monkeypatch.delenv("LEAF_PR_FAMILY_FILTER", raising=False)
+    for key in ("TRUSTED_SHA", "LEAF_PRIORITY_SUITES", "CODEBUILD_WEBHOOK_HEAD_REF"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps(PR4139_LIKE))
+    combined = {s.id for s in runner.select_pr_tier(suites, document)}
+    assert WEB_VITEST <= combined
+    assert (READ_NEVER_DEFERRED - set(document["pr_scopes"])) <= combined
+    assert not (MOCKED_BROWSER | FULL_STACK | HEAVY_WEB_CHECKS | HARNESS_FAMILY | PLATFORM_FAMILY
+                | HEAVY_BACKEND | {"web-build"}) & combined
+    assert len(combined) < 89

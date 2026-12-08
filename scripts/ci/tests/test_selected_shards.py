@@ -244,6 +244,10 @@ class SelectedShardsTests(unittest.TestCase):
         manifest = json.loads(path.with_name("contract-keep.json").read_text(encoding="utf-8"))
         self.assert_tier_size(tier, manifest)
         self.assertIn("server-integration-turn-grants-postgres", catalog)
+        # Suites retained as new to the live catalog have no recorded mean in the
+        # frozen snapshot yet; every other member plans by LPT.
+        fresh = {sid for sid in catalog if tier["reasons"][sid] == ["new-catalog-suite"]}
+        catalog = [sid for sid in catalog if sid not in fresh]
         plan = helper.make_plan(catalog, catalog, 13, 0, path)
         self.assert_exact(plan, catalog)
         self.assertEqual(plan["algorithm"], "lpt")
@@ -255,7 +259,9 @@ class SelectedShardsTests(unittest.TestCase):
         # Adding a reason to an existing member does not increase membership.
         promotions = sum(record["reason"] == "main-broke" and tier["reasons"][record["id"]] == ["main-broke"]
                          for record in manifest["suites"])
-        self.assertEqual(len(tier["suite_ids"]), 124 + promotions)
+        # build_pr_tier.py --refresh retains suites new to the live catalog as members.
+        new_members = sum(tier["reasons"][sid] == ["new-catalog-suite"] for sid in tier["suite_ids"])
+        self.assertEqual(len(tier["suite_ids"]), 124 + promotions + new_members)
 
     def test_tier_size_detects_loss_of_unrelated_base_member(self):
         path = Path(helper.__file__).with_name("pr-tier.json")
