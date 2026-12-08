@@ -1014,3 +1014,27 @@ def test_one_stdout_line_contract(fixture, capsys):
         cache.main(["unknown"])
     assert error.value.code == 2
     assert capsys.readouterr().out == ""
+
+
+def test_proof_bundle_namespace_is_never_read_or_removed(fixture, capsys):
+    """web/scripts/proof-bundle-cache.mjs shares LEAF_CI_CACHE_DIR under proof-bundles/.
+    dep_cache must ignore it: no refusal, no rename, no deletion, on any action."""
+    root = fixture[0]
+    bundles = root / "cache/proof-bundles"
+    write(bundles / ("a" * 24) / "index.html", b"<!doctype html>")
+    write(bundles / ("a" * 24) / ".proof-bundle.json", b'{"schema":"leaf.proof-bundle.v2"}')
+    write(bundles / (("b" * 24) + ".tmp-1-deadbeef") / "index.html", b"partial")
+    before = snapshot(bundles)
+    assert cache.ENTRY_RE.fullmatch("proof-bundles") is None
+    write(root / "pip/http/body", b"wheel")
+    write(root / "npm/_cacache/content/tool", b"tarball")
+    assert invoke(fixture, capsys, "publish", "dl")["result"] == "published"
+    bump(fixture, "proof-bundle-neighbour")
+    # A read-only miss scans the cache for the nearest dl entry.
+    report = invoke(fixture, capsys, "seed", "dl", writable=0, pip_cache=root / "pip2", npm_cache=root / "npm2")
+    assert report["result"] == "nearest"
+    write(root / "repo/web/.next/cache/webpack/client/0.pack", b"pack")
+    assert invoke(fixture, capsys, "publish", "nx")["result"] == "published"
+    write(root / "cache/.leaf-dep-cache-off-nx", b"")
+    assert invoke(fixture, capsys, "seed", "nx")["result"] == "off"
+    assert snapshot(bundles) == before
