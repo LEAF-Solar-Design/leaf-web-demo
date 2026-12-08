@@ -1,6 +1,7 @@
 """Conservative Vitest graph inputs; no environment or git reads in select()."""
 from __future__ import annotations
 
+import posixpath
 import re
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -82,12 +83,122 @@ def force_full(path):
             or p.suffix.lower() not in SOURCE_SUFFIXES)
 
 
-def select(base, changed, sources, *, error=None, reader_scope=True):
+# Separate packages that web never imports by bare specifier (web/package.json
+# has no file:/link: dependency and there is no root workspace). An importable
+# change under one of these roots stays outside the Vitest module graph only
+# when vitest_reachable_roots() proves no file Vitest can load names a path
+# into it; otherwise the change keeps forcing the full suite. Test readers are
+# always inputs, so a test that reads such a root through fs still runs.
+# PR #4135 (harness/src/agent/*.ts) ran all 631 web Vitest files because of
+# this root before the rule existed.
+IMPORT_ISOLATED_ROOTS = ("harness",)
+# Where Vitest starts loading: the include glob (src/**), its setup file and
+# its own config. Vitest reads vite.config.* only when no vitest.config.*
+# exists. Everything else joins only through a literal reaching it.
+VITEST_SEED_PREFIXES = ("web/src/",)
+VITEST_CONFIGS = ("web/vitest.config.js", "web/vitest.config.mjs", "web/vitest.config.ts")
+VITE_CONFIGS = ("web/vite.config.js", "web/vite.config.mjs", "web/vite.config.ts")
+# Relative specifiers in the syntactic forms that put a module in Vitest's
+# graph: static import/export, side-effect import, import(), require(),
+# vi.mock/importActual-style hoists and import.meta.resolve(). Other relative
+# literals (spawned scripts, fs paths) matter only to files that reach fs or a
+# process; those files are readers, and readers are always inputs, so their
+# tests run whatever changed.
+RELATIVE_LITERAL = re.compile(r"""['"`](\.{1,2}/[^'"`\n]*)['"`]""")
+IMPORT_CONTEXT = re.compile(
+    r"""(?:\bfrom|\bimport|\bimport\s*\(|\brequire\s*\(|"""
+    r"""\.(?:mock|doMock|unmock|importActual|importMock)\s*\(|"""
+    r"""\bimport\.meta\.resolve\s*\()\s*\Z""")
+# new URL('./w.js', import.meta.url) loads a Worker or asset in a non-reader.
+# In a reader it is an fs path (fileURLToPath, readFileSync), already covered.
+URL_CONTEXT = re.compile(r"""\bnew\s+URL\s*\(\s*\Z""")
+# Substrings of a file that can build a path from bare segments, such as
+# path.join(root, 'harness'). A superset on purpose: it only widens the check.
+PATH_BUILDERS = ("path'", 'path"', "path`", "new URL", "pathToFileURL", "fileURLToPath")
+
+
+def specifiers(text, *, urls):
+    """Relative literals in import position, plus new URL() ones when urls."""
+    for match in RELATIVE_LITERAL.finditer(text):
+        before = text[max(0, match.start() - 48):match.start()]
+        if IMPORT_CONTEXT.search(before) or (urls and URL_CONTEXT.search(before)):
+            yield match.group(1)
+
+
+def vitest_reachable_roots(sources, readers=None):
+    """Repo top-level roots named by any file Vitest could load; '*' means any.
+
+    Lexical over-approximation of the module graph: every import-shaped
+    relative specifier (comments included) in a reachable file is resolved.
+    A specifier naming a web source, a source without its extension, an index
+    file or a directory pulls those sources into the closure, so a template
+    prefix such as `../${x}` pulls in the whole directory. A specifier leaving
+    web/ records its top-level root, and one reaching the repository root or
+    above records '*'. Independently, any reachable non-reader holding a
+    path-shaped quoted literal with an isolated root's '<root>/' segment
+    records it, as does the bare quoted root name in a file that can build
+    paths; that covers computed and absolute paths no specifier shows. A
+    reader needs neither check: readers are always inputs or, when fixed,
+    selected by the basenames they name. Callers treat '*' as every root.
+    readers holds web-relative reader paths (select() passes its own set).
+    Bounded: each file is lexed once and each directory lookup is a bisect.
+    """
+    import bisect
+
+    if readers is None:
+        readers = {p[4:] for p, text in sources.items() if is_reader(p, text)}
+    ordered = sorted(sources)
+    configs = ([p for p in VITEST_CONFIGS if p in sources]
+               or [p for p in VITE_CONFIGS if p in sources])
+    reachable = {p for p in sources if p.startswith(VITEST_SEED_PREFIXES)
+                 or p in SETUP_FILES or p in configs}
+    pending = sorted(reachable)
+    roots = set()
+    named = {root: (re.compile(r"""['"`](?:[^'"`\s]*/)?""" + re.escape(root) + "/"),
+                    re.compile(r"""['"`]""" + re.escape(root) + r"""['"`]"""))
+             for root in IMPORT_ISOLATED_ROOTS}
+
+    def reach(target):
+        found = [c for c in (target, *(target + s for s in SOURCE_SUFFIXES),
+                             *(target + "/index" + s for s in SOURCE_SUFFIXES)) if c in sources]
+        prefix = target + "/"
+        start = bisect.bisect_left(ordered, prefix)
+        while start < len(ordered) and ordered[start].startswith(prefix):
+            found.append(ordered[start])
+            start += 1
+        for source in found:
+            if source not in reachable:
+                reachable.add(source)
+                pending.append(source)
+
+    while pending:
+        path = pending.pop()
+        text = sources[path]
+        reader = path[4:] in readers
+        if not reader:
+            builds_paths = any(marker in text for marker in PATH_BUILDERS)
+            for root, (segment, bare) in named.items():
+                if segment.search(text) or (builds_paths and bare.search(text)):
+                    roots.add(root)
+        directory = posixpath.dirname(path)
+        for literal in specifiers(text, urls=not reader):
+            target = posixpath.normpath(posixpath.join(directory, literal.split("${", 1)[0]))
+            if target in (".", "..") or target.startswith("../"):
+                roots.add("*")
+            elif target != "web" and not target.startswith("web/"):
+                roots.add(target.split("/", 1)[0])
+            else:
+                reach(target)
+    return roots
+
+
+def select(base, changed, sources, *, error=None, reader_scope=True, isolated_roots=True):
     """sources maps EVERY tracked web source path to readable text.
 
     Missing inventory or deleted/unsafe inputs must never become a partial
     graph. Non-importable outside-web changes are covered by source readers.
     reader_scope=False restores the unfiltered reader inputs.
+    isolated_roots=False restores the full fallback for IMPORT_ISOLATED_ROOTS.
     """
     decision = {"base": base if isinstance(base, str) and SHA.fullmatch(base) else None,
                 "mode": "full", "reason": error or "missing_base",
@@ -308,6 +419,8 @@ def select(base, changed, sources, *, error=None, reader_scope=True):
     decision["reader_always_count"] = len(readers) - len(fixed)
     inputs = readers - fixed.keys()
     outside_web_ignored = 0
+    outside_web_isolated = 0
+    reachable_roots = None
     for path in changed:
         if not safe_path(path):
             decision["reason"] = "unsafe_path"
@@ -323,11 +436,20 @@ def select(base, changed, sources, *, error=None, reader_scope=True):
         else:
             # Outside-web non-importable files are covered by readers; web-only
             # global-input rules must not force the full suite for these paths.
-            if ("/" not in path or path.startswith(OUTSIDE_FULL_PREFIXES)
-                    or PurePosixPath(path).suffix.lower() not in NON_IMPORTABLE_SUFFIXES):
-                decision["reason"] = "outside_web"
-                return decision
-            outside_web_ignored += 1
+            if "/" in path and not path.startswith(OUTSIDE_FULL_PREFIXES) \
+                    and PurePosixPath(path).suffix.lower() in NON_IMPORTABLE_SUFFIXES:
+                outside_web_ignored += 1
+                continue
+            root = path.split("/", 1)[0]
+            if isolated_roots and "/" in path and root in IMPORT_ISOLATED_ROOTS:
+                if reachable_roots is None:
+                    reachable_roots = vitest_reachable_roots(sources, readers)
+                if root not in reachable_roots and "*" not in reachable_roots:
+                    outside_web_ignored += 1
+                    outside_web_isolated += 1
+                    continue
+            decision["reason"] = "outside_web"
+            return decision
     # A basename match deliberately suffices, including for relative or absolute
     # literals with directories and for permitted changes outside web/.
     changed_names = {PurePosixPath(path).name for path in changed}
@@ -339,7 +461,8 @@ def select(base, changed, sources, *, error=None, reader_scope=True):
         decision["reason"] = "no_inputs"
         return decision
     decision.update(mode="related", reason="source_graph_and_readers", inputs=sorted(inputs),
-                    outside_web_ignored=outside_web_ignored)
+                    outside_web_ignored=outside_web_ignored,
+                    outside_web_isolated=outside_web_isolated)
     return decision
 
 
@@ -417,7 +540,8 @@ def collect(repo, env, *, run=None):
         if not sources:
             raise ValueError("empty source inventory")
         return select(base, changed, sources,
-                      reader_scope=env.get("LEAF_VITEST_READER_SCOPE") != "0")
+                      reader_scope=env.get("LEAF_VITEST_READER_SCOPE") != "0",
+                      isolated_roots=env.get("LEAF_PR_FAMILY_FILTER") != "0")
     except (OSError, ValueError, UnicodeError, RuntimeError, subprocess.SubprocessError):
         return select(base, changed, None, error="comparison_or_inventory_unavailable")
 
