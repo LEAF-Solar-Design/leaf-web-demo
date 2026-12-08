@@ -1,3 +1,4 @@
+// @vitest-environment node
 // W4g-7a SCRIPT: the parser, pure rows. Every line maps onto the ribbon's
 // own prompt grammar (PROMPTS) through the command line's own word table.
 import { describe, expect, it } from 'vitest'

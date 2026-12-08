@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import registry from './registry.json' with { type: 'json' }
 import { runMock } from './mockEngine.js'

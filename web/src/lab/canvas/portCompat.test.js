@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { compatible } from '../contract.js'
 import { portCompatibility, connectionStatus } from './portCompat.js'

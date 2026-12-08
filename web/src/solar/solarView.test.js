@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { SOLAR_VIEW_SCHEMA, solarFormKeys, solarView } from './solarView.js'
 

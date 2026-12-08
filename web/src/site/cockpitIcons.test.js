@@ -1,3 +1,4 @@
+// @vitest-environment node
 // W4e slice G, the icon coverage gate: every icon key the cockpit names must
 // be in the icons8 manifest (so the fetch resolves it), and the sprite
 // inventory may only list manifest keys. Source-level, like the other

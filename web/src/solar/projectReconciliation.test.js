@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 import { parseReconciliationNumber, reconciliationRows, reconciliationRowsFromValues, savedReconciliationValues, validReconciliationResponse, reconciliationCsv,
   engineeringTotalsPath, createEngineeringTotalsRecord, parseEngineeringTotalsRecord, savedOptimizerMeasurement } from './projectReconciliation.js'

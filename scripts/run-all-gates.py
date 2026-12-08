@@ -4155,6 +4155,12 @@ def build_suites() -> List[Suite]:
               ["node", "--test", "scripts/elk_rank.test.mjs"], None),
         Suite("web-ci-prebuilt-contract", "web node --test scripts/ci-prebuilt.test.mjs", "script", WEB,
               ["node", "--test", "scripts/ci-prebuilt.test.mjs"], None),
+        # Proof-bundle content key and the persistent LEAF_CI_CACHE_DIR cache:
+        # reads web/ and vendor/ to hash them, writes only under os.tmpdir(). It holds
+        # web-tree (see _SERIAL_SUITE_REASONS) so a concurrent build cannot race the hash.
+        Suite("web-proof-preview-contract",
+              "web node --test scripts/proof-preview.test.mjs scripts/proof-bundle-cache.test.mjs", "script", WEB,
+              ["node", "--test", "scripts/proof-preview.test.mjs", "scripts/proof-bundle-cache.test.mjs"], None),
         # Standardization slice 13d. ribbonClusters.js has carried an HONESTY
         # CONTRACT in its file header since W4d ("a greyed control with no
         # reason is the gap ToolsPanel's lock-note closed"), and nothing
@@ -6901,17 +6907,26 @@ PR_TIER_SCOPED_ROOTS = frozenset({
 })
 
 
-def pr_tier_deferred_required(rows, changed):
-    """Fail closed on shared or ambiguous paths; direct ownership is additive."""
+def pr_tier_changes_scoped(changed) -> bool:
+    """True only for a nonempty diff of canonical paths under scoped roots."""
     if not changed:
-        return set(PR_TIER_DEFERRED_SCOPES)
+        return False
     for path in changed:
+        if not isinstance(path, str):
+            return False
         parts = path.split("/")
         if (not path or "\\" in path or ":" in path
                 or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in path)
                 or any(not part or part.startswith(".") for part in parts)
                 or len(parts) < 2 or parts[0] not in PR_TIER_SCOPED_ROOTS):
-            return set(PR_TIER_DEFERRED_SCOPES)
+            return False
+    return True
+
+
+def pr_tier_deferred_required(rows, changed):
+    """Fail closed on shared or ambiguous paths; direct ownership is additive."""
+    if not pr_tier_changes_scoped(changed):
+        return set(PR_TIER_DEFERRED_SCOPES)
     required = set()
     for row in rows:
         if row["id"] not in PR_TIER_DEFERRED_SCOPES:
@@ -6921,6 +6936,87 @@ def pr_tier_deferred_required(rows, changed):
                for path in changed):
             required.add(row["id"])
     return required
+
+
+# Read-record family deferral (PR events only). A tier member whose ONLY
+# reasons are proposal, fail30 history or unknown command ownership may skip a
+# PR when the repository's traced read record shows it reads none of the
+# top-level roots the PR changes. Hard-harm sentinels, contract keeps, main
+# breaks, studio keeps and prerequisites never defer. Main pushes and every
+# full run keep the whole tier. The records come from TRUSTED_SHA so a
+# candidate cannot edit the evidence that skips its own suites, and any path
+# in the record's run_all list (requirements, the runner, CI config) or any unscoped
+# path keeps every such suite. LEAF_PR_FAMILY_FILTER=0 turns this off.
+PR_TIER_SUITE_READS = ".codebuild/suite-reads.json"
+
+
+def load_pr_tier_suite_reads():
+    """{suite id: frozenset(top-level roots read)} plus the record's run_all globs.
+
+    run_all lists paths the record never attributes to one suite (requirements,
+    the runner, CI config); a change to any of them keeps every suite.
+    """
+    trusted_sha = os.environ.get("TRUSTED_SHA")
+    if trusted_sha is not None:
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", trusted_sha):
+            raise ValueError("invalid trusted source identity")
+        raw = subprocess.run(
+            ["git", "--no-replace-objects", "show", trusted_sha + ":" + PR_TIER_SUITE_READS],
+            cwd=REPO, capture_output=True, text=True, encoding="utf-8", check=True, timeout=30).stdout
+    else:
+        raw = (REPO / PR_TIER_SUITE_READS).read_text(encoding="utf-8")
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or data.get("version") != 1
+            or not isinstance(data.get("suites"), dict)
+            or not isinstance(data.get("run_all"), list) or not data["run_all"]
+            or any(not isinstance(p, str) or not p for p in data["run_all"])):
+        raise ValueError("invalid suite read record")
+    records = {}
+    for sid, entry in data["suites"].items():
+        paths = []
+        try:
+            for key in ("files", "dirs", "exists", "globs"):
+                paths.extend(entry[key])
+            for child in entry["children"]:
+                paths.extend(child["reads"])
+        except (KeyError, TypeError):
+            continue  # Unusable record: this suite simply stays in the tier.
+        roots = set()
+        for path in paths:
+            if not isinstance(path, str) or not path:
+                roots.add("*")
+            elif path != ".":
+                head = path.split("/", 1)[0]
+                roots.add("*" if any(c in head for c in "*?[") else head)
+        records[sid] = frozenset(roots)
+    return records, tuple(data["run_all"])
+
+
+def pr_tier_read_deferrable(tier: dict, ids, records) -> set:
+    """Tier members whose every reason is deferrable and whose record is exact."""
+    reasons = tier.get("reasons") if isinstance(tier.get("reasons"), dict) else {}
+    out = set()
+    for sid in set(tier["suite_ids"]) & set(ids):
+        values = reasons.get(sid)
+        if (sid not in PR_TIER_DEFERRED_SCOPES and sid not in PR_TIER_PREREQUISITES
+                and sid in records and "*" not in records[sid]
+                and isinstance(values, list) and values
+                and all(isinstance(v, str) and (v in ("proposal", "unknown-ownership")
+                                                or v.startswith("fail30:"))
+                        for v in values)):
+            out.add(sid)
+    return out
+
+
+def pr_tier_read_deferred_required(deferrable, records, run_all, changed) -> set:
+    """Fail closed exactly like pr_tier_deferred_required, then match roots."""
+    if not pr_tier_changes_scoped(changed):
+        return set(deferrable)
+    if any(pr_tier_path_rule_matches(pattern, path) or fnmatch.fnmatchcase(path, pattern)
+           for pattern in run_all for path in changed):
+        return set(deferrable)
+    touched = {path.split("/", 1)[0] for path in changed}
+    return {sid for sid in deferrable if records[sid] & touched}
 
 
 def pr_tier_path(value: str) -> str:
@@ -7215,16 +7311,19 @@ def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
         selected.update(ids & set(priority))
         rows = web_family_rows(suites)
         path_rules = tier.get("path_rules") or {}
+        owned = set()
         for suite in suites:
             row = {"id": suite.id, "command": _fingerprint_argv(suite.argv, cwd=suite.cwd),
                    "cwd": _fingerprint_cwd(suite.cwd), "kind": suite.kind}
-            if ((not pr_tier_owned_paths(row) and row["kind"] != "vitest")
-                    or (suite.id == "web-async-author-stage"
-                        and not pr_tier_outside_web_closure(changed))
-                    or any(pr_tier_owns(row, path) for path in changed)
+            if (any(pr_tier_owns(row, path) for path in changed)
                     or any(pr_tier_path_rule_matches(pattern, path)
                            for pattern in path_rules.get(suite.id, ())
                            for path in changed)):
+                owned.add(suite.id)
+            if ((not pr_tier_owned_paths(row) and row["kind"] != "vitest")
+                    or (suite.id == "web-async-author-stage"
+                        and not pr_tier_outside_web_closure(changed))
+                    or suite.id in owned):
                 selected.add(suite.id)
         event = os.environ.get("CODEBUILD_WEBHOOK_EVENT")
         deferred = set(PR_TIER_DEFERRED_SCOPES) & ids
@@ -7234,6 +7333,19 @@ def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
         if overlay:
             selected.difference_update(deferred)
             selected.update(pr_tier_deferred_required(rows, changed) & ids)
+            if os.environ.get("LEAF_PR_FAMILY_FILTER") != "0":
+                try:
+                    records, run_all = load_pr_tier_suite_reads()
+                    deferrable = pr_tier_read_deferrable(tier, ids, records) - owned
+                    keep = pr_tier_read_deferred_required(deferrable, records, run_all, changed)
+                    skipped = deferrable - keep
+                    selected.difference_update(skipped)
+                    if skipped:
+                        print(f"INFO: mode=tier read-record deferral skipped {len(skipped)} suites "
+                              "whose traced reads miss every changed root: " + ", ".join(sorted(skipped)))
+                except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as exc:
+                    print(f"INFO: mode=tier read-record deferral unavailable ({type(exc).__name__}); "
+                          "keeping the tier")
             selected.update(new | (ids & set(priority)))
         elif main:
             selected.update(deferred)
@@ -7910,6 +8022,7 @@ _SERIAL_SUITE_REASONS = {
     ), "shared PostgreSQL schema"),
     "server-sessions-e2e": "rebuilds shared harness/dist with npm",
     "web-demo-gate": "nested runner rebuilds web/dist and may unpack node_modules",
+    "web-proof-preview-contract": "hashes the live web/ tree that web builds rewrite (public/engine, out)",
     "studio-walk-regressions": "nested stack boots services and rebuilds shared production bundle",
     "harness-container-smoke": "fixed compose project and container ports 8130/8150",
     "scripts-proof-project": "inspects harness/dist/scripts/serve.js",

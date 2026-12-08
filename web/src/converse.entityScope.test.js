@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, expect, it, vi } from 'vitest'
 vi.mock('./api.js', () => ({ config: { apiBase: '', tenant: 'T' }, authHeaders: () => ({}), noteUnauthorized: vi.fn() }))
 vi.mock('./telemetry.js', () => ({ trackErrorShown: vi.fn(), trackStreamDown: vi.fn() }))

@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Slice 13b (theming tokens): the --leaf-* namespace is aliases ONLY. Every
 // --leaf-* declaration in the site stylesheets must be a var() reference to
 // a token declared in the very same selector scope (this slice never spans

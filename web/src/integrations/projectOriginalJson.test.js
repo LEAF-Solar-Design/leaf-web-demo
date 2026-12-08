@@ -1,3 +1,4 @@
+// @vitest-environment node
 import {describe,it,expect} from 'vitest'
 import {DuplicateOriginalMember,parseProjectOriginalJson} from './projectOriginalJson.js'
 describe('unambiguous original JSON',()=>{

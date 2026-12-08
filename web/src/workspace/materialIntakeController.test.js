@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it, vi } from 'vitest'
 import { createMaterialIntakeController } from './createMaterialIntakeController.js'
 import { createDrawingUploadController } from '../controllers/upload/createDrawingUploadController.js'

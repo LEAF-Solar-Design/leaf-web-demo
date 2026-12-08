@@ -1,3 +1,4 @@
+// @vitest-environment node
 // C8b: both shells mint fresh author authority on every submission, and a failed turn start
 // reaches the drafter instead of being swallowed. Three exceptions give no authority and no
 // error: the signed-out demo has no conversation to start, the app console gives nothing to a

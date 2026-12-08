@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { TextDecoder, TextEncoder } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 

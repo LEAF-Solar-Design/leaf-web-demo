@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import * as clientModule from './solarTrackerRowsClient.js'
 import { TRACKER_ROWS_REASONS } from './solarTrackerRowsReasons.js'

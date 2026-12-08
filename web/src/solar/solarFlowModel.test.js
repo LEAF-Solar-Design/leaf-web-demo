@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { exactProjectSizingConductorPreview } from './solarSizingModel.js'
 import { readdirSync, readFileSync } from 'node:fs'

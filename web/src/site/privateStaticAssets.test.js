@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { it, expect } from 'vitest'
 import { createHash, webcrypto } from 'node:crypto'
 import { loadPrivateStaticAssets } from './privateStaticAssets.js'

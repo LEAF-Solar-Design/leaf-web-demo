@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { SOLAR_SIZING_RUN_REASONS, solarSizingRunSentence } from './solarSizingRunReasons.js'
 import { solarFlowRunOutcome } from './solarFlowModel.js'

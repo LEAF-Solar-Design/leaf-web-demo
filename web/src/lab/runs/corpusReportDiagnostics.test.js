@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { corpusReportDiagnostics } from './corpusReportDiagnostics.js'
 const arm = () => ({ n: 3, mean_claimed_prob: .5, win_rate: .4 })

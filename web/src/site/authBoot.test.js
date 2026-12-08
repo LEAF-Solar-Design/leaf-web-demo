@@ -1,3 +1,4 @@
+// @vitest-environment node
 // The other half of the 2026-08-17 post-callback token race: WHERE the callback
 // lands. auth.js sends `redirect_uri: window.location.origin` and the deployed
 // acceptance collector asserts that exactly

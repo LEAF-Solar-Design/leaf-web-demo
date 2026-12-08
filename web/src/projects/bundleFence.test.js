@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Inspect the shared current-source Next exports from the flag matrix.
 import { beforeAll, describe, expect, it } from 'vitest'
 import { emittedJavaScript } from '../../scripts/bundle-assets.mjs'

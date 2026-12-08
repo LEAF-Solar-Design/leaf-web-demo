@@ -459,12 +459,123 @@ def test_mixed_web_and_non_importable_outside_changes_select_sources_and_readers
 @pytest.mark.parametrize("path", [
     "other/library.js", "scripts/shared.js", "contract/x.json", "vendor/a.py",
     "scripts/ci/x.py", ".codebuild/ci.sh", ".leaf-ci/ci.sh", ".github/ci.sh",
-    "Makefile", "pyproject.toml", "pnpm-lock.yaml", "harness/src/a.ts",
-    "server/data.json", "server/style.css",
+    "Makefile", "pyproject.toml", "pnpm-lock.yaml", "harness",
+    "server/data.json", "server/style.css", "device-agent/src/a.ts",
 ])
 def test_importable_or_protected_outside_changes_fall_back(path):
     decision = policy.select(BASE, [path], SOURCES)
     assert decision["mode"] == "full" and decision["reason"] == "outside_web"
+
+
+READER = {"web/src/read.js": "require('fs')"}
+
+
+@pytest.mark.parametrize("path", [
+    "harness/src/agent/converseLoop.ts", "harness/test/a.test.ts", "harness/package.json",
+])
+def test_isolated_root_change_unreachable_from_vitest_selects_readers(path):
+    decision = policy.select(BASE, [path], {**SOURCES, **READER})
+    assert decision["mode"] == "related"
+    assert decision["inputs"] == ["src/read.js"]
+    assert decision["outside_web_ignored"] == 1 and decision["outside_web_isolated"] == 1
+    assert policy.valid_related_result(decision, 3)
+
+
+def test_pr_4135_shape_selects_related_instead_of_all_files():
+    # #4135 changed harness .ts, server .py and web sources; the harness edits
+    # alone forced all 631 web Vitest files through six full shards.
+    changed = ["harness/src/agent/converseLoop.ts", "harness/test/conversePlanMode.test.ts",
+               "server/turn_runner.py", "web/src/view.jsx"]
+    decision = policy.select(BASE, changed, {**SOURCES, **READER})
+    assert decision["mode"] == "related"
+    assert decision["inputs"] == ["src/read.js", "src/view.jsx"]
+    assert (decision["outside_web_ignored"], decision["outside_web_isolated"]) == (3, 2)
+
+
+@pytest.mark.parametrize("extra", [
+    # Direct relative import from the Vitest include tree.
+    {"web/src/a.js": "import { x } from '../../harness/src/x.ts'"},
+    # Reached only through a helper outside src/ that src/ imports.
+    {"web/src/a.js": "import h from '../lib/h.js'",
+     "web/lib/h.js": "export * from '../../harness/src/x.ts'"},
+    # Directory and template-prefix specifiers pull in every source below.
+    {"web/src/a.js": "const m = await import(`../tools/${name}`)",
+     "web/tools/t.js": "export { y } from '../../harness/y.ts'"},
+    # require, vi.mock and side-effect forms.
+    {"web/src/a.test.js": "vi.mock('../../harness/src/x.ts')"},
+    {"web/src/a.cjs": "const x = require('../../harness/x.cjs')"},
+    {"web/src/a.js": "import '../../harness/side.ts'"},
+    # A non-reader Worker or asset URL.
+    {"web/src/a.js": "new Worker(new URL('../../harness/w.js', import.meta.url))"},
+    # Computed or absolute paths naming the root in a non-reader.
+    {"web/src/a.js": "const p = `${root}/harness/src/x.ts`; export default p"},
+    {"web/src/a.js": "import path from 'node:path'; export const p = path.join(r, 'harness')"},
+    # A specifier reaching the repository root could name any root.
+    {"web/src/a.js": "const m = await import(`../../${name}`)"},
+    # Vitest loads its own config and setup file.
+    {"web/vitest.config.js": "import x from '../harness/cfg.js'"},
+    {"web/vitest.setup.js": "import '../harness/setup.js'"},
+])
+def test_isolated_root_change_reachable_from_vitest_falls_back(extra):
+    decision = policy.select(BASE, ["harness/src/x.ts"], {**SOURCES, **READER, **extra})
+    assert decision["mode"] == "full" and decision["reason"] == "outside_web"
+
+
+@pytest.mark.parametrize("extra", [
+    # Prose and data values never name a path.
+    {"web/src/a.jsx": "// the authoring agent's harness/broker was unreachable"},
+    {"web/src/a.js": "export const row = { source: 'harness' }"},
+    # Spawned scripts and fs paths in readers are covered because readers run.
+    {"web/src/a.test.js": "import fs from 'node:fs'; fs.readFileSync('../../harness/x.json')"},
+    {"web/src/a.test.js": "const d = fileURLToPath(new URL('../../', import.meta.url)); "
+                          "readFileSync(join(d, 'harness', 'x.json'))"},
+    # Not loaded by Vitest: e2e specs and vite.config when vitest.config exists.
+    {"web/e2e/a.spec.mjs": "import h from '../../harness/src/x.ts'"},
+    {"web/vitest.config.js": "export default {}",
+     "web/vite.config.js": "import p from '../harness/plugin.js'"},
+])
+def test_isolated_root_ignores_unloaded_or_reader_references(extra):
+    decision = policy.select(BASE, ["harness/src/x.ts"], {**SOURCES, **READER, **extra})
+    assert decision["mode"] == "related" and decision["outside_web_isolated"] == 1
+
+
+def test_vite_config_is_a_seed_without_vitest_config():
+    sources = {**SOURCES, **READER, "web/vite.config.js": "import p from '../harness/plugin.js'"}
+    assert policy.select(BASE, ["harness/src/x.ts"], sources)["reason"] == "outside_web"
+
+
+def test_isolated_roots_kill_switch_restores_full_fallback(tmp_path):
+    sources = {**SOURCES, **READER}
+    decision = policy.select(BASE, ["harness/src/x.ts"], sources, isolated_roots=False)
+    assert decision["mode"] == "full" and decision["reason"] == "outside_web"
+    for path, text in {**sources, "harness/src/x.ts": "export {}"}.items():
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def git(argv, **kwargs):
+        if "rev-parse" in argv:
+            out = BASE + "\n"
+        elif "merge-base" in argv:
+            out = HEAD + "\n"
+        elif "diff" in argv:
+            out = "harness/src/x.ts\0"
+        else:
+            assert "ls-files" in argv
+            out = "\0".join(sources) + "\0"
+        return SimpleNamespace(returncode=0, stdout=out)
+
+    for value, mode in ((None, "related"), ("1", "related"), ("0", "full")):
+        env = {"TRUSTED_SHA": BASE}
+        if value is not None:
+            env["LEAF_PR_FAMILY_FILTER"] = value
+        assert policy.collect(tmp_path, env, run=git)["mode"] == mode
+
+
+def test_reachable_roots_is_a_bounded_closure():
+    sources = {f"web/src/m{i}.js": f"import x from './m{i + 1}.js'" for i in range(300)}
+    sources["web/src/m300.js"] = "import h from '../../harness/x.ts'"
+    assert policy.vitest_reachable_roots(sources) == {"harness"}
 
 
 @pytest.mark.parametrize("changed", [[], ["server/app.py"], ["server/app.py", "docs/a.md"]])

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it } from 'vitest'
 import { bridgeToIntake } from './bridgeIntake.js'
 import { textGlyphs } from './bridgeText.js'

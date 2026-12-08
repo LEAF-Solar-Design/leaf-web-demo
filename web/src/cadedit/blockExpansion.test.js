@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 
 import { BLOCK_CHILD_CAP, CIRCLE_SEGMENTS, MAX_ARRAY_CELLS, MAX_POINTS, engineIntake, expandBlockReference, projectServerBlocks } from './engineIntake.js'

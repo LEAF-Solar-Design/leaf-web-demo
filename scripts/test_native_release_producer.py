@@ -1107,7 +1107,7 @@ def test_browser_config_uses_private_worker_port(tmp_path, worker):
     config.write_bytes((Path(__file__).resolve().parents[1] / "web/playwright.config.mjs").read_bytes())
     # The config imports these scripts (node builtins only); copy them beside the config.
     (tmp_path / "scripts").mkdir()
-    for name in ("gate-browser-resources.mjs", "proof-preview.mjs", "next-runtime.mjs"):
+    for name in ("gate-browser-resources.mjs", "proof-preview.mjs", "proof-bundle-cache.mjs", "next-runtime.mjs"):
         (tmp_path / "scripts" / name).write_bytes(
             (Path(__file__).resolve().parents[1] / "web/scripts" / name).read_bytes())
     env = dict(os.environ)

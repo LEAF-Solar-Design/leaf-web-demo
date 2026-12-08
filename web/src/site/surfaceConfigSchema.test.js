@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Standardization slice 7b. contract/surface-config.v1.schema.json's own
 // description says "productSurfaces.js is the ENUM source of truth" and
 // "the leaf-web-demo half pins byte-for-byte equality between the two by

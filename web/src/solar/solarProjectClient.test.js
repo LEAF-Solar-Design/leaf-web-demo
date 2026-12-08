@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createSolarProjectClient } from './solarProjectClient.js'
 import { createRunSubmissionRequest } from '../runIntent.js'

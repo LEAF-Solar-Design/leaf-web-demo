@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { scaleTimeout } from '../testTimeScale.js'
 import { describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'

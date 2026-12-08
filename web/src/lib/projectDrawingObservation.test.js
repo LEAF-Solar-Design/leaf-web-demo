@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest'
 import { projectEngineObservationBinding, observationDrawingKey } from './projectDrawingObservation.js'
 const version = '11111111-1111-4111-8111-111111111111'

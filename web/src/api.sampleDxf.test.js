@@ -1,3 +1,4 @@
+// @vitest-environment node
 // W4g-1c: the public demo's head as the static sample DXF (api.js
 // fetchSampleDxf): the same answer shape as fetchDrawingDxf, the same byte
 // ceiling, a typed error on any refusal, and no request to the API at all.

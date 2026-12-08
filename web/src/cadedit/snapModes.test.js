@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { SNAP_MODES, DEFAULT_SNAP_MODES, ALL_SNAP_MODES, snapModeBit, isSnapModeMask, snapModeEnabled } from './snapModes.js'
 

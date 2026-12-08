@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as THREE from 'three'
 import { solarGraphOverlay } from './solarGraphOverlay.js'

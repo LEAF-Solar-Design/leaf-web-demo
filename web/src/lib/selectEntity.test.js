@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * W2a mechanical dedupe: pins the entity-selection resolver behavior each
  * shell shipped before the extraction (App.jsx's `selection` useMemo vs

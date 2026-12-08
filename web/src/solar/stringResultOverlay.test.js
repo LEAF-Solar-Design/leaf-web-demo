@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { completionText, scopeOutline, STRING_PALETTE, stringResultOverlay, totalChipText } from './stringResultOverlay.js'
 
