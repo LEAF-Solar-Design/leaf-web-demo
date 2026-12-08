@@ -5597,7 +5597,8 @@ export default function App() {
       {node}
     </EngineSessionProvider>
   ) : node)
-  // The signed-out choice, shared by the banner and the profile's welcome card.
+  // The profile welcome card's signed-out choice: the banner's two handlers,
+  // same telemetry (the banner keeps its own inline copy, pinned by tests).
   const onGateDemo = () => {
     // P2 (pre-auth allowlisted): the stranger split at the front door.
     track('gate.choice', { choice: 'demo' })
@@ -6026,7 +6027,18 @@ export default function App() {
           </div>
         )}
         {signedOut && authConfigured && !identityFailure && !profileWelcome && (
-          <SignedOutGate onDemo={onGateDemo} onSignIn={onGateSignIn} />
+          <SignedOutGate
+            onDemo={() => {
+              // P2 (pre-auth allowlisted): the stranger split at the front door.
+              track('gate.choice', { choice: 'demo' })
+              setMock(true)
+            }}
+            onSignIn={() => {
+              // The redirect to Auth0 follows; the pagehide beacon carries this.
+              track('gate.choice', { choice: 'sign_in' })
+              onLogin()
+            }}
+          />
         )}
         {!boardVisible && (!mock && openProjectId ? <h1 className="home-q">{currentProjectName}</h1> : <>
         <div className="kicker">Home · one prompt, two lanes</div>
@@ -6816,7 +6828,7 @@ export default function App() {
               </div>
             )}
             </>}
-            {signedOut && !localCadActive && !profileWelcome && <div className="overlay-msg">Sign in or explore the demo to load a drawing.</div>}
+            {signedOut && !localCadActive && <div className="overlay-msg">Sign in or explore the demo to load a drawing.</div>}
             {!intake && !loadErr && !signedOut && !localCadActive && drawingLoad.state === 'pending' && (
               // Indeterminate load: content-shaped pulse dot + verb, top-left —
               // the centered takeover position is reserved for failures (X3).

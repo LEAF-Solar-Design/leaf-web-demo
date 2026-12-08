@@ -9,3 +9,6 @@
 .profile-welcome-actions .btn { min-height: 40px; padding-inline: 18px; }
 /* The card is the first screen: the workspace chooser waits behind it. */
 body:has(.profile-welcome) .environment-chooser { display: none; }
+/* The card replaces the empty-canvas line too (App.jsx keeps that line's
+   bytes as they were; its region is pinned by the app wiring check). */
+body:has(.profile-welcome) .viewer-wrap > .overlay-msg { display: none; }
