@@ -174,6 +174,78 @@ def test_stage_source_contracts_never_use_related_selection(tmp_path, monkeypatc
     assert result.status == "PASS" and result.vitest_selection == {}
 
 
+def test_web_vitest_selection_is_collected_once_per_runner_process(tmp_path, monkeypatch):
+    g = _load_runner()
+    suites = [s for s in g.build_suites() if s.id in ("web-vitest-1", "web-vitest-2")]
+    calls = []
+    decision = {"base": "a" * 40, "mode": "related", "reason": "source_graph_and_readers",
+                "changed_count": 1, "reader_count": 1, "inputs": ["src/read.test.js"]}
+
+    def collect(*_a):
+        calls.append(1)
+        return dict(decision, inputs=list(decision["inputs"]))
+
+    monkeypatch.setattr(g.load_vitest_related_selection(), "collect", collect)
+    monkeypatch.delenv("LEAF_CI_FULL", raising=False)
+    monkeypatch.delenv("LEAF_GATE_FAULT_INJECT", raising=False)
+    captured = []
+
+    def child(argv, **kw):
+        captured.append(argv)
+        return SimpleNamespace(returncode=0, stdout="Tests  1 passed (1)\n", stderr="")
+
+    monkeypatch.setattr(g.subprocess, "run", child)
+    for suite in suites:
+        g.run_suite(suite, tmp_path, reporting_disabled=True)
+    assert len(calls) == 1
+    assert all(argv[1:3] == ["vitest", "related"] and "src/read.test.js" in argv for argv in captured)
+    # run_suite edits its copy in place; the cached decision must stay intact.
+    assert g.collect_vitest_selection_once(g.load_vitest_related_selection())["inputs"] == [
+        "src/read.test.js"]
+    assert len(calls) == 1
+    monkeypatch.setenv("LEAF_VITEST_READER_SCOPE", "0")
+    g.run_suite(suites[0], tmp_path, reporting_disabled=True)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("cpus,mem,override,expected", [
+    (16.0, 32 * 2**30, None, 3), (16.0, 12 * 2**30, None, 3), (16.0, 10 * 2**30 - 1, None, 2),
+    (16.0, 8 * 2**30, None, 2), (16.0, None, None, 2), (2.0, 32 * 2**30, None, 2),
+    (16.0, 32 * 2**30, "1", 1), (16.0, 32 * 2**30, "4", 3),
+])
+def test_harness_vitest_workers_are_capped(monkeypatch, cpus, mem, override, expected):
+    g = _load_runner()
+    if override is None:
+        monkeypatch.delenv("LEAF_VITEST_MAX_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("LEAF_VITEST_MAX_WORKERS", override)
+    assert g.resolve_harness_vitest_max_workers(cpus, mem) == expected
+
+
+def test_harness_vitest_run_appends_worker_cap_without_changing_catalog(tmp_path, monkeypatch):
+    g = _load_runner()
+    suite = next(s for s in g.build_suites() if s.id == "harness-vitest")
+    original, fingerprint = list(suite.argv), g.catalog_fingerprint([suite])
+    assert not any(str(a).startswith("--maxWorkers=") for a in original)
+    monkeypatch.setattr(g, "_effective_mem_bytes", lambda *_a: 8 * 2**30)
+    monkeypatch.delenv("LEAF_VITEST_MAX_WORKERS", raising=False)
+    monkeypatch.delenv("LEAF_GATE_FAULT_INJECT", raising=False)
+    captured = []
+
+    def child(argv, **kw):
+        captured.append(argv)
+        return SimpleNamespace(returncode=0, stdout="Tests  9999 passed (9999)\n", stderr="")
+
+    monkeypatch.setattr(g.subprocess, "run", child)
+    g.run_suite(suite, tmp_path, reporting_disabled=True)
+    assert captured[0][:len(original)] == original
+    assert captured[0][len(original):] == ["--maxWorkers=2"]
+    assert suite.argv == original and g.catalog_fingerprint([suite]) == fingerprint
+    assert g._with_vitest_max_workers(["npm", "test"], 3) == ["npm", "test", "--", "--maxWorkers=3"]
+    assert g._with_vitest_max_workers(["npm", "test", "--", "--maxWorkers=4"], 2) == [
+        "npm", "test", "--", "--maxWorkers=2"]
+
+
 @pytest.mark.parametrize("mode,empty,expected", [
     ("related", True, 0), ("related", False, 1), ("full", True, 1),
 ])

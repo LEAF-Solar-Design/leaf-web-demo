@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export LEAF_GATE_MEM=1
+# Per-suite /proc RSS polling is opt-in: the worker's cgroup receipt already
+# records peak memory, and the poller rescanned the process tree continuously.
+export LEAF_GATE_MEM="${LEAF_GATE_MEM:-0}"
+# Cap each Node heap so vitest forks, tsc, Playwright and next dev collect
+# garbage at 1.5 GiB instead of growing toward half the container. next build
+# and next dev raise their own child to 2048 MiB (web/scripts/next-*.mjs).
+export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=1536}"
 LEAF_CI_SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
 # BEGIN SHARD ENV
 CI_SHARD_TOTAL_N=1

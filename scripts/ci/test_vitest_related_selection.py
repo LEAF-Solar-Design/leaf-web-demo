@@ -176,7 +176,8 @@ def test_unproved_paths_and_actual_scan_or_process_apis_remain_always_on(body):
 
 
 def test_non_test_fixed_path_reader_remains_an_input():
-    sources = {**SOURCES, "web/src/reader.js": "readFileSync('view.jsx', 'utf8')"}
+    sources = {**SOURCES, "web/src/reader.js":
+               "import { readFileSync } from 'node:fs'; readFileSync('view.jsx', 'utf8')"}
     decision = policy.select(BASE, ["web/src/plain.js"], sources)
     assert decision["inputs"] == ["src/plain.js", "src/reader.js"]
     assert decision["reader_always_count"] == 1
@@ -187,7 +188,7 @@ def test_reader_scope_kill_switch_restores_all_inputs_and_collect_passes_flag(tm
     sources = {**SOURCES,
                "web/src/fixed.test.js": "readFileSync('view.jsx')",
                "web/src/dynamic.test.js": "readFileSync(file)",
-               "web/src/reader.js": "readFileSync('view.jsx')",
+               "web/src/reader.js": "require('fs').readFileSync('view.jsx')",
                "web/vitest.setup.js": "require('fs')"}
     expected = ["src/dynamic.test.js", "src/fixed.test.js", "src/plain.js", "src/reader.js"]
     assert policy.select(BASE, ["web/src/plain.js"], sources, reader_scope=False)["inputs"] == expected
@@ -221,7 +222,7 @@ def test_reader_decision_counts_partition_all_readers():
                "web/src/matched.test.js": "import { readFileSync } from 'node:fs'; readFileSync('view.jsx')",
                "web/src/unmatched.spec.js": 'fs.existsSync("other.js")',
                "web/src/dynamic.test.js": "readFileSync(file)",
-               "web/src/reader.js": "readFileSync('other.js')",
+               "web/src/reader.js": "require('node:fs').readFileSync('other.js')",
                "web/vitest.setup.js": "require('fs')"}
     decision = policy.select(BASE, ["web/src/view.jsx"], sources)
     assert decision["reader_count"] == 4
@@ -478,17 +479,32 @@ def test_missing_deleted_source_and_inventory_fall_back():
     assert policy.select(BASE, [], {"web/src/a.js": None})["mode"] == "full"
 
 
-@pytest.mark.parametrize("text", [
+MODULE_READS = [
     "import { readFile as load } from 'node:fs/promises'",
     "const io = require('fs'); io.readFileSync(path)",
     "import * as disk from 'node:fs'; disk.readdir(path)",
     "const { existsSync: present } = require('fs')",
     "import { spawn as child } from 'node:child_process'",
     "const cp = require('child_process')",
+    "const disk = await import('node:fs')",
+    "const real = await vi.importActual(`fs`)",
+    "import { Worker } from 'worker_threads'",
+    "import { globSync } from 'tinyglobby'",
+    "const require = createRequire(import.meta.url)",
+    "const disk = process.getBuiltinModule('fs')",
+    "const files = import.meta.glob('../../server/*.py', { eager: true })",
+    "import source from '../../server/app.py?raw'",
+]
+# Call-shaped I/O with no module evidence: always-on in a test file, where the
+# input selects only that test; never in a production or helper module.
+TEST_ONLY_CALLS = [
     "new Worker(new URL('./worker.js', import.meta.url))",
     "const fixture = fileURLToPath(new URL('./fixture', import.meta.url))",
     "readFileSync(path)", "readdirSync(path)", "exists(path)",
-])
+]
+
+
+@pytest.mark.parametrize("text", MODULE_READS)
 def test_all_source_readers_and_shared_helpers_are_inputs(text):
     sources = {**SOURCES, "web/src/rules.test.js": text, "web/tools/shared.cjs": text}
     decision = policy.select(BASE, ["web/src/view.jsx"], sources)
@@ -496,6 +512,41 @@ def test_all_source_readers_and_shared_helpers_are_inputs(text):
     assert decision["reader_count"] == 2
     assert decision["inputs"] == ["src/rules.test.js", "src/view.jsx", "tools/shared.cjs"]
     assert "src/plain.js" not in decision["inputs"]
+
+
+@pytest.mark.parametrize("text", TEST_ONLY_CALLS)
+def test_call_shaped_io_is_a_reader_only_in_test_files(text):
+    sources = {**SOURCES, "web/src/rules.test.js": text, "web/tools/shared.cjs": text}
+    decision = policy.select(BASE, ["web/src/view.jsx"], sources)
+    assert decision["reader_count"] == 1
+    assert decision["inputs"] == ["src/rules.test.js", "src/view.jsx"]
+
+
+@pytest.mark.parametrize("text", [
+    # Real shapes from web/src/App.jsx, api.js, engineWorker.js and the solar
+    # editors that made 477 always-on inputs before 2026-12-08.
+    "// Off the main thread in a Web Worker\nexport const a = 1",
+    "return new Worker(new URL('./engineWorker.js', import.meta.url), { type: 'module' })",
+    "const names = ['module', 'obstruction', 'roof', 'trackers']",
+    "window.open(url); dialog.close(); if (existsInCatalog(id)) spawnToast('saved')",
+    "const href = 'file:///tmp/x'; const fs = props.fs; const subprocess = 1",
+    "if (has('delete', 'remove') && has('panel', 'module')) return 1",
+])
+def test_production_ui_words_are_not_readers(text):
+    sources = {**SOURCES, "web/src/App.jsx": text, "web/src/App.test.jsx": "import App from './App.jsx'"}
+    for changed in (["server/app.py"], ["web/src/view.jsx"]):
+        decision = policy.select(BASE, changed, sources)
+        assert decision["reader_count"] == 0
+        assert "src/App.jsx" not in decision.get("inputs", [])
+
+
+def test_is_reader_partitions_test_and_production_paths():
+    assert policy.is_reader("web/src/a.test.jsx", "readFileSync(p)")
+    assert policy.is_reader("web/src/__tests__/a.js", "new Worker(u)")
+    assert not policy.is_reader("web/src/a.jsx", "readFileSync(p)")
+    assert policy.is_reader("web/src/a.jsx", "import fs from 'fs'")
+    assert policy.is_reader("web/src/a.jsx", 'import m from "node:module"')
+    assert not policy.is_reader("web/src/a.test.jsx", "const t = { type: 'module' }; fs; Worker")
 
 
 def test_normal_sources_include_readers_and_external_sources_fall_back():

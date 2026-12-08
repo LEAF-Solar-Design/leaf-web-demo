@@ -255,7 +255,8 @@ def test_web_family_browser_admission_matches_resource_ids_and_locks(runner):
     assert {"web-build", "web-demo-gate", "studio-walk-regressions"} <= g._PRELUDE_WRITERS
 
 
-@pytest.mark.parametrize("memory,lanes", [(None, 1), (4 * 2**30, 1), (6 * 2**30, 2), (32 * 2**30, 2)])
+@pytest.mark.parametrize("memory,lanes", [(None, 1), (4 * 2**30, 1), (6 * 2**30, 1), (8 * 2**30, 1),
+                                          (10 * 2**30 - 1, 1), (10 * 2**30, 2), (32 * 2**30, 2)])
 def test_web_family_browser_memory_lanes_are_bounded(runner, monkeypatch, memory, lanes):
     g = runner
     monkeypatch.setattr(g, "_effective_mem_bytes", lambda: memory)
@@ -266,7 +267,7 @@ def test_web_family_browser_memory_lanes_are_bounded(runner, monkeypatch, memory
 
 def test_web_family_all_web_writers_exclude_both_browser_reader_lanes(runner, monkeypatch):
     g = runner
-    monkeypatch.setattr(g, "_effective_mem_bytes", lambda: 8 * 2**30)
+    monkeypatch.setattr(g, "_effective_mem_bytes", lambda: 10 * 2**30)
     suites = g.build_suites()
     readers = [s for s in suites if g.isolated_browser_suite(s)]
     writers = [s for s in suites if "web-tree" in g.conflict_resources(s)]

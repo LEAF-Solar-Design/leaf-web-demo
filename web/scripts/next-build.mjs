@@ -7,6 +7,16 @@ import { bundleManifest, sourceIdentity } from './next-runtime.mjs'
 import { distDigest, recordPrebuilt, reusablePrebuilt } from './ci-prebuilt.mjs'
 
 const require = createRequire(import.meta.url)
+// .codebuild/ci.sh caps every Node heap at 1536 MiB. Next's compiler needs
+// headroom, so raise only an explicit lower cap; an uncapped env is unchanged.
+const NEXT_HEAP_FLOOR_MB = 2048
+function nextChildEnv(env) {
+  const options = env.NODE_OPTIONS || ''
+  const caps = [...options.matchAll(/--max-old-space-size=(\d+)/g)].map(m => Number(m[1]))
+  if (!caps.length || caps[caps.length - 1] >= NEXT_HEAP_FLOOR_MB) return env
+  const rest = options.replace(/--max-old-space-size=\d+/g, '').trim()
+  return { ...env, NODE_OPTIONS: `${rest} --max-old-space-size=${NEXT_HEAP_FLOOR_MB}`.trim() }
+}
 const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const { loadEnvConfig } = require('@next/env')
 loadEnvConfig(webRoot, false)
@@ -31,7 +41,7 @@ if (reuseCiPrebuilt) {
 for (const name of ['engine.js', 'engine_bg.wasm']) rmSync(path.join(webRoot, 'public/engine', name), { force: true })
 rmSync(path.join(webRoot, 'out'), { recursive: true, force: true })
 const result = spawnSync(process.execPath, [require.resolve('next/dist/bin/next'), 'build', '--webpack', ...buildArgs], {
-  cwd: webRoot, stdio: 'inherit', env: process.env,
+  cwd: webRoot, stdio: 'inherit', env: nextChildEnv(process.env),
 })
 if (result.error) throw result.error
 if (result.status !== 0) process.exit(result.status ?? 1)
