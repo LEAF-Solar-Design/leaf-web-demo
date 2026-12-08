@@ -397,14 +397,13 @@ const PROFILE_ENABLED = Object.freeze({
 //   header.projects      the Projects / Change project switcher
 //   strip.profile-select the Profile picker (its one choice shows as text)
 //   strip.choose         the Choose button back to the chooser
-//   cad.live-view        the AutoCAD live view tab while it is not connected
 //   signed-out.welcome   one welcome card replaces the signed-out banner
 //   empty.sidebar        Studio sidebar sections with nothing in them
 //   empty.drawing        the Properties pane and Objects button with no drawing
 export const PROFILE_HIDDEN_CHROME = freezeDeep({
   authoring: [
     'ribbon.model', 'ribbon.insert', 'ribbon.annotate', 'ribbon.manage',
-    'header.projects', 'strip.profile-select', 'strip.choose', 'cad.live-view',
+    'header.projects', 'strip.profile-select', 'strip.choose',
     'signed-out.welcome', 'empty.sidebar', 'empty.drawing',
   ],
 })
