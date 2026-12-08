@@ -60,6 +60,7 @@ export default function NavRail({
   catalogSource = null,
   catalogErr = null,
   signedOut = false,
+  hideEmptyCatalog = false,
   onRetryCatalog = null,
   retryTarget = null,
   tools = [],
@@ -111,6 +112,9 @@ export default function NavRail({
     : !catalogErr && catalogFamilyCount === 0 && catalogSource != null ? 'empty'
     : !catalogErr && catalogFamilyCount > 0 && railFamilies.length === 0 ? 'no-match'
     : 'ready'
+  // hideEmptyCatalog (the authoring demo profile): no heading and no skeleton
+  // boxes for a catalog with no tools in it; a failed load still says so.
+  const catalogHidden = hideEmptyCatalog && railFamilies.length === 0 && catalogState !== 'failed'
   return (
     <ToolHistoryProvider enabled={catalogSource === 'endpoint' || catalogSource === 'flat-fallback'}>
     {(controls) => (
@@ -124,6 +128,7 @@ export default function NavRail({
           navSpine is false by construction and this branch never renders. */}
       {navSpine ? null : (
       <>
+      {!catalogHidden && <>
       <div className="fam-title">
         Catalog · {railFamilies.length} famil{railFamilies.length === 1 ? 'y' : 'ies'} · {studio ? railFamilies.reduce((n, f) => n + f.capabilities.length, 0) : capCount} tools
         {catalogSource === 'flat-fallback' ? ' · tool list' : ''}
@@ -140,6 +145,7 @@ export default function NavRail({
         )}
       </div>
       <CatalogStatus state={catalogState} onRetry={onRetryCatalog} />
+      </>}
       {catalogState === 'failed' && (
         <>
           {retryTarget === 'catalog' && <span className="key" aria-hidden="true" style={{ fontSize: 'var(--leaf-size-caption)' }}>R</span>}

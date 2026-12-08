@@ -103,3 +103,17 @@ describe('JobInbox', () => {
     for (const btn of within(row).getAllByRole('button')) expect(btn.tagName).toBe('BUTTON')
   })
 })
+
+describe('JobInbox hideWhenEmpty (the authoring demo profile)', () => {
+  it('renders nothing with zero notices, the usual empty inbox without the flag, and the notice once one arrives', () => {
+    const bus = createNotificationBus(5)
+    const { container, rerender } = render(<JobInbox bus={bus} hideWhenEmpty />)
+    expect(container.querySelector('.job-inbox')).toBeNull()
+    rerender(<JobInbox bus={bus} />)
+    expect(screen.getByText(/No notices yet\./)).toBeInTheDocument()
+    cleanup()
+    bus.push({ text: 'Version 4 created' })
+    render(<JobInbox bus={bus} hideWhenEmpty />)
+    expect(screen.getByText('Version 4 created')).toBeInTheDocument()
+  })
+})

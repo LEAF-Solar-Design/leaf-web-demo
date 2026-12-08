@@ -338,3 +338,19 @@ describe('JobRail build feed notes', () => {
     }
   })
 })
+
+describe('JobRail hideWhenEmpty (the authoring demo profile)', () => {
+  it('renders nothing with no job, row or note, and the usual empty state without the flag', () => {
+    const { container, rerender } = render(<JobRail mock jobs={[]} hideWhenEmpty />)
+    expect(container.querySelector('.rail')).toBeNull()
+    rerender(<JobRail mock jobs={[]} />)
+    expect(container.querySelector('.rail')).not.toBeNull()
+    expect(container.textContent).toContain('Dispatch a prompt')
+  })
+
+  it('still renders as soon as there is a job to show', () => {
+    const { container } = render(<JobRail mock jobs={[doneJob]} hideWhenEmpty />)
+    expect(container.querySelector('.rail')).not.toBeNull()
+    expect(container.textContent).toContain('count-by-layer')
+  })
+})

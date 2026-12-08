@@ -445,3 +445,29 @@ it('keeps the layout owner mounted through Apply and readback even when Close or
   expect(screen.queryByRole('region', { name: 'Workspace layout' })).toBeNull()
   expect(environment(container).dataset.workspaceHeader).toBe('below-tools')
 })
+
+it('in the authoring demo profile drops the Profile picker and Choose, keeping the surface name and Studio', () => {
+  const originalUrl = window.location.href
+  window.history.replaceState({}, '', '/app?profile=authoring')
+  try {
+    const cadOnly = [{ id: 'cad', label: 'CAD' }]
+    render(<WorkspaceEnvironment scopeKey="scope" profile="cad" profiles={cadOnly} onPanel={vi.fn()} />)
+    const strip = screen.getByRole('navigation', { name: 'Workspace controls' })
+    expect(screen.queryByLabelText('Workspace profile')).toBeNull()
+    expect(strip.textContent).not.toContain('Profile')
+    expect(screen.queryByRole('button', { name: 'Choose' })).toBeNull()
+    expect(strip.querySelector('.environment-profile-name')?.textContent).toBe('CAD')
+    expect(screen.getByRole('button', { name: 'Studio' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Project' })).toBeTruthy()
+  } finally {
+    window.sessionStorage.removeItem('leaf.demoProfile')
+    window.history.replaceState({}, '', originalUrl)
+  }
+})
+
+it('without a demo profile keeps the Profile picker and Choose exactly as before', () => {
+  render(<WorkspaceEnvironment scopeKey="scope" profile="cad" profiles={profiles} onPanel={vi.fn()} />)
+  expect(screen.getByLabelText('Workspace profile').value).toBe('cad')
+  expect(screen.getByRole('button', { name: 'Choose' })).toBeTruthy()
+  expect(document.querySelector('.environment-profile-name')).toBeNull()
+})

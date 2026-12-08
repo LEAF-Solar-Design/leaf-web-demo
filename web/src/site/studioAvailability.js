@@ -389,6 +389,33 @@ const PROFILE_ENABLED = Object.freeze({
   authoring: Object.freeze(['shared.author-tool', 'shared.catalog-run']),
 })
 
+// FIRST-SCREEN CHROME (operator 2026-12-07: the authoring demo link's first
+// screen "looks bad"). Shell pieces a profile does not RENDER at all. Nothing
+// here is disabled, so nothing owes a disclaimer: absent beats greyed. Inert
+// with no profile and under the walk override, exactly like the rows above.
+//   ribbon.<tab id>      a drafting ribbon tab (Model is greyed, the rest unused)
+//   header.projects      the Projects / Change project switcher
+//   strip.profile-select the Profile picker (its one choice shows as text)
+//   strip.choose         the Choose button back to the chooser
+//   signed-out.welcome   one welcome card replaces the signed-out banner
+//   empty.sidebar        Studio sidebar sections with nothing in them
+//   empty.drawing        the Properties pane and Objects button with no drawing
+export const PROFILE_HIDDEN_CHROME = freezeDeep({
+  authoring: [
+    'ribbon.model', 'ribbon.insert', 'ribbon.annotate', 'ribbon.manage',
+    'header.projects', 'strip.profile-select', 'strip.choose',
+    'signed-out.welcome', 'empty.sidebar', 'empty.drawing',
+  ],
+})
+
+/** True when the active demo profile leaves this shell piece out. Fails closed to "render it". */
+export function profileHidesChrome(piece, env) {
+  const here = env || availabilityEnv()
+  if (here.walk === true) return false
+  const profile = typeof here.demoProfile === 'string' ? here.demoProfile : null
+  return !!profile && Object.hasOwn(PROFILE_HIDDEN_CHROME, profile) && PROFILE_HIDDEN_CHROME[profile].includes(piece)
+}
+
 /**
  * The demo profile this tab is in, or null. `?profile=authoring` switches it on
  * and remembers it for the tab (sessionStorage), `?profile=off` forgets it,

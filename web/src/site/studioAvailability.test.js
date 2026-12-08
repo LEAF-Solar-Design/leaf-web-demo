@@ -22,6 +22,7 @@ import {
   guardUnavailable,
   listStudioAvailability,
   notYetAvailable,
+  profileHidesChrome,
   studioFeature,
   studioFeatureAvailable,
   studioFeatureNote,
@@ -411,6 +412,31 @@ describe('the authoring demo profile', () => {
     for (const id of PROFILE_ROW_IDS) {
       expect(studioFeatureAvailable(id, AUTHORING_WALK), id).toBe(true)
       expect(studioFeature(id, AUTHORING_WALK).disclaimer).toBe(STUDIO_AVAILABILITY[id].disclaimer)
+    }
+  })
+})
+
+describe('the authoring demo profile first-screen chrome', () => {
+  const PIECES = ['ribbon.model', 'ribbon.insert', 'ribbon.annotate', 'ribbon.manage', 'header.projects',
+    'strip.profile-select', 'strip.choose', 'signed-out.welcome', 'empty.sidebar', 'empty.drawing']
+
+  it('leaves every piece out inside the profile, on every host', () => {
+    for (const env of [AUTHORING, AUTHORING_PRODUCTION, { ...AUTHORING, hostname: 'localhost' }]) {
+      for (const piece of PIECES) expect(profileHidesChrome(piece, env), piece).toBe(true)
+    }
+  })
+
+  it('keeps every piece with no profile, an unknown profile or the walk override', () => {
+    for (const env of [STAGING, PRODUCTION, LOCAL, { ...STAGING, demoProfile: 'admin' }, AUTHORING_WALK]) {
+      for (const piece of PIECES) expect(profileHidesChrome(piece, env), piece).toBe(false)
+    }
+  })
+
+  it('keeps the pieces the operator named to keep, and anything it does not name', () => {
+    // cad.live-view stays: the AutoCAD live view tab renders disabled with its
+    // coming-soon note (profile.cad.connect-autocad), never hidden.
+    for (const piece of ['ribbon.draw', 'ribbon.view', 'strip.studio', 'strip.layout', 'cad.live-view', 'unknown']) {
+      expect(profileHidesChrome(piece, AUTHORING), piece).toBe(false)
     }
   })
 })

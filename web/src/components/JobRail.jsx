@@ -148,7 +148,7 @@ function PendingRunNote({ pendingRun, onResumePendingRun, onDiscardPendingRun })
 // count and one expand button); `onCollapse` adds the collapse control to the
 // expanded rail's header. Both undefined = the rail exactly as before (rail
 // OFF is byte-identical by construction).
-export default function JobRail({ mock, jobs, currentJob, inflight, reattaching, onSelectJob, onRetryJob, loading, builds, buildFeed, spine = false, onExpand, onCollapse, staleResults, onDismissStale, pendingRun, onResumePendingRun, onDiscardPendingRun }) {
+export default function JobRail({ mock, jobs, currentJob, inflight, reattaching, onSelectJob, onRetryJob, loading, builds, buildFeed, spine = false, onExpand, onCollapse, staleResults, onDismissStale, pendingRun, onResumePendingRun, onDiscardPendingRun, hideWhenEmpty = false }) {
   const toggleRef = useRef(null)
   const restoreToggleFocus = useRef(false)
   useLayoutEffect(() => {
@@ -189,6 +189,11 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
   const loaded = typeof loading === 'boolean' ? !loading : mock || settled || hasRows
   const phase = useLoadingPhase(!loaded)
   const showSkeleton = !hasRows && (phase === 'shown' || phase === 'long')
+  // hideWhenEmpty (the authoring demo profile): no live job, no row and no
+  // pending or stale note means the monitor would only say "nothing yet".
+  if (hideWhenEmpty && !hasRows && liveCount === 0 && !(reattaching && inflight)
+    && !(pendingRun && typeof pendingRun.tool === 'string')
+    && !(Array.isArray(staleResults) && staleResults.length > 0)) return null
 
   // Day-grouped ledger rows (list arrives newest-first from the server).
   const rows = []

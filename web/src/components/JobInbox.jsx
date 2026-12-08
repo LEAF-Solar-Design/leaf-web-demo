@@ -74,7 +74,7 @@ function InboxRow({ notice, onDismiss }) {
   )
 }
 
-export default function JobInbox({ bus } = {}) {
+export default function JobInbox({ bus, hideWhenEmpty = false } = {}) {
   const notices = useNotices(bus)
   const [expanded, setExpanded] = useState(true)
   // Dismiss only hides a notice from THIS view — the bus is the kept history
@@ -83,6 +83,8 @@ export default function JobInbox({ bus } = {}) {
   const [dismissedIds, setDismissedIds] = useState(() => new Set())
   const visible = notices.filter((n) => !dismissedIds.has(n.id))
   const dismiss = (id) => setDismissedIds((prev) => new Set(prev).add(id))
+  // hideWhenEmpty (the authoring demo profile): no heading for zero notices.
+  if (hideWhenEmpty && visible.length === 0) return null
 
   return (
     <aside className="job-inbox">
