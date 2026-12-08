@@ -4997,8 +4997,12 @@ def test_pr_tier_three_shard_memory_rebalance(monkeypatch):
             assert not {first, second} <= shard_ids, (first, second, sorted(shard_ids))
     assert [len(g._WEB_VITEST_IDS & {s.id for s in sh}) for sh in web_parts] == [2, 2, 2]
 
-    # Bounded-vitest server PR: catcher vitest uses bounded weight (not 211.2 s) and balances postgres locks.
+    # Wave 5A: with PR scopes a server-only PR drops the web Vitest shards outright.
     monkeypatch.setenv("LEAF_CHANGED_PATHS", '["server/routers/projects.py"]')
+    assert not g._WEB_VITEST_IDS & {s.id for s in g.select_pr_tier(suites, tier)}
+    # Bounded-vitest server PR without PR scopes (the path a scope-less tier still
+    # takes): catcher vitest uses bounded weight (not 211.2 s) and balances postgres locks.
+    tier = {key: value for key, value in tier.items() if key != "pr_scopes"}
     srv_sel = g.select_pr_tier(suites, tier)
     bounded_vit = [s for s in srv_sel if s.id in g._WEB_VITEST_IDS]
     assert len(bounded_vit) == 6

@@ -264,3 +264,46 @@ the exact unfiltered command while retaining timing and attempt evidence.
 Do not rerun full to replace a failing selected verdict. Activation, the
 provider status-off proof and map admission belong to their separate program
 slices; they are not side effects of this adapter.
+
+## PR tier and PR-only scopes (Wave 5A)
+
+Two selectors exist, and only one of them narrows execution today.
+
+- The read-set selector (`select_tests.py decide`) runs with
+  `test-selection-map.json` at `phase: shadow` and `selection_enabled: false`.
+  It always returns `apply_filter: false`, so its `--only` arguments are never
+  applied. `assigned_arm` is only the sha256 bucket of the PR number; with the
+  shadow policy, `assigned_arm: selected` and `apply_filter: false` together are
+  expected, not a fault. Leave this alone: activating it is a separate program
+  slice, and the receipts in the mode and detail records depend on it.
+- The PR tier (`scripts/ci/pr-tier.json`, passed as `--tier-file`) does the real
+  narrowing. `LEAF_TIER_RESULT` in `.codebuild/ci.sh` rewrites the receipt to
+  `selection_source: pr-tier`, `execution_mode: selected` and
+  `apply_filter: false`, so the full-run manifest is never minted from a tier
+  run.
+
+`pr_scopes` in the tier maps a suite to path patterns. Patterns use the runner's
+path-rule syntax (`prefix/`, `dir/**`, globs). As in `.gitignore`, the last
+matching pattern wins and `!pattern` excludes. A scoped suite keeps its tier
+membership, so main pushes, explicit full runs and every fallback still run it.
+On a pull request event it runs only when a changed path matches its scope, it
+owns a changed path, or one of its `path_rules` matches. A changed path that is
+malformed or outside the runner's `PR_TIER_SCOPED_ROOTS` (for example
+`scripts/`, `.codebuild/`, root `package.json` or `requirements*.txt`, or an
+unknown root) keeps every scoped suite. Every family scope includes `contract/`
+and `vendor/`. Suites whose membership records a main break or contract
+(`main-broke`, `contract-keep`) are never scoped, and the generator refuses to
+scope them.
+
+The families and their evidence live in `scripts/ci/build_pr_tier.py`
+(`PR_SCOPE_FAMILIES`, `PR_SCOPED_SUITES`). The input files for full generation
+are not in the repository, so regenerate the committed tier with:
+
+```
+python scripts/ci/build_pr_tier.py --refresh
+```
+
+That keeps membership, reasons and `path_rules`. It also retains new live
+catalog suites as members and recomputes `pr_scopes`. Removed suites drop out.
+`tests/test_pr_tier.py::test_committed_tier_matches_refresh_of_itself` fails
+when the committed file drifts from the live catalog.
