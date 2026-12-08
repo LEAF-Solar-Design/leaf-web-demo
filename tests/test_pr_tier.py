@@ -700,7 +700,9 @@ def deferred_case(runner, monkeypatch):
     "PULL_REQUEST_CREATED", "PULL_REQUEST_UPDATED", "PULL_REQUEST_REOPENED",
 ])
 def test_unrelated_pr_defers_only_five_suites(runner, monkeypatch, deferred_case, event):
+    # Read-record deferral has its own tests below; this pins the scope table.
     suites, document = deferred_case
+    monkeypatch.setenv("LEAF_PR_FAMILY_FILTER", "0")
     monkeypatch.setenv("LEAF_CHANGED_PATHS", '["docs/ci.md", "tools/xbench/README.md"]')
     monkeypatch.delenv("CODEBUILD_WEBHOOK_EVENT")
     baseline = runner.select_pr_tier(suites, document)
@@ -845,6 +847,134 @@ def test_new_deferred_suite_is_preserved_on_pr(runner, monkeypatch, deferred_cas
     document["catalog_suite_ids"].remove("web-studio-panels-proof")
     monkeypatch.setenv("LEAF_CHANGED_PATHS", '["docs/adn-purchase-walkthrough.md"]')
     assert "web-studio-panels-proof" in {s.id for s in runner.select_pr_tier(suites, document)}
+
+
+# Tier members whose only reasons are proposal/fail30/unknown-ownership and whose
+# traced read record (.codebuild/suite-reads.json) names no web/ or harness/ path.
+READ_DEFERRED_ON_FRONTEND = {
+    "server-sip-r3a-graph", "server-sip-r5-routes", "server-solar-frames-piles",
+    "server-demo-actor", "executor",
+}
+# Never deferred: hard-harm sentinels, contract keeps, main breaks, prerequisites.
+READ_NEVER_DEFERRED = {
+    "server-entity-scope-binding", "server-operator-router-authz-negative",
+    "server-w1-solve-parity", "server-contract-freeze", "ci-full-run-manifest-certificates",
+}
+
+
+def _ids(runner, suites, document):
+    return {s.id for s in runner.select_pr_tier(suites, document)}
+
+
+@pytest.mark.parametrize("changed", [
+    ["web/src/components/converse/PlanCard.jsx"],
+    ["harness/src/agent/converseLoop.ts"],
+    ["web/src/App.jsx", "harness/test/conversePlanMode.test.ts"],
+])
+def test_frontend_pr_defers_backend_suites_by_read_record(runner, monkeypatch, deferred_case, changed):
+    suites, document = deferred_case
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps(changed))
+    monkeypatch.setenv("LEAF_PR_FAMILY_FILTER", "0")
+    before = _ids(runner, suites, document)
+    monkeypatch.delenv("LEAF_PR_FAMILY_FILTER")
+    after = _ids(runner, suites, document)
+    assert READ_DEFERRED_ON_FRONTEND <= before - after
+    assert READ_NEVER_DEFERRED <= after
+    assert set(runner.PR_TIER_PREREQUISITES) <= after
+    skipped = before - after
+    # Every skip is an eligible tier member whose record misses each changed root.
+    records, _ = runner.load_pr_tier_suite_reads()
+    roots = {p.split("/", 1)[0] for p in changed}
+    assert skipped <= runner.pr_tier_read_deferrable(document, {s.id for s in suites}, records)
+    assert all(not records[sid] & roots for sid in skipped)
+    assert len(skipped) >= 15
+
+
+@pytest.mark.parametrize("changed", [
+    ["server/turn_runner.py"],
+    ["web/src/App.jsx", "server/routers/sessions.py"],
+    ["da/store.py"],
+])
+def test_backend_pr_keeps_suites_whose_record_reads_it(runner, monkeypatch, deferred_case, changed):
+    suites, document = deferred_case
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps(changed))
+    after = _ids(runner, suites, document)
+    records, _ = runner.load_pr_tier_suite_reads()
+    roots = {p.split("/", 1)[0] for p in changed}
+    for sid in READ_DEFERRED_ON_FRONTEND:
+        if records[sid] & roots:
+            assert sid in after
+
+
+@pytest.mark.parametrize("changed", [
+    ["server/requirements.txt"], ["platform/requirements.txt"],
+    ["web/src/App.jsx", "scripts/run-all-gates.py"], [".codebuild/suite-reads.json"],
+    ["web/src/App.jsx", "README.md"], ["web/src/../x.js"], [],
+])
+def test_run_all_shared_or_unscoped_paths_keep_every_read_deferrable_suite(
+        runner, monkeypatch, deferred_case, changed):
+    suites, document = deferred_case
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps(changed))
+    assert READ_DEFERRED_ON_FRONTEND <= _ids(runner, suites, document)
+
+
+def test_read_deferral_off_switch_main_push_and_unreadable_records_keep_tier(
+        runner, monkeypatch, deferred_case):
+    suites, document = deferred_case
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", '["web/src/App.jsx"]')
+    monkeypatch.setenv("LEAF_PR_FAMILY_FILTER", "0")
+    assert READ_DEFERRED_ON_FRONTEND <= _ids(runner, suites, document)
+    monkeypatch.delenv("LEAF_PR_FAMILY_FILTER")
+
+    def unreadable():
+        raise ValueError("invalid suite read record")
+    original = runner.load_pr_tier_suite_reads
+    monkeypatch.setattr(runner, "load_pr_tier_suite_reads", unreadable)
+    assert READ_DEFERRED_ON_FRONTEND <= _ids(runner, suites, document)
+    monkeypatch.setattr(runner, "load_pr_tier_suite_reads", original)
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_EVENT", "PUSH")
+    monkeypatch.setenv("CODEBUILD_WEBHOOK_HEAD_REF", "refs/heads/main")
+    monkeypatch.delenv("TRUSTED_SHA", raising=False)
+    monkeypatch.setattr(runner, "pr_tier_changed_paths", lambda: ["web/src/App.jsx"])
+    assert READ_DEFERRED_ON_FRONTEND <= _ids(runner, suites, document)
+
+
+def test_read_deferral_keeps_owned_priority_dependency_and_wildcard_suites(
+        runner, monkeypatch, deferred_case):
+    suites, document = deferred_case
+    records, run_all = runner.load_pr_tier_suite_reads()
+    sid = "server-sip-r3a-graph"
+    test_file = next(p for p in runner.pr_tier_owned_paths(next(
+        r for r in runner.web_family_rows(suites) if r["id"] == sid)) if p.endswith(".py"))
+    # A stale record that omits the suite's own test root cannot skip it.
+    stale = dict(records, **{sid: frozenset({"da"})})
+    monkeypatch.setattr(runner, "load_pr_tier_suite_reads", lambda: (stale, run_all))
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", json.dumps([test_file]))
+    assert sid in _ids(runner, suites, document)
+    monkeypatch.setenv("LEAF_CHANGED_PATHS", '["web/src/App.jsx"]')
+    monkeypatch.setenv("LEAF_PRIORITY_SUITES", sid)
+    assert sid in _ids(runner, suites, document)
+    monkeypatch.delenv("LEAF_PRIORITY_SUITES")
+    document["prerequisites"] = {"web-build": [sid]}
+    assert sid in _ids(runner, suites, document)
+    document["prerequisites"] = {}
+    wild = dict(records, **{sid: frozenset({"*"})})
+    monkeypatch.setattr(runner, "load_pr_tier_suite_reads", lambda: (wild, run_all))
+    assert sid in _ids(runner, suites, document)
+
+
+def test_read_records_load_from_trusted_sha_not_candidate(runner, monkeypatch, tmp_path):
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
+                          text=True, check=True).stdout.strip()
+    monkeypatch.setenv("TRUSTED_SHA", head)
+    records, run_all = runner.load_pr_tier_suite_reads()
+    assert "server/requirements.txt" in run_all and "server" in records["server-sip-r3a-graph"]
+    monkeypatch.setattr(runner, "REPO", tmp_path)  # candidate copy absent: git still reads
+    with pytest.raises(subprocess.CalledProcessError):
+        runner.load_pr_tier_suite_reads()  # tmp_path is not a repository
+    monkeypatch.setenv("TRUSTED_SHA", "not-a-sha")
+    with pytest.raises(ValueError):
+        runner.load_pr_tier_suite_reads()
 
 
 def test_deferred_scope_adds_real_direct_ownership(runner, monkeypatch, deferred_case):
