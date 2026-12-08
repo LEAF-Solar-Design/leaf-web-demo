@@ -40,6 +40,7 @@ import Markdown from './Markdown.jsx'
 import QuestionsCard from './converse/QuestionsCard.jsx'
 import PlanCard, { MAX_CONFIRM_SENDS, WAITING_FOR_TURN } from './converse/PlanCard.jsx'
 import AuthoringCard from './converse/AuthoringCard.jsx'
+import useChatPanelSize from './converse/useChatPanelSize.js'
 import LiveRegion from './LiveRegion.jsx'
 import { fmtDetail, modelBadge, orDash, usageCostLabel } from '../usage.js'
 import { errorActorLabel, errorPresentation } from '../errorPresentation.js'
@@ -394,17 +395,45 @@ export default function ConversePanel({
       composerRef.current?.setSelectionRange(...BUILD_TOOL_STARTER.select)
     }
   }, [input])
+  const composerLineHeightRef = useRef(null)
+  const composerMeasureRef = useRef({ length: 0, lines: 1, height: '' })
   useLayoutEffect(() => {
     const field = composerRef.current
     if (!field) return
-    const baseline = autoGrowHeight(input)
-    field.style.height = baseline || ''
-    const computedLineHeight = getComputedStyle(field).lineHeight
-    const parsedLineHeight = computedLineHeight.endsWith('px') ? Number.parseFloat(computedLineHeight) : NaN
-    const lineHeight = Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : LINE_PX
-    if (input && field.scrollHeight > field.clientHeight + 1) {
-      field.style.height = `${Math.min(field.scrollHeight, MAX_ROWS * lineHeight)}px`
+    if (!input) {
+      if (composerMeasureRef.current.height !== '') field.style.height = ''
+      composerMeasureRef.current = { length: 0, lines: 1, height: '' }
+      return
     }
+    const lines = input.split('\n').length
+    const baseline = autoGrowHeight(input) || ''
+    let lineHeight = composerLineHeightRef.current
+    if (!lineHeight) {
+      const computedLineHeight = getComputedStyle(field).lineHeight
+      const parsedLineHeight = computedLineHeight.endsWith('px') ? Number.parseFloat(computedLineHeight) : NaN
+      lineHeight = Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : LINE_PX
+      composerLineHeightRef.current = lineHeight
+    }
+    const maxHeight = MAX_ROWS * lineHeight
+    const prev = composerMeasureRef.current
+    const shrank = input.length < prev.length || lines < prev.lines
+    let nextHeight = prev.height
+    if (shrank) {
+      field.style.height = baseline
+      nextHeight = field.scrollHeight > field.clientHeight + 1
+        ? `${Math.min(field.scrollHeight, maxHeight)}px`
+        : baseline
+    } else {
+      if (baseline && (!prev.height || Number.parseFloat(baseline) > Number.parseFloat(prev.height))) {
+        field.style.height = baseline
+        nextHeight = baseline
+      }
+      if (field.scrollHeight > field.clientHeight + 1) {
+        nextHeight = `${Math.min(field.scrollHeight, maxHeight)}px`
+      }
+    }
+    if (field.style.height !== nextHeight) field.style.height = nextHeight
+    composerMeasureRef.current = { length: input.length, lines, height: nextHeight }
   }, [input])
   const composerActionRef = useRef(null)
   const wasBusyRef = useRef(false)
@@ -637,20 +666,32 @@ export default function ConversePanel({
     }
   }, [sessionId]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const waitingConfirmsCountRef = useRef(0)
+  waitingConfirmsCountRef.current = Object.keys(waitingConfirms).length
+  const pendingApprovalsJsonRef = useRef('[]')
+  pendingApprovalsJsonRef.current = JSON.stringify(pendingApprovals ?? null)
   useEffect(() => {
     let closed = false
     const refresh = async () => {
       try {
         const approvals = await listPendingApprovals(sessionId)
         if (!closed) {
-          setPendingApprovals(Array.isArray(approvals) ? approvals.filter(
-            (approval) => !confirmedApprovalsRef.current.has(approval?.confirmation_id)) : approvals)
-          setPendingApprovalsError(false)
+          const filtered = Array.isArray(approvals)
+            ? approvals.filter((approval) => !confirmedApprovalsRef.current.has(approval?.confirmation_id))
+            : approvals
+          const serialized = JSON.stringify(filtered ?? null)
+          if (serialized !== pendingApprovalsJsonRef.current) {
+            pendingApprovalsJsonRef.current = serialized
+            setPendingApprovals(filtered)
+          }
+          setPendingApprovalsError((prev) => (prev ? false : prev))
           approvalsPollTickRef.current += 1
-          setApprovalsPollTick(approvalsPollTickRef.current)
+          if (waitingConfirmsCountRef.current > 0 || turnWaitersRef.current.length > 0) {
+            setApprovalsPollTick(approvalsPollTickRef.current)
+          }
         }
       } catch {
-        if (!closed) setPendingApprovalsError(true)
+        if (!closed) setPendingApprovalsError((prev) => (prev ? prev : true))
       }
     }
     refreshApprovalsRef.current = refresh
@@ -728,10 +769,35 @@ export default function ConversePanel({
   // (W0 craft #21); the ref tracks proximity from their own scrolls.
   const nearBottomRef = useRef(true)
   const lastReaderGestureRef = useRef(-Infinity)
+  const pointerDownOnLogRef = useRef(false)
   const onLogReaderGesture = () => { lastReaderGestureRef.current = Date.now() }
+  const onLogPointerDown = () => {
+    pointerDownOnLogRef.current = true
+    onLogReaderGesture()
+    const end = () => {
+      pointerDownOnLogRef.current = false
+      lastReaderGestureRef.current = Date.now()
+    }
+    window.addEventListener('pointerup', end, { once: true })
+    window.addEventListener('pointercancel', end, { once: true })
+  }
+  const onLogWheel = (e) => {
+    onLogReaderGesture()
+    const el = logRef.current
+    if (e.deltaY < 0 && el && el.scrollHeight > el.clientHeight + 2) {
+      nearBottomRef.current = false
+      setAwayFromLatest(true)
+    }
+  }
   const onLogKeyDown = (e) => {
     if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)) {
       onLogReaderGesture()
+    }
+  }
+  const pinToBottom = (el) => {
+    if (!el) return
+    if (el.scrollHeight - el.scrollTop - el.clientHeight > 1) {
+      el.scrollTop = el.scrollHeight
     }
   }
   // Mirrors !nearBottomRef as state so the "Jump to latest" chip renders only
@@ -745,11 +811,11 @@ export default function ConversePanel({
     if (near) {
       nearBottomRef.current = true
       setAwayFromLatest(false)
-    } else if (Date.now() - lastReaderGestureRef.current < 1000) {
+    } else if (pointerDownOnLogRef.current || Date.now() - lastReaderGestureRef.current < 1500) {
       nearBottomRef.current = false
       setAwayFromLatest(true)
     } else if (nearBottomRef.current) {
-      el.scrollTop = el.scrollHeight
+      pinToBottom(el)
     }
   }
   const jumpToLatest = () => {
@@ -761,7 +827,7 @@ export default function ConversePanel({
   useEffect(() => {
     const el = logRef.current
     // History backfill also follows until the reader's own scroll releases it.
-    if (el && nearBottomRef.current) el.scrollTop = el.scrollHeight
+    if (el && nearBottomRef.current) pinToBottom(el)
   }, [events, logEl])
   // A reader's own new turn resumes following, even after the log was re-seated.
   const latestUserTurnId = (localTurns[localTurns.length - 1] || userTurns[userTurns.length - 1])?.turnId
@@ -783,7 +849,7 @@ export default function ConversePanel({
     const observer = new ResizeObserver(() => {
       const height = el.clientHeight
       if (previousHeight === 0 && height > 0) jumpToLatest()
-      else if (nearBottomRef.current) el.scrollTop = el.scrollHeight
+      else if (nearBottomRef.current) pinToBottom(el)
       previousHeight = height
     })
     observer.observe(el)
@@ -793,7 +859,7 @@ export default function ConversePanel({
     const el = logEl
     if (!el || typeof MutationObserver === 'undefined') return undefined
     const observer = new MutationObserver(() => {
-      if (nearBottomRef.current) el.scrollTop = el.scrollHeight
+      if (nearBottomRef.current) pinToBottom(el)
     })
     observer.observe(el, { childList: true, subtree: true, characterData: true })
     return () => observer.disconnect()
@@ -802,6 +868,18 @@ export default function ConversePanel({
   // defers to anything nearer that handled the key (the tab strip's roving
   // End) and never steals End from a text field or from outside this panel.
   const cardRef = useRef(null)
+  const [chatSizeScope, setChatSizeScope] = useState(() => composerDraftAccountScope())
+  useEffect(() => {
+    const syncScope = () => setChatSizeScope(composerDraftAccountScope())
+    const unsubScope = subscribeActiveScope(syncScope)
+    const unsubToken = subscribeTokenStored(syncScope)
+    return () => { unsubScope(); unsubToken() }
+  }, [])
+  const chatSize = useChatPanelSize({ scopeKey: chatSizeScope, cardRef })
+  const [inDock, setInDock] = useState(false)
+  useLayoutEffect(() => {
+    setInDock(Boolean(cardRef.current?.closest?.('.command-transcript-host')))
+  }, [logEl, assistantTab])
   useEffect(() => {
     if (assistantTab !== 'conversation' || !awayFromLatest) return undefined
     const onEnd = (e) => {
@@ -1900,10 +1978,10 @@ export default function ConversePanel({
           className="converse-log"
           ref={attachLog}
           onScroll={onLogScroll}
-          onWheel={onLogReaderGesture}
+          onWheel={onLogWheel}
           onTouchStart={onLogReaderGesture}
           onTouchMove={onLogReaderGesture}
-          onPointerDown={onLogReaderGesture}
+          onPointerDown={onLogPointerDown}
           onKeyDown={onLogKeyDown}
           role="log"
           atomic={false}
@@ -2155,8 +2233,45 @@ export default function ConversePanel({
   )
 
   const unreadCount = engineChangesResult?.unread_count || 0
+  const heightEdge = inDock ? 'top' : 'bottom'
+  const cardStyle = {
+    '--rank': 3,
+    ...(chatSize.width != null ? { '--leaf-chat-width': `${chatSize.width}px` } : {}),
+    ...(chatSize.height != null ? { '--leaf-chat-height': `${chatSize.height}px` } : {}),
+  }
   return (
-    <div ref={cardRef} className={engineChangesAccess ? 'converse-card enter engine-changes-assistant' : 'converse-card enter'} style={{ '--rank': 3 }}>
+    <div
+      ref={cardRef}
+      className={engineChangesAccess ? 'converse-card enter engine-changes-assistant' : 'converse-card enter'}
+      data-resizing={chatSize.resizing ? 'true' : undefined}
+      data-resized-width={chatSize.width != null ? 'true' : undefined}
+      data-resized-height={chatSize.height != null ? 'true' : undefined}
+      style={cardStyle}
+    >
+      <div
+        className="converse-resize-handle converse-resize-w"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize assistant width"
+        title="Drag to resize width (double-click to reset)"
+        tabIndex={0}
+        data-testid="converse-resize-width"
+        onPointerDown={chatSize.startWidthResize}
+        onKeyDown={chatSize.onWidthKeyDown}
+        onDoubleClick={chatSize.resetWidth}
+      />
+      <div
+        className={`converse-resize-handle converse-resize-h converse-resize-h-${heightEdge}`}
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize assistant height"
+        title="Drag to resize height (double-click to reset)"
+        tabIndex={0}
+        data-testid="converse-resize-height"
+        onPointerDown={(e) => chatSize.startHeightResize(e, heightEdge)}
+        onKeyDown={(e) => chatSize.onHeightKeyDown(e, heightEdge)}
+        onDoubleClick={chatSize.resetHeight}
+      />
       <div className="converse-head">
         <span className={model.active || busy ? 'dot live pulse' : 'dot'} aria-hidden="true" />
         <span className="converse-title">Assistant</span>

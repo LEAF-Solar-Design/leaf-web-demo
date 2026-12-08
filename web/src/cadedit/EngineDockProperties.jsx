@@ -47,25 +47,33 @@ export default function EngineDockProperties() {
     ? (session.entities || []).find((e) => e.id === session.selectedId) || null
     : null
   if (!slot) return null
-  if ((session?.selectedIds?.length ?? 0) > 1) return createPortal(
-    <dl className="dock-properties" data-testid="dock-properties">
-      <dt>Selection</dt><dd data-testid="dock-selection-count">{session.selectedIds.length} objects selected</dd>
-    </dl>,
-    slot,
-  )
+  if ((session?.selectedIds?.length ?? 0) > 1) {
+    const countLabel = `${session.selectedIds.length} objects selected`
+    return createPortal(
+      <dl className="dock-properties" data-testid="dock-properties">
+        <dt>Selection</dt><dd data-testid="dock-selection-count" title={countLabel}>{countLabel}</dd>
+      </dl>,
+      slot,
+    )
+  }
   if (!entity) return null
   // W4g-7b-04c: a selected DIMENSION's measurement, read-only, through this
   // same slot idiom (the dock's Geometry section otherwise has no field for
   // it: entityGeometry knows nothing of a DIMENSION's projection).
   const isDimension = entity.type === 'DIMENSION' && Number.isFinite(entity.measurement)
   const groupNames = (session.entities.groups || []).filter((group) => group.memberIds.includes(entity.id)).map((group) => group.name)
+  const colorLabel = formatColor(entity)
+  const groupLabel = groupNames.join(', ')
+  const linetypeLabel = typeof entity.linetype === 'string' && entity.linetype ? entity.linetype : 'ByLayer'
+  const lineweightLabel = formatLineweight(Number.isFinite(entity.lineweight) ? entity.lineweight : -1)
+  const measurementLabel = isDimension ? formatMeasurement(entity.measurement) : ''
   return createPortal(
     <dl className="dock-properties" data-testid="dock-properties">
-      <dt>Color</dt><dd>{formatColor(entity)}</dd>
-      {groupNames.length > 0 && <><dt>Groups</dt><dd data-testid="dock-groups">{groupNames.join(', ')}</dd></>}
-      <dt>Linetype</dt><dd>{typeof entity.linetype === 'string' && entity.linetype ? entity.linetype : 'ByLayer'}</dd>
-      <dt>Lineweight</dt><dd>{formatLineweight(Number.isFinite(entity.lineweight) ? entity.lineweight : -1)}</dd>
-      {isDimension && <><dt>Measurement</dt><dd>{formatMeasurement(entity.measurement)}</dd></>}
+      <dt>Color</dt><dd title={colorLabel}>{colorLabel}</dd>
+      {groupNames.length > 0 && <><dt>Groups</dt><dd data-testid="dock-groups" title={groupLabel}>{groupLabel}</dd></>}
+      <dt>Linetype</dt><dd title={linetypeLabel}>{linetypeLabel}</dd>
+      <dt>Lineweight</dt><dd title={lineweightLabel}>{lineweightLabel}</dd>
+      {isDimension && <><dt>Measurement</dt><dd title={measurementLabel}>{measurementLabel}</dd></>}
     </dl>,
     slot,
   )

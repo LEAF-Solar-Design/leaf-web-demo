@@ -175,6 +175,7 @@ import { composeDiagnostics, collectRefusals, taskRevisionOf } from './diagnosti
 import { recentRequestFailures } from './api.js'
 import { cadTimingRows } from './cadTimingPresentation.js'
 import { describeLockHolder, getSessionHolderId } from './checkoutIdentity.js'
+import { ensureProjectWriteCheckout, ensureWriteCheckout, runFailureMessage, writeLockRefusalMessage } from './lib/writeRunLock.js'
 import {
   confirmRunIntent, createCatalogRunContext, createCatalogToolSnapshot, createRunIntentState,
   dismissRunIntent, drawingVersionForRun, mintCorrelationId, prepareCatalogRunParams, stageRunIntent,
@@ -540,6 +541,13 @@ export async function runProjectCatalogTool({ projectSolar, tool, params, contex
     || binding.input_version_id !== context.drawingId) {
     return refused('project_request_required', 'This project drawing changed. Review the run again.')
   }
+  if (isWriteTool(tool)) {
+    const acquired = await ensureProjectWriteCheckout({ client, signal })
+    if (!acquired.ok) {
+      const reason = acquired.reason || 'CHECKOUT_LOCKED'
+      return { ...refused(reason, acquired.message), reason_code: reason }
+    }
+  }
   const { drawing_id: _legacyDrawing, ...bound } = params || {}
   let intent
   try {
@@ -551,7 +559,7 @@ export async function runProjectCatalogTool({ projectSolar, tool, params, contex
   const outcome = await client.submitRun(intent, { signal })
   if (!outcome.ok) {
     const reason = outcome.reason || 'HTTP_ERROR'
-    const detail = outcome.envelope?.error?.message
+    const detail = outcome.envelope?.error?.message || outcome.envelope?.message
     return { ...refused(reason, typeof detail === 'string' && detail ? detail
       : `The project refused this run (${reason}).`), reason_code: reason }
   }
@@ -3397,7 +3405,10 @@ export default function App() {
     if (refuseProjectSolar(tool?.name, runContext || catalogRunContextRef.current)) return null
     if (previewing) return null
     const isWrite = isWriteTool(tool)
-    if (writeLocked && isWrite) return null
+    if (writeLocked && isWrite) {
+      setRunErr(writeLockRefusalMessage(lock, ownHolder))
+      return null
+    }
     closeStartForChange()
     // W4g-2 (one head), held at EXECUTION time. armDecision refuses the click
     // that stages a run, but the confirm strip stays open while the drafter
@@ -3419,6 +3430,13 @@ export default function App() {
     const merged = intentConfirmed ? params : prepareRunParams(tool, params)
     const executionContext = runContext || catalogRunContext
     lastRunRef.current = { tool, params: merged }
+    if (isWrite && !mock && !executionContext.projectId && !checkout.actions.getCapability()) {
+      const taken = await ensureWriteCheckout({ checkout, lock, ownHolder, formatError: humanizeError })
+      if (!taken.ok) {
+        setRunErr(taken.message)
+        return null
+      }
+    }
 
     const envelope = await runJob({
       toolName: tool.name,
@@ -3446,6 +3464,9 @@ export default function App() {
 
     if (refuseProjectSolar(tool?.name, runContext || catalogRunContextRef.current)) return null
 
+    const failureMessage = runFailureMessage(envelope, humanizeError)
+    if (failureMessage) setRunErr(failureMessage)
+
     if (!mock) {
       loadUsage(); checkout.actions.refresh()
       // A project write names its new canonical version: reconcile once and select it, so CAD,
@@ -3456,9 +3477,9 @@ export default function App() {
       else if (openProjectId) rehydrate()
     }
     return envelope
-  }, [agentMode, catalogRunContext, checkout.actions, clearAgentMode, dismissRoute, loadUsage, mock, projectSolar, workspaceController,
-    health?.aps_live, openProjectId, prepareRunParams, markRefreshFailure, previewing, rehydrate, runJob,
-    shown, writeLocked, closeStartForChange, refuseProjectSolar])
+  }, [agentMode, catalogRunContext, checkout, clearAgentMode, dismissRoute, loadUsage, lock, mock, ownHolder, projectSolar,
+    workspaceController, health?.aps_live, openProjectId, prepareRunParams, markRefreshFailure, previewing, rehydrate,
+    runJob, setRunErr, shown, writeLocked, closeStartForChange, refuseProjectSolar])
 
   const onRunArloReference = useCallback(async (input, { scope, signal, idempotencyKey }) => {
     const currentProject = () => {

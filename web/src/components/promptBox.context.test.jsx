@@ -95,6 +95,25 @@ describe('visible selection context', () => {
     view.rerender(<PromptBox {...props} />)
     expect(screen.queryByRole('button', { name: 'Remove context: Panel 0' })).toBeNull()
   })
+
+  it('bounds multi-selection chips inside a scrollable context list with a count pill and full title', () => {
+    const many = Array.from({ length: 12 }, (_, i) => ({
+      id: `h:${i}`,
+      kind: 'polyline',
+      name: `LWPOLYLINE · handle ${String(i).padStart(4, '0')}`,
+      handles: [String(i)],
+    }))
+    const wideIndex = { drawingKey: 'demo', records: many, byHandle: new Map(many.map((r) => [r.handles[0], r])) }
+    drawing.current = { index: wideIndex, selectedHandles: many.map((r) => r.handles[0]), focus: vi.fn() }
+    const { container } = mount()
+    const list = container.querySelector('.bar-context-list')
+    expect(list).toBeTruthy()
+    const count = screen.getByTestId('bar-context-count')
+    expect(count.textContent).toBe('12 selected')
+    const chips = [...list.querySelectorAll('.bar-context')]
+    expect(chips).toHaveLength(8)
+    expect(chips[0].getAttribute('title')).toBe('LWPOLYLINE · handle 0000')
+  })
 })
 
 describe('build drawing egress', () => {

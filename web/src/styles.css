@@ -570,12 +570,12 @@ h1.home-q em {
 .legend-row.off .legend-name { color: var(--cv-dim); text-decoration: line-through; }
 .legend-row.empty { opacity: .5; cursor: default; }
 .swatch { width: 12px; height: 12px; border-radius: var(--leaf-radius-key); flex: 0 0 auto; }
-.legend-name { flex: 1 1 auto; text-align: left; }
+.legend-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
 .legend-count { color: var(--cv-dim); font-variant-numeric: tabular-nums; font-size: var(--leaf-size-caption); font-family: var(--font-mono); }
 
 /* --- selection readout (dark glass ON the canvas) --- */
 .selection-readout {
-  position: absolute; left: 14px; bottom: 14px; min-width: 190px; max-width: 260px;
+  position: absolute; left: 14px; bottom: 14px; min-width: 190px; max-width: 260px; box-sizing: border-box; overflow: hidden;
   background: var(--cv-panel-glass); backdrop-filter: blur(6px);
   border: 1px solid var(--cv-border); border-radius: var(--leaf-radius-control); padding: 11px 12px;
   color: var(--cv-text); box-shadow: 0 8px 24px rgba(0, 0, 0, .4);
@@ -584,18 +584,19 @@ h1.home-q em {
 .sel-hint { font-size: var(--leaf-size-caption); color: var(--leaf-cad-ink-dim); opacity: 1; transition: opacity 180ms ease; }
 .selection-readout:focus-within .sel-hint { opacity: 1; }
 @media (hover: hover) and (pointer: fine) { .sel-hint:hover, .selection-readout:hover .sel-hint { opacity: 1; } }
-.sel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
-.sel-kind { font-size: var(--leaf-size-caption); font-weight: 600; letter-spacing: .2px; color: var(--cv-text); }
+.sel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; min-width: 0; }
+.sel-kind { font-size: var(--leaf-size-caption); font-weight: 600; letter-spacing: .2px; color: var(--cv-text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* plain action on the dark glass = quiet well-accent chip */
 .sel-clear {
+  flex: 0 0 auto;
   background: var(--well-accent-tint); border: none; border-radius: var(--leaf-radius-key);
   padding: 2px 8px; font: inherit; font-size: var(--leaf-size-caption); color: var(--well-accent); cursor: pointer;
 }
 @media (hover: hover) and (pointer: fine) { .sel-clear:hover { background: rgba(56, 194, 116, .22); } }
-.sel-fields { margin: 0; display: flex; flex-direction: column; gap: 5px; }
-.sel-field { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-.sel-field dt { font-size: var(--leaf-size-caption); color: var(--cv-dim); margin: 0; }
-.sel-field dd { margin: 0; font-size: var(--leaf-size-dense); color: var(--cv-text); }
+.sel-fields { margin: 0; display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.sel-field { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0; }
+.sel-field dt { flex: 0 0 auto; font-size: var(--leaf-size-caption); color: var(--cv-dim); margin: 0; }
+.sel-field dd { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--leaf-size-dense); color: var(--cv-text); }
 .sel-handle { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 
 /* --- result card (renders the real §3 envelope) --- */
@@ -1838,7 +1839,35 @@ footer .warn-txt { color: var(--status-warning); }
 }
 .bar-placeholder { flex: 1; font-size: var(--leaf-size-dense); font-family: var(--font-mono); color: var(--well-faint); } /* "Find, act, or build..." */
 .bar-input input::placeholder, .bar-input .bar-field::placeholder { color: var(--well-faint); }
-.bar-controls { display: flex; align-items: center; gap: 9px; padding: 0 13px 12px; }
+.bar-controls { display: flex; align-items: center; gap: 9px; padding: 0 13px 12px; min-width: 0; max-width: 100%; overflow: hidden; box-sizing: border-box; }
+.bar-context-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(320px, 45%);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.bar-context-list::-webkit-scrollbar { display: none; }
+.bar-context-count {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: var(--leaf-size-caption);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  padding: 0 4px;
+}
+.bar-context {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .bar-add {
   width: 20px; height: 20px; display: inline-flex; align-items: center;
   justify-content: center; font-size: var(--leaf-size-dense); color: var(--well-dim);
@@ -2136,10 +2165,11 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
    with compact attribution, unified inline cards, and a pinned auto-growing
    composer frame. */
 .converse-card {
+  position: relative;
   display: flex;
   flex-direction: column;
-  min-width: 0;
-  min-height: 0;
+  min-width: min(320px, 100%);
+  min-height: 240px;
   max-width: 100%;
   box-sizing: border-box;
   background: var(--card);
@@ -2148,6 +2178,77 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
   margin-top: 14px;
   overflow: hidden;
   box-shadow: 0 1px 3px rgba(25, 29, 26, .06);
+}
+.converse-card[data-resizing="true"] {
+  user-select: none;
+}
+.converse-card[data-resized-width="true"] {
+  width: clamp(320px, var(--leaf-chat-width), min(45vw, calc(100vw - 24px)));
+  max-width: calc(100vw - 24px);
+  align-self: center;
+}
+.converse-card[data-resized-height="true"] {
+  height: var(--leaf-chat-height);
+}
+.converse-card[data-resized-height="true"] .converse-log {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+.converse-resize-handle {
+  position: absolute;
+  z-index: calc(var(--leaf-layer-base) + 3);
+  background: transparent;
+  touch-action: none;
+}
+.converse-resize-handle::after {
+  content: '';
+  position: absolute;
+  border-radius: 999px;
+  background: transparent;
+  transition: background 120ms ease;
+}
+.converse-resize-w {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 8px;
+  cursor: ew-resize;
+}
+.converse-resize-w::after {
+  top: 50%;
+  left: 2px;
+  width: 3px;
+  height: 36px;
+  transform: translateY(-50%);
+}
+.converse-resize-h {
+  left: 10px;
+  right: 10px;
+  height: 8px;
+  cursor: ns-resize;
+}
+.converse-resize-h-top { top: 0; }
+.converse-resize-h-bottom { bottom: 0; }
+.converse-resize-h::after {
+  left: 50%;
+  top: 2px;
+  width: 36px;
+  height: 3px;
+  transform: translateX(-50%);
+}
+.converse-resize-handle:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+.converse-resize-handle:focus-visible::after,
+.converse-card[data-resizing="true"] .converse-resize-handle::after {
+  background: var(--primary);
+}
+@media (hover: hover) and (pointer: fine) {
+  .converse-resize-handle:hover::after {
+    background: var(--primary);
+  }
 }
 .converse-head {
   flex: 0 0 auto;
@@ -2240,7 +2341,7 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
 .converse-log {
   flex: 1 1 auto;
   min-height: 200px;
-  max-height: min(460px, 60dvh);
+  max-height: min(560px, 65dvh);
   padding: 14px 14px 18px;
   display: flex;
   flex-direction: column;
@@ -2248,6 +2349,8 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  overflow-anchor: auto;
   box-sizing: border-box;
 }
 
@@ -2906,6 +3009,7 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
 .converse-note { display: flex; align-items: center; gap: 8px; font-size: var(--leaf-size-caption); }
 .converse-typing {
   padding: 4px 0;
+  overflow-anchor: none;
 }
 .converse-typing-dots {
   display: inline-flex;
@@ -2941,6 +3045,7 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
   gap: 8px;
   font-size: var(--leaf-size-caption);
   color: var(--muted-2);
+  overflow-anchor: none;
 }
 .converse-model-badge {
   display: inline-flex;
@@ -3023,6 +3128,8 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  max-height: 96px;
+  overflow-y: auto;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--hairline);
   font-size: var(--leaf-size-caption);
@@ -3070,7 +3177,7 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
 .converse-textarea {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 22px;
+  min-height: 30px;
   max-height: 168px;
   padding: 4px 2px;
   border: 0;
@@ -3078,7 +3185,7 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
   background: transparent;
   font-family: var(--sans);
   font-size: var(--leaf-size-body);
-  line-height: 1.45;
+  line-height: 22px;
   color: var(--foreground);
   resize: none;
   overflow-y: auto;

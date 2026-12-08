@@ -1,7 +1,9 @@
-import { useLayoutEffect, useRef, useState, version } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, version } from 'react'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { STUDIO_DRAWING_OCCLUDERS } from './drawingOccluders.js'
 import WorkspaceLayoutAsk from '../components/WorkspaceLayoutAsk.jsx'
+import { applyChatWidthCssVar, readStoredChatSize } from '../components/converse/useChatPanelSize.js'
+import { composerDraftAccountScope } from '../lib/composerDraft.js'
 import { useSurfaceContract } from './useSurfaceContract.js'
 import { headerPosition, layoutProfile } from './workspaceLayout.js'
 import { PRODUCT_SURFACES, externalSurfaceHref, profileSurfaceDisclaimer, surfaceRailState } from './productSurfaces.js'
@@ -65,6 +67,10 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
   useLayoutEffect(() => {
     onPanel('none')
   }, [profile, scopeKey])
+  useEffect(() => {
+    const stored = readStoredChatSize({ scopeKey: composerDraftAccountScope() })
+    applyChatWidthCssVar(stored.width)
+  }, [scopeKey])
   // Declared after the reset above, so a new adoption key opens the Project sidebar even
   // when the scope changes in the same update. Consumed by value: mounts and repeats never open it.
   const previousProjectRequest = useRef(projectRequest)
