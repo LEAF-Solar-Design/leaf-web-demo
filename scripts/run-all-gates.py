@@ -5440,6 +5440,210 @@ def migrate_gate_database(suites: List[Suite]) -> Optional[str]:
 
 
 # --------------------------------------------------------------------------- #
+# PostgreSQL slot pool (WEB-P1-2)
+# --------------------------------------------------------------------------- #
+# Without a pool every db_gated / uses_database suite shares the one "postgres"
+# lock, so the shard runs its Postgres suites one at a time. With a pool the
+# migrated gate database is the TEMPLATE for up to PG_SLOTS_MAX - 1 clone
+# databases (CREATE DATABASE <db>_s<k> TEMPLATE <db>, tens of ms each), and
+# run_lanes() spreads eligible suites across "postgres" (slot 0, the original
+# database) and "postgres-<k>" locks. Each lock still serializes its own slot,
+# so no two suites ever share a database at once; the clones carry the migration
+# ledger, so apply_migration() in suite fixtures is the same hash-checked no-op
+# it is on the original. Only the gate-owned ephemeral server
+# (LEAF_GATE_DATABASE_URL) is ever cloned; any failure falls back to one slot.
+PG_SLOTS_ENV = "LEAF_PG_SLOTS"
+PG_SLOTS_MAX = 4
+# Connection budget per slot: the heaviest suites (demo sessions/provisioning)
+# open a 20-thread barrier beside a 15-connection pool.
+_PG_SLOT_CONNECTIONS = 30
+_PG_SLOT_TIMEOUT_S = 120
+_PG_DB_NAME_RE = re.compile(r"[a-z_][a-z0-9_]{0,50}")
+# Markers of tests that verify the CANONICAL producer database by name
+# (canonical_ci_pg in server/tests/test_project_drawing_editor.py and its
+# importers). A suite reaching any such file stays on slot 0.
+_PG_SLOT_PIN_MARKERS = ("canonical_ci_pg", "LEAF_CI_PG_DB", "leaf-ci-postgres")
+# Slot DSNs, index 0 is the gate database itself; set once by main() before any
+# suite starts. _PG_SLOT_BY_SUITE (suite id -> clone DSN) is written by
+# run_lanes() before its workers start and only read afterwards.
+_PG_SLOT_DSNS: List[str] = []
+_PG_SLOT_BY_SUITE: dict = {}
+
+# Creates the clone databases from the template. argv: dsn, template, names...
+# Connects to the maintenance database so the template has no session open.
+_PG_CLONE = r"""
+import sys, time, json
+import psycopg
+from psycopg import errors, sql
+from psycopg.conninfo import conninfo_to_dict
+import os
+dsn, template, names = os.environ["LEAF_PG_CLONE_DSN"], sys.argv[1], sys.argv[2:]
+params = conninfo_to_dict(dsn)
+params["dbname"] = "postgres"
+params.setdefault("connect_timeout", 10)
+with psycopg.connect(**params, autocommit=True) as conn:
+    max_conn = int(conn.execute("SHOW max_connections").fetchone()[0])
+    made = []
+    for name in names:
+        conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+        for attempt in range(10):
+            try:
+                conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
+                    sql.Identifier(name), sql.Identifier(template)))
+                break
+            except errors.ObjectInUse:
+                if attempt == 9:
+                    raise
+                time.sleep(0.5)
+        made.append(name)
+print(json.dumps({"max_connections": max_conn, "made": made}))
+"""
+
+
+def resolve_pg_slot_count(jobs: int, mem_bytes: Optional[int]) -> int:
+    """How many slot databases to ask for: 1 (no pool) unless the gate owns an
+    ephemeral database (LEAF_GATE_DATABASE_URL) and runs suites in parallel.
+    LEAF_PG_SLOTS (1..4) overrides the default min(4, jobs // 2), which is also
+    held to one slot per 2 GiB of memory beyond the first 2 GiB."""
+    if jobs <= 1 or not os.environ.get("LEAF_GATE_DATABASE_URL", "").strip():
+        return 1
+    raw = os.environ.get(PG_SLOTS_ENV, "").strip()
+    if raw:
+        if not raw.isdecimal() or not 1 <= int(raw) <= PG_SLOTS_MAX:
+            print(f"  gate database: {PG_SLOTS_ENV}={raw!r} is not 1..{PG_SLOTS_MAX}; using 1 slot")
+            return 1
+        return min(int(raw), jobs)
+    count = min(PG_SLOTS_MAX, max(1, jobs // 2))
+    if mem_bytes is not None:
+        count = min(count, max(1, mem_bytes // (2 * 1024 ** 3) - 1))
+    return count
+
+
+def _pg_slot_dsn(dsn: str, name: str) -> str:
+    parts = urlparse(dsn)
+    return parts._replace(path="/" + name).geturl()
+
+
+def provision_pg_slots(count: int) -> List[str]:
+    """Clone the migrated gate database into count - 1 slot databases and return
+    every slot DSN, slot 0 first. Never raises: anything unexpected (a non-URL
+    DSN, an odd database name, a clone error, too few connections) prints why
+    and returns the single original slot. Bounded by _PG_SLOT_TIMEOUT_S."""
+    dsn = os.environ.get("LEAF_GATE_DATABASE_URL", "").strip()
+    if not dsn:
+        return []
+    if count <= 1:
+        return [dsn]
+    parts = urlparse(dsn)
+    base = parts.path.lstrip("/")
+    if parts.scheme not in ("postgresql", "postgres") or not _PG_DB_NAME_RE.fullmatch(base):
+        print("  gate database: slot pool off (DSN is not a plain postgresql:// URL)")
+        return [dsn]
+    names = [f"{base}_s{k}" for k in range(1, count)]
+    env = clean_env()
+    env["LEAF_PG_CLONE_DSN"] = dsn  # env, not argv: a DSN may carry a password
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _PG_CLONE, base, *names],
+            cwd=str(REPO_PARENT), env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=_PG_SLOT_TIMEOUT_S,
+        )
+        report = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 else None
+    except (subprocess.TimeoutExpired, OSError, ValueError, IndexError) as exc:
+        print(f"  gate database: slot pool off ({type(exc).__name__}); one slot")
+        return [dsn]
+    if not isinstance(report, dict):
+        tail = ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:]
+        print(f"  gate database: slot pool off (clone exit {proc.returncode}): {tail}")
+        return [dsn]
+    budget = max(1, int(report.get("max_connections", 0)) // _PG_SLOT_CONNECTIONS)
+    made = [n for n in report.get("made", []) if n in names][:max(0, budget - 1)]
+    slots = [dsn] + [_pg_slot_dsn(dsn, n) for n in made]
+    print(f"  gate database: {len(slots)} slot database(s) "
+          f"({len(made)} cloned from {base} in {time.perf_counter() - t0:.2f}s, "
+          f"max_connections={report.get('max_connections')})")
+    return slots
+
+
+_PG_SLOT_PINNED_CACHE: list = []
+
+
+def _pg_slot_pinned_files() -> frozenset:
+    """Resolved test files that check the canonical producer database by name.
+    Scanned once per run (run_lanes() runs once per phase)."""
+    if _PG_SLOT_PINNED_CACHE:
+        return _PG_SLOT_PINNED_CACHE[0]
+    pinned = set()
+    for tests in (REPO / "server" / "tests", REPO / "platform" / "tests"):
+        for path in tests.rglob("*.py") if tests.is_dir() else ():
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if any(marker in text for marker in _PG_SLOT_PIN_MARKERS):
+                pinned.add(path.resolve())
+    _PG_SLOT_PINNED_CACHE.append(frozenset(pinned))
+    return _PG_SLOT_PINNED_CACHE[0]
+
+
+def pg_slot_eligible(suite: Suite, pinned: frozenset) -> bool:
+    """A suite may move to a clone only if the gate hands it the database
+    (db_gated / uses_database) and none of its targets reaches a test that
+    checks the canonical producer database by name. Unparseable targets keep
+    the suite on slot 0."""
+    if not (suite.db_gated or suite.uses_database) or suite.db_deferred:
+        return False
+    cwd = Path(suite.cwd)
+    for token in suite.argv[1:]:
+        text = os.fsdecode(token)
+        if text.startswith("-"):
+            continue
+        candidate = (cwd / text.split("::", 1)[0])
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            return False
+        if resolved in pinned:
+            return False
+        if resolved.is_dir() and any(resolved in p.parents for p in pinned):
+            return False
+    return True
+
+
+def assign_pg_slots(suites: List[Suite], locks: List[frozenset],
+                    weight: List[float]) -> List[frozenset]:
+    """Spread eligible "postgres" holders over the slot pool, heaviest first onto
+    the least-loaded slot (LPT). Slot 0 keeps the "postgres" lock and the base
+    DSN; slot k > 0 swaps it for "postgres-<k>" and records the clone DSN in
+    _PG_SLOT_BY_SUITE. Returns the (possibly) rewritten locks; a no-op when the
+    pool has one slot. O(n log n) in the number of Postgres suites."""
+    slots = len(_PG_SLOT_DSNS)
+    holders = [i for i, held in enumerate(locks) if "postgres" in held]
+    if slots <= 1 or not holders:
+        return locks
+    pinned = _pg_slot_pinned_files()
+    load = [0.0] * slots
+    movable = []
+    for i in holders:
+        if pg_slot_eligible(suites[i], pinned):
+            movable.append(i)
+        else:
+            load[0] += weight[i]
+    out = list(locks)
+    for i in sorted(movable, key=lambda i: (-weight[i], i)):
+        slot = min(range(slots), key=lambda k: (load[k], k))
+        load[slot] += weight[i]
+        if slot:
+            out[i] = (locks[i] - {"postgres"}) | {f"postgres-{slot}"}
+            _PG_SLOT_BY_SUITE[suites[i].id] = _PG_SLOT_DSNS[slot]
+        else:
+            _PG_SLOT_BY_SUITE.pop(suites[i].id, None)
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # count parsing
 # --------------------------------------------------------------------------- #
 def _n(word: str, text: str) -> int:
@@ -6206,6 +6410,9 @@ def _run_suite_attempt(suite: Suite, log_dir: Path, attempt: int = 1,
             # An explicit but unreachable LEAF_GATE_DATABASE_URL: run the suite
             # with that DSN anyway, so its PostgreSQL tests fail by name.
         if dsn:
+            # A suite run_lanes() moved to a slot clone gets that clone's DSN;
+            # its "postgres-<k>" lock keeps it the clone's only user.
+            dsn = _PG_SLOT_BY_SUITE.get(suite.id, dsn)
             db_env["DATABASE_URL"] = dsn
             db_env.update(dict.fromkeys(suite.db_env_aliases, dsn))
     # A skip that only means "no database" is tolerated only when none was
@@ -8297,6 +8504,8 @@ def run_lanes(suites: List[Suite], log_dir: Path, jobs: int, retry: int,
         return
     locks = [lane_resources(s) for s in suites]
     weight = [suite_weight(s) for s in suites]
+    # With a PostgreSQL slot pool, eligible suites hold "postgres-<k>" instead.
+    locks = assign_pg_slots(suites, locks, weight)
     position = {id(s): i for i, s in enumerate(suites)}
     # Pending locked suites per resource in catalog order; only a head may run next.
     queued: dict[str, deque] = {}
@@ -10014,6 +10223,10 @@ def main() -> int:
         print("nothing ran: the gate database could not be migrated, and no "
               "suite may run against a half-migrated schema.")
         return 1
+    # The migrated database is now the template for the slot pool (WEB-P1-2).
+    if any((s.db_gated or s.uses_database) and not s.db_deferred for s in suites):
+        _PG_SLOT_DSNS[:] = provision_pg_slots(
+            resolve_pg_slot_count(args.jobs, _effective_mem_bytes()))
 
     # Preserve the operator's authored_tools.json: the nl-router gate resets it to
     # clean (gitignored runtime pollution otherwise flakes NL routing), but we

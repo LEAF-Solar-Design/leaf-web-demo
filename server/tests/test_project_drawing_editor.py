@@ -122,10 +122,12 @@ def canonical_ci_pg():
             return False
         if state.get("mode") == "native":
             data = Path(state.get("data", ""))
+            # The producer puts its data directory on /dev/shm (tmpfs) when that
+            # has room, otherwise on /tmp; either way it is a direct child.
             if set(state) != {"mode", "bin", "data"} or not re.fullmatch(
-                    r"/tmp/leaf-ci-postgres\.[A-Za-z0-9]{8}", str(data)):
+                    r"/(?:tmp|dev/shm)/leaf-ci-postgres\.[A-Za-z0-9]{8}", str(data)):
                 return False
-            if data.is_symlink() or data.resolve().parent != Path("/tmp").resolve():
+            if data.is_symlink() or data.resolve().parent != data.parent.resolve():
                 return False
             binary = re.fullmatch(r"/usr/lib/postgresql/([0-9]+)/bin", state["bin"])
             if not binary or int(binary[1]) < 16:
