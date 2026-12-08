@@ -161,6 +161,7 @@ import {
 import { useSurfaceContract } from './site/useSurfaceContract.js'
 import { availabilityEnv, notYetAvailable, profileHidesChrome } from './site/studioAvailability.js'
 import ProfileWelcome from './site/ProfileWelcome.jsx'
+const AuthoringGuideDock = React.lazy(() => import('./demo/AuthoringGuideDock.jsx'))
 import { fetchIosSurfaceStatus } from './ios/iosSurfaceStatus.js'
 // `logout` is no longer imported here: the session controller owns ending a
 // session (useSessionController defaults endSession to auth.js logout).
@@ -7289,6 +7290,19 @@ export default function App() {
           // Straight into the demo drawing, past the workspace chooser.
           setSampleEntry((current) => ({ request: (current?.request || 0) + 1, profile: committedSurfaceRef.current }))
         }} />, document.body)}
+      {/* The authoring profile's non-blocking guide dock (lazy chunk, no modal). */}
+      {demoEnv.demoProfile === 'authoring' && !signedOut && !tourOn && !identityFailure && !localCadActive && studioGround && groundShowsDrawing(activeSurface)
+        && createPortal(
+          <Suspense fallback={null}>
+            <AuthoringGuideDock
+              active
+              hasDrawing={Boolean(shown)}
+              onOpenSample={() => setSampleEntry((current) => ({ request: (current?.request || 0) + 1, profile: committedSurfaceRef.current }))}
+              onPrefillPrompt={onPromptChange}
+            />
+          </Suspense>,
+          document.body,
+        )}
       <div className="rail-stack"
         id={studioShell ? 'project-workspace-activity' : undefined}
         role={studioShell ? 'region' : undefined}
