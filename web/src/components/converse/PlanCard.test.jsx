@@ -397,3 +397,18 @@ it('cuts a long reason', async () => {
   expect(alert.textContent).toContain('a'.repeat(200) + '...')
   expect(alert.textContent).not.toContain('a'.repeat(201))
 })
+
+it('retires Resume approval when a recorded decision is already consumed', async () => {
+  const alert = await refuseConfirm(response(409, { error: { error_code: 'BAD_PARAMS',
+    message: "confirmation_id 'plan' was already consumed", retryable: false } }))
+  expect(alert).toHaveTextContent("confirmation_id 'plan' was already consumed (HTTP 409).")
+  expect(screen.queryByRole('button', { name: 'Resume approval' })).toBeNull()
+  expect(screen.getByRole('status')).toHaveTextContent('This approval can no longer be resumed. Ask to re-propose the plan.')
+})
+
+it('shows an actionable alert when an approved plan reports a build failure', () => {
+  render(<PlanCard {...props} resolved={{ approved: true }}
+    buildFailure="Build did not start: denied: plan_expired. Ask to re-propose the plan to try again." />)
+  expect(screen.getByRole('status')).toHaveTextContent('Approved')
+  expect(screen.getByRole('alert')).toHaveTextContent('Build did not start: denied: plan_expired.')
+})

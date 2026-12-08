@@ -324,3 +324,31 @@ it('reads only source bound to the staged commit and guards review comments at t
     decision: 'request_changes', comment: 'api_key: ' + 'x'.repeat(24) })).rejects.toMatchObject({ secretRefused: true })
   expect(fetch).toHaveBeenCalledTimes(2)
 })
+
+it('shows an actionable alert on the plan card when an approved plan turn ends without starting a build', async () => {
+  render(<ConversePanel sessionId="session" />)
+  await push(
+    event('turn_started', 'plan'),
+    event('plan_proposed', 'plan', proposed),
+    event('turn_complete', 'plan', { stop_reason: 'awaiting_approval' }),
+    event('confirmation_resolved', 'plan', { confirmation_id: 'p1', approved: true }),
+    event('turn_started', 'build', { confirm: { confirmation_id: 'p1', approved: true } }),
+    event('tool_call', 'build', { tool: 'author_tool' }),
+    event('tool_result', 'build', { tool: 'author_tool', ok: false, summary: 'denied: plan_expired' }),
+    event('turn_complete', 'build', { stop_reason: 'end_turn' }),
+  )
+  const card = screen.getByRole('region', { name: 'Build plan' })
+  expect(within(card).getByRole('status')).toHaveTextContent('Approved')
+  expect(within(card).getByRole('alert')).toHaveTextContent('Build did not start: denied: plan_expired.')
+})
+
+it('renders an actionable Approve build plan row when a pending plan outside replay has no tool name', async () => {
+  listPendingApprovals.mockResolvedValueOnce([
+    { kind: 'propose_build_plan', session_id: 'session', confirmation_id: 'outside-plan', tool: null, rationale: 'Build count-panels' },
+  ])
+  render(<ConversePanel sessionId="session" />)
+  await act(async () => {})
+  const list = screen.getByRole('region', { name: 'Pending approvals' })
+  expect(list).toHaveTextContent('Approve build plan')
+  expect(within(list).getByRole('button', { name: 'Approve' })).toBeEnabled()
+})

@@ -95,3 +95,65 @@ def test_queued_message_keeps_plan_choice(client, wired, monkeypatch, choice):
     _wait_terminal(session["session_id"], n=2)
     assert len(state.bodies) == 2
     assert state.bodies[1]["context_packet"]["inline_authoring"]["plan_mode"] is choice
+
+
+def test_plan_confirm_carries_kind_and_preserves_plan_mode(client, wired, monkeypatch):
+    import session_store
+    import turn_runner
+
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
+    _, state = wired
+    session = _new_session()
+    sid = session["session_id"]
+    tid = session["tenant_id"]
+    session_store.create_approval(
+        confirmation_id="plan-confirm-1", session_id=sid, tenant_id=tid,
+        turn_id="propose-turn-1", tool=None, params=None, capability=None,
+        rationale=None, kind="propose_build_plan", payload=None, ttl_s=1800,
+    )
+    assert session_store.decide_approval("plan-confirm-1", True, by=tid) == "recorded"
+
+    response = client.post(
+        f"/api/sessions/{sid}/messages",
+        json={"confirm": {"confirmationId": "plan-confirm-1", "approved": True}, "plan_mode": False},
+        headers=_h(tid),
+    )
+    assert response.status_code == 202, response.text
+    turn_id = response.json()["turn_id"]
+    _wait_terminal(sid)
+
+    forwarded = state.bodies[0]
+    assert forwarded["confirm"]["confirmation_id"] == "plan-confirm-1"
+    assert forwarded["confirm"]["approved"] is True
+    assert forwarded["confirm"]["kind"] == "propose_build_plan"
+    assert forwarded["context_packet"]["inline_authoring"]["plan_mode"] is True
+    assert turn_runner.turn_plan_choice(tid, sid, turn_id) is True
+
+
+def test_plan_confirm_denial_carries_kind_and_feedback(client, wired, monkeypatch):
+    import session_store
+
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
+    _, state = wired
+    session = _new_session()
+    sid = session["session_id"]
+    tid = session["tenant_id"]
+    session_store.create_approval(
+        confirmation_id="plan-deny-1", session_id=sid, tenant_id=tid,
+        turn_id="propose-turn-2", tool=None, params=None, capability=None,
+        rationale=None, kind="propose_build_plan", payload=None, ttl_s=1800,
+    )
+    assert session_store.decide_approval("plan-deny-1", False, by=tid) == "recorded"
+
+    response = client.post(
+        f"/api/sessions/{sid}/messages",
+        json={"confirm": {"confirmationId": "plan-deny-1", "approved": False, "feedback": "Keep planning"}},
+        headers=_h(tid),
+    )
+    assert response.status_code == 202, response.text
+    _wait_terminal(sid)
+
+    forwarded = state.bodies[0]
+    assert forwarded["confirm"]["kind"] == "propose_build_plan"
+    assert forwarded["confirm"]["approved"] is False
+    assert forwarded["confirm"]["feedback"] == "Keep planning"

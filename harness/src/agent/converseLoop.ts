@@ -160,6 +160,9 @@ export interface ConverseMessageInput {
   /** Inline vision blocks, this turn only. Never stored as prior context. */
   images?: Array<{ media_type: string; data: string }>;
   confirm?: { confirmationId: string; approved: boolean; feedback?: string };
+  /** Internal-only: true when SpineTurnAdapter re-seeded a missing plan mirror
+   *  from the app's authoritative confirm wire after harness store loss. */
+  trustedPlanMirror?: boolean;
   answers?: TurnAnswers;
   /** The app-assembled context packet (section 4). Data, not instructions. */
   contextPacket: Record<string, unknown>;
@@ -230,6 +233,10 @@ interface TurnState {
   catalogFetched: boolean;
   /** A build author_tool started this turn that had not finished when its result returned. */
   pendingBuild: PendingBuild | null;
+  /** True once a plan-gated execution tool ran this turn, preventing duplicate fallback dispatch. */
+  planActionExecuted: boolean;
+  /** Latest author_tool error payload in this turn, cleared if a later call succeeds. */
+  authorToolFailure: string | null;
 }
 
 export class ConverseLoop {
@@ -365,7 +372,7 @@ export class ConverseLoop {
     // never burns a turn) — but MUTATE it only after beginTurn succeeds, so losing
     // the lock race can never consume a valid approval.
     if (input.confirm) {
-      await this.peekConfirm(session, input.confirm, input.authoritySessionId);
+      await this.peekConfirm(session, input.confirm, input.authoritySessionId, input.trustedPlanMirror);
     }
 
     const prepared: PreparedInput = { ...input, answerLines: hasAnswers
@@ -416,6 +423,7 @@ export class ConverseLoop {
     session: SessionRecord,
     confirm: { confirmationId: string; approved: boolean },
     appSessionId: string | undefined,
+    trustedPlanMirror = false,
   ): Promise<void> {
     const rec = await this.ports.store.getConfirmation(confirm.confirmationId);
     if (!rec || rec.session_id !== session.session_id) {
@@ -425,9 +433,15 @@ export class ConverseLoop {
       );
     }
     if (rec.kind === "propose_build_plan") {
-      const history = planEvents(await this.ports.store.eventsAfter(session.session_id, 0), appSessionId);
+      const allEvents = await this.ports.store.eventsAfter(session.session_id, 0);
+      const history = planEvents(allEvents, appSessionId);
       if (!history.some(event => event.type === "plan_proposed" && event.data.confirmation_id === rec.confirmation_id)) {
-        throw new ConfirmationInvalidError("unknown plan confirmation", "missing");
+        const existsElsewhere = allEvents.some(
+          event => event.type === "plan_proposed" && event.data.confirmation_id === rec.confirmation_id,
+        );
+        if (existsElsewhere || !trustedPlanMirror) {
+          throw new ConfirmationInvalidError("unknown plan confirmation", "missing");
+        }
       }
     }
     if (rec.status !== "pending") {
@@ -605,7 +619,9 @@ export class ConverseLoop {
   ): Promise<void> {
     const { store } = this.ports;
     const sessionId = session.session_id;
-    const planMode = planModeEnabled(input.contextPacket);
+    const isApprovedPlanConfirm = Boolean(input.confirm?.approved && confirmation?.kind === "propose_build_plan");
+    const approvedPlanId = isApprovedPlanConfirm ? confirmation!.confirmation_id : undefined;
+    const planMode = planModeEnabled(input.contextPacket) || confirmation?.kind === "propose_build_plan";
 
     // Persist FIRST (seq is store truth), then fan out live. A throwing sink must
     // never corrupt the turn.
@@ -643,7 +659,10 @@ export class ConverseLoop {
       catalog: null,
       catalogFetched: false,
       pendingBuild: null,
+      planActionExecuted: false,
+      authorToolFailure: null,
     };
+    let emittedText = false;
     let stopReason: ConverseStopReason = "error";
     let sdkSessionId: string | null = null;
 
@@ -667,12 +686,13 @@ export class ConverseLoop {
       const latestPlan = planHistory.findLast(event => event.type === "plan_proposed");
       const planConfirmation = typeof latestPlan?.data.confirmation_id === "string"
         ? await store.getConfirmation(latestPlan.data.confirmation_id) : null;
-      const planApproved = planConfirmation?.kind === "propose_build_plan" &&
+      const planApproved = isApprovedPlanConfirm || (planConfirmation?.kind === "propose_build_plan" &&
         planConfirmation.session_id === session.session_id &&
-        planConfirmation.status === "approved" && Date.parse(planConfirmation.expires_at) > Date.now();
+        planConfirmation.status === "approved" && Date.parse(planConfirmation.expires_at) > Date.now());
       const tools = this.buildExecutor(session, turnId, state, emit, {
         planMode,
         planApproved,
+        approvedPlanId,
         projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
         instantAssignment: input.instantAssignment,
         instantDrawingContext: input.instantDrawingContext,
@@ -741,6 +761,7 @@ export class ConverseLoop {
 
       for await (const ev of run) {
         if (ev.type === "text_delta") {
+          if (ev.text.trim()) emittedText = true;
           await emit("text_delta", { text: ev.text });
         } else if (ev.type === "usage") {
           await store.appendUsage(sessionId, turnId, ev.usage);
@@ -762,6 +783,38 @@ export class ConverseLoop {
             });
           }
         }
+      }
+
+      // Deterministic plan-approval guarantee: if the user approved a build plan
+      // and the model ended normally without executing any plan-gated action,
+      // dispatch author_tool once through the same gated executor so the approval
+      // never silently completes without queuing a build or explaining why not.
+      if (
+        approvedPlanId &&
+        !state.planActionExecuted &&
+        !state.proposalMade &&
+        !state.questionAsked &&
+        (stopReason === "end_turn" || stopReason === "cap_hit") &&
+        this.ports.appRun.authorToolFromPlan
+      ) {
+        const fallback = await tools.execute("author_tool", {
+          plan_confirmation_id: approvedPlanId,
+          mode: "build",
+        });
+        if (fallback.isError) {
+          const prefix = emittedText ? "\n\n" : "";
+          await emit("text_delta", { text: prefix + planBuildFailureText(fallback.content) });
+          emittedText = true;
+        }
+      } else if (
+        approvedPlanId &&
+        state.authorToolFailure &&
+        !state.pendingBuild &&
+        !emittedText &&
+        (stopReason === "end_turn" || stopReason === "cap_hit")
+      ) {
+        await emit("text_delta", { text: planBuildFailureText(state.authorToolFailure) });
+        emittedText = true;
       }
     } catch (e) {
       stopReason = "error";
@@ -860,6 +913,7 @@ export class ConverseLoop {
     instant: {
       planMode: boolean;
       planApproved: boolean;
+      approvedPlanId?: string;
       projectWithoutDrawing: boolean;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
@@ -1067,10 +1121,14 @@ export class ConverseLoop {
         }
         case "author_tool":
           if (instant.planMode) {
-            if (typeof args.plan_confirmation_id !== "string" || !args.plan_confirmation_id.trim()) {
+            const hasPlanId = typeof args.plan_confirmation_id === "string" && args.plan_confirmation_id.trim().length > 0;
+            const raw = !hasPlanId && instant.approvedPlanId
+              ? { ...args, plan_confirmation_id: instant.approvedPlanId }
+              : args;
+            if (typeof raw.plan_confirmation_id !== "string" || !raw.plan_confirmation_id.trim()) {
               throw new Error("propose a plan first");
             }
-            const binding = PlanBuildRequest.parse(args);
+            const binding = PlanBuildRequest.parse(raw);
             return { action: "author_tool", args: binding };
           }
           return {
@@ -1207,6 +1265,13 @@ export class ConverseLoop {
         return err("propose a plan first and wait for approval");
       }
       await emit("tool_call", { tool, args_summary: argsSummary(tool, args) });
+      if (
+        tool === "finish_project" ||
+        tool === "integration_import_original" ||
+        tool === "run_capability"
+      ) {
+        state.planActionExecuted = true;
+      }
 
       let result: SpineToolResult;
       let pageProposalResult: Record<string, unknown> | undefined;
@@ -1318,6 +1383,9 @@ export class ConverseLoop {
             tool === "integration_inspect_original" ? "read_integration_data" : tool, args };
         } else {
           consult = await gateConsultFor(tool, args);
+          if (tool === "author_tool") {
+            state.planActionExecuted = true;
+          }
           if (tool === "propose_plan") {
             if (proposingPlan) throw new Error("A plan is already being proposed. End your turn.");
             // One plan card per turn: a second call in the same turn rendered a
@@ -1513,6 +1581,9 @@ export class ConverseLoop {
         ...((tool === "propose_project_page" || tool === "propose_project_photo_assignments") && !result.isError && pageProposalResult
           ? { result: pageProposalResult } : {}),
       });
+      if (tool === "author_tool") {
+        state.authorToolFailure = result.isError ? result.content : null;
+      }
       return result;
     };
 
@@ -2643,6 +2714,45 @@ function pendingBuildNextStep(build: PendingBuild): string {
   const tool = build.toolName ?? "the new tool";
   const run = build.toolName ? `run ${build.toolName}` : "run it";
   return `\n\nNext step: when the build card shows ${tool} published, say "run it" and I will ${run} on this drawing.`;
+}
+
+const PLAN_FAILURE_REASONS: Record<string, string> = {
+  plan_expired: "The approved plan expired before the build could start. Ask to re-propose the plan to try again.",
+  plan_consumed: "This plan was already used to start a build.",
+  plan_not_approved: "The build plan is not currently approved. Ask to re-propose the plan to try again.",
+  plan_session_mismatch: "The approved plan belongs to a different conversation. Ask to re-propose the plan here.",
+  plan_subject_mismatch: "Only the user who proposed and approved the plan can start the build.",
+  plan_required: "An approved build plan is required before starting a build. Ask to re-propose the plan.",
+  action_disabled: "Tool building is currently disabled for this workspace.",
+  tenant_agent_disabled: "The agent is currently disabled for this workspace.",
+};
+
+/** Clear, actionable user copy when an approved plan's build could not start. */
+function planBuildFailureText(content: string): string {
+  try {
+    const parsed = JSON.parse(content) as Record<string, unknown>;
+    if (parsed.denied && typeof parsed.reason === "string") {
+      const reason = parsed.reason;
+      if (PLAN_FAILURE_REASONS[reason]) return PLAN_FAILURE_REASONS[reason];
+      if (reason.startsWith("rate_limit_exceeded")) {
+        return "The build could not start because the hourly build rate limit was reached. Wait a bit and ask to re-propose the plan.";
+      }
+      if (reason.startsWith("entitlement_required")) {
+        return "The build could not start because your account does not have permission to build tools.";
+      }
+      if (reason.startsWith("kill_switch_active")) {
+        return "The build could not start because tool building is temporarily paused.";
+      }
+      return `The build could not start (${truncate(reason, 120)}). Ask to re-propose the plan to try again.`;
+    }
+  } catch {
+    // Non-JSON tool error; fall back to bounded plain text.
+  }
+  const clean = content.replace(/^tool error:\s*/i, "").trim();
+  if (clean) {
+    return `The build could not start (${truncate(clean, 140)}). Ask to re-propose the plan to try again.`;
+  }
+  return "The build could not start after approval. Ask to re-propose the plan to try again.";
 }
 
 /**

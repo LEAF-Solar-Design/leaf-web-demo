@@ -1650,9 +1650,10 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
             "approved": bool(approval.get("approved")),  # STORED value, never the client's
             "proposal": proposal,
         }
-        if (approval.get("kind") == "propose_build_plan" and not confirm_payload["approved"]
-                and isinstance(req.confirm.get("feedback"), str)):
-            confirm_payload["feedback"] = req.confirm["feedback"]
+        if approval.get("kind") == "propose_build_plan":
+            confirm_payload["kind"] = "propose_build_plan"
+            if not confirm_payload["approved"] and isinstance(req.confirm.get("feedback"), str):
+                confirm_payload["feedback"] = req.confirm["feedback"]
 
     # 5. dispatch the turn.
     integration_capture = None

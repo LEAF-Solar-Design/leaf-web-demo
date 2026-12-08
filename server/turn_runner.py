@@ -80,6 +80,7 @@ import agent_gate
 import agent_ledger
 import broker_client
 import context_packet
+import customization_flags
 import deps
 import drawing_access
 import emf_metrics
@@ -874,18 +875,31 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
             raise TurnRejected(exc.status_code, ErrorCode.BAD_PARAMS, str(exc), pre_harness=True) from exc
 
     # The approval resume continues the author action on a new app turn.
-    if plan_mode is None and confirm and confirm.get("approved") is True:
+    if confirm is not None:
         confirmation_id = confirm.get("confirmation_id")
+        approval = None
         if isinstance(confirmation_id, str):
             try:
                 approval = session_store.get_approval(confirmation_id)
             except Exception:  # noqa: BLE001 - unreadable choice retains the rollout default
                 approval = None
-            if (approval and approval.get("kind") == "author_tool"
-                    and approval.get("tenant_id") == tenant_id
-                    and approval.get("session_id") == session_id
-                    and turn_plan_choice(tenant_id, session_id, approval.get("turn_id")) is False):
-                plan_mode = False
+        is_plan_confirm = (
+            confirm.get("kind") == "propose_build_plan"
+            or (approval is not None
+                and approval.get("kind") == "propose_build_plan"
+                and approval.get("tenant_id") == tenant_id
+                and approval.get("session_id") == session_id)
+        )
+        if is_plan_confirm and customization_flags.plan_mode_enabled(tenant_id):
+            # Approving or declining a build plan must remain in plan mode even
+            # if the caller toggled plan_mode=False after the card appeared.
+            plan_mode = True
+        elif (plan_mode is None and confirm.get("approved") is True
+              and approval is not None and approval.get("kind") == "author_tool"
+              and approval.get("tenant_id") == tenant_id
+              and approval.get("session_id") == session_id
+              and turn_plan_choice(tenant_id, session_id, approval.get("turn_id")) is False):
+            plan_mode = False
 
     authority_only = is_stage_authority_hint(classifier_hint)
     if authority_only and (not subject or confirm is not None or images or answers is not None

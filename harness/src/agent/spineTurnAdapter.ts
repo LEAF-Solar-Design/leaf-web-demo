@@ -45,6 +45,7 @@
  */
 
 import { ConverseLoop } from "./converseLoop.js";
+import { PLAN_CONFIRMATION_TTL_S } from "../ports/index.js";
 import { wireGrantToAgentGrant } from "../ports/wireGrant.js";
 import { grantSecrets, isRedactableSecret, stripSecrets } from "../redact.js";
 import type {
@@ -288,8 +289,9 @@ export class SpineTurnAdapter implements ConverseRunner {
     const session = await store.createOrGetSession(input.tenant_id, drawingId);
 
     // 3. Resilience seed for the confirm mirror (see header).
+    let trustedPlanMirror = false;
     if (input.confirm) {
-      await this.seedConfirmationMirror(store, session.session_id, input);
+      trustedPlanMirror = await this.seedConfirmationMirror(store, session.session_id, input);
     }
 
     const loop = new ConverseLoop(
@@ -401,6 +403,7 @@ export class SpineTurnAdapter implements ConverseRunner {
               approved: input.confirm.approved,
               ...(typeof input.confirm.feedback === "string" ? { feedback: input.confirm.feedback } : {}),
             },
+            ...(trustedPlanMirror ? { trustedPlanMirror: true } : {}),
           }
         : {}),
       contextPacket,
@@ -468,31 +471,37 @@ export class SpineTurnAdapter implements ConverseRunner {
   }
 
   /** Re-create a missing confirmation mirror row from the wire's app-authoritative
-   *  proposal so a store-loss never strands a consumed approval. Args are exactly
-   *  {tool, params, dwg} — the normalized propose-time gate consult shape. */
+   *  proposal so a store-loss never strands a consumed approval. Plan confirmations
+   *  preserve kind="propose_build_plan"; capability confirmations keep {tool, params, dwg}. */
   private async seedConfirmationMirror(
     store: SessionStore,
     loopSessionId: string,
     input: ConverseTurnInput,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const confirm = input.confirm!;
     const existing = await store.getConfirmation(confirm.confirmation_id);
-    if (existing) return;
-    const ttlS = this.opts.confirmationTtlS ?? 300;
+    if (existing) return false;
+    const isPlan = (confirm as { kind?: unknown }).kind === "propose_build_plan"
+      || confirm.proposal?.tool === "propose_build_plan";
+    const ttlS = isPlan
+      ? Math.max(this.opts.confirmationTtlS ?? 300, PLAN_CONFIRMATION_TTL_S)
+      : (this.opts.confirmationTtlS ?? 300);
     const now = Date.now();
     const rec: ConfirmationRecord = {
       confirmation_id: confirm.confirmation_id,
       session_id: loopSessionId,
       turn_id: input.turn_id,
-      action: "run_capability",
-      args_json: JSON.stringify({
-        tool: confirm.proposal.tool,
-        params: confirm.proposal.params,
-        ...(typeof confirm.proposal.dwg === "string"
-          ? { dwg: confirm.proposal.dwg }
-          : {}),
-      }),
-      kind: "run_capability",
+      action: isPlan ? "propose_build_plan" : "run_capability",
+      args_json: isPlan
+        ? "{}"
+        : JSON.stringify({
+            tool: confirm.proposal.tool,
+            params: confirm.proposal.params,
+            ...(typeof confirm.proposal.dwg === "string"
+              ? { dwg: confirm.proposal.dwg }
+              : {}),
+          }),
+      kind: isPlan ? "propose_build_plan" : "run_capability",
       status: "pending",
       created_at: new Date(now).toISOString(),
       expires_at: new Date(now + ttlS * 1000).toISOString(),
@@ -500,5 +509,6 @@ export class SpineTurnAdapter implements ConverseRunner {
       decided_by: null,
     };
     await store.putConfirmation(rec);
+    return isPlan;
   }
 }
