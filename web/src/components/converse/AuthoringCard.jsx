@@ -424,10 +424,12 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         {published ? <>Deployed to AutoCAD<DecisionTime at={publication?.published_at ?? review.decided_at} /></>
           : publicationState === 'rolled_back' ? 'Rolled back'
             : ['superseded', 'denied'].includes(publicationState) ? 'Not deployed' : 'Deploying to AutoCAD...'}</p> : <>
-        {checksPassed ? <div className="inline-actions">
-          <button type="button" className="chip-act" disabled={busy || !visible}
-            onClick={() => { track('deploy.clicked'); void decide('approve') }}>{busy ? 'Deploying...' : 'Deploy to AutoCAD'}</button>
-          {branchBuild && <p>It compiled. It has not run on a drawing yet. Its first run is in AutoCAD.</p>}
+        {checksPassed ? <div className="inline-deploy-block">
+          {branchBuild && <p className="inline-note">It compiled. It has not run on a drawing yet. Its first run is in AutoCAD.</p>}
+          <div className="inline-actions">
+            <button type="button" className="chip-act" disabled={busy || !visible}
+              onClick={() => { track('deploy.clicked'); void decide('approve') }}>{busy ? 'Deploying...' : 'Deploy to AutoCAD'}</button>
+          </div>
         </div> : <p>{branchBuild ? 'Deploy is available once it compiles. It has not run on a drawing yet.' : 'Deploy is available once the checks pass.'}</p>}
         <details><summary>What will be deployed</summary>
           <ReviewDetails plan={plan} files={files} source={sourceReady && source.file} loadingSource={!sourceReady} compile={compile} />
@@ -437,14 +439,16 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       </p> : mayApprove ? <>
         <ReviewDetails plan={plan} files={files} source={sourceReady && source.file} loadingSource={!sourceReady} compile={compile} />
         <div className="inline-actions">
-          <button type="button" className="chip-act" disabled={busy || !approvalReady || !visible} onClick={() => decide('approve')}>
-            Approve</button>
           <button type="button" className="chip-neutral" disabled={busy} aria-expanded={editing}
             onClick={() => setEditing(!editing)}>Request changes</button>
+          <button type="button" className="chip-act" disabled={busy || !approvalReady || !visible} onClick={() => decide('approve')}>
+            Approve</button>
           {editing && <div className="inline-comment"><label>Review comment<textarea maxLength={500} value={comment} disabled={busy}
             onChange={e => setComment(e.target.value)} /></label>
-            <button type="button" className="chip-act" disabled={busy || !comment.trim()}
-              onClick={() => decide('request_changes')}>Send change request</button></div>}
+            <div className="inline-actions">
+              <button type="button" className="chip-act" disabled={busy || !comment.trim()}
+                onClick={() => decide('request_changes')}>Send change request</button>
+            </div></div>}
         </div></> : awaitingApprover ? <>Waiting for an account owner or reviewer{refusalNote && <p>{refusalNote}</p>}</>
           : ['queued', 'running'].includes(stage?.status) ? 'Not yet' : notReported}</dd>
       <dt>Publish</dt><dd>{published
@@ -461,8 +465,8 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     {branchBuild && ['staged', 'published'].includes(stage?.status) && Array.isArray(plan?.acceptance) && plan.acceptance.length > 0
       && <details className="inline-review-details"><summary>What to check after you run it</summary>
         <ul>{plan.acceptance.map((check, i) => <li key={i}>{check}</li>)}</ul></details>}
-    {(readError || reviewError) && <p role="alert">{readError || reviewError} <button type="button" className="chip-neutral"
+    {(readError || reviewError) && <p className="inline-alert" role="alert">{readError || reviewError} <button type="button" className="chip-neutral"
       onClick={refreshStage}>Check again</button></p>}
-    {actionError && <p role="alert">{actionError}</p>}
+    {actionError && <p className="inline-alert" role="alert">{actionError}</p>}
   </section>
 }

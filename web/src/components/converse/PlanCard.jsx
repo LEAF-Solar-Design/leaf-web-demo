@@ -156,18 +156,20 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
     }
   }
   return <section className="inline-authoring" aria-label="Build plan" data-converse-role="plan">
-    <header><small>Plan · Revision {revision}</small><h4>{plan.title}</h4>
-      <p>{plan.target === 'branch' ? 'Runs inside AutoCAD' : 'Runs in Studio'}</p>
-      <p>{plan.change_kind === 'revise' ? `Revise ${plan.target_tool_name}` : `New tool ${plan.tool_name}`}</p>
+    <header className="inline-card-header"><small>Plan · Revision {revision}</small><h4>{plan.title}</h4>
+      <div className="inline-meta">
+        <span>{plan.target === 'branch' ? 'Runs inside AutoCAD' : 'Runs in Studio'}</span>
+        <span>{plan.change_kind === 'revise' ? `Revise ${plan.target_tool_name}` : `New tool ${plan.tool_name}`}</span>
+      </div>
     </header>
     <p>{plan.summary}</p>
     <Items title="Behavior" items={plan.behavior} ordered />
-    <div><h5>Inputs</h5>{plan.inputs?.length ? <table aria-label="Inputs">
+    <div><h5>Inputs</h5>{plan.inputs?.length ? <div className="inline-table-wrap"><table aria-label="Inputs">
       <thead><tr>{['Name', 'Type', 'Default', 'Description'].map((name) => <th key={name}>{name}</th>)}</tr></thead>
       <tbody>{plan.inputs.map((input) => input.type === 'pick'
         ? <tr key={input.name}><td>{input.name}</td><td colSpan={2}>{`Pick in drawing: ${input.prompt}`}</td><td>{input.description}</td></tr>
         : <tr key={input.name}><td>{input.name}</td><td>{input.type}</td>
-          <td>{String(input.default ?? 'none')}</td><td>{input.description}</td></tr>)}</tbody></table> : <p>None</p>}</div>
+          <td>{String(input.default ?? 'none')}</td><td>{input.description}</td></tr>)}</tbody></table></div> : <p>None</p>}</div>
     <div><h5>Output</h5><p>{plan.output}</p></div>
     <Items title="Capabilities" items={plan.capabilities?.map(capabilityLabel)} />
     <div><h5>Undo</h5><p>{plan.undo || 'None specified'}</p></div>
@@ -176,24 +178,26 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       note={plan.target === 'branch' ? 'Studio compiles this tool but does not run it. Its first run is in AutoCAD, on your drawing.' : undefined} />
     {Object.keys(plan.answers || {}).length > 0 && <Items title="Your answers" items={Object.values(plan.answers).map(answer =>
       answer.other ?? answer.labels?.join(', '))} />}
-    {state ? <p role="status">{state}</p> : continuing && !waiting
-      ? <p role="status">{resume.approved ? 'Approval saved. Continuing...' : 'Denial saved. Continuing...'}</p> : resume && busy
+    {state ? <p className="inline-status" role="status">{state}</p> : continuing && !waiting
+      ? <p className="inline-status" role="status">{resume.approved ? 'Approval saved. Continuing...' : 'Denial saved. Continuing...'}</p> : resume && busy
       ? null : resume
-      ? <button type="button" className="chip-act" disabled={busy || disabled}
-        onClick={() => decide(resume.approved, resume.feedback)}>Resume {resume.approved ? 'approval' : 'denial'}</button>
+      ? <div className="inline-actions"><button type="button" className="chip-act" disabled={busy || disabled}
+        onClick={() => decide(resume.approved, resume.feedback)}>Resume {resume.approved ? 'approval' : 'denial'}</button></div>
       : <div className="inline-actions">
-        <button type="button" className="chip-act" disabled={busy || disabled} onClick={() => decide(true)}>Approve and build</button>
+        <button type="button" className="chip-neutral" disabled={busy || disabled} onClick={() => decide(false)}>Cancel</button>
         <button type="button" className="chip-neutral" disabled={busy || disabled} aria-expanded={editing}
           onClick={() => setEditing(!editing)}>Keep planning</button>
-        <button type="button" className="chip-neutral" disabled={busy || disabled} onClick={() => decide(false)}>Cancel</button>
+        <button type="button" className="chip-act" disabled={busy || disabled} onClick={() => decide(true)}>Approve and build</button>
         {editing && <div className="inline-comment"><label>What should change?
           <textarea maxLength={1000} value={feedback} disabled={busy || disabled} onChange={(e) => setFeedback(e.target.value)} /></label>
-          <button type="button" className="chip-act" disabled={!feedback.trim() || busy || disabled}
-            onClick={() => decide(false, feedback.trim())}>Send feedback</button>
+          <div className="inline-actions">
+            <button type="button" className="chip-act" disabled={!feedback.trim() || busy || disabled}
+              onClick={() => decide(false, feedback.trim())}>Send feedback</button>
+          </div>
         </div>}
       </div>}
-    {!state && (!continuing || waiting) && !error && (busy || disabled) && <p role="status">
+    {!state && (!continuing || waiting) && !error && (busy || disabled) && <p className="inline-status" role="status">
       {waiting ? WAITING_FOR_TURN : busy ? inFlightText : busyReason}</p>}
-    {error && !state && <p role="alert">{error}</p>}
+    {error && !state && <p className="inline-alert" role="alert">{error}</p>}
   </section>
 }

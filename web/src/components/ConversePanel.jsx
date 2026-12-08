@@ -20,9 +20,12 @@ import {
 import { track } from '../telemetry.js'
 import {
   acceptQueuedTurn,
+  autoGrowHeight,
   clearSendingQuestion,
   chooseQuestionOption,
   createQueuedTurnState,
+  LINE_PX,
+  MAX_ROWS,
   questionChoiceState,
   reconcileQueuedTurn,
   shouldRetryWithQueue,
@@ -38,7 +41,7 @@ import QuestionsCard from './converse/QuestionsCard.jsx'
 import PlanCard, { MAX_CONFIRM_SENDS, WAITING_FOR_TURN } from './converse/PlanCard.jsx'
 import AuthoringCard from './converse/AuthoringCard.jsx'
 import LiveRegion from './LiveRegion.jsx'
-import { contextPct, fmtDetail, modelBadge, orDash, usageCost, usageCostLabel, usageModel } from '../usage.js'
+import { fmtDetail, modelBadge, orDash, usageCostLabel } from '../usage.js'
 import { errorActorLabel, errorPresentation } from '../errorPresentation.js'
 import { listEngineChanges } from '../engineChanges.js'
 import { moveRovingTab } from '../lib/roving.js'
@@ -52,6 +55,30 @@ import { subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import { deliverProjectPageProposal } from '../site/projectPageProposalDelivery.js'
 import { getStoredOrgId } from '../api.js'
 import { getStoredActorBindingId } from '../projects/api.js'
+
+const EXAMPLE_PROMPTS = Object.freeze([
+  {
+    label: 'Offset a selected polyline by 10 ft',
+    text: 'Make a tool that draws a 10 ft offset around the selected polyline',
+  },
+  {
+    label: 'Circle each selected block',
+    text: 'Build a tool that draws a 3 ft clearance circle around each selected block',
+  },
+  {
+    label: 'Grid a closed boundary',
+    text: 'Create a tool that fills a selected closed polyline with a 5 ft grid of lines',
+  },
+])
+
+function AssistantMark() {
+  return (
+    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+      <path d="M13 3C8.5 3 4.5 6 3.5 12.5C6.5 12.5 12 10.5 13 3Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+      <path d="M3.5 12.5L9 7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  )
+}
 
 // Calm inline parameter summary — the same rendering RoutePanel gives a
 // route's params ("layer roofline · n 4"). Always the SERVER-truth dict.
@@ -365,6 +392,18 @@ export default function ConversePanel({
       starterSelectionRef.current = false
       composerRef.current?.focus()
       composerRef.current?.setSelectionRange(...BUILD_TOOL_STARTER.select)
+    }
+  }, [input])
+  useLayoutEffect(() => {
+    const field = composerRef.current
+    if (!field) return
+    const baseline = autoGrowHeight(input)
+    field.style.height = baseline || ''
+    const computedLineHeight = getComputedStyle(field).lineHeight
+    const parsedLineHeight = computedLineHeight.endsWith('px') ? Number.parseFloat(computedLineHeight) : NaN
+    const lineHeight = Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : LINE_PX
+    if (input && field.scrollHeight > field.clientHeight + 1) {
+      field.style.height = `${Math.min(field.scrollHeight, MAX_ROWS * lineHeight)}px`
     }
   }, [input])
   const composerActionRef = useRef(null)
@@ -1417,28 +1456,30 @@ export default function ConversePanel({
         ) : waitingConfirms[approval.confirmation_id] ? (
           <span className="dim">{WAITING_FOR_TURN}</span>
         ) : resumeRequired ? (
-          <button
-            type="button"
-            className="chip-act"
-            disabled={deciding === approval.confirmation_id || (approval.approved && hold.held)}
-            title={approval.approved && hold.held ? hold.title : undefined}
-            onClick={() => decide(
-              approval.confirmation_id,
-              !!approval.approved,
-              !!approval.approved && hold.held,
-              approval.session_id,
-              true,
-              isWrite,
-              approval.tool,
-              approval.capability === 'solve',
-            )}
-          >
-            {deciding === approval.confirmation_id
-              ? 'Resuming…'
-              : (approval.approved ? (hold.held ? hold.label : 'Resume approved request') : 'Complete denial')}
-          </button>
+          <div className="converse-card-actions">
+            <button
+              type="button"
+              className="chip-act"
+              disabled={deciding === approval.confirmation_id || (approval.approved && hold.held)}
+              title={approval.approved && hold.held ? hold.title : undefined}
+              onClick={() => decide(
+                approval.confirmation_id,
+                !!approval.approved,
+                !!approval.approved && hold.held,
+                approval.session_id,
+                true,
+                isWrite,
+                approval.tool,
+                approval.capability === 'solve',
+              )}
+            >
+              {deciding === approval.confirmation_id
+                ? 'Resuming…'
+                : (approval.approved ? (hold.held ? hold.label : 'Resume approved request') : 'Complete denial')}
+            </button>
+          </div>
         ) : (
-          <>
+          <div className="converse-card-actions">
             <button
               type="button"
               className="chip-act"
@@ -1458,7 +1499,7 @@ export default function ConversePanel({
             >
               Deny
             </button>
-          </>
+          </div>
         )}
       </div>
     )
@@ -1658,7 +1699,7 @@ export default function ConversePanel({
           ) : waiting ? (
             <span className="dim">{WAITING_FOR_TURN}</span>
           ) : (
-            <>
+            <div className="converse-card-actions">
               <button
                 type="button"
                 className="chip-act"
@@ -1677,7 +1718,7 @@ export default function ConversePanel({
               >
                 Deny
               </button>
-            </>
+            </div>
           )}
         </div>
       )
@@ -1749,7 +1790,7 @@ export default function ConversePanel({
   const conversation = (
     <>
       {connectionState !== 'connected' && connectionState !== 'connecting' && (
-        <div className="banner" role="status">
+        <div className="banner converse-banner" role="status">
           <span>{humanizeError(connectionState === 'authentication'
             ? 'Your session has expired. Sign in again to continue.'
             : connectionState === 'workspace'
@@ -1759,7 +1800,7 @@ export default function ConversePanel({
         </div>
       )}
       {showQuota && (
-        <div className="banner"><span><b>AI paused</b>. Your built tools keep working.
+        <div className="banner converse-banner"><span><b>AI paused</b>. Your built tools keep working.
           {model.quotaRetry && <>{' '}The service asked you to wait {Math.ceil(model.quotaRetry.seconds)} seconds before trying again.
             {model.quotaRetry.at
               ? <> You can retry at <time dateTime={model.quotaRetry.at}>{new Date(model.quotaRetry.at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short' })}</time>.</>
@@ -1768,7 +1809,7 @@ export default function ConversePanel({
         </span></div>
       )}
       {model.grantRefused ? (
-        <div className="banner" role="status">
+        <div className="banner converse-banner" role="status">
           <span>{model.grantRefused.code === 'authentication_failed'
             ? 'Claude no longer accepts the linked account. Add a working API key, then resend your message.'
             : model.grantRefused.code === 'billing_error'
@@ -1782,13 +1823,13 @@ export default function ConversePanel({
           )}
         </div>
       ) : showGrant && (
-        <div className="banner">
+        <div className="banner converse-banner">
           <span>Chat needs a linked Claude account.</span>
           <button type="button" className="chip-act" onClick={onLinkClaude}>Link account</button>
         </div>
       )}
       {showOtherErr && (
-        <div className="banner">
+        <div className="banner converse-banner converse-banner-error">
           <span>{sendErr.message}</span>
           {sendErr.code && <details><summary>Error details</summary><code className="dim">{sendErr.code}</code></details>}
           {sendErr.nextAction && <span className="dim">Next: {humanizeError(sendErr.nextAction)}</span>}
@@ -1800,119 +1841,181 @@ export default function ConversePanel({
         <section className="converse-pending" aria-label="Pending approvals">
           <div className="converse-pending-head">
             <span className="converse-title">Pending approvals</span>
-            {livePendingCount > 0 && <span className="chip-neutral">{livePendingCount}</span>}
+            {livePendingCount > 0 && <span className="converse-count-pill">{livePendingCount}</span>}
             {pendingApprovalsError && <span className="dim">Could not refresh</span>}
           </div>
           {otherPendingApprovals.map(renderPendingApproval)}
         </section>
       )}
 
-      <LiveRegion
-        className="converse-log"
-        ref={attachLog}
-        onScroll={onLogScroll}
-        onWheel={onLogReaderGesture}
-        onTouchStart={onLogReaderGesture}
-        onTouchMove={onLogReaderGesture}
-        onPointerDown={onLogReaderGesture}
-        onKeyDown={onLogKeyDown}
-        role="log"
-        atomic={false}
-        label="Assistant conversation"
-      >
-        {model.turns.length === 0 && pendingUserTurns.length === 0 && (
-          <div className="converse-note">
-            <span className="dot hollow" aria-hidden="true" />
-            <span className="dim">Starting the conversation…</span>
-            {!input.trim() && !busy && (
-              <button type="button" className="chip-neutral" data-testid="converse-starter" onClick={() => {
-                starterSelectionRef.current = true
-                setSecretNotice(null)
-                setInput(BUILD_TOOL_STARTER.text)
-              }}>{BUILD_TOOL_STARTER.label}</button>
-            )}
-          </div>
-        )}
-        {model.turns.map((t) => (
-          <div key={t.turnId} className="converse-turn" data-element-id={formatElementId('turn', t.turnId) || undefined}>
-            {userTextByTurn.get(t.turnId) && (
-              <div className="converse-msg user" data-converse-role="user">{userTextByTurn.get(t.turnId)}</div>
-            )}
-            {(t.images?.length ? t.images : localImagesByTurn.get(t.turnId))?.map((src, index) => (
-              <img key={`${t.turnId}-image-${index}`} src={src} alt="User attached image" width="96" height="72" style={{ objectFit: 'cover', margin: '4px 4px 4px 0' }} />
-            ))}
-            {t.imageDescriptors?.length > 0 && (
-              <div className="converse-note"><span className="dim">{t.imageDescriptors.length} image attachment{t.imageDescriptors.length === 1 ? '' : 's'} sent. Preview is unavailable after reload.</span></div>
-            )}
-            {t.feed.map((item, i) => {
-              if (item.kind !== 'tool') return renderFeedItem(item, i, t.turnId)
-              if (t.feed[i - 1]?.kind === 'tool') return null
-              const chips = []
-              for (let j = i; j < t.feed.length && t.feed[j].kind === 'tool'; j++) {
-                chips.push(renderFeedItem(t.feed[j], j, t.turnId))
-              }
-              return <ul key={i} className="converse-tool-row" aria-label="Tools used" data-converse-role="tool">{chips}</ul>
-            })}
-            {stoppedTurns.has(t.turnId) && !t.stopReason && (
-              <div className="converse-note"><span className="dim">Reply stopped.</span></div>
-            )}
-            {!stoppedTurns.has(t.turnId) && reasoningPending(t) && (
-              // Reasoning between steps collapses to one pulse plus a verb;
-              // a running step carries its own pulse and streaming prose is
-              // its own evidence, so neither shows this row.
-              <div className="converse-note converse-reasoning" data-testid="converse-reasoning">
-                <span className="dot live pulse" aria-hidden="true" />
-                <span className="dim">thinking…</span>
-              </div>
-            )}
-            {(t.usage || showStopNote(t)) && (
-              <div className="converse-turnfoot">
-                {showStopNote(t) && !(t.refused && t.stopReason === 'error') && (
-                  <span className="dim">{humanizeError(STOP_NOTES[t.stopReason])}</span>
-                )}
-                {t.usage && modelBadge(t.usage) && (
-                  <span
-                    className={modelBadge(t.usage).local ? 'converse-model-badge local' : 'converse-model-badge'}
-                    data-testid="converse-model-badge"
-                    title="The model that answered this reply"
-                  >
-                    {modelBadge(t.usage).text}
-                  </span>
-                )}
-                {t.usage && <span className="converse-usage">{fmtUsage(t.usage)}</span>}
-              </div>
-            )}
-          </div>
-        ))}
-        {queuedTurn && (
-          <div className="converse-note">
-            <span className="dot square" aria-hidden="true" />
-            <span className="dim">Queued: will run when the current turn finishes</span>
-          </div>
-        )}
-        {pendingUserTurns.map((u) => (
-          <div key={u.turnId} className="converse-turn" data-element-id={formatElementId('turn', u.turnId) || undefined}>
-            {(u.text || u.images?.length > 0) && <div className="converse-msg user" data-converse-role="user">{u.text}</div>}
-            {thumbnailImages(u.images).map((src, index) => (
-              <img key={`${u.turnId}-pending-image-${index}`} src={src} alt="Pending image attachment" width="96" height="72" style={{ objectFit: 'cover', margin: '4px 4px 4px 0' }} />
-            ))}
-            <div className="converse-note">
-              {!stoppedTurns.has(u.turnId) && <span className="dot live pulse" aria-hidden="true" />}
-              <span className="dim">{stoppedTurns.has(u.turnId) ? 'Reply stopped.' : 'thinking…'}</span>
+      <div className="converse-body">
+        <LiveRegion
+          className="converse-log"
+          ref={attachLog}
+          onScroll={onLogScroll}
+          onWheel={onLogReaderGesture}
+          onTouchStart={onLogReaderGesture}
+          onTouchMove={onLogReaderGesture}
+          onPointerDown={onLogReaderGesture}
+          onKeyDown={onLogKeyDown}
+          role="log"
+          atomic={false}
+          label="Assistant conversation"
+        >
+          {model.turns.length === 0 && pendingUserTurns.length === 0 && (
+            <div className="converse-empty">
+              <span className="converse-empty-mark" aria-hidden="true"><AssistantMark /></span>
+              <p className="converse-empty-title">What would you like to build?</p>
+              <p className="converse-empty-sub">Describe a CAD tool or ask about your drawing.</p>
+              {!input.trim() && !busy && (
+                <div className="converse-starter-list">
+                  <button type="button" className="converse-starter-btn" data-testid="converse-starter" onClick={() => {
+                    starterSelectionRef.current = true
+                    setSecretNotice(null)
+                    setInput(BUILD_TOOL_STARTER.text)
+                  }}>{BUILD_TOOL_STARTER.label}</button>
+                  {EXAMPLE_PROMPTS.map((example) => (
+                    <button
+                      key={example.label}
+                      type="button"
+                      className="converse-starter-btn"
+                      onClick={() => {
+                        setSecretNotice(null)
+                        setInput(example.text)
+                        composerRef.current?.focus()
+                      }}
+                    >
+                      {example.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-          </div>
-        ))}
-      </LiveRegion>
+          )}
+          {model.turns.map((t) => {
+            const turnImages = t.images?.length ? t.images : localImagesByTurn.get(t.turnId)
+            const hasAssistant = t.feed.length > 0
+              || (stoppedTurns.has(t.turnId) && !t.stopReason)
+              || (!stoppedTurns.has(t.turnId) && reasoningPending(t))
+              || !!t.usage
+              || showStopNote(t)
+            return (
+              <div key={t.turnId} className="converse-turn" data-element-id={formatElementId('turn', t.turnId) || undefined}>
+                {userTextByTurn.get(t.turnId) && (
+                  <div className="converse-msg user" data-converse-role="user">{userTextByTurn.get(t.turnId)}</div>
+                )}
+                {turnImages?.length > 0 && (
+                  <div className="converse-user-images">
+                    {turnImages.map((src, index) => (
+                      <img key={`${t.turnId}-image-${index}`} src={src} alt="User attached image" width="96" height="72" />
+                    ))}
+                  </div>
+                )}
+                {t.imageDescriptors?.length > 0 && (
+                  <div className="converse-note converse-user-note"><span className="dim">{t.imageDescriptors.length} image attachment{t.imageDescriptors.length === 1 ? '' : 's'} sent. Preview is unavailable after reload.</span></div>
+                )}
+                {hasAssistant && (
+                  <div className="converse-assistant-head" aria-hidden="true">
+                    <span className="converse-avatar"><AssistantMark /></span>
+                    <span className="converse-author">Leaf Automation</span>
+                  </div>
+                )}
+                {t.feed.map((item, i) => {
+                  if (item.kind !== 'tool') return renderFeedItem(item, i, t.turnId)
+                  if (t.feed[i - 1]?.kind === 'tool') return null
+                  const chips = []
+                  for (let j = i; j < t.feed.length && t.feed[j].kind === 'tool'; j++) {
+                    chips.push(renderFeedItem(t.feed[j], j, t.turnId))
+                  }
+                  return <ul key={i} className="converse-tool-row" aria-label="Tools used" data-converse-role="tool">{chips}</ul>
+                })}
+                {stoppedTurns.has(t.turnId) && !t.stopReason && (
+                  <div className="converse-note"><span className="dim">Reply stopped.</span></div>
+                )}
+                {!stoppedTurns.has(t.turnId) && reasoningPending(t) && (
+                  // Reasoning between steps collapses to one animated typing row;
+                  // a running step carries its own pulse and streaming prose is
+                  // its own evidence, so neither shows this row.
+                  <div className="converse-note converse-reasoning converse-typing" data-testid="converse-reasoning">
+                    <span className="converse-typing-dots" aria-hidden="true">
+                      <span className="dot live pulse" />
+                      <span className="converse-typing-dot" />
+                      <span className="converse-typing-dot" />
+                    </span>
+                    <span className="dim converse-typing-label">thinking…</span>
+                  </div>
+                )}
+                {(t.usage || showStopNote(t)) && (
+                  <div className="converse-turnfoot">
+                    {showStopNote(t) && !(t.refused && t.stopReason === 'error') && (
+                      <span className="dim">{humanizeError(STOP_NOTES[t.stopReason])}</span>
+                    )}
+                    {t.usage && modelBadge(t.usage) && (
+                      <span
+                        className={modelBadge(t.usage).local ? 'converse-model-badge local' : 'converse-model-badge'}
+                        data-testid="converse-model-badge"
+                        title="The model that answered this reply"
+                      >
+                        {modelBadge(t.usage).text}
+                      </span>
+                    )}
+                    {t.usage && <span className="converse-usage">{fmtUsage(t.usage)}</span>}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+          {queuedTurn && (
+            <div className="converse-note converse-queued">
+              <span className="dot square" aria-hidden="true" />
+              <span className="dim">Queued: will run when the current turn finishes</span>
+            </div>
+          )}
+          {pendingUserTurns.map((u) => {
+            const pendingThumbs = thumbnailImages(u.images)
+            return (
+              <div key={u.turnId} className="converse-turn" data-element-id={formatElementId('turn', u.turnId) || undefined}>
+                {(u.text || u.images?.length > 0) && <div className="converse-msg user" data-converse-role="user">{u.text}</div>}
+                {pendingThumbs.length > 0 && (
+                  <div className="converse-user-images">
+                    {pendingThumbs.map((src, index) => (
+                      <img key={`${u.turnId}-pending-image-${index}`} src={src} alt="Pending image attachment" width="96" height="72" />
+                    ))}
+                  </div>
+                )}
+                {stoppedTurns.has(u.turnId) ? (
+                  <div className="converse-note"><span className="dim">Reply stopped.</span></div>
+                ) : (
+                  <>
+                    <div className="converse-assistant-head" aria-hidden="true">
+                      <span className="converse-avatar"><AssistantMark /></span>
+                      <span className="converse-author">Leaf Automation</span>
+                    </div>
+                    <div className="converse-note converse-typing">
+                      <span className="converse-typing-dots" aria-hidden="true">
+                        <span className="dot live pulse" />
+                        <span className="converse-typing-dot" />
+                        <span className="converse-typing-dot" />
+                      </span>
+                      <span className="dim converse-typing-label">thinking…</span>
+                    </div>
+                  </>
+                )}
+              </div>
+            )
+          })}
+        </LiveRegion>
 
-      {awayFromLatest && (
-        // Outside the log on purpose: the chip is a control, not transcript,
-        // so it is never announced as a new message.
-        <div className="converse-note converse-jump" style={{ justifyContent: 'flex-end' }}>
-          <button type="button" className="chip-neutral" onClick={jumpToLatest} title="Scroll to the newest message (End)">
-            Jump to latest <kbd className="key">End</kbd>
-          </button>
-        </div>
-      )}
+        {awayFromLatest && (
+          // Outside the log on purpose: the chip is a control, not transcript,
+          // so it is never announced as a new message.
+          <div className="converse-note converse-jump">
+            <button type="button" className="converse-jump-btn" onClick={jumpToLatest} title="Scroll to the newest message (End)">
+              Jump to latest <kbd className="key">End</kbd>
+            </button>
+          </div>
+        )}
+      </div>
 
       {secretNotice && (
         <div className="converse-secret-notice" role="alert" data-testid="converse-secret-notice">
@@ -1941,59 +2044,65 @@ export default function ConversePanel({
       )}
 
       <div className="converse-input">
-        <input
-          ref={composerRef}
-          value={input}
-          // Any edit retires the refusal, which was about the text that WAS
-          // there; a notice outliving its text reads as a stuck error.
-          onChange={(e) => { setInput(e.target.value); setSecretNotice(null) }}
-          onKeyDown={(e) => {
-            if (isCompositionKey(e)) return
-            if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() }
-          }}
-          onPaste={onPaste}
-          placeholder={busy ? 'Assistant is working…' : 'Reply to the assistant…'}
-          readOnly={busy}
-          spellCheck={false}
-          aria-label="Reply to the assistant"
-        />
-        {(attachmentError || attachments.length > 0) && (
-          <span className="dim" role={attachmentError ? 'alert' : undefined}>
-            {attachmentError && <span>{attachmentError}</span>}
-            {attachments.map((image) => (
-              <span key={image.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 3, marginLeft: 4 }}>
-                <img src={image.thumbnailUrl} alt="Pending image attachment" width="24" height="24" style={{ objectFit: 'cover' }} />
-                <button type="button" className="chip-neutral" onClick={() => removeAttachment(image.id)} aria-label="Remove image attachment">Remove</button>
-              </span>
-            ))}
-          </span>
-        )}
-        {busy && stoppableTurnId ? (
-          // While a turn runs, Send has nothing to do (the input is read-only),
-          // so the primary control becomes Stop — the terminal client's Esc,
-          // given a visible affordance because a browser has no status line to
-          // advertise the shortcut.
-          <button
-            type="button"
-            className="chip-neutral"
-            ref={composerActionRef}
-            onClick={stop}
-            disabled={stopping}
-            title="Interrupt this turn (Esc)"
-          >
-            {stopping ? 'Stopping…' : 'Stop'}
-          </button>
-        ) : (
-          // onClick={send} handed the CLICK EVENT to send()'s text parameter,
-          // so the button posted the literal string "[object Object]" instead
-          // of the typed reply (probed on this branch before the fix:
-          // postMessage received {text: "[object Object]"}). Wrapping it is
-          // what makes the button send the input at all, and therefore what
-          // puts it behind the credential guard.
-          <button type="button" className="chip-act" ref={composerActionRef} onClick={() => send()} disabled={busy || (!input.trim() && !attachments.length)}>
-            {sending ? 'Sending…' : 'Send'}
-          </button>
-        )}
+        <div className="converse-composer-frame">
+          {(attachmentError || attachments.length > 0) && (
+            <div className="converse-composer-attachments" role={attachmentError ? 'alert' : undefined}>
+              {attachmentError && <span className="converse-composer-att-err">{attachmentError}</span>}
+              {attachments.map((image) => (
+                <span key={image.id} className="converse-att-chip">
+                  <img src={image.thumbnailUrl} alt="Pending image attachment" width="24" height="24" />
+                  <button type="button" className="converse-att-remove" onClick={() => removeAttachment(image.id)} aria-label="Remove image attachment">Remove</button>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="converse-composer-row">
+            <textarea
+              ref={composerRef}
+              rows={1}
+              className="converse-textarea"
+              value={input}
+              // Any edit retires the refusal, which was about the text that WAS
+              // there; a notice outliving its text reads as a stuck error.
+              onChange={(e) => { setInput(e.target.value); setSecretNotice(null) }}
+              onKeyDown={(e) => {
+                if (isCompositionKey(e)) return
+                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() }
+              }}
+              onPaste={onPaste}
+              placeholder={busy ? 'Assistant is working…' : 'Ask or describe a CAD tool…'}
+              readOnly={busy}
+              spellCheck={false}
+              aria-label="Reply to the assistant"
+            />
+            {busy && stoppableTurnId ? (
+              // While a turn runs, Send has nothing to do (the input is read-only),
+              // so the primary control becomes Stop — the terminal client's Esc,
+              // given a visible affordance because a browser has no status line to
+              // advertise the shortcut.
+              <button
+                type="button"
+                className="chip-neutral converse-stop-btn"
+                ref={composerActionRef}
+                onClick={stop}
+                disabled={stopping}
+                title="Interrupt this turn (Esc)"
+              >
+                {stopping ? 'Stopping…' : 'Stop'}
+              </button>
+            ) : (
+              // onClick={send} handed the CLICK EVENT to send()'s text parameter,
+              // so the button posted the literal string "[object Object]" instead
+              // of the typed reply (probed on this branch before the fix:
+              // postMessage received {text: "[object Object]"}). Wrapping it is
+              // what makes the button send the input at all, and therefore what
+              // puts it behind the credential guard.
+              <button type="button" className="chip-act converse-send-btn" ref={composerActionRef} onClick={() => send()} disabled={busy || (!input.trim() && !attachments.length)}>
+                {sending ? 'Sending…' : 'Send'}
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     </>
   )
@@ -2004,23 +2113,11 @@ export default function ConversePanel({
       <div className="converse-head">
         <span className={model.active || busy ? 'dot live pulse' : 'dot'} aria-hidden="true" />
         <span className="converse-title">Assistant</span>
-        <span className="dim">Ask questions and run your design tools</span>
         <span className="converse-spacer" />
-        {/* Status strip — the terminal client's persistent model/context/cost
-            reading, as a component rather than a shell script. Every field is
-            optional: an unknown value shows "—", never a fabricated number. */}
-        <span className="converse-status" aria-label="session status">
-          <span className="dim">model</span>{' '}
-          <span className="route-tool">{orDash(usageModel(model.latestUsage))}</span>
-          <span className="dim"> · context </span>
-          <span className="route-tool">{orDash(contextPct(model.latestUsage), (p) => `${p}%`)}</span>
-          <span className="dim"> · </span>
-          <span className="route-tool">{usageCostLabel(model.latestUsage?.cost_tokens, usageCost(model.latestUsage))}</span>
-        </span>
         {typeof onNewConversation === 'function' && (
           <button type="button" className="chip-neutral converse-new" onClick={onNewConversation}>New conversation</button>
         )}
-        <button type="button" className="chip-neutral" onClick={dismiss}>Hide</button>
+        <button type="button" className="chip-neutral converse-hide" onClick={dismiss}>Hide</button>
       </div>
       {engineChangesAccess ? (
         <>
