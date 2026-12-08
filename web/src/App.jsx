@@ -157,7 +157,8 @@ import {
   profileSurfaceDisclaimer,
 } from './site/productSurfaces.js'
 import { useSurfaceContract } from './site/useSurfaceContract.js'
-import { availabilityEnv, notYetAvailable } from './site/studioAvailability.js'
+import { availabilityEnv, notYetAvailable, profileHidesChrome } from './site/studioAvailability.js'
+import ProfileWelcome from './site/ProfileWelcome.jsx'
 import { fetchIosSurfaceStatus } from './ios/iosSurfaceStatus.js'
 // `logout` is no longer imported here: the session controller owns ending a
 // session (useSessionController defaults endSession to auth.js logout).
@@ -4424,6 +4425,11 @@ export default function App() {
   const accountPanelsLocked = notYetAvailable('profile.account-panels', demoEnv) !== null
   const addonsLocked = notYetAvailable('profile.addons', demoEnv) !== null
   const headerChrome = headerChromeFor({ studioGround, surface: activeSurface, grant, signedOut, grantLoading, grantErr, profileLocked: accountPanelsLocked })
+  // The authoring demo profile's first screen (studioAvailability.js
+  // PROFILE_HIDDEN_CHROME): pieces it leaves out, all false outside the profile.
+  const profileWelcome = profileHidesChrome('signed-out.welcome', demoEnv)
+  const emptySidebarHidden = profileHidesChrome('empty.sidebar', demoEnv)
+  const emptyDrawingHidden = profileHidesChrome('empty.drawing', demoEnv)
 
   // Product-surface navigation (Browser / CAD / Solar CAD / iOS). 'cad' is the
   // module default, so the drawing workspace renders exactly as before unless
@@ -5187,7 +5193,7 @@ export default function App() {
       },
       activity: { onJobs: openJobs, onReceipts: jobs.length ? openJobs : null },
       ship,
-    })
+    }).filter((tab) => !profileHidesChrome(`ribbon.${tab.id}`, demoEnv))
   }, [surfaceSlots.toolbar.profile, railFamilies, onRequestCatalogRun, setFamilyOpen,
     running, previewing, writeLocked, canRunWrite, engineDirty, mock, signedIn, projectsErr,
     orgId, openProjectId, standalonePolicyReady, projectBusy, startNewConversation, jobs.length, ship, openToolRail, setJobRailExpanded,
@@ -5591,6 +5597,17 @@ export default function App() {
       {node}
     </EngineSessionProvider>
   ) : node)
+  // The signed-out choice, shared by the banner and the profile's welcome card.
+  const onGateDemo = () => {
+    // P2 (pre-auth allowlisted): the stranger split at the front door.
+    track('gate.choice', { choice: 'demo' })
+    setMock(true)
+  }
+  const onGateSignIn = () => {
+    // The redirect to Auth0 follows; the pagehide beacon carries this.
+    track('gate.choice', { choice: 'sign_in' })
+    onLogin()
+  }
 
   return (
     // Slice 4a: THE SURFACE FRAME (site/SurfaceFrame.jsx). One wrapper both
@@ -5737,6 +5754,7 @@ export default function App() {
         pendingRun,
         onResumePendingRun,
         onDiscardPendingRun: discardPendingRun,
+        hideWhenEmpty: emptySidebarHidden,
       }}
       toast={{ toast, onDone: onToastDone }}
       integrations={{
@@ -5752,6 +5770,7 @@ export default function App() {
         onRefresh: mcpRegistry.refresh,
         onHealth: mcpRegistry.health,
         onUnlink: mcpRegistry.unlink,
+        hideWhenEmpty: emptySidebarHidden,
       }}
       devices={!mock && (knownGuest || !openProjectId) ? null : {
         mock,
@@ -5805,7 +5824,7 @@ export default function App() {
           </>
         )}
         <div className="proj" ref={projectSwitcherRef}>
-          <ProjectSwitcher
+          {!profileHidesChrome('header.projects', demoEnv) && <ProjectSwitcher
             mock={mock}
             projectName={projectName}
             orgId={orgId}
@@ -5821,7 +5840,7 @@ export default function App() {
             onCreateOrg={onCreateOrg}
             onCreateProject={onCreateProject}
             onOpenProject={onOpenProject}
-          />
+          />}
           <span className="meta">
             {drawingMetadata
               ? drawingMetadata
@@ -5922,6 +5941,7 @@ export default function App() {
         catalogSource={catalog.source}
         catalogErr={catalogErr}
         signedOut={signedOut}
+        hideEmptyCatalog={emptySidebarHidden}
         onRetryCatalog={loadCatalog}
         retryTarget={rTarget}
         tools={tools}
@@ -6005,19 +6025,8 @@ export default function App() {
             <button type="button" className="btn ghost" onClick={() => setMock(true)}>Explore the demo</button>
           </div>
         )}
-        {signedOut && authConfigured && !identityFailure && (
-          <SignedOutGate
-            onDemo={() => {
-              // P2 (pre-auth allowlisted): the stranger split at the front door.
-              track('gate.choice', { choice: 'demo' })
-              setMock(true)
-            }}
-            onSignIn={() => {
-              // The redirect to Auth0 follows; the pagehide beacon carries this.
-              track('gate.choice', { choice: 'sign_in' })
-              onLogin()
-            }}
-          />
+        {signedOut && authConfigured && !identityFailure && !profileWelcome && (
+          <SignedOutGate onDemo={onGateDemo} onSignIn={onGateSignIn} />
         )}
         {!boardVisible && (!mock && openProjectId ? <h1 className="home-q">{currentProjectName}</h1> : <>
         <div className="kicker">Home · one prompt, two lanes</div>
@@ -6807,7 +6816,7 @@ export default function App() {
               </div>
             )}
             </>}
-            {signedOut && !localCadActive && <div className="overlay-msg">Sign in or explore the demo to load a drawing.</div>}
+            {signedOut && !localCadActive && !profileWelcome && <div className="overlay-msg">Sign in or explore the demo to load a drawing.</div>}
             {!intake && !loadErr && !signedOut && !localCadActive && drawingLoad.state === 'pending' && (
               // Indeterminate load: content-shaped pulse dot + verb, top-left —
               // the centered takeover position is reserved for failures (X3).
@@ -6934,7 +6943,8 @@ export default function App() {
                 // Closed by its own control: nothing renders here until the View
                 // tab's Properties tool reopens it (the condition above stays
                 // literal for the App wiring pin).
-                return paneOpen ? (
+                // The authoring demo profile closes it while no drawing is open.
+                return paneOpen && !(emptyDrawingHidden && !(projectMode ? projectDrawing.mode === 'ready' : intake)) ? (
                   <PropertiesDock
                     layers={legendEl}
                     selection={readoutEl}
@@ -7249,6 +7259,16 @@ export default function App() {
           <button type="button" aria-expanded={studioDrawer === 'plan'} onClick={() => toggleStudioDrawer('plan')}>Plan</button>
         </div>
       )}
+      {/* The authoring demo profile's signed-out first screen: one card over
+          the canvas instead of the banner and the empty-canvas line. Portaled
+          to the body, because the workspace card's enter animation would
+          trap a fixed card inside it. */}
+      {profileWelcome && signedOut && !identityFailure && !localCadActive && studioGround && groundShowsDrawing(activeSurface)
+        && createPortal(<ProfileWelcome onSignIn={authConfigured ? onGateSignIn : null} onDemo={() => {
+          onGateDemo()
+          // Straight into the demo drawing, past the workspace chooser.
+          setSampleEntry((current) => ({ request: (current?.request || 0) + 1, profile: committedSurfaceRef.current }))
+        }} />, document.body)}
       <div className="rail-stack"
         id={studioShell ? 'project-workspace-activity' : undefined}
         role={studioShell ? 'region' : undefined}

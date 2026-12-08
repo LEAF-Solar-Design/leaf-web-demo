@@ -70,3 +70,21 @@ it('explains denied loopback access and tolerates unsupported permission queries
   render(<LocalCadConnect status="unreachable" />)
   await waitFor(() => expect(screen.getByTestId('local-cad-status').textContent).toBe('AutoCAD: not found on this computer'))
 })
+
+it('in the authoring demo profile leaves the AutoCAD live view tab out until connected, and keeps it without the profile', () => {
+  const originalUrl = window.location.href
+  try {
+    render(<LocalCadConnect status="stopped" />)
+    expect(screen.getByTestId('local-cad-connect').textContent).toBe('AutoCAD live view')
+    cleanup()
+    window.history.replaceState({}, '', '/app?profile=authoring')
+    render(<LocalCadConnect status="stopped" />)
+    expect(screen.queryByTestId('local-cad-connect')).toBeNull()
+    cleanup()
+    render(<LocalCadConnect status="connected" drawing="site.dwg" />)
+    expect(screen.getByTestId('local-cad-connect').textContent).toBe('Disconnect')
+  } finally {
+    window.sessionStorage.removeItem('leaf.demoProfile')
+    window.history.replaceState({}, '', originalUrl)
+  }
+})

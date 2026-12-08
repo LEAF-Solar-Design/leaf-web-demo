@@ -425,6 +425,7 @@ function JobRail() {
       pendingRun={rail.pendingRun}
       onResumePendingRun={rail.onResumePendingRun}
       onDiscardPendingRun={rail.onDiscardPendingRun}
+      hideWhenEmpty={rail.hideWhenEmpty === true}
       spine={spined && !!posture.wideViewport && !posture.jobRailExpanded}
       onExpand={spined ? posture.onJobRailExpand : undefined}
       onCollapse={spined && posture.jobRailExpanded ? posture.onJobRailCollapse : undefined}
@@ -491,7 +492,8 @@ function Builds() {
 function Inbox() {
   const frame = useSlot()
   if (!frame?.jobRail) return null
-  return <JobInboxComponent />
+  // The scene's hide-when-empty choice for the rail column covers the inbox too.
+  return <JobInboxComponent hideWhenEmpty={frame.jobRail.hideWhenEmpty === true} />
 }
 
 /** Toast. App.jsx:3502 / ToolCast.jsx:2040. */
@@ -584,9 +586,13 @@ function Integrations() {
   const wiring = frame?.integrations
   if (!wiring && !frame?.devices) return null
   if (frame.contract.integrations?.link !== 'standard-flow') return null
+  // A scene may ask to leave the trigger out while nothing is linked (the
+  // authoring demo profile); an open drawer always stays.
+  const linkHidden = !!wiring && wiring.hideWhenEmpty === true && !wiring.open
+    && !(Array.isArray(wiring.servers) && wiring.servers.length > 0)
   const controls = (
     <>
-    {wiring && <LinkServiceDrawer
+    {wiring && !linkHidden && <LinkServiceDrawer
       mock={wiring.mock}
       servers={wiring.servers}
       loading={wiring.loading}

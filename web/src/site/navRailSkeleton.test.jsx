@@ -156,3 +156,18 @@ describe('NavRail catalog states', () => {
     assertNoShorthand()
   })
 })
+
+describe('NavRail hideEmptyCatalog (the authoring demo profile)', () => {
+  it('leaves out the catalog heading and skeleton with no tools, keeps Author a tool, and is unchanged without the flag', () => {
+    const { container, rerender } = render(<NavRail {...props} hideEmptyCatalog />)
+    advance(1000)
+    expect(container.querySelector('.fam-title')).toBeNull()
+    expect(container.querySelector('.skeleton-stack')).toBeNull()
+    expect(screen.getByRole('button', { name: /Author a tool/ })).toBeTruthy()
+    rerender(<NavRail {...props} />)
+    expect(container.querySelector('.fam-title')?.textContent).toContain('0 tools')
+    expect(container.querySelector('.skeleton-stack')).not.toBeNull()
+    rerender(<NavRail {...props} {...loaded} hideEmptyCatalog />)
+    expect(container.querySelector('.fam-title')?.textContent).toContain('1 famil')
+  })
+})

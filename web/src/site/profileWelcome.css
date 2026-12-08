@@ -1,0 +1,11 @@
+/* The authoring demo profile's signed-out welcome card (ProfileWelcome.jsx).
+   Fixed and centred over the canvas; the full-viewport layer passes clicks
+   through, only the card takes them. */
+.profile-welcome { position: fixed; inset: 0; z-index: var(--leaf-layer-overlay, 40); display: grid; place-items: center; padding: 24px; pointer-events: none; }
+.profile-welcome-card { pointer-events: auto; width: min(440px, 100%); box-sizing: border-box; padding: 28px; border: 1px solid var(--leaf-line); border-radius: var(--leaf-radius-sheet, 16px); background: var(--leaf-surface); color: var(--leaf-ink); text-align: center; box-shadow: 0 12px 40px rgba(0, 0, 0, .35); }
+.profile-welcome-card h2 { margin: 0 0 10px; font-size: 22px; line-height: 1.3; font-weight: 600; }
+.profile-welcome-card p { margin: 0 0 20px; color: var(--leaf-ink-muted); font-size: 15px; line-height: 1.5; }
+.profile-welcome-actions { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; }
+.profile-welcome-actions .btn { min-height: 40px; padding-inline: 18px; }
+/* The card is the first screen: the workspace chooser waits behind it. */
+body:has(.profile-welcome) .environment-chooser { display: none; }

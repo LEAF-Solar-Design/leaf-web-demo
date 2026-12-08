@@ -5,7 +5,7 @@ import WorkspaceLayoutAsk from '../components/WorkspaceLayoutAsk.jsx'
 import { useSurfaceContract } from './useSurfaceContract.js'
 import { headerPosition, layoutProfile } from './workspaceLayout.js'
 import { PRODUCT_SURFACES, externalSurfaceHref, profileSurfaceDisclaimer, surfaceRailState } from './productSurfaces.js'
-import { availabilityEnv } from './studioAvailability.js'
+import { availabilityEnv, profileHidesChrome } from './studioAvailability.js'
 import './workspaceEnvironment.css'
 import './workspaceLayout.css'
 
@@ -23,12 +23,18 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
   panel = 'none', onPanel, hasContent = false, activation = 0, sampleEntry, chooseRequest = 0, projectRequest, onEnter, onDescribe, onSignIn,
   mock = true, canApplyLayout = false, children }) {
   const contract = useSurfaceContract(profile, mock)
+  const env = availabilityEnv()
   const externalLinks = PRODUCT_SURFACES.flatMap(item => {
     const href = externalSurfaceHref(item.id)
     // The authoring demo profile hides an external link it marks coming soon (#4121 walk D1).
-    return typeof href === 'string' && href && surfaceRailState(item.id) && !profileSurfaceDisclaimer(item.id, availabilityEnv())
+    return typeof href === 'string' && href && surfaceRailState(item.id) && !profileSurfaceDisclaimer(item.id, env)
       ? [{ id: item.id, label: item.label, href }] : []
   })
+  // The authoring demo profile drops the Profile picker (its one choice shows as
+  // plain text) and the Choose button (studioAvailability.js PROFILE_HIDDEN_CHROME).
+  const hideProfileSelect = profileHidesChrome('strip.profile-select', env)
+  const hideChoose = profileHidesChrome('strip.choose', env)
+  const profileLabel = profiles.find(item => item.id === profile)?.label || profile
   const committedHeader = headerPosition(contract?.toolbar?.workspaceHeader)
   const layoutScope = JSON.stringify([scopeKey, profile])
   const [layout, setLayout] = useState(() => ({ scope: layoutScope, open: false, preview: null }))
@@ -115,7 +121,7 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
       <div ref={viewport} tabIndex={-1} role="region" className="environment-focus" aria-label={`${profile} workspace`} />
       <div className="environment-backdrop" aria-hidden="true">{profile === 'ios' && <div className="environment-phone" />}</div>
       <div ref={chooser} className="environment-chooser" aria-hidden={entered ? 'true' : undefined} inert={entered ? INERT_VALUE : undefined}>
-        <p>{profiles.find(item => item.id === profile)?.label || profile}</p>
+        <p>{profileLabel}</p>
         <h1>What would you like to work on?</h1>
         <button type="button" tabIndex={entered ? -1 : undefined} onClick={() => enter('project')}>Open project or material</button>
         <button type="button" tabIndex={entered ? -1 : undefined} onClick={() => { onDescribe?.(); enter('studio') }}>Describe what to create</button>
@@ -125,19 +131,20 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
       <nav className="environment-strip" aria-label="Workspace controls">
         <button ref={projectToggle} type="button" aria-expanded={panel === 'project'} aria-controls="environment-project-panel"
           onClick={() => panel === 'project' ? close() : enter('project')}>Project</button>
-        <label>Profile<select aria-label="Workspace profile" value={profile} onChange={event => onSelect?.(event.target.value)}>
-          {profiles.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
-        </select></label>
+        {hideProfileSelect ? <span className="environment-profile-name">{profileLabel}</span>
+          : <label>Profile<select aria-label="Workspace profile" value={profile} onChange={event => onSelect?.(event.target.value)}>
+            {profiles.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+          </select></label>}
         {externalLinks.map(link => <a key={link.id} className="environment-external-link" data-surface={link.id}
           href={link.href} target="_blank" rel="noopener noreferrer"
           title={`Opens the ${link.label} in a new tab`} aria-label={`${link.label} (opens in a new tab)`}>
           {link.label} <span aria-hidden="true">&#8599;</span>
         </a>)}
-        <button type="button" onClick={() => {
+        {!hideChoose && <button type="button" onClick={() => {
           setMemory(current => ({ ...current, entered: { ...current.entered, [profile]: false } }))
           onPanel('none')
           setFocusChooser(value => value + 1)
-        }}>Choose</button>
+        }}>Choose</button>}
         <button ref={studioToggle} type="button" aria-expanded={panel === 'studio'} aria-controls="project-workspace-activity"
           onClick={() => panel === 'studio' ? close() : enter('studio')}>Studio</button>
         <span className="environment-strip-end">
