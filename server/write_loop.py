@@ -1826,9 +1826,12 @@ def _authored_pull_bundle(backend, tenant_id: str, drawing_id: str, head_v: int,
     authored run, or None. Pure computation, no writes. Fails closed: any doubt
     returns None and the caller persists exactly as it did before this bundle
     existed. The sidecar is the source-faithful splice of the head's own DXF
-    (re-parse fidelity checked); a synthesized DXF is never used."""
-    def skip(reason: str) -> None:
-        LOGGER.info("authored_pull_bundle_skipped reason=%s", reason)
+    (re-parse fidelity checked); a synthesized DXF is never used.
+
+    Every skip logs one WARNING `authored_pull_bundle_skipped reason=<code>` plus
+    only codes and exception class names (never messages: they can carry values)."""
+    def skip(reason: str, extra: str = "") -> None:
+        LOGGER.warning("authored_pull_bundle_skipped reason=%s%s", reason, extra)
         return None
 
     try:
@@ -1855,20 +1858,26 @@ def _authored_pull_bundle(backend, tenant_id: str, drawing_id: str, head_v: int,
     try:
         canonical = validate_mutations(cur_intake, mutations, allow_transforms=True,
                                        allow_xdata=False)
-    except Exception:  # noqa: BLE001
-        return skip("mutations_not_plannable")
+    except Exception as exc:  # noqa: BLE001
+        return skip("mutations_not_plannable", f" error={type(exc).__name__}")
     try:
         plan_bytes = emit_plan(canonical, base_sha256=base_digest, base_intake=cur_intake)
-    except Exception:  # noqa: BLE001
-        return skip("plan_not_emittable")
+    except Exception as exc:  # noqa: BLE001
+        return skip("plan_not_emittable", f" error={type(exc).__name__}")
     if (not isinstance(plan_bytes, bytes)
             or plan_bytes.split(b"\n", 1)[0].rstrip(b"\r") not in _AUTHORED_PULL_PLAN_HEADERS):
         return skip("plan_grammar_unsupported")
     try:
         import project_drawing_write  # lazy: project_drawing_write imports write_loop
+    except Exception as exc:  # noqa: BLE001
+        return skip("splice_unavailable", f" error={type(exc).__name__}")
+    try:
         sidecar = project_drawing_write.splice_authored(base_dxf, cur_intake, canonical)
-    except Exception:  # noqa: BLE001 - ProducerRefused and any splice failure
-        return skip("splice_refused")
+    except project_drawing_write.ProducerRefused as exc:
+        return skip("splice_refused",
+                    f" code={exc.code} detail={getattr(exc, 'reason', None) or 'none'}")
+    except Exception as exc:  # noqa: BLE001 - any other splice failure
+        return skip("splice_refused", f" error={type(exc).__name__}")
     if not isinstance(sidecar, bytes) or len(sidecar) > MAX_DXF_BYTES:
         return skip("sidecar_too_large")
     return plan_bytes, sidecar
@@ -1956,6 +1965,8 @@ def run_write_mock(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
     if entity_scope is None and _is_authored_local_tool(tool, tenant_id):
         pull_bundle = _authored_pull_bundle(
             backend, tenant_id, drawing_id, head_v, cur_intake, mutations)
+        if pull_bundle is not None:
+            LOGGER.info("authored_pull_bundle_attached")
     try:
         if entity_scope is not None:
             new_intake = apply_mutations(parent_intake, mutations)
