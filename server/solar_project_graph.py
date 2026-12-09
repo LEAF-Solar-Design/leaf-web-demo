@@ -238,7 +238,7 @@ def _run_builtin(context, tool, graph, params, trusted, job_id):
     return local._load_builtin(tool).run(graph, params, **trusted)
 
 
-def _candidate(context, tool, params, initialized, job_id, *, conn=None, trusted_proposal=None):
+def _candidate_with_shas(context, tool, params, initialized, job_id, *, conn=None, trusted_proposal=None):
     intake = context.intake
     before, before_sha = _companion_with_digest(intake)
     builtin_params = copy.deepcopy(params)
@@ -295,6 +295,13 @@ def _candidate(context, tool, params, initialized, job_id, *, conn=None, trusted
     return before, before_sha, after, after_sha, base, output
 
 
+def _candidate(context, tool, params, initialized, job_id, *, conn=None, trusted_proposal=None):
+    before, _, after, _, base, output = _candidate_with_shas(
+        context, tool, params, initialized, job_id,
+        conn=conn, trusted_proposal=trusted_proposal)
+    return before, after, base, output
+
+
 def _prepare(context, tool, params, *, checkout, job_id, attempt, tool_manifest_sha256,
              initialized, conn=None, trusted_proposal=None):
     if isinstance(context, project.VerifiedProjectContext):
@@ -315,7 +322,7 @@ def _prepare(context, tool, params, *, checkout, job_id, attempt, tool_manifest_
         row = _stored_job(job_id, conn)
         jobs._graph_ids(row)
         trusted_proposal = row["execution_context"]["trusted_proposal"]
-    before, before_sha, after, after_sha, base, output = _candidate(
+    before, before_sha, after, after_sha, base, output = _candidate_with_shas(
         context, tool, parameters, initialized, job_id,
         conn=conn, trusted_proposal=trusted_proposal)
     request = {"schema": SCHEMA, "organization_id": str(context.organization_id),
