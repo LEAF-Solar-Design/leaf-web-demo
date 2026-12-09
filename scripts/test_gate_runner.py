@@ -68,6 +68,35 @@ def test_extracted_runner_list_needs_no_related_helper(tmp_path):
     assert list(tmp_path.iterdir()) == [extracted]
 
 
+@pytest.mark.parametrize("requested,cpu_limit,available,expected", [
+    (None, None, 16, 4), ("12", "3", 8, 3), ("4", "8", 2.5, 2),
+    ("0", "8", 8, 1), ("1", "8", 8, 1), ("broken", "8", 8, 1),
+])
+def test_gate_selftest_bounds_xdist_at_launch(
+        tmp_path, monkeypatch, requested, cpu_limit, available, expected):
+    g = _load_runner()
+    for key, value in [("LEAF_GATE_SELFTEST_WORKERS", requested), ("LEAF_CI_CPUS", cpu_limit)]:
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setattr(g, "_effective_cpus", lambda: available)
+    suite = next(s for s in g.build_suites() if s.id == "gate-runner-selftest")
+    catalog_argv = list(suite.argv)
+    captured = []
+
+    def child(argv, **_kwargs):
+        captured.append(argv)
+        return SimpleNamespace(returncode=0, stdout="999 passed in 1.00s\n", stderr="")
+
+    monkeypatch.setattr(g.subprocess, "run", child)
+    result = g.run_suite(suite, tmp_path, reporting_disabled=True)
+    flags = ["-n", str(expected), "--dist", "worksteal"] if expected > 1 else []
+    assert result.status == "PASS"
+    assert captured == [catalog_argv + flags + ["--durations=0", "--durations-min=0"]]
+    assert suite.argv == catalog_argv
+
+
 @pytest.mark.parametrize("full_override", [False, True])
 def test_web_vitest_missing_helper_or_full_override_keeps_full_command(
         tmp_path, monkeypatch, full_override):

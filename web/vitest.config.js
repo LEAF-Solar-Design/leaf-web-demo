@@ -72,6 +72,8 @@ export default defineConfig({
     testTimeout: scaleTimeout(5_000),
     hookTimeout: scaleTimeout(10_000),
     environment: 'jsdom',
+    // Worker threads avoid a separate Node process for each worker while keeping file isolation.
+    pool: 'threads',
     globals: false, // explicit imports; a global `expect` hides where it came from
     include: ['src/**/*.test.{js,jsx}'],
     exclude: ['e2e/**', 'node_modules/**', 'dist/**'],

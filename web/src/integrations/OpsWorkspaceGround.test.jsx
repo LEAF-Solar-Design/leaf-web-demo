@@ -159,8 +159,8 @@ it.each([
 })
 async function openAction() {
   await loaded()
-  fireEvent.click(screen.getByRole('button', { name: 'Send order · revision 4' }))
-  await waitFor(() => expect(screen.getByRole('button', { name: 'Send order now' })).toBeEnabled())
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Send order · revision 4' })) })
+  expect(screen.getByRole('button', { name: 'Send order now' })).toBeEnabled()
 }
 function submitAction() {
   fireEvent.change(screen.getByLabelText('Order note (required)'), { target: { value: 'Ship today' } })
@@ -193,7 +193,11 @@ async function observeUncertainAction() {
 }
 beforeEach(() => { surface.frame = undefined; vi.stubGlobal('TextDecoder', TextDecoder); vi.stubGlobal('TextEncoder', TextEncoder) })
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
-async function loaded() { await screen.findByRole('option', { name: 'Authorized orders · version 3' }) }
+async function loaded() {
+  // The workspace list fixtures resolve from promises during mount.
+  await act(async () => {})
+  screen.getByRole('option', { name: 'Authorized orders · version 3' })
+}
 
 function setupDerivedView() {
   const harness = setup(), original = harness.fetchImpl.getMockImplementation()
@@ -537,19 +541,19 @@ it('shows bounded Ops field errors and preserves corrections through a successfu
   expect(readProjectReferenceOriginal.mock.calls.length - readCount).toBe(1)
 })
 async function openOriginal() {
-  fireEvent.click(screen.getByRole('button', { name: 'List JSON originals' }))
-  await screen.findByRole('option', { name: '<img src=x onerror=alert(1)>.json' })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'List JSON originals' })) })
+  screen.getByRole('option', { name: '<img src=x onerror=alert(1)>.json' })
   fireEvent.change(screen.getByLabelText('Project original'), { target: { value: otherProject } })
   await screen.findByLabelText('Original provenance')
 }
 function mapOriginal(pointer) {
-  // Captured controls and scoped field queries avoid repeated large-form label scans.
+  // Set the metadata before expanding the mapping into its inferred field controls.
   const recordsArray = screen.getByLabelText('Records array')
   const datasetId = screen.getByLabelText('Import dataset ID')
   const datasetTitle = screen.getByLabelText('Import dataset title')
-  fireEvent.change(recordsArray, { target: { value: pointer } })
   fireEvent.change(datasetId, { target: { value: 'original-records' } })
   fireEvent.change(datasetTitle, { target: { value: 'Imported original' } })
+  fireEvent.change(recordsArray, { target: { value: pointer } })
 }
 it('maps an original scalar row with an empty pointer without browser validation blocking import', async () => {
   const harness = await materialHarness({ repos: ['example/first', 'example/second'] }, '/repos')
@@ -588,12 +592,14 @@ it('later-record discovery preserves first-seen order, exclusions and the 100 fi
   await loaded()
   await openOriginal()
   mapOriginal('')
-  const fieldId = (index) => within(screen.getByText(`Import field ${index}`, { exact: true, selector: 'legend' }).closest('fieldset')).getByLabelText(`Field ${index} id`).value
+  const mapping = within(screen.getByRole('form', { name: 'Map project records' }))
+  const legends = mapping.getAllByText(/^Import field \d+$/, { selector: 'legend' })
+  const fieldId = (index) => within(legends[index - 1].closest('fieldset')).getByLabelText(`Field ${index} id`).value
   expect(fieldId(1)).toBe('account')
   expect(fieldId(2)).toBe('pair_key')
   expect(fieldId(100)).toBe('extra_97')
   expect(screen.queryByText('Import field 101', { exact: true, selector: 'legend' })).toBeNull()
-  const ids = screen.getAllByText(/^Import field \d+$/, { selector: 'legend' }).map((legend, index) => within(legend.closest('fieldset')).getByLabelText(`Field ${index + 1} id`).value)
+  const ids = legends.map((_, index) => fieldId(index + 1))
   expect(ids).toEqual(['account', 'pair_key', ...Array.from({ length: 98 }, (_, index) => `extra_${index}`)])
   for (const excluded of ['constructor', 'prototype', '__proto__']) expect(ids).not.toContain(excluded)
   expect(importPosts(harness.fetchImpl)).toHaveLength(0)
