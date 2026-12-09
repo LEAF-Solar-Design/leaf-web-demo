@@ -1,7 +1,7 @@
 import { defineConfig } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -66,26 +66,8 @@ if (linkFlowBoot) {
   // headers below. Seed both explicitly; ordinary unknown reads still fail.
   execFileSync('python', ['-B', join(repo, 'scripts/seed_proof_drawings.py'), '--tenant', tenant],
     { cwd: repo, env: { ...process.env, APS_LIVE: '0' }, stdio: 'inherit', timeout: 30_000 })
-  // Skip redundant `npm --prefix harness run build` when prelude's harness-tsc-build
-  // already produced a fresh harness/dist/scripts/serve.js newer than all TS inputs.
-  const harnessNeedsBuildSync = (harnessDir) => {
-    let output
-    try { output = statSync(join(harnessDir, 'dist/scripts/serve.js')) } catch { return true }
-    const inputs = ['tsconfig.json', 'tsconfig.build.json', 'package.json', 'package-lock.json']
-    const collect = (rel) => {
-      for (const entry of readdirSync(join(harnessDir, rel), { withFileTypes: true })) {
-        const next = join(rel, entry.name)
-        if (entry.isDirectory()) collect(next)
-        else if (entry.isFile() && entry.name.endsWith('.ts')) inputs.push(next)
-      }
-    }
-    collect('src')
-    collect('scripts')
-    return inputs.some((rel) => statSync(join(harnessDir, rel)).mtimeMs > output.mtimeMs)
-  }
-  const startCmd = 'python scripts/start-leaf.py --strict-ports --with-harness --broker-port 8240 --app-port 8230 --harness-port 8250 --web-port 5275'
   webServer = {
-    command: harnessNeedsBuildSync(join(repo, 'harness')) ? `npm --prefix harness run build && ${startCmd}` : startCmd,
+    command: 'npm --prefix harness run build && python scripts/start-leaf.py --strict-ports --with-harness --broker-port 8240 --app-port 8230 --harness-port 8250 --web-port 5275',
     cwd: repo,
     // Readiness waits on /app so Next dev compiles it inside webServer.timeout
     // (180 s), not inside a test's 60 s budget. Same as playwright.config.mjs:28.
