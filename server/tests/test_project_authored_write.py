@@ -287,6 +287,98 @@ def test_splice_refuses_unsupported_and_unrepresentable(raw, canonical, expected
     assert (refused.value.code, refused.value.status) == expected
 
 
+# An AutoCAD-exported (LEAFPLATFORM Publish) drawing: LAYER records carry an
+# ACAD_XDICTIONARY brace, owner/subclass markers, a plot-style 390, a material 347
+# and AcAecLayerStandard xdata; one template layer is frozen, the other is off and
+# locked; every LWPOLYLINE carries an ACAD_REACTORS brace before its owner 330.
+OVER, UNDER = "STRING-RUN-OVER-88FT", "STRING-RUN-UNDER-88FT"
+
+
+def _acad_layer(handle, name, flags, aci, linetype, weight, xdict, *tail):
+    return _groups((0, "LAYER"), (5, handle), (102, "{ACAD_XDICTIONARY"), (360, xdict), (102, "}"),
+                   (330, "2"), (100, "AcDbSymbolTableRecord"), (100, "AcDbLayerTableRecord"),
+                   (2, name), (70, flags), (62, aci), (6, linetype), (370, weight), (390, "F"), *tail)
+
+
+ACAD_LAYERS = (
+    _groups((0, "TABLE"), (2, "LAYER"), (5, "2"), (330, "0"), (100, "AcDbSymbolTable"), (70, 3))
+    + _acad_layer("10", "0", 0, 7, "Continuous", -3, "1A0")
+    + _acad_layer("20", "PV-STRINGS", 1, 3, "Continuous", -3, "1A1", (347, "30"),
+                  (1001, "AcAecLayerStandard"), (1000, "LEAF"), (1000, "PV strings"))
+    + _acad_layer("21", "PV-STRINGS-ALT", 4, -5, "DASHED", 25, "1A2",
+                  (1001, "AcAecLayerStandard"), (1000, "LEAF"), (1000, "PV strings alt")))
+# The clones: no brace, no 360, no xdata; 70 = 0 (thawed, unlocked); 62 = |62| (on).
+OVER_LAYER = _groups((0, "LAYER"), (5, "301"), (330, "2"), (100, "AcDbSymbolTableRecord"),
+                     (100, "AcDbLayerTableRecord"), (2, OVER), (70, 0), (62, 3), (6, "Continuous"),
+                     (370, -3), (390, "F"), (347, "30"))
+UNDER_LAYER = _groups((0, "LAYER"), (5, "302"), (330, "2"), (100, "AcDbSymbolTableRecord"),
+                      (100, "AcDbLayerTableRecord"), (2, UNDER), (70, 0), (62, 5), (6, "DASHED"),
+                      (370, 25), (390, "F"))
+
+
+def _acad_poly(handle, x, layer, *style):
+    return _groups((0, "LWPOLYLINE"), (5, handle), (102, "{ACAD_REACTORS"), (330, "2B" + handle[-1]),
+                   (102, "}"), (330, "1F"), (100, "AcDbEntity"), (8, layer), *style,
+                   (100, "AcDbPolyline"), (90, 2), (70, 0), (43, "0.0"),
+                   (10, x), (20, 0), (10, x + 100), (20, 0))
+
+
+def _acad(*entities, seed="300", new_layers=b""):
+    entities = entities or (_acad_poly("2A0", 0, "PV-STRINGS"), _acad_poly("2A1", 200, "PV-STRINGS-ALT"),
+                            _acad_poly("2A2", 400, "PV-STRINGS-ALT"), _acad_poly("2A3", 600, "PV-STRINGS"),
+                            _acad_poly("2A4", 800, "0"))
+    header = _groups((9, "$ACADVER"), (1, "AC1015"), (9, "$HANDSEED"), (5, seed), (9, "$INSUNITS"), (70, 1))
+    return (b"0\nSECTION\n2\nHEADER\n" + header + b"0\nENDSEC\n0\nSECTION\n2\nTABLES\n" + ACAD_LAYERS
+            + new_layers + b"0\nENDTAB\n" + BLOCKS + b"0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+            + b"".join(entities) + b"0\nENDSEC\n0\nEOF\n")
+
+
+# The string-run-test3 shape: exact {handle, layer} and {handle, aci} rows.
+STRING_RUN = {"set_layer": [{"handle": "2A0", "layer": OVER}, {"handle": "2A1", "layer": OVER},
+                            {"handle": "2A2", "layer": UNDER}, {"handle": "2A3", "layer": UNDER}],
+              "set_color": [{"handle": "2A0", "aci": 1}, {"handle": "2A1", "aci": 1},
+                            {"handle": "2A2", "aci": 3}, {"handle": "2A3", "aci": 3}]}
+# 2A0 registers OVER from the frozen PV-STRINGS; 2A2 registers UNDER from the off PV-STRINGS-ALT.
+ACAD_SPLICED = _acad(_acad_poly("2A0", 0, OVER, (62, 1)), _acad_poly("2A1", 200, OVER, (62, 1)),
+                     _acad_poly("2A2", 400, UNDER, (62, 3)), _acad_poly("2A3", 600, UNDER, (62, 3)),
+                     _acad_poly("2A4", 800, "0"), seed="303", new_layers=OVER_LAYER + UNDER_LAYER)
+
+
+def test_splice_registers_new_layers_from_autocad_layer_records_without_braces_or_xdata():
+    raw = _acad()
+    intake, canonical = _plan(raw, STRING_RUN)
+    assert intake["hidden_layers"] == ["PV-STRINGS", "PV-STRINGS-ALT"]
+    out = producer.splice_authored(raw, intake, canonical)
+    # Byte-identical everywhere except the four relayered records, the two new LAYER
+    # records before the LAYER ENDTAB and $HANDSEED.
+    assert out == ACAD_SPLICED
+    for unrelated in (ACAD_LAYERS, BLOCKS, _acad_poly("2A4", 800, "0")):
+        assert unrelated in out
+    pairs, _eol = producer._pairs(out)
+    new_records = {}
+    for a, b in producer._records(pairs, producer._section(pairs, "TABLES")):
+        names = [p.value for p in pairs[a:b] if p.code == 2]
+        if pairs[a].value == "LAYER" and names and names[0] in (OVER, UNDER):
+            assert names[0] not in new_records
+            new_records[names[0]] = pairs[a:b]
+    assert set(new_records) == {OVER, UNDER}
+    for record in new_records.values():
+        assert not any(p.code == 102 or p.code >= 1000 for p in record)
+        assert [p.value for p in record if p.code == 70] == ["0"]
+        assert all(int(p.value) >= 0 for p in record if p.code == 62)
+        assert sum(p.code == 5 for p in record) == 1
+    assert out.count(b"\n2\n" + OVER.encode() + b"\n") == 1
+    assert out.count(b"\n2\n" + UNDER.encode() + b"\n") == 1
+    parsed = _intake(out)
+    assert {row["handle"]: row["layer"] for row in parsed["polylines"]} == {
+        "2A0": OVER, "2A1": OVER, "2A2": UNDER, "2A3": UNDER, "2A4": "0"}
+    assert {OVER, UNDER} <= set(parsed["layers"])
+    assert parsed["hidden_layers"] == ["PV-STRINGS", "PV-STRINGS-ALT"]
+    assert {h: parsed["properties"][h]["aci"] for h in ("2A0", "2A1", "2A2", "2A3")} == {
+        "2A0": 1, "2A1": 1, "2A2": 3, "2A3": 3}
+    assert "2A4" not in parsed["properties"]
+
+
 @pytest.fixture
 def tenant_repo(tmp_path, monkeypatch):
     base = _catalog_env(monkeypatch, tmp_path)
@@ -686,12 +778,59 @@ def test_legacy_mock_authored_on_synthesized_head_writes_without_a_plan(legacy_p
     assert status == 200, env
     assert env["result"]["new_version"] == {"drawing_id": PULL_DRAWING, "version": 2, "parent": 1}
     assert "authored_pull_bundle_skipped reason=no_base_digest" in caplog.text
+    assert [r.levelno for r in caplog.records
+            if "authored_pull_bundle_skipped" in r.getMessage()] == [logging.WARNING]
     entry = next(e for e in legacy_pull.manifest()["versions"] if e["v"] == 2)
     assert "plan_sha256" not in entry
     assert legacy_pull.stored(2) == (False, False)
     plan = legacy_pull.http.get(f"/api/drawings/{PULL_DRAWING}/versions/2/plan")
     assert plan.status_code == 404, plan.text
     assert plan.json()["error"]["error_code"] == "no_plan"
+
+
+def test_legacy_mock_authored_run_on_autocad_published_head_stores_a_pullable_plan(legacy_pull, caplog):
+    # G9: the head is an AutoCAD LEAFPLATFORM Publish (an edited sidecar exported by
+    # AutoCAD) and the tool moves strings onto two NEW layers plus recolours them.
+    base = _acad()
+    legacy_pull.seed(base, sidecar=True)
+    with caplog.at_level(logging.INFO, logger="write_loop"):
+        env, status = legacy_pull.run(AUTHORED, {"mutations": STRING_RUN})
+    assert status == 200, env
+    assert env["result"]["new_version"] == {"drawing_id": PULL_DRAWING, "version": 2, "parent": 1}
+    assert "authored_pull_bundle_skipped" not in caplog.text
+    assert [r.levelno for r in caplog.records
+            if r.getMessage() == "authored_pull_bundle_attached"] == [logging.INFO]
+    entry = next(e for e in legacy_pull.manifest()["versions"] if e["v"] == 2)
+    assert re.fullmatch(r"[0-9a-f]{64}", entry["plan_sha256"])
+    assert legacy_pull.stored(2) == (True, True)
+
+    plan = legacy_pull.http.get(f"/api/drawings/{PULL_DRAWING}/versions/2/plan")
+    assert plan.status_code == 200, plan.text
+    body = plan.json()
+    assert body["plan_sha256"] == entry["plan_sha256"] and body["parent_version"] == 1
+    assert body["plan_text"].splitlines()[1] == "BASE_SHA256|" + hashlib.sha256(base).hexdigest()
+    sidecar = legacy_pull.backend.get(write_loop.edited_source_key(legacy_pull.tenant, PULL_DRAWING, 2))
+    assert re.fullmatch(r"[0-9a-f]{64}", body["result_sha256"])
+    assert body["result_sha256"] == hashlib.sha256(sidecar).hexdigest()
+    assert sidecar == ACAD_SPLICED
+
+
+def test_legacy_mock_authored_splice_refusal_logs_code_and_detail_at_warning(legacy_pull, caplog):
+    # Two 62 groups in the target's common region cannot be edited faithfully: the
+    # write still commits (no plan) and the WARNING names the refusal code and detail.
+    legacy_pull.seed(_dxf(_poly("A100", 0, (62, 1), (62, 2)), _poly("A101", 60, (62, 3), (420, 255)),
+                          _poly("A102", 120)), sidecar=True)
+    with caplog.at_level(logging.INFO, logger="write_loop"):
+        env, status = legacy_pull.run(AUTHORED, {"mutations": {"set_color": [{"handle": "A100", "aci": 5}]}})
+    assert status == 200, env
+    assert env["result"]["new_version"] == {"drawing_id": PULL_DRAWING, "version": 2, "parent": 1}
+    skipped = [r for r in caplog.records if "authored_pull_bundle_skipped" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in skipped] == [(
+        logging.WARNING,
+        "authored_pull_bundle_skipped reason=splice_refused "
+        "code=PROJECT_WRITE_SOURCE_NOT_REPRESENTABLE detail=region_duplicate_style_group")]
+    assert "authored_pull_bundle_attached" not in caplog.text
+    assert legacy_pull.stored(2) == (False, False)
 
 
 def test_legacy_mock_builtin_write_stores_no_plan(legacy_pull):

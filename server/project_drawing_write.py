@@ -58,9 +58,12 @@ MAX_IDEMPOTENCY_KEY = 128
 
 
 class ProducerRefused(ValueError):
-    def __init__(self, code, status=409):
+    """`reason` is a short snake_case call-site code for logs (never content,
+    handles or layer names); None where the caller attached none."""
+
+    def __init__(self, code, status=409, reason=None):
         super().__init__(code)
-        self.code, self.status = code, status
+        self.code, self.status, self.reason = code, status, reason
 
 
 def producer_entry(tool):
@@ -173,8 +176,19 @@ _POLYLINE_KEYS = frozenset(("layer", "closed", "pts", "xdata", "handle"))
 MAX_ADDED_POINTS = 1024
 
 
-def _refuse_source():
-    raise ProducerRefused(_NOT_REPRESENTABLE, 409)
+def _refuse_source(reason=None):
+    raise ProducerRefused(_NOT_REPRESENTABLE, 409, reason)
+
+
+def _tagged(reason, helper, *args):
+    """Run a shared (builtin-path) helper from the authored path; a reason-less
+    refusal it raises is tagged with this authored call site's reason."""
+    try:
+        return helper(*args)
+    except ProducerRefused as exc:
+        if exc.reason is None:
+            exc.reason = reason
+        raise
 
 
 class _Pair:
@@ -402,55 +416,55 @@ _DEFAULT_PROPERTIES = {"aci": 256, "rgb": None, "linetype": "ByLayer", "lineweig
 _DROPPED_RESULT_KEYS = ("execution_provenance", "executed_code_digest", "rule_reference")
 
 
-def _unsupported():
-    raise ProducerRefused("PROJECT_WRITE_MUTATION_UNSUPPORTED", 422)
+def _unsupported(reason=None):
+    raise ProducerRefused("PROJECT_WRITE_MUTATION_UNSUPPORTED", 422, reason)
 
 
 def _authored_plan(canonical):
     """Split a canonical mutation set into the bounded authored subset; else 422."""
     if not isinstance(canonical, dict) or set(canonical) - _AUTHORED_KEYS:
-        _unsupported()
+        _unsupported("plan_op_unsupported")
     lists = {key: canonical.get(key) or [] for key in
              ("removed", "added", "set_layer", *_STYLE_OPS)}
     if not all(isinstance(value, list) for value in lists.values()):
-        _unsupported()
+        _unsupported("plan_list_invalid")
     removed, added, set_layer = lists["removed"], lists["added"], lists["set_layer"]
     style = {op: lists[op] for op in _STYLE_OPS}
     if (len(removed) > MAX_AUTHORED_REMOVED or len(added) > MAX_AUTHORED_ADDED
             or len(set_layer) + sum(len(rows) for rows in style.values()) > MAX_AUTHORED_PROPERTY_OPS):
-        _unsupported()
+        _unsupported("plan_too_large")
     if not all(isinstance(handle, str) and handle for handle in removed):
-        _unsupported()
+        _unsupported("plan_removed_invalid")
     for row in added:
         if (not isinstance(row, dict) or set(row) != _POLYLINE_KEYS or row["xdata"] is not None
                 or not isinstance(row["layer"], str) or not row["layer"]
                 or not isinstance(row["closed"], bool) or not isinstance(row["pts"], list)
                 or not 2 <= len(row["pts"]) <= MAX_ADDED_POINTS):
-            _unsupported()
+            _unsupported("plan_added_invalid")
     for row in set_layer:
         if (not isinstance(row, dict) or set(row) != {"handle", "layer"}
                 or not isinstance(row["handle"], str) or not isinstance(row["layer"], str)):
-            _unsupported()
+            _unsupported("plan_set_layer_invalid")
     for op, (_code, key, _prop) in _STYLE_OPS.items():
         for row in style[op]:
             if not isinstance(row, dict) or set(row) != {"handle", key} or not isinstance(row["handle"], str):
-                _unsupported()
+                _unsupported("plan_style_invalid")
     removed_set = {handle.upper() for handle in removed}
     targets = {row["handle"].upper() for row in set_layer}
     targets |= {row["handle"].upper() for rows in style.values() for row in rows}
     if removed_set & targets or len(removed_set) != len(removed):
-        _unsupported()
+        _unsupported("plan_target_conflict")
     kinds = canonical.get("removed_kinds") or {}
     if not isinstance(kinds, dict) or {str(h).upper() for h in kinds} - removed_set:
-        _unsupported()
+        _unsupported("plan_removed_kinds_invalid")
     return removed, added, set_layer, style
 
 
-def _authored_parse(raw):
+def _authored_parse(raw, reason):
     try:
         return dxf_intake.parse_dxf_bytes(raw, source_name="source")
     except Exception:
-        _refuse_source()
+        _refuse_source(reason)
 
 
 def _layer_catalog(pairs):
@@ -478,9 +492,9 @@ def _model_space_handle(pairs):
 
     Never read from an entity: a 102 {ACAD_REACTORS} brace can put a reactor 330 first.
     """
-    tables = _section(pairs, "TABLES")
+    tables = _tagged("tables_section_unterminated", _section, pairs, "TABLES")
     if tables is None:
-        _refuse_source()
+        _refuse_source("model_space_tables_missing")
     in_blocks, found = False, []
     for a, b in _records(pairs, tables):
         kind = pairs[a].value
@@ -493,7 +507,7 @@ def _model_space_handle(pairs):
             if len(names) == 1 and names[0].casefold() == "*model_space":
                 found.append([p.value for p in pairs[a:b] if p.code == 5])
     if len(found) != 1 or len(found[0]) != 1 or not found[0][0]:
-        _refuse_source()
+        _refuse_source("model_space_ambiguous")
     return _ascii(found[0][0])
 
 
@@ -508,7 +522,7 @@ def _common_region(pairs, a, b):
 
 def _ascii(value):
     if not isinstance(value, str) or not value.isascii() or "\r" in value or "\n" in value:
-        _refuse_source()
+        _refuse_source("non_ascii_value")
     return value
 
 
@@ -523,19 +537,19 @@ def splice_authored(source, intake, canonical):
     exactly (fidelity control) or nothing is returned.
     """
     removed, added, set_layer, style = _authored_plan(canonical)
-    before = _authored_parse(source)
+    before = _authored_parse(source, "base_parse_failed")
     if _geometry(before) != _geometry(intake):
-        _refuse_source()
+        _refuse_source("base_geometry_mismatch")
     property_handles = {row["handle"] for row in set_layer}
     property_handles |= {row["handle"] for rows in style.values() for row in rows}
     before_props = before.get("properties") or {}
     intake_props = intake.get("properties") or {}
     if any(before_props.get(h) != intake_props.get(h) for h in property_handles):
-        _refuse_source()
-    pairs, eol = _pairs(source)
-    entities = _section(pairs, "ENTITIES")
+        _refuse_source("base_properties_mismatch")
+    pairs, eol = _tagged("base_groups_invalid", _pairs, source)
+    entities = _tagged("entities_section_unterminated", _section, pairs, "ENTITIES")
     if entities is None:
-        _refuse_source()
+        _refuse_source("no_entities_section")
     records = _records(pairs, entities)
     removed_set = {h.upper() for h in removed}
     targeted = removed_set | {h.upper() for h in property_handles}
@@ -543,11 +557,11 @@ def splice_authored(source, intake, canonical):
     for a, b in records:
         handles = {p.value.upper() for p in pairs[a:b] if p.code == 5}
         if len(handles) > 1:
-            _refuse_source()
+            _refuse_source("ambiguous_handle")
         for handle in handles & targeted:
             owners.setdefault(handle, []).append((a, b))
     if any(len(owners.get(handle, ())) != 1 for handle in targeted):
-        _refuse_source()
+        _refuse_source("target_missing")
 
     def kind(handle):
         return pairs[owners[handle][0][0]].value
@@ -558,30 +572,30 @@ def splice_authored(source, intake, canonical):
     for handle in removed_set:
         a, b = owners[handle][0]
         if kind(handle) not in _REMOVABLE_KINDS:
-            _unsupported()
+            _unsupported("removed_kind_unsupported")
         if any(p.code == 102 for p in pairs[a:b]):
-            _refuse_source()
+            _refuse_source("removed_has_102")
         removed_layers.update(p.value for p in pairs[a:b] if p.code == 8)
         inside[a:b] = b"\x01" * (b - a)
     if removed_set and any(not inside[j] and p.code in _POINTER_CODES and p.value.upper() in removed_set
                            for j, p in enumerate(pairs)):
-        _refuse_source()
+        _refuse_source("removed_referenced")
 
     # Property edits: per record, code -> new value, and codes to delete.
     edits = {}
     for row in set_layer:
         handle = row["handle"].upper()
         if kind(handle) not in _REMOVABLE_KINDS:
-            _unsupported()
+            _unsupported("set_layer_kind_unsupported")
         edits.setdefault(handle, ({}, set()))[0][8] = _ascii(row["layer"])
     for op, (code, key, _prop) in _STYLE_OPS.items():
         for row in style[op]:
             handle = row["handle"].upper()
             if kind(handle) not in _STYLABLE_KINDS:
-                _unsupported()
+                _unsupported("style_kind_unsupported")
             value = row[key]
             if code in (62, 370) and (type(value) is not int):
-                _unsupported()
+                _unsupported("style_value_not_int")
             sets, deletes = edits.setdefault(handle, ({}, set()))
             sets[code] = _ascii(str(value))
             if op == "set_color":
@@ -591,9 +605,10 @@ def splice_authored(source, intake, canonical):
         a, b = owners[handle][0]
         start, end = _common_region(pairs, a, b)
         region = pairs[start:end]
-        if sum(p.code == 8 for p in region) != 1 or any(
-                sum(p.code == code for p in region) > 1 for code in (6, 62, 370)):
-            _refuse_source()
+        if sum(p.code == 8 for p in region) != 1:
+            _refuse_source("region_layer_count")
+        if any(sum(p.code == code for p in region) > 1 for code in (6, 62, 370)):
+            _refuse_source("region_duplicate_style_group")
         layer_now = next(p.value for p in region if p.code == 8)
         if 8 in sets:
             previous_layers.add(layer_now)
@@ -622,27 +637,57 @@ def splice_authored(source, intake, canonical):
         if allocation["next"] is None:
             try:
                 allocation["next"], allocation["seed"] = _fresh_handle(pairs)
-            except (ValueError, TypeError):
-                _refuse_source()
+            except (ValueError, TypeError):  # ProducerRefused is a ValueError too
+                _refuse_source("handle_seed_invalid")
         handle = f"{allocation['next']:X}"
         allocation["next"] += 1
         return handle
 
-    catalog = _layer_catalog(pairs)
+    catalog = _tagged("tables_section_unterminated", _layer_catalog, pairs)
     insert_before, registered = {}, set()
 
     def register(layer, template_layer):
+        """Insert a new LAYER record built from the template record's own groups.
+
+        The template's 102 {...} application braces (an ACAD_XDICTIONARY 360 would
+        point the new layer at the template's dictionary) and its xdata (codes
+        >= 1000) are never copied. 2 = the new name, 5 = a fresh handle, 70 = 0
+        (thawed, unlocked, no xref bits) and 62 = |62| (on), so the new layer is
+        visible; every other group (330 owner, 100, 6, 370, 390, 347, 348, 290...)
+        is copied verbatim.
+        """
         if catalog is None:
             return  # a table-less DXF names layers by use
         endtab, names = catalog
         if layer.casefold() in names or layer.casefold() in registered:
             return
         template = names.get(str(template_layer).casefold())
-        if template is None or any(p.code == 102 or p.code >= 1000 for p in pairs[slice(*template)]):
-            _refuse_source()
+        if template is None:
+            _refuse_source("layer_template_missing")
         handle = fresh()
-        clone = [(_group(2, layer, eol) if p.code == 2 else
-                  _group(5, handle, eol) if p.code == 5 else p.raw) for p in pairs[slice(*template)]]
+        clone, brace = [], 0
+        for p in pairs[slice(*template)]:
+            if p.code == 102:
+                if p.value.startswith("{"):
+                    brace += 1
+                elif p.value == "}" and brace:
+                    brace -= 1
+                continue
+            if brace or p.code >= 1000:
+                continue
+            if p.code == 2:
+                clone.append(_group(2, layer, eol))
+            elif p.code == 5:
+                clone.append(_group(5, handle, eol))
+            elif p.code == 70:
+                clone.append(_group(70, "0", eol))
+            elif p.code == 62:
+                try:
+                    clone.append(_group(62, str(abs(int(p.value))), eol))
+                except ValueError:
+                    clone.append(p.raw)
+            else:
+                clone.append(p.raw)
         insert_before.setdefault(endtab, []).append(b"".join(clone))
         registered.add(layer.casefold())
 
@@ -657,26 +702,27 @@ def splice_authored(source, intake, canonical):
                              and any(p.code == 330 for p in pairs[a:b])
                              and not any((p.code, p.value) == (67, "1") for p in pairs[a:b])), None)
         if owner_record is None:
-            _refuse_source()
+            _refuse_source("owner_missing")
         owner = _model_space_handle(pairs)
         owner_layer = next((p.value for p in pairs[slice(*owner_record)] if p.code == 8), "0")
         for row in added:
             layer = _ascii(row["layer"])
             points = row["pts"]
             if not all(isinstance(point, list) and len(point) == 3 for point in points):
-                _refuse_source()
+                _refuse_source("added_points_invalid")
             z = points[0][2]
             if any(point[2] != z for point in points):
-                _refuse_source()
+                _refuse_source("added_z_mixed")
             handle = fresh()
             groups = [_group(0, "LWPOLYLINE", eol), _group(5, handle, eol), _group(330, owner, eol),
                       _group(100, "AcDbEntity", eol), _group(8, layer, eol),
                       _group(100, "AcDbPolyline", eol), _group(90, str(len(points)), eol),
                       _group(70, "1" if row["closed"] else "0", eol)]
             if z != 0.0:
-                groups.append(_group(38, _number(z), eol))
+                groups.append(_group(38, _tagged("added_number_invalid", _number, z), eol))
             for point in points:
-                groups += [_group(10, _number(point[0]), eol), _group(20, _number(point[1]), eol)]
+                groups += [_group(10, _tagged("added_number_invalid", _number, point[0]), eol),
+                           _group(20, _tagged("added_number_invalid", _number, point[1]), eol)]
             new_records.append(b"".join(groups))
             new_rows.append({"layer": layer, "closed": row["closed"],
                              "pts": [[float(v) for v in point] for point in points],
@@ -684,7 +730,7 @@ def splice_authored(source, intake, canonical):
             register(layer, owner_layer)
         insert_before.setdefault(entities[1], []).extend(new_records)
     if catalog is not None and insert_before.get(catalog[0]) and catalog[0] >= entities[0]:
-        _refuse_source()
+        _refuse_source("tables_after_entities")
 
     seed = allocation["seed"] if allocation["next"] is not None else None
     chunks, j = [], 0
@@ -702,7 +748,7 @@ def splice_authored(source, intake, canonical):
         j += 1
     result = b"".join(chunks)
 
-    after = _authored_parse(result)
+    after = _authored_parse(result, "result_parse_failed")
     new_handles = {row["handle"].upper() for row in new_rows}
     planned_layers = {row["handle"].upper(): row["layer"] for row in set_layer}
 
@@ -714,7 +760,7 @@ def splice_authored(source, intake, canonical):
         old, new = before_geo[key], after_geo[key]
         if not isinstance(old, list) or not isinstance(new, list):
             if old != new:
-                _refuse_source()
+                _refuse_source("post_geometry_shape_mismatch")
             continue
         expected = []
         for row in old:
@@ -725,14 +771,14 @@ def splice_authored(source, intake, canonical):
                 row = {**row, "layer": planned_layers[handle]}
             expected.append(row)
         if expected != [row for row in new if handle_of(row) not in new_handles]:
-            _refuse_source()
+            _refuse_source("post_geometry_mismatch")
         fresh_rows = [row for row in new if handle_of(row) in new_handles]
         if fresh_rows != (new_rows if key == "polylines" else []):
-            _refuse_source()
+            _refuse_source("post_added_mismatch")
     old_props = {str(h).upper(): v for h, v in (before.get("properties") or {}).items()}
     new_props = {str(h).upper(): v for h, v in (after.get("properties") or {}).items()}
     if len(old_props) != len(before.get("properties") or {}) or len(new_props) != len(after.get("properties") or {}):
-        _refuse_source()
+        _refuse_source("post_properties_handle_collision")
     planned_style = {}
     for op, (_code, key, prop) in _STYLE_OPS.items():
         for row in style[op]:
@@ -743,18 +789,18 @@ def splice_authored(source, intake, canonical):
     for handle in set(old_props) | set(new_props) | set(planned_style):
         if handle in removed_set or handle in new_handles:
             if handle in new_props:
-                _refuse_source()
+                _refuse_source("post_properties_unexpected")
         elif handle in planned_style:
             if new_props.get(handle) != {**(old_props.get(handle) or _DEFAULT_PROPERTIES),
                                          **planned_style[handle]}:
-                _refuse_source()
+                _refuse_source("post_style_mismatch")
         elif new_props.get(handle) != old_props.get(handle):
-            _refuse_source()
+            _refuse_source("post_properties_mismatch")
     old_layers, new_layers = set(before.get("layers") or []), set(after.get("layers") or [])
     if new_layers - old_layers - set(planned_layers.values()) - {row["layer"] for row in added}:
-        _refuse_source()
+        _refuse_source("post_layers_mismatch")
     if old_layers - new_layers - removed_layers - previous_layers:
-        _refuse_source()
+        _refuse_source("post_layers_vanished")
     skip = set(drawing_editor._GEOMETRY) | {"properties", "layers"}
     for key in (set(before) | set(after)) - skip:
         if key == "elevation_evidence":
@@ -764,9 +810,10 @@ def splice_authored(source, intake, canonical):
             elevated = {row["handle"].upper() for row in new_rows if row["pts"][0][2] != 0.0}
             if ([h for h in new if str(h).upper() not in new_handles] != old
                     or {str(h).upper() for h in new if str(h).upper() in new_handles} - elevated):
-                _refuse_source()
+                _refuse_source("post_elevation_mismatch")
         elif before.get(key) != after.get(key):
-            _refuse_source()
+            # An intake schema key name (never content) is safe in the log detail.
+            _refuse_source(f"post_other_key_mismatch:{key}")
     return result
 
 
@@ -859,7 +906,7 @@ def _commit_authored(tenant, project_id, drawing_id, parent_id, tool, params, lo
         raise ProducerRefused("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 503)
     # Raw key allowlist before the validator ever sees an unsupported op.
     if set(result["mutations"]) - _AUTHORED_RAW_KEYS:
-        _unsupported()
+        _unsupported("raw_op_unsupported")
     try:
         canonical = mutation_plan.validate_mutations(
             parent.intake, result["mutations"], allow_transforms=True, allow_xdata=True,
