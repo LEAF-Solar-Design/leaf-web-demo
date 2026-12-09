@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, version } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, version } from 'react'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { STUDIO_DRAWING_OCCLUDERS } from './drawingOccluders.js'
 import WorkspaceLayoutAsk from '../components/WorkspaceLayoutAsk.jsx'
 import { applyChatWidthCssVar, readStoredChatSize } from '../components/converse/useChatPanelSize.js'
 import { composerDraftAccountScope } from '../lib/composerDraft.js'
 import { useSurfaceContract } from './useSurfaceContract.js'
+import useCanvasFocus, { CANVAS_FOCUS_SHORTCUT_LABEL } from './useCanvasFocus.js'
 import { headerPosition, layoutProfile } from './workspaceLayout.js'
 import { PRODUCT_SURFACES, externalSurfaceHref, profileSurfaceDisclaimer, surfaceRailState } from './productSurfaces.js'
 import { availabilityEnv, profileHidesChrome } from './studioAvailability.js'
@@ -18,6 +19,8 @@ export const ENVIRONMENT_OCCLUDERS = Object.freeze([
   ...STUDIO_DRAWING_OCCLUDERS,
   ['.browser-project-panel', 'left'], ['#project-workspace-activity', 'right'],
   ['.environment-strip', 'top'],
+  // Focus drawing moves the navigation rail to the canvas edge; fitted geometry clears it.
+  ['html[data-canvas-focus="on"] .drawing-navigation', 'left'],
 ])
 
 // Session memory belongs to this mounted authority scope, never to storage.
@@ -88,7 +91,43 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
     onPanel('none')
     setFocusChooser(value => value + 1)
   }, [chooseRequest])
+  // Focus drawing: the drawing profiles can collapse every side panel. Turning it
+  // on closes the open sidebar and remembers it; turning it off (the button, the
+  // shortcut or a typed message) reopens that sidebar; opening any sidebar ends it.
+  const canvasProfile = profile === 'cad' || profile === 'solar'
+  const accountScope = useMemo(() => composerDraftAccountScope() || '', [scopeKey])
+  const [canvasFocus, setCanvasFocus, toggleCanvasFocus] = useCanvasFocus({ enabled: canvasProfile, scopeKey: accountScope })
+  const panelBeforeFocus = useRef('none')
+  const wasCanvasFocus = useRef(false)
+  const keepTypingFocus = useRef(false)
   useLayoutEffect(() => {
+    if (canvasFocus && !wasCanvasFocus.current) {
+      panelBeforeFocus.current = panel
+      if (panel !== 'none') onPanel('none')
+    } else if (!canvasFocus && wasCanvasFocus.current) {
+      const restore = panelBeforeFocus.current
+      panelBeforeFocus.current = 'none'
+      if (canvasProfile && panel === 'none' && restore !== 'none') {
+        // A typed message keeps its caret: the reopened sidebar does not take focus.
+        const active = document.activeElement
+        keepTypingFocus.current = !!active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.isContentEditable)
+        onPanel(restore)
+      }
+    }
+    wasCanvasFocus.current = canvasFocus
+  }, [canvasFocus])
+  useLayoutEffect(() => {
+    if (canvasFocus && panel !== 'none') setCanvasFocus(false)
+  }, [panel])
+  // The drawing occluder list reads the focus state from the root element.
+  useLayoutEffect(() => {
+    if (!canvasFocus) return undefined
+    const root = document.documentElement
+    root.setAttribute('data-canvas-focus', 'on')
+    return () => root.removeAttribute('data-canvas-focus')
+  }, [canvasFocus])
+  useLayoutEffect(() => {
+    if (keepTypingFocus.current) { keepTypingFocus.current = false; return }
     if (panel === 'project') document.querySelector('.browser-project-panel .browser-panel-heading button')?.focus()
     if (panel === 'studio') document.getElementById('browser-studio-close')?.focus()
   }, [panel])
@@ -123,7 +162,8 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
     viewport.current?.focus()
   }, [entered, panel, profile])
   return <>
-    <section className="workspace-environment" data-profile={profile} data-workspace-header={effectiveHeader} data-entered={entered ? 'true' : 'false'} aria-label={`${profile} environment`}>
+    <section className="workspace-environment" data-profile={profile} data-workspace-header={effectiveHeader} data-entered={entered ? 'true' : 'false'}
+      data-canvas-focus={canvasFocus ? 'on' : undefined} aria-label={`${profile} environment`}>
       <div ref={viewport} tabIndex={-1} role="region" className="environment-focus" aria-label={`${profile} workspace`} />
       <div className="environment-backdrop" aria-hidden="true">{profile === 'ios' && <div className="environment-phone" />}</div>
       <div ref={chooser} className="environment-chooser" aria-hidden={entered ? 'true' : undefined} inert={entered ? INERT_VALUE : undefined}>
@@ -154,6 +194,10 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
         <button ref={studioToggle} type="button" aria-expanded={panel === 'studio'} aria-controls="project-workspace-activity"
           onClick={() => panel === 'studio' ? close() : enter('studio')}>Studio</button>
         <span className="environment-strip-end">
+          {canvasProfile && <button type="button" className="environment-canvas-focus" aria-pressed={canvasFocus}
+            aria-keyshortcuts={CANVAS_FOCUS_SHORTCUT_LABEL} onClick={toggleCanvasFocus}
+            title={`${canvasFocus ? 'Show the side panels again' : 'Hide the side panels so the drawing fills the workspace'} (${CANVAS_FOCUS_SHORTCUT_LABEL})`}>
+            Focus drawing</button>}
           {layoutProfile(profile) && <button type="button" aria-expanded={activeLayout.open} onClick={() => activeLayout.open ? closeLayout() : setLayout({ scope: layoutScope, open: true, preview: null })}>Layout</button>}
         </span>
       </nav>
