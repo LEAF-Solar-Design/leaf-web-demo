@@ -1,6 +1,5 @@
 """Off-host selection contracts; git/process outcomes are bounded fixtures."""
 import importlib.util
-import posixpath
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,8 +35,7 @@ def test_full_override_bypasses_git_and_related_selection(tmp_path):
 
 
 def test_reader_trigger_paths_remain_inputs_but_setup_is_not_artificial_input():
-    readers = {"web/scripts/next-fence-fixtures.mjs":
-               "import fs from 'node:fs'; fs.readFileSync(process.argv[2])",
+    readers = {"web/scripts/next-fence-fixtures.mjs": "import fs from 'node:fs'",
                "web/src/configReader.js": "require('child_process')",
                "web/vitest.setup.js": "import fs from 'node:fs'"}
     sources = {**SOURCES, **readers}
@@ -237,66 +235,13 @@ def test_an_unused_fs_import_is_a_scoped_reader_with_no_targets():
     assert scoped("// unused", [READER])["reader_scoped_selected"] == 1
 
 
-def test_non_test_fixed_path_helper_is_scoped_and_kill_switch_restores_it():
-    # Wave 6: a helper module whose reads are proved is selected only when a
-    # target (or the helper itself) changes; helper_scope=False is the rollback.
+def test_non_test_fixed_path_reader_remains_an_input():
     sources = {**SOURCES, "web/src/reader.js":
                "import { readFileSync } from 'node:fs'; readFileSync('src/view.jsx', 'utf8')"}
     decision = policy.select(BASE, ["web/src/plain.js"], sources, tracked=TRACKED)
-    assert decision["inputs"] == ["src/plain.js"]
-    assert decision["reader_always_count"] == 0
-    assert decision["reader_scoped_count"] == decision["helper_scoped_count"] == 1
-    hit = policy.select(BASE, ["web/src/view.jsx"], sources, tracked=TRACKED)
-    assert hit["inputs"] == ["src/reader.js", "src/view.jsx"] and hit["reader_scoped_selected"] == 1
-    itself = policy.select(BASE, ["web/src/reader.js"], sources, tracked=TRACKED)
-    assert itself["inputs"] == ["src/reader.js"]
-    legacy = policy.select(BASE, ["web/src/plain.js"], sources, tracked=TRACKED, helper_scope=False)
-    assert legacy["inputs"] == ["src/plain.js", "src/reader.js"]
-    assert legacy["reader_always_count"] == 1 and legacy["helper_scoped_count"] == 0
-
-
-HELPER = "web/scripts/helper.mjs"
-
-
-@pytest.mark.parametrize("body", [
-    # Caller-supplied paths: exported parameters, escaping functions, argv, env.
-    "export function load(file) { return readFileSync(file, 'utf8') }",
-    "export const load = (dir) => readdirSync(join(dir, 'x'))",
-    "function load(file) { return readFileSync(file) }\nexport { load }",
-    "function load(file) { return readFileSync(file) }\nexport default { load }",
-    "export class Reader { read(file) { return readFileSync(file) } }",
-    "readFileSync(process.argv[2])",
-    "readFileSync(process.env.LEAF_FILE)",
-    "export { readFileSync }",
-    "export const io = fs",
-    # Whole-tree scans and generated output.
-    "readdirSync(resolve(__dirname, '..'))",
-    "readdirSync(resolve(__dirname, '../src'))",
-    "readFileSync(resolve(__dirname, '../dist/index.html'))",
-    # Processes, dynamic loads and build-time reads.
-    "import { execFileSync } from 'node:child_process'",
-    "const mod = await import(target)",
-    "const files = import.meta.glob('./*.json')",
-])
-def test_unprovable_helpers_stay_always_on(body):
-    sources = {**SOURCES, HELPER: IMPORTS + body}
-    decision = policy.select(BASE, ["web/src/plain.js"], sources, tracked=TRACKED)
-    assert decision["reader_always_count"] == 1 and decision["helper_scoped_count"] == 0, decision
-    assert "scripts/helper.mjs" in decision["inputs"]
-
-
-def test_provable_helper_selects_by_its_targets_only():
-    body = ("const HERE = dirname(fileURLToPath(import.meta.url))\n"
-            "const ROOT = resolve(HERE, '..')\n"
-            "export function loadRegistry() { return JSON.parse(readFileSync(join(ROOT, 'src/view.jsx'))) }\n"
-            "export function solarFiles() { return readdirSync(join(ROOT, 'src/solar')) }\n")
-    sources = {**SOURCES, **SOLAR, HELPER: IMPORTS + body}
-    for changed, selected in ((["web/src/plain.js"], False), (["web/src/view.jsx"], True),
-                              (["web/src/solar/deep/c.js"], True), (["web/src/solarX.js"], False),
-                              ([HELPER], True)):
-        decision = policy.select(BASE, changed, sources, tracked=TRACKED | {HELPER})
-        assert decision["helper_scoped_count"] == 1
-        assert ("scripts/helper.mjs" in decision["inputs"]) is selected, (changed, decision)
+    assert decision["inputs"] == ["src/plain.js", "src/reader.js"]
+    assert decision["reader_always_count"] == 1
+    assert decision["reader_scoped_count"] == 0
 
 
 def test_reader_scope_kill_switch_restores_all_inputs_and_collect_passes_flag(tmp_path):
@@ -853,174 +798,3 @@ def test_empty_result_requires_explicit_valid_evidence():
         assert not policy.valid_related_result(decision, executed)
     assert not policy.valid_related_result({**decision, "mode": "full"}, 0)
     assert not policy.valid_related_result({**decision, "base": None}, 0)
-
-
-# --- Wave 6: component stylesheets -------------------------------------------
-STYLES = {"web/src/site/panel.css": ".panel { color: red }",
-          "web/src/site/base.css": ".base { margin: 0 }",
-          "web/src/site/theme.css": "@import './base.css';\n.theme {}",
-          "web/src/site/panel.module.css": ".x { composes: base from './base.css' }"}
-CSS_SOURCES = {**SOURCES,
-               "web/src/site/Panel.jsx": "import './panel.css'\nexport const Panel = () => null",
-               "web/src/site/Theme.jsx": "import \"./theme.css\"\nexport const Theme = 1",
-               "web/src/site/Module.jsx": "import styles from './panel.module.css?used'\nexport default styles",
-               "web/src/site/Unrelated.jsx": "export const Unrelated = 1"}
-
-
-def css_select(changed, *, sources=CSS_SOURCES, styles=STYLES, **kwargs):
-    return policy.select(BASE, changed, sources, styles=styles, **kwargs)
-
-
-def test_component_stylesheet_selects_itself_and_its_importers_only():
-    decision = css_select(["web/src/site/panel.css"])
-    assert decision["mode"] == "related", decision
-    assert decision["inputs"] == ["src/site/Panel.jsx", "src/site/panel.css"]
-    assert decision["style_changed"] == 1 and decision["style_importers"] == 2
-    module = css_select(["web/src/site/panel.module.css"])
-    assert module["inputs"] == ["src/site/Module.jsx", "src/site/panel.module.css"]
-
-
-def test_stylesheet_closure_follows_imports_and_composes_between_sheets():
-    decision = css_select(["web/src/site/base.css"])
-    assert decision["mode"] == "related", decision
-    assert decision["inputs"] == ["src/site/Module.jsx", "src/site/Theme.jsx", "src/site/base.css",
-                                  "src/site/panel.module.css", "src/site/theme.css"]
-
-
-def test_stylesheet_change_keeps_readers_and_selects_scoped_readers_by_target():
-    sources = {**CSS_SOURCES,
-               "web/src/site/tokens.test.js": IMPORTS + "readFileSync('src/site/panel.css', 'utf8')",
-               "web/src/site/other.test.js": IMPORTS + "readFileSync('src/site/theme.css', 'utf8')",
-               "web/src/site/dynamic.test.js": IMPORTS + "readFileSync(file)"}
-    tracked = TRACKED | set(STYLES) | set(sources)
-    decision = css_select(["web/src/site/panel.css"], sources=sources, tracked=tracked)
-    assert decision["mode"] == "related", decision
-    assert decision["inputs"] == ["src/site/Panel.jsx", "src/site/dynamic.test.js",
-                                  "src/site/panel.css", "src/site/tokens.test.js"]
-    assert decision["reader_scoped_selected"] == 1
-
-
-def test_mixed_stylesheet_and_source_change_unions_both():
-    decision = css_select(["web/src/site/panel.css", "web/src/plain.js"])
-    assert decision["inputs"] == ["src/plain.js", "src/site/Panel.jsx", "src/site/panel.css"]
-
-
-@pytest.mark.parametrize("changed,sources,styles,reason", [
-    # No stylesheet inventory: the pre-Wave-6 behaviour.
-    (["web/src/site/panel.css"], CSS_SOURCES, None, "global_input"),
-    # Outside web/src or carrying a global marker.
-    (["web/public/app.css"], CSS_SOURCES, {**STYLES, "web/public/app.css": ""}, "global_input"),
-    (["web/app.css"], CSS_SOURCES, {**STYLES, "web/app.css": ""}, "global_input"),
-    (["web/src/setup.css"], CSS_SOURCES, {**STYLES, "web/src/setup.css": ""}, "global_input"),
-    (["web/src/__fixtures__/a.css"], CSS_SOURCES, {**STYLES, "web/src/__fixtures__/a.css": ""}, "global_input"),
-    (["web/src/site/panel.scss"], CSS_SOURCES, STYLES, "global_input"),
-    # Named by the setup file or a Vitest/Vite config, directly or via an @import chain.
-    (["web/src/site/panel.css"], {**CSS_SOURCES, "web/vitest.setup.js": "import './src/site/panel.css'"},
-     STYLES, "global_input"),
-    (["web/src/site/base.css"], {**CSS_SOURCES, "web/vitest.config.js": "css: { include: ['src/site/theme.css'] }"},
-     STYLES, "global_input"),
-    (["web/src/site/panel.css"], {**CSS_SOURCES, "web/src/site/renderSetup.js": "import './panel.css'"},
-     STYLES, "global_input"),
-    (["web/src/site/base.css"], CSS_SOURCES, {**STYLES, "web/public/global.css": "@import '../src/site/base.css';"},
-     "global_input"),
-    # A run-time specifier could name any stylesheet.
-    (["web/src/site/panel.css"], {**CSS_SOURCES, "web/src/site/themes.js": "import(`./themes/${name}.css`)"},
-     STYLES, "global_input"),
-    (["web/src/site/panel.css"], {**CSS_SOURCES, "web/src/site/themes.js": "load(name + '.css')"},
-     STYLES, "global_input"),
-    (["web/src/site/panel.css"], {**CSS_SOURCES, "web/src/site/themes.js": "load(name + '.module.css')"},
-     STYLES, "global_input"),
-    # Unknown to the inventory, or an invalid inventory.
-    (["web/src/site/gone.css"], CSS_SOURCES, STYLES, "missing_source"),
-    (["web/src/site/panel.css"], CSS_SOURCES, {**STYLES, "web/src/site/x.js": ""}, "inventory_unavailable"),
-    (["web/src/site/panel.css"], CSS_SOURCES, {**STYLES, "web/src/site/x.css": None}, "inventory_unavailable"),
-])
-def test_global_dynamic_or_unknown_stylesheets_fail_closed(changed, sources, styles, reason):
-    decision = css_select(changed, sources=sources, styles=styles)
-    assert decision["mode"] == "full" and decision["reason"] == reason, decision
-
-
-def test_shared_helpers_importing_a_stylesheet_are_inputs_and_readers_may_build_names():
-    sources = {**CSS_SOURCES,
-               "web/src/test-utils/render.js": "import '../site/panel.css'",
-               "web/e2e/harness.jsx": "import '../src/site/panel.css'",
-               "web/src/site/lint.test.js": IMPORTS + "readFileSync(`src/site/${name}.css`)"}
-    decision = css_select(["web/src/site/panel.css"], sources=sources)
-    assert decision["mode"] == "related", decision
-    assert decision["inputs"] == ["e2e/harness.jsx", "src/site/Panel.jsx", "src/site/lint.test.js",
-                                  "src/site/panel.css", "src/test-utils/render.js"]
-
-
-def test_basename_matching_is_segment_exact_but_over_approximates_safely():
-    sources = {**CSS_SOURCES, "web/src/site/Other.jsx": "import './otherpanel.css'",
-               "web/src/lab/Lab.jsx": "import '../lab/panel.css'"}
-    decision = css_select(["web/src/site/panel.css"], sources=sources)
-    # otherpanel.css is a different segment; lab/panel.css shares the basename (a safe extra).
-    assert decision["inputs"] == ["src/lab/Lab.jsx", "src/site/Panel.jsx", "src/site/panel.css"]
-
-
-def _collect_tree(tmp_path, files, changed):
-    for path, text in files.items():
-        target = tmp_path / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
-
-    def git(argv, **kwargs):
-        if "rev-parse" in argv:
-            out = BASE + "\n"
-        elif "merge-base" in argv:
-            out = HEAD + "\n"
-        elif "diff" in argv:
-            out = "".join(path + "\0" for path in changed)
-        else:
-            out = "\0".join(files) + "\0"
-        return SimpleNamespace(returncode=0, stdout=out)
-    return git
-
-
-def test_collect_reads_stylesheets_and_both_kill_switches_restore_the_old_rules(tmp_path):
-    files = {**CSS_SOURCES, **STYLES, "web/src/reader.js":
-             "import { readFileSync } from 'node:fs'; readFileSync('src/view.jsx', 'utf8')"}
-    git = _collect_tree(tmp_path, files, ["web/src/site/panel.css"])
-    enabled = policy.collect(tmp_path, {"TRUSTED_SHA": BASE}, run=git)
-    assert enabled["mode"] == "related", enabled
-    assert enabled["inputs"] == ["src/site/Panel.jsx", "src/site/panel.css"]
-    assert enabled["helper_scoped_count"] == 1
-    disabled = policy.collect(tmp_path, {"TRUSTED_SHA": BASE, "LEAF_VITEST_STYLE_SCOPE": "0"}, run=git)
-    assert disabled["mode"] == "full" and disabled["reason"] == "global_input"
-    git = _collect_tree(tmp_path, files, ["web/src/plain.js"])
-    legacy = policy.collect(tmp_path, {"TRUSTED_SHA": BASE, "LEAF_VITEST_HELPER_SCOPE": "0"}, run=git)
-    assert legacy["inputs"] == ["src/plain.js", "src/reader.js"] and legacy["helper_scoped_count"] == 0
-
-
-def test_every_real_stylesheet_selects_every_static_importer():
-    """Recall self-check on the real tree: a stylesheet change is scoped, and its
-    inputs hold every source whose import-position specifier resolves to it."""
-    tracked, sources = _real_tree()
-    repo = Path(__file__).resolve().parents[2]
-    styles = {path: (repo / path).read_text(encoding="utf-8") for path in tracked
-              if path.startswith("web/") and Path(path).suffix in policy.STYLE_SUFFIXES and (repo / path).is_file()}
-    importers = {}
-    for path, text in sources.items():
-        directory = posixpath.dirname(path)
-        for literal in policy.specifiers(text, urls=True):
-            target = posixpath.normpath(posixpath.join(directory, literal.split("?", 1)[0]))
-            if target in styles:
-                importers.setdefault(target, set()).add(path[4:])
-    readers = {path for path, text in sources.items()
-               if path not in policy.SETUP_FILES and policy.is_reader(path, text)}
-    scoped = 0
-    for css in sorted(styles):
-        if not policy.is_scoped_style(css):
-            continue
-        closure = policy.style_importers(css, sources, styles, readers)
-        assert closure is not None, css
-        sheets, found = closure
-        assert css in sheets
-        assert importers.get(css, set()) <= {path[4:] for path in found}, css
-        scoped += 1
-    assert scoped >= 50, scoped
-    # One end-to-end decision on the real inventory.
-    css = sorted(path for path in styles if policy.is_scoped_style(path))[0]
-    decision = policy.select(BASE, [css], sources, styles=styles, tracked=tracked)
-    assert decision["mode"] == "related" and css[4:] in decision["inputs"], decision["reason"]

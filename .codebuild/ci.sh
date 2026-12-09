@@ -52,15 +52,6 @@ set -m
 set -euo pipefail
 trap 'exit 143' TERM
 echo "LEAF_T start chromium $(date +%s%3N)"
-# The runner sets LEAF_CI_BROWSER_REQUIRED=0 only when no planned suite can
-# launch Chromium (suite_needs_browser fails closed). Full, non-PR and
-# LEAF_CI_ALWAYS_SETUP=1 builds always seed and check the browser.
-if [[ "${LEAF_CI_BROWSER_REQUIRED:-1}" == 0 && "${LEAF_CI_FULL:-}" != 1 && "${LEAF_CI_ALWAYS_SETUP:-}" != 1 \
-    && "${CODEBUILD_WEBHOOK_EVENT:-}" == PULL_REQUEST_* ]]; then
-  echo "chromium: skipped (0 browser suites on this shard)"
-  echo "LEAF_T end chromium $(date +%s%3N) rc=0"
-  exit 0
-fi
 cd "$CODEBUILD_SRC_DIR/web"
 echo "--- 5/6 Install Chromium for browser proofs"
 # LEAF_CI_BROWSER_INSTALL_BEGIN
@@ -1536,46 +1527,6 @@ elif [[ "$selected_partition_ready" == 1 ]]; then
   only_args+=(--shard-count "$CI_SHARD_TOTAL_N" --shard-index "$CI_SHARD_INDEX_N" --selected-shard-plan "$selected_plan")
 fi
 # LEAF_SELECTED_SHARDS_GATE_END
-# LEAF_SETUP_PLAN_BEGIN
-# Wave 6: a PR shard skips ephemeral PostgreSQL only when the runner's read-only
-# --plan-needs, given this shard's exact selection flags, names no db_gated or
-# uses_database suite (the only suites the runner ever hands the gate DSN).
-# LEAF_GATE_REQUIRE_DATABASE=1 stays exported, so a database suite that runs
-# anyway is a FAIL row, never a green skip. Full, non-PR, diagnostic and
-# LEAF_CI_ALWAYS_SETUP=1 builds, and any plan error, start PostgreSQL as before.
-# The runner decides Chromium itself from the same suites (--heavy-prerequisites).
-setup_postgres=1
-plan_tier_args=()
-if [[ "$pr_tier_active" == 1 ]]; then
-  plan_tier_args=(--tier-file scripts/ci/pr-tier.json)
-fi
-if [[ "${LEAF_CI_FULL:-}" == 1 || "${LEAF_CI_ALWAYS_SETUP:-}" == 1 || -n "${LEAF_DIAGNOSTIC_PROFILE:-}" \
-      || "${CODEBUILD_WEBHOOK_EVENT:-}" != PULL_REQUEST_* ]]; then
-  echo "setup plan: forced (full, non-PR, diagnostic or LEAF_CI_ALWAYS_SETUP build)"
-elif setup_plan_line="$(PYTHONSAFEPATH= timeout --kill-after=5 120 python scripts/run-all-gates.py --plan-needs \
-      "${only_args[@]}" "${plan_tier_args[@]}" 2>/dev/null | tail -n 1)" \
-    && setup_plan_postgres="$(python -I -B - "$setup_plan_line" <<'LEAF_SETUP_PLAN_VALIDATE'
-import json
-import sys
-
-plan = json.loads(sys.argv[1])
-ids = plan["suite_ids"]
-if (plan.get("schema") != "leaf.ci.plan-needs.v1" or not isinstance(ids, list) or not ids
-        or not all(isinstance(item, str) and item for item in ids) or plan["suite_count"] != len(ids)
-        or not isinstance(plan["postgres"], bool) or not isinstance(plan["postgres_suites"], list)
-        or plan["postgres"] != bool(plan["postgres_suites"])):
-    raise SystemExit(2)
-print("1" if plan["postgres"] else "0")
-LEAF_SETUP_PLAN_VALIDATE
-)"; then
-  if [[ "$setup_plan_postgres" == 0 ]]; then
-    setup_postgres=0
-  fi
-  echo "setup plan: postgres=$setup_plan_postgres"
-else
-  echo "WARNING: setup plan unavailable; starting PostgreSQL as before" >&2
-fi
-# LEAF_SETUP_PLAN_END
 # Throwaway PostgreSQL so the db_gated and uses_database suites RUN instead of
 # skipping. The runner hands LEAF_GATE_DATABASE_URL to those suites only, as
 # their DATABASE_URL; an ambient DATABASE_URL would switch unrelated suites into
@@ -1584,17 +1535,11 @@ fi
 # fails the build below even when no database suite was selected.
 echo "LEAF_T start postgres $(date +%s%3N)"
 postgres_status=0
-if [[ "${setup_postgres:-1}" == 0 ]]; then
-  # No planned suite receives the gate DSN; any database suite still fails closed.
-  LEAF_GATE_DATABASE_URL=""
-  echo "postgres: skipped (0 db suites on this shard)"
-else
 trap 'bash "$CODEBUILD_SRC_DIR/scripts/ci/start_ephemeral_postgres.sh" stop || true' EXIT
 if ! LEAF_GATE_DATABASE_URL="$(bash "$CODEBUILD_SRC_DIR/scripts/ci/start_ephemeral_postgres.sh" start)"; then
   postgres_status=1
   LEAF_GATE_DATABASE_URL=""
   echo "FATAL: ephemeral PostgreSQL did not start; every PostgreSQL suite fails by name and this build fails" >&2
-fi
 fi
 export LEAF_GATE_DATABASE_URL
 export LEAF_GATE_REQUIRE_DATABASE=1
