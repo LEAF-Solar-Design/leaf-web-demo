@@ -811,6 +811,24 @@ def splice_authored(source, intake, canonical):
             if ([h for h in new if str(h).upper() not in new_handles] != old
                     or {str(h).upper() for h in new if str(h).upper() in new_handles} - elevated):
                 _refuse_source("post_elevation_mismatch")
+        elif (key == "leaf_records" and isinstance(before.get(key), dict)
+              and isinstance(after.get(key), dict)):
+            # LEAF-tagged rows follow the plan: removed rows leave, relayered rows take
+            # the planned layer; every other field, row, "version" and "objects" is exact.
+            expected = deepcopy(before[key])
+            rows = expected.get("entities")
+            if isinstance(rows, list):
+                kept = []
+                for row in rows:
+                    handle = handle_of(row)
+                    if handle in removed_set:
+                        continue
+                    if handle in planned_layers:
+                        row["layer"] = planned_layers[handle]
+                    kept.append(row)
+                expected["entities"] = kept
+            if after[key] != expected:
+                _refuse_source("post_leaf_records_mismatch")
         elif before.get(key) != after.get(key):
             # An intake schema key name (never content) is safe in the log detail.
             _refuse_source(f"post_other_key_mismatch:{key}")
