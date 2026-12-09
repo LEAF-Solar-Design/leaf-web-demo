@@ -788,6 +788,29 @@ def test_legacy_mock_authored_on_synthesized_head_writes_without_a_plan(legacy_p
     assert plan.json()["error"]["error_code"] == "no_plan"
 
 
+def test_legacy_mock_authored_sidecar_publish_failure_drops_the_plan_with_a_warning(
+        legacy_pull, caplog, monkeypatch):
+    # G12 audit: the one branch that dropped a built bundle without a log line.
+    legacy_pull.seed(_acad(), sidecar=True)
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(write_loop, "publish_edited_source", boom)
+    with caplog.at_level(logging.INFO, logger="write_loop"):
+        env, status = legacy_pull.run(AUTHORED, {"mutations": STRING_RUN})
+    assert status == 200, env
+    skipped = [r for r in caplog.records if "authored_pull_bundle_skipped" in r.getMessage()]
+    assert [r.levelno for r in skipped] == [logging.WARNING]
+    assert skipped[0].getMessage() == (
+        "authored_pull_bundle_skipped reason=sidecar_publish_failed version=2 error=OSError")
+    assert "disk full" not in caplog.text
+    entry = next(e for e in legacy_pull.manifest()["versions"] if e["v"] == 2)
+    assert "plan_sha256" not in entry
+    plan = legacy_pull.http.get(f"/api/drawings/{PULL_DRAWING}/versions/2/plan")
+    assert plan.status_code == 404, plan.text
+
+
 def test_legacy_mock_authored_run_on_autocad_published_head_stores_a_pullable_plan(legacy_pull, caplog):
     # G9: the head is an AutoCAD LEAFPLATFORM Publish (an edited sidecar exported by
     # AutoCAD) and the tool moves strings onto two NEW layers plus recolours them.
