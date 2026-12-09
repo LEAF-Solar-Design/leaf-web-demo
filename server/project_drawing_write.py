@@ -15,21 +15,33 @@ Contract (fails closed before any durable write):
   custody, the parent compare-and-set and idempotent replay. One confirmation
   (Idempotency-Key) maps to one request id, so a replay with changed params or a
   changed parent is refused by the editor's replay fence instead of publishing.
+
+Authored producer (authored_entry / _commit_authored / splice_authored): a
+tenant-authored drawing.write tool whose winning catalog tier is the tenant's own
+repo and whose body resolves strictly inside that repo. Its code runs ONLY in the
+out-of-process sandbox (never imported here); its declared mutations are strictly
+validated, limited to a bounded removal / LWPOLYLINE-add / property-edit set, and
+spliced into the source bytes under a re-parse fidelity control before save_dxf.
 """
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from uuid import UUID, uuid5
 
 import product_capability_availability as capability_catalog
+import deps
 import dxf_intake
 import entitlements
+import mutation_plan
 import project_drawing_editor as drawing_editor
+import runtime_posture
 import solar_project_context as project
+import tool_loader
 import write_loop
 from solar_design_graph import GraphValidationError
 
@@ -66,6 +78,74 @@ def producer_entry(tool):
             or capability_catalog.capability_adapter(name) is not None):
         return None
     return entry
+
+
+def _strictly_inside(path, root):
+    """True when the real, normalised path lies strictly inside the real root."""
+    real = os.path.normpath(os.path.realpath(str(path)))
+    base = os.path.normpath(os.path.realpath(str(root)))
+    return real != base and real.startswith(base + os.sep)
+
+
+def authored_entry(tool, tenant, source):
+    """The resolved tenant-repo body of an eligible authored project write tool, else None.
+
+    Fails closed (None, never raises): only a tenant_repo-tier drawing.write script
+    whose declared .py entry resolves strictly inside the requesting tenant's own repo
+    and is no platform builtin, Solar tool, adapter or instant/graph tool qualifies.
+    """
+    try:
+        if not isinstance(tool, dict) or not isinstance(tenant, str) or not tenant:
+            return None
+        name = tool.get("name")
+        if not isinstance(name, str) or not name or name in PRODUCERS:
+            return None
+        if source != deps.TOOL_SOURCE_TENANT_REPO:
+            return None
+        if not runtime_posture._authored_execution_enabled():
+            return None
+        if (tool.get("kind") != "script" or tool.get("capabilities") != ["drawing.write"]
+                or not write_loop.is_write_tool(tool)
+                or entitlements.tool_required_capability(tool) != "run_write"
+                or tool.get("canonical_only") or "solar" in tool or "graph_input" in tool
+                or tool.get("execution_class") == "instant"
+                or name in capability_catalog.SOLAR_CAPABILITIES
+                or capability_catalog.capability_adapter(name) is not None):
+            return None
+        entry = tool.get("entry")
+        if (not isinstance(entry, str) or not entry.lower().endswith(".py")
+                or tool_loader._is_unsafe_ref(entry)):
+            return None
+        if tool_loader.is_trusted_builtin_tool(tool, tenant):
+            return None
+        root = tool_loader._tenant_repo_root(tenant)
+        # Tenant-specific repos only: <LEAF_TENANTS_DIR>/<tenant> or an effective pin
+        # <root>/<tenant>/<commit>; the legacy shared single repo is refused.
+        if root is None or tenant not in (Path(root).name, Path(root).parent.name):
+            return None
+        local = tool_loader.resolve_local_file(tool, tenant)
+        if local is None or not _strictly_inside(local, root):
+            return None
+        # A server-owned body (server/, authored/, builtins/) is never an authored producer.
+        if _strictly_inside(local, _SERVER):
+            return None
+        return Path(local)
+    except Exception:
+        return None
+
+
+def authored_source(tool, tenant):
+    """Recompute the winning catalog tier for exactly this tool row, else None."""
+    try:
+        if not isinstance(tool, dict):
+            return None
+        name = tool.get("name")
+        for row, source in deps.effective_tools_with_provenance(str(tenant)):
+            if row.get("name") == name:
+                return source if row == tool else None
+        return None
+    except Exception:
+        return None
 
 
 def _builtin(entry):
@@ -305,6 +385,391 @@ def _layer_table(pairs, record, layer, next_handle, eol):
     return (endtab, b"".join(clone)), next_handle + 1
 
 
+# ---- authored producer: bounded, by-handle source splice -------------------------------
+MAX_AUTHORED_REMOVED = 256
+MAX_AUTHORED_ADDED = 64
+MAX_AUTHORED_PROPERTY_OPS = 5000
+_AUTHORED_KEYS = frozenset(("removed", "removed_kinds", "added", "set_layer",
+                            "set_color", "set_linetype", "set_lineweight"))
+# Style op -> (DXF group, canonical value key, intake properties key).
+_AUTHORED_RAW_KEYS = frozenset(("removed", "added", "set_layer",
+                                "set_color", "set_linetype", "set_lineweight"))
+_STYLE_OPS = {"set_color": (62, "aci", "aci"), "set_linetype": (6, "name", "linetype"),
+              "set_lineweight": (370, "weight", "lineweight")}
+_REMOVABLE_KINDS = frozenset(("LWPOLYLINE", "LINE", "CIRCLE", "ARC"))
+_STYLABLE_KINDS = _REMOVABLE_KINDS | {"INSERT"}
+_DEFAULT_PROPERTIES = {"aci": 256, "rgb": None, "linetype": "ByLayer", "lineweight": -1}
+_DROPPED_RESULT_KEYS = ("execution_provenance", "executed_code_digest", "rule_reference")
+
+
+def _unsupported():
+    raise ProducerRefused("PROJECT_WRITE_MUTATION_UNSUPPORTED", 422)
+
+
+def _authored_plan(canonical):
+    """Split a canonical mutation set into the bounded authored subset; else 422."""
+    if not isinstance(canonical, dict) or set(canonical) - _AUTHORED_KEYS:
+        _unsupported()
+    lists = {key: canonical.get(key) or [] for key in
+             ("removed", "added", "set_layer", *_STYLE_OPS)}
+    if not all(isinstance(value, list) for value in lists.values()):
+        _unsupported()
+    removed, added, set_layer = lists["removed"], lists["added"], lists["set_layer"]
+    style = {op: lists[op] for op in _STYLE_OPS}
+    if (len(removed) > MAX_AUTHORED_REMOVED or len(added) > MAX_AUTHORED_ADDED
+            or len(set_layer) + sum(len(rows) for rows in style.values()) > MAX_AUTHORED_PROPERTY_OPS):
+        _unsupported()
+    if not all(isinstance(handle, str) and handle for handle in removed):
+        _unsupported()
+    for row in added:
+        if (not isinstance(row, dict) or set(row) != _POLYLINE_KEYS or row["xdata"] is not None
+                or not isinstance(row["layer"], str) or not row["layer"]
+                or not isinstance(row["closed"], bool) or not isinstance(row["pts"], list)
+                or not 2 <= len(row["pts"]) <= MAX_ADDED_POINTS):
+            _unsupported()
+    for row in set_layer:
+        if (not isinstance(row, dict) or set(row) != {"handle", "layer"}
+                or not isinstance(row["handle"], str) or not isinstance(row["layer"], str)):
+            _unsupported()
+    for op, (_code, key, _prop) in _STYLE_OPS.items():
+        for row in style[op]:
+            if not isinstance(row, dict) or set(row) != {"handle", key} or not isinstance(row["handle"], str):
+                _unsupported()
+    removed_set = {handle.upper() for handle in removed}
+    targets = {row["handle"].upper() for row in set_layer}
+    targets |= {row["handle"].upper() for rows in style.values() for row in rows}
+    if removed_set & targets or len(removed_set) != len(removed):
+        _unsupported()
+    kinds = canonical.get("removed_kinds") or {}
+    if not isinstance(kinds, dict) or {str(h).upper() for h in kinds} - removed_set:
+        _unsupported()
+    return removed, added, set_layer, style
+
+
+def _authored_parse(raw):
+    try:
+        return dxf_intake.parse_dxf_bytes(raw, source_name="source")
+    except Exception:
+        _refuse_source()
+
+
+def _layer_catalog(pairs):
+    """(ENDTAB index, {casefold name: record bounds}) of the LAYER table, or None."""
+    tables = _section(pairs, "TABLES")
+    if tables is None:
+        return None
+    in_layer, layer_rows, endtab = False, [], None
+    for a, b in _records(pairs, tables):
+        kind = pairs[a].value
+        if kind == "TABLE":
+            in_layer = any(p.code == 2 and p.value == "LAYER" for p in pairs[a:b])
+        elif kind == "ENDTAB" and in_layer:
+            endtab, in_layer = a, False
+        elif in_layer:
+            layer_rows.append((a, b))
+    if endtab is None:
+        return None
+    return endtab, {p.value.casefold(): (a, b) for a, b in layer_rows
+                    for p in pairs[a:b] if p.code == 2}
+
+
+def _model_space_handle(pairs):
+    """The *Model_Space BLOCK_RECORD handle from the TABLES section, else refuse (409).
+
+    Never read from an entity: a 102 {ACAD_REACTORS} brace can put a reactor 330 first.
+    """
+    tables = _section(pairs, "TABLES")
+    if tables is None:
+        _refuse_source()
+    in_blocks, found = False, []
+    for a, b in _records(pairs, tables):
+        kind = pairs[a].value
+        if kind == "TABLE":
+            in_blocks = any(p.code == 2 and p.value == "BLOCK_RECORD" for p in pairs[a:b])
+        elif kind == "ENDTAB":
+            in_blocks = False
+        elif in_blocks and kind == "BLOCK_RECORD":
+            names = [p.value for p in pairs[a:b] if p.code == 2]
+            if len(names) == 1 and names[0].casefold() == "*model_space":
+                found.append([p.value for p in pairs[a:b] if p.code == 5])
+    if len(found) != 1 or len(found[0]) != 1 or not found[0][0]:
+        _refuse_source()
+    return _ascii(found[0][0])
+
+
+def _common_region(pairs, a, b):
+    """The record's common-group region: index a+1 up to its first subclass marker."""
+    end = next((j for j in range(a + 1, b)
+                if pairs[j].code == 100 and pairs[j].value != "AcDbEntity"), None)
+    if end is None:
+        end = next((j for j in range(a + 1, b) if pairs[j].code == 10), b)
+    return a + 1, end
+
+
+def _ascii(value):
+    if not isinstance(value, str) or not value.isascii() or "\r" in value or "\n" in value:
+        _refuse_source()
+    return value
+
+
+def splice_authored(source, intake, canonical):
+    """Apply a bounded authored mutation set to the exact source DXF bytes.
+
+    Supported: removal of LWPOLYLINE/LINE/CIRCLE/ARC records, fresh LWPOLYLINE
+    records, and in-place layer/colour/linetype/lineweight edits of the common
+    group region. Every other byte is preserved in order. Never regenerates DXF.
+    Anything that cannot be changed faithfully fails closed (409) and an op outside
+    the supported set is refused (422); the re-parsed output must match the plan
+    exactly (fidelity control) or nothing is returned.
+    """
+    removed, added, set_layer, style = _authored_plan(canonical)
+    before = _authored_parse(source)
+    if _geometry(before) != _geometry(intake):
+        _refuse_source()
+    property_handles = {row["handle"] for row in set_layer}
+    property_handles |= {row["handle"] for rows in style.values() for row in rows}
+    before_props = before.get("properties") or {}
+    intake_props = intake.get("properties") or {}
+    if any(before_props.get(h) != intake_props.get(h) for h in property_handles):
+        _refuse_source()
+    pairs, eol = _pairs(source)
+    entities = _section(pairs, "ENTITIES")
+    if entities is None:
+        _refuse_source()
+    records = _records(pairs, entities)
+    removed_set = {h.upper() for h in removed}
+    targeted = removed_set | {h.upper() for h in property_handles}
+    owners = {}
+    for a, b in records:
+        handles = {p.value.upper() for p in pairs[a:b] if p.code == 5}
+        if len(handles) > 1:
+            _refuse_source()
+        for handle in handles & targeted:
+            owners.setdefault(handle, []).append((a, b))
+    if any(len(owners.get(handle, ())) != 1 for handle in targeted):
+        _refuse_source()
+
+    def kind(handle):
+        return pairs[owners[handle][0][0]].value
+
+    # Removals: whole records dropped; nothing else may point at them (one pass).
+    inside = bytearray(len(pairs))
+    removed_layers = set()
+    for handle in removed_set:
+        a, b = owners[handle][0]
+        if kind(handle) not in _REMOVABLE_KINDS:
+            _unsupported()
+        if any(p.code == 102 for p in pairs[a:b]):
+            _refuse_source()
+        removed_layers.update(p.value for p in pairs[a:b] if p.code == 8)
+        inside[a:b] = b"\x01" * (b - a)
+    if removed_set and any(not inside[j] and p.code in _POINTER_CODES and p.value.upper() in removed_set
+                           for j, p in enumerate(pairs)):
+        _refuse_source()
+
+    # Property edits: per record, code -> new value, and codes to delete.
+    edits = {}
+    for row in set_layer:
+        handle = row["handle"].upper()
+        if kind(handle) not in _REMOVABLE_KINDS:
+            _unsupported()
+        edits.setdefault(handle, ({}, set()))[0][8] = _ascii(row["layer"])
+    for op, (code, key, _prop) in _STYLE_OPS.items():
+        for row in style[op]:
+            handle = row["handle"].upper()
+            if kind(handle) not in _STYLABLE_KINDS:
+                _unsupported()
+            value = row[key]
+            if code in (62, 370) and (type(value) is not int):
+                _unsupported()
+            sets, deletes = edits.setdefault(handle, ({}, set()))
+            sets[code] = _ascii(str(value))
+            if op == "set_color":
+                deletes.update((420, 430))
+    replaced, previous_layers, relayered = {}, set(), {}
+    for handle, (sets, deletes) in edits.items():
+        a, b = owners[handle][0]
+        start, end = _common_region(pairs, a, b)
+        region = pairs[start:end]
+        if sum(p.code == 8 for p in region) != 1 or any(
+                sum(p.code == code for p in region) > 1 for code in (6, 62, 370)):
+            _refuse_source()
+        layer_now = next(p.value for p in region if p.code == 8)
+        if 8 in sets:
+            previous_layers.add(layer_now)
+            relayered[handle] = (sets[8], layer_now)
+        out, layer_at, present = [], None, set()
+        for j in range(a, b):
+            pair = pairs[j]
+            if start <= j < end and pair.code in deletes:
+                continue
+            if start <= j < end and pair.code in sets:
+                out.append(_group(pair.code, sets[pair.code], eol))
+                present.add(pair.code)
+            else:
+                out.append(pair.raw)
+            if start <= j < end and pair.code == 8:
+                layer_at = len(out)
+        missing = [_group(code, sets[code], eol) for code in (6, 62, 370)
+                   if code in sets and code not in present]
+        out[layer_at:layer_at] = missing
+        replaced[a] = (b, b"".join(out))
+
+    # Fresh handles only when something new is allocated; property edits keep $HANDSEED.
+    allocation = {"next": None, "seed": None}
+
+    def fresh():
+        if allocation["next"] is None:
+            try:
+                allocation["next"], allocation["seed"] = _fresh_handle(pairs)
+            except (ValueError, TypeError):
+                _refuse_source()
+        handle = f"{allocation['next']:X}"
+        allocation["next"] += 1
+        return handle
+
+    catalog = _layer_catalog(pairs)
+    insert_before, registered = {}, set()
+
+    def register(layer, template_layer):
+        if catalog is None:
+            return  # a table-less DXF names layers by use
+        endtab, names = catalog
+        if layer.casefold() in names or layer.casefold() in registered:
+            return
+        template = names.get(str(template_layer).casefold())
+        if template is None or any(p.code == 102 or p.code >= 1000 for p in pairs[slice(*template)]):
+            _refuse_source()
+        handle = fresh()
+        clone = [(_group(2, layer, eol) if p.code == 2 else
+                  _group(5, handle, eol) if p.code == 5 else p.raw) for p in pairs[slice(*template)]]
+        insert_before.setdefault(endtab, []).append(b"".join(clone))
+        registered.add(layer.casefold())
+
+    for handle in sorted(relayered):
+        new_layer, layer_now = relayered[handle]
+        register(new_layer, layer_now)
+
+    new_rows, new_records = [], []
+    if added:
+        owner_record = next(((a, b) for a, b in records
+                             if any((p.code, p.value) == (100, "AcDbEntity") for p in pairs[a:b])
+                             and any(p.code == 330 for p in pairs[a:b])
+                             and not any((p.code, p.value) == (67, "1") for p in pairs[a:b])), None)
+        if owner_record is None:
+            _refuse_source()
+        owner = _model_space_handle(pairs)
+        owner_layer = next((p.value for p in pairs[slice(*owner_record)] if p.code == 8), "0")
+        for row in added:
+            layer = _ascii(row["layer"])
+            points = row["pts"]
+            if not all(isinstance(point, list) and len(point) == 3 for point in points):
+                _refuse_source()
+            z = points[0][2]
+            if any(point[2] != z for point in points):
+                _refuse_source()
+            handle = fresh()
+            groups = [_group(0, "LWPOLYLINE", eol), _group(5, handle, eol), _group(330, owner, eol),
+                      _group(100, "AcDbEntity", eol), _group(8, layer, eol),
+                      _group(100, "AcDbPolyline", eol), _group(90, str(len(points)), eol),
+                      _group(70, "1" if row["closed"] else "0", eol)]
+            if z != 0.0:
+                groups.append(_group(38, _number(z), eol))
+            for point in points:
+                groups += [_group(10, _number(point[0]), eol), _group(20, _number(point[1]), eol)]
+            new_records.append(b"".join(groups))
+            new_rows.append({"layer": layer, "closed": row["closed"],
+                             "pts": [[float(v) for v in point] for point in points],
+                             "xdata": None, "handle": handle})
+            register(layer, owner_layer)
+        insert_before.setdefault(entities[1], []).extend(new_records)
+    if catalog is not None and insert_before.get(catalog[0]) and catalog[0] >= entities[0]:
+        _refuse_source()
+
+    seed = allocation["seed"] if allocation["next"] is not None else None
+    chunks, j = [], 0
+    while j < len(pairs):
+        chunks.extend(insert_before.get(j, ()))
+        if j in replaced:
+            end, data = replaced[j]
+            chunks.append(data)
+            j = end
+            continue
+        if inside[j]:
+            j += 1
+            continue
+        chunks.append(_group(5, f"{allocation['next']:X}", eol) if j == seed else pairs[j].raw)
+        j += 1
+    result = b"".join(chunks)
+
+    after = _authored_parse(result)
+    new_handles = {row["handle"].upper() for row in new_rows}
+    planned_layers = {row["handle"].upper(): row["layer"] for row in set_layer}
+
+    def handle_of(row):
+        return str(row.get("handle", "")).upper() if isinstance(row, dict) else ""
+
+    before_geo, after_geo = _geometry(before), _geometry(after)
+    for key in drawing_editor._GEOMETRY:
+        old, new = before_geo[key], after_geo[key]
+        if not isinstance(old, list) or not isinstance(new, list):
+            if old != new:
+                _refuse_source()
+            continue
+        expected = []
+        for row in old:
+            handle = handle_of(row)
+            if handle in removed_set:
+                continue
+            if handle in planned_layers:
+                row = {**row, "layer": planned_layers[handle]}
+            expected.append(row)
+        if expected != [row for row in new if handle_of(row) not in new_handles]:
+            _refuse_source()
+        fresh_rows = [row for row in new if handle_of(row) in new_handles]
+        if fresh_rows != (new_rows if key == "polylines" else []):
+            _refuse_source()
+    old_props = {str(h).upper(): v for h, v in (before.get("properties") or {}).items()}
+    new_props = {str(h).upper(): v for h, v in (after.get("properties") or {}).items()}
+    if len(old_props) != len(before.get("properties") or {}) or len(new_props) != len(after.get("properties") or {}):
+        _refuse_source()
+    planned_style = {}
+    for op, (_code, key, prop) in _STYLE_OPS.items():
+        for row in style[op]:
+            fields = planned_style.setdefault(row["handle"].upper(), {})
+            fields[prop] = row[key]
+            if op == "set_color":
+                fields["rgb"] = None
+    for handle in set(old_props) | set(new_props) | set(planned_style):
+        if handle in removed_set or handle in new_handles:
+            if handle in new_props:
+                _refuse_source()
+        elif handle in planned_style:
+            if new_props.get(handle) != {**(old_props.get(handle) or _DEFAULT_PROPERTIES),
+                                         **planned_style[handle]}:
+                _refuse_source()
+        elif new_props.get(handle) != old_props.get(handle):
+            _refuse_source()
+    old_layers, new_layers = set(before.get("layers") or []), set(after.get("layers") or [])
+    if new_layers - old_layers - set(planned_layers.values()) - {row["layer"] for row in added}:
+        _refuse_source()
+    if old_layers - new_layers - removed_layers - previous_layers:
+        _refuse_source()
+    skip = set(drawing_editor._GEOMETRY) | {"properties", "layers"}
+    for key in (set(before) | set(after)) - skip:
+        if key == "elevation_evidence":
+            # Removed records leave; a fresh polyline with its own 38 elevation joins.
+            old = [h for h in before.get(key) or [] if str(h).upper() not in removed_set]
+            new = after.get(key) or []
+            elevated = {row["handle"].upper() for row in new_rows if row["pts"][0][2] != 0.0}
+            if ([h for h in new if str(h).upper() not in new_handles] != old
+                    or {str(h).upper() for h in new if str(h).upper() in new_handles} - elevated):
+                _refuse_source()
+        elif before.get(key) != after.get(key):
+            _refuse_source()
+    return result
+
+
 def request_id_for(org_id, project_id, drawing_id, idempotency_key):
     """One confirmation key is one publication request in this drawing."""
     if (not isinstance(idempotency_key, str) or not idempotency_key
@@ -313,11 +778,127 @@ def request_id_for(org_id, project_id, drawing_id, idempotency_key):
     return uuid5(_NAMESPACE, f"{org_id}:{project_id}:{drawing_id}:{idempotency_key}")
 
 
+def _production_requires_microvm():
+    """Production runs authored bodies only in the E2B micro-VM tier."""
+    return runtime_posture._production_runtime() or write_loop._protected_live_posture()
+
+
+def _run_authored(tool, local, intake, params, tenant_key):
+    """Run an authored body ONLY out of process.
+
+    Returns (result, overlay, provenance, tier, executed_sha256), where
+    executed_sha256 hashes the exact source text handed to the sandbox (read once).
+    Never imports, execs or dynamically runs the body here. Tier "off" is forced
+    into the locked-down subprocess sandbox outside production; production demands
+    the E2B micro-VM and refuses (503) with zero sandbox calls otherwise.
+    """
+    tier = tool_loader._sandbox_tier()
+    if tier == "invalid":
+        raise ProducerRefused("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 503)
+    if _production_requires_microvm() and (
+            tier != "microvm"
+            or os.environ.get("LEAF_TOOL_SANDBOX_PROVIDER", "").strip().lower() != "e2b"):
+        raise ProducerRefused("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 503)
+    if tier not in ("microvm", "subprocess", "off"):
+        raise ProducerRefused("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 503)
+    path = Path(local)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, ValueError):
+        raise ProducerRefused("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 503) from None
+    encoded = text.encode("utf-8")
+    if len(encoded) > tool_loader._SANDBOX_LIMITS["source_bytes"]:
+        raise ProducerRefused("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 503)
+    executed = hashlib.sha256(encoded).hexdigest()
+    provenance = None
+    if tier == "microvm":
+        kind, payload = tool_loader._run_source_in_sandbox_e2b(
+            text, path.name, deepcopy(intake), deepcopy(params), tenant_id=tenant_key)
+        if kind == "ok" and isinstance(payload, tool_loader._MicrovmSuccess):
+            payload, provenance = payload.ret, payload.provenance
+    else:
+        kind, payload = tool_loader._run_source_in_sandbox(
+            text, path.name, deepcopy(intake), deepcopy(params))
+    if kind == "infra_error":
+        raise ProducerRefused("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 503)
+    if kind != "ok":
+        raise ProducerRefused("PROJECT_WRITE_MUTATION_INVALID", 422)
+    coerced = tool_loader._coerce(payload)
+    if isinstance(coerced, dict):
+        if coerced.get("ok") is not True or not isinstance(coerced.get("result"), dict):
+            raise ProducerRefused("PROJECT_WRITE_MUTATION_INVALID", 422)
+        result, overlay = coerced["result"], coerced.get("overlay")
+    else:
+        result, overlay = coerced
+    if not isinstance(result, dict) or not isinstance(result.get("mutations"), dict):
+        raise ProducerRefused("PROJECT_WRITE_MUTATION_INVALID", 422)
+    try:
+        json.dumps(result, allow_nan=False)
+        json.dumps(overlay, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        raise ProducerRefused("PROJECT_WRITE_MUTATION_INVALID", 422) from None
+    result = {key: value for key, value in result.items() if key not in _DROPPED_RESULT_KEYS}
+    return result, overlay, provenance, "microvm" if tier == "microvm" else "subprocess", executed
+
+
+def _commit_authored(tenant, project_id, drawing_id, parent_id, tool, params, local, *,
+                     catalog_digest, capability, request_id, parent, params_json, tenant_key):
+    schema = tool.get("params") or {}
+    tool_params = params
+    if ("drawing_id" in params and isinstance(schema, dict) and schema.get("additionalProperties") is False
+            and "drawing_id" not in (schema.get("properties") or {})
+            and not schema.get("patternProperties")):
+        tool_params = {key: value for key, value in params.items() if key != "drawing_id"}
+    if tool_loader.validate_params(tool, tool_params):
+        raise ProducerRefused("PROJECT_WRITE_PARAMS_INVALID", 400)
+    result, overlay, provenance, tier, executed = _run_authored(
+        tool, local, parent.intake, tool_params, tenant_key)
+    verified = (provenance is not None and write_loop._valid_microvm_provenance(provenance)
+                and isinstance(executed, str) and provenance.get("source_sha256") == executed)
+    if _production_requires_microvm() and not verified:
+        raise ProducerRefused("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 503)
+    # Raw key allowlist before the validator ever sees an unsupported op.
+    if set(result["mutations"]) - _AUTHORED_RAW_KEYS:
+        _unsupported()
+    try:
+        canonical = mutation_plan.validate_mutations(
+            parent.intake, result["mutations"], allow_transforms=True, allow_xdata=True,
+            reject_noop=True)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise ProducerRefused("PROJECT_WRITE_MUTATION_INVALID", 422) from None
+    _authored_plan(canonical)  # unsupported ops refuse before the source is read
+    source, source_sha256 = drawing_editor.read_dxf(tenant, project_id, drawing_id, parent_id)
+    output = splice_authored(source, parent.intake, canonical)
+    receipt = drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_id, output,
+                                      request_id=request_id, capability=capability)
+    producer = {
+        "schema": SCHEMA, "tool": tool["name"], "tool_version": tool.get("version"),
+        "entry": tool["entry"], "catalog_digest": catalog_digest,
+        "params_sha256": hashlib.sha256(params_json.encode("utf-8")).hexdigest(),
+        "input_version_id": str(parent_id), "input_intake_sha256": parent.intake_sha256,
+        "input_source_sha256": source_sha256, "request_id": str(request_id),
+        "source_mutation": "authored-splice", "authored": True,
+        "executed_source_sha256": executed, "sandbox_tier": tier,
+        "mutations_sha256": hashlib.sha256(mutation_plan.canonical_json_bytes(canonical)).hexdigest(),
+        "output_source_sha256": receipt["source_sha256"],
+        "output_intake_sha256": receipt["intake_sha256"],
+    }
+    if verified:
+        producer["execution_provenance"] = provenance
+    return {"result": result, "overlay": overlay, "receipt": receipt, "producer": producer}
+
+
 def commit(tenant, project_id, drawing_id, parent_id, tool, params, *,
-           catalog_digest, idempotency_key, capability):
+           catalog_digest, idempotency_key, capability, tool_source=None):
     entry = producer_entry(tool)
+    local = None
     if entry is None:
-        raise ProducerRefused("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 409)
+        tenant_key = str(tenant)
+        if (tool_source == deps.TOOL_SOURCE_TENANT_REPO
+                and authored_source(tool, tenant_key) == deps.TOOL_SOURCE_TENANT_REPO):
+            local = authored_entry(tool, tenant_key, deps.TOOL_SOURCE_TENANT_REPO)
+        if local is None:
+            raise ProducerRefused("PROJECT_WRITE_PRODUCER_UNAVAILABLE", 409)
     if not isinstance(catalog_digest, str) or not catalog_digest:
         raise ProducerRefused("PROJECT_WRITE_CONFIRMATION_REQUIRED", 409)
     try:
@@ -332,6 +913,15 @@ def commit(tenant, project_id, drawing_id, parent_id, tool, params, *,
     org_id, _actor = project._access(tenant, project_id, write=True)
     request_id = request_id_for(org_id, project_id, drawing_id, idempotency_key)
     parent = project.resolve_context(tenant, project_id, parent_id, drawing_id=drawing_id, write=True)
+    if entry is None:
+        # No tenant code runs without a checkout capability; save_dxf still owns the
+        # full lease, parent and replay checks.
+        if not isinstance(capability, str) or not capability:
+            project.refuse("CHECKOUT_REQUIRED")
+        return _commit_authored(tenant, project_id, drawing_id, parent_id, tool, params, local,
+                                catalog_digest=catalog_digest, capability=capability,
+                                request_id=request_id, parent=parent, params_json=params_json,
+                                tenant_key=str(tenant))
     annotation = tool["name"] == "solar-string-tags"
     try:
         result, overlay = _builtin(entry).run(deepcopy(parent.intake), deepcopy(params))

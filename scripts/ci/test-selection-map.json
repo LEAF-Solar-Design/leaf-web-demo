@@ -214,6 +214,7 @@
     "server-x04-intake-selection-3",
     "server-x04-intake-selection-4",
     "server-project-string-tags",
+    "server-project-authored-write",
     "server-solar-string-tags",
     "server-approval-consume",
     "server-approval-policy",

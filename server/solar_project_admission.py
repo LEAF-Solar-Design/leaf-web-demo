@@ -350,7 +350,9 @@ def project_drawing_tool_availability(tool, tenant, *, read_tool, exact_version,
     read_tool is the run route's own admission predicate for the existing project read
     executor (routers.jobs._is_project_read_tool), which binds the run to an exact canonical
     version. write_tool is the run route's project write predicate (a registered drawing.write
-    builtin with a server-owned producer in project_drawing_write). Only such a tool with an
+    builtin with a server-owned producer in project_drawing_write, or an eligible
+    tenant-authored drawing.write tool from the tenant's own repo with an authored project
+    producer, project_drawing_write.authored_entry). Only such a tool with an
     exact version is available, and only when the tenant is entitled to the tool's required
     capability. Every other non-Solar tool has no project executor and stays typed
     unavailable. Never raises.

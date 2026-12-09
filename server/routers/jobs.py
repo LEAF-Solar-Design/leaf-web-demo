@@ -728,13 +728,19 @@ def _run_project_read(tool, tenant, headers, req, params, *, persist=False,
     return JSONResponse(status_code=status, content=body, headers={"Cache-Control": "no-store"})
 
 
-def _is_project_write_tool(tool):
-    """A registered drawing.write builtin with a server-owned project producer."""
+def _is_project_write_tool(tool, tenant=None, source=None):
+    """A drawing.write tool with a project producer: a registered server-owned builtin,
+    or (only with a tenant and its winning catalog tier) an eligible tenant-repo
+    authored tool. With tenant None this is exactly the builtin-only predicate."""
     import project_drawing_write
-    return project_drawing_write.producer_entry(tool) is not None
+    if project_drawing_write.producer_entry(tool) is not None:
+        return True
+    return tenant is not None and project_drawing_write.authored_entry(
+        tool, str(tenant), source) is not None
 
 
-def _run_project_write(tool, tenant, headers, req, params, *, idempotency_key, capability):
+def _run_project_write(tool, tenant, headers, req, params, *, idempotency_key, capability,
+                       tool_source=None):
     """Reviewed project write: one confirmation commits one immutable project version."""
     import project_drawing_editor
     import project_drawing_write
@@ -748,7 +754,8 @@ def _run_project_write(tool, tenant, headers, req, params, *, idempotency_key, c
         committed = project_drawing_write.commit(
             tenant, binding.project_id, binding.drawing_id, binding.input_version_id,
             tool, params, catalog_digest=req.catalog_digest,
-            idempotency_key=idempotency_key, capability=capability)
+            idempotency_key=idempotency_key, capability=capability,
+            tool_source=tool_source)
     except project_drawing_write.ProducerRefused as exc:
         return JSONResponse(status_code=exc.status, content=with_envelope_fields({
             "error": error_obj(ErrorCode.BAD_PARAMS, exc.code, retryable=False),
@@ -1208,7 +1215,8 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
             ),
             idempotency_key=idempotency_key, selected_binding=selected_binding)
 
-    if isinstance(x_project_id, str) and x_project_id and _is_project_write_tool(tool):
+    if (isinstance(x_project_id, str) and x_project_id
+            and _is_project_write_tool(tool, tenant_id, tool_source)):
         if selected_binding is not None:
             return error_response(ErrorCode.BAD_PARAMS, "project_adapter_unavailable",
                                   retryable=False, status_code=409)
@@ -1217,7 +1225,8 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
             params.pop("drawing_id", None)
         return _run_project_write(tool, tenant_id, (x_org_id, x_project_id), req, params,
                                   idempotency_key=idempotency_key,
-                                  capability=x_checkout_capability)
+                                  capability=x_checkout_capability,
+                                  tool_source=tool_source)
 
     # An authored tool that declares the W1 graph intake is pinned and anonymous
     # exactly like the trusted read kind; only the broker's execution differs.
