@@ -266,3 +266,95 @@ export function resizeCameraAction({ frustumWidth, frustumHeight, width, height,
   if (width === frustumWidth && height === frustumHeight) return 'none'
   return sculpture !== true && !!safe && fitted === true ? 'refit' : 'frustum'
 }
+
+// Content framing (operator 2026-12-09: "fit the view to the drawing's meaningful
+// content ... one stray far entity must not shrink everything"). Pure and bounded:
+// O(n log n) over the entity boxes, two typed-array sorts, no per-point work.
+const MIN_CONTENT_ENTITIES = 5
+const CONTENT_TRIM = 0.1
+const CONTENT_MAX_DROP_SHARE = 0.1
+// Trimming must buy at least this much span, or the full extents stay.
+const CONTENT_MIN_GAIN = 1.5
+
+function boxUsable(box) {
+  return !!box && [box.minX, box.minY, box.maxX, box.maxY].every(Number.isFinite)
+    && box.maxX >= box.minX && box.maxY >= box.minY
+}
+
+function unionBoxes(boxes) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const box of boxes) {
+    if (box.minX < minX) minX = box.minX
+    if (box.minY < minY) minY = box.minY
+    if (box.maxX > maxX) maxX = box.maxX
+    if (box.maxY > maxY) maxY = box.maxY
+  }
+  return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null
+}
+
+/**
+ * Bounds of a drawing's main entity cluster: the union of every entity box whose
+ * centre lies within one core span of the trimmed (10th to 90th percentile)
+ * centre box. Falls back to the full extents when there are too few entities,
+ * when trimming would drop more than a stray few (two real clusters stay
+ * framed together), or when it would not shrink the span meaningfully.
+ * Null on no usable box; fails closed on malformed boxes by skipping them.
+ */
+export function contentBounds(boxes) {
+  const list = Array.isArray(boxes) ? boxes.filter(boxUsable) : []
+  const full = unionBoxes(list)
+  const n = list.length
+  if (!full || n < MIN_CONTENT_ENTITIES) return full
+  const xs = new Float64Array(n), ys = new Float64Array(n), sizes = new Float64Array(n)
+  for (let i = 0; i < n; i++) {
+    xs[i] = (list[i].minX + list[i].maxX) / 2
+    ys[i] = (list[i].minY + list[i].maxY) / 2
+    sizes[i] = Math.max(list[i].maxX - list[i].minX, list[i].maxY - list[i].minY)
+  }
+  xs.sort(); ys.sort(); sizes.sort()
+  const lo = Math.ceil(CONTENT_TRIM * (n - 1)), hi = n - 1 - lo
+  // Coincident centres (a stack of equal panels) borrow the median entity size.
+  const span = Math.max(xs[hi] - xs[lo], ys[hi] - ys[lo], sizes[n >> 1])
+  if (!(span > 0)) return full
+  const minX = xs[lo] - span, maxX = xs[hi] + span, minY = ys[lo] - span, maxY = ys[hi] + span
+  const kept = list.filter((box) => {
+    const x = (box.minX + box.maxX) / 2, y = (box.minY + box.maxY) / 2
+    return x >= minX && x <= maxX && y >= minY && y <= maxY
+  })
+  const dropped = n - kept.length
+  if (dropped === 0 || dropped > Math.max(1, Math.floor(n * CONTENT_MAX_DROP_SHARE))) return full
+  const core = unionBoxes(kept)
+  const fullSpan = Math.max(full.maxX - full.minX, full.maxY - full.minY)
+  const coreSpan = Math.max(core.maxX - core.minX, core.maxY - core.minY)
+  return coreSpan > 0 && fullSpan / coreSpan >= CONTENT_MIN_GAIN ? core : full
+}
+
+/** Handles present in `next` that are new or whose signature changed since `previous` (both Map handle -> string). */
+export function changedHandles(previous, next) {
+  if (!(previous instanceof Map) || !(next instanceof Map)) return []
+  const changed = []
+  for (const [handle, signature] of next) if (previous.get(handle) !== signature) changed.push(handle)
+  return changed
+}
+
+/**
+ * What a new drawing version frames: the geometry the run touched, grown to at
+ * least `minShare` of the content span on each axis so a one-entity edit keeps
+ * its surroundings; the content bounds when nothing usable was touched or when
+ * the run rewrote most of the drawing (more than `maxTouchedShare` of handles).
+ */
+export function versionFocusBounds({ touched, touchedCount = 0, totalCount = 0, content, minShare = 0.2, maxTouchedShare = 0.5 }) {
+  if (!boxUsable(content)) return boxUsable(touched) ? { ...touched } : null
+  if (!boxUsable(touched) || !(touchedCount > 0) || !(totalCount > 0) || touchedCount > totalCount * maxTouchedShare) return { ...content }
+  const span = Math.max(content.maxX - content.minX, content.maxY - content.minY)
+  const minSize = span * minShare
+  const grow = (lo, hi) => {
+    const size = hi - lo
+    if (size >= minSize) return [lo, hi]
+    const mid = (lo + hi) / 2
+    return [mid - minSize / 2, mid + minSize / 2]
+  }
+  const [minX, maxX] = grow(touched.minX, touched.maxX)
+  const [minY, maxY] = grow(touched.minY, touched.maxY)
+  return { minX, minY, maxX, maxY }
+}

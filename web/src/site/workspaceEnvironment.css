@@ -145,6 +145,21 @@
   --ck-canvas-top-live: max(var(--ck-canvas-top), var(--cockpit-band-bottom, 0px), var(--environment-strip-bottom));
 }
 @media (min-width: 1024px) {
+  /* The static desktop canvas top counts the product nav and the full ribbon,
+     which this shell hides or collapses: it sat 34px below the real document
+     tab row. DraftingRibbon measures that row into --cockpit-band-bottom on
+     desktop, so trust the measurement and keep the static top as its fallback. */
+  .studio-shell:has(.workspace-environment:is([data-profile="cad"], [data-profile="solar"])) .app[data-studio-shell][data-surface][data-environment-panel] {
+    --ck-canvas-top-live: max(var(--cockpit-band-bottom, var(--ck-canvas-top)), var(--environment-strip-bottom));
+  }
+}
+@media (min-width: 1024px) and (pointer: fine) {
+  /* A mouse needs no 44px row: the strip drops to 40px (34px controls, above
+     the 24px minimum target) and gives the drawing that height back. */
+  .studio-shell:has(.workspace-environment:is([data-profile="cad"], [data-profile="solar"])) { --environment-strip-height: 40px; }
+  .workspace-environment:is([data-profile="cad"], [data-profile="solar"]) .environment-strip :is(button, select) { min-height: 34px; }
+}
+@media (min-width: 1024px) {
   .studio-shell .app[data-studio-shell="cockpit"]:is([data-surface="cad"], [data-surface="solar"])[data-environment-panel="studio"] {
     --ck-rail-width: clamp(320px, var(--leaf-chat-width, 640px), min(45vw, calc(100vw - 24px)));
   }
@@ -251,3 +266,16 @@
 }
 .environment-strip .environment-external-link { display: inline-flex; align-items: center; gap: 4px; padding-inline: 6px; min-height: 24px; border: 1px solid var(--leaf-line); border-radius: var(--leaf-radius-control); background: var(--leaf-surface); color: var(--leaf-ink); font-size: 12px; text-decoration: none; white-space: nowrap; box-sizing: border-box; }
 .environment-strip .environment-external-link:hover, .environment-strip .environment-external-link:focus-visible { border-color: var(--leaf-accent); }
+/* Focus drawing (useCanvasFocus): the properties pane and the overview leave the
+   canvas edge, so the occluder measure sees them at zero size and a fitted
+   drawing refits to the larger safe rect. Ribbon, navigation and command line stay. */
+.environment-strip button[aria-pressed="true"] { border-color: var(--leaf-accent); }
+.studio-shell:has(.workspace-environment[data-canvas-focus="on"]) .app[data-studio-shell] { --ck-pane: 0px; }
+.studio-shell:has(.workspace-environment[data-canvas-focus="on"]) .app[data-studio-shell] :is(.properties-dock, [data-cad-overview]) { display: none !important; }
+@media (min-width: 1024px) {
+  /* With the sidebars gone the floating canvas controls take the canvas edge
+     instead of the hidden catalog's inset (ENVIRONMENT_OCCLUDERS reserves it). */
+  .studio-shell:has(.workspace-environment[data-canvas-focus="on"]) .app[data-studio-shell][data-surface] :is(.drawing-navigation, .cockpit-view, .result-block, .drawing-objects-panel) {
+    left: 8px !important; max-width: calc(100vw - 24px);
+  }
+}

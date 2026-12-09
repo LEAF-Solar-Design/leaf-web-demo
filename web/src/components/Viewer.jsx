@@ -1,6 +1,6 @@
 import { observationDrawingKey } from '../lib/projectDrawingObservation.js'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from 'react'
-import { applyCameraCarry, applyViewPose, cameraCarry, cameraCarryKey, cameraPose, captureCameraCarry, insertGlyphScale, nextFitState, pickLineThreshold, resizeCameraAction, rollDrawingCamera, safeFitFrustum, safeCenterShift, safeRectCameraAction, unprojectClientToPlane } from './viewerMath.js'
+import { applyCameraCarry, applyViewPose, cameraCarry, cameraCarryKey, cameraPose, captureCameraCarry, insertGlyphScale, nextFitState, pickLineThreshold, contentBounds, changedHandles, versionFocusBounds, resizeCameraAction, rollDrawingCamera, safeFitFrustum, safeCenterShift, safeRectCameraAction, unprojectClientToPlane } from './viewerMath.js'
 import { blockDefinitions } from './viewerIntake.js'
 import { drawingOrigin, finiteXY, localPositions } from './viewerLocalFrame.js'
 import { vertexZ, vertexSegments } from './viewerVertexZ.js'
@@ -288,6 +288,9 @@ const Viewer = forwardRef(function Viewer(
   const fittedRef = useRef(false)
   // The camera the last build of this engine document left behind, restored by the next build when the drafter had moved the view.
   const viewCarryRef = useRef(null)
+  // The last scene's per-handle geometry signatures, so a new version of the
+  // same drawing can frame what the run touched (versionFocusBounds).
+  const sceneSignaturesRef = useRef(null)
   const interactingRef = useRef(false)
   // Latest onSelectEntity kept in a ref so the (one-time) pointer handler never
   // fires a stale closure.
@@ -447,14 +450,71 @@ const Viewer = forwardRef(function Viewer(
       if (x > maxX) maxX = x
       if (y > maxY) maxY = y
     }
-    for (const pl of polylines) for (const p of pl.pts) grow(p[0], p[1])
-    for (const ins of inserts) if (ins.pt) grow(ins.pt[0], ins.pt[1])
-    for (const f of faces3d) for (const p of [f.p1, f.p2, f.p3, f.p4]) if (p) grow(p[0], p[1])
+    // One box per entity (handles aggregate their pieces) feeds content framing;
+    // one signature per handle feeds the touched-geometry diff. One pass over
+    // the points that the raw extents walk already makes.
+    const entityBoxes = []
+    const byHandle = new Map()
+    const track = (handle, layer, pts) => {
+      let eMinX = Infinity, eMinY = Infinity, eMaxX = -Infinity, eMaxY = -Infinity, s1 = 0, s2 = 0
+      for (let i = 0; i < pts.length; i++) {
+        const x = pts[i][0], y = pts[i][1]
+        grow(x, y)
+        if (x < eMinX) eMinX = x
+        if (y < eMinY) eMinY = y
+        if (x > eMaxX) eMaxX = x
+        if (y > eMaxY) eMaxY = y
+        s1 += x * (i + 1); s2 += y * (i + 2)
+      }
+      if (!(eMaxX >= eMinX)) return
+      if (handle == null || handle === '') { entityBoxes.push({ minX: eMinX, minY: eMinY, maxX: eMaxX, maxY: eMaxY }); return }
+      const entry = byHandle.get(handle)
+      if (!entry) {
+        byHandle.set(handle, { minX: eMinX, minY: eMinY, maxX: eMaxX, maxY: eMaxY, n: pts.length, s1, s2, layer })
+        return
+      }
+      entry.minX = Math.min(entry.minX, eMinX); entry.minY = Math.min(entry.minY, eMinY)
+      entry.maxX = Math.max(entry.maxX, eMaxX); entry.maxY = Math.max(entry.maxY, eMaxY)
+      entry.n += pts.length; entry.s1 += s1; entry.s2 += s2
+    }
+    for (const pl of polylines) track(pl.handle, pl.layer, pl.pts)
+    for (const ins of inserts) if (ins.pt) track(ins.handle, ins.layer, [ins.pt])
+    for (const f of faces3d) track(f.handle, f.layer, [f.p1, f.p2, f.p3, f.p4].filter(Boolean))
+    const signatures = new Map()
+    for (const [handle, entry] of byHandle) {
+      entityBoxes.push(entry)
+      signatures.set(handle, `${entry.n}|${entry.s1}|${entry.s2}|${entry.layer ?? ''}`)
+    }
     if (!isFinite(minX)) { minX = -1; minY = -1; maxX = 1; maxY = 1 }
     const dataW = maxX - minX || 1
     const dataH = maxY - minY || 1
     const cx = minX / 2 + maxX / 2
     const cy = minY / 2 + maxY / 2
+    // What the default fit frames: the main entity cluster, or, for a new
+    // version of the same drawing pushed by a run, the geometry it touched.
+    // Raw extents still size the clip planes and the sculpture. Engine edits
+    // (the drafter's own) and live AutoCAD polls keep the content fit.
+    const content = contentBounds(entityBoxes) || { minX, minY, maxX, maxY }
+    const previousScene = sceneSignaturesRef.current
+    sceneSignaturesRef.current = { drawingKey: sceneDrawingKey, signatures }
+    let versionFocus = null
+    if (previousScene && previousScene.drawingKey === sceneDrawingKey && activeIntake.source !== 'engine' && !bridge) {
+      const touched = changedHandles(previousScene.signatures, signatures)
+      if (touched.length) {
+        let tMinX = Infinity, tMinY = Infinity, tMaxX = -Infinity, tMaxY = -Infinity
+        for (const handle of touched) {
+          const box = byHandle.get(handle)
+          tMinX = Math.min(tMinX, box.minX); tMinY = Math.min(tMinY, box.minY)
+          tMaxX = Math.max(tMaxX, box.maxX); tMaxY = Math.max(tMaxY, box.maxY)
+        }
+        versionFocus = versionFocusBounds({ touched: { minX: tMinX, minY: tMinY, maxX: tMaxX, maxY: tMaxY },
+          touchedCount: touched.length, totalCount: signatures.size, content })
+      }
+    }
+    const frameFor = (bounds) => ({ cx: (bounds.minX + bounds.maxX) / 2, cy: (bounds.minY + bounds.maxY) / 2,
+      w: bounds.maxX - bounds.minX || dataW, h: bounds.maxY - bounds.minY || dataH })
+    const contentFrame = frameFor(content)
+    let fitFrame = versionFocus ? frameFor(versionFocus) : contentFrame
     const dataSpan = Math.max(dataW, dataH)
     let bridgeMinZ = 0, bridgeMaxZ = 0
     if (bridge) for (const pl of polylines) for (const p of pl.pts) {
@@ -801,7 +861,7 @@ const Viewer = forwardRef(function Viewer(
     function applyFrustum() {
       const w = mount.clientWidth, h = mount.clientHeight
       if (!sculpture && safeRectRef.current) {
-        const fit = safeFitFrustum({ width: w, height: h, safe: safeRectRef.current, bounds: { cx, cy, w: dataW, h: dataH } })
+        const fit = safeFitFrustum({ width: w, height: h, safe: safeRectRef.current, bounds: fitFrame })
         if (!fit) return null
         camera.left = -fit.halfW; camera.right = fit.halfW
         camera.top = fit.halfH; camera.bottom = -fit.halfH
@@ -810,14 +870,15 @@ const Viewer = forwardRef(function Viewer(
         return fit
       }
       const viewAspect = w / h
-      const dataAspect = dataW / dataH
+      const frameW = sculpture ? dataW : fitFrame.w, frameH = sculpture ? dataH : fitFrame.h
+      const dataAspect = frameW / frameH
       const margin = sculpture ? 1.28 : 1.08
       let halfW, halfH
       if (dataAspect > viewAspect) {
-        halfW = (dataW / 2) * margin
+        halfW = (frameW / 2) * margin
         halfH = halfW / viewAspect
       } else {
-        halfH = (dataH / 2) * margin
+        halfH = (frameH / 2) * margin
         halfW = halfH * viewAspect
       }
       camera.left = -halfW; camera.right = halfW
@@ -826,10 +887,12 @@ const Viewer = forwardRef(function Viewer(
       camera.updateProjectionMatrix()
     }
 
-    function fitToBounds() {
+    // `home` (the Fit tool, setView('home')) drops a version focus and frames the content.
+    function fitToBounds(home = false) {
+      if (home) fitFrame = contentFrame
       if (!sculpture) camera.up.set(0, 1, 0)
       const fit = applyFrustum()
-      const centerX = fit?.centerX ?? cx, centerY = fit?.centerY ?? cy
+      const centerX = fit?.centerX ?? (sculpture ? cx : fitFrame.cx), centerY = fit?.centerY ?? (sculpture ? cy : fitFrame.cy)
       const targetZ = bridge ? bridgeMinZ / 2 + bridgeMaxZ / 2
         : isFinite(minDisplayZ) && isFinite(maxDisplayZ)
           ? (minDisplayZ + maxDisplayZ) / 2
@@ -1250,7 +1313,7 @@ const Viewer = forwardRef(function Viewer(
             camera, renderer.domElement.getBoundingClientRect(), clientX, clientY)
         },
         setView(pose) {
-          if (pose === 'home') { fitToBounds(); return true }
+          if (pose === 'home') { fitToBounds(true); return true }
           if (pose && typeof pose === 'object') fittedRef.current = false
           const changed = applyViewPose(camera, controls.target, pose)
           if (changed) controls.update()
@@ -1373,7 +1436,7 @@ const Viewer = forwardRef(function Viewer(
       engineObservationBinding: observationBindingRef.current?.binding ?? null }),
     canSetFocusMarker: (bounds) => sceneReady() && validObjectBounds(bounds),
     setFocusMarker,
-    fit: () => stateRef.current?.fitToBounds(),
+    fit: () => stateRef.current?.fitToBounds(true),
     frame: (bounds, share = 0.4) => {
       const s = stateRef.current
       if (!s || s.sculpture || !bounds || !Number.isFinite(share) || share <= 0) return false
@@ -1425,7 +1488,7 @@ const Viewer = forwardRef(function Viewer(
     setView: (pose) => {
       const s = stateRef.current
       if (!s) return false
-      if (pose === 'home') { s.fitToBounds(); return true }
+      if (pose === 'home') { s.fitToBounds(true); return true }
       if (pose && typeof pose === 'object') fittedRef.current = false
       const changed = applyViewPose(s.camera, s.controls.target, pose)
       if (changed) s.controls.update()

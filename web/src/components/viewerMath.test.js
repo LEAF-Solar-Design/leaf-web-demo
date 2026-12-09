@@ -9,6 +9,9 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 
 import {
   applyCameraCarry,
+  changedHandles,
+  contentBounds,
+  versionFocusBounds,
   applyViewPose,
   cameraCarry,
   cameraCarryKey,
@@ -436,5 +439,46 @@ describe('camera carry', () => {
       frustumWidth: 800, frustumHeight: 600, width: 800, height: 600, fitted: true, sculpture: false,
       safe: { left: 0, top: 0, width: 800, height: 600 },
     })).toBe('none')
+  })
+})
+
+describe('content framing (operator 2026-12-09: a stray far entity must not shrink the drawing)', () => {
+  const box = (x, y, s = 1) => ({ minX: x, minY: y, maxX: x + s, maxY: y + s })
+  const grid = (n) => Array.from({ length: n }, (_, i) => box((i % 10) * 10, Math.floor(i / 10) * 10, 5))
+
+  it('drops one stray far entity from the frame', () => {
+    expect(contentBounds([...grid(100), box(1e6, 1e6)])).toEqual({ minX: 0, minY: 0, maxX: 95, maxY: 95 })
+  })
+
+  it('keeps the full extents for two real clusters, for small drawings and when trimming buys little', () => {
+    const left = grid(50)
+    const right = grid(50).map(b => ({ minX: b.minX + 5000, minY: b.minY, maxX: b.maxX + 5000, maxY: b.maxY }))
+    expect(contentBounds([...left, ...right])).toEqual({ minX: 0, minY: 0, maxX: 5095, maxY: 45 })
+    expect(contentBounds([box(0, 0), box(1000, 1000)])).toEqual({ minX: 0, minY: 0, maxX: 1001, maxY: 1001 })
+    expect(contentBounds([...grid(100), box(110, 0)])).toEqual({ minX: 0, minY: 0, maxX: 111, maxY: 95 })
+  })
+
+  it('frames a stack of coincident entities by their size, skips malformed boxes, and answers null on none', () => {
+    const stack = Array.from({ length: 20 }, () => box(0, 0, 4))
+    expect(contentBounds([...stack, box(9000, 0)])).toEqual({ minX: 0, minY: 0, maxX: 4, maxY: 4 })
+    expect(contentBounds([null, { minX: NaN }, box(1, 1)])).toEqual({ minX: 1, minY: 1, maxX: 2, maxY: 2 })
+    expect(contentBounds([])).toBeNull()
+  })
+
+  it('lists new and changed handles only', () => {
+    const before = new Map([['A', '1'], ['B', '2'], ['C', '3']])
+    const after = new Map([['A', '1'], ['B', '9'], ['D', '4']])
+    expect(changedHandles(before, after)).toEqual(['B', 'D'])
+    expect(changedHandles(null, after)).toEqual([])
+  })
+
+  it('frames touched geometry with a minimum share of the content, else the content', () => {
+    const content = { minX: 0, minY: 0, maxX: 100, maxY: 100 }
+    expect(versionFocusBounds({ touched: { minX: 50, minY: 50, maxX: 52, maxY: 52 }, touchedCount: 1, totalCount: 40, content }))
+      .toEqual({ minX: 41, minY: 41, maxX: 61, maxY: 61 })
+    expect(versionFocusBounds({ touched: { minX: 10, minY: 10, maxX: 60, maxY: 40 }, touchedCount: 3, totalCount: 40, content }))
+      .toEqual({ minX: 10, minY: 10, maxX: 60, maxY: 40 })
+    expect(versionFocusBounds({ touched: { minX: 0, minY: 0, maxX: 1, maxY: 1 }, touchedCount: 30, totalCount: 40, content })).toEqual(content)
+    expect(versionFocusBounds({ touched: null, touchedCount: 0, totalCount: 40, content })).toEqual(content)
   })
 })
