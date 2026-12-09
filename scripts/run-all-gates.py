@@ -263,6 +263,16 @@ def _py_pytest(*targets: str) -> List[str]:
             "-r", "s", "-p", "no:cacheprovider"]
 
 
+def _gate_selftest_workers() -> int:
+    """Bound xdist by the local CPU budget, with 0 or 1 selecting serial pytest."""
+    try:
+        requested = int(os.environ.get("LEAF_GATE_SELFTEST_WORKERS", "4"))
+        cpu_limit = int(os.environ.get("LEAF_CI_CPUS", "4"))
+    except ValueError:
+        return 1
+    return max(1, min(requested, cpu_limit, int(_effective_cpus()), 4))
+
+
 def _unprivileged_pytest(target: str) -> List[str]:
     if not sys.platform.startswith("linux"):
         return _py_pytest(target)
@@ -6450,6 +6460,12 @@ def _run_suite_attempt(suite: Suite, log_dir: Path, attempt: int = 1,
 
     t0 = time.perf_counter()
     argv = [os.fsdecode(a) for a in suite.argv]
+    if suite.id == "gate-runner-selftest" and suite.kind == "pytest":
+        workers = _gate_selftest_workers()
+        if workers > 1:
+            # Most tests live in one module, so loadscope would put them on one worker.
+            # Apply at launch so host CPU counts and the kill switch leave the catalog stable.
+            argv += ["-n", str(workers), "--dist", "worksteal"]
     vitest_selection = {}
     if suite.id == _HARNESS_VITEST_ID and suite.kind == "vitest":
         argv = _with_vitest_max_workers(

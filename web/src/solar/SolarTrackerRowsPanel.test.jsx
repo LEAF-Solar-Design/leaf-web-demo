@@ -61,7 +61,11 @@ const publish = () => screen.getByRole('button', { name: 'Publish tracker rows' 
 const refresh = () => screen.getByRole('button', { name: 'Refresh physical state' })
 const retry = () => screen.getByRole('button', { name: 'Retry original request' })
 const change = (input, value) => fireEvent.change(input, { target: { value: String(value) } })
-const ready = () => waitFor(() => expect(['invalid', 'ready', 'disabled']).toContain(phase()))
+async function ready() {
+  // The setup clients resolve immediately. Flush their React updates before checking the phase.
+  await act(async () => {})
+  expect(['invalid', 'ready', 'disabled']).toContain(phase())
+}
 function fillRow(index, value = row()) {
   const group = within(screen.getByRole('group', { name: `Row ${index + 1}`, exact: true }))
   for (const [label, number] of [['Axis start X', value.axis_start[0]], ['Axis start Y', value.axis_start[1]],
@@ -81,8 +85,8 @@ async function setup(overrides = {}, two = true) {
   return { p, view }
 }
 async function submit(p, expected = 'published') {
-  fireEvent.click(publish())
-  await waitFor(() => expect(phase()).toBe(expected))
+  await act(async () => { fireEvent.click(publish()) })
+  expect(phase()).toBe(expected)
   expect(p.client.createTrackerRows).toHaveBeenCalledTimes(1)
 }
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers() })
@@ -207,7 +211,10 @@ describe('manual tracker rows panel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Remove row' }))
     expect(screen.getByTestId('solar-tracker-rows-status').textContent).toBe(R.TRACKER_ROWS_ROWS_INVALID)
     const add = screen.getByRole('button', { name: 'Add row' })
-    for (let i = 0; i < 256; i += 1) fireEvent.click(add)
+    // Each click queues a functional update. Flush once at the row-cap checkpoint.
+    act(() => {
+      for (let i = 0; i < 256; i += 1) fireEvent.click(add)
+    })
     expect(screen.getAllByRole('group', { name: /^Row / })).toHaveLength(256)
     expect(screen.getByRole('button', { name: 'Add row' }).disabled).toBe(true)
     expect(panel().textContent).toContain(R.TRACKER_ROWS_LIMIT_EXCEEDED)
@@ -219,8 +226,6 @@ describe('manual tracker rows panel', () => {
     fireEvent.click(publish())
     expect(p.client.createTrackerRows).not.toHaveBeenCalled()
     builder.mockRestore()
-    // Reaching the 256-row cap through the form re-renders every row on each click: about 20 s in
-    // jsdom, measured, so this row carries its own budget instead of the 5 s default.
   }, scaleTimeout(120_000))
   it('p11_power_validation_order', async () => {
     const { p } = await setup({}, false)
