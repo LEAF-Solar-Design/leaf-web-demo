@@ -21,11 +21,13 @@ crafted tenant_id can never escape ``$LEAF_TENANTS_DIR``.
 """
 from __future__ import annotations
 
+import os
 import re
+import sys
 from pathlib import Path
 from typing import Optional
 
-from customization_flags import enabled
+from customization_flags import RolloutMode, enabled, mode
 from tenant_id_validator import is_valid_tenant_id  # F13: the ONE shared reject-don't-collapse rule
 
 # The generic env-resolution core moved to the vendored mushy-code library
@@ -85,6 +87,27 @@ def resolve_tenant_repo_dir(tenant_id: Optional[str]) -> Optional[Path]:
     if comp is None:
         return None
     tid = comp
+
+    # Fast-path when customization_service is not yet imported, both R5/R6 rollout
+    # flags are globally off, the store mode is sqlite, and no customization DB
+    # file exists on disk: effective_catalog_pin(tid) is guaranteed to return None,
+    # avoiding importing customization_service/psycopg/deps on offline CLI paths.
+    if (
+        "customization_service" not in sys.modules
+        and mode("LEAF_CUSTOMIZATION_R5_MODE") is RolloutMode.OFF
+        and mode("LEAF_CUSTOMIZATION_R6_MODE") is RolloutMode.OFF
+        and os.environ.get("LEAF_CUSTOMIZATION_STORE", "sqlite").strip().lower() == "sqlite"
+    ):
+        raw_db = os.environ.get("LEAF_CUSTOMIZATION_DB", "").strip()
+        db_path = Path(raw_db) if raw_db else (Path(__file__).resolve().parent / "customization.db")
+        if not db_path.exists():
+            return _resolve_consumer_repo_dir(
+                tid,
+                consumers_dir_env="LEAF_TENANTS_DIR",
+                single_repo_env="LEAF_TENANT_REPO",
+                default_consumer=DEFAULT_TENANT,
+                validator=is_valid_tenant_id,
+            )
 
     # An effective pin, when present, is the only runtime authority. Imports
     # are lazy to avoid a dependency cycle during startup. Once customization

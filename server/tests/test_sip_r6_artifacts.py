@@ -13,7 +13,7 @@ import solar_project_artifacts as artifacts
 import solar_project_context as project
 import solar_project_read as read
 from leaf_cloud_client import canonical_bytes
-from solar_design_graph import GraphValidationError
+from solar_design_graph import GraphValidationError, _copy_json
 import test_sip_r6_read as reads
 import test_w1_design_graph as design_cases
 import test_w1_equipment as equipment_cases
@@ -48,11 +48,17 @@ def string_source(s):
     return s.ctx
 
 
+_I7_GLOBAL_TEMPLATE = None
+
+
 def global_source(s, monkeypatch):
-    recorded = sizing_cases.passing.__wrapped__()
-    with monkeypatch.context() as patch:
-        sizing_cases.service.__wrapped__(patch, recorded)
-        original = schedules_cases.build_i7(design_cases.graph.__wrapped__(), recorded)
+    global _I7_GLOBAL_TEMPLATE
+    if _I7_GLOBAL_TEMPLATE is None:
+        recorded = sizing_cases.passing.__wrapped__()
+        with monkeypatch.context() as patch:
+            sizing_cases.service.__wrapped__(patch, recorded)
+            _I7_GLOBAL_TEMPLATE = schedules_cases.build_i7(design_cases.graph.__wrapped__(), recorded)
+    original = _copy_json(_I7_GLOBAL_TEMPLATE)
     ctx = reads.tools_cases.canonical_custody(s, monkeypatch, original)
     s.ctx = reads.tools_cases.commit(s, "solar-settings", {"expected_rev": ctx.graph["rev"],
         "project_changes": {"name": original["project"]["name"]}}, ctx)[2]
@@ -167,7 +173,7 @@ def test_sip_r6_artifact_producers(lane, monkeypatch):
     string_source(lane)
     tools = [("solar-string-data", "StringData.json", 973)]
     for tool, filename, count in tools:
-        expected = reads.local._load_builtin(tool).run(deepcopy(lane.ctx.graph), {})
+        expected = reads.local._load_builtin(tool).run(_copy_json(lane.ctx.graph), {})
         result = reads.run(lane, tool, {})["result"]
         reference = result["output"]["artifact"]
         meta, content = download(lane, reference["artifact_id"])
@@ -176,7 +182,7 @@ def test_sip_r6_artifact_producers(lane, monkeypatch):
     global_source(lane, monkeypatch)
     for tool, filename, count in (("solar-electrical-schedules", "ElectricalSchedules.json", 19514),
                                  ("solar-cable-export", "CableExport.xlsx", 34559)):
-        expected = reads.local._load_builtin(tool).run(deepcopy(lane.ctx.graph), {})
+        expected = reads.local._load_builtin(tool).run(_copy_json(lane.ctx.graph), {})
         result = reads.run(lane, tool, {})["result"]
         meta, content = download(lane, result["output"]["artifact"]["artifact_id"], current=True)
         assert content == expected.content and meta["filename"] == filename and len(content) == count

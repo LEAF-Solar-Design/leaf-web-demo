@@ -29,15 +29,27 @@ def lab_app():
     return app
 
 
+@pytest.fixture(scope="module")
+def lab_http(lab_app):
+    """One TestClient lifespan per module; per-case overrides are isolated in ``rig``."""
+    with TestClient(lab_app, raise_server_exceptions=False) as http:
+        yield http
+
+
+@pytest.fixture(scope="module")
+def _default_case():
+    return case()
+
+
 @pytest.fixture
-def rig(authority, monkeypatch, lab_app):
+def rig(authority, monkeypatch, lab_app, lab_http, _default_case):
     monkeypatch.setenv("LEAF_LAB_STORE", store.store_mode())
     monkeypatch.setenv("LEAF_LAB_SURFACE_ENABLED", "1")
     monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
     monkeypatch.setenv("LEAF_BUILD_REVISION", "abc1234")
     monkeypatch.delenv("LEAF_ENTITLEMENTS_FILE", raising=False)
     monkeypatch.setattr(deps, "effective_tools_with_provenance", lambda tenant: [])
-    graph, registry = case()
+    graph, registry = copy.deepcopy(_default_case)
     projection_registry_for = lab_runs.lab_tool_manifests.registry_for
     monkeypatch.setattr(lab_runs.lab_tool_manifests, "registry_for", lambda tenant: registry)
     artifact = ledger.save(authority, "doc", graph, None, "member")
@@ -47,10 +59,9 @@ def rig(authority, monkeypatch, lab_app):
     # setitem undo removes the entry even after a case assigns a different override.
     monkeypatch.setitem(app.dependency_overrides, deps.require_tenant, lambda: context)
     prior = store.paused()
-    with TestClient(app, raise_server_exceptions=False) as http:
-        yield SimpleNamespace(http=http, tenant=authority, context=context, app=app,
-                              graph=graph, registry=registry, artifact=artifact,
-                              projection_registry_for=projection_registry_for)
+    yield SimpleNamespace(http=lab_http, tenant=authority, context=context, app=app,
+                          graph=graph, registry=registry, artifact=artifact,
+                          projection_registry_for=projection_registry_for)
     store.set_paused(prior, "", "test")
 
 

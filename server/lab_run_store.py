@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 
 import platform_link
 import lab_registry
@@ -122,6 +123,25 @@ def _date(value):
     return result.astimezone(timezone.utc)
 
 
+_SQLITE_INIT_LOCK = threading.Lock()
+_SQLITE_INIT_DONE: set[tuple[str, int, int, int]] = set()
+_SQLITE_UPGRADE_COLUMNS = (
+    ("claimed_build_revision", "TEXT"),
+    ("claimed_color", "TEXT CHECK (claimed_color IN ('active','idle'))"),
+    ("cancel_requested_at", "TEXT"), ("cancel_requested_by", "TEXT"),
+    ("corpus_authority_json", "TEXT"),
+    ("attempt_wall_cap_seconds", "INTEGER CHECK (attempt_wall_cap_seconds > 0)"),
+)
+
+
+def _sqlite_file_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+        return (str(path), st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
 def _run(tenant, operation, *, write=False):
     if not isinstance(tenant, str) or not tenant or len(tenant) > 200:
         raise InvalidGraph("invalid_tenant")
@@ -140,31 +160,40 @@ def _run(tenant, operation, *, write=False):
     state_root = Path("/data/state").resolve()
     if path == state_root or state_root in path.parents:
         raise StoreUnavailable("lab_sqlite_path_forbidden")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    file_key = _sqlite_file_key(path)
+    if file_key is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.executescript(_SQLITE_SCHEMA)
-        # Upgrade existing local databases to match the run migrations.
-        upgrade_columns = (
-            ("claimed_build_revision", "TEXT"),
-            ("claimed_color", "TEXT CHECK (claimed_color IN ('active','idle'))"),
-            ("cancel_requested_at", "TEXT"), ("cancel_requested_by", "TEXT"),
-            ("corpus_authority_json", "TEXT"),
-            ("attempt_wall_cap_seconds", "INTEGER CHECK (attempt_wall_cap_seconds > 0)"),
-        )
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(lab_runs)")}
-        needs_upgrade = any(name not in columns for name, _ in upgrade_columns)
-        conn.execute("BEGIN IMMEDIATE" if write or needs_upgrade else "BEGIN")
-        if needs_upgrade:
-            # Another connection may have upgraded the schema while we waited.
+        sv = conn.execute("PRAGMA schema_version").fetchone()[0]
+        cache_key = (*file_key, sv) if (file_key is not None and sv > 0) else None
+        with _SQLITE_INIT_LOCK:
+            initialized = cache_key is not None and cache_key in _SQLITE_INIT_DONE
+        if not initialized:
+            conn.executescript(_SQLITE_SCHEMA)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(lab_runs)")}
-            for name, definition in upgrade_columns:
-                if name not in columns:
-                    conn.execute("ALTER TABLE lab_runs ADD COLUMN " + name + " " + definition)
+            needs_upgrade = any(name not in columns for name, _ in _SQLITE_UPGRADE_COLUMNS)
+            conn.execute("BEGIN IMMEDIATE" if write or needs_upgrade else "BEGIN")
+            if needs_upgrade:
+                # Another connection may have upgraded the schema while we waited.
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(lab_runs)")}
+                for name, definition in _SQLITE_UPGRADE_COLUMNS:
+                    if name not in columns:
+                        conn.execute("ALTER TABLE lab_runs ADD COLUMN " + name + " " + definition)
+        else:
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         result = operation(_SQL(conn, False))
         conn.commit()
+        if not initialized:
+            new_file_key = _sqlite_file_key(path)
+            post_sv = conn.execute("PRAGMA schema_version").fetchone()[0]
+            if new_file_key is not None and post_sv > 0:
+                with _SQLITE_INIT_LOCK:
+                    if len(_SQLITE_INIT_DONE) > 512:
+                        _SQLITE_INIT_DONE.clear()
+                    _SQLITE_INIT_DONE.add((*new_file_key, post_sv))
         return result
     except BaseException:
         conn.rollback()

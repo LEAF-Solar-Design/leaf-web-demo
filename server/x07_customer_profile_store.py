@@ -12,28 +12,39 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, TypeAdapter
-
 MAX_PROFILE_VERSION = 2**53 - 1  # exact JSON/JavaScript integer boundary
 
 
-class TrackerRole(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    block: StrictStr = Field(min_length=1, max_length=512)
-    layer: StrictStr = Field(min_length=1, max_length=512)
-    tracker_type: StrictStr = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
-    modules_per_instance: StrictInt = Field(ge=1, le=1000000)
+@lru_cache(maxsize=1)
+def _tracker_schema():
+    from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, TypeAdapter
+
+    class TrackerRole(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        block: StrictStr = Field(min_length=1, max_length=512)
+        layer: StrictStr = Field(min_length=1, max_length=512)
+        tracker_type: StrictStr = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+        modules_per_instance: StrictInt = Field(ge=1, le=1000000)
+
+    return TrackerRole, TypeAdapter(list[TrackerRole])
 
 
-_TRACKERS = TypeAdapter(list[TrackerRole])
+def __getattr__(name):
+    if name == "TrackerRole":
+        return _tracker_schema()[0]
+    if name == "_TRACKERS":
+        return _tracker_schema()[1]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def validate_trackers(rows):
     if not isinstance(rows, list):
         raise ValueError("tracker roles require an array")
+    if not rows:
+        return
     seen = set()
     multipliers = {}
-    for tracker in _TRACKERS.validate_python(rows):
+    for tracker in _tracker_schema()[1].validate_python(rows):
         pair = (tracker.block, tracker.layer)
         if pair in seen:
             raise ValueError("tracker block and layer must be unique")

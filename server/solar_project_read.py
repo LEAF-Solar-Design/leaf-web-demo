@@ -102,9 +102,10 @@ def assignment_report_catalog_availability(tool, tenant, *, project_id, drawing_
         verified = project.resolve_context(tenant, UUID(str(project_id)), UUID(str(input_version_id)),
                                            drawing_id=UUID(str(drawing_id)), write=False)
         context = graph_adapter.resolve_project_graph_context(verified)
-        if context.graph is None:
+        graph = context.graph
+        if graph is None:
             _fail("GRAPH_NOT_EMBEDDED")
-        readiness = local._load_builtin(name).input_readiness(context.graph)
+        readiness = local._load_builtin(name).input_readiness(graph)
         reason = None if readiness["input_ready"] else readiness["input_reason"]
     except (HTTPException, project.ProjectContextError, GraphValidationError, ValueError, TypeError, AttributeError):
         reason = "invalid_drawing_context"
@@ -153,8 +154,12 @@ def run_project_read(tenant, project_id, drawing_id, input_version_id, tool_name
     verified = project.resolve_context(tenant, project_id, input_version_id,
                                        drawing_id=drawing_id, write=False)
     context = graph_adapter.resolve_project_graph_context(verified)
-    if context.graph is None:
+    intake = context.intake
+    graph = intake.get("solar_design_graph")
+    graph_sha256 = intake.get("solar_design_graph_sha256")
+    if graph is None:
         _fail("GRAPH_NOT_EMBEDDED")
+    graph_project_id = graph["project"]["id"]
     denial, _org = stored.stored_job_entitlement_verdict(context.organization_id, "extract")
     if denial is not None:
         return denial
@@ -167,7 +172,7 @@ def run_project_read(tenant, project_id, drawing_id, input_version_id, tool_name
     request = {"schema": REQUEST_SCHEMA,
         "organization_id": str(context.organization_id), "project_id": str(project_id),
         "drawing_id": str(drawing_id), "input_version_id": str(input_version_id),
-        "input_intake_sha256": context.intake_sha256, "graph_sha256": context.graph_sha256,
+        "input_intake_sha256": context.intake_sha256, "graph_sha256": graph_sha256,
         "tool": tool_name, "tool_manifest_sha256": catalog_digest, "parameters": normalized}
     request_sha = sha256(canonical_bytes(request)).hexdigest()
     graph_adapter.require_project_sizing(context)
@@ -182,7 +187,7 @@ def run_project_read(tenant, project_id, drawing_id, input_version_id, tool_name
             _fail("READ_OUTPUT_LIMIT_EXCEEDED")
     elif tool_name == "solar-string-data" and normalized.get("format") == "edge-clearance-json":
         source = None if native.KEY in verified.intake else graph_adapter._canonical_source_intake(context)
-        output, data = local._read_output(tool_name, context.graph, normalized, sink,
+        output, data = local._read_output(tool_name, graph, normalized, sink,
             source_intake=source)
     elif tool_name == "solar-takeoff":
         physical = None
@@ -196,15 +201,15 @@ def run_project_read(tenant, project_id, drawing_id, input_version_id, tool_name
                 "version_id": str(input_version_id), "intake_sha256": verified.intake_sha256,
                 "state_sha256": head["state"]["content_sha256"]}
             physical = {"head": head, "document": document}
-        output, data = local._read_output(tool_name, context.graph, normalized, sink,
+        output, data = local._read_output(tool_name, graph, normalized, sink,
             physical_head=physical, source_binding={"drawing_id": str(drawing_id),
                 "drawing_version": verified.binding.version.seq,
-                "graph_sha256": context.graph_sha256, "project_id": str(project_id)})
+                "graph_sha256": graph_sha256, "project_id": str(project_id)})
     else:
-        output, data = local._read_output(tool_name, context.graph, normalized, sink)
+        output, data = local._read_output(tool_name, graph, normalized, sink)
     result = {"schema": RESULT_SCHEMA, "adapter": "project-local-graph-read",
         **{key: value for key, value in request.items() if key not in ("schema", "parameters")},
-        "graph_project_id": context.graph_project_id,
+        "graph_project_id": graph_project_id,
         "head_version_id": str(verified.binding.head_version_id), "is_head": verified.binding.is_head,
         "current_required": current, "request_sha256": request_sha, "output": output,
         "output_sha256": sha256(data).hexdigest(), "output_bytes": len(data), "drawing_changed": False}
@@ -221,7 +226,7 @@ def run_project_read(tenant, project_id, drawing_id, input_version_id, tool_name
          final_graph.parent_version_id) != (context.organization_id, context.project_id,
                                            context.drawing_id, input_version_id)
             or final.intake_sha256 != context.intake_sha256
-            or final_graph.graph_sha256 != context.graph_sha256):
+            or final_graph.graph_sha256 != graph_sha256):
         _fail("SIP_R6_ARTIFACT_SOURCE_MISMATCH")
     if current and not final.binding.is_head:
         _fail("SIP_R6_STALE_CURRENT")

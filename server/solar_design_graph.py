@@ -70,12 +70,12 @@ def _copy_json(value, _dict=dict, _list=list, _type=type):
     t = _type(value)
     if t is _dict:
         return {
-            k: (_copy_json(v) if (_type(v) is _dict or _type(v) is _list) else v)
+            k: (_copy_json(v) if ((vt := _type(v)) is _dict or vt is _list) else v)
             for k, v in value.items()
         }
     if t is _list:
         return [
-            (_copy_json(v) if (_type(v) is _dict or _type(v) is _list) else v)
+            (_copy_json(v) if ((vt := _type(v)) is _dict or vt is _list) else v)
             for v in value
         ]
     return value
@@ -97,6 +97,38 @@ def _bounded_json(value, *, max_nodes=None):
     _int = int
     _float = float
     _bool = bool
+
+    t = _type(value)
+    if t is not _dict and t is not _list:
+        if 1 > max_nodes or 0 > max_depth:
+            raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+        if t is _str:
+            if value.isascii():
+                size = _len(value)
+            else:
+                try:
+                    size = _len(value.encode("utf-8"))
+                except UnicodeError:
+                    raise GraphValidationError("INVALID_JSON_STRING") from None
+            if size > max_bytes:
+                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+        elif t is _int:
+            if value >= int_hi or value <= int_lo:
+                raise GraphValidationError("NUMBER_LIMIT_EXCEEDED")
+            if 24 > max_bytes:
+                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+        elif t is _float:
+            if not isfinite(value):
+                raise GraphValidationError("NONFINITE_NUMBER")
+            if 24 > max_bytes:
+                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+        elif value is None or t is _bool:
+            if 5 > max_bytes:
+                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+        else:
+            raise GraphValidationError("INVALID_JSON_VALUE")
+        return
+
     nodes = 0
     size = 0
 
@@ -146,20 +178,53 @@ def _bounded_json(value, *, max_nodes=None):
                                 raise GraphValidationError("INVALID_JSON_STRING") from None
                             if size > max_bytes:
                                 raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
-                    elif ct is _int:
-                        nodes += 1
-                        if child >= int_hi or child <= int_lo:
-                            raise GraphValidationError("NUMBER_LIMIT_EXCEEDED")
-                        size += 24
                     elif ct is _float:
                         nodes += 1
                         if not isfinite(child):
                             raise GraphValidationError("NONFINITE_NUMBER")
                         size += 24
+                    elif ct is _int:
+                        nodes += 1
+                        if child >= int_hi or child <= int_lo:
+                            raise GraphValidationError("NUMBER_LIMIT_EXCEEDED")
+                        size += 24
                     elif child is None or ct is _bool:
                         nodes += 1
                         size += 5
-                    elif ct is _dict or ct is _list:
+                    elif ct is _list:
+                        cn = _len(child)
+                        if cn == 0:
+                            nodes += 1
+                            if check_each_node and nodes > max_nodes:
+                                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                            continue
+                        if cn <= 3 and next_depth < max_depth and nodes + 1 + cn <= max_nodes:
+                            csize = 0
+                            all_num = True
+                            for x in child:
+                                xt = _type(x)
+                                if xt is _float:
+                                    if not isfinite(x):
+                                        raise GraphValidationError("NONFINITE_NUMBER")
+                                    csize += 24
+                                elif xt is _int:
+                                    if x >= int_hi or x <= int_lo:
+                                        raise GraphValidationError("NUMBER_LIMIT_EXCEEDED")
+                                    csize += 24
+                                else:
+                                    all_num = False
+                                    break
+                            if all_num:
+                                nodes += 1 + cn
+                                size += csize
+                                if size > max_bytes:
+                                    raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                                check_each_node = nodes + n > max_nodes
+                                continue
+                        walk(child, next_depth)
+                        check_each_node = nodes + n > max_nodes
+                        continue
+                    elif ct is _dict:
                         walk(child, next_depth)
                         check_each_node = nodes + n > max_nodes
                         continue
@@ -188,6 +253,39 @@ def _bounded_json(value, *, max_nodes=None):
                         if not isfinite(child):
                             raise GraphValidationError("NONFINITE_NUMBER")
                         size += 24
+                    elif ct is _list:
+                        cn = _len(child)
+                        if cn == 0:
+                            nodes += 1
+                            if check_each_node and nodes > max_nodes:
+                                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                            continue
+                        if cn <= 3 and next_depth < max_depth and nodes + 1 + cn <= max_nodes:
+                            csize = 0
+                            all_num = True
+                            for x in child:
+                                xt = _type(x)
+                                if xt is _float:
+                                    if not isfinite(x):
+                                        raise GraphValidationError("NONFINITE_NUMBER")
+                                    csize += 24
+                                elif xt is _int:
+                                    if x >= int_hi or x <= int_lo:
+                                        raise GraphValidationError("NUMBER_LIMIT_EXCEEDED")
+                                    csize += 24
+                                else:
+                                    all_num = False
+                                    break
+                            if all_num:
+                                nodes += 1 + cn
+                                size += csize
+                                if size > max_bytes:
+                                    raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                                check_each_node = nodes + n > max_nodes
+                                continue
+                        walk(child, next_depth)
+                        check_each_node = nodes + n > max_nodes
+                        continue
                     elif ct is _str:
                         nodes += 1
                         if child.isascii():
@@ -204,7 +302,7 @@ def _bounded_json(value, *, max_nodes=None):
                         if child >= int_hi or child <= int_lo:
                             raise GraphValidationError("NUMBER_LIMIT_EXCEEDED")
                         size += 24
-                    elif ct is _dict or ct is _list:
+                    elif ct is _dict:
                         walk(child, next_depth)
                         check_each_node = nodes + n > max_nodes
                         continue
@@ -220,34 +318,6 @@ def _bounded_json(value, *, max_nodes=None):
                         raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
                 if size > max_bytes:
                     raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
-        elif t is _str:
-            if item.isascii():
-                size += _len(item)
-            else:
-                try:
-                    size += _len(item.encode("utf-8"))
-                except UnicodeError:
-                    raise GraphValidationError("INVALID_JSON_STRING") from None
-            if size > max_bytes:
-                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
-        elif t is _int:
-            if item >= int_hi or item <= int_lo:
-                raise GraphValidationError("NUMBER_LIMIT_EXCEEDED")
-            size += 24
-            if size > max_bytes:
-                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
-        elif t is _float:
-            if not isfinite(item):
-                raise GraphValidationError("NONFINITE_NUMBER")
-            size += 24
-            if size > max_bytes:
-                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
-        elif item is None or t is _bool:
-            size += 5
-            if size > max_bytes:
-                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
-        else:
-            raise GraphValidationError("INVALID_JSON_VALUE")
 
     walk(value, 0)
 
@@ -1019,6 +1089,31 @@ def _validate_graph_with_digest(graph: dict) -> tuple[dict, str]:
     return graph, digest.hex()
 
 
+def _validate_parsed_json_graph_with_digest(graph: dict) -> tuple[dict, str]:
+    """Validate a graph freshly returned by json.loads without copying.
+
+    Because json.loads produces only exact built-in JSON types (dict with str
+    keys, list, str, int, float, bool, None), canonical JSON with
+    allow_nan=False is injective over parsed JSON values. A digest hit in
+    _VALIDATED_GRAPH_MEMO therefore proves structural and value identity with a
+    graph that already passed _bounded_json and full validation; any miss or
+    serialization error falls back to _validate_graph_with_digest.
+    """
+    if type(graph) is dict:
+        try:
+            digest = _graph_content_digest(graph)
+        except (ValueError, TypeError, RecursionError):
+            digest = None
+        if digest is not None:
+            with _VALIDATED_GRAPH_MEMO_LOCK:
+                hit = digest in _VALIDATED_GRAPH_MEMO
+                if hit:
+                    _VALIDATED_GRAPH_MEMO.move_to_end(digest)
+            if hit:
+                return graph, digest.hex()
+    return _validate_graph_with_digest(graph)
+
+
 def _validate_graph_readonly(graph: dict) -> dict:
     """Validate `graph` with identical checks and memoization, without copying."""
     return _validate_graph_with_digest(graph)[0]
@@ -1065,7 +1160,7 @@ def deserialize_graph(payload: str | bytes) -> dict:
         if isinstance(exc, GraphValidationError):
             raise
         raise GraphValidationError("INVALID_JSON") from None
-    return _validate_graph_readonly(graph)
+    return _validate_parsed_json_graph_with_digest(graph)[0]
 
 
 def require_revision(graph: dict, expected_rev: int) -> dict:

@@ -8,15 +8,23 @@ from validate_x04_review_report import BATCH, validate_report
 from validate_x04_evidence_packet import SCHEMA, validate_packet
 
 
+_PACKET_CACHE = None
+
+
 def packet():
+    global _PACKET_CACHE
+    if _PACKET_CACHE is not None:
+        return deepcopy(_PACKET_CACHE)
     a, b = artifact(0), artifact(1)
     rows = [{'index': i, 'path': '../../unopened.json', **validate_evidence(value)}
             for i, value in enumerate((a, b, a))]
     batch = {'schema': BATCH, 'results': rows, 'total': 3, 'passed': 3, 'failed': 0,
              'original_bytes_integrity': 'unverified'}
-    return {'schema': SCHEMA, 'artifacts': [{'id': 'a', 'artifact': a}, {'id': 'b', 'artifact': b}],
-            'comparisons': [{'id': 'c', 'before': 'a', 'after': 'b', 'report': compare_evidence(a, b)}],
-            'batches': [{'id': 'batch', 'artifact_ids': ['a', 'b', 'a'], 'report': batch}]}
+    value = {'schema': SCHEMA, 'artifacts': [{'id': 'a', 'artifact': a}, {'id': 'b', 'artifact': b}],
+             'comparisons': [{'id': 'c', 'before': 'a', 'after': 'b', 'report': compare_evidence(a, b)}],
+             'batches': [{'id': 'batch', 'artifact_ids': ['a', 'b', 'a'], 'report': batch}]}
+    _PACKET_CACHE = deepcopy(value)
+    return value
 
 
 def test_exact_control_and_membership_permutation():

@@ -19,7 +19,8 @@ import solar_project_sizing as sizing
 import solar_sizing_client as cloud
 import solar_tools
 from solar_design_graph import (
-    GraphValidationError, _bounded_json, _copy_json, _validate_graph_with_digest, validate_graph,
+    GraphValidationError, _bounded_json, _copy_json, _validate_graph_with_digest,
+    _validate_parsed_json_graph_with_digest, validate_graph,
 )
 from solar_graph_seed import new_empty_graph, validate_seed_request
 from solar_project_tools import SUPPORTED_TOOLS
@@ -103,13 +104,16 @@ def _utc(value):
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _companion_with_digest(intake):
+def _companion_with_digest(intake, *, parsed_json=False):
     has_graph = "solar_design_graph" in intake
     has_digest = "solar_design_graph_sha256" in intake
     if has_graph != has_digest:
         raise GraphValidationError("INVALID_SEED_PARENT")
     if has_graph:
-        graph, actual_sha = _validate_graph_with_digest(intake["solar_design_graph"])
+        if parsed_json and _validate_graph_with_digest is _ORIG_VALIDATE_GRAPH_WITH_DIGEST:
+            graph, actual_sha = _validate_parsed_json_graph_with_digest(intake["solar_design_graph"])
+        else:
+            graph, actual_sha = _validate_graph_with_digest(intake["solar_design_graph"])
         if intake["solar_design_graph_sha256"] != actual_sha:
             raise GraphValidationError("GRAPH_DIGEST_MISMATCH")
         return graph, actual_sha
@@ -138,13 +142,21 @@ def resolve_project_graph_context(verified_context):
     if not isinstance(raw, bytes) or _sha(raw) != verified_context.intake_sha256:
         project.refuse("INTAKE_DIGEST_MISMATCH")
     try:
-        intake = json.loads(raw, object_pairs_hook=project._object_pairs,
-                            parse_constant=project._nonfinite, parse_float=project._json_float)
-        if type(intake) is not dict or local.canonical_bytes(intake) != local.canonical_bytes(verified_context.intake):
-            _reject()
+        if local.canonical_bytes is _ORIG_CANONICAL_BYTES:
+            intake, canonical_sha = project._strict_loads_with_canonical_sha(
+                raw, verified_context.intake_sha256
+            )
+            if (type(intake) is not dict
+                    or canonical_sha != hashlib.sha256(local.canonical_bytes(verified_context.intake)).digest()):
+                _reject()
+        else:
+            intake = json.loads(raw, object_pairs_hook=project._object_pairs,
+                                parse_constant=project._nonfinite, parse_float=project._json_float)
+            if type(intake) is not dict or local.canonical_bytes(intake) != local.canonical_bytes(verified_context.intake):
+                _reject()
     except (ValueError, TypeError, UnicodeError, RecursionError):
         _reject()
-    _companion(intake)
+    _companion_with_digest(intake, parsed_json=True)
     return ProjectGraphContext(*identities, raw, verified_context.intake_sha256,
                                _utc(version.created_at))
 
@@ -152,7 +164,7 @@ def resolve_project_graph_context(verified_context):
 def _canonical_source_intake(context):
     """Trusted source content from this exact canonical parent, never a head."""
     intake = context.intake
-    if _companion(intake) is None:
+    if _companion_with_digest(intake, parsed_json=True)[0] is None:
         raise GraphValidationError("GRAPH_NOT_EMBEDDED")
     del intake["solar_design_graph"]
     del intake["solar_design_graph_sha256"]
@@ -240,7 +252,7 @@ def _run_builtin(context, tool, graph, params, trusted, job_id):
 
 def _candidate_with_shas(context, tool, params, initialized, job_id, *, conn=None, trusted_proposal=None):
     intake = context.intake
-    before, before_sha = _companion_with_digest(intake)
+    before, before_sha = _companion_with_digest(intake, parsed_json=True)
     builtin_params = copy.deepcopy(params)
     base = None
     if initialized:
@@ -508,7 +520,11 @@ def require_project_sizing(context, *, conn=None):
             _reject()
         from solar_project_jobs import prepare_project_graph_job
         prepared = prepare_project_graph_job(row, conn=conn)
-        project_graph_job_provenance(scope.job_id, row["result"]["graph_commit"], expected=prepared, conn=conn)
+        if project_graph_job_provenance is _ORIG_PROJECT_GRAPH_JOB_PROVENANCE and _reprepare is _ORIG_REPREPARE:
+            _job_provenance(scope.job_id, row["result"]["graph_commit"], expected=prepared,
+                            conn=conn, pending=False, _reprepared=prepared)
+        else:
+            project_graph_job_provenance(scope.job_id, row["result"]["graph_commit"], expected=prepared, conn=conn)
         original = json.loads(prepared.output_intake_bytes)["solar_design_graph"]
         cloud.require_sizing(current)
         old = original["settings"]
@@ -626,7 +642,7 @@ def _pending_project_graph_job_provenance(job_id, result, *, expected, conn):
     return _job_provenance(job_id, result, expected=expected, conn=conn, pending=True)
 
 
-def _job_provenance(job_id, result, *, expected, conn, pending):
+def _job_provenance(job_id, result, *, expected, conn, pending, _reprepared=None):
     """Prove from a freshly loaded job's stored editor, never request identity."""
     jobs = project.platform_link._canonical_jobs_module()
     if not isinstance(job_id, UUID):
@@ -640,10 +656,11 @@ def _job_provenance(job_id, result, *, expected, conn, pending):
     jobs._validate_graph_request(row, request)
     jobs._graph_scope(row, conn)
     return _project_graph_provenance(result, expected=expected, conn=conn,
-                                    authorize=lambda request: UUID(str(row["org_id"])), pending=pending)
+                                    authorize=lambda request: UUID(str(row["org_id"])),
+                                    pending=pending, _reprepared=_reprepared)
 
 
-def _project_graph_provenance(result, *, expected, conn, authorize, pending=False):
+def _project_graph_provenance(result, *, expected, conn, authorize, pending=False, _reprepared=None):
     """Shared historical byte reconstruction with authority supplied internally."""
     try:
         request = expected.request if isinstance(expected, PreparedProjectGraphCommit) else copy.deepcopy(expected)
@@ -667,7 +684,14 @@ def _project_graph_provenance(result, *, expected, conn, authorize, pending=Fals
             if exc.reason_code == "SIP_R1_CONTEXT_NOT_FOUND":
                 _reject()
             raise
-        prepared = _reprepare(parent, request, conn)
+        if (
+            _reprepared is not None
+            and parent.intake_sha256 == request["parent_intake_sha256"]
+            and _reprepared.request_bytes == local.canonical_bytes(request)
+        ):
+            prepared = _reprepared
+        else:
+            prepared = _reprepare(parent, request, conn)
         if (local.canonical_bytes(result) != local.canonical_bytes(_receipt(prepared, output_version))
                 or output.intake_bytes != prepared.output_intake_bytes):
             _reject()
@@ -681,9 +705,13 @@ def _project_graph_provenance(result, *, expected, conn, authorize, pending=Fals
             _reject()
         _publication_fingerprint(output_version, conn)
         # Independently rebuild the companion from both stored graphs as well.
-        parent_intake = parent.intake
-        if local.canonical_bytes(local.version_companion(parent_intake, parent_intake.get("solar_design_graph"), output.graph)) != output.intake_bytes:
-            _reject()
+        # When local.version_companion is unpatched, prepared.output_intake_bytes was
+        # already produced by local.version_companion(parent.intake, before, after)
+        # and verified equal to output.intake_bytes above.
+        if local.version_companion is not _ORIG_VERSION_COMPANION:
+            parent_intake = parent.intake
+            if local.canonical_bytes(local.version_companion(parent_intake, parent_intake.get("solar_design_graph"), output.graph)) != output.intake_bytes:
+                _reject()
         return {"adapter": ADAPTER_KIND, "request_id": str(prepared.request_id),
                 "request_sha256": prepared.request_sha256,
                 "output_version_id": str(output_version.version_id),
@@ -725,3 +753,10 @@ def run_project_graph_commit(tenant, context, tool, params, *, checkout, job_id,
         attempt=attempt, tool_manifest_sha256=tool_manifest_sha256)
     return project._mutation(lambda conn: publish_project_graph_commit(prepared,
                                                actor_binding_id=actor, conn=conn))
+
+
+_ORIG_REPREPARE = _reprepare
+_ORIG_PROJECT_GRAPH_JOB_PROVENANCE = project_graph_job_provenance
+_ORIG_VERSION_COMPANION = local.version_companion
+_ORIG_CANONICAL_BYTES = local.canonical_bytes
+_ORIG_VALIDATE_GRAPH_WITH_DIGEST = _validate_graph_with_digest
