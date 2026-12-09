@@ -72,6 +72,10 @@ def _deny(status_code: int, detail: str, reason: str) -> HTTPException:
     for the caller to raise (mirrors operator_egress_guard._deny), so a
     telemetry fault can never suppress or delay the deny itself."""
     _emit_authority_denied(reason)
+    # The log names the closed reason code (turn_inactive, tenant_mismatch,
+    # build_authority_invalid, ...) so a 409 is diagnosable from the app log
+    # alone; it never carries tenant, session or subject identity.
+    _LOG.warning("mcp_authority_denied reason=%s status=%s", reason, status_code)
     return HTTPException(status_code=status_code, detail=detail)
 
 
