@@ -3,7 +3,7 @@ import json
 
 import write_loop
 import store
-from solar_design_graph import GraphValidationError, validate_graph
+from solar_design_graph import GraphValidationError, _validate_graph_with_digest, validate_graph
 from solar_sizing_client import digest
 from tenant_id_validator import validate_tenant_id
 
@@ -52,7 +52,7 @@ def resolve_graph_context(backend, tenant_id, drawing_id, version="head", *, pro
             raise GraphValidationError("GRAPH_CONTEXT_UNAVAILABLE") from None
         except (KeyError, TypeError, OSError):
             raise GraphValidationError("GRAPH_CONTEXT_UNAVAILABLE") from None
-        graph = validate_graph(graph)
+        graph, graph_sha256 = _validate_graph_with_digest(graph)
         representation = "dwg-bundle"
     else:
         try:
@@ -69,9 +69,9 @@ def resolve_graph_context(backend, tenant_id, drawing_id, version="head", *, pro
             raise GraphValidationError("GRAPH_NOT_EMBEDDED") from None
         if type(intake) is not dict or type(intake.get("solar_design_graph")) is not dict:
             raise GraphValidationError("GRAPH_NOT_EMBEDDED")
-        graph = validate_graph(intake["solar_design_graph"])
+        graph, graph_sha256 = _validate_graph_with_digest(intake["solar_design_graph"])
         stored_digest = intake.get("solar_design_graph_sha256")
-        if type(stored_digest) is not str or stored_digest != digest(graph):
+        if type(stored_digest) is not str or stored_digest != graph_sha256:
             raise GraphValidationError("GRAPH_DIGEST_MISMATCH")
         representation = "intake"
     if project_id is not None and project_id != graph["project"]["id"]:
@@ -80,5 +80,5 @@ def resolve_graph_context(backend, tenant_id, drawing_id, version="head", *, pro
               else "not_current_head" if resolved != head else None)
     return {"resolved_version": resolved, "current_head": head,
             "representation": representation, "graph": graph,
-            "graph_sha256": digest(graph), "project_id": graph["project"]["id"],
+            "graph_sha256": graph_sha256, "project_id": graph["project"]["id"],
             "local_commit_ready": reason is None, "refusal_reason": reason}

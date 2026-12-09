@@ -18,10 +18,11 @@ from leaf_cloud_client import (
 from solar_dependencies import affected_entities
 from solar_design_graph import (
     COLLECTIONS, MAX_GRAPH_NODES, MAX_NODES, SCHEMA_VERSION,
-    GraphValidationError, _bounded_json, entities, new_id, validate_graph,
+    GraphValidationError, _bounded_json, _copy_json, _validate_graph_readonly,
+    _validate_graph_with_digest, entities, new_id, validate_graph,
 )
 from solar_grid_restitch import _int, _panels, failed_group_indices, ordered_strings, restitch
-from solar_sizing_client import advance, checked_graph
+from solar_sizing_client import advance, checked_graph, units_resolved
 
 
 DERIVED_KINDS = {"string", "inverter", "route", "schedule"}
@@ -58,7 +59,7 @@ def digest(value):
             raise
         # Only a valid full graph may use the validator's larger node budget.
         # Its byte, depth and collection guards still apply.
-        validate_graph(value)
+        _validate_graph_readonly(value)
     return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
@@ -69,7 +70,7 @@ def _bounded_companion_json(value):
         if (exc.code != "GRAPH_LIMIT_EXCEEDED" or type(value) is not dict
                 or not _is_design_graph(value.get("solar_design_graph"))):
             raise
-        validate_graph(value["solar_design_graph"])
+        _validate_graph_readonly(value["solar_design_graph"])
         envelope = dict(value)
         envelope["solar_design_graph"] = None
         # The CAD/envelope remains generic JSON, with its unchanged 500k cap.
@@ -182,14 +183,9 @@ def _frame_request(graph, frame_ref, request, *, request_model=StringerRequest):
         raise GraphValidationError("SOLVE_GRID_MISMATCH") from None
 
 
-def bind_request(graph, request, *, expected_rev, frame_ref, tenant_id, job_id,
-                 phase="initial", request_model=StringerRequest):
-    """Capture before submission, then persist with the authenticated job.
-
-    tenant_id and job_id come from the broker, never from caller parameters.
-    A background search is submitted against the committed initial graph.
-    """
-    graph = checked_graph(graph, expected_rev)
+def _bind_request_validated(graph, graph_sha256, request, *, frame_ref,
+                            tenant_id, job_id, phase="initial",
+                            request_model=StringerRequest):
     require_native_panel_metres(graph)
     _bounded_json(request)
     if (phase not in ("initial", "background")
@@ -200,36 +196,62 @@ def bind_request(graph, request, *, expected_rev, frame_ref, tenant_id, job_id,
     if phase == "background" and not frame["extra"].get("solve", {}).get("initial_complete"):
         raise GraphValidationError("INITIAL_SOLVE_REQUIRED")
     return {"source_rev": graph["rev"], "source_hash": graph["source_hash"],
-            "graph_sha256": digest(graph), "frame_ref": frame["id"],
+            "graph_sha256": graph_sha256, "frame_ref": frame["id"],
             "request": parsed.model_dump(), "tenant_id": tenant_id,
             "job_id": job_id, "phase": phase}
 
 
-def _check_binding(graph, binding):
+def bind_request(graph, request, *, expected_rev, frame_ref, tenant_id, job_id,
+                 phase="initial", request_model=StringerRequest):
+    """Capture before submission, then persist with the authenticated job.
+
+    tenant_id and job_id come from the broker, never from caller parameters.
+    A background search is submitted against the committed initial graph.
+    """
+    graph, graph_sha256 = _validate_graph_with_digest(graph)
+    if type(expected_rev) is not int or graph["rev"] != expected_rev:
+        raise GraphValidationError("STALE_GRAPH_REVISION")
+    if not units_resolved(graph):
+        raise GraphValidationError("UNRESOLVED_UNITS")
+    return _bind_request_validated(
+        graph, graph_sha256, request, frame_ref=frame_ref,
+        tenant_id=tenant_id, job_id=job_id, phase=phase,
+        request_model=request_model,
+    )
+
+
+def _check_binding(graph, binding, *, graph_sha256=None):
     _bounded_json(binding)
     if type(binding) is not dict or set(binding) != {
         "source_rev", "source_hash", "graph_sha256", "frame_ref", "request",
         "tenant_id", "job_id", "phase",
     }:
         raise GraphValidationError("INVALID_SOLVE_BINDING")
+    actual_sha = graph_sha256 if graph_sha256 is not None else digest(graph)
     if (type(binding["source_rev"]) is not int
             or binding["source_rev"] != graph["rev"]
             or binding["source_hash"] != graph["source_hash"]
-            or binding["graph_sha256"] != digest(graph)):
+            or binding["graph_sha256"] != actual_sha):
         raise GraphValidationError("STALE_SOLVE_RESULT")
-    expected = bind_request(
-        graph, binding["request"], expected_rev=graph["rev"],
-        frame_ref=binding["frame_ref"], tenant_id=binding["tenant_id"],
-        job_id=binding["job_id"], phase=binding["phase"],
-    )
+    if graph_sha256 is not None:
+        if not units_resolved(graph):
+            raise GraphValidationError("UNRESOLVED_UNITS")
+        expected = _bind_request_validated(
+            graph, graph_sha256, binding["request"],
+            frame_ref=binding["frame_ref"], tenant_id=binding["tenant_id"],
+            job_id=binding["job_id"], phase=binding["phase"],
+        )
+    else:
+        expected = bind_request(
+            graph, binding["request"], expected_rev=graph["rev"],
+            frame_ref=binding["frame_ref"], tenant_id=binding["tenant_id"],
+            job_id=binding["job_id"], phase=binding["phase"],
+        )
     if binding != expected:
         raise GraphValidationError("INVALID_SOLVE_BINDING")
 
 
-def complete_search(graph, binding, proposal):
-    """Validate completion without accepting or modifying the graph."""
-    graph = validate_graph(graph)
-    _check_binding(graph, binding)
+def _complete_search_checked(graph, binding, proposal):
     _bounded_json(proposal)
     try:
         path = proposal["proposal"]["data"]["best_result"]["info"]["visited_path"]
@@ -248,10 +270,20 @@ def complete_search(graph, binding, proposal):
         raise
     except (ValueError, KeyError, TypeError):
         raise GraphValidationError("INVALID_SOLVE_PROPOSAL") from None
-    return {"binding": copy.deepcopy(binding), "proposal": copy.deepcopy(proposal),
+    return {"binding": _copy_json(binding), "proposal": _copy_json(proposal),
             "proof": proof, "status": "completed", "accepted": False,
             "initial_complete": binding["phase"] == "initial",
             "background_complete": binding["phase"] == "background"}
+
+
+def complete_search(graph, binding, proposal):
+    """Validate completion without accepting or modifying the graph."""
+    graph, graph_sha256 = _validate_graph_with_digest(graph)
+    _check_binding(graph, binding, graph_sha256=graph_sha256)
+    return _complete_search_checked(graph, binding, proposal)
+
+
+_COMPLETE_SEARCH_IMPL = complete_search
 
 
 def slot_panel_ids(graph):
@@ -339,15 +371,23 @@ def finish_mutation(before, after, tool):
 
 def accept_candidate(graph, candidate, *, expected_rev, plugin_parity=False):
     """Build one graph version; publication remains the write owner's job."""
-    before = checked_graph(graph, expected_rev)
+    before, graph_sha256 = _validate_graph_with_digest(graph)
+    if type(expected_rev) is not int or before["rev"] != expected_rev:
+        raise GraphValidationError("STALE_GRAPH_REVISION")
+    if not units_resolved(before):
+        raise GraphValidationError("UNRESOLVED_UNITS")
     require_native_panel_metres(before)
     _bounded_json(candidate)
     if type(candidate) is not dict or "binding" not in candidate or "proposal" not in candidate:
         raise GraphValidationError("INVALID_SOLVE_CANDIDATE")
-    verified = complete_search(before, candidate["binding"], candidate["proposal"])
+    if complete_search is _COMPLETE_SEARCH_IMPL:
+        _check_binding(before, candidate["binding"], graph_sha256=graph_sha256)
+        verified = _complete_search_checked(before, candidate["binding"], candidate["proposal"])
+    else:
+        verified = complete_search(before, candidate["binding"], candidate["proposal"])
     if candidate != verified:
         raise GraphValidationError("INVALID_SOLVE_CANDIDATE")
-    result = copy.deepcopy(before)
+    result = _copy_json(before)
     binding = verified["binding"]
     frame, _ = _frame_request(result, binding["frame_ref"], binding["request"])
     members = set(_frame_panel_ids(frame))
@@ -526,10 +566,8 @@ def _frame_pieces(graph, frame_ref, pieces):
         raise GraphValidationError("SOLVE_GRID_MISMATCH") from None
 
 
-def bind_split_request(graph, pieces, *, expected_rev, frame_ref, tenant_id, job_id,
-                       split_state, phase="initial"):
-    """bind_request for a frame the plugin splits: one bound request per piece."""
-    graph = checked_graph(graph, expected_rev)
+def _bind_split_request_validated(graph, graph_sha256, pieces, *, frame_ref,
+                                  tenant_id, job_id, split_state, phase="initial"):
     require_native_panel_metres(graph)
     _bounded_json(pieces)
     _bounded_json(split_state)
@@ -544,39 +582,62 @@ def bind_split_request(graph, pieces, *, expected_rev, frame_ref, tenant_id, job
     if phase == "background" and not frame["extra"].get("solve", {}).get("initial_complete"):
         raise GraphValidationError("INITIAL_SOLVE_REQUIRED")
     return {"source_rev": graph["rev"], "source_hash": graph["source_hash"],
-            "graph_sha256": digest(graph), "frame_ref": frame["id"],
+            "graph_sha256": graph_sha256, "frame_ref": frame["id"],
             "pieces": [{"request": request.model_dump(), "row_indices": list(piece["row_indices"])}
                        for request, piece in zip(parsed, pieces)],
             "split_state": dict(split_state), "tenant_id": tenant_id,
             "job_id": job_id, "phase": phase}
 
 
-def _check_split_binding(graph, binding):
+def bind_split_request(graph, pieces, *, expected_rev, frame_ref, tenant_id, job_id,
+                       split_state, phase="initial"):
+    """bind_request for a frame the plugin splits: one bound request per piece."""
+    graph, graph_sha256 = _validate_graph_with_digest(graph)
+    if type(expected_rev) is not int or graph["rev"] != expected_rev:
+        raise GraphValidationError("STALE_GRAPH_REVISION")
+    if not units_resolved(graph):
+        raise GraphValidationError("UNRESOLVED_UNITS")
+    return _bind_split_request_validated(
+        graph, graph_sha256, pieces, frame_ref=frame_ref,
+        tenant_id=tenant_id, job_id=job_id, split_state=split_state,
+        phase=phase,
+    )
+
+
+def _check_split_binding(graph, binding, *, graph_sha256=None):
     _bounded_json(binding)
     if type(binding) is not dict or set(binding) != {
         "source_rev", "source_hash", "graph_sha256", "frame_ref", "pieces",
         "split_state", "tenant_id", "job_id", "phase",
     }:
         raise GraphValidationError("INVALID_SOLVE_BINDING")
+    actual_sha = graph_sha256 if graph_sha256 is not None else digest(graph)
     if (type(binding["source_rev"]) is not int
             or binding["source_rev"] != graph["rev"]
             or binding["source_hash"] != graph["source_hash"]
-            or binding["graph_sha256"] != digest(graph)):
+            or binding["graph_sha256"] != actual_sha):
         raise GraphValidationError("STALE_SOLVE_RESULT")
-    expected = bind_split_request(
-        graph, binding["pieces"], expected_rev=graph["rev"],
-        frame_ref=binding["frame_ref"], tenant_id=binding["tenant_id"],
-        job_id=binding["job_id"], split_state=binding["split_state"],
-        phase=binding["phase"],
-    )
+    if graph_sha256 is not None:
+        if not units_resolved(graph):
+            raise GraphValidationError("UNRESOLVED_UNITS")
+        expected = _bind_split_request_validated(
+            graph, graph_sha256, binding["pieces"],
+            frame_ref=binding["frame_ref"], tenant_id=binding["tenant_id"],
+            job_id=binding["job_id"], split_state=binding["split_state"],
+            phase=binding["phase"],
+        )
+    else:
+        expected = bind_split_request(
+            graph, binding["pieces"], expected_rev=graph["rev"],
+            frame_ref=binding["frame_ref"], tenant_id=binding["tenant_id"],
+            job_id=binding["job_id"], split_state=binding["split_state"],
+            phase=binding["phase"],
+        )
     if binding != expected:
         raise GraphValidationError("INVALID_SOLVE_BINDING")
 
 
-def complete_split_search(graph, binding, proposals):
-    """complete_search for a split frame: every piece proven by the client, none accepted."""
-    graph = validate_graph(graph)
-    _check_split_binding(graph, binding)
+def _complete_split_search_checked(binding, proposals):
     _bounded_json(proposals)
     if type(proposals) is not list or len(proposals) != len(binding["pieces"]):
         raise GraphValidationError("INVALID_SOLVE_PROPOSAL")
@@ -588,10 +649,20 @@ def complete_split_search(graph, binding, proposals):
                 binding["tenant_id"], piece_job_id(binding["job_id"], index)))
     except (ValueError, KeyError, TypeError):
         raise GraphValidationError("INVALID_SOLVE_PROPOSAL") from None
-    return {"binding": copy.deepcopy(binding), "proposals": copy.deepcopy(proposals),
+    return {"binding": _copy_json(binding), "proposals": _copy_json(proposals),
             "proofs": proofs, "status": "completed", "accepted": False,
             "initial_complete": binding["phase"] == "initial",
             "background_complete": binding["phase"] == "background"}
+
+
+def complete_split_search(graph, binding, proposals):
+    """complete_search for a split frame: every piece proven by the client, none accepted."""
+    graph, graph_sha256 = _validate_graph_with_digest(graph)
+    _check_split_binding(graph, binding, graph_sha256=graph_sha256)
+    return _complete_split_search_checked(binding, proposals)
+
+
+_COMPLETE_SPLIT_SEARCH_IMPL = complete_split_search
 
 
 def _sequence_counts(responses):
@@ -646,15 +717,23 @@ def _split_edge_attribution(binding, responses, ordered_lists, witness):
 def accept_split_candidate(graph, candidate, *, expected_rev, plugin_parity=False):
     """The plugin's split commit: restitch the pieces, cut strings in final-grid Seq
     order (StringPlacement), then the same graph mutation as accept_candidate."""
-    before = checked_graph(graph, expected_rev)
+    before, graph_sha256 = _validate_graph_with_digest(graph)
+    if type(expected_rev) is not int or before["rev"] != expected_rev:
+        raise GraphValidationError("STALE_GRAPH_REVISION")
+    if not units_resolved(before):
+        raise GraphValidationError("UNRESOLVED_UNITS")
     require_native_panel_metres(before)
     _bounded_json(candidate)
     if type(candidate) is not dict or "binding" not in candidate or "proposals" not in candidate:
         raise GraphValidationError("INVALID_SOLVE_CANDIDATE")
-    verified = complete_split_search(before, candidate["binding"], candidate["proposals"])
+    if complete_split_search is _COMPLETE_SPLIT_SEARCH_IMPL:
+        _check_split_binding(before, candidate["binding"], graph_sha256=graph_sha256)
+        verified = _complete_split_search_checked(candidate["binding"], candidate["proposals"])
+    else:
+        verified = complete_split_search(before, candidate["binding"], candidate["proposals"])
     if candidate != verified:
         raise GraphValidationError("INVALID_SOLVE_CANDIDATE")
-    result = copy.deepcopy(before)
+    result = _copy_json(before)
     binding = verified["binding"]
     frame, _ = _frame_pieces(result, binding["frame_ref"], binding["pieces"])
     members = set(_frame_panel_ids(frame))
@@ -859,8 +938,10 @@ def require_current_export(graph):
 def version_companion(intake, before, after):
     """Embed graph and digest in the existing intake, without dropping CAD data."""
     _bounded_companion_json(intake)
+    before_sha = None
     if before is None:
-        after = validate_graph(after)
+        after_validated, after_sha = _validate_graph_with_digest(after)
+        after = _copy_json(after_validated)
         if type(intake) is not dict:
             raise GraphValidationError("STALE_GRAPH_COMPANION")
         has_graph = "solar_design_graph" in intake
@@ -872,14 +953,21 @@ def version_companion(intake, before, after):
         if after["rev"] != 1 or after["parent_rev"] != 0:
             raise GraphValidationError("INVALID_SEED_GRAPH")
     else:
-        before, after = validate_graph(before), validate_graph(after)
+        before, before_sha = _validate_graph_with_digest(before)
+        after_validated, after_sha = _validate_graph_with_digest(after)
+        after = _copy_json(after_validated)
     if before is not None and (type(intake) is not dict or intake.get("solar_design_graph") != before
-            or intake.get("solar_design_graph_sha256") != digest(before)
+            or intake.get("solar_design_graph_sha256") != before_sha
             or after["rev"] != before["rev"] + 1
             or after["project"]["id"] != before["project"]["id"]):
         raise GraphValidationError("STALE_GRAPH_COMPANION")
-    result = copy.deepcopy(intake)
-    result.update(solar_design_graph=after, solar_design_graph_sha256=digest(after))
+    result = {
+        k: _copy_json(v)
+        for k, v in intake.items()
+        if k not in ("solar_design_graph", "solar_design_graph_sha256")
+    }
+    result["solar_design_graph"] = after
+    result["solar_design_graph_sha256"] = after_sha
     _bounded_companion_json(result)
     return result
 

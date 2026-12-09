@@ -341,7 +341,7 @@ def w1_tool_availability(tool, tenant, drawing_id=None, *, project_id=None,
         inputs = {name: {"input_ready": True, "input_reason": None}}
     elif inputs is None:
         inputs = w1_input_readiness(tenant, drawing_id, project_id=project_id, version=version,
-                                   seed_request=seed_request)
+                                    seed_request=seed_request, tool_name=name)
     state = w1_contextual_availability(name, entitled=entitled, inputs=inputs[name],
                                        proposal_state=proposal_state)
     if policy_unavailable:

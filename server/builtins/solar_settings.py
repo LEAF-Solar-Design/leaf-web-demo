@@ -14,9 +14,10 @@ anything is written when any inverter is a combiner box or a central inverter or
 equal value, or a value that is not a boolean, takes the path it always took (the latter is refused
 by graph validation). One pass over the inverters when the mode changes, none otherwise."""
 import copy
+import math
 
 from leaf_cloud_client import canonical_bytes
-from solar_design_graph import GraphValidationError, _bounded_json, entities
+from solar_design_graph import GraphValidationError, _bounded_json, _copy_json, entities
 from solar_project import apply_project_changes, normalize_project_changes
 from solar_preset_sync import L2_EQUIPMENT_PRESENT, leaves_l2_blocked, retype_inverters
 from solar_settings_invalidation import invalidate_settings_dependents
@@ -26,6 +27,24 @@ EDITABLE = {"panel_layer_contains", "panel_group_layer", "string_layer", "home_r
             "panels_in_sequence", "num_mppt", "strings_per_mppt", "optimizer_ratio",
             "use_l2_collectors", "panel_group_number", "string_number", "inverter_number",
             "mppt_letter"}
+
+
+def _json_equal(left, right) -> bool:
+    """Type-strict JSON equality matching canonical_bytes (distinguishes 1/1.0, True/1, -0.0/0.0)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if len(left) != len(right):
+            return False
+        for key, value in left.items():
+            if key not in right or not _json_equal(value, right[key]):
+                return False
+        return True
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, float):
+        return left == right and math.copysign(1.0, left) == math.copysign(1.0, right)
+    return left == right
 
 
 def _prior_manual_sizing(before, params, changes):
@@ -55,7 +74,7 @@ def run(intake, params):
             or type(params.get("cancel", False)) is not bool):
         raise GraphValidationError("INVALID_SETTINGS_REQUEST")
     graph = checked_graph(intake, params.get("expected_rev"))
-    before = copy.deepcopy(graph)
+    before = _copy_json(graph)
     if params.get("cancel", False):
         return graph
     if "changes" not in params and "project_changes" not in params:
@@ -86,6 +105,9 @@ def run(intake, params):
         apply_project_changes(graph, params["project_changes"])
     invalidate_settings_dependents(graph, before["settings"])
     old = {entity["id"]: entity for entity in entities(before)}
-    changed = [entity for entity in entities(graph)
-               if canonical_bytes(old.get(entity["id"])) != canonical_bytes(entity)]
+    changed = []
+    for entity in entities(graph):
+        previous = old.get(entity["id"])
+        if previous is None or not _json_equal(previous, entity):
+            changed.append(entity)
     return advance(graph, changed, "solar-settings")

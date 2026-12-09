@@ -2,15 +2,12 @@
 from __future__ import annotations
 
 try:
-    from .solar_design_graph import GraphValidationError, entities, validate_graph
+    from .solar_design_graph import GraphValidationError, _validate_graph_readonly, entities, validate_graph
 except ImportError:
-    from solar_design_graph import GraphValidationError, entities, validate_graph
+    from solar_design_graph import GraphValidationError, _validate_graph_readonly, entities, validate_graph
 
 
-def membership_changes(before: dict, after: dict) -> dict:
-    """Report both sides of a transfer, including ordered membership and counts."""
-    before = validate_graph(before)
-    after = validate_graph(after)
+def _membership_changes_validated(before: dict, after: dict) -> dict:
     if before["project"]["id"] != after["project"]["id"]:
         raise GraphValidationError("PROJECT_ID_MISMATCH")
     old = {item["id"]: item for item in before["strings"]}
@@ -19,8 +16,8 @@ def membership_changes(before: dict, after: dict) -> dict:
     for entity_id in sorted(old.keys() | new.keys()):
         previous = old.get(entity_id)
         current = new.get(entity_id)
-        previous_members = previous["ordered_panel_refs"] if previous else []
-        current_members = current["ordered_panel_refs"] if current else []
+        previous_members = list(previous["ordered_panel_refs"]) if previous else []
+        current_members = list(current["ordered_panel_refs"]) if current else []
         if previous is None or current is None or previous_members != current_members:
             changes[entity_id] = {
                 "before": previous_members,
@@ -31,9 +28,14 @@ def membership_changes(before: dict, after: dict) -> dict:
     return changes
 
 
-def dependency_index(graph: dict) -> dict[str, set[str]]:
-    """Map each source id to derived consumers; no persistence or execution."""
-    graph = validate_graph(graph)
+def membership_changes(before: dict, after: dict) -> dict:
+    """Report both sides of a transfer, including ordered membership and counts."""
+    before = _validate_graph_readonly(before)
+    after = _validate_graph_readonly(after)
+    return _membership_changes_validated(before, after)
+
+
+def _dependency_index_validated(graph: dict) -> dict[str, set[str]]:
     index = {entity["id"]: set() for entity in entities(graph)}
 
     def edge(source, target):
@@ -91,13 +93,20 @@ def dependency_index(graph: dict) -> dict[str, set[str]]:
     return index
 
 
+def dependency_index(graph: dict) -> dict[str, set[str]]:
+    """Map each source id to derived consumers; no persistence or execution."""
+    return _dependency_index_validated(_validate_graph_readonly(graph))
+
+
 def affected_entities(before: dict, after: dict, changed_ids: list[str]) -> list[str]:
     """Transitive affected ids using both graphs, so removed edges still count."""
     if type(changed_ids) is not list or len(changed_ids) > 100000 or any(type(item) is not str for item in changed_ids):
         raise GraphValidationError("INVALID_CHANGED_IDS")
-    old = dependency_index(before)
-    new = dependency_index(after)
-    changed_memberships = membership_changes(before, after)
+    before = _validate_graph_readonly(before)
+    after = _validate_graph_readonly(after)
+    old = _dependency_index_validated(before)
+    new = _dependency_index_validated(after)
+    changed_memberships = _membership_changes_validated(before, after)
     if any(item not in old and item not in new for item in changed_ids):
         raise GraphValidationError("UNKNOWN_CHANGED_ID")
     affected = set(changed_ids) | set(changed_memberships)

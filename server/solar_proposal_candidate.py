@@ -5,7 +5,7 @@ import hashlib
 from leaf_cloud_client import validate_params, proposal_provenance
 from solar_design_graph import GraphValidationError, _bounded_json
 from solar_graph_context import resolve_graph_context
-from solar_solve_results import _check_binding, complete_search
+from solar_solve_results import _check_binding, _complete_search_checked, complete_search
 
 
 RESULT_SCHEMA = "leaf.solar-bound-proposal.v1"
@@ -54,7 +54,8 @@ def verify_snapshot(backend, tenant_id, drawing_id, source_version, snapshot):
     if scope["drawing_id"] != drawing_id or scope["source_version"] != source_version:
         raise GraphValidationError("INVALID_SOLVE_BINDING")
     # Resolve identity/basis first so specific binding-kernel refusals survive.
-    _resolve_commit_binding(backend, tenant_id, snapshot["proposal_job_id"], scope, snapshot["params"])
+    graph = _resolve_commit_binding(
+        backend, tenant_id, snapshot["proposal_job_id"], scope, snapshot["params"])
     candidate = snapshot["candidate"]
     try:
         receipt = candidate["proposal"]
@@ -63,8 +64,7 @@ def verify_snapshot(backend, tenant_id, drawing_id, source_version, snapshot):
             raise ValueError()
     except (KeyError, TypeError, ValueError):
         raise GraphValidationError("INVALID_SOLVE_PROPOSAL") from None
-    verify_candidate(backend, tenant_id, snapshot["proposal_job_id"], scope,
-                     snapshot["params"], receipt, candidate)
+    _verify_candidate_with_graph(graph, scope, receipt, candidate)
     return snapshot
 
 
@@ -98,7 +98,7 @@ def resolve_proposal(tenant_id, drawing_id, source_version, proposal_job_id, par
     if canonical(payload["scope"]) != canonical({k: scope[k] for k in ("drawing_id", "source_version")}):
         raise GraphValidationError("INVALID_SOLVE_BINDING")
     backend = write_loop.backend_for_tenant(tenant_id, aps_live=False, da=None)
-    _resolve_commit_binding(backend, tenant_id, proposal_job_id, scope, record.get("params"))
+    graph = _resolve_commit_binding(backend, tenant_id, proposal_job_id, scope, record.get("params"))
     try:
         proof = proposal_provenance(payload["proposal"], record["params"], tenant_id, proposal_job_id)
         if (type(record.get("provenance")) is not dict
@@ -106,8 +106,8 @@ def resolve_proposal(tenant_id, drawing_id, source_version, proposal_job_id, par
             raise ValueError()
     except (KeyError, TypeError, ValueError):
         raise GraphValidationError("INVALID_SOLVE_PROPOSAL") from None
-    candidate = verify_candidate(backend, tenant_id, proposal_job_id, scope, record["params"],
-                                 payload["proposal"], payload["candidate"])
+    candidate = _verify_candidate_with_graph(
+        graph, scope, payload["proposal"], payload["candidate"])
     if scope["source_version"] != source_version:
         raise GraphValidationError("STALE_SOLVE_RESULT")
     return validate_snapshot({"proposal_job_id": proposal_job_id, "params": record["params"],
@@ -160,18 +160,23 @@ def resolve_binding(backend, tenant_id, job_id, scope, params):
     if (binding["tenant_id"] != tenant_id or binding["job_id"] != job_id
             or canonical(binding["request"]) != canonical(parsed)):
         raise GraphValidationError("INVALID_SOLVE_BINDING")
-    graph = resolve_graph_context(
-        backend, tenant_id, scope["drawing_id"], scope["source_version"])["graph"]
-    _check_binding(graph, binding)
+    context = resolve_graph_context(
+        backend, tenant_id, scope["drawing_id"], scope["source_version"])
+    graph = context["graph"]
+    _check_binding(graph, binding, graph_sha256=context.get("graph_sha256"))
     return graph
+
+
+def _verify_candidate_with_graph(graph, scope, receipt, candidate):
+    expected = _complete_search_checked(graph, scope["binding"], receipt)
+    if canonical(expected) != canonical(candidate):
+        raise GraphValidationError("INVALID_SOLVE_CANDIDATE")
+    return expected
 
 
 def verify_candidate(backend, tenant_id, job_id, scope, params, receipt, candidate):
     graph = resolve_binding(backend, tenant_id, job_id, scope, params)
-    expected = complete_search(graph, scope["binding"], receipt)
-    if canonical(expected) != canonical(candidate):
-        raise GraphValidationError("INVALID_SOLVE_CANDIDATE")
-    return expected
+    return _verify_candidate_with_graph(graph, scope, receipt, candidate)
 
 
 def bound_provenance(result, params, tenant_id, job_id, scope):
