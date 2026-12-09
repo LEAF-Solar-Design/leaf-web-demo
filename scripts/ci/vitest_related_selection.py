@@ -68,7 +68,8 @@ def safe_path(path):
                     for part in path.split("/")))
 
 
-def force_full(path):
+def _global_marker(path):
+    """Directory or name markers that make any web file a global test input."""
     p = PurePosixPath(path)
     parts = {part.lower() for part in p.parts}
     name = p.name.lower()
@@ -79,8 +80,93 @@ def force_full(path):
             or any(marker in name for marker in
                    ("config", "setup", "package", "fixture", "mock", "generated",
                     "testharness", "testhelper", "testutil", "testtimescale"))
-            or name.endswith((".lock", ".lockb")) or "-lock." in name
-            or p.suffix.lower() not in SOURCE_SUFFIXES)
+            or name.endswith((".lock", ".lockb")) or "-lock." in name)
+
+
+def force_full(path):
+    return _global_marker(path) or PurePosixPath(path).suffix.lower() not in SOURCE_SUFFIXES
+
+
+# ---------------------------------------------------------------------------
+# Component stylesheets.
+#
+# Vitest runs with its default `css` option (vitest.config.js sets none), so a
+# plain or module .css import compiles to an empty module: no test observes a
+# stylesheet's content through the module graph. Tests observe it only by
+# reading the file (readers, selected by their proved targets or always-on) or
+# by importing it (its importers). A changed stylesheet under web/src/ is
+# therefore an input itself (vitest related matches it against each test's
+# dependency list) plus every web source naming its basename in a quoted
+# literal, closed over stylesheets that name it (@import, composes, url()).
+# Basename matching over-approximates on purpose: a false match costs work.
+# Fail closed (full suite) when the stylesheet sits outside web/src/, carries a
+# global marker, is unknown to the inventory, is named by a file every test
+# loads (setup, Vitest/Vite config, *config*/*setup* names; directly or through
+# an @import chain), or when a non-reader web source builds a .css specifier
+# at run time (template or concatenation).
+STYLE_SUFFIXES = {".css"}
+STYLE_ROOT = "web/src/"
+_MAX_STYLE_BYTES = 2 * 1024 * 1024
+# A quoted literal ending in .css (optionally ?query or #hash) whose body is
+# not a complete static path: a template hole or a bare suffix fragment.
+_DYNAMIC_STYLE = re.compile(
+    r"""`[^`\n]*\$\{[^`\n]*\.css(?:[?#][^`\n]*)?`|['"`](?:\.module)?\.css['"`]""")
+
+
+def is_scoped_style(path):
+    """A component stylesheet: .css under web/src/ with no global marker."""
+    return (path.startswith(STYLE_ROOT) and PurePosixPath(path).suffix.lower() in STYLE_SUFFIXES
+            and not _global_marker(path))
+
+
+def _names_basename(text, name, *, quoted):
+    """True when text names `name` as a path segment (quoted literal or CSS token)."""
+    escaped = re.escape(name)
+    if quoted:
+        pattern = r"""['"`](?:[^'"`\n]*/)?""" + escaped + r"""(?:[?#][^'"`\n]*)?['"`]"""
+    else:
+        pattern = r"(?<![\w.-])" + escaped + r"(?![\w-])"
+    return re.search(pattern, text) is not None
+
+
+def _loads_every_test(source):
+    """A file Vitest runs or reads for every test: setup, configs, *config*/*setup* names."""
+    name = PurePosixPath(source).name.lower()
+    return (source in SETUP_FILES or source in VITEST_CONFIGS or source in VITE_CONFIGS
+            or "config" in name or "setup" in name)
+
+
+def style_importers(path, sources, styles, readers=frozenset()):
+    """Web sources (and stylesheets) that can import `path`, or None to fail closed.
+
+    Returns (stylesheets, importers): every stylesheet in the @import closure
+    of `path` (itself included) and every web source naming one of them.
+    `readers` (web/... paths) are exempt from the run-time specifier rule: a
+    reader is an input already, or selected by its proved targets. Any other
+    importer, an e2e or fixture helper included, is a `vitest related` input,
+    which reaches every test importing it; only files every test loads force
+    the full suite. Bounded: each stylesheet is visited once and each visit is
+    one regex scan per inventory file.
+    """
+    if any(_DYNAMIC_STYLE.search(text) for source, text in sources.items() if source not in readers):
+        return None
+    sheets, pending, importers = {path}, [path], set()
+    while pending:
+        current = pending.pop()
+        name = PurePosixPath(current).name
+        for source, text in sources.items():
+            if _names_basename(text, name, quoted=True):
+                if _loads_every_test(source):
+                    return None
+                importers.add(source)
+        for sheet, text in styles.items():
+            if sheet in sheets or not _names_basename(text, name, quoted=False):
+                continue
+            if not is_scoped_style(sheet):
+                return None
+            sheets.add(sheet)
+            pending.append(sheet)
+    return sheets, importers
 
 
 # Separate packages that web never imports by bare specifier (web/package.json
@@ -1673,7 +1759,12 @@ def _within(atom, widened):
 
 
 def reader_targets(path, text, tracked):
-    """Proved targets of a reader test, or None when it must stay always-on."""
+    """Proved targets of a reader (test or helper module), or None for always-on.
+
+    A helper module's proof covers its import-time code and every function it
+    exports: an exported function's parameters are unknown callers' values, so
+    a path built from one is unproved and the helper stays always-on.
+    """
     try:
         proof = _ReaderProof(path, text)
         return frozenset(proof.prove(tracked))
@@ -1691,7 +1782,8 @@ def target_matches(targets, changed_path):
     return False
 
 
-def select(base, changed, sources, *, error=None, reader_scope=True, tracked=None, isolated_roots=True):
+def select(base, changed, sources, *, error=None, reader_scope=True, tracked=None,
+           isolated_roots=True, styles=None, helper_scope=True):
     """sources maps EVERY tracked web source path to readable text.
 
     `tracked` is the complete tracked-file inventory used to prove that a
@@ -1701,12 +1793,17 @@ def select(base, changed, sources, *, error=None, reader_scope=True, tracked=Non
     never become a partial graph. Non-importable outside-web changes are
     covered by source readers. reader_scope=False restores every reader input.
     isolated_roots=False restores the full fallback for IMPORT_ISOLATED_ROOTS.
+    `styles` maps EVERY tracked web stylesheet to its text; without it a
+    changed stylesheet keeps forcing the full suite. helper_scope=False keeps
+    every non-test reader (helper module) always-on, as before Wave 6.
     """
     decision = {"base": base if isinstance(base, str) and SHA.fullmatch(base) else None,
                 "mode": "full", "reason": error or "missing_base",
                 "changed_count": len(changed) if changed is not None else 0,
                 "reader_count": 0, "reader_always_count": 0,
-                "reader_scoped_count": 0, "reader_scoped_selected": 0, "inputs": []}
+                "reader_scoped_count": 0, "reader_scoped_selected": 0,
+                "helper_scoped_count": 0, "style_changed": 0, "style_importers": 0,
+                "inputs": []}
     if error or decision["base"] is None:
         return decision
     if changed is None or not sources:
@@ -1721,23 +1818,37 @@ def select(base, changed, sources, *, error=None, reader_scope=True, tracked=Non
     readers = {p[4:] for p, text in sources.items()
                if p not in SETUP_FILES and is_reader(p, text)}
     decision["reader_count"] = len(readers)
+    if styles is not None and any(
+            not safe_path(p) or not p.startswith("web/") or not isinstance(text, str)
+            or PurePosixPath(p).suffix.lower() not in STYLE_SUFFIXES
+            for p, text in styles.items()):
+        decision["reason"] = "inventory_unavailable"
+        return decision
     scoped = {}
     for path in readers:
-        if is_test_path(path):
+        if is_test_path(path) or helper_scope:
             targets = reader_targets("web/" + path, sources["web/" + path], known)
             if targets is not None:
                 scoped[path] = targets
     decision["reader_scoped_count"] = len(scoped)
     decision["reader_always_count"] = len(readers) - len(scoped)
+    decision["helper_scoped_count"] = sum(1 for path in scoped if not is_test_path(path))
     inputs = readers - scoped.keys()
     outside_web_ignored = 0
     outside_web_isolated = 0
     reachable_roots = None
+    changed_styles = []
     for path in changed:
         if not safe_path(path):
             decision["reason"] = "unsafe_path"
             return decision
         if path.startswith("web/"):
+            if is_scoped_style(path) and styles is not None:
+                if path not in styles:
+                    decision["reason"] = "missing_source"
+                    return decision
+                changed_styles.append(path)
+                continue
             if force_full(path):
                 decision["reason"] = "global_input"
                 return decision
@@ -1762,6 +1873,18 @@ def select(base, changed, sources, *, error=None, reader_scope=True, tracked=Non
                     continue
             decision["reason"] = "outside_web"
             return decision
+    style_inputs = set()
+    for path in changed_styles:
+        closure = style_importers(path, sources, styles, {"web/" + reader for reader in readers})
+        if closure is None:
+            decision["reason"] = "global_input"
+            return decision
+        sheets, importers = closure
+        style_inputs.update(sheet[4:] for sheet in sheets)
+        style_inputs.update(source[4:] for source in importers)
+    decision["style_changed"] = len(changed_styles)
+    decision["style_importers"] = len(style_inputs)
+    inputs.update(style_inputs)
     selected_scoped = {path for path, targets in scoped.items()
                        if not reader_scope or path in inputs
                        or any(target_matches(targets, c) for c in changed)}
@@ -1841,22 +1964,32 @@ def collect(repo, env, *, run=None):
         if not raw or not raw.endswith("\0"):
             raise ValueError("missing inventory")
         tracked = raw.split("\0")[:-1]
-        sources = {}
+        sources, styles = {}, {}
         for path in tracked:
             if not path.startswith("web/"):
                 continue
             if not safe_path(path):
                 raise ValueError("unsafe inventory")
-            if PurePosixPath(path).suffix.lower() in SOURCE_SUFFIXES:
+            suffix = PurePosixPath(path).suffix.lower()
+            if suffix in SOURCE_SUFFIXES or suffix in STYLE_SUFFIXES:
                 target = root / path
                 if not target.resolve().is_relative_to(root / "web") or target.is_symlink():
                     raise ValueError("unsafe inventory")
-                sources[path] = target.read_text(encoding="utf-8")
+                if suffix in SOURCE_SUFFIXES:
+                    sources[path] = target.read_text(encoding="utf-8")
+                elif target.stat().st_size > _MAX_STYLE_BYTES:
+                    raise ValueError("stylesheet over the size bound")
+                else:
+                    styles[path] = target.read_text(encoding="utf-8")
         if not sources:
             raise ValueError("empty source inventory")
+        # LEAF_VITEST_STYLE_SCOPE=0 / LEAF_VITEST_HELPER_SCOPE=0 restore the
+        # pre-Wave-6 full fallback for stylesheets and always-on helpers.
         return select(base, changed, sources, tracked=tracked,
                       reader_scope=env.get("LEAF_VITEST_READER_SCOPE") != "0",
-                      isolated_roots=env.get("LEAF_PR_FAMILY_FILTER") != "0")
+                      isolated_roots=env.get("LEAF_PR_FAMILY_FILTER") != "0",
+                      styles=styles if env.get("LEAF_VITEST_STYLE_SCOPE") != "0" else None,
+                      helper_scope=env.get("LEAF_VITEST_HELPER_SCOPE") != "0")
     except (OSError, ValueError, UnicodeError, RuntimeError, subprocess.SubprocessError):
         return select(base, changed, None, error="comparison_or_inventory_unavailable")
 
