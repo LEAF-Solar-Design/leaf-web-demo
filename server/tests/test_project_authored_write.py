@@ -44,6 +44,12 @@ from routers import project_drawings
 from test_lab_corpus_executor import private_pg  # noqa: F401  job-private PG16 supply
 from test_project_drawing_editor import checkout, db, lane, store, versions  # noqa: F401
 
+import logging  # noqa: E402
+import re  # noqa: E402
+import write_loop  # noqa: E402  (appends da/ to sys.path for the legacy store)
+import store as drawing_store  # noqa: E402  da/store.py; `store` above is leaf_platform.store
+from routers import drawings as drawings_router  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -557,3 +563,147 @@ def test_created_version_reads_back_byte_exact(lane, authored):
     assert got.status_code == 200, got.text
     assert got.content == _rich(7)
     assert hashlib.sha256(got.content).hexdigest() == response.json()["producer"]["output_source_sha256"]
+
+
+# ---- C. legacy drawing store: a mock-written authored run is pullable by AutoCAD -------------
+# The LEAFPLATFORM Pull (web/src/leafPlatform/drawingSync.js pull()) reads
+# GET /api/drawings/{id}/versions (web/src/api.js getDrawingVersions) for the head, then
+# GET /api/drawings/{id}/versions/{v}/plan, and needs a 64-hex result_sha256 beside the plan.
+
+PULL_DRAWING = "authored-pull"
+COLOR_TWO = {"mutations": {"set_color": [{"handle": "A100", "aci": 5}, {"handle": "A101", "aci": 5}]}}
+
+
+@pytest.fixture
+def legacy_pull(tenant_repo, monkeypatch):
+    """One tenant's legacy drawing store (in memory) with routers.drawings mounted on it."""
+    monkeypatch.delenv("LEAF_DRAWING_STORE", raising=False)
+    monkeypatch.delenv("APS_LIVE", raising=False)
+    tenant = tenant_repo.tenant
+    backend = drawing_store.InMemoryBackend()
+    monkeypatch.setattr(write_loop, "backend_for_tenant", lambda *_args, **_kwargs: backend)
+
+    def seed(raw, *, sidecar):
+        """v1 = the parsed intake of `raw`; with `sidecar`, `raw` is v1's bound edited DXF."""
+        payload = json.dumps(_intake(raw), separators=(",", ":")).encode("utf-8")
+        backend.put(drawing_store.drawing_version_key(tenant, PULL_DRAWING, 1), payload)
+        backend.put(drawing_store.manifest_key(tenant, PULL_DRAWING), json.dumps({
+            "schema": 1, "tenant_id": tenant, "drawing_id": PULL_DRAWING,
+            "head": 1, "latest": 1,
+            "versions": [{"v": 1, "parent": None, "created": "now", "bytes": len(payload),
+                          "sha256": hashlib.sha256(payload).hexdigest(),
+                          "workitem_id": None, "tool": None, "note": None}],
+            "checkout": None,
+        }).encode())
+        if sidecar:
+            write_loop.publish_edited_source(backend, tenant, PULL_DRAWING, 1, raw, payload)
+
+    def run(tool, result, *, dry_run=False):
+        params = {"drawing_id": PULL_DRAWING, **({"dry_run": True} if dry_run else {})}
+        return write_loop.run_write_mock(
+            tool, params, tenant, backend=backend, t0=0.0,
+            run_tool_dynamic_fn=lambda *_args, **_kwargs: {"ok": True, "result": deepcopy(result)})
+
+    def manifest():
+        return drawing_store.load_manifest(backend, tenant, PULL_DRAWING)
+
+    def stored(version):
+        """(plan exists, edited sidecar exists) at `version`."""
+        return (backend.exists(drawing_store.version_plan_key(tenant, PULL_DRAWING, version)),
+                backend.exists(write_loop.edited_source_key(tenant, PULL_DRAWING, version)))
+
+    app = FastAPI()
+    install_error_handlers(app)
+    app.include_router(drawings_router.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: tenant
+    with TestClient(app, raise_server_exceptions=False) as http:
+        yield SimpleNamespace(tenant=tenant, backend=backend, seed=seed, run=run, http=http,
+                              manifest=manifest, stored=stored)
+
+
+def _assert_untouched(legacy):
+    m = legacy.manifest()
+    assert (m["head"], m["latest"], [e["v"] for e in m["versions"]]) == (1, 1, [1])
+    assert legacy.stored(2) == (False, False)
+
+
+def test_legacy_mock_authored_run_stores_a_pullable_plan_and_sidecar(legacy_pull):
+    assert tool_loader._declares_local_python(AUTHORED)
+    assert tool_loader.is_trusted_builtin_tool(AUTHORED, legacy_pull.tenant) is False
+    base = _rich()
+    legacy_pull.seed(base, sidecar=True)
+    env, status = legacy_pull.run(AUTHORED, COLOR_TWO)
+    assert status == 200, env
+    assert env["result"]["new_version"] == {"drawing_id": PULL_DRAWING, "version": 2, "parent": 1}
+    entry = next(e for e in legacy_pull.manifest()["versions"] if e["v"] == 2)
+    assert re.fullmatch(r"[0-9a-f]{64}", entry["plan_sha256"])
+    assert legacy_pull.stored(2) == (True, True)
+
+    plan = legacy_pull.http.get(f"/api/drawings/{PULL_DRAWING}/versions/2/plan")
+    assert plan.status_code == 200, plan.text
+    body = plan.json()
+    assert body["plan_sha256"] == entry["plan_sha256"] and body["parent_version"] == 1
+    lines = body["plan_text"].splitlines()
+    # set_color is a contract v3 property op (mutation_plan.V3_SET_OPS), so emit_plan
+    # yields grammar 3. pull() with the plugin's default planGrammarMax 2 stops with
+    # plugin_grammar_too_old; a plugin advertising planGrammarMax >= 3 applies it.
+    assert lines[0] == "LEAF_MUTATION_PLAN|3" and body["plan_grammar"] == 3
+    assert lines[1] == "BASE_SHA256|" + hashlib.sha256(base).hexdigest()
+
+    sidecar = legacy_pull.backend.get(write_loop.edited_source_key(legacy_pull.tenant, PULL_DRAWING, 2))
+    assert re.fullmatch(r"[0-9a-f]{64}", body["result_sha256"])
+    assert body["result_sha256"] == hashlib.sha256(sidecar).hexdigest()
+    # Byte-faithful splice: only the two targeted records gain group 62 = 5.
+    assert sidecar == _dxf(_poly("A100", 0, (62, 5)), _poly("A101", 60, (62, 5)), _poly("A102", 120))
+    assert sidecar.replace(b"62\n5\n", b"") == base
+    v, dxf, source = write_loop.read_dxf(legacy_pull.backend, legacy_pull.tenant, PULL_DRAWING, 2)
+    assert (v, dxf, source) == (2, sidecar, "edited-sidecar")
+
+    versions_view = legacy_pull.http.get(f"/api/drawings/{PULL_DRAWING}/versions")
+    assert versions_view.status_code == 200, versions_view.text
+    assert versions_view.json()["head"] == 2
+
+
+def test_legacy_mock_authored_dry_run_stores_nothing(legacy_pull):
+    legacy_pull.seed(_rich(), sidecar=True)
+    env, status = legacy_pull.run(AUTHORED, COLOR_TWO, dry_run=True)
+    assert status == 200, env
+    assert env["result"]["dry_run"] is True and "new_version" not in env["result"]
+    _assert_untouched(legacy_pull)
+
+
+def test_legacy_mock_authored_refused_run_stores_nothing(legacy_pull):
+    legacy_pull.seed(_rich(), sidecar=True)
+    env, status = legacy_pull.run(AUTHORED, {"mutations": {"set_color": [{"handle": "FFFF", "aci": 5}]}})
+    assert status != 200 and env["ok"] is False, env
+    _assert_untouched(legacy_pull)
+
+
+def test_legacy_mock_authored_on_synthesized_head_writes_without_a_plan(legacy_pull, caplog):
+    legacy_pull.seed(_rich(), sidecar=False)
+    with caplog.at_level(logging.INFO, logger="write_loop"):
+        env, status = legacy_pull.run(AUTHORED, COLOR_TWO)
+    assert status == 200, env
+    assert env["result"]["new_version"] == {"drawing_id": PULL_DRAWING, "version": 2, "parent": 1}
+    assert "authored_pull_bundle_skipped reason=no_base_digest" in caplog.text
+    entry = next(e for e in legacy_pull.manifest()["versions"] if e["v"] == 2)
+    assert "plan_sha256" not in entry
+    assert legacy_pull.stored(2) == (False, False)
+    plan = legacy_pull.http.get(f"/api/drawings/{PULL_DRAWING}/versions/2/plan")
+    assert plan.status_code == 404, plan.text
+    assert plan.json()["error"]["error_code"] == "no_plan"
+
+
+def test_legacy_mock_builtin_write_stores_no_plan(legacy_pull):
+    local = tool_loader.resolve_local_file(DELETE, legacy_pull.tenant)
+    assert local is not None
+    builtin_root = os.path.normpath(os.path.realpath(tool_loader.BUILTIN_DIR))
+    assert os.path.normpath(os.path.realpath(local)).startswith(builtin_root + os.sep)
+    legacy_pull.seed(_rich(), sidecar=True)
+    env, status = legacy_pull.run(DELETE, COLOR_TWO)
+    assert status == 200, env
+    entry = next(e for e in legacy_pull.manifest()["versions"] if e["v"] == 2)
+    assert "plan_sha256" not in entry
+    assert legacy_pull.stored(2) == (False, False)
+    plan = legacy_pull.http.get(f"/api/drawings/{PULL_DRAWING}/versions/2/plan")
+    assert plan.status_code == 404 and plan.json()["error"]["error_code"] == "no_plan", plan.text

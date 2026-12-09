@@ -4366,7 +4366,7 @@ def build_suites() -> List[Suite]:
               _unprivileged_pytest("tests/test_project_string_tags.py"), 48,
               uses_database=True, db_gated=True),
         Suite("server-project-authored-write", "server authored project drawing.write producer on a private PostgreSQL project", "pytest", SERVER,
-              _py_pytest("tests/test_project_authored_write.py"), 42,
+              _py_pytest("tests/test_project_authored_write.py"), 47,
               uses_database=True, db_gated=True, database_skip_reasons=(
                   r"requires managed or verified canonical disposable PostgreSQL producer",)),
         Suite("server-solar-string-tags", "server tests/test_solar_string_tags.py", "pytest", SERVER,
