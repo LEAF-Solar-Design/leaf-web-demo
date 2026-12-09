@@ -5,8 +5,13 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import time
 import uuid
+
+_SERVER_DIR = str(Path(__file__).resolve().parents[2] / "server")
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
 
 import pytest
 from psycopg.errors import ForeignKeyViolation, RaiseException

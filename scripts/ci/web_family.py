@@ -46,7 +46,7 @@ DEPENDENCY_ROOTS = frozenset({
     "deploy", "auth0", "contract", "data", "da", "engine", "executor",
     "device-agent", "tools", "docs", ".codebuild", ".github",
 })
-ROOT_FAMILY_IDS = frozenset({"studio-walk-regressions", "web-demo-gate"})
+ROOT_FAMILY_IDS = frozenset({"web-demo-gate"})
 _COLLECTIONS = (list, tuple, set, frozenset)
 
 

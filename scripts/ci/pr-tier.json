@@ -1,842 +1,186 @@
 {
   "catalog_suite_ids": [
-    "auth0-action-deploy",
     "auth0-action-drift-check",
     "auth0-spa-client-drift-check",
     "auth0-staging-audience-check",
     "build-platform-images-workflow",
-    "ci-full-run-manifest-certificates",
-    "ci-process-capture-core",
-    "ci-process-capture-runner",
-    "ci-trace-smoke-linux",
-    "da-aps-concurrency-ramp",
     "da-client-credentials",
-    "da-extract-dxf-activity",
     "da-multitenant",
     "da-mutation-apply",
-    "da-mutation-apply-accoreconsole",
     "da-receipt-no-presigned-urls",
     "da-redact",
-    "da-scratch-key-collision",
     "da-store",
     "da-store-cross-tenant",
     "device-agent-tests",
     "executor",
-    "gate-runner-selftest",
     "harness-audit-high",
     "harness-container-smoke",
-    "harness-project-photo-assignment-caller",
     "harness-tsc-build",
     "harness-tsc-noemit",
     "harness-vitest",
-    "instant-app-entrypoint",
     "instant-execution-container-contract",
-    "instant-harness-entrypoint",
-    "merge-queue-workflow",
     "migration-expand-contract",
-    "mq-review-codebuild",
     "platform",
-    "platform-addon-settings-api",
-    "platform-aps-cost-sync",
     "platform-billing-statement",
-    "platform-demo-session-deps",
-    "platform-ios-ship-source-catalog",
-    "platform-ios-ship-source-catalog-static",
-    "platform-native-service-binding",
-    "platform-org-acceptance",
     "platform-org-invitations",
-    "platform-project-editor-publication",
-    "platform-release-manifest",
     "platform-simgate-self-test",
-    "platform-sip-r1-checkout",
-    "platform-sip-r14-exchange",
-    "platform-sip-r14-sizing",
-    "platform-sip-r2-publication",
-    "platform-sip-r3a-graph",
-    "platform-sip-r3b-chain",
-    "platform-sip-r3b-tools",
-    "platform-sip-r3c-multi-add",
-    "platform-sip-r3d-conductors",
-    "platform-sip-r3e-groups",
-    "platform-sip-r4-jobs",
-    "platform-sip-r5-admission",
-    "platform-sip-r6-outputs",
-    "platform-sip-w1c-exchange",
-    "platform-staging-convergence",
     "platform-static",
     "platform-tenant-cost-store",
-    "prewarm-staging-cutover-workflow",
-    "production-tenant-header-probe",
-    "production-web-release",
-    "prune-codeql-caches",
-    "public-host-contract",
-    "reconcile-staging-fleet",
-    "reconcile-upload-authority",
-    "scripts-ci-read-audit",
-    "scripts-ci-run-all-gates-selection",
-    "scripts-ci-selection",
-    "scripts-ci-suite-reads",
-    "scripts-ci-test-hygiene",
-    "scripts-investor-demo-link",
-    "scripts-native-command-coordinator",
-    "scripts-native-command-journal",
-    "scripts-native-preview-completion",
-    "scripts-native-preview-entry",
-    "scripts-native-preview-host",
-    "scripts-native-preview-service",
-    "scripts-native-preview-session",
-    "scripts-native-preview-store",
-    "scripts-native-preview-worker",
     "scripts-native-release-producer",
-    "scripts-native-session-contract",
-    "scripts-proof-project",
-    "scripts-proof-project-pg",
-    "scripts-proof-project-sizing",
-    "scripts-proof-string-sizer",
-    "scripts-seed-proof-drawings",
-    "scripts-solar-parity-reachability",
-    "scripts-solar-w1-studio-autofill",
-    "scripts-solar-w1-studio-autofill-solve",
-    "scripts-solar-w1-studio-group-delete",
-    "scripts-solar-w1-studio-groups",
-    "scripts-solar-w1-studio-panel-add",
-    "scripts-solar-w1-studio-panel-remove",
-    "scripts-solar-w1-studio-solve",
-    "scripts-solar-w1-studio-string-add",
-    "scripts-solar-w1-studio-string-delete",
-    "scripts-solar-w1-studio-string-multi-add",
-    "scripts-solar-w1-studio-unitsync",
-    "scripts-solar-w1-studio-zones",
     "server-adapter-autofill",
-    "server-adapter-combiner",
-    "server-adapter-inverter",
-    "server-admin-self-edit-phase4-docs",
-    "server-agent-approvals",
-    "server-agent-e2e",
     "server-agent-gate",
-    "server-agent-gate-build-plan",
-    "server-agent-gate-plan-off",
-    "server-agent-gate-postgres",
-    "server-agent-ledger-unreadable",
-    "server-agent-metering-hook",
-    "server-agent-ops-postgres",
     "server-agent-policy",
-    "server-agent-router",
-    "server-annotation-routes",
-    "server-annotation-source-authority",
-    "server-app-conversation-routes",
-    "server-appbundle-activity-spec",
     "server-approval-consume",
     "server-approval-policy",
     "server-aps-callback-adapter",
-    "server-aps-completion-producer",
     "server-aps-docs-redaction",
     "server-arlo-lab-inputs",
-    "server-arlo-review",
-    "server-assistant-drawing-write-run",
     "server-auth",
     "server-auth-envelope",
-    "server-auth-vocab-freeze",
-    "server-author-live-harness",
     "server-author-quota",
-    "server-author-stage-status",
     "server-authored-execution-live-gate",
     "server-authored-tenant-isolation",
-    "server-b02-initializer-failure",
-    "server-b02-native-initializer-failure",
     "server-backbone",
-    "server-backedge-author-identity",
     "server-billing-tiers",
-    "server-boot-probe-implicit-constraints",
-    "server-branch-dev-catalog",
-    "server-branch-dev-publish",
-    "server-branch-package-check",
-    "server-branch-run-receipts",
-    "server-branch-sync-receipts",
-    "server-broker-admission-reconciler",
-    "server-broker-aps-workitem-bind",
     "server-broker-blank-dwg",
     "server-broker-boundary",
     "server-broker-demo-guard",
-    "server-broker-lab-sandbox",
-    "server-broker-ledger-runtime",
-    "server-broker-ledger-schema",
-    "server-broker-metering-crash-window",
-    "server-broker-migration-static",
     "server-broker-pg-store",
-    "server-broker-run-plan",
     "server-broker-tenant-state",
     "server-broker-upload-resolver",
-    "server-broker-usage-postgres",
-    "server-browser-project-authoring",
-    "server-browser-project-flow",
-    "server-browser-project-routes",
-    "server-browser-project-source-export",
-    "server-browser-source-error-serializer",
-    "server-browser-static-build",
-    "server-browser-static-preview",
-    "server-build-plan",
-    "server-build-queue",
-    "server-build-receipts",
-    "server-build-stage-authority",
-    "server-builds-route",
-    "server-c1a-project-read",
-    "server-cad-timing-client-delivery",
     "server-cad-versions",
-    "server-campaign-acquisition",
     "server-campaign-capability-api",
     "server-campaign-capability-job",
     "server-campaign-capability-job-access",
-    "server-campaign-capability-resolver",
-    "server-campaign-conversation",
-    "server-campaign-delivery",
-    "server-campaign-dxf-inventory",
-    "server-campaign-native-developer-bridge",
-    "server-campaign-product-execution",
-    "server-campaign-quota-state",
-    "server-campaign-release",
-    "server-campaign-release-service",
-    "server-campaign-release-wiring",
-    "server-campaign-release-worker",
-    "server-campaign-transform",
-    "server-campaign-transform-admission",
-    "server-campaign-web-producer",
-    "server-campaign-web-release",
-    "server-campaign-web-static",
-    "server-campaigns",
-    "server-canonical-solve-approval",
-    "server-canonical-worker",
-    "server-canonical-worker-deploy-contract",
-    "server-capabilities-cold-import",
-    "server-capabilities-project-read",
-    "server-capabilities-promotion",
-    "server-capture-lab-wave3",
-    "server-cat-litmus-offline",
-    "server-cat-oracle",
     "server-catalog-digest-boundary",
-    "server-catalog-read-fallback",
-    "server-catalog-returns-schema",
-    "server-catalog-source-provenance",
     "server-catalog-version-pin",
-    "server-change-classifier",
-    "server-checkout-capability",
-    "server-checkout-crossproc",
-    "server-checkpoints",
-    "server-client-exception-vocab-freeze",
-    "server-codeql-barrier-literals",
-    "server-completion-broker-file-route",
-    "server-context-packet",
-    "server-contract-freeze",
     "server-conversation-fence",
-    "server-conversation-telemetry",
-    "server-conversational-project-solve",
-    "server-conversational-project-write",
-    "server-converse-registry",
-    "server-cost-aws-import",
     "server-cost-direct-use",
-    "server-cost-internal",
-    "server-cost-pooled",
-    "server-cost-publish-api",
     "server-cost-share-ledger",
-    "server-cost-storage",
-    "server-cost-vendors",
-    "server-customization-adversarial",
     "server-customization-async-stage",
     "server-customization-authority",
-    "server-customization-branch-target",
-    "server-customization-contract",
-    "server-customization-inline-review",
     "server-customization-postgres-contract",
-    "server-customization-publish-conflict",
-    "server-customization-publish-recovery",
-    "server-customization-reconcile",
     "server-customization-record-fields-store",
-    "server-customization-refusal-observability",
-    "server-customization-revision-evolve",
     "server-customization-runtime",
-    "server-customization-stage-grants",
-    "server-customization-stage-recovery",
-    "server-customization-stage-status-inline",
     "server-customization-store",
-    "server-customization-store-scaling",
-    "server-customization-tool-target-store",
     "server-da-callback",
     "server-data-lifecycle-matrix",
-    "server-demo-actor",
-    "server-demo-actor-postgres",
-    "server-demo-policy",
-    "server-demo-provisioning-postgres",
-    "server-demo-sessions",
-    "server-demo-sessions-postgres",
     "server-dependency-health",
-    "server-deployment-identity",
-    "server-deployment-identity-live",
     "server-deployment-source-identity",
-    "server-developer-jobs-transport",
     "server-device-auth",
-    "server-device-bridge-contract",
-    "server-device-relay",
-    "server-device-store",
-    "server-device-tools",
-    "server-devices-router",
-    "server-drawing-authority-cutover-marker",
     "server-drawing-authority-postgres",
     "server-drawing-dxf-route",
     "server-drawing-identity",
-    "server-drawing-plan-grammar",
     "server-drawings-bootstrap",
-    "server-drawings-bootstrap-scope-callers",
     "server-drawings-cross-tenant-canary",
-    "server-dwg-local-extract",
-    "server-dxf-extract-child",
-    "server-dxf-intake-leaf-records",
-    "server-dxf-intake-lines-text",
-    "server-dynamic-loader",
     "server-e2b-cost-meter",
-    "server-e2e-golden",
-    "server-egress-guard-telemetry",
-    "server-emf-metrics-stream",
-    "server-engine-changes",
-    "server-engine-corpus-harness",
     "server-engine-registry-scripts",
     "server-engine-selector",
     "server-entitlements",
-    "server-entitlements-converse",
     "server-entity-scope-admission",
     "server-entity-scope-binding",
     "server-entity-scope-containment",
-    "server-entity-scope-transport",
-    "server-error-guidance-contract",
-    "server-estimator-handoff",
-    "server-estimator-surface",
     "server-exact-write-pins",
-    "server-export-style-fidelity",
     "server-free-allowance",
-    "server-g1a-canonical-e2e",
-    "server-glug-adoption",
-    "server-glug-executor",
-    "server-glug-jobs",
-    "server-glug-live-adapters",
-    "server-glug-routes",
     "server-grant-admin-authority",
-    "server-guest-caps-postgres",
     "server-guest-fail-closed",
     "server-guest-purge",
     "server-guest-session-auth",
     "server-guest-uploads",
-    "server-hardening-1c",
-    "server-hardening-1f",
-    "server-hardening-2b",
-    "server-hardening-3b",
     "server-hardening-quota",
-    "server-image-turns",
-    "server-inline-authoring-context-packet",
-    "server-inline-authoring-flags",
-    "server-instant-artifact-registry",
-    "server-instant-catalog-metadata",
-    "server-instant-session-wiring",
     "server-intake-dxf",
     "server-intake-dxf-envelope",
-    "server-integration-browser",
-    "server-integration-browser-derivation",
-    "server-integration-browser-mount",
-    "server-integration-element-save",
-    "server-integration-project-turn-postgres",
-    "server-integration-tools",
     "server-integration-turn-grant-capture",
     "server-integration-turn-grant-lifecycle",
     "server-integration-turn-grants",
-    "server-integration-turn-grants-postgres",
-    "server-investor-demo",
-    "server-investor-demo-postgres",
-    "server-ios-ship-callback-listener",
-    "server-ios-ship-provider",
-    "server-ios-ship-router",
-    "server-ios-ship-source-routes",
-    "server-ios-surface-bridge",
-    "server-ios-surface-contract",
-    "server-ios-surface-e2e-harness",
     "server-job-dwg-version",
-    "server-job-lanes",
-    "server-job-migration-concurrent",
-    "server-job-migration-thread-race",
     "server-jobs-callbacks-postgres",
-    "server-jobs-connection-ownership",
-    "server-jobs-reaper-start-race",
     "server-jobs-tenant-inflight-cap",
     "server-jobs-terminal-mirror-atomic",
-    "server-jobs-terminal-mirror-durable",
-    "server-kit-stream-superset",
-    "server-lab-activation",
     "server-lab-artifacts",
-    "server-lab-artifacts-git",
-    "server-lab-capability-coverage",
-    "server-lab-contract",
-    "server-lab-corpus-executor",
-    "server-lab-corpus-export",
-    "server-lab-diff",
     "server-lab-evaluate",
-    "server-lab-git-authority",
-    "server-lab-git-cutover",
-    "server-lab-git-write",
-    "server-lab-honesty",
-    "server-lab-layouts",
-    "server-lab-mirror-ops",
-    "server-lab-ops",
-    "server-lab-placement",
-    "server-lab-registry",
     "server-lab-run-store",
-    "server-lab-runs",
-    "server-lab-stream",
-    "server-lab-surface",
     "server-lab-tool-manifests",
     "server-lab-tool-nodes",
     "server-lab-validate",
     "server-lab-widgets",
-    "server-lab-worker",
-    "server-live-lsp-resolution",
-    "server-live-mutation-plan",
-    "server-marathon-orchestration",
     "server-mcp-gateway-authority",
-    "server-mcp-gateway-telemetry",
-    "server-mcp-staging-probe",
-    "server-mcp-status",
     "server-mcp-tenant-registry",
-    "server-mcp-tool-projection",
-    "server-microvm",
-    "server-migration-fixture-sql",
-    "server-multi-claude-grants",
     "server-mutation-contract-v2",
     "server-mutation-scope-diff",
-    "server-native-preview-job",
-    "server-native-preview-remote",
-    "server-native-project-authoring",
-    "server-native-project-routes",
     "server-nl-router",
     "server-no-da-imports",
     "server-no-presigned-credentials-tracked",
     "server-online-signer",
     "server-operator-authority",
-    "server-operator-credential-rotate",
     "server-operator-egress-boundary",
-    "server-operator-external-router-contract",
-    "server-operator-external-write",
     "server-operator-identity-bindings",
-    "server-operator-identity-bindings-auth-contract",
-    "server-operator-integration-drills",
-    "server-operator-overlay-runbook",
     "server-operator-principals",
-    "server-operator-principals-static",
-    "server-operator-production-unreachable",
     "server-operator-router-authz-negative",
-    "server-operator-runbooks",
     "server-operator-secret-broker",
-    "server-operator-stage-release",
-    "server-operator-vocab-freeze",
-    "server-operator-worker-boundary",
-    "server-operator-worker-cancel",
-    "server-operator-worker-router-contract",
     "server-ops-metrics",
     "server-ops-metrics-pg",
-    "server-ops-operator-boundary",
-    "server-ops-usage-scoreboard",
-    "server-overlay-decision",
-    "server-overlay-propose",
-    "server-overlay-registry",
-    "server-overlay-routes-stream",
-    "server-overlay-stream",
     "server-panel-transforms",
-    "server-plan-conformance-corpus",
-    "server-plan-first",
-    "server-plan-first-gate",
-    "server-plan-job-spine",
-    "server-platform-customize",
     "server-platform-postgres-startup",
-    "server-platform-release-policy",
-    "server-platform-source-ranges",
-    "server-platform-source-snapshot",
-    "server-policy-unavailable-paths",
     "server-postgres-authority-inventory",
     "server-postgres-container-wiring",
-    "server-probe-conv-durable-restart",
-    "server-probe-staging-async-job",
-    "server-product-capability-catalog",
-    "server-project-authored-write",
     "server-project-checkout-custody",
     "server-project-drawing-editor",
-    "server-project-drawing-write",
-    "server-project-editor-upload-source",
-    "server-project-execution-context",
-    "server-project-material-images",
-    "server-project-material-inspection",
-    "server-project-preview-source",
-    "server-project-proof-identity",
-    "server-project-reference-materials",
-    "server-project-repository-edit-contract-freeze",
-    "server-project-repository-edit-primitives",
     "server-project-repository-edit-router",
     "server-project-repository-edit-state",
     "server-project-repository-source",
-    "server-project-session-consumers",
-    "server-project-session-queue-recovery",
     "server-project-session-routes",
-    "server-project-solar-materialization",
-    "server-project-solaredge",
-    "server-project-string-tags",
-    "server-project-video-authoring",
-    "server-project-video-materials",
-    "server-project-video-packaging",
-    "server-publication-requests",
-    "server-question-required",
     "server-quota-shape",
-    "server-rc-c02-unbound-read-idem",
-    "server-receipts-endpoint",
-    "server-reconcile-authority-incremental",
-    "server-reconcile-authority-source-schema",
     "server-reconcile-sessions-authority",
     "server-request-journal",
     "server-roles",
     "server-router-authz-negative",
-    "server-s02-decorated-panel-blocks",
-    "server-s02-geometry-only-groups",
-    "server-s02-grouped-graph-budget",
-    "server-s02-partial-tracking",
-    "server-s02-report-row-angle",
-    "server-sample-dxf-asset",
     "server-save-edited-version",
-    "server-save-plan-version",
-    "server-search",
-    "server-session-annex-store",
-    "server-session-event-cas",
-    "server-session-fanout",
     "server-session-store",
     "server-session-store-postgres",
-    "server-sessions-e2e",
-    "server-sessions-list",
     "server-sessions-router",
     "server-sessions-routes",
-    "server-ship-skills-telemetry",
-    "server-sip-r1-context",
-    "server-sip-r1-routes",
-    "server-sip-r14-admission",
-    "server-sip-r14-evidence",
-    "server-sip-r14-proof",
-    "server-sip-r14-worker",
-    "server-sip-r2-publication",
-    "server-sip-r3a-graph",
-    "server-sip-r3b-chain",
-    "server-sip-r3b-tools",
-    "server-sip-r3c-multi-add",
-    "server-sip-r3d-conductors",
-    "server-sip-r3e-groups",
-    "server-sip-r3f-branch-import",
-    "server-sip-r4-jobs",
-    "server-sip-r4-runtime",
-    "server-sip-r5-policy",
-    "server-sip-r5-routes",
-    "server-sip-r6-artifacts",
-    "server-sip-r6-read",
-    "server-sip-r6-routes",
     "server-site",
-    "server-skills-catalog",
-    "server-solar-artifacts",
-    "server-solar-batch2-simple",
-    "server-solar-branch-import",
-    "server-solar-civil-operations",
-    "server-solar-civil-route",
-    "server-solar-combiner-graph",
-    "server-solar-combiner-intake-import",
-    "server-solar-combiner-units",
-    "server-solar-design-profiles",
-    "server-solar-design-survives-saves",
-    "server-solar-electrical-bridge",
-    "server-solar-electrical-route-bridge",
-    "server-solar-feeder-graph",
-    "server-solar-feeder-units",
-    "server-solar-frames-piles",
-    "server-solar-geo-formats",
-    "server-solar-graph-date-time",
-    "server-solar-ground-admission",
-    "server-solar-ground-analysis",
-    "server-solar-ground-buildout",
-    "server-solar-ground-compact-consumers",
-    "server-solar-ground-compact-graph",
-    "server-solar-ground-compact-string-tools",
-    "server-solar-ground-conversion",
-    "server-solar-ground-conversion-evidence",
-    "server-solar-ground-conversion-units",
-    "server-solar-ground-dialogs",
-    "server-solar-ground-dsteps",
-    "server-solar-ground-equipment",
-    "server-solar-ground-export-currency",
-    "server-solar-ground-frames",
-    "server-solar-ground-graph",
-    "server-solar-ground-graph-codec",
     "server-solar-ground-invalidation",
-    "server-solar-ground-layout",
-    "server-solar-ground-outlines",
-    "server-solar-ground-physical-admission",
-    "server-solar-ground-reports",
-    "server-solar-ground-route-kinds",
-    "server-solar-ground-scene",
-    "server-solar-ground-shade",
-    "server-solar-ground-string-decode-memo",
-    "server-solar-ground-string-readiness",
-    "server-solar-ground-terrain",
-    "server-solar-ground-terrain-adapter",
     "server-solar-ground-topology",
     "server-solar-guardrails",
-    "server-solar-harness-bom",
-    "server-solar-import-sources",
     "server-solar-inverter-cabling",
     "server-solar-inverter-combiner",
-    "server-solar-inverter-devices",
-    "server-solar-inverter-outputs",
-    "server-solar-inverter-state",
     "server-solar-inverter-strings",
-    "server-solar-landxml-import",
-    "server-solar-landxml-route",
-    "server-solar-lite-cabling",
-    "server-solar-local-read",
-    "server-solar-module-catalog",
-    "server-solar-native-layout-dxf",
     "server-solar-nec",
-    "server-solar-physical-head",
-    "server-solar-physical-state",
-    "server-solar-pile-block-mapping",
-    "server-solar-probe-calcs",
-    "server-solar-pvcase-admission",
-    "server-solar-pvcase-conversion",
-    "server-solar-pvcase-graph",
-    "server-solar-pvcase-outputs",
-    "server-solar-pvcase-solve",
-    "server-solar-pvcase-sources",
-    "server-solar-registry",
     "server-solar-rooftop-chain",
-    "server-solar-settings-invalidation",
-    "server-solar-solaredge-flow",
-    "server-solar-solaredge-import",
-    "server-solar-solaredge-parse",
-    "server-solar-solaredge-parse-deadline",
-    "server-solar-solaredge-pdf",
-    "server-solar-solaredge-report",
-    "server-solar-solve-failure-metric",
-    "server-solar-string-tags",
-    "server-solar-terrain",
-    "server-solar-terrain-route",
-    "server-solar-tool-cable-export",
-    "server-solar-tool-central-inverter-add",
-    "server-solar-tool-color-strings",
-    "server-solar-tool-combiners",
-    "server-solar-tool-design-presets",
-    "server-solar-tool-design-presets-apply",
-    "server-solar-tool-design-presets-installation",
-    "server-solar-tool-design-presets-l2-mode",
-    "server-solar-tool-electrical-schedules",
-    "server-solar-tool-equipment-move",
-    "server-solar-tool-feeders",
-    "server-solar-tool-feeders-ground",
-    "server-solar-tool-guardrails-read",
-    "server-solar-tool-homeruns",
     "server-solar-tool-nec-ac-voltage-drop",
     "server-solar-tool-nec-ampacity-correction",
     "server-solar-tool-nec-conduit-fill",
     "server-solar-tool-nec-feeder-ocpd",
-    "server-solar-tool-panel-groups",
-    "server-solar-tool-panels-from-drawing",
-    "server-solar-tool-physical-export",
-    "server-solar-tool-physical-shade",
-    "server-solar-tool-pvcase-convert",
-    "server-solar-tool-select-by-zone",
-    "server-solar-tool-settings-l2-mode",
-    "server-solar-tool-solar-assign-equipment",
-    "server-solar-tool-solar-assign-strings",
-    "server-solar-tool-solar-autofill",
-    "server-solar-tool-solar-autofill-plan",
-    "server-solar-tool-solar-elevation-zones",
-    "server-solar-tool-solar-schedule",
-    "server-solar-tool-solar-size-strings",
-    "server-solar-tool-solar-string-conductors",
-    "server-solar-tool-solar-string-edits",
-    "server-solar-tool-solar-string-midpoint",
-    "server-solar-tool-solar-string-multi-add",
-    "server-solar-tool-solar-string-reports",
-    "server-solar-tool-solar-trench-manual",
-    "server-solar-tool-solaredge-accept",
-    "server-solar-tool-solaredge-tracking-read",
-    "server-solar-tool-terrain-read",
-    "server-solar-tool-trackers-to-panel-groups",
-    "server-solar-tracker-rows",
-    "server-solar-tracker-rows-route",
-    "server-solar-w1-route-consumers",
-    "server-solar-w2-registration",
-    "server-solar-workflow-flow",
-    "server-solar-xlsx",
-    "server-start-leaf-harness-config",
-    "server-store-orphan-version-adopt",
     "server-string-panels-units",
-    "server-submit-latency-metric",
-    "server-surface-config",
     "server-surface-entitlements",
     "server-swallowed-failures",
-    "server-tab-close-reap",
-    "server-task-local-state-authority",
-    "server-telemetry",
-    "server-telemetry-emits",
-    "server-telemetry-sink-firehose",
-    "server-template-clone",
-    "server-template-e2e",
     "server-template-fence",
-    "server-template-pinning",
-    "server-template-roles-read",
-    "server-template-roles-revocation",
-    "server-template-roles-write",
-    "server-template-undo",
-    "server-template-write",
     "server-tenant-catalog",
     "server-tenant-mcp-egress",
-    "server-tenant-mcp-fake-oauth",
-    "server-tenant-plugin-check",
-    "server-tenant-publish",
-    "server-text-match",
-    "server-text-match-operator-sites",
-    "server-text-match-request-sites",
     "server-tool-envelopes",
-    "server-tool-loader-starter-fallback",
     "server-tool-publication-policy",
-    "server-tool-record-fields",
-    "server-tool-record-fields-snapshot",
-    "server-tool-validate-structural",
     "server-turn-queue",
     "server-turn-runner",
-    "server-ui-wave",
-    "server-unit-economics-ops",
-    "server-upload-extraction-concurrency",
-    "server-vendor",
-    "server-version-plan-route",
     "server-version-restore",
-    "server-version-source-ref",
-    "server-w1-authored-reports",
-    "server-w1-bound-proposal",
-    "server-w1-catalog-gates",
-    "server-w1-cloud-solve-probe",
-    "server-w1-commit-solve-adapter",
     "server-w1-design-graph",
-    "server-w1-electrical-zones",
-    "server-w1-equipment",
-    "server-w1-graph-seed",
     "server-w1-graph-versions",
-    "server-w1-grid-restitch",
-    "server-w1-grid-split",
     "server-w1-local-graph-adapter",
-    "server-w1-local-graph-broker",
     "server-w1-local-graph-jobs",
-    "server-w1-local-graph-rail",
-    "server-w1-local-graph-seed",
-    "server-w1-module-power",
-    "server-w1-panel-group-kernel",
-    "server-w1-project-settings",
-    "server-w1-rooftop-acceptance",
-    "server-w1-routes-schedule",
-    "server-w1-seed-product-path",
-    "server-w1-sizing-groups",
-    "server-w1-solar-apply-plan",
-    "server-w1-solar-interchange",
     "server-w1-solve-commit",
-    "server-w1-solve-parity",
-    "server-w1-solve-split",
-    "server-w1c-commit-solve",
-    "server-w1c-commit-solve-postgres",
-    "server-w1c-solve-proposal",
-    "server-w1c-solve-proposal-postgres",
     "server-w2-autofill",
-    "server-w2-equipment-intent",
-    "server-w2-panel-add",
-    "server-w2-panel-group-delete",
-    "server-w2-panel-remove",
-    "server-w2-string-add",
     "server-w2-string-combo",
-    "server-w2-string-delete",
-    "server-w22c2-block-panels",
-    "server-w4g7b-00s",
-    "server-w4g7b-01s",
-    "server-w4g7b-02s",
-    "server-w4g7b-03s",
-    "server-w4g7b-04s",
-    "server-w4g7b-06i",
-    "server-w4g7c-01s",
-    "server-w4g7c-02s",
-    "server-w4g7c-03s",
-    "server-wave2",
-    "server-wave2-trust-boundary",
-    "server-wave3",
-    "server-wave4",
-    "server-wave5",
-    "server-workspace-identity-echo",
     "server-write-loop",
-    "server-write-path-telemetry",
-    "server-x04-intake-selection",
-    "server-x04-intake-selection-2",
-    "server-x04-intake-selection-3",
-    "server-x04-intake-selection-4",
-    "server-x07-offline",
-    "studio-walk-regressions",
     "test-hygiene-check",
-    "tools-x12-offline",
-    "unit-economics-owner-report",
-    "vendor-pin-verify",
-    "web-app-wiring",
-    "web-async-author-stage",
-    "web-author-quota-gate",
-    "web-author-quota-live-proof",
     "web-build",
-    "web-checkout-identity-check",
-    "web-ci-prebuilt-contract",
-    "web-collect-staging-auth0-principal-b",
-    "web-composer-contract",
-    "web-customization-check",
-    "web-customize-panel-check",
     "web-demo-gate",
-    "web-deployed-acceptance-contract",
-    "web-deployed-auth0-production-spa-origin-acceptance",
-    "web-deployed-auth0-spa-origin-acceptance",
-    "web-deployed-surface-synthetic-acceptance",
-    "web-elk-rank",
-    "web-error-classify-contract",
-    "web-honesty-ladder",
-    "web-ios-ship-surface-proof",
-    "web-lifecycle-panel-proof",
-    "web-link-service-flow",
-    "web-markdown-contract",
-    "web-page-service-smoke",
-    "web-panel-fold-contract",
-    "web-pending-approvals-contract",
-    "web-prod-readonly-contract",
-    "web-project-proof-contract",
-    "web-project-session-binding",
-    "web-proof-preview-contract",
-    "web-proof-receipt-contract",
-    "web-route-scene-contract",
-    "web-stage-source-contracts",
     "web-staging-fixes-check",
-    "web-studio-panels-proof",
-    "web-studio-panels-proof-2",
-    "web-tour-anchors",
-    "web-usage-contract",
-    "web-version-restore-proof",
-    "web-version-restore-proof-2",
-    "web-vitest-1",
-    "web-vitest-2",
-    "web-vitest-3",
-    "web-vitest-4",
-    "web-vitest-5",
-    "web-vitest-6",
-    "web-walk-unit",
-    "web-workbench-id-contract"
+    "web-vitest-1"
   ],
   "enabled": true,
   "generated_from": {
-    "catalog_sha256": "2ba5f00dcd528a28fa09baa81c2551f9e651b7376525477695cc3572882f2f7e",
+    "catalog_sha256": "4efeec540a01aa160ab65c8b7731e0416a7a42d2262b3ae68c622b4040aff4fd",
     "input_sha256s": {
       "fail30": "1d12f16a43d821eed38c6c411a1639d2e0af5241db8ae50e372bfa2c02443d4a",
       "proposal": "b7ee7af28e7da38b36ec81821a9ad977d7100b40a2047318603ac8c6b7929f87",
@@ -844,227 +188,26 @@
     }
   },
   "path_rules": {
-    "scripts-ci-run-all-gates-selection": [
-      "scripts/ci/",
-      "scripts/run-all-gates.py",
-      "tests/test_run_all_gates_selection.py"
-    ],
-    "scripts-ci-selection": [
-      "scripts/ci/",
-      "scripts/run-all-gates.py"
-    ],
-    "scripts-investor-demo-link": [
-      "scripts/investor_demo_link.py",
-      "server/investor_demo.py",
-      "server/routers/investor_demo.py"
-    ],
-    "scripts-native-command-coordinator": [
-      "scripts/native_preview_command_coordinator.py",
-      "scripts/native_preview_command_journal.py"
-    ],
-    "scripts-native-command-journal": [
-      "scripts/native_preview_command_journal.py",
-      "scripts/native_preview_session_contract.py"
-    ],
-    "scripts-native-preview-completion": [
-      "scripts/native_preview_command_coordinator.py",
-      "scripts/native_preview_service.py"
-    ],
-    "scripts-native-session-contract": [
-      "scripts/native_preview_session_contract.py"
-    ],
-    "scripts-proof-project-sizing": [
-      "server/solar_sizing_client.py"
-    ],
-    "scripts-solar-w1-studio-solve": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-agent-e2e": [
-      "server/routers/sessions.py"
-    ],
-    "server-agent-gate-build-plan": [
-      "server/agent_gate.py",
-      "server/agent_policy.py",
-      "server/build_plan.py"
-    ],
-    "server-agent-ledger-unreadable": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-agent-metering-hook": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-agent-router": [
-      "server/solar_sizing_client.py"
-    ],
     "server-approval-policy": [
       "server/solar_sizing_client.py"
     ],
     "server-arlo-lab-inputs": [
       "server/solar_sizing_client.py"
     ],
-    "server-author-live-harness": [
-      "server/solar_sizing_client.py"
-    ],
     "server-author-quota": [
       "server/solar_sizing_client.py"
     ],
-    "server-b02-initializer-failure": [
-      "server/browser_project_authoring.py",
-      "server/project_author_diagnostics.py"
-    ],
-    "server-b02-native-initializer-failure": [
-      "server/browser_project_authoring.py",
-      "server/project_author_diagnostics.py"
-    ],
-    "server-branch-dev-catalog": [
-      "server/branch_tools/dev_catalog.py",
-      "server/branch_tools/tenant_catalog.py",
-      "server/tool_envelopes.py"
-    ],
-    "server-branch-dev-publish": [
-      "server/branch_tools/dev_publish.py",
-      "server/customization_authority.py",
-      "server/customization_models.py",
-      "server/customization_postgres_store.py"
-    ],
-    "server-branch-package-check": [
-      "server/branch_tools/package_check.py"
-    ],
-    "server-branch-run-receipts": [
-      "server/branch_tools/run_receipts.py",
-      "server/branch_tools/sync_receipts.py",
-      "server/branch_tools/tenant_catalog.py"
-    ],
-    "server-branch-sync-receipts": [
-      "server/branch_tools/sync_receipts.py",
-      "server/routers/tools.py"
-    ],
     "server-broker-demo-guard": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-broker-metering-crash-window": [
       "server/solar_sizing_client.py"
     ],
     "server-broker-upload-resolver": [
       "server/solar_sizing_client.py"
     ],
-    "server-browser-source-error-serializer": [
-      "server/browser_project_flow.py",
-      "server/routers/browser_project.py"
-    ],
-    "server-browser-static-build": [
-      "platform/browser_chart_state.py",
-      "server/browser_chart_state.py",
-      "server/browser_project_flow.py",
-      "server/browser_static_build.py"
-    ],
-    "server-browser-static-preview": [
-      "server/browser_project_flow.py",
-      "server/browser_static_preview.py",
-      "server/routers/browser_project.py"
-    ],
-    "server-build-plan": [
-      "server/branch_tools/package_check.py",
-      "server/build_plan.py"
-    ],
-    "server-build-receipts": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-build-stage-authority": [
-      "platform/entitlements.py",
-      "server/agent_gate.py",
-      "server/author_quota.py",
-      "server/build_plan.py"
-    ],
-    "server-builds-route": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-c1a-project-read": [
-      "server/solar_sizing_client.py"
-    ],
     "server-campaign-capability-api": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-campaign-capability-resolver": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-campaign-delivery": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-campaign-quota-state": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-campaign-release": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-campaign-release-service": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-campaign-release-wiring": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-campaign-release-worker": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-campaign-transform-admission": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-campaigns": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-capabilities-cold-import": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-capabilities-promotion": [
       "server/solar_sizing_client.py"
     ],
     "server-catalog-digest-boundary": [
       "server/solar_sizing_client.py"
-    ],
-    "server-catalog-read-fallback": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-checkpoints": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-completion-broker-file-route": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-converse-registry": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-customization-branch-target": [
-      "server/customization_models.py",
-      "server/customization_service.py",
-      "server/customization_stage_worker.py",
-      "server/customization_store.py"
-    ],
-    "server-customization-inline-review": [
-      "server/branch_tools/dev_catalog.py",
-      "server/branch_tools/dev_publish.py",
-      "server/customization_authority.py",
-      "server/customization_models.py"
-    ],
-    "server-customization-revision-evolve": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-customization-stage-grants": [
-      "platform/entitlements.py",
-      "server/author_quota.py",
-      "server/build_plan.py",
-      "server/customization_models.py",
-      "server/customization_service.py"
-    ],
-    "server-customization-stage-status-inline": [
-      "server/branch_tools/tenant_publish.py",
-      "server/build_plan.py",
-      "server/customization_models.py",
-      "server/customization_service.py"
-    ],
-    "server-customization-tool-target-store": [
-      "server/customization_models.py",
-      "server/customization_postgres_store.py",
-      "server/customization_store.py"
     ],
     "server-da-callback": [
       "server/solar_sizing_client.py"
@@ -1072,34 +215,11 @@
     "server-deployment-source-identity": [
       "server/solar_sizing_client.py"
     ],
-    "server-drawing-plan-grammar": [
-      "server/cost_meter/store.py",
-      "server/envelopes.py",
-      "server/mutation_plan.py"
-    ],
     "server-drawings-bootstrap": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-drawings-bootstrap-scope-callers": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-dxf-extract-child": [
-      "server/dwg_convert.py",
-      "server/dxf_extract_child.py"
-    ],
-    "server-e2e-golden": [
       "server/solar_sizing_client.py"
     ],
     "server-engine-selector": [
       "server/solar_sizing_client.py"
-    ],
-    "server-estimator-handoff": [
-      "server/estimator_handoff.py"
-    ],
-    "server-estimator-surface": [
-      "platform/project_lifecycle.py",
-      "server/estimator_handoff.py",
-      "server/platform_link.py"
     ],
     "server-exact-write-pins": [
       "server/solar_sizing_client.py"
@@ -1113,65 +233,10 @@
     "server-guest-uploads": [
       "server/solar_sizing_client.py"
     ],
-    "server-hardening-1f": [
-      "server/solar_sizing_client.py"
-    ],
     "server-hardening-quota": [
       "server/solar_sizing_client.py"
     ],
-    "server-inline-authoring-context-packet": [
-      "server/context_packet.py",
-      "server/customization_service.py",
-      "server/routers/author.py"
-    ],
-    "server-inline-authoring-flags": [
-      "server/customization_flags.py"
-    ],
-    "server-instant-session-wiring": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-integration-browser": [
-      "server/integration_config.py",
-      "server/routers/integration_browser.py",
-      "server/service_browser_sessions.py"
-    ],
-    "server-integration-browser-derivation": [
-      "server/integration_config.py",
-      "server/routers/integration_browser.py",
-      "server/service_browser_sessions.py"
-    ],
-    "server-integration-browser-mount": [
-      "server/routers/integration_browser.py",
-      "server/service_browser_sessions.py"
-    ],
-    "server-integration-tools": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-investor-demo": [
-      "server/demo_sessions.py",
-      "server/investor_demo.py",
-      "server/routers/investor_demo.py"
-    ],
-    "server-investor-demo-postgres": [
-      "server/demo_sessions.py",
-      "server/investor_demo.py",
-      "server/platform_link.py",
-      "server/routers/investor_demo.py"
-    ],
     "server-job-dwg-version": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-job-lanes": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-lab-corpus-export": [
-      "platform/project_reference_materials.py",
-      "server/lab_artifacts.py"
-    ],
-    "server-lab-mirror-ops": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-live-lsp-resolution": [
       "server/solar_sizing_client.py"
     ],
     "server-mcp-gateway-authority": [
@@ -1186,272 +251,31 @@
     "server-online-signer": [
       "server/branch_tools/online_signer.py"
     ],
-    "server-operator-integration-drills": [
-      "server/solar_sizing_client.py"
-    ],
     "server-operator-principals": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-operator-runbooks": [
       "server/solar_sizing_client.py"
     ],
     "server-ops-metrics": [
       "server/solar_sizing_client.py"
     ],
-    "server-ops-operator-boundary": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-overlay-routes-stream": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-plan-conformance-corpus": [
-      "scripts/plan_conformance/",
-      "server/mutation_plan.py",
-      "server/tests/fixtures/plan_conformance/"
-    ],
-    "server-plan-first": [
-      "server/solar_sizing_client.py"
-    ],
     "server-platform-postgres-startup": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-policy-unavailable-paths": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-project-preview-source": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-project-session-consumers": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-project-session-queue-recovery": [
       "server/solar_sizing_client.py"
     ],
     "server-project-session-routes": [
       "server/solar_sizing_client.py"
     ],
-    "server-project-string-tags": [
-      "server/builtins/solar_string_tags.py",
-      "server/project_drawing_editor.py",
-      "server/project_drawing_write.py"
-    ],
-    "server-project-video-authoring": [
-      "server/browser_project_authoring.py",
-      "server/project_video_materials.py"
-    ],
-    "server-project-video-materials": [
-      "server/project_video_materials.py"
-    ],
-    "server-project-video-packaging": [
-      "server/project_video_materials.py"
-    ],
-    "server-question-required": [
-      "server/solar_sizing_client.py"
-    ],
     "server-quota-shape": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-rc-c02-unbound-read-idem": [
-      "server/jobs.py",
-      "server/routers/jobs.py"
-    ],
-    "server-receipts-endpoint": [
       "server/solar_sizing_client.py"
     ],
     "server-request-journal": [
       "server/solar_sizing_client.py"
     ],
-    "server-s02-decorated-panel-blocks": [
-      "server/solar_panel_group_kernel.py"
-    ],
-    "server-s02-geometry-only-groups": [
-      "server/solar_design_graph.py",
-      "server/solar_local_graph.py",
-      "server/solar_project_graph.py",
-      "server/solar_sizing_client.py"
-    ],
-    "server-s02-grouped-graph-budget": [
-      "server/solar_design_graph.py"
-    ],
-    "server-s02-partial-tracking": [
-      "server/solar_design_graph.py",
-      "server/solar_local_graph.py",
-      "server/solar_project_context.py"
-    ],
-    "server-s02-report-row-angle": [
-      "server/solar_solaredge_import.py",
-      "server/solar_solaredge_report.py"
-    ],
     "server-save-edited-version": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-save-plan-version": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-search": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-session-fanout": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-sessions-list": [
       "server/solar_sizing_client.py"
     ],
     "server-sessions-routes": [
       "server/solar_sizing_client.py"
     ],
-    "server-ship-skills-telemetry": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-sip-r1-routes": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-sip-r14-admission": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-sip-r14-evidence": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-sip-r14-proof": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-sip-r14-worker": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-sip-r6-artifacts": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-sip-r6-read": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-skills-catalog": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-batch2-simple": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-combiner-graph": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-combiner-units": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-electrical-bridge": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-electrical-route-bridge": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-feeder-graph": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-feeder-units": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-graph-date-time": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-admission": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-compact-consumers": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-compact-graph": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-compact-string-tools": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-conversion-evidence": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-conversion-units": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-equipment": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-export-currency": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-graph": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-graph-codec": [
-      "server/solar_sizing_client.py"
-    ],
     "server-solar-ground-invalidation": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-outlines": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-route-kinds": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-string-decode-memo": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-ground-string-readiness": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-local-read": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-physical-state": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-pvcase-admission": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-pvcase-graph": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-pvcase-outputs": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-settings-invalidation": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-string-tags": [
-      "server/builtins/solar_string_tags.py",
-      "server/solar_design_graph.py",
-      "server/solar_ground_graph_codec.py",
-      "server/solar_sizing_client.py",
-      "server/solar_solve_results.py"
-    ],
-    "server-solar-terrain-route": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-cable-export": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-central-inverter-add": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-design-presets": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-design-presets-apply": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-design-presets-installation": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-electrical-schedules": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-feeders": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-feeders-ground": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-guardrails-read": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-homeruns": [
       "server/solar_sizing_client.py"
     ],
     "server-solar-tool-nec-ac-voltage-drop": [
@@ -1459,45 +283,6 @@
     ],
     "server-solar-tool-nec-conduit-fill": [
       "server/solar_nec.py",
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-physical-shade": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-settings-l2-mode": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-solar-autofill-plan": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-solar-elevation-zones": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-solar-schedule": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tool-solar-trench-manual": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-tracker-rows-route": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-solar-w1-route-consumers": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-submit-latency-metric": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-tab-close-reap": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-task-local-state-authority": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-telemetry-emits": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-template-e2e": [
       "server/solar_sizing_client.py"
     ],
     "server-tenant-catalog": [
@@ -1510,158 +295,20 @@
       "server/tenant_mcp_store.py",
       "server/tests/test_tenant_mcp.py"
     ],
-    "server-tenant-plugin-check": [
-      "server/branch_tools/package_check.py",
-      "server/branch_tools/tenant_catalog.py"
-    ],
-    "server-tenant-publish": [
-      "server/branch_tools/online_signer.py",
-      "server/branch_tools/package_check.py",
-      "server/branch_tools/tenant_catalog.py",
-      "server/branch_tools/tenant_publish.py"
-    ],
-    "server-text-match-request-sites": [
-      "server/solar_sizing_client.py"
-    ],
     "server-tool-publication-policy": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-tool-record-fields": [
       "server/solar_sizing_client.py"
     ],
     "server-turn-queue": [
       "server/solar_sizing_client.py"
     ],
-    "server-ui-wave": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-unit-economics-ops": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-upload-extraction-concurrency": [
-      "server/dxf_extract_child.py",
-      "server/guest_uploads.py"
-    ],
     "server-version-restore": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-version-source-ref": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w1-electrical-zones": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w1-equipment": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w1-local-graph-broker": [
       "server/solar_sizing_client.py"
     ],
     "server-w1-local-graph-jobs": [
       "server/solar_sizing_client.py"
     ],
-    "server-w1-local-graph-rail": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w1-local-graph-seed": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w1-module-power": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w1-project-settings": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w1-routes-schedule": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w1-sizing-groups": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w1-solve-split": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w1c-commit-solve": [
-      "server/solar_sizing_client.py"
-    ],
     "server-w2-autofill": [
       "server/solar_sizing_client.py"
-    ],
-    "server-w2-equipment-intent": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w2-panel-add": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w2-string-add": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w22c2-block-panels": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-w4g7c-01s": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-wave2-trust-boundary": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-wave5": [
-      "server/solar_sizing_client.py"
-    ],
-    "server-workspace-identity-echo": [
-      "server/investor_demo.py",
-      "server/platform_link.py",
-      "server/routers/investor_demo.py"
-    ],
-    "server-x04-intake-selection": [
-      "scripts/*x04*.py",
-      "server/dxf_intake*.py",
-      "server/intake_dxf*.py",
-      "server/x04_*.py",
-      "tools/xbench/*x04*.py"
-    ],
-    "server-x04-intake-selection-2": [
-      "scripts/*x04*.py",
-      "server/dxf_intake*.py",
-      "server/intake_dxf*.py",
-      "server/x04_*.py",
-      "tools/xbench/*x04*.py"
-    ],
-    "server-x04-intake-selection-3": [
-      "scripts/*x04*.py",
-      "server/dxf_intake*.py",
-      "server/intake_dxf*.py",
-      "server/x04_*.py",
-      "tools/xbench/*x04*.py"
-    ],
-    "server-x04-intake-selection-4": [
-      "scripts/*x04*.py",
-      "server/dxf_intake*.py",
-      "server/intake_dxf*.py",
-      "server/x04_*.py",
-      "tools/xbench/*x04*.py"
-    ],
-    "server-x07-offline": [
-      "server/routers/x07_*.py",
-      "server/solar_drawing_roles.py",
-      "server/x07_*.py",
-      "tools/xbench/**/*.cjs",
-      "tools/xbench/**/*.js",
-      "tools/xbench/**/*.json",
-      "tools/xbench/**/*.jsx",
-      "tools/xbench/**/*.mjs",
-      "tools/xbench/**/*.py"
-    ],
-    "tools-x12-offline": [
-      "tools/xbench/tests/test_x12_*.py",
-      "tools/xbench/x12_*.py"
-    ],
-    "web-proof-preview-contract": [
-      "web/scripts/proof-preview.mjs",
-      "web/scripts/proof-bundle-cache.mjs",
-      "web/scripts/next-runtime.mjs",
-      "web/scripts/next-build.mjs",
-      "scripts/ci/dep_cache.py"
     ]
   },
   "pr_scopes": {
@@ -1673,34 +320,7 @@
       "contract/",
       "vendor/"
     ],
-    "gate-runner-selftest": [
-      "server/",
-      "platform/",
-      "executor/",
-      "dispatch/",
-      "tests/",
-      "web/package.json",
-      "web/next.config.mjs",
-      "web/playwright.regressions.config.mjs",
-      "web/e2e/regressions/",
-      "web/e2e/panelsTimingReporter.mjs",
-      "web/scripts/proof-preview.mjs",
-      "web/scripts/run_unified_local_proof.ps1",
-      "contract/",
-      "vendor/"
-    ],
     "harness-audit-high": [
-      "harness/",
-      "engine/",
-      "executor/",
-      "platform/migrations/",
-      "server/platform_customize.py",
-      "web/package.json",
-      "web/package-lock.json",
-      "contract/",
-      "vendor/"
-    ],
-    "harness-project-photo-assignment-caller": [
       "harness/",
       "engine/",
       "executor/",
@@ -1769,94 +389,7 @@
       "contract/",
       "vendor/"
     ],
-    "scripts-ci-test-hygiene": [
-      "scripts/ci/test_hygiene_check.py",
-      "scripts/ci/tests/test_hygiene_check.py",
-      "server/tests/conftest.py",
-      "platform/tests/conftest.py",
-      "web/e2e/helpers/fast-proof.mjs"
-    ],
-    "scripts-solar-w1-studio-string-delete": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-agent-gate-plan-off": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
     "server-authored-tenant-isolation": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-campaign-dxf-inventory": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-demo-actor": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-dxf-intake-leaf-records": [
       "server/",
       "platform/",
       "docs/parity/",
@@ -1888,87 +421,7 @@
       "contract/",
       "vendor/"
     ],
-    "server-lab-runs": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-lab-surface": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-lab-tool-nodes": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-lab-worker": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
     "server-mcp-tenant-registry": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-native-preview-remote": [
       "server/",
       "platform/",
       "docs/parity/",
@@ -2000,290 +453,11 @@
       "contract/",
       "vendor/"
     ],
-    "server-operator-vocab-freeze": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-project-authored-write": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
     "server-router-authz-negative": [
       "server/",
       "platform/",
       "docs/parity/",
       "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r3a-graph": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r3b-chain": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r3b-tools": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r3c-multi-add": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r3d-conductors": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r3e-groups": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r3f-branch-import": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r4-jobs": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r5-policy": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r5-routes": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-sip-r6-routes": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-solar-branch-import": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-solar-frames-piles": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "server-tool-loader-starter-fallback": [
-      "server/",
-      "platform/",
-      "docs/parity/",
-      "docs/POSTGRES-CUTOVER.md",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "studio-walk-regressions": [
-      "web/",
-      "!web/**/*.test.js",
-      "!web/**/*.test.jsx",
-      "!web/**/*.test.mjs",
-      "!web/**/*.test.ts",
-      "!web/**/*.test.tsx",
-      "!web/**/__snapshots__/*",
-      "!web/vitest.*",
-      "server/",
-      "platform/",
-      "harness/",
       "data/",
       "da/",
       "deploy/",
@@ -2307,72 +481,6 @@
       "contract/",
       "vendor/"
     ],
-    "web-app-wiring": [
-      "web/",
-      "!web/**/*.test.js",
-      "!web/**/*.test.jsx",
-      "!web/**/*.test.mjs",
-      "!web/**/*.test.ts",
-      "!web/**/*.test.tsx",
-      "!web/**/__snapshots__/*",
-      "!web/vitest.*",
-      "web/src/app-wiring.test.mjs",
-      "web/src/site/conversationListSeat.test.mjs",
-      "web/src/site/integrationsSeat.test.mjs",
-      "web/src/toolRailStudio.test.mjs",
-      "contract/",
-      "vendor/"
-    ],
-    "web-async-author-stage": [
-      "web/",
-      "!web/**/*.test.js",
-      "!web/**/*.test.jsx",
-      "!web/**/*.test.mjs",
-      "!web/**/*.test.ts",
-      "!web/**/*.test.tsx",
-      "!web/**/__snapshots__/*",
-      "!web/vitest.*",
-      "contract/",
-      "vendor/"
-    ],
-    "web-author-quota-gate": [
-      "web/",
-      "!web/**/*.test.js",
-      "!web/**/*.test.jsx",
-      "!web/**/*.test.mjs",
-      "!web/**/*.test.ts",
-      "!web/**/*.test.tsx",
-      "!web/**/__snapshots__/*",
-      "!web/vitest.*",
-      "contract/",
-      "vendor/"
-    ],
-    "web-author-quota-live-proof": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
     "web-build": [
       "web/",
       "!web/**/*.test.js",
@@ -2382,110 +490,6 @@
       "!web/**/*.test.tsx",
       "!web/**/__snapshots__/*",
       "!web/vitest.*",
-      "contract/",
-      "vendor/"
-    ],
-    "web-checkout-identity-check": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-composer-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-customization-check": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-customize-panel-check": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
       "contract/",
       "vendor/"
     ],
@@ -2512,367 +516,6 @@
       "contract/",
       "vendor/"
     ],
-    "web-deployed-acceptance-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-deployed-surface-synthetic-acceptance": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-error-classify-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-honesty-ladder": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-link-service-flow": [
-      "web/",
-      "!web/**/*.test.js",
-      "!web/**/*.test.jsx",
-      "!web/**/*.test.mjs",
-      "!web/**/*.test.ts",
-      "!web/**/*.test.tsx",
-      "!web/**/__snapshots__/*",
-      "!web/vitest.*",
-      "server/",
-      "platform/",
-      "harness/",
-      "data/",
-      "da/",
-      "deploy/",
-      "auth0/",
-      "engine/",
-      "executor/",
-      "dispatch/",
-      "device-agent/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-markdown-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-panel-fold-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-pending-approvals-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-prod-readonly-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-project-proof-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-project-session-binding": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-proof-receipt-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-route-scene-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-stage-source-contracts": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
     "web-staging-fixes-check": [
       "web/",
       "!web/**/*.test.js",
@@ -2888,277 +531,7 @@
       "contract/",
       "vendor/"
     ],
-    "web-studio-panels-proof": [
-      "web/",
-      "!web/**/*.test.js",
-      "!web/**/*.test.jsx",
-      "!web/**/*.test.mjs",
-      "!web/**/*.test.ts",
-      "!web/**/*.test.tsx",
-      "!web/**/__snapshots__/*",
-      "!web/vitest.*",
-      "contract/",
-      "vendor/"
-    ],
-    "web-studio-panels-proof-2": [
-      "web/",
-      "!web/**/*.test.js",
-      "!web/**/*.test.jsx",
-      "!web/**/*.test.mjs",
-      "!web/**/*.test.ts",
-      "!web/**/*.test.tsx",
-      "!web/**/__snapshots__/*",
-      "!web/vitest.*",
-      "contract/",
-      "vendor/"
-    ],
-    "web-tour-anchors": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-usage-contract": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-version-restore-proof": [
-      "web/",
-      "!web/**/*.test.js",
-      "!web/**/*.test.jsx",
-      "!web/**/*.test.mjs",
-      "!web/**/*.test.ts",
-      "!web/**/*.test.tsx",
-      "!web/**/__snapshots__/*",
-      "!web/vitest.*",
-      "contract/",
-      "vendor/"
-    ],
-    "web-version-restore-proof-2": [
-      "web/",
-      "!web/**/*.test.js",
-      "!web/**/*.test.jsx",
-      "!web/**/*.test.mjs",
-      "!web/**/*.test.ts",
-      "!web/**/*.test.tsx",
-      "!web/**/__snapshots__/*",
-      "!web/vitest.*",
-      "contract/",
-      "vendor/"
-    ],
     "web-vitest-1": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-vitest-2": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-vitest-3": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-vitest-4": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-vitest-5": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-vitest-6": [
-      "web/",
-      "server/solar_tools/",
-      "server/tests/fixtures/",
-      "server/tests/test_solar_ground_*",
-      "server/tests/test_solar_solaredge_*",
-      "server/tests/test_solar_tool_central_inverter_add.py",
-      "server/tests/test_solar_tool_solar_feeders_ground.py",
-      "server/tests/test_solar_tool_trackers_to_panel_groups.py",
-      "server/*.json",
-      "server/overlay_registry.py",
-      "server/solar_tracker_rows.py",
-      "server/solar_project_tools.py",
-      "server/solar_project_graph.py",
-      "server/solar_project_admission.py",
-      "platform/*_template.py",
-      "platform/page_design.py",
-      "harness/tests/",
-      "docs/parity/",
-      "docs/CAD-ENGINE-LICENSE-REVIEW.md",
-      "data/",
-      "deploy/",
-      "auth0/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-walk-unit": [
-      "web/",
-      "!web/**/*.test.js",
-      "!web/**/*.test.jsx",
-      "!web/**/*.test.mjs",
-      "!web/**/*.test.ts",
-      "!web/**/*.test.tsx",
-      "!web/**/__snapshots__/*",
-      "!web/vitest.*",
-      "web/walk/",
-      "web/e2e/walk/",
-      "contract/",
-      "vendor/"
-    ],
-    "web-workbench-id-contract": [
       "web/",
       "server/solar_tools/",
       "server/tests/fixtures/",
@@ -3187,10 +560,6 @@
   },
   "prerequisites": {},
   "reasons": {
-    "auth0-action-deploy": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
     "auth0-action-drift-check": [
       "hard-harm-sentinel",
       "proposal"
@@ -3201,9 +570,6 @@
     ],
     "auth0-staging-audience-check": [
       "hard-harm-sentinel",
-      "proposal"
-    ],
-    "ci-full-run-manifest-certificates": [
       "proposal"
     ],
     "da-client-credentials": [
@@ -3221,15 +587,8 @@
     "executor": [
       "unknown-ownership"
     ],
-    "gate-runner-selftest": [
-      "proposal"
-    ],
     "harness-audit-high": [
       "unknown-ownership"
-    ],
-    "harness-project-photo-assignment-caller": [
-      "fail30:test/customizationLifecycle.test.ts",
-      "fail30:test/operatorLoop.freeze.test.ts"
     ],
     "harness-tsc-build": [
       "proposal",
@@ -3250,39 +609,12 @@
     "platform": [
       "proposal"
     ],
-    "platform-release-manifest": [
-      "proposal"
-    ],
     "platform-static": [
       "proposal"
     ],
     "platform-tenant-cost-store": [
       "hard-harm-sentinel",
       "proposal"
-    ],
-    "production-tenant-header-probe": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "scripts-ci-test-hygiene": [
-      "new-catalog-suite"
-    ],
-    "scripts-proof-string-sizer": [
-      "contract-keep"
-    ],
-    "scripts-solar-w1-studio-autofill-solve": [
-      "main-broke"
-    ],
-    "scripts-solar-w1-studio-group-delete": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "scripts-solar-w1-studio-string-delete": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "server-agent-gate-plan-off": [
-      "new-catalog-suite"
     ],
     "server-authored-execution-live-gate": [
       "main-broke"
@@ -3295,33 +627,12 @@
       "hard-harm-sentinel",
       "proposal"
     ],
-    "server-campaign-acquisition": [
-      "main-broke"
-    ],
     "server-campaign-capability-job-access": [
       "hard-harm-sentinel",
       "proposal"
     ],
-    "server-campaign-dxf-inventory": [
-      "proposal"
-    ],
-    "server-capabilities-project-read": [
-      "contract-keep"
-    ],
-    "server-contract-freeze": [
-      "main-broke"
-    ],
-    "server-demo-actor": [
-      "proposal"
-    ],
     "server-drawings-cross-tenant-canary": [
       "hard-harm-sentinel",
-      "proposal"
-    ],
-    "server-dxf-intake-leaf-records": [
-      "new-catalog-suite"
-    ],
-    "server-engine-corpus-harness": [
       "proposal"
     ],
     "server-engine-registry-scripts": [
@@ -3339,10 +650,6 @@
       "hard-harm-sentinel",
       "proposal"
     ],
-    "server-entity-scope-transport": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
     "server-grant-admin-authority": [
       "hard-harm-sentinel",
       "proposal"
@@ -3352,9 +659,6 @@
       "proposal"
     ],
     "server-intake-dxf-envelope": [
-      "main-broke"
-    ],
-    "server-integration-element-save": [
       "main-broke"
     ],
     "server-integration-turn-grant-capture": [
@@ -3369,51 +673,18 @@
       "hard-harm-sentinel",
       "proposal"
     ],
-    "server-integration-turn-grants-postgres": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
     "server-jobs-tenant-inflight-cap": [
       "hard-harm-sentinel",
       "proposal"
     ],
-    "server-kit-stream-superset": [
-      "main-broke"
-    ],
-    "server-lab-capability-coverage": [
-      "contract-keep"
-    ],
-    "server-lab-contract": [
-      "proposal"
-    ],
-    "server-lab-runs": [
-      "proposal"
-    ],
-    "server-lab-surface": [
-      "proposal"
-    ],
     "server-lab-tool-nodes": [
-      "proposal"
-    ],
-    "server-lab-worker": [
       "proposal"
     ],
     "server-mcp-tenant-registry": [
       "hard-harm-sentinel",
       "proposal"
     ],
-    "server-multi-claude-grants": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "server-native-preview-remote": [
-      "proposal"
-    ],
     "server-no-presigned-credentials-tracked": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "server-operator-credential-rotate": [
       "hard-harm-sentinel",
       "proposal"
     ],
@@ -3425,245 +696,27 @@
       "hard-harm-sentinel",
       "proposal"
     ],
-    "server-operator-vocab-freeze": [
-      "proposal"
-    ],
     "server-postgres-container-wiring": [
       "proposal"
-    ],
-    "server-project-authored-write": [
-      "new-catalog-suite"
     ],
     "server-router-authz-negative": [
       "hard-harm-sentinel",
       "proposal"
     ],
-    "server-sip-r3a-graph": [
-      "proposal"
-    ],
-    "server-sip-r3b-chain": [
-      "proposal"
-    ],
-    "server-sip-r3b-tools": [
-      "proposal"
-    ],
-    "server-sip-r3c-multi-add": [
-      "proposal"
-    ],
-    "server-sip-r3d-conductors": [
-      "proposal"
-    ],
-    "server-sip-r3e-groups": [
-      "proposal"
-    ],
-    "server-sip-r3f-branch-import": [
-      "new-catalog-suite"
-    ],
-    "server-sip-r4-jobs": [
-      "proposal"
-    ],
-    "server-sip-r5-policy": [
-      "proposal"
-    ],
-    "server-sip-r5-routes": [
-      "proposal"
-    ],
-    "server-sip-r6-routes": [
-      "proposal"
-    ],
-    "server-solar-branch-import": [
-      "new-catalog-suite"
-    ],
-    "server-solar-design-survives-saves": [
-      "contract-keep"
-    ],
-    "server-solar-frames-piles": [
-      "proposal"
-    ],
-    "server-solar-tool-physical-export": [
-      "proposal"
-    ],
-    "server-solar-tool-solar-string-reports": [
-      "contract-keep"
-    ],
-    "server-start-leaf-harness-config": [
-      "proposal"
-    ],
     "server-surface-entitlements": [
       "contract-keep"
     ],
-    "server-tenant-mcp-fake-oauth": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "server-tool-loader-starter-fallback": [
-      "new-catalog-suite"
-    ],
-    "server-w1-catalog-gates": [
-      "contract-keep"
-    ],
-    "server-w1-cloud-solve-probe": [
-      "contract-keep"
-    ],
-    "server-w1-solve-parity": [
-      "contract-keep"
-    ],
-    "server-w1c-solve-proposal": [
-      "contract-keep"
-    ],
-    "server-w2-panel-group-delete": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "server-w2-string-delete": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "server-w4g7b-01s": [
-      "main-broke"
-    ],
-    "server-w4g7b-02s": [
-      "main-broke"
-    ],
-    "server-w4g7b-06i": [
-      "main-broke"
-    ],
-    "studio-walk-regressions": [
-      "proposal"
-    ],
     "test-hygiene-check": [
       "new-catalog-suite"
-    ],
-    "web-app-wiring": [
-      "proposal",
-      "unknown-ownership"
-    ],
-    "web-author-quota-gate": [
-      "unknown-ownership"
-    ],
-    "web-author-quota-live-proof": [
-      "unknown-ownership"
     ],
     "web-build": [
       "proposal",
       "unknown-ownership"
     ],
-    "web-checkout-identity-check": [
-      "unknown-ownership"
-    ],
-    "web-collect-staging-auth0-principal-b": [
-      "hard-harm-sentinel",
-      "proposal",
-      "unknown-ownership"
-    ],
-    "web-composer-contract": [
-      "unknown-ownership"
-    ],
-    "web-customization-check": [
-      "unknown-ownership"
-    ],
-    "web-customize-panel-check": [
-      "unknown-ownership"
-    ],
     "web-demo-gate": [
       "unknown-ownership"
     ],
-    "web-deployed-acceptance-contract": [
-      "unknown-ownership"
-    ],
-    "web-deployed-auth0-production-spa-origin-acceptance": [
-      "hard-harm-sentinel",
-      "proposal",
-      "unknown-ownership"
-    ],
-    "web-deployed-auth0-spa-origin-acceptance": [
-      "hard-harm-sentinel",
-      "proposal",
-      "unknown-ownership"
-    ],
-    "web-deployed-surface-synthetic-acceptance": [
-      "unknown-ownership"
-    ],
-    "web-error-classify-contract": [
-      "unknown-ownership"
-    ],
-    "web-honesty-ladder": [
-      "proposal",
-      "unknown-ownership"
-    ],
-    "web-link-service-flow": [
-      "proposal"
-    ],
-    "web-markdown-contract": [
-      "unknown-ownership"
-    ],
-    "web-panel-fold-contract": [
-      "unknown-ownership"
-    ],
-    "web-pending-approvals-contract": [
-      "unknown-ownership"
-    ],
-    "web-prod-readonly-contract": [
-      "unknown-ownership"
-    ],
-    "web-project-proof-contract": [
-      "unknown-ownership"
-    ],
-    "web-project-session-binding": [
-      "unknown-ownership"
-    ],
-    "web-proof-receipt-contract": [
-      "unknown-ownership"
-    ],
-    "web-route-scene-contract": [
-      "unknown-ownership"
-    ],
-    "web-stage-source-contracts": [
-      "fail30:web/src/appProjectSolarDrawing.test",
-      "fail30:web/src/appProjectSolarScope.test",
-      "fail30:web/src/appProjectSolarWorkspace.test",
-      "fail30:web/src/catalogPublicationShells.test",
-      "fail30:web/src/components/resultObjectLinks.test",
-      "fail30:web/src/components/viewerSolarOverlay.test",
-      "fail30:web/src/integrations/client.test",
-      "fail30:web/src/lab/canvas/canvas.test",
-      "fail30:web/src/lab/embed/embedded.test",
-      "fail30:web/src/lab/widgets/widgets.test",
-      "fail30:web/src/localCad/appLocalCad.test",
-      "fail30:web/src/site/PortfolioPhotoPicker.test",
-      "fail30:web/src/site/ProjectPageEditor.test",
-      "fail30:web/src/site/ToolCastShip.test",
-      "fail30:web/src/site/drawingCockpit.test",
-      "fail30:web/src/site/navRailSkeleton.test",
-      "fail30:web/src/site/siteRootOneShell.test",
-      "fail30:web/src/site/surfaceFrame.render.test",
-      "fail30:web/src/site/toolCastGuestRefresh.test",
-      "fail30:web/src/site/toolCastSessionHead.test",
-      "fail30:web/src/solar/SolarSizingForm.test",
-      "fail30:web/src/solar/projectSolarEdgeCause.test"
-    ],
     "web-staging-fixes-check": [
-      "unknown-ownership"
-    ],
-    "web-studio-panels-proof": [
-      "proposal"
-    ],
-    "web-studio-panels-proof-2": [
-      "proposal"
-    ],
-    "web-tour-anchors": [
-      "unknown-ownership"
-    ],
-    "web-usage-contract": [
-      "unknown-ownership"
-    ],
-    "web-version-restore-proof": [
-      "proposal",
-      "studio-keep",
-      "unknown-ownership"
-    ],
-    "web-version-restore-proof-2": [
-      "studio-keep",
       "unknown-ownership"
     ],
     "web-vitest-1": [
@@ -3690,283 +743,53 @@
       "fail30:web/src/solar/SolarSizingForm.test",
       "fail30:web/src/solar/projectSolarEdgeCause.test",
       "proposal"
-    ],
-    "web-vitest-2": [
-      "fail30:web/src/appProjectSolarDrawing.test",
-      "fail30:web/src/appProjectSolarScope.test",
-      "fail30:web/src/appProjectSolarWorkspace.test",
-      "fail30:web/src/catalogPublicationShells.test",
-      "fail30:web/src/components/resultObjectLinks.test",
-      "fail30:web/src/components/viewerSolarOverlay.test",
-      "fail30:web/src/integrations/client.test",
-      "fail30:web/src/lab/canvas/canvas.test",
-      "fail30:web/src/lab/embed/embedded.test",
-      "fail30:web/src/lab/widgets/widgets.test",
-      "fail30:web/src/localCad/appLocalCad.test",
-      "fail30:web/src/site/PortfolioPhotoPicker.test",
-      "fail30:web/src/site/ProjectPageEditor.test",
-      "fail30:web/src/site/ToolCastShip.test",
-      "fail30:web/src/site/drawingCockpit.test",
-      "fail30:web/src/site/navRailSkeleton.test",
-      "fail30:web/src/site/siteRootOneShell.test",
-      "fail30:web/src/site/surfaceFrame.render.test",
-      "fail30:web/src/site/toolCastGuestRefresh.test",
-      "fail30:web/src/site/toolCastSessionHead.test",
-      "fail30:web/src/solar/SolarSizingForm.test",
-      "fail30:web/src/solar/projectSolarEdgeCause.test",
-      "proposal"
-    ],
-    "web-vitest-3": [
-      "fail30:web/src/appProjectSolarDrawing.test",
-      "fail30:web/src/appProjectSolarScope.test",
-      "fail30:web/src/appProjectSolarWorkspace.test",
-      "fail30:web/src/catalogPublicationShells.test",
-      "fail30:web/src/components/resultObjectLinks.test",
-      "fail30:web/src/components/viewerSolarOverlay.test",
-      "fail30:web/src/integrations/client.test",
-      "fail30:web/src/lab/canvas/canvas.test",
-      "fail30:web/src/lab/embed/embedded.test",
-      "fail30:web/src/lab/widgets/widgets.test",
-      "fail30:web/src/localCad/appLocalCad.test",
-      "fail30:web/src/site/PortfolioPhotoPicker.test",
-      "fail30:web/src/site/ProjectPageEditor.test",
-      "fail30:web/src/site/ToolCastShip.test",
-      "fail30:web/src/site/drawingCockpit.test",
-      "fail30:web/src/site/navRailSkeleton.test",
-      "fail30:web/src/site/siteRootOneShell.test",
-      "fail30:web/src/site/surfaceFrame.render.test",
-      "fail30:web/src/site/toolCastGuestRefresh.test",
-      "fail30:web/src/site/toolCastSessionHead.test",
-      "fail30:web/src/solar/SolarSizingForm.test",
-      "fail30:web/src/solar/projectSolarEdgeCause.test",
-      "proposal"
-    ],
-    "web-vitest-4": [
-      "fail30:web/src/appProjectSolarDrawing.test",
-      "fail30:web/src/appProjectSolarScope.test",
-      "fail30:web/src/appProjectSolarWorkspace.test",
-      "fail30:web/src/catalogPublicationShells.test",
-      "fail30:web/src/components/resultObjectLinks.test",
-      "fail30:web/src/components/viewerSolarOverlay.test",
-      "fail30:web/src/integrations/client.test",
-      "fail30:web/src/lab/canvas/canvas.test",
-      "fail30:web/src/lab/embed/embedded.test",
-      "fail30:web/src/lab/widgets/widgets.test",
-      "fail30:web/src/localCad/appLocalCad.test",
-      "fail30:web/src/site/PortfolioPhotoPicker.test",
-      "fail30:web/src/site/ProjectPageEditor.test",
-      "fail30:web/src/site/ToolCastShip.test",
-      "fail30:web/src/site/drawingCockpit.test",
-      "fail30:web/src/site/navRailSkeleton.test",
-      "fail30:web/src/site/siteRootOneShell.test",
-      "fail30:web/src/site/surfaceFrame.render.test",
-      "fail30:web/src/site/toolCastGuestRefresh.test",
-      "fail30:web/src/site/toolCastSessionHead.test",
-      "fail30:web/src/solar/SolarSizingForm.test",
-      "fail30:web/src/solar/projectSolarEdgeCause.test",
-      "proposal"
-    ],
-    "web-vitest-5": [
-      "fail30:web/src/appProjectSolarDrawing.test",
-      "fail30:web/src/appProjectSolarScope.test",
-      "fail30:web/src/appProjectSolarWorkspace.test",
-      "fail30:web/src/catalogPublicationShells.test",
-      "fail30:web/src/components/resultObjectLinks.test",
-      "fail30:web/src/components/viewerSolarOverlay.test",
-      "fail30:web/src/integrations/client.test",
-      "fail30:web/src/lab/canvas/canvas.test",
-      "fail30:web/src/lab/embed/embedded.test",
-      "fail30:web/src/lab/widgets/widgets.test",
-      "fail30:web/src/localCad/appLocalCad.test",
-      "fail30:web/src/site/PortfolioPhotoPicker.test",
-      "fail30:web/src/site/ProjectPageEditor.test",
-      "fail30:web/src/site/ToolCastShip.test",
-      "fail30:web/src/site/drawingCockpit.test",
-      "fail30:web/src/site/navRailSkeleton.test",
-      "fail30:web/src/site/siteRootOneShell.test",
-      "fail30:web/src/site/surfaceFrame.render.test",
-      "fail30:web/src/site/toolCastGuestRefresh.test",
-      "fail30:web/src/site/toolCastSessionHead.test",
-      "fail30:web/src/solar/SolarSizingForm.test",
-      "fail30:web/src/solar/projectSolarEdgeCause.test",
-      "proposal"
-    ],
-    "web-vitest-6": [
-      "fail30:web/src/appProjectSolarDrawing.test",
-      "fail30:web/src/appProjectSolarScope.test",
-      "fail30:web/src/appProjectSolarWorkspace.test",
-      "fail30:web/src/catalogPublicationShells.test",
-      "fail30:web/src/components/resultObjectLinks.test",
-      "fail30:web/src/components/viewerSolarOverlay.test",
-      "fail30:web/src/integrations/client.test",
-      "fail30:web/src/lab/canvas/canvas.test",
-      "fail30:web/src/lab/embed/embedded.test",
-      "fail30:web/src/lab/widgets/widgets.test",
-      "fail30:web/src/localCad/appLocalCad.test",
-      "fail30:web/src/site/PortfolioPhotoPicker.test",
-      "fail30:web/src/site/ProjectPageEditor.test",
-      "fail30:web/src/site/ToolCastShip.test",
-      "fail30:web/src/site/drawingCockpit.test",
-      "fail30:web/src/site/navRailSkeleton.test",
-      "fail30:web/src/site/siteRootOneShell.test",
-      "fail30:web/src/site/surfaceFrame.render.test",
-      "fail30:web/src/site/toolCastGuestRefresh.test",
-      "fail30:web/src/site/toolCastSessionHead.test",
-      "fail30:web/src/solar/SolarSizingForm.test",
-      "fail30:web/src/solar/projectSolarEdgeCause.test",
-      "proposal"
-    ],
-    "web-walk-unit": [
-      "unknown-ownership"
-    ],
-    "web-workbench-id-contract": [
-      "unknown-ownership"
     ]
   },
   "schema": "leaf.ci.pr-tier.v1",
   "suite_ids": [
-    "auth0-action-deploy",
     "auth0-action-drift-check",
     "auth0-spa-client-drift-check",
     "auth0-staging-audience-check",
-    "ci-full-run-manifest-certificates",
     "da-client-credentials",
     "da-multitenant",
     "da-store-cross-tenant",
     "executor",
-    "gate-runner-selftest",
     "harness-audit-high",
-    "harness-project-photo-assignment-caller",
     "harness-tsc-build",
     "harness-tsc-noemit",
     "harness-vitest",
     "migration-expand-contract",
     "platform",
-    "platform-release-manifest",
     "platform-static",
     "platform-tenant-cost-store",
-    "production-tenant-header-probe",
-    "scripts-ci-test-hygiene",
-    "scripts-proof-string-sizer",
-    "scripts-solar-w1-studio-autofill-solve",
-    "scripts-solar-w1-studio-group-delete",
-    "scripts-solar-w1-studio-string-delete",
-    "server-agent-gate-plan-off",
     "server-authored-execution-live-gate",
     "server-authored-tenant-isolation",
     "server-broker-tenant-state",
-    "server-campaign-acquisition",
     "server-campaign-capability-job-access",
-    "server-campaign-dxf-inventory",
-    "server-capabilities-project-read",
-    "server-contract-freeze",
-    "server-demo-actor",
     "server-drawings-cross-tenant-canary",
-    "server-dxf-intake-leaf-records",
-    "server-engine-corpus-harness",
     "server-engine-registry-scripts",
     "server-entity-scope-admission",
     "server-entity-scope-binding",
     "server-entity-scope-containment",
-    "server-entity-scope-transport",
     "server-grant-admin-authority",
     "server-guest-session-auth",
     "server-intake-dxf-envelope",
-    "server-integration-element-save",
     "server-integration-turn-grant-capture",
     "server-integration-turn-grant-lifecycle",
     "server-integration-turn-grants",
-    "server-integration-turn-grants-postgres",
     "server-jobs-tenant-inflight-cap",
-    "server-kit-stream-superset",
-    "server-lab-capability-coverage",
-    "server-lab-contract",
-    "server-lab-runs",
-    "server-lab-surface",
     "server-lab-tool-nodes",
-    "server-lab-worker",
     "server-mcp-tenant-registry",
-    "server-multi-claude-grants",
-    "server-native-preview-remote",
     "server-no-presigned-credentials-tracked",
-    "server-operator-credential-rotate",
     "server-operator-router-authz-negative",
     "server-operator-secret-broker",
-    "server-operator-vocab-freeze",
     "server-postgres-container-wiring",
-    "server-project-authored-write",
     "server-router-authz-negative",
-    "server-sip-r3a-graph",
-    "server-sip-r3b-chain",
-    "server-sip-r3b-tools",
-    "server-sip-r3c-multi-add",
-    "server-sip-r3d-conductors",
-    "server-sip-r3e-groups",
-    "server-sip-r3f-branch-import",
-    "server-sip-r4-jobs",
-    "server-sip-r5-policy",
-    "server-sip-r5-routes",
-    "server-sip-r6-routes",
-    "server-solar-branch-import",
-    "server-solar-design-survives-saves",
-    "server-solar-frames-piles",
-    "server-solar-tool-physical-export",
-    "server-solar-tool-solar-string-reports",
-    "server-start-leaf-harness-config",
     "server-surface-entitlements",
-    "server-tenant-mcp-fake-oauth",
-    "server-tool-loader-starter-fallback",
-    "server-w1-catalog-gates",
-    "server-w1-cloud-solve-probe",
-    "server-w1-solve-parity",
-    "server-w1c-solve-proposal",
-    "server-w2-panel-group-delete",
-    "server-w2-string-delete",
-    "server-w4g7b-01s",
-    "server-w4g7b-02s",
-    "server-w4g7b-06i",
-    "studio-walk-regressions",
     "test-hygiene-check",
-    "web-app-wiring",
-    "web-author-quota-gate",
-    "web-author-quota-live-proof",
     "web-build",
-    "web-checkout-identity-check",
-    "web-collect-staging-auth0-principal-b",
-    "web-composer-contract",
-    "web-customization-check",
-    "web-customize-panel-check",
     "web-demo-gate",
-    "web-deployed-acceptance-contract",
-    "web-deployed-auth0-production-spa-origin-acceptance",
-    "web-deployed-auth0-spa-origin-acceptance",
-    "web-deployed-surface-synthetic-acceptance",
-    "web-error-classify-contract",
-    "web-honesty-ladder",
-    "web-link-service-flow",
-    "web-markdown-contract",
-    "web-panel-fold-contract",
-    "web-pending-approvals-contract",
-    "web-prod-readonly-contract",
-    "web-project-proof-contract",
-    "web-project-session-binding",
-    "web-proof-receipt-contract",
-    "web-route-scene-contract",
-    "web-stage-source-contracts",
     "web-staging-fixes-check",
-    "web-studio-panels-proof",
-    "web-studio-panels-proof-2",
-    "web-tour-anchors",
-    "web-usage-contract",
-    "web-version-restore-proof",
-    "web-version-restore-proof-2",
-    "web-vitest-1",
-    "web-vitest-2",
-    "web-vitest-3",
-    "web-vitest-4",
-    "web-vitest-5",
-    "web-vitest-6",
-    "web-walk-unit",
-    "web-workbench-id-contract"
+    "web-vitest-1"
   ]
 }

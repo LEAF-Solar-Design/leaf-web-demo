@@ -110,49 +110,25 @@ PR_SCOPE_FAMILIES = {
                           "web/e2e/helpers/fast-proof.mjs"),
 }
 _WEB_UNIT_SUITES = (
-    "web-vitest-1", "web-vitest-2", "web-vitest-3", "web-vitest-4", "web-vitest-5",
-    "web-vitest-6", "web-stage-source-contracts", "web-customization-check",
-    "web-customize-panel-check",
-    "web-checkout-identity-check", "web-deployed-acceptance-contract",
-    "web-prod-readonly-contract", "web-deployed-surface-synthetic-acceptance",
-    "web-proof-receipt-contract", "web-author-quota-live-proof", "web-workbench-id-contract",
-    "web-project-proof-contract", "web-honesty-ladder", "web-tour-anchors",
-    "web-composer-contract", "web-project-session-binding", "web-markdown-contract",
-    "web-panel-fold-contract", "web-pending-approvals-contract", "web-route-scene-contract",
-    "web-usage-contract", "web-error-classify-contract",
+    "web-vitest-1",
 )
-# Heavy backend suites (including the >5 s hard-harm sentinels, which exercise
-# server Python only). Hard-harm sentinels under ~5 s stay unconditional.
 _SERVER_SUITES = (
-    "server-lab-runs", "server-lab-worker", "server-solar-frames-piles", "server-sip-r3b-tools",
-    "server-native-preview-remote", "server-sip-r3e-groups", "server-sip-r5-routes",
-    "server-demo-actor", "server-sip-r6-routes", "server-sip-r3a-graph", "server-sip-r3b-chain",
-    "server-sip-r3c-multi-add", "server-sip-r3d-conductors", "server-sip-r4-jobs",
-    "server-sip-r5-policy", "server-lab-surface", "server-lab-tool-nodes",
-    "server-campaign-dxf-inventory", "server-operator-vocab-freeze",
-    "scripts-solar-w1-studio-string-delete",
-    "server-entity-scope-binding", "server-router-authz-negative", "server-mcp-tenant-registry",
-    "server-authored-tenant-isolation", "server-operator-router-authz-negative",
+    "server-authored-tenant-isolation",
+    "server-entity-scope-binding",
+    "server-mcp-tenant-registry",
+    "server-operator-router-authz-negative",
+    "server-router-authz-negative",
 )
 PR_SCOPED_SUITES = {
     **{sid: "web-unit" for sid in _WEB_UNIT_SUITES},
-    **{sid: "web-runtime" for sid in (
-        "web-build", "web-studio-panels-proof", "web-studio-panels-proof-2",
-        "web-version-restore-proof", "web-version-restore-proof-2", "web-author-quota-gate",
-        "web-async-author-stage")},
+    "web-build": "web-runtime",
     "web-staging-fixes-check": "web-staging-fixes",
-    "web-app-wiring": "web-app-wiring",
-    "web-walk-unit": "web-walk-unit",
-    **{sid: "full-stack" for sid in ("studio-walk-regressions", "web-link-service-flow",
-                                     "web-demo-gate")},
-    **{sid: "harness" for sid in ("harness-vitest", "harness-tsc-noemit", "harness-audit-high",
-                                  "harness-project-photo-assignment-caller")},
+    "web-demo-gate": "full-stack",
+    **{sid: "harness" for sid in ("harness-vitest", "harness-tsc-noemit", "harness-audit-high")},
     **{sid: "platform" for sid in ("platform", "platform-static")},
     **{sid: "server" for sid in _SERVER_SUITES},
-    "gate-runner-selftest": "gate-runner",
     "executor": "executor",
     "test-hygiene-check": "test-hygiene",
-    "scripts-ci-test-hygiene": "test-hygiene-unit",
 }
 # scripts-solar-w1-studio-autofill-solve (main-broke) keeps the runner's audited
 # PR_TIER_DEFERRED_SCOPES entry; this table never overrides a main-broke record.
