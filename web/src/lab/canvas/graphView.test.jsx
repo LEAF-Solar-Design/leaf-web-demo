@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { readFileSync } from 'node:fs'
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import GraphView, { LiveValues, useLiveGraph } from './GraphView.jsx'
 import BlockPanel from './BlockPanel.jsx'
 import LabWorkbench from '../LabWorkbench.jsx'
@@ -83,6 +83,74 @@ function openTelemetry() {
 const cards = () => within(screen.getByRole('region', { name: 'Values' }))
 const cardNamed = title => cards().getByRole('heading', { name: title }).closest('article')
 
+const _UA_NONE = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'HEAD', 'TITLE', 'META', 'LINK', 'NOSCRIPT', 'PARAM', 'SOURCE', 'TRACK', 'DATALIST'])
+const _EMPTY_PSEUDO = { content: '', display: '', visibility: 'visible', opacity: '1', getPropertyValue: () => '' }
+let _restoreDomFastPaths
+beforeAll(() => {
+  const origGCS = window.getComputedStyle.bind(window)
+  window.getComputedStyle = (el, pseudo) => {
+    if (!el || el.nodeType !== 1 || document.styleSheets.length > 0) return origGCS(el, pseudo)
+    if (pseudo) return _EMPTY_PSEUDO
+    const style = el.style
+    const display = style.display || (el.hasAttribute('hidden') || _UA_NONE.has(el.tagName)
+      || (el.tagName === 'INPUT' && el.type === 'hidden')
+      || (el.tagName === 'DIALOG' && !el.hasAttribute('open')) ? 'none' : 'block')
+    let visibility = style.visibility
+    if (!visibility) {
+      let parent = el.parentElement
+      while (parent && !(visibility = parent.style.visibility)) parent = parent.parentElement
+      if (!visibility) visibility = 'visible'
+    }
+    const opacity = style.opacity || '1'
+    return { display, visibility, opacity,
+      getPropertyValue(prop) { return prop === 'display' ? display : prop === 'visibility' ? visibility : prop === 'opacity' ? opacity : style.getPropertyValue(prop) } }
+  }
+  let forMap = null
+  const mo = new window.MutationObserver(() => { forMap = null })
+  mo.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['for'] })
+  const getForMap = () => {
+    if (forMap && mo.takeRecords().length === 0) return forMap
+    forMap = new Map()
+    const stack = [document.body]
+    while (stack.length) {
+      const node = stack.pop()
+      if (!node) continue
+      if (node.tagName === 'LABEL') {
+        const htmlFor = node.getAttribute('for')
+        if (htmlFor) { const arr = forMap.get(htmlFor); if (arr) arr.push(node); else forMap.set(htmlFor, [node]) }
+      }
+      const ch = node.children
+      for (let i = ch.length - 1; i >= 0; i -= 1) stack.push(ch[i])
+    }
+    return forMap
+  }
+  const origDescs = []
+  for (const Ctor of [window.HTMLInputElement, window.HTMLSelectElement, window.HTMLTextAreaElement,
+    window.HTMLButtonElement, window.HTMLOutputElement, window.HTMLMeterElement, window.HTMLProgressElement]) {
+    if (!Ctor) continue
+    const desc = Object.getOwnPropertyDescriptor(Ctor.prototype, 'labels')
+    if (!desc?.get) continue
+    origDescs.push([Ctor.prototype, desc])
+    const origGet = desc.get
+    Object.defineProperty(Ctor.prototype, 'labels', {
+      configurable: true,
+      get() {
+        if (!this.isConnected || (this.tagName === 'INPUT' && this.type === 'hidden')) return []
+        if (this.getRootNode() !== document) return origGet.call(this)
+        const enclosing = this.closest('label')
+        const byFor = this.id ? getForMap().get(this.id) : undefined
+        if (!byFor) return enclosing && enclosing.getAttribute('for') === null && enclosing.control === this ? [enclosing] : []
+        if (!enclosing || enclosing.getAttribute('for') !== null || enclosing.control !== this) return byFor
+        return byFor.includes(enclosing) ? byFor : [...byFor, enclosing]
+      },
+    })
+  }
+  _restoreDomFastPaths = () => {
+    mo.disconnect(); window.getComputedStyle = origGCS
+    for (const [proto, desc] of origDescs) Object.defineProperty(proto, 'labels', desc)
+  }
+})
+afterAll(() => { _restoreDomFastPaths?.() })
 beforeEach(() => {
   vi.spyOn(Date, 'now').mockReturnValue(now)
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)

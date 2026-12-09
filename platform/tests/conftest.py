@@ -100,9 +100,24 @@ def _migrate(request):
     if not needs_db:
         yield
         return
-    _db.apply_migration()
-    yield
+    original_configure = _db._configure
+
+    def _test_configure(conn):
+        original_configure(conn)
+        # Skip per-COMMIT WAL fsync on ephemeral test databases; transaction
+        # atomicity, isolation, constraints, and cross-connection visibility are unchanged.
+        conn.execute("SET synchronous_commit = off")
+        if not conn.autocommit:
+            conn.commit()
+
+    _db._configure = _test_configure
     _db.reset_pool()
+    _db.apply_migration()
+    try:
+        yield
+    finally:
+        _db.reset_pool()
+        _db._configure = original_configure
 
 
 @pytest.fixture
@@ -120,9 +135,9 @@ def make_org():
     return _make
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def _platform_app():
-    """A minimal app that mounts ONLY the platform router, built once per module.
+    """A minimal app that mounts ONLY the platform router, built once per session.
 
     This also demonstrates the documented one-line integration mount.
     """

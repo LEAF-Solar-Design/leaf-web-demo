@@ -11,7 +11,7 @@
  * The e2e/ directory stays Playwright's — pointing vitest at it would collect
  * specs written for a different runner and fail confusingly.
  */
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { defineConfig } from 'vitest/config'
 import { scaleTimeout } from './src/testTimeScale.js'
 
@@ -32,6 +32,14 @@ function importsNextFence(spec) {
     return false // an unreadable spec keeps Vitest's own placement
   }
 }
+function specWeight(spec) {
+  const path = specPath(spec)
+  let bytes = 4096
+  try { bytes = statSync(path).size } catch { /* fallback weight */ }
+  // .test.jsx specs boot jsdom + RTL + React; weight both startup and test volume.
+  return bytes + (path.endsWith('.jsx') ? 12_000 : 2_000)
+}
+const NEXT_FENCE_BUILD_WEIGHT = 180_000
 // vitest/node loads only when Vitest actually sorts or shards, so importing
 // this config (src/testTimeScale.test.js does) stays cheap inside a worker.
 async function baseSequencer(ctx) {
@@ -48,10 +56,29 @@ export class NextFenceShardSequencer {
   }
 
   async shard(files) {
+    const { index, count } = this.ctx.config.shard
     const fences = files.filter(importsNextFence)
     const rest = files.filter(spec => !fences.includes(spec))
-    const placed = await (await baseSequencer(this.ctx)).shard(rest)
-    return this.ctx.config.shard.index === NEXT_FENCE_SHARD ? [...fences, ...placed] : placed
+    const buckets = Array.from({ length: count }, () => [])
+    const loads = new Array(count).fill(0)
+    if (fences.length > 0 && NEXT_FENCE_SHARD >= 1 && NEXT_FENCE_SHARD <= count) {
+      buckets[NEXT_FENCE_SHARD - 1].push(...fences)
+      loads[NEXT_FENCE_SHARD - 1] += NEXT_FENCE_BUILD_WEIGHT
+    } else if (fences.length > 0) {
+      rest.push(...fences)
+    }
+    const weighted = rest
+      .map(spec => ({ spec, weight: specWeight(spec), key: specPath(spec) }))
+      .sort((a, b) => (b.weight - a.weight) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    for (const item of weighted) {
+      let best = 0
+      for (let i = 1; i < count; i += 1) {
+        if (loads[i] < loads[best]) best = i
+      }
+      buckets[best].push(item.spec)
+      loads[best] += item.weight
+    }
+    return buckets[index - 1] ?? []
   }
 }
 

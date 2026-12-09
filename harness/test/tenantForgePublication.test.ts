@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, type TestContext } from "vitest";
+import { afterAll, afterEach, describe, expect, it, type TestContext } from "vitest";
 import { ForgePublicationError, ForgeRemoteAuthority } from "../src/vendor/mushy-author/ports/impl/forgeRemoteAuthority.js";
 import type { ForgeRemoteAuthorityOptions } from "../src/vendor/mushy-author/ports/impl/forgeRemoteAuthority.js";
 import { TenantChangeRepo } from "../src/vendor/mushy-author/ports/impl/tenantChangeRepo.js";
@@ -38,18 +38,44 @@ function git(dir: string, args: string[]) {
   return execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
 }
 
-function fixture(root: string) {
-  const seed = join(root, "seed");
-  git(root, ["init", "-b", "main", seed]);
+let forgeFixtureTpl: { root: string; seed: string; remote: string; cache: string; cacheConfig: string; base: string } | null = null;
+function getForgeFixtureTemplate() {
+  if (forgeFixtureTpl) return forgeFixtureTpl;
+  const tplRoot = mkdtempSync(join(tmpdir(), "forge-publication-tpl-"));
+  const seed = join(tplRoot, "seed");
+  git(tplRoot, ["init", "-q", "-b", "main", seed]);
   writeFileSync(join(seed, "registry.json"), '{"tools":[]}\n');
   git(seed, ["add", "."]);
-  git(seed, ["-c", `user.name=${identity.name}`, "-c", `user.email=${identity.email}`, "commit", "-m", "seed"]);
-  const remote = join(root, "remote.git");
-  git(root, ["clone", "--bare", seed, remote]);
+  git(seed, ["-c", `user.name=${identity.name}`, "-c", `user.email=${identity.email}`, "commit", "-qm", "seed"]);
+  const remote = join(tplRoot, "remote.git");
+  git(tplRoot, ["clone", "-q", "--bare", seed, remote]);
   git(remote, ["config", "receive.denyNonFastForwards", "true"]);
   const base = git(remote, ["rev-parse", "main"]);
+  const cache = join(tplRoot, "cache.git");
+  git(tplRoot, ["clone", "-q", "--bare", remote, cache]);
+  const cacheConfig = readFileSync(join(cache, "config"), "utf8");
+  forgeFixtureTpl = { root: tplRoot, seed, remote, cache, cacheConfig, base };
+  return forgeFixtureTpl;
+}
+afterAll(() => {
+  if (forgeFixtureTpl) {
+    rmSync(forgeFixtureTpl.root, { recursive: true, force: true });
+    forgeFixtureTpl = null;
+  }
+});
+
+function fixture(root: string) {
+  const tpl = getForgeFixtureTemplate();
+  const seed = join(root, "seed");
+  const remote = join(root, "remote.git");
   const cache = join(root, "cache.git");
-  git(root, ["clone", "--bare", remote, cache]);
+  cpSync(tpl.seed, seed, { recursive: true });
+  cpSync(tpl.remote, remote, { recursive: true });
+  cpSync(tpl.cache, cache, { recursive: true });
+  // Repoint the copied bare clone's origin URL to this test's isolated remote.
+  const escapedRemote = remote.replaceAll("\\", "\\\\");
+  writeFileSync(join(cache, "config"), tpl.cacheConfig.replace(/^(\s*url\s*=\s*).*$/m, `$1${escapedRemote}`));
+  const base = tpl.base;
   let revoked = false;
   const options: ForgeRemoteAuthorityOptions = {
     locate: async () => remote,

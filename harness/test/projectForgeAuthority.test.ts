@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it, vi, type TestContext } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi, type TestContext } from "vitest";
 import { ProjectForgeAuthority, ProjectForgePublicationError,
   createProjectForgeAuthorityFromEnv, createProjectRepositoryEditsForService,
   type ProjectForgeAuthorityOptions } from "../src/ports/impl/projectForgeAuthority.js";
@@ -42,24 +42,44 @@ function temporary(root: string): string {
 function git(dir: string, args: string[]): string {
   return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
+let projectForgeTpl: { root: string; bare: string; remote: string; base: string } | null = null;
+function getProjectForgeTemplate() {
+  if (projectForgeTpl) return projectForgeTpl;
+  const tplRoot = mkdtempSync(join(tmpdir(), "project-forge-tpl-"));
+  const work = join(tplRoot, "seed");
+  const bare = join(tplRoot, "bare.git");
+  const remote = join(tplRoot, "remote.git");
+  git(tplRoot, ["init", "-q", "-b", "main", work]);
+  writeFileSync(join(work, "existing.txt"), "before\n");
+  git(work, ["add", "."]);
+  git(work, ["-c", "user.name=test", "-c", "user.email=test@leaf.invalid", "commit", "-qm", "base"]);
+  git(tplRoot, ["clone", "-q", "--bare", work, bare]);
+  git(tplRoot, ["clone", "-q", "--bare", work, remote]);
+  writeFileSync(join(bare, "config"), "[core]\nrepositoryformatversion = 0\nbare = true\n");
+  const base = git(bare, ["rev-parse", "main"]);
+  projectForgeTpl = { root: tplRoot, bare, remote, base };
+  return projectForgeTpl;
+}
+afterAll(() => {
+  if (projectForgeTpl) {
+    rmSync(projectForgeTpl.root, { recursive: true, force: true });
+    projectForgeTpl = null;
+  }
+});
+
 function fixture(parent: string, a = authority) {
+  const tpl = getProjectForgeTemplate();
   const root = temporary(parent);
-  const work = join(root, "seed");
   const bareBase = join(root, "bare");
   mkdirSync(bareBase);
   const bare = join(bareBase, `${a.repoKey}.git`);
   const remote = join(root, "remote.git");
-  git(root, ["init", "-q", "-b", "main", work]);
-  writeFileSync(join(work, "existing.txt"), "before\n");
-  git(work, ["add", "."]);
-  git(work, ["-c", "user.name=test", "-c", "user.email=test@leaf.invalid", "commit", "-qm", "base"]);
-  git(root, ["clone", "-q", "--bare", work, bare]);
-  git(root, ["clone", "-q", "--bare", work, remote]);
-  writeFileSync(join(bare, "config"), "[core]\nrepositoryformatversion = 0\nbare = true\n");
+  cpSync(tpl.bare, bare, { recursive: true });
+  cpSync(tpl.remote, remote, { recursive: true });
   const owner = { contract: "leaf.project-repository-source-initializer.v1", tenant_id: a.tenantId,
     organization_id: a.organizationId, project_id: a.projectId, repo_key: a.repoKey };
   writeFileSync(join(bare, ".leaf-source-owner.json"), JSON.stringify(owner, Object.keys(owner).sort()));
-  const base = git(bare, ["rev-parse", "main"]);
+  const base = tpl.base;
   const repo = new TenantChangeRepo({ repoDir: bare, workBase: join(root, "changes"),
     identity: { name: "test", email: "test@leaf.invalid" } });
   function stage(text = "after\n"): TenantChangeSet {

@@ -1,6 +1,71 @@
 import { scaleTimeout } from '../testTimeScale.js'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+
+const _W9C_UA_NONE = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'HEAD', 'TITLE', 'META', 'LINK', 'NOSCRIPT', 'PARAM', 'SOURCE', 'TRACK', 'DATALIST'])
+const _W9C_EMPTY_PSEUDO = { content: '', display: '', visibility: 'visible', opacity: '1', getPropertyValue: () => '' }
+let _w9cRestoreDom
+beforeAll(() => {
+  const origGCS = window.getComputedStyle.bind(window)
+  window.getComputedStyle = (el, pseudo) => {
+    if (!el || el.nodeType !== 1 || document.styleSheets.length > 0) return origGCS(el, pseudo)
+    if (pseudo) return _W9C_EMPTY_PSEUDO
+    const style = el.style
+    const display = style.display || (el.hasAttribute('hidden') || _W9C_UA_NONE.has(el.tagName)
+      || (el.tagName === 'INPUT' && el.type === 'hidden')
+      || (el.tagName === 'DIALOG' && !el.hasAttribute('open')) ? 'none' : 'block')
+    let visibility = style.visibility
+    if (!visibility) {
+      let parent = el.parentElement
+      while (parent && !(visibility = parent.style.visibility)) parent = parent.parentElement
+      if (!visibility) visibility = 'visible'
+    }
+    const opacity = style.opacity || '1'
+    return { display, visibility, opacity, getPropertyValue(p) { return p === 'display' ? display : p === 'visibility' ? visibility : p === 'opacity' ? opacity : style.getPropertyValue(p) } }
+  }
+  let forMap = null
+  const mo = new window.MutationObserver(() => { forMap = null })
+  mo.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['for'] })
+  const getForMap = () => {
+    if (forMap && mo.takeRecords().length === 0) return forMap
+    forMap = new Map()
+    const stack = [document.body]
+    while (stack.length) {
+      const node = stack.pop()
+      if (!node) continue
+      if (node.tagName === 'LABEL') {
+        const htmlFor = node.getAttribute('for')
+        if (htmlFor) { const arr = forMap.get(htmlFor); if (arr) arr.push(node); else forMap.set(htmlFor, [node]) }
+      }
+      const ch = node.children
+      for (let i = ch.length - 1; i >= 0; i -= 1) stack.push(ch[i])
+    }
+    return forMap
+  }
+  const origDescs = []
+  for (const Ctor of [window.HTMLInputElement, window.HTMLSelectElement, window.HTMLTextAreaElement,
+    window.HTMLButtonElement, window.HTMLOutputElement, window.HTMLMeterElement, window.HTMLProgressElement]) {
+    if (!Ctor) continue
+    const desc = Object.getOwnPropertyDescriptor(Ctor.prototype, 'labels')
+    if (!desc?.get) continue
+    origDescs.push([Ctor.prototype, desc])
+    const origGet = desc.get
+    Object.defineProperty(Ctor.prototype, 'labels', {
+      configurable: true,
+      get() {
+        if (!this.isConnected || (this.tagName === 'INPUT' && this.type === 'hidden')) return []
+        if (this.getRootNode() !== document) return origGet.call(this)
+        const enclosing = this.closest('label')
+        const byFor = this.id ? getForMap().get(this.id) : undefined
+        if (!byFor) return enclosing && enclosing.getAttribute('for') === null && enclosing.control === this ? [enclosing] : []
+        if (!enclosing || enclosing.getAttribute('for') !== null || enclosing.control !== this) return byFor
+        return byFor.includes(enclosing) ? byFor : [...byFor, enclosing]
+      },
+    })
+  }
+  _w9cRestoreDom = () => { mo.disconnect(); window.getComputedStyle = origGCS; for (const [proto, d] of origDescs) Object.defineProperty(proto, 'labels', d) }
+})
+afterAll(() => { _w9cRestoreDom?.() })
 import SolarTrackerRowsPanel, { TRACKER_ROWS_PANEL_REASONS as S } from './SolarTrackerRowsPanel.jsx'
 import { TRACKER_ROWS_REASONS as R } from './solarTrackerRowsReasons.js'
 import { TRACKER_ROWS_CLIENT_REASONS as C } from './solarTrackerRowsClient.js'
@@ -208,22 +273,27 @@ describe('manual tracker rows panel', () => {
   })
   it('p10_row_count_controls', async () => {
     const { p } = await setup({}, false)
+    const rowFieldsets = () => Array.from(panel().querySelectorAll('fieldset'))
+      .filter((fs) => !fs.hidden && fs.firstElementChild?.tagName === 'LEGEND'
+        && /^Row /.test(fs.firstElementChild.textContent?.trim() ?? ''))
     fireEvent.click(screen.getByRole('button', { name: 'Remove row' }))
     expect(screen.getByTestId('solar-tracker-rows-status').textContent).toBe(R.TRACKER_ROWS_ROWS_INVALID)
     const add = screen.getByRole('button', { name: 'Add row' })
+    const pub = publish()
+    const powerInput = screen.getByLabelText('Module power')
     // Each click queues a functional update. Flush once at the row-cap checkpoint.
     act(() => {
       for (let i = 0; i < 256; i += 1) fireEvent.click(add)
     })
-    expect(screen.getAllByRole('group', { name: /^Row / })).toHaveLength(256)
-    expect(screen.getByRole('button', { name: 'Add row' }).disabled).toBe(true)
+    expect(rowFieldsets()).toHaveLength(256)
+    expect(add.disabled).toBe(true)
     expect(panel().textContent).toContain(R.TRACKER_ROWS_LIMIT_EXCEEDED)
-    fireEvent.click(screen.getByRole('button', { name: 'Add row' }))
-    expect(screen.getAllByRole('group', { name: /^Row / })).toHaveLength(256)
+    fireEvent.click(add)
+    expect(rowFieldsets()).toHaveLength(256)
     const builder = vi.spyOn(model, 'buildTrackerRowsRequest').mockReturnValue({ ok: false,
       code: 'TRACKER_ROWS_LIMIT_EXCEEDED', field: 'rows' })
-    change(screen.getByLabelText('Module power'), '451')
-    fireEvent.click(publish())
+    change(powerInput, '451')
+    fireEvent.click(pub)
     expect(p.client.createTrackerRows).not.toHaveBeenCalled()
     builder.mockRestore()
   }, scaleTimeout(120_000))
@@ -366,8 +436,8 @@ describe('manual tracker rows panel', () => {
     for (const [code, text] of [...Object.entries(R), ...Object.entries(C), ['NEW_UNKNOWN_CODE', S.unrecognized]]) {
       const { p } = await setup({ client: { createTrackerRows: vi.fn(async () => ({ ok: false, code,
         message: 'secret server prose', next_action: 'private action', retryable: true })) } })
-      fireEvent.click(publish())
-      await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(text))
+      await act(async () => { fireEvent.click(publish()) })
+      expect(screen.getByRole('alert').textContent).toBe(text)
       expect(panel().textContent).not.toContain('secret server prose')
       expect(panel().textContent).not.toContain('private action')
       if (code === 'NEW_UNKNOWN_CODE') expect(panel().textContent).not.toContain(code)
@@ -375,7 +445,7 @@ describe('manual tracker rows panel', () => {
       expect(p.client.createTrackerRows).toHaveBeenCalledTimes(1)
       cleanup()
     }
-    // One panel mount per refusal code, about fifty of them: about 5 s in jsdom, measured.
+    // One panel mount per refusal code, about fifty of them.
   }, scaleTimeout(60_000))
   it('p23_stale_head_refresh', async () => {
     const { p } = await setup({ client: { createTrackerRows: vi.fn(async () => ({ ok: false, code: 'TRACKER_ROWS_STALE_HEAD' })) } })

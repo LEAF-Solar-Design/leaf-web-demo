@@ -1,11 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHarness } from "../src/server.js";
 import { authorProjectSource, PROJECT_SOURCE_SCAFFOLD } from "../src/agent/projectSourceAuthoring.js";
 import { nativeProjectSourceProfile } from "../src/agent/nativeProjectSourceProfile.js";
@@ -70,23 +70,39 @@ describe("mounted first source author transaction with real private Git", () => 
   let oauth: OAuthGrantProvider;
   let inspect: ReturnType<typeof vi.fn<(input: VideoInspectionInput) => Promise<VideoInspectionResult>>>;
   let generation: number, confirmed: boolean;
+  let templateRoot: string, tplWork: string, tplBare: string, tplBase: string;
+  let existingAppTpl: { work: string; bare: string; base: string } | null = null;
+  let publishedNativeTpl: { work: string; bare: string; base: string } | null = null;
+  beforeAll(() => {
+    templateRoot = mkdtempSync(join(tmpdir(), "source-author-tpl-"));
+    tplWork = join(templateRoot, "work");
+    const tplBareBase = join(templateRoot, "bare");
+    mkdirSync(tplBareBase);
+    tplBare = join(tplBareBase, `${authority.repoKey}.git`);
+    execFileSync("git", ["init", "-q", "-b", "main", tplWork]);
+    mkdirSync(join(tplWork, ".leaf"));
+    writeFileSync(join(tplWork, ".leaf/source-seed.json"), '{"seed":true}\n');
+    writeFileSync(join(tplWork, "PROMPT.md"), "Protected seed\n");
+    git(tplWork, ["add", "."]);
+    git(tplWork, ["-c", "user.name=test", "-c", "user.email=test@leaf.invalid", "commit", "-qm", "seed"]);
+    tplBase = git(tplWork, ["rev-parse", "HEAD"]);
+    execFileSync("git", ["clone", "-q", "--bare", tplWork, tplBare]);
+    const owner = { contract: "leaf.project-repository-source-initializer.v1", tenant_id: authority.tenantId,
+      organization_id: authority.organizationId, project_id: authority.projectId, repo_key: authority.repoKey };
+    writeFileSync(join(tplBare, ".leaf-source-owner.json"), JSON.stringify(owner, Object.keys(owner).sort()));
+  });
+  afterAll(() => {
+    rmSync(templateRoot, { recursive: true, force: true });
+  });
   beforeEach(() => {
     vi.stubEnv("LEAF_AUTHORED_EXECUTION", "1");
     root = mkdtempSync(join(tmpdir(), "source-author-"));
     const work = join(root, "work"), bareBase = join(root, "bare");
     mkdirSync(bareBase);
     bare = join(bareBase, `${authority.repoKey}.git`);
-    execFileSync("git", ["init", "-q", "-b", "main", work]);
-    mkdirSync(join(work, ".leaf"));
-    writeFileSync(join(work, ".leaf/source-seed.json"), '{"seed":true}\n');
-    writeFileSync(join(work, "PROMPT.md"), "Protected seed\n");
-    git(work, ["add", "."]);
-    git(work, ["-c", "user.name=test", "-c", "user.email=test@leaf.invalid", "commit", "-qm", "seed"]);
-    base = git(work, ["rev-parse", "HEAD"]);
-    execFileSync("git", ["clone", "-q", "--bare", work, bare]);
-    const owner = { contract: "leaf.project-repository-source-initializer.v1", tenant_id: authority.tenantId,
-      organization_id: authority.organizationId, project_id: authority.projectId, repo_key: authority.repoKey };
-    writeFileSync(join(bare, ".leaf-source-owner.json"), JSON.stringify(owner, Object.keys(owner).sort()));
+    cpSync(tplWork, work, { recursive: true });
+    cpSync(tplBare, bare, { recursive: true });
+    base = tplBase;
     generation = 0;
     confirmed = false;
     const lease = { async withProjectLease<T>(_authority: ProjectRepositoryAuthority,
@@ -215,6 +231,25 @@ describe("mounted first source author transaction with real private Git", () => 
   function existingApp(extra: Record<string, string> = {}) {
     const files = { ...PROJECT_SOURCE_SCAFFOLD, "app/page.tsx": page, "public/data/nested/items.json": raw,
       ...nativeProfile.scaffold, "Sources/ContentView.swift": swift, "Resources/Input/old.txt": "native input\n", ...extra };
+    if (Object.keys(extra).length === 0) {
+      const work = join(root, "work");
+      if (existingAppTpl) {
+        rmSync(work, { recursive: true, force: true });
+        rmSync(bare, { recursive: true, force: true });
+        cpSync(existingAppTpl.work, work, { recursive: true });
+        cpSync(existingAppTpl.bare, bare, { recursive: true });
+        base = existingAppTpl.base;
+        return files;
+      }
+      seed(files);
+      const snapRoot = join(templateRoot, "existing-app");
+      const snapWork = join(snapRoot, "work"), snapBare = join(snapRoot, "bare.git");
+      mkdirSync(snapRoot, { recursive: true });
+      cpSync(work, snapWork, { recursive: true });
+      cpSync(bare, snapBare, { recursive: true });
+      existingAppTpl = { work: snapWork, bare: snapBare, base };
+      return files;
+    }
     seed(files);
     return files;
   }
@@ -224,6 +259,18 @@ describe("mounted first source author transaction with real private Git", () => 
     return { ...body(), edit_id: nativeEditId, source_profile: nativeProfile.id, source_operation: "edit", material: [] as ReturnType<typeof material>[] };
   }
   async function publishedNative() {
+    const work = join(root, "work");
+    if (publishedNativeTpl) {
+      rmSync(work, { recursive: true, force: true });
+      rmSync(bare, { recursive: true, force: true });
+      cpSync(publishedNativeTpl.work, work, { recursive: true });
+      cpSync(publishedNativeTpl.bare, bare, { recursive: true });
+      base = publishedNativeTpl.base;
+      nativeEditor();
+      vi.clearAllMocks();
+      confirmed = false;
+      return;
+    }
     // Keep unrelated Web/source files, including paths that Web edit preflight
     // would reject. They are immutable baseline data for a Native edit.
     seed({ ...PROJECT_SOURCE_SCAFFOLD, "app/page.tsx": page, "app/legacy.jsx": "legacy\n",
@@ -243,9 +290,14 @@ describe("mounted first source author transaction with real private Git", () => 
       expected_version: 1, transition_key: "publish-native" }, "publish")).status).toBe(200);
     base = initial.receipt.staged_head_commit;
     expect(git(bare, ["rev-parse", "main"])).toBe(base);
-    const work = join(root, "work");
     git(work, ["fetch", bare, "main"]);
     git(work, ["reset", "--hard", "FETCH_HEAD"]);
+    const snapRoot = join(templateRoot, "published-native");
+    const snapWork = join(snapRoot, "work"), snapBare = join(snapRoot, "bare.git");
+    mkdirSync(snapRoot, { recursive: true });
+    cpSync(work, snapWork, { recursive: true });
+    cpSync(bare, snapBare, { recursive: true });
+    publishedNativeTpl = { work: snapWork, bare: snapBare, base };
     vi.clearAllMocks();
     confirmed = false;
   }
@@ -360,8 +412,15 @@ describe("mounted first source author transaction with real private Git", () => 
     expect(git(bare, ["ls-tree", head, "--", "Sources/Old.swift"])).toBe("");
     if (supplied) expect(execFileSync("git", ["show", `${head}:Resources/Input/new.csv`], { cwd: bare }).toString()).toBe("value\n2\n");
     const changed = new Set(staged.receipt.changed_paths);
-    for (const path of git(bare, ["ls-tree", "-r", "--name-only", base]).split("\n")) if (!changed.has(path)) {
-      expect(execFileSync("git", ["show", `${head}:${path}`], { cwd: bare })).toEqual(execFileSync("git", ["show", `${base}:${path}`], { cwd: bare }));
+    const treeEntries = (rev: string) => new Map(
+      git(bare, ["ls-tree", "-r", rev]).split("\n").filter(Boolean).map(line => {
+        const [meta, path] = line.split("\t");
+        return [path!, meta!] as const;
+      }),
+    );
+    const baseEntries = treeEntries(base), headEntries = treeEntries(head);
+    for (const [path, meta] of baseEntries) if (!changed.has(path)) {
+      expect(headEntries.get(path)).toBe(meta);
     }
     const diff = execFileSync("git", ["-c", "diff.algorithm=myers", "-c", "diff.indentHeuristic=false", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
       "--binary", "--full-index", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3", base, head, "--"], { cwd: bare });

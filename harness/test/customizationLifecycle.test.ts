@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 
 import { AuthorLoop } from "../src/agent/authorLoop.js";
 import { FakeAgentRunner } from "../src/ports/fakes/fakeAgentRunner.js";
@@ -521,14 +522,75 @@ const revisionRows: RevisionRow[] = [
   { name: "D2b2 L26", firstParams: A, second: { source: S1 }, versions: ["1.3.0", "1.3.0"], expectedSource: S1 },
 ];
 
+class PreseededBareTenantRepoProvider extends FakeTenantRepoProvider {
+  private bareCopy: { dir: string } | null = null;
+  constructor(fixtureDir: string, private readonly templateBareDir: string) {
+    super(fixtureDir);
+  }
+  override async bare(tenantId: string): Promise<{ dir: string }> {
+    if (this.bareCopy) return this.bareCopy;
+    const root = mkdtempSync(join(tmpdir(), `leaf-rev-bare-${tenantId}-`));
+    const dir = join(root, "tenant.git");
+    cpSync(this.templateBareDir, dir, { recursive: true });
+    this.bareCopy = { dir };
+    return this.bareCopy;
+  }
+}
+
 describe("registered-base revisions", () => {
+  const revTemplates = new Map<string, { bareDir: string; base: string; baseTool: Record<string, unknown> }>();
+  const revCleanupDirs: string[] = [];
+  afterAll(() => {
+    for (const dir of revCleanupDirs) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    }
+  });
+  async function getRevisionTemplate(rawParams: string | undefined, baseParams: JsonSchema) {
+    const key = rawParams ?? "";
+    const cached = revTemplates.get(key);
+    if (cached) return cached;
+    const seedProvider = new FakeTenantRepoProvider(FIXTURE);
+    const tplBare = await seedProvider.bare(TENANT);
+    const seed = await seedProvider.checkout(TENANT);
+    const existing = JSON.parse(git(seed.dir, ["show", "HEAD:registry.json"])).tools[0];
+    const baseTool = {
+      ...existing, name: "count-by-layer", engine_op: "count_by_layer",
+      kind: "script", entry: "tools/count-by-layer/tool.py",
+      capabilities: ["drawing.read"], version: "1.2.3", params: baseParams, returns: O,
+    };
+    const rawTool = JSON.stringify(baseTool);
+    const registeredTool = rawParams
+      ? rawTool.replace(JSON.stringify(baseParams), rawParams) : rawTool;
+    writeFileSync(join(seed.dir, "registry.json"), '{"tools":[' + registeredTool + ']}\n');
+    mkdirSync(join(seed.dir, "tools/count-by-layer"), { recursive: true });
+    writeFileSync(join(seed.dir, "tools/count-by-layer/tool.py"), S0);
+    writeFileSync(join(seed.dir, "tools/count-by-layer/tool.json"),
+      JSON.stringify({ ...baseTool, entry: "tool.py" }, null, 2) + "\n");
+    git(seed.dir, ["add", "."]);
+    git(seed.dir, [
+      "-c", "user.name=Leaf Test", "-c", "user.email=test@leafdesign.ai",
+      "commit", "-m", "seed revision fixture",
+    ]);
+    git(seed.dir, ["push", "--force", tplBare.dir, "HEAD:main"]);
+    const base = git(tplBare.dir, ["rev-parse", "refs/heads/main"]);
+    revCleanupDirs.push(dirname(tplBare.dir), seed.dir);
+    const entry = { bareDir: tplBare.dir, base, baseTool };
+    revTemplates.set(key, entry);
+    return entry;
+  }
+
   for (const row of revisionRows) {
     it(row.name, async () => {
-      const tenantRepo = new FakeTenantRepoProvider(FIXTURE);
       const coordination = new TestCustomizationCoordination();
       const versions: string[] = [];
       let repoDir: string | undefined;
       const baseParams: JsonSchema = row.rawParams ? JSON.parse(row.rawParams) : B;
+      const tpl = await getRevisionTemplate(row.rawParams, baseParams);
+      const baseTool = tpl.baseTool;
+      const tenantRepo = new PreseededBareTenantRepoProvider(FIXTURE, tpl.bareDir);
+      const bare = await tenantRepo.bare(TENANT);
+      const base = tpl.base;
+      revCleanupDirs.push(dirname(bare.dir));
       const agent: AgentRunner = {
         async run(input) {
           repoDir = input.repoDir;
@@ -594,29 +656,6 @@ describe("registered-base revisions", () => {
         broker: new FakeBrokerApsClient(), agentRunner: agent,
         customizationCoordination: coordination,
       });
-      const bare = await tenantRepo.bare(TENANT);
-      const seed = await tenantRepo.checkout(TENANT);
-      const existing = JSON.parse(git(seed.dir, ["show", "HEAD:registry.json"])).tools[0];
-      const baseTool = {
-        ...existing, name: "count-by-layer", engine_op: "count_by_layer",
-        kind: "script", entry: "tools/count-by-layer/tool.py",
-        capabilities: ["drawing.read"], version: "1.2.3", params: baseParams, returns: O,
-      };
-      const rawTool = JSON.stringify(baseTool);
-      const registeredTool = row.rawParams
-        ? rawTool.replace(JSON.stringify(baseParams), row.rawParams) : rawTool;
-      writeFileSync(join(seed.dir, "registry.json"), '{"tools":[' + registeredTool + ']}\n');
-      mkdirSync(join(seed.dir, "tools/count-by-layer"), { recursive: true });
-      writeFileSync(join(seed.dir, "tools/count-by-layer/tool.py"), S0);
-      writeFileSync(join(seed.dir, "tools/count-by-layer/tool.json"),
-        JSON.stringify({ ...baseTool, entry: "tool.py" }, null, 2) + "\n");
-      git(seed.dir, ["add", "."]);
-      git(seed.dir, [
-        "-c", "user.name=Leaf Test", "-c", "user.email=test@leafdesign.ai",
-        "commit", "-m", "seed revision fixture",
-      ]);
-      git(seed.dir, ["push", "--force", bare.dir, "HEAD:main"]);
-      const base = git(bare.dir, ["rev-parse", "refs/heads/main"]);
       const stage = loop.stage(TENANT, "revise count-by-layer", {
         ...request(CHANGE_A, base), targetToolName: "count-by-layer",
       });

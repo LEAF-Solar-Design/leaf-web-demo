@@ -25,6 +25,23 @@ _TEXT_LIMITS = {"label": (1, 120), "headline": (1, 240),
                 "description": (0, 1200), "status": (0, 80)}
 _ENUMS = {"theme": ("cream", "light", "dark"), "alignment": ("center", "left")}
 _URL = re.compile(r"(?:[a-z][a-z0-9+.-]*://|\b(?:https?|ftp|file|data|javascript):|\bwww\.)", re.I)
+_URL_KEYWORD = re.compile(r"(?:\b(?:https?|ftp|file|data|javascript):|\bwww\.)", re.I)
+_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
+_ASCII_ALPHA = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _has_url(value: str) -> bool:
+    if (":" in value or "." in value) and _URL_KEYWORD.search(value):
+        return True
+    pos = value.find("://")
+    while pos != -1:
+        i = pos - 1
+        while i >= 0 and value[i] in _SCHEME_CHARS:
+            if value[i] in _ASCII_ALPHA:
+                return True
+            i -= 1
+        pos = value.find("://", pos + 3)
+    return False
 _EMAIL = re.compile(r'[A-Za-z0-9]+(?:[._+-][A-Za-z0-9]+)*@[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)+')
 _ACTION_HTTPS = re.compile(r'https://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::[0-9]{1,5})?'
                            r'(?:[/?#](?:[A-Za-z0-9._~!$&()*+,;=:@/?#-]|%[0-9A-Fa-f]{2})*)?')
@@ -185,7 +202,7 @@ def _validate_action(action):
         raise ValueError("Invalid action label length")
     if any(unicodedata.category(char) in ('Cc', 'Cf', 'Cs') for char in label):
         raise ValueError("Control characters are not allowed in action label")
-    if '<' in label or '>' in label or _URL.search(label):
+    if '<' in label or '>' in label or _has_url(label):
         raise ValueError("Use plain text without HTML or URLs in action label")
     href = action['href']
     if type(href) is not str or not 1 <= len(href) <= 2048:
@@ -219,7 +236,7 @@ def validate_document(document: dict) -> dict:
             raise ValueError(f"{field} must contain text")
         if any(char != "\n" and unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in value):
             raise ValueError(f"Control characters are not allowed in {field}")
-        if "<" in value or ">" in value or _URL.search(value):
+        if "<" in value or ">" in value or _has_url(value):
             raise ValueError(f"Use plain text without HTML or URLs in {field}")
     for field, choices in _ENUMS.items():
         if type(document[field]) is not str or document[field] not in choices:
