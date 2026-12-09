@@ -17,6 +17,7 @@ Run:  cd server/tests && PYTHONPATH=.. python -m pytest test_mcp_gateway_telemet
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List
 
 import pytest
@@ -380,6 +381,21 @@ def test_authority_denied_fires_on_internal_auth_not_live(
     denied = _by_name(captured, "mcp.authority_denied")
     assert len(denied) == 1
     assert denied[0]["labels"] == {"reason": "auth_not_live"}
+
+
+def test_every_deny_logs_its_reason_code_without_identity(authority, captured, monkeypatch, caplog):
+    client, authority_session_id = authority
+    monkeypatch.setattr(deps, "auth_live", lambda: False)
+    with caplog.at_level(logging.WARNING, logger=mcp_gateway._LOG.name):
+        response = client.post(
+            "/internal/mcp/gateway/attachment",
+            json=attachment_body(authority_session_id),
+            headers={"X-Tenant-Id": TENANT, "X-Dispatch-Secret": "dispatch-secret"},
+        )
+    assert response.status_code == 503
+    lines = [r.getMessage() for r in caplog.records if "mcp_authority_denied" in r.getMessage()]
+    assert lines == ["mcp_authority_denied reason=auth_not_live status=503"]
+    assert TENANT not in caplog.text and authority_session_id not in caplog.text
 
 
 def test_authority_denied_fires_on_human_route_unauthenticated(
