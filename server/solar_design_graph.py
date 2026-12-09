@@ -727,8 +727,8 @@ def _schema_validators():
 
 
 def _graph_content_digest(graph: dict) -> bytes:
-    # Canonical JSON (sorted keys, no whitespace); only call after _bounded_json admitted the graph.
-    canonical = json.dumps(graph, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    # Match canonical_bytes (ensure_ascii=True, sorted keys, no whitespace); call only after _bounded_json.
+    canonical = json.dumps(graph, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).digest()
 
 
