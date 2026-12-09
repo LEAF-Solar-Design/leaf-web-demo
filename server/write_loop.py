@@ -1995,7 +1995,12 @@ def run_write_mock(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
                     try:
                         publish_edited_source(backend, tenant_id, drawing_id, version,
                                               sidecar, payload)
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        # The only place the plan is dropped after the bundle was
+                        # built; it must not be silent (G12 audit).
+                        LOGGER.warning(
+                            "authored_pull_bundle_skipped reason=sidecar_publish_failed "
+                            "version=%s error=%s", version, type(exc).__name__)
                         return False
                     return True
 

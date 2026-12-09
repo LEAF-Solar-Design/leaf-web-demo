@@ -15,16 +15,53 @@ export function resolveDrawingStore(project, ready) {
   return { drawingStoreId: source.drawing_id, boundVersion: source.version }
 }
 
+const MAX_PULL_VERSIONS = 50
+
+// The versions to replay, oldest first: the head's parent chain back to the
+// cursor, never a version off that chain. An Undo leaves its undone version
+// behind (v5 under head v6 whose parent is v4), so walking the numbers
+// cursor+1..head read that orphan's missing plan and reported `no_plan` for a
+// head that had one (G12). The host applies a plan only onto its cursor and
+// only as parent+1 (Branch2025 LeafMutationPlan.cs, HostSyncCursor.cs), so a
+// chain step that skips a number stops the pull with `history_branched`
+// before any plan is read for it. Bounded: at most head - cursor steps, and
+// each step must move to a strictly smaller version. A versions payload with
+// no rows keeps the older numeric walk.
+function pullChain(head, cursor, versions) {
+  if (!Array.isArray(versions) || versions.length === 0) {
+    const chain = []
+    for (let version = cursor + 1; version <= Math.min(head, cursor + MAX_PULL_VERSIONS); version++) chain.push(version)
+    return { chain, reason: null }
+  }
+  const parentOf = new Map()
+  for (const row of versions) if (Number.isSafeInteger(row?.v)) parentOf.set(row.v, row.parent)
+  const reversed = []
+  let version = head
+  while (version > cursor) {
+    const parent = parentOf.get(version)
+    if (!Number.isSafeInteger(parent) || parent >= version) return { chain: [], reason: 'history_branched' }
+    reversed.push({ version, parent })
+    version = parent
+  }
+  if (version !== cursor) return { chain: [], reason: 'history_branched' }
+  const chain = []
+  for (const step of reversed.reverse().slice(0, MAX_PULL_VERSIONS)) {
+    if (step.parent !== step.version - 1) return { chain, reason: 'history_branched' }
+    chain.push(step.version)
+  }
+  return { chain, reason: null }
+}
+
 export async function pull({ api, bridge, drawingStoreId, cursor }) {
   const applied = []
   if (cursor == null) return { cursor: null, applied, reason: 'publish_first' }
   try {
-    const { head } = await api.getDrawingVersions(false, drawingStoreId)
+    const { head, versions } = await api.getDrawingVersions(false, drawingStoreId)
     if (!Number.isSafeInteger(head) || head < 1) throw new Error('invalid_head_version')
-    const last = Math.min(head, cursor + 50)
+    const walk = head > cursor ? pullChain(head, cursor, versions) : { chain: [], reason: null }
     const pending = []
-    let reason = null
-    for (let version = cursor + 1; version <= last; version++) {
+    let reason = walk.reason
+    for (const version of walk.chain) {
       let plan
       try { plan = await api.getDrawingVersionPlan(drawingStoreId, version) }
       catch (error) {

@@ -156,6 +156,61 @@ describe('pull', () => {
   })
 })
 
+// G12 (staging roof-t store 045031e5, 2026-12-09): AutoCAD published v2..v4
+// (cursor 4), a Studio run wrote v5 without a plan, Undo moved head back to 4,
+// and the next Studio run wrote v6 (parent 4) WITH a plan. The old numeric walk
+// read v5's plan, got 404 and reported no_plan for a head that had one.
+const g12Rows = (...extra) => [
+  { v: 1, parent: null }, { v: 2, parent: 1 }, { v: 3, parent: 2 }, { v: 4, parent: 3 },
+  { v: 5, parent: 4 }, { v: 6, parent: 4 }, ...extra,
+]
+
+describe('pull follows the head parent chain', () => {
+  it('never reads the undone version and names the branch instead of no_plan', async () => {
+    const deps = dependencies()
+    deps.api.getDrawingVersions.mockResolvedValue({ head: 6, latest: 6, versions: g12Rows() })
+    expect(await pull({ ...deps, cursor: 4 })).toEqual({ cursor: 4, applied: [], reason: 'history_branched' })
+    expect(deps.api.getDrawingVersionPlan).not.toHaveBeenCalled()
+    expect(deps.bridge.applyPlan).not.toHaveBeenCalled()
+  })
+  it('applies the run made after a fresh publish on the same drawing, skipping the orphans', async () => {
+    const deps = dependencies()
+    deps.api.getDrawingVersions.mockResolvedValue({
+      head: 8, latest: 8, versions: g12Rows({ v: 7, parent: 4 }, { v: 8, parent: 7 }),
+    })
+    expect(await pull({ ...deps, cursor: 7 })).toEqual({ cursor: 8, applied: [8], reason: null })
+    expect(deps.api.getDrawingVersionPlan.mock.calls).toEqual([[drawingStoreId, 8]])
+    expect(deps.bridge.applyPlan.mock.calls[0][0]).toMatchObject({ parentVersion: 7, resultVersion: 8 })
+  })
+  it('refuses when the cursor is not an ancestor of the head', async () => {
+    const deps = dependencies()
+    deps.api.getDrawingVersions.mockResolvedValue({ head: 6, versions: g12Rows() })
+    expect(await pull({ ...deps, cursor: 5 })).toEqual({ cursor: 5, applied: [], reason: 'history_branched' })
+    expect(deps.api.getDrawingVersionPlan).not.toHaveBeenCalled()
+  })
+  it('applies consecutive versions before a branch step and stops there', async () => {
+    const deps = dependencies()
+    deps.api.getDrawingVersions.mockResolvedValue({
+      head: 6, versions: [{ v: 1, parent: null }, { v: 2, parent: 1 }, { v: 3, parent: 2 }, { v: 4, parent: 2 },
+        { v: 5, parent: 3 }, { v: 6, parent: 5 }],
+    })
+    expect(await pull({ ...deps, cursor: 1 })).toEqual({ cursor: 3, applied: [2, 3], reason: 'history_branched' })
+    expect(deps.api.getDrawingVersionPlan.mock.calls.map(([, v]) => v)).toEqual([2, 3])
+  })
+  it('keeps the linear case identical when rows are present', async () => {
+    const deps = dependencies()
+    deps.api.getDrawingVersions.mockResolvedValue({
+      head: 4, versions: [{ v: 1, parent: null }, { v: 2, parent: 1 }, { v: 3, parent: 2 }, { v: 4, parent: 3 }],
+    })
+    expect(await pull({ ...deps, cursor: 1 })).toEqual({ cursor: 4, applied: [2, 3, 4], reason: null })
+  })
+  it('refuses a malformed parent link without looping', async () => {
+    const deps = dependencies()
+    deps.api.getDrawingVersions.mockResolvedValue({ head: 3, versions: [{ v: 2, parent: 1 }, { v: 3, parent: 3 }] })
+    expect(await pull({ ...deps, cursor: 1 })).toEqual({ cursor: 1, applied: [], reason: 'history_branched' })
+  })
+})
+
 describe('publish', () => {
   it('requires pull before checkout when the head differs', async () => {
     const deps = dependencies()
