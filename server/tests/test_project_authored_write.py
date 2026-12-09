@@ -846,3 +846,133 @@ def test_legacy_mock_builtin_write_stores_no_plan(legacy_pull):
     assert legacy_pull.stored(2) == (False, False)
     plan = legacy_pull.http.get(f"/api/drawings/{PULL_DRAWING}/versions/2/plan")
     assert plan.status_code == 404 and plan.json()["error"]["error_code"] == "no_plan", plan.text
+
+
+# ---- D. G11: a Branch drawing's LEAF-tagged entities stay in step with leaf_records ---------
+# Branch puts 1001 LEAF* xdata on its panels/strings/runs, so dxf_intake builds a
+# leaf_records row (handle, type, layer, regapps, attribs) for each one and reads the
+# OBJECTS LEAF-PROPERTIES XRECORD chunks. A planned set_layer moves that row's layer and a
+# planned removal drops it; nothing else in leaf_records may change.
+
+BRANCH_APPIDS = _groups(
+    (0, "TABLE"), (2, "APPID"), (5, "9"), (330, "0"), (100, "AcDbSymbolTable"), (70, 2),
+    (0, "APPID"), (5, "12"), (330, "9"), (100, "AcDbSymbolTableRecord"), (100, "AcDbRegAppTableRecord"),
+    (2, "LEAF-STRING"), (70, 0),
+    (0, "APPID"), (5, "13"), (330, "9"), (100, "AcDbSymbolTableRecord"), (100, "AcDbRegAppTableRecord"),
+    (2, "LEAF-PANEL"), (70, 0),
+    (0, "ENDTAB"))
+BRANCH_OBJECTS = _groups(
+    (0, "SECTION"), (2, "OBJECTS"),
+    (0, "DICTIONARY"), (5, "C"), (330, "0"), (100, "AcDbDictionary"), (281, 1),
+    (3, "ACAD_GROUP"), (350, "D"), (3, "LEAF-PROPERTIES"), (350, "3B0"),
+    (0, "DICTIONARY"), (5, "D"), (330, "C"), (100, "AcDbDictionary"), (281, 1),
+    (0, "XRECORD"), (5, "3B0"), (330, "C"), (100, "AcDbXrecord"), (280, 1),
+    (90, 2), (300, "alpha"), (300, "beta"),
+    (0, "ENDSEC"))
+
+
+def _leaf_poly(handle, x, layer, *style, regapp="LEAF-STRING", tag="S1"):
+    """A Branch LWPOLYLINE: no reactor brace, LEAF xdata after the vertices."""
+    return _groups((0, "LWPOLYLINE"), (5, handle), (330, "1F"), (100, "AcDbEntity"), (8, layer), *style,
+                   (100, "AcDbPolyline"), (90, 2), (70, 0), (10, x), (20, 0), (10, x + 100), (20, 0),
+                   (1001, regapp), (1000, tag), (1070, 3))
+
+
+PLAIN_POLY = _groups((0, "LWPOLYLINE"), (5, "3A4"), (330, "1F"), (100, "AcDbEntity"), (8, "0"),
+                     (100, "AcDbPolyline"), (90, 2), (70, 0), (10, 800), (20, 0), (10, 900), (20, 0))
+UNTARGETED_LEAF = _leaf_poly("3A2", 400, "PV-STRINGS", regapp="LEAF-PANEL", tag="P7")
+REMOVABLE_LEAF = _leaf_poly("3A3", 600, "0", tag="S3")
+
+
+def _branch(*entities, seed="400", new_layers=b""):
+    entities = entities or (_leaf_poly("3A0", 0, "PV-STRINGS"), _leaf_poly("3A1", 200, "PV-STRINGS-ALT"),
+                            UNTARGETED_LEAF, REMOVABLE_LEAF, PLAIN_POLY)
+    header = _groups((9, "$ACADVER"), (1, "AC1015"), (9, "$HANDSEED"), (5, seed), (9, "$INSUNITS"), (70, 1))
+    return (b"0\nSECTION\n2\nHEADER\n" + header + b"0\nENDSEC\n0\nSECTION\n2\nTABLES\n" + ACAD_LAYERS
+            + new_layers + b"0\nENDTAB\n" + BRANCH_APPIDS + BLOCKS + b"0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+            + b"".join(entities) + b"0\nENDSEC\n" + BRANCH_OBJECTS + b"0\nEOF\n")
+
+
+BRANCH_RUN = {"set_layer": [{"handle": "3A0", "layer": OVER}, {"handle": "3A1", "layer": UNDER}],
+              "set_color": [{"handle": "3A0", "aci": 1}, {"handle": "3A1", "aci": 3}]}
+
+
+def test_splice_relayers_leaf_tagged_entities_and_keeps_leaf_records_in_step():
+    raw = _branch()
+    intake, canonical = _plan(raw, BRANCH_RUN)
+    before = intake["leaf_records"]
+    assert [row["handle"] for row in before["entities"]] == ["3A0", "3A1", "3A2", "3A3"]
+    assert before["objects"] == {"LEAF-PROPERTIES": ["alpha", "beta"]}
+    out = producer.splice_authored(raw, intake, canonical)
+    parsed = _intake(out)
+    expected = deepcopy(before)
+    for row in expected["entities"]:
+        row["layer"] = {"3A0": OVER, "3A1": UNDER}.get(row["handle"], row["layer"])
+    assert parsed["leaf_records"] == expected
+    # Only the two targeted records changed (layer + colour); the untargeted LEAF entity,
+    # the plain entity, the APPID table, the source LAYER records and OBJECTS are byte-identical.
+    assert _leaf_poly("3A0", 0, OVER, (62, 1)) in out
+    assert _leaf_poly("3A1", 200, UNDER, (62, 3)) in out
+    for unrelated in (UNTARGETED_LEAF, REMOVABLE_LEAF, PLAIN_POLY, BRANCH_APPIDS, BRANCH_OBJECTS,
+                      ACAD_LAYERS, BLOCKS):
+        assert unrelated in out
+    assert {row["handle"]: row["layer"] for row in parsed["polylines"]} == {
+        "3A0": OVER, "3A1": UNDER, "3A2": "PV-STRINGS", "3A3": "0", "3A4": "0"}
+    assert {h: parsed["properties"][h]["aci"] for h in ("3A0", "3A1")} == {"3A0": 1, "3A1": 3}
+
+
+def test_splice_removes_a_leaf_tagged_lwpolyline_and_its_leaf_records_row():
+    raw = _branch()
+    intake, canonical = _plan(raw, {"removed": ["3A3"]})
+    before = intake["leaf_records"]
+    out = producer.splice_authored(raw, intake, canonical)
+    assert out == raw.replace(REMOVABLE_LEAF, b"")
+    after = _intake(out)["leaf_records"]
+    assert after == {**before, "entities": [row for row in before["entities"] if row["handle"] != "3A3"]}
+    assert [row["handle"] for row in after["entities"]] == ["3A0", "3A1", "3A2"]
+
+
+def test_splice_refuses_an_unplanned_leaf_records_change(monkeypatch):
+    raw = _branch()
+    intake, canonical = _plan(raw, BRANCH_RUN)
+    real = dxf_intake.parse_dxf_bytes
+
+    def after_parse_moves_an_untargeted_row(data, *args, **kwargs):
+        parsed = real(data, *args, **kwargs)
+        if data != raw:
+            for row in parsed["leaf_records"]["entities"]:
+                if row["handle"] == "3A2":
+                    row["layer"] = "0"
+        return parsed
+
+    monkeypatch.setattr(dxf_intake, "parse_dxf_bytes", after_parse_moves_an_untargeted_row)
+    with pytest.raises(producer.ProducerRefused) as refused:
+        producer.splice_authored(raw, intake, canonical)
+    assert (refused.value.code, refused.value.status) == ("PROJECT_WRITE_SOURCE_NOT_REPRESENTABLE", 409)
+    assert refused.value.reason == "post_leaf_records_mismatch"
+
+
+def test_legacy_mock_authored_run_on_branch_leaf_head_stores_a_pullable_plan(legacy_pull, caplog):
+    # G11: the staging roof-t shape, an AutoCAD-published Branch drawing whose strings carry
+    # LEAF xdata, relayered onto two NEW layers plus recoloured.
+    base = _branch()
+    legacy_pull.seed(base, sidecar=True)
+    with caplog.at_level(logging.INFO, logger="write_loop"):
+        env, status = legacy_pull.run(AUTHORED, {"mutations": BRANCH_RUN})
+    assert status == 200, env
+    assert env["result"]["new_version"] == {"drawing_id": PULL_DRAWING, "version": 2, "parent": 1}
+    assert "authored_pull_bundle_skipped" not in caplog.text
+    entry = next(e for e in legacy_pull.manifest()["versions"] if e["v"] == 2)
+    assert re.fullmatch(r"[0-9a-f]{64}", entry["plan_sha256"])
+    assert legacy_pull.stored(2) == (True, True)
+
+    plan = legacy_pull.http.get(f"/api/drawings/{PULL_DRAWING}/versions/2/plan")
+    assert plan.status_code == 200, plan.text
+    body = plan.json()
+    assert body["plan_sha256"] == entry["plan_sha256"] and body["parent_version"] == 1
+    assert body["plan_text"].splitlines()[1] == "BASE_SHA256|" + hashlib.sha256(base).hexdigest()
+    sidecar = legacy_pull.backend.get(write_loop.edited_source_key(legacy_pull.tenant, PULL_DRAWING, 2))
+    assert re.fullmatch(r"[0-9a-f]{64}", body["result_sha256"])
+    assert body["result_sha256"] == hashlib.sha256(sidecar).hexdigest()
+    assert {row["handle"]: row["layer"] for row in _intake(sidecar)["leaf_records"]["entities"]} == {
+        "3A0": OVER, "3A1": UNDER, "3A2": "PV-STRINGS", "3A3": "0"}
