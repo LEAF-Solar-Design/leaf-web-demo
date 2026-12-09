@@ -29,13 +29,14 @@ const { loadEnvConfig } = require('@next/env')
 loadEnvConfig(webRoot, false)
 // Keep the exact same source identity in DefinePlugin and the export manifest.
 process.env.LEAF_SOURCE_SHA = sourceIdentity(webRoot)
-const reuseCiPrebuilt = process.argv.slice(2).includes('--reuse-ci-prebuilt')
+const cliReuseCiPrebuilt = process.argv.slice(2).includes('--reuse-ci-prebuilt')
 const buildArgs = process.argv.slice(2).filter(arg => arg !== '--reuse-ci-prebuilt')
 // Proof bundles (scripts/proof-preview.mjs) publish under web/.proof-bundles
 // and never touch web/dist, the CI prebuilt receipt or dev engine copies that
 // a concurrent `next dev` proof server may still be serving.
 const exportDir = proofExportDir(process.env.LEAF_NEXT_EXPORT_DIR)
-if (exportDir && reuseCiPrebuilt) throw new Error('LEAF_NEXT_EXPORT_DIR cannot reuse the CI prebuilt bundle')
+if (exportDir && cliReuseCiPrebuilt) throw new Error('LEAF_NEXT_EXPORT_DIR cannot reuse the CI prebuilt bundle')
+const reuseCiPrebuilt = cliReuseCiPrebuilt || (!exportDir && process.env.LEAF_WEB_REUSE_CI_PREBUILT === '1')
 const prebuiltOptions = {
   webRoot, receiptPath: process.env.LEAF_WEB_PREBUILT_RECEIPT,
   sourceSha: process.env.LEAF_SOURCE_SHA, env: process.env, args: buildArgs,

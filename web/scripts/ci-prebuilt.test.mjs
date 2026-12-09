@@ -145,7 +145,7 @@ test('fingerprint is canonical and includes build settings but ignores unrelated
   const env = { VITE_MOCK: '1', NODE_ENV: 'production', LEAF_ELEMENT_REF_STAMP: '0' }
   const fingerprint = buildFingerprint(env)
   assert.match(fingerprint, /^[a-f0-9]{64}$/)
-  assert.equal(fingerprint, buildFingerprint({ LEAF_ELEMENT_REF_STAMP: '0', NODE_ENV: 'production', VITE_MOCK: '1', UNRELATED: 'ignored' }))
+  assert.equal(fingerprint, buildFingerprint({ LEAF_ELEMENT_REF_STAMP: '0', NODE_ENV: 'production', VITE_MOCK: '1', LEAF_WEB_REUSE_CI_PREBUILT: '1', UNRELATED: 'ignored' }))
   for (const changes of [{ NODE_ENV: 'development' }, { LEAF_ELEMENT_REF_STAMP: '1' }, { VITE_CAD_EDIT: '1' }]) {
     assert.notEqual(fingerprint, buildFingerprint({ ...env, ...changes }))
   }

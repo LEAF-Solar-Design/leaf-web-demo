@@ -29,11 +29,14 @@ async function install(page) {
 
 // Where world (0, 0) lands inside the layer, against the offsets the layer
 // actually paints (the third background layer is the minor X/Y tile).
+// Uses __leafViewerObservation.project (available in production preview exports)
+// with fallback to the DEV-only __cadviewer hook.
 async function anchoring(page) {
   return page.evaluate(() => {
     const layer = document.querySelector('.studio-ground > [data-testid="viewer-grid"]')
     const mount = document.querySelector('.studio-ground .viewer-canvas')
-    const origin = mount.__cadviewer.project(0, 0)
+    const projector = mount?.__cadviewer ?? mount?.__leafViewerObservation
+    const origin = projector?.project(0, 0) ?? null
     const rect = layer.getBoundingClientRect()
     const sizes = layer.style.backgroundSize.split(',').map((part) => parseFloat(part))
     const positions = layer.style.backgroundPosition.split(',').map((part) => part.trim().split(/\s+/).map((v) => parseFloat(v)))
@@ -108,6 +111,7 @@ test('the grid toggle shows and hides a camera-anchored grid behind the drawing;
   expect(style.coversCanvas).toBe(true)
   expect(style.hitIsLayer).toBe(false)
 
+  await expect.poll(async () => (await anchoring(page)).origin, { timeout: scaled(10_000) }).not.toBeNull()
   const first = await anchoring(page)
   expectAnchored(first)
 
@@ -117,7 +121,10 @@ test('the grid toggle shows and hides a camera-anchored grid behind the drawing;
   await view.getByRole('button', { name: 'Zoom in', exact: true }).click()
   await view.getByRole('button', { name: 'Zoom in', exact: true }).click()
   const scaleKey = (a) => `${a.step}|${a.minorPx.toFixed(3)}`
-  await expect.poll(async () => scaleKey(await anchoring(page))).not.toBe(scaleKey(first))
+  await expect.poll(async () => {
+    const current = await anchoring(page)
+    return current.origin ? scaleKey(current) : null
+  }).not.toBe(scaleKey(first))
   expectAnchored(await anchoring(page))
 
   await grid.click()

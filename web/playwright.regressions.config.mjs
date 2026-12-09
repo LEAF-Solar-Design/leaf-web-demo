@@ -25,7 +25,8 @@ export default defineConfig({
     browserName: 'chromium',
     headless: true,
     viewport: { width: 1600, height: 1000 },
-    trace: 'retain-on-failure',
+    trace: 'off',
+    reducedMotion: 'reduce',
     screenshot: 'only-on-failure',
   },
 })

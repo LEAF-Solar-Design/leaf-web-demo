@@ -8,6 +8,8 @@ const TENANT_HEADERS = { 'X-Tenant-Id': process.env.LEAF_E2E_TENANT_ID || 'demo-
 const DUMMY_TOKEN = 'sk-ant-api03-FAKE-local-e2e-fixture-only'
 const PROOF_DIR = join(process.cwd(), '..', 'artifacts', 'unified-surface-proof', 'local')
 
+test.use({ trace: 'off', reducedMotion: 'reduce' })
+
 test('trust rail reflects real health, plan, usage, and Claude grant state', async ({ page, request }, testInfo) => {
   await requireLocalReady(request, test, API_BASE)
   const drawing = await request.get(`${API_BASE}/api/drawings/cat-panels/intake`, { headers: TENANT_HEADERS })

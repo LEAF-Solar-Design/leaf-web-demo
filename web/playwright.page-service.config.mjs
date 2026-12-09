@@ -40,7 +40,8 @@ export default defineConfig({
     baseURL, browserName: 'chromium', headless: true,
     actionTimeout: 10_000,
     viewport: { width: 1600, height: 1000 },
-    video: 'off', screenshot: 'only-on-failure', trace: 'retain-on-failure',
+    video: 'off', screenshot: 'only-on-failure', trace: 'off',
+    reducedMotion: 'reduce',
     serviceWorkers: 'block',
   },
   webServer: [{

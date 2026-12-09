@@ -51,10 +51,11 @@ const LOCK_WAIT_MS = 20 * 60_000
 const LOCK_POLL_MS = 500
 
 // Suites whose specs need a development-only runtime hook. Production builds
-// strip `import.meta.env.DEV` code, so these stay on `next dev`:
-//   web-studio-panels-proof: e2e/viewer-grid-toggle.spec.mjs reads
-//   mount.__cadviewer (src/components/Viewer.jsx, DEV-only test hook).
-export const DEV_SERVER_SUITES = Object.freeze(['web-studio-panels-proof'])
+// strip `import.meta.env.DEV` code, so any listed suite stays on `next dev`.
+// (e2e/viewer-grid-toggle.spec.mjs now reads the production-safe
+// mount.__leafViewerObservation.project hook, so web-studio-panels-proof runs
+// on the shared production preview export too.)
+export const DEV_SERVER_SUITES = Object.freeze([])
 
 export function previewEnabled(env = process.env) {
   const raw = env.LEAF_PW_PREVIEW

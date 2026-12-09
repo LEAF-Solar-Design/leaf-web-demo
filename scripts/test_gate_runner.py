@@ -16,6 +16,7 @@ repo parent).
 """
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import os
@@ -27,7 +28,7 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -42,15 +43,18 @@ def _isolate_nested_process_capture(monkeypatch):
     monkeypatch.delenv("LEAF_PROCESS_CAPTURE_OUT", raising=False)
 
 
+_RUNNER_PATH = SCRIPTS / "run-all-gates.py"
+_RUNNER_CODE = compile(_RUNNER_PATH.read_text(encoding="utf-8"), str(_RUNNER_PATH), "exec")
+
+
 def _load_runner():
-    spec = importlib.util.spec_from_file_location(
-        "run_all_gates", SCRIPTS / "run-all-gates.py")
-    mod = importlib.util.module_from_spec(spec)
+    mod = ModuleType("run_all_gates")
+    mod.__file__ = str(_RUNNER_PATH)
     # dataclasses resolves the runner's string annotations (it uses
     # `from __future__ import annotations`) through sys.modules — an
     # unregistered module crashes @dataclass with a NoneType AttributeError.
     sys.modules["run_all_gates"] = mod
-    spec.loader.exec_module(mod)
+    exec(_RUNNER_CODE, mod.__dict__)
     return mod
 
 
@@ -68,12 +72,13 @@ def test_extracted_runner_list_needs_no_related_helper(tmp_path):
     assert list(tmp_path.iterdir()) == [extracted]
 
 
+@pytest.mark.parametrize("suite_id", ["gate-runner-selftest", "merge-queue-workflow"])
 @pytest.mark.parametrize("requested,cpu_limit,available,expected", [
     (None, None, 16, 4), ("12", "3", 8, 3), ("4", "8", 2.5, 2),
     ("0", "8", 8, 1), ("1", "8", 8, 1), ("broken", "8", 8, 1),
 ])
 def test_gate_selftest_bounds_xdist_at_launch(
-        tmp_path, monkeypatch, requested, cpu_limit, available, expected):
+        tmp_path, monkeypatch, suite_id, requested, cpu_limit, available, expected):
     g = _load_runner()
     for key, value in [("LEAF_GATE_SELFTEST_WORKERS", requested), ("LEAF_CI_CPUS", cpu_limit)]:
         if value is None:
@@ -81,7 +86,7 @@ def test_gate_selftest_bounds_xdist_at_launch(
         else:
             monkeypatch.setenv(key, value)
     monkeypatch.setattr(g, "_effective_cpus", lambda: available)
-    suite = next(s for s in g.build_suites() if s.id == "gate-runner-selftest")
+    suite = next(s for s in g.build_suites() if s.id == suite_id)
     catalog_argv = list(suite.argv)
     captured = []
 
@@ -1697,7 +1702,7 @@ def test_failed_log_stdout_shell_advisory_order_and_verdict():
     assert 'lines = log_path.read_text' not in source
     assert '--body /tmp/gate-results/gate-result.json' in source
     assert source.rstrip().endswith('exit "$gate_status"')
-    assert subprocess.run(['bash', '-n', str(REPO / '.codebuild/ci.sh')], capture_output=True).returncode == 0
+    assert subprocess.run([_load_runner()._bash(), '-n', str(REPO / '.codebuild/ci.sh')], capture_output=True).returncode == 0
 
 
 def _failed_stdout_frames(text):
@@ -4956,7 +4961,7 @@ def test_measured_weights_name_only_registered_suites():
 @pytest.mark.parametrize("suite_id, seconds", [
     ("device-agent-tests", 65.3),
     ("platform", 175.3),
-    ("server-reconcile-sessions-authority", 64.0),
+    ("server-reconcile-sessions-authority", 15.0),
 ])
 def test_full_mode_measured_weights_replace_default(suite_id, seconds):
     g = _load_runner()
@@ -5267,7 +5272,8 @@ def _collect_platform_suite(g, suite):
 
 
 @pytest.fixture(scope="module")
-def platform_family_collection():
+def platform_family_collection(tmp_path_factory):
+    from concurrent.futures import ThreadPoolExecutor
     from dataclasses import replace
 
     g = _load_runner()
@@ -5276,10 +5282,57 @@ def platform_family_collection():
     # The simulator is a script, not a pytest suite; it has no pytest nodes.
     assert {s.id for s in family if s.kind != "pytest"} == {"platform-simgate-self-test"}
     suites = {s.id: s for s in family if s.kind == "pytest"}
-    inventories = {sid: _collect_platform_suite(g, suite) for sid, suite in suites.items()}
     broad = suites["platform"]
     original = replace(broad, argv=g._py_pytest(f"{REPO.name}/platform/tests"))
-    baseline = _collect_platform_suite(g, original)
+
+    def compute():
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {sid: pool.submit(_collect_platform_suite, g, suite)
+                    for sid, suite in suites.items()}
+            base_fut = pool.submit(_collect_platform_suite, g, original)
+            inventories = {sid: fut.result() for sid, fut in futs.items()}
+            baseline = base_fut.result()
+        return {"inventories": inventories, "baseline": baseline}
+
+    # Share across pytest-xdist workers so the three single-owner tests don't
+    # each spawn 28 pytest --collect-only subprocesses on separate workers.
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        shared_dir = tmp_path_factory.getbasetemp().parent
+        cache_file = shared_dir / "platform_family_collection.json"
+        lock_dir = shared_dir / "platform_family_collection.lock"
+        payload = None
+        acquired = False
+        deadline = time.monotonic() + 240.0
+        while time.monotonic() < deadline:
+            if cache_file.is_file():
+                payload = json.loads(cache_file.read_text(encoding="utf-8"))
+                break
+            try:
+                lock_dir.mkdir()
+                acquired = True
+                break
+            except FileExistsError:
+                time.sleep(0.05)
+        if payload is None:
+            try:
+                if cache_file.is_file():
+                    payload = json.loads(cache_file.read_text(encoding="utf-8"))
+                else:
+                    payload = compute()
+                    tmp_file = shared_dir / f"platform_family_collection.{os.getpid()}.tmp"
+                    tmp_file.write_text(json.dumps(payload), encoding="utf-8")
+                    tmp_file.replace(cache_file)
+            finally:
+                if acquired:
+                    try:
+                        lock_dir.rmdir()
+                    except OSError:
+                        pass
+        inventories, baseline = payload["inventories"], payload["baseline"]
+    else:
+        payload = compute()
+        inventories, baseline = payload["inventories"], payload["baseline"]
+
     # These two proofs disappear in an unconfigured directory collection.
     for name in ("test_overlay_store_postgres.py", "test_annotation_store_postgres.py"):
         assert f"platform/tests/{name}" in baseline["conftests"]
@@ -6082,16 +6135,26 @@ def test_verify_gate_proof_refuses_every_forgery(tmp_path, capsys):
     assert rc == 1 and "unreadable proof file" in out
 
 
-def _emitted_proof_for_mode_tests(tmp_path):
+@pytest.fixture(scope="module")
+def _emitted_proof_template(tmp_path_factory):
     g = _load_runner()
-    repo = _scratch_git_checkout(tmp_path)
-    out = tmp_path / "gate-proof.json"
+    root = tmp_path_factory.mktemp("emitted-proof-template")
+    repo = _scratch_git_checkout(root)
+    out = root / "gate-proof.json"
+    suites = g.build_suites()
     assert g.emit_gate_proof(
-        out, fingerprint=g.catalog_fingerprint(g.build_suites()), total=1,
-        repo=repo, suite_statuses={s.id: "PASS" for s in g.build_suites()
+        out, fingerprint=g.catalog_fingerprint(suites), total=1,
+        repo=repo, suite_statuses={s.id: "PASS" for s in suites
                                   if s.kind == "npm-audit"}) == ""
     tree, _, _ = g.checkout_tree_identity(repo)
-    return g, out, tree, json.loads(out.read_text(encoding="utf-8"))
+    return tree, json.loads(out.read_text(encoding="utf-8"))
+
+
+def _emitted_proof_for_mode_tests(tmp_path, template):
+    g = _load_runner()
+    tree, base_data = template
+    out = tmp_path / "gate-proof.json"
+    return g, out, tree, copy.deepcopy(base_data)
 
 
 def _wellformed_reused_from():
@@ -6106,8 +6169,8 @@ def _wellformed_reused_from():
 
 
 @pytest.mark.parametrize("allow_device", [False, True])
-def test_verify_gate_proof_accepts_a_wellformed_reused_proof(tmp_path, capsys, allow_device):
-    g, out, tree, data = _emitted_proof_for_mode_tests(tmp_path)
+def test_verify_gate_proof_accepts_a_wellformed_reused_proof(tmp_path, capsys, allow_device, _emitted_proof_template):
+    g, out, tree, data = _emitted_proof_for_mode_tests(tmp_path, _emitted_proof_template)
     data.update(mode="reused", reused_from=_wellformed_reused_from())
     out.write_text(json.dumps(data), encoding="utf-8")
 
@@ -6116,8 +6179,8 @@ def test_verify_gate_proof_accepts_a_wellformed_reused_proof(tmp_path, capsys, a
 
 
 @pytest.mark.parametrize("allow_device", [False, True])
-def test_verify_gate_proof_keeps_mode_run_and_absent_unchanged(tmp_path, capsys, allow_device):
-    g, out, tree, data = _emitted_proof_for_mode_tests(tmp_path)
+def test_verify_gate_proof_keeps_mode_run_and_absent_unchanged(tmp_path, capsys, allow_device, _emitted_proof_template):
+    g, out, tree, data = _emitted_proof_for_mode_tests(tmp_path, _emitted_proof_template)
     for explicit_mode in (False, True):
         if explicit_mode:
             data["mode"] = "run"
@@ -6164,8 +6227,8 @@ def test_verify_gate_proof_keeps_mode_run_and_absent_unchanged(tmp_path, capsys,
     pytest.param(lambda d: d["reused_from"]["receipt_sha256"].__setitem__(0, None),
                  id="non-string-receipt"),
 ])
-def test_verify_gate_proof_refuses_malformed_reused_proofs(tmp_path, capsys, mutate):
-    g, out, tree, data = _emitted_proof_for_mode_tests(tmp_path)
+def test_verify_gate_proof_refuses_malformed_reused_proofs(tmp_path, capsys, mutate, _emitted_proof_template):
+    g, out, tree, data = _emitted_proof_for_mode_tests(tmp_path, _emitted_proof_template)
     data.update(mode="reused", reused_from=_wellformed_reused_from())
     mutate(data)
     out.write_text(json.dumps(data), encoding="utf-8")
@@ -8372,6 +8435,23 @@ def test_web_build_suite_reuses_ci_prerequisite_bundle():
     wrapper = (g.WEB / "scripts/next-build.mjs").read_text()
     assert "--reuse-ci-prebuilt" in wrapper
     assert "LEAF_WEB_PREBUILT_RECEIPT" in wrapper
+    assert "LEAF_WEB_REUSE_CI_PREBUILT" in wrapper
+
+
+def test_web_staging_fixes_reuses_ci_prerequisite_bundle_via_env(tmp_path, monkeypatch):
+    g = _load_runner()
+    suite = next(s for s in g.build_suites() if s.id == "web-staging-fixes-check")
+    captured = []
+
+    def child(_argv, **kwargs):
+        captured.append(kwargs["env"])
+        return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(g.subprocess, "run", child)
+    result = g.run_suite(suite, tmp_path, reporting_disabled=True)
+    assert result.status == "PASS"
+    assert len(captured) == 1
+    assert captured[0].get("LEAF_WEB_REUSE_CI_PREBUILT") == "1"
 
 
 def test_early_feedback_shell_uses_exact_trusted_script_and_one_gate_invocation():
@@ -9007,10 +9087,11 @@ def test_batch_tiny_pytest_real_catalog_server_suites_pass_in_batch(tmp_path, mo
     monkeypatch.delenv("LEAF_GATE_FAULT_INJECT", raising=False)
     monkeypatch.delenv("LEAF_PROCESS_CAPTURE", raising=False)
     monkeypatch.delenv("LEAF_BATCH_TINY_PYTEST", raising=False)
-    selected = [
-        s for s in g.build_suites()
-        if s.cwd == g.SERVER and g._tiny_pytest_batch_target(s) is not None
-    ][:6]
+    selected = sorted(
+        (s for s in g.build_suites()
+         if s.cwd == g.SERVER and g._tiny_pytest_batch_target(s) is not None),
+        key=lambda s: (g.suite_weight(s), s.expected or 0, s.id),
+    )[:6]
     assert len(selected) == 6
     spawns = []
     real_run = g.subprocess.run

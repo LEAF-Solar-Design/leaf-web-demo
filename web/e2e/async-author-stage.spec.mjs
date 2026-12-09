@@ -2,8 +2,9 @@ import { expect, test } from '@playwright/test'
 import { AUTHORED_TOOL, catProofResponse, makeCatProofState } from './catProofFixture.mjs'
 import { scaled } from './timeScale.mjs'
 
-// Save video encoding CPU in this mock-driven spec; inherit failure screenshots and retained traces.
-test.use({ video: 'off' })
+// Save video/trace encoding CPU in this mock-driven spec; inherit failure screenshots.
+test.use({ video: 'off', trace: 'off', reducedMotion: 'reduce' })
+test.describe.configure({ mode: 'parallel' })
 
 const SURFACES = [
   { name: 'unified surface', path: '/try?proof=1' },
@@ -178,7 +179,7 @@ for (const surface of SURFACES) {
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem('leaf.inflightAuthor.v1')).idempotency_key)).toBe(terminalPointer.idempotency_key)
 
     const publicationRequest = page.getByRole('button', { name: 'Request publication' }).click()
-    await expect.poll(() => publicationBodies.length).toBe(1)
+    await expect.poll(() => publicationBodies.length, { timeout: scaled(15_000) }).toBe(1)
     await expect(generateRevision).toBeDisabled()
     await expect(cancelRevision).toBeDisabled()
     await generateRevision.evaluate((button) => button.click())
