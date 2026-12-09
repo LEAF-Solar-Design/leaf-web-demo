@@ -76,6 +76,7 @@
     "scripts-ci-run-all-gates-selection",
     "scripts-ci-selection",
     "scripts-ci-suite-reads",
+    "scripts-ci-test-hygiene",
     "scripts-investor-demo-link",
     "scripts-native-command-coordinator",
     "scripts-native-command-journal",
@@ -460,6 +461,7 @@
     "server-probe-conv-durable-restart",
     "server-probe-staging-async-job",
     "server-product-capability-catalog",
+    "server-project-authored-write",
     "server-project-checkout-custody",
     "server-project-drawing-editor",
     "server-project-drawing-write",
@@ -779,6 +781,7 @@
     "server-x04-intake-selection-4",
     "server-x07-offline",
     "studio-walk-regressions",
+    "test-hygiene-check",
     "tools-x12-offline",
     "unit-economics-owner-report",
     "vendor-pin-verify",
@@ -833,7 +836,7 @@
   ],
   "enabled": true,
   "generated_from": {
-    "catalog_sha256": "87b16b5fbea1bde61db7d5e679cf19f9a33536a3fbd20be8ec8813767f79794d",
+    "catalog_sha256": "2ba5f00dcd528a28fa09baa81c2551f9e651b7376525477695cc3572882f2f7e",
     "input_sha256s": {
       "fail30": "1d12f16a43d821eed38c6c411a1639d2e0af5241db8ae50e372bfa2c02443d4a",
       "proposal": "b7ee7af28e7da38b36ec81821a9ad977d7100b40a2047318603ac8c6b7929f87",
@@ -1681,6 +1684,7 @@
       "web/playwright.regressions.config.mjs",
       "web/e2e/regressions/",
       "web/e2e/panelsTimingReporter.mjs",
+      "web/scripts/proof-preview.mjs",
       "web/scripts/run_unified_local_proof.ps1",
       "contract/",
       "vendor/"
@@ -1764,6 +1768,13 @@
       "device-agent/",
       "contract/",
       "vendor/"
+    ],
+    "scripts-ci-test-hygiene": [
+      "scripts/ci/test_hygiene_check.py",
+      "scripts/ci/tests/test_hygiene_check.py",
+      "server/tests/conftest.py",
+      "platform/tests/conftest.py",
+      "web/e2e/helpers/fast-proof.mjs"
     ],
     "scripts-solar-w1-studio-string-delete": [
       "server/",
@@ -1990,6 +2001,22 @@
       "vendor/"
     ],
     "server-operator-vocab-freeze": [
+      "server/",
+      "platform/",
+      "docs/parity/",
+      "docs/POSTGRES-CUTOVER.md",
+      "data/",
+      "da/",
+      "deploy/",
+      "auth0/",
+      "engine/",
+      "executor/",
+      "dispatch/",
+      "device-agent/",
+      "contract/",
+      "vendor/"
+    ],
+    "server-project-authored-write": [
       "server/",
       "platform/",
       "docs/parity/",
@@ -2264,6 +2291,18 @@
       "engine/",
       "executor/",
       "dispatch/",
+      "device-agent/",
+      "contract/",
+      "vendor/"
+    ],
+    "test-hygiene-check": [
+      "server/",
+      "platform/",
+      "web/e2e/",
+      "scripts/",
+      "tests/",
+      "da/",
+      "executor/",
       "device-agent/",
       "contract/",
       "vendor/"
@@ -3225,6 +3264,9 @@
       "hard-harm-sentinel",
       "proposal"
     ],
+    "scripts-ci-test-hygiene": [
+      "new-catalog-suite"
+    ],
     "scripts-proof-string-sizer": [
       "contract-keep"
     ],
@@ -3389,6 +3431,9 @@
     "server-postgres-container-wiring": [
       "proposal"
     ],
+    "server-project-authored-write": [
+      "new-catalog-suite"
+    ],
     "server-router-authz-negative": [
       "hard-harm-sentinel",
       "proposal"
@@ -3485,6 +3530,9 @@
     ],
     "studio-walk-regressions": [
       "proposal"
+    ],
+    "test-hygiene-check": [
+      "new-catalog-suite"
     ],
     "web-app-wiring": [
       "proposal",
@@ -3798,6 +3846,7 @@
     "platform-static",
     "platform-tenant-cost-store",
     "production-tenant-header-probe",
+    "scripts-ci-test-hygiene",
     "scripts-proof-string-sizer",
     "scripts-solar-w1-studio-autofill-solve",
     "scripts-solar-w1-studio-group-delete",
@@ -3845,6 +3894,7 @@
     "server-operator-secret-broker",
     "server-operator-vocab-freeze",
     "server-postgres-container-wiring",
+    "server-project-authored-write",
     "server-router-authz-negative",
     "server-sip-r3a-graph",
     "server-sip-r3b-chain",
@@ -3876,6 +3926,7 @@
     "server-w4g7b-02s",
     "server-w4g7b-06i",
     "studio-walk-regressions",
+    "test-hygiene-check",
     "web-app-wiring",
     "web-author-quota-gate",
     "web-author-quota-live-proof",
