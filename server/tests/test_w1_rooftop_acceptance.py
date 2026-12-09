@@ -31,6 +31,7 @@ import write_loop  # noqa: F401  (puts ../da on sys.path for store)
 import store
 from intake_dxf import intake_to_dxf
 from leaf_cloud_grants import CloudGrant
+from solar_design_graph import _copy_json
 from solar_equipment import equipment_ready
 from solar_solve_request import build_stringer_request
 from solar_w1_studio_solve import matching_response, normalized_handle, replay_responses
@@ -220,9 +221,9 @@ class Rooftop:
         rows = [dict(row) for row in jobs._query("SELECT job_id, tool, status FROM jobs")]
         assert len(rows) == count
         assert all(row["status"] == "complete" for row in rows)
-        return copy.deepcopy({"head": head, "rev": rev, "intake": intake, "graph": graph,
-                              "bytes": raw, "sha256": entry["sha256"], "intake_digest": digest(intake),
-                              "versions": entries, "jobs": rows})
+        return {"head": head, "rev": rev, "intake": intake, "graph": _copy_json(graph),
+                "bytes": raw, "sha256": entry["sha256"], "intake_digest": digest(intake),
+                "versions": entries, "jobs": rows}
 
     def submit(self, tool, params, head, **top):
         return self.client.post("/api/run?wait=1", headers=self.headers, json={

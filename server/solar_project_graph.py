@@ -18,7 +18,9 @@ import solar_project_context as project
 import solar_project_sizing as sizing
 import solar_sizing_client as cloud
 import solar_tools
-from solar_design_graph import GraphValidationError, _bounded_json, validate_graph
+from solar_design_graph import (
+    GraphValidationError, _bounded_json, _copy_json, _validate_graph_with_digest, validate_graph,
+)
 from solar_graph_seed import new_empty_graph, validate_seed_request
 from solar_project_tools import SUPPORTED_TOOLS
 
@@ -101,17 +103,21 @@ def _utc(value):
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _companion(intake):
+def _companion_with_digest(intake):
     has_graph = "solar_design_graph" in intake
     has_digest = "solar_design_graph_sha256" in intake
     if has_graph != has_digest:
         raise GraphValidationError("INVALID_SEED_PARENT")
     if has_graph:
-        graph = validate_graph(intake["solar_design_graph"])
-        if intake["solar_design_graph_sha256"] != local.digest(graph):
+        graph, actual_sha = _validate_graph_with_digest(intake["solar_design_graph"])
+        if intake["solar_design_graph_sha256"] != actual_sha:
             raise GraphValidationError("GRAPH_DIGEST_MISMATCH")
-        return graph
-    return None
+        return graph, actual_sha
+    return None, None
+
+
+def _companion(intake):
+    return _companion_with_digest(intake)[0]
 
 
 def resolve_project_graph_context(verified_context):
@@ -233,7 +239,8 @@ def _run_builtin(context, tool, graph, params, trusted, job_id):
 
 
 def _candidate(context, tool, params, initialized, job_id, *, conn=None, trusted_proposal=None):
-    before = _companion(context.intake)
+    intake = context.intake
+    before, before_sha = _companion_with_digest(intake)
     builtin_params = copy.deepcopy(params)
     base = None
     if initialized:
@@ -252,7 +259,13 @@ def _candidate(context, tool, params, initialized, job_id, *, conn=None, trusted
             raise GraphValidationError("GRAPH_ALREADY_EMBEDDED")
     trusted = {}
     if "source_intake" in solar_tools.get(tool)["trusted_inputs"]:
-        trusted["source_intake"] = _canonical_source_intake(context)
+        if before is None:
+            raise GraphValidationError("GRAPH_NOT_EMBEDDED")
+        trusted["source_intake"] = {
+            k: _copy_json(v)
+            for k, v in intake.items()
+            if k not in ("solar_design_graph", "solar_design_graph_sha256")
+        }
     if tool == 'solar-trackers-to-panel-groups':
         from project_solar_materialization import canonical_ground_input, editor as drawing_editor
         try:
@@ -272,12 +285,14 @@ def _candidate(context, tool, params, initialized, job_id, *, conn=None, trusted
     elif _global_sizing(tool, params) and conn is not None:
         after = _stored_sizing_graph(context, job_id, conn)
     else:
-        after = _run_builtin(context, tool, copy.deepcopy(base if initialized else before),
+        after = _run_builtin(context, tool, _copy_json(base if initialized else before),
                              builtin_params, trusted, job_id)
     if builtin_params.get("cancel") is True:
         raise GraphValidationError("GRAPH_COMMIT_CANCELLED")
-    output = local.canonical_bytes(local.version_companion(context.intake, before, after))
-    return before, after, base, output
+    companion = local.version_companion(intake, before, after)
+    after_sha = companion["solar_design_graph_sha256"]
+    output = local.canonical_bytes(companion)
+    return before, before_sha, after, after_sha, base, output
 
 
 def _prepare(context, tool, params, *, checkout, job_id, attempt, tool_manifest_sha256,
@@ -300,7 +315,8 @@ def _prepare(context, tool, params, *, checkout, job_id, attempt, tool_manifest_
         row = _stored_job(job_id, conn)
         jobs._graph_ids(row)
         trusted_proposal = row["execution_context"]["trusted_proposal"]
-    before, after, base, output = _candidate(context, tool, parameters, initialized, job_id,
+    before, before_sha, after, after_sha, base, output = _candidate(
+        context, tool, parameters, initialized, job_id,
         conn=conn, trusted_proposal=trusted_proposal)
     request = {"schema": SCHEMA, "organization_id": str(context.organization_id),
         "project_id": str(context.project_id), "drawing_id": str(context.drawing_id),
@@ -309,7 +325,7 @@ def _prepare(context, tool, params, *, checkout, job_id, attempt, tool_manifest_
         "job_id": str(job_id), "attempt": attempt, "tool": tool,
         "tool_manifest_sha256": tool_manifest_sha256, "parameters": parameters,
         "parent_intake_sha256": context.intake_sha256,
-        "before_graph_sha256": None if before is None else local.digest(before),
+        "before_graph_sha256": before_sha,
         "graph_project_id": after["project"]["id"], "initialized": initialized}
     if tool == "solar-commit-solve":
         request["trusted_proposal"] = copy.deepcopy(trusted_proposal)
@@ -322,7 +338,7 @@ def _prepare(context, tool, params, *, checkout, job_id, attempt, tool_manifest_
     receipt = {**request, "adapter": ADAPTER_KIND,
         "request_id": str(uuid5(NAMESPACE_URL, SCHEMA + ":" + request_sha256)),
         "request_sha256": request_sha256, "output_intake_sha256": _sha(output),
-        "graph_sha256": local.digest(after), "before_rev": None if before is None else before["rev"],
+        "graph_sha256": after_sha, "before_rev": None if before is None else before["rev"],
         "after_rev": after["rev"], "seed_base_rev": 0 if initialized else None,
         "seed_base_graph_sha256": local.digest(base) if initialized else None,
         "drawing_changed": True}
@@ -483,9 +499,6 @@ def require_project_sizing(context, *, conn=None):
         if (scope.org_id, scope.project_id, scope.drawing_id) != (
                 context.organization_id, context.project_id, context.drawing_id):
             _reject()
-        parent, _ = _stored_context({"organization_id": str(scope.org_id),
-            "project_id": str(scope.project_id), "drawing_id": str(scope.drawing_id)},
-            UUID(str(row["input_version_id"])), conn)
         from solar_project_jobs import prepare_project_graph_job
         prepared = prepare_project_graph_job(row, conn=conn)
         project_graph_job_provenance(scope.job_id, row["result"]["graph_commit"], expected=prepared, conn=conn)
@@ -661,7 +674,8 @@ def _project_graph_provenance(result, *, expected, conn, authorize, pending=Fals
             _reject()
         _publication_fingerprint(output_version, conn)
         # Independently rebuild the companion from both stored graphs as well.
-        if local.canonical_bytes(local.version_companion(parent.intake, parent.graph, output.graph)) != output.intake_bytes:
+        parent_intake = parent.intake
+        if local.canonical_bytes(local.version_companion(parent_intake, parent_intake.get("solar_design_graph"), output.graph)) != output.intake_bytes:
             _reject()
         return {"adapter": ADAPTER_KIND, "request_id": str(prepared.request_id),
                 "request_sha256": prepared.request_sha256,

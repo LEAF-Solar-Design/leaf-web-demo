@@ -11,7 +11,7 @@ import store
 import solar_physical_head
 import solar_physical_state
 from leaf_cloud_client import canonical_bytes
-from solar_design_graph import GraphValidationError, _bounded_json
+from solar_design_graph import GraphValidationError, _bounded_json, _copy_json
 from solar_graph_context import resolve_graph_context
 from solar_local_graph import request_digest, stable_numbers, _resolve_trusted, validate_pvcase_request
 from solar_sizing_client import digest
@@ -207,7 +207,7 @@ def _read_output(tool, graph, builtin_params, sink=None, *, version_graph_sha256
             if source_binding is _UNSET:
                 raise GraphValidationError("READ_OUTPUT_INVALID")
             extra["source_binding"] = copy.deepcopy(source_binding)
-        output = module.run(copy.deepcopy(graph), copy.deepcopy(builtin_params), **extra)
+        output = module.run(_copy_json(graph), _copy_json(builtin_params), **extra)
         if _reads_physical_head(module):
             # The terminal proof re-reads the head the output names, so the output must name it.
             expected = None if physical_head is None else physical_head["head"]

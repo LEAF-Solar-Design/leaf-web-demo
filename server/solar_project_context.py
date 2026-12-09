@@ -105,12 +105,13 @@ def _access(tenant, project_id, *, write):
         refuse("STORE_UNAVAILABLE")
 
 
+from math import isfinite as _isfinite
+
+
 def _object_pairs(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
     return result
 
 
@@ -118,10 +119,9 @@ def _nonfinite(value):
     raise ValueError("non-finite JSON number")
 
 
-def _json_float(value):
-    import math
-    parsed = float(value)
-    if not math.isfinite(parsed):
+def _json_float(value, _float=float, _isfinite=_isfinite):
+    parsed = _float(value)
+    if not _isfinite(parsed):
         raise ValueError("non-finite JSON number")
     return parsed
 

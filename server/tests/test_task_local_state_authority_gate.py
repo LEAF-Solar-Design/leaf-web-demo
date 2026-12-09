@@ -94,6 +94,7 @@ this file red instead of vacuously green.
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 import json
 from pathlib import Path, PurePosixPath
 
@@ -483,6 +484,7 @@ _UNREADABLE_DEFAULTS: dict[str, _Unreadable] = {
 # --------------------------------------------------------------------------- #
 
 
+@lru_cache(maxsize=1)
 def _scanned_modules() -> dict[str, ast.Module]:
     """Every shipped server module, parsed. Tests and fixtures excluded."""
     parsed: dict[str, ast.Module] = {}
@@ -629,6 +631,18 @@ def _literal_path(node: ast.expr, constants: dict[str, ast.expr] | None = None) 
 # here is a form the scan cannot see, which is why
 # test_the_default_expression_scan_reads_every_env_lookup_form exercises each
 # one against a fixture instead of trusting this list.
+def _is_env_receiver(expr: ast.expr, names: tuple[str, ...]) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in names
+    if (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and f"{expr.value.id}.{expr.attr}" in names
+    ):
+        return True
+    return False
+
+
 def _env_default_calls(tree: ast.Module):
     """Yield (variable, default expression) for each env read with a default.
 
@@ -643,14 +657,13 @@ def _env_default_calls(tree: ast.Module):
         if name == "get":
             if not isinstance(func, ast.Attribute):
                 continue
-            if ast.unparse(func.value) not in {"os.environ", "environ"}:
+            if not _is_env_receiver(func.value, ("os.environ", "environ")):
                 continue
         elif name != "getenv":
             continue
-        elif isinstance(func, ast.Attribute) and ast.unparse(func.value) not in {
-            "os",
-            "environ",
-        }:
+        elif isinstance(func, ast.Attribute) and not _is_env_receiver(
+            func.value, ("os", "environ")
+        ):
             continue
 
         if not node.args:
@@ -671,6 +684,7 @@ def _env_default_calls(tree: ast.Module):
         yield key.value, default
 
 
+@lru_cache(maxsize=1)
 def _unreadable_defaults() -> dict[str, str]:
     """Env defaults the evaluator cannot classify AT ALL.
 
@@ -693,6 +707,7 @@ def _unreadable_defaults() -> dict[str, str]:
     return unreadable
 
 
+@lru_cache(maxsize=1)
 def _discovered_state_paths() -> dict[str, dict]:
     """Env vars whose DEFAULT resolves to a path inside the repo working tree.
 
@@ -722,6 +737,7 @@ def _discovered_state_paths() -> dict[str, dict]:
     return found
 
 
+@lru_cache(maxsize=None)
 def _manifest(name: str) -> dict:
     data = json.loads((ROOT / _MANIFESTS[name]).read_text(encoding="utf-8"))
     required = data["required"]
@@ -730,6 +746,7 @@ def _manifest(name: str) -> dict:
     return required
 
 
+@lru_cache(maxsize=1)
 def _durable_mounts() -> set[PurePosixPath]:
     mounts: set[PurePosixPath] = set()
     for name in _MANIFESTS:
@@ -741,6 +758,7 @@ def _on_a_durable_mount(path: PurePosixPath, mounts) -> bool:
     return any(path == m or m in path.parents for m in mounts)
 
 
+@lru_cache(maxsize=1)
 def _compose() -> dict:
     data = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     services = data.get("services") or {}
@@ -748,6 +766,7 @@ def _compose() -> dict:
     return services
 
 
+@lru_cache(maxsize=1)
 def _deployment_producers() -> list[str]:
     """Every file in this repo that can set container environment.
 
@@ -771,6 +790,7 @@ def _deployment_producers() -> list[str]:
     return producers
 
 
+@lru_cache(maxsize=None)
 def _producers_arming(flag: str) -> list[str]:
     """Producers that set ``flag`` to the arming value 1, in any spelling.
 
@@ -797,6 +817,7 @@ def _producers_arming(flag: str) -> list[str]:
     return armed
 
 
+@lru_cache(maxsize=None)
 def _dockerfile_instructions(relative: str) -> list[tuple[str, str]]:
     """Logical (KEYWORD, argument) pairs, backslash continuations joined."""
     text = (ROOT / relative).read_text(encoding="utf-8")

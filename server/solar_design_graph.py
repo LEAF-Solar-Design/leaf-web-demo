@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import calendar
 import copy
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -64,43 +65,196 @@ def new_id(kind: str) -> str:
     return f"leaf:{kind}:{uuid4()}"
 
 
+def _copy_json(value, _dict=dict, _list=list, _type=type):
+    """Deep-copy a pure JSON tree already admitted by _bounded_json."""
+    t = _type(value)
+    if t is _dict:
+        return {
+            k: (_copy_json(v) if (_type(v) is _dict or _type(v) is _list) else v)
+            for k, v in value.items()
+        }
+    if t is _list:
+        return [
+            (_copy_json(v) if (_type(v) is _dict or _type(v) is _list) else v)
+            for v in value
+        ]
+    return value
+
+
 def _bounded_json(value, *, max_nodes=None):
     if max_nodes is None:
         max_nodes = MAX_NODES
-    stack = [(value, 0)]
+    max_bytes = MAX_BYTES
+    max_depth = MAX_DEPTH
+    isfinite = math.isfinite
+    int_hi = 18446744073709551616
+    int_lo = -18446744073709551616
+    _type = type
+    _len = len
+    _dict = dict
+    _list = list
+    _str = str
+    _int = int
+    _float = float
+    _bool = bool
     nodes = 0
     size = 0
-    while stack:
-        item, depth = stack.pop()
+
+    def walk(item, depth):
+        nonlocal nodes, size
         nodes += 1
-        if nodes > max_nodes or depth > MAX_DEPTH:
+        if nodes > max_nodes or depth > max_depth:
             raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
-        if type(item) is dict:
-            if len(item) > 100000 or any(type(key) is not str for key in item):
+        t = _type(item)
+        if t is _dict:
+            n = _len(item)
+            if n > 100000:
                 raise GraphValidationError("INVALID_JSON_OBJECT")
-            stack.extend((key, depth + 1) for key in item)
-            stack.extend((child, depth + 1) for child in item.values())
-        elif type(item) is list:
-            if len(item) > 100000:
+            if n:
+                next_depth = depth + 1
+                if next_depth > max_depth:
+                    raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                # Check all keys first (preserving INVALID_JSON_OBJECT precedence
+                # over value/limit errors) while accumulating key byte sizes in
+                # the same single pass.
+                for key in item:
+                    if _type(key) is not _str:
+                        raise GraphValidationError("INVALID_JSON_OBJECT")
+                    if key.isascii():
+                        size += _len(key)
+                    else:
+                        try:
+                            size += _len(key.encode("utf-8"))
+                        except UnicodeError:
+                            raise GraphValidationError("INVALID_JSON_STRING") from None
+                        if size > max_bytes:
+                            raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                nodes += n
+                if nodes > max_nodes or size > max_bytes:
+                    raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                check_each_node = nodes + n > max_nodes
+                for child in item.values():
+                    ct = _type(child)
+                    if ct is _str:
+                        nodes += 1
+                        if child.isascii():
+                            size += _len(child)
+                        else:
+                            try:
+                                size += _len(child.encode("utf-8"))
+                            except UnicodeError:
+                                raise GraphValidationError("INVALID_JSON_STRING") from None
+                            if size > max_bytes:
+                                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                    elif ct is _int:
+                        nodes += 1
+                        if child >= int_hi or child <= int_lo:
+                            raise GraphValidationError("NUMBER_LIMIT_EXCEEDED")
+                        size += 24
+                    elif ct is _float:
+                        nodes += 1
+                        if not isfinite(child):
+                            raise GraphValidationError("NONFINITE_NUMBER")
+                        size += 24
+                    elif child is None or ct is _bool:
+                        nodes += 1
+                        size += 5
+                    elif ct is _dict or ct is _list:
+                        walk(child, next_depth)
+                        check_each_node = nodes + n > max_nodes
+                        continue
+                    else:
+                        nodes += 1
+                        if nodes > max_nodes:
+                            raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                        raise GraphValidationError("INVALID_JSON_VALUE")
+                    if check_each_node and nodes > max_nodes:
+                        raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                if size > max_bytes:
+                    raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+        elif t is _list:
+            n = _len(item)
+            if n > 100000:
                 raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
-            stack.extend((child, depth + 1) for child in item)
-        elif type(item) is str:
-            try:
-                size += len(item.encode("utf-8"))
-            except UnicodeError:
-                raise GraphValidationError("INVALID_JSON_STRING") from None
-        elif type(item) in (int, float):
-            if isinstance(item, float) and not math.isfinite(item):
-                raise GraphValidationError("NONFINITE_NUMBER")
-            if isinstance(item, int) and item.bit_length() > 64:
+            if n:
+                next_depth = depth + 1
+                if next_depth > max_depth:
+                    raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                check_each_node = nodes + n > max_nodes
+                for child in item:
+                    ct = _type(child)
+                    if ct is _float:
+                        nodes += 1
+                        if not isfinite(child):
+                            raise GraphValidationError("NONFINITE_NUMBER")
+                        size += 24
+                    elif ct is _str:
+                        nodes += 1
+                        if child.isascii():
+                            size += _len(child)
+                        else:
+                            try:
+                                size += _len(child.encode("utf-8"))
+                            except UnicodeError:
+                                raise GraphValidationError("INVALID_JSON_STRING") from None
+                            if size > max_bytes:
+                                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                    elif ct is _int:
+                        nodes += 1
+                        if child >= int_hi or child <= int_lo:
+                            raise GraphValidationError("NUMBER_LIMIT_EXCEEDED")
+                        size += 24
+                    elif ct is _dict or ct is _list:
+                        walk(child, next_depth)
+                        check_each_node = nodes + n > max_nodes
+                        continue
+                    elif child is None or ct is _bool:
+                        nodes += 1
+                        size += 5
+                    else:
+                        nodes += 1
+                        if nodes > max_nodes:
+                            raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                        raise GraphValidationError("INVALID_JSON_VALUE")
+                    if check_each_node and nodes > max_nodes:
+                        raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+                if size > max_bytes:
+                    raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+        elif t is _str:
+            if item.isascii():
+                size += _len(item)
+            else:
+                try:
+                    size += _len(item.encode("utf-8"))
+                except UnicodeError:
+                    raise GraphValidationError("INVALID_JSON_STRING") from None
+            if size > max_bytes:
+                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+        elif t is _int:
+            if item >= int_hi or item <= int_lo:
                 raise GraphValidationError("NUMBER_LIMIT_EXCEEDED")
             size += 24
-        elif item is None or type(item) is bool:
+            if size > max_bytes:
+                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+        elif t is _float:
+            if not isfinite(item):
+                raise GraphValidationError("NONFINITE_NUMBER")
+            size += 24
+            if size > max_bytes:
+                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+        elif item is None or t is _bool:
             size += 5
+            if size > max_bytes:
+                raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
         else:
             raise GraphValidationError("INVALID_JSON_VALUE")
-        if size > MAX_BYTES:
-            raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
+
+    walk(value, 0)
+
+
+@lru_cache(maxsize=512)
+def _is_rfc3339_date_time_cached(value: str) -> bool:
+    return is_rfc3339_date_time(value)
 
 
 def is_rfc3339_date_time(value) -> bool:
@@ -143,6 +297,416 @@ def load_schema() -> dict:
     return json.loads(raw)
 
 
+_SCHEMA_METADATA_KEYS = frozenset({"$schema", "$id", "$defs", "title", "description", "$comment"})
+_SCHEMA_SUPPORTED_KEYS = _SCHEMA_METADATA_KEYS | frozenset({
+    "$ref", "type", "const", "enum",
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "minLength", "maxLength", "pattern", "format",
+    "items", "minItems", "maxItems", "uniqueItems",
+    "properties", "required", "additionalProperties",
+    "allOf", "anyOf", "oneOf", "not", "if", "then", "else",
+})
+
+
+def _json_equal(a, b) -> bool:
+    ta, tb = type(a), type(b)
+    if (ta is bool) != (tb is bool):
+        return False
+    if (ta is int or ta is float) and (tb is int or tb is float):
+        return a == b
+    if isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool):
+        return a == b
+    if ta is not tb:
+        return False
+    if ta is list:
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    if ta is dict:
+        return len(a) == len(b) and a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _json_hashable_key(value):
+    t = type(value)
+    if t is str:
+        return ("s", value)
+    if t is bool:
+        return ("b", value)
+    if t is int or t is float:
+        return ("n", value)
+    if value is None:
+        return ("0",)
+    if t is list:
+        return ("l", tuple(_json_hashable_key(item) for item in value))
+    if t is dict:
+        return ("d", tuple(sorted((k, _json_hashable_key(v)) for k, v in value.items())))
+    if isinstance(value, bool):
+        return ("b", bool(value))
+    if isinstance(value, (int, float)):
+        return ("n", value)
+    return ("o", value)
+
+
+def _unique_json_items(items: list) -> bool:
+    n = len(items)
+    if n <= 1:
+        return True
+    if type(items[0]) is str:
+        seen = set()
+        for item in items:
+            if type(item) is not str:
+                break
+            if item in seen:
+                return False
+            seen.add(item)
+        else:
+            return True
+    seen = set()
+    for item in items:
+        key = _json_hashable_key(item)
+        if key in seen:
+            return False
+        seen.add(key)
+    return True
+
+
+def _is_json_integer(x) -> bool:
+    t = type(x)
+    if t is int:
+        return True
+    if t is float:
+        return x.is_integer()
+    if isinstance(x, bool):
+        return False
+    if isinstance(x, int):
+        return True
+    if isinstance(x, float):
+        return x.is_integer()
+    return False
+
+
+def _is_json_number(x) -> bool:
+    t = type(x)
+    if t is int or t is float:
+        return True
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _type_checker(expected):
+    if isinstance(expected, str):
+        if expected == "object":
+            return lambda x: type(x) is dict or isinstance(x, dict)
+        if expected == "array":
+            return lambda x: type(x) is list or isinstance(x, list)
+        if expected == "string":
+            return lambda x: type(x) is str or isinstance(x, str)
+        if expected == "integer":
+            return _is_json_integer
+        if expected == "number":
+            return _is_json_number
+        if expected == "boolean":
+            return lambda x: type(x) is bool or isinstance(x, bool)
+        if expected == "null":
+            return lambda x: x is None
+        return None
+    if isinstance(expected, list):
+        sub = [_type_checker(name) for name in expected]
+        if any(fn is None for fn in sub):
+            return None
+        sub_tuple = tuple(sub)
+        return lambda x, _s=sub_tuple: any(fn(x) for fn in _s)
+    return None
+
+
+class _CompiledSchemaValidator:
+    """Fast Draft 2020-12 validator compiled directly from the loaded schema.
+
+    Preserves the exact format_checker, is_valid, and iter_errors contract of
+    Draft202012Validator, delegating error reporting (and any unrecognized
+    keywords) to the real Draft202012Validator instance.
+    """
+
+    def __init__(self, schema: dict, *, format_checker=None):
+        from jsonschema import Draft202012Validator
+
+        self.schema = schema
+        self.format_checker = format_checker
+        self._fallback = Draft202012Validator(schema, format_checker=format_checker)
+        self._check = self._compile_root(schema, format_checker)
+
+    def _compile_root(self, root_schema: dict, format_checker):
+        raw_defs = root_schema.get("$defs") if isinstance(root_schema, dict) else None
+        defs = raw_defs if isinstance(raw_defs, dict) else {}
+        compiled_defs: dict[str, object] = {}
+        use_fast_dt = (
+            format_checker is not None
+            and format_checker.checkers.get("date-time") == (_date_time_format, ())
+        )
+
+        def compile_node(node):
+            if node is True:
+                return lambda x: True
+            if node is False:
+                return lambda x: False
+            if not isinstance(node, dict):
+                return None
+            if not set(node).issubset(_SCHEMA_SUPPORTED_KEYS):
+                return None
+
+            checks = []
+
+            if "$ref" in node:
+                ref = node["$ref"]
+                if not isinstance(ref, str) or not ref.startswith("#/$defs/"):
+                    return None
+                target_name = ref[len("#/$defs/"):]
+                if "/" in target_name or target_name not in defs:
+                    return None
+                checks.append(lambda x, _d=compiled_defs, _n=target_name: _d[_n](x))
+
+            if "type" in node:
+                tc = _type_checker(node["type"])
+                if tc is None:
+                    return None
+                checks.append(tc)
+
+            if "const" in node:
+                target = node["const"]
+                tt = type(target)
+                if target is None:
+                    checks.append(lambda x: x is None)
+                elif tt is bool:
+                    checks.append(lambda x, _t=target: (type(x) is bool or isinstance(x, bool)) and x is _t)
+                elif tt is str:
+                    checks.append(lambda x, _t=target: (type(x) is str or isinstance(x, str)) and x == _t)
+                else:
+                    checks.append(lambda x, _t=target: _json_equal(x, _t))
+
+            if "enum" in node:
+                values = node["enum"]
+                if all(type(v) is str for v in values):
+                    allowed = frozenset(values)
+                    checks.append(lambda x, _a=allowed: (type(x) is str or isinstance(x, str)) and x in _a)
+                else:
+                    vals_tuple = tuple(values)
+                    checks.append(lambda x, _v=vals_tuple: any(_json_equal(x, item) for item in _v))
+
+            # String checks (only apply when instance is str).
+            min_len = node.get("minLength")
+            max_len = node.get("maxLength")
+            pat = node.get("pattern")
+            fmt = node.get("format") if format_checker is not None else None
+            if min_len is not None or max_len is not None or pat is not None or fmt is not None:
+                pat_search = re.compile(pat).search if pat is not None else None
+                if fmt is not None and fmt == "date-time" and use_fast_dt:
+                    fmt_fn = _is_rfc3339_date_time_cached
+                elif fmt is not None:
+                    fmt_fn = lambda s, _fc=format_checker, _f=fmt: _fc.conforms(s, _f)
+                else:
+                    fmt_fn = None
+
+                def check_str(x, _min=min_len, _max=max_len, _pat=pat_search, _fmt=fmt_fn):
+                    if type(x) is not str and not isinstance(x, str):
+                        return True
+                    if _min is not None and len(x) < _min:
+                        return False
+                    if _max is not None and len(x) > _max:
+                        return False
+                    if _pat is not None and _pat(x) is None:
+                        return False
+                    if _fmt is not None and not _fmt(x):
+                        return False
+                    return True
+
+                checks.append(check_str)
+
+            # Numeric checks (only apply when instance is number).
+            lo = node.get("minimum")
+            hi = node.get("maximum")
+            elo = node.get("exclusiveMinimum")
+            ehi = node.get("exclusiveMaximum")
+            if lo is not None or hi is not None or elo is not None or ehi is not None:
+                def check_num(x, _lo=lo, _hi=hi, _elo=elo, _ehi=ehi):
+                    if not _is_json_number(x):
+                        return True
+                    if _lo is not None and x < _lo:
+                        return False
+                    if _hi is not None and x > _hi:
+                        return False
+                    if _elo is not None and x <= _elo:
+                        return False
+                    if _ehi is not None and x >= _ehi:
+                        return False
+                    return True
+
+                checks.append(check_num)
+
+            # Array checks (only apply when instance is list).
+            min_items = node.get("minItems")
+            max_items = node.get("maxItems")
+            has_items = "items" in node
+            unique = bool(node.get("uniqueItems"))
+            if min_items is not None or max_items is not None or has_items or unique:
+                item_fn = compile_node(node["items"]) if has_items else None
+                if has_items and item_fn is None:
+                    return None
+
+                def check_arr(x, _min=min_items, _max=max_items, _item=item_fn, _uniq=unique):
+                    if type(x) is not list and not isinstance(x, list):
+                        return True
+                    n = len(x)
+                    if _min is not None and n < _min:
+                        return False
+                    if _max is not None and n > _max:
+                        return False
+                    if _item is not None:
+                        for el in x:
+                            if not _item(el):
+                                return False
+                    if _uniq and not _unique_json_items(x):
+                        return False
+                    return True
+
+                checks.append(check_arr)
+
+            # Object checks (only apply when instance is dict).
+            req = tuple(node["required"]) if "required" in node else None
+            raw_props = node.get("properties")
+            add_props = node.get("additionalProperties", True)
+            if req is not None or raw_props is not None or add_props is not True:
+                prop_items = None
+                prop_keys = frozenset(raw_props) if raw_props is not None else frozenset()
+                if raw_props is not None:
+                    compiled_props = []
+                    for k, sub in raw_props.items():
+                        fn = compile_node(sub)
+                        if fn is None:
+                            return None
+                        compiled_props.append((k, fn))
+                    prop_items = tuple(compiled_props)
+                add_fn = None
+                if add_props is False:
+                    add_mode = 0
+                elif add_props is True:
+                    add_mode = 1
+                else:
+                    add_fn = compile_node(add_props)
+                    if add_fn is None:
+                        return None
+                    add_mode = 2
+
+                def check_obj(x, _req=req, _props=prop_items, _keys=prop_keys, _amode=add_mode, _afn=add_fn):
+                    if type(x) is not dict and not isinstance(x, dict):
+                        return True
+                    if _req is not None:
+                        for k in _req:
+                            if k not in x:
+                                return False
+                    if _props is not None:
+                        for k, fn in _props:
+                            if k in x and not fn(x[k]):
+                                return False
+                    if _amode == 0:
+                        for k in x:
+                            if k not in _keys:
+                                return False
+                    elif _amode == 2:
+                        for k, v in x.items():
+                            if k not in _keys and not _afn(v):
+                                return False
+                    return True
+
+                checks.append(check_obj)
+
+            if "allOf" in node:
+                subs = [compile_node(sub) for sub in node["allOf"]]
+                if any(fn is None for fn in subs):
+                    return None
+                sub_t = tuple(subs)
+                checks.append(lambda x, _s=sub_t: all(fn(x) for fn in _s))
+
+            if "anyOf" in node:
+                raw_branches = node["anyOf"]
+                has_null = any(b == {"type": "null"} for b in raw_branches)
+                non_null = [b for b in raw_branches if b != {"type": "null"}]
+                subs = [compile_node(sub) for sub in non_null]
+                if any(fn is None for fn in subs):
+                    return None
+                if has_null and len(subs) == 1:
+                    only = subs[0]
+                    checks.append(lambda x, _fn=only: x is None or _fn(x))
+                elif has_null:
+                    sub_t = tuple(subs)
+                    checks.append(lambda x, _s=sub_t: x is None or any(fn(x) for fn in _s))
+                else:
+                    sub_t = tuple(subs)
+                    checks.append(lambda x, _s=sub_t: any(fn(x) for fn in _s))
+
+            if "oneOf" in node:
+                subs = [compile_node(sub) for sub in node["oneOf"]]
+                if any(fn is None for fn in subs):
+                    return None
+                sub_t = tuple(subs)
+
+                def check_one_of(x, _s=sub_t):
+                    matched = 0
+                    for fn in _s:
+                        if fn(x):
+                            matched += 1
+                            if matched > 1:
+                                return False
+                    return matched == 1
+
+                checks.append(check_one_of)
+
+            if "not" in node:
+                sub = compile_node(node["not"])
+                if sub is None:
+                    return None
+                checks.append(lambda x, _fn=sub: not _fn(x))
+
+            if "if" in node and ("then" in node or "else" in node):
+                if_fn = compile_node(node["if"])
+                then_fn = compile_node(node["then"]) if "then" in node else None
+                else_fn = compile_node(node["else"]) if "else" in node else None
+                if if_fn is None or ("then" in node and then_fn is None) or ("else" in node and else_fn is None):
+                    return None
+
+                def check_if(x, _if=if_fn, _then=then_fn, _else=else_fn):
+                    if _if(x):
+                        return True if _then is None else _then(x)
+                    return True if _else is None else _else(x)
+
+                checks.append(check_if)
+
+            if not checks:
+                return lambda x: True
+            if len(checks) == 1:
+                return checks[0]
+            if len(checks) == 2:
+                c0, c1 = checks
+                return lambda x, _c0=c0, _c1=c1: _c0(x) and _c1(x)
+            checks_t = tuple(checks)
+            return lambda x, _cs=checks_t: all(fn(x) for fn in _cs)
+
+        for name, def_schema in defs.items():
+            fn = compile_node(def_schema)
+            if fn is None:
+                return self._fallback.is_valid
+            compiled_defs[name] = fn
+        root_fn = compile_node(root_schema)
+        if root_fn is None:
+            return self._fallback.is_valid
+        return root_fn
+
+    def is_valid(self, instance) -> bool:
+        return self._check(instance)
+
+    def iter_errors(self, instance):
+        if self._check(instance):
+            return iter(())
+        return self._fallback.iter_errors(instance)
+
+
 def _schema_validators():
     """Return (units_validator, full_validator), built once per process (double-checked lock)."""
     global _SCHEMA_VALIDATORS
@@ -156,7 +720,7 @@ def _schema_validators():
                 schema = load_schema()
                 validators = (
                     Draft202012Validator(schema["$defs"]["units"]),
-                    Draft202012Validator(schema, format_checker=graph_format_checker()),
+                    _CompiledSchemaValidator(schema, format_checker=graph_format_checker()),
                 )
                 _SCHEMA_VALIDATORS = validators
     return validators
@@ -175,6 +739,7 @@ def _reset_validation_caches() -> None:
         _SCHEMA_VALIDATORS = None
     with _VALIDATED_GRAPH_MEMO_LOCK:
         _VALIDATED_GRAPH_MEMO.clear()
+    _is_rfc3339_date_time_cached.cache_clear()
 
 
 def entities(graph: dict) -> list[dict]:
@@ -192,19 +757,13 @@ def _ground_slots_codec():
     return codec
 
 
-def validate_graph(graph: dict) -> dict:
-    """Return an isolated, unchanged graph, or refuse unsupported/malformed input.
+def _validate_graph_with_digest(graph: dict) -> tuple[dict, str]:
+    """Validate `graph` with identical checks and memoization, without copying,
+    returning `(graph, canonical_sha256_hex)`.
 
-    Unknown fields are accepted at every level and copied, never projected away.
-    Unknown versions are not interpreted, even for a purported read-only call.
-
-    A graph whose content digest already passed in this process skips re-validation
-    and returns the same isolated deep copy. This is sound because _bounded_json
-    (still run on every call) admits only exact dict/list/str/int/float/bool/None
-    with finite floats and string keys, so canonical JSON is a faithful encoding of
-    every input it admits; validation reads only content, and dict key order does
-    not affect it; the schema is a fixed packaged asset loaded once per process.
-    Refusals are never memoized, so every failing input re-runs every check.
+    Internal read-only callers that never mutate or return `graph` use this to
+    avoid an unnecessary deep copy and avoid re-hashing canonical JSON;
+    `validate_graph` wraps `_validate_graph_readonly` with `_copy_json`.
     """
     _bounded_json(graph, max_nodes=MAX_GRAPH_NODES)
     if type(graph) is not dict:
@@ -215,8 +774,7 @@ def validate_graph(graph: dict) -> dict:
         if hit:
             _VALIDATED_GRAPH_MEMO.move_to_end(digest)
     if hit:
-        # Deep copy outside the lock; same isolated result as the full path.
-        return copy.deepcopy(graph)
+        return graph, digest.hex()
     if type(graph.get("graph_schema_version")) is not int or graph["graph_schema_version"] != SCHEMA_VERSION:
         raise GraphValidationError("UNSUPPORTED_SCHEMA_VERSION")
     units_validator, full_validator = _schema_validators()
@@ -297,6 +855,7 @@ def validate_graph(graph: dict) -> dict:
                 if panel is None or panel["kind"] != "panel":
                     raise GraphValidationError("MISSING_PANEL")
             members[panel_id] = (string["id"], seq)
+    frame_panel_sets = {frame["id"]: set(frame["panel_refs"]) for frame in graph["frames"]}
     for panel in graph["panels"]:
         assignment = panel["assignment"]
         if (assignment["string_ref"], assignment["seq"]) != members.get(panel["id"], (None, None)):
@@ -304,7 +863,7 @@ def validate_graph(graph: dict) -> dict:
         frame_ref = panel["frame_ref"]
         if frame_ref is not None:
             frame = index.get(frame_ref)
-            if frame is None or frame["kind"] != "frame" or panel["id"] not in frame["panel_refs"]:
+            if frame is None or frame["kind"] != "frame" or panel["id"] not in frame_panel_sets[frame_ref]:
                 raise GraphValidationError("FRAME_MEMBERSHIP_MISMATCH")
     for frame in graph["frames"]:
         if frame["electrical_zone_ref"] is not None:
@@ -451,18 +1010,40 @@ def validate_graph(graph: dict) -> dict:
                 trench = index.get(pathway)
                 if trench is None or trench["kind"] != "route" or trench["route_kind"] != "trench":
                     raise GraphValidationError("ROUTE_PATHWAY_MISMATCH")
-    result = copy.deepcopy(graph)
     # Success-only insert; bounded LRU evicts the oldest digest past the bound.
     with _VALIDATED_GRAPH_MEMO_LOCK:
         _VALIDATED_GRAPH_MEMO[digest] = None
         _VALIDATED_GRAPH_MEMO.move_to_end(digest)
         while len(_VALIDATED_GRAPH_MEMO) > _VALIDATED_GRAPH_MEMO_MAX:
             _VALIDATED_GRAPH_MEMO.popitem(last=False)
-    return result
+    return graph, digest.hex()
+
+
+def _validate_graph_readonly(graph: dict) -> dict:
+    """Validate `graph` with identical checks and memoization, without copying."""
+    return _validate_graph_with_digest(graph)[0]
+
+
+def validate_graph(graph: dict) -> dict:
+    """Return an isolated, unchanged graph, or refuse unsupported/malformed input.
+
+    Unknown fields are accepted at every level and copied, never projected away.
+    Unknown versions are not interpreted, even for a purported read-only call.
+
+    A graph whose content digest already passed in this process skips re-validation
+    and returns the same isolated deep copy. This is sound because _bounded_json
+    (still run on every call) admits only exact dict/list/str/int/float/bool/None
+    with finite floats and string keys, so canonical JSON is a faithful encoding of
+    every input it admits; validation reads only content, and dict key order does
+    not affect it; the schema is a fixed packaged asset loaded once per process.
+    Refusals are never memoized, so every failing input re-runs every check.
+    """
+    _validate_graph_readonly(graph)
+    return _copy_json(graph)
 
 
 def serialize_graph(graph: dict) -> str:
-    result = json.dumps(validate_graph(graph), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    result = json.dumps(_validate_graph_readonly(graph), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     if len(result.encode("utf-8")) > MAX_BYTES:
         raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
     return result
@@ -473,11 +1054,9 @@ def deserialize_graph(payload: str | bytes) -> dict:
         raise GraphValidationError("GRAPH_LIMIT_EXCEEDED")
 
     def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise GraphValidationError("DUPLICATE_JSON_KEY")
-            result[key] = value
+        result = dict(items)
+        if len(result) != len(items):
+            raise GraphValidationError("DUPLICATE_JSON_KEY")
         return result
 
     try:
@@ -486,7 +1065,7 @@ def deserialize_graph(payload: str | bytes) -> dict:
         if isinstance(exc, GraphValidationError):
             raise
         raise GraphValidationError("INVALID_JSON") from None
-    return validate_graph(graph)
+    return _validate_graph_readonly(graph)
 
 
 def require_revision(graph: dict, expected_rev: int) -> dict:

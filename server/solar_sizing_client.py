@@ -26,7 +26,7 @@ import string_sizer_egress
 
 from leaf_cloud_client import StrictModel, canonical_bytes
 from leaf_cloud_grants import CloudError, resolve_grant
-from solar_design_graph import GraphValidationError, _bounded_json, require_revision, validate_graph
+from solar_design_graph import GraphValidationError, _bounded_json, _copy_json, require_revision, validate_graph
 
 SIZER_BASE_URLS = frozenset({"https://api.leafdesign.ai", "https://staging-api.leafdesign.ai"})
 
@@ -369,10 +369,14 @@ def prepare_graph_sizing(graph: dict, params: dict) -> dict:
 def apply_sizing_records(prepared: dict, records: dict) -> dict:
     from solar_sizing_power import frame_module_power, record_module_power
 
-    result, targets, records = copy.deepcopy(
-        (prepared["graph"], prepared["targets"], records)
-    )
     mode, slots = prepared["mode"], prepared["slots"]
+    result = _copy_json(prepared["graph"])
+    targets = (
+        {result["settings"]["id"]: result["settings"]}
+        if mode == "global"
+        else {z["id"]: z for z in result["electrical_zones"]}
+    )
+    records = copy.deepcopy(records)
     if any(not record["sizing"]["voc_cold"]["passes"] for record in records.values()):
         raise GraphValidationError("COLD_VOLTAGE_FAILED")
     try:

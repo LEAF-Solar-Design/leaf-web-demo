@@ -16,7 +16,7 @@ by graph validation). One pass over the inverters when the mode changes, none ot
 import copy
 
 from leaf_cloud_client import canonical_bytes
-from solar_design_graph import GraphValidationError, _bounded_json, entities
+from solar_design_graph import GraphValidationError, _bounded_json, _copy_json, entities
 from solar_project import apply_project_changes, normalize_project_changes
 from solar_preset_sync import L2_EQUIPMENT_PRESENT, leaves_l2_blocked, retype_inverters
 from solar_settings_invalidation import invalidate_settings_dependents
@@ -55,7 +55,7 @@ def run(intake, params):
             or type(params.get("cancel", False)) is not bool):
         raise GraphValidationError("INVALID_SETTINGS_REQUEST")
     graph = checked_graph(intake, params.get("expected_rev"))
-    before = copy.deepcopy(graph)
+    before = _copy_json(graph)
     if params.get("cancel", False):
         return graph
     if "changes" not in params and "project_changes" not in params:
@@ -86,6 +86,11 @@ def run(intake, params):
         apply_project_changes(graph, params["project_changes"])
     invalidate_settings_dependents(graph, before["settings"])
     old = {entity["id"]: entity for entity in entities(before)}
-    changed = [entity for entity in entities(graph)
-               if canonical_bytes(old.get(entity["id"])) != canonical_bytes(entity)]
+    changed = []
+    for entity in entities(graph):
+        previous = old.get(entity["id"])
+        if previous is None or previous != entity:
+            changed.append(entity)
+        elif entity["kind"] in ("project", "settings") and canonical_bytes(previous) != canonical_bytes(entity):
+            changed.append(entity)
     return advance(graph, changed, "solar-settings")

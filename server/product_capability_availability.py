@@ -197,7 +197,7 @@ def _raw_head_has_branch_records(backend, tenant, drawing_id, version_entry):
 
 
 def w1_input_readiness(tenant, drawing_id=None, *, project_id=None, version="head",
-                       seed_request=NO_SEED_REQUEST):
+                       seed_request=NO_SEED_REQUEST, tool_name=None):
     """Read persisted drawing context and apply each adapter's format contract."""
     def seed_overrides(readiness):
         if seed_request is not NO_SEED_REQUEST:
@@ -290,11 +290,29 @@ def w1_input_readiness(tenant, drawing_id=None, *, project_id=None, version="hea
             return readiness
         graph = context["graph"]
         readiness = unavailable("persisted_graph_unavailable")
-        try:
-            readiness.update(w1_graph_readiness(graph, routing_diagnostics=True))
-        except (KeyError, ValueError, TypeError):
-            readiness = unavailable("persisted_graph_unavailable")
-        readiness.update(w1_local_commit_inputs(graph))
+        if tool_name is not None and tool_name in SOLAR_CAPABILITIES:
+            declaration = solar_tools.get(tool_name)
+            kind = declaration["readiness"]["kind"] if declaration else None
+            if kind in ("facets", "hook"):
+                readiness.update(w1_local_commit_inputs(graph, tool_name=tool_name))
+            elif kind == "w1-chain":
+                try:
+                    readiness.update(w1_graph_readiness(
+                        graph, routing_diagnostics=True, tool_name=tool_name))
+                except (KeyError, ValueError, TypeError):
+                    readiness = unavailable("persisted_graph_unavailable")
+            else:
+                try:
+                    readiness.update(w1_graph_readiness(graph, routing_diagnostics=True))
+                except (KeyError, ValueError, TypeError):
+                    readiness = unavailable("persisted_graph_unavailable")
+                    readiness.update(w1_local_commit_inputs(graph))
+        else:
+            try:
+                readiness.update(w1_graph_readiness(graph, routing_diagnostics=True))
+            except (KeyError, ValueError, TypeError):
+                readiness = unavailable("persisted_graph_unavailable")
+                readiness.update(w1_local_commit_inputs(graph))
         for name in SOLAR_CAPABILITIES:
             if capability_adapter(name) == LOCAL_GRAPH_COMMIT_ADAPTER:
                 if not context["local_commit_ready"]:
@@ -361,13 +379,18 @@ def _cached_readiness_builtin(builtin):
     return module
 
 
-def w1_local_commit_inputs(graph):
+def w1_local_commit_inputs(graph, *, tool_name=None):
     """Input readiness of the local graph commit tools, read from the graph alone."""
     from solar_sizing_client import units_resolved
 
     result = {}
     resolved = units_resolved(graph)
-    for declaration in solar_tools.entries():
+    if tool_name is not None:
+        declaration = solar_tools.get(tool_name)
+        declarations = (declaration,) if declaration is not None else ()
+    else:
+        declarations = solar_tools.entries()
+    for declaration in declarations:
         readiness = declaration["readiness"]
         if readiness["kind"] not in ("facets", "hook"):
             continue
@@ -450,16 +473,16 @@ def w1_homeruns_current(graph, expected):
     return not w1_homerun_issues(graph, expected)
 
 
-def w1_graph_readiness(graph, *, routing_diagnostics=False):
+def w1_graph_readiness(graph, *, routing_diagnostics=False, tool_name=None):
     """Project persisted producer contracts without making a mutation or a call."""
-    from solar_design_graph import GraphValidationError, validate_graph
+    from solar_design_graph import GraphValidationError, _validate_graph_readonly
     from solar_sizing_client import require_sizing
     from solar_sizing_power import sizing_power_ready
     from solar_equipment import equipment_ready
     from solar_solve_results import coverage, upstream_basis
     from solar_wiring_client import local_routes
 
-    graph = validate_graph(graph)
+    graph = _validate_graph_readonly(graph)
     result = {}
 
     def mark(names, ready, reason):
@@ -467,7 +490,13 @@ def w1_graph_readiness(graph, *, routing_diagnostics=False):
             result[name] = {"input_ready": bool(ready),
                             "input_reason": None if ready else reason}
 
-    result.update(w1_local_commit_inputs(graph))
+    if tool_name is None:
+        result.update(w1_local_commit_inputs(graph))
+    else:
+        declaration = solar_tools.get(tool_name)
+        if declaration is not None and declaration["readiness"]["kind"] in ("facets", "hook"):
+            result.update(w1_local_commit_inputs(graph, tool_name=tool_name))
+            return result
     settings_ready = all(item["validity"]["state"] == "valid"
                          for item in (graph["project"], graph["settings"]))
     # The seed stores the project as "unknown" with the reason "seed_defaults", which names no
@@ -481,6 +510,8 @@ def w1_graph_readiness(graph, *, routing_diagnostics=False):
         if project_reasons:
             sizing_reason = project_reasons[0]
     mark(["solar-size-strings"], settings_ready, sizing_reason)
+    if tool_name == "solar-size-strings":
+        return result
     sized = False
     manual_geometry = False
     if settings_ready:
@@ -501,6 +532,8 @@ def w1_graph_readiness(graph, *, routing_diagnostics=False):
         # builtins/solar_panel_groups.py makes Roof frames only; validate_graph refuses them on a
         # Ground project (INSTALLATION_DESIGN_MISMATCH), so readiness must never advertise the run.
         mark(["solar-panel-groups"], False, "roof_installation_required")
+    if tool_name == "solar-panel-groups":
+        return result
     # Manual Roof length is drawing-bound geometry evidence, not a weather/electrical
     # calculation. An otherwise valid project without a ZIP can use that confirmed
     # length for stringing, including a seed with no project metadata entered.
@@ -529,6 +562,8 @@ def w1_graph_readiness(graph, *, routing_diagnostics=False):
     ) and all(panel["frame_ref"] is not None for panel in graph["panels"])
     mark(["solar-solve-proposal", "solar-commit-solve"], panelled and (sized or manual_roof_sized),
          "sized_panel_groups_required")
+    if tool_name in ("solar-solve-proposal", "solar-commit-solve"):
+        return result
     basis = upstream_basis(graph)
     strings_current = sized and panelled and bool(graph["strings"]) and not any(coverage(graph).values()) and all(
         isinstance(frame["extra"].get("solve", {}), dict) and
@@ -545,6 +580,8 @@ def w1_graph_readiness(graph, *, routing_diagnostics=False):
                 all(reason.startswith("EQUIPMENT_") for reason in item["validity"]["reasons"])))
         for item in graph["strings"])
     mark(["solar-assign-equipment"], equipment_recoverable, "valid_strings_required")
+    if tool_name == "solar-assign-equipment":
+        return result
     assigned = strings_valid and equipment_ready(graph)
     mark(["solar-homeruns"], assigned, "equipment_assignment_required")
     expected = None
@@ -555,6 +592,8 @@ def w1_graph_readiness(graph, *, routing_diagnostics=False):
             mark(["solar-homeruns"], False, error.code.lower())
         except (KeyError, TypeError, ValueError):
             mark(["solar-homeruns"], False, "routing_topology_required")
+    if tool_name == "solar-homeruns":
+        return result
     routed = False
     issues = None
     if expected is not None:

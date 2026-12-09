@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import struct
 import subprocess
@@ -68,9 +69,31 @@ def _unique(prefix: str) -> str:
 class Source:
     """A legacy SQLite session store built through the app's own bootstrap."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, template: Path | None = None) -> None:
         self.path = path
+        self._template = template
         self.tenant = _unique("tenant")
+
+    def _ensure_ready(self) -> None:
+        if self.path.exists():
+            return
+        if self._template is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self._template, self.path)
+            return
+        with RECONCILE._legacy_connection(self.path):
+            pass
+
+    @contextmanager
+    def _fast_conn(self):
+        self._ensure_ready()
+        conn = sqlite3.connect(str(self.path))
+        try:
+            conn.execute("PRAGMA synchronous=OFF")
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
 
     def session(self, **overrides):
         row = {
@@ -101,16 +124,22 @@ class Source:
             "created_at": 1754500002.25,
         }
         row.update(overrides)
-        self._insert("session_events", row)
-        if advance_last_seq and row["seq"] is not None:
-            # append_event allocates seq as last_seq+1 and writes both in one
-            # transaction, so a faithful source never has an event outrunning
-            # its session's last_seq. Tests that want that corruption pass
-            # advance_last_seq=False.
-            self.raw(
-                "UPDATE sessions SET last_seq = MAX(last_seq, ?) WHERE session_id = ?",
-                (row["seq"], session_id),
+        columns = ",".join(row)
+        marks = ",".join("?" for _ in row)
+        with self._fast_conn() as conn:
+            conn.execute(
+                f"INSERT INTO session_events ({columns}) VALUES ({marks})",
+                tuple(row.values()),
             )
+            if advance_last_seq and row["seq"] is not None:
+                # append_event allocates seq as last_seq+1 and writes both in one
+                # transaction, so a faithful source never has an event outrunning
+                # its session's last_seq. Tests that want that corruption pass
+                # advance_last_seq=False.
+                conn.execute(
+                    "UPDATE sessions SET last_seq = MAX(last_seq, ?) WHERE session_id = ?",
+                    (row["seq"], session_id),
+                )
         return row
 
     def approval(self, session_id: str, **overrides):
@@ -139,16 +168,14 @@ class Source:
     def _insert(self, table: str, row: dict) -> None:
         columns = ",".join(row)
         marks = ",".join("?" for _ in row)
-        with RECONCILE._legacy_connection(self.path) as conn:
+        with self._fast_conn() as conn:
             conn.execute(
                 f"INSERT INTO {table} ({columns}) VALUES ({marks})", tuple(row.values())
             )
-            conn.commit()
 
     def raw(self, statement: str, args: tuple = ()) -> None:
-        with RECONCILE._legacy_connection(self.path) as conn:
+        with self._fast_conn() as conn:
             conn.execute(statement, args)
-            conn.commit()
 
     def drop_identity_index(self) -> None:
         """Rewrite `sessions` the way a database predating UNIQUE was written.
@@ -157,7 +184,7 @@ class Source:
         the only faithful way to reproduce a legacy store that carries duplicate
         (tenant_id, drawing_id) pairs is to recreate the table without it.
         """
-        with RECONCILE._legacy_connection(self.path) as conn:
+        with self._fast_conn() as conn:
             columns = ", ".join(
                 f"{name} {kind}" for name, kind in (
                     ("session_id", "TEXT PRIMARY KEY"), ("tenant_id", "TEXT NOT NULL"),
@@ -175,12 +202,42 @@ class Source:
             conn.execute(f"CREATE TABLE sessions ({columns})")
             conn.execute("INSERT INTO sessions SELECT * FROM sessions_indexed")
             conn.execute("DROP TABLE sessions_indexed")
-            conn.commit()
+
+
+@pytest.fixture(scope="module")
+def _source_template(tmp_path_factory) -> Path:
+    path = tmp_path_factory.mktemp("source-template") / "sessions.db"
+    with RECONCILE._legacy_connection(path) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return path
+
+
+@pytest.fixture(scope="module")
+def _annex_source_template(tmp_path_factory, _source_template) -> Path:
+    path = tmp_path_factory.mktemp("annex-template") / "sessions.db"
+    shutil.copy2(_source_template, path)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.execute(
+            "CREATE TABLE session_checkpoints (checkpoint_id TEXT PRIMARY KEY,"
+            " session_id TEXT, tenant_id TEXT, drawing_id TEXT, drawing_version TEXT,"
+            " transcript_seq INTEGER, label TEXT, created_at REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE session_policies (session_id TEXT PRIMARY KEY,"
+            " tenant_id TEXT NOT NULL, policy TEXT NOT NULL, updated_at REAL)"
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    return path
 
 
 @pytest.fixture
-def source(tmp_path) -> Source:
-    return Source(tmp_path / "sessions.db")
+def source(tmp_path, _source_template) -> Source:
+    return Source(tmp_path / "sessions.db", template=_source_template)
 
 
 @pytest.fixture(scope="module")
@@ -1346,7 +1403,7 @@ def test_a_racing_target_write_is_never_reported_as_reconciled(source, target):
 
 @requires_database
 def test_an_empty_source_against_a_populated_target_withholds_a_clean_exit(
-    source, target
+    source, target, capsys
 ):
     """The shape a DESTROYED source takes reconciles trivially.
 
@@ -1370,11 +1427,9 @@ def test_an_empty_source_against_a_populated_target_withholds_a_clean_exit(
     assert receipt["empty_source_populated_target"] is True
 
     def run(*extra):
-        return subprocess.run(
-            [sys.executable, str(RECONCILE_PATH), "--mode", "parity",
-             "--sqlite", str(source.path), *extra],
-            capture_output=True, text=True, env=dict(os.environ),
-        )
+        rc = RECONCILE.main(["--mode", "parity", "--sqlite", str(source.path), *extra])
+        captured = capsys.readouterr()
+        return SimpleNamespace(returncode=rc, stdout=captured.out, stderr=captured.err)
 
     refused = run()
     assert refused.returncode == 1, refused.stdout + refused.stderr
@@ -1418,7 +1473,7 @@ def test_an_empty_source_and_an_empty_target_still_pass(source, monkeypatch):
 
 
 @requires_database
-def test_backfill_also_refuses_a_clean_exit_on_an_empty_source(source, target):
+def test_backfill_also_refuses_a_clean_exit_on_an_empty_source(source, target, capsys):
     """The guard must not be parity-only.
 
     A backfill against a destroyed source inserts nothing and would otherwise
@@ -1433,11 +1488,9 @@ def test_backfill_also_refuses_a_clean_exit_on_an_empty_source(source, target):
         )
 
     def run(*extra):
-        return subprocess.run(
-            [sys.executable, str(RECONCILE_PATH), "--mode", "backfill",
-             "--sqlite", str(source.path), *extra],
-            capture_output=True, text=True, env=dict(os.environ),
-        )
+        rc = RECONCILE.main(["--mode", "backfill", "--sqlite", str(source.path), *extra])
+        captured = capsys.readouterr()
+        return SimpleNamespace(returncode=rc, stdout=captured.out, stderr=captured.err)
 
     refused = run()
     assert refused.returncode == 1, refused.stdout + refused.stderr
@@ -1475,7 +1528,7 @@ _BOUNDED_POOL_RUNNER = """
 import os, runpy, sys
 import psycopg_pool
 class _BoundedPool(psycopg_pool.ConnectionPool):
-    def __init__(self, *args, timeout=1.0, **kwargs):
+    def __init__(self, *args, timeout=0.25, **kwargs):
         super().__init__(*args, timeout=timeout, **kwargs)
 psycopg_pool.ConnectionPool = _BoundedPool
 script = os.path.abspath(sys.argv[1])
@@ -1843,15 +1896,21 @@ _ANNEX_KEYS = {"app_session_checkpoints": "checkpoint_id", "app_session_policies
 
 
 class AnnexSource:
-    def __init__(self, source):
+    def __init__(self, source, *, prebuilt: bool = False):
         self.source = source
         self.path = source.path
         self.parent = source.session()
-        source.raw("CREATE TABLE session_checkpoints (checkpoint_id TEXT PRIMARY KEY,"
-                   " session_id TEXT, tenant_id TEXT, drawing_id TEXT, drawing_version TEXT,"
-                   " transcript_seq INTEGER, label TEXT, created_at REAL)")
-        source.raw("CREATE TABLE session_policies (session_id TEXT PRIMARY KEY,"
-                   " tenant_id TEXT NOT NULL, policy TEXT NOT NULL, updated_at REAL)")
+        if not prebuilt:
+            with source._fast_conn() as conn:
+                conn.execute(
+                    "CREATE TABLE session_checkpoints (checkpoint_id TEXT PRIMARY KEY,"
+                    " session_id TEXT, tenant_id TEXT, drawing_id TEXT, drawing_version TEXT,"
+                    " transcript_seq INTEGER, label TEXT, created_at REAL)"
+                )
+                conn.execute(
+                    "CREATE TABLE session_policies (session_id TEXT PRIMARY KEY,"
+                    " tenant_id TEXT NOT NULL, policy TEXT NOT NULL, updated_at REAL)"
+                )
 
     def checkpoint(self, **overrides):
         row = dict(zip(_ANNEX_COLUMNS["app_session_checkpoints"], (
@@ -1874,8 +1933,8 @@ class AnnexSource:
 
 
 @pytest.fixture
-def annex_source(source):
-    return AnnexSource(source)
+def annex_source(tmp_path, _annex_source_template):
+    return AnnexSource(Source(tmp_path / "sessions.db", template=_annex_source_template), prebuilt=True)
 
 
 class _AnnexResult:
@@ -2587,6 +2646,11 @@ class ParityRecordingDb:
         self.store.execute(sql.replace("%s", "?").replace("::jsonb", ""), params)
         self.store.commit()
 
+    def change_many(self, statements):
+        for sql, params in statements:
+            self.store.execute(sql.replace("%s", "?").replace("::jsonb", ""), params)
+        self.store.commit()
+
 
 class ParityPostgresDb:
     def __init__(self, database, schema):
@@ -2623,9 +2687,27 @@ class ParityPostgresDb:
             connection.execute(f'SET LOCAL search_path = "{self.schema}"')
             connection.execute(sql, params)
 
+    def change_many(self, statements):
+        with self.database.transaction() as connection:
+            connection.execute(f'SET LOCAL search_path = "{self.schema}"')
+            for sql, params in statements:
+                connection.execute(sql, params)
+
+
+@pytest.fixture(scope="module")
+def _parity_pg_schema():
+    """Single private PostgreSQL schema reused across parity/reverse tests via TRUNCATE."""
+    state: dict[str, object] = {}
+    yield state
+    schema = state.get("schema")
+    database = state.get("database")
+    if schema and database is not None:
+        with database.transaction() as connection:
+            connection.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
 
 @pytest.fixture(params=["recording", pytest.param("postgres", marks=requires_database)])
-def parity_target(request, monkeypatch):
+def parity_target(request, monkeypatch, _parity_pg_schema):
     if request.param == "recording":
         database = ParityRecordingDb()
         monkeypatch.setattr(RECONCILE, "_platform_db", lambda: database)
@@ -2635,45 +2717,92 @@ def parity_target(request, monkeypatch):
             database.store.close()
         return
     target = request.getfixturevalue("target")
-    schema = "parity_" + uuid.uuid4().hex
-    with target.transaction() as connection:
-        parent = connection.execute("SELECT current_schema() AS schema").fetchone()["schema"]
-        connection.execute(f'CREATE SCHEMA "{schema}"')
-        for table in RECONCILE._parity_tables():
-            connection.execute(f'CREATE TABLE "{schema}".{table} (LIKE "{parent}".{table} INCLUDING ALL)')
+    tables = tuple(RECONCILE._parity_tables())
+    schema = _parity_pg_schema.get("schema")
+    if not schema:
+        schema = "parity_" + uuid.uuid4().hex
+        with target.transaction() as connection:
+            parent = connection.execute("SELECT current_schema() AS schema").fetchone()["schema"]
+            connection.execute(f'CREATE SCHEMA "{schema}"')
+            for table in tables:
+                connection.execute(f'CREATE TABLE "{schema}".{table} (LIKE "{parent}".{table} INCLUDING ALL)')
+        _parity_pg_schema["schema"] = schema
+        _parity_pg_schema["database"] = target
     database = ParityPostgresDb(target, schema)
     monkeypatch.setattr(RECONCILE, "_platform_db", lambda: database)
     try:
         yield database
     finally:
         with target.transaction() as connection:
-            connection.execute(f'DROP SCHEMA "{schema}" CASCADE')
+            qualified = ", ".join(f'"{schema}".{table}' for table in tables)
+            connection.execute(f"TRUNCATE TABLE {qualified} CASCADE")
 
 
-def _parity_seed(database, table, row):
+def _parity_seed_statement(table, row):
     spec = RECONCILE._parity_tables()[table]
     columns = spec["columns"]
     values = tuple(bool(row[c]) if k == RECONCILE.BOOL and row[c] is not None else row[c]
                    for c, k in columns.items())
     marks = ",".join("%s::jsonb" if k == RECONCILE.JSON else "%s" for k in columns.values())
-    database.change(f"INSERT INTO {table} ({','.join(columns)}) VALUES ({marks})", values)
+    return f"INSERT INTO {table} ({','.join(columns)}) VALUES ({marks})", values
+
+
+def _parity_seed(database, table, row):
+    sql, values = _parity_seed_statement(table, row)
+    database.change(sql, values)
 
 
 @pytest.fixture
 def parity_stores(annex_source, parity_target):
     parent = annex_source.parent["session_id"]
+    tenant = annex_source.source.tenant
     # Put two events in history: changing only seq=1 must still fail, even with
     # a matching latest event and a matching session last_seq.
-    annex_source.source.event(parent, seq=1)
-    annex_source.source.event(parent, seq=2)
-    annex_source.source.approval(parent)
-    annex_source.checkpoint()
-    annex_source.policy()
-    with sqlite3.connect(annex_source.path) as connection:
+    events = [
+        {
+            "session_id": parent, "seq": seq, "turn_id": _unique("turn"),
+            "type": "message", "data_json": json.dumps({"z": 1, "a": {"nested": [1, 2]}}),
+            "created_at": 1754500002.25,
+        }
+        for seq in (1, 2)
+    ]
+    approval = {
+        "confirmation_id": _unique("confirmation"), "session_id": parent,
+        "tenant_id": tenant, "turn_id": _unique("turn"), "tool": "write_file",
+        "params_json": json.dumps({"path": "a.dwg"}), "capability": "drawing.write",
+        "rationale": "because", "kind": "tool", "payload_json": None,
+        "decided": 1, "approved": 1, "decided_by": "auth0|alice",
+        "created_at": 1754500003.125, "expires_at": 1754500903.125, "consumed": 1,
+    }
+    checkpoint = dict(zip(_ANNEX_COLUMNS["app_session_checkpoints"], (
+        _unique("checkpoint"), parent, tenant,
+        "drawing-\u2600", "007.20", 2**53 + 1, "unchanged \u00e9\nlabel",
+        float.fromhex("0x1.a24c65e000001p+30"),
+    )))
+    policy = dict(zip(_ANNEX_COLUMNS["app_session_policies"], (
+        parent, tenant, "plan_first", float.fromhex("0x1.a24c65e000003p+30"),
+    )))
+    with annex_source.source._fast_conn() as connection:
         connection.row_factory = sqlite3.Row
+        for table_name, row in (
+            ("session_events", events[0]),
+            ("session_events", events[1]),
+            ("approvals", approval),
+            ("session_checkpoints", checkpoint),
+            ("session_policies", policy),
+        ):
+            cols = ",".join(row)
+            marks = ",".join("?" for _ in row)
+            connection.execute(f"INSERT INTO {table_name} ({cols}) VALUES ({marks})", tuple(row.values()))
+        connection.execute(
+            "UPDATE sessions SET last_seq = MAX(last_seq, ?) WHERE session_id = ?",
+            (2, parent),
+        )
+        statements = []
         for table, spec in RECONCILE._parity_tables().items():
             for row in connection.execute(f"SELECT {','.join(spec['columns'])} FROM {spec['source']}"):
-                _parity_seed(parity_target, table, dict(row))
+                statements.append(_parity_seed_statement(table, dict(row)))
+    parity_target.change_many(statements)
     return annex_source, parity_target
 
 
