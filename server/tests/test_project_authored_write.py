@@ -975,6 +975,80 @@ def test_splice_refuses_an_unplanned_leaf_records_change(monkeypatch):
     assert refused.value.reason == "post_leaf_records_mismatch"
 
 
+# ---- E. G13: a planned new layer joins viewport_layers' LAYER-table map ----------------
+# Staging roof-a1 (AutoCAD-published, AC1032) has a paper-space E1.1 viewport, so the
+# intake carries viewport_layers = {layers: {LAYER handle: name}, globally_hidden, views}.
+# The splice registers OVER/UNDER as fresh LAYER records, so exactly those two rows join
+# "layers"; views, globally_hidden and every existing row stay exact. The VIEWPORT
+# record below is the real roof-a1 v2 viewport 5330 (read-only staging probe,
+# 2026-12-09), renumbered 2C0 under this fixture's handle seed, with its 331
+# frozen-layer refs pointed at this fixture's own layers.
+ACAD_VIEWPORT = _groups(
+    (0, "VIEWPORT"), (5, "2C0"), (102, "{ACAD_XDICTIONARY"), (360, "2C1"), (102, "}"), (330, "2C2"),
+    (100, "AcDbEntity"), (67, 1), (8, "0"), (100, "AcDbViewport"),
+    (10, "12.8676397108034"), (20, "12.72241863645288"), (30, "-0.00224964"),
+    (40, "23.95964171338048"), (41, "20.82846060558933"), (68, 2), (69, 2),
+    (12, "-1986.373590095262"), (22, "-1620.010238955911"), (13, "0.0"), (23, "0.0"),
+    (14, "0.5"), (24, "0.5"), (15, "0.5"), (25, "0.5"), (16, "0.0"), (26, "0.0"), (36, "1.0"),
+    (17, "0.0"), (27, "0.0"), (37, "0.0"), (42, "50.0"), (43, "0.0"), (44, "0.0"),
+    (45, "7998.128915446696"), (50, "0.0"), (51, "0.0"), (72, 1000), (331, "10"), (331, "21"),
+    (90, 49216), (1, ""), (281, 0), (71, 1), (74, 0), (110, "0.0"), (120, "0.0"), (130, "0.0"),
+    (111, "1.0"), (121, "0.0"), (131, "0.0"), (112, "0.0"), (122, "1.0"), (132, "0.0"), (79, 0),
+    (146, "0.0"), (170, 0), (61, 5), (141, "0.0"), (142, "0.0"), (63, 250), (421, 3355443))
+
+
+def _acad_with_viewport():
+    return _acad(_acad_poly("2A0", 0, "PV-STRINGS"), _acad_poly("2A1", 200, "PV-STRINGS-ALT"),
+                 _acad_poly("2A2", 400, "PV-STRINGS-ALT"), _acad_poly("2A3", 600, "PV-STRINGS"),
+                 _acad_poly("2A4", 800, "0"), ACAD_VIEWPORT)
+
+
+def test_splice_adds_only_the_planned_layers_to_viewport_layers():
+    raw = _acad_with_viewport()
+    intake, canonical = _plan(raw, STRING_RUN)
+    before = intake["viewport_layers"]
+    assert before["layers"] == {"10": "0", "20": "pv-strings", "21": "pv-strings-alt"}
+    assert before["views"]["2C0"]["layers"] == ["10", "21"]
+    out = producer.splice_authored(raw, intake, canonical)
+    after = _intake(out)["viewport_layers"]
+    assert after["layers"] == {**before["layers"], "301": OVER.casefold(), "302": UNDER.casefold()}
+    assert {k: v for k, v in after.items() if k != "layers"} == {
+        k: v for k, v in before.items() if k != "layers"}
+    assert ACAD_VIEWPORT in out
+
+
+def test_splice_without_new_layers_keeps_viewport_layers_exact():
+    raw = _acad_with_viewport()
+    intake, canonical = _plan(raw, {"set_color": [{"handle": "2A0", "aci": 1}]})
+    out = producer.splice_authored(raw, intake, canonical)
+    assert _intake(out)["viewport_layers"] == intake["viewport_layers"]
+
+
+@pytest.mark.parametrize("tamper", ["extra_layer", "renamed_layer", "view_layers"])
+def test_splice_refuses_an_unplanned_viewport_layers_change(monkeypatch, tamper):
+    raw = _acad_with_viewport()
+    intake, canonical = _plan(raw, STRING_RUN)
+    real = dxf_intake.parse_dxf_bytes
+
+    def after_parse_tampers(data, *args, **kwargs):
+        parsed = real(data, *args, **kwargs)
+        if data != raw:
+            vl = parsed["viewport_layers"]
+            if tamper == "extra_layer":
+                vl["layers"]["3FF"] = "unplanned"
+            elif tamper == "renamed_layer":
+                vl["layers"]["20"] = "renamed"
+            else:
+                vl["views"]["2C0"]["layers"].append("301")
+        return parsed
+
+    monkeypatch.setattr(dxf_intake, "parse_dxf_bytes", after_parse_tampers)
+    with pytest.raises(producer.ProducerRefused) as refused:
+        producer.splice_authored(raw, intake, canonical)
+    assert (refused.value.code, refused.value.status) == ("PROJECT_WRITE_SOURCE_NOT_REPRESENTABLE", 409)
+    assert refused.value.reason == "post_viewport_layers_mismatch"
+
+
 def test_legacy_mock_authored_run_on_branch_leaf_head_stores_a_pullable_plan(legacy_pull, caplog):
     # G11: the staging roof-t shape, an AutoCAD-published Branch drawing whose strings carry
     # LEAF xdata, relayered onto two NEW layers plus recoloured.

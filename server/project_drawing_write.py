@@ -829,6 +829,25 @@ def splice_authored(source, intake, canonical):
                 expected["entities"] = kept
             if after[key] != expected:
                 _refuse_source("post_leaf_records_mismatch")
+        elif (key == "viewport_layers" and isinstance(before.get(key), dict)
+              and isinstance(after.get(key), dict)
+              and isinstance(before[key].get("layers"), dict)
+              and isinstance(after[key].get("layers"), dict)):
+            # G13: "layers" is the LAYER table as {record handle: casefolded name}, so
+            # the layers this plan registers (fresh handles, visible) join it. Every
+            # existing row, the views, globally_hidden and any error stay exact.
+            old_map, new_map = before[key]["layers"], after[key]["layers"]
+            grown = [name for handle, name in new_map.items() if handle not in old_map]
+            known = {str(name).casefold() for name in old_map.values()}
+            planned_new = {str(name).casefold()
+                           for name in set(planned_layers.values()) | {row["layer"] for row in added}
+                           } - known
+            rest_before = {k: v for k, v in before[key].items() if k != "layers"}
+            rest_after = {k: v for k, v in after[key].items() if k != "layers"}
+            if (any(new_map.get(handle) != name for handle, name in old_map.items())
+                    or len(grown) != len(planned_new) or set(grown) != planned_new
+                    or rest_after != rest_before):
+                _refuse_source("post_viewport_layers_mismatch")
         elif before.get(key) != after.get(key):
             # An intake schema key name (never content) is safe in the log detail.
             _refuse_source(f"post_other_key_mismatch:{key}")
