@@ -1819,6 +1819,24 @@ def _is_authored_local_tool(tool: Dict[str, Any], tenant_id: str) -> bool:
         return False
 
 
+def _authored_mutations_missing(result: Any, name: Any,
+                                tool_version: Any) -> Tuple[Dict[str, Any], int]:
+    """Refusal for a tenant-authored drawing.write result without a
+    result["mutations"] object. Nothing is applied or published. The message
+    names only the result's top-level keys (tool-chosen identifiers), never values."""
+    keys = sorted(str(k) for k in result)[:12] if isinstance(result, dict) else []
+    LOGGER.warning("authored_write_refused reason=mutations_missing result_keys=%r", keys)
+    env = err_envelope(
+        ErrorCode.BAD_PARAMS,
+        'drawing.write tool returned no result["mutations"] object (result keys: '
+        + (", ".join(keys) or "none") + '). Return the edit in result["mutations"], '
+        'for example {"mutations": {"set_layer": [{"handle": "<handle>", '
+        '"layer": "<layer>"}]}}. Nothing was published.',
+        retryable=False, tool=name, version=tool_version)
+    env["error"]["reason_code"] = "WRITE_RESULT_MUTATIONS_MISSING"
+    return env, 422
+
+
 def _authored_pull_bundle(backend, tenant_id: str, drawing_id: str, head_v: int,
                           cur_intake: Dict[str, Any],
                           mutations: Any) -> Optional[Tuple[bytes, bytes]]:
@@ -1829,7 +1847,8 @@ def _authored_pull_bundle(backend, tenant_id: str, drawing_id: str, head_v: int,
     (re-parse fidelity checked); a synthesized DXF is never used.
 
     Every skip logs one WARNING `authored_pull_bundle_skipped reason=<code>` plus
-    only codes and exception class names (never messages: they can carry values)."""
+    codes and exception class names; only the mutation validator's own message is
+    added (bounded), because its rule text is the diagnosis (G14)."""
     def skip(reason: str, extra: str = "") -> None:
         LOGGER.warning("authored_pull_bundle_skipped reason=%s%s", reason, extra)
         return None
@@ -1859,7 +1878,12 @@ def _authored_pull_bundle(backend, tenant_id: str, drawing_id: str, head_v: int,
         canonical = validate_mutations(cur_intake, mutations, allow_transforms=True,
                                        allow_xdata=False)
     except Exception as exc:  # noqa: BLE001
-        return skip("mutations_not_plannable", f" error={type(exc).__name__}")
+        # The validator's message names the broken rule (e.g. "mutations must
+        # contain at least one operation"), which a bare class name hid in G14.
+        # It carries at most a handle or layer name, never a tenant identifier;
+        # %r keeps it on one line and the slice bounds it.
+        return skip("mutations_not_plannable",
+                    f" error={type(exc).__name__} detail={str(exc)[:200]!r}")
     try:
         plan_bytes = emit_plan(canonical, base_sha256=base_digest, base_intake=cur_intake)
     except Exception as exc:  # noqa: BLE001
@@ -1934,6 +1958,14 @@ def run_write_mock(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
         return env, _status_for(env)
 
     result = env.get("result") or {}
+    authored = _is_authored_local_tool(tool, tenant_id)
+    if authored and not isinstance(result.get("mutations"), dict):
+        # G14: a tenant-authored body declares its edit ONLY in result["mutations"]
+        # (the project write path refuses otherwise). One that returns the edit
+        # under another key (string-run-layer-move2 returned "edits") used to
+        # publish a byte-identical vN+1 with nothing applied and no Pull plan.
+        # Refused before the dry_run return, so the design-time test run fails too.
+        return _authored_mutations_missing(result, name, tool_version)
     mutations = result.get("mutations") or {}
     if entity_scope is not None:
         try:
@@ -1962,7 +1994,7 @@ def run_write_mock(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
     # and its faithful DXF sidecar so the AutoCAD Pull can apply it. None (any
     # doubt) keeps the write exactly as before: no plan, no sidecar.
     pull_bundle = None
-    if entity_scope is None and _is_authored_local_tool(tool, tenant_id):
+    if entity_scope is None and authored:
         pull_bundle = _authored_pull_bundle(
             backend, tenant_id, drawing_id, head_v, cur_intake, mutations)
         if pull_bundle is not None:
