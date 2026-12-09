@@ -97,8 +97,17 @@ PR_SCOPE_FAMILIES = {
                     "web/package.json", "web/next.config.mjs",
                     "web/playwright.regressions.config.mjs", "web/e2e/regressions/",
                     "web/e2e/panelsTimingReporter.mjs",
+                    "web/scripts/proof-preview.mjs",
                     "web/scripts/run_unified_local_proof.ps1") + _SHARED_SCOPE,
     "executor": ("executor/", "engine/", "data/", "server/instant_tools/") + _SHARED_SCOPE,
+    # Wave 10B static diff hygiene gate inspects only *.py and web/e2e/**/*.spec.*.
+    "test-hygiene": ("server/", "platform/", "web/e2e/", "scripts/", "tests/",
+                     "da/", "executor/", "device-agent/") + _SHARED_SCOPE,
+    "test-hygiene-unit": ("scripts/ci/test_hygiene_check.py",
+                          "scripts/ci/tests/test_hygiene_check.py",
+                          "server/tests/conftest.py",
+                          "platform/tests/conftest.py",
+                          "web/e2e/helpers/fast-proof.mjs"),
 }
 _WEB_UNIT_SUITES = (
     "web-vitest-1", "web-vitest-2", "web-vitest-3", "web-vitest-4", "web-vitest-5",
@@ -142,6 +151,8 @@ PR_SCOPED_SUITES = {
     **{sid: "server" for sid in _SERVER_SUITES},
     "gate-runner-selftest": "gate-runner",
     "executor": "executor",
+    "test-hygiene-check": "test-hygiene",
+    "scripts-ci-test-hygiene": "test-hygiene-unit",
 }
 # scripts-solar-w1-studio-autofill-solve (main-broke) keeps the runner's audited
 # PR_TIER_DEFERRED_SCOPES entry; this table never overrides a main-broke record.

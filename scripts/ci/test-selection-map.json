@@ -69,6 +69,8 @@
     "web-stage-source-contracts",
     "web-page-service-smoke",
     "ci-process-capture-core",
+    "test-hygiene-check",
+    "scripts-ci-test-hygiene",
     "scripts-ci-read-audit",
     "scripts-ci-suite-reads",
     "scripts-ci-selection",

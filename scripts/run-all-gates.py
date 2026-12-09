@@ -3879,6 +3879,11 @@ def build_suites() -> List[Suite]:
         # Dormant process-capture core: pure Python fixtures, no strace or network.
         Suite("ci-process-capture-core", "scripts ci process capture core", "pytest",
               SCRIPTS_DIR, _py_pytest("ci/tests/test_process_capture_core.py"), 14),
+        # Fast (<1s) static PR-diff test-hygiene gate (Wave 10B) and its unit tests.
+        Suite("test-hygiene-check", "scripts ci test hygiene diff gate", "script",
+              SCRIPTS_DIR, [sys.executable, "ci/test_hygiene_check.py"], None),
+        Suite("scripts-ci-test-hygiene", "scripts ci test hygiene unit tests", "pytest",
+              SCRIPTS_DIR, _py_pytest("ci/tests/test_hygiene_check.py"), 15),
         # Vendored from claude-config 30853fa12 (read_audit.py and suite_reads.py).
         # SHA256 read_audit.py: 72e422f5575bd0ed0f6714e488e9bef76c0e452a9a72d9f0d78c7be697dd6e8d
         # SHA256 suite_reads.py: c9493ac103e5b092eb736da7ab76c3d85612776f5c66b3594d438bd2696d9fff
@@ -8509,6 +8514,8 @@ _PRELUDE_WRITERS = frozenset({
 # Slow suites (server-sip-r6-routes ~88s, gate-runner-selftest ~77s, web-app-wiring ~48s)
 # run in the parallel pool so the early-feedback barrier stays <=16s.
 _EARLY_FEEDBACK_SUITES = frozenset({
+    # Fast (<1s) static PR-diff test-hygiene guardrail (Wave 10B).
+    "test-hygiene-check",
     # Existing inert framework/registration checks run once, before expensive
     # prerequisites, so stale catalog contracts cannot consume a full run.
     "web-stage-source-contracts",

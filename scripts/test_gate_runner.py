@@ -8650,8 +8650,9 @@ def test_service_smoke_row_registration_is_unique_and_mandatory():
     assert row.cwd == g.WEB and row.timeout_s == 600
     assert row.uses_database and row.db_gated and row.requires_linux
     assert not row.opt_in_env and not row.db_deferred
-    assert row.id not in g._EARLY_FEEDBACK_SUITES and len(g._EARLY_FEEDBACK_SUITES) == 14
+    assert row.id not in g._EARLY_FEEDBACK_SUITES and len(g._EARLY_FEEDBACK_SUITES) == 15
     assert "web-stage-source-contracts" in g._EARLY_FEEDBACK_SUITES
+    assert "test-hygiene-check" in g._EARLY_FEEDBACK_SUITES
     assert not ({"server-sip-r6-routes", "gate-runner-selftest", "web-app-wiring"} & g._EARLY_FEEDBACK_SUITES)
     assert row.argv[1:] == ["--no-install", "playwright", "test", "--config", "playwright.page-service.config.mjs", "--workers=1"]
     assert all(not any("page-service.config" in arg or "project-page.service" in arg for arg in s.argv)
@@ -9134,3 +9135,118 @@ def test_batch_tiny_pytest_fail_fast_stops_rerun_after_first_failing_suite(tmp_p
     assert by_id["tiny-ff1"].status == "PASS"
     assert by_id["tiny-ff2"].status == "FAIL"
     assert "tiny-ff3" not in by_id, "fail_fast must not rerun suites after the first red suite"
+
+
+# --------------------------------------------------------------------------- #
+# Wave 10B: Test-hygiene early gate & Playwright runner regression guards
+# --------------------------------------------------------------------------- #
+_PLAYWRIGHT_WORKERS_ONE_ALLOWLIST = {
+    "web-ios-ship-surface-proof": (
+        "playwright.ios.config.mjs boots two distinct flag-off/flag-on servers "
+        "and partitions tests across two grep projects; keep allowlisted until parallelized."
+    ),
+}
+
+_DEV_SERVER_SUITES_ALLOWLIST: dict[str, str] = {}
+
+_WORKERS_ONE_TOKEN_RE = re.compile(r"(?:^|\s)--workers(?:=|\s+)1(?:\s|$)")
+
+
+def _command_uses_workers_one(argv_or_command) -> bool:
+    if isinstance(argv_or_command, str):
+        return bool(_WORKERS_ONE_TOKEN_RE.search(argv_or_command))
+    tokens = [str(tok) for tok in argv_or_command]
+    for idx, tok in enumerate(tokens):
+        if tok == "--workers=1":
+            return True
+        if tok == "--workers" and idx + 1 < len(tokens) and tokens[idx + 1] == "1":
+            return True
+    return False
+
+
+def _parse_dev_server_suites(source: str) -> list[str]:
+    match = re.search(
+        r"export\s+const\s+DEV_SERVER_SUITES\s*=\s*(?:Object\.freeze\s*\(\s*)?\[([^\]]*)\]",
+        source,
+        re.DOTALL,
+    )
+    assert match is not None, "could not locate export const DEV_SERVER_SUITES in web/scripts/proof-preview.mjs"
+    body = re.sub(r"//[^\n]*", "", match.group(1))
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.DOTALL)
+    entries = [m.group(1) for m in re.finditer(r"""['"]([^'"]+)['"]""", body)]
+    leftover = re.sub(r"""['"][^'"]+['"]""", "", body).replace(",", "").strip()
+    assert not leftover, f"unexpected non-literal token in DEV_SERVER_SUITES: {leftover!r}"
+    return entries
+
+
+def test_playwright_proofs_forbid_new_workers_one_and_dev_server_suites():
+    """Wave 10B regression guard: no new `--workers=1` proofs and no unallowlisted DEV_SERVER_SUITES."""
+    g = _load_runner()
+    package_scripts = json.loads((REPO / "web/package.json").read_text(encoding="utf-8"))["scripts"]
+    all_proofs = set(g._BROWSER_DIRECT_PROOFS) | set(g._BROWSER_NPM_PROOFS)
+
+    workers_one_found: set[str] = set()
+    for suite_id, args in g._BROWSER_DIRECT_PROOFS.items():
+        if _command_uses_workers_one(args):
+            workers_one_found.add(suite_id)
+    for suite_id, (script_name, expected_cmd) in g._BROWSER_NPM_PROOFS.items():
+        pkg_cmd = package_scripts.get(script_name, "")
+        if _command_uses_workers_one(expected_cmd) or _command_uses_workers_one(pkg_cmd):
+            workers_one_found.add(suite_id)
+
+    unexpected_workers_one = sorted(workers_one_found - set(_PLAYWRIGHT_WORKERS_ONE_ALLOWLIST))
+    assert not unexpected_workers_one, (
+        "New Playwright proof(s) registered with --workers=1 without an allowlist entry: "
+        f"{unexpected_workers_one}. Use --workers=2+ with configureFastParallelProof(test) "
+        "from web/e2e/helpers/fast-proof.mjs or document an explicit exception."
+    )
+    for suite_id, reason in _PLAYWRIGHT_WORKERS_ONE_ALLOWLIST.items():
+        assert suite_id in all_proofs, f"stale _PLAYWRIGHT_WORKERS_ONE_ALLOWLIST entry: {suite_id}"
+        assert reason.strip(), f"empty allowlist reason for {suite_id}"
+        assert suite_id in workers_one_found, (
+            f"{suite_id} no longer uses --workers=1; remove it from _PLAYWRIGHT_WORKERS_ONE_ALLOWLIST"
+        )
+
+    proof_preview_src = (REPO / "web/scripts/proof-preview.mjs").read_text(encoding="utf-8")
+    dev_server_suites = _parse_dev_server_suites(proof_preview_src)
+    unexpected_dev = sorted(set(dev_server_suites) - set(_DEV_SERVER_SUITES_ALLOWLIST))
+    assert not unexpected_dev, (
+        "Suite(s) added to DEV_SERVER_SUITES in web/scripts/proof-preview.mjs without an "
+        f"allowlist entry: {unexpected_dev}. Keep proofs on the shared production preview export."
+    )
+    for suite_id, reason in _DEV_SERVER_SUITES_ALLOWLIST.items():
+        assert reason.strip(), f"empty _DEV_SERVER_SUITES_ALLOWLIST reason for {suite_id}"
+        assert suite_id in dev_server_suites, f"stale _DEV_SERVER_SUITES_ALLOWLIST entry: {suite_id}"
+
+
+def test_playwright_guard_parsers_catch_regressions():
+    assert _command_uses_workers_one(["playwright.config.mjs", "e2e/a.spec.mjs", "--workers=1"])
+    assert _command_uses_workers_one(["playwright.config.mjs", "--workers", "1"])
+    assert not _command_uses_workers_one(["playwright.config.mjs", "--workers=2"])
+    assert _command_uses_workers_one("playwright test e2e/a.spec.mjs --workers=1")
+    assert _command_uses_workers_one("playwright test e2e/a.spec.mjs --workers 1")
+    assert not _command_uses_workers_one("playwright test e2e/a.spec.mjs --workers=2")
+    assert _parse_dev_server_suites("export const DEV_SERVER_SUITES = Object.freeze([])") == []
+    assert _parse_dev_server_suites(
+        "export const DEV_SERVER_SUITES = Object.freeze(['web-slow-dev-proof'])"
+    ) == ["web-slow-dev-proof"]
+
+
+def test_hygiene_check_registered_as_fast_early_feedback_gate():
+    g = _load_runner()
+    suites = g.build_suites()
+    rows = [s for s in suites if s.id == "test-hygiene-check"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.kind == "script"
+    assert row.cwd == g.SCRIPTS_DIR
+    assert row.argv[1:] == ["ci/test_hygiene_check.py"]
+    assert row.id in g._EARLY_FEEDBACK_SUITES
+    assert not g.lane_resources(row)
+    unit_rows = [s for s in suites if s.id == "scripts-ci-test-hygiene"]
+    assert len(unit_rows) == 1
+    assert unit_rows[0].kind == "pytest"
+    assert "ci/tests/test_hygiene_check.py" in unit_rows[0].argv
+    selection = json.loads((SCRIPTS / "ci/test-selection-map.json").read_text(encoding="utf-8"))
+    assert selection["mandatory_suite_ids"].count("test-hygiene-check") == 1
+    assert selection["mandatory_suite_ids"].count("scripts-ci-test-hygiene") == 1
