@@ -82,7 +82,7 @@ function listFiles(dir) {
     }
   }
   visit(dir, '')
-  return files
+  return files.sort()
 }
 
 function hashFile(filename) {

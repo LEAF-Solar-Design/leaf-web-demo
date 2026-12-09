@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { bundleGraph, emittedJavaScript } from '../../scripts/bundle-assets.mjs'
+import { bundleGraph } from '../../scripts/bundle-assets.mjs'
 import { nextFenceDirectory, NEXT_FENCE_TIMEOUT } from '../../scripts/next-fence-fixtures.mjs'
 import elementSourceStamp, { elementRef, resolveElementRefs } from '../../vite-plugins/elementSourceStamp.js'
 
@@ -15,7 +15,7 @@ describe('element source stamp build fence', () => {
   beforeAll(async () => {
     const directory = await nextFenceDirectory('enabled')
     graph = bundleGraph(directory)
-    productionText = [...emittedJavaScript(directory).values()].join('\n')
+    productionText = [...graph.assets].filter(([file]) => file.endsWith('.js')).map(([, code]) => code).join('\n')
   }, NEXT_FENCE_TIMEOUT)
 
   it('ships zero readable source stamps or source paths in the actual production export', () => {

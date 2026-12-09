@@ -253,3 +253,25 @@ test('the preview server only reads its bundle directory', async () => {
     rmSync(box.top, { recursive: true, force: true })
   }
 })
+
+test('restore accepts bundles with sibling file and directory sharing a prefix (e.g. sheets.html and sheets/l-000.html)', () => {
+  const box = sandbox()
+  try {
+    const buildWithSiblingPrefix = () => ({ dir }) => {
+      mkdirSync(path.join(dir, '_next/static/chunks'), { recursive: true })
+      mkdirSync(path.join(dir, 'sheets'), { recursive: true })
+      writeFileSync(path.join(dir, 'index.html'), '<!doctype html>ok')
+      writeFileSync(path.join(dir, 'sheets.html'), '<!doctype html>sheets')
+      writeFileSync(path.join(dir, 'sheets/l-000.html'), '<!doctype html>l-000')
+      writeFileSync(path.join(dir, '_next/static/chunks/main.js'), 'console.log(1)\n')
+    }
+    const published = ensure(box, 'main', { writable: true, build: buildWithSiblingPrefix() })
+    assert.equal(published.provenance, 'built')
+    const restored = ensure(box, 'pr', { writable: false, build: () => assert.fail('must hit cache') })
+    assert.equal(restored.provenance, 'cached')
+    assert.equal(readFileSync(path.join(restored.dir, 'sheets.html'), 'utf8'), '<!doctype html>sheets')
+    assert.equal(readFileSync(path.join(restored.dir, 'sheets/l-000.html'), 'utf8'), '<!doctype html>l-000')
+  } finally {
+    rmSync(box.top, { recursive: true, force: true })
+  }
+})

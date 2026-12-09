@@ -75,12 +75,59 @@ export async function mountVersionSurface(page, {
   }))
   let releaseHistoryRefresh
   const historyRefreshGate = new Promise((resolve) => { releaseHistoryRefresh = resolve })
+  const streamWaiters = new Set()
+  const notifyStream = () => {
+    for (const wake of streamWaiters) wake()
+    streamWaiters.clear()
+  }
+  const waitForStreamEvents = (afterSeq) => new Promise((resolve) => {
+    if (proofState.events.some((event) => event.seq > afterSeq)) { resolve(); return }
+    const done = () => {
+      clearTimeout(timer)
+      streamWaiters.delete(done)
+      resolve()
+    }
+    const timer = setTimeout(done, 1500)
+    streamWaiters.add(done)
+  })
+  page.once('close', notifyStream)
 
   await page.route('**/api/**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())
     const method = request.method()
     const path = url.pathname
+    if (path === '/api/sessions/cat-session/stream' && method === 'GET') {
+      const afterSeq = Number(url.searchParams.get('after_seq')) || 0
+      // Fixture emits at most 11 events (two turns). Once caught up, close
+      // immediately so no route handler stays pending during teardown.
+      if (afterSeq >= 11 && proofState.events.length >= 11) {
+        await route.fulfill({
+          status: 204,
+          body: '',
+          headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' },
+        })
+        return
+      }
+      await waitForStreamEvents(afterSeq)
+      const pending = proofState.events.filter((event) => event.seq > afterSeq)
+      const sse = pending.length
+        ? pending.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+        : ': keepalive\n\n'
+      try {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/event-stream',
+          body: sse,
+          headers: {
+            'access-control-allow-origin': '*',
+            'access-control-allow-headers': '*',
+            'cache-control': 'no-cache',
+          },
+        })
+      } catch { /* page closed while stream waiter was active */ }
+      return
+    }
     if (path.startsWith('/api/drawings/cat-panels/versions') || path === '/api/drawings/cat-panels/intake') {
       diagnosticRoutes.push({ method, path, elapsedMs: Date.now() - diagnosticStarted })
     }
@@ -173,6 +220,7 @@ export async function mountVersionSurface(page, {
       result = catProofResponse({
         method, path, body, query: Object.fromEntries(url.searchParams),
       }, proofState)
+      if (path === '/api/sessions/cat-session/messages' && method === 'POST') notifyStream()
       if (coverSaves && path === '/api/jobs/cat-job-0002' && method === 'GET') {
         result.body.result.result.new_version = { drawing_id: 'cat-panels', version: 3, parent: 2 }
       }

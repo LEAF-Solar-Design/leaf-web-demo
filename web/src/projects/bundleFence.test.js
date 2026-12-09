@@ -9,8 +9,12 @@ describe('lifecycle_ui build fence', () => {
   let onText
   let offText
   beforeAll(async () => {
-    onText = [...emittedJavaScript(await nextFenceDirectory('enabled')).values()].join('\n')
-    offText = [...emittedJavaScript(await nextFenceDirectory('disabled')).values()].join('\n')
+    const [enabled, disabled] = await Promise.all([
+      nextFenceDirectory('enabled'),
+      nextFenceDirectory('disabled'),
+    ])
+    onText = [...emittedJavaScript(enabled).values()].join('\n')
+    offText = [...emittedJavaScript(disabled).values()].join('\n')
   }, NEXT_FENCE_TIMEOUT)
   it('ships the lifecycle surface only in the enabled export', () => {
     for (const marker of MARKERS) {
