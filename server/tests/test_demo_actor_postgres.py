@@ -45,7 +45,7 @@ def _actor_postgres_schema():
     from psycopg import sql
     from psycopg.rows import dict_row
 
-    schema = "demo_actor_test_" + uuid4().hex
+    schema = "demo_test_" + uuid4().hex
     grant_role = fixture_grant_role(schema)
     base_url = os.environ["DATABASE_URL"]
     schema_url = _schema_url(base_url, schema)
