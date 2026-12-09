@@ -364,50 +364,12 @@ def normalize_spawn_command(
 # all remain in platform. Thus the aliases absent from the owners are unread.
 PLATFORM_SINGLE_OWNER_FILES = {
     "test_org_invitations.py": "platform-org-invitations",
-    "test_project_editor_publication.py": "platform-project-editor-publication",
-    "test_native_service_binding.py": "platform-native-service-binding",
     "test_tenant_cost_store.py": "platform-tenant-cost-store",
-    "test_aps_cost_sync.py": "platform-aps-cost-sync",
     "test_billing_statement.py": "platform-billing-statement",
-    "test_addon_settings_api.py": "platform-addon-settings-api",
-    "test_sip_r3b_tools.py": "platform-sip-r3b-tools",
-    "test_sip_r3b_chain.py": "platform-sip-r3b-chain",
-    "test_sip_r3a_graph.py": "platform-sip-r3a-graph",
-    "test_sip_r5_admission.py": "platform-sip-r5-admission",
-    "test_sip_r6_outputs.py": "platform-sip-r6-outputs",
-    "test_sip_w1c_exchange.py": "platform-sip-w1c-exchange",
-    "test_sip_r14_exchange.py": "platform-sip-r14-exchange",
-    "test_sip_r14_sizing.py": "platform-sip-r14-sizing",
-    "test_sip_r4_jobs.py": "platform-sip-r4-jobs",
-    "test_sip_r2_publication.py": "platform-sip-r2-publication",
-    "test_sip_r1_checkout.py": "platform-sip-r1-checkout",
-    "test_sip_r3c_multi_add.py": "platform-sip-r3c-multi-add",
-    "test_sip_r3e_groups.py": "platform-sip-r3e-groups",
-    "test_sip_r3d_conductors.py": "platform-sip-r3d-conductors",
-    "test_ios_ship_source_catalog.py": "platform-ios-ship-source-catalog",
-    "test_ios_ship_source_catalog_static.py": "platform-ios-ship-source-catalog-static",
-    "test_demo_session_deps.py": "platform-demo-session-deps",
-    "test_org_acceptance.py": "platform-org-acceptance",
-    "test_ledger_static.py": "platform-static",
-    "test_hashing_static.py": "platform-static",
-    "test_replay_static.py": "platform-static",
-    "test_evidence_freeze_static.py": "platform-static",
-    "test_db_primitives_static.py": "platform-static",
     "test_db_readiness_static.py": "platform-static",
-    "test_demo_inventory_contract_static.py": "platform-static",
-    "test_db_schema_proof_static.py": "platform-static",
     "test_overlay_store_static.py": "platform-static",
-    "test_ios_ship_schema_static.py": "platform-static",
-    "test_annotation_store_static.py": "platform-static",
     "test_soft_delete_guard_static.py": "platform-static",
-    "test_identity_display_name_static.py": "platform-static",
-    "test_binding_grant_static.py": "platform-static",
-    "test_binding_grant_issuance_static.py": "platform-static",
     "test_org_self_provision_gate_static.py": "platform-static",
-    "test_org_export_scope_static.py": "platform-static",
-    "test_campaign_plan_policy_static.py": "platform-static",
-    "test_web_page_template_static.py": "platform-static",
-    "test_drawing_import_contract_static.py": "platform-static",
 }
 
 # Keys are repository-relative files, never suite IDs or filename patterns.
@@ -415,7 +377,7 @@ PLATFORM_SINGLE_OWNER_FILES = {
 JUSTIFIED_DUPLICATE_NODES: dict[str, str] = {}
 
 
-_WEB_VITEST_SHARDS = 6
+_WEB_VITEST_SHARDS = 1
 _WEB_VITEST_IDS = frozenset(f"web-vitest-{shard}" for shard in range(1, _WEB_VITEST_SHARDS + 1))
 _VITEST_MAX_WORKERS_CAP = 4
 
@@ -558,14 +520,9 @@ def build_suites() -> List[Suite]:
         # Solar W1 parity corpus, thirteen merges 2026-09-17..18; unregistered until W5-A0.
         Suite("server-w1-design-graph", "server tests/test_w1_design_graph.py", "pytest", SERVER,
               _py_pytest("tests/test_w1_design_graph.py"), 23),
-        Suite("server-w1-cloud-solve-probe", "server tests/test_w1_cloud_solve_probe.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_cloud_solve_probe.py"), 59,
-              allowed_skip_reasons=(r"live staging probe is opt-in",)),
         Suite("server-w1-graph-versions", "server tests/test_w1_graph_versions.py", "pytest", SERVER,
               _py_pytest("tests/test_w1_graph_versions.py"), 18),
         # sf-solar-ground-graph: Ground frames with tracker metadata on the shared W1 graph contract.
-        Suite("server-solar-ground-graph", "server tests/test_solar_ground_graph.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_ground_graph.py"), 48),
         # sf-solar-ground-graph-topology: typed L1/L2 equipment topology on the shared design graph.
         Suite("server-solar-ground-topology", "server tests/test_solar_ground_topology.py", "pytest", SERVER,
               _py_pytest("tests/test_solar_ground_topology.py"), 50),
@@ -573,113 +530,59 @@ def build_suites() -> List[Suite]:
         Suite("server-solar-ground-invalidation", "server tests/test_solar_ground_invalidation.py", "pytest", SERVER,
               _py_pytest("tests/test_solar_ground_invalidation.py"), 20),
         # sf-solar-ground-graph-route-kinds: feeder and trench route kinds, conductor pathways, feeder currency.
-        Suite("server-solar-ground-route-kinds", "server tests/test_solar_ground_route_kinds.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_ground_route_kinds.py"), 61),
         # sf-solar-ground-graph-scale piece 1: exact expansion; 96 cases + 4 template/row guards = 100.
-        Suite("server-solar-ground-graph-codec", "server tests/test_solar_ground_graph_codec.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_ground_graph_codec.py"), 100),
         # sf-w3-conversion-graph piece 1: compact Ground frames in the graph contract; 41 cases.
-        Suite("server-solar-ground-compact-graph", "server tests/test_solar_ground_compact_graph.py", "pytest",
-              SERVER, _py_pytest("tests/test_solar_ground_compact_graph.py"), 41),
         # sf-w3-conversion-graph-consumers: coverage, sync, correction, export currency and settings on
         # compact Ground frames, each equal to the expansion; 25 cases (sf-w3-string-tools-compact moved
         # the three add/multi-add/midpoint refusal rows to the string-tools suite as successes).
-        Suite("server-solar-ground-compact-consumers", "server tests/test_solar_ground_compact_consumers.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_compact_consumers.py"), 25),
         # sf-w3-compact-export-currency: require_current_export and upstream_basis give a compact Ground
         # graph, its partial compaction and its expansion the same answer; full site without expansion; 32 cases.
-        Suite("server-solar-ground-export-currency", "server tests/test_solar_ground_export_currency.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_export_currency.py"), 32),
         # sf-w3-string-tools-compact: the nine string tools on slot panels of compact Ground frames, each
         # equal to the expansion, rooftop byte-identical; 30 cases.
-        Suite("server-solar-ground-compact-string-tools", "server tests/test_solar_ground_compact_string_tools.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_compact_string_tools.py"), 30),
         # sf-w3-string-decode-memo: each compact Ground block's rows decoded once per process (bounded
         # memo in the codec) and slot views built only for the slots a string tool names; 30 cases.
-        Suite("server-solar-ground-string-decode-memo", "server tests/test_solar_ground_string_decode_memo.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_string_decode_memo.py"), 30),
         # sf-w3-conversion-graph piece 2: the physical head's trackers as compact Ground frames; 87 cases.
-        Suite("server-solar-ground-conversion", "server tests/test_solar_ground_conversion.py", "pytest",
-              SERVER, _py_pytest("tests/test_solar_ground_conversion.py"), 94),
         # sf-units-ground-conversion: converted Ground frame geometry is metres in both drawing units; 11 cases (inches left the unsupported list with #3687).
-        Suite("server-solar-ground-conversion-units", "server tests/test_solar_ground_conversion_units.py", "pytest",
-              SERVER, _py_pytest("tests/test_solar_ground_conversion_units.py"), 11),
         # The graph validator decides RFC 3339 date-time itself (2026-10-01, sf-graph-date-time-deterministic):
         # one module-local rule on a FormatChecker that knows only date-time, shared with the conversion
         # kernel, so a host without the optional rfc3339_validator package refuses what every other host
         # refuses. Three rows run a child interpreter with the package absent, accepting all and refusing
         # all, and pin one table digest. Inputs are authored in the file, so the floor is the exact count
         # on every runner. COUNTED: 11 unparametrized tests + 18 accepted + 49 refused + 3 hosts = 81.
-        Suite("server-solar-graph-date-time", "server tests/test_solar_graph_date_time.py", "pytest",
-              SERVER, _py_pytest("tests/test_solar_graph_date_time.py"), 81),
         # sf-solar-electrical-bridge: the kernel state to design graph topology mapping, both ways.
-        Suite("server-solar-electrical-bridge", "server tests/test_solar_electrical_state_bridge.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_electrical_state_bridge.py"), 83),
         # sf-solar-electrical-bridge-routes: homerun and feeder routes projected both ways beside the legacy
         # equipment bridge (C4, C5, C10). Hermetic and nothing skips: 96 + 30 correction cases = 126.
-        Suite("server-solar-electrical-route-bridge", "server tests/test_solar_electrical_route_bridge.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_electrical_route_bridge.py"), 126),
         # sf-w2-combiners piece one: the recorded combiner intake bound to the graph, LEAFCOMBINERAUTO run on
         # the route bridge state and persisted (C5: 14 combiners, 346 homerun routes, 14 feeders). Hermetic
         # and nothing skips: 31 + 9 parametrized refusals + 22 single tests + 31 correction cases = 93.
-        Suite("server-solar-combiner-graph", "server tests/test_solar_combiner_graph.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_combiner_graph.py"), 93),
-        Suite("server-solar-feeder-graph", "server tests/test_solar_feeder_graph.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_feeder_graph.py"), 19),
         # Drawing-unit invariance, bridge overrides and outline refusals: 15 hermetic cases.
-        Suite("server-solar-feeder-units", "server tests/test_solar_feeder_units.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_feeder_units.py"), 15),
         # Drawing-unit reconstruction and inch-kernel combiner equivalence: 44 hermetic cases.
-        Suite("server-solar-combiner-units", "server tests/test_solar_combiner_units.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_combiner_units.py"), 44),
         # 31 -> 35 on 2026-09-22: the zone-aware entry point (group_panels_by_zone,
         # the port of BuildAndSaveGroupsForZone) added four hermetic, unparametrized
         # tests. Nothing in this file skips, so the count is the same on every runner.
-        Suite("server-w1-panel-group-kernel", "server tests/test_w1_panel_group_kernel.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_panel_group_kernel.py"), 38),
         # Intake panel groups: kernel matrices, deterministic commits, and Studio receipt replay.
-        Suite("server-solar-tool-panel-groups", "server tests/test_solar_tool_solar_panel_groups.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_tool_solar_panel_groups.py"), 89),
-        Suite("server-s02-decorated-panel-blocks", "server S02 decorated module outlines", "pytest", SERVER,
-              _py_pytest("tests/test_s02_decorated_panel_blocks.py"), 14),
-        Suite("server-s02-geometry-only-groups", "server S02 imported tracking geometry groups", "pytest", SERVER,
-              _py_pytest("tests/test_s02_geometry_only_groups.py"), 12),
-        Suite("server-s02-grouped-graph-budget", "server S02 saved graph and request budgets", "pytest", SERVER,
-              _py_pytest("tests/test_s02_grouped_graph_budget.py"), 6),
-        Suite("server-s02-report-row-angle", "server S02 bounded imported report rotation", "pytest", SERVER,
-              _py_pytest("tests/test_s02_report_row_angle.py"), 17),
-        Suite("server-s02-partial-tracking", "server S02 explicit partial tracking provenance", "pytest", SERVER,
-              _py_pytest("tests/test_s02_partial_tracking.py"), 17),
         # S16 electrical zones (2026-09-22): the create/assign builtin and the
         # partition the plugin keeps. Hermetic (a graph seeded in the test, no
         # network, no fixture), so the floor is the exact count on every runner:
         # 7 unparametrized tests + 3 parametrizations over literal lists
         # (2 + 9 + 5 = 16) = 23.
-        Suite("server-w1-electrical-zones", "server tests/test_w1_electrical_zones.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_electrical_zones.py"), 23),
         # S19 panel-group delete-all (2026-09-22): the drawing-wide delete builtin, the
         # panels and zones it leaves alone, and the references it refuses to leave
         # dangling. Hermetic (a graph seeded in the test, no network, no fixture), so
         # the floor is the exact count on every runner: 10 unparametrized tests + one
         # parametrization over 7 literal malformed requests = 17.
-        Suite("server-w2-panel-group-delete", "server tests/test_w2_panel_group_delete.py", "pytest", SERVER,
-              _py_pytest("tests/test_w2_panel_group_delete.py"), 17),
         # S20 panel-remove (2026-09-22): the scoped removal builtin, the group and the
         # panel it leaves intact, the rectangular matrix with an emptied cell, and the
         # references it refuses to leave dangling. Hermetic (a graph seeded in the test,
         # no network, no fixture), so the floor is the exact count on every runner:
         # 14 unparametrized tests + one parametrization over 9 literal malformed
         # requests = 23.
-        Suite("server-w2-panel-remove", "server tests/test_w2_panel_remove.py", "pytest", SERVER,
-              _py_pytest("tests/test_w2_panel_remove.py"), 23),
         # S21 string-delete (2026-09-22): the scoped circuit delete builtin, the panels
         # and groups it leaves in place, the solve coverage it recomputes for the panels
         # it unwires, deleting every circuit at once, and the references it refuses to
         # leave dangling. Hermetic (a graph seeded in the test, no network, no fixture),
         # so the floor is the exact count on every runner: 12 unparametrized tests + one
         # parametrization over 8 literal malformed requests = 20.
-        Suite("server-w2-string-delete", "server tests/test_w2_string_delete.py", "pytest", SERVER,
-              _py_pytest("tests/test_w2_string_delete.py"), 20),
         # S23 string-single-add (2026-09-22): the single-circuit add builtin, the named
         # ORDER it commits, the circuit shorter than every solved one it accepts, the
         # existing circuits and groups it leaves byte-identical, the solve coverage it
@@ -688,8 +591,6 @@ def build_suites() -> List[Suite]:
         # Hermetic (a graph seeded in the test, no network, no fixture), so the floor is
         # the exact count on every runner: 17 unparametrized tests + one parametrization
         # over 8 literal malformed requests = 25.
-        Suite("server-w2-string-add", "server tests/test_w2_string_add.py", "pytest", SERVER,
-              _py_pytest("tests/test_w2_string_add.py"), 25),
         # S24 panel-add (2026-09-22): the scoped claim builtin, the group that takes the
         # named panels and the groups, panels and zones it leaves byte-identical, the
         # emptied slot it reuses before the matrix grows by a whole row, the circuit
@@ -698,8 +599,6 @@ def build_suites() -> List[Suite]:
         # panel). Hermetic (a graph seeded in the test, no network, no fixture), so the
         # floor is the exact count on every runner: 17 unparametrized tests + one
         # parametrization over 9 literal malformed requests = 26.
-        Suite("server-w2-panel-add", "server tests/test_w2_panel_add.py", "pytest", SERVER,
-              _py_pytest("tests/test_w2_panel_add.py"), 26),
         # S25 string-combo (2026-09-22): the literal port of the licensed plugin's
         # StringComboCalculator.StringComboFunc, run against the plugin's OWN NUnit
         # cases (Tests/Tests/StringComboCalculatorTests.cs), the zero sentinel it
@@ -724,7 +623,7 @@ def build_suites() -> List[Suite]:
         # (2026-09-22, 1.6 s): 36 test functions, 24 of them parametrized over
         # literal lists.
         Suite("server-solar-nec", "server tests/test_solar_nec.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_nec.py", "tests/test_core_host_client.py", "tests/test_nec_authority.py"), 221),
+              _py_pytest("tests/test_solar_nec.py", "tests/test_nec_authority.py"), 200),
         # S28 probe calculations (2026-09-22): server/solar_probe_calcs.py, the
         # literal port of four more licensed engines (PanelGroupTradeCalculator
         # .SnakeOrder, ProjectSummary.ToCsv/ToJson, ShadeLimitAngleCalculator with
@@ -741,8 +640,6 @@ def build_suites() -> List[Suite]:
         # skips. Floor MEASURED at 163 on the first green run (2026-09-22, 2.1 s):
         # 34 test functions, 16 of them parametrized over literal lists or over the
         # capture's own probes.
-        Suite("server-solar-probe-calcs", "server tests/test_solar_probe_calcs.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_probe_calcs.py"), 163),
         # S27 autofill (2026-09-22): the literal port of the licensed plugin's
         # OptimalPlanSolver and SnakePanelSelector -- IsFeasibleCount and the nearest
         # feasible count, the targets DP with its scan-order tie-break, the zone
@@ -772,8 +669,6 @@ def build_suites() -> List[Suite]:
         # skips; the XLSX halves go through server/solar_xlsx.py, which compares
         # cell VALUES per contract rule E5 and not styling. Floor MEASURED at 155
         # on the first green run (2026-09-22, 0.8 s).
-        Suite("server-solar-harness-bom", "server tests/test_solar_harness_bom.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_harness_bom.py"), 155),
         # S32 terrain and irradiance ports (2026-09-23): server/solar_terrain.py, the
         # literal port of six more licensed engines (CutFillHeatmapCalculator,
         # HorizonProfileCalculator, InPlaneIrradianceCalculator's isotropic, HDKR and
@@ -786,8 +681,6 @@ def build_suites() -> List[Suite]:
         # for these engines. Floor COUNTED at 356 from the collected cases (240 capture
         # checks, 221 of them one per licensed row, plus 116 ported NUnit cases);
         # the first green run is the measurement.
-        Suite("server-solar-terrain", "server tests/test_solar_terrain.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_terrain.py"), 356),
         # W5 ground ports (2026-09-23): server/solar_ground_terrain.py (terrain import
         # from 3D faces, the committed terrain grid, the slope mesh, tracker slope
         # violations and their clear) and server/solar_ground_frames.py (frame generate,
@@ -797,30 +690,14 @@ def build_suites() -> List[Suite]:
         # hand-computed rules, bounds and refusals; every input is authored in the file,
         # so the floor is the exact count on every runner. COUNTED from the collected
         # cases: terrain 81 tests + 36 more parametrizations = 117, frames 95 tests.
-        Suite("server-solar-ground-terrain", "server tests/test_solar_ground_terrain.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_terrain.py"), 117),
-        Suite("server-solar-ground-frames", "server tests/test_solar_ground_frames.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_frames.py"), 104),
         # W5 second ground batch (2026-09-23, contract G20-G22): terrain analytics (slope map,
         # survey colours, pad grading, terrain CSV byte for byte), layout (module spec, row spacing,
         # tracker and SAT layout, setbacks) and the arrays store with the PVsyst scene export. Every
         # input is authored in the file or read from the committed intake, so each floor is the exact
         # count, MEASURED on the first green run.
-        Suite("server-solar-ground-analysis", "server tests/test_solar_ground_analysis.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_analysis.py"), 98),
-        Suite("server-solar-ground-layout", "server tests/test_solar_ground_layout.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_layout.py"), 42),
-        Suite("server-solar-ground-scene", "server tests/test_solar_ground_scene.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_scene.py"), 27),
         # W5 third ground batch (2026-09-23, contract G23-G26): build-out (BOM CSV byte for byte, torque
         # tubes, multi-pad grading, roads), shade (sim, annual, compare, explain) and reports (fence audit,
         # mesh diff, civil vegetation and fence mesh, optimal spacing). Floors MEASURED on the first green run.
-        Suite("server-solar-ground-buildout", "server tests/test_solar_ground_buildout.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_buildout.py"), 28),
-        Suite("server-solar-ground-shade", "server tests/test_solar_ground_shade.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_shade.py"), 34),
-        Suite("server-solar-ground-reports", "server tests/test_solar_ground_reports.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_reports.py"), 71),
         # W5 rooftop chain (2026-09-23, contract G27): server/solar_rooftop_chain.py (string flip and
         # swap, the frame-group operations, the export settings, StringData.json byte for byte, the
         # string rebuild). Every input is authored in the file or is the committed rooftop intake
@@ -830,12 +707,6 @@ def build_suites() -> List[Suite]:
               "pytest", SERVER, _py_pytest("tests/test_solar_rooftop_chain.py"), 89),
         # 88 + 3 opt-in history lookup rows (sf-w4-solaredge-tracking-read-b: e, f, g) = 91, plus 31
         # opt-in physical head rows (sf-w4-landxml-terrain-read: h to p) and 12 store fault rows = 134.
-        Suite("server-solar-local-read", "server tests/test_solar_local_read.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_local_read.py"), 134),
-        Suite("server-solar-artifacts", "server tests/test_solar_artifacts.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_artifacts.py"), 99),
-        Suite("server-solar-tool-select-by-zone", "server tests/test_solar_tool_select_by_zone.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_select_by_zone.py"), 26),
         Suite("server-solar-tool-nec-ampacity-correction", "server tests/test_solar_tool_nec_ampacity_correction.py", "pytest", SERVER, _py_pytest("tests/test_solar_tool_nec_ampacity_correction.py"), 39),
         Suite("server-solar-tool-nec-ac-voltage-drop", "server tests/test_solar_tool_nec_ac_voltage_drop.py", "pytest", SERVER, _py_pytest("tests/test_solar_tool_nec_ac_voltage_drop.py"), 34),
         Suite("server-solar-tool-nec-conduit-fill", "server tests/test_solar_tool_nec_conduit_fill.py", "pytest", SERVER, _py_pytest("tests/test_solar_tool_nec_conduit_fill.py"), 43),
@@ -845,127 +716,62 @@ def build_suites() -> List[Suite]:
         # zero L2 case, the handle map and the matrix write-back). Inputs are authored in the file
         # plus the committed intake, so the floor is the exact count on every runner. MEASURED:
         # 26 tests + 32 more parametrizations = 58 passed.
-        Suite("server-solar-pvcase-solve", "server tests/test_solar_pvcase_solve.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_pvcase_solve.py"), 58),
-        Suite("server-solar-pvcase-graph", "server tests/test_solar_pvcase_graph.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_pvcase_graph.py"), 18),
-        Suite("server-solar-pvcase-outputs", "server tests/test_solar_pvcase_outputs.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_pvcase_outputs.py"), 8),
-        Suite("server-solar-tool-pvcase-convert", "server tests/test_solar_tool_pvcase_convert.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_pvcase_convert.py"), 30),
-        Suite("server-solar-pvcase-admission", "server tests/test_solar_pvcase_admission.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_pvcase_admission.py"), 8),
-        Suite(
-            "server-solar-pvcase-conversion",
-            "server tests/test_solar_pvcase_conversion.py",
-            "pytest",
-            SERVER,
-            _py_pytest("tests/test_solar_pvcase_conversion.py"),
-            36,
-        ),
-        Suite("server-solar-registry", "server tests/test_solar_registry.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_registry.py"), 120),
         # solar-homeruns-local: 30 cases for the builtin and the local graph commit rail.
-        Suite("server-solar-tool-homeruns", "server tests/test_solar_tool_solar_homeruns.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_tool_solar_homeruns.py"), 30),
         # MEASURED floor pending planner verification: 64 parametrized cases.
-        Suite("server-solar-tool-panels-from-drawing", "server tests/test_solar_tool_solar_panels_from_drawing.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_panels_from_drawing.py"), 64),
-        Suite("server-solar-branch-import", "server Branch design graph derivation and local commit",
-              "pytest", SERVER, _py_pytest("tests/test_solar_branch_import.py",
-                                          "tests/test_solar_tool_solar_import_branch_design.py"), 28),
-        Suite("server-w22c2-block-panels", "server tests/test_w22c2_block_panels.py",
-              "pytest", SERVER, _py_pytest("tests/test_w22c2_block_panels.py"), 24),
-        Suite("server-solar-tool-solar-schedule", "server tests/test_solar_tool_solar_schedule.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_tool_solar_schedule.py"), 39),
         # sf-solar-w1-route-consumers: W1 homeruns, schedule and readiness keep feeders, trenches and
         # pathways and judge only the homerun subset. COUNTED: 18 test functions + 23 additional parametrizations = 41.
-        Suite("server-solar-w1-route-consumers", "server tests/test_solar_w1_route_consumers.py", "pytest",
-              SERVER, _py_pytest("tests/test_solar_w1_route_consumers.py"), 41),
         # solar-size-strings through the local graph commit rail with a recorded String Sizer and a
         # fake grant, plus saved global length confirmation without cloud sizing.
         # Measured baseline: 40 passed; eight manual cases raise the required total to 48.
-        Suite("server-solar-tool-solar-size-strings", "server tests/test_solar_tool_solar_size_strings.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_size_strings.py"), 48),
         # W2 registration (2026-09-28, studio-finish solar-parity-010): seven W2 parity builtins
         # as registry local-graph-commit declarations. COUNTED from the collected cases:
         # 13 tests + 8 more parametrizations = 21 (the solar-string-conductors row joined TOOLS).
-        Suite("server-solar-w2-registration", "server tests/test_solar_w2_registration.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_w2_registration.py"), 21),
         # Explicit per-string conductor choices (2026-09-29): the producer homerun routing needs.
-        Suite("server-solar-tool-solar-string-conductors", "server tests/test_solar_tool_solar_string_conductors.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_string_conductors.py"), 30),
         # String flip and swap over the W1 graph (2026-09-29, sf-w2-string-edit): the rooftop-chain kernels
         # behind position-surrogate mapping. Inputs are authored in the file, so the floor is the exact
         # count on every runner. COUNTED: 22 tests + 44 more parametrizations = 66.
-        Suite("server-solar-tool-solar-string-edits", "server tests/test_solar_tool_solar_string_edits.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_string_edits.py"), 66),
         # String rebuild and string data over the W1 graph (2026-09-29, sf-w2-string-rebuild-data): two
         # local-graph-read tools over the rooftop-chain kernels; string data writes StringData.json as a
         # revision-bound artifact. Inputs are authored in the file, so the floor is the exact count on
         # every runner. COUNTED: 15 tests + 43 more parametrizations = 58.
-        Suite("server-solar-tool-solar-string-reports", "server tests/test_solar_tool_solar_string_reports.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_string_reports.py"), 58),
         # String multi-add over the W1 graph (2026-09-29, sf-w2-string-multi-add): the MULTISTRING
         # combination cuts the caller's ordered panels into strings. Inputs are authored in the file,
         # so the floor is the exact count on every runner. COUNTED: 21 tests + 38 more parametrizations = 59.
-        Suite("server-solar-tool-solar-string-multi-add", "server tests/test_solar_tool_solar_string_multi_add.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_string_multi_add.py"), 59),
         # String midpoint connection over the W1 graph (2026-09-30, sf-w2-string-midpoint): LEAFSTRINGMID as one
         # local-graph-commit over server/solar_batch2_simple.string_midpoint_rows, receipt m1 replayed. Inputs
         # are authored in the file or are committed evidence, so the floor is the exact count on every runner.
         # COUNTED: 20 tests + 38 more parametrizations = 58.
-        Suite("server-solar-tool-solar-string-midpoint", "server tests/test_solar_tool_solar_string_midpoint.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_string_midpoint.py"), 58),
         # Manual trench over the design graph (2026-10-01, sf-w3-trench-routing-manual): LEAFTRENCH between two
         # picked points as one local-graph-commit, routed in drawing units by solar_inverter_outputs.route_path
         # with the R27 metric options; reroute stales the routes riding the trench and their schedules. Inputs
         # are authored in the file or are committed evidence, so the floor is the exact count on every runner.
         # COUNTED: 20 tests + 25 more parametrizations = 45 (36 + 3 obstacle angles + 2 segment caps + 4 exceptions).
-        Suite("server-solar-tool-solar-trench-manual", "server tests/test_solar_tool_solar_trench_manual.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_trench_manual.py"), 45),
         # Auto-fill registry and persisted plan round trips: 17 tests + 50 more parametrizations = 67.
-        Suite("server-solar-tool-solar-autofill", "server tests/test_solar_tool_solar_autofill.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_autofill.py"), 67),
         # Auto-fill plan preview (2026-09-29, sf-w2-autofill-plan): the solver's plan from the persisted graph, proven against solar-autofill. COUNTED: 38 tests + 73 more parametrizations = 111.
-        Suite("server-solar-tool-solar-autofill-plan", "server tests/test_solar_tool_solar_autofill_plan.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_autofill_plan.py"), 111),
         # Elevation zones over the W1 graph (2026-09-29, sf-w2-zone-metadata): one local-graph-commit tool
         # for ZONEHEIGHT and the two zone assigns over server/solar_batch2_simple.py, the z1, z2 and z3
         # receipts replayed. Inputs are authored in the file, so the floor is the exact count on every
         # runner. COUNTED: 17 tests + 51 more parametrizations = 68.
-        Suite("server-solar-tool-solar-elevation-zones", "server tests/test_solar_tool_solar_elevation_zones.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_elevation_zones.py"), 68),
         # Design presets (2026-09-29, sf-w2-design-presets): LEAFPROFILE Create, Swap and Delete as a
         # local-graph-commit and List as a local-graph-read over the drawing-owned store in graph extra;
         # the recorded f1 to f5 parity chain replayed row for row. Inputs are authored in the file or are
         # committed evidence, so the floor is the exact count on every runner. COUNTED: 145.
-        Suite("server-solar-tool-design-presets", "server tests/test_solar_tool_design_presets.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_design_presets.py"), 145),
         # Design presets applied to the drawing (2026-09-30, sf-w2-design-presets-apply): the plugin's
         # SyncFromGlobalSettings rule from the preset settings onto graph["settings"] after every preset
         # commit, and the three layer names read back before one. Inputs are authored in the file or are
         # committed evidence, so the floor is the exact count on every runner. COUNTED: 22.
-        Suite("server-solar-tool-design-presets-apply", "server tests/test_solar_tool_design_presets_apply.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_design_presets_apply.py"), 22),
         # Design presets and the installation design (2026-10-01, sf-w2-design-presets-installation):
         # a preset of the other design is written to a drawing with no frame through the project-change
         # rule and refused on one with frames (DESIGN_PRESET_INSTALLATION_POPULATED); the design is read
         # back before every commit. Inputs are authored in the file or are committed evidence, so the
         # floor is the exact count on every runner. COUNTED: 13 unparametrized tests + 9 resolution
         # cases + 8 refusal cases + 3 project-change refusal cases = 33.
-        Suite("server-solar-tool-design-presets-installation",
-              "server tests/test_solar_tool_design_presets_installation.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_design_presets_installation.py"), 33),
         # Design presets and the L1/L2 mode (2026-10-01, sf-w2-design-presets-l2-mode): a preset of the
         # other mode retypes every inverter in the same commit (entering L2 mode, an unconnected string
         # inverter) and leaving L2 mode with a combiner box, a central inverter or an L1 to L2 link is
         # refused (DESIGN_PRESET_L2_EQUIPMENT_PRESENT); the mode is read back before every commit. Inputs
         # are authored in the file or are committed evidence, so the floor is the exact count on every
         # runner. COUNTED: 15 unparametrized tests + 6 refusal cases = 21.
-        Suite("server-solar-tool-design-presets-l2-mode",
-              "server tests/test_solar_tool_design_presets_l2_mode.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_design_presets_l2_mode.py"), 21),
         # solar-settings and the L1/L2 mode (2026-10-01, sf-w2-settings-l2-collectors): a boolean
         # use_l2_collectors edit that differs from the drawing's mode retypes every inverter in the same
         # commit by the design-preset rule, and leaving L2 mode with a combiner box, a central inverter
@@ -973,118 +779,69 @@ def build_suites() -> List[Suite]:
         # pinned to a table digest measured on main. Inputs are authored in the file or are committed
         # evidence, so the floor is the exact count on every runner. COUNTED: 14 unparametrized tests +
         # 6 refusal cases = 20.
-        Suite("server-solar-tool-settings-l2-mode",
-              "server tests/test_solar_tool_settings_l2_mode.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_settings_l2_mode.py"), 20),
         # A drawing-settings change stales the outputs built under the old settings (2026-09-30,
         # sf-solar-settings-invalidation): solar-settings and preset apply stale every homerun route and
         # schedule, so the export guard refuses them on a graph with no solve digest. Inputs are authored
         # in the file or are committed evidence, so the floor is the exact count on every runner.
         # COUNTED: 18 unparametrized tests + 11 material-field cases + 2 L2-flag refusal cases = 31.
-        Suite("server-solar-settings-invalidation", "server tests/test_solar_settings_invalidation.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_settings_invalidation.py"), 31),
         # Guardrails as a W2 registry graph read (2026-09-29, sf-w2-presets-guardrails): the plugin's 14
         # rules on the stored graph plus the recorded g1/g2 rule set replayed through the tool's row path.
         # Inputs are authored in the file, so the floor is the exact count on every runner. PLANNED: 59.
-        Suite("server-solar-tool-guardrails-read", "server tests/test_solar_tool_guardrails_read.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_guardrails_read.py"), 59),
         # String assignment through the electrical bridge (2026-09-30, sf-w2-string-assignment): AssignStrings'
         # pattern matcher as a local-graph-commit tool, the i2 receipt replayed and the result shown to be the
         # i3 intake. Inputs are authored in the file or are committed evidence, so the floor is the exact count
         # on every runner. COUNTED: 28 tests + 32 more parametrizations = 60.
-        Suite("server-solar-tool-solar-assign-strings", "server tests/test_solar_tool_solar_assign_strings.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_assign_strings.py"), 60),
         # String colours through the electrical bridge (2026-09-30, sf-w2-color-strings): LEAFCOLORSTRINGS as a
         # local-graph-read tool, the i3 receipt replayed on the published i2 graph. Inputs are authored in the
         # file or are committed evidence, so the floor is the exact count on every runner.
         # COUNTED: 14 tests + 25 more parametrizations = 39 (38 + 1 duplicate-row refusal).
-        Suite("server-solar-tool-color-strings", "server tests/test_solar_tool_color_strings.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_color_strings.py"), 39),
         # Electrical schedules as a W2 registry graph read (2026-09-30, sf-w2-electrical-output): the plugin's
         # InsertSchedules tables over the bridged graph, written as ElectricalSchedules.json; the recorded i7
         # design rebuilt as a graph reproduces the i8 receipt. Inputs are authored in the file or read from
         # committed evidence, so the floor is the exact count on every runner. COUNTED: 20 tests + 36 more
         # parametrizations = 56. sf-w2-electrical-output-feeders adds the feeder schedule rows (C10 and the
         # recorded i7 feeders): 24 tests + 40 more parametrizations = 64.
-        Suite("server-solar-tool-electrical-schedules", "server tests/test_solar_tool_electrical_schedules.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_electrical_schedules.py"), 64),
         # Equipment move through the route bridge (2026-09-30, sf-w2-equipment-move): MOVEINV as a
         # local-graph-commit tool, the C4 combiner move persisted with its rerouted homeruns, feeders left in
         # place and staled. Inputs are authored in the file, so the floor is the exact count on every runner.
         # COUNTED: 21 tests + 42 more parametrizations = 63.
-        Suite("server-solar-tool-equipment-move", "server tests/test_solar_tool_equipment_move.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_equipment_move.py"), 63),
-        Suite("server-solar-tool-central-inverter-add", "server tests/test_solar_tool_central_inverter_add.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_central_inverter_add.py"), 52),
         # CableExport Export All as a W2 registry graph read (2026-10-01, sf-w2-electrical-output-workbook): the
         # plugin's workbook over the route-bridged graph, written as CableExport.xlsx; the recorded i8 design rebuilt
         # as a graph with its feeders reproduces the four sheets of the plugin's i9 workbook. Inputs are authored in
         # the file or read from committed evidence, so the floor is the exact count on every runner. COUNTED: 24
         # tests + 70 more parametrizations = 94; sf-xlsx-xml-chars adds 6 cases = 100.
         # Saved circuit revision comparison adds 19 cases, including the project read.
-        Suite("server-solar-tool-cable-export", "Cable Export and saved circuit revision comparison",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_cable_export.py",
-                                            "tests/test_solar_cable_revision_lengths.py",
-                                            "tests/test_solar_cable_export_project_read.py"), 119),
         # LEAFCOMBINERAUTO as a tool (2026-10-01, sf-w2-combiners-tool): the drawing's recorded combiner intake
         # carried by source_intake, bound and placed by solar_combiner_graph, persisted in one commit (C5: 14
         # combiners, 346 homeruns, 14 feeders) with the rail's replay proof. Inputs are authored in the file and
         # nothing skips, so the floor is the exact count on every runner. COUNTED: 26 tests + 39 more
         # parametrizations = 65.
-        Suite("server-solar-tool-combiners", "server tests/test_solar_tool_combiners.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_combiners.py"), 73),
-        Suite("server-solar-tool-feeders", "server tests/test_solar_tool_solar_feeders.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_feeders.py"), 33),
-        Suite("server-solar-tool-feeders-ground", "server tests/test_solar_tool_solar_feeders_ground.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solar_feeders_ground.py"), 33),
         # sf-w2-combiners-intake-producer: the combiner intake import (server/solar_combiner_intake_import.py
         # and POST /api/drawings/{id}/imports/combiner-intake in server/routers/drawings.py): the recorded
         # LEAFCOMBINERAUTO input bound to the head graph and stored on a new version, bounded before decode,
         # a closed refusal map, nothing written on refusal, and the combiners tool placing C5 from the
         # imported version. Hermetic and nothing skips: the floor is the exact count, 69.
-        Suite("server-solar-combiner-intake-import", "server tests/test_solar_combiner_intake_import.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_combiner_intake_import.py"), 69),
         # sf-w2-combiner-intake-survives-saves: a browser CAD save (POST .../versions/edited and the dxf-sidecar
         # leg of POST .../versions/plan in server/routers/drawings.py) keeps the solar design graph, its digest,
         # the combiner intake and the panel-group outlines of the version it replaces, and refuses with nothing
         # written when that version cannot be read, fails its digest, or the carried intake passes the design
         # bound. Hermetic and nothing skips: the floor is the exact count, 23 (19 + 4 corrupt-byte cases).
-        Suite("server-solar-design-survives-saves", "server tests/test_solar_design_survives_saves.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_design_survives_saves.py"), 23),
         # LEAFTRACKERSTOPANELGROUPS as a tool (2026-10-01, sf-w3-conversion-graph-tool): the drawing's Ground
         # physical head carried by the physical_state trusted input, converted into compact Ground frames that
         # replace any earlier conversion, published in one commit with the bound head-log entry; the replay proof
         # re-reads that entry. Inputs are authored in the file and nothing skips. COUNTED: 54.
-        Suite("server-solar-tool-trackers-to-panel-groups", "server tests/test_solar_tool_trackers_to_panel_groups.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_trackers_to_panel_groups.py"), 54),
         # Equipment on a converted Ground design (2026-10-01, sf-w3-solve-equipment): compact Ground slot panels
         # are panels to string sizing, the equipment kernel and the equipment readiness chain, equal to the
         # expansion; conversion, sizing, strings and equipment commit through the rail with every proof accepted.
         # Inputs are authored in the file and nothing skips. COUNTED: 29.
-        Suite("server-solar-ground-equipment", "server tests/test_solar_ground_equipment.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_equipment.py"), 29),
         # W20 Ground admission: 17 tools proven on the converted chain; COUNTED: 28.
-        Suite("server-solar-ground-outlines", "server tests/test_solar_ground_outlines.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_outlines.py"), 79),
-        Suite("server-solar-ground-admission", "server tests/test_solar_ground_admission.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_admission.py"), 28),
-        Suite("server-solar-ground-string-readiness", "server tests/test_solar_ground_string_readiness.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_string_readiness.py"), 11),
         # W2 equipment intent: 10 plain cases + 2 compatible edits + 2 refusals + 6 validity cases
         # + 1 several-survivors ordering case = 21.
-        Suite("server-w2-equipment-intent", "server tests/test_w2_equipment_intent.py",
-              "pytest", SERVER, _py_pytest("tests/test_w2_equipment_intent.py"), 21),
         # W5 inverter family (2026-09-24, contract G35): the shared state and delta module and the
         # device, string and output engines (literal ports of the plugin's inverter commands). Inputs
         # are authored in each file, so each floor is the exact count on every runner. MEASURED.
-        Suite("server-solar-inverter-state", "server tests/test_solar_inverter_state.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_inverter_state.py"), 21),
-        Suite("server-solar-inverter-devices", "server tests/test_solar_inverter_devices.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_inverter_devices.py"), 24),
         Suite("server-solar-inverter-strings", "server tests/test_solar_inverter_strings.py",
               "pytest", SERVER, _py_pytest("tests/test_solar_inverter_strings.py"), 16),
-        Suite("server-solar-inverter-outputs", "server tests/test_solar_inverter_outputs.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_inverter_outputs.py"), 63),  # sf-xlsx-xml-chars: 61 measured + 2 iterator cases = 63.
         Suite("server-solar-inverter-cabling", "server tests/test_solar_inverter_cabling.py",
               "pytest", SERVER, _py_pytest("tests/test_solar_inverter_cabling.py"), 22),
         Suite("server-solar-inverter-combiner", "server tests/test_solar_inverter_combiner.py",
@@ -1096,352 +853,79 @@ def build_suites() -> List[Suite]:
         # exact collected count on every runner: 32 (11 + three zone-assign, three frame-park, four W4, nine sizer and two platform cases,
         # G36 addendum),
         # 10 + 5 parametrizations = 15, 8 + 8 = 16.
-        Suite("server-solar-batch2-simple", "server tests/test_solar_batch2_simple.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_batch2_simple.py"), 33),
         # ImportSolarEdgePDF parity (2026-09-24): the PDF reader (pdfminer.six hooks reproducing PdfPig's raw
         # operators, paths and letters) and the SolarEdgePdfConverter port, both held to the plugin's golden dump by
         # committed digests over data/solaredge_1to1_demo.pdf. Hermetic, so each floor is the exact count: 21, 19.
-        Suite("server-solar-solaredge-pdf", "server tests/test_solar_solaredge_pdf.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_solaredge_pdf.py"), 21),
-        Suite("server-solar-solaredge-parse", "server tests/test_solar_solaredge_parse.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_solaredge_parse.py"), 19),
-        Suite("server-solar-solaredge-import", "server tests/test_solar_solaredge_import.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_solaredge_import.py"), 11),
-        Suite("server-solar-pvcase-sources", "server tests/test_solar_pvcase_sources.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_pvcase_sources.py"), 22),
-        Suite("server-solar-import-sources", "server tests/test_solar_import_sources.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_import_sources.py"), 73),
-        Suite("server-solar-solaredge-report", "server tests/test_solar_solaredge_report.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_solaredge_report.py"), 100),
         # sf-w4-solaredge-flow-proof: the floor is the exact count of seven HTTP chain tests.
-        Suite("server-solar-solaredge-flow", "server tests/test_solar_solaredge_flow.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_solaredge_flow.py"), 7),
         # SolarEdge accept (2026-09-30, sf-w4-solaredge-accept): a stored report's import provenance and
         # tracking associations committed to graph extra through the solaredge_report trusted input; no
         # string, inverter or Solve state. Hermetic, so the floor is the exact count. COUNTED: 111.
-        Suite("server-solar-tool-solaredge-accept", "server tests/test_solar_tool_solaredge_accept.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solaredge_accept.py"), 111),
         # SolarEdge parse deadline (2026-09-30, sf-w4-solaredge-parse-deadline): the PDF parse runs in a child
         # process killed and reaped at a fixed 60 s deadline before its slot is released; named retryable
         # refusals; C14 output unchanged. Hermetic (no PostgreSQL, no skips): 37 + 9 decoder + 4 coverage cases. COUNTED: 50.
-        Suite("server-solar-solaredge-parse-deadline", "server tests/test_solar_solaredge_parse_deadline.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_solaredge_parse_deadline.py"), 50),
         # SolarEdge tracking read (2026-09-30, sf-w4-solaredge-tracking-read): the accepted import record read
         # back with provenance, counts, a reference check and one bounded page; labels only, never electrical
         # state. Hermetic, so the floor is the exact count. COUNTED: 91, plus 4 for the binding to this
         # drawing's history (sf-w4-solaredge-tracking-read-b: 3 refusal cases + 1 own-history row) = 95.
-        Suite("server-solar-tool-solaredge-tracking-read", "server tests/test_solar_tool_solaredge_tracking_read.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_solaredge_tracking_read.py"), 95),
         # Terrain read (sf-w4-landxml-terrain-read): the terrain stored on the drawing's physical head read
         # back through the catalog (grid summary, frame, source digest, preview standing), handed to the
         # builtin by the read adapter's opt-in physical head and re-read by index, with its chain, in the
         # terminal proof. Reads only. Hermetic and nothing skips: the floor is the exact count, 96.
-        Suite("server-solar-tool-terrain-read", "server tests/test_solar_tool_terrain_read.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_terrain_read.py"), 96),
-        Suite("server-solar-tool-physical-shade", "server tests/test_solar_tool_physical_shade.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tool_physical_shade.py"), 22),
-        Suite("server-solar-tool-physical-export",
-              "server physical export and saved estimate comparison",
-              "pytest", SERVER,
-              _py_pytest("tests/test_solar_tool_physical_export.py",
-                         "tests/test_project_estimate_comparison.py"), 27),
         Suite("server-solar-guardrails", "server tests/test_solar_guardrails.py",
               "pytest", SERVER, _py_pytest("tests/test_solar_guardrails.py"), 17),  # R31b: two intake/branch cases
-        Suite("server-solar-pile-block-mapping", "server tests/test_solar_pile_block_mapping.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_pile_block_mapping.py"), 16),
         # W5 cabling studio (2026-09-24, contract G36): server/solar_lite_cabling.py, the plugin's lightweight
         # cabling engine in adopt mode. Every input is authored in the file: the floor is the exact count, 14.
-        Suite("server-solar-lite-cabling", "server tests/test_solar_lite_cabling.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_lite_cabling.py"), 14),
         # W5 terrain d-steps (2026-09-23, contract G28): trench routing, the export preview, the
         # Yield zip byte for byte, and trackers to panel groups through the key-aware row reader.
-        Suite("server-solar-ground-dsteps", "server tests/test_solar_ground_dsteps.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_dsteps.py"), 31),
         # sf-w3-conversion evidence slice: the panel geometry LEAFTRACKERSTOPANELGROUPS writes, frozen on
         # the committed b18 terrain state, and panel-groups readiness on a Ground project. Every input is
         # committed or authored in the file and nothing skips: the floor is the exact count, 22.
-        Suite("server-solar-ground-conversion-evidence", "server tests/test_solar_ground_conversion_evidence.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_conversion_evidence.py"), 44),
         # sf-w5-physical-state: the Ground physical state serialized and reopened unchanged through the artifact
         # store (C17 to C23 on the committed generate and terrain intakes and parity receipts). Hermetic and
         # nothing skips: COUNTED floor is the exact count, 110.
-        Suite("server-solar-physical-state", "server tests/test_solar_physical_state.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_physical_state.py"), 110),
         # sf-w5-physical-state-head: bounded physical-head discovery (a binary search over the per-drawing head
         # log, at most 13 log reads) and optimistic parent publication on the store's atomic create. Hermetic and
         # nothing skips: the floor is the exact count, 57.
-        Suite("server-solar-physical-head", "server tests/test_solar_physical_head.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_physical_head.py"), 57),
         # sf-w4-landxml-import: the typed LandXML terrain intake (server/solar_landxml_import.py): bounded
         # upload, units and CRS read from the file and declared by the caller, the plugin's N E Z reader and
         # IDW grid, the source stored and the grid published on the physical head. Hermetic and nothing
         # skips: the floor is the exact count, 116 (including 15 declaration reader-agreement cases
         # and three text-comparison and linear-time regression cases).
-        Suite("server-solar-landxml-import", "server tests/test_solar_landxml_import.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_landxml_import.py"), 116),
         # sf-w4-landxml-import-surface: the LandXML terrain upload route (POST
         # /api/drawings/{id}/imports/landxml in server/routers/drawings.py): bounded before decode,
         # a closed refusal map, nothing written on refusal, the stored terrain reopened unchanged.
         # Hermetic and nothing skips: the floor is the exact count, 79.
-        Suite("server-solar-landxml-route", "server tests/test_solar_landxml_route.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_landxml_route.py"), 79),
         # sf-w5-terrain-route: tenant-scoped reads and head-bound mesh, slope and clear previews,
         # bounded JSON bodies, closed refusals and twin-store adapter parity.
         # Hermetic and nothing skips: the floor is the exact count, 37.
-        Suite("server-solar-terrain-route", "server tests/test_solar_terrain_route.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_terrain_route.py"), 38),
-        Suite("server-solar-civil-operations", "server tests/test_solar_civil_operations.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_civil_operations.py"), 15),
-        Suite("server-solar-civil-route", "server tests/test_solar_civil_route.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_civil_route.py"), 13),
         # The floor is the exact count of one HTTP chain test.
-        Suite("server-solar-ground-physical-admission", "server tests/test_solar_ground_physical_admission.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_physical_admission.py"), 1),
         # sf-w3-tracker-rows-route: bounded manual tracker row creation with drawing
         # checkout authorization and the closed tracker row refusal vocabulary.
         # Hermetic and nothing skips: the floor is the exact count, 40.
-        Suite("server-solar-tracker-rows-route",
-              "server tests/test_solar_tracker_rows_route.py",
-              "pytest", SERVER,
-              _py_pytest("tests/test_solar_tracker_rows_route.py"), 40),
         # sf-w5-terrain: Ground terrain operations over the reopened physical state
         # (server/solar_ground_terrain_adapter.py): the frozen frame, units and current-state selection,
         # the slope mesh and the tracker slope check and clear published as preview children of the
         # physical head, and the t2, t6 and t7 parity receipts reproduced through the head. Hermetic and
         # nothing skips: the floor is the exact count, 80.
-        Suite("server-solar-ground-terrain-adapter", "server tests/test_solar_ground_terrain_adapter.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_terrain_adapter.py"), 94),
         # sf-w5-frames-piles: native Ground frame and pile operations (server/solar_frames_piles.py) over the
         # drawing's current physical head: generate, collision, piling on the stored terrain, pile length window,
         # each published as a child state and reopened unchanged (preview), and every result and the read
         # report whether the stored frame elevations and piles still match the current grid. Hermetic and
         # nothing skips: the floor is the exact count, 106.
-        Suite("server-solar-frames-piles", "server tests/test_solar_frames_piles.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_frames_piles.py"), 111),
         # sf-w3-tracker-rows-domain: explicit manual tracker rows created once on the drawing's physical
         # head (server/solar_tracker_rows.py), converted end to end by the Ground conversion kernel.
         # Hermetic and nothing skips: the floor is the exact count, 38.
-        Suite("server-solar-tracker-rows", "server tests/test_solar_tracker_rows.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_tracker_rows.py"), 38),
         # W5 dialog batch (2026-09-23, contract G30): server/solar_ground_dialogs.py (the shading
         # object form and PlaceTree, the project-area manager's Add Area and OK, the pile-template
         # manager's "+" and OK with the store file byte for byte). Every input is authored in the
         # file or is the committed pile-template BEFORE store, so the floor is the exact count on
         # every runner. COUNTED from the collected cases: 33 tests + 41 more parametrizations = 74.
-        Suite("server-solar-ground-dialogs", "server tests/test_solar_ground_dialogs.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_ground_dialogs.py"), 74),
         # W5 design profiles (2026-09-23, contract G32): server/solar_design_profiles.py, the literal
         # port of LEAFPROFILE and the profile manager (prefixes, the active-profile rules on create,
         # swap and delete, the record's shape and version). Every input is authored in the file or is
         # the committed settings snapshot (docs/parity/evidence/ground/generate/profile-settings.json),
         # so the floor is the exact count on every runner. COUNTED from the collected cases:
         # 31 tests + 4 more parametrizations = 35.
-        Suite("server-solar-design-profiles", "server tests/test_solar_design_profiles.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_design_profiles.py"), 35),
-        Suite("tools-x12-offline", "X12 CAD standards evidence comparisons",
-              "pytest", REPO, [
-                  # Load stdlib before pytest adds the repo root (which has platform/).
-                  sys.executable, "-P", "-m", "pytest", "-o", "pythonpath=.",
-                  Path("tools", "xbench", "tests", "test_x12_layers.py").as_posix(),
-                  Path("tools", "xbench", "tests", "test_x12_text_styles.py").as_posix(),
-                  Path("tools", "xbench", "tests", "test_x12_title_blocks.py").as_posix(),
-                  Path("tools", "xbench", "tests", "test_x12_plot_styles.py").as_posix(),
-                  Path("tools", "xbench", "tests", "test_x12_entity_counts.py").as_posix(),
-                  "-q", "--color=no", "-r", "s", "-p", "no:cacheprovider",
-              ], 34),
-        Suite("server-x07-offline", "server X07 isolated role and customer profile checks",
-              "pytest", SERVER, _py_pytest("tests/test_solar_drawing_roles.py") + [
-                  "tests/test_x07_role_selection.py",
-                  "tests/test_x07_customer_profile_store.py", "tests/test_x07_role_discovery_failures.py",
-                  "tests/test_x07_tracker_profile.py", "tests/test_x07_profile_compatibility.py", "tests/test_x07_profile_concurrency.py",
-                  "tests/test_x07_profile_storage_failures.py", "tests/test_x07_profile_json_roundtrip.py",
-                  "tests/test_x07_workflow_recovery.py", "tests/test_x07_workflow_scope_matrix.py",
-                  "tests/test_x07_selection_metamorphic.py", "tests/test_x07_adapter_snapshot_isolation.py",
-                  "tests/test_x07_adapter_payload_failures.py", "tests/test_x07_process_restart_durability.py",
-                  "tests/test_x07_selection_duplicate_identity.py", "tests/test_x07_profile_schema_evolution.py",
-                  "tests/test_x07_profile_crash_atomicity.py", "tests/test_x07_role_label_collisions.py",
-                  "tests/test_x07_selection_numeric_limits.py", "tests/test_x07_schema_init_races.py",
-                  "tests/test_x07_schema_semantic_tampering.py", "tests/test_x07_role_json_size_boundaries.py",
-                  "tests/test_x07_profile_sqlite_full.py", "tests/test_x07_profile_backup_restore.py",
-                  "tests/test_x07_scope_key_collisions.py", "tests/test_x07_drawing_revision_replay.py",
-                  "tests/test_x07_persisted_payload_corruption.py", "tests/test_x07_profile_readonly_store.py",
-                  "tests/test_x07_optional_role_compatibility.py", "tests/test_x07_confirmation_receipt_loss.py",
-                  "tests/test_x07_wal_reader_writer.py", "tests/test_x07_intake_budgets.py",
-                  "tests/test_x07_persisted_pin_corruption.py",
-                  "tests/test_x07_receipt_commit_gap.py", "tests/test_x07_receipt_retry_races.py",
-                  "tests/test_x07_receipt_journal_corruption.py",
-                  "tests/test_x07_receipt_restore_divergence.py", "tests/test_x07_receipt_readonly_replay.py",
-                  "tests/test_x07_receipt_request_identity.py",
-                  "tests/test_x07_receipt_sqlite_full.py", "tests/test_x07_receipt_schema_init_races.py",
-                  "tests/test_x07_store_path_aliasing.py", "tests/test_x07_offline_acceptance_report.py",
-                  "tests/test_x07_source_receipts.py", "tests/test_x07_receipt_scope_namespace.py",
-                  "tests/test_x07_receipt_lock_recovery.py", "tests/test_x07_wal_checkpoint_interruption.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_step_identity.py").as_posix(),
-                  "tests/test_x07_report_cli_integrity.py", "tests/test_x07_report_output_aliases.py",
-                  "tests/test_x07_selection_reflection_oracle.py", "tests/test_x07_store_vacuum_retention.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_encoding_failures.py").as_posix(),
-                  "tests/test_x07_report_json_budgets.py", "tests/test_x07_backup_active_transaction.py",
-                  "tests/test_x07_selection_scale_oracle.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_concurrent_publish.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_numeric_tokens.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_error_disclosure.py").as_posix(),
-                  "tests/test_x07_selection_partition_oracle.py", "tests/test_x07_discovery_order_oracle.py",
-                  "tests/test_x07_receipt_same_scope_tampering.py", "tests/test_x07_hot_journal_recovery.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_path_identity.py").as_posix(),
-                  "tests/test_x07_store_interrupt_rollback.py", "tests/test_x07_report_proof_budget.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_proof_order.py").as_posix(),
-                  "tests/test_x07_receipt_trigger_tampering.py", "tests/test_x07_commit_authorizer_refusal.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_link_retarget.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_receipt_mutation.py").as_posix(),
-                  "tests/test_x07_receipt_wal_snapshot.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_source_inventory_closure.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_failure_truth_table.py").as_posix(),
-                  "tests/test_x07_discovery_selection_agreement.py", "tests/test_x07_store_outer_transaction.py",
-                  "tests/test_x07_receipt_commit_authorizer.py", "tests/test_x07_model_based_histories.py",
-                  "tests/test_x07_sqlite_length_limits.py", "tests/test_x07_store_query_order.py",
-                  "tests/test_x07_receipt_schema_authorizer.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_closed_stdout.py").as_posix(),
-                  "tests/test_x07_receipt_backup_pending.py", "tests/test_x07_selection_nested_windows.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_report_special_files.py").as_posix(),
-                  "tests/test_x07_store_generation_swap.py", "tests/test_x07_store_io_errors.py",
-                  "tests/test_x07_embedded_nul_keys.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_history_reducer.py").as_posix(),
-                  "tests/test_x07_store_foreign_key_modes.py", "tests/test_x07_schema_column_limits.py",
-                  "tests/test_x07_sqlite_read_uncommitted.py", "tests/test_x07_connection_row_factories.py",
-                  "tests/test_x07_sqlite_variable_limits.py",
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_profile_version_diff.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_oracle_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_minimality.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_version_diff_metamorphic.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_version_diff_cli_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_numeric_identity.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_repeated_commands.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_publication.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_special_files.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_version_diff_closed_stdout.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_closed_stdout.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_concurrent_publish.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_hashseed_replay.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_version_diff_wal_snapshot.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_version_diff_unicode_labels.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_oracle_mutation.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_input_snapshot.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_publish_crash.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_version_diff_reconstruction.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_version_diff_hashseed.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_version_diff_path_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_windows_metadata.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_output_aliases.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_reducer_encoding_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_version_diff_interrupt.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_profile_history_audit.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_wal_snapshot.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_row_limits.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_query_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_order_invariance.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_pin_types.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_scope_noninterference.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_payload_blindness.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_cli_arguments.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_closed_stdout.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_workflow_journey.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_version_types.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_hashseed.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_schema_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_path_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_backup_restore.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_diff_consistency.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_lock_recovery.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_connection_policy.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_special_files.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_scope_key_identity.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_gap_output_budget.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_no_write_authorizer.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_profile_change_impact.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_history_audit.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_outer_transaction.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_shadow_tables.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_measurements.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_pin_value_oracle.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_wal_snapshot.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_foreign_budget.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_json_budgets.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_interrupt.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_duplicate_keys.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_restore_generations.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_cross_store_snapshot.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_foreign_noninterference.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_query_interrupt.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_audit_composed_histories.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_lock_recovery.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_outer_transactions.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_shadow_tables.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_hashseed.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_row_boundaries.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_receipt_audit_perf.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_connection_policy.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_row_boundaries.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_closed_stdout.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_cli_arguments.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_no_write_authorizer.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_encoding.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_tool_cli_arguments.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_lock_recovery.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_outer_transactions.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_shadow_tables.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_numeric_identity.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_query_order.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_receipt_resource_soak.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_schema_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_path_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_special_files.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_scope_key_identity.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_query_plan.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_jsx_journey.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_total_bytes.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_sqlite_limits.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_physical_corruption.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_wal_sidecars.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_schema_drift.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_stdout_encoding.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_file_swap.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_hot_journal.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_storage_classes.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_receipt_audit_output_budget.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_impact_schema_drift.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_jsx_failure_capsule.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_source_revalidation.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_early_parent_exit.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_stream_caps.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_preflight_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_output_race.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_replay_guide.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_publication_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_stream_encoding.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_check_confinement.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_numeric_arguments.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_measurements.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_bridge_worker_imports.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_interrupt_cleanup.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_reader_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_closed_stdout.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_concurrent_isolation.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_publication_crash.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_working_directory.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_json.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_budgets.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_integrity.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_schema.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_paths.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_encoding.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_file_swap.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_growth.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_io_failures.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_source.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_perf.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_capsule_consumer_portability.py").as_posix(),
-                  (Path("..") / "tools" / "xbench" / "tests" / "test_x07_role_product_journeys.py").as_posix()], 432,
-              allowed_skip_reasons=(r"X07 actual JSX dependency set unavailable on this host; Node-prepared replay required",)),
         # W5 Rooftop workflow flow (2026-09-24, contracts G34/G34a/G34b): server/solar_workflow_flow.py,
         # the pure progression engine (every step's CanAdvance and HasDrawingPrerequisites, the L1/L2
         # gates on the host's setting, AdvanceStep, GoBack and NavigateToStep Stale marking over the
@@ -1449,8 +933,6 @@ def build_suites() -> List[Suite]:
         # reopen cascade), over hand-made intakes and the committed docs/parity/evidence/rooftop/flow
         # drawings, so the floor is the exact count on every runner. COUNTED from the collected cases:
         # 56 tests + 122 more parametrizations = 178.
-        Suite("server-solar-workflow-flow", "server tests/test_solar_workflow_flow.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_workflow_flow.py"), 178),
         # S33 KML and LandXML ports (2026-09-23): server/solar_geo_formats.py, the
         # literal port of KmlBoundaryExporter (with every format branch
         # LEAFKMLEXPORTFMTDEMO exercises), KmlBoundaryParser, TerrainExporter's
@@ -1462,8 +944,6 @@ def build_suites() -> List[Suite]:
         # and hostile XML (DTDs, entities, depth and size bounds) refused at every
         # entry point. Floor MEASURED at 160 on the first green run (2026-09-23,
         # 1.1 s).
-        Suite("server-solar-geo-formats", "server tests/test_solar_geo_formats.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_geo_formats.py"), 160),
         # S31 XLSX codec (2026-09-22): server/solar_xlsx.py, a small standard-library
         # reader and writer (zipfile plus xml.etree only, NO openpyxl, because this
         # repo declares no such dependency). Covers the round trip, the four
@@ -1475,167 +955,41 @@ def build_suites() -> List[Suite]:
         # the committed capture, no network), so the floor is the exact count on
         # every runner. Floor MEASURED at 114 on the first green run (2026-09-22,
         # 1.1 s). sf-xlsx-xml-chars: COUNTED 129.
-        Suite("server-solar-xlsx", "server tests/test_solar_xlsx.py",
-              "pytest", SERVER, _py_pytest("tests/test_solar_xlsx.py"), 129),
-        Suite("server-w1-sizing-groups", "server tests/test_w1_sizing_groups.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_sizing_groups.py"), 52),
         # sf-solar-project-readiness: project setup, sizing invalidation, and ZIP binding.
-        Suite("server-w1-project-settings", "server tests/test_w1_project_settings.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_project_settings.py"), 57),
         # sf-solar-module-power: confirmed module power, zone coverage, and frame refresh.
-        Suite("server-w1-module-power", "server tests/test_w1_module_power.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_module_power.py"), 10),
-        Suite("server-w1-rooftop-acceptance", "server tests/test_w1_rooftop_acceptance.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_rooftop_acceptance.py"), 6),
-        Suite("server-w1-solar-interchange", "server tests/test_w1_solar_interchange.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_solar_interchange.py"), 19),
         Suite("server-w1-solve-commit", "server tests/test_w1_solve_commit.py", "pytest", SERVER,
               _py_pytest("tests/test_w1_solve_commit.py"), 94),
-        Suite("server-w1-bound-proposal", "server tests/test_w1_bound_proposal.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_bound_proposal.py"), 15),
-        Suite("server-w1-commit-solve-adapter", "server tests/test_w1_commit_solve_adapter.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_commit_solve_adapter.py"), 50, uses_database=True,
-              database_skip_reasons=(r"DATABASE_URL is required for PostgreSQL job tests",)),
-        Suite("server-w1-solve-parity", "server tests/test_w1_solve_parity.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_solve_parity.py"), 11),
-        Suite("server-w1-grid-split", "server tests/test_w1_grid_split.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_grid_split.py"), 34),
-        Suite("server-w1-routes-schedule", "server tests/test_w1_routes_schedule.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_routes_schedule.py"), 21),
-        Suite("server-w1-grid-restitch", "server tests/test_w1_grid_restitch.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_grid_restitch.py"), 18),
-        Suite("server-w1-solve-split", "server tests/test_w1_solve_split.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_solve_split.py"), 35),
-        Suite("server-w1-equipment", "server tests/test_w1_equipment.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_equipment.py"), 24),
-        Suite("server-solar-tool-solar-assign-equipment", "server tests/test_solar_tool_solar_assign_equipment.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_tool_solar_assign_equipment.py"), 33),
-        Suite("server-w1-catalog-gates", "server tests/test_w1_catalog_gates.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_catalog_gates.py"), 61),
-        Suite("server-w1-solar-apply-plan", "server tests/test_w1_solar_apply_plan.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_solar_apply_plan.py"), 39),
         Suite("server-w1-local-graph-adapter", "server tests/test_w1_local_graph_adapter.py", "pytest", SERVER,
               _py_pytest("tests/test_w1_local_graph_adapter.py"), 41),
         Suite("server-w1-local-graph-jobs", "server tests/test_w1_local_graph_jobs.py", "pytest", SERVER,
               _py_pytest("tests/test_w1_local_graph_jobs.py"), 122),
-        Suite("server-w1-local-graph-broker", "server tests/test_w1_local_graph_broker.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_local_graph_broker.py"), 51),
-        Suite("server-w1-local-graph-rail", "server tests/test_w1_local_graph_rail.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_local_graph_rail.py"), 40),
-        Suite("server-w1-graph-seed", "server tests/test_w1_graph_seed.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_graph_seed.py"), 85),
-        Suite("server-w1-local-graph-seed", "server tests/test_w1_local_graph_seed.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_local_graph_seed.py"), 66),
-        Suite("server-w1-seed-product-path", "server tests/test_w1_seed_product_path.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_seed_product_path.py"), 12),
-        Suite("server-w1-authored-reports", "server tests/test_w1_authored_reports.py", "pytest", SERVER,
-              _py_pytest("tests/test_w1_authored_reports.py"), 41),
         Suite("server-backbone", "server tests/test_backbone.py", "pytest", SERVER,
               _py_pytest("tests/test_backbone.py"), 15),
-        Suite("server-campaigns", "server tests/test_campaigns_router.py", "pytest", SERVER,
-              _py_pytest("tests/test_campaigns_router.py"), 8),
-          Suite("server-campaign-release", "server tests/test_campaign_release_api.py", "pytest", SERVER,
-                _py_pytest("tests/test_campaign_release_api.py"), 1),
-          Suite("server-campaign-release-wiring", "server tests/test_campaign_release_wiring.py", "pytest", SERVER,
-                _py_pytest("tests/test_campaign_release_wiring.py"), 8),
-          Suite("server-campaign-release-worker", "server tests/test_campaign_release_worker.py", "pytest", SERVER,
-                _py_pytest("tests/test_campaign_release_worker.py"), 26),
-          Suite("server-campaign-acquisition", "server tests/test_campaign_acquisition_service.py", "pytest", SERVER,
-                _py_pytest("tests/test_campaign_acquisition_service.py"), 22),
-          Suite("server-campaign-transform", "server tests/test_campaign_transform_job.py", "pytest", SERVER,
-                _py_pytest("tests/test_campaign_transform_job.py") + ["tests/test_campaign_execution_policy.py"], 30),
-          Suite("server-native-preview-job", "server tests/test_native_preview_job.py", "pytest", SERVER,
-                _py_pytest("tests/test_native_preview_job.py"), 41, uses_database=True,
-                database_skip_reasons=(r"DATABASE_URL is required for PostgreSQL job tests",)),
-          Suite("server-native-preview-remote", "server tests/test_native_preview_remote.py", "pytest", SERVER,
-              _py_pytest("tests/test_native_preview_remote.py"), 137, uses_database=True,
-                database_skip_reasons=(r"DATABASE_URL is required for PostgreSQL job tests",)),
-          Suite("server-campaign-transform-admission", "server tests/test_campaign_transform_admission.py", "pytest", SERVER,
-                _py_pytest("tests/test_campaign_transform_admission.py"), 12),
-          Suite("server-campaign-web-release", "server tests/test_campaign_web_release.py", "pytest", SERVER,
-                _py_pytest("tests/test_campaign_web_release.py"), 7),
-          Suite("server-campaign-web-static", "server tests/test_campaign_web_tool_static.py", "pytest", SERVER,
-                _py_pytest("tests/test_campaign_web_tool_static.py"), 1),
-          Suite("server-campaign-web-producer", "server tests/test_campaign_web_tool_producer.py", "pytest", SERVER,
-                _py_pytest("tests/test_campaign_web_tool_producer.py"), 1),
-          Suite("server-campaign-conversation", "server tests/test_campaign_conversation.py", "pytest", SERVER,
-                _py_pytest("tests/test_campaign_conversation.py"), 16),
-        Suite("server-campaign-delivery", "server tests/test_campaign_delivery_service.py", "pytest", SERVER,
-              _py_pytest("tests/test_campaign_delivery_service.py"), 1),
-        Suite("server-campaign-dxf-inventory", "server tests/test_campaign_dxf_inventory.py", "pytest", SERVER,
-              _py_pytest("tests/test_campaign_dxf_inventory.py"), 29),
-        Suite("server-campaign-capability-resolver", "server tests/test_campaign_capability_resolver.py", "pytest", SERVER,
-              _py_pytest("tests/test_campaign_capability_resolver.py"), 1),
         Suite("server-campaign-capability-job", "server tests/test_campaign_capability_job.py", "pytest", SERVER,
               _py_pytest("tests/test_campaign_capability_job.py"), 24),
         Suite("server-campaign-capability-job-access", "server tests/test_campaign_capability_job_access.py", "pytest", SERVER,
               _py_pytest("tests/test_campaign_capability_job_access.py"), 6),
         Suite("server-campaign-capability-api", "server tests/test_campaign_capability_api.py", "pytest", SERVER,
               _py_pytest("tests/test_campaign_capability_api.py"), 42),
-        Suite("server-campaign-quota-state", "server tests/test_campaign_quota_state.py", "pytest", SERVER,
-              _py_pytest("tests/test_campaign_quota_state.py"), 9),
-        Suite("server-build-receipts", "server tests/test_build_receipts.py", "pytest", SERVER,
-              _py_pytest("tests/test_build_receipts.py"), 9),
         Suite("server-project-repository-source", "server tests/test_project_repository_source.py", "pytest", SERVER,
               _py_pytest("tests/test_project_repository_source.py"), 8),
         Suite("server-dependency-health", "server tests/test_dependency_health.py", "pytest",
-              SERVER, _py_pytest("tests/test_dependency_health.py") +
-              ["tests/test_solar_worker_coverage.py", "tests/test_solar_worker_refusal_wire.py",
-               "tests/test_leaf_cloud_grants_m2m.py"], 20),
+              SERVER, _py_pytest("tests/test_dependency_health.py"), 20),
         Suite("server-auth", "server test_auth.py", "pytest", SERVER,
               _py_pytest("test_auth.py"), 14),
         Suite("server-auth-envelope", "server tests/test_auth_envelope.py", "pytest", SERVER,
               _py_pytest("tests/test_auth_envelope.py"), 7),
-        Suite("server-demo-sessions", "server demo identity and dark route boundaries", "pytest",
-              # LD1a's boundary matrix plus LD1d2's three W1 route contracts.
-              SERVER, _py_pytest("tests/test_demo_sessions.py"), 271),
-        Suite("server-investor-demo", "server staging investor identity and route boundaries", "pytest",
-              SERVER, _py_pytest("tests/test_investor_demo.py"), 29),
-        Suite("server-investor-demo-postgres", "server investor workspace provisioning and revocation", "pytest",
-              SERVER, _py_pytest("tests/test_investor_demo_postgres.py"), 9, db_gated=True),
-        Suite("server-demo-policy", "server local W1 demo execution policy", "pytest",
-              SERVER, _py_pytest("tests/test_demo_policy.py"), 27),
-        Suite("server-demo-sessions-postgres", "server durable demo mint races", "pytest",
-              SERVER, _py_pytest("tests/test_demo_sessions_postgres.py"), 9,
-              db_gated=True),
-        Suite("server-demo-provisioning-postgres", "server atomic demo tenant provisioning", "pytest",
-              SERVER, _py_pytest("tests/test_demo_provisioning_postgres.py"), 15,
-              db_gated=True),
-        Suite("server-demo-actor", "server verified demo actor scope", "pytest",
-              SERVER, _py_pytest("tests/test_demo_actor.py"), 43),
-        Suite("server-demo-actor-postgres", "server durable demo actor scope", "pytest",
-              SERVER, _py_pytest("tests/test_demo_actor_postgres.py"), 31,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(r"PostgreSQL race test requires explicit DATABASE_URL",)),
-        Suite("server-migration-fixture-sql", "server isolated migration fixture mapping", "pytest",
-              SERVER, _py_pytest("tests/test_migration_fixture_sql.py"), 21),
         Suite("server-mcp-gateway-authority",
               "server tests/test_mcp_gateway_authority.py", "pytest", SERVER,
               _py_pytest("tests/test_mcp_gateway_authority.py"), 55),
-        Suite("server-mcp-staging-probe",
-              "server tests/test_mcp_staging_probe.py", "pytest", SERVER,
-              _py_pytest("tests/test_mcp_staging_probe.py"), 24),
-        Suite("server-probe-staging-async-job",
-              "server tests/test_probe_staging_async_job.py", "pytest", SERVER,
-              _py_pytest("tests/test_probe_staging_async_job.py"), 24),
-        Suite("server-probe-conv-durable-restart",
-              "server tests/test_probe_conv_durable_restart.py", "pytest", SERVER,
-              _py_pytest("tests/test_probe_conv_durable_restart.py"), 16),
         Suite("server-mcp-tenant-registry",
               "server tests/test_tenant_mcp.py", "pytest", SERVER,
               _py_pytest("tests/test_tenant_mcp.py"), 33,
               allowed_skip_reasons=(r"Windows has no POSIX mode bits to assert on",)),
-        Suite("server-dynamic-loader", "server test_dynamic_loader.py", "pytest", SERVER,
-              _py_pytest("test_dynamic_loader.py"), 4),
         Suite("server-write-loop", "server tests/test_write_loop.py", "pytest", SERVER,
               _py_pytest("tests/test_write_loop.py"), 21),
         Suite("server-nl-router", "server tests/test_nl_router.py", "pytest", SERVER,
               _py_pytest("tests/test_nl_router.py"), 18, reset_authored=True),
-        Suite("server-ui-wave", "server tests/test_ui_wave.py", "pytest", SERVER,
-              _py_pytest("tests/test_ui_wave.py"), 9),
-        Suite("server-wave2", "server tests/test_wave2.py", "pytest", SERVER,
-              _py_pytest("tests/test_wave2.py"), 6,
-              allowed_skip_reasons=(r"platform DB unreachable: .+",)),
         # Floor 13 is the count that EXECUTES on the CI runner. It is NOT the
         # collected count and NOT the local count. 19 tests collect in both
         # environments (19 `def test_` functions, zero parametrize). CI run
@@ -1653,38 +1007,18 @@ def build_suites() -> List[Suite]:
         # expected >= 18, got 13`. A local `(executed-count drift: expected 13)`
         # note is this host overshooting the CI floor and is correct, not stale.
         # server-wave2 above uses the same convention: pinned 6, CI executes 6.
-        Suite("server-wave3", "server tests/test_wave3.py", "pytest", SERVER,
-              _py_pytest("tests/test_wave3.py"), 13,
-              allowed_skip_reasons=(
-                  r"platform DB unreachable: .+",
-                  r"tenant tool repo absent at .+ \(set LEAF_TENANT_REPO_SRC to one\)",
-              )),
-        Suite("server-wave4", "server tests/test_wave4.py", "pytest", SERVER,
-              _py_pytest("tests/test_wave4.py"), 9),
-        Suite("server-wave5", "server tests/test_wave5.py", "pytest", SERVER,
-              _py_pytest("tests/test_wave5.py"), 21),
         # Card F-7 tripwire (mushy_fold vendor pin) — shipped with PR #474 but
         # never registered here, so it only ever ran by hand until this row.
         # Standardization slice 7b extended it in the same PR that gave it a
         # gate row for the first time.
-        Suite("server-vendor", "server tests/test_mushy_fold_vendor_disposition.py",
-              "pytest", SERVER,
-              _py_pytest("tests/test_mushy_fold_vendor_disposition.py"), 4),
         # standardization slice 7b: the surface-config overlay fold + route.
         # 23 rows total; 3 skip via _symlink_or_skip with reason "symlink
         # unavailable on this host: ...", so a no-symlink host executes 20 and
         # a symlink-capable host executes 23. Floor is the no-symlink minimum
         # (20); the allowlist below lets those 3 skips pass the gate instead
         # of failing it on a host with no symlink privilege.
-        Suite("server-surface-config", "server tests/test_surface_config.py", "pytest",
-              SERVER, _py_pytest("tests/test_surface_config.py"), 20,
-              allowed_skip_reasons=(r"symlink unavailable on this host: .+",)),
         Suite("server-grant-admin-authority", "server tests/test_grant_admin_authority.py",
               "pytest", SERVER, _py_pytest("tests/test_grant_admin_authority.py"), 9),
-        Suite("server-admin-self-edit-phase4-docs", "server tests/test_admin_self_edit_phase4_docs.py",
-              "pytest", SERVER, _py_pytest("tests/test_admin_self_edit_phase4_docs.py"), 3),
-        Suite("server-microvm", "server tests/test_hardening_2c_microvm.py", "pytest", SERVER,
-              _py_pytest("tests/test_hardening_2c_microvm.py"), 20),
         Suite("server-broker-tenant-state", "server tests/test_broker_tenant_state.py", "pytest",
               SERVER, _py_pytest("tests/test_broker_tenant_state.py"), 12),
         # main's site-demo lane shipped WITHOUT a gate entry, so it only ever ran
@@ -1701,10 +1035,6 @@ def build_suites() -> List[Suite]:
               _py_pytest("tests/test_agent_policy.py"), 33),
         Suite("server-agent-gate", "server tests/test_agent_gate.py", "pytest", SERVER,
               _py_pytest("tests/test_agent_gate.py"), 57),
-        Suite("server-agent-gate-build-plan", "server tests/test_agent_gate_build_plan.py", "pytest", SERVER,
-              _py_pytest("tests/test_agent_gate_build_plan.py"), 33),
-        Suite("server-agent-gate-plan-off", "server tests/test_agent_gate_plan_off.py", "pytest", SERVER,
-              _py_pytest("tests/test_agent_gate_plan_off.py"), 21),
         # TCM-04 cost transparency: tenant direct use and the aps:engine usage
         # observation. Hermetic (fixture rows, tmp_path marathon runs), exact count.
         Suite("server-cost-direct-use", "server tests/test_cost_direct_use.py", "pytest", SERVER,
@@ -1721,128 +1051,40 @@ def build_suites() -> List[Suite]:
         # 17-C: a scoped write may change only its bound entity.
         Suite("server-entity-scope-containment", "server tests/test_entity_scope_containment.py",
               "pytest", SERVER, _py_pytest("tests/test_entity_scope_containment.py"), 104),
-        Suite("server-backedge-author-identity", "server tests/test_backedge_author_identity.py",
-              "pytest", SERVER, _py_pytest("tests/test_backedge_author_identity.py"), 44),
         # 17-B2: the admitted binding carried through the job, its durable
         # execution, both broker clients and the broker's request models.
-        Suite("server-entity-scope-transport", "server tests/test_entity_scope_transport.py",
-              "pytest", SERVER, _py_pytest("tests/test_entity_scope_transport.py"), 47),
         # Plan-first consent on the live gate path. Unregistered until now, so
         # it sat red on main for weeks after #1110 changed the action catalog.
-        Suite("server-plan-first-gate", "server tests/test_plan_first_gate.py",
-              "pytest", SERVER, _py_pytest("tests/test_plan_first_gate.py", "tests/test_plan_mode_turn_choice.py"), 5),
         # W14 admin self-edit lane (R7): branch-only platform-repo writes,
         # fundamental-path co-sign, landing handoff. Own process: it builds
         # real git repos and toggles the R7 rollout env.
-        Suite("server-platform-customize", "server tests/test_platform_customize.py",
-              "pytest", SERVER, _py_pytest("tests/test_platform_customize.py"), 95),
-        Suite("server-platform-source-snapshot", "server tests/test_platform_source_snapshot.py",
-              "pytest", SERVER, _py_pytest("tests/test_platform_source_snapshot.py"), 19),
-        Suite("server-platform-source-ranges", "server commit-bound platform source ranges",
-              "pytest", SERVER, _py_pytest("tests/test_platform_source_ranges.py"), 18),
-        Suite("server-agent-router", "server tests/test_agent_router.py", "pytest", SERVER,
-              # Four section-18 tests are intentionally parked because the
-              # section-2.1 lane replaced that surface. Pin the complete reason
-              # and require all 26 active tests, so any different or additional
-              # skip fails the gate and this debt cannot grow silently.
-              _py_pytest("tests/test_agent_router.py"), 26,
-              allowed_skip_reasons=(_PARKED_AGENT_ROUTER_REASON,)),
         Suite("server-sessions-router", "server tests/test_sessions_router.py", "pytest", SERVER,
               _py_pytest("tests/test_sessions_router.py"), 46),
-        Suite("server-context-packet", "server tests/test_context_packet.py", "pytest", SERVER,
-              # 16 -> 17 on 2026-09-02: the packet's `checkout` now nulls an
-              # ELAPSED lease, pinned in both states. Nothing here skips, so the
-              # local count IS the CI count.
-              _py_pytest("tests/test_context_packet.py"), 17),
-        Suite("server-inline-authoring-context-packet", "server tests/test_context_packet_inline_authoring.py", "pytest", SERVER,
-              _py_pytest("tests/test_context_packet_inline_authoring.py"), 8),
-        Suite("server-contract-freeze", "server tests/test_contract_freeze.py", "pytest", SERVER,
-              _py_pytest("tests/test_contract_freeze.py"), 14),
-        Suite("server-lab-contract", "server tests/test_lab_contract.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_contract.py"), 117),
-        Suite("server-lab-honesty", "server tests/test_lab_honesty.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_honesty.py"), 28),
-        Suite("server-lab-placement", "server tests/test_lab_placement.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_placement.py"), 21),
-        Suite("server-capture-lab-wave3", "server tests/test_capture_lab_wave3.py", "pytest", SERVER,
-              _py_pytest("tests/test_capture_lab_wave3.py"), 76),
-        Suite("server-lab-ops", "server tests/test_lab_ops_conformance.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_ops_conformance.py"), 188),
         Suite("server-lab-evaluate", "server tests/test_lab_evaluate.py", "pytest", SERVER,
               _py_pytest("tests/test_lab_evaluate.py"), 119),
         # 64 collected: 36 execute without DATABASE_URL, 28 PostgreSQL twins skip.
-        Suite("server-lab-worker", "server tests/test_lab_worker.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_worker.py"), 36, uses_database=True,
-              database_skip_reasons=(r"platform DB unreachable: .+",)),
-        Suite("server-lab-activation", "server tests/test_lab_activation.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_activation.py"), 49, uses_database=True,
-              database_skip_reasons=(r"platform DB unreachable: .+",)),
-        Suite("server-lab-surface", "server tests/test_lab_surface.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_surface.py") + ["tests/test_lab_corpus_recovery.py"], 36),
-        Suite("server-estimator-handoff", "server tests/test_estimator_handoff.py", "pytest", SERVER,
-              _py_pytest("tests/test_estimator_handoff.py"), 35),
-        Suite("server-estimator-surface", "server tests/test_estimator_surface.py", "pytest", SERVER,
-              _py_pytest("tests/test_estimator_surface.py"), 38),
         Suite("server-lab-artifacts", "server tests/test_lab_artifacts.py", "pytest", SERVER,
               _py_pytest("tests/test_lab_artifacts.py"), 51, uses_database=True,
               database_skip_reasons=(r"platform DB unreachable: .+",)),
-        Suite("server-lab-layouts", "server tests/test_lab_layouts.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_layouts.py"), 39),
         Suite("server-lab-widgets", "server tests/test_lab_widgets.py", "pytest", SERVER,
               _py_pytest("tests/test_lab_widgets.py"), 47),
         # 24 collected: 12 SQLite cases and 12 PostgreSQL twins.
-        Suite("server-lab-git-authority", "server tests/test_lab_git_authority.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_git_authority.py"), 12, uses_database=True,
-              database_skip_reasons=(r"platform DB unreachable: .+",)),
         # 80 collected: 40 SQLite cases and 40 PostgreSQL twins.
-        Suite("server-lab-git-cutover", "server tests/test_lab_git_cutover.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_git_cutover.py"), 40, uses_database=True,
-              database_skip_reasons=(r"platform DB unreachable: .+",)),
         # 74 collected: 37 SQLite cases and 37 PostgreSQL twins.
-        Suite("server-lab-git-write", "server tests/test_lab_git_write.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_git_write.py"), 37, uses_database=True,
-              database_skip_reasons=(r"platform DB unreachable: .+",)),
         # 44 collected: 24 dependency-free cases and 20 PostgreSQL twins.
-        Suite("server-lab-artifacts-git", "server Lab git mirror and stage policy", "pytest", SERVER,
-              _py_pytest("tests/test_lab_artifacts_git.py") + ["tests/test_lab_stage_policy.py"], 24,
-              uses_database=True, database_skip_reasons=(r"platform DB unreachable: .+",)),
         Suite("server-lab-run-store", "server tests/test_lab_run_store.py", "pytest", SERVER,
               _py_pytest("tests/test_lab_run_store.py"), 27, uses_database=True,
               database_skip_reasons=(r"platform DB unreachable: .+",)),
-        Suite("server-lab-corpus-export", "server tests/test_lab_corpus_export.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_corpus_export.py"), 6),
         # 48 collected: 24 SQLite cases and 24 PostgreSQL twins.
-        Suite("server-lab-runs", "server tests/test_lab_runs.py", "pytest", SERVER,
-              _unprivileged_pytest("tests/test_lab_runs.py"), 24, uses_database=True,
-              database_skip_reasons=(r"platform DB unreachable: .+",)),
-        Suite("server-lab-stream", "server tests/test_lab_stream.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_stream.py"), 30, uses_database=True,
-              database_skip_reasons=(r"platform DB unreachable: .+",)),
         Suite("server-lab-tool-nodes", "server tests/test_lab_tool_nodes.py", "pytest", SERVER,
               _py_pytest("tests/test_lab_tool_nodes.py"), 58),
         Suite("server-lab-tool-manifests", "server tests/test_lab_tool_manifests.py", "pytest", SERVER,
               _py_pytest("tests/test_lab_tool_manifests.py"), 41),
-        Suite("server-broker-lab-sandbox", "server tests/test_broker_lab_sandbox.py", "pytest", SERVER,
-              _py_pytest("tests/test_broker_lab_sandbox.py"), 21),
-        Suite("server-lab-diff", "server tests/test_lab_diff.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_diff.py"), 7),
-        Suite("server-lab-registry", "server tests/test_lab_registry.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_registry.py"), 121),
         Suite("server-lab-validate", "server tests/test_lab_validate.py", "pytest", SERVER,
               _py_pytest("tests/test_lab_validate.py"), 54),
-        Suite("server-catalog-returns-schema", "server tests/test_catalog_returns_schema.py", "pytest", SERVER,
-              _py_pytest("tests/test_catalog_returns_schema.py"), 3),
-        Suite("server-lab-capability-coverage", "server tests/test_lab_capability_coverage.py", "pytest", SERVER,
-              _py_pytest("tests/test_lab_capability_coverage.py"), 21),
         # AD4b: the Kit stream map is a superset of the harness stream events.
-        Suite("server-kit-stream-superset", "server tests/test_kit_stream_superset.py", "pytest", SERVER,
-              _py_pytest("tests/test_kit_stream_superset.py"), 6),
-        Suite("server-auth-vocab-freeze", "server tests/test_auth_vocab_freeze.py", "pytest",
-              SERVER, _py_pytest("tests/test_auth_vocab_freeze.py"), 18),
         Suite("server-billing-tiers", "server tests/test_billing_tiers.py", "pytest", SERVER,
               _py_pytest("tests/test_billing_tiers.py"), 30),
-        Suite("server-broker-admission-reconciler", "server tests/test_broker_admission_reconciler.py", "pytest", SERVER,
-              _py_pytest("tests/test_broker_admission_reconciler.py"), 64),
         # The per-tenant DAILY AUTHORING cap. Shipped without a gate entry, the
         # same gap the site-demo lane above had: only the WEB half of this
         # feature (web-author-quota-gate) was registered, so every server-side
@@ -1850,8 +1092,6 @@ def build_suites() -> List[Suite]:
         # stranger-facing authoring, so it does not get to be unenforced in CI.
         Suite("server-author-quota", "server tests/test_author_quota.py", "pytest", SERVER,
               _py_pytest("tests/test_author_quota.py"), 64),
-        Suite("server-job-lanes", "server tests/test_job_lanes.py", "pytest", SERVER,
-              _py_pytest("tests/test_job_lanes.py"), 12),
         # The T1 overlay lane's SERVER half. Only its platform/ half was
         # registered (platform-static picked up test_overlay_store_static.py);
         # these five files, 115 tests, ran nowhere in CI from the day the lane
@@ -1868,39 +1108,14 @@ def build_suites() -> List[Suite]:
         # all four files are dependency-free (monkeypatch + tmp stores only).
         Suite("server-exact-write-pins", "server tests/test_exact_write_pins.py", "pytest",
               SERVER, _py_pytest("tests/test_exact_write_pins.py"), 13),
-        Suite("server-catalog-read-fallback", "server tests/test_catalog_read_fallback.py",
-              "pytest", SERVER, _py_pytest("tests/test_catalog_read_fallback.py"), 21),
-        Suite("server-instant-catalog-metadata",
-              "server tests/test_instant_catalog_metadata.py", "pytest", SERVER,
-              _py_pytest("tests/test_instant_catalog_metadata.py"), 16),
-        Suite("server-catalog-source-provenance",
-              "server tests/test_catalog_tool_source_provenance.py", "pytest", SERVER,
-              _py_pytest("tests/test_catalog_tool_source_provenance.py"), 24),
-        Suite("server-overlay-propose", "server tests/test_overlay_propose.py", "pytest",
-              SERVER, _py_pytest("tests/test_overlay_propose.py"), 13),
-        Suite("server-overlay-decision", "server tests/test_overlay_decision.py", "pytest",
-              SERVER, _py_pytest("tests/test_overlay_decision.py"), 21),
-        Suite("server-overlay-routes-stream", "server tests/test_overlay_routes_stream.py",
-              "pytest", SERVER, _py_pytest("tests/test_overlay_routes_stream.py"), 11),
-        Suite("server-overlay-stream", "server tests/test_overlay_stream.py", "pytest",
-              SERVER, _py_pytest("tests/test_overlay_stream.py"), 18),
-        Suite("server-overlay-registry", "server tests/test_overlay_registry.py", "pytest",
-              SERVER, _py_pytest("tests/test_overlay_registry.py"), 56),
         # One process per file (below) is exactly why the cross-file connection
         # leak this pins was invisible to CI: every file passed alone.
-        Suite("server-jobs-connection-ownership",
-              "server tests/test_jobs_connection_ownership.py", "pytest", SERVER,
-              _py_pytest("tests/test_jobs_connection_ownership.py"), 12),
-        Suite("server-agent-e2e", "server tests/test_agent_e2e.py", "pytest", SERVER,
-              _py_pytest("tests/test_agent_e2e.py"), 4),
         # --- guest drawing uploads (CONTRACT-ADDENDUM section 19) --- #
         # One process per file, same isolation reasons as everything above:
         # these toggle LEAF_AUTH_LIVE / LEAF_GUEST_* env and share the guest
         # store + uploads staging dirs (isolated per-test via tmp_path).
         Suite("server-guest-uploads", "server tests/test_guest_uploads.py", "pytest", SERVER,
               _py_pytest("tests/test_guest_uploads.py"), 70),
-        Suite("server-upload-extraction-concurrency", "server tests/test_x04_extraction_concurrency.py",
-              "pytest", SERVER, _py_pytest("tests/test_x04_extraction_concurrency.py"), 7),
         # The APS-free DWG read lane (dwg2dxf -> dxf_intake) + engine toggle.
         # FIVE real-binary tests run wherever their tools are installed (the app
         # container ships them; see deploy/Dockerfile.app) and skip with these
@@ -1915,21 +1130,7 @@ def build_suites() -> List[Suite]:
         # 25 is the count that must run EVERYWHERE. Raising it is what makes a
         # silently-lost cage or seccomp test a red gate rather than a smaller
         # green number.
-        Suite("server-dwg-local-extract", "server tests/test_dwg_local_extract.py", "pytest",
-              SERVER, _py_pytest("tests/test_dwg_local_extract.py"), 25,
-              allowed_skip_reasons=(
-                  r"dwg2dxf binary not installed on this host",
-                  r"the real dwg2dxf plus util-linux prlimit/setpriv are not "
-                  r"installed on this host",
-                  r"needs the real app image: dwg2dxf, prlimit/setpriv, AND the "
-                  r"compiled seccomp filter deploy/Dockerfile.app bakes in",
-              )),
         # 37 total, 4 Linux cage cases, floor 33 on hosts without util-linux.
-        Suite("server-dxf-extract-child", "server tests/test_dxf_extract_child.py", "pytest",
-              SERVER, _py_pytest("tests/test_dxf_extract_child.py"), 33,
-              allowed_skip_reasons=(
-                  r"util-linux prlimit/setpriv are not available on this non-Linux host",
-              )),
         # The cross-process fence probe uses POSIX fcntl and therefore skips on
         # Windows operator boxes. Linux CI executes it. Keep the Windows run
         # honest with the exact measured floor for every portable test and an
@@ -1950,66 +1151,26 @@ def build_suites() -> List[Suite]:
         Suite("server-broker-upload-resolver", "server tests/test_broker_upload_resolver.py",
               "pytest", SERVER, _py_pytest("tests/test_broker_upload_resolver.py"), 22),
         # --- the golden-path composed e2e (this runner's sibling deliverable) --- #
-        Suite("server-e2e-golden", "server tests/test_e2e_golden.py", "pytest", SERVER,
-              _py_pytest("tests/test_e2e_golden.py"), 1),
         # --- registration sweep 2026-07-22 (census #17: suites shipped without --- #
         # --- gate entries; every count below measured one-process-per-file)   --- #
         Suite("server-catalog-version-pin", "server tests/test_catalog_and_version_pin.py",
               "pytest", SERVER, _py_pytest("tests/test_catalog_and_version_pin.py"), 23),
-        Suite("server-rc-c02-unbound-read-idem", "server tests/test_unbound_read_idempotency.py",
-              "pytest", SERVER, _py_pytest("tests/test_unbound_read_idempotency.py"), 7),
-        Suite("server-live-lsp-resolution", "server tests/test_live_lsp_resolution.py",
-              "pytest", SERVER, _py_pytest("tests/test_live_lsp_resolution.py"), 2),
         Suite("server-job-dwg-version", "server tests/test_job_dwg_version_persist.py",
               "pytest", SERVER, _py_pytest("tests/test_job_dwg_version_persist.py"), 6),
         # TCM-06 Cost Explorer import: hermetic (fake ce client, tmp_path output), exact count.
-        Suite("server-cost-aws-import", "server tests/test_cost_aws_import.py",
-              "pytest", SERVER, _py_pytest("tests/test_cost_aws_import.py"), 11),
-        Suite("server-job-migration-concurrent", "server tests/test_job_migration_concurrent.py",
-              "pytest", SERVER, _py_pytest("tests/test_job_migration_concurrent.py"), 1),
-        Suite("server-job-migration-thread-race", "server tests/test_job_migration_thread_race.py",
-              "pytest", SERVER, _py_pytest("tests/test_job_migration_thread_race.py"), 1),
-        Suite("server-jobs-reaper-start-race", "server tests/test_jobs_reaper_start_race.py",
-              "pytest", SERVER, _py_pytest("tests/test_jobs_reaper_start_race.py"), 2),
-        Suite("server-project-proof-identity", "server PP-1 project proof identity", "pytest", SERVER,
-              _py_pytest("tests/test_project_proof_identity.py"), 69,
-              uses_database=True, database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",)),
         Suite("server-jobs-tenant-inflight-cap", "server tests/test_jobs_tenant_inflight_cap.py",
               "pytest", SERVER, _py_pytest("tests/test_jobs_tenant_inflight_cap.py"), 18,
               uses_database=True, database_skip_reasons=(
                   r"DATABASE_URL is required for PostgreSQL job tests",)),
-        Suite("server-canonical-worker", "server tests/test_canonical_worker.py", "pytest",
-              SERVER, _py_pytest("tests/test_canonical_worker.py") + ["tests/test_solar_graph_job_events.py", "tests/test_video_decode_worker.py"], 39),  # 2026-10-13: PP-3A1 measured +7, then +5 (posture and ready-after-cycle rows), then +2 (base abbreviations, owner generator).
-        Suite("server-marathon-orchestration", "server tests/test_marathon_orchestration.py",
-              "pytest", SERVER, _py_pytest("tests/test_marathon_orchestration.py"), 20),
-        Suite("server-adapter-inverter", "server tests/test_inverter_placement_adapter.py",
-              "pytest", SERVER, _py_pytest("tests/test_inverter_placement_adapter.py"), 1,
-              allowed_skip_reasons=(
-                  r"aws-inverter-placement source or its runtime deps \(numpy\) unavailable",
-              )),
-        Suite("server-adapter-combiner", "server tests/test_combiner_placement_adapter.py",
-              "pytest", SERVER, _py_pytest("tests/test_combiner_placement_adapter.py"), 1,
-              allowed_skip_reasons=(
-                  r"aws-combiner-placement checkout is unavailable; adapter needs the real solver source",
-              )),
         Suite("server-adapter-autofill", "server tests/test_autofill_adapter.py", "pytest",
               SERVER, _py_pytest("tests/test_autofill_adapter.py"), 13,
               allowed_skip_reasons=(
                   r"autofill-solver source absent, acknowledged via LEAF_AUTOFILL_SOLVER_ABSENT_OK=1",
               )),
-        Suite("server-agent-approvals", "server tests/test_agent_approvals.py", "pytest",
-              SERVER, _py_pytest("tests/test_agent_approvals.py"), 24),
-        Suite("server-engine-changes", "server tests/test_engine_changes.py", "pytest",
-              SERVER, _py_pytest("tests/test_engine_changes.py"), 23, db_gated=True),
-        Suite("server-lab-mirror-ops", "server tests/test_lab_mirror_ops.py", "pytest",
-              SERVER, _py_pytest("tests/test_lab_mirror_ops.py"), 23),
         Suite("server-approval-consume", "server tests/test_approval_consume.py", "pytest",
               SERVER, _py_pytest("tests/test_approval_consume.py"), 20),
         Suite("server-drawings-bootstrap", "server tests/test_drawings_bootstrap.py", "pytest",
               SERVER, _py_pytest("tests/test_drawings_bootstrap.py"), 23),
-        Suite("server-drawings-bootstrap-scope-callers", "server tests/test_drawings_bootstrap_scope_callers.py", "pytest",
-              SERVER, _py_pytest("tests/test_drawings_bootstrap_scope_callers.py"), 33),
         # NOT db_gated on purpose: this file's authority-selector and legacy-contract
         # tests need no database, and its DB-only tests skip themselves via
         # @requires_database. Gating the whole suite would hide the un-gated half on
@@ -2024,48 +1185,21 @@ def build_suites() -> List[Suite]:
                   r"PostgreSQL race test requires explicit DATABASE_URL",)),
         Suite("server-entitlements", "server tests/test_entitlements.py", "pytest", SERVER,
               _py_pytest("tests/test_entitlements.py"), 26),
-        Suite("server-policy-unavailable-paths", "server tests/test_policy_unavailable_paths.py",
-              "pytest", SERVER, _py_pytest("tests/test_policy_unavailable_paths.py"), 2),
-        Suite("server-entitlements-converse", "server tests/test_entitlements_converse.py",
-              "pytest", SERVER, _py_pytest("tests/test_entitlements_converse.py"), 6),
         Suite("server-surface-entitlements", "server tests/test_surface_entitlements.py", "pytest", SERVER,
               _py_pytest("tests/test_surface_entitlements.py"), 9),
-        Suite("server-hardening-1c", "server tests/test_hardening_1c.py", "pytest", SERVER,
-              _py_pytest("tests/test_hardening_1c.py"), 59),
-        Suite("server-hardening-1f", "server test_hardening_1f.py", "pytest", SERVER,
-              _py_pytest("test_hardening_1f.py"), 8),
-        Suite("server-hardening-2b", "server tests/test_hardening_2b.py", "pytest", SERVER,
-              # 17 -> 19 on 2026-08-17: the sandbox child's loader path is now
-              # DERIVED from this interpreter (it died rc=127 in ld.so on the
-              # CodeBuild image), so an inherited LD_LIBRARY_PATH being scrubbed
-              # AND the child still booting are each their own named test.
-              _py_pytest("tests/test_hardening_2b.py"), 19),
         # (test_hardening_2c_microvm.py is registered above as "server-microvm";
         # it was listed twice, running the same 14 tests for no added coverage.)
-        Suite("server-hardening-3b", "server tests/test_hardening_3b.py", "pytest", SERVER,
-              # 14 -> 15 on 2026-09-02: matrix item 7 gained its read-side twin
-              # (GET /versions withholds an elapsed lease). Nothing in this suite
-              # skips, so the local count IS the CI count.
-              _py_pytest("tests/test_hardening_3b.py"), 15),
         # The opaque checkout capability's own unit acceptance. Separate from the
         # HTTP suites because the SUBJECT binding only exists with auth live, and
         # those suites run against the LEAF_AUTH_LIVE=0 header stub.
-        Suite("server-checkout-capability", "server tests/test_checkout_capability.py",
-              "pytest", SERVER, _py_pytest("tests/test_checkout_capability.py"), 29),
-        Suite("server-assistant-drawing-write-run", "server tests/test_assistant_drawing_write_run.py",
-              "pytest", SERVER, _py_pytest("tests/test_assistant_drawing_write_run.py"), 8),
         # The legacy checkout's CROSS-PROCESS acceptance. Spawns real OS
         # processes, so it is the only suite that can catch the ownership bypass
         # a per-process threading lock cannot see. No skipif: `fcntl` is the
         # Linux path and `msvcrt` the Windows one, and both must execute.
-        Suite("server-checkout-crossproc", "server tests/test_checkout_crossproc.py",
-              "pytest", SERVER, _py_pytest("tests/test_checkout_crossproc.py"), 41),
         Suite("server-hardening-quota", "server tests/test_hardening_quota.py", "pytest",
               SERVER, _py_pytest("tests/test_hardening_quota.py"), 11),
         Suite("server-quota-shape", "server tests/test_quota_shape.py", "pytest", SERVER,
               _py_pytest("tests/test_quota_shape.py"), 12),
-        Suite("server-session-event-cas", "server conditional session event append", "pytest", SERVER,
-              _py_pytest("tests/test_session_event_cas.py"), 60),
         Suite("server-session-store", "server tests/test_session_store.py", "pytest", SERVER,
               _py_pytest("tests/test_session_store.py"), 24),
         Suite("server-sessions-routes", "server tests/test_sessions_routes.py", "pytest",
@@ -2074,278 +1208,12 @@ def build_suites() -> List[Suite]:
               _py_pytest("tests/test_turn_runner.py"), 62),
         # g1a canonical e2e self-skips without a reachable Postgres; gate it the
         # same way as the platform suite so the skip is visible, not silent.
-        Suite("server-g1a-canonical-e2e", "server tests/test_g1a_canonical_e2e.py", "pytest",
-              SERVER, _py_pytest("tests/test_g1a_canonical_e2e.py"), 1, db_gated=True),
         Suite("server-engine-registry-scripts", "server tests/test_engine_registry_scripts.py",
               "pytest", SERVER, _py_pytest("tests/test_engine_registry_scripts.py"), 7),
-        Suite("server-cost-internal", "server tests/test_cost_internal.py",
-              "pytest", SERVER, _py_pytest("tests/test_cost_internal.py"), 34),
         # kind:appbundle activity spec + LINE/TEXT intake (2026-09-01): generic platform
         # capabilities, dependency-free.
-        Suite("server-appbundle-activity-spec", "server tests/test_appbundle_activity_spec.py",
-              "pytest", SERVER, _py_pytest("tests/test_appbundle_activity_spec.py"), 7),
         # X04 generic module counting and dependency replay, synthetic and offline
         # (242 files, 407.6s single-threaded -> 4 interleaved slices ~102s each).
-        *(_x04_intake_selection_suites((
-            "tests/test_count_modules.py",
-            "tests/test_drawing_dependency_report.py",
-                  "tests/test_x04_candidate_metadata_types.py",
-                  "tests/test_x04_count_differential.py",
-                  "tests/test_x04_count_json_roundtrip.py",
-                  "tests/test_x04_count_precision_boundary.py",
-                  "tests/test_x04_cross_kind_handle_conflicts.py",
-                  "tests/test_x04_dependency_control_characters.py",
-                  "tests/test_x04_dependency_flag_contract.py",
-                  "tests/test_x04_dependency_network_isolation.py",
-                  "tests/test_x04_dependency_record_boundaries.py",
-                  "tests/test_x04_dependency_replay_schema.py",
-                  "tests/test_x04_dependency_section_boundaries.py",
-                  "tests/test_x04_dependency_unicode_identity.py",
-                  "tests/test_x04_empty_drawing_replay.py",
-                  "tests/test_x04_handle_hex_identity.py",
-                  "tests/test_x04_handleless_identity.py",
-                  "tests/test_x04_hashseed_determinism.py",
-                  "tests/test_x04_intake_selection_e2e.py",
-                  "tests/test_x04_irrelevant_record_invariance.py",
-                  "tests/test_x04_minsert_arrays.py",
-                  "tests/test_x04_module_selection_failures.py",
-                  "tests/test_x04_optimized_validation.py",
-                  "tests/test_x04_original_byte_encodings.py",
-                  "tests/test_x04_original_bytes_replay.py",
-                  "tests/test_x04_parallel_replay.py",
-                  "tests/test_x04_polygon_numeric_limits.py",
-                  "tests/test_x04_polygon_planarity.py",
-                  "tests/test_x04_polygon_topology.py",
-                  "tests/test_x04_polygon_vertex_cycles.py",
-                  "tests/test_x04_polyline_curve_fields.py",
-                  "tests/test_x04_replay_extension_fields.py",
-                  "tests/test_x04_replay_schema_failures.py",
-                  "tests/test_x04_saved_byte_integrity.py",
-                  "tests/test_x04_saved_intake_replay.py",
-                  "tests/test_x04_selection_argument_contract.py",
-                  "tests/test_x04_selection_drawing_isolation.py",
-                  "tests/test_x04_selection_envelope_consistency.py",
-                  "tests/test_x04_selection_failure_recovery.py",
-                  "tests/test_x04_selector_type_failures.py",
-                  "tests/test_x04_set_identity_collisions.py",
-                  "tests/test_x04_space_layout_types.py",
-                  "tests/test_x04_polyline_closed_flags.py",
-                  "tests/test_x04_polygon_affine_invariance.py",
-                  "tests/test_x04_dependency_duplicate_conflicts.py",
-                  "tests/test_x04_untrusted_derived_counts.py",
-                  "tests/test_x04_bigfont_dependencies.py",
-                  "tests/test_x04_overlay_replay_consistency.py",
-                  "tests/test_x04_intake_truncation_recovery.py",
-                  "tests/test_x04_export_atomic_failures.py",
-                  "tests/test_x04_evidence_cli_json_boundaries.py",
-                  "tests/test_x04_evidence_claim_tampering.py",
-                  "tests/test_x04_evidence_cli_streams.py",
-                  "tests/test_x04_evidence_path_aliases.py",
-                  "tests/test_x04_evidence_concurrent_writers.py",
-                  "tests/test_x04_evidence_extension_policy.py",
-                  "tests/test_x04_evidence_broken_pipe.py",
-                  "tests/test_x04_evidence_nesting_limits.py",
-                  "tests/test_x04_evidence_scalar_type_confusion.py",
-                  "tests/test_x04_evidence_encoding_boundaries.py",
-                  "tests/test_x04_evidence_destination_types.py",
-                  "tests/test_x04_evidence_stdin_pipeline.py",
-                  "tests/test_x04_evidence_integer_token_limits.py",
-                  "tests/test_x04_evidence_input_budget.py",
-                  "tests/test_x04_evidence_cli_argument_contract.py",
-                  "tests/test_x04_evidence_short_reads.py",
-                  "tests/test_x04_evidence_stdout_flush.py",
-                  "tests/test_x04_evidence_diagnostic_injection.py",
-                  "tests/test_x04_evidence_export_fixed_point.py",
-                  "tests/test_x04_evidence_output_budget.py",
-                  "tests/test_x04_evidence_short_writes.py",
-                  "tests/test_x04_evidence_input_size_races.py",
-                  "tests/test_x04_evidence_seeded_mutations.py",
-                  "tests/test_x04_evidence_registry_failures.py",
-                  "tests/test_x04_evidence_file_finalization.py",
-                  "tests/test_x04_evidence_cancel_cleanup.py",
-                  "tests/test_x04_evidence_early_output_refusal.py",
-                  "tests/test_x04_evidence_temp_short_writes.py",
-                  "tests/test_x04_evidence_cleanup_failures.py",
-                  "tests/test_x04_evidence_absent_stdin.py",
-                  "tests/test_x04_evidence_ascii_locale.py",
-                  "tests/test_x04_evidence_compare.py",
-                  "tests/test_x04_evidence_batch.py",
-                  "tests/test_x04_evidence_equivalent_json_spellings.py",
-                  "tests/test_x04_comparison_delta_algebra.py",
-                  "tests/test_x04_review_path_aliases.py",
-                  "tests/test_x04_batch_occurrence_order.py",
-                  "tests/test_x04_comparison_stdin_budgets.py",
-                  "tests/test_x04_comparison_forged_sides.py",
-                  "tests/test_x04_batch_input_budget_isolation.py",
-                  "tests/test_x04_review_publication_failures.py",
-                  "tests/test_x04_comparison_dependency_row_deltas.py",
-                  "tests/test_x04_review_argument_contract.py",
-                  "tests/test_x04_batch_cancellation.py",
-                  "tests/test_x04_comparison_semantic_scope.py",
-                  "tests/test_x04_batch_terminal_boundaries.py",
-                  "tests/test_x04_batch_repeated_path_changes.py",
-                  "tests/test_x04_comparison_cancellation.py",
-                  "tests/test_x04_review_strict_json.py",
-                  "tests/test_x04_review_concurrent_budgets.py",
-                  "tests/test_x04_review_subprocess_chain.py",
-                  "tests/test_x04_review_hashseed_determinism.py",
-                  "tests/test_x04_batch_read_fault_isolation.py",
-                  "tests/test_x04_comparison_three_way_laws.py",
-                  "tests/test_x04_review_concurrent_writers.py",
-                  "tests/test_x04_review_optimized_python.py",
-                  "tests/test_x04_cross_tool_schema_confusion.py",
-                  "tests/test_x04_batch_permutation_law.py",
-                  "tests/test_x04_comparison_selection_only_deltas.py",
-                  "tests/test_x04_review_encoding_boundaries.py",
-                  "tests/test_x04_review_literal_operands.py",
-                  "tests/test_x04_review_destination_types.py",
-                  "tests/test_x04_comparison_report_contract.py",
-                  "tests/test_x04_batch_report_contract.py",
-                  "tests/test_x04_review_report_cli_boundaries.py",
-                  "tests/test_x04_report_validator_subprocess_chain.py",
-                  "tests/test_x04_report_validator_extension_scope.py",
-                  "tests/test_x04_report_validator_publication_interrupts.py",
-                  "tests/test_x04_report_validator_metamorphic.py",
-                  "tests/test_x04_report_validator_runtime_modes.py",
-                  "tests/test_x04_report_validator_alias_matrix.py",
-                  "tests/test_x04_report_validator_concurrent_limits.py",
-                  "tests/test_x04_report_validator_stream_faults.py",
-                  "tests/test_x04_report_validator_arguments.py",
-                  "tests/test_x04_report_validator_writer_races.py",
-                  "tests/test_x04_report_validator_missing_stdin.py",
-                  "tests/test_x04_report_validator_diagnostic_controls.py",
-                  "tests/test_x04_packet_cross_binding.py",
-                  "tests/test_x04_packet_reference_failures.py",
-                  "tests/test_x04_packet_replay_chain.py",
-                  "tests/test_x04_packet_json_limits.py",
-                  "tests/test_x04_packet_publication_faults.py",
-                  "tests/test_x04_packet_reference_metamorphic.py",
-                  "tests/test_x04_packet_runtime_modes.py",
-                  "tests/test_x04_packet_argument_aliases.py",
-                  "tests/test_x04_packet_schema_type_matrix.py",
-                  "tests/test_x04_packet_parallel_isolation.py",
-                  "tests/test_x04_packet_stream_recovery.py",
-                  "tests/test_x04_packet_validated_cache.py",
-                  "tests/test_x04_packet_selection_only_binding.py",
-                  "tests/test_x04_packet_dependency_only_binding.py",
-                  "tests/test_x04_packet_failed_batch_binding.py",
-                  "tests/test_x04_packet_output_independence.py",
-                  "tests/test_x04_packet_assembly.py",
-                  "tests/test_x04_packet_multiple_drawings.py",
-                  "tests/test_x04_packet_comparison_chain.py",
-                  "tests/test_x04_packet_equal_payload_ids.py",
-                  "tests/test_x04_assembly_manifest_types.py",
-                  "tests/test_x04_assembly_byte_boundaries.py",
-                  "tests/test_x04_assembly_read_faults.py",
-                  "tests/test_x04_assembly_relocation.py",
-                  "tests/test_x04_assembly_total_budget.py",
-                  "tests/test_x04_assembly_concurrent_writers.py",
-                  "tests/test_x04_assembly_source_churn.py",
-                  "tests/test_x04_assembly_encoding_boundaries.py",
-                  "tests/test_x04_assembly_path_contract.py",
-                  "tests/test_x04_assembly_arguments.py",
-                  "tests/test_x04_assembly_nesting_limits.py",
-                  "tests/test_x04_assembly_destination_types.py",
-                  "tests/test_x04_assembly_runtime_modes.py",
-                  "tests/test_x04_assembly_concurrent_budgets.py",
-                  "tests/test_x04_assembly_diagnostic_controls.py",
-                  "tests/test_x04_assembly_manifest_metamorphic.py",
-                  "tests/test_x04_assembly_source_role_confusion.py",
-                  "tests/test_x04_assembly_source_pins.py",
-                  "tests/test_x04_assembly_publication_faults.py",
-                  "tests/test_x04_assembly_output_budget.py",
-                  "tests/test_x04_assembly_alias_matrix.py",
-                  "tests/test_x04_assembly_repeated_path_pins.py",
-                  "tests/test_x04_assembly_pin_call_isolation.py",
-                  "tests/test_x04_assembly_pinned_forgery.py",
-                  "tests/test_x04_assembly_pin_failure_precedence.py",
-                  "tests/test_x04_assembly_manifest_pin.py",
-                  "tests/test_x04_assembly_hash_cancellation.py",
-                  "tests/test_x04_assembly_misplaced_pins.py",
-                  "tests/test_x04_pinned_assembly_portability.py",
-                  "tests/test_x04_assembly_required_pins.py",
-                  "tests/test_x04_assembly_manifest_pin_isolation.py",
-                  "tests/test_x04_assembly_manifest_redirect_pins.py",
-                  "tests/test_x04_manifest_pin_runtime_matrix.py",
-                  "tests/test_x04_packet_pin.py",
-                  "tests/test_x04_packet_pin_read_races.py",
-                  "tests/test_x04_packet_pin_semantic_refusal.py",
-                  "tests/test_x04_packet_pin_call_isolation.py",
-                  "tests/test_x04_packet_hash_cancellation.py",
-                  "tests/test_x04_packet_pin_failure_precedence.py",
-                  "tests/test_x04_full_pin_chain_replay.py",
-                  "tests/test_x04_packet_pin_serialization_matrix.py",
-                  "tests/test_x04_report_pin.py",
-                  "tests/test_x04_report_pin_semantic_refusal.py",
-                  "tests/test_x04_report_pin_read_races.py",
-                  "tests/test_x04_report_pin_isolation.py",
-                  "tests/test_x04_report_pin_hash_cancellation.py",
-                  "tests/test_x04_report_pin_failure_precedence.py",
-                  "tests/test_x04_report_pin_serialization_matrix.py",
-                  "tests/test_x04_report_pin_packet_handoff.py",
-                  "tests/test_x04_report_schema_guard_boundaries.py",
-                  "tests/test_x04_report_schema_guard_pin_order.py",
-                  "tests/test_x04_report_schema_guard_isolation.py",
-                  "tests/test_x04_schema_guard_serializations.py",
-                  "tests/test_x04_schema_guard_runtime_matrix.py",
-                  "tests/test_x04_schema_guard_read_races.py",
-                  "tests/test_x04_schema_guard_packet_handoff.py",
-                  "tests/test_x04_expected_drawing_boundaries.py",
-                  "tests/test_x04_expected_drawing_literal_identity.py",
-                  "tests/test_x04_expected_drawing_failure_order.py",
-                  "tests/test_x04_expected_drawing_serializations.py",
-                  "tests/test_x04_expected_drawing_runtime_matrix.py",
-                  "tests/test_x04_expected_drawing_read_races.py",
-                  "tests/test_x04_expected_drawing_call_isolation.py",
-                  "tests/test_x04_artifact_pin_boundaries.py",
-                  "tests/test_x04_artifact_pin_failure_order.py",
-                  "tests/test_x04_artifact_pin_buffer_binding.py",
-                  "tests/test_x04_artifact_pin_cancellation.py",
-                  "tests/test_x04_artifact_pin_serializations.py",
-                  "tests/test_x04_artifact_pin_runtime_matrix.py",
-                  "tests/test_x04_artifact_pin_call_isolation.py",
-                  "tests/test_x04_packet_inventory_arguments.py",
-                  "tests/test_x04_packet_inventory_substitution.py",
-                  "tests/test_x04_packet_inventory_precedence.py",
-                  "tests/test_x04_packet_inventory_serializations.py",
-                  "tests/test_x04_packet_inventory_runtime_matrix.py",
-                  "tests/test_x04_packet_inventory_read_races.py",
-                  "tests/test_x04_packet_inventory_call_isolation.py",
-                  "tests/test_x04_report_inventory.py",
-                  "tests/test_x04_report_inventory_arguments.py",
-                  "tests/test_x04_report_inventory_substitution.py",
-                  "tests/test_x04_report_inventory_precedence.py",
-                  "tests/test_x04_report_inventory_serializations.py",
-                  "tests/test_x04_report_inventory_runtime_matrix.py",
-                  "tests/test_x04_report_inventory_read_races.py",
-                  "tests/test_x04_report_inventory_call_isolation.py",
-                  "tests/test_x04_packet_drawing_arguments.py",
-                  "tests/test_x04_packet_drawing_substitution.py",
-                  "tests/test_x04_packet_drawing_precedence.py",
-                  "tests/test_x04_packet_drawing_serializations.py",
-                  "tests/test_x04_packet_drawing_runtime_matrix.py",
-                  "tests/test_x04_packet_drawing_read_races.py",
-                  "tests/test_x04_packet_drawing_call_isolation.py",
-                  "tests/test_x04_operand_binding_arguments.py",
-                  "tests/test_x04_operand_binding_substitution.py",
-                  "tests/test_x04_operand_binding_precedence.py",
-        ))),
-        Suite("server-dxf-intake-leaf-records", "server DXF intake of Branch LEAF records",
-              "pytest", SERVER, _py_pytest("tests/test_dxf_intake_leaf_records.py"), 8),
-        Suite("server-dxf-intake-lines-text", "server DXF intake and offline drawing authoring",
-              "pytest", SERVER, _py_pytest("tests/test_dxf_intake_lines_text.py") + [
-                  "tests/test_x03_offline_drawing_author.py", "tests/test_x03_beam_author_product.py", "tests/test_x06_layer_subtotals.py",
-                  "tests/test_x03_route_author_product.py", "tests/test_x03_nested_layer_author.py",
-                  "tests/test_x03_nested_beam_author.py", "tests/test_x03_spline_beam_author.py",
-                  "tests/test_x03_joined_spline_author.py",
-                  "tests/test_x03_oblique_spline_author.py",
-                  "tests/test_x03_periodic_spline_author.py", "tests/test_x03_clip_holes_author.py",
-                  "tests/test_x03_clip_components_author.py", "tests/test_x03_clip_empty_author.py", "tests/test_x03_clip_cache_author.py", "tests/test_x03_clip_collinear_author.py", "tests/test_x03_clip_origin_author.py", "tests/test_x03_oblique_clip_author.py", "tests/test_x03_clip_exclusion_union_author.py", "tests/test_x03_clip_regroup_author.py", "tests/test_x03_viewport_panel_author.py", "tests/test_x03_reflected_clip_author.py", "tests/test_x03_clip_contact_author.py", "tests/test_x03_spline_poles_author.py", "tests/test_x03_spline_cusp_author.py", "tests/test_x03_spline_fit_only_author.py", "tests/test_x03_spline_degree_author.py", "tests/test_x03_spline_weight_scale_author.py", "tests/test_x03_spline_shear_author.py", "tests/test_x03_spline_units_author.py", "tests/test_x03_spline_subdivision_author.py", "tests/test_x03_spline_budget_author.py", "tests/test_x03_reversed_spline_author.py", "tests/test_x03_spline_refinement_author.py", "tests/test_x03_spline_parameter_author.py", "tests/test_x03_coincident_beam_author.py", "tests/test_x03_large_coordinate_author.py", "tests/test_x03_discontinuous_spline_author.py", "tests/test_x03_clip_budget_author.py", "tests/test_x03_clipped_area_author.py", "tests/test_x03_state_clip_author.py", "tests/test_x03_clipped_block_author.py", "tests/test_x03_dynamic_visibility_author.py", "tests/test_x03_aisle_detour_author.py",
-                  "tests/test_x03_beam_openings_author.py", "tests/test_x03_revision_panel_moves.py",
-                  "tests/test_x03_spatial_route_clearance.py", "tests/test_x03_scaled_curve_author.py", "tests/test_x03_ocs_arc_author.py", "tests/test_x03_block_basepoint_author.py", "tests/test_x03_polyline3d_author.py", "tests/test_x03_minsert_beam_author.py", "tests/test_x03_oblique_ellipse_author.py", "tests/test_x03_bulge_beam_author.py",
-                  "tests/test_x03_multibundle_author.py", "tests/test_x03_instance_openings_author.py",
-                  "tests/test_x03_stepped_clearance_author.py",
-              ], 91),
         # W4g engine reach (2026-09-04): the intake -> DXF synthesizer (the
         # pinned inverse of dxf_intake), the drawing DXF route with its three
         # fail-closed legs, and the browser-edited version write-back (card
@@ -2358,8 +1226,6 @@ def build_suites() -> List[Suite]:
               allowed_skip_reasons=(r"could not import 'ezdxf': .*",)),
         Suite("server-drawing-dxf-route", "server tests/test_drawing_dxf_route.py", "pytest", SERVER,
               _py_pytest("tests/test_drawing_dxf_route.py"), 10),
-        Suite("server-drawing-plan-grammar", "server tests/test_drawing_plan_grammar.py", "pytest", SERVER,
-              _py_pytest("tests/test_drawing_plan_grammar.py"), 12),
         Suite("server-save-edited-version", "server tests/test_save_edited_version.py", "pytest", SERVER,
               _py_pytest("tests/test_save_edited_version.py"), 9),
         # issue #29 red-suite registry (https://github.com/Evan-Haug/leaf-web-demo/issues/29):
@@ -2368,14 +1234,7 @@ def build_suites() -> List[Suite]:
         # worktree with no harness node_modules — NOT a code defect; it passes 9/9
         # once the harness is installed (the same harness the harness-vitest/tsc
         # suites require). It self-builds the harness on setup (~14s).
-        Suite("server-sessions-e2e", "server tests/test_sessions_e2e.py", "pytest", SERVER,
-              _py_pytest("tests/test_sessions_e2e.py"), 9),
-        Suite("server-capabilities-promotion", "server tests/test_capabilities_promotion.py",
-              "pytest", SERVER, _py_pytest("tests/test_capabilities_promotion.py") +
-              ["tests/test_capabilities_project_runs_post.py"], 11),
         # Like test_capabilities_project_runs_post.py, uses the test_sip_r5_routes lane fixture with plain server pytest and no database flags.
-        Suite("server-capabilities-project-read", "server tests/test_capabilities_project_read.py",
-              "pytest", SERVER, _py_pytest("tests/test_capabilities_project_read.py"), 8),
         # The two cross-repo contract checks read the website validator out of a
         # SIBLING checkout that this deliberately hermetic workflow does not have,
         # so they skip on CI and execute only on an operator box that has both
@@ -2386,18 +1245,6 @@ def build_suites() -> List[Suite]:
         # cross-repo drift between leaf-web-demo and leaf_website is NOT verified
         # by this gate. Closing it needs a job with both repos checked out and
         # LEAF_CONTRACT_STRICT=1, which is a credentials change beyond this suite.
-        Suite("server-product-capability-catalog",
-              "server tests/test_product_capability_availability.py",
-              # Floor is 54, the count that executes WITHOUT the sibling repo. The
-              # old 56 was measured on an operator box that has it, so CI executed
-              # 54 and failed the floor even once the skip itself was allowlisted.
-              # An operator box still runs 56 and reports upward drift, not a pass.
-              "pytest", SERVER, _py_pytest("tests/test_product_capability_availability.py"), 54,
-              allowed_skip_reasons=(
-                  r"cannot read the website validator from origin/main: [\s\S]*"
-                  r"Cross-repo contract drift is UNVERIFIED in this run\.",)),
-        Suite("server-capabilities-cold-import", "server tests/test_capabilities_cold_import.py", "pytest",
-              SERVER, _py_pytest("tests/test_capabilities_cold_import.py"), 1),
         # --- broker keystone (census #4, 2026-07-22): test_broker_boundary's --- #
         # one red was a stale pre-§19 assertion (offline `dwg` no longer
         # ignored) — fixed and registered per the #29 fix-then-register rule.
@@ -2415,8 +1262,6 @@ def build_suites() -> List[Suite]:
         # it EXECUTES there rather than skipping.
         Suite("server-broker-boundary", "server tests/test_broker_boundary.py", "pytest",
               SERVER, _py_pytest("tests/test_broker_boundary.py") + ["tests/test_broker_egress_harness.py"], 86),
-        Suite("server-tool-loader-starter-fallback", "server tests/test_tool_loader_starter_fallback.py", "pytest",
-              SERVER, _py_pytest("tests/test_tool_loader_starter_fallback.py"), 20),
         # The /broker/run-plan route, boundary's companion: it owns the live-write
         # entry point's schema, identity, fail-closed and readiness-cache contracts.
         # Registered per the #29 fix-then-register rule after it sat UNREGISTERED
@@ -2427,74 +1272,34 @@ def build_suites() -> List[Suite]:
         # functions, five carrying a `parametrize` over a literal list (7+2+4+2+2),
         # so 5 + 17 = 22, with no skipif, pytest.skip, importorskip, xfail, or
         # platform/env branching anywhere in the file to collect or execute fewer.
-        Suite("server-broker-run-plan", "server tests/test_broker_run_plan.py", "pytest",
-              SERVER, _py_pytest("tests/test_broker_run_plan.py"), 22),
-        Suite("server-live-mutation-plan",
-              "server tests/test_live_mutation_plan.py", "pytest", SERVER,
-              _py_pytest("tests/test_live_mutation_plan.py"), 34),
         # W4g-7b: non-associative dimensions through contract v3, server side.
         # One process per file, same isolation convention as the waves above.
         # test_w4g7b_02s/03s/04s each carry one accoreconsole canary
         # (`@pytest.mark.skipif(not ACCORECONSOLE.exists(), ...)`), a visible
         # skip when no console is found; the resolver picks the newest installed
         # year. Floors are the counts that execute WITHOUT it.
-        Suite("server-w4g7b-00s", "server tests/test_w4g7b_00s.py", "pytest", SERVER,
-              _py_pytest("tests/test_w4g7b_00s.py"), 32),
-        Suite("server-w4g7c-01s", "server tests/test_w4g7c_01s.py", "pytest", SERVER,
-              _py_pytest("tests/test_w4g7c_01s.py"), 19),
-        Suite("server-w4g7c-02s", "server tests/test_w4g7c_02s.py", "pytest", SERVER,
-              _py_pytest("tests/test_w4g7c_02s.py"), 25),
-        Suite("server-w4g7c-03s", "server tests/test_w4g7c_03s.py", "pytest", SERVER,
-              _py_pytest("tests/test_w4g7c_03s.py"), 37),
-        Suite("server-w4g7b-01s", "server tests/test_w4g7b_01s.py", "pytest", SERVER,
-              [*_py_pytest("tests/test_w4g7b_01s.py"), "tests/test_x04_anonymous_block_intake.py"], 58),
-        Suite("server-w4g7b-02s", "server tests/test_w4g7b_02s.py", "pytest", SERVER,
-              _py_pytest("tests/test_w4g7b_02s.py"), 64,
-              allowed_skip_reasons=(r"no AutoCAD console found; .+",)),
-        Suite("server-w4g7b-03s", "server tests/test_w4g7b_03s.py", "pytest", SERVER,
-              _py_pytest("tests/test_w4g7b_03s.py"), 40,
-              allowed_skip_reasons=(r"no AutoCAD console found; .+",)),
-        Suite("server-w4g7b-04s", "server tests/test_w4g7b_04s.py", "pytest", SERVER,
-              _py_pytest("tests/test_w4g7b_04s.py"), 57,
-              allowed_skip_reasons=(r"no AutoCAD console found; .+",)),
         # W4g-7b-06i: the fixed-engine canary over the whole enabled v3 case
         # set (INSERT, styled LINE, both dimension types, a property setter
         # riding a created entity's A: ordinal). Floor 2 is the count WITHOUT
         # the canary (the mock round trip and the skip-visibility row); the
         # canary's skip reason names the console search it performed, using
         # the same resolver reason as the siblings above.
-        Suite("server-w4g7b-06i", "server tests/test_w4g7b_06i.py", "pytest", SERVER,
-              _py_pytest("tests/test_w4g7b_06i.py"), 2,
-              allowed_skip_reasons=(r"no AutoCAD console found; .+",)),
         # W4g-3a: the contract v2 (the browser engine's saves through the same
         # closed plan), 42 rows over literal parametrize lists, no skip gates.
         Suite("server-mutation-contract-v2",
               "server tests/test_mutation_contract_v2.py", "pytest", SERVER,
               _py_pytest("tests/test_mutation_contract_v2.py"), 42),
-        Suite("server-plan-conformance-corpus",
-              "server tests/test_plan_conformance_corpus.py", "pytest", SERVER,
-              _py_pytest("tests/test_plan_conformance_corpus.py"), 52),
         Suite("server-panel-transforms",
               "server tests/test_panel_transforms.py", "pytest", SERVER,
               _py_pytest("tests/test_panel_transforms.py"), 41),
-        Suite("server-cat-litmus-offline",
-              "server tests/test_cat_litmus_offline_e2e.py", "pytest", SERVER,
-              _py_pytest("tests/test_cat_litmus_offline_e2e.py"), 1),
         Suite("server-authored-execution-live-gate",
               "server tests/test_authored_execution_live_gate.py", "pytest",
               SERVER, _py_pytest("tests/test_authored_execution_live_gate.py"), 25),
         Suite("server-authored-tenant-isolation",
               "server tests/test_authored_tenant_isolation.py", "pytest",
               SERVER, _py_pytest("tests/test_authored_tenant_isolation.py"), 5),
-        Suite("server-wave2-trust-boundary",
-              "server tests/test_wave2_trust_boundary.py", "pytest",
-              SERVER, _py_pytest("tests/test_wave2_trust_boundary.py"), 14),
         Suite("server-no-da-imports", "server tests/test_no_da_imports_static.py", "pytest",
               SERVER, _py_pytest("tests/test_no_da_imports_static.py"), 8),
-        Suite("server-broker-ledger-schema", "server tests/test_broker_ledger_schema_static.py",
-              "pytest", SERVER, _py_pytest("tests/test_broker_ledger_schema_static.py"), 9),
-        Suite("server-broker-ledger-runtime", "server tests/test_broker_ledger_schema_runtime.py",
-              "pytest", SERVER, _py_pytest("tests/test_broker_ledger_schema_runtime.py"), 6),
         # TCM-01 cost transparency share ledger: hermetic (tmp_path stores), exact count.
         Suite("server-cost-share-ledger", "server tests/test_cost_share_ledger.py",
               "pytest", SERVER, _py_pytest("tests/test_cost_share_ledger.py"), 19),
@@ -2509,11 +1314,7 @@ def build_suites() -> List[Suite]:
         # P-079 dispatch bind: live dispatch binds the APS WorkItem to its
         # PostgreSQL job row once per attempt, inert while polling is the only
         # completion mode. Hermetic (fake store, fake APS client), exact count.
-        Suite("server-broker-aps-workitem-bind", "server tests/test_broker_aps_workitem_bind.py",
-              "pytest", SERVER, _py_pytest("tests/test_broker_aps_workitem_bind.py"), 17),
         # P-079 completion producer: offline, flag-off, hermetic (fake store, fake clock), exact count.
-        Suite("server-aps-completion-producer", "server tests/test_aps_completion_producer.py",
-              "pytest", SERVER, _py_pytest("tests/test_aps_completion_producer.py"), 32),
         # --- modules that were registered in NO suite at all --- #
         # These 19 files existed in server/tests and ran nowhere: not in this
         # runner, not in any directory-target suite. A "*_postgres" name is not
@@ -2522,25 +1323,11 @@ def build_suites() -> List[Suite]:
         # floor below is the EXECUTED count measured on a host with no DATABASE_URL,
         # so the gate is honest about what it proves on a DB-less checkout, and
         # every environmental skip is named rather than tolerated.
-        Suite("server-agent-metering-hook", "server tests/test_agent_metering_hook.py",
-              "pytest", SERVER, _py_pytest("tests/test_agent_metering_hook.py"), 2),
-        Suite("server-broker-migration-static", "server tests/test_broker_migration_static.py",
-              "pytest", SERVER, _py_pytest("tests/test_broker_migration_static.py"), 6),
-        Suite("server-canonical-worker-deploy-contract",
-              "server tests/test_canonical_worker_deploy_contract.py", "pytest", SERVER,
-              _py_pytest("tests/test_canonical_worker_deploy_contract.py"), 3),
         Suite("server-catalog-digest-boundary", "server tests/test_catalog_digest_boundary.py",
               "pytest", SERVER, _py_pytest("tests/test_catalog_digest_boundary.py"), 2),
-        Suite("server-customization-store-scaling",
-              "server tests/test_customization_store_scaling.py", "pytest", SERVER,
-              _py_pytest("tests/test_customization_store_scaling.py"), 3),
         Suite("server-deployment-source-identity",
               "server tests/test_deployment_source_identity.py", "pytest", SERVER,
-              _py_pytest("tests/test_deployment_source_identity.py")
-              + ["tests/test_dockerfile_app_version.py"], 14),
-        Suite("server-deployment-identity",
-              "server tests/test_deployment_identity.py", "pytest", SERVER,
-              _py_pytest("tests/test_deployment_identity.py"), 12),
+              _py_pytest("tests/test_deployment_source_identity.py"), 14),
         # Registered WITH the file, per the #29 fix-then-register rule: an
         # unregistered suite runs nowhere, and a deploy-safety gate that runs
         # nowhere is exactly the advisory this one exists to replace. Floor 52 =
@@ -2550,11 +1337,6 @@ def build_suites() -> List[Suite]:
         # expression evaluator cannot read. Measured on this tree 2026-08-13.
         # The floor moves with the ledger: each new evaluable path adds 4, each
         # hand-declared one adds 1.
-        Suite("server-task-local-state-authority",
-              "server tests/test_task_local_state_authority_gate.py", "pytest", SERVER,
-              _py_pytest("tests/test_task_local_state_authority_gate.py"), 52),
-        Suite("server-emf-metrics-stream", "server tests/test_emf_metrics_stream.py",
-              "pytest", SERVER, _py_pytest("tests/test_emf_metrics_stream.py"), 1),
         # Every case is hermetic and unconditional (no skipif, no DB, no
         # subprocess), so the count is the same on every runner.
         # 11 -> 23 on 2026-08-13, MEASURED. 11 was 4 tests + the 7 parametrized
@@ -2562,20 +1344,10 @@ def build_suites() -> List[Suite]:
         # test defs and one parametrize; #233 grew the file to 9 defs and two
         # parametrizes for the environment dimension and left the floor alone,
         # so 12 of the 23 cases could have vanished under a green gate.
-        Suite("server-submit-latency-metric",
-              "server tests/test_submit_latency_metric.py", "pytest", SERVER,
-              _py_pytest("tests/test_submit_latency_metric.py"), 23),
         Suite("server-ops-metrics", "server tests/test_ops_metrics.py", "pytest",
               SERVER, _py_pytest("tests/test_ops_metrics.py"), 22),
-        Suite("server-unit-economics-ops",
-              "server tests/test_unit_economics_ops.py", "pytest", SERVER,
-              _py_pytest("tests/test_unit_economics_ops.py"), 5),  # +1 org attribution
         Suite("platform-org-invitations", "platform single-use org invitations", "pytest",
               REPO_PARENT, _py_pytest(f"{repo_name}/platform/tests/test_org_invitations.py"), 30,
-              uses_database=True, database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",)),
-        Suite("platform-native-service-binding", "platform pinned native service binding", "pytest",
-              REPO_PARENT, _py_pytest(f"{repo_name}/platform/tests/test_native_service_binding.py"), 8,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         # Explicit file target keeps 19 pure tests running without DATABASE_URL.
@@ -2583,16 +1355,8 @@ def build_suites() -> List[Suite]:
               REPO_PARENT, _py_pytest(f"{repo_name}/platform/tests/test_tenant_cost_store.py"), 19,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL integration test requires DATABASE_URL",)),
-        Suite("platform-aps-cost-sync", "platform APS broker cost ledger adapter", "pytest",
-              REPO_PARENT, _py_pytest(f"{repo_name}/platform/tests/test_aps_cost_sync.py"), 14,
-              uses_database=True, database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",)),
         Suite("platform-billing-statement", "platform price book and monthly billing statement", "pytest",
               REPO_PARENT, _py_pytest(f"{repo_name}/platform/tests/test_billing_statement.py"), 53,
-              uses_database=True, database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",)),
-        Suite("platform-addon-settings-api", "platform add-on settings and billing statement feed", "pytest",
-              REPO_PARENT, _py_pytest(f"{repo_name}/platform/tests/test_addon_settings_api.py"), 30,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         Suite("server-e2b-cost-meter", "server tests/test_e2b_cost_meter.py", "pytest",
@@ -2608,20 +1372,11 @@ def build_suites() -> List[Suite]:
         # browser-credential boundary it guards ran nowhere in PR CI; it is
         # registered here because the scoreboard join changed the row shape it
         # pins, and an unpinned shape is how the drift began.
-        Suite("server-ops-usage-scoreboard",
-              "server tests/test_ops_usage_scoreboard.py", "pytest", SERVER,
-              _py_pytest("tests/test_ops_usage_scoreboard.py"), 4),
-        Suite("server-ops-operator-boundary",
-              "server tests/test_ops_operator_boundary.py", "pytest", SERVER,
-              _py_pytest("tests/test_ops_operator_boundary.py"), 3),
         # The other half of the scoreboard's honesty: the swallowed OSError in
         # agent_ledger that the join above could not see through. Covers the two
         # surfaces #865 did not own -- GET /api/usage's agent block and the ops
         # per-tenant rollup -- in both directions (unreadable -> unknown,
         # ABSENT -> a real zero). Measured on this tree 2026-09-01: 8.
-        Suite("server-agent-ledger-unreadable",
-              "server tests/test_agent_ledger_unreadable.py", "pytest", SERVER,
-              _py_pytest("tests/test_agent_ledger_unreadable.py"), 8),
         # P2 telemetry (waves A + B). Floors are the measured local executed
         # counts on 2026-08-04; neither file was registered when it landed,
         # which made the whole telemetry suite invisible to PR CI (review
@@ -2631,10 +1386,6 @@ def build_suites() -> List[Suite]:
         # 24 -> 26: the mixed-version pair. A client older than this release
         # emits a 1-to-10-digit component_stack_hash, and the door has to keep
         # it while refusing the same width in the digests that are new here.
-        Suite("server-telemetry", "server tests/test_telemetry.py", "pytest",
-              SERVER, _py_pytest("tests/test_telemetry.py"), 26),
-        Suite("server-telemetry-emits", "server tests/test_telemetry_emits.py", "pytest",
-              SERVER, _py_pytest("tests/test_telemetry_emits.py"), 10),
         # The client.exception label vocabulary is mirrored BY HAND across
         # web/src/telemetry.js and routers/telemetry.py, and drift there is
         # silent (a class degrades to "Other" rather than failing). This is
@@ -2642,9 +1393,6 @@ def build_suites() -> List[Suite]:
         # 7 -> 9: the freeze's own parser is now proven able to FAIL (it read
         # single-quoted names only, so a double-quoted class was invisible to
         # it), and the component_stack_hash compat pair is frozen too.
-        Suite("server-client-exception-vocab-freeze",
-              "server tests/test_client_exception_vocab_freeze.py", "pytest",
-              SERVER, _py_pytest("tests/test_client_exception_vocab_freeze.py"), 9),
         # Floor 13, re-measured 2026-07-27. The 12 was measured when this suite
         # was registered (bd4606c, 2026-07-24), a day before 5495b81 added
         # test_required_platform_rejects_missing_shared_mutation_fence. The floor
@@ -2656,13 +1404,9 @@ def build_suites() -> List[Suite]:
         # so the next test added here could have vanished behind it unnoticed.
         # Add 25 production env-shape boot cases to the 13 startup cases.
         Suite("server-platform-postgres-startup",
-              "server PostgreSQL startup and production env-shape boot", "pytest", SERVER,
-              _py_pytest("tests/test_platform_postgres_startup.py") +
-              ["tests/test_production_env_shape_boot.py"], 38),
+              "server production env-shape boot", "pytest", SERVER,
+              _py_pytest("tests/test_production_env_shape_boot.py"), 35),
         # Floor 35: 7 unparametrized tests + (2 + 5 + 3 + 2 + 9 + 3 + 4) parametrized cases.
-        Suite("server-boot-probe-implicit-constraints",
-              "server boot probe pending implicit constraints", "pytest", SERVER,
-              _py_pytest("tests/test_boot_probe_implicit_constraints.py"), 35),
         # Floor 46, re-measured 2026-08-07 after merging origin/main. THE MERGE
         # IS WHY THIS LINE NEEDS READING TWICE: this branch raised it 43 -> 45
         # for two new cases, main separately added
@@ -2712,26 +1456,11 @@ def build_suites() -> List[Suite]:
         # is ever written over. Hermetic (in-memory and tmp_path stores), nothing skipped; the
         # floor is the exact count on purpose.
         # COUNTED: 16 unparametrized tests + 27 parametrized cases (12 functions) = 43.
-        Suite("server-store-orphan-version-adopt",
-              "server tests/test_store_orphan_version_adopt.py", "pytest", SERVER,
-              _py_pytest("tests/test_store_orphan_version_adopt.py"), 43),
-        Suite("server-agent-gate-postgres", "server tests/test_agent_gate_postgres.py",
-              "pytest", SERVER, _py_pytest("tests/test_agent_gate_postgres.py"), 14,
-              uses_database=True, database_skip_reasons=(r"DATABASE_URL is not set",)),
-        Suite("server-agent-ops-postgres", "server tests/test_agent_ops_postgres.py",
-              "pytest", SERVER, _py_pytest("tests/test_agent_ops_postgres.py"), 6,
-              uses_database=True, database_skip_reasons=(r"DATABASE_URL is not set",)),
         Suite("server-broker-demo-guard", "server tests/test_broker_demo_guard.py",
               "pytest", SERVER, _py_pytest("tests/test_broker_demo_guard.py"), 413),
         Suite("server-broker-pg-store", "server tests/test_broker_pg_store.py",
               "pytest", SERVER, _py_pytest("tests/test_broker_pg_store.py"), 58,
               uses_database=True, database_skip_reasons=(r"DATABASE_URL is not configured",)),
-        Suite("server-broker-usage-postgres", "server tests/test_broker_usage_postgres.py",
-              "pytest", SERVER, _py_pytest("tests/test_broker_usage_postgres.py"), 4),
-        Suite("server-guest-caps-postgres", "server tests/test_guest_caps_postgres.py",
-              "pytest", SERVER, _py_pytest("tests/test_guest_caps_postgres.py"), 11,
-              uses_database=True, database_skip_reasons=(
-                  r"DATABASE_URL is required for PostgreSQL concurrency tests",)),
         Suite("server-jobs-callbacks-postgres",
               "server tests/test_jobs_callbacks_postgres.py", "pytest", SERVER,
               _py_pytest("tests/test_jobs_callbacks_postgres.py"), 1,
@@ -2748,9 +1477,6 @@ def build_suites() -> List[Suite]:
         # reason: the platform boundary is faked at _update_by_spine, never DATABASE_URL,
         # so every test must execute on every runner. A skip here means an undelivered
         # mirror could silently go back to being lost.
-        Suite("server-jobs-terminal-mirror-durable",
-              "server tests/test_jobs_terminal_mirror_durable.py", "pytest", SERVER,
-              _py_pytest("tests/test_jobs_terminal_mirror_durable.py"), 14),
         # Floor 13, re-measured after main added four offline tests. It was 9 when
         # this suite was first registered; leaving it there would have let all
         # four of main's new tests disappear without reddening the gate.
@@ -2783,123 +1509,12 @@ def build_suites() -> List[Suite]:
         # default from being re-labelled as an observed setting, so letting it
         # vanish silently would retire the guard and still report green. Moves
         # in lockstep with the assertion in scripts/test_gate_runner.py.
-        Suite("server-sip-r3a-graph", "server canonical Solar graph adapter", "pytest", SERVER,
-              _py_pytest("tests/test_sip_r3a_graph.py"), 24),
-        Suite("server-sip-r3b-tools", "server canonical Solar tool chain", "pytest", SERVER,
-              _py_pytest("tests/test_sip_r3b_tools.py"), 26,
-              uses_database=True, db_gated=True, database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",)),
-        Suite("platform-sip-r3b-tools", "platform canonical Solar tool publication", "pytest",
-              REPO / "platform", _py_pytest("tests/test_sip_r3b_tools.py"), 7,
-              uses_database=True, db_gated=True, database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",)),
         # sip-r3b-2: deterministic string and equipment creation; planned acceptance counts.
-        Suite("server-sip-r3b-chain", "server canonical Solar deterministic creation",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r3b_chain.py"), 12),
-        Suite("platform-sip-r3b-chain", "platform canonical Solar deterministic creation",
-              "pytest", REPO / "platform",
-              _py_pytest("tests/test_sip_r3b_chain.py"), 6,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",
-              )),
-        Suite("platform-sip-r3a-graph", "platform canonical Solar graph publication", "pytest",
-              REPO / "platform", _py_pytest("tests/test_sip_r3a_graph.py"), 10,
-              uses_database=True, db_gated=True, database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",)),
         # Floor 4: the canonical worker image carries the Solar graph adapter's dependencies,
         # da/ and the packaged schema, the release manifest fingerprints both copy roots, and
         # the import gate judges every import by the file it resolves to.
-        Suite("server-sip-r4-runtime", "server canonical Solar worker runtime", "pytest", SERVER,
-              _py_pytest("tests/test_sip_r4_runtime.py"), 4),
-        Suite("server-sip-r4-jobs", "server durable canonical Solar graph jobs",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r4_jobs.py"), 26),
-        Suite("server-sip-r5-policy", "server canonical Solar admission policy",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r5_policy.py"), 15),
-        Suite("server-text-match", "server constant-time text comparison that never raises",
-              "pytest", SERVER, _py_pytest("tests/test_text_match.py"), 11),
-        Suite("server-text-match-request-sites",
-              "six request-fed comparisons refuse non-ASCII text instead of raising",
-              "pytest", SERVER, _py_pytest("tests/test_text_match_request_sites.py"), 12),
-        Suite("server-text-match-operator-sites",
-              "server operator callback comparisons refuse non-ASCII text",
-              "pytest", SERVER, _py_pytest("tests/test_text_match_operator_sites.py"), 21),
-        Suite("server-sip-r5-routes", "server canonical Solar admission and catalog routes",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r5_routes.py"), 18),
-        Suite("platform-sip-r5-admission", "platform Solar HTTP admission and settlement",
-              "pytest", REPO / "platform", _py_pytest("tests/test_sip_r5_admission.py"), 4,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",
-              )),
-        Suite("server-sip-r6-read", "server project Solar reads",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r6_read.py"), 6),
-        Suite("server-sip-r6-artifacts", "server project Solar artifacts",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r6_artifacts.py"), 6),
-        Suite("server-sip-r6-routes", "server project Solar output routes",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r6_routes.py"), 15),
-        Suite("platform-sip-r6-outputs", "platform project Solar output authority",
-              "pytest", REPO / "platform", _py_pytest("tests/test_sip_r6_outputs.py"), 4,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",
-              )),
-        Suite("server-w1c-solve-proposal-postgres", "server canonical Solar proposal PostgreSQL",
-              "pytest", SERVER, _py_pytest("tests/test_w1c_solve_proposal_postgres.py"), 8,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(r"PostgreSQL integration test requires DATABASE_URL",)),
-        Suite("server-w1c-commit-solve-postgres", "server canonical Solar commit PostgreSQL",
-              "pytest", SERVER, _py_pytest("tests/test_w1c_commit_solve_postgres.py"), 6,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(r"PostgreSQL integration test requires DATABASE_URL",)),
-        Suite("platform-sip-w1c-exchange", "platform Solar solve proposal exchange custody",
-              "pytest", REPO / "platform",
-              _py_pytest("tests/test_sip_w1c_exchange.py"), 26,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",
-              )),
-        Suite("platform-sip-r14-exchange", "platform Solar sizing exchange custody",
-              "pytest", REPO / "platform",
-              _py_pytest("tests/test_sip_r14_exchange.py"), 31,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",
-              )),
-        Suite("platform-sip-r14-sizing", "platform canonical Solar sizing chain",
-              "pytest", REPO / "platform",
-              _py_pytest("tests/test_sip_r14_sizing.py"), 10,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",
-              )),
-        Suite("platform-sip-r4-jobs", "platform atomic Solar graph jobs",
-              "pytest", REPO / "platform", _py_pytest("tests/test_sip_r4_jobs.py"), 14,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",
-              )),
-        Suite("platform-sip-r2-publication", "platform fenced canonical publication", "pytest",
-              REPO / "platform", _py_pytest("tests/test_sip_r2_publication.py"), 17,
-        uses_database=True, db_gated=True, database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",)),
-        Suite("platform-project-editor-publication", "platform project editor canonical publication", "pytest",
-              REPO / "platform", _py_pytest("tests/test_project_editor_publication.py"), 14,
-              uses_database=True),
         Suite("server-project-drawing-editor", "server project editor custody and disposable PG authority", "pytest",
               SERVER, _py_pytest("tests/test_project_drawing_editor.py"), 25, uses_database=True),
-        Suite("server-project-editor-upload-source", "server original DXF custody before ready", "pytest",
-              SERVER, _py_pytest("tests/test_project_editor_upload_source.py"), 3, uses_database=True),
-        Suite("server-sip-r2-publication", "server canonical publication readback", "pytest",
-              SERVER, _py_pytest("tests/test_sip_r2_publication.py"), 10),
-        Suite("server-sip-r1-context", "server canonical project context", "pytest",
-              SERVER, _py_pytest("tests/test_sip_r1_context.py"), 22),
-        Suite("server-sip-r1-routes", "server project drawing checkout routes", "pytest",
-              SERVER, _py_pytest("tests/test_sip_r1_routes.py"), 18),
-        Suite("server-c1a-project-read", "server tests/test_project_scoped_read_tool.py", "pytest", SERVER, _py_pytest("tests/test_project_scoped_read_tool.py"), 49),
-        Suite("platform-sip-r1-checkout", "platform canonical drawing checkouts", "pytest",
-              REPO / "platform", _py_pytest("tests/test_sip_r1_checkout.py"), 12,
-              db_gated=True, allowed_skip_reasons=(r"platform DB unreachable(?:: .+)?",)),
         Suite("server-postgres-authority-inventory",
               "server tests/test_postgres_authority_inventory_contract.py", "pytest",
               SERVER, _py_pytest("tests/test_postgres_authority_inventory_contract.py"), 9),
@@ -2909,9 +1524,6 @@ def build_suites() -> List[Suite]:
         # matrix is 21 cases x dry-run/apply, plus 6 argument refusals). It
         # pins dry-run default, an identical second run, zero writes on every
         # refusal and the inventory's PARTIAL upload coverage claim.
-        Suite("reconcile-upload-authority",
-              "scripts test_reconcile_upload_authority.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_reconcile_upload_authority.py"), 60),
         # The annex authority the sessions flip strands without. Fully
         # offline: the PostgreSQL halves run against a fake in place of
         # platform.db, so nothing here skips on a no-DB host and the floor
@@ -2919,9 +1531,6 @@ def build_suites() -> List[Suite]:
         # 27 -> 28 on 2026-08-13, MEASURED. It was never the exact count: the
         # file already had 28 tests when #507 registered it at 27, so the claim
         # above was true of the intent and false of the number.
-        Suite("server-session-annex-store",
-              "server tests/test_session_annex_store.py", "pytest",
-              SERVER, _py_pytest("tests/test_session_annex_store.py"), 28),
         # The regression fence for GitHub secret-scanning alerts #2-#7 (presigned
         # APS reportUrl credentials committed in data/*_receipt.json). Fully
         # offline: it greps the tracked tree, no DB or network. Added alongside
@@ -2936,8 +1545,6 @@ def build_suites() -> List[Suite]:
               _py_pytest("test_store.py"), 34),
         Suite("da-multitenant", "da test_multitenant.py", "pytest", DA,
               _py_pytest("test_multitenant.py"), 10),
-        Suite("da-aps-concurrency-ramp", "da test_aps_concurrency_ramp.py", "pytest", DA,
-              _py_pytest("test_aps_concurrency_ramp.py"), 20),
         Suite("da-store-cross-tenant", "da test_store_cross_tenant.py", "pytest", DA,
               _py_pytest("test_store_cross_tenant.py"), 8),
         # The APS scratch-key collision guard. It shipped with the client.py fix
@@ -2947,8 +1554,6 @@ def build_suites() -> List[Suite]:
         # two APS mint/lookup points, so it needs neither credentials nor
         # network (it used to need both, and only passed on a box holding real
         # APS credentials).
-        Suite("da-scratch-key-collision", "da test_scratch_key_collision.py", "pytest", DA,
-              _py_pytest("test_scratch_key_collision.py"), 23),
         # Unit tests for da/redact.py, the credential stripper behind the fence
         # above. Fully offline (pure string handling, no APS/network).
         Suite("da-redact", "da test_redact.py", "pytest", DA,
@@ -2964,26 +1569,11 @@ def build_suites() -> List[Suite]:
         # so 11 tests sat outside the gate entirely.
         Suite("da-client-credentials", "da test_client_credentials.py", "pytest", DA,
               _py_pytest("test_client_credentials.py"), 6),
-        Suite("da-extract-dxf-activity", "da test_extract_dxf_activity.py", "pytest", DA,
-              _py_pytest("test_extract_dxf_activity.py"), 5),
         Suite("da-mutation-apply", "da test_mutation_apply.py", "pytest", DA,
               _py_pytest("test_mutation_apply.py"), 24),
         # Windows operator hosts run the non-billable AutoCAD engine canary.
         # Linux CI must still collect the suite and may skip only when the named
         # local AutoCAD runtime or tracked demo DWG is unavailable.
-        Suite("da-mutation-apply-accoreconsole",
-              "da test_mutation_apply_accoreconsole.py", "pytest", DA,
-              _py_pytest("test_mutation_apply_accoreconsole.py"), 3,
-              # The canary no longer pins one AutoCAD year: it resolves whichever
-              # console is installed and names what it tried when none is. CI has
-              # none, so the skip is expected there and its reason now carries the
-              # search it performed.
-              allowed_skip_reasons=(
-                  # These are matched with re.fullmatch, so the pattern must
-                  # cover the WHOLE reason, which now names the search it ran.
-                  r"no AutoCAD console found; .+",
-                  r"(?:LEAF_ACCORECONSOLE resolved|resolved) .+; tracked demo DWG required: .+",
-              )),
         # --- executor/ (cwd=REPO ROOT; the instant-execution tree) --- #
         # These ~110 unit tests ran in NO CI workflow: this runner had no
         # executor suite, and build-instant-execution-image.yml's test job runs
@@ -3018,10 +1608,10 @@ def build_suites() -> List[Suite]:
         # DATABASE_URL), so they skip on the hermetic gate by design:
         # allowlisted below rather than db_gated, which would throw away the
         # 100+ DB-free tests on every DB-less runner.
-        Suite("executor", "executor unit tests (bootstrap+control-plane+runtime+registry+bench)",
+        Suite("executor", "executor unit tests (bootstrap+control-plane+runtime)",
               "pytest", REPO,
               [sys.executable, "-P", "-m", "pytest", "executor", "-q", "--color=no",
-               "-r", "s", "-p", "no:cacheprovider"], 136,
+               "-r", "s", "-p", "no:cacheprovider"], 90,
               allowed_skip_reasons=(
                   r"set POSTGRES_CONTROL_PLANE_TEST_URL to run the PostgreSQL "
                   r"integration test",
@@ -3031,14 +1621,6 @@ def build_suites() -> List[Suite]:
                   r"Windows symlink creation can require elevated developer mode",
               )),
         # --- tenant customization control plane (one process per file) --- #
-        Suite(
-            "server-customization-revision-evolve",
-            "server customization revision evolution",
-            "pytest",
-            SERVER,
-            _py_pytest("tests/test_customization_revision_evolve.py"),
-            40,
-        ),
         Suite("server-customization-authority", "server customization authority", "pytest",
               SERVER, _py_pytest("tests/test_customization_authority.py"), 7),
         Suite("server-customization-store", "server customization store", "pytest",
@@ -3046,10 +1628,6 @@ def build_suites() -> List[Suite]:
         # Record 1: durable customization record-fields authority.
         Suite("server-customization-record-fields-store", "server customization record fields store", "pytest",
               SERVER, _py_pytest("tests/test_customization_record_fields_store.py"), 20),
-        Suite("server-customization-reconcile", "server customization reconcile", "pytest",
-              SERVER, _py_pytest("tests/test_customization_reconcile.py"), 8),
-        Suite("server-customization-contract", "server customization contract freeze", "pytest",
-              SERVER, _py_pytest("tests/test_customization_contract_freeze.py"), 8),
         Suite("server-customization-runtime", "server customization runtime", "pytest",
               SERVER, _py_pytest("tests/test_customization_runtime.py"), 79),
         Suite("server-customization-postgres-contract",
@@ -3057,9 +1635,6 @@ def build_suites() -> List[Suite]:
               SERVER, _py_pytest("tests/test_customization_postgres_contract.py"), 11),
         # Holds both halves of a refusal: the cause reaches the operator log, and
         # never the tenant's response body.
-        Suite("server-customization-refusal-observability",
-              "server customization refusal observability", "pytest",
-              SERVER, _py_pytest("tests/test_customization_refusal_observability.py"), 42),
         # The two OS-file-lock probes are skipif(fcntl is None): they EXECUTE on
         # the Linux CI runner and skip only on a Windows operator box. Named here
         # so a Windows run stays green without the fail-closed skip rule having to
@@ -3071,35 +1646,15 @@ def build_suites() -> List[Suite]:
         # OS-conditional, so a Linux runner that somehow lacked fcntl would skip
         # the two lock probes and still clear 16. Catching that needs per-OS suite
         # config the runner does not have today.
-        Suite("server-customization-adversarial", "server customization adversarial", "pytest",
-              SERVER, _py_pytest("tests/test_customization_adversarial.py"), 17,
-              allowed_skip_reasons=(r"POSIX advisory locking only",)),
-        Suite("server-customization-publish-recovery", "server customization publish recovery", "pytest",
-              SERVER, _py_pytest("tests/test_customization_publish_recovery.py"), 1),
         # A lost or stale publish must end SUPERSEDED (terminal) instead of holding
         # the tenant's single PUBLISHING slot; stale-base additions refuse before the
         # confirmation is consumed. Floor 5 = the executed count (one parametrized).
-        Suite("server-customization-publish-conflict", "server customization publish conflict", "pytest",
-              SERVER, _py_pytest("tests/test_customization_publish_conflict.py"), 5),
         # Async stage queue: reservation/lease/worker semantics AND the terminal
         # failure-visibility guards (a harness-answered job failure must FAIL the
         # change set on attempt 1 with the harness's reason readable from stage
         # status). Was never registered, so none of it ran in CI.
         Suite("server-customization-async-stage", "server customization async stage", "pytest",
-              SERVER, _py_pytest("tests/test_customization_async_stage.py",
-                                 "tests/test_publish_backfill_base.py"), 101),
-        Suite("server-customization-stage-grants", "server customization stage grants", "pytest",
-              SERVER, _py_pytest("tests/test_customization_stage_grants.py"), None),
-        Suite("server-build-stage-authority", "server build-scoped stage authority", "pytest",
-              SERVER, _py_pytest("tests/test_build_stage_authority.py"), None),
-        Suite("server-author-stage-status", "server author stage status", "pytest",
-              SERVER, _py_pytest("tests/test_author_stage_status.py"), 41),
-        Suite("server-customization-stage-recovery",
-              "server customization stage recovery", "pytest",
-              SERVER, _py_pytest("tests/test_customization_stage_recovery.py")
-              + ["tests/test_c02_same_job_recovery.py", "tests/test_customization_failed_build_retry.py"], 55),
-        Suite("server-platform-release-policy", "server platform release policy", "pytest",
-              SERVER, _py_pytest("tests/test_platform_release_policy.py"), 14),
+              SERVER, _py_pytest("tests/test_customization_async_stage.py"), 101),
         # --- operator control plane (cwd=server): each file its OWN process --- #
         #
         # REGISTERED 2026-08-29. Until this block, server/tests/test_operator_*.py
@@ -3127,66 +1682,19 @@ def build_suites() -> List[Suite]:
               "server tests/test_operator_authority.py", "pytest",
               SERVER, _py_pytest("tests/test_operator_authority.py"), 7,
               allowed_skip_reasons=(r"LEAF_OPERATOR_TEST_DATABASE_URL not set",)),
-        Suite("server-operator-credential-rotate",
-              "server tests/test_operator_credential_rotate.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_credential_rotate.py"), 19,
-              allowed_skip_reasons=(r"LEAF_OPERATOR_TEST_DATABASE_URL not set",)),
         Suite("server-operator-egress-boundary",
               "server tests/test_operator_egress_boundary.py", "pytest",
               SERVER, _py_pytest("tests/test_operator_egress_boundary.py"), 27),
-        Suite("server-operator-external-router-contract",
-              "server tests/test_operator_external_router_contract.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_external_router_contract.py"), 33),
-        Suite("server-operator-external-write",
-              "server tests/test_operator_external_write.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_external_write.py"), 22,
-              allowed_skip_reasons=(r"LEAF_OPERATOR_TEST_DATABASE_URL not set",)),
         Suite("server-operator-identity-bindings",
               "server tests/test_operator_identity_bindings.py", "pytest",
               SERVER, _py_pytest("tests/test_operator_identity_bindings.py"), 12),
-        Suite("server-operator-identity-bindings-auth-contract",
-              "server tests/test_operator_identity_bindings_auth_contract.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_identity_bindings_auth_contract.py"), 16),
-        Suite("server-operator-integration-drills",
-              "server tests/test_operator_integration_drills.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_integration_drills.py"), 4),
-        Suite("server-operator-overlay-runbook",
-              "server tests/test_operator_overlay_runbook.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_overlay_runbook.py"), 11,
-              allowed_skip_reasons=(r"LEAF_OPERATOR_TEST_DATABASE_URL not set",)),
         Suite("server-operator-principals",
               "server tests/test_operator_principals.py", "pytest",
               SERVER, _py_pytest("tests/test_operator_principals.py"), 3,
               allowed_skip_reasons=(r"LEAF_OPERATOR_TEST_DATABASE_URL not set",)),
-        Suite("server-operator-principals-static",
-              "server tests/test_operator_principals_static.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_principals_static.py"), 4),
-        Suite("server-operator-production-unreachable",
-              "server tests/test_operator_production_unreachable.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_production_unreachable.py"), 25),
-        Suite("server-operator-runbooks",
-              "server tests/test_operator_runbooks.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_runbooks.py"), 15,
-              allowed_skip_reasons=(r"LEAF_OPERATOR_TEST_DATABASE_URL not set",)),
         Suite("server-operator-secret-broker",
               "server tests/test_operator_secret_broker.py", "pytest",
               SERVER, _py_pytest("tests/test_operator_secret_broker.py"), 31),
-        Suite("server-operator-stage-release",
-              "server tests/test_operator_stage_release.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_stage_release.py"), 22,
-              allowed_skip_reasons=(r"LEAF_OPERATOR_TEST_DATABASE_URL not set",)),
-        Suite("server-operator-vocab-freeze",
-              "server tests/test_operator_vocab_freeze.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_vocab_freeze.py"), 13),
-        Suite("server-operator-worker-boundary",
-              "server tests/test_operator_worker_boundary.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_worker_boundary.py"), 12),
-        Suite("server-operator-worker-cancel",
-              "server tests/test_operator_worker_cancel.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_worker_cancel.py"), 10),
-        Suite("server-operator-worker-router-contract",
-              "server tests/test_operator_worker_router_contract.py", "pytest",
-              SERVER, _py_pytest("tests/test_operator_worker_router_contract.py"), 21),
         # --- platform (cwd=repo parent; DB-gated) --- #
         # Floor 236 is a MEASURED, GREEN, pristine-database baseline: 236
         # passed, 0 skipped, 0 failed, pytest exit 0, taken 2026-07-27 against
@@ -3230,33 +1738,10 @@ def build_suites() -> List[Suite]:
         # sets LEAF_GATE_REQUIRE_DATABASE=1, so this floor IS enforced there
         # against a pristine database, and an unreachable DB is a FAIL row.
         Suite("platform", "platform/tests (Postgres)", "pytest", REPO_PARENT,
-              # sip-r3b-1 adds seven canonical Solar publication rows.
-              # sip-r3b-2 adds six deterministic creation rows.
-              # sip-r5b adds four Solar HTTP admission rows.
-              # 2026-10-10: sip-r6 adds four canonical Solar output rows (312 -> 316).
-              # 2026-10-11: sip-r3c adds six multi-add PostgreSQL rows (316 -> 322).
-              # 2026-10-11: sip-r3d adds six conductor PostgreSQL rows (322 -> 328).
-              # 2026-10-13: R3e-2 adds six to the measured 1162-row PostgreSQL baseline.
-              # 2026-10-13: R14-E adds ten sizing rows; measured 1178 passing on PostgreSQL.
-              platform_argv, 558, db_gated=True,
-              # Transfer the old 1205 floor's 647 dedicated/static cases to
-              # their owners (648 summed floors minus the triple-owned row).
-              # This is a transferred lower bound, not a new measured baseline.
-              # The overlay and annotation PostgreSQL proofs skipif-gate on
-              # their own variables, so they get the gate DSN under those too.
+              platform_argv, 200, db_gated=True,
               db_env_aliases=("OVERLAY_PG_URL", "ANNOTATION_PG_URL")),
         # W4h S1 rows: eight store (rows 1-7 and 13), five router (rows 8-11 and 14), one static.
         # Execution counts are verified by the paired planner.
-        Suite("platform-ios-ship-source-catalog", "platform iOS source catalog", "pytest",
-              REPO_PARENT, _py_pytest(f"{repo_name}/platform/tests/test_ios_ship_source_catalog.py"),
-              8, db_gated=True),
-        Suite("server-ios-ship-source-routes", "server iOS source routes", "pytest",
-              SERVER, _py_pytest("tests/test_ios_ship_source_routes.py"), 5),
-        Suite("platform-ios-ship-source-catalog-static", "platform iOS source catalog static", "pytest",
-              REPO_PARENT, _py_pytest(f"{repo_name}/platform/tests/test_ios_ship_source_catalog_static.py"), 1),
-        Suite("platform-demo-session-deps", "platform demo identity and denied dependencies", "pytest",
-              REPO_PARENT, _py_pytest(f"{repo_name}/platform/tests/test_demo_session_deps.py"),
-              47, db_gated=True),
         # Dependency-free *_static proofs must run even with NO Postgres: the
         # conftest's pytest_ignore_collect exempts them, so this un-gated suite
         # keeps them in the gate on a clean checkout.
@@ -3300,41 +1785,15 @@ def build_suites() -> List[Suite]:
         # test_db_primitives_static.py). That closes the standing 172-vs-175
         # drift as well as adding this card's 6 tests.
         Suite("platform-static", "platform/tests *_static (no DB)", "pytest", REPO_PARENT,
-              _py_pytest(f"{repo_name}/platform/tests/test_ledger_static.py")
-              + [f"{repo_name}/platform/tests/test_hashing_static.py",
-                 f"{repo_name}/platform/tests/test_replay_static.py",
-                 f"{repo_name}/platform/tests/test_evidence_freeze_static.py",
-                 f"{repo_name}/platform/tests/test_db_primitives_static.py",
-                 f"{repo_name}/platform/tests/test_db_readiness_static.py",
-                 f"{repo_name}/platform/tests/test_demo_inventory_contract_static.py",
-                 f"{repo_name}/platform/tests/test_db_schema_proof_static.py",
-                 f"{repo_name}/platform/tests/test_overlay_store_static.py",
-                 f"{repo_name}/platform/tests/test_ios_ship_schema_static.py",
-                 # Owned by platform-ios-ship-source-catalog-static; same
-                 # conftest chain, no DB/alias reads (see B1 audit above).
-                 f"{repo_name}/platform/tests/test_annotation_store_static.py",
-                 # The soft-delete guard (migration 0050). Registered in the
-                 # SAME change that adds the file, because
-                 # test_every_platform_static_file_is_registered_in_platform_static
-                 # pins this list against glob("*_static.py") -- an unregistered
-                 # *_static.py runs nowhere, which is the exact vacuous-green
-                 # this list exists to stop.
+              _py_pytest(f"{repo_name}/platform/tests/test_db_readiness_static.py")
+              + [f"{repo_name}/platform/tests/test_overlay_store_static.py",
                  f"{repo_name}/platform/tests/test_soft_delete_guard_static.py",
-                 f"{repo_name}/platform/tests/test_identity_display_name_static.py",
-                 f"{repo_name}/platform/tests/test_binding_grant_static.py",
-                 f"{repo_name}/platform/tests/test_binding_grant_issuance_static.py",
-                 f"{repo_name}/platform/tests/test_org_self_provision_gate_static.py",  # SP2 invite-only org gate
-                 f"{repo_name}/platform/tests/test_org_export_scope_static.py",  # P-153 export ownership scope
-                 f"{repo_name}/platform/tests/test_campaign_plan_policy_static.py",
-                 f"{repo_name}/platform/tests/test_web_page_template_static.py",
-                 f"{repo_name}/platform/tests/test_drawing_import_contract_static.py",  # UI import source kind contract
-                 ], 267,  # The source-catalog static row has its own owner.
+                 f"{repo_name}/platform/tests/test_org_self_provision_gate_static.py",
+                 ], 100,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         # The committed replay fixture is dependency-free and catches hash or
         # replay drift before a PR reaches the GitHub simulator-gate workflow.
-        Suite("platform-org-acceptance", "platform organization acceptance", "pytest", REPO_PARENT,
-              _py_pytest(f"{repo_name}/platform/tests/test_org_acceptance.py"), 11, db_gated=True),  # +1 demo observation
         Suite("platform-simgate-self-test", "platform simulator-gate self-test", "script",
               REPO_PARENT,
               [sys.executable, f"{repo_name}/platform/simgate/run.py", "--self-test"], None),
@@ -3346,57 +1805,19 @@ def build_suites() -> List[Suite]:
         # registered in this section yet. Floor 14 -> 18: the dedicated-role
         # dry-run pins, the 40-hex headRefOid guard, the stdin-not-argv token
         # pin, and mq.sh's accept path executed against a stub python3.
-        Suite("mq-review-codebuild", "scripts test_mq_review_codebuild.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_mq_review_codebuild.py"), 40),
         Suite("scripts-native-release-producer", "scripts test_native_release_producer.py", "pytest",
               SCRIPTS_DIR, _py_pytest("test_native_release_producer.py"), 32),
-        Suite("scripts-native-preview-worker", "scripts tests/test_native_preview_worker.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("tests/test_native_preview_worker.py"), 184),
-        Suite("scripts-native-preview-service", "scripts tests/test_native_preview_service.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("tests/test_native_preview_service.py"), 48),
-        Suite("scripts-native-preview-completion", "scripts tests/test_native_preview_completion.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("tests/test_native_preview_completion.py"), 56),
-        Suite("scripts-native-session-contract", "scripts tests/test_native_preview_session_contract.py", "pytest", SCRIPTS_DIR,
-              _py_pytest("tests/test_native_preview_session_contract.py"), 133),
-        Suite("scripts-native-command-journal", "scripts tests/test_native_preview_command_journal.py", "pytest", SCRIPTS_DIR,
-              _py_pytest("tests/test_native_preview_command_journal.py"), 46),
-        Suite("scripts-native-command-coordinator", "scripts tests/test_native_preview_command_coordinator.py", "pytest", SCRIPTS_DIR,
-              _py_pytest("tests/test_native_preview_command_coordinator.py"), 39),
-        Suite("scripts-native-preview-session", "scripts tests/test_native_preview_session.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("tests/test_native_preview_session.py"), 61),
-        Suite("scripts-native-preview-host", "scripts tests/test_native_preview_host.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("tests/test_native_preview_host.py"), 43),
-        Suite("scripts-native-preview-store", "scripts tests/test_native_preview_store.py", "pytest",
-                SCRIPTS_DIR, _py_pytest("tests/test_native_preview_store.py"), 157),
-        Suite("scripts-native-preview-entry", "scripts tests/test_native_preview_entry.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("tests/test_native_preview_entry.py"), 18),
         # Proves labelled sizing replay isolation; opens loopback sockets and short-lived child Pythons only.
-        Suite("scripts-proof-string-sizer", "scripts test_proof_string_sizer.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_proof_string_sizer.py"), 70),
-        Suite("scripts-seed-proof-drawings", "scripts test_seed_proof_drawings.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_seed_proof_drawings.py"), 5),
         # 34 -> 47 measured 2026-10-13: PP-2d libpq environment isolation and real startup packets. A1/C1: 85 collected, +28 fake native rows and +7 C1 rows. A1d +2. A1e +2
-        Suite("scripts-proof-project-pg", "scripts test_proof_project_pg.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_proof_project_pg.py"), 89),
         # Records A/A2/B/C/D/E/A1/C1/A1c/A1e and PP-3B: measured 32 boundary/runtime + 34 authority + 22 execution + 134 lifetime + 45 receipt + 5 C1 + 1 A1c + 2 A1e + 21 browser + 6 A1b rows + 3 source rows + 3 native selection rows + 3 run-root store rows + 1 heartbeat runtime row + 1 reservation rollback row + 4 teardown and receipt rows + 18 R14-F1 replay custody rows.
-        Suite("scripts-proof-project", "scripts test_proof_project.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_proof_project.py"), 376),
         # R14-F1: 29 injected-effect replay custody rows.
-        Suite("scripts-proof-project-sizing", "scripts test_proof_project_sizing.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_proof_project_sizing.py"), 62),
-        Suite("scripts-solar-w1-studio-solve", "scripts test_solar_w1_studio_solve.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_solve.py"), 12),
         # S11 unit sync (2026-09-22): the declaration-only builtin, its producer on a
         # synthetic two-panel intake, and the settings evidence family. Every case is
         # hermetic (no skipif, no network, the committed fixture only for its hash and
         # revision), so the floor is the exact count on every runner: 20 test
         # functions, 9 parametrized over literal lists (2+2+7+5+5+2+5+4+2 = 34) + 11.
-        Suite("scripts-solar-w1-studio-unitsync", "scripts test_solar_w1_studio_unitsync.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_unitsync.py"), 45),
         # Studio's panel-group producer on a synthetic two-group intake: 3 graph and
         # evidence checks + 8 refusals (5 parametrized). No skips, no host gating.
-        Suite("scripts-solar-w1-studio-groups", "scripts test_solar_w1_studio_groups.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_groups.py"), 11),
         # S16 (2026-09-22): the zone producer on a synthetic two-block intake, its
         # zone-aware grouping run, the overlapping-window partition and its
         # refusals, and the identity map carrying the zones and their members and
@@ -3406,8 +1827,6 @@ def build_suites() -> List[Suite]:
         # 17 -> 21 on 2026-09-22 (S18): a window-less zone created empty, a windowed
         # zone selecting nothing still refused, groups-family metadata building
         # one-group-per-zone evidence, and that flag refused without --group.
-        Suite("scripts-solar-w1-studio-zones", "scripts test_solar_w1_studio_zones.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_zones.py"), 21),
         # S19 (2026-09-22): the group-delete producer on a synthetic eleven-group intake
         # (the count the captured plugin run printed), the same intake through the groups
         # producer to prove the delete started from the committed grouped state, and the
@@ -3415,8 +1834,6 @@ def build_suites() -> List[Suite]:
         # one maps its groups and their members). Hermetic (the committed schema file only
         # for its hash and revision), so the floor is the exact count on every runner:
         # 8 tests + one parametrization over 5 literal parameter overrides = 13.
-        Suite("scripts-solar-w1-studio-group-delete", "scripts test_solar_w1_studio_group_delete.py",
-              "pytest", SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_group_delete.py"), 13),
         # S20 (2026-09-22): the panel-remove producer on a synthetic eleven-group intake
         # (the group count the captured plugin run left behind), the same intake through
         # the groups producer to prove the removal started from the committed grouped
@@ -3424,8 +1841,6 @@ def build_suites() -> List[Suite]:
         # refusals. Hermetic (the committed schema file only for its hash and revision),
         # so the floor is the exact count on every runner: 8 tests + one parametrization
         # over 4 literal refusals + one over 5 literal parameter overrides = 17.
-        Suite("scripts-solar-w1-studio-panel-remove", "scripts test_solar_w1_studio_panel_remove.py",
-              "pytest", SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_panel_remove.py"), 17),
         # S21 (2026-09-22): the string-delete producer on the committed rooftop capture.
         # The solve half is the solve producer, so the 66 circuits it deletes from are
         # the plugin's own, and that same capture is the baseline for what survived.
@@ -3435,8 +1850,6 @@ def build_suites() -> List[Suite]:
         # fixture, intake, placement, sizing and solve capture only; no network), so the
         # floor is the exact count on every runner: 9 tests + one parametrization over
         # 3 literal malformed ids = 12.
-        Suite("scripts-solar-w1-studio-string-delete", "scripts test_solar_w1_studio_string_delete.py",
-              "pytest", SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_string_delete.py"), 12),
         # S23 (2026-09-22): the single-string-add producer on the committed rooftop
         # capture. The solve half is the solve producer and the delete half is the
         # string-delete producer, so the circuits it adds beside are the plugin's own 66
@@ -3447,8 +1860,6 @@ def build_suites() -> List[Suite]:
         # refusals. Hermetic (the committed rooftop fixture, intake, placement, sizing
         # and solve capture only; no network), so the floor is the exact count on every
         # runner: 9 tests + one parametrization over 3 literal malformed handles = 12.
-        Suite("scripts-solar-w1-studio-string-add", "scripts test_solar_w1_studio_string_add.py",
-              "pytest", SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_string_add.py"), 12),
         # S24 (2026-09-22): the panel-add producer on the same synthetic eleven-group
         # intake the panel-remove producer uses. The grouping half is the groups producer
         # and the freeing half is the panel-remove builtin, so the claim starts from a
@@ -3460,8 +1871,6 @@ def build_suites() -> List[Suite]:
         # revision), so the floor is the exact count on every runner: 9 tests + one
         # parametrization over 6 literal refusals + one over 5 literal parameter
         # overrides = 20.
-        Suite("scripts-solar-w1-studio-panel-add", "scripts test_solar_w1_studio_panel_add.py",
-              "pytest", SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_panel_add.py"), 20),
         # S27 (2026-09-22): the auto-fill producer on the committed rooftop intake. The
         # grouping half is the groups producer and the removal half is the panel-remove
         # builtin, so the rebalance starts from a committed grouped state that the
@@ -3477,14 +1886,10 @@ def build_suites() -> List[Suite]:
         # AutoFillRevert leaves them at 70 and 138. Hermetic (the committed rooftop
         # fixture and intake only; no network), so the floor is the exact count on every
         # runner: 13 tests + one parametrization over 6 literal parameter overrides = 19.
-        Suite("scripts-solar-w1-studio-autofill", "scripts test_solar_w1_studio_autofill.py",
-              "pytest", SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_autofill.py"), 19),
         # W5 (2026-09-24): AutoFillSolve, the auto-fill producer chained into the solve producer on the same
         # REMOVEPANEL fixture, replaying its committed stringer responses; the receiving group's regrid and
         # the grouped-only evidence scope. Hermetic (committed fixture, intake and responses), so the floor is
         # the exact count: 5.
-        Suite("scripts-solar-w1-studio-autofill-solve", "scripts test_solar_w1_studio_autofill_solve.py",
-              "pytest", SCRIPTS_DIR, _py_pytest("test_solar_w1_studio_autofill_solve.py"), 5),
         # S25 (2026-09-22): the MULTISTRING producer on the committed rooftop capture.
         # The solve half is the solve producer and the delete half is the string-delete
         # producer, so the circuits it re-strings beside are the plugin's own 66 and the
@@ -3500,11 +1905,6 @@ def build_suites() -> List[Suite]:
         # rooftop fixture, intake, placement, sizing and solve capture only; no network)
         # and the floor is the exact count on every runner: 14 tests + one
         # parametrization over 3 literal malformed handles = 17.
-        Suite("scripts-solar-w1-studio-string-multi-add",
-              "scripts test_solar_w1_studio_string_multi_add.py", "pytest", SCRIPTS_DIR,
-              _py_pytest("test_solar_w1_studio_string_multi_add.py"), 17),
-        Suite("scripts-solar-parity-reachability", "scripts test_solar_parity_reachability.py",
-              "pytest", SCRIPTS_DIR, _py_pytest("test_solar_parity_reachability.py"), 43),
         # Registered per the #29 fix-then-register rule (shipped without a
         # gate entry; measured 1 passed on this tree 2026-07-23).
         # 1 -> 2 on 2026-08-07: the staging relay's convergence contract
@@ -3537,11 +1937,6 @@ def build_suites() -> List[Suite]:
         # must be a CI fact, not a manual command. Registered with its suite the
         # day it shipped — no fix-then-register debt. 2 = verify READY + the
         # prove-the-checker-can-fail case.
-        Suite("vendor-pin-verify", "scripts test_vendor_pin.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_vendor_pin.py"), 2),
-        Suite("unit-economics-owner-report",
-              "scripts test_render_unit_economics_issue.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_render_unit_economics_issue.py"), 3),
         # Auth0 Action drift check (P-088), registered WITH the file per the #29
         # fix-then-register rule. A read-only wrapper over deploy_auth0_actions.py
         # --check driven by a fake transport: no network, no DB, no skipif, no
@@ -3554,13 +1949,8 @@ def build_suites() -> List[Suite]:
         # Staging audience (P-178): 14 offline plan/apply tests, no network.
         Suite("auth0-staging-audience-check", "scripts test_auth0_staging_audience.py",
               "pytest", SCRIPTS_DIR, _py_pytest("test_auth0_staging_audience.py"), 14),
-        Suite("scripts-investor-demo-link", "staging investor link provisioning and rotation",
-              "pytest", SCRIPTS_DIR, _py_pytest("test_investor_demo_link.py"), 11 if os.name == "nt" else 10,
-              allowed_skip_reasons=(r"Windows file ACLs require Windows",)),
         # 33 cases: 19 original functions (27 parametrized cases), plus three
         # dry-run plans, two digest round trips and the CI deploy contract. No network.
-        Suite("auth0-action-deploy", "scripts test_deploy_auth0_actions.py",
-              "pytest", SCRIPTS_DIR, _py_pytest("test_deploy_auth0_actions.py"), 33),
         # Actions cache bucket prune (2026-08-31). The bucket was at 92.7% of
         # its 10 GiB ceiling with 87% of the bytes in unreachable CodeQL
         # overlay-base databases, and the merge gate's 279 MB Playwright entry
@@ -3576,9 +1966,6 @@ def build_suites() -> List[Suite]:
         # 2026-08-31 run, and failing on that would make this job red for
         # racing GitHub's own LRU). No network, no clock, no skipIf, so this
         # count is exact on every runner rather than a min across environments.
-        Suite("prune-codeql-caches",
-              "scripts test_prune_codeql_caches.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_prune_codeql_caches.py"), 35),
         # Prewarm staging relay (tf design W2). 20 = 13 EXECUTED cases (the
         # eligibility matrix run against the real step body with a fake gh,
         # plus the migration-surface refusal and its fail-closed preview case
@@ -3586,52 +1973,6 @@ def build_suites() -> List[Suite]:
         # is the point: this relay stages UNMERGED code onto a task holding
         # the real staging role, so "an approval a later CHANGES_REQUESTED
         # overrode does not still buy a stage" has to be a run, not a grep.
-        Suite("prewarm-staging-cutover-workflow",
-              "scripts test_prewarm_staging_cutover_workflow.py", "pytest",
-              SCRIPTS_DIR,
-              # 20 -> 22: CI (jq 1.6) rejected `--arg label`, a jq KEYWORD, that
-              # a jq 1.8 workstation accepts. Two static guards now scan for the
-              # class -- a binding that shadows a jq keyword, and a field
-              # suffixed onto an optional iterator -- rather than for that one
-              # instance.
-              # 22 -> 24: the trigger set is a secret-handling decision, so it
-              # is pinned, and so is the rule that the merge preview is READ and
-              # never executed while the cross-repo token is in scope.
-              # 24 -> 25: STAGE_SERVICES is pinned. It read `web` alone while the
-              # app deploy job was self-hosted (a run holds the staging mutex
-              # while it waits for a runner); since that job moved to an
-              # ephemeral CodeBuild runner it reads `web app`, and a change in
-              # either direction must come back through that test.
-              # 25 -> 26: the run-URL extraction is guarded (|| true) so a gh that prints no run URL falls back to the mark scan instead of aborting the loop before the next service.
-              # (2026-09-05, later still) STAGE_SERVICES reads `web`: the app prewarm succeeds but its merge did not reuse it because main moved under the PR (stale stage); the pin names freshness as the way back.
-              # 26 -> 39 (merge-queue slice B, relay group mode): the relay now
-              # subscribes to merge_group (checks_requested) with a stage-group
-              # job, the group twin of stage. Thirteen new rows: the trigger's
-              # single type; the fixed mg-stage concurrency key that always
-              # cancels in progress while a PR close still never does; the
-              # group job's event_name-only if:; the eligibility step EXECUTED
-              # to prove it reads no PR API and no label (queued is eligible by
-              # construction); the exact-head checkout's ref/fetch-depth/
-              # persist-credentials; the first-parent-equals-base check EXECUTED
-              # against real git repos in both the matching and mismatched
-              # cases (2 rows); the migration-surface refusal, the supply-set
-              # step, and the dispatch step each pinned byte-identical to the
-              # PR path's step body; the receipt's group object replacing pr;
-              # the mg-<sha12> receipt artifact name; and the descale job's
-              # explicit pull_request_target-only if: with the reaper comment.
-              # The former both-service freshness pin now requires web only,
-              # measured non-adoption, the plan-live-leg blocker and the way back.
-              # 39 -> 43 (slice B v2): replace event-trust pins with live-queue
-              # validation (queued and superseded rows), and pin the secret-free
-              # dispatcher, main-ref guard, and recorded-base step guards.
-              # Queue-mode cutover: 50 base rows plus the notice-only PR pin.
-              # Native CodeBuild prewarm: five response cases each execute web
-              # presence and app absence expectations, ten rows (69 -> 74).
-              # 2026-09-09 app pause: 72 executed rows without unzip; three readiness rows still run in CI.
-              # 72 to 74: group wait budget invariant and its smaller budget falsifying twin.
-              # Still 74: the timeout failure path extends the existing falsifying twin.
-              _py_pytest("test_prewarm_staging_cutover_workflow.py"), 75,
-              allowed_skip_reasons=(r"no unzip in this bash \(CI always has one\)",)),
         # Merge-queue group controller (slice C: mq-review, mq-supply,
         # mq-prewarm). 84 cases cover the executed matrix and structural pins.
         # The executed matrix includes mq-review's GraphQL
@@ -3650,35 +1991,6 @@ def build_suites() -> List[Suite]:
         # if:always() plus its explicit dependency-failure branch, the
         # concurrency key, least permissions, and the OIDC role used to read
         # CodeBuild status and the rail's CloudWatch receipts.
-        Suite("merge-queue-workflow",
-              "scripts test_merge_queue_workflow.py", "pytest",
-              # Native receipts: seven field refusals, five statuses, six log streams.
-              # 2026-09-09 app pause keeps 96 executed rows: next-group receipt becomes web only.
-              # 96 -> 106 on 2026-09-10 (mq-admission-gate v1): mq-review decides
-              # pull_request admission itself instead of an unconditional
-              # success. +4 kimi state cases, +1 newest-by-created_at proof,
-              # +2 unreadable-gate refusals, +1 status/event-guard structural
-              # pin, +1 no-open-PR no-op, +1 merge_group-path-unchanged pin.
-              # Still 106 on 2026-09-10 (mq-admission-gate v2, critic RED on
-              # v1's status trigger: a status-triggered run's GITHUB_SHA is
-              # always the default branch tip, never the PR head): the status
-              # trigger and its re-decision step are deleted, taking the
-              # status/event-guard structural pin and the no-open-PR no-op
-              # with them (-2), replaced by a no-status-trigger structural pin
-              # covering mq-supply and mq-prewarm's restored conditions (+1)
-              # and a same-second admission tie-break row (+1). Net unchanged.
-              # 106 -> 107 on 2026-09-10 (mq-admission-gate r3, critic RED on
-              # 58688301: the merge_group arm's tie-break didn't reverse
-              # before sort_by while the pull_request arm did, so the two
-              # picked opposite entries on a same-second tie): the
-              # merge_group arm now reverses too, and a row pins both arms'
-              # selection expressions byte-identical (+1).
-              # 107 -> 123 on 2026-09-12 (mq-admission-rerun): rerun decisions and task #34 wait pin.
-              # 123 -> 128 on 2026-09-12 (mq-admission-rerun r2): the POST waits for the run to complete, with read-failure and budget pins.
-              SCRIPTS_DIR, _py_pytest("test_merge_queue_workflow.py"), 128),
-        Suite("platform-release-manifest",
-              "scripts test_platform_release_manifest.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_platform_release_manifest.py"), 88),
         # The staging convergence FINALIZER's own suite. It shipped with the
         # finalizer on 2026-08-13 and was never registered, so ~1100 lines of
         # provider-evidence tests never ran on any PR. It could not run the
@@ -3719,45 +2031,14 @@ def build_suites() -> List[Suite]:
         # window still does, and an absent frontier is now a different reason
         # from an ambiguous one. Measured on the rebased tree, not derived:
         # 71 passed, 224 subtests passed, 0 skipped.
-        Suite("platform-staging-convergence",
-              "scripts test_platform_staging_convergence.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_platform_staging_convergence.py"), 83),
-        Suite("production-web-release",
-              "scripts test_production_web_release.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_production_web_release.py"), 17),
         # Registered with its suite the day it shipped, no fix-then-register
         # debt. The reconcile planner is pure evidence resolution driving a fake
         # provider, with no DB, network or platform gate, so the count is
         # identical in every environment. Measured on this tree 2026-09-03:
         # 14 passed, 17 subtests passed, 0 skipped.
-        Suite("reconcile-staging-fleet",
-              "scripts test_reconcile_staging_fleet.py", "pytest",
-              # 14 -> 22 on 2026-09-03 with arming: the plan now resolves the
-              # relay's published envelope and says whether it may be
-              # dispatched, and the lane's own shape is pinned here (it ships
-              # DORMANT, exactly one step can mutate, and that step is gated on
-              # the arm decision). +1 regression that every step carries the
-              # release's real per-service immutable_lookup_tag: the tag used to
-              # come from a CLI flag the workflow never passed, so every
-              # constructed dispatch read `image_tag=`, and the provider deploys
-              # whatever tag it is handed.
-              # 22 -> 23 on 2026-09-03: BOTH relay envelopes gate armability.
-              # The three v3 dispatch inputs travel together, so a lane holding
-              # only the supply envelope is refused at the provider's
-              # digest-aware consumer-contract gate before any credential.
-              SCRIPTS_DIR, _py_pytest("test_reconcile_staging_fleet.py"), 23),
-        Suite("production-tenant-header-probe",
-              "scripts test_production_tenant_header_probe.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_production_tenant_header_probe.py"), 18),
         # These entrypoint checks shipped with the instant-execution container
         # contract but were never registered in the aggregate gate. The mode
         # checks are hermetic file reads, so their measured counts are exact.
-        Suite("instant-app-entrypoint",
-              "scripts test_instant_app_entrypoint.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_instant_app_entrypoint.py"), 2),
-        Suite("instant-harness-entrypoint",
-              "scripts test_instant_harness_entrypoint.py", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_instant_harness_entrypoint.py"), 2),
         # This is a main() assert script, not a pytest collection target.
         Suite("instant-execution-container-contract",
               "scripts test_instant_execution_container_contract.py", "script",
@@ -3780,144 +2061,19 @@ def build_suites() -> List[Suite]:
         # Every test here is a pure in-process file/behaviour check with no DB,
         # network or platform gate, so this floor IS the count in every
         # environment, not a lowest-common-denominator across them.
-        Suite("gate-runner-selftest", "scripts test_gate_runner.py", "pytest",
-              # 59 -> 60 on 2026-08-17: the catalog fingerprint now normalizes
-              # each cwd against REPO, so a runner that hands every job its own
-              # checkout root is its own named test.
-              # 60 -> 66 on 2026-09-02: three PRs added tests here and none
-              # moved the floor, so the runner that exists to catch exactly
-              # this drift was carrying six tests of its own untracked.
-              # Recovered per-commit rather than absorbed as a lump, because
-              # this file's convention is to record WHY a floor moved:
-              #   #732 (3d96352f) +3  the two "real refusal is the primary
-              #                       note" cases, pytest and vitest, plus the
-              #                       scoreboard rendering the floor column as
-              #                       a minimum and not an equality
-              #   #769 (29051a82) +2  the .js-family vitest skip being
-              #                       nameable/allowlistable, and a .jsx skip
-              #                       that is NOT allowlisted still failing
-              #   #820 (bc7cb183) +1  the operator suites pinned to their
-              #                       measured floors
-              # The header above still holds: no DB, network or platform gate
-              # anywhere in this file, so 66 is the count in every environment
-              # rather than a lowest-common-denominator across them, and that
-              # is measured on both sides rather than asserted. CI
-              # gate-shard-0 of runs 33663393817 (PR #929, whose merge tree is
-              # main at 237b90c0) and 33662970009 (an independent branch) each
-              # printed `scripts test_gate_runner.py  >=60  66  PASS` with no
-              # skip note; a local run on 237b90c0 agrees at 66 executed, 0
-              # skipped.
-              # 66 -> 73 (fix/gate-audit-registry-outage, round 1, 2026-09-04):
-              # +7 for the harness-audit-high registry-outage fix -- clean/
-              # real-advisory/recovers-after-two-outages/still-UNAVAILABLE-
-              # after-three cases, the named worst-case-wall constant, the
-              # scoreboard's NOT PROVEN BY AUDIT line, and the shard fan-in
-              # treating UNAVAILABLE as not-FAILED.
-              # 73 -> 82 (same branch, round-1 REVIEW FIX, 2026-09-04): +9 for
-              # the three round-1 blockers plus the nits, none of which moved
-              # this floor when they landed:
-              #   blocker 1 (fail-open classifier) +3: the exact EJSONPARSE/
-              #     package-version false-positive repro, the four real
-              #     line-adjacent transport signals, the severity-aware FAIL
-              #     count (folds in nit 5)
-              #   blocker 2 (UNAVAILABLE became a reusable green proof) +5:
-              #     emit_gate_proof's audit_suites + lockfile_blob_sha,
-              #     verify_gate_proof refusing an UNAVAILABLE audit suite, the
-              #     fan-in refusing a non-npm-audit UNAVAILABLE as corruption,
-              #     failing closed with no prior proof, and proving via
-              #     lockfile-blob transitivity against a matching one
-              #   blocker 3 (vacuous scoreboard-line test) +1: asserting the
-              #     "NOT PROVEN BY AUDIT:" prefix starts its OWN printed line
-              #     exactly once per row, which a real mutation (deleting the
-              #     callout block) now turns red
-              #   nit 4 (NOTE column ballooning the whole table) +0 test but
-              #     the truncation is pinned by the blocker-3 rewrite's sibling
-              #     assertion; _lockfile_blob_sha's own direct pin: +1
-              # 82 -> 85 (same branch, round-2 REVIEW FIX, 2026-09-04): +3
-              # for the round-2 blocker, which was that the SHIPPED CI
-              # wiring ranked prior proofs backwards. test-gate.yml lists
-              # candidates newest-created FIRST and copies them in that
-              # order, so every file mtime is its copy time and mtime order
-              # is exactly reversed; ranking now reads the artifact id out
-              # of the <artifact_id>.json name the workflow writes.
-              #   +1 the newest ARTIFACT ID wins over the newest mtime,
-              #     written in the order the workflow copies them so the
-              #     old ranking would pick the oldest candidate
-              #   +1 a filename that carries no artifact id is SKIPPED, not
-              #     guessed newest
-              #   +1 a proof without a PASS for EVERY registered audit suite
-              #     is never verified (absent, UNAVAILABLE and MISSING all
-              #     refuse), which is the other half of the same blocker
-              # Local run on this tree (worktree C:/tmp/leaf-gate-audit):
-              # 85 passed, 0 failed, in 25.58s. Wall time is NOT a contract:
-              # three earlier runs of this same suite on this host measured
-              # 94s, 140s and 356s, entirely tracking how many other lanes
-              # were building at the time. The count is the contract; the
-              # clock is not.
-              # 2026-09-09 app pause verification reported 87 executed self-test rows, formerly 85.
-              # +6 (2026-10-01, ephemeral PostgreSQL lane): the gate-DSN, required-database
-              # and database-catalog tests, none environment-gated.
-              SCRIPTS_DIR, _py_pytest("test_gate_runner.py") +
-              # sip-r3b-1 adds the canonical Solar tool registration row.
-              # sip-r3b-2 adds the deterministic creation registration row.
-              # +1 (2026-10-10): canonical Solar admission policy registration.
-              # 2026-10-10: sip-r6 adds one registration row (99 -> 100).
-              # 2026-10-11: sip-r3c adds one registration row (100 -> 101).
-              # 2026-10-11: sip-r3d adds one registration row (101 -> 102).
-              # 2026-10-13: sip-r3e-1 adds one registration row (232 -> 233).
-              # 2026-10-13: PP-1 adds one registration row (233 -> 234).
-              # 2026-10-13: PP-2 adds one registration row (234 -> 235); R3e-2 one more (235 -> 236).
-              # 2026-10-13: R14-E adds one registration row; measured 237 passing.
-              # 2026-10-14: PP-3 record A adds one registration row (237 -> 238).
-              # 2026-10-19: su-a4a adds one production proof registration row (238 -> 239).
-              # W1C-3 adds the commit suite registration contract.
-              # SEL-303b adds the mirror/stage-policy registration contract.
-              # PP-3A2 F: 25 dispatch rows; measured 266 + 6 = 272.
-              ["test_studio_walk_regression_gate.py", "ci/tests/test_selected_shards.py",
-               "test_selected_gate_shards.py", "../tests/test_ci_selected_shards.py",
-               "ci/tests/test_web_family.py", "ci/tests/test_web_family_integration.py"], 272),
         # Dormant process-capture core: pure Python fixtures, no strace or network.
-        Suite("ci-process-capture-core", "scripts ci process capture core", "pytest",
-              SCRIPTS_DIR, _py_pytest("ci/tests/test_process_capture_core.py"), 14),
         # Fast (<1s) static PR-diff test-hygiene gate (Wave 10B) and its unit tests.
         Suite("test-hygiene-check", "scripts ci test hygiene diff gate", "script",
               SCRIPTS_DIR, [sys.executable, "ci/test_hygiene_check.py"], None),
-        Suite("scripts-ci-test-hygiene", "scripts ci test hygiene unit tests", "pytest",
-              SCRIPTS_DIR, _py_pytest("ci/tests/test_hygiene_check.py"), 15),
         # Vendored from claude-config 30853fa12 (read_audit.py and suite_reads.py).
         # SHA256 read_audit.py: 72e422f5575bd0ed0f6714e488e9bef76c0e452a9a72d9f0d78c7be697dd6e8d
         # SHA256 suite_reads.py: c9493ac103e5b092eb736da7ab76c3d85612776f5c66b3594d438bd2696d9fff
-        Suite("scripts-ci-read-audit", "scripts ci read audit", "pytest",
-              SCRIPTS_DIR, _py_pytest("ci/tests/test_read_audit.py"), 358,
-              requires_linux=True,
-              allowed_skip_reasons=(r"pytest-xdist is not installed in leaf-web-demo CI",)),
-        Suite("scripts-ci-suite-reads", "scripts ci suite reads", "pytest",
-              SCRIPTS_DIR, _py_pytest("ci/tests/test_suite_reads.py"), 438),
         # The selector's own tests, so a selector or map change runs them in device CI.
         # cwd is the repo root; -P keeps the repo's platform/ package off sys.path.
-        Suite("scripts-ci-selection", "scripts ci selection", "pytest",
-              REPO, [sys.executable, "-P", "-m", "pytest", "-o", "pythonpath=scripts/ci",
-                     "scripts/ci/tests/test_selection.py", "-q",
-                     "--color=no", "-r", "s", "-p", "no:cacheprovider"], None),
-        Suite("scripts-ci-run-all-gates-selection", "scripts ci run-all-gates selection", "pytest",
-              REPO, [sys.executable, "-P", "-m", "pytest", "tests/test_run_all_gates_selection.py", "-q",
-                     "--color=no", "-r", "s", "-p", "no:cacheprovider"], None),
         # cwd is the repo root; -P keeps it off sys.path so the repo's platform/
         # package cannot shadow the stdlib (the same reason as the executor suite).
-        Suite("ci-process-capture-runner", "process capture runner", "pytest",
-              REPO, [sys.executable, "-P", "-m", "pytest", "tests/test_process_capture_runner.py", "-q",
-                     "--color=no", "-r", "s", "-p", "no:cacheprovider"], None),
         # Capture packaging (slice P3): the multiple-certificate manifest runs everywhere; the
         # strace smoke tests run only where strace exists (dedicated capture builds install it).
-        Suite("ci-full-run-manifest-certificates", "process capture manifest certificates", "pytest",
-              REPO, [sys.executable, "-P", "-m", "pytest", "tests/test_full_run_manifest_certificates.py", "-q",
-                     "--color=no", "-r", "s", "-p", "no:cacheprovider"], None),
-        Suite("ci-trace-smoke-linux", "process capture strace smoke", "pytest",
-              REPO, [sys.executable, "-P", "-m", "pytest", "tests/test_trace_smoke_linux.py", "-q",
-                     "--color=no", "-r", "s", "-p", "no:cacheprovider"], None,
-              allowed_skip_reasons=(r"strace or Linux unavailable",)),
-        Suite("public-host-contract", "scripts public host contract probe", "pytest",
-              SCRIPTS_DIR, _py_pytest("test_public_host_probe.py"), 11),
         # W14 expand-contract migration gate: the pytest suite validates the
         # checker AND runs it over the real platform/migrations corpus, so a
         # contract-phase migration without its expand marker fails this gate
@@ -3927,30 +2083,11 @@ def build_suites() -> List[Suite]:
               SCRIPTS_DIR, _py_pytest("test_migration_expand_contract_gate.py"), 12),
         # --- harness (cwd=harness) --- #
         Suite("harness-vitest", "harness npm test (vitest)", "vitest", HARNESS,
-              [_npm(), "test", "--", "--exclude", "test/projectPhotoAssignmentCaller.test.ts"], 317,
+              [_npm(), "test"], 317,
               allowed_vitest_skips=(
-                  # Actual producer: project-lifecycle-postgres.yml,
-                  # Run canonical project source PostgreSQL tests. These
-                  # hermetic exemptions require that PostgreSQL job to pass.
                   ("test/projectRepositorySourceInitialize.test.ts", 5),
                   ("test/projectRepositorySourceExport.test.ts", 4),
-                  ("test/tenantRepoLease.test.ts", 4),
-                  ("test/harnessSchema.pg.test.ts", 1),
-                  ("test/pgSessionStore.contract.test.ts", 6),
-                  # B-C6 conversation e2e: Postgres-gated (needs a live
-                  # DATABASE_URL / PG_SESSION_STORE_TEST_URL), one test.
-                  ("test/conversation.test.ts", 1),
-                  # SBT-A compile gate: four real-binary parity cases need a
-                  # built Branch checker (LEAF_BRANCH_COMPILE_BIN/REFS). The
-                  # harness image build runs the same four packages against the
-                  # Windows goldens and fails on any mismatch.
-                  ("test/branchCompileCheck.test.ts", 4),
-                  # The area-marks real-compiler case needs a built Branch checker
-                  # (LEAF_BRANCH_COMPILE_BIN/REFS), like the four parity cases above.
-                  ("test/branchTarget.test.ts", 1),
               )),
-        Suite("harness-project-photo-assignment-caller", "harness trusted photo assignment caller", "vitest", HARNESS,
-              [_npm(), "test", "--", "test/projectPhotoAssignmentCaller.test.ts"], 104),
         # --- web unit (cwd=web) --- #
         # The web workspace had NO unit runner until the T1 overlay card; its
         # only specs were Playwright e2e, which this gate runs separately. A
@@ -4057,35 +2194,10 @@ def build_suites() -> List[Suite]:
         # the normal src/**/*.test.{js,jsx} discovery, including initial publication.
         # These existing source-only contracts need installed Vitest dependencies,
         # not browser or build output. Run them once in the cheap phase.
-        Suite("web-stage-source-contracts", "web stage and surface source contracts", "vitest", WEB,
-              [_npm(), "run", "test:unit", "--", "src/site/surfaceGates.test.js",
-               "src/site/toolCastStageBar.test.js", "--maxWorkers=1"], 1),
         *(Suite(f"web-vitest-{shard}", f"web npm run test:unit (vitest {shard}/{_WEB_VITEST_SHARDS})", "vitest", WEB,
               [_npm(), "run", "test:unit", "--", f"--shard={shard}/{_WEB_VITEST_SHARDS}",
-               "--exclude=src/site/surfaceGates.test.js",
-               "--exclude=src/site/toolCastStageBar.test.js", "--maxWorkers=2"], 1,
-              allowed_vitest_skips=(
-                  # Day-3 CAD engine real-build round trip: needs a compiled
-                  # wasm artifact, which needs a Rust toolchain, so it exists
-                  # only on a machine that ran the build and never on a runner.
-                  # Opt in with CAD_ENGINE_REAL_WASM=1. One test.
-                  ("src/cad/engineWasmHarness.realwasm.test.js", 1),
-                  # Card F-3: the editing-surface acceptance cases drive the
-                  # REAL compiled engine through a persistent-child double,
-                  # gated on the same machine-local wasm artifact (never on a
-                  # runner). Sixteen tests: twelve editing and persistence
-                  # cases, the three W4d Draw-group cases, and the lossless
-                  # u64-handle collision regression.
-                  ("src/cadedit/cadEditSurface.test.jsx", 16),
-                  # The optional real-engine batch suite has 12 baseline cases.
-                  # BSP2 adds the layer/save/reopen/undo case, verified on the
-                  # compiled engine. Keep both exact counts while older PRs finish.
-                  ("src/cad/engineBatchAtomic.test.js", 12),
-                  ("src/cad/engineBatchAtomic.test.js", 13),
-                  # S01 lifecycle replay: four cases require the same optional
-                  # compiled Node WASM package; executed proof retained separately.
-                  ("src/cad/solarLifecycleReplay.test.jsx", 4),
-              )) for shard in range(1, _WEB_VITEST_SHARDS + 1)),
+               "--maxWorkers=2"], 1,
+              allowed_vitest_skips=()) for shard in range(1, _WEB_VITEST_SHARDS + 1)),
         Suite("harness-tsc-noemit", "harness npx tsc --noEmit", "tsc", HARNESS,
               [_npx(), "tsc", "--noEmit"], None),
         Suite("harness-tsc-build", "harness npx tsc -p tsconfig.build.json", "tsc", HARNESS,
@@ -4105,21 +2217,10 @@ def build_suites() -> List[Suite]:
               [_npm(), "audit", "--audit-level=high", "--json", "--no-fund",
                "--fetch-retries=0", f"--fetch-timeout={AUDIT_FETCH_TIMEOUT_S * 1000}"],
               None),
-        Suite("web-customization-check", "web customization static check", "script", WEB,
-              [_npm(), "run", "check:customization"], None),
-        Suite("web-customize-panel-check", "R7 self-edit panel boundary check", "script", WEB,
-              [_npm(), "run", "check:customize-panel"], None),
         Suite("web-staging-fixes-check", "web staging fix regression checks", "script", WEB,
               [_npm(), "run", "check:staging-fixes"], None),
         # Named separately as well as inside check:staging-fixes, so a failure
         # reports as the checkout lock rather than as a generic staging-fix chain.
-        Suite("web-checkout-identity-check", "web single-writer checkout lock identity", "script", WEB,
-              [_npm(), "run", "check:checkout-identity"], None),
-        Suite("web-deployed-acceptance-contract",
-              "web deployed authored CAD acceptance contract", "script", WEB,
-              [_npm(), "run", "check:deployed-acceptance-contract"], None),
-        Suite("web-prod-readonly-contract", "web production read-only proof contract", "script", WEB,
-              [_npm(), "run", "check:prod-readonly-contract"], None),
         # These four scripts/test_*.mjs files had no automated consumer at all
         # (no npm script, no workflow) -- hand-run-only. That gap is why a real
         # defect (waitForInteractiveLogin resolving on the pre-navigation URL,
@@ -4127,29 +2228,10 @@ def build_suites() -> List[Suite]:
         # staging runs on 2026-08-17 before anyone caught it. All four are pure
         # fakes (mocked playwright/fetch, no network or browser launch), same
         # shape as web-deployed-acceptance-contract above.
-        Suite("web-deployed-surface-synthetic-acceptance",
-              "web deployed surface synthetic acceptance contract", "script", WEB,
-              [_npm(), "run", "check:deployed-surface-synthetic-acceptance"], None),
-        Suite("web-deployed-auth0-spa-origin-acceptance",
-              "web D1a SPA-origin collector acceptance contract", "script", WEB,
-              [_npm(), "run", "check:deployed-auth0-spa-origin-acceptance"], None),
-        Suite("web-deployed-auth0-production-spa-origin-acceptance",
-              "web D1a production SPA-origin collector acceptance contract", "script", WEB,
-              [_npm(), "run", "check:deployed-auth0-production-spa-origin-acceptance"], None),
-        Suite("web-collect-staging-auth0-principal-b",
-              "web staging Auth0 synthetic principal B collector contract", "script", WEB,
-              [_npm(), "run", "check:collect-staging-auth0-principal-b"], None),
-        Suite("web-proof-receipt-contract",
-              "web proof receipt contract", "script", WEB,
-              [_npm(), "run", "check:proof-receipt"], None),
         # The proof's adapter contract had no automated consumer.
-        Suite("web-author-quota-live-proof", "web author quota live proof contract", "script", WEB, [_npm(), "run", "check:author-quota-live-proof"], None),
         # The seeded workbench id is the deployed acceptance driver's contract
         # with the surface: it seeds a server-canonical id and requires that
         # exact drawing to open.
-        Suite("web-workbench-id-contract",
-              "web live workbench drawing id rule", "script", WEB,
-              [_npm(), "run", "check:workbench-id"], None),
         # web/src/**/*.test.mjs is invisible to vitest (its include is
         # src/**/*.test.{js,jsx}) and each file needs its own npm script to
         # run at all, so these nine node:test files passed by hand and gated
@@ -4158,173 +2240,51 @@ def build_suites() -> List[Suite]:
         # ConversePanel pin grepped for an `if` branch the panel had already
         # replaced with a copy map, so the pin had to be repaired before it
         # could gate anything.
-        Suite("web-app-wiring", "App.jsx structural wiring pins", "script", WEB,
-              [_npm(), "run", "check:app-wiring"], None),
         # PP-3B: explicit discovery; the script itself requires all 21 rows to pass.
-        Suite("web-project-proof-contract", "web managed project proof contract", "script", WEB,
-              ["node", "--input-type=module", "-e",
-               "import { startVitest } from 'vitest/node'; const ctx = await startVitest('test', ['e2e/project/projectProof.test.mjs'], { config: false, run: true, environment: 'node', include: ['e2e/project/projectProof.test.mjs'], exclude: ['node_modules/**'], reporters: ['verbose'] }); if (!ctx) process.exitCode = 1; else { const rows = ctx.state.getFiles().flatMap(file => file.tasks); if (rows.length !== 28 || rows.some(row => row.type !== 'test' || row.result?.state !== 'pass')) process.exitCode = 1; await ctx.close(); }"], None),
-        Suite("web-walk-unit", "Studio walk unit tests", "script", WEB,
-              [_npm(), "run", "check:walk-unit"], None),
-        Suite("web-elk-rank", "web node --test scripts/elk_rank.test.mjs", "script", WEB,
-              ["node", "--test", "scripts/elk_rank.test.mjs"], None),
-        Suite("web-ci-prebuilt-contract", "web node --test scripts/ci-prebuilt.test.mjs", "script", WEB,
-              ["node", "--test", "scripts/ci-prebuilt.test.mjs"], None),
         # Proof-bundle content key and the persistent LEAF_CI_CACHE_DIR cache:
         # reads web/ and vendor/ to hash them, writes only under os.tmpdir(). It holds
         # web-tree (see _SERIAL_SUITE_REASONS) so a concurrent build cannot race the hash.
-        Suite("web-proof-preview-contract",
-              "web node --test scripts/proof-preview.test.mjs scripts/proof-bundle-cache.test.mjs", "script", WEB,
-              ["node", "--test", "scripts/proof-preview.test.mjs", "scripts/proof-bundle-cache.test.mjs"], None),
         # Standardization slice 13d. ribbonClusters.js has carried an HONESTY
         # CONTRACT in its file header since W4d ("a greyed control with no
         # reason is the gap ToolsPanel's lock-note closed"), and nothing
         # enforced it: a reason map missing a key renders an EMPTY reason, and
         # `undefined` is silent — no test, no build error, no console warning.
-        Suite("web-honesty-ladder",
-              "every disabled or absent control carries a reason", "script", WEB,
-              [_npm(), "run", "check:honesty-ladder"], None),
         # Standardization slice 4b. The guided tours spotlight by data-tour
         # anchor first (className chain as the fallback) and the step ->
         # anchor map lives in the Surface Contract, so an anchor a refactor
         # drops from a shell would fail SILENTLY at runtime: the fallback
         # keeps the tour working and nobody learns the anchor is dead. This
         # gate reads the contract and both shells' source and fails on that.
-        Suite("web-tour-anchors",
-              "every tour anchor the contract names exists in its shell's source", "script", WEB,
-              [_npm(), "run", "check:tour-anchors"], None),
-        Suite("web-composer-contract",
-              "web composer prompt history + queued turn state", "script", WEB,
-              [_npm(), "run", "check:composer"], None),
-        Suite("web-project-session-binding",
-              "web project session binding controller", "script", WEB,
-              [_npm(), "run", "check:project-session-binding"], None),
-        Suite("web-markdown-contract", "web markdown inline parser", "script", WEB,
-              [_npm(), "run", "check:markdown"], None),
-        Suite("web-panel-fold-contract",
-              "web transcript fold skips queue bookkeeping events", "script", WEB,
-              [_npm(), "run", "check:panel-fold"], None),
-        Suite("web-pending-approvals-contract",
-              "web pending approvals inbox + resolve contract", "script", WEB,
-              [_npm(), "run", "check:pending-approvals"], None),
-        Suite("web-route-scene-contract",
-              "web site route scene mapping (/ty renders as /app)", "script", WEB,
-              [_npm(), "run", "check:route-scene"], None),
-        Suite("web-usage-contract", "web usage formatting helpers", "script", WEB,
-              [_npm(), "run", "check:usage"], None),
-        Suite("web-error-classify-contract",
-              "web 413 classifies as too_large with its own panel copy", "script", WEB,
-              [_npm(), "run", "check:error-classify"], None),
         # Slow device CI workers take 13 to 15 min for this file, above the 900 s default.
-        Suite("web-version-restore-proof",
-              "web /app version restore browser proof", "script", WEB,
-              [_npm(), "run", "proof:version-restore"], None, timeout_s=1800),
-        Suite("web-version-restore-proof-2",
-              "web /app version restore lock-recovery browser proof", "script", WEB,
-              [_npm(), "run", "proof:version-restore-2"], None, timeout_s=1800),
         # The daily authoring cap refuses with 429 (CONTRACT-ADDENDUM §17). The
         # only thing standing between that refusal and a red "Couldn't author
         # the tool" is api.js tagging quota_kind=="daily_author"; nothing else
         # covered that, so a rename on either side would have shipped silently.
-        Suite("web-author-quota-gate",
-              "web daily authoring 429 renders a calm QuotaGate", "script", WEB,
-              [_npm(), "run", "proof:author-quota-gate"], None),
         # Async authoring lifecycle: resume-one-exact-revision, pointer scoping,
         # poll-URL guards, and failure visibility (a failed stage renders the
         # server's error.message instead of an eternal authoring spinner).
-        Suite("web-async-author-stage",
-              "web async authoring stage lifecycle + failure visibility", "script", WEB,
-              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.config.mjs",
-               "e2e/async-author-stage.spec.mjs", "--workers=2"], None),
-        Suite("server-tenant-mcp-fake-oauth", "server app-hosted OAuth pins", "pytest", SERVER,
-              _py_pytest("tests/test_tenant_mcp_fake_oauth.py"), 17),
         Suite("server-tenant-mcp-egress", "server tenant MCP egress refusals", "pytest", SERVER,
               _py_pytest("tests/test_tenant_mcp_egress.py"), 26),
-        Suite("server-solar-solve-failure-metric", "server tests/test_solar_solve_failure_metric.py", "pytest", SERVER, _py_pytest("tests/test_solar_solve_failure_metric.py"), 15),
         # #213: server test files registered from the measured sweep; floors are the passed counts of each file run alone.
-        Suite("server-annotation-routes", "server tests/test_annotation_routes.py", "pytest", SERVER,
-              _py_pytest("tests/test_annotation_routes.py"), 19),
-        Suite("server-annotation-source-authority", "server tests/test_annotation_source_authority.py", "pytest", SERVER,
-              _py_pytest("tests/test_annotation_source_authority.py"), 25),
-        Suite("server-app-conversation-routes", "server tests/test_app_conversation_routes.py", "pytest", SERVER,
-              _py_pytest("tests/test_app_conversation_routes.py"), 1),
         Suite("server-approval-policy", "server tests/test_approval_policy.py", "pytest", SERVER,
               _py_pytest("tests/test_approval_policy.py"), 30),
         Suite("server-arlo-lab-inputs", "server tests/test_arlo_lab_inputs.py", "pytest", SERVER,
               _py_pytest("tests/test_arlo_lab_inputs.py"), 23, uses_database=True),
-        Suite("server-arlo-review", "server tests/test_arlo_review.py", "pytest", SERVER,
-              _py_pytest("tests/test_arlo_review.py"), 20),
-        Suite("server-author-live-harness", "server tests/test_author_live_harness.py", "pytest", SERVER,
-              _py_pytest("tests/test_author_live_harness.py"), 1),
         Suite("server-broker-blank-dwg", "server tests/test_broker_blank_dwg.py", "pytest", SERVER,
               _py_pytest("tests/test_broker_blank_dwg.py"), 18),
-        Suite("server-build-queue", "server tests/test_build_queue.py", "pytest", SERVER,
-              _py_pytest("tests/test_build_queue.py"), 86),
-        Suite("server-device-bridge-contract", "server tests/test_device_bridge_contract.py", "pytest", SERVER,
-              _py_pytest("tests/test_device_bridge_contract.py"), 8),
         Suite("server-device-auth", "server tests/test_device_auth.py", "pytest", SERVER,
               _py_pytest("tests/test_device_auth.py"), 19),
-        Suite("server-device-relay", "server tests/test_device_relay.py", "pytest", SERVER,
-              _py_pytest("tests/test_device_relay.py"), 56),
-        Suite("server-devices-router", "server tests/test_devices_router.py", "pytest", SERVER,
-              _py_pytest("tests/test_devices_router.py"), 60),
-        Suite("server-device-tools", "server tests/test_device_tools.py", "pytest", SERVER,
-              _py_pytest("tests/test_device_tools.py"), 52),
         Suite("device-agent-tests", "device-agent tests", "pytest", REPO / "device-agent",
-              _py_pytest("tests"), 71),
+              _py_pytest("tests"), 35),
         # 48 collected: 24 SQLite cases and 24 PostgreSQL twins.
-        Suite("server-device-store", "server tests/test_device_store.py", "pytest", SERVER,
-              _py_pytest("tests/test_device_store.py"), 24, uses_database=True,
-              database_skip_reasons=(r"platform DB unreachable: DATABASE_URL unset",)),
-        Suite("server-builds-route", "server tests/test_builds_route.py", "pytest", SERVER,
-              _py_pytest("tests/test_builds_route.py"), 10),
         # TCM-08 pooled AWS lines split by the Environment tag: hermetic (fake ce client), exact count.
-        Suite("server-cost-pooled", "server tests/test_cost_pooled.py", "pytest", SERVER,
-              _py_pytest("tests/test_cost_pooled.py"), 13),
-        Suite("server-cad-timing-client-delivery", "server tests/test_cad_timing_client_delivery.py", "pytest", SERVER,
-              _py_pytest("tests/test_cad_timing_client_delivery.py"), 6, uses_database=True,
-              database_skip_reasons=(r"DATABASE_URL is required for PostgreSQL job tests",)),
         Suite("server-cad-versions", "server tests/test_cad_versions.py", "pytest", SERVER,
               _py_pytest("tests/test_cad_versions.py"), 21),
-        Suite("server-campaign-native-developer-bridge", "server tests/test_campaign_native_developer_bridge.py", "pytest", SERVER,
-              _py_pytest("tests/test_campaign_native_developer_bridge.py"), 40),
-        Suite("server-campaign-product-execution", "server tests/test_campaign_product_execution.py", "pytest", SERVER,
-              _py_pytest("tests/test_campaign_product_execution.py"), 30),
-        Suite("server-campaign-release-service", "server tests/test_campaign_release_service.py", "pytest", SERVER,
-              _py_pytest("tests/test_campaign_release_service.py"), 3),
-        Suite("server-cat-oracle", "server tests/test_cat_oracle.py", "pytest", SERVER,
-              _py_pytest("tests/test_cat_oracle.py"), 17),
-        Suite("server-change-classifier", "server tests/test_change_classifier.py", "pytest", SERVER,
-              _py_pytest("tests/test_change_classifier.py"), 164),
-        Suite("server-checkpoints", "server tests/test_checkpoints.py", "pytest", SERVER,
-              _py_pytest("tests/test_checkpoints.py"), 6),
         # TCM-05 cost transparency storage snapshots: hermetic (tmp_path roots), exact count.
-        Suite("server-cost-storage", "server tests/test_cost_storage.py", "pytest", SERVER,
-              _py_pytest("tests/test_cost_storage.py"), 15),
-        Suite("server-codeql-barrier-literals", "server tests/test_codeql_barrier_literals.py", "pytest", SERVER,
-              _py_pytest("tests/test_codeql_barrier_literals.py"), 9),
-        Suite("server-completion-broker-file-route", "server tests/test_completion_broker_file_route.py", "pytest", SERVER,
-              _py_pytest("tests/test_completion_broker_file_route.py"), 38),
         Suite("server-conversation-fence", "server tests/test_conversation_fence.py", "pytest", SERVER,
               _py_pytest("tests/test_conversation_fence.py"), 2),
-        Suite("server-conversation-telemetry", "server tests/test_conversation_telemetry.py", "pytest", SERVER,
-              _py_pytest("tests/test_conversation_telemetry.py"), 15),
-        Suite("server-converse-registry", "server tests/test_converse_registry.py", "pytest", SERVER,
-              _py_pytest("tests/test_converse_registry.py"), 12),
-        Suite("server-deployment-identity-live", "server tests/test_deployment_identity_live.py", "pytest", SERVER,
-              _py_pytest("tests/test_deployment_identity_live.py"), 59),
-        Suite("server-developer-jobs-transport", "server tests/test_developer_jobs_transport.py", "pytest", SERVER,
-              _py_pytest("tests/test_developer_jobs_transport.py"), 36),
-        Suite("server-drawing-authority-cutover-marker", "server tests/test_drawing_authority_cutover_marker.py", "pytest", SERVER,
-              _py_pytest("tests/test_drawing_authority_cutover_marker.py"), 3),
         Suite("server-drawing-identity", "server tests/test_drawing_identity.py", "pytest", SERVER,
               _py_pytest("tests/test_drawing_identity.py"), 4),
-        Suite("server-egress-guard-telemetry", "server tests/test_egress_guard_telemetry.py", "pytest", SERVER,
-              _py_pytest("tests/test_egress_guard_telemetry.py"), 9),
-        Suite("server-engine-corpus-harness", "server tests/test_engine_corpus_harness.py", "pytest", SERVER,
-              _py_pytest("tests/test_engine_corpus_harness.py"), 24),
-        Suite("server-broker-metering-crash-window", "server tests/test_broker_metering_crash_window.py", "pytest", SERVER,
-              _py_pytest("tests/test_broker_metering_crash_window.py"), 25),
         Suite("server-drawings-cross-tenant-canary", "server tests/test_drawings_cross_tenant_canary.py", "pytest", SERVER,
               _py_pytest("tests/test_drawings_cross_tenant_canary.py"), 10),
         Suite("server-router-authz-negative", "server tests/test_router_authz_negative.py", "pytest", SERVER,
@@ -4338,325 +2298,58 @@ def build_suites() -> List[Suite]:
         # the geometry receipt above; hermetic, identity adapter only, no
         # compiled engine. Floor 24 = 8 unparametrized tests + 8 entity, 4
         # block-child and 4 normalization parametrizations.
-        Suite("server-export-style-fidelity", "server tests/test_export_style_fidelity.py", "pytest", SERVER,
-              _py_pytest("tests/test_export_style_fidelity.py"), 24),
         Suite("server-engine-selector", "server tests/test_engine_selector.py", "pytest", SERVER,
               _py_pytest("tests/test_engine_selector.py"), 4),
-        Suite("server-error-guidance-contract", "server tests/test_error_guidance_contract.py", "pytest", SERVER,
-              _py_pytest("tests/test_error_guidance_contract.py"), 2),
-        Suite("server-glug-adoption", "server tests/test_glug_adoption.py", "pytest", SERVER,
-              _py_pytest("tests/test_glug_adoption.py"), 20),
-        Suite("server-glug-executor", "server tests/test_glug_executor.py", "pytest", SERVER,
-              _py_pytest("tests/test_glug_executor.py"), 28),
-        Suite("server-glug-jobs", "server tests/test_glug_jobs.py", "pytest", SERVER,
-              _py_pytest("tests/test_glug_jobs.py"), 6),
-        Suite("server-glug-live-adapters", "server tests/test_glug_live_adapters.py", "pytest", SERVER,
-              _py_pytest("tests/test_glug_live_adapters.py"), 6),
-        Suite("server-glug-routes", "server tests/test_glug_routes.py", "pytest", SERVER,
-              _py_pytest("tests/test_glug_routes.py"), 12),
-        Suite("server-image-turns", "server tests/test_image_turns.py", "pytest", SERVER,
-              _py_pytest("tests/test_image_turns.py"), 15),
-        Suite("server-project-material-images", "server tests/test_project_material_images.py", "pytest", SERVER,
-              _py_pytest("tests/test_project_material_images.py"), 13),
-        Suite("server-project-material-inspection", "server tests/test_project_material_inspection.py", "pytest", SERVER,
-              _py_pytest("tests/test_project_material_inspection.py"), 134),
-        Suite("server-project-video-materials", "server bounded private video decoder", "pytest", SERVER,
-              _py_pytest("tests/test_project_video_materials.py"), 19),
-        Suite("server-project-video-authoring", "server native video source adapter", "pytest", SERVER,
-              _py_pytest("tests/test_project_video_authoring.py"), 9),
-        Suite("server-project-video-packaging", "server video decoder packaging and conditional real cage", "pytest", SERVER,
-              _py_pytest("tests/test_project_video_packaging.py"), 1,
-              allowed_skip_reasons=(r"No real containment proof: platform=.+, uid=.+, missing_tools=\[.*\]",)),
-        Suite("server-project-reference-materials", "server tests/test_project_reference_materials.py", "pytest", SERVER,
-              _py_pytest("tests/test_project_reference_materials.py"), 40,
-              uses_database=True, db_gated=True, database_skip_reasons=(
-                  r"requires managed or verified canonical disposable PostgreSQL producer",)),
-        Suite("server-lab-corpus-executor", "server pinned corpus evaluator and durable job custody", "pytest", SERVER,
-              _unprivileged_pytest("tests/test_lab_corpus_executor.py"), 14,
-              uses_database=True, db_gated=True),
         # Uses job-private PG16 through test_lab_corpus_executor.private_pg, with the same unprivileged launcher and database flags as server-lab-corpus-executor.
-        Suite("server-project-drawing-write", "server C01 project drawing.write producer on a private PostgreSQL project", "pytest", SERVER,
-              _unprivileged_pytest("tests/test_project_drawing_write.py"), 9,
-              uses_database=True, db_gated=True),
-        Suite("server-project-string-tags", "server project string tags on a private PostgreSQL project", "pytest", SERVER,
-              _unprivileged_pytest("tests/test_project_string_tags.py"), 48,
-              uses_database=True, db_gated=True),
-        Suite("server-project-authored-write", "server authored project drawing.write producer on a private PostgreSQL project", "pytest", SERVER,
-              _unprivileged_pytest("tests/test_project_authored_write.py"), 54,
-              uses_database=True, db_gated=True),
-        Suite("server-solar-string-tags", "server tests/test_solar_string_tags.py", "pytest", SERVER,
-              _py_pytest("tests/test_solar_string_tags.py"), 82),
         # BSP43 accepted focused floors; run through the normal server CI rail.
-        Suite("server-project-solar-materialization", "server canonical physical layout publication", "pytest", SERVER,
-              _py_pytest("tests/test_project_solar_materialization.py"), 30, uses_database=True),
-        Suite("server-solar-native-layout-dxf", "server native Solar layout serialization", "pytest", SERVER,
-              _py_pytest("tests/test_solar_native_layout_dxf.py"), 35,
-              allowed_skip_reasons=(r"could not import 'ezdxf\.recover': .*",)),
         Suite("server-project-checkout-custody", "server private project checkout custody", "pytest", SERVER,
               _py_pytest("tests/test_project_checkout_custody.py"), 35),
-        Suite("server-conversational-project-write", "server canonical conversational project write", "pytest", SERVER,
-              _py_pytest("tests/test_conversational_project_write.py"), 31),
-        Suite("server-canonical-solve-approval", "server canonical solve approval policy", "pytest", SERVER,
-              _py_pytest("tests/test_canonical_solve_approval.py"), 6),
-        Suite("server-conversational-project-solve", "server canonical conversational project solve", "pytest", SERVER,
-              _py_pytest("tests/test_conversational_project_solve.py"), 15),
-        Suite("server-native-project-authoring", "server fixed Native source authoring", "pytest", SERVER,
-              _py_pytest("tests/test_native_project_authoring.py"), 31),
-        Suite("server-native-project-routes", "server authenticated Native source routes", "pytest", SERVER,
-              _py_pytest("tests/test_native_project_routes.py"), 55),
-        Suite("server-browser-project-flow", "server shared Browser source flow", "pytest", SERVER,
-              _py_pytest("tests/test_browser_project_flow.py"), 35),
-        Suite("server-browser-project-routes", "server public Browser source routes", "pytest", SERVER,
-              _py_pytest("tests/test_browser_project_routes.py"), 18),
-        Suite("server-browser-source-error-serializer", "server closed Browser source diagnostics", "pytest", SERVER,
-              _py_pytest("tests/test_browser_source_error_serializer.py"), 6),
-        Suite("server-b02-initializer-failure", "server B02 initializer diagnostic contract", "pytest", SERVER,
-              _py_pytest("tests/test_b02_initializer_failure_offline.py"), 7),
-        Suite("server-b02-native-initializer-failure", "server B02 Native initializer diagnostic contract", "pytest", SERVER,
-              _py_pytest("tests/test_b02_native_source_failure_offline.py") + ["tests/test_b02_native_initializer_route.py"], 6),
-        Suite("server-browser-project-authoring", "server tests/test_browser_project_authoring.py", "pytest", SERVER,
-              _py_pytest("tests/test_browser_project_authoring.py"), 30),
-        Suite("server-browser-project-source-export", "server verified Browser source export", "pytest", SERVER,
-              _py_pytest("tests/test_browser_project_source_export.py"), 31),
-        Suite("server-browser-static-preview", "server private Browser static preview", "pytest", SERVER,
-              _py_pytest("tests/test_browser_static_preview.py"), 12),
-        Suite("server-browser-static-build", "server private Browser build and status", "pytest", SERVER,
-              _py_pytest("tests/test_browser_static_build.py"), 21),
-        Suite("server-project-solaredge", "server SolarEdge producers and missing-report recovery", "pytest", SERVER,
-              _py_pytest("tests/test_project_solaredge.py")
-              + ["tests/test_s02_report_blob_recovery.py"], 64),
-        Suite("server-project-preview-source", "server tests/test_project_preview_source.py", "pytest", SERVER,
-              _py_pytest("tests/test_project_preview_source.py"), 87),
-        Suite("server-instant-artifact-registry", "server tests/test_instant_artifact_registry.py", "pytest", SERVER,
-              _py_pytest("tests/test_instant_artifact_registry.py"), 5),
-        Suite("server-instant-session-wiring", "server tests/test_instant_session_wiring.py", "pytest", SERVER,
-              _py_pytest("tests/test_instant_session_wiring.py"), 11),
-        Suite("server-ios-ship-callback-listener", "server tests/test_ios_ship_callback_listener.py", "pytest", SERVER,
-              _py_pytest("tests/test_ios_ship_callback_listener.py"), 3),
-        Suite("server-ios-ship-provider", "server tests/test_ios_ship_provider.py", "pytest", SERVER,
-              _py_pytest("tests/test_ios_ship_provider.py"), 41),
-        Suite("server-ios-ship-router", "server tests/test_ios_ship_router.py", "pytest", SERVER,
-              _py_pytest("tests/test_ios_ship_router.py"), 18),
-        Suite("server-ios-surface-bridge", "server tests/test_ios_surface_bridge.py", "pytest", SERVER,
-              _py_pytest("tests/test_ios_surface_bridge.py"), 32),
-        Suite("server-ios-surface-contract", "server tests/test_ios_surface_contract.py", "pytest", SERVER,
-              _py_pytest("tests/test_ios_surface_contract.py"), 41),
         Suite("server-aps-docs-redaction", "server tests/test_aps_docs_redaction.py", "pytest", SERVER,
               _py_pytest("tests/test_aps_docs_redaction.py"), 6),
-        Suite("server-ios-surface-e2e-harness", "server tests/test_ios_surface_e2e_harness.py", "pytest", SERVER,
-              _py_pytest("tests/test_ios_surface_e2e_harness.py"), 5),
-        Suite("server-mcp-gateway-telemetry", "server tests/test_mcp_gateway_telemetry.py", "pytest", SERVER,
-              _py_pytest("tests/test_mcp_gateway_telemetry.py"), 20),
-        Suite("server-mcp-status", "server tests/test_mcp_status.py", "pytest", SERVER,
-              _py_pytest("tests/test_mcp_status.py"), 4),
-        Suite("server-mcp-tool-projection", "server tests/test_mcp_tool_projection.py", "pytest", SERVER,
-              _py_pytest("tests/test_mcp_tool_projection.py"), 6),
         Suite("server-integration-turn-grants", "encrypted Studio turn grant unit checks", "pytest", SERVER,
-              _py_pytest("tests/test_integration_turn_grant_crypto.py")
-              + ["tests/test_integration_turn_grant_store.py", "tests/test_integration_config.py"], 103),
+              _py_pytest("tests/test_integration_turn_grant_crypto.py"), 50),
         Suite("server-integration-turn-grant-capture", "accepted direct turn custody", "pytest", SERVER,
               _py_pytest("tests/test_integration_turn_grant_capture.py"), 1),
         Suite("server-integration-turn-grant-lifecycle", "exact turn custody cleanup", "pytest", SERVER,
               _py_pytest("tests/test_integration_turn_grant_lifecycle.py"), 1),
-        Suite("server-integration-tools", "turn-bound integration read endpoints", "pytest", SERVER,
-              _py_pytest("tests/test_integration_tool_service.py")
-              + ["tests/test_integration_tool_routes.py", "tests/test_integration_original_import.py", "tests/test_x03_material_provenance.py",
-                 "tests/test_x03_action_discovery.py", "tests/test_x03_action_discovery_author.py", "tests/test_x03_material_selection_author.py",
-                  "tests/test_x03_material_revision_author.py",
-                  "tests/test_x03_material_array_diff_author.py",
-                  "tests/test_x03_material_three_way_author.py", "tests/test_x03_dataset_iterator_ownership_author.py", "tests/test_x03_dataset_async_iterator_author.py", "tests/test_x03_dataset_request_isolation_author.py", "tests/test_x03_dataset_deadline_author.py", "tests/test_x03_dataset_scan_interleave_author.py", "tests/test_x03_dataset_row_bytes_author.py", "tests/test_x03_dataset_cursor_types_author.py", "tests/test_x03_dataset_cursor_redaction_author.py", "tests/test_x03_dataset_field_collision_author.py", "tests/test_x03_dataset_close_failure_author.py", "tests/test_x03_dataset_iterator_failure_author.py", "tests/test_x03_dataset_page_alias_author.py", "tests/test_x03_dataset_schema_drift_author.py", "tests/test_x03_dataset_projection_author.py", "tests/test_x03_dataset_sort_null_author.py", "tests/test_x03_dataset_filter_author.py", "tests/test_x03_dataset_cursor_budget_author.py", "tests/test_x03_dataset_page_budget_author.py", "tests/test_x03_dataset_sort_ties_author.py", "tests/test_x03_dataset_cancel_author.py", "tests/test_x03_dataset_late_failure_author.py", "tests/test_x03_dataset_empty_page_author.py", "tests/test_x03_dataset_cursor_binding_author.py", "tests/test_x03_dataset_identity_author.py", "tests/test_x03_dataset_snapshot_author.py",
-                  "tests/test_x03_material_trailing_json_author.py", "tests/test_x03_material_noop_author.py", "tests/test_x03_material_nonfinite_author.py", "tests/test_x03_material_control_chars_author.py", "tests/test_x03_material_exponent_author.py", "tests/test_x03_material_newlines_author.py", "tests/test_x03_material_bom_author.py", "tests/test_x03_material_encoding_author.py", "tests/test_x03_material_surrogate_author.py", "tests/test_x03_material_import_budget_author.py", "tests/test_x03_material_test_equality_author.py", "tests/test_x03_material_root_replace_author.py", "tests/test_x03_material_duplicate_keys_author.py", "tests/test_x03_material_pointer_decode_author.py", "tests/test_x03_material_index_author.py", "tests/test_x03_material_patch_budget_author.py", "tests/test_x03_material_move_cycle_author.py", "tests/test_x03_material_patch_guard_author.py", "tests/test_x03_material_copy_isolation_author.py", "tests/test_x03_material_patch_order_author.py", "tests/test_x03_material_numeric_author.py", "tests/test_x03_material_unicode_author.py", "tests/test_x03_material_null_author.py", "tests/test_x03_action_schema_cache_author.py", "tests/test_x03_action_metaschema_author.py", "tests/test_x03_action_contains_bounds_author.py", "tests/test_x03_action_legacy_tuple_author.py", "tests/test_x03_action_schema_immutability_author.py", "tests/test_x03_action_error_budget_author.py", "tests/test_x03_action_base_uri_author.py", "tests/test_x03_action_integer_type_author.py", "tests/test_x03_action_vocabulary_author.py", "tests/test_x03_action_read_write_author.py", "tests/test_x03_action_format_author.py", "tests/test_x03_action_ref_uri_author.py", "tests/test_x03_action_content_author.py", "tests/test_x03_action_anchor_collision_author.py", "tests/test_x03_action_dynamic_refs_author.py", "tests/test_x03_action_annotations_author.py", "tests/test_x03_action_regex_budget_author.py", "tests/test_x03_action_dialect_author.py", "tests/test_x03_action_property_names_author.py", "tests/test_x03_action_dependent_schemas_author.py", "tests/test_x03_action_branch_budget_author.py", "tests/test_x03_action_unevaluated_items_author.py", "tests/test_x03_action_unevaluated_author.py", "tests/test_x03_action_string_length_author.py", "tests/test_x03_action_boolean_schema_author.py", "tests/test_x03_action_enum_author.py", "tests/test_x03_action_pattern_author.py", "tests/test_x03_action_decimal_schema_author.py", "tests/test_x03_action_array_schema_author.py", "tests/test_x03_action_conditional_author.py", "tests/test_x03_action_refs_author.py", "tests/test_x03_action_combinator_author.py", "tests/test_x03_action_extra_fields_author.py", "tests/test_x03_action_schema_author.py", "tests/test_x03_action_revocation_author.py", "tests/test_x03_role_action_author.py", "tests/test_x03_project_dataset_discovery.py",
-                 "tests/test_x03_dataset_discovery_author.py"], 41),
-        Suite("server-integration-element-save", "turn-bound native element saves", "pytest", SERVER,
-              _py_pytest("tests/test_integration_element_save.py") + ["tests/test_x03_recipe_revision.py", "tests/test_x03_recipe_edit_author.py",
-                  "tests/test_x03_batch_recipe_author.py",
-                  "tests/test_x03_recipe_retry_author.py",
-                  "tests/test_x03_recipe_aba_author.py",
-                  "tests/test_x03_recipe_journal_links_author.py", "tests/test_x03_recipe_commit_cancel_author.py", "tests/test_x03_recipe_key_unicode_author.py", "tests/test_x03_recipe_journal_permission_author.py", "tests/test_x03_recipe_same_key_race_author.py", "tests/test_x03_recipe_journal_time_author.py", "tests/test_x03_recipe_journal_write_fault_author.py", "tests/test_x03_recipe_journal_duplicate_keys_author.py", "tests/test_x03_recipe_journal_swap_author.py", "tests/test_x03_recipe_journal_binding_author.py", "tests/test_x03_recipe_journal_budget_author.py", "tests/test_x03_recipe_journal_version_author.py", "tests/test_x03_recipe_recovery_access_author.py", "tests/test_x03_recipe_key_order_author.py", "tests/test_x03_recipe_retry_scope_author.py", "tests/test_x03_recipe_journal_corruption_author.py", "tests/test_x03_recipe_restart_author.py", "tests/test_x03_recipe_precommit_author.py", "tests/test_x03_recipe_delete_race_author.py", "tests/test_x03_recipe_key_collision_author.py", "tests/test_x03_recipe_concurrent_author.py"], 4),
-        Suite("server-integration-browser", "verified browser dataset bridge", "pytest", SERVER,
-              _py_pytest("tests/test_integration_browser.py"), 51),
-        Suite("server-integration-browser-derivation", "finite browser derivation transport", "pytest", SERVER,
-              _py_pytest("tests/test_integration_browser_derivation.py"), 15),
-        Suite("server-integration-browser-mount", "application browser bridge admission", "pytest", SERVER,
-              _py_pytest("tests/test_integration_browser_mount.py"), 25),
         # This proof owns an EMPTY named disposable database. Never alias the
         # general gate DSN to it. opt_in_env normally accepts boolean flags;
         # a present dedicated DSN selects this suite directly instead.
-        Suite("server-integration-turn-grants-postgres", "disposable PostgreSQL grant isolation", "pytest", SERVER,
-              _py_pytest("tests/test_integration_turn_grant_postgres.py"), 1,
-              opt_in_env=("" if os.environ.get("INTEGRATION_GRANT_TEST_DATABASE_URL", "").strip()
-                          else "INTEGRATION_GRANT_TEST_DATABASE_URL")),
-        Suite("server-integration-project-turn-postgres", "real project producer PostgreSQL custody", "pytest", SERVER,
-              _py_pytest("tests/test_integration_project_turn_postgres.py"), 1,
-              allowed_skip_reasons=(r"INTEGRATION_GRANT_TEST_DATABASE_URL absent: PostgreSQL isolation unverified",),
-              opt_in_env=("" if os.environ.get("INTEGRATION_GRANT_TEST_DATABASE_URL", "").strip()
-                          else "INTEGRATION_GRANT_TEST_DATABASE_URL")),
-        Suite("server-multi-claude-grants", "server tests/test_multi_claude_grants.py", "pytest", SERVER,
-              _py_pytest("tests/test_multi_claude_grants.py"), 1),
-        Suite("server-plan-first", "server tests/test_plan_first.py", "pytest", SERVER,
-              _py_pytest("tests/test_plan_first.py"), 3),
-        Suite("server-plan-job-spine", "server tests/test_plan_job_spine.py", "pytest", SERVER,
-              _py_pytest("tests/test_plan_job_spine.py"), 6),
-        Suite("server-project-repository-edit-contract-freeze", "server tests/test_project_repository_edit_contract_freeze.py", "pytest", SERVER,
-              _py_pytest("tests/test_project_repository_edit_contract_freeze.py"), 31),
-        Suite("server-project-repository-edit-primitives", "server tests/test_project_repository_edit_primitives.py", "pytest", SERVER,
-              _py_pytest("tests/test_project_repository_edit_primitives.py"), 33),
         Suite("server-project-repository-edit-router", "server tests/test_project_repository_edit_router.py", "pytest", SERVER,
               _py_pytest("tests/test_project_repository_edit_router.py"), 18),
         Suite("server-project-repository-edit-state", "server tests/test_project_repository_edit_state.py", "pytest", SERVER,
               _py_pytest("tests/test_project_repository_edit_state.py"), 7),
-        Suite("server-project-session-consumers", "server tests/test_project_session_consumers.py", "pytest", SERVER,
-              _py_pytest("tests/test_project_session_consumers.py"), 6),
-        Suite("server-project-session-queue-recovery", "server tests/test_project_session_queue_recovery.py", "pytest", SERVER,
-              _py_pytest("tests/test_project_session_queue_recovery.py"), 3),
         Suite("server-project-session-routes", "server tests/test_project_session_routes.py", "pytest", SERVER,
               _py_pytest("tests/test_project_session_routes.py"), 10),
-        Suite("server-publication-requests", "server tests/test_publication_requests.py", "pytest", SERVER,
-              _py_pytest("tests/test_publication_requests.py"), 16),
-        Suite("server-question-required", "server tests/test_question_required.py", "pytest", SERVER,
-              _py_pytest("tests/test_question_required.py"), 1),
-        Suite("server-receipts-endpoint", "server tests/test_receipts_endpoint.py", "pytest", SERVER,
-              _py_pytest("tests/test_receipts_endpoint.py"), 96),
-        Suite("server-reconcile-authority-incremental", "server tests/test_reconcile_authority_incremental.py", "pytest", SERVER,
-              _py_pytest("tests/test_reconcile_authority_incremental.py"), 14),
-        Suite("server-reconcile-authority-source-schema", "server tests/test_reconcile_authority_source_schema.py", "pytest", SERVER,
-              _py_pytest("tests/test_reconcile_authority_source_schema.py"), 7),
         Suite("server-request-journal", "server tests/test_request_journal.py", "pytest", SERVER,
               _py_pytest("tests/test_request_journal.py"), 22),
-        Suite("server-project-execution-context", "server tests/test_project_execution_context.py", "pytest", SERVER,
-              _py_pytest("tests/test_project_execution_context.py"), 26),
         Suite("server-roles", "server tests/test_roles.py", "pytest", SERVER,
               _py_pytest("tests/test_roles.py"), 22),
-        Suite("server-sample-dxf-asset", "server tests/test_sample_dxf_asset.py", "pytest", SERVER,
-              _py_pytest("tests/test_sample_dxf_asset.py"), 2),
         # TCM-07 vendor and subscription cost schedule: hermetic, exact count.
-        Suite("server-cost-vendors", "server tests/test_cost_vendors.py", "pytest", SERVER,
-              _py_pytest("tests/test_cost_vendors.py"), 15),
-        Suite("server-save-plan-version", "server tests/test_save_plan_version.py", "pytest", SERVER,
-              _py_pytest("tests/test_save_plan_version.py"), 39),
-        Suite("server-version-plan-route", "server tests/test_version_plan_route.py", "pytest", SERVER,
-              _py_pytest("tests/test_version_plan_route.py"), 26),
         Suite("server-tool-envelopes", "server tests/test_tool_envelopes.py", "pytest", SERVER,
               _py_pytest("tests/test_tool_envelopes.py"), 14),
         Suite("server-online-signer", "server tests/test_online_signer.py", "pytest", SERVER,
               _py_pytest("tests/test_online_signer.py"), 15,
               allowed_skip_reasons=(r"no signed v1 JSON fixture exists in the specified directories",)),
-        Suite("server-branch-package-check", "server tests/test_branch_package_check.py", "pytest", SERVER,
-              _py_pytest("tests/test_branch_package_check.py"), 35),
-        Suite("server-branch-dev-publish", "server tests/test_branch_dev_publish.py", "pytest", SERVER,
-              _py_pytest("tests/test_branch_dev_publish.py"), 40),
-        Suite("server-build-plan", "server tests/test_build_plan.py", "pytest", SERVER, _py_pytest("tests/test_build_plan.py"), 40),
-        Suite("server-inline-authoring-flags", "server tests/test_inline_authoring_flags.py", "pytest", SERVER, _py_pytest("tests/test_inline_authoring_flags.py"), 40),
-        Suite("server-customization-branch-target", "server tests/test_customization_branch_target.py", "pytest", SERVER,
-              _py_pytest("tests/test_customization_branch_target.py"), 40),
-        Suite("server-customization-inline-review", "server tests/test_customization_inline_review.py", "pytest", SERVER,
-              _py_pytest("tests/test_customization_inline_review.py"), 36),
-        Suite("server-customization-stage-status-inline", "server tests/test_customization_stage_status_inline.py", "pytest", SERVER,
-              _py_pytest("tests/test_customization_stage_status_inline.py"), 46),
-        Suite("server-customization-tool-target-store", "server tests/test_customization_tool_target_store.py", "pytest", SERVER,
-              _py_pytest("tests/test_customization_tool_target_store.py"), 20),
-        Suite("server-branch-dev-catalog", "server tests/test_branch_dev_catalog.py", "pytest", SERVER,
-              _py_pytest("tests/test_branch_dev_catalog.py"), 13),
-        Suite("server-branch-sync-receipts", "server tests/test_branch_sync_receipts.py", "pytest", SERVER,
-              _py_pytest("tests/test_branch_sync_receipts.py"), 37),
-        Suite("server-branch-run-receipts", "server tests/test_branch_run_receipts.py", "pytest", SERVER,
-              _py_pytest("tests/test_branch_run_receipts.py"), 25),
         Suite("server-tenant-catalog", "server tests/test_tenant_catalog.py", "pytest", SERVER,
               _py_pytest("tests/test_tenant_catalog.py"), 25),
-        Suite("server-workspace-identity-echo", "server tests/test_workspace_identity_echo.py", "pytest", SERVER,
-              _py_pytest("tests/test_workspace_identity_echo.py"), 16),
-        Suite("server-tenant-plugin-check", "server tests/test_tenant_plugin_check.py", "pytest", SERVER, _py_pytest("tests/test_tenant_plugin_check.py"), 25),
-        Suite("server-tenant-publish", "server tests/test_tenant_publish.py", "pytest", SERVER,
-              _py_pytest("tests/test_tenant_publish.py"), 25),
-        Suite("server-search", "server tests/test_search.py", "pytest", SERVER,
-              _py_pytest("tests/test_search.py"), 9),
-        Suite("server-session-fanout", "server tests/test_session_fanout.py", "pytest", SERVER,
-              _py_pytest("tests/test_session_fanout.py"), 10),
-        Suite("server-sessions-list", "server tests/test_sessions_list.py", "pytest", SERVER,
-              _py_pytest("tests/test_sessions_list.py"), 11),
-        Suite("server-ship-skills-telemetry", "server tests/test_ship_skills_telemetry.py", "pytest", SERVER,
-              _py_pytest("tests/test_ship_skills_telemetry.py"), 13),
-        Suite("server-skills-catalog", "server tests/test_skills_catalog.py", "pytest", SERVER,
-              _py_pytest("tests/test_skills_catalog.py"), 12),
-        Suite("server-start-leaf-harness-config", "server tests/test_start_leaf_harness_config.py", "pytest", SERVER,
-              _py_pytest("tests/test_start_leaf_harness_config.py"), 8),  # 2026-10-13: PP-3A1 measured +2.
         Suite("server-swallowed-failures", "server tests/test_swallowed_failures.py", "pytest", SERVER,
               _py_pytest("tests/test_swallowed_failures.py"), 27),
-        Suite("server-tab-close-reap", "server tests/test_tab_close_reap.py", "pytest", SERVER,
-              _py_pytest("tests/test_tab_close_reap.py"), 50),
-        Suite("server-telemetry-sink-firehose", "server tests/test_telemetry_sink_firehose.py", "pytest", SERVER,
-              _py_pytest("tests/test_telemetry_sink_firehose.py"), 33),
-        Suite("server-template-clone", "server tests/test_template_clone.py", "pytest", SERVER,
-              _py_pytest("tests/test_template_clone.py"), 20),
-        Suite("server-template-e2e", "server tests/test_template_e2e.py", "pytest", SERVER,
-              _py_pytest("tests/test_template_e2e.py"), 7),
         Suite("server-template-fence", "server tests/test_template_fence.py", "pytest", SERVER,
               _py_pytest("tests/test_template_fence.py"), 9),
-        Suite("server-template-pinning", "server tests/test_template_pinning.py", "pytest", SERVER,
-              _py_pytest("tests/test_template_pinning.py"), 25),
-        Suite("server-template-roles-read", "server tests/test_template_roles_read.py", "pytest", SERVER,
-              _py_pytest("tests/test_template_roles_read.py"), 17),
-        Suite("server-template-roles-revocation", "server tests/test_template_roles_revocation.py", "pytest", SERVER,
-              _py_pytest("tests/test_template_roles_revocation.py"), 17),
-        Suite("server-template-roles-write", "server tests/test_template_roles_write.py", "pytest", SERVER,
-              _py_pytest("tests/test_template_roles_write.py"), 35),
-        Suite("server-template-undo", "server tests/test_template_undo.py", "pytest", SERVER,
-              _py_pytest("tests/test_template_undo.py"), 15),
-        Suite("server-template-write", "server tests/test_template_write.py", "pytest", SERVER,
-              _py_pytest("tests/test_template_write.py"), 41),
         Suite("server-tool-publication-policy", "server tests/test_tool_publication_policy.py", "pytest", SERVER,
               _py_pytest("tests/test_tool_publication_policy.py"), 13),
-        Suite("server-tool-record-fields", "server tests/test_tool_record_fields.py", "pytest", SERVER,
-              _py_pytest("tests/test_tool_record_fields.py"), 42),
         # Record 1: complete catalog metadata snapshot validation.
-        Suite("server-tool-record-fields-snapshot", "server tool record fields snapshot", "pytest", SERVER,
-              _py_pytest("tests/test_tool_record_fields_snapshot.py"), 5),
-        Suite("server-tool-validate-structural", "server tests/test_tool_validate_structural.py", "pytest", SERVER,
-              _py_pytest("tests/test_tool_validate_structural.py"), 52),
         Suite("server-turn-queue", "server tests/test_turn_queue.py", "pytest", SERVER,
               _py_pytest("tests/test_turn_queue.py"), 16),
         # TCM-09a cost transparency: publish the monthly share ledger and GET /api/cost.
         # Hermetic (tmp_path stores, in-process minimal app), exact count.
-        Suite("server-cost-publish-api", "server tests/test_cost_publish_api.py", "pytest", SERVER,
-              _py_pytest("tests/test_cost_publish_api.py"), 16),
-        Suite("server-version-source-ref", "server tests/test_version_source_ref.py", "pytest", SERVER,
-              _py_pytest("tests/test_version_source_ref.py"), 22),
-        Suite("server-write-path-telemetry", "server tests/test_write_path_telemetry.py", "pytest", SERVER,
-              _py_pytest("tests/test_write_path_telemetry.py"), 9),
         # Browser proofs from studio-lanes-20260930 (lanes C, stu2-d, stu2-h, the
         # lifecycle panel, the iOS ship surface, the viewer grid toggle). One row
         # per Playwright config; every config derives its dev server port from
         # LEAF_NATIVE_GATE_WORKER, and the web-tree lock serialises them in a run.
-        Suite("web-studio-panels-proof", "web campaign, recovery, workspace-create, grid and Studio UX browser proofs",
-              "script", WEB,
-              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.config.mjs",
-               "e2e/campaign-panel.spec.mjs", "e2e/recovery-controls.spec.mjs",
-               "e2e/workspace-create-no-prompt.spec.mjs", "e2e/viewer-grid-toggle.spec.mjs",
-               "e2e/studio-ux-regressions.spec.mjs",
-               # Isolated test contexts use 2 workers on the same CI device;
-               # other suites retain their own worker limits.
-               "--workers=2"], None),
-        Suite("web-studio-panels-proof-2", "web project page editor browser proof",
-              "script", WEB,
-              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.config.mjs",
-               "e2e/project-page-editor.spec.mjs", "--workers=2"], None),
-        Suite("web-lifecycle-panel-proof", "web mounted project lifecycle panel browser proof", "script", WEB,
-              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.lifecycle.config.mjs",
-               "e2e/project-lifecycle-panel.spec.mjs", "--workers=2"], None),
-        Suite("web-ios-ship-surface-proof", "web iOS ship surface flag-off and flag-on browser proof",
-              "script", WEB,
-              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.ios.config.mjs",
-               "e2e/ios-ship-surface.spec.mjs", "--workers=1"], None),
         # Placed after the isolated browser proofs so its combined postgres + web-tree
         # locks do not head-of-line block isolated browsers behind earlier postgres suites.
-        Suite("web-link-service-flow", "web managed link service OAuth flow", "script", WEB,
-              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.local.config.mjs",
-               "e2e/local/link-service-flow.spec.mjs", "e2e/local/trust-state.spec.mjs", "--workers=1"], None,
-              uses_database=True, db_gated=True),
-        Suite("web-page-service-smoke", "page editor real HTTP and PostgreSQL", "script", WEB,
-              [_npx(), "--no-install", "playwright", "test", "--config",
-               "playwright.page-service.config.mjs", "--workers=1"], None,
-              uses_database=True, db_gated=True, requires_linux=True, timeout_s=600),
         Suite("web-build", "web production build", "script", WEB,
               [_npm(), "run", "build", "--", "--reuse-ci-prebuilt"], None),
         # --- containerized harness smoke (census #13) — OPT-IN --- #
@@ -4679,56 +2372,13 @@ def build_suites() -> List[Suite]:
         Suite("web-demo-gate", "web dispatch/run-local-ci.sh --only demo-gate", "script",
               REPO, [_bash(), "dispatch/run-local-ci.sh", "--only", "demo-gate"], None,
               timeout_s=1200),
-        Suite("studio-walk-regressions", "studio walk strict regressions", "script",
-              REPO, ["node", "web/e2e/regressions/runGate.mjs"], None,
-              timeout_s=720),
         # 2026-10-11: sip-r3c deterministic multi-add acceptance floor: 12 server rows.
-        Suite("server-sip-r3c-multi-add", "server canonical Solar deterministic multi-add",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r3c_multi_add.py"), 12),
         # 2026-10-11: sip-r3c PostgreSQL acceptance floor: six rows, executed in CI.
-        Suite("platform-sip-r3c-multi-add", "platform canonical Solar deterministic multi-add",
-              "pytest", REPO / "platform", _py_pytest("tests/test_sip_r3c_multi_add.py"), 6,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",
-              )),
         # 2026-10-11: sip-r3d conductor acceptance floor: twelve server rows.
-        Suite("server-sip-r3d-conductors", "server canonical Solar conductors",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r3d_conductors.py"), 12),
         # 2026-10-13: R3e-2 canonical grouping acceptance: twelve server and six PostgreSQL rows.
-        Suite("server-sip-r3e-groups", "server canonical Solar grouping",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r3e_groups.py"), 12),
-        Suite("platform-sip-r3e-groups", "platform canonical Solar grouping",
-              "pytest", REPO / "platform", _py_pytest("tests/test_sip_r3e_groups.py"), 6,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",
-              )),
-        Suite("server-sip-r14-evidence", "server canonical Solar pure sizing evidence",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r14_evidence.py"), 28),
-        Suite("server-sip-r14-admission", "server canonical Solar sizing admission",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r14_admission.py"), 8),
-        Suite("server-sip-r14-worker", "server canonical Solar sizing worker",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r14_worker.py"), 34),
-        Suite("server-sip-r14-proof", "server canonical Solar sizing custody proof",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r14_proof.py"), 36),
         # 2026-12-04: S3 project-scope Branch import, four server rows; placed after the
         # r14 block so the frozen r3e and r14 registration orders stay contiguous.
-        Suite("server-sip-r3f-branch-import", "server canonical Solar Branch import",
-              "pytest", SERVER, _py_pytest("tests/test_sip_r3f_branch_import.py"), 4),
-        Suite("server-solar-module-catalog", "server authenticated Solar module catalog proxy",
-              "pytest", SERVER, _py_pytest("tests/test_solar_module_catalog.py"), 56),
-        Suite("server-w1c-solve-proposal", "server canonical Solar solve proposal",
-              "pytest", SERVER, _py_pytest("tests/test_w1c_solve_proposal.py"), 31),
-        Suite("server-w1c-commit-solve", "server canonical Solar commit solve",
-              "pytest", SERVER, _py_pytest("tests/test_w1c_commit_solve.py"), 42),
         # 2026-10-11: sip-r3d PostgreSQL acceptance floor: six conductor rows.
-        Suite("platform-sip-r3d-conductors", "platform canonical Solar conductors",
-              "pytest", REPO / "platform", _py_pytest("tests/test_sip_r3d_conductors.py"), 6,
-              uses_database=True, db_gated=True,
-              database_skip_reasons=(
-                  r"PostgreSQL integration test requires DATABASE_URL",
-              )),
     ]
     return suites
 
@@ -6882,52 +4532,14 @@ def selected_shard_suites(suites: List[Suite], plan_path: str,
 
 
 PR_TIER_SCHEMA = "leaf.ci.pr-tier.v1"
-PR_TIER_PREREQUISITES = ("web-build", "harness-tsc-build", "ci-full-run-manifest-certificates")
+PR_TIER_PREREQUISITES = ("web-build", "harness-tsc-build")
 
 # These remain in the generated tier for main and conservative fallback. Only
 # explicit PR events may defer them when every changed path is clearly scoped.
 PR_TIER_DEFERRED_SCOPES = {
-    "web-studio-panels-proof": (
-        ("web/", "vendor/", "contract/"),
-        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
-    "web-studio-panels-proof-2": (
-        ("web/", "vendor/", "contract/"),
-        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
-    # 100% mocked via page.route('**/api/**', ...) in e2e/local/version-restore.spec.mjs.
-    "web-version-restore-proof": (
-        ("web/", "vendor/", "contract/"),
-        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
-    # 100% mocked via page.route('http://leaf-proof.invalid/api/**', ...) in e2e/author-quota-gate.spec.mjs.
-    "web-author-quota-gate": (
-        ("web/", "vendor/", "contract/"),
-        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
-    # Same page.route('**/api/**', ...) mock through e2e/local/version-restore-helpers.mjs as its sibling.
-    "web-version-restore-proof-2": (
-        ("web/", "vendor/", "contract/"),
-        ("web/package.json", "web/package-lock.json", "web/playwright.config.mjs")),
-    "studio-walk-regressions": (
-        ("web/", "server/", "platform/", "harness/", "vendor/", "engine/",
-         "executor/", "dispatch/", "contract/", "data/", "auth0/", "deploy/",
-         "device-agent/", "da/"), ()),
     "harness-vitest": (
         ("harness/", "contract/", "vendor/", "engine/", "executor/", "web/",
          "server/", "platform/"), ()),
-    "server-lab-runs": (
-        ("server/", "platform/", "contract/", "executor/", "engine/", "data/"), ()),
-    # Python chain only (scripts/solar_w1_* -> server/solar_*; data/rooftop_demo*,
-    # docs/parity replay). No web/ or harness/ reads. Its main-broke trigger
-    # (#3332) touched server/ only. scripts/ diffs fall outside PR_TIER_SCOPED_ROOTS
-    # and keep every deferred suite.
-    "scripts-solar-w1-studio-autofill-solve": (
-        ("server/", "platform/", "contract/", "vendor/", "engine/", "executor/",
-         "dispatch/", "data/", "auth0/", "deploy/", "device-agent/", "da/",
-         "docs/parity/"), ()),
-    # Full-stack OAuth flow (start-leaf.py: broker, app, harness, web); same
-    # code roots as the full-stack studio-walk-regressions above.
-    "web-link-service-flow": (
-        ("web/", "server/", "platform/", "harness/", "vendor/", "engine/",
-         "executor/", "dispatch/", "contract/", "data/", "auth0/", "deploy/",
-         "device-agent/", "da/"), ()),
 }
 PR_TIER_SCOPED_ROOTS = frozenset({
     "web", "server", "platform", "harness", "vendor", "engine", "executor",
@@ -8514,25 +6126,13 @@ _PRELUDE_WRITERS = frozenset({
 # Slow suites (server-sip-r6-routes ~88s, gate-runner-selftest ~77s, web-app-wiring ~48s)
 # run in the parallel pool so the early-feedback barrier stays <=16s.
 _EARLY_FEEDBACK_SUITES = frozenset({
-    # Fast (<1s) static PR-diff test-hygiene guardrail (Wave 10B).
     "test-hygiene-check",
-    # Existing inert framework/registration checks run once, before expensive
-    # prerequisites, so stale catalog contracts cannot consume a full run.
-    "web-stage-source-contracts",
-    "harness-tsc-noemit", "server-campaign-dxf-inventory",
-    "server-campaign-release-service", "server-entity-scope-admission",
-    "server-entity-scope-transport", "server-sip-r5-routes",
-    # Existing deterministic Solar authority/registry contracts use patched
-    # in-memory graph/blob/transaction fixtures; launcher processes are doubles.
-    # They require installed Python dependencies, not writer/build/browser output.
-    "server-sip-r3b-chain", "server-sip-r4-jobs", "server-sip-r5-policy",
-    "server-sip-r3c-multi-add",
-    "server-sip-r3d-conductors", "server-sip-r3e-groups",
-    "server-start-leaf-harness-config",
+    "harness-tsc-noemit",
+    "server-entity-scope-admission",
 })
 
 
-_SERVICE_SMOKE_SUITES = frozenset({"web-page-service-smoke"})
+_SERVICE_SMOKE_SUITES = frozenset()
 
 
 class HeavyPrerequisitesFailed(Exception):

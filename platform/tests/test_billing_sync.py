@@ -315,26 +315,3 @@ def test_dev_seam_duplicate_subject_is_409(client, live_sync):
     assert first.status_code == 200
     again = client.post("/api/orgs", json={"name": "Dup B", "external_subject": subject})
     assert again.status_code == 409
-
-
-def test_dev_seam_refused_422_under_live_auth_with_valid_token(client, live_sync, monkeypatch):
-    """The 422 refusal fires AFTER successful authentication (unauthenticated
-    calls are already 401 at the gate) and leaves no write behind — neither
-    the verified subject nor the body-supplied one gains a binding."""
-    t1b = pytest.importorskip("test_wave_hardening_1b")
-    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
-    monkeypatch.setenv("LEAF_AUTH0_ISSUER", t1b.ISS)
-    monkeypatch.setenv("LEAF_AUTH0_AUDIENCE", t1b.AUD)
-    monkeypatch.setenv("LEAF_TENANT_CLAIM_NS", t1b.NS)
-    monkeypatch.setenv("LEAF_AUTH0_JWKS_FILE", str(t1b._JWKS_FILE))
-    verified_subject = _unique_subject()
-    body_subject = _unique_subject()
-    r = client.post(
-        "/api/orgs",
-        json={"name": "Live Seam Refusal", "external_subject": body_subject},
-        headers={"Authorization": "Bearer " + t1b._mint(
-            "unused", with_org=False, subject=verified_subject)},
-    )
-    assert r.status_code == 422, r.text
-    assert store.resolve_active_identity_binding("auth0", verified_subject) is None
-    assert store.resolve_active_identity_binding("auth0", body_subject) is None

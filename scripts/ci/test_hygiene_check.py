@@ -44,11 +44,8 @@ LARGE_READ_THRESHOLD_BYTES = 16 * 1024 * 1024  # 16 MiB (16777216 bytes)
 # Python source trees with `rglob("*.py")`.
 RGLOB_PY_ALLOWLIST: frozenset[str] = frozenset({
     "platform/tests/test_soft_delete_guard_static.py",
-    "scripts/ci/tests/test_read_audit.py",
-    "scripts/test_gate_runner.py",
     "server/tests/test_no_da_imports_static.py",
     "server/tests/test_postgres_container_wiring.py",
-    "server/tests/test_task_local_state_authority_gate.py",
 })
 
 # File-level allowlist for `.read(>= 16 MiB)` (empty by default; prefer inline
