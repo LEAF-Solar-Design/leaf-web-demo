@@ -8,7 +8,7 @@ import {
 
 // Each test owns its page/context, routes and fixture state.
 test.describe.configure({ mode: 'parallel' })
-test.use({ video: 'off' })
+test.use({ video: 'off', trace: 'off', reducedMotion: 'reduce' })
 test.beforeEach(async ({}, testInfo) => { testInfo.setTimeout(budget(30_000)) })
 
 test('saving a plan version makes it head with its kind, then restores the previous version', async ({ page }) => {

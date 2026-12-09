@@ -11,7 +11,7 @@ import {
 
 // Each test owns its page/context, routes and fixture state; diagnostics are keyed by page.
 test.describe.configure({ mode: 'parallel' })
-test.use({ video: 'off' })
+test.use({ video: 'off', trace: 'off', reducedMotion: 'reduce' })
 
 test.afterEach(async ({ page }, testInfo) => {
   if (testInfo.status === testInfo.expectedStatus) return

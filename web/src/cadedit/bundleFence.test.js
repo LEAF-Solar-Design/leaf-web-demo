@@ -17,13 +17,15 @@ describe('cad_edit build fence', () => {
   let on
   let off
   beforeAll(async () => {
-    const enabled = await nextFenceDirectory('enabled')
+    const enabledPromise = nextFenceDirectory('enabled')
+    const disabledPromise = nextFenceDirectory('disabled')
+    const enabled = await enabledPromise
     on = bundleGraph(enabled)
     // The two checks are separate processes and the disabled graph is independent of them, so overlap all three.
     const [, budget] = await Promise.all([
       execFileAsync(process.execPath, [resolve('scripts/check_next_worker.mjs'), enabled], { encoding: 'utf8' }),
       execFileAsync(process.execPath, [resolve('scripts/check_bundle_budget.mjs'), '--dist', enabled, '--measure-next'], { encoding: 'utf8' }),
-      (async () => { off = bundleGraph(await nextFenceDirectory('disabled')) })(),
+      (async () => { off = bundleGraph(await disabledPromise) })(),
     ])
     console.log(budget.stdout.trim())
   }, NEXT_FENCE_TIMEOUT)

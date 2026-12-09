@@ -105,7 +105,12 @@ const portfolioImport = () => ({ schema: 'leaf.portfolio.import.v1', name: 'Jess
   categories: [{ slug: 'cakes', title: 'Cakes', description: 'Celebration bakes', hero: 0, images: PHOTOS.map(photo => ({ source_sha256: photo.sha256, title: photo.name, alt: photo.name })) }],
 })
 
+const sourceArchiveCache = new Map()
 function sourceArchive(saved, previews = {}, target = 'web') {
+  const previewKey = Object.keys(previews).sort().map(key => `${key}:${createHash('sha256').update(previews[key]).digest('hex').slice(0, 12)}`).join(',')
+  const cacheKey = `${target}|${saved.revision}|${saved.digest}|${previewKey}`
+  const cached = sourceArchiveCache.get(cacheKey)
+  if (cached) return cached
   const producer = fileURLToPath(new URL(target === 'ios' ? '../../platform/portfolio_ios_template.py' : '../../platform/web_page_template.py', import.meta.url))
   const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', [
     'import base64,importlib.util,json,sys',
@@ -118,6 +123,7 @@ function sourceArchive(saved, previews = {}, target = 'web') {
     'sys.stdout.buffer.write(module.source_archive(saved["document"],saved["revision"],previews))',
   ].join(';'), producer], { input: JSON.stringify({ saved, previews }), timeout: 20_000, maxBuffer: 80 * 1024 * 1024 })
   if (result.error || result.status !== 0) throw new Error(`Page source fixture producer failed: ${result.error?.message || result.stderr.toString()}`)
+  sourceArchiveCache.set(cacheKey, result.stdout)
   return result.stdout
 }
 
