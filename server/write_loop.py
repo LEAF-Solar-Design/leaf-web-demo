@@ -1794,6 +1794,86 @@ def _checkout_denied(exc: Exception, name: Any, tool_version: Any) -> Tuple[Dict
             DEFAULT_HTTP_STATUS[ErrorCode.FORBIDDEN])
 
 
+_AUTHORED_PULL_PLAN_HEADERS = frozenset({
+    b"LEAF_MUTATION_PLAN|1", b"LEAF_MUTATION_PLAN|2", b"LEAF_MUTATION_PLAN|3"})
+
+
+def _is_authored_local_tool(tool: Dict[str, Any], tenant_id: str) -> bool:
+    """True only for an untrusted tool that declares a local Python body resolving
+    outside the server builtins directory (a tenant-authored tool). The trusted
+    builtin registry covers read builtins only, so write builtins are excluded by
+    their resolved path. Fails closed (False) on any classification error."""
+    try:
+        import tool_loader
+        if not tool_loader._declares_local_python(tool):
+            return False
+        local = tool_loader.resolve_local_file(tool, tenant_id)
+        if local is None:
+            return False
+        builtin_root = os.path.normpath(os.path.realpath(tool_loader.BUILTIN_DIR))
+        local_real = os.path.normpath(os.path.realpath(local))
+        if local_real == builtin_root or local_real.startswith(builtin_root + os.sep):
+            return False
+        return not tool_loader.is_trusted_builtin_tool(tool, tenant_id)
+    except Exception:  # noqa: BLE001 - unclassifiable tools keep today's write
+        return False
+
+
+def _authored_pull_bundle(backend, tenant_id: str, drawing_id: str, head_v: int,
+                          cur_intake: Dict[str, Any],
+                          mutations: Any) -> Optional[Tuple[bytes, bytes]]:
+    """(plan_bytes, sidecar_dxf) that let the AutoCAD Pull replay a mock-written
+    authored run, or None. Pure computation, no writes. Fails closed: any doubt
+    returns None and the caller persists exactly as it did before this bundle
+    existed. The sidecar is the source-faithful splice of the head's own DXF
+    (re-parse fidelity checked); a synthesized DXF is never used."""
+    def skip(reason: str) -> None:
+        LOGGER.info("authored_pull_bundle_skipped reason=%s", reason)
+        return None
+
+    try:
+        import store
+        current_head, _ = store.resolve_version(backend, tenant_id, drawing_id, "head")
+        if int(current_head) != int(head_v):
+            return skip("base_not_head")
+    except Exception:  # noqa: BLE001
+        return skip("head_unreadable")
+    try:
+        base_digest = version_content_sha256(backend, tenant_id, drawing_id, head_v)
+    except Exception:  # noqa: BLE001
+        return skip("base_digest_unreadable")
+    if base_digest is None:
+        return skip("no_base_digest")
+    try:
+        v, base_dxf, src = read_dxf(backend, tenant_id, drawing_id, head_v)
+    except Exception:  # noqa: BLE001
+        return skip("base_dxf_unavailable")
+    if src == "intake-synth":
+        return skip("base_dxf_synthesized")
+    if v != head_v:
+        return skip("base_version_mismatch")
+    try:
+        canonical = validate_mutations(cur_intake, mutations, allow_transforms=True,
+                                       allow_xdata=False)
+    except Exception:  # noqa: BLE001
+        return skip("mutations_not_plannable")
+    try:
+        plan_bytes = emit_plan(canonical, base_sha256=base_digest, base_intake=cur_intake)
+    except Exception:  # noqa: BLE001
+        return skip("plan_not_emittable")
+    if (not isinstance(plan_bytes, bytes)
+            or plan_bytes.split(b"\n", 1)[0].rstrip(b"\r") not in _AUTHORED_PULL_PLAN_HEADERS):
+        return skip("plan_grammar_unsupported")
+    try:
+        import project_drawing_write  # lazy: project_drawing_write imports write_loop
+        sidecar = project_drawing_write.splice_authored(base_dxf, cur_intake, canonical)
+    except Exception:  # noqa: BLE001 - ProducerRefused and any splice failure
+        return skip("splice_refused")
+    if not isinstance(sidecar, bytes) or len(sidecar) > MAX_DXF_BYTES:
+        return skip("sidecar_too_large")
+    return plan_bytes, sidecar
+
+
 def run_write_mock(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str, *,
                    backend, t0: float, run_tool_dynamic_fn,
                    degraded: bool = False, version="head",
@@ -1869,6 +1949,13 @@ def run_write_mock(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
         if degraded:
             env["degraded_mode"] = True
         return env, 200
+    # FIX1b: a tenant-authored run on the legacy store also stores the replay plan
+    # and its faithful DXF sidecar so the AutoCAD Pull can apply it. None (any
+    # doubt) keeps the write exactly as before: no plan, no sidecar.
+    pull_bundle = None
+    if entity_scope is None and _is_authored_local_tool(tool, tenant_id):
+        pull_bundle = _authored_pull_bundle(
+            backend, tenant_id, drawing_id, head_v, cur_intake, mutations)
     try:
         if entity_scope is not None:
             new_intake = apply_mutations(parent_intake, mutations)
@@ -1885,13 +1972,33 @@ def run_write_mock(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
                     refusal, error_code=ErrorCode.APS_UNAVAILABLE,
                     tool=name, version=tool_version,
                 ), 503)
+            payload = json.dumps(new_intake, separators=(",", ":")).encode("utf-8")
+            plan_kwargs: Dict[str, Any] = {}
+            meta = {"tool": name, "note": "mock write (intake payload)"}
+            if pull_bundle is not None:
+                plan_bytes, sidecar = pull_bundle
+
+                def prepare_authored_plan(version: int) -> bool:
+                    # Sidecar first, bound to the exact payload; False drops the
+                    # plan and the write itself still commits (store contract).
+                    try:
+                        publish_edited_source(backend, tenant_id, drawing_id, version,
+                                              sidecar, payload)
+                    except Exception:  # noqa: BLE001
+                        return False
+                    return True
+
+                meta["plan_sha256"] = plan_sha256(plan_bytes)
+                plan_kwargs = {"mutation_plan_bytes": plan_bytes,
+                               "prepare_mutation_plan": prepare_authored_plan}
             new_v = _put_bytes_version(
                 backend, tenant_id, drawing_id,
-                json.dumps(new_intake, separators=(",", ":")).encode("utf-8"),
+                payload,
                 parent_version=head_v,
-                meta={"tool": name, "note": "mock write (intake payload)"},
+                meta=meta,
                 holder=holder, fence=fence,
-                **({"require_parent_is_head": True} if entity_scope is not None else {}))
+                **({"require_parent_is_head": True} if entity_scope is not None else {}),
+                **plan_kwargs)
     except store.CheckoutDenied as exc:
         # Caught BEFORE the blanket handler below: publishing under another
         # session's lock is an authorization answer (403), not a persist fault
