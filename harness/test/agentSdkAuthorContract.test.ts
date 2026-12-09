@@ -120,6 +120,8 @@ describe("Agent SDK author contract", () => {
     expect(AUTHOR_RUNNER_GUIDE).toContain("faceted closed planar polylines");
     expect(AUTHOR_RUNNER_GUIDE).toContain('result["mutations"]["removed"]');
     expect(AUTHOR_RUNNER_GUIDE).toContain("Live transforms");
+    expect(AUTHOR_RUNNER_GUIDE).toContain('result["mutations"]["set_layer"]');
+    expect(AUTHOR_RUNNER_GUIDE).toContain("platform applies only result[\"mutations\"]");
   });
 
   it("runs a trusted default broker test when the model stops after validation", async () => {

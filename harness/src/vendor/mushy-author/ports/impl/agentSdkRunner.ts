@@ -323,6 +323,14 @@ result["mutations"]["added"]. Do not emit result["mutations"]["transforms"] for
 a live drawing write. Live transforms and non-planar individual polylines are not
 supported yet and will fail before any paid CAD work starts.
 
+To move existing entities to another layer, use result["mutations"]["set_layer"]
+with one {"handle": <real handle>, "layer": <layer name>} row per entity and no
+other keys, for example {"set_layer": [{"handle": "454E7", "layer": "OVER"}]}.
+Recolouring uses result["mutations"]["set_color"] rows {"handle", "aci"}. Never
+return an edit under any other result key (such as "edits" or "changes"): the
+platform applies only result["mutations"], and a drawing.write result without a
+result["mutations"] object is refused.
+
 Do not add text, labels, notes or MTEXT entities to the drawing;
 text entities are not supported in a live drawing write and fail at run time.
 When the user asks for a note, count or label, return it in the result table and

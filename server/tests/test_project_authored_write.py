@@ -1073,3 +1073,111 @@ def test_legacy_mock_authored_run_on_branch_leaf_head_stores_a_pullable_plan(leg
     assert body["result_sha256"] == hashlib.sha256(sidecar).hexdigest()
     assert {row["handle"]: row["layer"] for row in _intake(sidecar)["leaf_records"]["entities"]} == {
         "3A0": OVER, "3A1": UNDER, "3A2": "PV-STRINGS", "3A3": "0"}
+
+
+# ---- F. G14: an authored write that returns its edit outside result["mutations"] ------------
+# Staging roof-t (store 045031e5) v9 -> v10 and v11 -> v12: the Studio-authored tool
+# string-run-layer-move2 returned {over_count, under_count, edits: [{handle, layer}]} with no
+# result["mutations"]. The mock write applied {} and published byte-identical copies
+# ("Version 12 created", nothing moved); the pull bundle logged only
+# `mutations_not_plannable error=ValueError`, and AutoCAD Pull answered no_plan.
+# tests/fixtures/g14_string_run_layer_move2/tool.py is that published body, byte for byte
+# (2346 bytes, sha256 cec97fb3...). Handles and lengths are the real roof-t strings
+# 454E7 (1075 in, over 88 ft) and 454F0 (1035 in, under 88 ft).
+
+G14_BODY = (Path(__file__).resolve().parent / "fixtures" / "g14_string_run_layer_move2"
+            / "tool.py")
+
+
+def _g14_body_run(intake, params=None):
+    namespace = {}
+    exec(compile(G14_BODY.read_text(encoding="utf-8"), str(G14_BODY), "exec"), namespace)  # noqa: S102
+    result, overlay = namespace["run"](deepcopy(intake), params or {})
+    assert overlay is None
+    return result
+
+
+def _g14_string(handle, length):
+    return _groups((0, "LWPOLYLINE"), (5, handle), (330, "1F"), (100, "AcDbEntity"), (8, "String"),
+                   (100, "AcDbPolyline"), (90, 2), (70, 0), (43, "0.0"),
+                   (10, 0), (20, 0), (10, length), (20, 0))
+
+
+def _g14_roof_t():
+    layers = (_acad_layer("22", "String", 0, 7, "Continuous", -3, "1A3")
+              + _acad_layer("23", OVER, 0, 1, "Continuous", -3, "1A4")
+              + _acad_layer("24", UNDER, 0, 3, "Continuous", -3, "1A5"))
+    return _acad(_g14_string("454E7", 1075), _g14_string("454F0", 1035), seed="454F2",
+                 new_layers=layers)
+
+
+def test_g14_real_body_returns_edits_outside_mutations():
+    result = _g14_body_run(_intake(_g14_roof_t()))
+    assert "mutations" not in result
+    assert result == {"over_count": 1, "under_count": 1,
+                      "edits": [{"handle": "454E7", "layer": OVER}, {"handle": "454F0", "layer": UNDER}]}
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_g14_authored_result_without_mutations_is_refused_and_publishes_nothing(
+        legacy_pull, caplog, dry_run):
+    base = _g14_roof_t()
+    legacy_pull.seed(base, sidecar=True)
+    result = _g14_body_run(_intake(base))
+    with caplog.at_level(logging.INFO, logger="write_loop"):
+        env, status = legacy_pull.run(AUTHORED, result, dry_run=dry_run)
+    assert status == 422 and env["ok"] is False, env
+    assert env["error"]["error_code"] == "BAD_PARAMS"
+    assert env["error"]["reason_code"] == "WRITE_RESULT_MUTATIONS_MISSING"
+    assert 'result["mutations"]' in env["error"]["message"]
+    assert "edits, over_count, under_count" in env["error"]["message"]
+    assert "454E7" not in env["error"]["message"]
+    refused = [r for r in caplog.records if "authored_write_refused" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in refused] == [(
+        logging.WARNING,
+        "authored_write_refused reason=mutations_missing "
+        "result_keys=['edits', 'over_count', 'under_count']")]
+    _assert_untouched(legacy_pull)
+
+
+def test_g14_builtin_result_without_mutations_keeps_todays_write(legacy_pull):
+    # Only tenant-authored bodies are held to result["mutations"] here; builtins keep
+    # their existing behaviour.
+    legacy_pull.seed(_g14_roof_t(), sidecar=True)
+    env, status = legacy_pull.run(DELETE, {"edits": []})
+    assert status == 200, env
+    assert env["result"]["new_version"]["version"] == 2
+
+
+def test_g14_mutations_not_plannable_logs_the_validator_message(legacy_pull, caplog):
+    # An explicitly empty edit still writes (unchanged), but the skip now says why.
+    legacy_pull.seed(_g14_roof_t(), sidecar=True)
+    with caplog.at_level(logging.INFO, logger="write_loop"):
+        env, status = legacy_pull.run(AUTHORED, {"mutations": {}, "over_count": 0})
+    assert status == 200, env
+    skipped = [r for r in caplog.records if "authored_pull_bundle_skipped" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in skipped] == [(
+        logging.WARNING,
+        "authored_pull_bundle_skipped reason=mutations_not_plannable error=ValueError "
+        "detail='mutations must contain at least one operation'")]
+    assert legacy_pull.stored(2) == (False, False)
+
+
+def test_g14_body_edit_under_mutations_set_layer_stores_a_grammar_2_plan(legacy_pull, caplog):
+    # The same edit in the contract shape is pullable by the installed plugin (grammar 2,
+    # set_layer only), which is the G13 option (b) route for the film.
+    base = _g14_roof_t()
+    legacy_pull.seed(base, sidecar=True)
+    edits = _g14_body_run(_intake(base))["edits"]
+    with caplog.at_level(logging.INFO, logger="write_loop"):
+        env, status = legacy_pull.run(AUTHORED, {"mutations": {"set_layer": edits}})
+    assert status == 200, env
+    assert "authored_pull_bundle_skipped" not in caplog.text
+    assert legacy_pull.stored(2) == (True, True)
+    plan = legacy_pull.http.get(f"/api/drawings/{PULL_DRAWING}/versions/2/plan")
+    assert plan.status_code == 200, plan.text
+    body = plan.json()
+    assert body["plan_text"].splitlines()[0] == "LEAF_MUTATION_PLAN|2" and body["plan_grammar"] == 2
+    sidecar = legacy_pull.backend.get(write_loop.edited_source_key(legacy_pull.tenant, PULL_DRAWING, 2))
+    assert {p["handle"]: p["layer"] for p in _intake(sidecar)["polylines"]} == {
+        "454E7": OVER, "454F0": UNDER}
