@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 from functools import lru_cache
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -54,6 +55,9 @@ _SIMPLE_SCHEMA_KEYS = frozenset({
 })
 
 
+_SIMPLE_SCALAR_TYPES = (str, int, float, bool, type(None))
+
+
 def _fast_valid_schema(schema: Any, instance: Any) -> bool:
     """Return True iff `schema` uses only the simple Draft-7 subset AND `instance`
     satisfies it completely. Returns False on any unsupported keyword OR any
@@ -64,18 +68,18 @@ def _fast_valid_schema(schema: Any, instance: Any) -> bool:
         return False
     if "const" in schema:
         c = schema["const"]
-        if type(instance) is bool and type(c) is not bool:
+        if not isinstance(c, _SIMPLE_SCALAR_TYPES) or not isinstance(instance, _SIMPLE_SCALAR_TYPES):
             return False
-        if type(c) is bool and type(instance) is not bool:
-            return False
-        if instance != c:
+        if (type(instance) is bool) != (type(c) is bool) or instance != c:
             return False
     if "enum" in schema:
         enum_vals = schema["enum"]
-        if not isinstance(enum_vals, list):
+        if not isinstance(enum_vals, list) or not isinstance(instance, _SIMPLE_SCALAR_TYPES):
             return False
         matched = False
         for ev in enum_vals:
+            if not isinstance(ev, _SIMPLE_SCALAR_TYPES):
+                return False
             if (type(instance) is bool) == (type(ev) is bool) and instance == ev:
                 matched = True
                 break
@@ -89,20 +93,34 @@ def _fast_valid_schema(schema: Any, instance: Any) -> bool:
         if not _matches_any_type(instance, names):
             return False
     if isinstance(instance, str):
-        if "minLength" in schema and len(instance) < schema["minLength"]:
-            return False
-        if "maxLength" in schema and len(instance) > schema["maxLength"]:
-            return False
+        if "minLength" in schema:
+            bound = schema["minLength"]
+            if not isinstance(bound, int) or isinstance(bound, bool) or len(instance) < bound:
+                return False
+        if "maxLength" in schema:
+            bound = schema["maxLength"]
+            if not isinstance(bound, int) or isinstance(bound, bool) or len(instance) > bound:
+                return False
     elif isinstance(instance, (int, float)) and not isinstance(instance, bool):
-        if "minimum" in schema and instance < schema["minimum"]:
+        if isinstance(instance, float) and not math.isfinite(instance):
             return False
-        if "maximum" in schema and instance > schema["maximum"]:
-            return False
+        if "minimum" in schema:
+            bound = schema["minimum"]
+            if not isinstance(bound, (int, float)) or isinstance(bound, bool) or instance < bound:
+                return False
+        if "maximum" in schema:
+            bound = schema["maximum"]
+            if not isinstance(bound, (int, float)) or isinstance(bound, bool) or instance > bound:
+                return False
     elif isinstance(instance, list):
-        if "minItems" in schema and len(instance) < schema["minItems"]:
-            return False
-        if "maxItems" in schema and len(instance) > schema["maxItems"]:
-            return False
+        if "minItems" in schema:
+            bound = schema["minItems"]
+            if not isinstance(bound, int) or isinstance(bound, bool) or len(instance) < bound:
+                return False
+        if "maxItems" in schema:
+            bound = schema["maxItems"]
+            if not isinstance(bound, int) or isinstance(bound, bool) or len(instance) > bound:
+                return False
         if "items" in schema:
             item_schema = schema["items"]
             if not isinstance(item_schema, dict):
@@ -116,7 +134,7 @@ def _fast_valid_schema(schema: Any, instance: Any) -> bool:
             if not isinstance(req, list):
                 return False
             for key in req:
-                if key not in instance:
+                if not isinstance(key, str) or key not in instance:
                     return False
         props = schema.get("properties")
         if props is not None:
@@ -246,6 +264,9 @@ def _load_engine_schema() -> Any:
         return None
 
 
+_ORIG_LOAD_ENGINE_SCHEMA = _load_engine_schema
+
+
 def validate_envelope(env: Dict[str, Any]) -> List[str]:
     """Validate the §3 CORE envelope against engine/envelope_schema.json.
 
@@ -256,28 +277,30 @@ def validate_envelope(env: Dict[str, Any]) -> List[str]:
         return ["envelope must be an object"]
     core = core_envelope(env)
     schema = _load_engine_schema()
-    if schema is not None and _fast_valid_schema(schema, core):
-        return []
-    validator = None
-    try:
-        st = ENGINE_SCHEMA_PATH.stat()
-        validator = _cached_engine_validator(str(ENGINE_SCHEMA_PATH), st.st_mtime_ns, st.st_size)
-    except ImportError:
-        pass
-    except Exception:  # noqa: BLE001
-        schema = _load_engine_schema()
-        if schema is not None:
+    if schema is not None:
+        if _fast_valid_schema(schema, core):
+            return []
+        validator = None
+        if _load_engine_schema is _ORIG_LOAD_ENGINE_SCHEMA:
+            try:
+                st = ENGINE_SCHEMA_PATH.stat()
+                validator = _cached_engine_validator(str(ENGINE_SCHEMA_PATH), st.st_mtime_ns, st.st_size)
+            except ImportError:
+                pass
+            except Exception:  # noqa: BLE001
+                pass
+        if validator is None:
             try:
                 import jsonschema  # lazy
 
                 validator = jsonschema.Draft7Validator(schema)
             except ImportError:
                 pass
-    if validator is not None:
-        return [
-            f"{'/'.join(str(p) for p in e.path) or '<root>'}: {e.message}"
-            for e in validator.iter_errors(core)
-        ]
+        if validator is not None:
+            return [
+                f"{'/'.join(str(p) for p in e.path) or '<root>'}: {e.message}"
+                for e in validator.iter_errors(core)
+            ]
     return _structural_envelope(core)
 
 
