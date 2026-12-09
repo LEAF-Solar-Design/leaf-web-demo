@@ -5,6 +5,8 @@ from datetime import timedelta
 import json
 import logging
 import os
+from pathlib import Path
+import threading
 import uuid
 
 import deps
@@ -59,18 +61,41 @@ def _ops_revision():
     return OPS_REVISION
 
 
+_SQLITE_INIT_LOCK = threading.Lock()
+_SQLITE_INIT_DONE: set[tuple[str, int, int, int]] = set()
+
+
 def _run(tenant, operation, *, write=False):
+    pending_key = [None]
+
     def transaction(sql):
         if not sql.postgres:
-            for statement in _SQLITE_SCHEMA.split(";"):
-                if statement.strip():
-                    sql.execute(statement)
-            columns = {row["name"] for row in sql.execute("PRAGMA table_info(lab_activations)").fetchall()}
-            for name, definition in (("failure_count", "INTEGER NOT NULL DEFAULT 0"), ("last_started_at", "TEXT")):
-                if name not in columns:
-                    sql.execute("ALTER TABLE lab_activations ADD COLUMN " + name + " " + definition)
+            db_path = os.environ.get("LEAF_LAB_DB")
+            file_key = lab_run_store._sqlite_file_key(Path(db_path).resolve()) if db_path and db_path.strip() else None
+            sv = sql.execute("PRAGMA schema_version").fetchone()[0]
+            cache_key = (*file_key, sv) if (file_key is not None and sv > 0) else None
+            with _SQLITE_INIT_LOCK:
+                initialized = cache_key is not None and cache_key in _SQLITE_INIT_DONE
+            if not initialized:
+                for statement in _SQLITE_SCHEMA.split(";"):
+                    if statement.strip():
+                        sql.execute(statement)
+                columns = {row["name"] for row in sql.execute("PRAGMA table_info(lab_activations)").fetchall()}
+                for name, definition in (("failure_count", "INTEGER NOT NULL DEFAULT 0"), ("last_started_at", "TEXT")):
+                    if name not in columns:
+                        sql.execute("ALTER TABLE lab_activations ADD COLUMN " + name + " " + definition)
+                post_sv = sql.execute("PRAGMA schema_version").fetchone()[0]
+                if file_key is not None and post_sv > 0:
+                    pending_key[0] = (*file_key, post_sv)
         return operation(sql)
-    return lab_run_store._run(tenant, transaction, write=write)
+
+    result = lab_run_store._run(tenant, transaction, write=write)
+    if pending_key[0] is not None:
+        with _SQLITE_INIT_LOCK:
+            if len(_SQLITE_INIT_DONE) > 512:
+                _SQLITE_INIT_DONE.clear()
+            _SQLITE_INIT_DONE.add(pending_key[0])
+    return result
 
 
 def _row(sql, tenant, activation_id):

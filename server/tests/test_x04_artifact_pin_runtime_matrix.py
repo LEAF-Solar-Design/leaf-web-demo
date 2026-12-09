@@ -1,4 +1,5 @@
 """Network-denied safe-path runtimes preserve optional artifact byte-pin decisions."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import subprocess
@@ -49,9 +50,9 @@ def test_artifact_pin_runtime_modes_and_retry(stdin, seed, tmp_path, baseline_fo
     raw = json.dumps(value).encode(); digest = hashlib.sha256(raw).hexdigest(); source = tmp_path / 'artifact.json'; source.write_bytes(raw)
     output = tmp_path / 'checked.json'; other = tmp_path / 'unrelated'; other.mkdir()
     script = str(X04_ROOT / 'scripts/validate_x04_offline_evidence.py')
-    def run(optimized, selected_seed, expected, out=True):
+    def run(optimized, selected_seed, expected, out_path=output):
         args = ['-' if stdin else str(source)]
-        if out: args += ['--out', str(output)]
+        if out_path is not None: args += ['--out', str(out_path)]
         args += ['--expected-drawing-id', identity]
         if expected is not None: args += ['--expected-artifact-sha256', expected]
         return subprocess.run([sys.executable, '-P', *(['-O'] if optimized else []), '-c', BOOTSTRAP, script, *args],
@@ -61,18 +62,23 @@ def test_artifact_pin_runtime_modes_and_retry(stdin, seed, tmp_path, baseline_fo
     assert baseline_raw == raw
     assert baseline.returncode == 0 and baseline.stderr == b''
     wrong = '0' * 64; refusal = None
-    for optimized in (False, True):
-        for expected in (digest, wrong, None):
-            output.write_bytes(b'previous'); actual = run(optimized, seed, expected)
-            assert actual.stdout == b'' and source.read_bytes() == raw
-            if expected == wrong:
-                assert actual.returncode == 2 and output.read_bytes() == b'previous'
-                assert b'expected_sha256' in actual.stderr and b'Traceback' not in actual.stderr
-                if refusal is None: refusal = actual.stderr
-                assert actual.stderr == refusal
-            else:
-                assert actual.returncode == 0 and actual.stderr == b'' and output.read_bytes() == baseline.stdout
-    assert run(True, seed, digest).returncode == 0 and output.read_bytes() == baseline.stdout
+    cases = [(optimized, expected, tmp_path / f'checked-{i}.json')
+             for i, (optimized, expected) in enumerate(
+                 (opt, exp) for opt in (False, True) for exp in (digest, wrong, None))]
+    for _, _, out_path in cases:
+        out_path.write_bytes(b'previous')
+    with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        results = list(pool.map(lambda c: run(c[0], seed, c[1], c[2]), cases))
+    for (_, expected, out_path), actual in zip(cases, results):
+        assert actual.stdout == b'' and source.read_bytes() == raw
+        if expected == wrong:
+            assert actual.returncode == 2 and out_path.read_bytes() == b'previous'
+            assert b'expected_sha256' in actual.stderr and b'Traceback' not in actual.stderr
+            if refusal is None: refusal = actual.stderr
+            assert actual.stderr == refusal
+        else:
+            assert actual.returncode == 0 and actual.stderr == b'' and out_path.read_bytes() == baseline.stdout
+    assert run(True, seed, digest, output).returncode == 0 and output.read_bytes() == baseline.stdout
     assert json.loads(output.read_bytes())['recomputed_result'] == {
         'count': 6, 'highlight_handles': ['A'], 'original_bytes_integrity': 'unverified'}
     assert not list(tmp_path.glob('.x04-*'))

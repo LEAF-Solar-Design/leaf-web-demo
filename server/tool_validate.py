@@ -20,7 +20,9 @@ sys.path before `platform` is first imported).
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -45,6 +47,125 @@ _PY_TYPES = {
 # --------------------------------------------------------------------------- #
 # 1) params pre-validation
 # --------------------------------------------------------------------------- #
+_SIMPLE_SCHEMA_KEYS = frozenset({
+    "$schema", "title", "description", "default", "examples", "$comment",
+    "type", "properties", "required", "additionalProperties",
+    "items", "minItems", "maxItems", "minLength", "maxLength",
+    "enum", "const", "minimum", "maximum",
+})
+
+
+_SIMPLE_SCALAR_TYPES = (str, int, float, bool, type(None))
+
+
+def _fast_valid_schema(schema: Any, instance: Any) -> bool:
+    """Return True iff `schema` uses only the simple Draft-7 subset AND `instance`
+    satisfies it completely. Returns False on any unsupported keyword OR any
+    validation failure so callers fall back to jsonschema for exact error messages."""
+    if not isinstance(schema, dict):
+        return False
+    if not _SIMPLE_SCHEMA_KEYS.issuperset(schema):
+        return False
+    if "const" in schema:
+        c = schema["const"]
+        if not isinstance(c, _SIMPLE_SCALAR_TYPES) or not isinstance(instance, _SIMPLE_SCALAR_TYPES):
+            return False
+        if (type(instance) is bool) != (type(c) is bool) or instance != c:
+            return False
+    if "enum" in schema:
+        enum_vals = schema["enum"]
+        if not isinstance(enum_vals, list) or not isinstance(instance, _SIMPLE_SCALAR_TYPES):
+            return False
+        matched = False
+        for ev in enum_vals:
+            if not isinstance(ev, _SIMPLE_SCALAR_TYPES):
+                return False
+            if (type(instance) is bool) == (type(ev) is bool) and instance == ev:
+                matched = True
+                break
+        if not matched:
+            return False
+    if "type" in schema:
+        raw_types = schema["type"]
+        names = raw_types if isinstance(raw_types, list) else [raw_types]
+        if not names or not all(isinstance(n, str) and n in _PY_TYPES for n in names):
+            return False
+        if not _matches_any_type(instance, names):
+            return False
+    if isinstance(instance, str):
+        if "minLength" in schema:
+            bound = schema["minLength"]
+            if not isinstance(bound, int) or isinstance(bound, bool) or len(instance) < bound:
+                return False
+        if "maxLength" in schema:
+            bound = schema["maxLength"]
+            if not isinstance(bound, int) or isinstance(bound, bool) or len(instance) > bound:
+                return False
+    elif isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if isinstance(instance, float) and not math.isfinite(instance):
+            return False
+        if "minimum" in schema:
+            bound = schema["minimum"]
+            if not isinstance(bound, (int, float)) or isinstance(bound, bool) or instance < bound:
+                return False
+        if "maximum" in schema:
+            bound = schema["maximum"]
+            if not isinstance(bound, (int, float)) or isinstance(bound, bool) or instance > bound:
+                return False
+    elif isinstance(instance, list):
+        if "minItems" in schema:
+            bound = schema["minItems"]
+            if not isinstance(bound, int) or isinstance(bound, bool) or len(instance) < bound:
+                return False
+        if "maxItems" in schema:
+            bound = schema["maxItems"]
+            if not isinstance(bound, int) or isinstance(bound, bool) or len(instance) > bound:
+                return False
+        if "items" in schema:
+            item_schema = schema["items"]
+            if not isinstance(item_schema, dict):
+                return False
+            for el in instance:
+                if not _fast_valid_schema(item_schema, el):
+                    return False
+    elif isinstance(instance, dict):
+        req = schema.get("required")
+        if req is not None:
+            if not isinstance(req, list):
+                return False
+            for key in req:
+                if not isinstance(key, str) or key not in instance:
+                    return False
+        props = schema.get("properties")
+        if props is not None:
+            if not isinstance(props, dict):
+                return False
+            for key, subschema in props.items():
+                if key in instance and not _fast_valid_schema(subschema, instance[key]):
+                    return False
+        addl = schema.get("additionalProperties", True)
+        if addl is False:
+            known = props or {}
+            for key in instance:
+                if key not in known:
+                    return False
+        elif isinstance(addl, dict):
+            known = props or {}
+            for key, val in instance.items():
+                if key not in known and not _fast_valid_schema(addl, val):
+                    return False
+        elif addl is not True:
+            return False
+    return True
+
+
+@lru_cache(maxsize=256)
+def _params_validator(schema_key: str) -> Any:
+    import jsonschema  # lazy
+
+    return jsonschema.Draft7Validator(json.loads(schema_key))
+
+
 def validate_params(tool: Dict[str, Any], params: Dict[str, Any]) -> List[str]:
     """Validate params against the tool's own `params` JSON Schema (§2).
 
@@ -55,10 +176,16 @@ def validate_params(tool: Dict[str, Any], params: Dict[str, Any]) -> List[str]:
     if not isinstance(schema, dict) or not schema:
         return []
     params = params if params is not None else {}
+    if _fast_valid_schema(schema, params):
+        return []
     try:
-        import jsonschema  # lazy
-
-        validator = jsonschema.Draft7Validator(schema)
+        try:
+            key = json.dumps(schema, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError):
+            import jsonschema  # lazy
+            validator = jsonschema.Draft7Validator(schema)
+        else:
+            validator = _params_validator(key)
         return [
             f"{'/'.join(str(p) for p in e.path) or '<root>'}: {e.message}"
             for e in sorted(validator.iter_errors(params), key=lambda e: list(e.path))
@@ -117,11 +244,27 @@ def core_envelope(env: Dict[str, Any]) -> Dict[str, Any]:
     return {k: env[k] for k in CORE_KEYS if k in env}
 
 
+@lru_cache(maxsize=4)
+def _cached_engine_schema(path_str: str, mtime_ns: int, size: int) -> Any:
+    return json.loads(Path(path_str).read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=4)
+def _cached_engine_validator(path_str: str, mtime_ns: int, size: int) -> Any:
+    import jsonschema  # lazy
+
+    return jsonschema.Draft7Validator(_cached_engine_schema(path_str, mtime_ns, size))
+
+
 def _load_engine_schema() -> Any:
     try:
-        return json.loads(ENGINE_SCHEMA_PATH.read_text(encoding="utf-8"))
+        st = ENGINE_SCHEMA_PATH.stat()
+        return _cached_engine_schema(str(ENGINE_SCHEMA_PATH), st.st_mtime_ns, st.st_size)
     except Exception:  # noqa: BLE001
         return None
+
+
+_ORIG_LOAD_ENGINE_SCHEMA = _load_engine_schema
 
 
 def validate_envelope(env: Dict[str, Any]) -> List[str]:
@@ -135,16 +278,29 @@ def validate_envelope(env: Dict[str, Any]) -> List[str]:
     core = core_envelope(env)
     schema = _load_engine_schema()
     if schema is not None:
-        try:
-            import jsonschema  # lazy
+        if _fast_valid_schema(schema, core):
+            return []
+        validator = None
+        if _load_engine_schema is _ORIG_LOAD_ENGINE_SCHEMA:
+            try:
+                st = ENGINE_SCHEMA_PATH.stat()
+                validator = _cached_engine_validator(str(ENGINE_SCHEMA_PATH), st.st_mtime_ns, st.st_size)
+            except ImportError:
+                pass
+            except Exception:  # noqa: BLE001
+                pass
+        if validator is None:
+            try:
+                import jsonschema  # lazy
 
-            validator = jsonschema.Draft7Validator(schema)
+                validator = jsonschema.Draft7Validator(schema)
+            except ImportError:
+                pass
+        if validator is not None:
             return [
                 f"{'/'.join(str(p) for p in e.path) or '<root>'}: {e.message}"
                 for e in validator.iter_errors(core)
             ]
-        except ImportError:
-            pass
     return _structural_envelope(core)
 
 

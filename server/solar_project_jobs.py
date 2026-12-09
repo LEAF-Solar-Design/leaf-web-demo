@@ -25,6 +25,9 @@ from solar_design_graph import GraphValidationError
 from solar_graph_seed import validate_seed_request
 
 
+_ORIG_PENDING_PROVENANCE = graph._pending_project_graph_job_provenance
+
+
 def _jobs():
     return platform_link._canonical_jobs_module()
 
@@ -256,7 +259,12 @@ def complete_project_graph_job(job_id, worker_id, attempt, prepared):
         jobs._validate_graph_request(row, prepared.request)
         receipt = graph.publish_project_graph_commit(prepared,
             actor_binding_id=UUID(row["execution_context"]["actor_binding_id"]), conn=conn)
-        graph._pending_project_graph_job_provenance(job_id, receipt, expected=prepared, conn=conn)
+        if (graph._pending_project_graph_job_provenance is _ORIG_PENDING_PROVENANCE
+                and graph._reprepare is graph._ORIG_REPREPARE):
+            graph._job_provenance(job_id, receipt, expected=prepared, conn=conn,
+                                  pending=True, _reprepared=prepared)
+        else:
+            graph._pending_project_graph_job_provenance(job_id, receipt, expected=prepared, conn=conn)
         return receipt
 
     def complete(conn):

@@ -1,12 +1,14 @@
 """Verified canonical project drawing content and checkout capability exchange."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import logging
 import os
 import re
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from uuid import UUID
@@ -124,6 +126,73 @@ def _json_float(value, _float=float, _isfinite=_isfinite):
     if not _isfinite(parsed):
         raise ValueError("non-finite JSON number")
     return parsed
+
+
+_ORIG_OBJECT_PAIRS = _object_pairs
+_ORIG_NONFINITE = _nonfinite
+_ORIG_JSON_FLOAT = _json_float
+_STRICT_JSON_MEMO_LOCK = threading.Lock()
+# Maps verified intake raw SHA-256 hex -> optional canonical-JSON SHA-256 digest bytes.
+# Only populated after raw bytes pass full strict parsing (UTF-8, no duplicate keys,
+# finite floats, root dict).
+_STRICT_JSON_MEMO: OrderedDict[str, bytes | None] = OrderedDict()
+_STRICT_JSON_MEMO_MAX = 256
+
+
+def _strict_loads_dict(raw: bytes, sha256_hex: str) -> dict:
+    """Parse verified UTF-8 JSON bytes into a dict, reusing prior strict validation by SHA-256."""
+    unpatched = (
+        _object_pairs is _ORIG_OBJECT_PAIRS
+        and _nonfinite is _ORIG_NONFINITE
+        and _json_float is _ORIG_JSON_FLOAT
+    )
+    if unpatched:
+        with _STRICT_JSON_MEMO_LOCK:
+            hit = sha256_hex in _STRICT_JSON_MEMO
+            if hit:
+                _STRICT_JSON_MEMO.move_to_end(sha256_hex)
+        if hit:
+            return json.loads(raw)
+    intake = json.loads(raw.decode("utf-8"), object_pairs_hook=_object_pairs,
+                        parse_constant=_nonfinite, parse_float=_json_float)
+    if type(intake) is not dict:
+        raise ValueError("intake must be an object")
+    if unpatched:
+        with _STRICT_JSON_MEMO_LOCK:
+            if sha256_hex not in _STRICT_JSON_MEMO:
+                _STRICT_JSON_MEMO[sha256_hex] = None
+            _STRICT_JSON_MEMO.move_to_end(sha256_hex)
+            while len(_STRICT_JSON_MEMO) > _STRICT_JSON_MEMO_MAX:
+                _STRICT_JSON_MEMO.popitem(last=False)
+    return intake
+
+
+def _strict_loads_with_canonical_sha(raw: bytes, sha256_hex: str) -> tuple[dict, bytes]:
+    """Parse verified intake bytes and return (dict, sha256(canonical_bytes(dict)))."""
+    unpatched = (
+        _object_pairs is _ORIG_OBJECT_PAIRS
+        and _nonfinite is _ORIG_NONFINITE
+        and _json_float is _ORIG_JSON_FLOAT
+    )
+    cached_sha = None
+    if unpatched:
+        with _STRICT_JSON_MEMO_LOCK:
+            if sha256_hex in _STRICT_JSON_MEMO:
+                cached_sha = _STRICT_JSON_MEMO[sha256_hex]
+                _STRICT_JSON_MEMO.move_to_end(sha256_hex)
+    intake = _strict_loads_dict(raw, sha256_hex)
+    if cached_sha is not None:
+        return intake, cached_sha
+    canonical = json.dumps(intake, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True, allow_nan=False).encode("utf-8")
+    canonical_sha = hashlib.sha256(canonical).digest()
+    if unpatched:
+        with _STRICT_JSON_MEMO_LOCK:
+            _STRICT_JSON_MEMO[sha256_hex] = canonical_sha
+            _STRICT_JSON_MEMO.move_to_end(sha256_hex)
+            while len(_STRICT_JSON_MEMO) > _STRICT_JSON_MEMO_MAX:
+                _STRICT_JSON_MEMO.popitem(last=False)
+    return intake, canonical_sha
 
 
 def _read_intake(binding):
@@ -286,10 +355,7 @@ def _load_intake(org_id, key, expected_digest):
     if digest != expected_digest:
         refuse("INTAKE_DIGEST_MISMATCH")
     try:
-        intake = json.loads(raw.decode("utf-8"), object_pairs_hook=_object_pairs,
-                            parse_constant=_nonfinite, parse_float=_json_float)
-        if not isinstance(intake, dict):
-            raise ValueError("intake must be an object")
+        intake = _strict_loads_dict(raw, digest)
     except (UnicodeError, ValueError, RecursionError):
         refuse("INTAKE_INVALID")
     return raw, intake

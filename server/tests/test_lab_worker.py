@@ -1,5 +1,6 @@
 """Leased worker integration proofs on independent SQLite/PostgreSQL handles."""
 from concurrent.futures import wait as futures_wait
+import copy
 from datetime import timedelta
 import threading
 import time
@@ -21,13 +22,18 @@ def eventually(predicate, timeout=30):
     while time.monotonic() < deadline:
         if predicate():
             return
-        time.sleep(0.01)
+        time.sleep(0.002)
     assert predicate(), "worker did not reach expected state"
 
 
+@pytest.fixture(scope="module")
+def _operator_chain_case():
+    return case("operator-chain")
+
+
 @pytest.fixture
-def rig(authority, monkeypatch):
-    graph, registry = case("operator-chain")
+def rig(authority, monkeypatch, _operator_chain_case):
+    graph, registry = copy.deepcopy(_operator_chain_case)
     projection_registry_for = worker.lab_tool_manifests.registry_for
     monkeypatch.setattr(worker.lab_tool_manifests, "registry_for", lambda tenant: registry)
     monkeypatch.setattr(worker, "lab_surface_enabled", lambda: True)
@@ -352,7 +358,7 @@ def test_executing_activation_read_stops_when_cancellation_refresh_loses_hold(ri
                 if self.cancelled():
                     observed.set()
                     raise RunCancelled()
-                time.sleep(0.01)
+                time.sleep(0.002)
             raise AssertionError("activation cancellation not observed")
 
     monkeypatch.setattr(worker.lab_tool_nodes, "ToolNodeAdapter", Adapter)
@@ -446,7 +452,7 @@ def test_second_connection_cancel_and_stream_under_two_seconds(rig, monkeypatch)
                 observed_at.append(time.monotonic())
                 cancellation_observed.set()
                 raise RunCancelled()
-            time.sleep(0.01)
+            time.sleep(0.002)
         raise AssertionError("cancellation not observed")
 
     monkeypatch.setattr(worker, "evaluate_graph", evaluate)
@@ -490,7 +496,7 @@ def test_off_suspends_once_stops_renewal_and_resumes_with_takeover(rig, monkeypa
     def evaluate(graph, registry, *, cancelled, **kwargs):
         entered.set()
         while not cancelled():
-            time.sleep(0.01)
+            time.sleep(0.002)
         raise RunCancelled()
 
     original = worker.evaluate_graph
@@ -684,7 +690,7 @@ def test_stop_suspends_within_two_seconds(rig, monkeypatch):
     def evaluate(*args, cancelled, **kwargs):
         entered.set()
         while not cancelled():
-            time.sleep(0.01)
+            time.sleep(0.002)
         raise RunCancelled()
 
     monkeypatch.setattr(worker, "evaluate_graph", evaluate)

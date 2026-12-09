@@ -7,7 +7,13 @@ from drawing_dependency_report import from_pairs
 from compare_x04_offline_evidence import compare_evidence
 
 
+_ARTIFACT_CACHE = {}
+
+
 def artifact(index):
+    cached = _ARTIFACT_CACHE.get(index)
+    if cached is not None:
+        return deepcopy(cached)
     payload = worked_example()
     selections = [['["INSERT","East","Panel"]'], ['["LWPOLYLINE","East",""]'],
                   payload['request']['set_ids'], payload['request']['set_ids']]
@@ -18,6 +24,7 @@ def artifact(index):
     payload['observed_dependencies'] = from_pairs(payload['drawing']['dependency_pairs'])
     result = export_evidence(payload)
     assert result['result']['count'] == [6, 1, 7, 10][index]
+    _ARTIFACT_CACHE[index] = deepcopy(result)
     return result
 
 

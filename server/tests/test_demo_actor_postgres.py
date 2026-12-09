@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+from pathlib import Path
+import threading
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -20,8 +22,9 @@ import platform_link
 import solar_local_graph
 import solar_project_context as project
 import solar_tools
+from migration_fixture_sql import fixture_grant_role, translate_migration_sql
 from routers import capabilities, jobs as route, project_drawings as drawings
-from test_demo_sessions_postgres import postgres_registry, request
+from test_demo_sessions_postgres import request
 from test_demo_provisioning_postgres import _schema_url, real_loader
 from test_sip_r3a_graph import INTAKE, UNITS
 from test_demo_actor import legacy_close_store
@@ -33,26 +36,116 @@ pytestmark = pytest.mark.skipif(not os.environ.get("DATABASE_URL"),
     reason="PostgreSQL race test requires explicit DATABASE_URL")
 
 
-@pytest.fixture
-def scope(postgres_registry, monkeypatch):
-    """Use the fixture's sole migrated schema through the real shared loader/pool."""
-    state = postgres_registry
+@pytest.fixture(scope="module")
+def _actor_postgres_schema():
+    """Migrate one private random schema once for the module; tests reset rows via TRUNCATE."""
+    if not os.environ.get("DATABASE_URL"):
+        pytest.skip("PostgreSQL race test requires explicit DATABASE_URL")
+    import psycopg
+    from psycopg import sql
+    from psycopg.rows import dict_row
+
+    schema = "demo_test_" + uuid4().hex
+    grant_role = fixture_grant_role(schema)
+    base_url = os.environ["DATABASE_URL"]
+    schema_url = _schema_url(base_url, schema)
+
+    with psycopg.connect(base_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+
+    def connect():
+        conn = psycopg.connect(base_url, row_factory=dict_row)
+        conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        conn.commit()
+        return conn
+
     db = real_loader()
-    db.reset_pool()
-    url = _schema_url(os.environ["DATABASE_URL"], state.schema)
-    monkeypatch.setattr(db, "get_database_url", lambda: url)
+    orig_get_url = db.get_database_url
+    try:
+        with connect() as conn:
+            migrations = Path(__file__).resolve().parents[2] / "platform/migrations"
+            files = sorted(migrations.glob("[0-9][0-9][0-9][0-9]_*.sql"))
+            if not files:
+                raise AssertionError("no shipped migrations found under " + str(migrations))
+            conn.execute(
+                "\n;\n".join(
+                    translate_migration_sql(migration.name, migration.read_text(), schema)
+                    for migration in files
+                ),
+                prepare=False,
+            )
+        with connect() as conn:
+            all_tables = [
+                row["tablename"]
+                for row in conn.execute(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = %s ORDER BY tablename",
+                    (schema,),
+                ).fetchall()
+            ]
+            # Preserve any table seeded with initial rows by migrations (e.g. snapshots/fleet state).
+            truncate_tables = [
+                table for table in all_tables
+                if conn.execute(
+                    sql.SQL("SELECT 1 FROM {}.{} LIMIT 1").format(
+                        sql.Identifier(schema), sql.Identifier(table)
+                    )
+                ).fetchone() is None
+            ]
+        db.reset_pool()
+        db.get_database_url = lambda: schema_url
+        state = SimpleNamespace(
+            connect=connect,
+            schema=schema,
+            schema_url=schema_url,
+            truncate_tables=tuple(truncate_tables),
+            barrier=None,
+            backend_ids=set(),
+            lock=threading.Lock(),
+        )
+        yield state
+    finally:
+        db.get_database_url = orig_get_url
+        db.reset_pool()
+        with psycopg.connect(base_url, autocommit=True) as conn:
+            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+            conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(grant_role)))
+
+
+@pytest.fixture
+def scope(_actor_postgres_schema, monkeypatch):
+    """Use the module's sole migrated schema through the real shared loader/pool."""
+    from psycopg import sql
+
+    state = _actor_postgres_schema
+    if state.truncate_tables:
+        with state.connect() as conn:
+            conn.execute(
+                sql.SQL("TRUNCATE TABLE {} RESTART IDENTITY CASCADE").format(
+                    sql.SQL(", ").join(
+                        sql.SQL("{}.{}").format(sql.Identifier(state.schema), sql.Identifier(t))
+                        for t in state.truncate_tables
+                    )
+                )
+            )
+            conn.commit()
+    db = real_loader()
+    monkeypatch.setenv("LEAF_DEMO_LIVE_ENABLED", "1")
+    monkeypatch.setenv("LEAF_DEMO_SESSION_SECRET", "postgres-test-signing")
+    monkeypatch.setenv("LEAF_DEMO_IP_HASH_SECRET", "postgres-test-address")
+    monkeypatch.setenv("LEAF_DEMO_PER_IP_DAILY_CAP", "3")
+    monkeypatch.setenv("LEAF_DEMO_GLOBAL_DAILY_CAP", "5")
+    monkeypatch.delenv("LEAF_DEMO_TRUSTED_PROXIES", raising=False)
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "")
+    monkeypatch.setattr(db, "get_database_url", lambda: state.schema_url)
     monkeypatch.setattr(demo, "_db", real_loader)
     monkeypatch.setattr(demo, "_now", lambda: datetime.now(timezone.utc))
     monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
     monkeypatch.setenv("LEAF_SOLAR_PROJECT_RUN_ENABLED", "1")
     monkeypatch.setenv("LEAF_CHECKOUT_CAP_SECRET", "demo-actor-test-checkout")
-    try:
-        tokens = [demo.mint(request(f"192.0.2.{i}")) for i in (1, 2)]
-        tenants = [deps.demo_tenant_context(demo.verify(token.token)) for token in tokens]
-        actors = [adapter.resolve_demo_actor(tenant) for tenant in tenants]
-        yield SimpleNamespace(db=db, state=state, tokens=tokens, tenants=tenants, actors=actors)
-    finally:
-        db.reset_pool()
+    tokens = [demo.mint(request(f"192.0.2.{i}")) for i in (1, 2)]
+    tenants = [deps.demo_tenant_context(demo.verify(token.token)) for token in tokens]
+    actors = [adapter.resolve_demo_actor(tenant) for tenant in tenants]
+    yield SimpleNamespace(db=db, state=state, tokens=tokens, tenants=tenants, actors=actors)
 
 
 def execute(s, sql, args=()):

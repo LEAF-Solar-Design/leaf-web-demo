@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import atexit
+from contextlib import closing, contextmanager
 import hashlib
 import io
 import json
 import sqlite3
+import tempfile
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -47,10 +51,53 @@ def _snapshot(store):
         return tuple(conn.iterdump())
 
 
+_TEMPLATE_DB_BYTES: bytes | None = None
+_RECOVERY_HTTP: tuple[FastAPI, TestClient] | None = None
+
+
+def _template_db_bytes() -> bytes:
+    global _TEMPLATE_DB_BYTES
+    if _TEMPLATE_DB_BYTES is None:
+        with tempfile.TemporaryDirectory(prefix="leaf-recovery-tpl-") as tmp:
+            path = Path(tmp) / "customization.db"
+            tpl = SQLiteCustomizationStore(path)
+            tpl.initialize()
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("PRAGMA journal_mode=DELETE")
+                conn.commit()
+            _TEMPLATE_DB_BYTES = path.read_bytes()
+    return _TEMPLATE_DB_BYTES
+
+
+def _recovery_http() -> tuple[FastAPI, TestClient]:
+    global _RECOVERY_HTTP
+    if _RECOVERY_HTTP is None:
+        app = FastAPI()
+        install_error_handlers(app)
+        app.include_router(author_router.router)
+        client = TestClient(app)
+        client.__enter__()
+        atexit.register(client.__exit__, None, None, None)
+        _RECOVERY_HTTP = (app, client)
+    return _RECOVERY_HTTP
+
+
 @pytest.fixture
 def recovery(tmp_path, monkeypatch):
-    store = SQLiteCustomizationStore(tmp_path / "customization.db")
-    store.initialize()
+    db_path = tmp_path / "customization.db"
+    db_path.write_bytes(_template_db_bytes())
+    store = SQLiteCustomizationStore(db_path)
+    store._initialized = True
+    orig_conn = store._connection
+
+    @contextmanager
+    def _fast_conn():
+        with orig_conn() as conn:
+            conn.execute("PRAGMA synchronous = OFF")
+            yield conn
+
+    store._connection = _fast_conn
     service = CustomizationService(store)
     state = SimpleNamespace(store=store, service=service)
     monkeypatch.setenv("DATABASE_URL", "")
@@ -75,14 +122,15 @@ def recovery(tmp_path, monkeypatch):
 
     state.identity = identity
     identity()
-    app = FastAPI()
-    install_error_handlers(app)
-    app.include_router(author_router.router)
-    app.dependency_overrides[deps.require_tenant] = lambda: state.tenant
+    app, client = _recovery_http()
+    app.dependency_overrides.clear()
+    monkeypatch.setitem(app.dependency_overrides, deps.require_tenant, lambda: state.tenant)
     state.app = app
-    with TestClient(app) as client:
-        state.client = client
+    state.client = client
+    try:
         yield state
+    finally:
+        app.dependency_overrides.clear()
 
 
 @pytest.fixture

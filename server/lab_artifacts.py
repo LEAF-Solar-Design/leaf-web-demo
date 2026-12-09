@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
 import uuid
 
@@ -171,6 +172,18 @@ class _SQL:
         return self.conn.execute(sql.replace("?", "%s") if self.postgres else sql, params)
 
 
+_SQLITE_INIT_LOCK = threading.Lock()
+_SQLITE_INIT_DONE: set[tuple[str, int, int, int]] = set()
+
+
+def _sqlite_file_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+        return (str(path), st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
 def _run(tenant, operation, *, write=False):
     if not isinstance(tenant, str) or not tenant or len(tenant) > 200:
         raise InvalidGraph("invalid_tenant")
@@ -191,26 +204,41 @@ def _run(tenant, operation, *, write=False):
     state_root = Path("/data/state").resolve()
     if path == state_root or state_root in path.parents:
         raise StoreUnavailable("lab_sqlite_path_forbidden")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    file_key = _sqlite_file_key(path)
+    if file_key is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.executescript(_SQLITE_SCHEMA)
-        from lab_artifacts_git import _SQLITE_SCHEMA as mirror_schema
+        sv = conn.execute("PRAGMA schema_version").fetchone()[0]
+        cache_key = (*file_key, sv) if (file_key is not None and sv > 0) else None
+        with _SQLITE_INIT_LOCK:
+            initialized = cache_key is not None and cache_key in _SQLITE_INIT_DONE
+        if not initialized:
+            conn.executescript(_SQLITE_SCHEMA)
+            from lab_artifacts_git import _SQLITE_SCHEMA as mirror_schema
 
-        conn.executescript(mirror_schema)
-        if "kind" not in {row["name"] for row in conn.execute("PRAGMA table_info(lab_documents)")}:
-            try:
-                conn.execute("ALTER TABLE lab_documents ADD COLUMN kind TEXT NOT NULL DEFAULT 'graph'"
-                             " CHECK (kind IN ('graph','widget'))")
-            except sqlite3.OperationalError:
-                # Another local connection may have completed the same expand.
-                if "kind" not in {row["name"] for row in conn.execute("PRAGMA table_info(lab_documents)")}:
-                    raise
+            conn.executescript(mirror_schema)
+            if "kind" not in {row["name"] for row in conn.execute("PRAGMA table_info(lab_documents)")}:
+                try:
+                    conn.execute("ALTER TABLE lab_documents ADD COLUMN kind TEXT NOT NULL DEFAULT 'graph'"
+                                 " CHECK (kind IN ('graph','widget'))")
+                except sqlite3.OperationalError:
+                    # Another local connection may have completed the same expand.
+                    if "kind" not in {row["name"] for row in conn.execute("PRAGMA table_info(lab_documents)")}:
+                        raise
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         result = operation(_SQL(conn, False))
         conn.commit()
+        if not initialized:
+            new_file_key = _sqlite_file_key(path)
+            post_sv = conn.execute("PRAGMA schema_version").fetchone()[0]
+            if new_file_key is not None and post_sv > 0:
+                with _SQLITE_INIT_LOCK:
+                    if len(_SQLITE_INIT_DONE) > 512:
+                        _SQLITE_INIT_DONE.clear()
+                    _SQLITE_INIT_DONE.add((*new_file_key, post_sv))
         return result
     except BaseException:
         conn.rollback()

@@ -16,9 +16,17 @@ from __future__ import annotations
 
 import logging
 import secrets
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from fastapi.responses import JSONResponse
+if TYPE_CHECKING:
+    from fastapi.responses import JSONResponse
+
+
+def __getattr__(name: str) -> Any:
+    if name == "JSONResponse":
+        from fastapi.responses import JSONResponse
+        return JSONResponse
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +234,8 @@ def error_response(
     tool: Optional[str] = None,
 ) -> JSONResponse:
     """A JSONResponse whose body is the extended err envelope."""
+    from fastapi.responses import JSONResponse
+
     return JSONResponse(
         status_code=status_code or DEFAULT_HTTP_STATUS.get(error_code, 500),
         content=err_envelope(error_code, message, retryable, tool=tool),

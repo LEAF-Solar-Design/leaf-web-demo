@@ -22,7 +22,12 @@ def lab_prepared_dsns():
     Importers of ``authority`` must import this fixture too. Keyed by DSN because
     a module may swap ``DATABASE_URL`` (e.g. the corpus lane's private PG).
     """
-    return set()
+    prepared = set()
+    try:
+        yield prepared
+    finally:
+        if prepared:
+            store.platform_link.platform_db().reset_pool()
 
 
 @pytest.fixture(params=["sqlite", "postgres"])
@@ -30,7 +35,18 @@ def authority(request, monkeypatch, tmp_path, lab_prepared_dsns):
     monkeypatch.setenv("LEAF_RUNTIME_ENV", "test")
     monkeypatch.setenv("LEAF_PLATFORM_POSTGRES_REQUIRED", "0")
     monkeypatch.setenv("LEAF_LAB_RUN_STORE", request.param)
-    monkeypatch.setenv("LEAF_LAB_DB", str(tmp_path / "runs.db"))
+    db_file = str((tmp_path / "runs.db").resolve())
+    monkeypatch.setenv("LEAF_LAB_DB", db_file)
+    if request.param == "sqlite":
+        orig_connect = sqlite3.connect
+
+        def _fast_connect(database, *args, **kwargs):
+            conn = orig_connect(database, *args, **kwargs)
+            if str(database) == db_file:
+                conn.execute("PRAGMA synchronous = OFF")
+            return conn
+
+        monkeypatch.setattr(sqlite3, "connect", _fast_connect)
     tenant = "lab-runs-test-" + uuid.uuid4().hex
     if request.param == "postgres":
         if not os.environ.get("DATABASE_URL"):
@@ -41,20 +57,18 @@ def authority(request, monkeypatch, tmp_path, lab_prepared_dsns):
         db = store.platform_link.platform_db()
         dsn = db.get_database_url()
         if dsn not in lab_prepared_dsns:
-            # First PostgreSQL use of this DSN in the module: migrate and fail
-            # closed on schema drift; cache only after both succeed.
+            # First PostgreSQL use of this DSN in the module: reset any stale pool
+            # from an earlier DSN, migrate, and fail closed on schema drift.
+            db.reset_pool()
             db.apply_migration()
             db.assert_schema_current()
             lab_prepared_dsns.add(dsn)
     yield tenant
     if request.param == "postgres":
-        try:
-            store._run(tenant, lambda sql: sql.execute(
-                "DELETE FROM lab_runs WHERE tenant_id LIKE ?", (tenant + "%",)), write=True)
-            store._run("lab-worker-control", lambda sql: sql.execute(
-                "DELETE FROM lab_worker_status WHERE worker_id=?", (tenant,)), write=True)
-        finally:
-            db.reset_pool()
+        store._run(tenant, lambda sql: sql.execute(
+            "DELETE FROM lab_runs WHERE tenant_id LIKE ?", (tenant + "%",)), write=True)
+        store._run("lab-worker-control", lambda sql: sql.execute(
+            "DELETE FROM lab_worker_status WHERE worker_id=?", (tenant,)), write=True)
 
 
 def create(tenant, run_id="run", doc_id="doc"):

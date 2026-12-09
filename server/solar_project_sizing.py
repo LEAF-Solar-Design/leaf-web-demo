@@ -207,29 +207,8 @@ def _derived(value):
     _hash(value["output_graph_sha256"])
 
 
-def plan_sizing_request(params: dict, parent_graph: dict, parent_intake_sha256: str,
-                        tool_manifest_sha256: str) -> dict:
-    prepared, request, raw, normalized = _prepare_project(parent_graph, params)
-    try:
-        _hash(parent_intake_sha256)
-        _hash(tool_manifest_sha256, manifest=True)
-    except ValueError:
-        raise GraphValidationError(SIP_R14_EVIDENCE_REJECTED) from None
-    return {
-        "wire_bytes": raw, "normalized_request": request.wire(),
-        "wire_sha256": hashlib.sha256(raw).hexdigest(),
-        "canonical_sha256": cloud.digest(request.wire()), "normalized_params": normalized,
-        "target_settings_id": next(iter(prepared["targets"])),
-        "parent_intake_sha256": parent_intake_sha256,
-        "graph_sha256": cloud.digest(prepared["graph"]),
-        "sizing_basis_sha256": cloud.sizing_basis(prepared["graph"], prepared["slots"]),
-        "tool_manifest_sha256": tool_manifest_sha256,
-    }
-
-
-def apply_project_sizing(graph: dict, params: dict, parsed_response: dict, *,
-                         organization_id: str, job_id: str) -> dict:
-    prepared, request, _, _ = _prepare_project(graph, params)
+def _apply_prepared_sizing(prepared: dict, request: cloud.SizingRequest, params: dict,
+                           parsed_response: dict, *, organization_id: str, job_id: str) -> dict:
     try:
         _id(organization_id)
         _id(job_id)
@@ -241,25 +220,49 @@ def apply_project_sizing(graph: dict, params: dict, parsed_response: dict, *,
     return cloud.apply_sizing_records(prepared, {next(iter(prepared["targets"])): record})
 
 
-def build_sizing_evidence(params: dict, parent_graph: dict, parent_intake_sha256: str,
-                          tool_manifest_sha256: str, response_bytes: bytes, *,
-                          identity: dict, parent_version_id: str, producer: dict,
-                          classification: str) -> dict:
-    plan = plan_sizing_request(params, parent_graph, parent_intake_sha256, tool_manifest_sha256)
+def _plan_sizing_request_with_prepared(params: dict, parent_graph: dict, parent_intake_sha256: str,
+                                       tool_manifest_sha256: str) -> tuple[dict, dict, cloud.SizingRequest]:
+    prepared, request, raw, normalized = _prepare_project(parent_graph, params)
     try:
-        _identity(identity)
-        _producer(producer)
-        _id(parent_version_id)
-        if identity["target_settings_id"] != plan["target_settings_id"]:
-            raise ValueError()
-    except (ValueError, TypeError, KeyError):
+        _hash(parent_intake_sha256)
+        _hash(tool_manifest_sha256, manifest=True)
+    except ValueError:
         raise GraphValidationError(SIP_R14_EVIDENCE_REJECTED) from None
-    parsed = _parse_response(response_bytes)
-    applied = apply_project_sizing(
-        parent_graph, plan["normalized_params"], parsed,
-        organization_id=identity["organization_id"], job_id=identity["job_id"])
-    derived = _derive_project_result(cloud.SizingRequest.model_validate(plan["normalized_request"]),
-                                     parsed, plan["normalized_params"].get("accepted_string_length"))
+    wire_req = request.wire()
+    plan = {
+        "wire_bytes": raw, "normalized_request": wire_req,
+        "wire_sha256": hashlib.sha256(raw).hexdigest(),
+        "canonical_sha256": cloud.digest(wire_req), "normalized_params": normalized,
+        "target_settings_id": next(iter(prepared["targets"])),
+        "parent_intake_sha256": parent_intake_sha256,
+        "graph_sha256": cloud.digest(prepared["graph"]),
+        "sizing_basis_sha256": cloud.sizing_basis(prepared["graph"], prepared["slots"]),
+        "tool_manifest_sha256": tool_manifest_sha256,
+    }
+    return plan, prepared, request
+
+
+def plan_sizing_request(params: dict, parent_graph: dict, parent_intake_sha256: str,
+                        tool_manifest_sha256: str) -> dict:
+    plan, _, _ = _plan_sizing_request_with_prepared(
+        params, parent_graph, parent_intake_sha256, tool_manifest_sha256)
+    return plan
+
+
+def apply_project_sizing(graph: dict, params: dict, parsed_response: dict, *,
+                         organization_id: str, job_id: str) -> dict:
+    prepared, request, _, _ = _prepare_project(graph, params)
+    return _apply_prepared_sizing(
+        prepared, request, params, parsed_response,
+        organization_id=organization_id, job_id=job_id)
+
+
+def _assemble_sizing_evidence(plan: dict, request: cloud.SizingRequest, parsed: dict,
+                              applied: dict, *, identity: dict, parent_version_id: str,
+                              parent_intake_sha256: str, tool_manifest_sha256: str,
+                              producer: dict, classification: str) -> dict:
+    derived = _derive_project_result(
+        request, parsed, plan["normalized_params"].get("accepted_string_length"))
     derived["output_graph_sha256"] = cloud.digest(applied["graph"])
     record = {
         "schema": EVIDENCE_SCHEMA, "identity": copy.deepcopy(identity),
@@ -279,6 +282,53 @@ def build_sizing_evidence(params: dict, parent_graph: dict, parent_intake_sha256
         "classification": classification, "derived": derived,
     }
     return validate_sizing_evidence(record)
+
+
+def build_sizing_evidence(params: dict, parent_graph: dict, parent_intake_sha256: str,
+                          tool_manifest_sha256: str, response_bytes: bytes, *,
+                          identity: dict, parent_version_id: str, producer: dict,
+                          classification: str) -> dict:
+    if (plan_sizing_request is _ORIG_PLAN_SIZING_REQUEST
+            and apply_project_sizing is _ORIG_APPLY_PROJECT_SIZING):
+        plan, prepared, request = _plan_sizing_request_with_prepared(
+            params, parent_graph, parent_intake_sha256, tool_manifest_sha256)
+        try:
+            _identity(identity)
+            _producer(producer)
+            _id(parent_version_id)
+            if identity["target_settings_id"] != plan["target_settings_id"]:
+                raise ValueError()
+        except (ValueError, TypeError, KeyError):
+            raise GraphValidationError(SIP_R14_EVIDENCE_REJECTED) from None
+        parsed = _parse_response(response_bytes)
+        applied = _apply_prepared_sizing(
+            prepared, request, plan["normalized_params"], parsed,
+            organization_id=identity["organization_id"], job_id=identity["job_id"])
+        return _assemble_sizing_evidence(
+            plan, request, parsed, applied,
+            identity=identity, parent_version_id=parent_version_id,
+            parent_intake_sha256=parent_intake_sha256,
+            tool_manifest_sha256=tool_manifest_sha256,
+            producer=producer, classification=classification)
+    plan = plan_sizing_request(params, parent_graph, parent_intake_sha256, tool_manifest_sha256)
+    try:
+        _identity(identity)
+        _producer(producer)
+        _id(parent_version_id)
+        if identity["target_settings_id"] != plan["target_settings_id"]:
+            raise ValueError()
+    except (ValueError, TypeError, KeyError):
+        raise GraphValidationError(SIP_R14_EVIDENCE_REJECTED) from None
+    parsed = _parse_response(response_bytes)
+    applied = apply_project_sizing(
+        parent_graph, plan["normalized_params"], parsed,
+        organization_id=identity["organization_id"], job_id=identity["job_id"])
+    return _assemble_sizing_evidence(
+        plan, cloud.SizingRequest.model_validate(plan["normalized_request"]), parsed, applied,
+        identity=identity, parent_version_id=parent_version_id,
+        parent_intake_sha256=parent_intake_sha256,
+        tool_manifest_sha256=tool_manifest_sha256,
+        producer=producer, classification=classification)
 
 
 def validate_sizing_evidence(record: dict) -> dict:
@@ -345,8 +395,18 @@ def prove_sizing_evidence(record: dict, request_bytes: bytes, response_bytes: by
     evidence_sha256 = cloud.digest(record)
     if evidence_sha256 != expected["evidence_sha256"]:
         raise GraphValidationError(SIP_R14_EVIDENCE_REJECTED)
-    plan = plan_sizing_request(expected["parameters"], parent_graph, expected["parent_intake_sha256"],
-                               expected["tool_manifest_sha256"])
+    use_fast_path = (
+        plan_sizing_request is _ORIG_PLAN_SIZING_REQUEST
+        and build_sizing_evidence is _ORIG_BUILD_SIZING_EVIDENCE
+        and apply_project_sizing is _ORIG_APPLY_PROJECT_SIZING
+    )
+    if use_fast_path:
+        plan, prepared, request = _plan_sizing_request_with_prepared(
+            expected["parameters"], parent_graph, expected["parent_intake_sha256"],
+            expected["tool_manifest_sha256"])
+    else:
+        plan = plan_sizing_request(expected["parameters"], parent_graph, expected["parent_intake_sha256"],
+                                   expected["tool_manifest_sha256"])
     if (request_bytes != plan["wire_bytes"]
             or cloud.canonical_bytes(record["request"]) != cloud.canonical_bytes({
                 "normalized": plan["normalized_request"], "wire_sha256": plan["wire_sha256"],
@@ -354,15 +414,37 @@ def prove_sizing_evidence(record: dict, request_bytes: bytes, response_bytes: by
             or record["response"] != {"wire_sha256": parsed["wire_sha256"],
                                       "canonical_sha256": parsed["canonical_sha256"]}):
         raise GraphValidationError(SIP_R14_EVIDENCE_REJECTED)
-    rebuilt = build_sizing_evidence(
-        expected["parameters"], parent_graph, expected["parent_intake_sha256"],
-        expected["tool_manifest_sha256"], response_bytes, identity=expected["identity"],
-        parent_version_id=expected["parent_version_id"], producer=expected["producer"],
-        classification=expected["classification"])
+    if use_fast_path:
+        if expected["identity"]["target_settings_id"] != plan["target_settings_id"]:
+            raise GraphValidationError(SIP_R14_EVIDENCE_REJECTED)
+        applied = _apply_prepared_sizing(
+            prepared, request, plan["normalized_params"], parsed,
+            organization_id=expected["identity"]["organization_id"],
+            job_id=expected["identity"]["job_id"])
+        rebuilt = _assemble_sizing_evidence(
+            plan, request, parsed, applied,
+            identity=expected["identity"],
+            parent_version_id=expected["parent_version_id"],
+            parent_intake_sha256=expected["parent_intake_sha256"],
+            tool_manifest_sha256=expected["tool_manifest_sha256"],
+            producer=expected["producer"],
+            classification=expected["classification"])
+    else:
+        rebuilt = build_sizing_evidence(
+            expected["parameters"], parent_graph, expected["parent_intake_sha256"],
+            expected["tool_manifest_sha256"], response_bytes, identity=expected["identity"],
+            parent_version_id=expected["parent_version_id"], producer=expected["producer"],
+            classification=expected["classification"])
     if cloud.canonical_bytes(rebuilt) != cloud.canonical_bytes(record):
         raise GraphValidationError(SIP_R14_EVIDENCE_REJECTED)
-    applied = apply_project_sizing(
-        parent_graph, expected["parameters"], parsed,
-        organization_id=expected["identity"]["organization_id"], job_id=expected["identity"]["job_id"])
+    if not use_fast_path:
+        applied = apply_project_sizing(
+            parent_graph, expected["parameters"], parsed,
+            organization_id=expected["identity"]["organization_id"], job_id=expected["identity"]["job_id"])
     return {"graph": applied["graph"], "derived": rebuilt["derived"],
             "evidence_sha256": evidence_sha256}
+
+
+_ORIG_PLAN_SIZING_REQUEST = plan_sizing_request
+_ORIG_APPLY_PROJECT_SIZING = apply_project_sizing
+_ORIG_BUILD_SIZING_EVIDENCE = build_sizing_evidence
