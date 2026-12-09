@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ReadableStream } from 'node:stream/web'
 import { TextDecoder, TextEncoder } from 'node:util'
@@ -66,9 +66,10 @@ const derivedMetadata = { reference: derivedRef, revision: 1, title: 'Derived or
   input_freshness: [{ alias: 'primary', semantic_digest: 'd'.repeat(64), freshness: read.freshness }],
   diagnostics: { excluded_domain_rows: 3, null_event_time_rows: 0 }, computed_at: '2026-10-20T12:01:00Z' }
 const page = (records) => ({ records, nextCursor: null })
+const responseEncoder = new TextEncoder()
 function response(value, status = 200) {
   return { ok: status === 200, status, headers: { get: (key) => key === 'content-type' ? 'application/json' : null },
-    body: new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(JSON.stringify(value))); controller.close() } }) }
+    body: new ReadableStream({ start(controller) { controller.enqueue(responseEncoder.encode(JSON.stringify(value))); controller.close() } }) }
 }
 function controller() {
   let snapshot = { status: 'active', generation: 1 }
@@ -187,10 +188,94 @@ function setupReconciliation() {
 }
 async function observeUncertainAction() {
   await openAction()
-  submitAction()
-  fireEvent.click(await screen.findByRole('button', { name: 'Check status' }))
-  await screen.findByText('Uncertain. Outcome unknown.')
+  await act(async () => { submitAction() })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check status' })) })
+  expect(screen.getByText('Uncertain. Outcome unknown.')).toBeInTheDocument()
 }
+// Speed up jsdom's O(N^2) element.labels scans and stylesheet-free getComputedStyle
+// calls inside Testing Library queries without altering any DOM/a11y semantics.
+const UA_DISPLAY_NONE = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'HEAD', 'TITLE', 'META', 'LINK', 'NOSCRIPT', 'PARAM', 'SOURCE', 'TRACK', 'DATALIST'])
+const EMPTY_PSEUDO_STYLE = { content: '', display: '', visibility: 'visible', opacity: '1', getPropertyValue: () => '' }
+let restoreDomFastPaths
+beforeAll(() => {
+  const origGCS = window.getComputedStyle.bind(window)
+  window.getComputedStyle = (el, pseudo) => {
+    if (!el || el.nodeType !== 1 || document.styleSheets.length > 0) return origGCS(el, pseudo)
+    if (pseudo) return EMPTY_PSEUDO_STYLE
+    const style = el.style
+    const display = style.display || (el.hasAttribute('hidden') || UA_DISPLAY_NONE.has(el.tagName)
+      || (el.tagName === 'INPUT' && el.type === 'hidden')
+      || (el.tagName === 'DIALOG' && !el.hasAttribute('open')) ? 'none' : 'block')
+    let visibility = style.visibility
+    if (!visibility) {
+      let parent = el.parentElement
+      while (parent && !(visibility = parent.style.visibility)) parent = parent.parentElement
+      if (!visibility) visibility = 'visible'
+    }
+    const opacity = style.opacity || '1'
+    return {
+      display, visibility, opacity,
+      getPropertyValue(prop) {
+        if (prop === 'display') return display
+        if (prop === 'visibility') return visibility
+        if (prop === 'opacity') return opacity
+        return style.getPropertyValue(prop)
+      },
+    }
+  }
+  let forMap = null
+  const labelObserver = new window.MutationObserver(() => { forMap = null })
+  labelObserver.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['for'] })
+  const getForMap = () => {
+    if (forMap && labelObserver.takeRecords().length === 0) return forMap
+    forMap = new Map()
+    const stack = [document.body]
+    while (stack.length) {
+      const node = stack.pop()
+      if (!node) continue
+      if (node.tagName === 'LABEL') {
+        const htmlFor = node.getAttribute('for')
+        if (htmlFor) {
+          const arr = forMap.get(htmlFor)
+          if (arr) arr.push(node)
+          else forMap.set(htmlFor, [node])
+        }
+      }
+      const ch = node.children
+      for (let i = ch.length - 1; i >= 0; i -= 1) stack.push(ch[i])
+    }
+    return forMap
+  }
+  const origLabelDescs = []
+  for (const Ctor of [window.HTMLInputElement, window.HTMLSelectElement, window.HTMLTextAreaElement,
+    window.HTMLButtonElement, window.HTMLOutputElement, window.HTMLMeterElement, window.HTMLProgressElement]) {
+    if (!Ctor) continue
+    const desc = Object.getOwnPropertyDescriptor(Ctor.prototype, 'labels')
+    if (!desc?.get) continue
+    origLabelDescs.push([Ctor.prototype, desc])
+    const origGet = desc.get
+    Object.defineProperty(Ctor.prototype, 'labels', {
+      configurable: true,
+      get() {
+        if (!this.isConnected) return []
+        if (this.tagName === 'INPUT' && this.type === 'hidden') return []
+        if (this.getRootNode() !== document) return origGet.call(this)
+        const enclosing = this.closest('label')
+        const id = this.id
+        const byFor = id ? getForMap().get(id) : undefined
+        if (!byFor) return enclosing && enclosing.getAttribute('for') === null && enclosing.control === this ? [enclosing] : []
+        if (!enclosing || enclosing.getAttribute('for') !== null || enclosing.control !== this) return byFor
+        return byFor.includes(enclosing) ? byFor : [...byFor, enclosing]
+      },
+    })
+  }
+  restoreDomFastPaths = () => {
+    labelObserver.disconnect()
+    window.getComputedStyle = origGCS
+    for (const [proto, desc] of origLabelDescs) Object.defineProperty(proto, 'labels', desc)
+  }
+})
+afterAll(() => { restoreDomFastPaths?.() })
 beforeEach(() => { surface.frame = undefined; vi.stubGlobal('TextDecoder', TextDecoder); vi.stubGlobal('TextEncoder', TextEncoder) })
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 async function loaded() {

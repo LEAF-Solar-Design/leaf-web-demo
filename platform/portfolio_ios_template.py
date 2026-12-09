@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import re
+import string
 import unicodedata
 import zipfile
 
@@ -32,6 +33,30 @@ _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _SLUG = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
 _EMAIL = re.compile(r"[A-Za-z0-9]+(?:[._+-][A-Za-z0-9]+)*@[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)+\Z")
 _URL = re.compile(r"(?:[a-z][a-z0-9+.-]*://|\b(?:https?|ftp|file|data|javascript):|\bwww\.)", re.I)
+_URL_KEYWORD = re.compile(r"(?:\b(?:https?|ftp|file|data|javascript):|\bwww\.)", re.I)
+_ASCII_CTRL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
+_SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + "+.-")
+_ASCII_ALPHA = frozenset(string.ascii_letters)
+
+
+def _has_url(value: str) -> bool:
+    if (":" in value or "." in value) and _URL_KEYWORD.search(value):
+        return True
+    pos = value.find("://")
+    while pos != -1:
+        i = pos - 1
+        while i >= 0 and value[i] in _SCHEME_CHARS:
+            if value[i] in _ASCII_ALPHA:
+                return True
+            i -= 1
+        pos = value.find("://", pos + 3)
+    return False
+
+
+def _has_disallowed_control(value: str) -> bool:
+    if value.isascii():
+        return _ASCII_CTRL.search(value) is not None
+    return any(c != "\n" and unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in value)
 
 
 def _canonical_json(value: object) -> bytes:
@@ -49,9 +74,9 @@ def _text(value: object, minimum: int, maximum: int) -> None:
         raise ValueError("Invalid portfolio text length")
     if minimum and not value.strip():
         raise ValueError("Required portfolio text is blank")
-    if any(c != "\n" and unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in value):
+    if _has_disallowed_control(value):
         raise ValueError("Portfolio text contains control characters")
-    if "<" in value or ">" in value or _URL.search(value):
+    if "<" in value or ">" in value or _has_url(value):
         raise ValueError("Portfolio text must not contain HTML or URLs")
 
 

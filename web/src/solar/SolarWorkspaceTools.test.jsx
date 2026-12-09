@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { createHash } from 'node:crypto'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import * as api from '../api.js'
 import * as landxmlUpload from './SolarLandxmlUpload.jsx'
 import * as landxmlClients from './solarLandxmlClient.js'
@@ -20,6 +20,74 @@ import { TRACKER_ROWS_PANEL_REASONS as TRACKER_SENTENCES } from './SolarTrackerR
 import SolarWorkspaceTools, { TERRAIN_WORKSPACE_REASONS, SOLAREDGE_WORKSPACE_REASONS } from './SolarWorkspaceTools.jsx'
 import { COMBINER_INTAKE_REASONS } from './solarCombinerIntakeClient.js'
 
+const _UA_NONE = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'HEAD', 'TITLE', 'META', 'LINK', 'NOSCRIPT', 'PARAM', 'SOURCE', 'TRACK', 'DATALIST'])
+const _EMPTY_PSEUDO = { content: '', display: '', visibility: 'visible', opacity: '1', getPropertyValue: () => '' }
+let _restoreDomFastPaths
+beforeAll(() => {
+  const origGCS = window.getComputedStyle.bind(window)
+  window.getComputedStyle = (el, pseudo) => {
+    if (!el || el.nodeType !== 1 || document.styleSheets.length > 0) return origGCS(el, pseudo)
+    if (pseudo) return _EMPTY_PSEUDO
+    const style = el.style
+    const display = style.display || (el.hasAttribute('hidden') || _UA_NONE.has(el.tagName)
+      || (el.tagName === 'INPUT' && el.type === 'hidden')
+      || (el.tagName === 'DIALOG' && !el.hasAttribute('open')) ? 'none' : 'block')
+    let visibility = style.visibility
+    if (!visibility) {
+      let parent = el.parentElement
+      while (parent && !(visibility = parent.style.visibility)) parent = parent.parentElement
+      if (!visibility) visibility = 'visible'
+    }
+    const opacity = style.opacity || '1'
+    return { display, visibility, opacity,
+      getPropertyValue(prop) { return prop === 'display' ? display : prop === 'visibility' ? visibility : prop === 'opacity' ? opacity : style.getPropertyValue(prop) } }
+  }
+  let forMap = null
+  const mo = new window.MutationObserver(() => { forMap = null })
+  mo.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['for'] })
+  const getForMap = () => {
+    if (forMap && mo.takeRecords().length === 0) return forMap
+    forMap = new Map()
+    const stack = [document.body]
+    while (stack.length) {
+      const node = stack.pop()
+      if (!node) continue
+      if (node.tagName === 'LABEL') {
+        const htmlFor = node.getAttribute('for')
+        if (htmlFor) { const arr = forMap.get(htmlFor); if (arr) arr.push(node); else forMap.set(htmlFor, [node]) }
+      }
+      const ch = node.children
+      for (let i = ch.length - 1; i >= 0; i -= 1) stack.push(ch[i])
+    }
+    return forMap
+  }
+  const origDescs = []
+  for (const Ctor of [window.HTMLInputElement, window.HTMLSelectElement, window.HTMLTextAreaElement,
+    window.HTMLButtonElement, window.HTMLOutputElement, window.HTMLMeterElement, window.HTMLProgressElement]) {
+    if (!Ctor) continue
+    const desc = Object.getOwnPropertyDescriptor(Ctor.prototype, 'labels')
+    if (!desc?.get) continue
+    origDescs.push([Ctor.prototype, desc])
+    const origGet = desc.get
+    Object.defineProperty(Ctor.prototype, 'labels', {
+      configurable: true,
+      get() {
+        if (!this.isConnected || (this.tagName === 'INPUT' && this.type === 'hidden')) return []
+        if (this.getRootNode() !== document) return origGet.call(this)
+        const enclosing = this.closest('label')
+        const byFor = this.id ? getForMap().get(this.id) : undefined
+        if (!byFor) return enclosing && enclosing.getAttribute('for') === null && enclosing.control === this ? [enclosing] : []
+        if (!enclosing || enclosing.getAttribute('for') !== null || enclosing.control !== this) return byFor
+        return byFor.includes(enclosing) ? byFor : [...byFor, enclosing]
+      },
+    })
+  }
+  _restoreDomFastPaths = () => {
+    mo.disconnect(); window.getComputedStyle = origGCS
+    for (const [proto, desc] of origDescs) Object.defineProperty(proto, 'labels', desc)
+  }
+})
+afterAll(() => { _restoreDomFastPaths?.() })
 // The route capture also used by SolarLandxmlUpload.test.jsx; the real client validates it.
 const FIRST_TEXT = `{"schema":"leaf.solar-landxml-import.v1","created":true,"drawing_id":"solar","project_id":"leaf:project:00000000-0000-4000-8000-000000000001","source":{"artifact_id":"d6923bdcbbc5c7e02b2cfc486ff981d716adc4b7d05e344c04939bb4eef33cce","media_type":"application/xml","filename":"landxml-source.xml","byte_length":45305,"content_sha256":"9846f488c6780af2185fdf62741865fbc7a75077488449f6741f0aac77f370b5","source_version":1,"schema":"leaf.solar-artifact-ref.v1","download":"/api/drawings/solar/artifacts/d6923bdcbbc5c7e02b2cfc486ff981d716adc4b7d05e344c04939bb4eef33cce"},"interpretation":{"point_order":"northing-easting-elevation","drawing_x":"easting","drawing_y":"northing","linear_unit":"meter","meters_per_source_unit":1.0,"drawing_units":"m","meters_per_drawing_unit":1.0,"horizontal_scale":1.0,"elevation_scale":1.0,"crs":"none","crs_source":"declared","elevation_datum":"unrecorded"},"points":{"declared":441,"accepted":441,"skipped":0},"grid":{"rows":30,"cols":30,"target_cells":30,"x_min":-100.0,"x_max":100.0,"y_min":-100.0,"y_max":100.0},"head":{"schema":"leaf.solar-physical-head.v1","drawing_id":"solar","project_id":"leaf:project:00000000-0000-4000-8000-000000000001","index":0,"parent":null,"state":{"artifact_id":"56f3892ae8228c968f19b0a7f1a3fb65ae49be60d279382fb69e21ed4a4bcbc8","media_type":"application/json","filename":"physical-state.json","byte_length":18283,"content_sha256":"0de2afeb7ae692538ce33fd011b043438cd65cc426fd1cead1933eb4046d22f0","source_version":1,"schema":"leaf.solar-artifact-ref.v1","download":"/api/drawings/solar/artifacts/56f3892ae8228c968f19b0a7f1a3fb65ae49be60d279382fb69e21ed4a4bcbc8"}},"error":null,"degraded_mode":false}`
 const UNAUTH_TEXT = `{"ok":false,"tool":null,"version":null,"result":null,"overlay":null,"timing_ms":0,"cost":null,"error":{"error_code":"UNAUTHENTICATED","message":"missing bearer token (Authorization header)","retryable":false,"retry_class":"after_action","actor":"user","next_action":"Sign in, then repeat the request."},"degraded_mode":false}`

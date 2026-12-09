@@ -70,17 +70,27 @@ def schema():
         conn.execute(f"DROP SCHEMA {name} CASCADE")
 
 
-@pytest.fixture()
-def conn(schema):
+@pytest.fixture(scope="module")
+def _module_conn(schema):
     with psycopg.connect(PG_URL, row_factory=pg_rows.dict_row) as c:
         c.execute(f"SET search_path TO {schema}")
+        c.execute("SET synchronous_commit = off")
+        c.commit()
         yield c
-        c.rollback()
+
+
+@pytest.fixture()
+def conn(_module_conn):
+    yield _module_conn
+    _module_conn.rollback()
 
 
 def _connect(schema, autocommit=False):
     c = psycopg.connect(PG_URL, autocommit=autocommit, row_factory=pg_rows.dict_row)
     c.execute(f"SET search_path TO {schema}")
+    c.execute("SET synchronous_commit = off")
+    if not autocommit:
+        c.commit()
     return c
 
 

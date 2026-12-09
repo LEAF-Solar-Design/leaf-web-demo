@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime
 
-from leaf_platform import store
+from leaf_platform import db, store
 
 
 def _binding(org):
@@ -49,7 +49,13 @@ def test_another_org_identities_are_404(client, make_org):
 
 def test_org_identities_cap_and_label_order(client, make_org):
     org = make_org(name="Bounded picker")
-    bindings = [_binding(org) for _ in range(205)]
+    with db.cursor() as cur:
+        bindings = [
+            store._create_identity_binding_on_cursor(
+                cur, org.org_id, "auth0", f"private-subject-{uuid.uuid4()}", role="editor",
+            )
+            for _ in range(205)
+        ]
     response = _read(client, org)
     assert response.status_code == 200, response.text
     rows = response.json()["identities"]

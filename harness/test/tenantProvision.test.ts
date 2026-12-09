@@ -12,7 +12,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TenantRepoProviderImpl } from "../src/ports/impl/tenantRepoProvider.js";
 import { HARNESS_IDENTITY } from "../src/registry/registerTool.js";
@@ -77,32 +77,47 @@ describe("TenantRepoProviderImpl auto-provision", () => {
     rmSync(base, { recursive: true, force: true });
   });
 
+  let olderTenantTpl: { root: string; fixture: string; dir: string; tool: string; body: string; registry: string; original: string } | null = null;
+  afterAll(() => {
+    if (olderTenantTpl) {
+      rmSync(olderTenantTpl.root, { recursive: true, force: true });
+      olderTenantTpl = null;
+    }
+  });
   async function olderTenant() {
+    if (!olderTenantTpl) {
+      const tplRoot = mkdtempSync(join(tmpdir(), "leaf-older-tenant-tpl-"));
+      const tplFixture = join(tplRoot, "new-fixture");
+      cpSync(FIXTURE, tplFixture, { recursive: true });
+      const tool = "tools/count-by-layer/tool.py";
+      const body = "def run(args):\n    return {'count': 0}\n";
+      mkdirSync(dirname(join(tplFixture, tool)), { recursive: true });
+      writeFileSync(join(tplFixture, tool), body);
+      mkdirSync(join(tplFixture, "tools", "tenant-authored"), { recursive: true });
+      writeFileSync(join(tplFixture, "tools", "tenant-authored", "tool.py"), "fixture default\n");
+      const tplDir = join(tplRoot, "older");
+      cpSync(tplFixture, tplDir, { recursive: true });
+      rmSync(join(tplDir, tool));
+      const registry = JSON.stringify({ tools: [
+        { name: "count-by-layer", entry: tool, description: "tenant-edited description" },
+        { name: "tenant-authored", entry: "tools/tenant-authored/tool.py" },
+      ] });
+      writeFileSync(join(tplDir, "registry.json"), registry);
+      mkdirSync(join(tplDir, "tools", "tenant-authored"), { recursive: true });
+      writeFileSync(join(tplDir, "tools", "tenant-authored", "tool.py"), "tenant code\n");
+      git(tplDir, ["init", "-q", "-b", "main"]);
+      // Provider-owned Git children must use the same bytes as the test helper.
+      git(tplDir, ["config", "core.autocrlf", "false"]);
+      git(tplDir, ["config", "core.eol", "lf"]);
+      git(tplDir, ["add", "-A"]);
+      git(tplDir, ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "older fixture"]);
+      olderTenantTpl = { root: tplRoot, fixture: tplFixture, dir: tplDir, tool, body, registry, original: git(tplDir, ["rev-parse", "main"]).trim() };
+    }
     const fixture = join(base, "new-fixture");
-    cpSync(FIXTURE, fixture, { recursive: true });
-    const tool = "tools/count-by-layer/tool.py";
-    const body = "def run(args):\n    return {'count': 0}\n";
-    mkdirSync(dirname(join(fixture, tool)), { recursive: true });
-    writeFileSync(join(fixture, tool), body);
-    mkdirSync(join(fixture, "tools", "tenant-authored"), { recursive: true });
-    writeFileSync(join(fixture, "tools", "tenant-authored", "tool.py"), "fixture default\n");
     const dir = join(base, "older");
-    cpSync(fixture, dir, { recursive: true });
-    rmSync(join(dir, tool));
-    const registry = JSON.stringify({ tools: [
-      { name: "count-by-layer", entry: tool, description: "tenant-edited description" },
-      { name: "tenant-authored", entry: "tools/tenant-authored/tool.py" },
-    ] });
-    writeFileSync(join(dir, "registry.json"), registry);
-    mkdirSync(join(dir, "tools", "tenant-authored"), { recursive: true });
-    writeFileSync(join(dir, "tools", "tenant-authored", "tool.py"), "tenant code\n");
-    git(dir, ["init", "-q", "-b", "main"]);
-    // Provider-owned Git children must use the same bytes as the test helper.
-    git(dir, ["config", "core.autocrlf", "false"]);
-    git(dir, ["config", "core.eol", "lf"]);
-    git(dir, ["add", "-A"]);
-    git(dir, ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "older fixture"]);
-    return { fixture, tool, body, dir, registry, original: git(dir, ["rev-parse", "main"]).trim() };
+    cpSync(olderTenantTpl.fixture, fixture, { recursive: true });
+    cpSync(olderTenantTpl.dir, dir, { recursive: true });
+    return { fixture, tool: olderTenantTpl.tool, body: olderTenantTpl.body, dir, registry: olderTenantTpl.registry, original: olderTenantTpl.original };
   }
 
   it.each(["checkout", "bare"] as const)("backfills an older tenant once through %s without changing tenant files", async operation => {

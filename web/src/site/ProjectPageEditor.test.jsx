@@ -2,7 +2,7 @@ import React, { useState } from 'react'
 import { createHash, webcrypto } from 'node:crypto'
 import { Blob as NativeBlob } from 'node:buffer'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import ProjectPageEditor, { PagePreview } from './ProjectPageEditor.jsx'
 import { portfolioField } from './PortfolioEditor.jsx'
 import { cloneDocument, selectionIdentity } from './portfolioEdits.js'
@@ -12,6 +12,90 @@ import { emptyPortfolio, importPortfolio, validatePortfolioDocument } from './po
 import { registerEscapeOwner } from '../lib/useEscapeOwner.js'
 import ElementInspector from './ElementInspector.jsx'
 import CanvasToolbar from './CanvasToolbar.jsx'
+
+const _UA_NONE = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'HEAD', 'TITLE', 'META', 'LINK', 'NOSCRIPT', 'PARAM', 'SOURCE', 'TRACK', 'DATALIST'])
+const _EMPTY_PSEUDO = { content: '', display: '', visibility: 'visible', opacity: '1', getPropertyValue: () => '' }
+let _restoreDomFastPaths
+beforeAll(() => {
+  const doc = window.document
+  const origGCS = window.getComputedStyle.bind(window)
+  window.getComputedStyle = (el, pseudo) => {
+    if (!el || el.nodeType !== 1 || doc.styleSheets.length > 0) return origGCS(el, pseudo)
+    if (pseudo) return _EMPTY_PSEUDO
+    const style = el.style
+    const display = style.display || (el.hasAttribute('hidden') || _UA_NONE.has(el.tagName)
+      || (el.tagName === 'INPUT' && el.type === 'hidden')
+      || (el.tagName === 'DIALOG' && !el.hasAttribute('open')) ? 'none' : 'block')
+    let visibility = style.visibility
+    if (!visibility) {
+      let parent = el.parentElement
+      while (parent && !(visibility = parent.style.visibility)) parent = parent.parentElement
+      if (!visibility) visibility = 'visible'
+    }
+    const opacity = style.opacity || '1'
+    return {
+      display, visibility, opacity,
+      getPropertyValue(prop) {
+        if (prop === 'display') return display
+        if (prop === 'visibility') return visibility
+        if (prop === 'opacity') return opacity
+        return style.getPropertyValue(prop)
+      },
+    }
+  }
+  let forMap = null
+  const labelObserver = new window.MutationObserver(() => { forMap = null })
+  labelObserver.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['for'] })
+  const getForMap = () => {
+    if (forMap && labelObserver.takeRecords().length === 0) return forMap
+    forMap = new Map()
+    const stack = [doc.body]
+    while (stack.length) {
+      const node = stack.pop()
+      if (!node) continue
+      if (node.tagName === 'LABEL') {
+        const htmlFor = node.getAttribute('for')
+        if (htmlFor) {
+          const arr = forMap.get(htmlFor)
+          if (arr) arr.push(node)
+          else forMap.set(htmlFor, [node])
+        }
+      }
+      const ch = node.children
+      for (let i = ch.length - 1; i >= 0; i -= 1) stack.push(ch[i])
+    }
+    return forMap
+  }
+  const origLabelDescs = []
+  for (const Ctor of [window.HTMLInputElement, window.HTMLSelectElement, window.HTMLTextAreaElement,
+    window.HTMLButtonElement, window.HTMLOutputElement, window.HTMLMeterElement, window.HTMLProgressElement]) {
+    if (!Ctor) continue
+    const desc = Object.getOwnPropertyDescriptor(Ctor.prototype, 'labels')
+    if (!desc?.get) continue
+    origLabelDescs.push([Ctor.prototype, desc])
+    const origGet = desc.get
+    Object.defineProperty(Ctor.prototype, 'labels', {
+      configurable: true,
+      get() {
+        if (!this.isConnected) return []
+        if (this.tagName === 'INPUT' && this.type === 'hidden') return []
+        if (this.getRootNode() !== doc) return origGet.call(this)
+        const enclosing = this.closest('label')
+        const id = this.id
+        const byFor = id ? getForMap().get(id) : undefined
+        if (!byFor) return enclosing && enclosing.getAttribute('for') === null && enclosing.control === this ? [enclosing] : []
+        if (!enclosing || enclosing.getAttribute('for') !== null || enclosing.control !== this) return byFor
+        return byFor.includes(enclosing) ? byFor : [...byFor, enclosing]
+      },
+    })
+  }
+  _restoreDomFastPaths = () => {
+    labelObserver.disconnect()
+    window.getComputedStyle = origGCS
+    for (const [proto, desc] of origLabelDescs) Object.defineProperty(proto, 'labels', desc)
+  }
+})
+afterAll(() => { _restoreDomFastPaths?.() })
 
 const auth = vi.hoisted(() => ({ logout: null, token: null, scope: 'account-a', org: 'org-a', actor: 'binding-a', unauthorized: vi.fn(), logouts: new Set(), tokens: new Set() }))
 vi.mock('../auth.js', () => ({

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import re
+import string
 import unicodedata
 import uuid
 import zipfile
@@ -24,8 +25,32 @@ MAX_DOCUMENT_BYTES = 512 * 1024
 MAX_PREVIEW_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 80 * 1024 * 1024
 _URL = re.compile(r'(?:[a-z][a-z0-9+.-]*://|\b(?:https?|ftp|file|data|javascript):|\bwww\.)', re.I)
+_URL_KEYWORD = re.compile(r'(?:\b(?:https?|ftp|file|data|javascript):|\bwww\.)', re.I)
+_ASCII_CTRL = re.compile(r'[\x00-\x09\x0b-\x1f\x7f]')
+_SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + '+.-')
+_ASCII_ALPHA = frozenset(string.ascii_letters)
 _HEX = re.compile(r'[0-9a-f]{64}')
 _EMAIL = re.compile(r'[A-Za-z0-9]+(?:[._+-][A-Za-z0-9]+)*@[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)+')
+
+
+def _has_url(value: str) -> bool:
+    if (':' in value or '.' in value) and _URL_KEYWORD.search(value):
+        return True
+    pos = value.find('://')
+    while pos != -1:
+        i = pos - 1
+        while i >= 0 and value[i] in _SCHEME_CHARS:
+            if value[i] in _ASCII_ALPHA:
+                return True
+            i -= 1
+        pos = value.find('://', pos + 3)
+    return False
+
+
+def _has_disallowed_control(value: str) -> bool:
+    if value.isascii():
+        return _ASCII_CTRL.search(value) is not None
+    return any(c != '\n' and unicodedata.category(c) in ('Cc', 'Cf', 'Cs') for c in value)
 
 
 def canonical(value):
@@ -40,8 +65,8 @@ def exact(value, keys, optional=()):
 def text(value, minimum, maximum):
     if (type(value) is not str or not minimum <= len(value) <= maximum
             or (minimum and not value.strip())
-            or any(c != '\n' and unicodedata.category(c) in ('Cc', 'Cf', 'Cs') for c in value)
-            or '<' in value or '>' in value or _URL.search(value)):
+            or _has_disallowed_control(value)
+            or '<' in value or '>' in value or _has_url(value)):
         raise ValueError(f'Use plain text of {minimum} to {maximum} characters')
 
 

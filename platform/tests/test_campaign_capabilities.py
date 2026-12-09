@@ -246,6 +246,20 @@ def settle(op, stage='apply', outcome='succeeded'):
     return capabilities.settle_host_operation('worker-service', body(op, stage, outcome))
 
 
+_BUILD_RECEIPTS_PRODUCER = None
+
+
+def _build_receipts_producer():
+    global _BUILD_RECEIPTS_PRODUCER
+    if _BUILD_RECEIPTS_PRODUCER is None:
+        path = Path(__file__).resolve().parents[2] / 'server' / 'build_receipts.py'
+        spec = importlib.util.spec_from_file_location('host_test_build_receipts', path)
+        producer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(producer)
+        _BUILD_RECEIPTS_PRODUCER = producer
+    return _BUILD_RECEIPTS_PRODUCER
+
+
 def finish(context, job_id):
     op = claim()
     assert op['job_id'] == job_id
@@ -255,10 +269,7 @@ def finish(context, job_id):
         row = conn.execute("UPDATE async_jobs SET status='complete', progress='done', finished_at=%s, "
                            'elapsed_ms=10 WHERE job_id=%s RETURNING *', (time.time(), job_id)).fetchone()
     # Use the actual producer, retaining all existing names and shapes.
-    path = Path(__file__).resolve().parents[2] / 'server' / 'build_receipts.py'
-    spec = importlib.util.spec_from_file_location('host_test_build_receipts', path)
-    producer = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(producer)
+    producer = _build_receipts_producer()
     receipt = producer.build_receipt(dict(row), source_sha='a' * 40)
     receipt.update(org_id=context['org_id'], project_id=context['project_id'],
                    capability_provenance=context, host_readback=body(op, 'readback')['evidence'])
