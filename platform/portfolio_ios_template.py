@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import re
+import string
 import unicodedata
 import zipfile
 
@@ -34,8 +35,8 @@ _EMAIL = re.compile(r"[A-Za-z0-9]+(?:[._+-][A-Za-z0-9]+)*@[A-Za-z0-9]+(?:-[A-Za-
 _URL = re.compile(r"(?:[a-z][a-z0-9+.-]*://|\b(?:https?|ftp|file|data|javascript):|\bwww\.)", re.I)
 _URL_KEYWORD = re.compile(r"(?:\b(?:https?|ftp|file|data|javascript):|\bwww\.)", re.I)
 _ASCII_CTRL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
-_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
-_ASCII_ALPHA = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + "+.-")
+_ASCII_ALPHA = frozenset(string.ascii_letters)
 
 
 def _has_url(value: str) -> bool:

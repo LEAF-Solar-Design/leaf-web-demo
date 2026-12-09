@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import re
+import string
 import unicodedata
 import zipfile
 
@@ -26,8 +27,8 @@ _TEXT_LIMITS = {"label": (1, 120), "headline": (1, 240),
 _ENUMS = {"theme": ("cream", "light", "dark"), "alignment": ("center", "left")}
 _URL = re.compile(r"(?:[a-z][a-z0-9+.-]*://|\b(?:https?|ftp|file|data|javascript):|\bwww\.)", re.I)
 _URL_KEYWORD = re.compile(r"(?:\b(?:https?|ftp|file|data|javascript):|\bwww\.)", re.I)
-_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
-_ASCII_ALPHA = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + "+.-")
+_ASCII_ALPHA = frozenset(string.ascii_letters)
 
 
 def _has_url(value: str) -> bool:
