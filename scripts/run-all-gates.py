@@ -4739,7 +4739,7 @@ _ENV_DENYLIST = (
     # gate-runner fault injection (see run_suite) must never leak into nested
     # runners or suite children.
     "LEAF_GATE_FAULT_INJECT",
-    "LEAF_GATE_BROWSER_SUITE", "LEAF_CI_WEB_FAMILY_REQUIRED",
+    "LEAF_GATE_BROWSER_SUITE", "LEAF_CI_WEB_FAMILY_REQUIRED", "LEAF_CI_BROWSER_REQUIRED",
     "LEAF_BATCH_TINY_PYTEST",
     # The gate's own database contract. run_suite injects the DSN as
     # DATABASE_URL into uses_database/db_gated suites only; every other child
@@ -7335,6 +7335,224 @@ def selected_web_family_required(suites):
                             for row in web_family_rows(suites)))
 
 
+# --------------------------------------------------------------------------- #
+# Shard setup needs (Wave 6): a native CI shard skips ephemeral PostgreSQL or
+# the Chromium install only when NO planned suite can use it. Every predicate
+# below fails closed: an unresolvable suite counts as needing the setup.
+#
+# PostgreSQL is exact: run_suite hands the gate DSN to db_gated/uses_database
+# suites only, migrate_gate_database and the slot pool key on the same pair,
+# and clean_env strips LEAF_GATE_DATABASE_URL from every other child.
+#
+# Chromium is a lexical over-approximation: any suite outside pytest, vitest
+# and tsc (scripts and wrappers may launch a browser), any isolated browser
+# proof, any suite whose id, label or argv names a browser surface, any pytest
+# suite whose target files (or a conftest above them) reach a module naming
+# playwright through import-by-stem mentions, and any vitest suite whose spec
+# tree names a browser launcher. A missing browser fails a launch loudly; the
+# predicate exists so that never happens on a planned suite.
+_SETUP_SKIP_KINDS = frozenset({"pytest", "vitest", "tsc"})
+_BROWSER_HINT = re.compile(
+    r"playwright|chromium|chrome|browser|puppeteer|e2e|proof|walk|demo-gate|quota-gate|"
+    r"author-stage|link-service|smoke|headless|screenshot|pdf|xbench|film", re.I)
+_JS_BROWSER_LAUNCH = re.compile(
+    r"""['"`](?:@playwright/test|playwright(?:-core)?|puppeteer(?:-core)?)['"`]|"""
+    r"""chromium\.launch|launchPersistentContext|ms-playwright""")
+_SCAN_PRUNE = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv",
+                         "site-packages", "dist", "build", ".next", ".pytest_cache",
+                         ".mypy_cache", "coverage", "test-results", "playwright-report"})
+_SCAN_MAX_FILES = 40_000           # bounded walk; beyond it every suite needs setup
+_SCAN_MAX_BYTES = 2 * 1024 * 1024  # a larger file is read as needing setup
+_PY_PYTEST_CONFIGS = ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py")
+_setup_scan_cache: dict = {}
+
+
+def _scan_texts(root: Path, suffixes: tuple) -> Optional[dict]:
+    """Every file under root with one of suffixes -> text; None when unbounded."""
+    key = (str(root), suffixes)
+    if key in _setup_scan_cache:
+        return _setup_scan_cache[key]
+    texts: Optional[dict] = {}
+    count = 0
+    for directory, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SCAN_PRUNE)
+        for name in filenames:
+            if not name.endswith(suffixes):
+                continue
+            count += 1
+            path = Path(directory) / name
+            try:
+                if count > _SCAN_MAX_FILES or path.stat().st_size > _SCAN_MAX_BYTES:
+                    raise OSError("scan bound")
+                texts[path] = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                texts = None
+                break
+        if texts is None:
+            break
+    _setup_scan_cache[key] = texts
+    return texts
+
+
+# A Python file launches a browser only through the playwright package or a
+# process argv naming it; it reaches one only by importing, loading or running
+# another file by module name. Mentions in prose or assertions are not edges.
+_PY_BROWSER_SEED = re.compile(
+    r"^[ \t]*(?:from[ \t]+playwright\b|import[ \t]+playwright\b)|\b(?:sync|async)_playwright\b|"
+    r"""['"]playwright['"][ \t]*[,\]\)]|chromium\.launch""", re.M)
+_PY_IMPORT = re.compile(r"^[ \t]*import[ \t]+([\w. \t,]+)", re.M)
+_PY_FROM = re.compile(r"^[ \t]*from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#]*)", re.M)
+_PY_DYNAMIC = re.compile(r"""import_module\(\s*['"]([\w.]+)['"]""")
+_PY_PATH_LITERAL = re.compile(r"""['"]([\w./-]*\.py)['"]""")
+
+
+def _py_module_files(base: Path, dotted: str, index: dict) -> list:
+    rel = dotted.replace(".", "/")
+    return [p for p in (index.get(str(base / (rel + ".py"))), index.get(str(base / rel / "__init__.py")))
+            if p is not None]
+
+
+def _py_edges(path: Path, text: str, index: dict, by_name: dict) -> set:
+    """Files `path` can import, load or run, resolved against its ancestor
+    directories (every one a possible sys.path root: an over-approximation)."""
+    roots = [path.parent, *(parent for parent in path.parent.parents if REPO in (parent, *parent.parents))]
+    names = []
+    for match in _PY_IMPORT.finditer(text):
+        names.extend(part.split()[0] for part in match.group(1).split(",") if part.strip())
+    names.extend(match.group(1) for match in _PY_DYNAMIC.finditer(text))
+    out = set()
+    for dotted in names:
+        for root in roots:
+            out.update(_py_module_files(root, dotted, index))
+    for match in _PY_FROM.finditer(text):
+        dots, module, imported = match.groups()
+        members = [part.split()[0] for part in imported.strip("()").replace("\n", " ").split(",")
+                   if part.strip() and part.strip() != "*"]
+        bases = [path.parents[len(dots) - 1]] if dots and len(dots) <= len(path.parents) else roots
+        for base in bases:
+            target = base / module.replace(".", "/") if module else base
+            out.update(_py_module_files(target.parent, target.name, index) if module else ())
+            for member in members:
+                out.update(_py_module_files(target, member, index))
+    for match in _PY_PATH_LITERAL.finditer(text):
+        literal = match.group(1).lstrip("./")
+        out.update(p for p in by_name.get(literal.rsplit("/", 1)[-1], ())
+                   if p.as_posix().endswith("/" + literal))
+    out.discard(path)
+    return out
+
+
+def playwright_python_closure() -> Optional[frozenset]:
+    """Resolved Python files that can reach a browser: launch seeds, closed over
+    files importing, loading (import_module) or naming one by path."""
+    if "py-closure" in _setup_scan_cache:
+        return _setup_scan_cache["py-closure"]
+    texts = _scan_texts(REPO, (".py",))
+    closure: Optional[frozenset] = None
+    if texts is not None:
+        index = {str(path): path for path in texts}
+        by_name: dict = {}
+        for path in texts:
+            by_name.setdefault(path.name, []).append(path)
+        importers: dict = {}
+        for path, text in texts.items():
+            for target in _py_edges(path, text, index, by_name):
+                importers.setdefault(target, set()).add(path)
+        members = {path for path, text in texts.items() if _PY_BROWSER_SEED.search(text)}
+        pending = list(members)
+        while pending:
+            for importer in importers.get(pending.pop(), ()):
+                if importer not in members:
+                    members.add(importer)
+                    pending.append(importer)
+        closure = frozenset(path.resolve() for path in members)
+    _setup_scan_cache["py-closure"] = closure
+    return closure
+
+
+def _pytest_targets(suite: Suite) -> Optional[List[Path]]:
+    targets = []
+    for arg in suite.argv[1:]:
+        if not isinstance(arg, str) or arg.startswith("-"):
+            continue
+        candidate = (suite.cwd / arg.split("::", 1)[0])
+        if candidate.suffix == ".py" or candidate.is_dir():
+            if not candidate.exists():
+                return None
+            targets.append(candidate)
+    return targets or None
+
+
+def _suite_needs_browser_cheap(suite: Suite) -> bool:
+    """The no-I/O part of suite_needs_browser: kind, isolated proof, or a named surface."""
+    if suite.kind not in _SETUP_SKIP_KINDS or isolated_browser_suite(suite):
+        return True
+    return bool(_BROWSER_HINT.search(" ".join([suite.id, suite.label, *(str(arg) for arg in suite.argv)])))
+
+
+def suite_needs_browser(suite: Suite) -> bool:
+    """True unless the suite provably cannot launch Chromium (fails closed)."""
+    if _suite_needs_browser_cheap(suite):
+        return True
+    try:
+        if suite.kind == "vitest":
+            specs = _scan_texts(suite.cwd / "src", (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"))
+            return specs is None or not (suite.cwd / "src").is_dir() or any(
+                _JS_BROWSER_LAUNCH.search(text) for text in specs.values())
+        if suite.kind == "pytest":
+            closure = playwright_python_closure()
+            targets = _pytest_targets(suite)
+            if closure is None or targets is None:
+                return True
+            for config in _PY_PYTEST_CONFIGS[:-1]:
+                path = suite.cwd / config
+                if path.is_file() and "playwright" in path.read_text(encoding="utf-8", errors="replace").lower():
+                    return True
+            files = set()
+            for target in targets:
+                files.update(target.rglob("*.py") if target.is_dir() else (target,))
+                folder = target if target.is_dir() else target.parent
+                for parent in (folder, *folder.parents):
+                    files.add(parent / "conftest.py")
+                    if parent == REPO:
+                        break
+            return any(path.resolve() in closure for path in files if path.is_file())
+    except (OSError, ValueError):
+        return True
+    return False    # tsc: a type check launches nothing
+
+
+def suite_needs_postgres(suite: Suite) -> bool:
+    """Exact: only these suites ever receive the gate database (see run_suite)."""
+    return bool(suite.db_gated or suite.uses_database)
+
+
+def shard_browser_suite(suites: List[Suite]) -> Optional[str]:
+    """First planned suite that can launch Chromium, or None. Cheap checks run
+    over every suite first, so the repository scan runs only when they leave
+    the answer open. Any error names the sentinel "error" (fails closed)."""
+    try:
+        cheap = next((s.id for s in suites if _suite_needs_browser_cheap(s)), None)
+        return cheap or next((s.id for s in suites if suite_needs_browser(s)), None)
+    except Exception:  # noqa: BLE001 - fail closed: install the browser
+        return "error"
+
+
+def shard_needs_browser(suites: List[Suite]) -> bool:
+    """Whether any planned suite can launch Chromium; True on any error."""
+    return shard_browser_suite(suites) is not None
+
+
+def plan_needs(suites: List[Suite]) -> dict:
+    """Read-only setup plan for exactly these suites (leaf.ci.plan-needs.v1)."""
+    browser_suite = shard_browser_suite(suites)
+    postgres = sorted(s.id for s in suites if suite_needs_postgres(s))
+    return {"schema": "leaf.ci.plan-needs.v1", "suite_count": len(suites),
+            "suite_ids": sorted(s.id for s in suites),
+            "browser": browser_suite is not None, "browser_first_suite": browser_suite,
+            "postgres": bool(postgres), "postgres_suites": postgres}
+
+
 def select_pr_tier(suites: List[Suite], tier: dict) -> List[Suite]:
     ids = {s.id for s in suites}
     selected = set(tier["suite_ids"]) & ids
@@ -8828,7 +9046,8 @@ def run_lanes(suites: List[Suite], log_dir: Path, jobs: int, retry: int,
 
 def run_suites_parallel(suites: List[Suite], log_dir: Path, jobs: int,
                         retry: int, fail_fast: bool, *, early_feedback: bool = False,
-                        before_heavy_command=None, web_family_required: bool = True) -> tuple[List[Result], dict]:
+                        before_heavy_command=None, web_family_required: bool = True,
+                        browser_required: bool = True) -> tuple[List[Result], dict]:
     completed = {}
     state = {"stopped_after": None, "stream_results": True}
     early = [s for s in suites if early_feedback and s.id in _EARLY_FEEDBACK_SUITES]
@@ -8853,7 +9072,9 @@ def run_suites_parallel(suites: List[Suite], log_dir: Path, jobs: int,
                 status = subprocess.run(
                     before_heavy_command, cwd=REPO, check=False,
                     env={**os.environ, "LEAF_CI_WEB_FAMILY_REQUIRED":
-                         "1" if web_family_required else "0"}).returncode
+                         "1" if web_family_required else "0",
+                         # 0 only when no planned suite can launch Chromium.
+                         "LEAF_CI_BROWSER_REQUIRED": "1" if browser_required else "0"}).returncode
             except OSError as exc:
                 print(f"heavy prerequisites could not start: {type(exc).__name__}", flush=True)
                 status = 127
@@ -10131,6 +10352,9 @@ def _jobs_count(value: str) -> int | str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Leaf web demo full gate runner")
     ap.add_argument("--list", action="store_true", help="print the suite catalog; execute nothing")
+    ap.add_argument("--plan-needs", action="store_true",
+                    help="print one leaf.ci.plan-needs.v1 JSON line naming whether this "
+                         "exact selection needs PostgreSQL or Chromium; execute nothing")
     ap.add_argument("--early-feedback", action="store_true",
                     help="collect source-only cheap checks before heavy suites; no cheap retries")
     ap.add_argument("--before-heavy-command", nargs=argparse.REMAINDER,
@@ -10230,6 +10454,10 @@ def main() -> int:
                   "coordinates, and cannot combine with list, tier or proof modes")
             return 2
 
+    if args.plan_needs and (args.list or args.verify_shard_results or args.verify_gate_proof
+                            or args.emit_proof or args.result_json or args.before_heavy_command):
+        ap.error("--plan-needs prints a plan only; it combines with selection flags alone")
+
     if args.list:
         try:
             document = selection_catalog(Path(args.catalog_root) if args.catalog_root else REPO)
@@ -10316,7 +10544,8 @@ def main() -> int:
 
     default_logroot = Path("C:/tmp") if Path("C:/tmp").exists() else Path.cwd()
     log_dir = Path(args.log_dir) if args.log_dir else (default_logroot / "leaf-web-demo-gates")
-    log_dir.mkdir(parents=True, exist_ok=True)
+    if not args.plan_needs:
+        log_dir.mkdir(parents=True, exist_ok=True)
 
     suites = build_suites()
     # Before selection, not after: a duplicate breaks the catalog itself, so it
@@ -10384,6 +10613,11 @@ def main() -> int:
         for suite in suites:
             suite.read_audit_dir = Path(args.read_audit)
 
+    if args.plan_needs:
+        # Read-only: the same selection the gate would run, and nothing else.
+        print(json.dumps(plan_needs(suites), sort_keys=True, separators=(",", ":")))
+        return 0
+
     mode_label = " mode=tier" if tier is not None else ""
     print(f"leaf-web-demo gate runner -- {len(suites)} suites, "
           f"separate processes, logs -> {log_dir}{mode_label}")
@@ -10423,7 +10657,8 @@ def main() -> int:
             suites, log_dir, args.jobs, args.retry, args.fail_fast,
             early_feedback=args.early_feedback,
             before_heavy_command=args.before_heavy_command,
-            web_family_required=selected_web_family_required(suites))
+            web_family_required=selected_web_family_required(suites),
+            browser_required=shard_needs_browser(suites))
       for suite in suites if not phased else ():
         print(f"  ... {suite.id:<22} ", end="", flush=True)
         res = run_suite_guarded(suite, log_dir, attempt=1)

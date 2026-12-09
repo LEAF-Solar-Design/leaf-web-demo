@@ -888,6 +888,12 @@ printf '%s\\n' "$gate_status"
         invocations = re.findall(
             r"\bpython(?: -u)? scripts/run-all-gates\.py\b(?:(?!\bpython(?: -u)? scripts/run-all-gates\.py\b)[^\n])*",
             re.sub(r"\\\n\s*", " ", ordinary_script))
+        # --plan-needs is the read-only setup plan (Wave 6): it runs no suite.
+        plans = [call for call in invocations if "--plan-needs" in call]
+        self.assertEqual(len(plans), 1)
+        self.assertNotIn("--before-heavy-command", plans[0])
+        self.assertNotIn("--result-json", plans[0])
+        invocations = [call for call in invocations if "--plan-needs" not in call]
         gate_runs = [call for call in invocations
                      if "--verify-shard-results" not in call and "--verify-gate-proof" not in call]
         self.assertEqual(gate_runs, [invocations[0]])
