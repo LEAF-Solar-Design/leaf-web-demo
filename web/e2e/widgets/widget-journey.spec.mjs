@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 
+test.describe.configure({ mode: 'parallel' })
+
 const fixture = '/e2e/widgets/harness.html'
 const sample = ['SAMPLE portfolio', 'Total: 1010', 'Today: +10 (+1%)', 'Open positions: 3']
 

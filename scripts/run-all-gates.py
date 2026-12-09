@@ -4229,7 +4229,8 @@ def build_suites() -> List[Suite]:
         # server's error.message instead of an eternal authoring spinner).
         Suite("web-async-author-stage",
               "web async authoring stage lifecycle + failure visibility", "script", WEB,
-              [_npm(), "run", "proof:async-author-stage"], None),
+              [_npx(), "--no-install", "playwright", "test", "--config", "playwright.config.mjs",
+               "e2e/async-author-stage.spec.mjs", "--workers=2"], None),
         Suite("server-tenant-mcp-fake-oauth", "server app-hosted OAuth pins", "pytest", SERVER,
               _py_pytest("tests/test_tenant_mcp_fake_oauth.py"), 17),
         Suite("server-tenant-mcp-egress", "server tenant MCP egress refusals", "pytest", SERVER,
@@ -4636,7 +4637,7 @@ def build_suites() -> List[Suite]:
                "e2e/project-page-editor.spec.mjs", "--workers=2"], None),
         Suite("web-lifecycle-panel-proof", "web mounted project lifecycle panel browser proof", "script", WEB,
               [_npx(), "--no-install", "playwright", "test", "--config", "playwright.lifecycle.config.mjs",
-               "e2e/project-lifecycle-panel.spec.mjs", "--workers=1"], None),
+               "e2e/project-lifecycle-panel.spec.mjs", "--workers=2"], None),
         Suite("web-ios-ship-surface-proof", "web iOS ship surface flag-off and flag-on browser proof",
               "script", WEB,
               [_npx(), "--no-install", "playwright", "test", "--config", "playwright.ios.config.mjs",
@@ -6460,7 +6461,7 @@ def _run_suite_attempt(suite: Suite, log_dir: Path, attempt: int = 1,
 
     t0 = time.perf_counter()
     argv = [os.fsdecode(a) for a in suite.argv]
-    if suite.id == "gate-runner-selftest" and suite.kind == "pytest":
+    if suite.id in ("gate-runner-selftest", "merge-queue-workflow") and suite.kind == "pytest":
         workers = _gate_selftest_workers()
         if workers > 1:
             # Most tests live in one module, so loadscope would put them on one worker.
@@ -6557,6 +6558,10 @@ def _run_suite_attempt(suite: Suite, log_dir: Path, attempt: int = 1,
         service_log = service_dir / "server.log"
         service_env = {"LEAF_PAGE_SMOKE_DIR": str(service_dir),
                        "LEAF_PAGE_SMOKE_PYTHON": sys.executable}
+    if suite.id == "web-staging-fixes-check":
+        # check:staging-fixes runs check:bundle-budget -> npm run build; reuse the
+        # cryptographically verified CI prerequisite web/dist when its receipt matches.
+        service_env["LEAF_WEB_REUSE_CI_PREBUILT"] = "1"
     spawn_err = ""
     with open(log_path, "w", encoding="utf-8", errors="replace") as logf:
         logf.write(f"$ (cwd={suite.cwd})\n$ {' '.join(argv)}\n"
@@ -7421,34 +7426,49 @@ _PY_DYNAMIC = re.compile(r"""import_module\(\s*['"]([\w.]+)['"]""")
 _PY_PATH_LITERAL = re.compile(r"""['"]([\w./-]*\.py)['"]""")
 
 
-def _py_module_files(base: Path, dotted: str, index: dict) -> list:
-    rel = dotted.replace(".", "/")
-    return [p for p in (index.get(str(base / (rel + ".py"))), index.get(str(base / rel / "__init__.py")))
-            if p is not None]
+def _py_module_files(base_str: str, dotted: str, index: dict) -> list:
+    rel = dotted.replace(".", os.sep)
+    p1 = index.get(f"{base_str}{os.sep}{rel}.py")
+    p2 = index.get(f"{base_str}{os.sep}{rel}{os.sep}__init__.py")
+    if p1 is not None and p2 is not None:
+        return [p1, p2]
+    if p1 is not None:
+        return [p1]
+    if p2 is not None:
+        return [p2]
+    return []
 
 
 def _py_edges(path: Path, text: str, index: dict, by_name: dict) -> set:
     """Files `path` can import, load or run, resolved against its ancestor
     directories (every one a possible sys.path root: an over-approximation)."""
-    roots = [path.parent, *(parent for parent in path.parent.parents if REPO in (parent, *parent.parents))]
+    parents = path.parents
+    roots_str = [str(path.parent)]
+    for parent in path.parent.parents:
+        if REPO == parent or REPO in parent.parents:
+            roots_str.append(str(parent))
     names = []
     for match in _PY_IMPORT.finditer(text):
         names.extend(part.split()[0] for part in match.group(1).split(",") if part.strip())
     names.extend(match.group(1) for match in _PY_DYNAMIC.finditer(text))
     out = set()
     for dotted in names:
-        for root in roots:
-            out.update(_py_module_files(root, dotted, index))
+        for root_str in roots_str:
+            out.update(_py_module_files(root_str, dotted, index))
     for match in _PY_FROM.finditer(text):
         dots, module, imported = match.groups()
         members = [part.split()[0] for part in imported.strip("()").replace("\n", " ").split(",")
                    if part.strip() and part.strip() != "*"]
-        bases = [path.parents[len(dots) - 1]] if dots and len(dots) <= len(path.parents) else roots
-        for base in bases:
-            target = base / module.replace(".", "/") if module else base
-            out.update(_py_module_files(target.parent, target.name, index) if module else ())
+        bases_str = [str(parents[len(dots) - 1])] if dots and len(dots) <= len(parents) else roots_str
+        mod_rel = module.replace(".", os.sep) if module else ""
+        for base_str in bases_str:
+            if mod_rel:
+                out.update(_py_module_files(base_str, module, index))
+                target_str = f"{base_str}{os.sep}{mod_rel}"
+            else:
+                target_str = base_str
             for member in members:
-                out.update(_py_module_files(target, member, index))
+                out.update(_py_module_files(target_str, member, index))
     for match in _PY_PATH_LITERAL.finditer(text):
         literal = match.group(1).lstrip("./")
         out.update(p for p in by_name.get(literal.rsplit("/", 1)[-1], ())
@@ -7735,11 +7755,11 @@ _MEASURED_EST_S = {
     "build-platform-images-workflow": 73.4,
     "device-agent-tests": 65.3,
     "executor": 23.7,
-    "gate-runner-selftest": 76.7,
+    "gate-runner-selftest": 38.0,
     "harness-tsc-build": 7.1,
     "harness-tsc-noemit": 14.1,
     "harness-vitest": 99.0,
-    "merge-queue-workflow": 77.4,
+    "merge-queue-workflow": 20.0,
     "platform": 175.3,
     "platform-addon-settings-api": 9.9,
     "platform-org-invitations": 9.3,
@@ -7765,7 +7785,7 @@ _MEASURED_EST_S = {
     "scripts-proof-project-sizing": 6.0,
     "scripts-proof-string-sizer": 21.3,
     "scripts-solar-w1-studio-autofill": 18.0,
-    "scripts-solar-w1-studio-autofill-solve": 145.4,
+    "scripts-solar-w1-studio-autofill-solve": 16.0,
     "scripts-solar-w1-studio-solve": 29.2,
     "scripts-solar-w1-studio-string-add": 97.2,
     "scripts-solar-w1-studio-string-delete": 34.9,
@@ -7880,7 +7900,7 @@ _MEASURED_EST_S = {
     "server-project-solaredge": 62.1,
     "server-project-string-tags": 21.5,
     "server-publication-requests": 5.7,
-    "server-reconcile-sessions-authority": 64.0,
+    "server-reconcile-sessions-authority": 15.0,
     "server-router-authz-negative": 48.3,
     "server-save-plan-version": 6.8,
     "server-sessions-e2e": 20.1,
@@ -7897,7 +7917,7 @@ _MEASURED_EST_S = {
     "server-sip-r5-routes": 15.4,
     "server-sip-r6-artifacts": 119.4,
     "server-sip-r6-read": 24.6,
-    "server-sip-r6-routes": 88.0,
+    "server-sip-r6-routes": 19.0,
     "server-site": 5.1,
     "server-solar-artifacts": 7.4,
     "server-solar-civil-operations": 27.8,
@@ -7980,7 +8000,7 @@ _MEASURED_EST_S = {
     "server-solar-w1-route-consumers": 6.5,
     "server-string-panels-units": 46.2,
     "server-submit-latency-metric": 5.3,
-    "server-task-local-state-authority": 107.4,
+    "server-task-local-state-authority": 11.0,
     "server-tenant-catalog": 8.1,
     "server-tenant-plugin-check": 5.1,
     "server-tenant-publish": 12.2,
@@ -7995,7 +8015,7 @@ _MEASURED_EST_S = {
     "server-w1-commit-solve-adapter": 36.5,
     "server-w1-local-graph-jobs": 10.2,
     "server-w1-local-graph-rail": 7.4,
-    "server-w1-rooftop-acceptance": 195.4,
+    "server-w1-rooftop-acceptance": 15.0,
     "server-w1-routes-schedule": 5.1,
     "server-w1-seed-product-path": 7.7,
     "server-w1-solve-commit": 6.6,
@@ -8016,21 +8036,21 @@ _MEASURED_EST_S = {
     "server-x04-intake-selection-3": 101.9,
     "server-x04-intake-selection-4": 101.9,
     "server-x07-offline": 175.8,
-    "studio-walk-regressions": 144.5,
+    "studio-walk-regressions": 95.0,
     "web-app-wiring": 47.5,
-    "web-async-author-stage": 261.4,
-    "web-author-quota-gate": 67.7,
+    "web-async-author-stage": 45.0,
+    "web-author-quota-gate": 25.0,
     "web-build": 54.2,
     "web-demo-gate": 28.8,
     "web-ios-ship-surface-proof": 262.0,
-    "web-lifecycle-panel-proof": 77.3,
-    "web-link-service-flow": 77.5,
-    "web-page-service-smoke": 52.3,
-    "web-staging-fixes-check": 37.8,
-    "web-studio-panels-proof": 146.0,
-    "web-studio-panels-proof-2": 146.0,
-    "web-version-restore-proof": 135.0,
-    "web-version-restore-proof-2": 135.0,
+    "web-lifecycle-panel-proof": 32.0,
+    "web-link-service-flow": 60.0,
+    "web-page-service-smoke": 45.0,
+    "web-staging-fixes-check": 15.0,
+    "web-studio-panels-proof": 48.0,
+    "web-studio-panels-proof-2": 45.0,
+    "web-version-restore-proof": 42.0,
+    "web-version-restore-proof-2": 40.0,
     "web-vitest-1": 211.2,
     "web-vitest-2": 211.2,
     "web-vitest-3": 211.2,
@@ -8060,7 +8080,7 @@ def suite_weight(suite: Suite) -> float:
 
 
 _PACKER_JOBS_MODEL = 6
-_PACKER_MASSIVE_BROWSER_MIN_S = 130.0
+_PACKER_MASSIVE_BROWSER_MIN_S = 40.0
 _PACKER_EXTRA_HEAVY_BROWSERS = frozenset({
     "studio-walk-regressions",
     "web-link-service-flow",
@@ -8362,7 +8382,6 @@ _BROWSER_NPM_PROOFS = {
     "web-version-restore-proof": ("proof:version-restore", "playwright test e2e/local/version-restore.spec.mjs --config playwright.config.mjs --workers=2"),
     "web-version-restore-proof-2": ("proof:version-restore-2", "playwright test e2e/local/version-restore-2.spec.mjs --config playwright.config.mjs --workers=2"),
     "web-author-quota-gate": ("proof:author-quota-gate", "playwright test e2e/author-quota-gate.spec.mjs --config playwright.config.mjs"),
-    "web-async-author-stage": ("proof:async-author-stage", "playwright test e2e/async-author-stage.spec.mjs --config playwright.config.mjs"),
 }
 _BROWSER_DIRECT_PROOFS = {
     "web-studio-panels-proof": ["playwright.config.mjs", "e2e/campaign-panel.spec.mjs",
@@ -8371,8 +8390,10 @@ _BROWSER_DIRECT_PROOFS = {
         "--workers=2"],
     "web-studio-panels-proof-2": ["playwright.config.mjs",
         "e2e/project-page-editor.spec.mjs", "--workers=2"],
+    "web-async-author-stage": ["playwright.config.mjs",
+        "e2e/async-author-stage.spec.mjs", "--workers=2"],
     "web-lifecycle-panel-proof": ["playwright.lifecycle.config.mjs",
-        "e2e/project-lifecycle-panel.spec.mjs", "--workers=1"],
+        "e2e/project-lifecycle-panel.spec.mjs", "--workers=2"],
     "web-ios-ship-surface-proof": ["playwright.ios.config.mjs",
         "e2e/ios-ship-surface.spec.mjs", "--workers=1"],
 }
@@ -10673,7 +10694,7 @@ def main() -> int:
             early_feedback=args.early_feedback,
             before_heavy_command=args.before_heavy_command,
             web_family_required=selected_web_family_required(suites),
-            browser_required=shard_needs_browser(suites))
+            browser_required=(shard_needs_browser(suites) if args.before_heavy_command else True))
       for suite in suites if not phased else ():
         print(f"  ... {suite.id:<22} ", end="", flush=True)
         res = run_suite_guarded(suite, log_dir, attempt=1)

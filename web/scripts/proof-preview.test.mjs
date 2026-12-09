@@ -50,6 +50,8 @@ test('web server stays on next dev unless preview is enabled', () => {
   assert.equal(ciPreview.preview, true)
   const ciOptOut = proofWebServer({ port: 15020, env: base, processEnv: { CI: '1', LEAF_PW_PREVIEW: '0', LEAF_GATE_BROWSER_SUITE: 'web-author-quota-gate' } })
   assert.equal(ciOptOut.preview, false)
+  const panelsPreview = proofWebServer({ port: 15020, env: base, processEnv: { CI: '1', LEAF_GATE_BROWSER_SUITE: 'web-studio-panels-proof' } })
+  assert.equal(panelsPreview.preview, true)
   for (const suite of DEV_SERVER_SUITES) {
     assert.equal(proofWebServer({ port: 15000, env: base, processEnv: { CI: '1', LEAF_GATE_BROWSER_SUITE: suite } }).preview, false)
     assert.equal(proofWebServer({ port: 15000, env: base, processEnv: { LEAF_PW_PREVIEW: '1', LEAF_GATE_BROWSER_SUITE: suite } }).preview, false)

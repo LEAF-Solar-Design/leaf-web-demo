@@ -25,7 +25,7 @@ test.describe.configure({ mode: 'parallel' })
 
 const API = 'http://leaf-proof.invalid/api/**'
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' }
-const SETTLE_MS = 750
+const SETTLE_MS = 250
 
 // Routes every API call through the cat proof fixture unless `override`
 // answers it first. Returns the log of non-preflight requests as

@@ -18,6 +18,9 @@ permission and secret boundary, and the fail-closed structure of mq-prewarm.
 
 from __future__ import annotations
 
+import copy
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import json
 import base64
 import os
@@ -68,15 +71,21 @@ needs_shell = pytest.mark.skipif(
 )
 
 
+@lru_cache(maxsize=1)
 def workflow_text() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
 
 
-def workflow_document() -> dict:
+@lru_cache(maxsize=1)
+def _workflow_document_cached() -> dict:
     # BaseLoader keeps the literal `on` key instead of YAML 1.1's boolean True,
     # and keeps every scalar (including booleans) as a string, which is why
     # the tests below compare against "true"/"false" strings, not Python bools.
     return yaml.load(workflow_text(), Loader=yaml.BaseLoader)
+
+
+def workflow_document() -> dict:
+    return copy.deepcopy(_workflow_document_cached())
 
 
 def _check_prewarm_read_role(document: dict) -> None:
@@ -1175,9 +1184,9 @@ def _prewarm_evidence(tmp_path, entries, relay_source='env:\n  STAGE_SERVICES: "
             shift
           done
           if [ -f endless ]; then
-            N=$(cat log-count.txt 2>/dev/null || echo 0)
+            read -r N < log-count.txt 2>/dev/null || N=0
             N=$((N + 1))
-            echo "$N" > log-count.txt
+            printf '%s\n' "$N" > log-count.txt
             printf '{"events":[],"nextForwardToken":"%s"}' "$N"
           elif [ -z "$TOKEN" ]; then
             cat "logs-$SERVICE-first.json"
@@ -1509,9 +1518,12 @@ def _s3_supply_fixture(work):
 @needs_shell
 def test_mq_supply_s3_metadata_checksum_and_run_crosscheck_executed(tmp_path):
     from test_prewarm_staging_cutover_workflow import _s3_object, _s3_transport_fixture
-    for scenario in ("valid", "checksum", "body-run", "body-attempt", "body-source", "metadata-run",
-                     "metadata-repo", "run-attempt", "run-path", "run-event", "run-branch",
-                     "run-status", "run-conclusion", "run-repository"):
+    body_text = step_body("mq-supply", "Wait for the provider")
+    scenarios = ("valid", "checksum", "body-run", "body-attempt", "body-source", "metadata-run",
+                 "metadata-repo", "run-attempt", "run-path", "run-event", "run-branch",
+                 "run-status", "run-conclusion", "run-repository")
+
+    def run_scenario(scenario):
         work = tmp_path / scenario
         work.mkdir()
         objects, provider, body = _s3_supply_fixture(work)
@@ -1534,7 +1546,7 @@ def test_mq_supply_s3_metadata_checksum_and_run_crosscheck_executed(tmp_path):
             provider[field] = 3 if scenario == "run-attempt" else {"id": 123} if scenario == "run-repository" else "wrong"
         (work / "run.json").write_text(json.dumps(provider))
         _s3_transport_fixture(work, objects)
-        result = run_step(step_body("mq-supply", "Wait for the provider"), work, {"TREE": "b" * 40})
+        result = run_step(body_text, work, {"TREE": "b" * 40})
         assert (result["__returncode__"] == 0) == (scenario == "valid"), result
         if scenario == "valid":
             assert result["producer_run_id"] == "99" and result["producer_run_attempt"] == "2"
@@ -1544,6 +1556,10 @@ def test_mq_supply_s3_metadata_checksum_and_run_crosscheck_executed(tmp_path):
             assert calls[0][calls[0].index("--max-keys") + 1] == "1"
             assert all(call[call.index("--key") + 1] == key for call in calls[1:])
             assert calls[2][calls[2].index("--checksum-mode") + 1] == "ENABLED"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for fut in [pool.submit(run_scenario, s) for s in scenarios]:
+            fut.result()
 
 
 @needs_shell
@@ -1577,25 +1593,36 @@ def test_mq_relay_s3_newest_wins_with_key_tie_break_executed(tmp_path):
 @needs_shell
 def test_mq_s3_access_errors_fail_from_own_code(tmp_path):
     from test_prewarm_staging_cutover_workflow import _s3_transport_fixture
-    for job, operations in (("mq-supply", ("list-objects-v2", "head-object", "get-object")),
-                            ("mq-prewarm", ("list-objects-v2", "head-object", "get-object"))):
-        for operation in operations:
-            for error in ("AccessDenied", "NoSuchBucket"):
-                work = tmp_path / (job + operation + error)
-                work.mkdir()
-                if job == "mq-supply":
-                    objects, _, _ = _s3_supply_fixture(work)
-                    fragment = "Wait for the provider"
-                else:
-                    _prewarm_evidence(work, [_dispatch("web", 101)])
-                    objects = json.loads((work / "s3-objects.json").read_text())
-                    fragment = "Wait for the relay's"
-                _s3_transport_fixture(work, objects, {operation: error})
-                result = run_step(step_body(job, fragment), work, {"TREE": "b" * 40, "GROUP_HEAD_SHA": "a" * 40})
-                assert result["__returncode__"] == 1, result
-                assert "::error::" in result["__stdout__"]
-                assert "bucket leaf-mq-transport-807034087062-us-east-1" in result["__stdout__"]
-                assert "transport policy" in result["__stdout__"]
+    bodies = {
+        "mq-supply": step_body("mq-supply", "Wait for the provider"),
+        "mq-prewarm": step_body("mq-prewarm", "Wait for the relay's"),
+    }
+    cases = [
+        (job, operation, error)
+        for job, operations in (("mq-supply", ("list-objects-v2", "head-object", "get-object")),
+                                ("mq-prewarm", ("list-objects-v2", "head-object", "get-object")))
+        for operation in operations
+        for error in ("AccessDenied", "NoSuchBucket")
+    ]
+
+    def run_case(job, operation, error):
+        work = tmp_path / (job + operation + error)
+        work.mkdir()
+        if job == "mq-supply":
+            objects, _, _ = _s3_supply_fixture(work)
+        else:
+            _prewarm_evidence(work, [_dispatch("web", 101)])
+            objects = json.loads((work / "s3-objects.json").read_text())
+        _s3_transport_fixture(work, objects, {operation: error})
+        result = run_step(bodies[job], work, {"TREE": "b" * 40, "GROUP_HEAD_SHA": "a" * 40})
+        assert result["__returncode__"] == 1, result
+        assert "::error::" in result["__stdout__"]
+        assert "bucket leaf-mq-transport-807034087062-us-east-1" in result["__stdout__"]
+        assert "transport policy" in result["__stdout__"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for fut in [pool.submit(run_case, j, op, err) for j, op, err in cases]:
+            fut.result()
 
 
 @needs_shell

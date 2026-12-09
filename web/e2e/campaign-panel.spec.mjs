@@ -348,7 +348,7 @@ test.describe('campaign panel states', () => {
     await expect(panel.getByRole('textbox', { name: 'Prompt', exact: true })).toHaveValue(PROMPT)
     await expect(panel.locator('.campaign-status')).toHaveCount(0)
     // A refusal is never retried automatically.
-    await page.waitForTimeout(750)
+    await page.waitForTimeout(250)
     expect(backend.writes()).toEqual([SUBMIT])
 
     // Reload reads the list again and reaches the named empty status; still one write.

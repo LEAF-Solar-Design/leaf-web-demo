@@ -2,6 +2,9 @@ import { expect, test } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { catProofResponse, makeCatProofState } from './catProofFixture.mjs'
 
+test.use({ video: 'off', trace: 'off', reducedMotion: 'reduce' })
+test.describe.configure({ mode: 'parallel' })
+
 // Browser proof for the MOUNTED project lifecycle panel: web/src/site/
 // ToolCast.jsx renders ProjectLifecyclePanel on the Project tab when the build
 // carries VITE_LIFECYCLE_UI=1 (playwright.lifecycle.config.mjs sets it). The
@@ -176,11 +179,11 @@ async function bootLifecyclePanel(page) {
 
   await page.goto('/try?proof=1')
   await expect(page.getByTestId('operator-phase')).toContainText('Drawing ready', { timeout: 30_000 })
-  // Same settle the standards-surface walk uses before the header switcher.
-  await page.waitForTimeout(2_600)
-  await expect(page.getByTestId('continuity-rail')).toHaveAttribute('data-project-state', 'drawing-only')
+  await expect(page.getByTestId('continuity-rail')).toHaveAttribute('data-project-state', 'drawing-only', { timeout: 15_000 })
 
-  await page.locator('.proj-switch .proj-chip').click()
+  const switcherChip = page.locator('.proj-switch .proj-chip')
+  await expect(switcherChip).toBeEnabled({ timeout: 15_000 })
+  await switcherChip.click()
   await page.getByRole('menuitem', { name: new RegExp(PROJECT_NAME) }).click()
   await expect(page.getByTestId('continuity-rail')).toHaveAttribute('data-project-state', 'project')
 

@@ -14,7 +14,7 @@ async function openLinkedServices(page) {
   await page.locator('.link-svc-trigger').click()
 }
 
-test.use({ serviceWorkers: 'block' })
+test.use({ serviceWorkers: 'block', video: 'off', trace: 'off', reducedMotion: 'reduce' })
 
 test('link service through local OAuth, show connected, then unlink', async ({ page, context, request }) => {
   if (process.env.LEAF_E2E_PORT_CLEANUP) {
