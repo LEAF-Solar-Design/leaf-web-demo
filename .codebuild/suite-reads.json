@@ -10186,7 +10186,6 @@
         "scripts/start-leaf.py",
         "scripts/studio_agent_login.py",
         "scripts/sync-mushy-code.py",
-        "scripts/test_aps_blank_dwg_workflow.py",
         "scripts/test_auth0_staging_audience.py",
         "scripts/test_build_instant_execution_image_workflow.py",
         "scripts/test_build_platform_images_workflow.py",
