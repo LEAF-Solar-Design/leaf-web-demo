@@ -10,6 +10,10 @@ store, the tenant git repo) via hooks, then deletes the org's data in one transa
 and scrubs the ``orgs`` row to a tombstone (status='deleted', name NULL) so an audit
 line survives without retaining tenant IP. ``OffboardResult.steps`` reports what each
 step actually did; nothing is listed as completed that did not happen.
+
+Fails closed: when any store purge step fails (a store it cannot inspect or an
+exception), no database reference is deleted and ``purge_completed_at`` stays NULL;
+the result is ``status='partial'``, ``retryable=True`` and names the failed steps.
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import studio_stripe
 from .db import connection
+from .studio_credits import COUNTER_NAMESPACE as CREDIT_COUNTER_NAMESPACE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,9 +69,13 @@ class OffboardResult:
     # hard-PURGE audit window (migration 0002; DELETION-OFFBOARDING-DESIGN.md sec 3 step 2)
     purge_requested_at: Optional[datetime] = None
     purge_completed_at: Optional[datetime] = None
-    # {"step", "status": completed | not_applicable | failed, "count", "detail"}
+    # {"step", "status": completed | not_applicable | failed | not_started | retained,
+    #  "count", "detail"}
     steps: List[Dict[str, Any]] = field(default_factory=list)
     retained_records: List[str] = field(default_factory=lambda: list(RETAINED_RECORDS))
+    # partial: a store purge failed, nothing in the DB was deleted; call again
+    retryable: bool = False
+    failed_steps: List[str] = field(default_factory=list)
 
 
 def _default_secret_ref_provider(org_id: uuid.UUID) -> List[str]:
@@ -313,29 +322,59 @@ def _cancel_subscription(org_id: uuid.UUID, hook: Optional[StripeCancelHook]) ->
     return _step(name, 0, detail="no active subscription")
 
 
+def _run_hook(refs: List[str], hook: PurgeHook) -> Tuple[int, int, List[str]]:
+    """Fire ``hook`` once per ref; an exception is a failure for that ref, never raised.
+    -> (purged, nothing-to-purge, distinct error class names)."""
+    purged = absent = 0
+    errors: List[str] = []
+    for ref in refs:
+        try:
+            outcome = hook(ref)
+        except Exception as exc:  # noqa: BLE001 - reported; the DB delete is then skipped
+            _LOGGER.warning("offboard purge hook failed: %s", type(exc).__name__)
+            errors.append(type(exc).__name__)
+            continue
+        if outcome is False:
+            absent += 1
+        else:
+            purged += 1
+    return purged, absent, _dedup(errors)
+
+
 def _purge_secrets(refs: List[str], hook: PurgeHook) -> Dict[str, Any]:
-    purged = sum(1 for ref in refs if hook(ref) is not False)
-    detail = None
-    if purged < len(refs):
-        detail = f"not_purged={len(refs) - purged} (external vault purge off or no such secret)"
-    return _step("secret_refs_purge", purged, detail=detail)
+    purged, absent, errors = _run_hook(refs, hook)
+    notes = []
+    if errors:
+        notes.append(f"purge_errors={len(refs) - purged - absent} ({','.join(errors)})")
+    if absent:
+        notes.append(f"not_purged={absent} (external vault purge off or no such secret)")
+    return _step("secret_refs_purge", purged, status="failed" if errors else None,
+                 detail="; ".join(notes) or None)
 
 
 def _purge_blobs(refs: List[str], skipped: int, hook: PurgeHook) -> Dict[str, Any]:
-    purged = sum(1 for ref in refs if hook(ref) is not False)
-    status, notes = None, []
+    purged, absent, errors = _run_hook(refs, hook)
+    notes = []
+    unreachable = False
     if hook is default_blob_purge_hook:
-        unset = [name for name, root in (("LEAF_STORE_DIR", _store_root()),
-                                         ("LEAF_TENANT_GIT_DIR", _git_root())) if root is None]
+        # Cannot see a store, so cannot claim it is empty: unset or missing is a failure.
+        roots = (("LEAF_STORE_DIR", _store_root()), ("LEAF_TENANT_GIT_DIR", _git_root()))
+        unset = [name for name, root in roots if root is None]
+        missing = [name for name, root in roots if root is not None and not root.is_dir()]
         if unset:
-            # Cannot see the store, so cannot claim it is empty.
-            status = "failed"
             notes.append("not_configured=" + ",".join(unset))
-    if purged < len(refs):
-        notes.append(f"refs_without_local_object={len(refs) - purged}")
+        if missing:
+            notes.append("root_not_found=" + ",".join(missing))
+        unreachable = bool(unset or missing)
+    if errors:
+        notes.append(f"purge_errors={len(refs) - purged - absent} ({','.join(errors)})")
+    if absent:
+        notes.append(f"refs_without_local_object={absent}")
     if skipped:
         notes.append(f"foreign_refs_skipped={skipped}")
-    return _step("blob_refs_purge", purged, status=status, detail="; ".join(notes) or None)
+    return _step("blob_refs_purge", purged,
+                 status="failed" if (errors or unreachable) else None,
+                 detail="; ".join(notes) or None)
 
 
 def _delete_sessions(cur: Any, where: str, params: Dict[str, Any], *,
@@ -426,6 +465,84 @@ def _delete_identity(cur: Any, params: Dict[str, Any]) -> int:
     ))
 
 
+def _delete_studio_account(cur: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+    """Remove the org's Stripe customer and subscription ids with its studio_accounts row.
+
+    studio_usage_invoices cascade from studio_accounts (0127) and are retained as
+    financial records, so an account that has invoices keeps a row with both Stripe
+    ids NULLed instead of being deleted; no row keeps either id.
+    """
+    name = "studio_account_delete"
+    if not _table_exists(cur, "studio_accounts"):
+        return _step(name, 0)
+    invoiced = ("EXISTS (SELECT 1 FROM studio_usage_invoices i "
+                "WHERE i.org_id = studio_accounts.org_id)")
+    cur.execute(
+        "UPDATE studio_accounts SET stripe_customer = NULL, stripe_subscription_id = NULL, "
+        f"updated_at = now() WHERE org_id = %(org_id)s AND {invoiced} "
+        "AND (stripe_customer IS NOT NULL OR stripe_subscription_id IS NOT NULL)", params)
+    scrubbed = cur.rowcount
+    deleted = _delete(cur, "studio_accounts", f"org_id = %(org_id)s AND NOT {invoiced}", params)
+    detail = (f"stripe_ids_scrubbed={scrubbed} (row kept as the parent of retained invoices)"
+              if scrubbed else None)
+    return _step(name, deleted + scrubbed, detail=detail)
+
+
+# Credit principals (0125): the org itself plus every guest it claimed. Exact match on
+# (principal_kind, principal_id); never a pattern.
+_CREDIT_PRINCIPALS = ("((principal_kind = 'org' AND principal_id = %(principal_org)s) OR "
+                      "(principal_kind = 'guest' "
+                      "AND principal_id = ANY(%(principal_guests)s::text[])))")
+
+
+def _delete_credit_state(cur: Any, org_id: uuid.UUID) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Delete the credit state of the org and its claimed guests; retain the ledger.
+
+    Runs before the claimed guest rows are deleted. Holds and their cap charges go;
+    a daily counter row goes only when no other principal's hold ever charged it
+    (the global trial counter is shared by every guest). studio_usage_events and
+    studio_usage_invoices are kept as financial records, and a credit account with
+    usage events stays as their foreign-key parent (0125 has no cascade).
+    -> (credit_state_delete step, billing_records step).
+    """
+    retained_detail = "usage events and invoices kept as financial records"
+    if not _table_exists(cur, "studio_credit_accounts"):
+        return (_step("credit_state_delete", 0),
+                _step("billing_records", 0, status="retained", detail=retained_detail))
+    guests: List[str] = []
+    if _table_exists(cur, "studio_guests"):
+        cur.execute("SELECT guest_id FROM studio_guests WHERE claimed_by_org_id = %(org_id)s",
+                    {"org_id": org_id})
+        guests = [row["guest_id"] for row in cur.fetchall()]
+    params = {"org_id": org_id, "principal_org": str(org_id), "principal_guests": guests,
+              "namespace": CREDIT_COUNTER_NAMESPACE}
+    mine = _CREDIT_PRINCIPALS
+    charged = ("SELECT c.counter_key FROM studio_credit_hold_caps c "
+               "JOIN studio_credit_holds h ON h.hold_id = c.hold_id WHERE ")
+    count = _delete(cur, "studio_credit_counters",
+                    f"namespace = %(namespace)s AND counter_key IN ({charged}{mine} "
+                    f"EXCEPT {charged}NOT {mine})", params)
+    own_holds = f"hold_id IN (SELECT hold_id FROM studio_credit_holds WHERE {mine})"
+    count += _delete(cur, "studio_credit_hold_caps", own_holds, params)
+    count += _delete(cur, "studio_credit_holds", mine, params)
+    count += _delete(cur, "studio_credit_accounts",
+                     f"{mine} AND NOT EXISTS (SELECT 1 FROM studio_usage_events e "
+                     "WHERE e.principal_kind = studio_credit_accounts.principal_kind "
+                     "AND e.principal_id = studio_credit_accounts.principal_id)", params)
+    cur.execute(f"SELECT COUNT(*) AS n FROM studio_credit_accounts WHERE {mine}", params)
+    kept_accounts = cur.fetchone()["n"]
+    cur.execute(f"SELECT COUNT(*) AS n FROM studio_usage_events WHERE {mine}", params)
+    retained = cur.fetchone()["n"]
+    if _table_exists(cur, "studio_usage_invoices"):
+        cur.execute("SELECT COUNT(*) AS n FROM studio_usage_invoices WHERE org_id = %(org_id)s",
+                    params)
+        retained += cur.fetchone()["n"]
+    detail = (f"accounts_kept_as_usage_ledger_parent={kept_accounts}" if kept_accounts
+              else None)
+    return (_step("credit_state_delete", count, detail=detail),
+            _step("billing_records", retained, status="retained", detail=retained_detail))
+
+
 def offboard_org(org_id: uuid.UUID, *,
                  key_purge_hook: PurgeHook,
                  blob_purge_hook: PurgeHook,
@@ -438,12 +555,15 @@ def offboard_org(org_id: uuid.UUID, *,
     1. Cancel the Stripe subscription (best effort; a failure is reported, not raised).
     2. Collect secret refs (via provider) and blob refs (from the DB), org-scoped.
     3. Fire ``key_purge_hook`` once per secret ref and ``blob_purge_hook`` once per
-       blob. A hook that raises stops here, before the rows naming the blobs are gone,
-       so the call can be retried.
-    4. In one transaction, delete the BYO key, the claimed trial workspaces, sessions,
-       projects (ON DELETE CASCADE wipes versions/jobs/built_tools), the drawing store,
-       change sets and identity rows, then scrub the org row to a tombstone:
-       status='deleted', name NULL, ``purge_completed_at``=NOW() — closes the window.
+       blob. If either step fails (a hook raised, or an EFS root is unset or missing)
+       stop here: nothing in the DB is deleted, ``purge_completed_at`` stays NULL and
+       the result is partial and retryable, naming the failed steps.
+    4. In one transaction, delete the studio account (its Stripe ids), the credit
+       state of the org and its claimed guests (usage events and invoices retained),
+       the BYO key, the claimed trial workspaces, sessions, projects (ON DELETE
+       CASCADE wipes versions/jobs/built_tools), the drawing store, change sets and
+       identity rows, then scrub the org row to a tombstone: status='deleted', name
+       NULL, ``purge_completed_at``=NOW() — closes the window.
 
     Never touches any other org's rows. Idempotency: a second call on a tombstoned
     org keeps the original ``purge_requested_at`` (COALESCE), purges an empty ref
@@ -462,9 +582,10 @@ def offboard_org(org_id: uuid.UUID, *,
             cur.execute(
                 "UPDATE orgs SET status = 'offboarding', "
                 "purge_requested_at = COALESCE(purge_requested_at, NOW()) "
-                "WHERE org_id = %(org_id)s",
+                "WHERE org_id = %(org_id)s RETURNING purge_requested_at",
                 {"org_id": org_id},
             )
+            requested_at = (cur.fetchone() or {}).get("purge_requested_at")
 
     # 1. stop billing first; an outage must not block the erasure
     stripe_step = _cancel_subscription(org_id, stripe_cancel_hook)
@@ -477,10 +598,35 @@ def offboard_org(org_id: uuid.UUID, *,
     secret_step = _purge_secrets(secret_refs, key_purge_hook)
     blob_step = _purge_blobs(blob_refs, skipped_refs, blob_purge_hook)
 
+    # fail closed: a store we could not inspect or purge keeps every DB reference
+    failed = [step["step"] for step in (secret_step, blob_step) if step["status"] == "failed"]
+    if failed:
+        blocked = "blocked_by=" + ",".join(failed)
+
+        def _not_started(name: str) -> Dict[str, Any]:
+            return _step(name, 0, status="not_started", detail=blocked)
+
+        return OffboardResult(
+            org_id=org_id, secret_refs=secret_refs, blob_refs=blob_refs,
+            deleted_projects=0, status="partial",
+            purge_requested_at=requested_at, purge_completed_at=None,
+            retryable=True, failed_steps=failed,
+            steps=[stripe_step, _not_started("studio_account_delete"),
+                   _not_started("byok_key_delete"), secret_step, blob_step]
+                  + [_not_started(name) for name in (
+                      "projects_delete", "drawing_store_delete",
+                      "customization_change_sets_delete", "sessions_delete",
+                      "identity_and_authority_delete", "linked_trial_data_delete",
+                      "credit_state_delete", "billing_records", "org_tombstone_scrub")],
+        )
+
     # 4. delete the org's data and tombstone the org (single transaction)
     params = {"org_id": org_id, "tenant": str(org_id)}
     with connection() as conn:
         with conn.cursor() as cur:
+            account_step = _delete_studio_account(cur, params)
+            # before _delete_linked_trial removes the claimed guest rows it keys on
+            credit_step, billing_step = _delete_credit_state(cur, org_id)
             byok = _delete(cur, "studio_byok_keys", "org_id = %(org_id)s", params)
             trial = _delete_linked_trial(cur, org_id)
             sessions = _delete_sessions(
@@ -508,6 +654,7 @@ def offboard_org(org_id: uuid.UUID, *,
         purge_completed_at=stamps.get("purge_completed_at"),
         steps=[
             stripe_step,
+            account_step,
             _step("byok_key_delete", byok),
             secret_step,
             blob_step,
@@ -517,6 +664,8 @@ def offboard_org(org_id: uuid.UUID, *,
             _step("sessions_delete", sessions),
             _step("identity_and_authority_delete", identity),
             _step("linked_trial_data_delete", trial),
+            credit_step,
+            billing_step,
             _step("org_tombstone_scrub", 1),
         ],
     )
