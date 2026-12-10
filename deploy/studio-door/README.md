@@ -34,3 +34,7 @@ Repoint the door at a different studio origin by editing the `destination` in
 Known limits: Vercel rewrites do not carry WebSockets. The studio client uses
 `EventSource` (SSE) for job streams, which the door passes through; verify streaming after
 any change with `curl -N https://studio.leafautomation.ai/api/health`.
+
+## New Studio cutover (program studio-simplify-20261209, P5-P6)
+
+At go-live the door points at the new Studio origin, `https://studio-prod.leafdesign.ai` (the leaf-studio production services behind the production ALB). Instant rollback: set `destination` back to `https://platform.leafdesign.ai/$1` and redeploy, or `vercel rollback` to the previous deployment. Merge this change only after the operator's go-live approval, once the production Studio services are running and the signed release-train cards exist.
