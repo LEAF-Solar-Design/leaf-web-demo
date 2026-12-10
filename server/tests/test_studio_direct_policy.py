@@ -479,6 +479,110 @@ def test_gate_studio_direct_respects_catalog_field_and_tightening(tmp_path, monk
         agent_policy.load_policy(bad_policy)
 
 
+def test_gate_studio_direct_refused_on_tenant_policy_key_or_tier_policy_change(
+    tmp_path, monkeypatch, isolated_gate_env,
+):
+    session_policy.set_policy("s-direct", "t1", "studio_direct")
+    caps = _full_caps()
+
+    # 1. Tenant overlay {run_write_tool: {policy: always-confirm}} -> confirmation required
+    #    (tenant opts out of the studio_direct waiver even though base policy is already always-confirm)
+    monkeypatch.setattr(
+        agent_policy, "load_tenant_state",
+        lambda _tid, pg_store=None: {
+            "agent_disabled": False,
+            "overlay": {"run_write_tool": {"policy": "always-confirm"}},
+        },
+    )
+    res_opt_out = agent_gate.gate(
+        "t1", "harness-s", "turn-opt-out", "run_write_tool",
+        {"tool": "obstacle-highlighter", "dwg": "dwg-1"}, caps,
+        policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res_opt_out["decision"] == "awaiting_approval", res_opt_out
+    assert res_opt_out["policy"] == "always-confirm"
+
+    # 2. Tenant overlay carrying any policy key on an auto action (run_read_tool: {policy: auto})
+    #    refuses the studio_direct shortcut (falls through to ordinary auto -> reason == "allow")
+    monkeypatch.setattr(
+        agent_policy, "load_tenant_state",
+        lambda _tid, pg_store=None: {
+            "agent_disabled": False,
+            "overlay": {"run_read_tool": {"policy": "auto"}},
+        },
+    )
+    res_auto_overlay = agent_gate.gate(
+        "t1", "harness-s", "turn-auto-overlay", "run_read_tool",
+        {"tool": "count-by-layer", "dwg": "dwg-1"}, caps,
+        policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res_auto_overlay["decision"] == "allow", res_auto_overlay
+    assert res_auto_overlay["reason"] == "allow"
+
+    # 3. Tenant overlay without a policy key ({run_write_tool: {enabled: True}}) keeps studio_direct
+    monkeypatch.setattr(
+        agent_policy, "load_tenant_state",
+        lambda _tid, pg_store=None: {
+            "agent_disabled": False,
+            "overlay": {"run_write_tool": {"enabled": True}},
+        },
+    )
+    res_enabled_only = agent_gate.gate(
+        "t1", "harness-s", "turn-enabled-only", "run_write_tool",
+        {"tool": "obstacle-highlighter", "dwg": "dwg-1"}, caps,
+        policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res_enabled_only["decision"] == "allow", res_enabled_only
+    assert res_enabled_only["reason"] == "allow_via_studio_direct"
+
+    # 4. Tier loosens author_tool to confirm-once + tenant overlay sets always-confirm -> confirmation required
+    raw_catalog = json.loads((SERVER_DIR / "agent_policy.json").read_text(encoding="utf-8"))
+    raw_catalog["tier_overrides"] = {
+        "looser_tier": {"author_tool": {"policy": "confirm-once"}},
+        "same_policy_tier": {"author_tool": {"policy": "always-confirm"}},
+    }
+    custom_policy = tmp_path / "tier_loosen_policy.json"
+    custom_policy.write_text(json.dumps(raw_catalog), encoding="utf-8")
+    monkeypatch.setenv("LEAF_AGENT_POLICY_FILE", str(custom_policy))
+
+    monkeypatch.setattr(
+        agent_policy, "load_tenant_state",
+        lambda _tid, pg_store=None: {
+            "agent_disabled": False,
+            "overlay": {"author_tool": {"policy": "always-confirm"}},
+        },
+    )
+    res_loosen_plus_overlay = agent_gate.gate(
+        "t1", "harness-s", "turn-loosen-overlay", "author_tool",
+        {"description": "Highlight obstacles", "mode": "build"}, caps,
+        tier="looser_tier", policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res_loosen_plus_overlay["decision"] == "awaiting_approval", res_loosen_plus_overlay
+    assert res_loosen_plus_overlay["policy"] == "always-confirm"
+
+    # 5. Tier loosens author_tool to confirm-once alone (no tenant overlay) -> confirmation required
+    monkeypatch.setattr(
+        agent_policy, "load_tenant_state",
+        lambda _tid, pg_store=None: {"agent_disabled": False, "overlay": {}},
+    )
+    res_loosen_only = agent_gate.gate(
+        "t1", "harness-s", "turn-loosen-only", "author_tool",
+        {"description": "Highlight obstacles", "mode": "build"}, caps,
+        tier="looser_tier", policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res_loosen_only["decision"] == "awaiting_approval", res_loosen_only
+    assert res_loosen_only["policy"] == "confirm-once"
+
+    # 6. Tier override with unchanged policy (always-confirm == base) keeps studio_direct
+    res_same_tier = agent_gate.gate(
+        "t1", "harness-s", "turn-same-tier", "author_tool",
+        {"description": "Highlight obstacles", "mode": "build"}, caps,
+        tier="same_policy_tier", policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res_same_tier["decision"] == "allow", res_same_tier
+    assert res_same_tier["reason"] == "allow_via_studio_direct"
+
+
 def test_gate_studio_direct_denials_preserve_gates_1_to_6(monkeypatch, isolated_gate_env):
     session_policy.set_policy("s-direct", "t1", "studio_direct")
     caps = _full_caps()

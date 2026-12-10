@@ -1387,7 +1387,10 @@ def apply_tier_overrides(pol: AgentPolicy, action: AgentAction, tier: Optional[s
     fields = (pol.tier_overrides.get(tier) or {}).get(action.name)
     if not fields:
         return action
-    return dataclasses.replace(action, **fields)
+    updates = dict(fields)
+    if "policy" in fields and fields["policy"] != action.policy:
+        updates["studio_direct"] = None
+    return dataclasses.replace(action, **updates)
 
 
 def apply_tenant_overlay(action: AgentAction, overlay: Optional[Dict[str, Any]]) -> AgentAction:
@@ -1426,6 +1429,7 @@ def apply_tenant_overlay(action: AgentAction, overlay: Optional[Dict[str, Any]])
                 f"tenant overlay for {action.name}: overlays can only TIGHTEN "
                 f"({action.policy} -> {new_policy} is a loosening)")
         updates["policy"] = new_policy
+        updates["studio_direct"] = None
     if "enabled" in entry:
         enabled = security_bool(entry["enabled"], field=f"tenant overlay {action.name}.enabled")
         if enabled and not action.enabled:
