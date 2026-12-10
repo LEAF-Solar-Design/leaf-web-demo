@@ -400,6 +400,21 @@ def test_fourth_start_from_one_ip_in_a_day_is_429(trial):
     assert backend.start_count("203.0.113.9") == 3
 
 
+def test_forged_leftmost_forwarded_for_shares_the_trusted_hop_cap(trial):
+    backend, fakes, client = trial
+    hop = "203.0.113.50"  # the ALB-appended (rightmost) entry
+    for forged in ("1.1.1.1", "2.2.2.2", "3.3.3.3"):
+        assert _start(client, ip=f"{forged}, {hop}").status_code == 201
+    fourth = _start(client, ip=f"4.4.4.4, {hop}")
+    assert fourth.status_code == 429
+    assert "set-cookie" not in fourth.headers
+    assert backend.start_count(hop) == 3
+    assert [call[1] for call in fakes.turnstile_calls] == [hop] * 4
+    guests = getattr(backend.ledger, "guests", None)
+    if guests is not None:  # memory ledger: all three guests share one ip_hash
+        assert {g["ip_hash"] for g in guests.values()} == {studio_trial.ip_hash(hop)}
+
+
 def test_failed_provisioning_refunds_the_start_slot(trial):
     backend, fakes, client = trial
     fakes.provision_error = RuntimeError("project store down")
@@ -640,6 +655,41 @@ def test_sweep_settles_an_abandoned_hold_at_the_full_hold(trial):
     assert backend.open_holds(body["guest_id"]) == 0
     fakes.terminal()("turn-1", {"total_cost_usd": 0.01}, "end_turn")  # late: replay, no change
     assert backend.account(body["guest_id"])[1] == Decimal("0.25")
+
+
+def test_sweeper_is_on_by_default_every_120s_and_off_only_at_explicit_zero(env, monkeypatch):
+    assert studio_trial.sweep_interval_s() == 120
+
+    class OneTickStop:
+        def __init__(self):
+            self.waits = []
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            return len(self.waits) > 1  # one sweep tick, then stop
+
+    swept = []
+    monkeypatch.setattr(studio_trial, "sweep_stale_holds", lambda s=600: swept.append(s) or 0)
+    stop = OneTickStop()
+    thread = studio_trial.start_sweeper(stop)
+    assert thread is not None
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert stop.waits == [120, 120]
+    assert swept == [studio_trial.STALE_HOLD_S]
+
+    app_module.stop_trial_sweeper()
+    app_module.start_trial_sweeper()
+    try:
+        assert app_module._trial_sweeper_stop is not None
+    finally:
+        app_module.stop_trial_sweeper()
+    assert app_module._trial_sweeper_stop is None
+
+    monkeypatch.setenv("LEAF_TRIAL_SWEEP_INTERVAL_S", "0")
+    assert studio_trial.start_sweeper(OneTickStop()) is None
+    monkeypatch.setenv("LEAF_TRIAL_SWEEP_INTERVAL_S", "nonsense")
+    assert studio_trial.sweep_interval_s() == 120
 
 
 def test_usage_parser_accepts_only_finite_non_negative_amounts():

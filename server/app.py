@@ -419,7 +419,8 @@ _trial_sweeper_stop: threading.Event | None = None
 @app.on_event("startup")
 def start_trial_sweeper() -> None:
     """Settle abandoned guest-trial holds at the full hold (P4-S3a crash
-    backstop). Off unless LEAF_TRIAL_SWEEP_INTERVAL_S > 0."""
+    backstop). On by default every 120 s (LEAF_TRIAL_SWEEP_INTERVAL_S unset);
+    only an explicit LEAF_TRIAL_SWEEP_INTERVAL_S=0 turns it off."""
     global _trial_sweeper_stop
     try:
         stop = threading.Event()

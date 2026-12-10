@@ -239,10 +239,18 @@ def cookie_header(token: str, *, secure: bool) -> str:
 # Client IP (never stored) and its HMAC (stored)
 # --------------------------------------------------------------------------- #
 def client_ip(request: Any) -> str:
-    """routers/uploads.py rule: X-Forwarded-For only behind a trusted proxy."""
-    from routers.uploads import _client_ip  # noqa: PLC0415 - shared rule, lazy
-
-    return _client_ip(request)
+    """Cap key; mirrors routers/demand.py:_client_ip exactly. Behind the
+    trusted proxy (LEAF_TRUST_FORWARDED_FOR=1) take the RIGHTMOST
+    X-Forwarded-For entry: the ALB APPENDS the address it observed, so the
+    last entry is proxy-attested while earlier entries are client-supplied
+    and forgeable (rotating them must not dodge the per-IP caps). Without the
+    flag, the socket peer is the truth. Never routers/uploads.py's rule,
+    which trusts the forgeable FIRST entry."""
+    if os.environ.get("LEAF_TRUST_FORWARDED_FOR") == "1":
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded.strip():
+            return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
 
 
 def ip_hash(ip: str) -> str:
@@ -785,13 +793,23 @@ def sweep_stale_holds(older_than_s: int = 600) -> int:
     return len(services().ledger.sweep(older_than_s))
 
 
+DEFAULT_SWEEP_INTERVAL_S = 120
+STALE_HOLD_S = 600
+
+
 def sweep_interval_s() -> int:
-    raw = (os.environ.get("LEAF_TRIAL_SWEEP_INTERVAL_S") or "").strip() or "0"
-    return int(raw) if raw.isdigit() and int(raw) <= 86400 else 0
+    """LEAF_TRIAL_SWEEP_INTERVAL_S; on by default (120 s) so abandoned holds
+    always settle. Only an explicit "0" turns it off; an unparseable or
+    out-of-range value falls back to the default (fails toward settling)."""
+    raw = (os.environ.get("LEAF_TRIAL_SWEEP_INTERVAL_S") or "").strip()
+    if raw.isdigit() and int(raw) <= 86400:
+        return int(raw)
+    return DEFAULT_SWEEP_INTERVAL_S
 
 
 def start_sweeper(stop: threading.Event) -> Optional[threading.Thread]:
-    """A daemon that sweeps every LEAF_TRIAL_SWEEP_INTERVAL_S seconds (0: off)."""
+    """A daemon that every LEAF_TRIAL_SWEEP_INTERVAL_S seconds (default 120,
+    explicit 0: off) settles holds older than STALE_HOLD_S at the full hold."""
     interval = sweep_interval_s()
     if interval <= 0:
         return None
@@ -799,7 +817,7 @@ def start_sweeper(stop: threading.Event) -> Optional[threading.Thread]:
     def loop() -> None:
         while not stop.wait(interval):
             try:
-                sweep_stale_holds()
+                sweep_stale_holds(STALE_HOLD_S)
             except Exception as exc:  # noqa: BLE001 - next tick retries
                 _alarm("trial_sweep_failed", error_type=type(exc).__name__)
 
