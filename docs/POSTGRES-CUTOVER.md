@@ -1112,3 +1112,62 @@ In order:
 5. Verify the idle color's next warm on BOTH selectors, not just the sessions
    one. The inheritance check described earlier is incomplete as written for the
    same reason the dispatch was.
+
+## Production annex backfill (2026-12-10)
+
+`scripts/reconcile_sessions_authority.py --mode backfill --scope annex` now has
+a production path, so the five-table exact parity can pass before the
+`postgres` card. Run it only in the posture the `dual_write` (or
+`dual_write_shadow`) card leaves: `LEAF_SESSIONS_STORE` mirrored and
+`LEAF_SESSION_ANNEX_STORE` absent (legacy). The command checks that itself,
+from its own environment, before either store opens:
+
+- `--apply --production --approval ID` are all required; the id is the
+  launching rail's transaction (`[a-z0-9][a-z0-9-]{3,39}`). It is recorded, not
+  verified; the mechanical checks below are the fence.
+- `SESSIONS_DB` must be set and must name the file being read.
+- `LEAF_SESSIONS_STORE` must be `dual_write` or `dual_write_shadow`, so the
+  annex parents are already in PostgreSQL.
+- `LEAF_SESSION_ANNEX_STORE` must be `legacy`, so nothing serving writes
+  `app_session_checkpoints` or `app_session_policies` and an inserted row can
+  never shadow or resurrect a live PostgreSQL row.
+
+The run opens SQLite read-only (never writes it), validates every row, compares
+every row, locks both target tables `SHARE ROW EXCLUSIVE`, inserts only missing
+rows, and before COMMIT re-fingerprints the source through a fresh read-only
+handle. A conflicting or invalid row, or a source that moved, aborts the whole
+transaction with zero writes. A re-run inserts nothing. `--receipt -` prints the
+receipt to stdout only, for a task with no writable volume. The receipt records
+`production`, `approval`, the observed `selectors` and `source_stable`.
+
+Order for production, each step its own one-shot run:
+
+1. Read-only dry runs: `--mode parity --scope sessions` and
+   `--mode backfill --scope annex --receipt -`.
+2. `--mode backfill --scope sessions --apply` (without `--apply` the sessions
+   backfill is now a read-only dry run too).
+3. `--mode backfill --scope annex --apply --production --approval ID --receipt -`.
+4. `--mode parity --scope all --require-exact` must exit 0, immediately before
+   the `postgres` card. Annex rows written to SQLite after this parity run and
+   before the flip are not copied.
+
+If step 4 fails on the annex tables, an insert-only re-run of step 3 cannot
+fix it when SQLite changed a row in place (`set_policy` upserts) or dropped
+one: it reports a conflict and aborts every time. Run step 3 with `--refresh`
+added instead. Under the same fence (annex selector still `legacy`, so nothing
+serving reads or writes the two target tables) it deletes both target tables'
+rows and re-inserts the whole validated source in one locked transaction; a
+moved source rolls the delete back too. Then repeat step 4.
+
+**Known limit, stated rather than solved.** The one-shot task reads
+`sessions.db` over EFS from a different host than the live app that writes
+it. SQLite's WAL index is not coherent across hosts, so a read-only reader on
+another host can miss the newest committed WAL frames, and the source fence
+cannot see them either. This applies equally to the parity gate. The exposure
+is the handful of annex writes made in the minutes around the run. Keep the
+step 3 to flip window short, and prefer a quiet period for steps 3 and 4.
+
+Also fixed with this change: the annex policy vocabulary is read from
+`session_policy.POLICIES`. The old three-value copy predated 0124's
+`studio_direct`, so every annex run against a current schema refused with
+"CHECK unavailable".
