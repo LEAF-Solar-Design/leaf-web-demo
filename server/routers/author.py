@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -20,6 +21,7 @@ import time
 import unicodedata
 from collections import OrderedDict, deque
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, Literal
 from uuid import UUID
@@ -27,7 +29,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
+from pydantic import (BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr,
+                      field_validator)
 
 import agent_gate
 import author_quota
@@ -90,6 +93,26 @@ class _AuthorFields(BaseModel):
     # The one pinned intake an authored tool may request instead of the drawing
     # intake: the tenant's own stored W1 design graph (server/solar_authored_graph.py).
     graph_input: Any = None
+    # Optional per-turn USD cap (P4-S2c). Money path, fails closed: a PRESENT
+    # value must be a finite JSON number > 0; a string, bool or explicit null is
+    # a 422. Absent stays None (defaults are not validated). The route clamps it
+    # and never lets it widen the authority turn's recorded budget.
+    budget_usd: StrictFloat | StrictInt | None = None
+
+    @field_validator("budget_usd", mode="before")
+    @classmethod
+    def _budget_usd_finite_positive(cls, value: Any) -> Any:
+        # A PRESENT value only (absent defaults are never validated): an explicit
+        # null, a bool or a string is refused, never coerced.
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("budget_usd must be a JSON number")
+        try:
+            finite = math.isfinite(float(value))
+        except OverflowError:
+            finite = True  # a huge integer is finite; the clamp bounds it
+        if not finite or value <= 0:
+            raise ValueError("budget_usd must be a finite number greater than 0")
+        return value
 
 
 class AuthorRequest(_AuthorFields):
@@ -108,6 +131,50 @@ class StageRequest(_AuthorFields):
 
     class Config:
         extra = "forbid"
+
+
+def _effective_author_budget(req_budget: Any, tenant_id: str,
+                             authority_session_id: str | None,
+                             authority_turn_id: str | None) -> Decimal | None:
+    """The USD cap an author call runs under. NEVER wider than the authority
+    turn's recorded budget: an omitted request budget inherits it, a larger one
+    is cut to it. With no recorded budget the clamped request value stands."""
+    req_clamped = turn_runner.clamp_turn_budget(req_budget)
+    recorded = (turn_runner.turn_budget(tenant_id, authority_session_id, authority_turn_id)
+                if authority_session_id and authority_turn_id else None)
+    if recorded is not None:
+        return recorded if req_clamped is None else min(req_clamped, recorded)
+    return req_clamped
+
+
+# Optional cross-worker lookup (S3/S5 plug in a trial or usage key resolver):
+# (tenant_id, authority_session_id, authority_turn_id) -> grant dict or None.
+_resolve_author_credential_grant = None
+
+
+def _server_credential_grant(tenant_id: str, authority_session_id: str | None,
+                             authority_turn_id: str | None) -> Dict[str, Any] | None:
+    """The active authority turn's per-turn credential grant, resolved server
+    side ONLY (never from a client body). Never logged."""
+    if not authority_session_id or not authority_turn_id:
+        return None
+    grant = turn_runner.active_turn_credential_grant(
+        tenant_id, authority_session_id, authority_turn_id)
+    if grant is None and callable(_resolve_author_credential_grant):
+        try:
+            grant = _resolve_author_credential_grant(
+                tenant_id, authority_session_id, authority_turn_id)
+        except Exception:  # noqa: BLE001 - an unresolvable grant falls back to the tenant's own
+            grant = None
+    return dict(grant) if isinstance(grant, dict) else None
+
+
+def _finite_cost(value: Any) -> float | None:
+    """A reported USD spend: a finite JSON number >= 0 (never bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    cost = float(value)
+    return cost if math.isfinite(cost) and cost >= 0 else None
 
 
 def _stage_targets(req: _AuthorFields, plan_mode: bool) -> dict[str, str]:
@@ -334,10 +401,47 @@ def _harness_unavailable_response(*, timed_out: bool) -> JSONResponse:
     }))
 
 
-def _legacy_author(req: AuthorRequest, tenant) -> Dict[str, Any]:
+def _legacy_author(req: AuthorRequest, tenant, *, budget_usd: Decimal | None = None,
+                   credential_grant: Dict[str, Any] | None = None) -> Any:
     """Generate a tool package from a description, PERSIST its code to a real
     file, register it so it appears in /api/tools, and return
-    {tool, code, preview} (contract section 4)."""
+    {tool, code, preview} (contract section 4).
+
+    A budgeted call forwards its cap (and the server-resolved turn grant) to the
+    harness, never falls back to the templater on budget exhaustion, and reports
+    the harness's author spend on every response it produces."""
+    if budget_usd is None and credential_grant is None:
+        return _legacy_author_body(req, tenant)
+    reported_cost: list[float] = []
+    result = _legacy_author_body(req, tenant, budget_usd=budget_usd,
+                                 credential_grant=credential_grant,
+                                 reported_cost=reported_cost)
+    return _with_author_cost(result, reported_cost[0] if reported_cost else None)
+
+
+def _with_author_cost(result: Any, author_cost: float | None) -> Any:
+    if author_cost is None:
+        return result
+    if isinstance(result, JSONResponse):
+        try:
+            content = json.loads(result.body)
+        except ValueError:
+            return result
+        if isinstance(content, dict):
+            content["author_cost_usd"] = author_cost
+            headers = {k: v for k, v in result.headers.items()
+                       if k.lower() not in ("content-length", "content-type")}
+            return JSONResponse(status_code=result.status_code, content=content,
+                                headers=headers or None)
+        return result
+    if isinstance(result, dict):
+        return {**result, "author_cost_usd": author_cost}
+    return result
+
+
+def _legacy_author_body(req: AuthorRequest, tenant, *, budget_usd: Decimal | None = None,
+                        credential_grant: Dict[str, Any] | None = None,
+                        reported_cost: list[float] | None = None) -> Any:
     if req.target in ("branch", "archicad"):
         return _customization_error(CustomizationServiceError(f"{req.target}_target_unavailable", 422))
     # ENTITLEMENT GATE (§17): the Build lane requires the tenant tier's `build` capability.
@@ -373,7 +477,13 @@ def _legacy_author(req: AuthorRequest, tenant) -> Dict[str, Any]:
             import broker_client
             resp = requests.post(f"{harness_url}/author",
                                  json={"description": req.description,
-                                       "tenant_id": str(tenant)},
+                                       "tenant_id": str(tenant),
+                                       # Per-turn cap and server-resolved grant:
+                                       # wire only, never logged.
+                                       **({"budget_usd": float(budget_usd)}
+                                          if budget_usd is not None else {}),
+                                       **({"credential_grant": credential_grant}
+                                          if credential_grant is not None else {})},
                                  headers=broker_client.harness_headers(),
                                  timeout=_author_timeout_s())
         except Exception as exc:
@@ -388,6 +498,17 @@ def _legacy_author(req: AuthorRequest, tenant) -> Dict[str, Any]:
                 jb = resp.json()
             except ValueError:
                 jb = None
+            if budget_usd is not None and reported_cost is not None and isinstance(jb, dict):
+                spent = _finite_cost(jb.get("author_cost_usd"))
+                if spent is None and isinstance(jb.get("telemetry"), dict):
+                    spent = _finite_cost(jb["telemetry"].get("total_cost_usd"))
+                if spent is not None:
+                    reported_cost.append(spent)
+            if budget_usd is not None and resp.status_code == 402:
+                # Budget exhaustion is the answer, never a templated fallback.
+                return _customization_error(
+                    CustomizationServiceError("author_budget_exhausted", 402), route="author",
+                )
             # Contract 3 / §16: a missing per-tenant grant is a DISTINCT outcome — the
             # user must sign in with Claude. Short-circuit to the GRANT_REQUIRED shape;
             # do NOT fall back to the templater (that would hide the real reason).
@@ -711,6 +832,8 @@ def _customization_error(
         "Protected tool authoring could not complete. The approved request was not executed.",
     )
     retryable = exc.code in {"customization_stage_queue_full", "customization_stage_queue_unavailable"}
+    # Spend the harness reported before failing, so the turn meter keeps it.
+    author_cost = _finite_cost(getattr(exc, "author_cost_usd", None))
     return JSONResponse(status_code=exc.status_code,
                         headers={"Retry-After": "60"} if retryable else None,
                         content=with_envelope_fields({
@@ -718,6 +841,7 @@ def _customization_error(
         "reason_code": exc.code,
         **({"harness_not_called": True} if exc.harness_not_called else {}),
         **({"failures": exc.failures} if exc.code in {"branch_package_invalid", "capability_not_allowed"} else {}),
+        **({"author_cost_usd": author_cost} if author_cost is not None else {}),
     }))
 
 
@@ -868,6 +992,9 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
         return _customization_error(
             CustomizationServiceError("invalid_stage_authority", 422), route="author",
         )
+    # Never wider than the authority turn's durable budget (P4-S2c).
+    effective_budget = _effective_author_budget(
+        req.budget_usd, tenant_id, authority_session_id, authority_turn_id)
     try:
         tool_record_fields.validate_optional_fields({"icon": req.icon, "placement": req.placement})
     except ToolRecordFieldError as exc:
@@ -890,7 +1017,13 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
         over_quota = _legacy_quota_denied(tenant)
         if over_quota is not None:
             return over_quota
-        return _legacy_author(req, tenant)
+        if effective_budget is None:
+            return _legacy_author(req, tenant)
+        return _legacy_author(
+            req, tenant, budget_usd=effective_budget,
+            credential_grant=_server_credential_grant(
+                tenant_id, authority_session_id, authority_turn_id),
+        )
     if not customization_enabled(5, str(tenant).strip()):
         denied = _customization_gate(5, tenant)
         if denied is not None:
@@ -923,8 +1056,21 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
             CustomizationServiceError("idempotency_key_required", 422), route="author",
         )
     try:
+        if effective_budget is not None and req.target in ("branch", "archicad"):
+            raise CustomizationServiceError("budget_target_unsupported", 422)
         service = CustomizationService.configured()
-        enqueue = getattr(service, "enqueue_stage", service.stage)
+        if effective_budget is None:
+            enqueue = getattr(service, "enqueue_stage", service.stage)
+            budget_kwargs: Dict[str, Any] = {}
+        else:
+            # A budgeted build runs synchronously inside the active turn, never
+            # through the async queue, so its spend settles before the turn does.
+            enqueue = service.stage
+            budget_kwargs = {
+                "budget_usd": effective_budget,
+                "credential_grant": _server_credential_grant(
+                    tenant_id, authority_session_id, authority_turn_id),
+            }
         result = enqueue(
             tenant=tenant, description=req.description, mode=req.mode,
             idempotency_key=_subject_scoped_key(idempotency_key.strip(), tenant),
@@ -936,6 +1082,7 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
             } if authority_session_id and authority_turn_id else {}),
             **_stage_targets(req, plan_mode),
             **({"graph_input": req.graph_input} if req.graph_input is not None else {}),
+            **budget_kwargs,
         )
         if result.get("contract") == "leaf.customization-stage-job.v1":
             return JSONResponse(status_code=202, content={**result, "guidance": AUTHOR_STATUS_GUIDANCE})
@@ -1005,9 +1152,24 @@ def stage(
             ), route="author_stage",
         )
     try:
-        service = CustomizationService.configured()
-        enqueue = getattr(service, "enqueue_stage", service.stage)
         tenant_id = str(tenant).strip()
+        # Never wider than the authority turn's durable budget (P4-S2c).
+        effective_budget = _effective_author_budget(
+            req.budget_usd, tenant_id, authority_session_id, authority_turn_id)
+        if effective_budget is not None and req.target in ("branch", "archicad"):
+            raise CustomizationServiceError("budget_target_unsupported", 422)
+        service = CustomizationService.configured()
+        if effective_budget is None:
+            enqueue = getattr(service, "enqueue_stage", service.stage)
+            budget_kwargs: Dict[str, Any] = {}
+        else:
+            # Synchronous inside the active turn, never the async queue.
+            enqueue = service.stage
+            budget_kwargs = {
+                "budget_usd": effective_budget,
+                "credential_grant": _server_credential_grant(
+                    tenant_id, authority_session_id, authority_turn_id),
+            }
         turn_choice = turn_runner.turn_plan_choice(tenant_id, authority_session_id, authority_turn_id)
         plan_mode = agent_gate.author_plan_mode(tenant_id, authority_session_id, turn_choice)
         result = enqueue(
@@ -1018,6 +1180,7 @@ def stage(
             } if authority_session_id and authority_turn_id else {}),
             **_stage_targets(req, plan_mode),
             **({"graph_input": req.graph_input} if req.graph_input is not None else {}),
+            **budget_kwargs,
         )
         if result.get("contract") == "leaf.customization-stage-job.v1":
             return JSONResponse(status_code=202, content=result)
