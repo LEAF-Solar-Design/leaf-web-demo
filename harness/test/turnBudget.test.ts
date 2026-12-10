@@ -1,16 +1,26 @@
 // P4-S2 per-turn USD budget (money path). Hermetic: a scripted fake Agent SDK, no
 // network, no real credential. Asserts the wire order turn_usage -> turn_complete
 // on every cap path, and that a turn without a budget is unchanged.
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   AgentSdkTurnRunner,
   estimateStepUsd,
   type AgentSdkTurnRunnerOptions,
 } from "../src/ports/impl/agentSdkTurnRunner.js";
 import type { ConverseTurnInput, HarnessTurnEvent } from "../src/ports/index.js";
-import { validateConverseTurnInput } from "../src/server.js";
+import { createHarness, validateConverseTurnInput } from "../src/server.js";
 import { ConverseSdkRunner, usdToUnits } from "../src/ports/impl/converseSdkRunner.js";
-import { AgentSdkRunner } from "../src/ports/impl/agentSdkRunner.js";
+import { AgentSdkRunner, markAuthorBudgetExhausted, withAuthorCost } from "../src/ports/impl/agentSdkRunner.js";
+import { AppRunClientError, HttpAppRunClient } from "../src/ports/impl/appRunClient.js";
+import { UsdBudgetMeter } from "../src/vendor/mushy-author/ports/impl/usdBudget.js";
+import { FakeTenantRepoProvider } from "../src/ports/fakes/fakeTenantRepo.js";
+import { FakeBrokerApsClient } from "../src/ports/fakes/fakeBrokerApsClient.js";
+import { FakeAgentRunner } from "../src/ports/fakes/fakeAgentRunner.js";
+import type { AgentRunInput, AgentRunner, HarnessPorts } from "../src/ports/index.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
@@ -20,12 +30,25 @@ import { ConverseLoop, type ConverseMessageInput, type ConversePorts } from "../
 import { OpenAiConverseRunner } from "../src/ports/impl/openaiConverseRunner.js";
 
 // The AUTHOR runner loads the real SDK module by name (no seam); capture its options.
-const authorSdk = vi.hoisted(() => ({ options: [] as Array<Record<string, unknown>> }));
+// A test may set `script` to stream those messages instead; `pulled` counts how many
+// the runner actually consumed.
+const authorSdk = vi.hoisted(() => ({
+  options: [] as Array<Record<string, unknown>>,
+  script: null as unknown[] | null,
+  pulled: 0,
+}));
 vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
   query: ({ options }: { options: Record<string, unknown> }) => {
     authorSdk.options.push(options);
+    const script = authorSdk.script;
+    const abort = options.abortController as AbortController | undefined;
     return (async function* () {
-      throw new Error("fixture_stop");
+      if (!script) throw new Error("fixture_stop");
+      for (const message of script) {
+        if (abort?.signal.aborted) return;
+        authorSdk.pulled += 1;
+        yield message;
+      }
     })();
   },
   tool: (name: string) => ({ name }),
@@ -591,5 +614,417 @@ describe("author runner defence in depth (S-1)", () => {
     expect(options.tools).toEqual([]);
     expect(Object.keys(options.mcpServers as Record<string, unknown>)).toContain("author");
     expect(options.allowedTools).toEqual(expect.arrayContaining([expect.stringMatching(/^mcp__author__/)]));
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// P4-S2c-1: USD cap on the LIVE author runner, the /author wire contract, and author
+// spend folded into the conversation turn's meter and turn_usage.
+// --------------------------------------------------------------------------- //
+
+const SENTINEL_KEY = "sk-ant-test-sentinel-1234567890abcdef";
+
+function authorRunInput(extra: Record<string, unknown> = {}): AgentRunInput {
+  return {
+    description: "fixture",
+    systemPrompt: "fixture",
+    repoDir: ".",
+    grant: { kind: "api_key", apiKey: "fixture" },
+    toolset: {},
+    ...extra,
+  } as unknown as AgentRunInput;
+}
+
+async function runAuthor(runner: AgentSdkRunner, extra: Record<string, unknown> = {}): Promise<unknown> {
+  return runner.run(authorRunInput(extra)).then(() => null, (error: unknown) => error);
+}
+
+describe("P4-S2c-1: live AgentSdkRunner USD cap", () => {
+  afterEach(() => {
+    authorSdk.script = null;
+    authorSdk.pulled = 0;
+    authorSdk.options.length = 0;
+  });
+
+  it("aborts before the next step once author spend reaches budgetUsd, carrying the spend", async () => {
+    authorSdk.script = [assistant("one", SONNET_STEP), assistant("two", SONNET_STEP), RESULT];
+    const runner = new AgentSdkRunner({ model: "claude-sonnet-5-5", maxWallTimeMs: 5_000 });
+    const error = await runAuthor(runner, { budgetUsd: 0.05 }) as Record<string, unknown>;
+    expect(error).toBeInstanceOf(Error);
+    expect(error.authorBudgetExhausted).toBe(true);
+    expect(error.authorCostUsd).toBe(0.06);
+    expect(runner.lastRun!.total_cost_usd).toBe(0.06);
+    expect(authorSdk.pulled).toBe(1); // the second step was never consumed
+    // Non-enumerable: never serialized into a response or capture by accident.
+    expect(Object.keys(error)).not.toContain("authorCostUsd");
+  });
+
+  it("leaves a run without budgetUsd unchanged", async () => {
+    authorSdk.script = [assistant("one", SONNET_STEP), assistant("two", SONNET_STEP), RESULT];
+    const runner = new AgentSdkRunner({ model: "claude-sonnet-5-5", maxWallTimeMs: 5_000 });
+    const error = await runAuthor(runner) as Record<string, unknown>;
+    expect(error).toBeInstanceOf(Error);
+    expect(error.authorBudgetExhausted).toBeUndefined();
+    expect(authorSdk.pulled).toBe(3);
+    expect(runner.lastRun!.total_cost_usd).toBe(0.001);
+    expect(String((error as unknown as Error).message)).toContain("without a validated tool");
+  });
+
+  it("refuses a malformed budgetUsd before any SDK query", async () => {
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, "0.5", null]) {
+      const error = await runAuthor(new AgentSdkRunner({ maxWallTimeMs: 5_000 }), { budgetUsd: bad });
+      expect((error as Error).message).toBe("agent_sdk_author_budget_invalid");
+    }
+    expect(authorSdk.options).toHaveLength(0);
+  });
+});
+
+describe("P4-S2c-1: POST /author and /author/stage budget_usd and credential_grant", () => {
+  const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "tenant-repo");
+  const STAGE_BODY = {
+    description: "count entities per layer",
+    changeSetId: "e37919b5-5ccc-4731-8a1c-7f381d5d0954",
+    expectedBaseSha: "a".repeat(40),
+    platformRelease: "fixture-release",
+    workspaceContractDigest: "b".repeat(64),
+    idempotencyKey: "fixture-key",
+  };
+  let server: Server | undefined;
+
+  afterEach(() => {
+    server?.close();
+    server = undefined;
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  function start(agentRunner: AgentRunner) {
+    vi.stubEnv("LEAF_AUTHORED_EXECUTION", "1");
+    const oauth = new FakeOAuthGrantProvider();
+    const getGrant = vi.spyOn(oauth, "getGrant");
+    const ports = {
+      oauth,
+      tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(),
+      agentRunner,
+    } as unknown as HarnessPorts;
+    const harness = createHarness(ports, { auth: { enabled: false, secret: "" } });
+    server = harness.listen(0);
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const post = async (path: string, body: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}${path}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      return { status: res.status, text, json: JSON.parse(text) as Record<string, unknown> };
+    };
+    return { harness, post, getGrant, oauth };
+  }
+
+  function captureLogs(): () => string {
+    const lines: string[] = [];
+    for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map((a) => (a instanceof Error ? `${a.message} ${a.stack}` : String(a))).join(" "));
+      });
+    }
+    return () => lines.join("\n");
+  }
+
+  it("threads budget_usd and a per-turn credential_grant to the author runner without the grant provider", async () => {
+    const logs = captureLogs();
+    const inputs: AgentRunInput[] = [];
+    const fake = new FakeAgentRunner();
+    const { post, getGrant, oauth } = start({ run: async (input) => { inputs.push(input); return fake.run(input); } });
+    const acquire = "acquireGrant" in oauth ? vi.spyOn(oauth as never, "acquireGrant" as never) : null;
+    const res = await post("/author", {
+      description: "count entities per layer",
+      budget_usd: 0.19,
+      credential_grant: { kind: "api_key", api_key: SENTINEL_KEY },
+    });
+    expect(res.status).toBe(200);
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].budgetUsd).toBe(0.19);
+    expect(inputs[0].grant).toEqual({ kind: "api_key", apiKey: SENTINEL_KEY });
+    expect(getGrant).not.toHaveBeenCalled();
+    if (acquire) expect(acquire).not.toHaveBeenCalled();
+    expect(res.text).not.toContain(SENTINEL_KEY);
+    expect(logs()).not.toContain(SENTINEL_KEY);
+  });
+
+  it("forwards budget_usd and credential_grant on /author/stage to AuthorLoop.stage", async () => {
+    const logs = captureLogs();
+    const { harness, post } = start(new FakeAgentRunner());
+    const requests: Array<Record<string, unknown>> = [];
+    vi.spyOn(harness.loop, "stage").mockImplementation(async (_tenant, _description, request) => {
+      requests.push(request as unknown as Record<string, unknown>);
+      return { receipt: { contract: "leaf.customization.v1" }, author_cost_usd: 0.04 } as never;
+    });
+    const res = await post("/author/stage", {
+      ...STAGE_BODY, budget_usd: 0.19, credential_grant: { kind: "api_key", api_key: SENTINEL_KEY },
+    });
+    expect(res.status).toBe(200);
+    expect(res.json.author_cost_usd).toBe(0.04);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].budgetUsd).toBe(0.19);
+    expect(requests[0].credentialGrant).toEqual({ kind: "api_key", apiKey: SENTINEL_KEY });
+    expect(res.text).not.toContain(SENTINEL_KEY);
+    expect(logs()).not.toContain(SENTINEL_KEY);
+    // Unbudgeted: the stage request carries neither field (unchanged).
+    await post("/author/stage", STAGE_BODY);
+    expect("budgetUsd" in requests[1]).toBe(false);
+    expect("credentialGrant" in requests[1]).toBe(false);
+  });
+
+  it("refuses budget_usd on a non-studio target (422) and a malformed budget_usd (400)", async () => {
+    const { harness, post } = start(new FakeAgentRunner());
+    const stage = vi.spyOn(harness.loop, "stage");
+    for (const target of ["branch", "archicad"]) {
+      expect((await post("/author/stage", { ...STAGE_BODY, target, budget_usd: 0.19 })).status).toBe(422);
+    }
+    expect((await post("/author", { description: "x", target: "branch", budget_usd: 0.19 })).status).toBe(422);
+    for (const bad of [0, -1, "0.5", null]) {
+      expect((await post("/author/stage", { ...STAGE_BODY, budget_usd: bad })).status).toBe(400);
+      expect((await post("/author", { description: "x", budget_usd: bad })).status).toBe(400);
+    }
+    expect((await post("/author/stage", { ...STAGE_BODY, credential_grant: { kind: "nope" } })).status).toBe(400);
+    expect(stage).not.toHaveBeenCalled();
+  });
+
+  it("maps author budget exhaustion to 402 with author_cost_usd and no reason", async () => {
+    const capped = () => markAuthorBudgetExhausted(withAuthorCost(new Error("author_budget_exhausted"), 0.06));
+    const { harness, post } = start({ run: async () => { throw capped(); } });
+    // Through the real AuthorLoop: the runner's cap mark becomes the loop's 402.
+    const built = await post("/author", { description: "count entities per layer", budget_usd: 0.05 });
+    expect(built.status).toBe(402);
+    expect(built.json.author_cost_usd).toBe(0.06);
+    expect((built.json.error as Record<string, unknown>).message).toBe("author_budget_exhausted");
+    expect((built.json.error as Record<string, unknown>).reason).toBeUndefined();
+    // /author/stage relays the same 402 contract.
+    const { AuthorLoopError } = await import("../src/agent/authorLoop.js");
+    vi.spyOn(harness.loop, "stage").mockImplementation(async () => {
+      throw withAuthorCost(new AuthorLoopError("author_budget_exhausted", 402), 0.14);
+    });
+    const staged = await post("/author/stage", { ...STAGE_BODY, budget_usd: 0.19 });
+    expect(staged.status).toBe(402);
+    expect(staged.json.author_cost_usd).toBe(0.14);
+    expect((staged.json.error as Record<string, unknown>).message).toBe("author_budget_exhausted");
+  });
+});
+
+// A converse SDK that can call spine tool handlers between steps, the way the real
+// SDK runs a tool_use block before the next model step.
+type ConverseScriptItem =
+  | { step: Step }
+  | { author: Array<Record<string, unknown>>; parallel?: boolean }
+  | { message: unknown };
+type ToolCallResult = { content: Array<{ type: string; text: string }>; isError?: boolean };
+
+function toolSdk(script: ConverseScriptItem[], toolResults: ToolCallResult[]) {
+  return {
+    query: ({ options }: { options: Record<string, unknown> }) => {
+      const abort = options.abortController as AbortController;
+      const servers = options.mcpServers as Record<string, { tools?: Array<{ name: string; handler: (a: Record<string, unknown>) => Promise<ToolCallResult> }> }>;
+      const authorTool = () => servers.spine.tools!.find((t) => t.name === "author_tool")!.handler;
+      return (async function* () {
+        for (const item of script) {
+          if (abort.signal.aborted) return;
+          if ("step" in item) {
+            yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: item.step.text } } };
+            yield { type: "assistant", session_id: "sdk-1", message: { content: [{ type: "text", text: item.step.text }], usage: item.step.usage } };
+          } else if ("author" in item) {
+            const handler = authorTool();
+            if (item.parallel) toolResults.push(...await Promise.all(item.author.map((args) => handler(args))));
+            else for (const args of item.author) toolResults.push(await handler(args));
+          } else {
+            yield item.message;
+          }
+        }
+      })();
+    },
+    tool: (name: string, _description: string, _shape: unknown, handler: unknown) => ({ name, handler }),
+    createSdkMcpServer: (options: Record<string, unknown>) => ({ ...options }),
+  };
+}
+
+async function budgetedAuthorTurn(script: ConverseScriptItem[], appRun: FakeAppRunClient, budgetUsd?: number) {
+  const toolResults: ToolCallResult[] = [];
+  const store = new FakeSessionStore();
+  const grant = await new FakeOAuthGrantProvider().getGrant("budget-tenant");
+  const runner = new ConverseSdkRunner({
+    grant, model: "claude-sonnet-5-5", sdkImport: async () => toolSdk(script, toolResults),
+  });
+  const gate = { check: async () => ({ decision: "allow" as const }) };
+  const loop = new ConverseLoop({ runner, appRun, store, gate } as unknown as ConversePorts, { model: "claude-sonnet-5-5" });
+  const session = await loop.createOrGetSession("budget-tenant", "rooftop_demo");
+  const { turnId, done } = await loop.handleMessage({
+    text: "build a panel gap checker",
+    sessionId: session.session_id,
+    tenantId: "budget-tenant",
+    contextPacket: {},
+    authoritySessionId: "app-budget-session",
+    authorityTurnId: "app-budget-turn",
+    ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+  });
+  await done;
+  const events = (await store.eventsAfter(session.session_id, 0))
+    .filter((event) => event.turn_id === turnId) as unknown as HarnessTurnEvent[];
+  return { events, toolResults };
+}
+
+const AUTHORED = { tool: { name: "panel-gap-checker", capabilities: ["drawing.read"] }, preview: "Created.", source: "harness" };
+const STEP_ONE: ConverseScriptItem = { step: { text: "one", usage: SONNET_STEP } }; // $0.06
+const AUTHOR_CALL = { description: "build a panel gap checker" };
+
+describe("P4-S2c-1: author_tool spend is charged to the turn's budget", () => {
+  it("forwards the remaining budget and folds author spend into turn_usage", async () => {
+    const appRun = new FakeAppRunClient();
+    appRun.authorResponder = () => ({ ...AUTHORED, author_cost_usd: 0.14 });
+    const { events } = await budgetedAuthorTurn([
+      STEP_ONE,
+      { author: [AUTHOR_CALL] },
+      { step: { text: "two", usage: { input_tokens: 10, output_tokens: 5 } } },
+      { message: { ...CONVERSE_RESULT, total_cost_usd: 0.08 } },
+    ], appRun, 0.25);
+    expect(appRun.authorCalls).toHaveLength(1);
+    expect(appRun.authorCalls[0].budgetUsd).toBe(0.19);
+    expect(usageOf(events).total_cost_usd).toBe(0.22); // 0.08 + 0.14: author spend is not lost
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "end_turn" });
+    expect(texts(events)).toEqual(["one", "two"]);
+  });
+
+  it("caps the turn when author spend exhausts the budget, before any further converse step", async () => {
+    const appRun = new FakeAppRunClient();
+    appRun.authorResponder = () => ({ ...AUTHORED, author_cost_usd: 0.19 });
+    const { events } = await budgetedAuthorTurn([
+      STEP_ONE,
+      { author: [AUTHOR_CALL] },
+      { step: { text: "two", usage: SONNET_STEP } },
+      { message: CONVERSE_RESULT },
+    ], appRun, 0.25);
+    const types = events.map((e) => e.type);
+    expect(types.slice(-3)).toEqual(["turn_usage", "error", "turn_complete"]);
+    expect(usageOf(events).total_cost_usd).toBe(0.25);
+    expect((events.at(-2)!.data.error as Record<string, unknown>).error_code).toBe("cap_hit");
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "cap_hit" });
+    expect(texts(events)).toEqual(["one"]);
+  });
+
+  it("refuses an author_tool call once the budget is spent, without calling the app", async () => {
+    const appRun = new FakeAppRunClient();
+    appRun.authorResponder = () => ({ ...AUTHORED, author_cost_usd: 0.19 });
+    const { toolResults } = await budgetedAuthorTurn([
+      STEP_ONE,
+      { author: [AUTHOR_CALL, { description: "and another" }] },
+    ], appRun, 0.25);
+    expect(appRun.authorCalls).toHaveLength(1);
+    expect(toolResults[1].isError).toBe(true);
+    expect(toolResults[1].content[0].text).toContain("budget_exhausted");
+  });
+
+  it("refuses a parallel author_tool call while one is in flight", async () => {
+    const appRun = new FakeAppRunClient();
+    appRun.authorResponder = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return { ...AUTHORED, author_cost_usd: 0.05 };
+    };
+    const { toolResults } = await budgetedAuthorTurn([
+      STEP_ONE,
+      { author: [AUTHOR_CALL, { description: "a parallel one" }], parallel: true },
+      { message: CONVERSE_RESULT },
+    ], appRun, 0.25);
+    expect(appRun.authorCalls).toHaveLength(1);
+    expect(toolResults.filter((r) => r.isError).map((r) => r.content[0].text)).toEqual(
+      [expect.stringContaining("budget_in_flight")],
+    );
+  });
+
+  it("charges the spend a failed author call reports", async () => {
+    const appRun = new FakeAppRunClient();
+    appRun.authorResponder = () => {
+      throw new AppRunClientError("author_budget_exhausted", 402, "budget_exhausted", 0.12);
+    };
+    const { events, toolResults } = await budgetedAuthorTurn([
+      STEP_ONE,
+      { author: [AUTHOR_CALL] },
+      { step: { text: "two", usage: {} } },
+      { message: CONVERSE_RESULT },
+    ], appRun, 0.25);
+    expect(toolResults[0].isError).toBe(true);
+    expect(usageOf(events).total_cost_usd).toBe(0.18); // 0.06 + 0.12
+  });
+
+  it("fails closed on a 504 with no reported cost: the whole sub-budget is charged", async () => {
+    const appRun = new FakeAppRunClient();
+    appRun.authorResponder = () => {
+      throw new AppRunClientError("app back-edge 504 on /api/author", 504);
+    };
+    const { events, toolResults } = await budgetedAuthorTurn([
+      STEP_ONE,
+      { author: [AUTHOR_CALL, { description: "retry" }] },
+      { step: { text: "two", usage: SONNET_STEP } },
+      { message: CONVERSE_RESULT },
+    ], appRun, 0.25);
+    expect(appRun.authorCalls).toHaveLength(1);
+    expect(toolResults[1].content[0].text).toContain("budget_exhausted");
+    expect(usageOf(events).total_cost_usd).toBe(0.25);
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "cap_hit" });
+  });
+
+  it("leaves an unbudgeted turn's author_tool call unchanged (no budget_usd)", async () => {
+    const appRun = new FakeAppRunClient();
+    const { events } = await budgetedAuthorTurn([
+      STEP_ONE,
+      { author: [AUTHOR_CALL] },
+      { message: CONVERSE_RESULT },
+    ], appRun);
+    expect(appRun.authorCalls).toHaveLength(1);
+    expect("budgetUsd" in appRun.authorCalls[0]).toBe(false);
+    expect(usageOf(events).total_cost_usd).toBe(0.001);
+  });
+});
+
+describe("P4-S2c-1: HttpAppRunClient budget_usd and author_cost_usd", () => {
+  function client(response: () => Response) {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return response();
+    });
+    return { app: new HttpAppRunClient({ baseUrl: "http://app.test", dispatchSecret: "fixture", fetchImpl }), bodies };
+  }
+
+  it("omits budget_usd when unbudgeted and forwards it when budgeted", async () => {
+    const { app, bodies } = client(() => Response.json(AUTHORED));
+    await app.authorTool("t1", "describe", "build", "key-1");
+    await app.authorTool("t1", "describe", "build", "key-2", undefined, undefined, undefined, 0.19);
+    expect(bodies[0]).toEqual({ description: "describe", mode: "build" });
+    expect(bodies[1]).toEqual({ description: "describe", mode: "build", budget_usd: 0.19 });
+  });
+
+  it("reads author_cost_usd from an error body onto AppRunClientError", async () => {
+    const { app } = client(() => Response.json(
+      { error: { message: "author_budget_exhausted" }, author_cost_usd: 0.14 }, { status: 402 }));
+    const error = await app.authorTool("t1", "describe", "build", "key-1", undefined, undefined, undefined, 0.19)
+      .then(() => null, (e: unknown) => e);
+    expect(error).toBeInstanceOf(AppRunClientError);
+    expect((error as AppRunClientError).status).toBe(402);
+    expect((error as AppRunClientError).authorCostUsd).toBe(0.14);
+  });
+});
+
+describe("P4-S2c-1: shared UsdBudgetMeter", () => {
+  it("adds external spend on top of the SDK result and floors the remaining budget", () => {
+    const meter = new UsdBudgetMeter(0.25, "claude-sonnet-5-5");
+    meter.observe({ type: "assistant", message: { usage: SONNET_STEP } });
+    expect(meter.remainingUsd()).toBe(0.19);
+    meter.addExternalUsd(0.14);
+    expect(meter.hit).toBe(false);
+    expect(meter.settleUsd(0.08)).toBe(0.22);
+    expect(meter.remainingUsd()).toBe(0.05);
+    meter.addExternalUsd(0.05);
+    expect(meter.hit).toBe(true);
+    expect(meter.remainingUsd()).toBe(0);
+    expect(() => meter.addExternalUsd(-1)).toThrow("converse_turn_budget_invalid");
   });
 });

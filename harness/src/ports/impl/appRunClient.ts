@@ -240,13 +240,20 @@ export interface HttpAppRunClientOptions {
 }
 
 export class AppRunClientError extends Error {
+  /** Author USD the app reported spending on a failed /api/author (P4-S2c); finite and >= 0. */
+  readonly authorCostUsd?: number;
+
   constructor(
     message: string,
     readonly status: number,
     readonly errorCode?: string,
+    authorCostUsd?: number,
   ) {
     super(message);
     this.name = "AppRunClientError";
+    if (typeof authorCostUsd === "number" && Number.isFinite(authorCostUsd) && authorCostUsd >= 0) {
+      this.authorCostUsd = authorCostUsd;
+    }
   }
 }
 
@@ -765,10 +772,13 @@ export class HttpAppRunClient implements AppRunClient {
     if (!res.ok && res.status !== 202) {
       const err = (json.error ?? {}) as Record<string, unknown>;
       const reasonCode = typeof json.reason_code === "string" ? json.reason_code : undefined;
+      const authorCostUsd = typeof json.author_cost_usd === "number" && Number.isFinite(json.author_cost_usd)
+        && json.author_cost_usd >= 0 ? json.author_cost_usd : undefined;
       throw new AppRunClientError(
         typeof err.message === "string" ? err.message : `app back-edge ${res.status} on ${path}`,
         res.status,
         reasonCode ?? (typeof err.error_code === "string" ? err.error_code : undefined),
+        authorCostUsd,
       );
     }
     return { status: res.status, body: json };
@@ -850,11 +860,14 @@ export class HttpAppRunClient implements AppRunClient {
     authority?: { sessionId?: string; turnId?: string },
     targetToolName?: string,
     target?: "branch" | "archicad",
+    budgetUsd?: number,
   ): Promise<Record<string, unknown>> {
     return this.postAuthor(tenantId, {
       description, mode,
       ...(targetToolName ? { target_tool_name: targetToolName } : {}),
       ...(target === "branch" || target === "archicad" ? { target } : {}),
+      // P4-S2c: the turn's remaining budget; omitted (byte-identical body) when unbudgeted.
+      ...(budgetUsd !== undefined ? { budget_usd: budgetUsd } : {}),
     }, idempotencyKey, authority);
   }
 
@@ -863,10 +876,12 @@ export class HttpAppRunClient implements AppRunClient {
     { plan_confirmation_id, mode, retry_of_change_set_id }: PlanBuildRequest,
     idempotencyKey: string,
     authority: { sessionId?: string; turnId?: string },
+    budgetUsd?: number,
   ): Promise<Record<string, unknown>> {
     return this.postAuthor(tenantId, {
       plan_confirmation_id, mode,
       ...(retry_of_change_set_id ? { retry_of_change_set_id } : {}),
+      ...(budgetUsd !== undefined ? { budget_usd: budgetUsd } : {}),
     }, idempotencyKey, authority);
   }
 

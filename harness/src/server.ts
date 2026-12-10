@@ -50,7 +50,7 @@ import type {DurablePrivateNextViews} from "./projectBuild/durablePrivateNextVie
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { AuthorLoop, AuthorLoopError } from "./agent/authorLoop.js";
+import { AuthorLoop, AuthorLoopError, authorCostOf } from "./agent/authorLoop.js";
 import { PortfolioProposalError, PortfolioProposalService, type PortfolioProposalRequest } from "./agent/portfolioProposal.js";
 import { CAMPAIGN_SOURCE_BODY_LIMIT, dispatchCampaignSource, type CampaignSourceService } from "./agent/campaignSourceIntegration.js";
 import { ProjectRepositoryEditCoordinator, ProjectRepositoryEditSettlementUnavailable } from "./agent/projectRepositoryEditCoordinator.js";
@@ -86,7 +86,7 @@ import type { AgentGrant, ConverseRunner, ConverseTurnInput, HarnessPorts, Harne
   ProjectRepositoryInversePreparationRequest, TenantRepoProvider,
   ProjectRepositorySourceVerificationRequest } from "./ports/index.js";
 import { ALLOWED_MODELS, isAllowedModel } from "./ports/modelAllowlist.js";
-import { parseWireGrant } from "./ports/wireGrant.js";
+import { parseWireGrant, wireGrantToAgentGrant } from "./ports/wireGrant.js";
 import { PlanToolName, TurnAnswers } from "./agent/buildPlan.js";
 import { BadMessageError, ConfirmationInvalidError } from "./agent/converseLoop.js";
 import { authoredExecutionEnabled } from "./runtimeSafety.js";
@@ -610,6 +610,40 @@ function validateImages(value: unknown): { ok: true; images: NonNullable<Convers
  */
 const MAX_CONTEXT_PACKET_CHARS = 16_384;
 const MAX_CONTEXT_PACKET_DEPTH = 32;
+
+/**
+ * P4-S2c: the optional per-call spend fields on POST /author and /author/stage.
+ * budget_usd is a finite number > 0 and only studio authoring can enforce it (the
+ * branch/archicad runners do not meter USD, so a budget there fails closed with 422).
+ * credential_grant follows the /turn contract. The grant is never logged.
+ */
+export function parseAuthorSpendFields(body: Record<string, unknown>):
+  | { ok: true; options: { budgetUsd?: number; credentialGrant?: AgentGrant } }
+  | { ok: false; status: 400 | 422; message: string } {
+  const options: { budgetUsd?: number; credentialGrant?: AgentGrant } = {};
+  if (body.budget_usd !== undefined) {
+    const budget = body.budget_usd;
+    if (typeof budget !== "number" || !Number.isFinite(budget) || budget <= 0) {
+      return { ok: false, status: 400, message: "budget_usd must be a finite number > 0" };
+    }
+    if (body.target !== undefined && body.target !== "studio") {
+      return { ok: false, status: 422, message: "budget_usd is only supported for studio authoring" };
+    }
+    options.budgetUsd = budget;
+  }
+  if (body.credential_grant !== undefined) {
+    const grant = parseWireGrant(body.credential_grant);
+    if (!grant) {
+      return {
+        ok: false,
+        status: 400,
+        message: "credential_grant must be {kind:'api_key',api_key} or {kind:'oauth',oauth_token}",
+      };
+    }
+    options.credentialGrant = wireGrantToAgentGrant(grant);
+  }
+  return { ok: true, options };
+}
 
 export function validateConverseTurnInput(body: Record<string, unknown>): ConverseTurnValidation {
   const tenant_id = typeof body.tenant_id === "string" ? body.tenant_id.trim() : "";
@@ -1696,6 +1730,8 @@ export function createHarness(ports: HarnessPorts, opts?: {
         if (body.target === "archicad") {
           return send(res, 422, { error: { message: "Archicad authoring requires /author/stage" } });
         }
+        const spend = parseAuthorSpendFields(body);
+        if (!spend.ok) return send(res, spend.status, { error: { message: spend.message } });
         const tenant = tenantForRequest(req, body);
         const description = typeof body.description === "string" ? body.description : "";
         if (!description.trim()) {
@@ -1710,11 +1746,11 @@ export function createHarness(ports: HarnessPorts, opts?: {
         }
         const route = classifyRoute({ path, body });
         if (route === "one-off") {
-          const out = await loop.oneOff(tenant, description);
+          const out = await loop.oneOff(tenant, description, spend.options);
           return send(res, 200, out);
         }
         // default author route = build (author + register + one commit)
-        const out = await loop.build(tenant, description);
+        const out = await loop.build(tenant, description, spend.options);
         return send(res, 200, out);
       }
 
@@ -1729,6 +1765,8 @@ export function createHarness(ports: HarnessPorts, opts?: {
         if (target !== undefined && target !== "studio" && target !== "branch" && target !== "archicad") {
           return send(res, 400, { error: { message: 'target must be "studio", "branch", or "archicad"' } });
         }
+        const spend = parseAuthorSpendFields(body);
+        if (!spend.ok) return send(res, spend.status, { error: { message: spend.message } });
         const toolName = PlanToolName.optional().safeParse(body.toolName);
         if (!toolName.success) {
           return send(res, 400, { error: { message: "toolName must be a lowercase kebab-case name of at most 64 characters" } });
@@ -1760,6 +1798,9 @@ export function createHarness(ports: HarnessPorts, opts?: {
             ...(body.targetToolName === undefined
               ? {}
               : { targetToolName: requiredText(body, "targetToolName") }),
+            ...(spend.options.budgetUsd === undefined ? {} : { budgetUsd: spend.options.budgetUsd }),
+            ...(spend.options.credentialGrant === undefined
+              ? {} : { credentialGrant: spend.options.credentialGrant }),
           });
         const out = noServices
           ? await withoutAuthorStandardServices(stage)
@@ -1894,18 +1935,25 @@ export function createHarness(ports: HarnessPorts, opts?: {
           retry_after_s: err.retryAfterS,
         });
       }
+      // P4-S2c: a metered author session that failed still reports what it spent,
+      // so the app can charge it against the turn's budget.
+      const authorCost = authorCostOf(err);
+      const spent = authorCost === undefined ? {} : { author_cost_usd: authorCost };
       if (err instanceof AuthorLoopError) {
+        // The author USD cap carries no reason, so the app reads its message directly.
+        const capped = err.status === 402 && err.message === "author_budget_exhausted";
         return send(res, err.status, {
           error: { message: err.message, diagnostics: err.diagnostics ?? [],
-            ...(err.reason === undefined ? {} : { reason: err.reason }),
+            ...(err.reason === undefined || capped ? {} : { reason: err.reason }),
             ...(err.compile === undefined ? {} : { compile: err.compile }) },
+          ...spent,
         });
       }
       // Class name only for the unclassified catch-all: an arbitrary error's
       // message can carry paths or internal state. The full stack already
       // went to stderr (redacted) above; typed errors returned their own
       // curated messages before reaching here.
-      return send(res, 500, { error: { message: `internal error: ${(err as Error)?.constructor?.name ?? "Error"}` } });
+      return send(res, 500, { error: { message: `internal error: ${(err as Error)?.constructor?.name ?? "Error"}` }, ...spent });
     }
   };
 

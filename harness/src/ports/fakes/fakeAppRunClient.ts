@@ -159,7 +159,16 @@ export class FakeAppRunClient implements AppRunClient {
     mode: "build" | "one_off";
     idempotencyKey: string;
     target?: "branch" | "archicad";
+    /** The forwarded remaining turn budget (P4-S2c); absent when unbudgeted. */
+    budgetUsd?: number;
   }> = [];
+  /**
+   * Optional scripted /api/author outcome (P4-S2c tests): return a body (for example
+   * one carrying author_cost_usd) or throw an AppRunClientError carrying
+   * authorCostUsd. Unset keeps the default authored-tool body.
+   */
+  authorResponder?: (call: { description: string; budgetUsd?: number }) =>
+    Promise<Record<string, unknown>> | Record<string, unknown>;
   readonly publicationCalls: Array<{ tenantId: string; changeSetId: string }> = [];
   /** Ordered method-name log: proof of which surfaces were touched, and when. */
   readonly methodLog: string[] = [];
@@ -220,9 +229,17 @@ export class FakeAppRunClient implements AppRunClient {
     _authority?: { sessionId?: string; turnId?: string },
     _targetToolName?: string,
     target?: "branch" | "archicad",
+    budgetUsd?: number,
   ): Promise<Record<string, unknown>> {
     this.methodLog.push("authorTool");
-    this.authorCalls.push({ tenantId, description, mode, idempotencyKey, ...(target !== undefined ? { target } : {}) });
+    this.authorCalls.push({
+      tenantId, description, mode, idempotencyKey,
+      ...(target !== undefined ? { target } : {}),
+      ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+    });
+    if (this.authorResponder) {
+      return this.authorResponder({ description, ...(budgetUsd !== undefined ? { budgetUsd } : {}) });
+    }
     return {
       tool: { name: "panel-gap-checker", capabilities: ["drawing.read"] },
       preview: "Created panel-gap-checker.",
