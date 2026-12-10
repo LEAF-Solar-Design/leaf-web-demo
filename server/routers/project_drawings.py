@@ -480,17 +480,22 @@ def _cad_sync(tenant, project_id, drawing_id, parent_version_id, raw, source_dig
     graph = service.graph_store()
     root = graph.import_root_provenance(org_id, project_id, drawing_id, parent_version_id)
     source = sync.store_source(root)
-    if source is None or root.get("source", {}).get("tenant_id") != str(org_id):
+    # The store routes authorise their checkout capability against the caller's own
+    # authenticated TenantContext (checkout_capability._subject_of), so the store half
+    # runs as that tenant object, never a bare id string; a caller acting for another
+    # org (a demo actor) has no store of its own here and saves to the project only.
+    if (source is None or root.get("source", {}).get("tenant_id") != str(org_id)
+            or str(tenant) != str(org_id)):
         return {**save_project(), "store": {"status": "unbound"}}
     digest = str(source_digest or "").lower()
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise drawing_editor.EditorError("PROJECT_EDITOR_REQUEST_INVALID")
-    store_id, store_tenant = source[0], str(org_id)
+    store_id, store_tenant, store_key = source[0], tenant, str(org_id)
     workitem = sync.save_workitem(request_id, drawing_id, digest)
-    backend = store_routes._backend(store_tenant)
+    backend = store_routes._backend(store_key)
 
     def linked():
-        return sync.linked_store_entry(store.load_manifest(backend, store_tenant, store_id), workitem)
+        return sync.linked_store_entry(store.load_manifest(backend, store_key, store_id), workitem)
 
     def synced(result, entry, **extra):
         return {**result, "store": {"status": "synced", "drawing_id": store_id, "version": int(entry["v"]),
@@ -526,7 +531,7 @@ def _cad_sync(tenant, project_id, drawing_id, parent_version_id, raw, source_dig
     result = None
     try:
         try:
-            head, _key = store.resolve_version(backend, store_tenant, store_id, "head")
+            head, _key = store.resolve_version(backend, store_key, store_id, "head")
             link = {"workitem_id": workitem}
 
             def store_write(commit):

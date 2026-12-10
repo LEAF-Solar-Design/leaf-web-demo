@@ -16,6 +16,17 @@ from routers import project_drawings as route
 ORG = uuid4()
 PROJECT, DRAWING, PARENT, REQUEST = uuid4(), uuid4(), uuid4(), uuid4()
 WORK = sync.save_workitem(REQUEST, DRAWING, "d" * 64)
+
+
+class Tenant:
+    """Stands in for deps.TenantContext: str() is the org id, and it carries a subject."""
+    subject = "auth0|someone"
+
+    def __str__(self):
+        return str(ORG)
+
+
+TENANT = Tenant()
 IMPORT = {"schema": "leaf.drawing-import.v1",
           "source": {"kind": "account_upload", "drawing_id": "roof-a2", "version": 1,
                      "tenant_id": str(ORG)}}
@@ -36,6 +47,8 @@ class World:
         monkeypatch.setattr(store_routes, "_backend", lambda tenant: "backend")
 
         def acquire(drawing_id, req, tenant_id, x_checkout_capability):
+            # The capability check needs the authenticated tenant object, not an id string.
+            assert tenant_id is TENANT
             self.calls.append(("store_lock", drawing_id, req.holder))
             return lock if lock is not None else {"checkout_capability": "cap-1"}
 
@@ -43,6 +56,7 @@ class World:
             self.calls.append(("store_release", x_checkout_capability))
 
         def impl(drawing_id, upload, parent_version, digest, plan, tenant, cap, *, project_link, commit):
+            assert tenant is TENANT
             self.calls.append(("store_commit" if commit else "store_validate", parent_version,
                                project_link["workitem_id"], cap))
             if not commit:
@@ -67,7 +81,7 @@ class World:
         monkeypatch.setattr(route.drawing_editor, "save_dxf", save)
 
     def run(self):
-        return route._cad_sync("tenant", PROJECT, DRAWING, PARENT, b"0\nEOF\n", "d" * 64,
+        return route._cad_sync(TENANT, PROJECT, DRAWING, PARENT, b"0\nEOF\n", "d" * 64,
                                json.dumps({"mutations": {}}), REQUEST, "project-cap")
 
     def kinds(self):
@@ -160,6 +174,13 @@ def test_store_commit_raising_after_project_commit_reports_partial_save(monkeypa
     assert response.status_code == 502
     assert body["drawing_version"] and body["store"]["status"] == "failed" and body["store"]["retryable"] is True
     assert world.kinds() == ["store_lock", "store_validate", "project_save", "store_commit_raised", "store_release"]
+
+
+def test_a_caller_acting_for_another_org_saves_project_only(monkeypatch):
+    world = World(monkeypatch)
+    monkeypatch.setattr(Tenant, "__str__", lambda self: str(uuid4()))
+    assert world.run()["store"] == {"status": "unbound"}
+    assert world.kinds() == ["project_save"]
 
 
 def test_unbound_drawing_saves_project_only(monkeypatch):
