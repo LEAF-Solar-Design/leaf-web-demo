@@ -211,7 +211,7 @@ def strict_pattern(validator, pattern, instance, schema):
         yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
 
 
-def validate(files: dict, pkg_dir_name: str, failures: list):
+def validate(files: dict, pkg_dir_name: str, failures: list, *, schema_override=None):
     # V16: layout
     if len(files) > 64:
         failures.append("V16: more than 64 files")
@@ -300,10 +300,10 @@ def validate(files: dict, pkg_dir_name: str, failures: list):
             if key not in manifest:
                 failures.append(f"V2: missing required key '{key}'")
         # Full JSON Schema validation (covers V3-V14 field shapes)
-        if SCHEMA_PATH is None or not SCHEMA_PATH.is_file():
+        if schema_override is None and (SCHEMA_PATH is None or not SCHEMA_PATH.is_file()):
             failures.append("exception: tool.schema.json not found")
         else:
-            schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+            schema = schema_override if schema_override is not None else json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
             validator_type = jsonschema.validators.extend(
                 jsonschema.Draft202012Validator, {"pattern": strict_pattern})
             validator = validator_type(schema)

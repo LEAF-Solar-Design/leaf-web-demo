@@ -438,7 +438,10 @@ app.add_middleware(
     # The Solar artifact download answers its artifact id as a header the browser
     # client checks before it keeps the bytes, so a cross-origin page refuses
     # every artifact unless it is exposed.
-    expose_headers=["ETag", "X-Leaf-Version", "X-Leaf-Head", "X-Leaf-Dxf-Source", "X-Leaf-Artifact-Id"],
+    expose_headers=[
+        "ETag", "X-Leaf-Version", "X-Leaf-Head", "X-Leaf-Dxf-Source", "X-Leaf-Artifact-Id",
+        "X-Leaf-Source-Commit", "X-Leaf-Source-Path",
+    ],
 )
 install_error_handlers(app)
 

@@ -80,7 +80,7 @@ class _AuthorFields(BaseModel):
     description: str = Field(..., max_length=MAX_AUTHOR_DESCRIPTION)
     mode: Literal["build", "one_off"] = "build"
     target_tool_name: str | None = Field(default=None, min_length=1, max_length=64)
-    target: Literal["studio", "branch"] | None = None
+    target: Literal["studio", "branch", "archicad"] | None = None
     # Optional presentation the author chooses for the tool record itself (see
     # server/tool_record_fields.py). Length-bounded here as well as validated
     # there, so an over-long body is rejected before any validator runs.
@@ -110,6 +110,8 @@ class StageRequest(_AuthorFields):
 
 
 def _stage_targets(req: _AuthorFields, plan_mode: bool) -> dict[str, str]:
+    if req.target == "archicad" and req.mode != "build":
+        raise CustomizationServiceError("archicad_target_unavailable", 422)
     if plan_mode:
         targets = {}
         for field in ("target", "target_tool_name"):
@@ -120,8 +122,8 @@ def _stage_targets(req: _AuthorFields, plan_mode: bool) -> dict[str, str]:
                 targets[field] = value
         return targets
     targets = {"target_tool_name": req.target_tool_name} if req.target_tool_name else {}
-    if req.target == "branch":
-        targets["target"] = "branch"
+    if req.target in ("branch", "archicad"):
+        targets["target"] = req.target
     return targets
 
 
@@ -335,8 +337,8 @@ def _legacy_author(req: AuthorRequest, tenant) -> Dict[str, Any]:
     """Generate a tool package from a description, PERSIST its code to a real
     file, register it so it appears in /api/tools, and return
     {tool, code, preview} (contract section 4)."""
-    if req.target == "branch":
-        return _customization_error(CustomizationServiceError("branch_target_unavailable", 422))
+    if req.target in ("branch", "archicad"):
+        return _customization_error(CustomizationServiceError(f"{req.target}_target_unavailable", 422))
     # ENTITLEMENT GATE (§17): the Build lane requires the tenant tier's `build` capability.
     # Enforced FIRST — before the harness delegation or the templater — so a plan without
     # Build cannot author tools via either path. Off-auth/demo tier grants build.
@@ -564,6 +566,7 @@ def _subject_scoped_key(idempotency_key: str, tenant: Any) -> str:
 # visible; demote only what is provably caller-driven.
 _CALLER_DRIVEN_CODES = frozenset({
     "plan_required", "plan_binding_mismatch", "retry_target_invalid",
+    "archicad_target_unavailable", "archicad_create_only", "archicad_publication_unavailable",
     "revision_target_missing",
     # Fixed deployment posture. Monitor these as configuration, not once per public
     # request: auth being off, or a rollout rung being closed, does not vary by call.
@@ -868,9 +871,9 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     _emit_author_event("author.requested", tenant, {
         "mode": req.mode, "desc_len": len(req.description or "")})
     if not deps.auth_live() and not customization_enabled(5, str(tenant).strip()):
-        if req.target == "branch":
+        if req.target in ("branch", "archicad"):
             return _customization_error(
-                CustomizationServiceError("branch_target_unavailable", 422), route="author",
+                CustomizationServiceError(f"{req.target}_target_unavailable", 422), route="author",
             )
         try:
             _validated_record_fields(req)
@@ -1127,7 +1130,7 @@ def withdraw_stage(change_set_id: str, tenant=Depends(deps.require_tenant)) -> D
 def stage_status_route(
     change_set_id: str, request: Request, tenant=Depends(deps.require_tenant)
 ) -> Dict[str, Any]:
-    """HTTP route: ?view=source returns the staged source; otherwise the stage status."""
+    """Serve stage status or the requested staged artifact."""
     if "view" not in request.query_params:
         return stage_status(change_set_id, tenant=tenant)
     headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
@@ -1136,12 +1139,17 @@ def stage_status_route(
         if denied is not None:
             denied.headers.update(headers)
             return denied
+        view = request.query_params.get("view")
         if (len(request.scope.get("query_string", b"")) > 1024
-                or request.query_params.multi_items() != [("view", "source")]):
+                or view not in ("source", "package")
+                or request.query_params.multi_items() != [("view", view)]):
             raise CustomizationServiceError("invalid_stage_source_request", 422)
+        package = view == "package"
         data, binding = CustomizationService.configured().stage_source(
-            tenant=tenant, change_set_id=change_set_id, admit_review_call=_admit_review_call)
-        return Response(data, media_type="application/octet-stream", headers={**binding, **headers})
+            tenant=tenant, change_set_id=change_set_id, admit_review_call=_admit_review_call,
+            **({"package": True} if package else {}))
+        return Response(data, media_type="application/zip" if package else "application/octet-stream",
+                        headers={**binding, **headers})
     except ChangeSetNotFoundError:
         response = _customization_error(CustomizationServiceError("stage_source_not_available", 404))
     except (CustomizationServiceError, AuthorityError) as exc:

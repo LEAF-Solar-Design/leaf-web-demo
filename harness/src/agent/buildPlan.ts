@@ -109,6 +109,8 @@ export const BuildPlan = z.strictObject({
   "target_tool_name is required only for revisions")
   .refine(plan => plan.target !== "archicad" || plan.change_kind === "create",
     { path: ["change_kind"], message: "plan_invalid_field:change_kind" })
+  .refine(plan => plan.target !== "archicad" || plan.tool_name.length >= 3,
+    { path: ["tool_name"], message: "plan_invalid_field:tool_name" })
   .refine(plan => plan.change_kind !== "revise" || plan.target_tool_name === undefined || plan.tool_name === plan.target_tool_name,
     { path: ["tool_name"], message: "plan_invalid_field:tool_name" })
   .refine(plan => new Set(plan.inputs.map(field => field.name)).size === plan.inputs.length,

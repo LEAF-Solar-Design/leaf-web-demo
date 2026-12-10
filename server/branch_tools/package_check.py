@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import re
 import unicodedata
@@ -11,7 +12,7 @@ import unicodedata
 
 _VENDOR = Path(__file__).parent / "vendor" / "cad_tool_package"
 _MAX_FILES = 64
-_MAX_BYTES = 4 * 1024 * 1024
+MAX_PACKAGE_BYTES = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,13 @@ def pick_failures(params, hosts=None) -> list[dict[str, str]]:
     return failures
 
 
-def check_branch_package(files: Mapping[str, bytes], name: str) -> BranchCheckResult:
+def _contains_pick(value) -> bool:
+    if isinstance(value, dict):
+        return "x-leaf-pick" in value or any(_contains_pick(item) for item in value.values())
+    return isinstance(value, list) and any(_contains_pick(item) for item in value)
+
+
+def check_branch_package(files: Mapping[str, bytes], name: str, *, target: str = "branch") -> BranchCheckResult:
     """Check in-memory package bytes without executing any package scripts.
 
     Metadata stays None until available; exceptions always produce an internal
@@ -130,7 +137,7 @@ def check_branch_package(files: Mapping[str, bytes], name: str) -> BranchCheckRe
         if len(files) > _MAX_FILES:
             failures.append({"rule": "cap_files", "path": "",
                              "message": "package exceeds 64 files"})
-        if sum(len(data) for data in files.values()) > _MAX_BYTES:
+        if sum(len(data) for data in files.values()) > MAX_PACKAGE_BYTES:
             failures.append({"rule": "cap_bytes", "path": "",
                              "message": "package exceeds 4 MiB"})
         if failures:
@@ -141,18 +148,32 @@ def check_branch_package(files: Mapping[str, bytes], name: str) -> BranchCheckRe
             for path, data in package.items()
         ):
             raise TypeError("expected a string name and a mapping of paths to bytes")
-        allowlist_sha256 = hashlib.sha256(
-            (_VENDOR / "api-allowlist.json").read_bytes()
-        ).hexdigest()
+        if target not in ("branch", "archicad"):
+            raise ValueError("unsupported CAD package target")
         runner = _load_runner()
+        schema = None
+        if target == "archicad":
+            schema = json.loads((_VENDOR / "tool.schema.json").read_text(encoding="utf-8"))
+            schema["properties"]["hosts"] = {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["archicad_min"],
+                "properties": {"archicad_min": {"type": "integer", "const": 28}},
+            }
+        else:
+            allowlist_sha256 = hashlib.sha256((_VENDOR / "api-allowlist.json").read_bytes()).hexdigest()
         messages = []
         try:
-            manifest = runner.validate(package, name, messages)
+            manifest = runner.validate(package, name, messages, schema_override=schema)
         finally:
             failures.extend(_failure(message) for message in messages)
         digest = runner.package_digest(package)
         if isinstance(manifest, dict):
-            failures.extend(pick_failures(manifest.get("params"), manifest.get("hosts")))
+            if target == "branch":
+                failures.extend(pick_failures(manifest.get("params"), manifest.get("hosts")))
+            elif _contains_pick(manifest.get("params")):
+                failures.append({"rule": "V7", "path": "params",
+                                 "message": "V7: x-leaf-pick is unavailable for Archicad"})
         if not isinstance(manifest, dict):
             manifest = None
             if not failures:
