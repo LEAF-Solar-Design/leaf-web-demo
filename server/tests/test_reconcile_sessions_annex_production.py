@@ -539,3 +539,85 @@ def test_sessions_dry_run_and_apply_against_postgres(source, capsys):
     with database.cursor() as cur:
         cur.execute("SELECT count(*) AS n FROM app_sessions WHERE session_id = %s", (source.session_id,))
         assert cur.fetchone()["n"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# read-only source: the production rail mounts leaf-state readOnly
+# --------------------------------------------------------------------------- #
+@contextmanager
+def _read_only_mount(source: Source):
+    """The rail's view of production: leaf-state mounted readOnly while the live
+    app holds the WAL database open read-write (so -wal and -shm exist)."""
+    import stat
+
+    live_app = sqlite3.connect(str(source.path))
+    live_app.execute("SELECT count(*) FROM sessions").fetchone()
+    directory = source.path.parent
+    assert (directory / (source.path.name + "-shm")).exists()
+    for path in directory.iterdir():
+        path.chmod(stat.S_IREAD)
+    directory.chmod(stat.S_IREAD | stat.S_IEXEC)
+    try:
+        yield directory
+    finally:
+        directory.chmod(stat.S_IRWXU)
+        for path in directory.iterdir():
+            path.chmod(stat.S_IREAD | stat.S_IWRITE)
+        live_app.close()
+
+
+@pytest.fixture
+def read_only_source(source):
+    with _read_only_mount(source):
+        yield source
+
+
+def _snapshot_dir(directory: Path) -> dict:
+    return {path.name: path.read_bytes() for path in sorted(directory.iterdir())}
+
+
+def test_sessions_apply_reads_a_read_only_source_and_writes_only_postgres(
+        source, read_only_source, sessions_db, monkeypatch, capsys):
+    def forbidden(*args, **kwargs):
+        pytest.fail("the backfill opened the SQLite source writable")
+
+    monkeypatch.setattr(RECONCILE, "_ensure_source_schema", forbidden)
+    monkeypatch.setattr(RECONCILE, "_legacy_connection", forbidden)
+    before = _snapshot_dir(source.path.parent)
+    RECONCILE.main(["--mode", "backfill", "--scope", "sessions", "--apply", "--sqlite", str(source.path)])
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["dry_run"] is False and receipt["source_stable"] is True
+    assert len(sessions_db.inserted) == 1 and len(sessions_db.inserted[0]["app_sessions"]) == 1
+    assert _snapshot_dir(source.path.parent) == before
+
+
+def test_annex_production_apply_reads_a_read_only_source(source, target, production_env, monkeypatch, capsys):
+    checkpoint = source.checkpoint()
+    policy = source.policy()
+    with _read_only_mount(source) as directory:
+        before = _snapshot_dir(directory)
+        argv = _GOOD + ["--apply", "--approval", "txn-annex-ro", "--receipt", "-"]
+        assert RECONCILE.main(argv) == 0
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["success"] and receipt["source_stable"] is True, receipt
+        assert _snapshot_dir(directory) == before
+    assert _stored(target, "app_session_checkpoints", checkpoint) == [checkpoint]
+    assert _stored(target, "app_session_policies", policy) == [policy]
+
+
+@requires_database
+def test_sessions_apply_against_postgres_from_a_read_only_source(source, read_only_source, monkeypatch, capsys):
+    def forbidden(*args, **kwargs):
+        pytest.fail("the backfill opened the SQLite source writable")
+
+    monkeypatch.setattr(RECONCILE, "_ensure_source_schema", forbidden)
+    database = RECONCILE._platform_db()
+    database.assert_schema_current()
+    before = _snapshot_dir(source.path.parent)
+    assert RECONCILE.main(["--mode", "backfill", "--scope", "sessions", "--apply",
+                           "--sqlite", str(source.path)]) in (0, 1)
+    assert json.loads(capsys.readouterr().out)["inserted"]["app_sessions"] == 1
+    with database.cursor() as cur:
+        cur.execute("SELECT count(*) AS n FROM app_sessions WHERE session_id = %s", (source.session_id,))
+        assert cur.fetchone()["n"] == 1
+    assert _snapshot_dir(source.path.parent) == before
