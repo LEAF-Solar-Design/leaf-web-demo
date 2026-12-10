@@ -448,6 +448,13 @@ def _store_refusal(refusal):
     return JSONResponse(content=body, status_code=refusal.status, headers=_NO_STORE)
 
 
+def _cad_sync_log(event, store_id, **fields):
+    # The app's stderr reaches CloudWatch; module loggers below WARNING handlers do not.
+    import sys
+    detail = " ".join(f"{key}={str(value)[:400]!r}" for key, value in fields.items())
+    print(f"[cad-sync] {event} drawing={store_id} {detail}", file=sys.stderr, flush=True)
+
+
 def _response_json(response):
     import json
     try:
@@ -513,6 +520,7 @@ def _cad_sync(tenant, project_id, drawing_id, parent_version_id, raw, source_dig
     if isinstance(lock, Response):
         refusal = sync.refusal_for_store_response(403 if lock.status_code == 409 else lock.status_code,
                                                   _response_json(lock))
+        _cad_sync_log("lock_refused", store_id, status=lock.status_code, body=_response_json(lock))
         return partial(save_project(), refusal) if project_done else _store_refusal(refusal)
     store_capability = lock["checkout_capability"]
     result = None
@@ -529,20 +537,25 @@ def _cad_sync(tenant, project_id, drawing_id, parent_version_id, raw, source_dig
 
             refused = store_write(False)
         except Exception:  # noqa: BLE001 - a store fault before any write
-            _LOG.warning("cad_sync_store_validate_raised drawing=%s", store_id, exc_info=True)
+            import traceback
+            _cad_sync_log("validate_raised", store_id, trace=traceback.format_exc()[-1500:])
             refused = JSONResponse(status_code=503, content={})
         if refused is not None:
             refusal = sync.refusal_for_store_response(refused.status_code, _response_json(refused))
+            _cad_sync_log("validate_refused", store_id, status=refused.status_code, body=_response_json(refused))
             # A retry whose project half already committed must still report that save.
             return partial(save_project(), refusal) if project_done else _store_refusal(refusal)
         result = save_project()
         try:
             written = store_write(True)
         except Exception:  # noqa: BLE001 - the project half is committed; report the partial save
-            _LOG.warning("cad_sync_store_commit_raised drawing=%s", store_id, exc_info=True)
+            import traceback
+            _cad_sync_log("commit_raised", store_id, trace=traceback.format_exc()[-1500:])
             written = None
         status = written.status_code if isinstance(written, Response) else 500
         if status != 201:
+            _cad_sync_log("commit_refused", store_id, status=status,
+                          body=_response_json(written) if written is not None else None)
             refusal = sync.refusal_for_store_response(status, _response_json(written) if written is not None else None)
             return partial(result, sync.StoreSyncRefusal(refusal.code, refusal.status, refusal.message, True))
         entry = linked()
