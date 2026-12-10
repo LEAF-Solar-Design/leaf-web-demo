@@ -2837,14 +2837,15 @@ class CustomizationService:
         budget_usd: Decimal | None = None,
         credential_grant: dict[str, Any] | None = None,
     ) -> Mapping[str, Any]:
-        # C1: an approved plan build carries its own authority, scoped to this
-        # change set's leased attempt, so the harness's later service attach
-        # never races the end of the conversation turn that approved it.
+        # C1: an approved plan build, or a worker-leased studio_direct build,
+        # carries its own authority, scoped to this change set's leased
+        # attempt, so the harness's later service attach never races the end
+        # of the conversation turn that admitted it.
         build_authority = None
-        if (self is not None and tenant_id == change.tenant_id
-                and getattr(change, "plan_confirmation_id", None)):
+        if self is not None and tenant_id == change.tenant_id:
             import build_stage_authority
-            build_authority = build_stage_authority.mint(self, change)
+            if build_stage_authority.eligible(change):
+                build_authority = build_stage_authority.mint(self, change)
         active_subject = deps.active_stage_author_subject(
             tenant_id,
             change.authority_session_id,

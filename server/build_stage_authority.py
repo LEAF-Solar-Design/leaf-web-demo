@@ -1,4 +1,4 @@
-"""Build-scoped stage authority for approved assistant plan builds (C1).
+"""Build-scoped stage authority for approved plan and studio_direct builds (C1).
 
 An assistant plan build is admitted inside the conversation turn that
 consumed the plan approval, and that turn normally ends a few seconds later.
@@ -13,9 +13,11 @@ only while all of these hold:
 
 - the change set is STAGING for this tenant, on the named attempt, under a
   live stage lease;
-- it is a plan build whose stored plan bytes hash to its plan digest;
-- that plan's approval was granted and consumed in the change's origin turn,
-  by the change's author, with the same plan digest;
+- it is either a plan build whose stored plan bytes hash to its plan digest,
+  and that plan's approval was granted and consumed in the change's origin
+  turn, by the change's author, with the same plan digest; or a build with no
+  plan fields at all, from a project-bound session whose policy is still
+  studio_direct, whose stored request matches its request fingerprint;
 - the origin turn is an ordinary conversation turn (a dedicated stage
   authority turn already holds its own lifetime) that is either still active
   for the author or ended cleanly with ``end_turn`` (a Stop refuses);
@@ -142,6 +144,44 @@ def _require_drawing_access(change: Any) -> None:
         raise BuildAuthorityDenied("unavailable") from exc
 
 
+def eligible(change: Any) -> bool:
+    """Whether a dispatch of this change should try to mint build authority.
+
+    A plan build always tries. A build without a plan tries only under a worker
+    lease in a studio_direct session: a synchronous stage holds no lease and
+    runs inside its own live turn.
+    """
+    if getattr(change, "plan_confirmation_id", None):
+        return True
+    if not (getattr(change, "stage_lease_owner", None)
+            and getattr(change, "tenant_id", None)
+            and getattr(change, "authority_session_id", None)
+            and getattr(change, "authority_turn_id", None)):
+        return False
+    import agent_gate
+
+    return agent_gate._studio_direct_session(change.tenant_id, change.authority_session_id)
+
+
+def _require_studio_direct_build(change: Any) -> None:
+    """Admit a build with no plan only from a project's studio_direct session."""
+    import agent_gate
+    import session_store
+    from customization_service import _stage_request_matches
+
+    if not agent_gate._studio_direct_session(change.tenant_id, change.authority_session_id):
+        raise BuildAuthorityDenied("not_a_plan_build")
+    # The policy row alone never qualifies: the session must also be bound to a
+    # project of this tenant (routers/agent.py _studio_direct_scoped).
+    session = session_store.get_session(change.authority_session_id)
+    if (not isinstance(session, dict)
+            or str(session.get("tenant_id")) != str(change.tenant_id)
+            or session.get("project_id") is None or session.get("org_id") is None):
+        raise BuildAuthorityDenied("not_a_plan_build")
+    if not _stage_request_matches(change):
+        raise BuildAuthorityDenied("request_fingerprint_mismatch")
+
+
 def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[str, str]:
     """Return (author_subject, current tier) or raise BuildAuthorityDenied."""
     import agent_gate
@@ -155,26 +195,34 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
         if change.state is not ChangeState.STAGING:
             raise BuildAuthorityDenied("not_staging")
         if not (change.author_subject and change.authority_session_id
-                and change.authority_turn_id and change.plan_confirmation_id
-                and change.plan_digest and change.plan_json):
+                and change.authority_turn_id):
             raise BuildAuthorityDenied("not_a_plan_build")
+        plan_fields = (change.plan_confirmation_id, change.plan_digest, change.plan_json)
+        is_plan_build = any(plan_fields)
+        if is_plan_build:
+            # A half-populated plan build never falls through to studio_direct.
+            if not all(plan_fields):
+                raise BuildAuthorityDenied("not_a_plan_build")
+        else:
+            _require_studio_direct_build(change)
         if not change.stage_lease_owner or not isinstance(change.stage_lease_expires_at, int) \
                 or change.stage_lease_expires_at <= now:
             raise BuildAuthorityDenied("lease_not_held")
         deadline = deadline_ms(change)
         if deadline is None or deadline <= now:
             raise BuildAuthorityDenied("expired")
-        if build_plan.plan_digest(json.loads(change.plan_json)) != change.plan_digest:
-            raise BuildAuthorityDenied("plan_digest_mismatch")
-        record = agent_gate.consumed_build_plan(
-            change.tenant_id, change.authority_session_id, change.authority_turn_id,
-            change.author_subject, change.plan_confirmation_id,
-        )
-        if record is None:
-            raise BuildAuthorityDenied("plan_not_approved")
-        if (record.get("confirmation_id") != change.plan_confirmation_id
-                or build_plan.plan_digest(record["args"]["plan"]) != change.plan_digest):
-            raise BuildAuthorityDenied("plan_approval_mismatch")
+        if is_plan_build:
+            if build_plan.plan_digest(json.loads(change.plan_json)) != change.plan_digest:
+                raise BuildAuthorityDenied("plan_digest_mismatch")
+            record = agent_gate.consumed_build_plan(
+                change.tenant_id, change.authority_session_id, change.authority_turn_id,
+                change.author_subject, change.plan_confirmation_id,
+            )
+            if record is None:
+                raise BuildAuthorityDenied("plan_not_approved")
+            if (record.get("confirmation_id") != change.plan_confirmation_id
+                    or build_plan.plan_digest(record["args"]["plan"]) != change.plan_digest):
+                raise BuildAuthorityDenied("plan_approval_mismatch")
         origin = _origin_turn_refusal(change)
         if origin is not None:
             raise BuildAuthorityDenied(origin)
