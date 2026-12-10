@@ -500,6 +500,20 @@ _REQUIRED_COLUMNS = {
         "bundle_sha256", "receipt_digest", "state", "reason", "attempts",
         "last_error_code", "next_attempt_at", "created_at", "updated_at",
     },
+    # New Studio credits ledger core (0125, platform/studio_credits.py).
+    "studio_credit_accounts": {
+        "principal_kind", "principal_id", "granted_usd", "settled_usd", "created_at",
+    },
+    "studio_credit_holds": {
+        "hold_id", "principal_kind", "principal_id", "turn_ref", "amount_usd",
+        "payer", "created_at", "settled_at", "settled_usd",
+    },
+    "studio_credit_hold_caps": {"hold_id", "counter_key", "charged_micro"},
+    "studio_credit_counters": {"namespace", "counter_key", "value", "updated_at"},
+    "studio_usage_events": {
+        "event_id", "principal_kind", "principal_id", "turn_ref", "usd", "source",
+        "payer", "created_at",
+    },
 }
 
 # Each selector adds the tables its PostgreSQL implementation reads or writes.
@@ -1305,6 +1319,62 @@ _REQUIRED_CONSTRAINTS = {
     "project_lifecycle_receipts_idempotency_unique": _catalog_contract(
         "project_lifecycle_receipts",
         "UNIQUE (org_id, project_id, action, idempotency_key)"),
+    # 0125 studio credits. NaN checks matter: PostgreSQL sorts NaN above
+    # every number, so "x >= 0" alone would admit it.
+    "studio_credit_accounts_pkey": _catalog_contract(
+        "studio_credit_accounts", "PRIMARY KEY (principal_kind, principal_id)"),
+    "studio_credit_accounts_kind_check": _catalog_contract(
+        "studio_credit_accounts", "CHECK", "principal_kind = ANY (ARRAY['guest', 'org'])"),
+    "studio_credit_accounts_id_check": _catalog_contract(
+        "studio_credit_accounts", "CHECK", "char_length(principal_id) >= 1",
+        "char_length(principal_id) <= 200"),
+    "studio_credit_accounts_granted_check": _catalog_contract(
+        "studio_credit_accounts", "CHECK", "granted_usd >= 0", "granted_usd <> 'NaN'::numeric"),
+    "studio_credit_accounts_settled_check": _catalog_contract(
+        "studio_credit_accounts", "CHECK", "settled_usd >= 0", "settled_usd <> 'NaN'::numeric"),
+    "studio_credit_holds_pkey": _catalog_contract(
+        "studio_credit_holds", "PRIMARY KEY (hold_id)"),
+    "studio_credit_holds_turn_ref_key": _catalog_contract(
+        "studio_credit_holds", "UNIQUE (turn_ref)"),
+    "studio_credit_holds_account_fkey": _catalog_contract(
+        "studio_credit_holds", "FOREIGN KEY (principal_kind, principal_id)",
+        "REFERENCES studio_credit_accounts(principal_kind, principal_id)"),
+    "studio_credit_holds_turn_ref_check": _catalog_contract(
+        "studio_credit_holds", "CHECK", "char_length(turn_ref) >= 1",
+        "char_length(turn_ref) <= 200"),
+    "studio_credit_holds_amount_check": _catalog_contract(
+        "studio_credit_holds", "CHECK", "amount_usd > 0", "amount_usd <> 'NaN'::numeric"),
+    "studio_credit_holds_payer_check": _catalog_contract(
+        "studio_credit_holds", "CHECK",
+        "payer = ANY (ARRAY['leaf_trial', 'leaf_usage', 'byok'])"),
+    "studio_credit_holds_settled_check": _catalog_contract(
+        "studio_credit_holds", "CHECK", "settled_at IS NULL AND settled_usd IS NULL",
+        "settled_at IS NOT NULL AND settled_usd >= 0", "settled_usd <> 'NaN'::numeric"),
+    "studio_credit_hold_caps_pkey": _catalog_contract(
+        "studio_credit_hold_caps", "PRIMARY KEY (hold_id, counter_key)"),
+    "studio_credit_hold_caps_hold_fkey": _catalog_contract(
+        "studio_credit_hold_caps", "FOREIGN KEY (hold_id)",
+        "REFERENCES studio_credit_holds(hold_id)"),
+    "studio_credit_hold_caps_charged_check": _catalog_contract(
+        "studio_credit_hold_caps", "CHECK", "charged_micro > 0"),
+    "studio_credit_counters_pkey": _catalog_contract(
+        "studio_credit_counters", "PRIMARY KEY (namespace, counter_key)"),
+    "studio_credit_counters_value_check": _catalog_contract(
+        "studio_credit_counters", "CHECK", "value >= 0"),
+    "studio_usage_events_pkey": _catalog_contract(
+        "studio_usage_events", "PRIMARY KEY (event_id)"),
+    "studio_usage_events_turn_ref_key": _catalog_contract(
+        "studio_usage_events", "UNIQUE (turn_ref)"),
+    "studio_usage_events_account_fkey": _catalog_contract(
+        "studio_usage_events", "FOREIGN KEY (principal_kind, principal_id)",
+        "REFERENCES studio_credit_accounts(principal_kind, principal_id)"),
+    "studio_usage_events_usd_check": _catalog_contract(
+        "studio_usage_events", "CHECK", "usd >= 0", "usd <> 'NaN'::numeric"),
+    "studio_usage_events_source_check": _catalog_contract(
+        "studio_usage_events", "CHECK", "source = ANY (ARRAY['turn_usage', 'full_hold'])"),
+    "studio_usage_events_payer_check": _catalog_contract(
+        "studio_usage_events", "CHECK",
+        "payer = ANY (ARRAY['leaf_trial', 'leaf_usage', 'byok'])"),
 }
 
 _REQUIRED_INDEXES = {
@@ -1359,6 +1429,15 @@ _REQUIRED_INDEXES = {
         "billing_subscription_events", "(org_id, observed_at)"),
     "idx_unit_economics_observations_period": _catalog_contract(
         "unit_economics_observations", "(period_start, period_end, kind, category)"),
+    # 0125: one open hold per principal is a database invariant, not only a
+    # reserve() check.
+    "studio_credit_holds_one_open": _catalog_contract(
+        "studio_credit_holds", "CREATE UNIQUE INDEX",
+        "(principal_kind, principal_id)", "WHERE", "settled_at IS NULL"),
+    "studio_credit_holds_open_age": _catalog_contract(
+        "studio_credit_holds", "(created_at)", "WHERE", "settled_at IS NULL"),
+    "studio_usage_events_principal_period": _catalog_contract(
+        "studio_usage_events", "(principal_kind, principal_id, created_at)"),
 }
 
 _REQUIRED_TRIGGERS = {

@@ -365,6 +365,7 @@ def normalize_spawn_command(
 PLATFORM_SINGLE_OWNER_FILES = {
     "test_tenant_cost_store.py": "platform-tenant-cost-store",
     "test_billing_statement.py": "platform-billing-statement",
+    "test_studio_credits.py": "platform-studio-credits",
     "test_db_readiness_static.py": "platform-static",
     "test_org_self_provision_gate_static.py": "platform-static",
 }
@@ -525,6 +526,11 @@ def build_suites() -> List[Suite]:
         Suite("platform-billing-statement", "platform price book and monthly billing statement",
               "pytest", REPO_PARENT,
               _py_pytest(f"{repo_name}/platform/tests/test_billing_statement.py"), 53,
+              uses_database=True, database_skip_reasons=(
+                  r"PostgreSQL integration test requires DATABASE_URL",)),
+        Suite("platform-studio-credits", "platform Studio credits ledger reserve, settle and sweep",
+              "pytest", REPO_PARENT,
+              _py_pytest(f"{repo_name}/platform/tests/test_studio_credits.py"), 11,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         # --- scripts/ (cwd=SCRIPTS_DIR) --- #

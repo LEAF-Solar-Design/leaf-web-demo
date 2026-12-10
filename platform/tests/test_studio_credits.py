@@ -1,0 +1,382 @@
+"""Studio credits ledger core (P4-S1). Money path: Decimal only, fail closed.
+
+The validation tests need no database. The PostgreSQL tests share the session
+database the conftest migrates and skip without DATABASE_URL like their
+neighbours (through ``make_org``); CI runs them for real. Nothing is truncated,
+so every test scopes its principals, turn references and cap keys with a fresh
+tag and asserts only on rows carrying it.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+import threading
+import uuid
+
+import pytest
+
+from leaf_platform import studio_credits as credits
+
+
+TRIAL = Decimal("0.25")
+D = Decimal
+
+
+def guest():
+    return credits.Principal("guest", f"g-{uuid.uuid4().hex}")
+
+
+def one(conn, sql, params=()):
+    row = conn.execute(sql, params).fetchone()
+    conn.commit()
+    return row
+
+
+class Ledger:
+    """Per-test namespace: ``ref`` and ``cap`` names carry the test's tag."""
+
+    def __init__(self, connect):
+        self.connect = connect
+        self.tag = uuid.uuid4().hex[:12]
+        self.conn = connect()
+
+    def ref(self, name):
+        return f"{self.tag}-{name}"
+
+    def cap(self, name):
+        return f"{self.tag}/{name}"
+
+    def counters(self):
+        rows = self.conn.execute(
+            "SELECT counter_key, value FROM studio_credit_counters "
+            "WHERE namespace = %s AND counter_key LIKE %s",
+            (credits.COUNTER_NAMESPACE, f"%:{self.tag}/%"),
+        ).fetchall()
+        self.conn.commit()
+        # Stored keys are "<UTC day>:<caller key>".
+        prefix = f"{self.tag}/"
+        return {row["counter_key"].split(":", 1)[1][len(prefix):]: row["value"] for row in rows}
+
+
+@pytest.fixture
+def ledger(make_org):
+    """``make_org`` skips without DATABASE_URL; the session fixture migrated the DB."""
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from leaf_platform import db
+
+    url = db.get_database_url()
+    opened = []
+
+    def connect():
+        connection = psycopg.connect(url, row_factory=dict_row)
+        opened.append(connection)
+        return connection
+
+    try:
+        yield Ledger(connect)
+    finally:
+        for connection in opened:
+            connection.close()
+
+
+# --------------------------------------------------------------------------- #
+# Validation precedes database access (conn=None proves no query ran)
+# --------------------------------------------------------------------------- #
+def test_money_inputs_refuse_float_int_nan_and_rounding():
+    principal = guest()
+    for bad in (0.05, 1, True, "0.05", None, D("NaN"), D("sNaN"), D("Infinity"),
+                D("-0.01"), D("0.0000001"), D("1000000")):
+        with pytest.raises(ValueError, match="min_usd"):
+            credits.reserve(None, principal, turn_ref="t", min_usd=bad)
+        with pytest.raises(ValueError, match="limit_usd"):
+            credits.reserve(None, principal, turn_ref="t", daily_caps=[("trial_day", bad)])
+        with pytest.raises(ValueError, match="granted_usd"):
+            credits.ensure_account(None, principal, granted_usd=bad)
+    for bad in (0.1, 1, True, "0.1", D("NaN"), D("Infinity"), D("-0.000001"), D("1000000")):
+        with pytest.raises(ValueError, match="usage_usd"):
+            credits.settle(None, uuid.uuid4(), usage_usd=bad)
+    with pytest.raises(ValueError, match="min_usd"):
+        credits.reserve(None, principal, turn_ref="t", min_usd=D("0"))
+
+
+def test_identity_inputs_fail_closed():
+    for kind, ident in (("user", "x"), ("guest", ""), ("guest", " x"), ("org", "a\nb"),
+                        ("guest", "x" * 201), ("guest", 7)):
+        with pytest.raises(ValueError, match="principal"):
+            credits.Principal(kind, ident)
+    principal = guest()
+    for ref in ("", " t", "t\x00", "t" * 201, None):
+        with pytest.raises(ValueError, match="turn_ref"):
+            credits.reserve(None, principal, turn_ref=ref)
+    for caps in ("trial_day", [("trial_day",)], [("", D("1"))],
+                 [("k", D("1")), ("k", D("2"))]):
+        with pytest.raises(ValueError, match=r"daily.cap"):
+            credits.reserve(None, principal, turn_ref="t", daily_caps=caps)
+    for payer in ("leaf_usage", "byok", "stripe"):
+        with pytest.raises(ValueError, match="payer|leaf_trial"):
+            credits.reserve(None, principal, turn_ref="t", payer=payer)
+    with pytest.raises(ValueError, match="leaf_trial"):
+        credits.reserve(None, credits.Principal("org", "o-1"), turn_ref="t", payer="leaf_trial")
+    with pytest.raises(ValueError, match="hold_id"):
+        credits.settle(None, "not-a-uuid", usage_usd=None)
+    for bad in (-1, 1.5, True, "60"):
+        with pytest.raises(ValueError, match="older_than_s"):
+            credits.sweep(None, bad)
+
+
+# --------------------------------------------------------------------------- #
+# PostgreSQL
+# --------------------------------------------------------------------------- #
+def test_reserve_settle_happy_path(ledger):
+    conn, principal = ledger.conn, guest()
+    account = credits.ensure_account(conn, principal, granted_usd=TRIAL)
+    assert (account.granted_usd, account.settled_usd) == (TRIAL, D("0"))
+    caps = [(ledger.cap("trial_day"), D("20")), (ledger.cap("trial_ip"), D("0.50"))]
+
+    hold = credits.reserve(conn, principal, turn_ref=ledger.ref("1"), daily_caps=caps)
+    assert isinstance(hold, credits.Hold)
+    assert hold.amount_usd == TRIAL and isinstance(hold.amount_usd, Decimal)
+    assert hold.payer == "leaf_trial"
+    assert ledger.counters() == {"trial_day": 250000, "trial_ip": 250000}
+
+    done = credits.settle(conn, hold.hold_id, usage_usd=D("0.10"))
+    assert done == credits.Settlement(hold.hold_id, ledger.ref("1"), TRIAL, D("0.10"),
+                                      D("0.15"), "turn_usage", "leaf_trial", False)
+    assert one(conn, "SELECT settled_usd FROM studio_credit_accounts "
+                     "WHERE principal_id = %s", (principal.id,))["settled_usd"] == D("0.10")
+    event = one(conn, "SELECT principal_kind, principal_id, usd, source, payer "
+                      "FROM studio_usage_events WHERE turn_ref = %s", (ledger.ref("1"),))
+    assert event == {"principal_kind": "guest", "principal_id": principal.id,
+                     "usd": D("0.10"), "source": "turn_usage", "payer": "leaf_trial"}
+    row = one(conn, "SELECT settled_at, settled_usd FROM studio_credit_holds WHERE hold_id = %s",
+              (hold.hold_id,))
+    assert row["settled_at"] is not None and row["settled_usd"] == D("0.10")
+    assert ledger.counters() == {"trial_day": 100000, "trial_ip": 100000}
+
+    nxt = credits.reserve(conn, principal, turn_ref=ledger.ref("2"), daily_caps=caps)
+    assert isinstance(nxt, credits.Hold) and nxt.amount_usd == D("0.15")
+    # Measured usage rounds up to the micro-dollar, never down.
+    done = credits.settle(conn, nxt.hold_id, usage_usd=D("0.0100001"))
+    assert done.charged_usd == D("0.010001")
+
+
+def test_insufficient_credit_and_refusals_charge_nothing(ledger):
+    conn = ledger.conn
+    assert credits.reserve(conn, guest(), turn_ref=ledger.ref("none")) == credits.Refusal(
+        "insufficient_credit", D("0"))
+    poor = guest()
+    credits.ensure_account(conn, poor, granted_usd=D("0.049999"))
+    refusal = credits.reserve(conn, poor, turn_ref=ledger.ref("poor"),
+                              daily_caps=[(ledger.cap("trial_day"), D("20"))])
+    assert refusal == credits.Refusal("insufficient_credit", D("0.049999"))
+
+    spent = guest()
+    credits.ensure_account(conn, spent, granted_usd=TRIAL)
+    hold = credits.reserve(conn, spent, turn_ref=ledger.ref("spent-1"))
+    credits.settle(conn, hold.hold_id, usage_usd=D("0.21"))
+    assert credits.reserve(conn, spent, turn_ref=ledger.ref("spent-2")).reason == (
+        "insufficient_credit")
+    # Overshoot past the grant is recorded honestly and blocks further turns.
+    over = guest()
+    credits.ensure_account(conn, over, granted_usd=TRIAL)
+    hold = credits.reserve(conn, over, turn_ref=ledger.ref("over-1"))
+    assert credits.settle(conn, hold.hold_id, usage_usd=D("0.30")).charged_usd == D("0.30")
+    assert credits.reserve(conn, over, turn_ref=ledger.ref("over-2")) == credits.Refusal(
+        "insufficient_credit", D("0"))
+
+    # A later cap refusing rolls back the caps charged before it.
+    capped = guest()
+    credits.ensure_account(conn, capped, granted_usd=TRIAL)
+    refusal = credits.reserve(conn, capped, turn_ref=ledger.ref("capped"),
+                              daily_caps=[(ledger.cap("a_global"), D("20")),
+                                          (ledger.cap("b_ip"), D("0.10"))])
+    assert refusal == credits.Refusal("daily_cap", TRIAL, ledger.cap("b_ip"))
+    assert ledger.counters() == {}
+    assert one(conn, "SELECT count(*) AS n FROM studio_credit_holds WHERE turn_ref = ANY(%s)",
+               ([ledger.ref("poor"), ledger.ref("capped")],))["n"] == 0
+    assert credits.ensure_account(conn, capped, granted_usd=D("9")).granted_usd == TRIAL
+
+
+def test_one_open_hold_per_principal(ledger):
+    from psycopg.errors import UniqueViolation
+
+    conn = ledger.conn
+    principal = credits.Principal("org", f"o-{uuid.uuid4().hex}")
+    credits.ensure_account(conn, principal, granted_usd=D("50"))
+    hold = credits.reserve(conn, principal, turn_ref=ledger.ref("1"))
+    assert hold.amount_usd == D("50") and hold.payer == "leaf_usage"
+    assert credits.reserve(conn, principal, turn_ref=ledger.ref("2")) == credits.Refusal(
+        "turn_in_progress", D("0"))
+    # Replaying the open turn returns the same hold and charges nothing new.
+    assert credits.reserve(conn, principal, turn_ref=ledger.ref("1")) == hold
+    other = guest()
+    credits.ensure_account(conn, other, granted_usd=TRIAL)
+    assert credits.reserve(conn, other, turn_ref=ledger.ref("1")).reason == "turn_ref_used"
+    # The database enforces the invariant even if reserve() were bypassed.
+    with pytest.raises(UniqueViolation):
+        conn.execute(
+            "INSERT INTO studio_credit_holds (hold_id, principal_kind, principal_id, turn_ref, "
+            "amount_usd, payer) VALUES (%s, 'org', %s, %s, 1, 'leaf_usage')",
+            (uuid.uuid4(), principal.id, ledger.ref("raw")))
+    conn.rollback()
+
+    credits.settle(conn, hold.hold_id, usage_usd=D("1.5"))
+    assert credits.reserve(conn, principal, turn_ref=ledger.ref("1")).reason == "turn_ref_used"
+    assert credits.set_granted(conn, principal, granted_usd=D("200")).granted_usd == D("200")
+    assert credits.reserve(conn, principal, turn_ref=ledger.ref("3")).amount_usd == D("198.5")
+    with pytest.raises(credits.AccountNotFound):
+        credits.set_granted(conn, credits.Principal("org", f"missing-{ledger.tag}"),
+                            granted_usd=D("1"))
+    conn.execute("SELECT 1")
+    with pytest.raises(RuntimeError, match="idle connection"):
+        credits.reserve(conn, principal, turn_ref=ledger.ref("4"))
+    conn.rollback()
+
+
+def test_grant_is_a_cumulative_ceiling(ledger):
+    conn = ledger.conn
+    principal = credits.Principal("org", f"o-{uuid.uuid4().hex}")
+    credits.ensure_account(conn, principal, granted_usd=D("15"))
+    hold = credits.reserve(conn, principal, turn_ref=ledger.ref("1"))
+    credits.settle(conn, hold.hold_id, usage_usd=D("5"))
+    account = credits.ensure_account(conn, principal, granted_usd=D("15"))
+    assert account.granted_usd - account.settled_usd == D("10")
+    # Setting the grant to the headroom would double-count the spend: refused.
+    with pytest.raises(ValueError, match="cumulative ceiling"):
+        credits.set_granted(conn, principal, granted_usd=D("4"))
+    assert credits.ensure_account(conn, principal, granted_usd=D("1")).granted_usd == D("15")
+    nxt = credits.reserve(conn, principal, turn_ref=ledger.ref("2"))
+    assert nxt.amount_usd == D("10")
+    # Open holds count too: settled 5 + held 10 = 15.
+    with pytest.raises(ValueError, match="cumulative ceiling"):
+        credits.set_granted(conn, principal, granted_usd=D("14.999999"))
+    assert credits.set_granted(conn, principal, granted_usd=D("15")).granted_usd == D("15")
+
+
+def _race(ledger, jobs):
+    """Run each job on its own connection, all released at once."""
+    connections = [ledger.connect() for _ in jobs]
+    barrier = threading.Barrier(len(jobs))
+
+    def run(pair):
+        job, connection = pair
+        barrier.wait(timeout=30)
+        return job(connection)
+
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        return list(pool.map(run, zip(jobs, connections)))
+
+
+def test_concurrent_reserves_for_one_principal_never_exceed_the_credit(ledger):
+    conn, principal = ledger.conn, guest()
+    credits.ensure_account(conn, principal, granted_usd=TRIAL)
+    caps = [(ledger.cap("trial_day"), D("20"))]
+    jobs = [lambda c, i=i: credits.reserve(c, principal, turn_ref=ledger.ref(f"same-{i}"),
+                                           daily_caps=caps, max_attempts=60)
+            for i in range(20)]
+    results = _race(ledger, jobs)
+    holds = [r for r in results if isinstance(r, credits.Hold)]
+    assert len(holds) == 1 and holds[0].amount_usd == TRIAL
+    assert {r.reason for r in results if isinstance(r, credits.Refusal)} <= {
+        "turn_in_progress", "insufficient_credit"}
+    assert one(conn, "SELECT count(*) AS n, sum(amount_usd) AS held FROM studio_credit_holds "
+                     "WHERE principal_id = %s", (principal.id,)) == {"n": 1, "held": TRIAL}
+    assert ledger.counters() == {"trial_day": 250000}
+
+
+def test_concurrent_reserves_never_exceed_the_daily_cap(ledger):
+    conn = ledger.conn
+    principals = [guest() for _ in range(20)]
+    for principal in principals:
+        credits.ensure_account(conn, principal, granted_usd=TRIAL)
+    jobs = [lambda c, p=p, i=i: credits.reserve(
+                c, p, turn_ref=ledger.ref(f"cap-{i}"), max_attempts=60,
+                daily_caps=[(ledger.cap("trial_day"), D("1.00")),
+                            (ledger.cap(f"trial_ip:{i}"), D("0.50"))])
+            for i, p in enumerate(principals)]
+    results = _race(ledger, jobs)
+    holds = [r for r in results if isinstance(r, credits.Hold)]
+    assert len(holds) == 4
+    assert sum(h.amount_usd for h in holds) == D("1.00")
+    assert {r.reason for r in results if isinstance(r, credits.Refusal)} == {"daily_cap"}
+    values = ledger.counters()
+    assert values.pop("trial_day") == 1000000
+    assert sorted(values.values()) == [250000] * 4
+    assert one(conn, "SELECT count(*) AS n FROM studio_credit_holds WHERE principal_id = ANY(%s)",
+               ([p.id for p in principals],))["n"] == 4
+
+
+def test_settle_is_idempotent(ledger):
+    conn, principal = ledger.conn, guest()
+    credits.ensure_account(conn, principal, granted_usd=TRIAL)
+    hold = credits.reserve(conn, principal, turn_ref=ledger.ref("idem"),
+                           daily_caps=[(ledger.cap("trial_day"), D("20"))])
+    first = credits.settle(conn, hold.hold_id, usage_usd=D("0.07"))
+    for usage in (D("0.07"), D("0.20"), None):
+        again = credits.settle(conn, str(hold.hold_id), usage_usd=usage)
+        assert again == credits.Settlement(**{**first.__dict__, "replayed": True})
+    assert one(conn, "SELECT settled_usd FROM studio_credit_accounts "
+                     "WHERE principal_id = %s", (principal.id,))["settled_usd"] == D("0.07")
+    assert one(conn, "SELECT count(*) AS n FROM studio_usage_events WHERE principal_id = %s",
+               (principal.id,))["n"] == 1
+    assert ledger.counters() == {"trial_day": 70000}
+    with pytest.raises(credits.HoldNotFound):
+        credits.settle(conn, uuid.uuid4(), usage_usd=D("0.01"))
+
+
+def test_missing_usage_charges_the_full_hold(ledger):
+    conn, principal = ledger.conn, guest()
+    credits.ensure_account(conn, principal, granted_usd=TRIAL)
+    hold = credits.reserve(conn, principal, turn_ref=ledger.ref("missing-1"),
+                           daily_caps=[(ledger.cap("trial_ip"), D("0.50"))])
+    done = credits.settle(conn, hold.hold_id, usage_usd=None)
+    assert (done.charged_usd, done.released_usd, done.source) == (TRIAL, D("0"), "full_hold")
+    assert one(conn, "SELECT usd, source FROM studio_usage_events WHERE turn_ref = %s",
+               (ledger.ref("missing-1"),)) == {"usd": TRIAL, "source": "full_hold"}
+    assert ledger.counters() == {"trial_ip": 250000}
+    assert credits.reserve(conn, principal, turn_ref=ledger.ref("missing-2")).reason == (
+        "insufficient_credit")
+
+
+def test_sweep_settles_stale_holds_at_the_full_hold(ledger):
+    conn, stale, fresh = ledger.conn, guest(), guest()
+    for principal in (stale, fresh):
+        credits.ensure_account(conn, principal, granted_usd=TRIAL)
+    old = credits.reserve(conn, stale, turn_ref=ledger.ref("old"))
+    new = credits.reserve(conn, fresh, turn_ref=ledger.ref("new"))
+    # Other tests' holds may be open in a shared database; look only at ours.
+    ours = {old.hold_id, new.hold_id}
+    assert [s for s in credits.sweep(conn, 3600, limit=1000) if s.hold_id in ours] == []
+    conn.execute("UPDATE studio_credit_holds SET created_at = now() - interval '400 days' "
+                 "WHERE hold_id = %s", (old.hold_id,))
+    conn.commit()
+    swept = [s for s in credits.sweep(conn, 3600, limit=1000) if s.hold_id in ours]
+    assert [(s.hold_id, s.charged_usd, s.source, s.replayed) for s in swept] == [
+        (old.hold_id, TRIAL, "full_hold", False)]
+    assert [s for s in credits.sweep(conn, 3600, limit=1000) if s.hold_id in ours] == []
+    # A real settle arriving after the sweep gets the swept result back.
+    late = credits.settle(conn, old.hold_id, usage_usd=D("0.01"))
+    assert (late.charged_usd, late.source, late.replayed) == (TRIAL, "full_hold", True)
+    assert one(conn, "SELECT settled_at FROM studio_credit_holds WHERE hold_id = %s",
+               (new.hold_id,))["settled_at"] is None
+
+
+def test_settle_releases_the_unused_daily_cap(ledger):
+    conn = ledger.conn
+    caps = [(ledger.cap("trial_day"), D("20")), (ledger.cap("trial_ip"), D("0.40"))]
+    first, second = guest(), guest()
+    for principal in (first, second):
+        credits.ensure_account(conn, principal, granted_usd=TRIAL)
+    hold = credits.reserve(conn, first, turn_ref=ledger.ref("1"), daily_caps=caps)
+    # The IP cap is full until settle releases the unused part.
+    assert credits.reserve(conn, second, turn_ref=ledger.ref("2"), daily_caps=caps) == (
+        credits.Refusal("daily_cap", TRIAL, ledger.cap("trial_ip")))
+    done = credits.settle(conn, hold.hold_id, usage_usd=D("0.000001"))
+    assert done.released_usd == D("0.249999")
+    assert ledger.counters() == {"trial_day": 1, "trial_ip": 1}
+    hold2 = credits.reserve(conn, second, turn_ref=ledger.ref("2"), daily_caps=caps)
+    assert isinstance(hold2, credits.Hold)
+    # Usage above the hold is charged in full; the counters record the overshoot.
+    done = credits.settle(conn, hold2.hold_id, usage_usd=D("0.26"))
+    assert (done.charged_usd, done.released_usd) == (D("0.26"), D("0"))
+    assert ledger.counters() == {"trial_day": 260001, "trial_ip": 260001}
