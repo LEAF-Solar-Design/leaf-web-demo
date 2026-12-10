@@ -1110,3 +1110,131 @@ def test_trial_actor_fails_closed_after_claim(trial_db):
         platform_link.require_project_access(principal, guest.project_id, write=False)
     with pytest.raises(trial_actor.TrialActorRefused):
         trial_actor.trial_context(ORG_A, guest.guest_id)
+
+
+# --------------------------------------------------------------------------- #
+# Signed-in empty project sample drawing route (Slice R1, PostgreSQL only)
+# --------------------------------------------------------------------------- #
+def _sample_route_setup(trial_db, monkeypatch):
+    ids = _install_identities(monkeypatch, trial_db.backend)
+    project_id = str(uuid.uuid4())
+    trial_db.backend._exec(
+        "INSERT INTO projects (project_id, org_id, name) VALUES (%s, %s, %s)",
+        (project_id, ORG_A, f"empty-{project_id[:8]}"),
+    )
+    trial_db.backend._exec(
+        "INSERT INTO project_authority_modes (org_id, project_id, authority_mode, selected_by) "
+        "VALUES (%s, %s, 'postgres_canonical', 'server')",
+        (ORG_A, project_id),
+    )
+    for binding_id, role in ((ids["tok-a"], "owner"), (ids["tok-viewer"], "viewer")):
+        trial_db.backend._exec(
+            "INSERT INTO project_member_bindings "
+            "(membership_id, org_id, project_id, binding_id, role, invited_by_binding_id) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (str(uuid.uuid4()), ORG_A, project_id, binding_id, role, ids["tok-a"]),
+        )
+    return SimpleNamespace(
+        client=TestClient(app_module.app),
+        project_id=project_id,
+        ids=ids,
+    )
+
+
+def test_project_sample_drawing_rejects_viewer_and_cross_org(trial_db, monkeypatch):
+    ctx = _sample_route_setup(trial_db, monkeypatch)
+    url = f"/api/projects/{ctx.project_id}/drawing-versions/sample"
+
+    viewer_resp = ctx.client.post(
+        url,
+        json={},
+        headers={"Authorization": "Bearer tok-viewer", "Idempotency-Key": "sample-viewer"},
+    )
+    assert viewer_resp.status_code == 403
+    assert viewer_resp.headers.get("cache-control") == "no-store"
+
+    cross_org_resp = ctx.client.post(
+        url,
+        json={},
+        headers={"Authorization": "Bearer tok-b", "Idempotency-Key": "sample-cross-org"},
+    )
+    assert cross_org_resp.status_code in (403, 404)
+    assert cross_org_resp.headers.get("cache-control") == "no-store"
+    assert trial_db.backend.drawing_versions(ORG_A, ctx.project_id) == []
+
+
+def test_project_sample_drawing_idempotent_replay_returns_200(trial_db, monkeypatch):
+    ctx = _sample_route_setup(trial_db, monkeypatch)
+    url = f"/api/projects/{ctx.project_id}/drawing-versions/sample"
+    headers = {"Authorization": "Bearer tok-a", "Idempotency-Key": "sample-key-1"}
+
+    first = ctx.client.post(url, headers=headers)
+    assert first.status_code == 201, first.text
+    assert first.headers.get("cache-control") == "no-store"
+    first_body = first.json()
+    assert first_body["seq"] == 1
+    assert first_body["replayed"] is False
+
+    second = ctx.client.post(url, json={}, headers=headers)
+    assert second.status_code == 200, second.text
+    assert second.headers.get("cache-control") == "no-store"
+    second_body = second.json()
+    assert second_body["replayed"] is True
+    assert second_body["drawing_id"] == first_body["drawing_id"]
+    assert second_body["version_id"] == first_body["version_id"]
+    assert second_body["seq"] == 1
+    assert len(trial_db.backend.drawing_versions(ORG_A, ctx.project_id)) == 1
+
+
+def test_project_sample_drawing_conflict_when_project_already_has_drawing(trial_db, monkeypatch):
+    ctx = _sample_route_setup(trial_db, monkeypatch)
+    url = f"/api/projects/{ctx.project_id}/drawing-versions/sample"
+
+    first = ctx.client.post(
+        url,
+        json={},
+        headers={"Authorization": "Bearer tok-a", "Idempotency-Key": "sample-key-initial"},
+    )
+    assert first.status_code == 201, first.text
+
+    conflict = ctx.client.post(
+        url,
+        json={},
+        headers={"Authorization": "Bearer tok-a", "Idempotency-Key": "sample-key-other"},
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.headers.get("cache-control") == "no-store"
+    assert conflict.json()["reason_code"] == "project_already_has_drawing"
+    assert len(trial_db.backend.drawing_versions(ORG_A, ctx.project_id)) == 1
+
+
+def test_project_sample_drawing_context_resolves_rooftop_demo_intake(trial_db, monkeypatch):
+    import solar_project_context
+
+    ctx = _sample_route_setup(trial_db, monkeypatch)
+    created = ctx.client.post(
+        f"/api/projects/{ctx.project_id}/drawing-versions/sample",
+        json={},
+        headers={"Authorization": "Bearer tok-a", "Idempotency-Key": "sample-key-ctx"},
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+
+    view = solar_project_context.resolve_context(
+        ORG_A,
+        uuid.UUID(ctx.project_id),
+        uuid.UUID(body["version_id"]),
+        drawing_id=uuid.UUID(body["drawing_id"]),
+    )
+    entity_total = sum(
+        len(view.intake.get(kind) or []) for kind in ("polylines", "inserts", "faces3d")
+    )
+    assert entity_total > 0
+
+    resp = ctx.client.get(
+        f"/api/projects/{ctx.project_id}/drawing-versions/{body['version_id']}/context",
+        headers={"Authorization": "Bearer tok-a"},
+    )
+    assert resp.status_code == 200, resp.text
+    intake = resp.json()["intake"]
+    assert sum(len(intake.get(kind) or []) for kind in ("polylines", "inserts", "faces3d")) == entity_total
