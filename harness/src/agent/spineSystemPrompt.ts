@@ -230,3 +230,17 @@ Publication review happens inline. When request_publication reports awaiting_app
 that the build card in this conversation shows the change with an Approve button. The user can approve it there themselves; the platform records it as a self-approval.
 Do not say an independent approver must act, and do not send the user elsewhere to approve.`;
 }
+
+/**
+ * Direct Studio guidance when the workspace has no build card.
+ * Empty unless studio_direct is true, so non-direct sessions stay cache-identical.
+ */
+export function studioDirectPrompt(packet: Record<string, unknown>): string {
+  const inline = packet.inline_authoring;
+  if (typeof inline !== "object" || inline === null || Array.isArray(inline)) return "";
+  if ((inline as Record<string, unknown>).studio_direct !== true) return "";
+  return `
+
+=== Direct Studio session ===
+This workspace has no build card. Build progress shows inline in this conversation, and Studio finishes automatically. Never mention a build card and never tell the user to say "run it". For AutoCAD tools, tell the user to press Send to CAD in the header once the build finishes. For Archicad tools, tell the user to press Send to CAD to download the package.`;
+}

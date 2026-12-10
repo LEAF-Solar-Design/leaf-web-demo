@@ -2687,6 +2687,26 @@ class CustomizationService:
             model_id = self._stage_model(change)
             if model_id is not None:
                 result["model_id"] = model_id
+            staged_tool: dict[str, Any] | None = None
+            if change.tool_target in _CAD_PACKAGE_ROOTS:
+                pkg_path = receipt.get("package_path")
+                if isinstance(pkg_path, str) and "/" in pkg_path:
+                    pkg_root, pkg_name = pkg_path.split("/", 1)
+                    if pkg_root == _CAD_PACKAGE_ROOTS[change.tool_target] and pkg_name:
+                        result["tool_name"] = pkg_name
+            else:
+                try:
+                    staged_tool = self._staged_tool(change)
+                except (CustomizationServiceError, KeyError, ValueError, OSError) as exc:
+                    _LOG.warning(
+                        "staged_tool_unavailable: change_set=%s error=%s",
+                        change.change_set_id, type(exc).__name__,
+                    )
+                    staged_tool = None
+                if isinstance(staged_tool, dict):
+                    staged_name = staged_tool.get("name")
+                    if isinstance(staged_name, str) and staged_name:
+                        result["tool_name"] = staged_name
             if change.tool_target in _CAD_PACKAGE_ROOTS:
                 self._verified_record_fields(change, set())
                 result["package_path"] = receipt["package_path"]
@@ -2716,8 +2736,8 @@ class CustomizationService:
                 if model_id is not None:
                     branch_result["model_id"] = model_id
                 result["result"] = branch_result
-            else:
-                tool = self._decorate_stage_tool(change, self._staged_tool(change))
+            elif staged_tool is not None:
+                tool = self._decorate_stage_tool(change, staged_tool)
                 studio_result: dict[str, Any] = {"tool": self._with_tool_model(tool, model_id)}
                 if model_id is not None:
                     studio_result["model_id"] = model_id

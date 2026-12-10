@@ -1068,16 +1068,18 @@ def test_turn_runner_sets_plan_mode_false_only_for_studio_direct(monkeypatch, is
             )
         return captured_calls[-1], captured_headers[-1]
 
-    # studio_direct -> plan_mode=False passed to build_packet, no x-leaf-approval-policy header
+    # studio_direct -> plan_mode=False and studio_direct=True passed to build_packet, no x-leaf-approval-policy header
     session_policy.set_policy("s-direct", "t1", "studio_direct")
     pkt_kw, hdrs = run_once("s-direct")
     assert pkt_kw.get("plan_mode") is False
+    assert pkt_kw.get("studio_direct") is True
     assert "x-leaf-approval-policy" not in hdrs
 
-    # confirm_all -> plan_mode omitted (not forced False), no x-leaf-approval-policy header
+    # confirm_all -> plan_mode omitted (not forced False), studio_direct=False, no x-leaf-approval-policy header
     session_policy.set_policy("s-confirm", "t1", "confirm_all")
     pkt_kw, hdrs = run_once("s-confirm")
     assert "plan_mode" not in pkt_kw
+    assert pkt_kw.get("studio_direct") is False
     assert "x-leaf-approval-policy" not in hdrs
 
     # plan_first -> x-leaf-approval-policy emitted, plan_mode NOT forced False
@@ -1405,3 +1407,148 @@ def test_built_tools_api_versioning_idempotency_activate_and_org_isolation(monke
     assert client.post(f"/api/projects/{proj_a}/built-tools", headers=hdr_a, json={
         "name": "tool", "manifest": {}, "extra_field": True,
     }).status_code == 422
+
+
+# --------------------------------------------------------------------------- #
+# 7. Slice 3: context_packet.build_packet studio_direct inline_authoring
+# --------------------------------------------------------------------------- #
+def test_context_packet_studio_direct_omits_inline_review(monkeypatch):
+    import context_packet  # noqa: PLC0415
+
+    monkeypatch.setattr(context_packet, "_visible_tools", lambda _tid: [])
+    monkeypatch.setattr(context_packet, "_catalog_entries", lambda _tools: [])
+    monkeypatch.setattr(context_packet, "_catalog_hash", lambda _tools: "h0")
+    monkeypatch.setattr(context_packet, "_active_jobs", lambda _tid: [])
+    monkeypatch.setattr(context_packet, "_grant_status", lambda _tid, grant_timeout_s=10.0: {"active": False})
+    monkeypatch.setattr(context_packet, "_viewer_may_self_approve", lambda _tid, _sub: True)
+    monkeypatch.setattr(customization_flags, "plan_mode_enabled", lambda _tid: False)
+    monkeypatch.setattr(customization_flags, "inline_review_enabled", lambda _tid: True)
+
+    direct_pkt = context_packet.build_packet(
+        "t-1", "dwg-1",
+        entitlements_override=_full_caps(),
+        viewer_subject="auth0|alice",
+        project_bound=True,
+        studio_direct=True,
+    )
+    assert direct_pkt["inline_authoring"] == {"studio_direct": True}
+    assert "inline_review" not in direct_pkt["inline_authoring"]
+    assert "self_approval" not in direct_pkt["inline_authoring"]
+
+    default_pkt = context_packet.build_packet(
+        "t-1", "dwg-1",
+        entitlements_override=_full_caps(),
+        viewer_subject="auth0|alice",
+        project_bound=True,
+        studio_direct=False,
+    )
+    assert default_pkt["inline_authoring"] == {"inline_review": True, "self_approval": True}
+
+
+# --------------------------------------------------------------------------- #
+# 8. Slice 2: CustomizationService.stage_status_change exposes tool_name
+# --------------------------------------------------------------------------- #
+def test_stage_status_change_exposes_tool_name(tmp_path, monkeypatch):
+    import hashlib  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import customization_service  # noqa: PLC0415
+    from customization_models import ChangeSet, ChangeState  # noqa: PLC0415
+    from customization_store import SQLiteCustomizationStore  # noqa: PLC0415
+
+    repo = tmp_path / "tenant"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", *args],
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    base_registry = json.dumps({"tools": [{"name": "existing-tool", "version": "1.0.0"}]}).encode("utf-8")
+    (repo / "registry.json").write_bytes(base_registry)
+    git("add", "registry.json")
+    git("commit", "-qm", "base")
+    base_commit = git("rev-parse", "HEAD")
+
+    staged_registry = json.dumps({
+        "tools": [
+            {"name": "existing-tool", "version": "1.0.0"},
+            {"name": "auto-dim-tool", "version": "1.0.0"},
+        ],
+    }).encode("utf-8")
+    (repo / "registry.json").write_bytes(staged_registry)
+    git("add", "registry.json")
+    git("commit", "-qm", "stage studio")
+    studio_staged_commit = git("rev-parse", "HEAD")
+
+    git("checkout", "-q", "-b", "branch-stage", base_commit)
+    pkg_dir = repo / "branch-tools" / "rect-placer"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "tool.json").write_bytes(json.dumps({"name": "rect-placer", "version": "1.0.0"}).encode("utf-8"))
+    (pkg_dir / "main.csx").write_bytes(b"// rect placer\n")
+    git("add", "branch-tools")
+    git("commit", "-qm", "stage branch")
+    branch_staged_commit = git("rev-parse", "HEAD")
+
+    store = SQLiteCustomizationStore(tmp_path / "customization.db")
+    service = customization_service.CustomizationService(store)
+    monkeypatch.setattr(store, "get_review_decision", lambda **_kw: None)
+    monkeypatch.setattr(store, "get_publication_request", lambda **_kw: None)
+    monkeypatch.setattr(service, "_stage_model", lambda _c: None)
+    monkeypatch.setattr(service, "_decorate_stage_tool", lambda _c, tool: tool)
+    monkeypatch.setattr(customization_service, "_bare_repo", lambda _tid: repo / ".git")
+
+    now = "2026-12-10T00:00:00Z"
+    studio_change = ChangeSet(
+        change_set_id="cs-studio-1",
+        tenant_id="t-1",
+        idempotency_key="idem-1",
+        state=ChangeState.STAGED,
+        version=1,
+        base_commit=base_commit,
+        staged_commit=studio_staged_commit,
+        catalog_digest=hashlib.sha256(staged_registry).hexdigest(),
+        desired_platform_release="rel-1",
+        workspace_contract_digest="w" * 64,
+        author_subject="auth0|alice",
+        approver_subject=None,
+        created_at=now,
+        updated_at=now,
+        change_kind="create",
+        target_tool_name=None,
+        plan_json=None,
+    )
+    studio_status = service.stage_status_change(studio_change)
+    assert studio_status["status"] == "staged"
+    assert studio_status["tool_name"] == "auto-dim-tool"
+
+    branch_change = ChangeSet(
+        change_set_id="cs-branch-1",
+        tenant_id="t-1",
+        idempotency_key="idem-2",
+        state=ChangeState.STAGED,
+        version=1,
+        base_commit=base_commit,
+        staged_commit=branch_staged_commit,
+        catalog_digest=hashlib.sha256(base_registry).hexdigest(),
+        desired_platform_release="rel-1",
+        workspace_contract_digest="w" * 64,
+        author_subject="auth0|alice",
+        approver_subject=None,
+        created_at=now,
+        updated_at=now,
+        change_kind="create",
+        target_tool_name=None,
+        plan_json=None,
+        tool_target="branch",
+    )
+    branch_status = service.stage_status_change(branch_change)
+    assert branch_status["status"] == "staged"
+    assert branch_status["target"] == "branch"
+    assert branch_status["tool_name"] == "rect-placer"
+
+    monkeypatch.setattr(customization_service, "_bare_repo", lambda _tid: tmp_path / "missing.git")
+    unreadable_status = service.stage_status_change(studio_change)
+    assert unreadable_status["status"] == "staged"
+    assert "tool_name" not in unreadable_status

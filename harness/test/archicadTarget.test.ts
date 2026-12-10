@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ConverseLoop, authorStageModelView, type ConverseMessageInput, type ConversePorts } from "../src/agent/converseLoop.js";
+import { ConverseLoop, authorStageModelView, projectAuthorStageResult, type ConverseMessageInput, type ConversePorts } from "../src/agent/converseLoop.js";
 import { FakeAgentRunner } from "../src/ports/fakes/fakeAgentRunner.js";
 import { FakeBrokerApsClient } from "../src/ports/fakes/fakeBrokerApsClient.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
@@ -421,5 +421,53 @@ describe("Archicad authoring target", () => {
       });
     expect(git(bare, "rev-parse", `refs/leaf/changes/${unavailableId}`).trim()).toBe(request.expectedBaseSha);
     expect(recordStaged).not.toHaveBeenCalled();
+  });
+
+  it("projects closed-enum target and bounded target_tool_name in projectAuthorStageResult without leaking raw prose or unknown keys", () => {
+    const base = {
+      contract: "leaf.customization-stage-job.v1",
+      change_set_id: "df2f5428-1281-4d2a-bb76-181349d48c8c",
+      plan_confirmation_id: "plan-1",
+      summary: "raw prose that must never leak",
+      extra_key: "must-not-leak",
+    };
+
+    expect(projectAuthorStageResult(JSON.stringify({ ...base, target: "branch", target_tool_name: "rect-placer" }))).toEqual({
+      contract: "leaf.customization-stage-job.v1",
+      change_set_id: base.change_set_id,
+      plan_confirmation_id: "plan-1",
+      target: "branch",
+      target_tool_name: "rect-placer",
+    });
+
+    expect(projectAuthorStageResult(JSON.stringify({ ...base, tool_target: "archicad" }))).toEqual({
+      contract: "leaf.customization-stage-job.v1",
+      change_set_id: base.change_set_id,
+      plan_confirmation_id: "plan-1",
+      target: "archicad",
+    });
+
+    expect(projectAuthorStageResult(JSON.stringify(base), "branch")).toEqual({
+      contract: "leaf.customization-stage-job.v1",
+      change_set_id: base.change_set_id,
+      plan_confirmation_id: "plan-1",
+      target: "branch",
+    });
+
+    const rejected = projectAuthorStageResult(JSON.stringify({
+      ...base,
+      target: "evil-arbitrary-target",
+      tool_target: "x".repeat(256),
+      target_tool_name: "bad tool name with spaces!",
+    }));
+    expect(rejected).toEqual({
+      contract: "leaf.customization-stage-job.v1",
+      change_set_id: base.change_set_id,
+      plan_confirmation_id: "plan-1",
+    });
+    expect(rejected).not.toHaveProperty("target");
+    expect(rejected).not.toHaveProperty("target_tool_name");
+    expect(rejected).not.toHaveProperty("summary");
+    expect(rejected).not.toHaveProperty("extra_key");
   });
 });

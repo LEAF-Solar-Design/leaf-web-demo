@@ -15,7 +15,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt } from "./spineSystemPrompt.js";
+import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
 import { BuildPlan, PLAN_CONFIRMATION_TTL_S, PlanBuildRequest, Questions, TurnAnswers, planDigest, planModeEnabled } from "../ports/index.js";
 import { ProjectPhotoInspection, photoRequest, PHOTO_FAILURE } from "./projectPhotoInspection.js";
 import { INTEGRATION_TOOL_INPUTS, SPINE_TOOL_NAMES as BASE_SPINE_TOOL_NAMES, ViewControlInput, ProjectPhotoAssignmentRequest, PHOTO_ASSIGNMENT_FAILURE, PHOTO_ASSIGNMENT_SUMMARY, type ProjectPhotoAssignmentInput } from "../ports/index.js";
@@ -187,6 +187,12 @@ export interface ConverseMessageInput {
 
 export function projectWithoutDrawing(contextPacket: Record<string, unknown>): boolean {
   return contextPacket.project_drawing === "none" && contextPacket.drawing_id === null;
+}
+
+export function isStudioDirect(contextPacket: Record<string, unknown>): boolean {
+  const inline = contextPacket.inline_authoring;
+  return typeof inline === "object" && inline !== null && !Array.isArray(inline)
+    && (inline as Record<string, unknown>).studio_direct === true;
 }
 
 export interface HandleMessageResult {
@@ -735,6 +741,7 @@ export class ConverseLoop {
         planApproved,
         approvedPlanId,
         projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
+        studioDirect: isStudioDirect(input.contextPacket),
         instantAssignment: input.instantAssignment,
         instantDrawingContext: input.instantDrawingContext,
         projectExecution: input.projectExecution,
@@ -775,7 +782,7 @@ export class ConverseLoop {
       const run = this.ports.runner.run({
         systemPrompt: SPINE_SYSTEM_PROMPT + "\nFor saved portfolio TEXT changes, use propose_project_page with the current project_material_context page revision and digest. It creates a private review proposal only. Use neither drawing overlays nor customize_platform for portfolio text." +
           "\nFor requested photo inspection use inspect_project_photo: catalog automatically traverses every page, then request previews for every unassigned original by stable material ID and preview digest. Group preview tool calls in parallel to cover the catalog within the turn budget; the host serializes witness validation. Continue with other photos if one preview fails; transport retries are bounded by the host. Only preview image blocks provide actual pixels; never claim unseen images were inspected. Assignments describe the current saved page only. After actual pixel inspection and the source catalog, use propose_project_photo_assignments for requested photo assignments with the current saved page revision/digest and material digest witnesses. Reconcile every catalog ID against inspected, proposed and saved IDs; report each unresolved photo and its reason, including proposals awaiting explicit save. Never infer photo content from filenames alone. Review privately; do not autonomously save or publish photos." + DEVICE_TOOL_GUIDANCE +
-          (planMode ? PLAN_MODE_PROMPT : "") + inlineReviewPrompt(input.contextPacket),
+          (planMode ? PLAN_MODE_PROMPT : "") + inlineReviewPrompt(input.contextPacket) + studioDirectPrompt(input.contextPacket),
         userMessage,
         ...(resumeSdkSessionId ? { resumeSdkSessionId } : {}),
         ...(resumeSdkSessionId
@@ -890,7 +897,12 @@ export class ConverseLoop {
     // instead of stopping at the build card. Never runs anything itself.
     if (state.pendingBuild && (stopReason === "end_turn" || stopReason === "cap_hit")) {
       try {
-        await emit("text_delta", { text: pendingBuildNextStep(state.pendingBuild) });
+        await emit("text_delta", {
+          text: pendingBuildNextStep(state.pendingBuild, {
+            studioDirect: isStudioDirect(input.contextPacket),
+            projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
+          }),
+        });
       } catch {
         // the transcript append failed; finalization below must still run
       }
@@ -962,6 +974,7 @@ export class ConverseLoop {
       planApproved: boolean;
       approvedPlanId?: string;
       projectWithoutDrawing: boolean;
+      studioDirect?: boolean;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
       projectExecution?: "canonical-read";
@@ -1611,8 +1624,12 @@ export class ConverseLoop {
       const publicationResult = tool === "request_publication" && !result.isError
         ? projectPublicationResult(result.content)
         : undefined;
+      const requestedAuthorTarget = tool === "author_tool" && !instant.planMode
+        && (args.target === "branch" || args.target === "archicad")
+        ? args.target
+        : undefined;
       const authoredStage = tool === "author_tool" && !result.isError
-        ? projectAuthorStageResult(result.content)
+        ? projectAuthorStageResult(result.content, requestedAuthorTarget)
         : undefined;
       await emit("tool_result", {
         tool,
@@ -1655,6 +1672,7 @@ export class ConverseLoop {
       /** The turn's shared USD meter (P4-S2c), or null when unbudgeted. */
       budgetMeter?: UsdBudgetMeter | null;
       planMode: boolean;
+      studioDirect?: boolean;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
       authoritySessionId?: string;
@@ -2031,11 +2049,11 @@ export class ConverseLoop {
             ctx.turnState.authorInFlight = false;
           }
           ctx.turnState.pendingBuild = pendingBuildOf(authored, authorTarget) ?? ctx.turnState.pendingBuild;
-          return ok(JSON.stringify(authorStageModelView(authored, authorTarget)));
+          return ok(JSON.stringify(authorStageModelView(authored, authorTarget, { studioDirect: ctx.studioDirect })));
         }
         const authored = await authorSend();
         ctx.turnState.pendingBuild = pendingBuildOf(authored, authorTarget) ?? ctx.turnState.pendingBuild;
-        return ok(JSON.stringify(authorStageModelView(authored, authorTarget)));
+        return ok(JSON.stringify(authorStageModelView(authored, authorTarget, { studioDirect: ctx.studioDirect })));
       }
 
       case "request_publication": {
@@ -2778,13 +2796,15 @@ export const AUTHOR_STAGE_MODEL_GUIDANCE =
 interface PendingBuild {
   changeSetId: string;
   toolName?: string;
-  target?: "archicad";
+  target?: "branch" | "archicad";
 }
 
-function isArchicadStage(authored: Record<string, unknown>, target?: "branch" | "archicad"): boolean {
+function stageTargetOf(authored: Record<string, unknown>, target?: "branch" | "archicad"): "branch" | "archicad" | undefined {
   const plan = authored.plan as { target?: unknown } | undefined;
-  return target === "archicad" || authored.tool_target === "archicad" ||
-    authored.target === "archicad" || plan?.target === "archicad";
+  for (const candidate of [authored.tool_target, authored.target, plan?.target, target]) {
+    if (candidate === "archicad" || candidate === "branch") return candidate;
+  }
+  return undefined;
 }
 
 /** Bounded so server text can never inject markup or prose into the chat line. */
@@ -2800,15 +2820,35 @@ function pendingBuildOf(authored: Record<string, unknown>, target?: "branch" | "
     ? authored.plan as Record<string, unknown> : {};
   const name = [plan.tool_name, authored.target_tool_name]
     .find((value): value is string => typeof value === "string" && PENDING_BUILD_TOOL_NAME.test(value));
-  return { changeSetId, ...(name ? { toolName: name } : {}), ...(isArchicadStage(authored, target) ? { target: "archicad" } : {}) };
+  const resolvedTarget = stageTargetOf(authored, target);
+  return { changeSetId, ...(name ? { toolName: name } : {}), ...(resolvedTarget ? { target: resolvedTarget } : {}) };
 }
 
-/** The line a build turn ends with: how to run the tool once the card shows it published. */
-function pendingBuildNextStep(build: PendingBuild): string {
+/** The line a build turn ends with: how to run or send the tool once staged. */
+function pendingBuildNextStep(
+  build: PendingBuild,
+  options?: { studioDirect?: boolean; projectWithoutDrawing?: boolean },
+): string {
+  const studioDirect = options?.studioDirect === true;
+  if (studioDirect) {
+    if (build.target === "branch") {
+      return "\n\nNext step: Studio is building and compile-checking this AutoCAD tool now. When it finishes, press Send to CAD in the header to publish it to AutoCAD.";
+    }
+    if (build.target === "archicad") {
+      return "\n\nNext step: Studio is building and checking this Archicad tool now. When it finishes, press Send to CAD in the header to download the package for Archicad.";
+    }
+    if (options?.projectWithoutDrawing) {
+      return "\n\nNext step: Studio is building this tool now. Upload a drawing or load the sample drawing on the canvas to run it.";
+    }
+    return "\n\nNext step: Studio is building this tool now and will run it on your drawing automatically when it finishes.";
+  }
+  const tool = build.toolName ?? "the new tool";
+  if (build.target === "branch") {
+    return `\n\nNext step: when the build card shows ${tool} compiled, press Deploy to AutoCAD or Approve on the build card to publish it to AutoCAD.`;
+  }
   if (build.target === "archicad") {
     return "\n\nNext step: download the staged package from the build card and open it in the Archicad runner.";
   }
-  const tool = build.toolName ?? "the new tool";
   const run = build.toolName ? `run ${build.toolName}` : "run it";
   return `\n\nNext step: when the build card shows ${tool} published, say "run it" and I will ${run} on this drawing.`;
 }
@@ -2859,15 +2899,27 @@ function planBuildFailureText(content: string): string {
  * and leave them there after the card shows the build published. Staged and
  * failed are terminal answers the model can act on, so they stay.
  */
-export function authorStageModelView(authored: Record<string, unknown>, target?: "branch" | "archicad"): Record<string, unknown> {
+export const STUDIO_DIRECT_STAGE_GUIDANCE =
+  "Progress shows inline in this conversation. Do not mention a build card, do not tell the user to say 'run it', and do not state queue position, wait time, or build, compile or publish status.";
+
+export function authorStageModelView(
+  authored: Record<string, unknown>,
+  target?: "branch" | "archicad",
+  options?: { studioDirect?: boolean },
+): Record<string, unknown> {
   if (authored?.contract !== "leaf.customization-stage-job.v1") return authored;
   const terminal = authored.status === "staged" || authored.status === "failed";
   const keep = ["contract", "change_set_id", "plan_confirmation_id", "change_kind", "target_tool_name",
     ...(terminal ? ["status", "error"] : [])];
   const view: Record<string, unknown> = {};
   for (const key of keep) if (authored[key] !== undefined) view[key] = authored[key];
-  if (isArchicadStage(authored, target)) {
+  const resolvedTarget = stageTargetOf(authored, target);
+  if (resolvedTarget === "archicad") {
     view.target = "archicad";
+  }
+  if (options?.studioDirect === true) {
+    view.guidance = STUDIO_DIRECT_STAGE_GUIDANCE;
+  } else if (resolvedTarget === "archicad") {
     view.guidance = "The build card shows authoring and compile progress and offers the download when the Archicad package is staged.";
   } else {
     view.guidance = AUTHOR_STAGE_MODEL_GUIDANCE;
@@ -2877,7 +2929,10 @@ export function authorStageModelView(authored: Record<string, unknown>, target?:
 
 /** Project only the validated service fields, never the human-facing summary. */
 /** The authoring card mounts from this: the change set id, never the app's whole answer. */
-function projectAuthorStageResult(content: string): Record<string, unknown> | undefined {
+export function projectAuthorStageResult(
+  content: string,
+  requestedTarget?: "branch" | "archicad",
+): Record<string, unknown> | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(content);
@@ -2892,10 +2947,18 @@ function projectAuthorStageResult(content: string): Record<string, unknown> | un
       || !boundedString(response.change_set_id)) {
     return undefined;
   }
+  const target = [response.target, response.tool_target, requestedTarget]
+    .find((value): value is "branch" | "archicad" => value === "branch" || value === "archicad");
+  const targetToolName = typeof response.target_tool_name === "string"
+    && PENDING_BUILD_TOOL_NAME.test(response.target_tool_name)
+    ? response.target_tool_name
+    : undefined;
   return {
     contract: response.contract,
     change_set_id: response.change_set_id,
     ...(boundedString(response.plan_confirmation_id) ? { plan_confirmation_id: response.plan_confirmation_id } : {}),
+    ...(target ? { target } : {}),
+    ...(targetToolName ? { target_tool_name: targetToolName } : {}),
   };
 }
 
