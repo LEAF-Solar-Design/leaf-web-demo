@@ -49,8 +49,10 @@ def store_source(provenance: Any) -> Optional[Tuple[str, int]]:
         return None
     return (drawing_id, version)
 
-def linked_store_version(manifest: Any, request_id: Any) -> Optional[int]:
-    workitem = workitem_for(request_id)
+def linked_store_version(manifest: Any, request_id: Any, source_digest: Optional[str] = None) -> Optional[int]:
+    # A digest-qualified workitem binds the replay to the exact edited bytes, so a reused
+    # request key with different content never reads as already synced.
+    workitem = workitem_for(request_id) + (f":{source_digest}" if source_digest else "")
     if not isinstance(manifest, dict):
         return None
     versions = manifest.get("versions")

@@ -72,7 +72,7 @@ def test_validates_then_saves_project_then_commits_store_and_releases(monkeypatc
     world = World(monkeypatch)
     result = world.run()
     assert world.kinds() == ["store_lock", "store_validate", "project_save", "store_commit", "store_release"]
-    assert world.calls[1][1] == 4 and world.calls[1][2] == sync.workitem_for(REQUEST)
+    assert world.calls[1][1] == 4 and world.calls[1][2] == f"{sync.workitem_for(REQUEST)}:{'d' * 64}"
     assert result["store"] == {"status": "synced", "drawing_id": "roof-a2", "version": 5,
                                "plan_sha256": "p" * 64, "commit": "dxf-sidecar"}
 
@@ -103,11 +103,37 @@ def test_store_write_failure_reports_project_saved_and_retryable(monkeypatch):
 
 
 def test_replay_skips_the_store_half(monkeypatch):
-    manifest = {"versions": [{"v": 1}, {"v": 5, "workitem_id": sync.workitem_for(REQUEST)}]}
+    manifest = {"versions": [{"v": 1}, {"v": 5, "workitem_id": f"{sync.workitem_for(REQUEST)}:{'d' * 64}"}]}
     world = World(monkeypatch, manifest=manifest)
     result = world.run()
     assert world.kinds() == ["project_save"]
     assert result["store"] == {"status": "synced", "drawing_id": "roof-a2", "version": 5, "replayed": True}
+
+
+def test_reused_key_with_other_bytes_is_not_a_replay(monkeypatch):
+    manifest = {"versions": [{"v": 5, "workitem_id": f"{sync.workitem_for(REQUEST)}:{'e' * 64}"}]}
+    world = World(monkeypatch, manifest=manifest)
+    world.run()
+    assert world.kinds()[:2] == ["store_lock", "store_validate"]
+
+
+def test_store_commit_raising_after_project_commit_reports_partial_save(monkeypatch):
+    world = World(monkeypatch)
+    from routers import drawings as store_routes_module
+    original = store_routes_module.save_plan_version_impl
+
+    def flaky(*args, commit, **kwargs):
+        if commit:
+            world.calls.append(("store_commit_raised",))
+            raise RuntimeError("store read failed")
+        return original(*args, commit=commit, **kwargs)
+
+    monkeypatch.setattr(store_routes_module, "save_plan_version_impl", flaky)
+    response = world.run()
+    body = json.loads(response.body)
+    assert response.status_code == 502
+    assert body["drawing_version"] and body["store"]["status"] == "failed" and body["store"]["retryable"] is True
+    assert world.kinds() == ["store_lock", "store_validate", "project_save", "store_commit_raised", "store_release"]
 
 
 def test_unbound_drawing_saves_project_only(monkeypatch):

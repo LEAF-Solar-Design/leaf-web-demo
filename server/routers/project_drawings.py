@@ -472,8 +472,11 @@ def _cad_sync(tenant, project_id, drawing_id, parent_version_id, raw, source_dig
                                          request_id=request_id, capability=capability)
         return {**result, "store": {"status": "unbound"}}
     store_id, store_tenant = source[0], str(org_id)
+    digest = str(source_digest or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise drawing_editor.EditorError("PROJECT_EDITOR_REQUEST_INVALID")
     backend = store_routes._backend(store_tenant)
-    linked = sync.linked_store_version(store.load_manifest(backend, store_tenant, store_id), request_id)
+    linked = sync.linked_store_version(store.load_manifest(backend, store_tenant, store_id), request_id, digest)
     if linked is not None:
         # Replay: the store half already committed for this request.
         result = drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_version_id, raw,
@@ -490,7 +493,7 @@ def _cad_sync(tenant, project_id, drawing_id, parent_version_id, raw, source_dig
     store_capability = lock["checkout_capability"]
     try:
         head, _key = store.resolve_version(backend, store_tenant, store_id, "head")
-        link = {"workitem_id": sync.workitem_for(request_id)}
+        link = {"workitem_id": f"{sync.workitem_for(request_id)}:{digest}"}
 
         def store_write(commit):
             upload = types.SimpleNamespace(file=io.BytesIO(raw), filename="drawing.dxf")
@@ -503,14 +506,19 @@ def _cad_sync(tenant, project_id, drawing_id, parent_version_id, raw, source_dig
             return _store_refusal(sync.refusal_for_store_response(refused.status_code, _response_json(refused)))
         result = drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_version_id, raw,
                                          request_id=request_id, capability=capability)
-        written = store_write(True)
+        try:
+            written = store_write(True)
+        except Exception:  # noqa: BLE001 - the project half is committed; report the partial save
+            _LOG.warning("cad_sync_store_commit_raised drawing=%s", store_id, exc_info=True)
+            written = None
         body = _response_json(written) if isinstance(written, Response) else None
-        version = (body or {}).get("new_version", {}).get("version") if written.status_code == 201 else None
+        status = written.status_code if isinstance(written, Response) else 500
+        version = (body or {}).get("new_version", {}).get("version") if status == 201 else None
         if not isinstance(version, int):
             # The project version is saved; the store half failed after validation.
             # A retry with the same Idempotency-Key replays the project half and
             # retries this one.
-            refusal = sync.refusal_for_store_response(written.status_code, body)
+            refusal = sync.refusal_for_store_response(status, body)
             return JSONResponse(status_code=refusal.status, headers=_NO_STORE, content=with_envelope_fields({
                 **result, "store": {"status": "failed", "drawing_id": store_id,
                                     "reason_code": refusal.code, "message": refusal.message,
