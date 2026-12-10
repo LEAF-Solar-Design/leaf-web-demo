@@ -1990,7 +1990,28 @@ def save_plan_version(drawing_id: str,
                       plan: str = Form(...),
                       tenant_id: str = Depends(deps.require_active_tenant),
                       x_checkout_capability: Optional[str] = Header(default=None)) -> Any:
-    """W4g-3b (one head): save a browser edit as a NEW VERSION through the
+    return save_plan_version_impl(drawing_id, file, parent_version, source_digest, plan,
+                                  tenant_id, x_checkout_capability)
+
+
+def save_plan_version_impl(drawing_id: str, file: Any, parent_version: int, source_digest: str,
+                           plan: str, tenant_id: Any, x_checkout_capability: Optional[str], *,
+                           project_link: Optional[Dict[str, str]] = None,
+                           commit: bool = True) -> Any:
+    """The body of POST /versions/plan, callable in-process.
+
+    G15: a project-editor Save commits the same edit here (server/routers/
+    project_drawings.py cad-sync). `project_link` is {"workitem_id"} recorded on
+    the store version (the project save's request key, so a retry finds it) and
+    REQUIRES a pullable plan: every leg that would otherwise drop the plan and
+    keep only the DXF refuses instead (422), because a store version AutoCAD
+    cannot pull is exactly the G15 defect. The live plan leg (an async job) is
+    refused for a project link. `commit=False` runs every validation and returns
+    None at the point where the version would be written, so the caller can
+    commit the project side between validation and the store write while it
+    holds the store lock. Any refusal is returned as the route's response.
+
+    W4g-3b (one head): save a browser edit as a NEW VERSION through the
     commit leg the SERVER picks (operator decision 1, 2026-09-04); the client
     never chooses. The body carries BOTH forms of the edit: the engine's exact
     DXF bytes (digest-bound, the F-3 contract) and the `plan`, the diff of the
@@ -2099,7 +2120,13 @@ def save_plan_version(drawing_id: str,
     plan_digest: Optional[str] = None
     plan_bytes: Optional[bytes] = None
     canonical = {}
-    required_plan_validation = leg != "dxf-sidecar" or bool(mutations.get("block_defs"))
+    required_plan_validation = (leg != "dxf-sidecar" or bool(mutations.get("block_defs"))
+                                or project_link is not None)
+    if project_link is not None and (leg == "dwg-plan-live" or not names_an_op):
+        return error_response(ErrorCode.BAD_PARAMS,
+                              "a project save can only sync a non-empty plan on the mock or "
+                              f"sidecar leg (leg {leg})",
+                              retryable=False, status_code=422)
     try:
         base_digest = write_loop.version_content_sha256(
             backend, str(tenant_id), drawing_id, head_v)
@@ -2289,7 +2316,7 @@ def save_plan_version(drawing_id: str,
                         for field in mutation_plan.STYLE_FIELDS)):
                     raise ValueError(properties_note)
             except Exception as exc:
-                if leg == "dxf-sidecar" and not required_result_comparison:
+                if leg == "dxf-sidecar" and not required_result_comparison and project_link is None:
                     plan_bytes = None
                     plan_digest = None
                 else:
@@ -2303,6 +2330,10 @@ def save_plan_version(drawing_id: str,
         # The fallback digest above supports existing integrity refusals only.
         # A stored replay plan must bind the parent's actual content.
         plan_bytes = None
+    if project_link is not None and plan_bytes is None:
+        return error_response(ErrorCode.INTERNAL,
+                              "the drawing store could not bind a pullable plan to this save",
+                              retryable=True, status_code=503)
 
     if leg == "dwg-plan-live":
         co = store.load_manifest(backend, str(tenant_id), drawing_id).get("checkout")
@@ -2382,6 +2413,11 @@ def save_plan_version(drawing_id: str,
                 "intake_sha256": intake_digest,
                 "note": "browser edit via the isolated engine worker"}
         cost = {"engine_usd": 0.0, "engine": "client-wasm"}
+
+    if project_link is not None:
+        meta["workitem_id"] = project_link["workitem_id"]
+    if not commit:
+        return None
 
     source_stored = False
     source_attempted = False

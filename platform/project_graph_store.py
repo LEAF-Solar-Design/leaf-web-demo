@@ -150,6 +150,31 @@ def resolve_version_binding(org_id, project_id, input_version_id, *, drawing_id=
                           head["version_id"], head["version_id"] == input_version_id, version)
 
 
+def import_root_provenance(org_id, project_id, drawing_id, version_id, *, conn=None):
+    """G15: the provenance of the newest live account import at or before `version_id`.
+
+    That import names the drawing-store drawing a CAD host is bound to. One indexed
+    read, no chain walk; None when the drawing has no import at or before the version."""
+    _ids(org_id, project_id, drawing_id, version_id)
+    if conn is None:
+        return db.run_transaction(lambda c: import_root_provenance(
+            org_id, project_id, drawing_id, version_id, conn=c))
+    with conn.cursor() as cur:
+        _scope(cur, org_id, project_id, drawing_id)
+        cur.execute(
+            "SELECT v.provenance FROM drawing_versions v JOIN drawing_versions p "
+            "ON p.org_id = v.org_id AND p.project_id = v.project_id AND p.drawing_id = v.drawing_id "
+            "WHERE p.org_id = %(org_id)s AND p.project_id = %(project_id)s "
+            "AND p.drawing_id = %(drawing_id)s AND p.version_id = %(version_id)s "
+            "AND p.deleted_at IS NULL AND v.deleted_at IS NULL AND v.seq <= p.seq "
+            "AND v.provenance->>'schema' = 'leaf.drawing-import.v1' "
+            "ORDER BY v.seq DESC LIMIT 1",
+            {"org_id": org_id, "project_id": project_id, "drawing_id": drawing_id,
+             "version_id": version_id})
+        row = cur.fetchone()
+    return None if row is None else row["provenance"]
+
+
 def _state(cur, org_id, project_id, drawing_id, *, for_update):
     cur.execute(
         "SELECT * FROM project_drawing_checkouts WHERE org_id = %(org_id)s "

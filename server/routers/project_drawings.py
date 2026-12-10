@@ -7,8 +7,9 @@ import re
 from typing import Annotated, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
+from starlette.responses import Response
 from psycopg import Error as PostgresError
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 
@@ -23,7 +24,7 @@ _NO_STORE = {"Cache-Control": "no-store"}
 _PROJECT_DRAWING_PATH = re.compile(
     r"^/api/projects/[^/]+/(?:solar-layout|drawing-versions/[^/]+/context|drawings/[^/]+/checkout|"
     r"drawings/[^/]+/versions/[^/]+/(?:physical|solar-reads|solar-schedule-comparison|"
-    r"solar-engineering-comparison|imports/solaredge-pdf(?:/report)?|editor(?:/restore)?|dxf|solar-layout(?:/operations)?)|"
+    r"solar-engineering-comparison|imports/solaredge-pdf(?:/report)?|editor(?:/restore|/cad-sync)?|dxf|solar-layout(?:/operations)?)|"
     r"drawings/[^/]+/solar-artifacts/[^/]+)/?$")
 _FAILURES = {
     "demo_actor_refused": (403, False),
@@ -230,7 +231,8 @@ def release_route(project_id: UUID, drawing_id: UUID, tenant=Depends(deps.requir
 
 
 # Browser edits publish both immutable DXF bytes and their derived intake in
-# the canonical project chain. These never enter the legacy drawing store.
+# the canonical project chain. The plain editor route never enters the legacy
+# drawing store; the cad-sync route below (G15) also commits the edit there.
 import project_drawing_editor as drawing_editor
 
 
@@ -423,6 +425,124 @@ async def project_editor_restore_route(project_id: UUID, drawing_id: UUID, paren
         idempotency_key: Optional[str] = Header(default=None)):
     return await _project_editor_write(request, tenant, project_id, drawing_id, parent_version_id,
         x_org_id, x_project_id, x_checkout_capability, idempotency_key, restore=True)
+
+
+# G15: the drawing store is the source of truth for CAD hosts (AutoCAD Pull reads
+# only it). A project-editor Save that carries the engine's mutation plan commits
+# to BOTH stores here, under both single-writer locks: the caller's project
+# checkout (X-Checkout-Capability) and a store checkout this route takes and
+# releases itself. Order: validate the plan against the store head (dry run, store
+# lock held), commit the project version, then the store version. A store head
+# whose content the plan does not fit refuses STORE_DIVERGED before anything is
+# written. A retry with the same Idempotency-Key replays both halves: the store
+# version carries workitem_id project-save:<key>. A drawing with no account
+# import (nothing for a CAD host to be bound to) saves to the project only.
+_CAD_SYNC_HOLDER = "studio-project-save"
+_CAD_SYNC_LOCK_TTL_S = 120
+
+
+def _store_refusal(refusal):
+    body = err_envelope(ErrorCode.INTERNAL if refusal.status >= 500 else ErrorCode.BAD_PARAMS,
+                        refusal.message, refusal.retryable)
+    body["error"]["reason_code"] = refusal.code
+    return JSONResponse(content=body, status_code=refusal.status, headers=_NO_STORE)
+
+
+def _response_json(response):
+    import json
+    try:
+        return json.loads(bytes(response.body).decode("utf-8"))
+    except Exception:  # noqa: BLE001 - a malformed refusal body maps to the generic refusal
+        return None
+
+
+def _cad_sync(tenant, project_id, drawing_id, parent_version_id, raw, source_digest, plan,
+              request_id, capability):
+    import io
+    import types
+    from routers import drawings as store_routes  # imports write_loop, which puts da/ on sys.path
+    import store  # da/store.py
+    import project_store_sync as sync
+
+    org_id, _actor = service._access(tenant, project_id, write=True)
+    root = service.graph_store().import_root_provenance(org_id, project_id, drawing_id, parent_version_id)
+    source = sync.store_source(root)
+    if source is None or root.get("source", {}).get("tenant_id") != str(org_id):
+        result = drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_version_id, raw,
+                                         request_id=request_id, capability=capability)
+        return {**result, "store": {"status": "unbound"}}
+    store_id, store_tenant = source[0], str(org_id)
+    backend = store_routes._backend(store_tenant)
+    linked = sync.linked_store_version(store.load_manifest(backend, store_tenant, store_id), request_id)
+    if linked is not None:
+        # Replay: the store half already committed for this request.
+        result = drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_version_id, raw,
+                                         request_id=request_id, capability=capability)
+        return {**result, "store": {"status": "synced", "drawing_id": store_id, "version": linked,
+                                    "replayed": True}}
+
+    lock = store_routes.acquire_checkout_route(
+        store_id, store_routes.CheckoutRequest(holder=_CAD_SYNC_HOLDER, ttl_s=_CAD_SYNC_LOCK_TTL_S),
+        tenant_id=store_tenant, x_checkout_capability=None)
+    if isinstance(lock, Response):
+        return _store_refusal(sync.refusal_for_store_response(
+            403 if lock.status_code == 409 else lock.status_code, _response_json(lock)))
+    store_capability = lock["checkout_capability"]
+    try:
+        head, _key = store.resolve_version(backend, store_tenant, store_id, "head")
+        link = {"workitem_id": sync.workitem_for(request_id)}
+
+        def store_write(commit):
+            upload = types.SimpleNamespace(file=io.BytesIO(raw), filename="drawing.dxf")
+            return store_routes.save_plan_version_impl(
+                store_id, upload, int(head), source_digest, plan, store_tenant, store_capability,
+                project_link=link, commit=commit)
+
+        refused = store_write(False)
+        if refused is not None:
+            return _store_refusal(sync.refusal_for_store_response(refused.status_code, _response_json(refused)))
+        result = drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_version_id, raw,
+                                         request_id=request_id, capability=capability)
+        written = store_write(True)
+        body = _response_json(written) if isinstance(written, Response) else None
+        version = (body or {}).get("new_version", {}).get("version") if written.status_code == 201 else None
+        if not isinstance(version, int):
+            # The project version is saved; the store half failed after validation.
+            # A retry with the same Idempotency-Key replays the project half and
+            # retries this one.
+            refusal = sync.refusal_for_store_response(written.status_code, body)
+            return JSONResponse(status_code=refusal.status, headers=_NO_STORE, content=with_envelope_fields({
+                **result, "store": {"status": "failed", "drawing_id": store_id,
+                                    "reason_code": refusal.code, "message": refusal.message,
+                                    "retryable": True}}))
+        return {**result, "store": {"status": "synced", "drawing_id": store_id, "version": version,
+                                    "plan_sha256": body.get("plan_sha256"), "commit": body.get("commit")}}
+    finally:
+        try:
+            store_routes.release_checkout_route(store_id, tenant_id=store_tenant,
+                                                x_checkout_capability=store_capability)
+        except Exception:  # noqa: BLE001 - the lease expires on its own; never mask the save outcome
+            _LOG.warning("cad_sync_store_release_failed drawing=%s", store_id)
+
+
+@router.post("/api/projects/{project_id}/drawings/{drawing_id}/versions/{parent_version_id}/editor/cad-sync")
+def project_editor_cad_sync_route(project_id: UUID, drawing_id: UUID, parent_version_id: UUID,
+        file: UploadFile = File(...), source_digest: str = Form(...), plan: str = Form(...),
+        tenant=Depends(deps.require_active_tenant),
+        x_org_id: Optional[UUID] = Header(default=None),
+        x_project_id: Optional[UUID] = Header(default=None),
+        x_checkout_capability: Optional[str] = Header(default=None),
+        idempotency_key: Optional[str] = Header(default=None)):
+    def operation():
+        _headers(tenant, project_id, x_org_id, x_project_id)
+        service._access(tenant, project_id, write=True)
+        request_id = drawing_editor.request_uuid(idempotency_key)
+        raw = file.file.read(drawing_editor.MAX_DXF_BYTES + 1)
+        if len(raw) > drawing_editor.MAX_DXF_BYTES:
+            raise drawing_editor.EditorError("PROJECT_EDITOR_TOO_LARGE", 413)
+        return _cad_sync(tenant, project_id, drawing_id, parent_version_id, raw, source_digest, plan,
+                         request_id, x_checkout_capability)
+    return _editor_dispatch(operation)
 
 
 # These output endpoints share only the existing context and response helpers.
