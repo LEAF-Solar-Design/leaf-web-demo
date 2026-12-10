@@ -2208,6 +2208,19 @@ export async function withdrawAuthorStage(changeSetId, signal) {
   return result
 }
 
+// Delete a built, unpublished tool (owner or editor). The server refuses published
+// tools and repeats answer deleted: true, so a double click is harmless.
+export async function deleteAuthorStage(changeSetId, signal) {
+  const result = await http(`/api/author/stages/${encodeURIComponent(changeSetId)}/delete`, {
+    method: 'POST', headers: { 'X-Tenant-Id': TENANT }, signal,
+  })
+  if (result?.contract !== 'leaf.customization-stage-delete.v1' || result.deleted !== true
+    || result.change_set_id !== changeSetId) {
+    throw new Error('Invalid build delete response.')
+  }
+  return result
+}
+
 export async function getAuthorStageSource(changeSetId, commit, signal) {
   const path = `/api/author/stages/${encodeURIComponent(changeSetId)}?view=source`
   const response = await apiFetch(`${API_BASE}${path}`, {

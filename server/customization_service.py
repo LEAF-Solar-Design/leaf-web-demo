@@ -77,6 +77,11 @@ from solar_authored_graph import reads_graph
 
 CONTRACT = "leaf.customization.v1"
 CUSTOMIZATION_ERROR_MESSAGES = {
+    "tool_published": "This tool is published, so it cannot be deleted here. Remove it from your tools instead.",
+    "tool_publication_pending": "This tool is being published, so it cannot be deleted.",
+    "tool_build_in_progress": "This build has not finished. Withdraw it instead.",
+    "tool_not_deletable": "This build cannot be deleted.",
+    "tool_in_use": "A project still uses this tool version. Switch the project to another version first.",
     "author_budget_exhausted": "This build reached the turn's spending limit before it finished.",
     "budget_target_unsupported": "A spending limit is only supported for Studio tool builds.",
     "customization_stage_queue_full": "Tool builds are busy right now. This request was not queued and was not counted against your daily builds. Try again in a few minutes.",
@@ -2311,6 +2316,15 @@ class CustomizationService:
         except ToolRecordFieldError as exc:
             raise CustomizationServiceError("record_fields_invalid", 503) from exc
         result = self.stage_status_change(change)
+        if (result["status"] == "staged" and change.state is ChangeState.STAGED
+                and change.change_kind in {"create", "revise"}):
+            # Advisory UI hint only; the delete route re-checks role, tenant and state.
+            try:
+                binding = _binding(tenant)
+            except CustomizationServiceError:
+                binding = None
+            if binding is not None and getattr(binding, "role", None) in {"owner", "editor"}:
+                result["deletable"] = True
         import customization_stage_grants
 
         if (customization_stage_grants.ttl_s() is not None
@@ -2556,7 +2570,26 @@ class CustomizationService:
             if response is not None:
                 response.close()
 
+    def _change_deleted(self, change: ChangeSet) -> bool:
+        if change.state is not ChangeState.REJECTED:
+            return False
+        probe = getattr(self.store, "change_set_deleted", None)
+        return bool(probe and probe(tenant_id=change.tenant_id, change_set_id=change.change_set_id))
+
     def stage_status_change(self, change: ChangeSet) -> dict[str, Any]:
+        if self._change_deleted(change):
+            # A deleted built tool reports only its tombstone: no receipt, source or plan.
+            return {
+                "contract": "leaf.customization-stage-job.v1",
+                "change_set_id": change.change_set_id,
+                "status": "deleted",
+                "change_kind": change.change_kind,
+                "attempt": change.stage_attempt,
+                "phase": "deleted",
+                "updated_at": change.updated_at,
+                "poll_url": f"/api/author/stages/{change.change_set_id}",
+                "retry_after_ms": 1000,
+            }
         if change.staged_commit and change.catalog_digest:
             status = "staged"
         elif change.state is ChangeState.FAILED:

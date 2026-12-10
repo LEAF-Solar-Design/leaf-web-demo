@@ -1293,6 +1293,47 @@ def withdraw_stage(change_set_id: str, tenant=Depends(deps.require_tenant)) -> D
         return _customization_error(CustomizationServiceError("customization_stage_failed", 503), cause=exc)
 
 
+_DELETE_REFUSALS = {
+    "tool_published": 409, "tool_publication_pending": 409,
+    "tool_build_in_progress": 409, "tool_not_deletable": 409, "tool_in_use": 409,
+}
+
+
+@router.post("/api/author/stages/{change_set_id}/delete")
+def delete_stage(change_set_id: str, tenant=Depends(deps.require_tenant)) -> Dict[str, Any]:
+    """Delete a built, unpublished tool: owner or editor of this tenant only, idempotent.
+
+    Soft delete (terminal state plus an audited tombstone); published tools, tools on
+    their way to publication and builds a project plugin version still records refuse.
+    """
+    try:
+        if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", change_set_id):
+            raise CustomizationServiceError("invalid_recovery_request", 422)
+        binding = customization_service._binding(tenant)
+        if binding.role not in {"owner", "editor"}:
+            raise CustomizationServiceError("tenant_role_denied", 403)
+        if not _admit_review_call(binding.subject):
+            raise CustomizationServiceError("review_rate_limited", 429)
+        service = CustomizationService.configured()
+        result = service.store.delete_staged(
+            tenant_id=str(tenant), change_set_id=change_set_id,
+            actor_subject=binding.subject, actor_role=binding.role,
+        )
+        if not result["deleted"]:
+            reason = result["reason"]
+            raise CustomizationServiceError(reason, _DELETE_REFUSALS.get(reason, 409))
+        if not result["already"]:
+            _emit_author_event("author.tool_deleted", tenant, {"change_set_id": change_set_id})
+        return {"contract": "leaf.customization-stage-delete.v1", "change_set_id": change_set_id,
+                "deleted": True, "already_deleted": result["already"]}
+    except ChangeSetNotFoundError:
+        return _customization_error(CustomizationServiceError("change_set_not_found", 404))
+    except CustomizationServiceError as exc:
+        return _customization_error(exc)
+    except Exception as exc:
+        return _customization_error(CustomizationServiceError("customization_stage_failed", 503), cause=exc)
+
+
 @router.get("/api/author/stages/{change_set_id}")
 def stage_status_route(
     change_set_id: str, request: Request, tenant=Depends(deps.require_tenant)

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { authHeaders, config, getAuthorStage, getAuthorStageSource, postReview, reviewContext, testRunAuthorStage, withdrawAuthorStage } from '../../api.js'
+import { authHeaders, config, deleteAuthorStage, getAuthorStage, getAuthorStageSource, postReview, reviewContext, testRunAuthorStage, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
 import { announceCatalogPublication } from '../../lib/catalogPublications.js'
@@ -375,6 +375,9 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const [withdrawing, setWithdrawing] = useState(false)
   const [withdrawMessage, setWithdrawMessage] = useState('')
   const [withdrawClosed, setWithdrawClosed] = useState(false)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteMessage, setDeleteMessage] = useState('')
   // Staged host package: tool.json params form and the Studio emulator test run.
   const [toolSpec, setToolSpec] = useState(null) // { commit, fields } | { commit, error }
   const [paramValues, setParamValues] = useState({})
@@ -427,7 +430,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         })
         const published = [next.status, next.publication?.state, decision?.status].includes('published')
         const awaitingRun = published && next.target === 'branch' && !next.branch?.last_run
-        pollStopped.current = next.status === 'failed' || denied || next.review?.decision === 'request_changes'
+        pollStopped.current = next.status === 'failed' || next.status === 'deleted' || denied || next.review?.decision === 'request_changes'
           || (next.target === 'archicad' && next.status === 'staged')
           || ['denied', 'superseded', 'rolled_back'].includes(next.publication?.state)
           || [next.status, decision?.status].includes('denied')
@@ -740,6 +743,32 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       setWithdrawing(false)
     }
   }
+  const deleteBuild = async () => {
+    if (deleting || stage?.status !== 'staged' || stage.deletable !== true || published) return
+    setDeleting(true)
+    setDeleteMessage('')
+    track('build.delete_clicked')
+    try {
+      await deleteAuthorStage(changeSetId)
+      setConfirmingDelete(false)
+      refreshStage()
+    } catch (e) {
+      const reason = e?.body?.reason_code
+      setDeleteMessage(reason === 'tool_published' || reason === 'tool_publication_pending'
+        ? 'This tool is published or being published, so it cannot be deleted.'
+        : reason === 'tool_in_use' ? 'A project still uses this tool version. Switch the project to another version first.'
+          : e?.status === 403 ? 'Only an account owner or editor can delete a tool.'
+            : 'Could not delete. Try again.')
+    } finally {
+      setDeleting(false)
+    }
+  }
+  if (stage?.status === 'deleted') {
+    return <section ref={card} className="inline-authoring" aria-label="Tool authoring" data-converse-role="authoring">
+      <h4>{plan?.title || 'Tool build'}</h4>
+      <dl className="inline-build-rows"><dt>Build</dt><dd>Deleted. It was never published.</dd></dl>
+    </section>
+  }
   return <section ref={card} className="inline-authoring" aria-label="Tool authoring" data-converse-role="authoring">
     <h4>{plan?.title || 'Tool build'}</h4>
     <dl className="inline-build-rows">
@@ -751,6 +780,16 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         {stage?.status === 'queued' && stage.withdrawable === true && !withdrawClosed
           && <button type="button" className="chip-neutral" disabled={withdrawing} onClick={withdraw}>Withdraw</button>}
         {withdrawMessage && <p>{withdrawMessage}</p>}
+        {stage?.status === 'staged' && stage.deletable === true && !published && (confirmingDelete
+          ? <div className="inline-actions" role="group" aria-label="Confirm delete">
+            <p>Delete this built tool? It has not been published. This cannot be undone.</p>
+            <button type="button" className="chip-act" disabled={deleting} onClick={deleteBuild}>
+              {deleting ? 'Deleting...' : 'Delete tool'}</button>
+            <button type="button" className="chip-neutral" disabled={deleting}
+              onClick={() => { setConfirmingDelete(false); setDeleteMessage('') }}>Cancel</button>
+          </div>
+          : <button type="button" className="chip-neutral" onClick={() => setConfirmingDelete(true)}>Delete</button>)}
+        {deleteMessage && <p role="alert">{deleteMessage}</p>}
         {stage?.status === 'failed' && <p>{string(stage.error?.message) || `This build did not finish${string(stage.error?.reason_code) ? ` (${stage.error.reason_code})` : ''}.`}</p>}</dd>
       <dt>Compile</dt><dd>{attempts.length > 0 && <ul>{attempts.map(row => <li key={row.attempt} title={attemptLabel(row)}>{attemptLabel(row, { limit: 3 })}</li>)}</ul>}
         {!attempts.length && (!cadBuild ? notApplicable : ['queued', 'running'].includes(stage?.status) ? 'Not yet' : notReported)}

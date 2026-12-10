@@ -839,6 +839,69 @@ class SQLiteCustomizationStore(CustomizationRepository):
             )
             return {"withdrawn": True, "revoked": True}
 
+    # Deleting a built tool is a soft delete with no schema change: the staged row ends
+    # in the terminal REJECTED state (so it can never be reviewed, published or have its
+    # source read) and the audit trail carries the tombstone reason code. Idempotent.
+    TOOL_DELETED_REASON = "tool_deleted"
+
+    def _project_plugin_references(self, conn: Any, tenant_id: str, change_set_id: str) -> int:
+        """Live project plugin rows recorded from this change set (none outside PostgreSQL)."""
+        return 0
+
+    def change_set_deleted(self, *, tenant_id: str, change_set_id: str) -> bool:
+        self.initialize()
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT 1 AS hit FROM customization_audit_events WHERE tenant_id = ? "
+                "AND change_set_id = ? AND reason_code = ? LIMIT 1",
+                (tenant_id, change_set_id, self.TOOL_DELETED_REASON),
+            ).fetchone()
+        return row is not None
+
+    def delete_staged(
+        self, *, tenant_id: str, change_set_id: str, actor_subject: str, actor_role: str,
+    ) -> dict[str, Any]:
+        """Delete a built, unpublished tool. Refuses anything published or on its way there.
+
+        Returns ``{"deleted": True, "already": bool}`` or raises CustomizationStoreError
+        subclasses; the caller maps ``reason`` codes to HTTP refusals.
+        """
+        actor_subject = require_bounded(actor_subject, "actor_subject", 300)
+        idempotency_key = f"tool-deleted:{change_set_id}"
+        with self._transaction() as conn:
+            row = self._find_change_set(conn, tenant_id, change_set_id)
+            deleted = conn.execute(
+                "SELECT 1 AS hit FROM customization_audit_events WHERE tenant_id = ? "
+                "AND change_set_id = ? AND reason_code = ? LIMIT 1",
+                (tenant_id, change_set_id, self.TOOL_DELETED_REASON),
+            ).fetchone()
+            if deleted is not None:
+                return {"deleted": True, "already": True}
+            if row.state in (ChangeState.PUBLISHED, ChangeState.ROLLED_BACK):
+                return {"deleted": False, "reason": "tool_published"}
+            if row.state in (ChangeState.AWAITING_APPROVAL, ChangeState.APPROVED,
+                             ChangeState.PUBLISHING):
+                return {"deleted": False, "reason": "tool_publication_pending"}
+            if row.state in (ChangeState.CREATED, ChangeState.STAGING):
+                return {"deleted": False, "reason": "tool_build_in_progress"}
+            if row.state is not ChangeState.STAGED or row.change_kind not in {"create", "revise"}:
+                return {"deleted": False, "reason": "tool_not_deletable"}
+            publication = conn.execute(
+                "SELECT status FROM customization_publication_requests "
+                "WHERE tenant_id = ? AND change_set_id = ?",
+                (tenant_id, change_set_id),
+            ).fetchone()
+            if publication is not None and publication["status"] != "denied":
+                return {"deleted": False, "reason": "tool_publication_pending"}
+            if self._project_plugin_references(conn, tenant_id, change_set_id) > 0:
+                return {"deleted": False, "reason": "tool_in_use"}
+            self._transition_row(
+                conn, row, ChangeState.REJECTED, row.version, idempotency_key,
+                expected_state=ChangeState.STAGED, reason_code=self.TOOL_DELETED_REASON,
+                audit_fields={"deleted_by": actor_subject, "deleted_by_role": actor_role},
+            )
+            return {"deleted": True, "already": False}
+
     def stage_queue_depth(self) -> int:
         self.initialize()
         with self._connection() as conn:
