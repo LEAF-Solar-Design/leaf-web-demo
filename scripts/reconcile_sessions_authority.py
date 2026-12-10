@@ -32,8 +32,32 @@ params, approval payloads, or the database URL.
 ``--mode backfill --scope annex`` uses a separate bounded, read-only-source
 path. It defaults to dry run; ``--apply`` inserts only after complete source
 validation and conflict comparison. Its receipt defaults to
-``annex-backfill-receipt.json`` (override with ``--receipt``). Production is
-refused until a later step supplies signed-card and maintained-fence checks.
+``annex-backfill-receipt.json`` (override with ``--receipt``; ``--receipt -``
+prints it to stdout only, for a read-only container). Every apply re-reads the
+SQLite source through a fresh read-only handle before COMMIT and rolls back if
+its digest or file identity moved (the maintained source fence).
+
+``--production`` is implemented for the annex backfill only, and only as an
+apply: ``--mode backfill --scope annex --apply --production --approval ID``.
+Before either store opens it refuses unless ``SESSIONS_DB`` is set and names
+the source being read, ``LEAF_SESSIONS_STORE`` is ``dual_write`` or
+``dual_write_shadow`` (sessions are mirrored, so the annex parents are in
+PostgreSQL) and ``LEAF_SESSION_ANNEX_STORE`` is ``legacy`` (SQLite is still the
+annex authority, so nothing serving writes the target tables and an insert can
+never resurrect or shadow a live PostgreSQL row). The run is insert-only,
+idempotent (a re-run inserts nothing), aborts with zero writes on any
+conflicting or invalid row, locks both target tables against every writer, and
+records the approval id and the observed selectors in its receipt. The approval
+is an attestation from the one-shot rail that launched the task; this command
+cannot verify it cryptographically, so the mechanical checks above are the
+fence. Annex writes that land after the run and before the
+``postgres`` flip are caught by ``--mode parity --scope all --require-exact``,
+which is the cutover gate.
+
+``--mode backfill --scope sessions`` is a dry run unless ``--apply`` is passed,
+like the annex scope: without it PostgreSQL is opened read-only and nothing is
+inserted. The SQLite source is never written unless a legacy table is missing
+entirely and ``--apply`` asks for the app's schema bootstrap.
 
 ``--mode parity --scope all --require-exact`` is a separate, read-only gate
 over all five table pairs. Unlike the historical coverage check, it rejects
@@ -57,6 +81,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import functools
 import hashlib
 import importlib.util
 import json
@@ -1136,16 +1161,37 @@ def _insert_snapshot(
     return inserted
 
 
-def reconcile(*, sqlite_path: Path, mode: str) -> dict[str, Any]:
+def _source_needs_bootstrap(path: Path) -> bool:
+    """True only when a legacy table is absent; probed through a read-only handle.
+
+    Missing COLUMNS never need the bootstrap (the snapshot reads them as NULL),
+    so a source the app already maintains is never opened writable.
+    """
+    if not path.exists():
+        return True
+    connection = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        found = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    finally:
+        connection.close()
+    return not set(LEGACY_TABLES.values()) <= found
+
+
+def reconcile(*, sqlite_path: Path, mode: str, apply: bool = False) -> dict[str, Any]:
+    """``backfill`` inserts only with ``apply``; without it, a read-only dry run."""
     if mode not in ("backfill", "parity"):
         raise RuntimeError(f"unsupported mode {mode!r}")
-    if mode == "backfill":
+    if apply and mode != "backfill":
+        raise RuntimeError("--apply is only valid with --mode backfill")
+    writes = mode == "backfill" and apply
+    if writes and _source_needs_bootstrap(sqlite_path):
         _ensure_source_schema(sqlite_path)
     source = _sqlite_snapshot(sqlite_path)
     source_digest = authority_digest(source)
     database = _platform_db()
     database.assert_schema_current()
-    read_only = mode == "parity"
+    read_only = not writes
     with database.transaction(
         isolation="repeatable read" if read_only else "serializable",
         read_only=read_only,
@@ -1160,7 +1206,7 @@ def reconcile(*, sqlite_path: Path, mode: str) -> dict[str, Any]:
         target = _postgres_snapshot(connection)
         analysis = _analyze(source, target)
         inserted = {table: 0 for table in TABLE_COLUMNS}
-        if mode == "backfill" and any(
+        if writes and any(
             analysis["insertable"][table] for table in TABLE_COLUMNS
         ):
             inserted = _insert_snapshot(connection, analysis["insertable"])
@@ -1206,6 +1252,7 @@ def reconcile(*, sqlite_path: Path, mode: str) -> dict[str, Any]:
         return {
             "schema": "leaf.sessions-authority-reconciliation.v2",
             "mode": mode,
+            "dry_run": mode == "backfill" and not writes,
             "reconciled": reconciled,
             "source_stable": source_stable,
             "empty_source_populated_target": empty_source_populated_target,
@@ -1667,7 +1714,24 @@ ANNEX_BATCH_ROWS = 500
 ANNEX_BATCH_BYTES = 64 * 1024 * 1024
 _ANNEX_MAX_BYTES = ANNEX_BATCH_BYTES
 _ANNEX_DEADLINE_SECONDS = 15 * 60
-_ANNEX_POLICIES = frozenset(("confirm_all", "auto_approve_reads", "plan_first"))
+_ANNEX_APPROVAL_RE = re.compile(r"[a-z0-9][a-z0-9-]{3,39}")
+_ANNEX_PRODUCTION_SESSIONS_MODES = frozenset(("dual_write", "dual_write_shadow"))
+
+
+@functools.lru_cache(maxsize=1)
+def _annex_policies() -> frozenset:
+    """The app's own policy vocabulary (0029 plus 0124's ``studio_direct``).
+
+    Read from ``session_policy.POLICIES`` rather than restated here: a copy
+    went stale when 0124 widened the CHECK, and every annex run against a
+    current schema then refused with "CHECK unavailable".
+    """
+    server_dir = str(ROOT / "server")
+    if server_dir not in sys.path:
+        sys.path.insert(0, server_dir)
+    from session_policy import POLICIES
+
+    return frozenset(POLICIES)
 
 
 class AnnexError(RuntimeError):
@@ -1750,7 +1814,7 @@ def _annex_invalid(manifest: Any, row: Mapping) -> list[str]:
             # PostgreSQL text cannot represent NUL even though SQLite can.
             bad = not isinstance(value, str) or "\x00" in value
             if column.name == "policy":
-                bad = bad or value not in _ANNEX_POLICIES
+                bad = bad or value not in _annex_policies()
         elif column.pg_type == "bigint":
             bad = type(value) is not int or not 0 <= value <= 2**63 - 1
         else:
@@ -1884,9 +1948,11 @@ def _annex_target_schema(connection: Any, manifests: tuple, deadline: float) -> 
             valid_check = any(d in ("CHECKtranscript_seq>=0", "CHECKtranscript_seq>=0::bigint")
                               for d in definitions)
         else:
+            policies = _annex_policies()
+            shape = "CHECKpolicy=ANYARRAY[" + ",".join("V" for _ in policies) + "]"
             valid_check = any(
-                re.sub(r"'[^']*'::text", "V", d) == "CHECKpolicy=ANYARRAY[V,V,V]" and
-                set(re.findall(r"'([^']*)'", d)) == _ANNEX_POLICIES for d in definitions)
+                re.sub(r"'[^']*'::text", "V", d) == shape and
+                set(re.findall(r"'([^']*)'", d)) == policies for d in definitions)
         if not valid_check:
             raise AnnexError(f"annex: PostgreSQL {manifest.target_table} CHECK unavailable")
     identity = dict(_annex_execute(connection, deadline,
@@ -1952,22 +2018,118 @@ def _annex_transaction(database: Any, apply: bool, deadline: float) -> Iterator[
             _annex_check_deadline(deadline)
 
 
+def _annex_selector(name: str) -> str:
+    # Same parse as session_annex.store_mode() and session_store._store_mode():
+    # absent means legacy, values are stripped and lowercased, typos refuse.
+    value = os.environ.get(name, "legacy").strip().lower()
+    server_dir = str(ROOT / "server")
+    if server_dir not in sys.path:
+        sys.path.insert(0, server_dir)
+    from session_annex import STORE_MODES
+
+    if value not in STORE_MODES:
+        raise AnnexError(f"annex: production refused; {name} is not a supported store mode")
+    return value
+
+
+def _annex_production_guard(sqlite_path: Path, apply: bool, approval: str | None) -> dict:
+    """Refuse a production annex backfill unless the live posture admits it.
+
+    Runs before either store is opened. Fails closed on every missing input.
+    Returns the observed selectors for the receipt.
+    """
+    if not apply or approval is None:
+        raise AnnexError("annex: production requires --apply --approval ID")
+    if not isinstance(approval, str) or not _ANNEX_APPROVAL_RE.fullmatch(approval):
+        raise AnnexError("annex: production approval id must match [a-z0-9][a-z0-9-]{3,39}")
+    configured = os.environ.get("SESSIONS_DB", "").strip()
+    if not configured:
+        raise AnnexError("annex: production refused; SESSIONS_DB is not set")
+    if Path(configured).resolve() != Path(sqlite_path).resolve():
+        raise AnnexError("annex: production refused; source is not the app's SESSIONS_DB")
+    sessions_mode = _annex_selector("LEAF_SESSIONS_STORE")
+    annex_mode = _annex_selector("LEAF_SESSION_ANNEX_STORE")
+    if sessions_mode not in _ANNEX_PRODUCTION_SESSIONS_MODES:
+        raise AnnexError("annex: production refused; LEAF_SESSIONS_STORE must be dual_write"
+                         " or dual_write_shadow")
+    if annex_mode != "legacy":
+        raise AnnexError("annex: production refused; LEAF_SESSION_ANNEX_STORE must be legacy")
+    return {"LEAF_SESSIONS_STORE": sessions_mode, "LEAF_SESSION_ANNEX_STORE": annex_mode}
+
+
+def _annex_source_fingerprint(source: sqlite3.Connection, manifests: tuple, deadline: float) -> str:
+    """Recompute the source digest exactly as reconcile_annex builds it.
+
+    Only meaningful after validation found zero invalid rows (any invalid row
+    aborts first), so every row contributes. NULL primary keys are counted in
+    the per-table total, so one appearing later changes the fingerprint.
+    """
+    digest = hashlib.sha256(b"leaf.annex.source.v1\x00")
+    for manifest in manifests:
+        digest.update(b"T")
+        _annex_hash_value(digest, manifest.source_table)
+        for column in manifest.columns:
+            _annex_hash_value(digest, column)
+        scanned = _annex_source_execute(source, deadline,
+            f"SELECT count(*) FROM {manifest.source_table} WHERE {manifest.primary_key} IS NULL"
+        ).fetchone()[0]
+        for batch in _annex_batches(source, manifest, deadline):
+            for row in batch:
+                scanned += 1
+                digest.update(b"R")
+                for column in manifest.column_constraints:
+                    _annex_hash_value(digest, row[column.name], column.pg_type)
+        digest.update(b"E")
+        digest.update(struct.pack(">Q", scanned))
+    return digest.hexdigest()
+
+
+def _annex_open_source(sqlite_path: Path, deadline: float) -> sqlite3.Connection:
+    source = sqlite3.connect(sqlite_path.resolve().as_uri() + "?mode=ro", uri=True,
+                             timeout=min(5.0, max(0.0, deadline - time.monotonic())))
+    source.row_factory = sqlite3.Row
+    return source
+
+
+def _annex_assert_source_stable(sqlite_path: Path, identity: tuple, manifests: tuple,
+                                expected: str, deadline: float) -> None:
+    """The maintained source fence: SQLite must still be the snapshot we compared.
+
+    A fresh read-only handle sees every commit since the snapshot opened, so a
+    legacy annex write during the run moves the digest and the PostgreSQL
+    transaction rolls back instead of certifying a pair that never coexisted.
+    """
+    stat = sqlite_path.resolve().stat()
+    if (stat.st_dev, stat.st_ino) != identity:
+        raise AnnexError("annex: SQLite source identity changed; transaction rolled back")
+    fresh = _annex_open_source(sqlite_path, deadline)
+    try:
+        _annex_source_execute(fresh, deadline, "PRAGMA query_only = ON")
+        _annex_source_execute(fresh, deadline, "BEGIN")
+        current = _annex_source_fingerprint(fresh, manifests, deadline)
+    finally:
+        fresh.close()
+    if current != expected:
+        raise AnnexError("annex: SQLite source changed during the run; transaction rolled back")
+
+
 def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
-                    production: bool = False, signed_card: Path | None = None) -> dict:
+                    production: bool = False, approval: str | None = None) -> dict:
     """Frozen source, complete validation, complete comparison, then inserts.
 
-    Production remains refused even with every flag: this step has no card or
-    maintained-fence verifier. A non-production apply requires quiesced writers
-    operationally; its receipt is not proof of a production fence.
+    Every apply holds both target tables in SHARE ROW EXCLUSIVE mode and, before
+    COMMIT, proves the SQLite source unchanged (``_annex_assert_source_stable``).
+    Production additionally passes ``_annex_production_guard`` before any store
+    opens: an approval id, the app's own SESSIONS_DB, sessions mirrored
+    (dual_write or dual_write_shadow) and the annex still on legacy.
     """
-    if production:
-        if not apply or not signed_card:
-            raise AnnexError("annex: production requires --apply --signed-card CARD")
-        raise AnnexError("annex: production refused; signed-card and fence checks are implemented by a later step")
+    selectors = _annex_production_guard(sqlite_path, apply, approval) if production else None
     deadline = time.monotonic() + _ANNEX_DEADLINE_SECONDS
     manifests = _annex_manifests()
     receipt = {"schema": "leaf.sessions-annex-backfill.v1", "mode": "backfill", "scope": "annex",
                "dry_run": not apply, "success": False, "inserted_total": 0,
+               "production": production, "approval": approval if production else None,
+               "selectors": selectors, "source_stable": None,
                "source_digest": None, "schema_identities": {}, "tables": {}}
     for manifest in manifests:
         receipt["tables"][manifest.target_table] = {
@@ -1977,9 +2139,9 @@ def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
     source = None
     try:
         _annex_check_deadline(deadline)
-        source = sqlite3.connect(sqlite_path.resolve().as_uri() + "?mode=ro", uri=True,
-                                timeout=min(5.0, max(0.0, deadline - time.monotonic())))
-        source.row_factory = sqlite3.Row
+        stat = sqlite_path.resolve().stat()
+        identity = (stat.st_dev, stat.st_ino)
+        source = _annex_open_source(sqlite_path, deadline)
         _annex_source_execute(source, deadline, "PRAGMA query_only = ON")
         _annex_source_execute(source, deadline, "BEGIN")
         receipt["schema_identities"]["sqlite"] = _annex_source_schema(source, manifests, deadline)
@@ -2080,6 +2242,11 @@ def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
                         tuple(row[c] for row in batch for c in manifest.columns))
                     receipt["tables"][manifest.target_table]["inserted"] += len(batch)
                     del line, batch
+                # Still inside the PostgreSQL transaction and its table locks.
+                receipt["source_stable"] = False
+                _annex_assert_source_stable(sqlite_path, identity, manifests,
+                                            receipt["source_digest"], deadline)
+                receipt["source_stable"] = True
             _annex_check_deadline(deadline)
         # Only count committed inserts after the transaction context exits.
         receipt["inserted_total"] = sum(e["inserted"] for e in receipt["tables"].values())
@@ -2180,7 +2347,7 @@ def _parity_encode_row(spec: Mapping, row: Mapping) -> tuple[tuple[bytes, ...], 
         invalid.append("seq")
     if row.get("consumed") in (1, True) and row.get("decided") not in (1, True):
         invalid.append("consumed")
-    if "policy" in row and row["policy"] not in _ANNEX_POLICIES:
+    if "policy" in row and row["policy"] not in _annex_policies():
         invalid.append("policy")
     return tuple(encoded), invalid
 
@@ -2867,6 +3034,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--production", action="store_true")
     parser.add_argument("--signed-card", type=Path)
+    parser.add_argument("--approval", help="production annex backfill: the rail's approval id")
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--fence-file", type=Path)
@@ -2951,21 +3119,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(str(exc) if isinstance(exc, BaselineError) else
                   "baseline: observation or receipt unavailable", file=sys.stderr)
             return 2
-    if args.production:
+    if args.production and args.scope != "annex":
         # Flags alone never authorize production; refuse before opening either
-        # store or a receipt, including on the older default sessions scope.
-        if not args.apply or not args.signed_card:
-            print("annex: production requires --apply --signed-card CARD", file=sys.stderr)
-        else:
-            print("annex: production refused; signed-card and fence checks are implemented by a later step",
-                  file=sys.stderr)
+        # store or a receipt. Only the annex backfill has a production fence.
+        print("sessions: --production is implemented only for --mode backfill --scope annex",
+              file=sys.stderr)
+        return 2
+    if args.approval is not None and not args.production:
+        print("annex: --approval is only meaningful with --production", file=sys.stderr)
         return 2
     if args.scope == "annex":
         try:
             if args.mode != "backfill":
                 raise AnnexError("annex: only --mode backfill is implemented")
+            if args.production and args.signed_card is not None:
+                raise AnnexError("annex: production takes --approval ID, not --signed-card")
             sqlite_path = args.sqlite if args.sqlite is not None else Path(
                 os.environ.get("SESSIONS_DB", str(ROOT / "server" / "sessions.db")))
+            if args.production:
+                # Every production refusal happens before a store or receipt opens.
+                _annex_production_guard(sqlite_path, args.apply, args.approval)
+            if args.receipt is not None and str(args.receipt) == "-":
+                # Stdout only: the one-shot rail's container has no writable volume.
+                receipt = reconcile_annex(sqlite_path=sqlite_path, apply=args.apply,
+                                          production=args.production, approval=args.approval)
+                print(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
+                return 0 if receipt["success"] else 2
             output = args.receipt or Path("annex-backfill-receipt.json")
             source_path = sqlite_path.resolve()
             if (output.resolve() in {source_path, Path(str(source_path) + "-wal"),
@@ -2981,7 +3160,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
                         dir=output.parent, prefix=".annex-receipt-", delete=False) as receipt_output:
                     temporary = Path(receipt_output.name)
-                    receipt = reconcile_annex(sqlite_path=sqlite_path, apply=args.apply)
+                    receipt = reconcile_annex(sqlite_path=sqlite_path, apply=args.apply,
+                                              production=args.production, approval=args.approval)
                     rendered = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
                     print(rendered)
                     receipt_output.write(rendered + "\n")
@@ -2999,7 +3179,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
     try:
         sqlite_path = args.sqlite if args.sqlite is not None else default_sqlite_path()
-        receipt = reconcile(sqlite_path=sqlite_path, mode=args.mode)
+        receipt = reconcile(sqlite_path=sqlite_path, mode=args.mode, apply=args.apply)
     except Exception as exc:  # noqa: BLE001
         # Deliberately broad. Exit 1 means "ran to completion, parity failed"
         # and a caller gates a data-authority flip on that distinction, so a
