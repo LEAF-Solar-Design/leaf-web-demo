@@ -497,11 +497,13 @@ class PostgresTrialLedger:
                         return ClaimResult(
                             guest_id, True,
                             str(claimed_project) if claimed_project is not None else None,
-                            name, binding.drawing_id,
+                            name,
+                            claimed_drawing_id(claimed_project, guest_id)
+                            if claimed_project is not None else binding.drawing_id,
                             int(guest["claimed_versions_copied"] or 0))
                     if guest["expired"]:
                         raise _session_required()
-                    project_id, name, copied = copy_trial_workspace_to_org(
+                    project_id, name, copied, drawing_id = copy_trial_workspace_to_org(
                         cur, cfg, binding, org_id=org_id, binding_id=binding_id,
                         project_name=project_name)
                     cur.execute(
@@ -513,7 +515,7 @@ class PostgresTrialLedger:
                         raise TrialError(409, "trial_claim_conflict",
                                          "the trial changed during the claim; try again",
                                          retryable=True)
-        return ClaimResult(guest_id, False, project_id, name, binding.drawing_id, copied)
+        return ClaimResult(guest_id, False, project_id, name, drawing_id, copied)
 
     def close_open_hold(self, guest_id: str) -> int:
         """Settle every open guest hold at the full hold through
@@ -603,12 +605,12 @@ def _claim_project_names(base: str, guest_id: str) -> List[str]:
 
 def copy_trial_workspace_to_org(cur: Any, cfg: TrialConfig, binding: Binding, *,
                                 org_id: str, binding_id: Optional[str],
-                                project_name: Optional[str]) -> Tuple[str, str, int]:
+                                project_name: Optional[str]) -> Tuple[str, str, int, str]:
     """Inside the caller's claim transaction (dict-row cursor): create the
-    user's project on the same sample drawing and copy the trial project's live
-    plugin versions and the change sets they reference. Never reads or copies
+    user's project with its own published copy of the sample drawing and copy
+    the trial project's live plugin versions and the change sets they reference. Never reads or copies
     the conversation (``app_sessions`` / ``app_session_events``) and never
-    mutates a Trial Service Org row. -> (project_id, name, versions_copied)."""
+    mutates a Trial Service Org row. -> (project_id, name, versions_copied, drawing_id)."""
     import platform_link  # noqa: PLC0415
     from psycopg.types.json import Jsonb  # noqa: PLC0415
 
@@ -643,17 +645,8 @@ def copy_trial_workspace_to_org(cur: Any, cfg: TrialConfig, binding: Binding, *,
             raise TrialError(403, "trial_claim_forbidden",
                              "your account cannot create projects in this workspace") from None
 
-    drawing_id = uuid.uuid4()
-    cur.execute(
-        "INSERT INTO drawing_artifacts (drawing_id, project_id, org_id, name) "
-        "VALUES (%s, %s, %s, %s)",
-        (drawing_id, new_project_id, target_org, CLAIM_DRAWING_NAME))
-    cur.execute(
-        "INSERT INTO drawing_versions "
-        "(version_id, drawing_id, project_id, org_id, seq, created_by, provenance) "
-        "VALUES (%s, %s, %s, %s, 1, %s, %s)",
-        (uuid.uuid4(), drawing_id, new_project_id, target_org, CLAIM_CREATED_BY,
-         Jsonb({"source": {"drawing_id": binding.drawing_id, "kind": "trial_sample"}})))
+    drawing_id = publish_claimed_drawing(cur, binding, org_id=target_org,
+                                         project_id=new_project_id, binding_id=binding_id)
 
     trial_project = uuid.UUID(binding.project_id)
     tools = cur.execute(
@@ -722,7 +715,93 @@ def copy_trial_workspace_to_org(cur: Any, cfg: TrialConfig, binding: Binding, *,
             "UPDATE projects SET active_built_tool_id = %s, updated_at = NOW() "
             "WHERE org_id = %s AND project_id = %s",
             (new_active, target_org, new_project_id))
-    return str(new_project_id), name, len(tools)
+    return str(new_project_id), name, len(tools), drawing_id
+
+
+def claimed_drawing_id(project_id: Any, guest_id: str) -> str:
+    """Deterministic drawing artifact UUID of a claimed project (a replay
+    recomputes it from the recorded project id)."""
+    return str(uuid.uuid5(uuid.UUID(str(project_id)), "trial-claim-drawing:" + guest_id))
+
+
+_SAMPLE_BLOBS_LOCK = threading.Lock()
+_SAMPLE_BLOBS: Optional[Tuple[bytes, bytes]] = None  # (source, canonical intake); read once
+
+
+def _sample_blobs(sample_drawing_id: str) -> Tuple[bytes, bytes]:
+    """The curated sample's source bytes and canonical intake JSON: the same
+    files the guest's sample drawing is served from. Fails closed on any
+    other sample id (only the curated demo has bundled bytes)."""
+    import drawing_identity  # noqa: PLC0415
+    import write_loop  # noqa: PLC0415
+
+    global _SAMPLE_BLOBS
+    if drawing_identity.curated_identity(sample_drawing_id) is None:
+        raise ValueError("trial sample drawing has no bundled source")
+    with _SAMPLE_BLOBS_LOCK:
+        if _SAMPLE_BLOBS is None:
+            source = write_loop.DEMO_DWG_PATH.read_bytes()
+            intake = json.loads(write_loop.CACHED_INTAKE_PATH.read_text(encoding="utf-8"))
+            if not source or not isinstance(intake, dict):
+                raise ValueError("trial sample drawing bytes are invalid")
+            _SAMPLE_BLOBS = (source, json.dumps(intake, sort_keys=True, separators=(",", ":"),
+                                                allow_nan=False).encode("utf-8"))
+        return _SAMPLE_BLOBS
+
+
+def claim_blob_backend(org_id: str) -> Any:
+    """Seam: the tenant's credential-free upload backend (tests replace it)."""
+    import write_loop  # noqa: PLC0415
+
+    return write_loop.upload_backend_for_tenant(str(org_id))
+
+
+def publish_claimed_drawing(cur: Any, binding: Binding, *, org_id: uuid.UUID,
+                            project_id: uuid.UUID, binding_id: Optional[str]) -> str:
+    """Inside the claim transaction: publish the user's first project drawing
+    through the canonical initial-publication rail (the same proof shape as
+    ``project_graph_store.publish_initial_version``): the sample's source and
+    intake are stored content-addressed under the new project BEFORE the
+    artifact and version rows exist, and the version carries ``oss_object``
+    and ``intake_ref``, so UUID project drawing routes can read it. -> the new
+    drawing artifact UUID."""
+    from leaf_platform import project_graph_store as graph  # noqa: PLC0415
+    from psycopg.types.json import Jsonb  # noqa: PLC0415
+
+    source, intake = _sample_blobs(binding.drawing_id)
+    source_sha = hashlib.sha256(source).hexdigest()
+    intake_sha = hashlib.sha256(intake).hexdigest()
+    drawing_id = uuid.UUID(claimed_drawing_id(project_id, binding.guest_id))
+    request_id = uuid.uuid5(project_id, "trial-claim-request:" + binding.guest_id)
+    actor = (uuid.UUID(str(binding_id)) if binding_id is not None
+             else uuid.uuid5(org_id, "trial-claim-actor:" + binding.guest_id))
+    parameters = json.dumps({"kind": "trial_sample", "sample_drawing_id": binding.drawing_id},
+                            sort_keys=True, separators=(",", ":")).encode("utf-8")
+    source_key = graph.publication_source_key(org_id, project_id, drawing_id, source_sha)
+    intake_key = graph.publication_intake_key(org_id, project_id, drawing_id, intake_sha)
+    backend = claim_blob_backend(str(org_id))
+    backend.put_if_absent_or_verify(source_key, source)
+    backend.put_if_absent_or_verify(intake_key, intake)
+    proof = {"schema": graph.INITIAL_PUBLICATION_SCHEMA, "organization_id": str(org_id),
+             "project_id": str(project_id), "drawing_id": str(drawing_id),
+             "parent_version_id": None, "request_id": str(request_id),
+             "actor_binding_id": str(actor),
+             "parameters_sha256": hashlib.sha256(parameters).hexdigest(),
+             "source": {"ref": source_key, "sha256": source_sha},
+             "intake": {"ref": intake_key, "sha256": intake_sha}, "base_object_ref": source_key,
+             "claimed_from": {"kind": "trial_sample", "drawing_id": binding.drawing_id}}
+    cur.execute(
+        "INSERT INTO drawing_artifacts (drawing_id, project_id, org_id, name) "
+        "VALUES (%s, %s, %s, %s)",
+        (drawing_id, project_id, org_id, CLAIM_DRAWING_NAME))
+    cur.execute(
+        "INSERT INTO drawing_versions (version_id, drawing_id, project_id, org_id, seq, "
+        "oss_object, intake_ref, created_by, provenance, idempotency_key, import_fingerprint) "
+        "VALUES (%s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s)",
+        (uuid.uuid4(), drawing_id, project_id, org_id, source_key, intake_key,
+         CLAIM_CREATED_BY, Jsonb(proof), "sip-r2:" + str(request_id),
+         graph._publication_fingerprint(proof)))
+    return str(drawing_id)
 
 
 def ensure_claimed_drawing(org_id: str, drawing_id: str) -> None:
@@ -776,7 +855,9 @@ def claim_trial(cfg: TrialConfig, token: Optional[str], *, org_id: str,
                          "try again", retryable=True) from None
     if not result.already_claimed:
         try:
-            svc.ensure_drawing(str(org_id), result.drawing_id)
+            # The project's own drawing was published in the claim; this only
+            # bootstraps the legacy sample alias in the user's tenant store.
+            svc.ensure_drawing(str(org_id), cfg.sample_drawing_id)
         except Exception as exc:  # noqa: BLE001 - routes bootstrap lazily too
             _alarm("trial_claim_drawing_bootstrap_failed", guest_id=guest_id,
                    error_type=type(exc).__name__)

@@ -103,10 +103,14 @@ class World:
         self.projects[pid] = {"org_id": org_id, "name": name, "active": None}
         if binding_id is not None:
             self.members.append((org_id, pid, binding_id))
+        did = studio_trial.claimed_drawing_id(pid, guest_id)
+        prefix = f"tenants/{org_id}/projects/{pid}/drawings/{did}"
         self.drawings.append({"org_id": org_id, "project_id": pid, "seq": 1,
+                              "drawing_id": did, "oss_object": f"{prefix}/sources/x.dxf",
+                              "intake_ref": f"{prefix}/intakes/x.json",
                               "created_by": studio_trial.CLAIM_CREATED_BY,
-                              "provenance": {"source": {"drawing_id": ws.drawing_id,
-                                                        "kind": "trial_sample"}}})
+                              "provenance": {"claimed_from": {"drawing_id": ws.drawing_id,
+                                                              "kind": "trial_sample"}}})
         remap = {}
         for old in referenced:
             row = self.change_sets.get(old)
@@ -160,14 +164,17 @@ class ClaimMemoryLedger(_BASE.MemoryLedger):
             project = self.world.projects.get(guest["claimed_project"])
             name = (project["name"] if project and project["org_id"] == org_id
                     else studio_trial.TRIAL_PROJECT_NAME)
-            return studio_trial.ClaimResult(guest_id, True, guest["claimed_project"], name,
-                                            ws.drawing_id, guest["claimed_versions"])
+            return studio_trial.ClaimResult(
+                guest_id, True, guest["claimed_project"], name,
+                studio_trial.claimed_drawing_id(guest["claimed_project"], guest_id),
+                guest["claimed_versions"])
         if guest["expires"] <= time.time():
             raise studio_trial._session_required()
         pid, name, copied = self.world.copy(cfg, ws, guest_id, org_id, binding_id,
                                             project_name)
         guest.update(claimed=org_id, claimed_project=pid, claimed_versions=copied)
-        return studio_trial.ClaimResult(guest_id, False, pid, name, ws.drawing_id, copied)
+        return studio_trial.ClaimResult(guest_id, False, pid, name,
+                                        studio_trial.claimed_drawing_id(pid, guest_id), copied)
 
     def close_open_hold(self, guest_id):
         if self.close_errors:
@@ -361,9 +368,10 @@ class ClaimPostgresBackend(_BASE.PostgresBackend):
             "AND project_id = %s AND status = 'active'", (org_id, project_id))}
 
     def drawing_versions(self, org_id, project_id):
-        return self._all(
-            "SELECT seq, created_by, provenance FROM drawing_versions "
-            "WHERE org_id = %s AND project_id = %s ORDER BY seq", (org_id, project_id))
+        return [{**r, "drawing_id": str(r["drawing_id"])} for r in self._all(
+            "SELECT seq, created_by, provenance, drawing_id, oss_object, intake_ref "
+            "FROM drawing_versions WHERE org_id = %s AND project_id = %s ORDER BY seq",
+            (org_id, project_id))]
 
     def session_count(self, org_id):
         return self._one(
@@ -415,6 +423,27 @@ def backend(request):
 @pytest.fixture
 def memory_backend():
     return ClaimMemoryBackend()
+
+
+class BlobStore:
+    """Content store with the upload backend's put_if_absent_or_verify contract."""
+
+    def __init__(self):
+        self.blobs: Dict[str, bytes] = {}
+
+    def put_if_absent_or_verify(self, key, data):
+        if self.blobs.setdefault(key, bytes(data)) != bytes(data):
+            raise ValueError(f"different bytes already stored at {key}")
+
+    def get(self, key):
+        return self.blobs[key]
+
+
+@pytest.fixture(autouse=True)
+def blob_store(monkeypatch):
+    store = BlobStore()
+    monkeypatch.setattr(studio_trial, "claim_blob_backend", lambda org_id: store)
+    return store
 
 
 # --------------------------------------------------------------------------- #
@@ -645,7 +674,8 @@ def test_claim_copies_project_drawing_and_versions_but_never_the_conversation(cl
     assert body == {"guest_id": guest.guest_id, "claimed": True, "already_claimed": False,
                     "project": {"project_id": project_id,
                                 "name": studio_trial.TRIAL_PROJECT_NAME,
-                                "drawing_id": DRAWING},
+                                "drawing_id": studio_trial.claimed_drawing_id(
+                                    project_id, guest.guest_id)},
                     "versions_copied": 2}
     projects = backend.projects(ORG_A)
     assert [p["project_id"] for p in projects] == [project_id]
@@ -653,7 +683,8 @@ def test_claim_copies_project_drawing_and_versions_but_never_the_conversation(cl
     assert backend.members(ORG_A, project_id) == {claim.ids["tok-a"]}
     [version] = backend.drawing_versions(ORG_A, project_id)
     assert version["seq"] == 1 and version["created_by"] == "trial_claim"
-    assert version["provenance"] == {"source": {"drawing_id": DRAWING, "kind": "trial_sample"}}
+    assert version["provenance"]["claimed_from"] == {"drawing_id": DRAWING,
+                                                     "kind": "trial_sample"}
     assert ("drawing", ORG_A, DRAWING) in claim.calls
 
     tools = backend.tools(ORG_A, project_id)
@@ -698,6 +729,66 @@ def test_zero_version_claim_creates_the_project_and_sample_drawing(claim):
     assert backend.tools(ORG_A, project_id) == []
     assert backend.projects(ORG_A)[0]["active"] is None
     assert len(backend.drawing_versions(ORG_A, project_id)) == 1
+
+
+def test_claimed_drawing_is_a_real_uuid_artifact_with_stored_source_and_intake(
+        claim, blob_store):
+    backend = claim.backend
+    guest = _guest(backend)
+    first = _claim(claim.client, guest.cookie)
+    assert first.status_code == 200, first.text
+    project_id = first.json()["project"]["project_id"]
+    drawing_id = first.json()["project"]["drawing_id"]
+    assert str(uuid.UUID(drawing_id)) == drawing_id  # UUID-only project routes accept it
+    [version] = backend.drawing_versions(ORG_A, project_id)
+    assert version["drawing_id"] == drawing_id
+    prefix = f"tenants/{ORG_A}/projects/{project_id}/drawings/{drawing_id}/"
+    assert version["oss_object"].startswith(prefix + "sources/")
+    assert version["intake_ref"].startswith(prefix + "intakes/")
+    if isinstance(backend, ClaimPostgresBackend):  # the real claim stored both blobs
+        assert {version["oss_object"], version["intake_ref"]} <= set(blob_store.blobs)
+    again = _claim(claim.client, guest.cookie)
+    assert again.status_code == 200, again.text
+    assert again.json()["project"] == first.json()["project"]  # same project and drawing
+
+
+class _RecordingCursor:
+    def __init__(self):
+        self.calls: List[tuple] = []
+
+    def execute(self, sql, params=()):
+        self.calls.append((sql, params))
+        return self
+
+
+def test_published_claim_drawing_passes_the_project_drawing_reader(blob_store):
+    import hashlib
+
+    import solar_project_context
+
+    _platform()
+    org, project = uuid.UUID(ORG_A), uuid.uuid4()
+    binding = studio_trial.Binding("guest-0123456789abcdef", str(uuid.uuid4()), DRAWING,
+                                   "sess-x")
+    cur = _RecordingCursor()
+    drawing_id = studio_trial.publish_claimed_drawing(
+        cur, binding, org_id=org, project_id=project, binding_id=str(uuid.uuid4()))
+    assert drawing_id == studio_trial.claimed_drawing_id(project, binding.guest_id)
+    [(_, artifact), (_, row)] = cur.calls
+    assert artifact[:3] == (uuid.UUID(drawing_id), project, org)
+    _vid, did, pid, oid, oss_object, intake_ref, created_by, proof, key, _fp = row
+    assert (did, pid, oid, created_by) == (uuid.UUID(drawing_id), project, org, "trial_claim")
+    assert oss_object and intake_ref
+    proof = proof.obj
+    for ref, field in ((oss_object, "source"), (intake_ref, "intake")):
+        assert hashlib.sha256(blob_store.get(ref)).hexdigest() == proof[field]["sha256"]
+    version = SimpleNamespace(org_id=org, project_id=project, drawing_id=did, seq=1,
+                              idempotency_key=key, intake_ref=intake_ref,
+                              oss_object=oss_object, provenance=proof)
+    reader_binding = SimpleNamespace(organization_id=org, project_id=project,
+                                     drawing_id=did, version=version)
+    assert solar_project_context._initial_reference(reader_binding) == (
+        intake_ref, proof["intake"]["sha256"])
 
 
 def test_project_name_is_chosen_and_disambiguated(claim):
