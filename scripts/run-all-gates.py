@@ -455,6 +455,10 @@ def build_suites() -> List[Suite]:
               _py_pytest("test_auth.py", "tests/test_auth_envelope.py", "tests/test_roles.py"), 86),
         Suite("server-guest-session-auth", "server tests/test_guest_session_auth.py", "pytest",
               SERVER, _py_pytest("tests/test_guest_session_auth.py"), 14),
+        Suite("server-studio-trial", "server Studio guest trial: cookie, tenancy wall, metered turns",
+              "pytest", SERVER, _py_pytest("tests/test_studio_trial.py"), 48,
+              uses_database=True, database_skip_reasons=(
+                  r"PostgreSQL test requires DATABASE_URL",)),
         Suite("server-grant-admin-authority", "server tests/test_grant_admin_authority.py",
               "pytest", SERVER, _py_pytest("tests/test_grant_admin_authority.py"), 17),
         Suite("server-operator-router-authz-negative",

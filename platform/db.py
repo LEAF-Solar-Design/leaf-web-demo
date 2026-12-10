@@ -530,6 +530,14 @@ _REQUIRED_COLUMNS = {
         "org_id", "ciphertext", "nonce", "encrypted_data_key", "kms_key_id",
         "fingerprint_hmac", "last4", "created_at", "updated_at",
     },
+    # New Studio guest trial and tenancy wall (0126, server/studio_trial.py).
+    "studio_guests": {
+        "guest_id", "ip_hash", "created_at", "expires_at", "claimed_by_org_id",
+        "claimed_at",
+    },
+    "studio_guest_projects": {
+        "guest_id", "project_id", "drawing_id", "session_id", "created_at",
+    },
 }
 
 # Each selector adds the tables its PostgreSQL implementation reads or writes.
@@ -1450,6 +1458,22 @@ _REQUIRED_CONSTRAINTS = {
     "studio_usage_events_invoiced_window_fkey": _catalog_contract(
         "studio_usage_events", "FOREIGN KEY (invoiced_window_id)",
         "REFERENCES studio_usage_invoices(invoice_window_id)"),
+    # 0126 guest trial: one workspace row per guest is the tenancy wall.
+    "studio_guests_pkey": _catalog_contract(
+        "studio_guests", "PRIMARY KEY (guest_id)"),
+    "studio_guests_guest_id_check": _catalog_contract(
+        "studio_guests", "CHECK", "guest_id ~ '^guest-[0-9a-f]{16}$'"),
+    "studio_guests_ip_hash_check": _catalog_contract(
+        "studio_guests", "CHECK", "char_length(ip_hash) = 64"),
+    "studio_guest_projects_pkey": _catalog_contract(
+        "studio_guest_projects", "PRIMARY KEY (guest_id)"),
+    "studio_guest_projects_guest_fkey": _catalog_contract(
+        "studio_guest_projects", "FOREIGN KEY (guest_id)",
+        "REFERENCES studio_guests(guest_id)"),
+    "studio_guest_projects_project_id_key": _catalog_contract(
+        "studio_guest_projects", "UNIQUE (project_id)"),
+    "studio_guest_projects_session_id_key": _catalog_contract(
+        "studio_guest_projects", "UNIQUE (session_id)"),
 }
 
 _REQUIRED_INDEXES = {
