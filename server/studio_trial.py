@@ -340,6 +340,48 @@ def _credits():
     return studio_credits
 
 
+def _legal():
+    import platform_link  # noqa: PLC0415 - collision-safe package alias
+
+    platform_link.platform_db()
+    from leaf_platform import studio_legal  # noqa: PLC0415
+
+    return studio_legal
+
+
+TERMS_REQUIRED_MESSAGE = (
+    "You must accept the Terms of Service and Privacy Policy to start a trial.")
+
+
+def _terms_required() -> TrialError:
+    return TrialError(409, "terms_required", TERMS_REQUIRED_MESSAGE,
+                      extra={"detail": TERMS_REQUIRED_MESSAGE})
+
+
+@dataclass(frozen=True)
+class TermsAcceptance:
+    """The validated CURRENT policy versions a new guest accepted."""
+
+    terms_version: str
+    privacy_version: str
+
+
+def require_trial_terms(terms_accepted: Any, terms_version: Optional[str],
+                        privacy_version: Optional[str]) -> TermsAcceptance:
+    """Fail closed (409 terms_required) unless ``terms_accepted is True`` and
+    every supplied version is current; a malformed version setting is 503."""
+    legal = _legal()
+    if terms_accepted is not True:
+        raise _terms_required()
+    try:
+        terms, privacy = legal.validate_versions(terms_version, privacy_version)
+    except legal.TermsRequiredError:
+        raise _terms_required() from None
+    except legal.LegalConfigError:
+        raise _unavailable("the Terms of Service version is misconfigured") from None
+    return TermsAcceptance(terms, privacy)
+
+
 def _utc_day() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -382,14 +424,25 @@ class PostgresTrialLedger:
                     (START_NAMESPACE, key))
 
     def create_guest(self, guest_id: str, ip_digest: str, ttl_s: int,
-                     granted_usd: Decimal) -> None:
+                     granted_usd: Decimal, *,
+                     terms: Optional["TermsAcceptance"] = None) -> None:
+        """Insert the guest and, in the SAME transaction, its ``trial_start``
+        terms acceptance (``start_trial`` always passes ``terms``), then grant
+        the credit account."""
         credits = _credits()
+        legal = _legal() if terms is not None else None
         with self._conn() as conn:
             with conn.transaction():
                 conn.execute(
                     "INSERT INTO studio_guests (guest_id, ip_hash, expires_at) "
                     "VALUES (%s, %s, now() + make_interval(secs => %s::double precision))",
                     (guest_id, ip_digest, ttl_s))
+                if legal is not None and terms is not None:
+                    legal.record_acceptance(
+                        conn, principal_kind=PRINCIPAL_KIND, principal_id=guest_id,
+                        context="trial_start", terms_version=terms.terms_version,
+                        privacy_version=terms.privacy_version, auto_renew_accepted=False,
+                        ip_hash=ip_digest)
             credits.ensure_account(conn, credits.Principal(PRINCIPAL_KIND, guest_id),
                                    granted_usd=granted_usd)
 
@@ -984,8 +1037,13 @@ def existing_start(cfg: TrialConfig, token: Optional[str]) -> Optional[StartResu
                        svc.ledger.credit(guest_id, cfg.min_turn_usd), None)
 
 
-def start_trial(cfg: TrialConfig, *, turnstile_token: Any, remote_ip: str) -> StartResult:
-    """Turnstile, then the per-IP start cap, then guest + credit + workspace."""
+def start_trial(cfg: TrialConfig, *, turnstile_token: Any, remote_ip: str,
+                terms_accepted: Any = None, terms_version: Optional[str] = None,
+                privacy_version: Optional[str] = None) -> StartResult:
+    """Terms acceptance, Turnstile, the per-IP start cap, then guest (with its
+    acceptance row in the same transaction) + credit + workspace."""
+    # Before Turnstile and before a start slot is consumed: no acceptance, no trial.
+    terms = require_trial_terms(terms_accepted, terms_version, privacy_version)
     if (not isinstance(turnstile_token, str) or not turnstile_token.strip()
             or len(turnstile_token) > MAX_TURNSTILE_TOKEN_CHARS):
         raise TrialError(403, "turnstile_failed", "the challenge was not completed")
@@ -1007,7 +1065,7 @@ def start_trial(cfg: TrialConfig, *, turnstile_token: Any, remote_ip: str) -> St
                          "or create an account.")
     guest_id = new_guest_id()
     try:
-        svc.ledger.create_guest(guest_id, digest, COOKIE_TTL_S, cfg.credit_usd)
+        svc.ledger.create_guest(guest_id, digest, COOKIE_TTL_S, cfg.credit_usd, terms=terms)
         workspace = svc.provision_workspace(cfg, guest_id)
         svc.ledger.bind_workspace(guest_id, workspace)
         credit = svc.ledger.credit(guest_id, cfg.min_turn_usd)

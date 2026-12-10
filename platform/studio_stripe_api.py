@@ -14,10 +14,10 @@ from typing import Any, Literal, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from starlette.concurrency import run_in_threadpool
 
-from . import db, studio_stripe
+from . import db, studio_legal, studio_stripe
 from . import deps as platform_deps
 from .deps import get_org_id, require_auth_when_live
 
@@ -30,6 +30,39 @@ class StudioCheckoutBody(BaseModel):
     plan: Literal["studio_byok", "studio_usage"]
     success_url: str = Field(min_length=1, max_length=studio_stripe.MAX_URL)
     cancel_url: str = Field(min_length=1, max_length=studio_stripe.MAX_URL)
+    # Optional so an omission is a 409 terms_required, never a 422.
+    terms_accepted: Optional[StrictBool] = None
+    auto_renew_accepted: Optional[StrictBool] = None
+    terms_version: Optional[StrictStr] = Field(
+        default=None, min_length=1, max_length=studio_legal.MAX_VERSION_CHARS)
+    privacy_version: Optional[StrictStr] = Field(
+        default=None, min_length=1, max_length=studio_legal.MAX_VERSION_CHARS)
+
+
+def _owner_write_actor(
+    x_org_id: Optional[str] = Header(default=None),
+    x_actor_binding_id: Optional[str] = Header(default=None),
+    authz: Optional[str] = Header(default=None, alias="Authorization"),
+    x_demo_session: Optional[str] = Header(default=None),
+    request: Request = None,
+) -> platform_deps.WriteActor:
+    """``get_owner_write_org_id``'s exact policy, keeping the verified actor
+    binding so the checkout acceptance row names who consented. Live auth
+    ignores both org and binding headers (``get_write_actor``)."""
+    actor = platform_deps.get_write_actor(
+        x_org_id=x_org_id, x_actor_binding_id=x_actor_binding_id,
+        authorization=authz, x_demo_session=x_demo_session, request=request)
+    if platform_deps.auth_live():
+        from .store import active_identity_role  # noqa: PLC0415
+
+        if active_identity_role(actor.org_id, actor.binding_id) != "owner":
+            raise HTTPException(403, "only a workspace owner may change add-ons")
+    return actor
+
+
+def _terms_required(exc: studio_legal.TermsRequiredError) -> JSONResponse:
+    return JSONResponse(status_code=409, content=exc.body(),
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/account")
@@ -41,16 +74,29 @@ def studio_billing_account(org_id: uuid.UUID = Depends(get_org_id)):
 @router.post("/checkout")
 def studio_billing_checkout(
     body: StudioCheckoutBody,
-    org_id: uuid.UUID = Depends(platform_deps.get_owner_write_org_id),
+    request: Request,
+    actor: platform_deps.WriteActor = Depends(_owner_write_actor),
     _auth: Any = Depends(require_auth_when_live),
 ):
     try:
-        # Plan, redirect origins, price and key fail before a connection is taken.
+        # Current versions and the separate auto-renewal consent, then plan,
+        # redirect origins, price and key: all fail before a connection is taken.
+        studio_stripe.checkout_terms_gate(
+            auto_renew_accepted=body.auto_renew_accepted,
+            terms_version=body.terms_version, privacy_version=body.privacy_version)
         studio_stripe.checkout_preflight(body.plan, body.success_url, body.cancel_url)
+        ip_digest = studio_legal.client_ip_hash(request)
         with db.connection() as conn:
             return studio_stripe.create_checkout_session(
-                conn, org_id, body.plan, success_url=body.success_url,
-                cancel_url=body.cancel_url)
+                conn, actor.org_id, body.plan, success_url=body.success_url,
+                cancel_url=body.cancel_url, terms_accepted=body.terms_accepted,
+                auto_renew_accepted=body.auto_renew_accepted,
+                terms_version=body.terms_version, privacy_version=body.privacy_version,
+                ip_hash=ip_digest, actor_binding_id=actor.binding_id)
+    except studio_legal.TermsRequiredError as exc:
+        return _terms_required(exc)
+    except studio_legal.LegalConfigError:
+        raise HTTPException(status_code=503, detail="studio legal acceptance unavailable") from None
     except studio_stripe.CheckoutRefused as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     except studio_stripe.StripeUnavailable:

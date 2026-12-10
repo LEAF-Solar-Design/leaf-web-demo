@@ -912,3 +912,48 @@ def test_harness_confirmation_consume_columns_are_expand_only():
         name.startswith("harness_confirmations_status")
         for name in catalog["constraints"]
     )
+
+
+def test_studio_terms_acceptances_catalog_matches_migration_and_deparse():
+    """0130: boot refuses a schema whose checkout rows could lack the separate
+    auto-renewal consent or hold a raw IP. Every named constraint in the
+    migration is a required catalog contract matching PostgreSQL's deparse."""
+    sql = (db._PKG_DIR / "migrations" / "0130_studio_terms_acceptances.sql").read_text(
+        encoding="utf-8")
+    assert "lock_timeout" in sql and "DROP " not in sql.upper()
+    named = set(re.findall(r"CONSTRAINT\s+(studio_terms_acceptances_\w+)", sql))
+    contracts = {name: contract for name, contract in db._REQUIRED_CONSTRAINTS.items()
+                 if name.startswith("studio_terms_acceptances_")}
+    assert named == set(contracts)
+    assert {"auto_renew_accepted", "ip_hash", "stripe_checkout_session_id"} <= (
+        db._REQUIRED_COLUMNS["studio_terms_acceptances"])
+    deparse = {
+        "studio_terms_acceptances_pkey": "PRIMARY KEY (acceptance_id)",
+        "studio_terms_acceptances_principal_kind_check":
+            "CHECK ((principal_kind = ANY (ARRAY['guest'::text, 'org'::text])))",
+        "studio_terms_acceptances_principal_id_check":
+            "CHECK (((char_length(principal_id) >= 1) AND (char_length(principal_id) <= 128)))",
+        "studio_terms_acceptances_versions_check":
+            "CHECK (((char_length(terms_version) >= 1) AND (char_length(terms_version) <= 64) "
+            "AND (char_length(privacy_version) >= 1) AND (char_length(privacy_version) <= 64)))",
+        "studio_terms_acceptances_context_check":
+            "CHECK ((context = ANY (ARRAY['trial_start'::text, 'signup'::text, "
+            "'checkout'::text])))",
+        "studio_terms_acceptances_ip_hash_check":
+            "CHECK (((ip_hash IS NULL) OR (ip_hash ~ '^[0-9a-f]{64}$'::text)))",
+        "studio_terms_acceptances_checkout_autorenew_check":
+            "CHECK (((context <> 'checkout'::text) OR (auto_renew_accepted = true)))",
+    }
+    for name, contract in contracts.items():
+        assert contract["relation"] == "studio_terms_acceptances"
+        assert all(db._catalog_fragment_matches(f, deparse[name])
+                   for f in contract["definition_fragments"]), name
+    weakened = "CHECK (((context <> 'checkout'::text) OR (auto_renew_accepted IS NOT NULL)))"
+    assert not all(db._catalog_fragment_matches(f, weakened) for f in contracts[
+        "studio_terms_acceptances_checkout_autorenew_check"]["definition_fragments"])
+    index = db._REQUIRED_INDEXES["studio_terms_acceptances_principal_idx"]
+    assert index["relation"] == "studio_terms_acceptances"
+    assert all(db._catalog_fragment_matches(
+        f, "CREATE INDEX studio_terms_acceptances_principal_idx ON public.studio_terms_acceptances "
+           "USING btree (principal_kind, principal_id, accepted_at DESC)")
+        for f in index["definition_fragments"])

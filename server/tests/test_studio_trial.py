@@ -72,6 +72,7 @@ class MemoryLedger:
     accounts: Dict[str, Dict[str, Decimal]] = field(default_factory=dict)
     holds: Dict[str, FakeHold] = field(default_factory=dict)
     counters: Dict[tuple, int] = field(default_factory=dict)
+    acceptances: List[Dict[str, Any]] = field(default_factory=list)
 
     def consume_start(self, digest, limit):
         assert len(digest) == 64
@@ -86,10 +87,16 @@ class MemoryLedger:
         if self.counters.get(("start", key), 0) >= 1:
             self.counters[("start", key)] -= 1
 
-    def create_guest(self, guest_id, digest, ttl_s, granted_usd):
+    def create_guest(self, guest_id, digest, ttl_s, granted_usd, *, terms=None):
         assert isinstance(granted_usd, Decimal) and len(digest) == 64
         self.guests[guest_id] = {"ip_hash": digest, "expires": time.time() + ttl_s,
                                  "claimed": None}
+        if terms is not None:
+            self.acceptances.append({
+                "principal_kind": "guest", "principal_id": guest_id,
+                "context": "trial_start", "auto_renew_accepted": False,
+                "ip_hash": digest, "terms_version": terms.terms_version,
+                "privacy_version": terms.privacy_version})
         self.accounts.setdefault(guest_id, {"granted": granted_usd, "settled": Decimal("0")})
 
     def bind_workspace(self, guest_id, workspace):
@@ -180,6 +187,9 @@ class MemoryBackend:
         return sum(1 for h in self.ledger.holds.values()
                    if h.guest_id == guest_id and h.settled_usd is None)
 
+    def acceptances(self):
+        return list(self.ledger.acceptances)
+
 
 class PostgresBackend:
     name = "postgres"
@@ -218,6 +228,13 @@ class PostgresBackend:
         return self._one(
             "SELECT count(*) AS n FROM studio_credit_holds WHERE principal_kind = 'guest' "
             "AND principal_id = %s AND settled_at IS NULL", (guest_id,))["n"]
+
+    def acceptances(self):
+        with self.schema.connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT principal_kind, principal_id, context, auto_renew_accepted, ip_hash, "
+                "terms_version, privacy_version FROM studio_terms_acceptances "
+                "ORDER BY accepted_at").fetchall()]
 
 
 def _load_sibling(name: str):
@@ -326,7 +343,8 @@ def env(monkeypatch):
                  "LEAF_TRIAL_GLOBAL_DAILY_USD", "LEAF_TRIAL_IP_DAILY_USD",
                  "LEAF_TRIAL_STARTS_PER_IP_DAY", "LEAF_TRIAL_MODEL",
                  "LEAF_TRIAL_SAMPLE_DRAWING_ID", "LEAF_TOOL_SANDBOX_PROVIDER",
-                 "LEAF_TRIAL_ALLOW_LOCAL_AUTHORING", "LEAF_TRIAL_SWEEP_INTERVAL_S"):
+                 "LEAF_TRIAL_ALLOW_LOCAL_AUTHORING", "LEAF_TRIAL_SWEEP_INTERVAL_S",
+                 "LEAF_STUDIO_TERMS_VERSION", "LEAF_STUDIO_PRIVACY_VERSION"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
     monkeypatch.setenv("LEAF_TRUST_FORWARDED_FOR", "1")
@@ -366,11 +384,15 @@ def mtrial(env, memory_backend):
     studio_trial.set_services(None)
 
 
-def _start(client, ip="198.51.100.7", token=GOOD_TOKEN, cookie=None):
+_ACCEPT = {"terms_accepted": True}
+
+
+def _start(client, ip="198.51.100.7", token=GOOD_TOKEN, cookie=None, terms=_ACCEPT):
     headers = {"x-forwarded-for": ip}
     if cookie:
         headers["cookie"] = f"leaf_trial={cookie}"
-    return client.post("/api/trial/start", json={"turnstile_token": token}, headers=headers)
+    return client.post("/api/trial/start", json={"turnstile_token": token, **terms},
+                       headers=headers)
 
 
 def _cookie_of(response) -> str:
@@ -430,10 +452,48 @@ def test_start_creates_guest_credit_workspace_and_cookie(trial):
     assert me["session_id"] == body["session_id"] and me["project"] == body["project"]
 
 
+@pytest.mark.parametrize("terms", [
+    {}, {"terms_accepted": None}, {"terms_accepted": False},
+    {"terms_accepted": True, "terms_version": "2025-01-old"},
+    {"terms_accepted": True, "privacy_version": "2025-01-old"},
+])
+def test_start_without_current_terms_acceptance_is_409_and_creates_nothing(trial, terms):
+    backend, fakes, client = trial
+    response = _start(client, terms=terms)
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "terms_required"
+    assert "set-cookie" not in response.headers
+    assert fakes.turnstile_calls == []  # refused before Turnstile
+    assert backend.start_count("198.51.100.7") == 0  # and before a start slot
+    assert backend.guest_count() == 0 and backend.acceptances() == []
+    assert fakes.provisioned == []
+
+
+def test_start_records_the_trial_start_acceptance_with_the_guest(trial):
+    backend, fakes, client = trial
+    response = _start(client, terms={"terms_accepted": True, "terms_version": "2026-12-launch",
+                                     "privacy_version": "2026-12-launch"})
+    assert response.status_code == 201, response.text
+    guest_id = response.json()["guest_id"]
+    assert backend.guest_count() == 1
+    assert backend.acceptances() == [{
+        "principal_kind": "guest", "principal_id": guest_id, "context": "trial_start",
+        "auto_renew_accepted": False, "ip_hash": studio_trial.ip_hash("198.51.100.7"),
+        "terms_version": "2026-12-launch", "privacy_version": "2026-12-launch"}]
+
+
+def test_start_refuses_unknown_and_non_boolean_terms_fields(mtrial):
+    backend, fakes, client = mtrial
+    for terms in ({"terms_accepted": True, "marketing_opt_in": True},
+                  {"terms_accepted": "true"}):
+        assert _start(client, terms=terms).status_code == 422
+    assert backend.guest_count() == 0 and fakes.turnstile_calls == []
+
+
 def test_start_with_valid_cookie_is_idempotent(trial):
     backend, fakes, client = trial
     body, cookie = _guest(client)
-    again = _start(client, cookie=cookie)
+    again = _start(client, cookie=cookie, terms={})  # an existing guest already accepted
     assert again.status_code == 200
     assert again.json()["guest_id"] == body["guest_id"]
     assert again.json()["project"] == body["project"]

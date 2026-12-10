@@ -540,6 +540,12 @@ _REQUIRED_COLUMNS = {
     "studio_guest_projects": {
         "guest_id", "project_id", "drawing_id", "session_id", "created_at",
     },
+    # New Studio Terms/Privacy acceptance audit (0130, platform/studio_legal.py).
+    "studio_terms_acceptances": {
+        "acceptance_id", "principal_kind", "principal_id", "actor_binding_id",
+        "terms_version", "privacy_version", "context", "auto_renew_accepted",
+        "stripe_checkout_session_id", "ip_hash", "accepted_at",
+    },
 }
 
 # Each selector adds the tables its PostgreSQL implementation reads or writes.
@@ -1480,6 +1486,28 @@ _REQUIRED_CONSTRAINTS = {
     "studio_guests_claimed_versions_check": _catalog_contract(
         "studio_guests", "CHECK", "claimed_versions_copied IS NULL",
         "claimed_versions_copied >= 0"),
+    # 0130 Terms/Privacy acceptance audit: a checkout row always carries the
+    # separate auto-renewal consent, and an IP is only ever its HMAC.
+    "studio_terms_acceptances_pkey": _catalog_contract(
+        "studio_terms_acceptances", "PRIMARY KEY (acceptance_id)"),
+    "studio_terms_acceptances_principal_kind_check": _catalog_contract(
+        "studio_terms_acceptances", "CHECK", "principal_kind = ANY (ARRAY['guest', 'org'])"),
+    "studio_terms_acceptances_principal_id_check": _catalog_contract(
+        "studio_terms_acceptances", "CHECK", "char_length(principal_id) >= 1",
+        "char_length(principal_id) <= 128"),
+    "studio_terms_acceptances_versions_check": _catalog_contract(
+        "studio_terms_acceptances", "CHECK", "char_length(terms_version) >= 1",
+        "char_length(terms_version) <= 64", "char_length(privacy_version) >= 1",
+        "char_length(privacy_version) <= 64"),
+    "studio_terms_acceptances_context_check": _catalog_contract(
+        "studio_terms_acceptances", "CHECK",
+        "context = ANY (ARRAY['trial_start', 'signup', 'checkout'])"),
+    "studio_terms_acceptances_ip_hash_check": _catalog_contract(
+        "studio_terms_acceptances", "CHECK", "ip_hash IS NULL",
+        "ip_hash ~ '^[0-9a-f]{64}$'"),
+    "studio_terms_acceptances_checkout_autorenew_check": _catalog_contract(
+        "studio_terms_acceptances", "CHECK", "context <> 'checkout'",
+        "auto_renew_accepted = true"),
 }
 
 _REQUIRED_INDEXES = {
@@ -1549,6 +1577,9 @@ _REQUIRED_INDEXES = {
         "invoiced_window_id IS NULL"),
     "studio_usage_invoices_org_status": _catalog_contract(
         "studio_usage_invoices", "(org_id, status, created_at)"),
+    # 0130: the current-acceptance lookup per principal.
+    "studio_terms_acceptances_principal_idx": _catalog_contract(
+        "studio_terms_acceptances", "(principal_kind, principal_id, accepted_at DESC)"),
 }
 
 _REQUIRED_TRIGGERS = {
