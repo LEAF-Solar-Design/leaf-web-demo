@@ -11,12 +11,15 @@ Run: python -P -m pytest -o pythonpath="server;platform" server/tests/test_studi
 """
 from __future__ import annotations
 
+import importlib.util
 import logging
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import ROUND_CEILING, Decimal
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -217,11 +220,62 @@ class PostgresBackend:
             "AND principal_id = %s AND settled_at IS NULL", (guest_id,))["n"]
 
 
+def _load_sibling(name: str):
+    """Load a helper beside this file by path, so every pytest import mode finds it."""
+    path = Path(__file__).resolve().with_name(name + ".py")
+    spec = importlib.util.spec_from_file_location("_studio_trial_" + name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_GRANT_SQL = _load_sibling("migration_fixture_sql")
+
+
+def _server_conftest(config):
+    """The already-registered server/tests/conftest.py plugin (no re-import, no
+    reliance on a bare ``conftest`` name that platform/tests also uses)."""
+    target = Path(__file__).resolve().with_name("conftest.py")
+    for plugin in config.pluginmanager.get_plugins():
+        location = getattr(plugin, "__file__", None)
+        if location and Path(location).resolve() == target:
+            return plugin
+    raise AssertionError(f"server test conftest not registered: {target}")
+
+
+@pytest.fixture(scope="module")
+def trial_pg_schema(request):
+    """One migrated private schema per module; ``backend`` truncates per test.
+
+    Same isolated_pg_schema helper as the canonical ``pg_isolated_schema``, but
+    migrations 0079/0080 hard-code ``public.integration_turn_grants`` and a
+    shared role, so the bare fixture creates that table in ``public`` and every
+    later schema in the same database fails with DuplicateTable. The test-only
+    translator relocates those objects into the private schema under a unique
+    role, which is dropped after the schema.
+    """
+    base_url = os.environ.get("DATABASE_URL", "").strip()
+    if not base_url:
+        pytest.skip("PostgreSQL test requires DATABASE_URL")
+    isolated_pg_schema = _server_conftest(request.config).isolated_pg_schema
+    role = None
+    try:
+        with isolated_pg_schema(base_url, prefix="demo_test_",
+                                translate_sql=_GRANT_SQL.translate_migration_sql) as state:
+            role = _GRANT_SQL.fixture_grant_role(state.schema)
+            yield state
+    finally:
+        if role is not None:
+            import psycopg
+            with psycopg.connect(base_url, autocommit=True) as conn:
+                conn.execute(f'DROP ROLE IF EXISTS "{role}"')
+
+
 @pytest.fixture(params=["memory", "postgres"])
 def backend(request):
     if request.param == "memory":
         return MemoryBackend()
-    schema = request.getfixturevalue("pg_isolated_schema")
+    schema = request.getfixturevalue("trial_pg_schema")
     schema.truncate()
     return PostgresBackend(schema)
 
