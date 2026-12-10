@@ -44,6 +44,7 @@ import { offsetEntity } from './offset.js'
 import { MAX_BATCH_STEPS, MAX_COORD, MAX_INTERSECT_POINTS, chamferLines, extendEntity, filletLines, trimEntity } from './intersect.js'
 import { clipboardRecord, describeRecord, pasteOp } from './clipboard.js'
 import { diffPlan } from './mutationDiff.js'
+import { savedStatusSuffix } from './projectCadSync.js'
 import { NO_IDS, withSelection, surviveSelectionIds, addId, toggleId, replaceIds, multiSelectionRefusal, SELECTION_EDIT_OPS, MAX_SELECTION_EDIT_ENTITIES } from './selection.js'
 
 // Mirrors the worker's own bound. Checked against File.size BEFORE any read.
@@ -2107,7 +2108,7 @@ export default function useEngineSession({
         patch({ busy: false, receipt, savedVersion: version.version_id,
           savedBytes: bytes, committedBytes: bytes, committedEntities: sessionRef.current.entities,
           committedVersion: version.version_id, errorKind: null,
-          status: `Saved project drawing version ${version.seq}.` })
+          status: `Saved project drawing version ${version.seq}.${savedStatusSuffix(receipt)}` })
         onSavedRef.current?.(receipt)
         return receipt
       }

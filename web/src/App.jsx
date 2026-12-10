@@ -672,14 +672,14 @@ export function projectEditorScope({ enabled, orgId, projectId, workspace, versi
 // Editor Save and Undo restore go through the project checkout the project client already holds.
 // Resolves null when that client holds none for this exact scope, so the editor takes its own.
 export function publishThroughProjectClient(client) {
-  return async (kind, scope, value, { requestId }) => {
+  return async (kind, scope, value, { requestId, plan = null, sourceDigest = null }) => {
     const snapshot = client?.getSnapshot?.()
     const binding = snapshot?.binding
     if (!snapshot?.ownsCheckout || !binding || binding.organization_id !== scope.organization_id
       || binding.project_id !== scope.project_id || binding.drawing_id !== scope.drawing_id
       || binding.input_version_id !== scope.input_version_id) return null
     const outcome = await client.publishDrawing({ kind, requestId,
-      ...(kind === 'save' ? { bytes: value } : { versionId: value }) })
+      ...(kind === 'save' ? { bytes: value, plan, sourceDigest } : { versionId: value }) })
     if (outcome.ok) return outcome.data
     if (outcome.reason === 'SIP_R7_CHECKOUT_NOT_HELD') return null
     // A local failure may have reached the server: keep the request for an idempotent retry.

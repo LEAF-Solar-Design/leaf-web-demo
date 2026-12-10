@@ -1,4 +1,5 @@
 import { createRunSubmissionRequest, projectSolarIntentExtras, projectSolarRequestExtras } from '../runIntent.js'
+import { CAD_SYNC_SUFFIX, cadSyncForm, hasSyncablePlan } from '../cadedit/projectCadSync.js'
 import { consumeProjectCheckoutAuthReclaim } from '../checkoutIdentity.js'
 import { createSolarDrawingBinding, sameSolarDrawingBinding, sameSolarCheckoutBinding } from './solarDrawingBinding.js'
 import { engineeringTotalsPath, createEngineeringTotalsRecord, parseEngineeringTotalsRecord } from './projectReconciliation.js'
@@ -300,7 +301,8 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
       const b = scope.binding
       const sentHeaders = { ...authHeaders(), 'X-Org-Id': b.organization_id,
         'X-Project-Id': b.project_id, 'X-Tenant-Id': b.organization_id,
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers }
+        // A multipart body (G15 cad-sync) carries its own boundary in the browser-set type.
+        ...(body !== undefined && !(body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}), ...headers }
       const response = await wait(Promise.resolve(fetchImpl(`${apiBase}${path}`, { method, headers: sentHeaders,
         cache: 'no-store', signal: controller.signal, ...(body !== undefined ? { body } : {}) }))
         .then(async (response) => {
@@ -704,7 +706,7 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
     // attached here and never leaves the client. No held checkout answers locally, sending nothing.
     publishDrawing: (options = {}) => guarded((scope) => {
       assert(plain(options))
-      const { kind, bytes, versionId, requestId, signal } = options
+      const { kind, bytes, versionId, requestId, signal, plan = null, sourceDigest = null } = options
       assert((kind === 'save' || kind === 'restore') && typeof requestId === 'string' && UUID.test(requestId))
       if (!capability) return local('SIP_R7_CHECKOUT_NOT_HELD')
       const b = scope.binding
@@ -719,6 +721,11 @@ export function createSolarProjectClient({ fetchImpl = (...args) => globalThis.f
       if (kind === 'save') {
         assert(Object.prototype.toString.call(bytes) === '[object Uint8Array]'
           && bytes.byteLength > 0 && bytes.byteLength <= MAX_ARTIFACT)
+        // G15: a save carrying the engine's plan also commits to the drawing store AutoCAD pulls from.
+        if (hasSyncablePlan(plan) && /^[0-9a-f]{64}$/.test(sourceDigest || '')) {
+          return request(`${path.slice(0, -'/editor'.length)}${CAD_SYNC_SUFFIX}`, { scope, signal, method: 'POST',
+            body: cadSyncForm(bytes, sourceDigest, plan), headers, validate })
+        }
         return request(path, { scope, signal, method: 'POST', body: bytes,
           headers: { ...headers, 'Content-Type': 'application/dxf' }, validate })
       }

@@ -18,6 +18,7 @@ import { runMock } from './mock/mockEngine.js'
 import { authorMock } from './mock/mockAuthor.js'
 import { matchPrompt, MIN_RUN_MATCH_CONF } from './mock/mockNlPrompt.js'
 import { humanizeError } from './errorHumanize.js'
+import { CAD_SYNC_SUFFIX, cadSyncForm, hasSyncablePlan, storeRefusalSentence } from './cadedit/projectCadSync.js'
 import { PLAN_REQUIRED_MESSAGE } from './errorPresentation.js'
 import { groupToolsByFamily } from './mock/mockCapabilities.js'
 import { listMockCatalogTools, registerMockCatalogTool } from './mock/mockCatalog.js'
@@ -681,8 +682,9 @@ export function createProjectDrawingEditorTransport({ fetchImpl = apiFetch } = {
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
   const digest = /^[0-9a-f]{64}$/
   const maximum = 16 * 1024 * 1024
+  // G15: a cad-sync refusal (STORE_*) names what happened on the AutoCAD side.
   const failure = (status, reason = 'project_editor_unavailable') => Object.assign(
-    new Error('The project drawing operation could not be completed.'), { status, reason })
+    new Error(storeRefusalSentence(reason) ?? 'The project drawing operation could not be completed.'), { status, reason })
   const pathFor = (scope) => {
     if (!scope || !['organization_id', 'project_id', 'drawing_id'].every((key) => uuid.test(scope[key]))) {
       throw failure(null, 'project_editor_scope_invalid')
@@ -758,6 +760,12 @@ export function createProjectDrawingEditorTransport({ fetchImpl = apiFetch } = {
     read: (scope, { signal } = {}) => request(scope, `${versionPath(scope)}/dxf`, { method: 'GET', signal }, true),
     save: (scope, bytes, options) => {
       if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > maximum) throw failure(null, 'project_editor_source_invalid')
+      // G15: a save carrying the engine's plan also commits to the drawing store AutoCAD
+      // pulls from (the server takes that lock itself); the browser sets the multipart type.
+      if (hasSyncablePlan(options.plan) && digest.test(options.sourceDigest || '')) {
+        return request(scope, `${versionPath(scope)}${CAD_SYNC_SUFFIX}`, { method: 'POST', signal: options.signal,
+          body: cadSyncForm(bytes, options.sourceDigest, options.plan), headers: writeHeaders(options) })
+      }
       return request(scope, `${versionPath(scope)}/editor`, { method: 'POST', body: bytes, signal: options.signal,
         headers: { 'Content-Type': 'application/dxf', ...writeHeaders(options) } })
     },
