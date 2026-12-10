@@ -1841,7 +1841,8 @@ def _annex_source_present(source: sqlite3.Connection, table: str, deadline: floa
     checked in full and refused if malformed.
     """
     return _annex_source_execute(source, deadline,
-        "SELECT 1 FROM sqlite_master WHERE name = ? LIMIT 1", (table,)).fetchone() is not None
+        # SQLite object names are case-insensitive; a differently cased table is present.
+        "SELECT 1 FROM sqlite_master WHERE name = ? COLLATE NOCASE LIMIT 1", (table,)).fetchone() is not None
 
 
 def _annex_source_schema(source: sqlite3.Connection, manifests: tuple, deadline: float) -> dict:

@@ -778,6 +778,8 @@ def test_a_table_created_mid_run_but_still_empty_is_not_a_moved_source(source, t
     ("CREATE TABLE session_checkpoints (checkpoint_id TEXT PRIMARY KEY, session_id TEXT, tenant_id TEXT,"
      " drawing_id TEXT, drawing_version TEXT, transcript_seq TEXT, label TEXT, created_at REAL)",
      "annex: SQLite session_checkpoints column types differ"),
+    ("CREATE TABLE Session_Checkpoints (checkpoint_id TEXT PRIMARY KEY, session_id TEXT)",
+     "annex: SQLite session_checkpoints missing manifest columns"),
     ("CREATE VIEW session_checkpoints AS SELECT 'k' AS checkpoint_id, 's' AS session_id, 't' AS tenant_id,"
      " NULL AS drawing_id, NULL AS drawing_version, 0 AS transcript_seq, NULL AS label, 0.0 AS created_at",
      "annex: SQLite session_checkpoints"),
