@@ -409,7 +409,8 @@ def build_packet(tenant_id: Any, drawing_id: str,
                  turn_id: Optional[str] = None,
                  turn_max_age_s: float = 300.0,
                  project_bound: bool = False,
-                 project_without_drawing: bool = False) -> Dict[str, Any]:
+                 project_without_drawing: bool = False,
+                 studio_direct: bool = False) -> Dict[str, Any]:
     """Assemble the §4 ContextPacket for one turn. Pure reads; no writes.
 
     `tenant_id` may be the plain str or the TenantContext (it IS its tenant_id
@@ -459,7 +460,9 @@ def build_packet(tenant_id: Any, drawing_id: str,
     inline: Dict[str, Any] = {}
     if customization_flags.plan_mode_enabled(str(tenant_id)):
         inline["plan_mode"] = plan_mode if plan_mode is not None else True
-    if customization_flags.inline_review_enabled(str(tenant_id)):
+    if studio_direct:
+        inline["studio_direct"] = True
+    elif customization_flags.inline_review_enabled(str(tenant_id)):
         # The harness tells the user where publication review happens from these.
         inline["inline_review"] = True
         inline["self_approval"] = _viewer_may_self_approve(tenant_id, viewer_subject)

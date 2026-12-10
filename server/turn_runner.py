@@ -1263,6 +1263,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
             project_bound=project_execution_context is not None,
             project_without_drawing=(project_execution_context is None and entity_scope is None
                                      and bool(sess.get("project_id"))),
+            studio_direct=(current_policy == "studio_direct"),
             entitlements_override=entitlements.entitlements_for(
                 entitlement_tier, entitlement_roles, entitlement_elevated),
             grant_timeout_s=CONTEXT_PACKET_GRANT_TIMEOUT_S,
