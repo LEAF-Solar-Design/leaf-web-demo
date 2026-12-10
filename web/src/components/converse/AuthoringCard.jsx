@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { getAuthorStage, getAuthorStageSource, postReview, reviewContext, withdrawAuthorStage } from '../../api.js'
+import { authHeaders, config, getAuthorStage, getAuthorStageSource, postReview, reviewContext, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
 import { announceCatalogPublication } from '../../lib/catalogPublications.js'
@@ -18,6 +18,7 @@ const stagedPollWindow = 30 * 60 * 1000
 const string = (value) => typeof value === 'string' ? value : ''
 const terminalPublicationStates = ['published', 'denied', 'superseded', 'rolled_back']
 const closedPublicationStates = [...terminalPublicationStates, 'publishing']
+const cadTargets = { branch: 'AutoCAD', archicad: 'Archicad' }
 const publishLabels = {
   rolled_back: 'Rolled back from your plugin catalog',
   superseded: 'Not published: another change was published first',
@@ -189,8 +190,10 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState(false)
   const [retried, setRetried] = useState(false)
-  const [autocadRequested, setAutocadRequested] = useState(false)
-  const autocadRequestStarted = useRef(false)
+  const [targetRequests, setTargetRequests] = useState({})
+  const targetRequestsStarted = useRef(new Set())
+  const targetRequestInFlight = useRef(false)
+  const [readingArchicadSource, setReadingArchicadSource] = useState(false)
   const [readError, setReadError] = useState('')
   const [reviewError, setReviewError] = useState('')
   const [actionError, setActionError] = useState('')
@@ -243,6 +246,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         const published = [next.status, next.publication?.state, decision?.status].includes('published')
         const awaitingRun = published && next.target === 'branch' && !next.branch?.last_run
         pollStopped.current = next.status === 'failed' || denied || next.review?.decision === 'request_changes'
+          || (next.target === 'archicad' && next.status === 'staged')
           || ['denied', 'superseded', 'rolled_back'].includes(next.publication?.state)
           || [next.status, decision?.status].includes('denied')
           || (published && !awaitingRun)
@@ -277,8 +281,9 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const receipt = stage?.receipt
   const reportedReview = stage?.review?.decision
   const reportedPublication = stage?.publication?.state
+  const archicadBuild = [stage?.target, stage?.plan?.target, receipt?.target, proposal?.plan?.target].includes('archicad')
   useEffect(() => {
-    if (!visible || !receipt?.staged_commit || decision) return
+    if (!visible || !receipt?.staged_commit || decision || archicadBuild) return
     const controller = new AbortController()
     const { signal } = controller
     const read = async () => {
@@ -304,12 +309,12 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     }
     void read()
     return () => controller.abort()
-  }, [changeSetId, receipt?.staged_commit, visible, decision, refresh, reportedReview, reportedPublication])
+  }, [changeSetId, receipt?.staged_commit, visible, decision, refresh, reportedReview, reportedPublication, archicadBuild])
 
   const plan = reviewPlan(stage, proposal)
   const branchBuild = plan?.target === 'branch' || stage?.target === 'branch'
   // A Studio build is a Python tool that runs only in Studio; AutoCAD syncs Branch packages only.
-  const studioBuild = !branchBuild
+  const studioBuild = !branchBuild && !archicadBuild
     && [stage?.target, stage?.plan?.target, plan?.target, proposal?.plan?.target].includes('studio')
   const startedAt = Date.parse(stage?.stage_started_at)
   const elapsed = Date.now() - startedAt
@@ -328,7 +333,8 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const approvalReady = Boolean(plan && sourceReady)
   const self = context?.approval_kind_if_approved === 'self'
   const latest = attempts.at(-1)
-  const compile = latest ? attemptLabel(latest) : branchBuild ? '' : notApplicable
+  const cadBuild = branchBuild || archicadBuild
+  const compile = latest ? attemptLabel(latest) : cadBuild ? '' : notApplicable
   const files = receipt?.package_files || stage?.result?.package_files || [stage?.result?.tool?.entry].filter(Boolean)
   const publicationState = terminalPublicationStates.includes(reportedPublication) ? reportedPublication
     : decision?.status === 'published' ? 'published' : reportedPublication || decision?.status || stage?.status
@@ -339,7 +345,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     && packageVersion.trim() === packageVersion && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(packageVersion)
   const failedCompile = ['refused', 'failed', 'compile_failed'].includes(resultLabel(latest))
     || /compile/.test(string(stage?.error?.reason_code))
-  const published = publicationState === 'published'
+  const published = !archicadBuild && publicationState === 'published'
   // Tell the catalog owners (App, ToolCast) when this card sees the tool reach
   // the catalog, so the "/" picker lists it without a page reload. Only a
   // publication watched here, or one younger than the poll window, counts: an
@@ -404,25 +410,71 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       setBusy(false)
     }
   }
-  const requestAutoCAD = async () => {
-    if (busy || autocadRequested || disabled || autocadRequestStarted.current) return
-    autocadRequestStarted.current = true
+  const requestTarget = async target => {
+    if (busy || disabled || targetRequestInFlight.current || targetRequestsStarted.current.has(target)) return
+    targetRequestInFlight.current = true
+    targetRequestsStarted.current.add(target)
     setBusy(true)
+    setTargetRequests(previous => ({ ...previous, [target]: 'sending' }))
     setActionError('')
-    const text = 'Build the same tool for AutoCAD. Re-propose this build plan unchanged except target "branch", for approval, then build it.'
-    let result
+    const host = cadTargets[target]
+    const approvedPlan = stage?.plan?.plan ?? stage?.plan
+    const changeKind = approvedPlan?.change_kind ?? plan?.change_kind
+    const inputs = approvedPlan?.inputs ?? plan?.inputs ?? proposal?.plan?.inputs
+    const needsCreatePlan = target === 'archicad'
+      && (changeKind === 'revise' || (Array.isArray(inputs) && inputs.some(input => input?.type === 'pick')))
+    const text = needsCreatePlan
+      ? 'Build the same tool for Archicad. Propose a new create plan with target "archicad", using the current selection where appropriate in place of pick inputs, for approval, then build it.'
+      : `Build the same tool for ${host}. Re-propose this build plan unchanged except target "${target}", for approval, then build it.`
     try {
-      result = await (sendTurn ? sendTurn(text) : postMessage(sessionId, { text }))
-      setAutocadRequested(true)
+      const result = await (sendTurn ? sendTurn(text) : postMessage(sessionId, { text }))
+      setTargetRequests(previous => ({ ...previous, [target]: 'requested' }))
+      if (result?.turn_id) onRetry?.(result.turn_id)
+      track(target === 'branch' ? 'build.autocad_requested' : 'build.archicad_requested')
     } catch (e) {
-      autocadRequestStarted.current = false
-      setActionError(e.secretRefused ? e.message : 'Could not send the AutoCAD build request. Try again.')
-      return
+      targetRequestsStarted.current.delete(target)
+      setTargetRequests(previous => ({ ...previous, [target]: undefined }))
+      setActionError(e.secretRefused ? e.message : `Could not send the ${host} build request. Try again.`)
     } finally {
+      targetRequestInFlight.current = false
       setBusy(false)
     }
-    if (result?.turn_id) onRetry?.(result.turn_id)
-    track('build.autocad_requested')
+  }
+  const stagedPackageName = string(stage?.result?.branch_package?.name)
+    || string(receipt?.package_path).split('/').at(-1)
+  const stageArtifactPath = `/api/author/stages/${encodeURIComponent(changeSetId)}`
+  const viewArchicadSource = async event => {
+    event.preventDefault()
+    if (readingArchicadSource) return
+    setReadingArchicadSource(true)
+    setActionError('')
+    try {
+      const file = await getAuthorStageSource(changeSetId, receipt.staged_commit)
+      if (!file) throw new Error()
+      setSource({ commit: receipt.staged_commit, file })
+    } catch {
+      setActionError('Could not read the Archicad source. Try again.')
+    } finally {
+      setReadingArchicadSource(false)
+    }
+  }
+  const downloadArchicadPackage = async event => {
+    event.preventDefault()
+    setActionError('')
+    try {
+      const response = await fetch(`${config.apiBase}${stageArtifactPath}?view=package`, {
+        headers: { 'X-Tenant-Id': config.tenant, ...authHeaders() }, cache: 'no-store', redirect: 'error',
+      })
+      if (!response.ok || response.headers.get('X-Leaf-Source-Commit') !== receipt.staged_commit) throw new Error()
+      const url = URL.createObjectURL(await response.blob())
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `${stagedPackageName}.zip`
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 0)
+    } catch {
+      setActionError('Could not download the Archicad package. Try again.')
+    }
   }
   const queue = stage?.status === 'queued' && stage.queue && typeof stage.queue === 'object'
     && !Array.isArray(stage.queue) && Number.isInteger(stage.queue.ahead) && stage.queue.ahead >= 0 ? stage.queue : null
@@ -460,10 +512,11 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         {withdrawMessage && <p>{withdrawMessage}</p>}
         {stage?.status === 'failed' && <p>{string(stage.error?.message) || `This build did not finish${string(stage.error?.reason_code) ? ` (${stage.error.reason_code})` : ''}.`}</p>}</dd>
       <dt>Compile</dt><dd>{attempts.length > 0 && <ul>{attempts.map(row => <li key={row.attempt} title={attemptLabel(row)}>{attemptLabel(row, { limit: 3 })}</li>)}</ul>}
-        {!attempts.length && (!branchBuild ? notApplicable : ['queued', 'running'].includes(stage?.status) ? 'Not yet' : notReported)}
+        {!attempts.length && (!cadBuild ? notApplicable : ['queued', 'running'].includes(stage?.status) ? 'Not yet' : notReported)}
         {stage?.status === 'failed' && (failedCompile || stage.error?.retryable === true) && <div><p>Trying again uses one of your daily builds. Claude starts again from the same plan.</p>
           <button type="button" className="chip-neutral" disabled={busy || retried || disabled} onClick={retry}>
             {retried ? 'Retry requested' : 'Try the build again'}</button></div>}</dd>
+      {!archicadBuild && <>
       <dt>{selfDeploy ? 'Deploy' : 'Review'}</dt><dd>{selfDeploy ? review ? <p>
         {published ? <>{studioBuild ? 'Added to your Studio tools' : 'Deployed to AutoCAD'}<DecisionTime at={publication?.published_at ?? review.decided_at} /></>
           : publicationState === 'rolled_back' ? 'Rolled back'
@@ -510,13 +563,25 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
           || (['queued', 'running', 'staged'].includes(stage?.status) ? 'Not yet' : notReported)}</dd>
       {studioBuild ? <><dt>AutoCAD</dt><dd>Runs in Studio. AutoCAD needs its own build.</dd></>
         : published ? <DeployTarget renderAutoCADRow={autoCADRow} /> : autoCADRow()}
+      </>}
+      {archicadBuild && stage?.status === 'staged' && receipt?.staged_commit && stagedPackageName && <>
+        <dt>Archicad package</dt><dd>{stagedPackageName}
+          <div className="inline-actions">
+            <a href={`${stageArtifactPath}?view=source`} onClick={viewArchicadSource}>View source</a>
+            <a href={`${stageArtifactPath}?view=package`} onClick={downloadArchicadPackage}>Download Archicad package</a>
+          </div>
+          {readingArchicadSource && <p>Reading source…</p>}
+          {sourceReady && source.file && <pre><code>{source.file.text}</code></pre>}
+        </dd>
+      </>}
     </dl>
     {studioBuild && (['staged', 'published'].includes(stage?.status) || published) && <div className="inline-actions">
-      <p>The AutoCAD build requires a new plan approval.</p>
-      <button type="button" className="chip-neutral" disabled={busy || autocadRequested || disabled} onClick={requestAutoCAD}>
-        {autocadRequested ? 'AutoCAD build requested' : 'Build it for AutoCAD'}</button>
+      <p>Each build requires a new plan approval.</p>
+      {Object.entries(cadTargets).map(([target, host]) => <button key={target} type="button" className="chip-neutral"
+        disabled={busy || !!targetRequests[target] || disabled} onClick={() => requestTarget(target)}>
+        {targetRequests[target] === 'requested' ? `${host} build requested` : `Build it for ${host}`}</button>)}
     </div>}
-    {branchBuild && ['staged', 'published'].includes(stage?.status) && Array.isArray(plan?.acceptance) && plan.acceptance.length > 0
+    {cadBuild && ['staged', 'published'].includes(stage?.status) && Array.isArray(plan?.acceptance) && plan.acceptance.length > 0
       && <details className="inline-review-details"><summary>What to check after you run it</summary>
         <ul>{plan.acceptance.map((check, i) => <li key={i}>{check}</li>)}</ul></details>}
     {(readError || reviewError) && <p className="inline-alert" role="alert">{readError || reviewError} <button type="button" className="chip-neutral"

@@ -14,7 +14,7 @@ REQUIRED_KEYS = (
     "inputs", "output", "capabilities", "undo", "assumptions", "acceptance", "answers",
 )
 PLAN_KEYS = frozenset((*REQUIRED_KEYS, "target_tool_name"))
-TARGETS = ("branch", "studio")
+TARGETS = ("branch", "studio", "archicad")
 CHANGE_KINDS = ("create", "revise")
 INPUT_TYPES = ("string", "integer", "boolean", "number", "pick")
 # R2-11: a pick input is an object the user picks in the drawing when the tool runs.
@@ -146,6 +146,7 @@ def _validated_bytes(value):
     _require(value["target"] in TARGETS, "target")
     _require(value["change_kind"] in CHANGE_KINDS, "change_kind")
     revise = value["change_kind"] == "revise"
+    _require(value["target"] != "archicad" or not revise, "change_kind")
     _require(("target_tool_name" in value) == revise, "target_tool_name")
     tool_name_keys = ("tool_name", "target_tool_name") if revise else ("tool_name",)
     for key in tool_name_keys:
@@ -196,7 +197,11 @@ def _inline_json(value):
 
 def render_description(plan: dict) -> str:
     digest = plan_digest(plan)
-    target = "Studio tool" if plan["target"] == "studio" else "branch tool that runs inside AutoCAD"
+    target = {
+        "studio": "Studio tool",
+        "branch": "branch tool that runs inside AutoCAD",
+        "archicad": "Archicad tool that runs inside Archicad",
+    }[plan["target"]]
     if plan["change_kind"] == "create":
         change = f"create a new tool named {plan['tool_name']}"
     else:

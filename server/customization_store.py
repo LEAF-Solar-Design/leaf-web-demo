@@ -1113,7 +1113,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
         with self._transaction() as conn:
             conn.execute(
                 "UPDATE customization_change_sets SET compile_summary_json = ? "
-                "WHERE tenant_id = ? AND change_set_id = ? AND tool_target = 'branch' "
+                "WHERE tenant_id = ? AND change_set_id = ? AND tool_target IN ('branch', 'archicad') "
                 "AND stage_attempt = ? AND compile_summary_json IS NULL "
                 "AND ((state = 'staging' AND version = ?) OR staged_commit = ?)",
                 (summary_json, change.tenant_id, change.change_set_id,
@@ -1403,6 +1403,8 @@ class SQLiteCustomizationStore(CustomizationRepository):
         """Publish a ``publishing`` row and its catalog pointer in one transaction."""
         with self._transaction() as conn:
             row = self._find_change_set(conn, tenant_id, change_set_id)
+            if row.tool_target == "archicad":
+                raise ChangeSetConflictError("Archicad tools cannot be published")
             removal = conn.execute(
                 "SELECT * FROM customization_removal_requests "
                 "WHERE tenant_id = ? AND change_set_id = ?",
