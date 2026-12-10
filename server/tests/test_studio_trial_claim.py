@@ -516,6 +516,7 @@ def _install_services(backend_obj) -> List[tuple]:
         read_versions=lambda cfg, b: {"active_tool_id": None, "built_tools": []},
         read_drawing=lambda cfg, b: {"intake": {"drawing": b.drawing_id}},
         ensure_drawing=lambda org_id, drawing_id: calls.append(("drawing", org_id, drawing_id)),
+        turn_context=lambda cfg, b, tier: (cfg.org_id, {"project_id": b.project_id}),
     ))
     return calls
 
@@ -943,3 +944,169 @@ def test_a_failed_hold_close_is_503_and_the_retry_finishes_it(mclaim):
     assert retried.json()["already_claimed"] is True
     assert backend.open_holds(guest.guest_id) == 0
     assert len(backend.projects(ORG_A)) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Trial project drawing and the fail-closed trial actor (PostgreSQL only)
+# --------------------------------------------------------------------------- #
+@pytest.fixture(scope="module")
+def _trial_pool(claim_pg_schema):
+    """Point the real platform pool at the migrated private schema once per
+    module; tests reset rows with TRUNCATE, never the pool."""
+    patch = pytest.MonkeyPatch()
+    patch.setenv("DATABASE_URL", claim_pg_schema.schema_url)
+    db = platform_link.platform_db()
+    db.reset_pool()  # once per module: rebind to the private schema
+    try:
+        yield claim_pg_schema
+    finally:
+        patch.undo()
+        db.reset_pool()  # once per module: release the private-schema pool
+
+
+@pytest.fixture
+def trial_db(env, _trial_pool, monkeypatch, blob_store):
+    """The real platform pool on the migrated private schema, so the project
+    store, lifecycle and trial actor read the same rows as the ledger."""
+    import write_loop
+
+    _trial_pool.truncate()
+    backend = ClaimPostgresBackend(_trial_pool)
+    for org in (ORG_ID, ORG_A):
+        backend.seed_org(org)
+    monkeypatch.setenv("DATABASE_URL", _trial_pool.schema_url)
+    monkeypatch.setattr(write_loop, "upload_backend_for_tenant", lambda org_id: blob_store)
+    try:
+        yield SimpleNamespace(backend=backend, cfg=studio_trial.load_config(),
+                              blobs=blob_store.blobs)
+    finally:
+        studio_trial.set_services(None)
+
+
+def _provisioned_guest(trial_db):
+    guest_id = studio_trial.new_guest_id()
+    trial_db.backend.ledger.create_guest(guest_id, "a" * 64, 600, Decimal("0.25"))
+    project_id, drawing_id, version_id = studio_trial.provision_trial_project(
+        trial_db.cfg, guest_id)
+    session_id = f"sess-{uuid.uuid4().hex}"
+    trial_db.backend.ledger.bind_workspace(guest_id, studio_trial.Workspace(
+        project_id, studio_trial.TRIAL_PROJECT_NAME, DRAWING, session_id))
+    session = {"session_id": session_id, "tenant_id": ORG_ID, "org_id": ORG_ID,
+               "project_id": project_id, "drawing_id": DRAWING}
+    return SimpleNamespace(guest_id=guest_id, project_id=project_id, drawing_id=drawing_id,
+                           version_id=version_id, session_id=session_id, session=session)
+
+
+def _trial_binding_ids(backend, guest_id):
+    return [str(r["binding_id"]) for r in backend._all(
+        "SELECT binding_id FROM identity_bindings WHERE external_authority = 'leaf-trial' "
+        "AND external_subject = %s AND status = 'active'", (guest_id,))]
+
+
+def test_concurrent_trial_starts_each_publish_their_own_project_drawing(trial_db):
+    backend = trial_db.backend
+    guests = [studio_trial.new_guest_id() for _ in range(2)]
+    barrier = threading.Barrier(2)
+    results: Dict[str, Any] = {}
+
+    def run(guest_id):
+        barrier.wait()
+        try:
+            results[guest_id] = studio_trial.provision_trial_project(trial_db.cfg, guest_id)
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            results[guest_id] = exc
+
+    threads = [threading.Thread(target=run, args=(g,)) for g in guests]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert all(isinstance(r, tuple) for r in results.values()), results
+    assert len({r[0] for r in results.values()}) == 2
+    assert len(backend.projects(ORG_ID)) == 2  # no shared-name collision in the trial org
+    for guest_id, (project_id, drawing_id, version_id) in results.items():
+        [version] = backend.drawing_versions(ORG_ID, project_id)
+        assert version["seq"] == 1 and version["created_by"] == "trial_provision"
+        assert version["drawing_id"] == drawing_id
+        assert {version["oss_object"], version["intake_ref"]} <= set(trial_db.blobs)
+        [binding_id] = _trial_binding_ids(backend, guest_id)
+        assert backend.members(ORG_ID, project_id) == {binding_id}
+        # Idempotent heal: the same head, no second version, binding or membership.
+        binding = studio_trial.Binding(guest_id, project_id, DRAWING, "sess-x")
+        assert studio_trial.ensure_trial_project_drawing(trial_db.cfg, binding) == (
+            drawing_id, version_id)
+        assert len(backend.drawing_versions(ORG_ID, project_id)) == 1
+        assert _trial_binding_ids(backend, guest_id) == [binding_id]
+
+
+def test_trial_turn_is_bound_to_its_own_project_drawing_and_nothing_else(
+        trial_db, monkeypatch):
+    import deps
+    import project_execution_context
+    import session_store
+    import solar_project_context
+
+    a, b = _provisioned_guest(trial_db), _provisioned_guest(trial_db)
+    sessions = {a.session_id: a.session, b.session_id: b.session}
+    monkeypatch.setattr(session_store, "get_session",
+                        lambda sid: dict(sessions[sid]) if sid in sessions else None)
+    sent: List[tuple] = []
+
+    def start_turn(tenant, session_id, **kwargs):
+        sent.append((tenant, session_id, kwargs))
+        return "turn-1"
+
+    studio_trial.set_services(studio_trial.TrialServices(
+        ledger=trial_db.backend.ledger,
+        provision_workspace=lambda cfg, guest_id: pytest.fail("never provisions"),
+        verify_turnstile=lambda token, ip: False, start_turn=start_turn,
+        read_versions=lambda cfg, binding: {}, read_drawing=lambda cfg, binding: {}))
+    binding = trial_db.backend.ledger.lookup(a.guest_id)
+    studio_trial.start_trial_turn(trial_db.cfg, binding, text="What layers are in this drawing?",
+                                  request_id=None, ip_digest="a" * 64)
+    [(principal, session_id, kwargs)] = sent
+    assert str(principal) == ORG_ID and session_id == a.session_id
+    assert kwargs["subject"] == a.guest_id
+    frozen = project_execution_context.validate_binding(kwargs["project_execution_context"])
+    assert (frozen["organization_id"], frozen["project_id"], frozen["drawing_id"],
+            frozen["input_version_id"]) == (ORG_ID, a.project_id, a.drawing_id, a.version_id)
+    view = solar_project_context.resolve_context(
+        principal, uuid.UUID(a.project_id), uuid.UUID(a.version_id),
+        drawing_id=uuid.UUID(a.drawing_id))
+    assert view.intake_sha256 == frozen["intake_sha256"]
+    layers = [e.get("layer") for kind in ("polylines", "inserts", "faces3d")
+              for e in view.intake.get(kind) or []]
+    assert len(layers) > 0 and any(layers)  # the real sample, never "no drawing"
+
+    # The context /internal/agent/gate builds from the stored turn subject.
+    gate = deps.TenantContext(ORG_ID, org_id=ORG_ID, tier=studio_trial.GUEST_TIER_NO_AUTHORING,
+                              subject=a.guest_id, authority_resolved=True)
+    assert platform_link.require_project_session_access(a.session, gate, write=True) is a.session
+    with pytest.raises(platform_link.ProjectSessionForbidden):
+        platform_link.require_project_session_access(b.session, gate, write=True)
+    with pytest.raises(solar_project_context.ProjectContextError):
+        solar_project_context.resolve_context(principal, uuid.UUID(b.project_id),
+                                              uuid.UUID(b.version_id))
+    # A guest subject never resolves through Auth0 or outside the trial org.
+    elsewhere = deps.TenantContext(ORG_A, org_id=ORG_A, subject=a.guest_id,
+                                   authority_resolved=True)
+    with pytest.raises(platform_link.ProjectSessionForbidden):
+        platform_link.resolve_caller_binding(elsewhere)
+
+
+def test_trial_actor_fails_closed_after_claim(trial_db):
+    import trial_actor
+
+    guest = _provisioned_guest(trial_db)
+    principal = trial_actor.trial_context(ORG_ID, guest.guest_id)
+    actor = trial_actor.resolve_trial_actor(principal)
+    assert actor.project_id == uuid.UUID(guest.project_id)
+    assert platform_link.require_project_access(principal, guest.project_id, write=True) == ORG_ID
+    trial_db.backend.ledger.claim(trial_db.cfg, guest.guest_id, org_id=ORG_A, binding_id=None,
+                                  project_name=None)
+    with pytest.raises(trial_actor.TrialActorRefused):
+        trial_actor.resolve_trial_actor(principal)
+    with pytest.raises(platform_link.ProjectSessionForbidden):
+        platform_link.require_project_access(principal, guest.project_id, write=False)
+    with pytest.raises(trial_actor.TrialActorRefused):
+        trial_actor.trial_context(ORG_A, guest.guest_id)

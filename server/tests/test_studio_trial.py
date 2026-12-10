@@ -366,6 +366,7 @@ def _install(backend_obj) -> Fakes:
         read_versions=lambda cfg, b: {"active_tool_id": None, "built_tools": [],
                                       "seen_project": b.project_id},
         read_drawing=lambda cfg, b: {"intake": {"drawing": b.drawing_id}},
+        turn_context=lambda cfg, b, tier: (cfg.org_id, {"project_id": b.project_id}),
     ))
     return fakes
 
