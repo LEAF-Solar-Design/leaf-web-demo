@@ -2429,6 +2429,21 @@ def save_plan_version_impl(drawing_id: str, file: Any, parent_version: int, sour
     source_stored = False
     source_attempted = False
 
+    def prepare_applied_sidecar(version):
+        # G15: a project sync's version is the store head with the plan applied
+        # (no browser DXF). AutoCAD Pull needs the version's result digest, which
+        # GET .../plan reads from the edited-source sidecar, so publish the DXF of
+        # the applied intake as that sidecar before the plan binds. False drops the
+        # plan, and cad-sync then reports STORE_PLAN_MISSING instead of "synced".
+        try:
+            import intake_dxf
+            write_loop.publish_edited_source(
+                backend, str(tenant_id), drawing_id, version,
+                intake_dxf.intake_to_dxf(new_intake), payload)
+        except Exception:  # noqa: BLE001 - reported through the dropped plan
+            return False
+        return True
+
     def prepare_sidecar_plan(version):
         nonlocal source_stored, source_attempted
         source_attempted = True
@@ -2451,7 +2466,9 @@ def save_plan_version_impl(drawing_id: str, file: Any, parent_version: int, sour
                 meta=meta, holder=holder, fence=fence,
                 require_parent_is_head=True,
                 mutation_plan_bytes=plan_bytes,
-                prepare_mutation_plan=prepare_sidecar_plan if leg == "dxf-sidecar" else None)
+                prepare_mutation_plan=(prepare_sidecar_plan if leg == "dxf-sidecar"
+                                       else prepare_applied_sidecar
+                                       if project_link is not None and leg == "dwg-plan" else None))
     except store.CheckoutDenied as exc:
         return _denied(checkout_capability.CapabilityRejected(str(exc)))
     except ValueError as exc:
