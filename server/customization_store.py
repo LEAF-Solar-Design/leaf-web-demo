@@ -46,6 +46,7 @@ from customization_models import (
 )
 
 
+NAMED_CREATE_PREFIX = "named-create:"
 _STATE_SQL = ", ".join(repr(state.value) for state in ChangeState)
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS customization_change_sets (
@@ -521,6 +522,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
 
     def reserve_stage(
         self, *, request_description: str, request_fingerprint: str,
+        create_tool_name: Optional[str] = None,
         request_graph_input: Optional[str] = None,
         base_catalog_change_set_id: Optional[str] = None,
         predecessor_base_verified: bool = False,
@@ -532,6 +534,13 @@ class SQLiteCustomizationStore(CustomizationRepository):
                 raise ValueError("plan description exceeds 32768 bytes")
         else:
             require_bounded(request_description, "request_description", 8000)
+        if create_tool_name is not None:
+            if (kwargs.get("change_kind") != "create" or kwargs.get("plan_json") is not None
+                    or not isinstance(create_tool_name, str) or len(create_tool_name) > 64
+                    or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", create_tool_name)):
+                raise ValueError("invalid named create")
+            # Keep the name and prompt in one durable request across both stores.
+            request_description = f"{NAMED_CREATE_PREFIX}{create_tool_name}\n{request_description}"
         request_fingerprint = require_sha(
             request_fingerprint, 64, "request_fingerprint"
         )

@@ -1144,7 +1144,7 @@ def stage_status_route(
                 or view not in ("source", "package")
                 or request.query_params.multi_items() != [("view", view)]):
             raise CustomizationServiceError("invalid_stage_source_request", 422)
-        package = view == "package" or request.headers.get("accept") == "application/zip"
+        package = view == "package"
         data, binding = CustomizationService.configured().stage_source(
             tenant=tenant, change_set_id=change_set_id, admit_review_call=_admit_review_call,
             **({"package": True} if package else {}))

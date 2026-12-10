@@ -12,7 +12,7 @@ import unicodedata
 
 _VENDOR = Path(__file__).parent / "vendor" / "cad_tool_package"
 _MAX_FILES = 64
-_MAX_BYTES = 4 * 1024 * 1024
+MAX_PACKAGE_BYTES = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -137,7 +137,7 @@ def check_branch_package(files: Mapping[str, bytes], name: str, *, target: str =
         if len(files) > _MAX_FILES:
             failures.append({"rule": "cap_files", "path": "",
                              "message": "package exceeds 64 files"})
-        if sum(len(data) for data in files.values()) > _MAX_BYTES:
+        if sum(len(data) for data in files.values()) > MAX_PACKAGE_BYTES:
             failures.append({"rule": "cap_bytes", "path": "",
                              "message": "package exceeds 4 MiB"})
         if failures:

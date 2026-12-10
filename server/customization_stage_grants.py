@@ -59,10 +59,9 @@ def revoke_for_turn(tenant_id: str, session_id: str, turn_id: str, *, reason: st
 
 
 def binding_digest(change) -> str:
-    from customization_service import _stage_request_fingerprint
+    from customization_service import _stage_request_matches
 
-    if (not isinstance(change.request_description, str)
-            or _stage_request_fingerprint(change.request_description, change.tool_target) != change.request_fingerprint):
+    if not _stage_request_matches(change):
         raise ValueError("request fingerprint mismatch")
     if change.plan_json is not None:
         if build_plan.plan_digest(json.loads(change.plan_json)) != change.plan_digest:

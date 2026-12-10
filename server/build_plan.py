@@ -150,7 +150,7 @@ def _validated_bytes(value):
     _require(("target_tool_name" in value) == revise, "target_tool_name")
     tool_name_keys = ("tool_name", "target_tool_name") if revise else ("tool_name",)
     for key in tool_name_keys:
-        _text(value[key], key, 1, 64)
+        _text(value[key], key, 3 if value["target"] == "archicad" else 1, 64)
         _require(_TOOL_NAME.fullmatch(value[key]), key)
     if revise:
         _require(value["tool_name"] == value["target_tool_name"], "tool_name")

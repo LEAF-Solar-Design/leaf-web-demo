@@ -2,19 +2,29 @@ import hashlib
 import io
 import json
 import subprocess
+import time
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import requests
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 
 import agent_gate
 import build_plan
 import build_stage_authority
+import customization_flags
 import customization_service
+import customization_stage_worker
 import deps
+import platform_link
+import session_store
 import turn_runner
 from branch_tools.package_check import check_branch_package
 from customization_authority import PublishRequest, TenantBinding
@@ -23,12 +33,14 @@ from customization_service import CustomizationService, CustomizationServiceErro
 from customization_store import SQLiteCustomizationStore
 from routers import author as author_router
 from routers.author import AuthorRequest, _stage_targets
+from test_agent_gate import FULL_CAPS, agent_env
+from test_customization_async_stage import ALICE, _HarnessErrorResponse, active_author_turn
 
 
 NAME = "panel-gap-check"
 ROOT = f"archicad-tools/{NAME}"
 TENANT = "tenant-a"
-AUTHOR = "auth0|author"
+AUTHOR = ALICE
 REFERENCE = Path(__file__).parent / "fixtures" / "branch_tools" / "reference-package" / NAME
 
 
@@ -57,6 +69,38 @@ def test_archicad_create_plan_and_author_fields():
     assert _stage_targets(AuthorRequest(target="archicad"), False) == {"target": "archicad"}
     with pytest.raises(CustomizationServiceError, match="archicad_target_unavailable"):
         _stage_targets(AuthorRequest(target="archicad", mode="one_off"), False)
+
+
+@pytest.mark.parametrize(("changes", "error_field"), [
+    ({}, None),
+    ({"tool_name": "abc"}, None),
+    ({"tool_name": "a" * 64}, None),
+    ({"tool_name": "a"}, "tool_name"),
+    ({"tool_name": "ab"}, "tool_name"),
+    ({"tool_name": "a" * 65}, "tool_name"),
+    ({"change_kind": "revise", "target_tool_name": NAME}, "change_kind"),
+    ({"target_tool_name": NAME}, "target_tool_name"),
+    ({"inputs": [{"name": "panel", "type": "pick", "description": "Panel",
+                  "default": None, "prompt": "Pick a panel", "dxf": ["INSERT"]}]}, "inputs"),
+])
+def test_archicad_plan_contract_matches_runtime(changes, error_field):
+    schema_file = Path(__file__).resolve().parents[2] / "contract" / "build-plan.v1.schema.json"
+    validator = Draft202012Validator(json.loads(schema_file.read_text(encoding="utf-8")))
+    plan = {**archicad_plan(), **changes}
+    assert validator.is_valid(plan) == (error_field is None)
+    if error_field:
+        with pytest.raises(build_plan.BuildPlanError, match=error_field):
+            build_plan.validate_plan(plan)
+    else:
+        assert build_plan.validate_plan(plan) == plan
+
+
+def test_shipped_author_gate_accepts_explicit_archicad_target(agent_env, monkeypatch):
+    monkeypatch.setattr(customization_flags, "plan_mode_enabled", lambda _: False)
+    result = agent_gate.gate(TENANT, "session-a", "turn-a", "author_tool",
+                             {"target": "archicad", "description": "Check panel gaps."},
+                             FULL_CAPS, subject=AUTHOR, plan_mode=False)
+    assert result["decision"] == "awaiting_approval", result
 
 
 def reference_package():
@@ -98,7 +142,7 @@ def test_archicad_package_hosts_and_nested_picks():
     assert {failure["rule"] for failure in checked.failures} == {"V7", "V10"}
 
 
-def test_approved_archicad_plan_stages_commit_bound_package(tmp_path, monkeypatch):
+def commit_package(tmp_path, target):
     repo = tmp_path / "tenant"
     repo.mkdir()
 
@@ -114,16 +158,23 @@ def test_approved_archicad_plan_stages_commit_bound_package(tmp_path, monkeypatc
     git("add", "registry.json")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD")
-    files = archicad_package()
+    root = ROOT if target == "archicad" else f"branch-tools/{NAME}"
+    files = archicad_package() if target == "archicad" else reference_package()
+    if target == "archicad":
+        files["main.csx"] = b"// Long script fixture\n" * 13_000 + files["main.csx"]
     for path, data in files.items():
-        destination = repo / ROOT / path
+        destination = repo / root / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
-    git("add", ROOT)
+    git("add", root)
     git("commit", "-qm", "stage")
     staged = git("rev-parse", "HEAD")
-    (repo / ROOT / "main.csx").write_bytes(b"working copy")
+    (repo / root / "main.csx").write_bytes(b"working copy")
+    return repo, base, staged, hashlib.sha256(registry).hexdigest(), root, files
 
+
+@pytest.fixture
+def stage_environment(tmp_path, monkeypatch, active_author_turn):
     store = SQLiteCustomizationStore(tmp_path / "customization.db")
     service = CustomizationService(store)
     tenant = deps.TenantContext(TENANT, subject=AUTHOR, tier="hosted_pro")
@@ -137,45 +188,86 @@ def test_approved_archicad_plan_stages_commit_bound_package(tmp_path, monkeypatc
     monkeypatch.setattr(service, "_release", lambda: SimpleNamespace(
         release_id="release-a", workspace_contract_sha256="d" * 64,
     ))
-    monkeypatch.setattr(service, "_stage_admission_base", lambda *_, **__: (base, None))
-    monkeypatch.setattr(customization_service, "_bare_repo", lambda _: repo / ".git")
     monkeypatch.setattr(customization_service, "_harness_config", lambda: ("http://harness.invalid", "secret"))
     monkeypatch.setattr(customization_service, "finish_stage_authority_for_change", lambda _: None)
-    monkeypatch.setattr(build_stage_authority, "mint", lambda *_: "leased-turn")
-    monkeypatch.setattr(deps, "active_stage_author_subject", lambda *_: AUTHOR)
-    monkeypatch.setattr(turn_runner, "turn_plan_choice", lambda *_: True)
-    monkeypatch.setattr(agent_gate, "author_plan_mode", lambda *_: True)
-    monkeypatch.setattr(agent_gate, "consumed_build_plan", lambda *_: {
-        "args": {"plan": archicad_plan()}, "confirmation_id": "plan-a",
-    })
-
+    monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority", lambda _: (TENANT, "hosted_pro"))
+    monkeypatch.setattr(platform_link, "require_project_session_access", lambda session, *_, **__: session)
+    monkeypatch.setattr(turn_runner, "turn_plan_choice", lambda *_: False)
+    monkeypatch.setattr(customization_flags, "plan_mode_enabled", lambda _: False)
+    monkeypatch.setenv("LEAF_STAGE_GRANT_TTL_S", "600")
+    session, turn = active_author_turn
     admission = {
-        "tenant": tenant, "description": "", "mode": "build", "idempotency_key": "stage-a",
-        "authority_session_id": "session-a", "authority_turn_id": "turn-a", "plan_confirmation_id": "plan-a",
+        "tenant": tenant, "description": "Check panel gaps.", "mode": "build", "idempotency_key": "stage-a",
+        "authority_session_id": session, "authority_turn_id": turn,
     }
-    with pytest.raises(CustomizationServiceError, match="plan_binding_mismatch"):
-        service.enqueue_stage(**admission, target="branch")
+    return service, tenant, admission
+
+
+def close_author_turn(admission):
+    session, turn = admission["authority_session_id"], admission["authority_turn_id"]
+    session_store.append_event(session, turn, "turn_complete", {"stop_reason": "end_turn"})
+    session_store.end_turn(session, turn)
+
+
+def stage_receipt(change, staged, digest, root, files):
+    return {
+        "contract": customization_service.CONTRACT, "tenant_id": TENANT,
+        "change_set_id": change.change_set_id, "state": "staged", "base_commit": change.base_commit,
+        "staged_commit": staged, "catalog_digest": digest,
+        "platform_release": change.desired_platform_release,
+        "workspace_contract_digest": change.workspace_contract_digest, "idempotency_key": change.idempotency_key,
+        "target": change.tool_target, "package_path": root, "package_files": sorted(f"{root}/{path}" for path in files),
+    }
+
+
+@pytest.mark.parametrize("plan_mode", [True, False], ids=["approved-plan", "plan-off-named-create"])
+def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stage_environment, plan_mode):
+    service, tenant, admission = stage_environment
+    store = service.store
+    repo, base, staged, digest, root, files = commit_package(tmp_path, "archicad")
+    monkeypatch.setattr(service, "_stage_admission_base", lambda *_, **__: (base, None))
+    monkeypatch.setattr(customization_service, "_bare_repo", lambda _: repo / ".git")
+    if plan_mode:
+        monkeypatch.setattr(customization_flags, "plan_mode_enabled", lambda _: True)
+        monkeypatch.setattr(turn_runner, "turn_plan_choice", lambda *_: True)
+        monkeypatch.setattr(build_stage_authority, "mint", lambda *_: "leased-turn")
+        gate_args = (TENANT, admission["authority_session_id"], admission["authority_turn_id"])
+        proposed = agent_gate.gate(*gate_args, "propose_build_plan", {"plan": archicad_plan()},
+                                   FULL_CAPS, subject=AUTHOR, plan_mode=True)
+        assert proposed["decision"] == "awaiting_approval", proposed
+        confirmation = proposed["confirmation_id"]
+        assert agent_gate.grant_approval(confirmation, by=AUTHOR)[0]
+        consumed = agent_gate.gate(*gate_args, "author_tool", {"plan_confirmation_id": confirmation},
+                                   FULL_CAPS, subject=AUTHOR, plan_mode=True)
+        assert consumed["decision"] == "allow", consumed
+        admission["plan_confirmation_id"] = confirmation
+        with pytest.raises(CustomizationServiceError, match="plan_binding_mismatch"):
+            service.enqueue_stage(**admission, target="branch")
+    else:
+        admission.update(target="archicad", target_tool_name=NAME)
     queued = service.enqueue_stage(**admission)
     assert queued["target"] == "archicad"
     change = store.get_change_set(tenant_id=TENANT, change_set_id=queued["change_set_id"])
+    assert store.get_stage_grant(TENANT, change.change_set_id)["dispatches"] == 0
     source_args = {"change_set_id": change.change_set_id, "admit_review_call": lambda _: True}
     with pytest.raises(CustomizationServiceError, match="stage_source_not_available"):
         service.stage_source(tenant=tenant, package=True, **source_args)
-    receipt = {
-        "contract": customization_service.CONTRACT, "tenant_id": TENANT,
-        "change_set_id": change.change_set_id, "state": "staged", "base_commit": base,
-        "staged_commit": staged, "catalog_digest": hashlib.sha256(registry).hexdigest(),
-        "platform_release": change.desired_platform_release,
-        "workspace_contract_digest": change.workspace_contract_digest, "idempotency_key": change.idempotency_key,
-        "target": "archicad", "package_path": ROOT, "package_files": sorted(f"{ROOT}/{path}" for path in files),
-    }
-    attempts = [{"n": 1, "decision": "accept", "errors": 0, "diagnostics": []}]
+    receipt = stage_receipt(change, staged, digest, root, files)
+    attempts = [
+        {"n": 1, "decision": "compile_failed", "errors": 1,
+         "diagnostics": [{"code": "ACSDK01", "file": "main.csx", "line": 2}]},
+        {"n": 2, "decision": "accept", "errors": 0, "diagnostics": []},
+    ]
 
-    def post(url, *, json, **_):
+    def post(url, *, json, headers, **_):
         assert url == "http://harness.invalid/author/stage"
         assert json["target"] == "archicad"
         assert json["toolName"] == NAME
         assert "targetToolName" not in json
+        if not plan_mode:
+            assert json["description"] == admission["description"]
+            assert headers["X-Author-Services"] == "none"
+            assert "X-Authority-Turn-Id" not in headers
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {
             "receipt": receipt, "compile_attempts": attempts,
         })
@@ -183,16 +275,35 @@ def test_approved_archicad_plan_stages_commit_bound_package(tmp_path, monkeypatc
     monkeypatch.setattr(requests, "post", post)
     with pytest.raises(CustomizationServiceError, match="invalid_staged_receipt"):
         service._validate_receipt({**receipt, "target": "branch"}, change)
-    body = service.dispatch_stage(change)
-    assert service._reconcile_staging(change, body)["receipt"] == receipt
+    if not plan_mode:
+        other_root = "archicad-tools/other-name"
+        wrong_name = stage_receipt(change, staged, digest, other_root, files)
+        with pytest.raises(CustomizationServiceError, match="plan_binding_mismatch"):
+            service._validate_receipt(wrong_name, change)
+        with pytest.raises(CustomizationServiceError, match="idempotency_replay"):
+            service.enqueue_stage(**{**admission, "target_tool_name": "other-name"})
+    close_author_turn(admission)
+    assert customization_stage_worker.run_once("worker-a", service=service)
+    assert store.get_stage_grant(TENANT, change.change_set_id)["dispatches"] == (0 if plan_mode else 1)
     status = service.stage_status(tenant=tenant, change_set_id=change.change_set_id)
     assert status["target"] == "archicad"
     assert status["result"]["branch_package"]["name"] == NAME
     assert status["compile"]["attempts"] == attempts
+    assert status["receipt"] == receipt
 
     source, _ = service.stage_source(tenant=tenant, **source_args)
     assert source == files["main.csx"]
+    blob_reads = []
+    read_blob = customization_service._git_blob
+
+    def count_package_blobs(repo, object_name):
+        if ":" not in object_name:
+            blob_reads.append(object_name)
+        return read_blob(repo, object_name)
+
+    monkeypatch.setattr(customization_service, "_git_blob", count_package_blobs)
     data, headers = service.stage_source(tenant=tenant, package=True, **source_args)
+    assert len(blob_reads) == len(files)
     assert headers["X-Leaf-Source-Commit"] == staged
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         assert {path: archive.read(path) for path in archive.namelist()} == {
@@ -200,15 +311,36 @@ def test_approved_archicad_plan_stages_commit_bound_package(tmp_path, monkeypatc
         }
     monkeypatch.setattr(author_router, "_customization_gate", lambda *_: None)
     monkeypatch.setattr(CustomizationService, "configured", lambda: service)
-    download = author_router.stage_status_route(change.change_set_id, Request({
-        "type": "http", "query_string": b"view=source", "headers": [(b"accept", b"application/zip")],
-    }), tenant)
+    from app import app as server_app
+
+    web_origin = "https://studio.example.test"
+    middleware = next(item for item in server_app.user_middleware if item.cls is CORSMiddleware)
+    artifact_app = FastAPI()
+    artifact_app.include_router(author_router.router)
+    artifact_app.dependency_overrides[deps.require_tenant] = lambda: tenant
+    client = TestClient(CORSMiddleware(artifact_app, **{**middleware.kwargs, "allow_origins": [web_origin]}),
+                        base_url="https://api.example.test")
+    url = f"/api/author/stages/{change.change_set_id}"
+    source_response = client.get(f"{url}?view=source", headers={"Origin": web_origin})
+    download = client.get(f"{url}?view=package", headers={"Origin": web_origin})
+    for response in (source_response, download):
+        assert response.headers["Access-Control-Allow-Origin"] == web_origin
+        exposed = {header.strip().lower() for header in response.headers["Access-Control-Expose-Headers"].split(",")}
+        assert {"x-leaf-source-commit", "x-leaf-source-path"} <= exposed
+        assert response.headers["X-Leaf-Source-Commit"] == staged
+    assert source_response.content == files["main.csx"]
+    assert source_response.headers["X-Leaf-Source-Path"] == f"{root}/main.csx"
+    with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+        assert archive.read(f"{NAME}/main.csx") == files["main.csx"]
     assert download.status_code == 200
     assert download.headers["Content-Type"] == "application/zip"
     assert download.headers["Cache-Control"] == "private, no-store"
     assert download.headers["X-Leaf-Source-Commit"] == staged
     with pytest.raises(ChangeSetNotFoundError):
         service.stage_source(tenant=deps.TenantContext("tenant-b", subject=AUTHOR), package=True, **source_args)
+    monkeypatch.setattr(customization_flags, "inline_review_enabled", lambda _: False)
+    with pytest.raises(CustomizationServiceError, match="stage_source_not_available"):
+        service.stage_source(tenant=deps.TenantContext(TENANT, subject="auth0|other"), package=True, **source_args)
 
     publish = PublishRequest(change.change_set_id, staged, receipt["catalog_digest"],
                              change.desired_platform_release, change.workspace_contract_digest)
@@ -221,3 +353,85 @@ def test_approved_archicad_plan_stages_commit_bound_package(tmp_path, monkeypatc
             entry()
         assert error.value.status_code == 409
     assert store.get_publication_request(tenant_id=TENANT, change_set_id=change.change_set_id) is None
+
+
+def test_branch_source_accept_header_does_not_request_package(tmp_path, monkeypatch, stage_environment):
+    service, tenant, admission = stage_environment
+    repo, base, staged, digest, root, files = commit_package(tmp_path, "branch")
+    monkeypatch.setattr(service, "_stage_admission_base", lambda *_, **__: (base, None))
+    monkeypatch.setattr(customization_service, "_bare_repo", lambda _: repo / ".git")
+    queued = service.enqueue_stage(**admission, target="branch")
+    change = service.store.get_change_set(tenant_id=TENANT, change_set_id=queued["change_set_id"])
+    service.record_staged_callback(tenant_id=TENANT, receipt=stage_receipt(change, staged, digest, root, files))
+    monkeypatch.setattr(author_router, "_customization_gate", lambda *_: None)
+    monkeypatch.setattr(CustomizationService, "configured", lambda: service)
+    source = author_router.stage_status_route(change.change_set_id, Request({
+        "type": "http", "query_string": b"view=source", "headers": [(b"accept", b"application/zip")],
+    }), tenant)
+    assert source.status_code == 200
+    assert source.headers["Content-Type"] == "application/octet-stream"
+    assert source.headers["X-Leaf-Source-Commit"] == staged
+    assert source.body == files["main.csx"]
+    package = author_router.stage_status_route(change.change_set_id, Request({
+        "type": "http", "query_string": b"view=package",
+    }), tenant)
+    assert package.status_code == 404
+
+
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("withdrawn", "stage_grant_withdrawn"),
+    ("target-mismatch", "stage_grant_refused"),
+    ("compile-failed", "customization_author_job_failed"),
+])
+def test_archicad_worker_refusals(monkeypatch, stage_environment, scenario, reason):
+    service, tenant, admission = stage_environment
+    store = service.store
+    monkeypatch.setattr(service, "_stage_admission_base", lambda *_, **__: ("a" * 40, None))
+    queued = service.enqueue_stage(**admission, target="archicad")
+    change_id = queued["change_set_id"]
+    assert store.get_stage_grant(TENANT, change_id)["dispatches"] == 0
+    close_author_turn(admission)
+    original_dispatch = service.dispatch_stage
+
+    def dispatch(claimed):
+        if scenario == "withdrawn":
+            result = store.withdraw_stage(tenant_id=TENANT, change_set_id=change_id, author_subject=AUTHOR,
+                                          now_ms=int(time.time() * 1000))
+            assert result == {"withdrawn": False, "revoked": True}
+        elif scenario == "target-mismatch":
+            claimed = replace(claimed, tool_target="branch", request_fingerprint=(
+                customization_service._stage_request_fingerprint(admission["description"], "branch")
+            ))
+        return original_dispatch(claimed)
+
+    attempts = [{"n": 1, "decision": "compile_failed", "errors": 1,
+                 "diagnostics": [{"code": "ACSDK01", "file": "main.csx", "line": 2}]}]
+    posts = []
+
+    def post(*args, **kwargs):
+        posts.append(kwargs)
+        return _HarnessErrorResponse(422, {"error": {
+            "message": "Archicad compile refused", "compile": {"compile_attempts": attempts},
+        }})
+
+    monkeypatch.setattr(service, "dispatch_stage", dispatch)
+    monkeypatch.setattr(requests, "post", post)
+    assert customization_stage_worker.run_once("worker-a", service=service)
+    status = service.stage_status(tenant=tenant, change_set_id=change_id)
+    assert status["status"] == "failed", status
+    assert status["error"]["reason_code"] == reason
+    grant = store.get_stage_grant(TENANT, change_id)
+    if scenario == "withdrawn":
+        assert grant["revoked_reason"] == "withdrawn"
+    if scenario == "compile-failed":
+        assert len(posts) == grant["dispatches"] == 1
+        assert status["compile"]["attempts"] == attempts
+    else:
+        assert not posts
+        assert grant["dispatches"] == 0
+    monkeypatch.setattr(author_router, "_customization_gate", lambda *_: None)
+    monkeypatch.setattr(CustomizationService, "configured", lambda: service)
+    package = author_router.stage_status_route(change_id, Request({
+        "type": "http", "query_string": b"view=package",
+    }), tenant)
+    assert package.status_code == 404

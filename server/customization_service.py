@@ -48,7 +48,7 @@ import customization_flags
 import deps
 import entitlements
 import platform_link
-from branch_tools.package_check import check_branch_package
+from branch_tools.package_check import MAX_PACKAGE_BYTES, check_branch_package
 from branch_tools import online_signer, tenant_catalog, tenant_publish
 from branch_tools.dev_publish import (
     DevPublishError, DevPublishResult, publish_branch_package, read_branch_publication,
@@ -64,7 +64,7 @@ from customization_models import (
     IdempotencyReplayError, InvalidTransitionError, RetryTargetInvalidError, require_uuid,
 )
 from customization_postgres_store import PostgresCustomizationStore
-from customization_store import CustomizationRepository, SQLiteCustomizationStore, clean_model_id
+from customization_store import NAMED_CREATE_PREFIX, CustomizationRepository, SQLiteCustomizationStore, clean_model_id
 from platform_release_policy import PlatformReleasePolicyError, classify_path, load_policy
 from tool_record_fields import (
     ToolRecordFieldError, validate_graph_input,
@@ -269,6 +269,8 @@ class StageBaseMismatchError(CustomizationServiceError):
 
 
 _CAD_PACKAGE_ROOTS = {"branch": "branch-tools", "archicad": "archicad-tools"}
+_ARCHICAD_DIAGNOSTIC_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_DIAGNOSTIC_FILE = re.compile(r"[A-Za-z0-9_./-]{1,120}")
 
 
 def _valid_cad_package_path(path: str, target: str | None) -> bool:
@@ -282,7 +284,15 @@ def _require_publishable_target(change: ChangeSet) -> None:
         raise CustomizationServiceError("archicad_publication_unavailable", 409)
 
 
-def _stage_request_fingerprint(description: str, target: str | None = None) -> str:
+def _stage_request_fingerprint(
+    description: str, target: str | None = None, *, create_name: str | None = None,
+) -> str:
+    if create_name is not None:
+        target = target if target in _CAD_PACKAGE_ROOTS else None
+        payload = json.dumps({"create_name": create_name, "description": description, "target": target},
+                             sort_keys=True, separators=(",", ":"))
+        # Separate the named request from the hash domain for a plain prompt.
+        return hashlib.sha256(b"\x00" + payload.encode("utf-8")).hexdigest()
     payload = description if target not in _CAD_PACKAGE_ROOTS else json.dumps(
         {"description": description, "target": target}, sort_keys=True,
         separators=(",", ":"),
@@ -290,12 +300,39 @@ def _stage_request_fingerprint(description: str, target: str | None = None) -> s
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _stage_request_details(change: ChangeSet) -> tuple[str | None, str | None]:
+    """Decode the name bound to a queued create, or read a legacy plain prompt."""
+    prompt = getattr(change, "request_description", None)
+    if (getattr(change, "change_kind", None) == "create" and isinstance(prompt, str)
+            and prompt.startswith(NAMED_CREATE_PREFIX)):
+        name, separator, description = prompt[len(NAMED_CREATE_PREFIX):].partition("\n")
+        if (separator and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) and len(name) <= 64
+                and _stage_request_fingerprint(description, change.tool_target, create_name=name)
+                == change.request_fingerprint):
+            return description, name
+        if _stage_request_fingerprint(prompt, change.tool_target) != change.request_fingerprint:
+            raise CustomizationServiceError("customization_stage_failed", 503)
+    return prompt, None
+
+
+def _stage_tool_name(change: ChangeSet, create_name: str | None) -> str | None:
+    plan_json = getattr(change, "plan_json", None)
+    return json.loads(plan_json)["tool_name"] if plan_json else create_name
+
+
+def _stage_request_matches(change: ChangeSet) -> bool:
+    description, name = _stage_request_details(change)
+    return (isinstance(description, str)
+            and _stage_request_fingerprint(description, change.tool_target, create_name=name)
+            == change.request_fingerprint)
+
+
 def _after_failed_key(key: str, change_set_id: str) -> str:
     payload = json.dumps([key, change_set_id], separators=(",", ":"))
     return "after-failed:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _valid_compile_attempts(attempts: Any) -> bool:
+def _valid_compile_attempts(attempts: Any, target: str | None = None) -> bool:
     def integer(value: Any, low: int, high: int) -> bool:
         return type(value) is int and low <= value <= high
 
@@ -327,11 +364,14 @@ def _valid_compile_attempts(attempts: Any) -> bool:
         for diagnostic in diagnostics:
             if not isinstance(diagnostic, dict) or diagnostic.keys() != {"code", "file", "line"}:
                 return False
-            if (not isinstance(diagnostic["code"], str)
-                    or not re.fullmatch(r"CS[0-9]{4}|scan|unparsed", diagnostic["code"])
+            if (not isinstance(diagnostic["code"], str) or not diagnostic["code"]
                     or not isinstance(diagnostic["file"], str)
-                    or not re.fullmatch(r"[A-Za-z0-9_./-]{1,120}", diagnostic["file"])
                     or not integer(diagnostic["line"], 0, 1000000)):
+                return False
+            if target != "archicad" and (
+                not re.fullmatch(r"CS[0-9]{4}|scan|unparsed", diagnostic["code"])
+                or not _DIAGNOSTIC_FILE.fullmatch(diagnostic["file"])
+            ):
                 return False
     return True
 
@@ -1011,7 +1051,7 @@ class CustomizationService:
     def _failed_retry_key(
         self, tenant_id: str, key: str, subject: str,
         authority_session_id: str | None, authority_turn_id: str | None,
-        request_fingerprint: str, graph_input: Any,
+        request_fingerprint: str, graph_input: Any, *, named_create_fingerprint: str | None = None,
     ) -> str:
         """Advance past failed reservations from earlier authority turns."""
         if not authority_session_id or not authority_turn_id:
@@ -1035,7 +1075,9 @@ class CustomizationService:
                     authority_session_id, authority_turn_id,
                 ):
                     return key
-                if (prior.request_fingerprint != request_fingerprint
+                fingerprint = (named_create_fingerprint if prior.change_kind == "create" and named_create_fingerprint
+                               else request_fingerprint)
+                if (prior.request_fingerprint != fingerprint
                         or type(prior.request_graph_input) is not type(graph_input)
                         or prior.request_graph_input != graph_input):
                     return key
@@ -1524,6 +1566,10 @@ class CustomizationService:
             not isinstance(target_tool_name, str)
             or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", target_tool_name)
             or len(target_tool_name) > 64
+            or (target == "archicad" and not _valid_cad_package_path(
+                f"archicad-tools/{target_tool_name}", target
+            ))
+            or (target == "archicad" and len(target_tool_name) < 3)
         ):
             raise CustomizationServiceError("invalid_stage_request", 422)
         authority_required = bool(
@@ -1554,18 +1600,23 @@ class CustomizationService:
         idempotency_key = self._author_stage_key(
             tenant_id, idempotency_key, binding.subject
         )
+        named_create_fingerprint = None
+        if (not plan_applied and target_tool_name is not None
+                and (target == "archicad" or customization_flags.plan_mode_enabled(tenant_id))):
+            named_create_fingerprint = _stage_request_fingerprint(description, target, create_name=target_tool_name)
         if not plan_fields:
             idempotency_key = self._failed_retry_key(
                 tenant_id, idempotency_key, binding.subject,
                 authority_session_id, authority_turn_id,
                 _stage_request_fingerprint(description, target), graph_input,
+                named_create_fingerprint=named_create_fingerprint,
             )
         base, predecessor = self._stage_admission_base(
             tenant_id, idempotency_key, graph_input, release,
             check_harness=True,
         )
-        if (not plan_applied and target_tool_name is not None
-                and customization_flags.plan_mode_enabled(tenant_id)
+        create_name = None
+        if (named_create_fingerprint is not None
                 and not self._plan_off_revise_target_exists(
                     tenant_id, base, target, target_tool_name, idempotency_key)):
             # A Plan-off build names its tool in target_tool_name whether or not the
@@ -1574,7 +1625,7 @@ class CustomizationService:
             # of a missing tool (which the harness fails at once).
             _LOG.info("plan_off_stage_named_create: tenant_id=%s target=%s",
                       tenant_id, target or "studio")
-            change_kind, planned_tool_name, target_tool_name = "create", target_tool_name, None
+            change_kind, create_name, target_tool_name = "create", target_tool_name, None
         elif target == "archicad" and change_kind != "create":
             raise CustomizationServiceError("archicad_create_only", 422)
         elif target == "branch" and target_tool_name:
@@ -1606,7 +1657,7 @@ class CustomizationService:
                 if isinstance(exc, CustomizationServiceError):
                     raise
                 raise CustomizationServiceError("customization_stage_queue_unavailable", 503) from exc
-        fingerprint = _stage_request_fingerprint(description, target)
+        fingerprint = _stage_request_fingerprint(description, target, create_name=create_name)
         change = self._reserve_stage(
             tenant_id=tenant_id, idempotency_key=idempotency_key,
             base_commit=base, desired_platform_release=release.release_id,
@@ -1614,6 +1665,7 @@ class CustomizationService:
             author_subject=binding.subject or "", change_set_id=str(uuid4()),
             change_kind=change_kind,
             target_tool_name=target_tool_name, request_description=description,
+            **({"create_tool_name": create_name} if create_name is not None else {}),
             **plan_fields,
             **({"tool_target": target} if target in _CAD_PACKAGE_ROOTS else {}),
             request_fingerprint=fingerprint,
@@ -2031,10 +2083,7 @@ class CustomizationService:
             return not_found
         if change.request_description is None and change.request_fingerprint is None:
             return not_found
-        if (not isinstance(change.request_description, str)
-                or not isinstance(change.request_fingerprint, str)
-                or _stage_request_fingerprint(change.request_description, change.tool_target)
-                != change.request_fingerprint):
+        if not _stage_request_matches(change):
             raise CustomizationServiceError("customization_stage_failed", 503)
         if change.state is ChangeState.CREATED:
             return {
@@ -2239,8 +2288,7 @@ class CustomizationService:
         if eligible() != (change, reviewer_subject):
             raise CustomizationServiceError("stage_source_not_available", 404)
         if package:
-            self._verify_bound_stage_policy(change)
-            files, _ = self._branch_package_files(change)
+            _, files = self._verify_branch_stage_policy(change, self._raw_receipt(change))
             archive = io.BytesIO()
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
                 for name, contents in files.items():
@@ -2267,7 +2315,8 @@ class CustomizationService:
             data = _git_blob(_bare_repo(change.tenant_id), f"{change.staged_commit}:{path}")
         except CustomizationServiceError as exc:
             raise CustomizationServiceError("stage_source_failed", 503) from exc
-        if type(data) is not bytes or len(data) > MAX_STAGED_SOURCE_BYTES:
+        limit = MAX_PACKAGE_BYTES if change.tool_target == "archicad" else MAX_STAGED_SOURCE_BYTES
+        if type(data) is not bytes or len(data) > limit:
             raise CustomizationServiceError("stage_source_failed", 503)
         blob = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).hexdigest()
         return data, {"Content-Length": str(len(data)), "X-Leaf-Source-Commit": change.staged_commit or "",
@@ -2639,6 +2688,10 @@ class CustomizationService:
             raise CustomizationServiceError("customization_harness_unavailable", 503)
         revision_base = None
         target = getattr(change, "tool_target", None)
+        prompt, create_name = _stage_request_details(change)
+        if create_name is not None:
+            description = prompt
+        tool_name = _stage_tool_name(change, create_name)
         if target == "branch" and change.target_tool_name:
             revision_base = self._branch_revision_base(change.tenant_id, change.base_commit, change.target_tool_name)
         # Last read before the request: a Stop or withdraw that landed during
@@ -2678,8 +2731,7 @@ class CustomizationService:
                       "expectedBaseSha": change.base_commit, "platformRelease": change.desired_platform_release,
                       "workspaceContractDigest": change.workspace_contract_digest,
                       "idempotencyKey": change.idempotency_key,
-                      **({"toolName": json.loads(change.plan_json)["tool_name"]}
-                         if getattr(change, "plan_json", None) else {}),
+                      **({"toolName": tool_name} if tool_name is not None else {}),
                       **({"target": target} if target in _CAD_PACKAGE_ROOTS else {}),
                       **({"revisionBaseCommit": revision_base[1]} if revision_base else {}),
                       **({"targetToolName": getattr(change, "target_tool_name", None)}
@@ -2804,18 +2856,28 @@ class CustomizationService:
     def _record_compile_attempts(
         self, change: ChangeSet, body: Any, *, staged_commit: str | None,
     ) -> None:
-        summary = self._compile_summary_json(body)
+        summary = self._compile_summary_json(body, change.tool_target)
         if summary is not None:
             self.store.record_compile_summary(change, summary, staged_commit=staged_commit)
 
     @staticmethod
-    def _compile_summary_json(body: Any) -> str | None:
+    def _compile_summary_json(body: Any, target: str | None = None) -> str | None:
         if not isinstance(body, Mapping) or "compile_attempts" not in body:
             return None
         attempts = body["compile_attempts"]
-        if not _valid_compile_attempts(attempts):
+        if not _valid_compile_attempts(attempts, target):
             _LOG.warning("invalid_compile_attempts")
             return None
+        if target == "archicad":
+            attempts = [
+                {**attempt, "diagnostics": [
+                    {"code": item["code"] if _ARCHICAD_DIAGNOSTIC_CODE.fullmatch(item["code"]) else "unparsed",
+                     "file": item["file"] if _DIAGNOSTIC_FILE.fullmatch(item["file"]) else "unknown",
+                     "line": item["line"]}
+                    for item in attempt["diagnostics"]
+                ]}
+                for attempt in attempts
+            ]
         return json.dumps(attempts)
 
     def _validate_receipt(self, body: Mapping[str, Any], change: ChangeSet) -> dict[str, Any]:
@@ -2830,6 +2892,10 @@ class CustomizationService:
                            for path in package_files)
                     or len(set(package_files)) != len(package_files)):
                 raise CustomizationServiceError("invalid_staged_receipt", 502)
+            _, create_name = _stage_request_details(change)
+            expected_name = _stage_tool_name(change, create_name)
+            if expected_name is not None and package_path.split("/", 1)[1] != expected_name:
+                raise CustomizationServiceError("plan_binding_mismatch", 422)
         if set(body) != fields or any(body.get(k) != v for k, v in {
             "contract": CONTRACT, "tenant_id": change.tenant_id, "change_set_id": change.change_set_id,
             "state": "staged", "base_commit": change.base_commit, "platform_release": change.desired_platform_release,
@@ -2855,7 +2921,8 @@ class CustomizationService:
         """
         if change.tool_target in _CAD_PACKAGE_ROOTS:
             receipt = body.get("receipt") if body is not None else self._raw_receipt(change)
-            return self._verify_branch_stage_policy(change, self._validate_receipt(receipt, change))
+            changed, _ = self._verify_branch_stage_policy(change, receipt)
+            return changed
         removal = self.store.get_removal_request(
             tenant_id=change.tenant_id, change_set_id=change.change_set_id
         )
@@ -3041,7 +3108,10 @@ class CustomizationService:
                 continue
         raise missing
 
-    def _verify_branch_stage_policy(self, change: ChangeSet, receipt: Mapping[str, Any]) -> tuple[str, ...]:
+    def _verify_branch_stage_policy(
+        self, change: ChangeSet, receipt: Mapping[str, Any],
+    ) -> tuple[tuple[str, ...], dict[str, bytes]]:
+        receipt = self._validate_receipt(receipt, change)
         if change.tool_target == "archicad" and (change.change_kind != "create" or change.target_tool_name):
             raise CustomizationServiceError("archicad_create_only", 422)
         bare = _bare_repo(change.tenant_id)
@@ -3078,8 +3148,6 @@ class CustomizationService:
         if hashlib.sha256(_git_blob(bare, f"{change.base_commit}:registry.json")).hexdigest() != receipt["catalog_digest"]:
             raise CustomizationServiceError("catalog_digest_mismatch", 409)
         name = package_path.split("/")[1]
-        if getattr(change, "plan_json", None) and name != json.loads(change.plan_json)["tool_name"]:
-            raise CustomizationServiceError("plan_binding_mismatch", 422)
         if change.target_tool_name and name != change.target_tool_name:
             raise CustomizationServiceError("branch_target_mismatch", 422)
         manifest_path = package_path + "/tool.json"
@@ -3119,7 +3187,7 @@ class CustomizationService:
                     raise ValueError("version must increase")
             except (ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
                 raise CustomizationServiceError("branch_version_not_greater", 409) from exc
-        return changed
+        return changed, files
 
     @staticmethod
     def _verify_raw_graph_declarations(
@@ -3276,7 +3344,9 @@ class CustomizationService:
                 raise CustomizationServiceError("invalid_staged_paths", 422)
         else:
             raise CustomizationServiceError("invalid_staged_catalog_delta", 422)
-        if getattr(change, "plan_json", None) and staged_tool.get("name") != json.loads(change.plan_json)["tool_name"]:
+        _, create_name = _stage_request_details(change)
+        expected_name = _stage_tool_name(change, create_name)
+        if expected_name is not None and staged_tool.get("name") != expected_name:
             raise CustomizationServiceError("plan_binding_mismatch", 422)
         entry = staged_tool.get("entry")
         if (not isinstance(entry, str) or not entry.startswith("tools/")
@@ -4103,7 +4173,7 @@ class CustomizationService:
             raise CustomizationServiceError("record_fields_read_failed", 503) from exc
         summary = None
         if change.tool_target in _CAD_PACKAGE_ROOTS and "compile_attempts" in receipt:
-            summary = self._compile_summary_json(receipt)
+            summary = self._compile_summary_json(receipt, change.tool_target)
             receipt = {key: value for key, value in receipt.items() if key != "compile_attempts"}
         validated = self._validate_receipt(receipt, change)
         change, _changed = self._complete_stage(change, validated, compile_summary_json=summary)
