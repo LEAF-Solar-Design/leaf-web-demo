@@ -601,6 +601,17 @@ def _stage_worker_count() -> int:
     return workers if 1 <= workers <= 4 else 1
 
 
+def author_model_from_grant(credential_grant: Any) -> str | None:
+    """The author model a server-resolved per-turn grant pins (the guest trial
+    pins its trial model there), or None. Only an allowlisted id is returned,
+    so a malformed value never reaches the harness and the env default stands."""
+    if not isinstance(credential_grant, Mapping):
+        return None
+    model = credential_grant.get("model")
+    import turn_runner
+    return model if turn_runner.is_allowed_model(model) else None
+
+
 def _harness_stage_timeout_s() -> float:
     """Wait beyond the harness budget so a client retry cannot race its lease."""
     try:
@@ -2933,6 +2944,7 @@ class CustomizationService:
                 "without_services" if without_services else "live_turn", change)
         try:
             import requests
+            author_model = author_model_from_grant(credential_grant)
             response = requests.post(
                 f"{url}/author/stage", timeout=_harness_stage_timeout_s(),
                 headers={
@@ -2955,7 +2967,9 @@ class CustomizationService:
                       # never stored on the change set.
                       **({"budget_usd": float(budget_usd)} if budget_usd is not None else {}),
                       **({"credential_grant": credential_grant}
-                         if credential_grant is not None else {})},
+                         if credential_grant is not None else {}),
+                      # The turn's pinned author model (guest trial: cfg.model).
+                      **({"model": author_model} if author_model is not None else {})},
             )
             if getattr(response, "status_code", None) == 409:
                 try:
