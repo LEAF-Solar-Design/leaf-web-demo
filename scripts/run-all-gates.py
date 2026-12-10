@@ -366,6 +366,7 @@ PLATFORM_SINGLE_OWNER_FILES = {
     "test_tenant_cost_store.py": "platform-tenant-cost-store",
     "test_billing_statement.py": "platform-billing-statement",
     "test_studio_credits.py": "platform-studio-credits",
+    "test_studio_byok.py": "platform-studio-byok",
     "test_db_readiness_static.py": "platform-static",
     "test_org_self_provision_gate_static.py": "platform-static",
 }
@@ -479,6 +480,8 @@ def build_suites() -> List[Suite]:
               _py_pytest("tests/test_no_presigned_credentials_tracked.py"), 9),
         Suite("server-integration-turn-grants", "encrypted Studio turn grant unit checks",
               "pytest", SERVER, _py_pytest("tests/test_integration_turn_grant_crypto.py"), 55),
+        Suite("server-studio-byok-redaction", "Studio BYO key sentinel redaction and turn path",
+              "pytest", SERVER, _py_pytest("tests/test_studio_byok_redaction.py"), 3),
         Suite("server-mcp-gateway-authority", "server tests/test_mcp_gateway_authority.py",
               "pytest", SERVER, _py_pytest("tests/test_mcp_gateway_authority.py"), 58),
         Suite("server-jobs-tenant-inflight-cap", "server tests/test_jobs_tenant_inflight_cap.py",
@@ -531,6 +534,11 @@ def build_suites() -> List[Suite]:
         Suite("platform-studio-credits", "platform Studio credits ledger reserve, settle and sweep",
               "pytest", REPO_PARENT,
               _py_pytest(f"{repo_name}/platform/tests/test_studio_credits.py"), 18,
+              uses_database=True, database_skip_reasons=(
+                  r"PostgreSQL integration test requires DATABASE_URL",)),
+        Suite("platform-studio-byok", "platform Studio BYO key vault envelope, validation and routes",
+              "pytest", REPO_PARENT,
+              _py_pytest(f"{repo_name}/platform/tests/test_studio_byok.py"), 18,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         # --- scripts/ (cwd=SCRIPTS_DIR) --- #
