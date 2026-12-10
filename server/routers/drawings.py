@@ -2126,7 +2126,7 @@ def save_plan_version_impl(drawing_id: str, file: Any, parent_version: int, sour
         return error_response(ErrorCode.BAD_PARAMS,
                               "a project save can only sync a non-empty plan on the mock or "
                               f"sidecar leg (leg {leg})",
-                              retryable=False, status_code=422)
+                              retryable=False, status_code=400)
     try:
         base_digest = write_loop.version_content_sha256(
             backend, str(tenant_id), drawing_id, head_v)
