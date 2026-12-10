@@ -348,6 +348,46 @@ export function isTurnBudgetUsd(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
+// Budget arithmetic in INTEGER units of 1e-8 USD (BigInt), so no float ever accumulates:
+// whole-USD-per-MTok prices make 1 USD/MTok exactly 100 units per token. Budgets floor,
+// costs ceil (fails closed); an unparseable figure throws.
+const BUDGET_UNIT_DIGITS = 8;
+
+/** A JSON-carried USD figure to units via its shortest decimal form (never the float's binary expansion). */
+function usdToBudgetUnits(usd: number, mode: "floor" | "ceil"): bigint {
+  const m = Number.isFinite(usd) && usd >= 0 ? /^(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(usd)) : null;
+  if (!m) throw new Error("agent_sdk_turn_budget_invalid");
+  const frac = m[2] ?? "";
+  const mantissa = BigInt(m[1] + frac);
+  const shift = Number(m[3] ?? 0) + BUDGET_UNIT_DIGITS - frac.length;
+  if (shift >= 0) return mantissa * 10n ** BigInt(shift);
+  const div = 10n ** BigInt(-shift);
+  const q = mantissa / div;
+  return mode === "ceil" && q * div !== mantissa ? q + 1n : q;
+}
+
+/** Units to a wire USD number, rounded UP to the whole micro-dollar. */
+function budgetUnitsToUsd(units: bigint): number {
+  return Number((units + 99n) / 100n) / 1_000_000;
+}
+
+/** estimateStepUsd in integer units; token counts ceil, so the estimate never under-counts. */
+function estimateStepUnits(usage: Record<string, unknown>, model: string | undefined): bigint {
+  const price = modelPrice(model);
+  if (!Number.isSafeInteger(price.input) || !Number.isSafeInteger(price.output)) {
+    throw new Error("agent_sdk_turn_budget_price_invalid");
+  }
+  const n = (key: string): bigint => {
+    const v = usage[key];
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? BigInt(Math.ceil(v)) : 0n;
+  };
+  const input = BigInt(price.input);
+  return n("input_tokens") * input * 100n
+    + n("output_tokens") * BigInt(price.output) * 100n
+    + n("cache_creation_input_tokens") * input * 125n
+    + n("cache_read_input_tokens") * input * 10n;
+}
+
 /**
  * Map ONE raw SDK message to zero or more wire events. `toolUseNames` is the running
  * tool_use_id -> tool_name correlation table for THIS turn; pass the SAME Map instance
@@ -1056,9 +1096,10 @@ export class AgentSdkTurnRunner implements ConverseRunner {
     // Per-turn USD budget: absent means no USD cap (the token and turn caps still hold).
     const rawBudget = turnBudgetOf(input);
     const budgetUsd = isTurnBudgetUsd(rawBudget) ? rawBudget : undefined;
+    const budgetUnits = budgetUsd === undefined ? undefined : usdToBudgetUnits(budgetUsd, "floor");
     let turnCount = 0;
     let cumulativeTokens = 0;
-    let cumulativeUsd = 0;
+    let cumulativeUnits = 0n;
     for await (const raw of guardedQuery(q, abort.signal)) {
       const msg = raw as Record<string, unknown>;
       if (msg.type === "assistant") {
@@ -1066,11 +1107,12 @@ export class AgentSdkTurnRunner implements ConverseRunner {
         const message = (msg.message ?? {}) as Record<string, unknown>;
         const u = (message.usage ?? {}) as Record<string, number>;
         cumulativeTokens += (u.input_tokens ?? 0) + (u.output_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
-        cumulativeUsd += estimateStepUsd(u, input.model);
+        cumulativeUnits += estimateStepUnits(u, input.model);
       }
       // Prefer the SDK's own running figure whenever a message carries one.
       if (msg.type !== "result" && isTurnBudgetUsd(msg.total_cost_usd)) {
-        cumulativeUsd = Math.max(cumulativeUsd, msg.total_cost_usd);
+        const reported = usdToBudgetUnits(msg.total_cost_usd, "ceil");
+        if (reported > cumulativeUnits) cumulativeUnits = reported;
       }
 
       const events = mapSdkMessage(raw, toolUseNames).map(debarify);
@@ -1091,14 +1133,14 @@ export class AgentSdkTurnRunner implements ConverseRunner {
       if (
         turnCount > maxTurns
         || cumulativeTokens > maxTotalTokens
-        || (budgetUsd !== undefined && cumulativeUsd >= budgetUsd)
+        || (budgetUnits !== undefined && cumulativeUnits >= budgetUnits)
       ) {
         abort.abort();
         // Usage BEFORE the terminal event, so the app never settles a capped turn at
         // usd_est 0.0 (the cap path used to emit turn_complete alone).
         yield {
           type: "turn_usage",
-          data: { cost_tokens: cumulativeTokens, total_cost_usd: Math.ceil(cumulativeUsd * 1e6) / 1e6 },
+          data: { cost_tokens: cumulativeTokens, total_cost_usd: budgetUnitsToUsd(cumulativeUnits) },
         };
         yield { type: "turn_complete", data: { stop_reason: "cap_hit" } };
         return;

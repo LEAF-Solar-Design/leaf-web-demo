@@ -216,6 +216,11 @@ export class SpineTurnAdapter implements ConverseRunner {
     const tenantRunner = this.ports.tenantRunnerFor
       ? await this.ports.tenantRunnerFor(input.tenant_id, grant)
       : null;
+    // A budgeted turn needs the metered SDK runner; a tenant provider runner cannot
+    // enforce budget_usd, so refuse before any loop or event (fails closed, S2b-5).
+    if (budgetUsd !== undefined && tenantRunner !== null) {
+      throw new Error("converse_turn_budget_unsupported_provider");
+    }
 
     // Scrub the credential out of the INBOUND CONTENT, exactly once, here.
     //

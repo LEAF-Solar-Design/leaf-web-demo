@@ -16,6 +16,8 @@ import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
 import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
 import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
+import { ConverseLoop, type ConverseMessageInput, type ConversePorts } from "../src/agent/converseLoop.js";
+import { OpenAiConverseRunner } from "../src/ports/impl/openaiConverseRunner.js";
 
 // The AUTHOR runner loads the real SDK module by name (no seam); capture its options.
 const authorSdk = vi.hoisted(() => ({ options: [] as Array<Record<string, unknown>> }));
@@ -343,6 +345,234 @@ describe("per-turn USD budget on the live conversation runner", () => {
     expect(usdToUnits(1.5e-9, "floor")).toBe(0n);
     expect(() => usdToUnits(Number.NaN, "floor")).toThrow("converse_turn_budget_invalid");
     expect(() => usdToUnits(-1, "floor")).toThrow("converse_turn_budget_invalid");
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// P4-S2 fix 2 (S2b-1..S2b-5) on the live ConverseSdkRunner path.
+// --------------------------------------------------------------------------- //
+
+const SONNET_STEP = { input_tokens: 10_000, output_tokens: 2_000 }; // $0.06 at Sonnet list price
+
+/** Like converseSdk, then a mid-stream throw instead of a result message. */
+function faultingSdk(steps: Step[]) {
+  return {
+    query: ({ options }: { options: Record<string, unknown> }) => {
+      const abort = options.abortController as AbortController;
+      return (async function* () {
+        for (const step of steps) {
+          if (abort.signal.aborted) return;
+          yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: step.text } } };
+          yield { type: "assistant", session_id: "sdk-1", message: { content: [{ type: "text", text: step.text }], usage: step.usage } };
+        }
+        throw new Error("fixture_stream_fault");
+      })();
+    },
+    tool: (name: string, _description: string, _shape: unknown, handler: unknown) => ({ name, handler }),
+    createSdkMcpServer: (options: Record<string, unknown>) => ({ ...options }),
+  };
+}
+
+function abortError(): Error {
+  const e = new Error("The operation was aborted");
+  e.name = "AbortError";
+  return e;
+}
+
+/** An SDK whose stream rejects with AbortError on next() or return() once its abort signal fired. */
+function abortingSdk(steps: Step[]) {
+  return {
+    query: ({ options }: { options: Record<string, unknown> }) => {
+      const abort = options.abortController as AbortController;
+      const queue: unknown[] = steps.flatMap((step) => [
+        { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: step.text } } },
+        { type: "assistant", session_id: "sdk-1", message: { content: [{ type: "text", text: step.text }], usage: step.usage } },
+      ]);
+      queue.push(CONVERSE_RESULT);
+      const iterator: AsyncIterableIterator<unknown> = {
+        [Symbol.asyncIterator]: () => iterator,
+        next: async () => {
+          if (abort.signal.aborted) throw abortError();
+          return queue.length ? { done: false, value: queue.shift() } : { done: true, value: undefined };
+        },
+        return: async () => {
+          if (abort.signal.aborted) throw abortError();
+          return { done: true, value: undefined };
+        },
+      };
+      return iterator;
+    },
+    tool: (name: string, _description: string, _shape: unknown, handler: unknown) => ({ name, handler }),
+    createSdkMcpServer: (options: Record<string, unknown>) => ({ ...options }),
+  };
+}
+
+function usageOf(events: HarnessTurnEvent[]): Record<string, unknown> {
+  const ev = events.find((e) => e.type === "turn_usage");
+  expect(ev).toBeDefined();
+  return ev!.data as Record<string, unknown>;
+}
+
+describe("S2b-1: a budgeted turn settles metered USD on every terminal path", () => {
+  it("meters total_cost_usd and cost_tokens when the stream faults after a step", async () => {
+    const events = await converseTurn(faultingSdk([{ text: "one", usage: SONNET_STEP }]), { budget_usd: 0.25 });
+    const usage = usageOf(events);
+    expect(usage.total_cost_usd).toBe(0.06);
+    expect(usage.cost_tokens).toBe(12_000);
+    expect(usage.unmetered ?? []).not.toContain("total_cost_usd");
+    expect(usage.unmetered ?? []).not.toContain("cost_tokens");
+    expect(events.at(-1)!.type).toBe("turn_complete");
+  });
+
+  it("meters total_cost_usd and cost_tokens when a rate_limit ends the turn with no result", async () => {
+    const events = await converseTurn(
+      converseSdk([{ text: "one", usage: SONNET_STEP }], [
+        { type: "assistant", session_id: "sdk-1", error: "rate_limit", message: { content: [], usage: {} } },
+        CONVERSE_RESULT,
+      ]),
+      { budget_usd: 0.25 },
+    );
+    const usage = usageOf(events);
+    expect(usage.total_cost_usd).toBe(0.06);
+    expect(usage.cost_tokens).toBe(12_000);
+    expect(usage.unmetered ?? []).not.toContain("total_cost_usd");
+    expect(usage.unmetered ?? []).not.toContain("cost_tokens");
+    expect(events.at(-1)!.data).not.toEqual({ stop_reason: "cap_hit" });
+  });
+
+  it("leaves total_cost_usd unmetered when the stream faults before any message (fails closed)", async () => {
+    const events = await converseTurn(faultingSdk([]), { budget_usd: 0.25 });
+    const usage = usageOf(events);
+    expect(usage.total_cost_usd).toBeUndefined();
+    expect(usage.unmetered).toContain("total_cost_usd");
+  });
+});
+
+describe("S2b-3: an AbortError while tearing down a capped stream is the cap, never internal", () => {
+  it("ends turn_usage -> error{cap_hit} -> turn_complete{cap_hit}", async () => {
+    const events = await converseTurn(
+      abortingSdk([{ text: "one", usage: SONNET_STEP }, { text: "two", usage: SONNET_STEP }]),
+      { budget_usd: 0.05 },
+    );
+    const types = events.map((e) => e.type);
+    expect(types.slice(-3)).toEqual(["turn_usage", "error", "turn_complete"]);
+    expect((events.at(-2)!.data.error as Record<string, unknown>).error_code).toBe("cap_hit");
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "cap_hit" });
+    expect(usageOf(events).total_cost_usd).toBe(0.06);
+    for (const ev of events.filter((e) => e.type === "error")) {
+      expect((ev.data.error as Record<string, unknown>).error_code).not.toBe("internal");
+    }
+    expect(texts(events)).toEqual(["one"]);
+  });
+});
+
+describe("S2b-4: a capped approved-plan turn never dispatches the fallback author_tool", () => {
+  const PLAN_ID = "budget-approved-plan";
+  const PLAN = {
+    schema: "leaf.build-plan.v1", target: "archicad", change_kind: "create", tool_name: "test-archicad",
+    title: "Archicad tally", summary: "Count the current selection", behavior: ["Read the current selection"],
+    inputs: [], output: "Element count", capabilities: ["drawing.read"], undo: "", assumptions: [], acceptance: [], answers: {},
+  };
+
+  async function approvedPlanTurn(confirmRunner: ConversePorts["runner"], budgetUsd?: number) {
+    const store = new FakeSessionStore();
+    const appRun = new FakeAppRunClient();
+    const authorToolFromPlan = vi.fn(async () => ({
+      contract: "leaf.customization-stage-job.v1",
+      change_set_id: "e37919b5-5ccc-4731-8a1c-7f381d5d0954",
+      status: "queued",
+      tool_target: "archicad",
+    }));
+    Object.assign(appRun, { authorToolFromPlan });
+    const check = vi.fn<ConversePorts["gate"]["check"]>(async (action) => action === "propose_build_plan"
+      ? { decision: "awaiting_approval", confirmation_id: PLAN_ID }
+      : { decision: "allow" });
+    let turnNo = 0;
+    const runner: ConversePorts["runner"] = {
+      async *run(input) {
+        turnNo += 1;
+        if (turnNo === 1) {
+          await input.tools.execute("propose_plan", { plan: PLAN });
+          yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+          return;
+        }
+        yield* confirmRunner.run(input);
+      },
+    };
+    const loop = new ConverseLoop({ runner, appRun, store, gate: { check } } as unknown as ConversePorts);
+    const session = await loop.createOrGetSession("budget-tenant", "rooftop_demo");
+    const send = async (input: Pick<ConverseMessageInput, "text" | "confirm" | "budgetUsd">) => {
+      const { turnId, done } = await loop.handleMessage({
+        ...input, sessionId: session.session_id, tenantId: "budget-tenant",
+        contextPacket: { inline_authoring: { plan_mode: true } },
+        authoritySessionId: "app-budget-session",
+        authorityTurnId: input.confirm ? "app-confirm-turn" : "app-propose-turn",
+      });
+      await done;
+      return (await store.eventsAfter(session.session_id, 0)).filter((event) => event.turn_id === turnId);
+    };
+    const proposed = await send({ text: "Build an Archicad tally" });
+    expect(proposed.find((event) => event.type === "plan_proposed")?.data).toMatchObject({ confirmation_id: PLAN_ID });
+    const events = await send({
+      confirm: { confirmationId: PLAN_ID, approved: true },
+      ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+    });
+    return { events, authorToolFromPlan };
+  }
+
+  it("dispatches nothing when the model hits budget_usd without calling author_tool", async () => {
+    const grant = await new FakeOAuthGrantProvider().getGrant("budget-tenant");
+    const sdkRunner = new ConverseSdkRunner({
+      grant,
+      model: "claude-sonnet-5-5",
+      sdkImport: async () => converseSdk(
+        [{ text: "one", usage: SONNET_STEP }, { text: "two", usage: SONNET_STEP }], [CONVERSE_RESULT]),
+    });
+    const { events, authorToolFromPlan } = await approvedPlanTurn(sdkRunner, 0.05);
+    expect(authorToolFromPlan).toHaveBeenCalledTimes(0);
+    const complete = events.filter((e) => e.type === "turn_complete").at(-1)!;
+    expect(complete.data).toMatchObject({ stop_reason: "cap_hit" });
+  });
+
+  it("still dispatches the fallback once on a normal end_turn (control)", async () => {
+    const { authorToolFromPlan } = await approvedPlanTurn({
+      async *run() {
+        yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+      },
+    });
+    expect(authorToolFromPlan).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("S2b-5: a budgeted turn on an unmetered provider runner fails closed", () => {
+  it("SpineTurnAdapter refuses before emitting any event", async () => {
+    const sdk = converseSdk([{ text: "one", usage: SONNET_STEP }], [CONVERSE_RESULT]);
+    const tenantRunner = { run: vi.fn() };
+    const adapter = new SpineTurnAdapter({
+      oauth: new FakeOAuthGrantProvider(),
+      appRun: new FakeAppRunClient(),
+      gate: new FakeGateClient(),
+      store: new FakeSessionStore(),
+      runnerFor: (grant) => new ConverseSdkRunner({ grant, sdkImport: async () => sdk }),
+      tenantRunnerFor: async () => ({ runner: tenantRunner as never, secrets: [] }),
+    });
+    const seen: HarnessTurnEvent[] = [];
+    await expect((async () => {
+      for await (const ev of adapter.runTurn({
+        tenant_id: "demo-tenant", session_id: "app-1", turn_id: "turn-1", drawing_id: "rooftop_demo",
+        text: "hello", messages: [], model: "claude-sonnet-5-5", budget_usd: 0.25,
+      } as ConverseTurnInput)) seen.push(ev);
+    })()).rejects.toThrow("converse_turn_budget_unsupported_provider");
+    expect(seen).toEqual([]);
+    expect(tenantRunner.run).not.toHaveBeenCalled();
+  });
+
+  it("OpenAiConverseRunner refuses a budgetUsd before any model call", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({}));
+    const openai = new OpenAiConverseRunner({ apiKey: "fixture", model: "gpt-fixture", fetchImpl } as never);
+    await expect(collect(openai.run({ budgetUsd: 0.25 } as never) as AsyncIterable<HarnessTurnEvent>))
+      .rejects.toThrow("converse_turn_budget_unsupported_provider");
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
 

@@ -70,6 +70,9 @@ class TurnBudgetMeter {
   private estimated = 0n;
   private reported = 0n;
   private costTokens = 0;
+  // True once any assistant step or positive SDK cost figure was metered: a turn that
+  // spent something always settles with a metered total_cost_usd (S2b-1).
+  private observedAny = false;
   hit = false;
   private readonly limit: bigint;
 
@@ -87,6 +90,7 @@ class TurnBudgetMeter {
     // The terminal result is metered too: its total_cost_usd is the authoritative
     // cumulative figure, so a turn whose result reaches the budget settles as cap_hit.
     if (msg.type === "assistant") {
+      this.observedAny = true;
       const message = (msg.message ?? {}) as Record<string, unknown>;
       const usage = (message.usage ?? {}) as Record<string, unknown>;
       this.estimated += stepUnits(usage, typeof message.model === "string" ? message.model : this.model);
@@ -97,11 +101,17 @@ class TurnBudgetMeter {
     }
     // Prefer the SDK's own running figure whenever a message carries one.
     if (typeof msg.total_cost_usd === "number" && Number.isFinite(msg.total_cost_usd) && msg.total_cost_usd > 0) {
+      this.observedAny = true;
       const reported = usdToUnits(msg.total_cost_usd, "ceil");
       if (reported > this.reported) this.reported = reported;
     }
     if (this.spent >= this.limit) this.hit = true;
     return this.hit;
+  }
+
+  /** True once any spend-bearing SDK message was metered this run. */
+  hasObservedSpend(): boolean {
+    return this.observedAny;
   }
 
   /** The capped turn's usage: never settle a capped turn without cost_tokens and USD. */
@@ -212,13 +222,22 @@ export class ConverseSdkRunner {
               // run() below turns that terminal into cap_hit.
               const abort = query.options.abortController as AbortController | undefined;
               return (async function* () {
-                for await (const message of stream as AsyncIterable<unknown>) {
-                  const reached = meter.observe(message);
-                  yield message;
-                  if (reached) {
-                    abort?.abort();
-                    return;
+                let stopped = false;
+                try {
+                  for await (const message of stream as AsyncIterable<unknown>) {
+                    const reached = meter.observe(message);
+                    yield message;
+                    if (reached) {
+                      stopped = true;
+                      abort?.abort();
+                      return;
+                    }
                   }
+                } catch (e) {
+                  // Closing the SDK stream after our own budget abort can reject with an
+                  // AbortError; that teardown is the cap, never a stream fault (S2b-3).
+                  if (stopped || meter.hit) return;
+                  throw e;
                 }
               })();
             };
@@ -347,10 +366,19 @@ export class ConverseSdkRunner {
       },
     });
     for await (const ev of runner.run(input)) {
-      if (!meter?.hit) yield ev;
-      else if (ev.type === "usage") yield { type: "usage", usage: meter.settle(ev.usage) };
+      if (meter !== null && ev.type === "usage") {
+        // S2b-1: a budgeted turn that spent anything settles with a metered USD figure on
+        // EVERY terminal path (timeout, rate limit, cancel, stream fault), not only on the
+        // cap. Nothing observed and no SDK figure: leave total_cost_usd unmetered (fail
+        // closed; settlement falls back to the full hold, never $0.00).
+        const sdkCost = ev.usage.total_cost_usd;
+        const sdkFigure = typeof sdkCost === "number" && Number.isFinite(sdkCost) && sdkCost >= 0;
+        yield meter.hit || meter.hasObservedSpend() || sdkFigure
+          ? { type: "usage", usage: meter.settle(ev.usage) }
+          : ev;
+      } else if (!meter?.hit) yield ev;
       else if (ev.type === "done" && (ev.stopReason === "end_turn" || ev.stopReason === "cap_hit"
-        || ev.error?.error_code === "agent_sdk_turn_failed")) {
+        || ev.error?.error_code === "agent_sdk_turn_failed" || ev.error?.error_code === "internal")) {
         yield { ...ev, stopReason: "cap_hit",
           error: { error_code: "cap_hit", message: "turn reached its budget_usd spend cap", retryable: false } };
       } else yield ev;

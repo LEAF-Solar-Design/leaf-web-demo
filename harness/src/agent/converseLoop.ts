@@ -797,7 +797,9 @@ export class ConverseLoop {
         !state.planActionExecuted &&
         !state.proposalMade &&
         !state.questionAsked &&
-        (stopReason === "end_turn" || stopReason === "cap_hit") &&
+        // Only a normal end dispatches the fallback build: a capped turn never spends
+        // past its spend/turn cap on an extra author_tool (S2b-4).
+        stopReason === "end_turn" &&
         this.ports.appRun.authorToolFromPlan
       ) {
         const fallback = await tools.execute("author_tool", {
