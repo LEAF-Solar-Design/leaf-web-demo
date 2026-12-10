@@ -42,7 +42,7 @@ class StudioCheckoutBody(BaseModel):
 def _owner_write_actor(
     x_org_id: Optional[str] = Header(default=None),
     x_actor_binding_id: Optional[str] = Header(default=None),
-    authorization: Optional[str] = Header(default=None),
+    authz: Optional[str] = Header(default=None, alias="Authorization"),
     x_demo_session: Optional[str] = Header(default=None),
     request: Request = None,
 ) -> platform_deps.WriteActor:
@@ -51,7 +51,7 @@ def _owner_write_actor(
     ignores both org and binding headers (``get_write_actor``)."""
     actor = platform_deps.get_write_actor(
         x_org_id=x_org_id, x_actor_binding_id=x_actor_binding_id,
-        authorization=authorization, x_demo_session=x_demo_session, request=request)
+        authorization=authz, x_demo_session=x_demo_session, request=request)
     if platform_deps.auth_live():
         from .store import active_identity_role  # noqa: PLC0415
 
