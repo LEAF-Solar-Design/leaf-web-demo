@@ -514,6 +514,11 @@ def build_suites() -> List[Suite]:
                                            "tests/test_quota_shape.py"), 133),
         Suite("server-archicad-target", "server Archicad authoring, stage grants, and artifacts",
               "pytest", SERVER, _py_pytest("tests/test_archicad_target.py"), 20),
+        Suite("server-sessions-annex-production",
+              "server sessions cutover: fenced production annex backfill, sessions --apply",
+              "pytest", SERVER, _py_pytest("tests/test_reconcile_sessions_annex_production.py"), 28,
+              uses_database=True, database_skip_reasons=(
+                  r"PostgreSQL integration test requires DATABASE_URL",)),
         Suite("server-platform-postgres-startup", "server production env-shape boot",
               "pytest", SERVER, _py_pytest("tests/test_production_env_shape_boot.py"), 39),
         Suite("server-site", "server core site and drawings bootstrap smoke", "pytest",
