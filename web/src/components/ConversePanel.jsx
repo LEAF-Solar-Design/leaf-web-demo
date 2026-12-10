@@ -335,6 +335,8 @@ export default function ConversePanel({
   canonicalProjectWriteTools = null,
   onCatalogChanged = null,
   consumeCatalogPublication = null,
+  // (envelope) -> App's result state; an authored host tool's Studio test run (leaf.host-run/v1).
+  onHostTestResult = null,
 }) {
   const [events, setEvents] = useState([])
   const [input, setInput] = useState('')
@@ -1671,7 +1673,8 @@ export default function ConversePanel({
       const bound = (tiedToBuild ?? model.plans.get(item.planId ?? resume?.approvedPlanId))?.proposal
       return <AuthoringCard key={`authoring-${sessionId}-${item.id}`} sessionId={sessionId} changeSetId={item.id}
         proposal={bound?.change_set_id && bound.change_set_id !== item.id ? undefined : bound}
-        disabled={busy} active={assistantTab === 'conversation'} sendTurn={sendAuthoringTurn} onRetry={rememberInlineTurn} />
+        disabled={busy} active={assistantTab === 'conversation'} sendTurn={sendAuthoringTurn} onRetry={rememberInlineTurn}
+        onHostTestResult={onHostTestResult || undefined} />
     }
     if (item.kind === 'text') {
       // Assistant prose renders through the element-only markdown path

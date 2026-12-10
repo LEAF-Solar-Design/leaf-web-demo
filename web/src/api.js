@@ -2211,6 +2211,64 @@ export async function getAuthorStageSource(changeSetId, commit, signal) {
   return { path: file, text: await response.text() }
 }
 
+// leaf.host-run/v1 caps: request body <= 16 KiB (C3), overlay <= 5,000 polylines (C3),
+// <= 200,000 points (C1 emulator cap). The harness run is bounded at 60 s; the client waits 75 s.
+const HOST_TEST_RUN_BODY_LIMIT = 16 * 1024
+const HOST_TEST_RUN_MAX_POLYLINES = 5000
+const HOST_TEST_RUN_MAX_POINTS = 200000
+const HOST_TEST_RUN_TIMEOUT_MS = 75000
+
+function invalidHostTestRun(message) {
+  const error = new Error(message)
+  error.code = 'invalid_host_test_run'
+  return error
+}
+
+function checkHostTestRunEnvelope(env) {
+  if (!env || typeof env !== 'object' || Array.isArray(env) || typeof env.ok !== 'boolean') {
+    throw invalidHostTestRun('The Studio test run returned an invalid result.')
+  }
+  if (env.ok && (!env.result || typeof env.result !== 'object' || Array.isArray(env.result))) {
+    throw invalidHostTestRun('The Studio test run returned an invalid result.')
+  }
+  const polylines = env.overlay?.polylines
+  if (env.overlay == null || polylines == null) return env
+  if (!Array.isArray(polylines) || polylines.length > HOST_TEST_RUN_MAX_POLYLINES) {
+    throw invalidHostTestRun('The Studio test run returned an oversized drawing overlay.')
+  }
+  let points = 0
+  for (const line of polylines) {
+    if (!Array.isArray(line?.pts)) throw invalidHostTestRun('The Studio test run returned an invalid drawing overlay.')
+    points += line.pts.length
+    if (points > HOST_TEST_RUN_MAX_POINTS) {
+      throw invalidHostTestRun('The Studio test run returned an oversized drawing overlay.')
+    }
+    for (const point of line.pts) {
+      if (!Array.isArray(point) || point.length !== 2 || !point.every(Number.isFinite)) {
+        throw invalidHostTestRun('The Studio test run returned an invalid drawing overlay.')
+      }
+    }
+  }
+  return env
+}
+
+// Runs a STAGED host package (e.g. an Archicad tool) inside Studio against the host
+// emulator (POST /api/author/stages/{id}/test-run, leaf.host-run/v1). Fails closed on a
+// non-object or oversized args body and on an envelope outside the contract.
+export async function testRunAuthorStage(changeSetId, args, signal) {
+  if (typeof changeSetId !== 'string' || !changeSetId) throw invalidHostTestRun('No build to test.')
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalidHostTestRun('Tool inputs must be an object.')
+  const body = JSON.stringify({ args })
+  if (new TextEncoder().encode(body).length > HOST_TEST_RUN_BODY_LIMIT) {
+    throw invalidHostTestRun('Tool inputs are too large to test in Studio.')
+  }
+  const env = await http(`/api/author/stages/${encodeURIComponent(changeSetId)}/test-run`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT },
+    body, signal, cache: 'no-store',
+  }, HOST_TEST_RUN_TIMEOUT_MS)
+  return checkHostTestRunEnvelope(env)
+}
+
 export function reviewContext(changeSetId, signal) {
   return http(`/api/author/reviews/context?change_set_id=${encodeURIComponent(changeSetId)}`, {
     headers: { 'X-Tenant-Id': TENANT }, signal, cache: 'no-store',
