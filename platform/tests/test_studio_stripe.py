@@ -568,6 +568,8 @@ def test_terms_acceptance_table_refuses_checkout_without_auto_renew(org):
     org.conn.commit()
     assert org.acceptances() == []
 
+
+def test_webhook_lifecycle_replay_and_payload_mismatch(org):
     org.q("INSERT INTO studio_accounts (org_id, stripe_customer) VALUES (%s, %s)",
           (org.id, org.customer))
     session = {"object": "checkout.session", "mode": "subscription", "customer": org.customer,
