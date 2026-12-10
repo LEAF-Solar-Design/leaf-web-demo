@@ -455,6 +455,333 @@ class PostgresTrialLedger:
         with self._conn() as conn:
             return credits.sweep(conn, older_than_s)
 
+    def claim(self, cfg: TrialConfig, guest_id: str, *, org_id: str,
+              binding_id: Optional[str], project_name: Optional[str]) -> "ClaimResult":
+        """One transaction: lock the guest, then either replay its recorded
+        claim (same org), refuse it (another org), or copy its workspace into
+        ``org_id`` and mark it claimed. Raises ``TrialError``."""
+        from psycopg.rows import dict_row  # noqa: PLC0415
+
+        with self._conn() as conn:
+            with conn.transaction():
+                with conn.cursor(row_factory=dict_row) as cur:
+                    guest = cur.execute(
+                        "SELECT guest_id, expires_at, claimed_by_org_id, claimed_at, "
+                        "claimed_project_id, claimed_versions_copied, "
+                        "(expires_at <= now()) AS expired "
+                        "FROM studio_guests WHERE guest_id = %s FOR UPDATE",
+                        (guest_id,)).fetchone()
+                    if guest is None:
+                        raise _session_required()
+                    row = cur.execute(
+                        "SELECT guest_id, project_id, drawing_id, session_id "
+                        "FROM studio_guest_projects WHERE guest_id = %s FOR UPDATE",
+                        (guest_id,)).fetchone()
+                    if row is None:
+                        raise _session_required()
+                    binding = Binding(str(row["guest_id"]), str(row["project_id"]),
+                                      str(row["drawing_id"]), str(row["session_id"]))
+                    if (guest["claimed_by_org_id"] is not None
+                            or guest["claimed_at"] is not None):
+                        if str(guest["claimed_by_org_id"]) != str(org_id):
+                            raise _already_claimed()
+                        claimed_project = guest["claimed_project_id"]
+                        name = TRIAL_PROJECT_NAME
+                        if claimed_project is not None:
+                            found = cur.execute(
+                                "SELECT name FROM projects WHERE org_id = %s "
+                                "AND project_id = %s AND deleted_at IS NULL",
+                                (org_id, claimed_project)).fetchone()
+                            if found is not None:
+                                name = str(found["name"])
+                        return ClaimResult(
+                            guest_id, True,
+                            str(claimed_project) if claimed_project is not None else None,
+                            name, binding.drawing_id,
+                            int(guest["claimed_versions_copied"] or 0))
+                    if guest["expired"]:
+                        raise _session_required()
+                    project_id, name, copied = copy_trial_workspace_to_org(
+                        cur, cfg, binding, org_id=org_id, binding_id=binding_id,
+                        project_name=project_name)
+                    cur.execute(
+                        "UPDATE studio_guests SET claimed_by_org_id = %s, claimed_at = now(), "
+                        "claimed_project_id = %s, claimed_versions_copied = %s "
+                        "WHERE guest_id = %s AND claimed_at IS NULL",
+                        (org_id, project_id, copied, guest_id))
+                    if cur.rowcount != 1:
+                        raise TrialError(409, "trial_claim_conflict",
+                                         "the trial changed during the claim; try again",
+                                         retryable=True)
+        return ClaimResult(guest_id, False, project_id, name, binding.drawing_id, copied)
+
+    def close_open_hold(self, guest_id: str) -> int:
+        """Settle every open guest hold at the full hold through
+        ``studio_credits.settle`` (idempotent with ``on_terminal``). -> count."""
+        credits = _credits()
+        with self._conn() as conn:
+            with conn.transaction():
+                rows = conn.execute(
+                    "SELECT hold_id FROM studio_credit_holds WHERE principal_kind = %s "
+                    "AND principal_id = %s AND settled_at IS NULL ORDER BY hold_id",
+                    (PRINCIPAL_KIND, guest_id)).fetchall()
+            hold_ids = [row["hold_id"] if isinstance(row, dict) else row[0] for row in rows]
+            for hold_id in hold_ids:
+                credits.settle(conn, hold_id, usage_usd=None)
+        return len(hold_ids)
+
+
+# --------------------------------------------------------------------------- #
+# Claim on sign-up (P4-S4a): the trial workspace moves into the user's org
+# --------------------------------------------------------------------------- #
+CLAIM_CREATED_BY = "trial_claim"
+CLAIM_DRAWING_NAME = "Primary drawing"
+CHANGE_SET_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+MAX_CLAIM_TOOLS = 500  # bound on the plugin versions one claim copies
+ALREADY_CLAIMED_MESSAGE = "This trial project has already been claimed by another account."
+# Columns cloned verbatim into the user's tenant. Authority (session/turn),
+# approver, plan confirmation and lease/stage-runtime columns are never copied.
+_CLONED_CHANGE_SET_COLUMNS = (
+    "state", "version", "base_commit", "staged_commit", "catalog_digest",
+    "desired_platform_release", "workspace_contract_digest",
+    "change_kind", "target_tool_name", "tool_target", "compile_summary_json",
+    "request_description",
+)
+
+
+def _session_required() -> TrialError:
+    return TrialError(401, "trial_session_required", "start a free trial first")
+
+
+def _already_claimed() -> TrialError:
+    # Never names the owning org or project.
+    return TrialError(409, "trial_already_claimed", ALREADY_CLAIMED_MESSAGE)
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    guest_id: str
+    already_claimed: bool
+    project_id: Optional[str]
+    name: str
+    drawing_id: str
+    versions_copied: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "guest_id": self.guest_id,
+            "claimed": True,
+            "already_claimed": self.already_claimed,
+            "project": {"project_id": self.project_id, "name": self.name,
+                        "drawing_id": self.drawing_id},
+            "versions_copied": self.versions_copied,
+        }
+
+
+def claim_change_set_id(guest_id: str, old_change_set_id: str) -> str:
+    """Deterministic fresh id for a cloned change set (fits ^[A-Za-z0-9_-]{1,128}$)."""
+    digest = hashlib.sha256(old_change_set_id.encode("utf-8")).hexdigest()[:16]
+    return f"claim-{guest_id}-{digest}"
+
+
+def _json_obj(value: Any) -> Dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _claim_project_names(base: str, guest_id: str) -> List[str]:
+    suffix = guest_id.split("-", 1)[-1]
+    return [base, f"{base} ({guest_id[-4:]})", f"{base} ({suffix})"]
+
+
+def copy_trial_workspace_to_org(cur: Any, cfg: TrialConfig, binding: Binding, *,
+                                org_id: str, binding_id: Optional[str],
+                                project_name: Optional[str]) -> Tuple[str, str, int]:
+    """Inside the caller's claim transaction (dict-row cursor): create the
+    user's project on the same sample drawing and copy the trial project's live
+    plugin versions and the change sets they reference. Never reads or copies
+    the conversation (``app_sessions`` / ``app_session_events``) and never
+    mutates a Trial Service Org row. -> (project_id, name, versions_copied)."""
+    import platform_link  # noqa: PLC0415
+    from psycopg.types.json import Jsonb  # noqa: PLC0415
+
+    store = platform_link.platform_store()
+    trial_org = str(uuid.UUID(cfg.org_id))
+    target_org = uuid.UUID(str(org_id))
+    base = (project_name or "").strip() or TRIAL_PROJECT_NAME
+
+    new_project_id = uuid.uuid4()
+    name: Optional[str] = None
+    for candidate in _claim_project_names(base, binding.guest_id):
+        inserted = cur.execute(
+            "INSERT INTO projects (project_id, org_id, name) VALUES (%s, %s, %s) "
+            "ON CONFLICT (org_id, (lower(btrim(name)))) "
+            "WHERE status = 'active' AND deleted_at IS NULL DO NOTHING RETURNING project_id",
+            (new_project_id, target_org, candidate)).fetchone()
+        if inserted is not None:
+            name = candidate
+            break
+    if name is None:
+        raise TrialError(409, "trial_project_name_taken",
+                         "choose a different project name and try again")
+    cur.execute(
+        "INSERT INTO project_authority_modes (org_id, project_id, authority_mode, selected_by) "
+        "VALUES (%s, %s, 'postgres_canonical', 'server')",
+        (target_org, new_project_id))
+    if binding_id is not None:
+        try:
+            store._grant_creator_project_membership(
+                cur, target_org, new_project_id, uuid.UUID(str(binding_id)))
+        except PermissionError:
+            raise TrialError(403, "trial_claim_forbidden",
+                             "your account cannot create projects in this workspace") from None
+
+    drawing_id = uuid.uuid4()
+    cur.execute(
+        "INSERT INTO drawing_artifacts (drawing_id, project_id, org_id, name) "
+        "VALUES (%s, %s, %s, %s)",
+        (drawing_id, new_project_id, target_org, CLAIM_DRAWING_NAME))
+    cur.execute(
+        "INSERT INTO drawing_versions "
+        "(version_id, drawing_id, project_id, org_id, seq, created_by, provenance) "
+        "VALUES (%s, %s, %s, %s, 1, %s, %s)",
+        (uuid.uuid4(), drawing_id, new_project_id, target_org, CLAIM_CREATED_BY,
+         Jsonb({"source": {"drawing_id": binding.drawing_id, "kind": "trial_sample"}})))
+
+    trial_project = uuid.UUID(binding.project_id)
+    tools = cur.execute(
+        "SELECT tool_id, name, version, manifest, source_ref, provenance FROM built_tools "
+        "WHERE org_id = %s AND project_id = %s AND deleted_at IS NULL "
+        "ORDER BY created_at ASC, tool_id ASC LIMIT %s",
+        (trial_org, trial_project, MAX_CLAIM_TOOLS + 1)).fetchall()
+    if len(tools) > MAX_CLAIM_TOOLS:
+        raise TrialError(409, "trial_claim_too_large",
+                         "this trial project has too many plugin versions to keep")
+    active = cur.execute(
+        "SELECT active_built_tool_id FROM projects WHERE org_id = %s AND project_id = %s",
+        (trial_org, trial_project)).fetchone()
+    active_tool = active["active_built_tool_id"] if active is not None else None
+
+    referenced: List[str] = []
+    for tool in tools:
+        for candidate in (tool["source_ref"], _json_obj(tool["manifest"]).get("change_set_id")):
+            if (isinstance(candidate, str) and CHANGE_SET_ID_RE.fullmatch(candidate)
+                    and candidate not in referenced):
+                referenced.append(candidate)
+    remap: Dict[str, str] = {}
+    columns = ", ".join(_CLONED_CHANGE_SET_COLUMNS)
+    for old_csid in referenced:
+        source = cur.execute(
+            f"SELECT {columns} FROM customization_change_sets "
+            "WHERE tenant_id = %s AND change_set_id = %s",
+            (trial_org, old_csid)).fetchone()
+        if source is None:
+            continue
+        new_csid = claim_change_set_id(binding.guest_id, old_csid)
+        placeholders = ", ".join(["%s"] * len(_CLONED_CHANGE_SET_COLUMNS))
+        cur.execute(
+            "INSERT INTO customization_change_sets "
+            f"(change_set_id, tenant_id, idempotency_key, author_subject, approver_subject, "
+            f"authority_session_id, authority_turn_id, {columns}) "
+            f"VALUES (%s, %s, %s, %s, NULL, NULL, NULL, {placeholders})",
+            (new_csid, str(target_org), f"trial_claim:{binding.guest_id}:{old_csid}",
+             f"trial_claim:{binding.guest_id}",
+             *[source[column] for column in _CLONED_CHANGE_SET_COLUMNS]))
+        remap[old_csid] = new_csid
+
+    new_active = None
+    for tool in tools:
+        manifest = dict(_json_obj(tool["manifest"]))
+        if isinstance(manifest.get("change_set_id"), str) and manifest["change_set_id"] in remap:
+            manifest["change_set_id"] = remap[manifest["change_set_id"]]
+        source_ref = tool["source_ref"]
+        if isinstance(source_ref, str) and source_ref in remap:
+            source_ref = remap[source_ref]
+        old_prov = _json_obj(tool["provenance"])
+        # Scrubbed: never the trial session_id or turn_id.
+        provenance = {"claimed_from_trial": True,
+                      "published": bool(old_prov.get("published", False))}
+        new_tool_id = uuid.uuid4()
+        cur.execute(
+            "INSERT INTO built_tools "
+            "(tool_id, project_id, org_id, name, version, manifest, source_ref, provenance) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (new_tool_id, new_project_id, target_org, tool["name"], tool["version"],
+             Jsonb(manifest), source_ref, Jsonb(provenance)))
+        if active_tool is not None and str(tool["tool_id"]) == str(active_tool):
+            new_active = new_tool_id
+    if new_active is not None:
+        cur.execute(
+            "UPDATE projects SET active_built_tool_id = %s, updated_at = NOW() "
+            "WHERE org_id = %s AND project_id = %s",
+            (new_active, target_org, new_project_id))
+    return str(new_project_id), name, len(tools)
+
+
+def ensure_claimed_drawing(org_id: str, drawing_id: str) -> None:
+    """Best effort after commit: bootstrap the curated sample drawing in the
+    user's tenant so the project's drawing routes work immediately."""
+    import deps  # noqa: PLC0415
+    import drawing_identity  # noqa: PLC0415
+    import write_loop  # noqa: PLC0415
+
+    if drawing_identity.curated_identity(drawing_id) is None:
+        return
+    write_loop.ensure_demo_drawing(
+        write_loop.backend_for_tenant(str(org_id), aps_live=deps.APS_LIVE),
+        str(org_id), drawing_id)
+
+
+def claim_trial(cfg: TrialConfig, token: Optional[str], *, org_id: str,
+                binding_id: Optional[str], project_name: Optional[str]) -> ClaimResult:
+    """Claim the ONE guest the signed cookie names into ``org_id``.
+
+    Fails closed: claiming into the Trial Service Org is 403, any cookie defect
+    is 401, another org's claim is 409 without disclosing it. A 200 never
+    returns while the guest still has an open hold (503, retryable: a retry
+    takes the idempotent path and finishes closing it).
+    """
+    if str(uuid.UUID(str(org_id))) == cfg.org_id:
+        raise TrialError(403, "trial_org_forbidden",
+                         "a trial cannot be claimed into the trial service workspace")
+    if not token:
+        raise _session_required()
+    guest_id = verify_cookie(token)
+    if guest_id is None:
+        raise _session_required()
+    svc = services()
+    try:
+        result = svc.ledger.claim(cfg, guest_id, org_id=str(org_id),
+                                  binding_id=None if binding_id is None else str(binding_id),
+                                  project_name=project_name)
+    except TrialError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the transaction rolled back
+        _alarm("trial_claim_failed", guest_id=guest_id, error_type=type(exc).__name__)
+        raise TrialError(503, "trial_claim_retry", "could not keep the trial project; try again",
+                         retryable=True) from None
+    try:
+        svc.ledger.close_open_hold(guest_id)
+    except Exception as exc:  # noqa: BLE001
+        _alarm("trial_claim_hold_close_failed", guest_id=guest_id,
+               error_type=type(exc).__name__)
+        raise TrialError(503, "trial_claim_retry", "could not finish keeping the trial project; "
+                         "try again", retryable=True) from None
+    if not result.already_claimed:
+        try:
+            svc.ensure_drawing(str(org_id), result.drawing_id)
+        except Exception as exc:  # noqa: BLE001 - routes bootstrap lazily too
+            _alarm("trial_claim_drawing_bootstrap_failed", guest_id=guest_id,
+                   error_type=type(exc).__name__)
+    return result
+
 
 # --------------------------------------------------------------------------- #
 # Default workspace provisioning and reads (Trial Service Org only)
@@ -512,6 +839,9 @@ class TrialServices:
     start_turn: Callable[..., str]
     read_versions: Callable[[TrialConfig, Binding], Dict[str, Any]]
     read_drawing: Callable[[TrialConfig, Binding], Any]
+    # (org_id, drawing_id): best-effort sample bootstrap after a claim commits.
+    ensure_drawing: Callable[[str, str], None] = lambda org_id, drawing_id: (
+        ensure_claimed_drawing(org_id, drawing_id))
 
 
 _SERVICES: Optional[TrialServices] = None
@@ -529,6 +859,7 @@ def services() -> TrialServices:
                 start_turn=_default_start_turn,
                 read_versions=read_versions,
                 read_drawing=read_drawing,
+                ensure_drawing=ensure_claimed_drawing,
             )
         return _SERVICES
 

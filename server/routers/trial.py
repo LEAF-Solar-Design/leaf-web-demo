@@ -7,6 +7,10 @@ drawing, model, budget, credential or image from the client: request bodies
 forbid extra fields and query strings carry nothing but paging. Raw
 ``/api/projects``, ``/api/sessions``, ``/api/uploads`` and ``/api/author``
 stay closed to guests; this router is the only guest door.
+
+``POST /api/trial/claim`` (P4-S4a) is the one dual-credential route: the
+signed cookie names the guest and the verified account (``get_write_actor``)
+names the org the workspace moves into.
 """
 from __future__ import annotations
 
@@ -15,7 +19,7 @@ import json
 import time
 from typing import Any, Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
@@ -44,6 +48,36 @@ class TurnRequest(BaseModel):
 
     text: StrictStr = Field(min_length=1, max_length=MAX_TURN_TEXT_CHARS)
     request_id: Optional[StrictStr] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class ClaimRequest(BaseModel):
+    """Only an optional project name. The guest comes from the signed cookie and
+    the org from the verified actor, so guest/project/session/drawing/org/tool
+    fields are a 422, never silently ignored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_name: Optional[StrictStr] = Field(default=None, min_length=1, max_length=120)
+
+
+def _write_actor(request: Request):
+    """The exact ``platform/deps.py:get_write_actor`` policy ``POST /api/projects``
+    uses: live auth verifies the Auth0 JWT (401), needs an active binding
+    (403) with role owner/editor (403) and ignores X-Org-Id; auth off reads
+    X-Org-Id (400 when absent). A demo session is always refused (403)."""
+    import platform_link  # noqa: PLC0415 - collision-safe package alias
+
+    platform_link.platform_db()
+    from leaf_platform import deps as platform_deps  # noqa: PLC0415
+
+    headers = request.headers
+    return platform_deps.get_write_actor(
+        x_org_id=headers.get("x-org-id"),
+        x_actor_binding_id=headers.get("x-actor-binding-id"),
+        authorization=headers.get("authorization"),
+        x_demo_session=headers.get("x-demo-session"),
+        request=request,
+    )
 
 
 def _no_store(response: Response) -> Response:
@@ -155,6 +189,27 @@ def turns(req: TurnRequest, request: Request):
         return _refusal(exc)
     return _json(202, {"turn_id": started.turn_id, "session_id": started.session_id,
                        "hold_usd": studio_trial.usd(started.hold_usd)})
+
+
+# --------------------------------------------------------------------------- #
+# POST /api/trial/claim (signed cookie + verified account; tenancy)
+# --------------------------------------------------------------------------- #
+@router.post("/api/trial/claim")
+def claim(request: Request, req: Optional[ClaimRequest] = None,
+          actor: Any = Depends(_write_actor)):
+    """Move the cookie's ONE trial workspace (project, sample drawing, plugin
+    versions; never the conversation) into the caller's org. The cookie is
+    left in place: a claimed guest is refused by every other trial route, and a
+    retry by the same org replays the recorded claim."""
+    try:
+        cfg = studio_trial.load_config()
+        result = studio_trial.claim_trial(
+            cfg, _cookie(request), org_id=str(actor.org_id),
+            binding_id=None if actor.binding_id is None else str(actor.binding_id),
+            project_name=req.project_name if req is not None else None)
+    except TrialError as exc:
+        return _refusal(exc)
+    return _json(200, result.to_dict())
 
 
 # --------------------------------------------------------------------------- #
