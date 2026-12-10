@@ -121,7 +121,7 @@ def new_uuid() -> uuid.UUID:
 @dataclass
 class Org:
     org_id: uuid.UUID
-    name: str
+    name: Optional[str] = None  # NULL on the deleted-org tombstone (migration 0131)
     tier: str = "hosted_starter"
     account_class: str = "customer"
     status: str = "active"

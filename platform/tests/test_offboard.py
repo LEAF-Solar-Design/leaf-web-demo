@@ -5,9 +5,16 @@ offboard_org(B) deletes all projects/drawing_versions/jobs/built_tools owned by 
 exactly once per owned secret ref / blob ref (asserted via spies), tombstones
 orgs.status='deleted' for B, and leaves ALL of org A's rows untouched.
 """
+import os
+import uuid
+
+import pytest
+
 import leaf_platform.db as db
 import leaf_platform.store as store
-from leaf_platform.offboard import offboard_org
+from leaf_platform import org_invitations, studio_stripe
+from leaf_platform.offboard import (RETAINED_RECORDS, default_blob_purge_hook,
+                                    default_key_purge_hook, offboard_org)
 
 
 def _count(table: str, org_id) -> int:
@@ -126,3 +133,552 @@ def test_offboard_purges_authority_identity_ledger_and_outbox(make_org):
             cur.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE {predicate} = %(org_id)s",
                         {"org_id": org.org_id})
             assert cur.fetchone()["n"] == 0, table
+
+
+# --------------------------------------------------------------------------- #
+# P6-S4: the purge the terms and privacy policy promise
+# --------------------------------------------------------------------------- #
+STEP_NAMES = [
+    "stripe_subscription_cancel", "studio_account_delete", "byok_key_delete",
+    "secret_refs_purge", "blob_refs_purge", "projects_delete", "drawing_store_delete",
+    "customization_change_sets_delete", "sessions_delete", "identity_and_authority_delete",
+    "linked_trial_data_delete", "credit_state_delete", "billing_records",
+    "org_tombstone_scrub",
+]
+
+
+def _exec(sql, params=()):
+    with db.cursor() as cur:
+        cur.execute(sql, params)
+
+
+def _rows(sql, params=()):
+    with db.cursor() as cur:
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+
+def _n(table, column, value):
+    return _rows(f"SELECT COUNT(*) AS n FROM {table} WHERE {column}::text LIKE %s",
+                 (f"%{value}%",))[0]["n"]
+
+
+def _offboard(org_id, **kwargs):
+    kwargs.setdefault("key_purge_hook", lambda _: None)
+    kwargs.setdefault("blob_purge_hook", lambda _: None)
+    return offboard_org(org_id, **kwargs)
+
+
+def _steps(result):
+    assert [step["step"] for step in result.steps] == STEP_NAMES
+    for step in result.steps:
+        assert set(step) == {"step", "status", "count", "detail"}
+    return {step["step"]: step for step in result.steps}
+
+
+def _write(path, data=b"x"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+@pytest.fixture
+def efs(tmp_path, monkeypatch):
+    """(drawing store root, tenant git root), both configured and empty."""
+    store_dir, git_dir = tmp_path / "drawings", tmp_path / "tenant-git"
+    store_dir.mkdir()
+    git_dir.mkdir()
+    monkeypatch.setenv("LEAF_STORE_DIR", str(store_dir))
+    monkeypatch.setenv("LEAF_TENANT_GIT_DIR", str(git_dir))
+    return store_dir, git_dir
+
+
+def _seed_byok(org_id):
+    _exec("INSERT INTO studio_byok_keys (org_id, ciphertext, nonce, encrypted_data_key, "
+          "kms_key_id, fingerprint_hmac, last4) VALUES (%s, %s, %s, %s, 'k', %s, 'abcd')",
+          (org_id, b"c" * 32, b"n" * 12, b"d" * 16, "a" * 64))
+
+
+def test_offboard_deletes_byok_key_and_scrubs_tombstone(make_org):
+    org_a, org_b = make_org(name="Keep BYOK"), make_org(name="Purge BYOK")
+    _seed_byok(org_a.org_id)
+    _seed_byok(org_b.org_id)
+
+    steps = _steps(_offboard(org_b.org_id))
+
+    assert steps["byok_key_delete"]["status"] == "completed"
+    assert steps["byok_key_delete"]["count"] == 1
+    assert _count("studio_byok_keys", org_b.org_id) == 0
+    assert _count("studio_byok_keys", org_a.org_id) == 1
+    row = _rows("SELECT * FROM orgs WHERE org_id = %s", (org_b.org_id,))[0]
+    assert row["name"] is None
+    assert (row["tier"], row["status"]) == ("deleted", "deleted")
+    for stamp in ("deleted_at", "offboarded_at", "purge_requested_at", "purge_completed_at"):
+        assert row[stamp] is not None, stamp
+    assert store.get_org(org_b.org_id).name is None
+    kept = _rows("SELECT name, tier FROM orgs WHERE org_id = %s", (org_a.org_id,))[0]
+    assert (kept["name"], kept["tier"]) == ("Keep BYOK", "hosted_starter")
+
+
+def test_offboard_removes_only_this_tenants_efs_bytes(make_org, efs):
+    store_dir, git_dir = efs
+    org_a, org_b = make_org(name="Keep EFS"), make_org(name="Purge EFS")
+    key = "drawings/d1/v/00000001.dwg"
+    kept_dwg = _write(store_dir / "tenants" / str(org_a.org_id) / key)
+    kept_git = _write(git_dir / f"{org_a.org_id}.git" / "HEAD")
+    _write(store_dir / "tenants" / str(org_b.org_id) / key)
+    _write(git_dir / f"{org_b.org_id}.git" / "HEAD")
+    loose = _write(store_dir / "oss" / "purge-efs" / "v1.dwg")
+    project = store.create_project(org_b.org_id, "EFS project")
+    store.create_drawing_version(org_b.org_id, project.project_id,
+                                 oss_object="oss/purge-efs/v1.dwg", intake_ref="sha256:none")
+    # Caller-supplied refs that name org A's bytes must never steer the purge there.
+    for n, hostile in enumerate((f"tenants/{org_a.org_id}/{key}",
+                                 f"./tenants//{org_a.org_id}/{key}",
+                                 f"{org_a.org_id}.git/HEAD",
+                                 f"efs:drawings/{org_a.org_id}",
+                                 f"efs:tenant-git/{org_a.org_id}")):
+        store.create_built_tool(org_b.org_id, project.project_id, f"hostile-{n}",
+                                manifest={}, source_ref=hostile)
+
+    result = _offboard(org_b.org_id, key_purge_hook=default_key_purge_hook,
+                       blob_purge_hook=default_blob_purge_hook)
+
+    assert not (store_dir / "tenants" / str(org_b.org_id)).exists()
+    assert not (git_dir / f"{org_b.org_id}.git").exists()
+    assert not loose.exists()
+    assert kept_dwg.is_file() and kept_git.is_file()
+    steps = _steps(result)
+    # the loose object, the drawing directory and the git repo; "sha256:none" is no file
+    assert steps["blob_refs_purge"]["count"] == 3
+    assert steps["blob_refs_purge"]["status"] == "completed"
+    assert "foreign_refs_skipped=5" in steps["blob_refs_purge"]["detail"]
+    # The external vault purge is off, so no vault deletion is claimed.
+    assert steps["secret_refs_purge"]["status"] == "not_applicable"
+    assert steps["secret_refs_purge"]["count"] == 0
+
+
+def _purge_stamps(org_id):
+    return _rows("SELECT status, purge_requested_at, purge_completed_at FROM orgs "
+                 "WHERE org_id = %s", (org_id,))[0]
+
+
+def test_offboard_fails_closed_when_a_store_is_unreachable(make_org, monkeypatch, tmp_path):
+    """Data-loss invariant: an unreachable store keeps every DB ref and the window open."""
+    for name in ("LEAF_STORE_DIR", "LEAF_TENANT_GIT_DIR", "LEAF_TENANT_BARE_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    org = make_org(name="No EFS")
+    _seed(org.org_id, "no-efs")
+    _seed_byok(org.org_id)
+
+    result = _offboard(org.org_id, blob_purge_hook=default_blob_purge_hook)
+
+    steps = _steps(result)
+    assert (result.status, result.retryable, result.failed_steps) == (
+        "partial", True, ["blob_refs_purge"])
+    assert steps["blob_refs_purge"]["status"] == "failed"
+    assert "LEAF_STORE_DIR" in steps["blob_refs_purge"]["detail"]
+    assert steps["org_tombstone_scrub"]["status"] == "not_started"
+    assert result.purge_completed_at is None and result.purge_requested_at is not None
+    stamps = _purge_stamps(org.org_id)
+    assert stamps["purge_completed_at"] is None and stamps["status"] == "offboarding"
+    for table in ("projects", "drawing_versions", "built_tools", "studio_byok_keys"):
+        assert _count(table, org.org_id) == 1, table
+
+    # A hook that raises fails the same way, with the store configured.
+    store_dir, git_dir = tmp_path / "drawings", tmp_path / "tenant-git"
+    monkeypatch.setenv("LEAF_STORE_DIR", str(store_dir))
+    monkeypatch.setenv("LEAF_TENANT_GIT_DIR", str(git_dir))
+
+    def denied(_ref):
+        raise PermissionError("store denied")
+
+    for hook in (default_blob_purge_hook, denied):  # missing roots, then a raising hook
+        again = _offboard(org.org_id, blob_purge_hook=hook)
+        assert (again.status, again.retryable) == ("partial", True)
+        assert _count("projects", org.org_id) == 1
+        assert _purge_stamps(org.org_id)["purge_completed_at"] is None
+        store_dir.mkdir(exist_ok=True)
+        git_dir.mkdir(exist_ok=True)
+
+    # Once the store is reachable the retry completes the job.
+    done = _offboard(org.org_id, blob_purge_hook=default_blob_purge_hook)
+    assert (done.status, done.retryable, done.failed_steps) == ("deleted", False, [])
+    assert done.purge_requested_at == result.purge_requested_at
+    assert done.purge_completed_at is not None
+    for table in ("projects", "drawing_versions", "built_tools", "studio_byok_keys"):
+        assert _count(table, org.org_id) == 0, table
+
+
+@pytest.mark.parametrize("ref", [
+    "../escape", "a/../../escape", "a\\..\\..\\escape", "/etc/passwd", "\\\\host\\share",
+    "C:\\windows\\x", "C:/windows/x", "", "./", "a\x00b",
+    "efs:drawings/../escape", "efs:drawings/not-a-uuid", "efs:tenant-git/",
+    "efs:other/11111111-1111-4111-8111-111111111111",
+    "efs:drawings/11111111111141118111111111111111",
+])
+def test_blob_purge_refuses_refs_outside_the_store(ref, efs):
+    with pytest.raises(ValueError):
+        default_blob_purge_hook(ref)
+
+
+def test_blob_purge_is_idempotent_and_refuses_links(efs, tmp_path):
+    store_dir, _ = efs
+    target = _write(store_dir / "oss" / "x.dwg")
+    assert default_blob_purge_hook("oss/x.dwg") is True
+    assert not target.exists()
+    assert default_blob_purge_hook("oss/x.dwg") is False
+    tenant = str(uuid.uuid4())
+    assert default_blob_purge_hook(f"efs:drawings/{tenant}") is False
+
+    outside = _write(tmp_path / "outside" / "keep.dwg")
+    (store_dir / "tenants").mkdir()
+    try:
+        os.symlink(outside.parent, store_dir / "tenants" / tenant, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available here")
+    for ref in (f"efs:drawings/{tenant}", f"tenants/{tenant}/keep.dwg"):
+        with pytest.raises(ValueError):
+            default_blob_purge_hook(ref)
+    assert outside.is_file()
+
+
+# table -> the column that carries the owning org id (as text, possibly prefixed)
+TENANT_TABLES = {
+    "drawing_store_manifests": "tenant_id", "drawing_store_versions": "tenant_id",
+    "drawing_upload_attempts": "tenant_id", "customization_change_sets": "tenant_id",
+    "effective_catalogs": "tenant_id", "customization_audit_events": "tenant_id",
+    "customization_confirmations": "tenant_id", "customization_publication_requests": "tenant_id",
+    "customization_removal_requests": "tenant_id",
+    "customization_stage_attempt_history": "tenant_id", "customization_stage_grants": "tenant_id",
+    "customization_review_decisions": "tenant_id", "app_sessions": "tenant_id",
+    "app_session_events": "session_id", "app_approvals": "session_id",
+    "app_session_policies": "session_id", "org_invitations": "org_id",
+    "org_invitation_receipts": "org_id", "identity_bindings": "platform_tenant_id",
+}
+
+
+def _add_session(session_id, tenant, org_id=None, project_id=None):
+    _exec("INSERT INTO app_sessions (session_id, tenant_id, drawing_id, status, created_at, "
+          "updated_at, org_id, project_id) VALUES (%s, %s, 'd1', 'idle', 1, 1, %s, %s)",
+          (session_id, tenant, org_id, project_id))
+    _exec("INSERT INTO app_session_events (session_id, seq, type, created_at) "
+          "VALUES (%s, 1, 'user', 1)", (session_id,))
+    _exec("INSERT INTO app_approvals (confirmation_id, session_id, tenant_id, created_at) "
+          "VALUES (%s, %s, %s, 1)", (uuid.uuid4().hex, session_id, tenant))
+    _exec("INSERT INTO app_session_policies (session_id, tenant_id, policy) "
+          "VALUES (%s, %s, 'confirm_all')", (session_id, tenant))
+
+
+def _seed_tenant_tables(org_id):
+    t, cs, conf = str(org_id), str(uuid.uuid4()), uuid.uuid4().hex
+    _exec("INSERT INTO drawing_store_manifests (tenant_id, drawing_id) VALUES (%s, 'd1')", (t,))
+    _exec("INSERT INTO drawing_store_versions (tenant_id, drawing_id, version, object_key, "
+          "byte_count, content_sha256, state) VALUES (%s, 'd1', 1, %s, 1, %s, 'ready')",
+          (t, f"tenants/{t}/drawings/d1/v/00000001.dwg", "b" * 64))
+    _exec("INSERT INTO drawing_upload_attempts (tenant_id, drawing_id, attempt, marker, status) "
+          "VALUES (%s, 'd1', 'a1', '{}', 'ready')", (t,))
+    _exec("INSERT INTO customization_change_sets (change_set_id, tenant_id, idempotency_key, "
+          "state, version, base_commit, desired_platform_release, workspace_contract_digest, "
+          "author_subject) VALUES (%s, %s, 'k', 'published', 1, 'c', 'r', 'w', 's')", (cs, t))
+    _exec("INSERT INTO effective_catalogs (tenant_id, change_set_id, catalog_commit, "
+          "catalog_digest, effective_platform_release, workspace_contract_digest) "
+          "VALUES (%s, %s, 'c', 'd', 'r', 'w')", (t, cs))
+    _exec("INSERT INTO customization_audit_events (event_id, tenant_id, change_set_id, "
+          "next_state, idempotency_key, result, payload_json) "
+          "VALUES (%s, %s, %s, 'created', 'k', 'ok', '{}')", (uuid.uuid4().hex, t, cs))
+    _exec("INSERT INTO customization_confirmations (confirmation_id, tenant_id, change_set_id, "
+          "payload_json, signature) VALUES (%s, %s, %s, '{}', 's')", (conf, t, cs))
+    _exec("INSERT INTO customization_publication_requests (tenant_id, change_set_id, "
+          "confirmation_id) VALUES (%s, %s, %s)", (t, cs, conf))
+    _exec("INSERT INTO customization_removal_requests (tenant_id, change_set_id, "
+          "target_tool_name, expected_catalog_digest, predecessor_change_set_id, "
+          "predecessor_catalog_commit, predecessor_catalog_digest, predecessor_platform_release, "
+          "predecessor_workspace_contract_digest) VALUES (%s, %s, 't', 'd', %s, 'c', 'd', 'r', 'w')",
+          (t, cs, cs))
+    _exec("INSERT INTO customization_stage_attempt_history (tenant_id, change_set_id, "
+          "failed_version, attempt, retryable, retry_authority_session_id, "
+          "retry_authority_turn_id) VALUES (%s, %s, 1, 1, TRUE, 's', 't')", (t, cs))
+    _exec("INSERT INTO customization_stage_grants (change_set_id, tenant_id, author_subject, "
+          "tier, binding_digest, authority_session_id, authority_turn_id, issued_ms, expires_ms) "
+          "VALUES (%s, %s, 's', 'x', 'd', 's', 't', 1, 2)", (cs, t))
+    _exec("INSERT INTO customization_review_decisions (tenant_id, change_set_id, staged_commit, "
+          "catalog_digest, decision, approval_kind, approver_subject, approver_role, comment) "
+          "VALUES (%s, %s, %s, 'd', 'approve', 'self', 's', 'owner', 'private note')",
+          (t, cs, "c" * 40))
+    _add_session(f"sess-legacy-{t}", t)
+    project = store.create_project(org_id, "Session project")
+    _add_session(f"sess-project-{t}", f"project:{t}:{project.project_id}",
+                 org_id, project.project_id)
+    binding = store.create_identity_binding(org_id, "auth0", f"auth0|{uuid.uuid4()}")
+    # The real writer: it also appends the append-only 'created' receipt.
+    org_invitations.create(org_id, binding.binding_id, "Pat Customer")
+
+
+def test_offboard_purges_change_sets_drawing_store_sessions_and_invitations(make_org):
+    org_a, org_b = make_org(name="Keep tenant rows"), make_org(name="Purge tenant rows")
+    _seed_tenant_tables(org_a.org_id)
+    _seed_tenant_tables(org_b.org_id)
+    before = {table: _n(table, column, org_a.org_id) for table, column in TENANT_TABLES.items()}
+    assert all(before.values()), before
+
+    steps = _steps(_offboard(org_b.org_id))
+
+    for table, column in TENANT_TABLES.items():
+        assert _n(table, column, org_b.org_id) == 0, table
+        assert _n(table, column, org_a.org_id) == before[table], table
+    for name in ("projects_delete", "drawing_store_delete", "customization_change_sets_delete",
+                 "sessions_delete", "identity_and_authority_delete"):
+        assert steps[name]["status"] == "completed", name
+        assert steps[name]["count"] > 0, name
+
+
+def test_append_only_records_still_refuse_delete_for_an_active_org(make_org):
+    import psycopg
+
+    org = make_org(name="Active ledger")
+    _seed_tenant_tables(org.org_id)
+    for table, column in (("org_invitation_receipts", "org_id"),
+                          ("customization_review_decisions", "tenant_id")):
+        with pytest.raises(psycopg.errors.RaiseException):
+            _exec(f"DELETE FROM {table} WHERE {column}::text = %s", (str(org.org_id),))
+
+
+def _seed_guest(trial_org, name, claimed_by):
+    guest = f"guest-{uuid.uuid4().hex[:16]}"
+    project = store.create_project(trial_org, name)
+    store.create_built_tool(trial_org, project.project_id, "trial-tool", manifest={},
+                            source_ref=f"trial-{guest}")
+    session = f"sess-{guest}"
+    _add_session(session, f"project:{trial_org}:{project.project_id}",
+                 trial_org, project.project_id)
+    _exec("INSERT INTO studio_guests (guest_id, ip_hash, expires_at, claimed_by_org_id, "
+          "claimed_at) VALUES (%s, %s, now() + interval '1 day', %s, "
+          "CASE WHEN %s::uuid IS NULL THEN NULL ELSE now() END)",
+          (guest, "a" * 64, claimed_by, claimed_by))
+    _exec("INSERT INTO studio_guest_projects (guest_id, project_id, drawing_id, session_id) "
+          "VALUES (%s, %s, 'rooftop_demo', %s)", (guest, project.project_id, session))
+    return guest, project.project_id, session
+
+
+def _guest_counts(guest, project_id, session):
+    return {
+        "guest": _n("studio_guests", "guest_id", guest),
+        "binding": _n("studio_guest_projects", "guest_id", guest),
+        "project": _n("projects", "project_id", project_id),
+        "tool": _n("built_tools", "project_id", project_id),
+        "session": _n("app_sessions", "session_id", session),
+        "events": _n("app_session_events", "session_id", session),
+        "approvals": _n("app_approvals", "session_id", session),
+        "policy": _n("app_session_policies", "session_id", session),
+    }
+
+
+def test_offboard_deletes_claimed_trial_without_touching_other_guests(make_org, efs):
+    store_dir, _ = efs
+    trial, org_a, org_b = (make_org(name="Trial Service Org"), make_org(name="Keep claimer"),
+                           make_org(name="Purge claimer"))
+    claimed = _seed_guest(trial.org_id, "Guest 1", org_b.org_id)
+    others = [_seed_guest(trial.org_id, "Guest 2", None),
+              _seed_guest(trial.org_id, "Guest 3", org_a.org_id)]
+    # An immutable ledger row on the trial project must not block the erasure.
+    store.set_tenant_authority_mode(trial.org_id, "postgres_canonical")
+    store.set_project_authority_mode(trial.org_id, claimed[1], "postgres_canonical")
+    store.append_history_operation(trial.org_id, claimed[1], "drawing.mutation", {}, "trial-op")
+    # The sample drawing every guest shares, named by the claimed trial project.
+    shared_key = f"tenants/{trial.org_id}/drawings/rooftop_demo/v/00000001.dwg"
+    shared = _write(store_dir / shared_key)
+    own_key = f"tenants/{trial.org_id}/projects/{claimed[1]}/drawings/d/sources/s.dxf"
+    own = _write(store_dir / own_key)
+    store.create_drawing_version(trial.org_id, claimed[1], oss_object=shared_key,
+                                 intake_ref=own_key)
+
+    steps = _steps(_offboard(org_b.org_id, blob_purge_hook=default_blob_purge_hook))
+
+    assert steps["linked_trial_data_delete"]["status"] == "completed"
+    assert set(_guest_counts(*claimed).values()) == {0}
+    for other in others:
+        assert set(_guest_counts(*other).values()) == {1}
+    assert shared.is_file()
+    assert not own.exists()
+    row = _rows("SELECT name, tier, status, purge_requested_at FROM orgs WHERE org_id = %s",
+                (trial.org_id,))[0]
+    assert (row["name"], row["tier"], row["status"], row["purge_requested_at"]) == (
+        "Trial Service Org", "hosted_starter", "active", None)
+
+
+class _FakeStripe:
+    """Records every call; answers one fixed status."""
+
+    def __init__(self, status=200):
+        self.status_code = status
+        self.calls = []
+
+    def __call__(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
+        return self
+
+    def json(self):
+        return {"status": "canceled"}
+
+    def hook(self, org_id):
+        with db.connection() as conn:
+            return studio_stripe.cancel_subscription_for_offboard(
+                conn, org_id, http=self, api_key="sk_test_offboard")
+
+
+def _subscribe(org_id):
+    sub = f"sub_{uuid.uuid4().hex}"
+    _exec("INSERT INTO studio_accounts (org_id, plan, status, stripe_customer, "
+          "stripe_subscription_id) VALUES (%s, 'studio_usage', 'active', %s, %s)",
+          (org_id, f"cus_{uuid.uuid4().hex}", sub))
+    return sub
+
+
+def _account_status(org_id):
+    rows = _rows("SELECT status FROM studio_accounts WHERE org_id = %s", (org_id,))
+    return rows[0]["status"] if rows else None
+
+
+@pytest.mark.parametrize("http_status", [200, 404])
+def test_offboard_cancels_stripe_subscription_once(make_org, http_status):
+    org, bystander = make_org(name="Subscribed"), make_org(name="Other subscriber")
+    sub, _ = _subscribe(org.org_id), _subscribe(bystander.org_id)
+    stripe = _FakeStripe(http_status)
+
+    first = _offboard(org.org_id, stripe_cancel_hook=stripe.hook)
+
+    assert _steps(first)["stripe_subscription_cancel"] == {
+        "step": "stripe_subscription_cancel", "status": "completed", "count": 1, "detail": sub}
+    [(method, url, kwargs)] = stripe.calls
+    assert (method, url) == ("DELETE", f"https://api.stripe.com/v1/subscriptions/{sub}")
+    assert kwargs["headers"]["Idempotency-Key"] == f"offboard-cancel:{org.org_id}:{sub}"
+    assert _account_status(org.org_id) is None  # the row and its Stripe ids are gone
+    assert _account_status(bystander.org_id) == "active"
+    assert first.retained_records == list(RETAINED_RECORDS)
+
+    again = _offboard(org.org_id, stripe_cancel_hook=stripe.hook)
+    steps = _steps(again)
+    assert len(stripe.calls) == 1
+    assert steps["stripe_subscription_cancel"]["status"] == "not_applicable"
+    assert again.purge_requested_at == first.purge_requested_at
+    assert again.deleted_projects == 0
+    for name, step in steps.items():
+        if name not in ("secret_refs_purge", "org_tombstone_scrub"):
+            assert step["count"] == 0, name
+
+
+@pytest.mark.parametrize("http_status,error", [
+    (500, "StripeUnavailable"), (429, "StripeUnavailable"), (401, "StripeRequestError")])
+def test_offboard_completes_when_stripe_fails(make_org, http_status, error):
+    org = make_org(name="Stripe down")
+    _seed(org.org_id, f"stripe-{http_status}")
+    _seed_byok(org.org_id)
+    _subscribe(org.org_id)
+
+    steps = _steps(_offboard(org.org_id, stripe_cancel_hook=_FakeStripe(http_status).hook))
+
+    assert steps["stripe_subscription_cancel"] == {
+        "step": "stripe_subscription_cancel", "status": "failed", "count": 0,
+        "detail": f"stripe_cancel_failed:{error}"}
+    assert _account_status(org.org_id) is None
+    assert _count("projects", org.org_id) == 0
+    assert _count("studio_byok_keys", org.org_id) == 0
+    assert _org_row(org.org_id)["status"] == "deleted"
+
+
+def _credit_account(kind, principal):
+    _exec("INSERT INTO studio_credit_accounts (principal_kind, principal_id, granted_usd) "
+          "VALUES (%s, %s, 5)", (kind, principal))
+
+
+def _credit_hold(kind, principal, payer, counter_keys):
+    hold = uuid.uuid4()
+    _exec("INSERT INTO studio_credit_holds (hold_id, principal_kind, principal_id, turn_ref, "
+          "amount_usd, payer) VALUES (%s, %s, %s, %s, 0.25, %s)",
+          (hold, kind, principal, f"t-{uuid.uuid4().hex}", payer))
+    for key in counter_keys:
+        _exec("INSERT INTO studio_credit_counters (namespace, counter_key, value, updated_at) "
+              "VALUES ('studio_daily_usd_micro', %s, 250000, now()) "
+              "ON CONFLICT (namespace, counter_key) DO NOTHING", (key,))
+        _exec("INSERT INTO studio_credit_hold_caps (hold_id, counter_key, charged_micro) "
+              "VALUES (%s, %s, 250000)", (hold, key))
+    return hold
+
+
+def _credit_rows(kind, principal):
+    return {table: _rows(f"SELECT COUNT(*) AS n FROM {table} WHERE principal_kind = %s "
+                         "AND principal_id = %s", (kind, principal))[0]["n"]
+            for table in ("studio_credit_accounts", "studio_credit_holds", "studio_usage_events")}
+
+
+def test_offboard_deletes_stripe_ids_and_credit_state_but_keeps_billing_ledger(make_org):
+    """Data-loss/billing invariant: credit state and Stripe ids go, the ledger stays."""
+    trial, org_a, org_b = (make_org(name="Trial credits"), make_org(name="Keep credits"),
+                           make_org(name="Purge credits"))
+    tag = uuid.uuid4().hex[:12]
+    shared, own_ip = f"2026-12-10:trial_day-{tag}", f"2026-12-10:trial_ip:{tag}"
+    a, b = str(org_a.org_id), str(org_b.org_id)
+    _subscribe(org_b.org_id)
+    a_sub = _subscribe(org_a.org_id)
+    guest = _seed_guest(trial.org_id, "Credit guest", org_b.org_id)[0]
+    other_guest = _seed_guest(trial.org_id, "Other guest", None)[0]
+    for kind, principal in (("org", b), ("guest", guest), ("org", a), ("guest", other_guest)):
+        _credit_account(kind, principal)
+    _credit_hold("org", b, "leaf_usage", [])
+    _credit_hold("guest", guest, "leaf_trial", [shared, own_ip])
+    _credit_hold("guest", other_guest, "leaf_trial", [shared])
+    _credit_hold("org", a, "leaf_usage", [])
+    window = f"w-{tag}"
+    _exec("INSERT INTO studio_usage_invoices (invoice_window_id, org_id, amount_usd, status, "
+          "stripe_invoice_id) VALUES (%s, %s, 1.5, 'paid', %s)",
+          (window, org_b.org_id, f"in_{tag}"))
+    _exec("INSERT INTO studio_usage_events (event_id, principal_kind, principal_id, turn_ref, "
+          "usd, source, payer, invoiced_window_id) VALUES (%s, 'org', %s, %s, 1.5, "
+          "'turn_usage', 'leaf_usage', %s)", (uuid.uuid4(), b, f"t-{tag}", window))
+
+    steps = _steps(_offboard(org_b.org_id))
+
+    # No studio_accounts row keeps a Stripe id; the invoiced row survives only as the
+    # parent its retained invoices cascade from (0127).
+    assert _rows("SELECT COUNT(*) AS n FROM studio_accounts WHERE org_id = %s AND "
+                 "(stripe_customer IS NOT NULL OR stripe_subscription_id IS NOT NULL)",
+                 (org_b.org_id,))[0]["n"] == 0
+    assert steps["studio_account_delete"]["count"] == 1
+    # Holds, cap charges and the guest's account are gone; the org account stays only
+    # as the foreign-key parent of its retained usage event (0125).
+    assert _credit_rows("guest", guest) == {
+        "studio_credit_accounts": 0, "studio_credit_holds": 0, "studio_usage_events": 0}
+    assert _credit_rows("org", b) == {
+        "studio_credit_accounts": 1, "studio_credit_holds": 0, "studio_usage_events": 1}
+    assert steps["credit_state_delete"]["status"] == "completed"
+    counters = {row["counter_key"] for row in _rows(
+        "SELECT counter_key FROM studio_credit_counters WHERE namespace = "
+        "'studio_daily_usd_micro' AND counter_key = ANY(%s)", ([shared, own_ip],))}
+    assert counters == {shared}  # another guest charged the shared counter
+    assert _count("studio_usage_invoices", org_b.org_id) == 1
+    assert steps["billing_records"] == {
+        "step": "billing_records", "status": "retained", "count": 2,
+        "detail": "usage events and invoices kept as financial records"}
+    # Bystanders untouched.
+    for kind, principal in (("org", a), ("guest", other_guest)):
+        assert _credit_rows(kind, principal) == {
+            "studio_credit_accounts": 1, "studio_credit_holds": 1, "studio_usage_events": 0}
+    assert _rows("SELECT stripe_subscription_id FROM studio_accounts WHERE org_id = %s",
+                 (org_a.org_id,))[0]["stripe_subscription_id"] == a_sub
+
+
+def test_offboard_route_returns_steps_and_retained_records(make_org, client, efs, monkeypatch):
+    monkeypatch.setenv("PLATFORM_ADMIN_TOKEN", "offboard-test-token")
+    org = make_org(name="Route org")
+    assert client.delete(f"/api/orgs/{org.org_id}",
+                         headers={"X-Admin-Token": "wrong"}).status_code == 403
+    assert _org_row(org.org_id)["status"] == "active"
+    response = client.delete(f"/api/orgs/{org.org_id}",
+                             headers={"X-Admin-Token": "offboard-test-token"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "deleted"
+    assert [step["step"] for step in body["steps"]] == STEP_NAMES
+    assert not [step for step in body["steps"] if step["status"] == "failed"]
+    assert body["retained_records"] == list(RETAINED_RECORDS)

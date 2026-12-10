@@ -421,6 +421,35 @@ def _stripe_post(path: str, params: Sequence[Tuple[str, str]], *, api_key: str,
     return body
 
 
+def _stripe_delete(path: str, *, api_key: str, idempotency_key: Optional[str] = None,
+                   http: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
+    """DELETE with _stripe_post's error mapping; a 404 is already deleted."""
+    headers = {"Authorization": f"Bearer {api_key}"}
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
+    caller = http or _default_http
+    try:
+        response = caller("DELETE", STRIPE_API_BASE + path, headers=headers,
+                          timeout=HTTP_TIMEOUT_S)
+        status = int(response.status_code)
+    except Exception as exc:  # noqa: BLE001 - transport failure fails closed
+        _logger.warning("studio stripe request failed: %s %s", type(exc).__name__, path)
+        raise StripeUnavailable("stripe request failed") from None
+    if status == 404:
+        return {"already_deleted": True}
+    if status >= 500 or status in (409, 429):
+        raise StripeUnavailable(f"stripe answered HTTP {status}")
+    if not 200 <= status < 300:
+        raise StripeRequestError(status)
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001
+        raise StripeUnavailable("stripe response unreadable") from None
+    if not isinstance(body, dict):
+        raise StripeUnavailable("stripe response unreadable")
+    return body
+
+
 # --------------------------------------------------------------------------- #
 # Transactions (this module owns the boundary; no HTTP inside)
 # --------------------------------------------------------------------------- #
@@ -585,6 +614,47 @@ def create_portal_session(conn: Any, org_id: Any, *, return_url: str,
             or session_id is None):
         raise StripeUnavailable("stripe portal response is incomplete")
     return {"portal_url": url, "session_id": session_id}
+
+
+# --------------------------------------------------------------------------- #
+# Offboarding
+# --------------------------------------------------------------------------- #
+def cancel_subscription_for_offboard(conn: Any, org_id: Any, *,
+                                     http: Optional[Callable[..., Any]] = None,
+                                     api_key: Optional[str] = None) -> Dict[str, Any]:
+    """Cancel the org's subscription now, best effort. -> one offboarding step.
+
+    A Stripe failure is reported in the step and never raised: an outage must
+    not block an erasure the customer asked for.
+    """
+    org = _org_uuid(org_id)
+    step = "stripe_subscription_cancel"
+    account = None
+    with _Tx(conn) as cur:
+        present = cur.execute("SELECT to_regclass('studio_accounts') IS NOT NULL AS present"
+                              ).fetchone()["present"]
+        if present:
+            account = cur.execute("SELECT stripe_subscription_id, status FROM studio_accounts "
+                                  "WHERE org_id = %s", (org,)).fetchone()
+    if (account is None or account["stripe_subscription_id"] is None
+            or account["status"] == "canceled"):
+        return {"step": step, "status": "not_applicable", "count": 0,
+                "detail": "no active subscription"}
+    sub_id = account["stripe_subscription_id"]
+    try:
+        if not _STRIPE_ID.fullmatch(sub_id):
+            raise StripeRequestError(400)  # never build a URL from a malformed id
+        key = resolve_api_key(api_key)
+        _stripe_delete(f"/v1/subscriptions/{sub_id}", api_key=key,
+                       idempotency_key=f"offboard-cancel:{org}:{sub_id}", http=http)
+    except (StripeUnavailable, StripeRequestError) as exc:
+        _logger.warning("studio stripe offboard cancel failed: %s", type(exc).__name__)
+        return {"step": step, "status": "failed", "count": 0,
+                "detail": f"stripe_cancel_failed:{type(exc).__name__}"}
+    with _Tx(conn) as cur:
+        cur.execute("UPDATE studio_accounts SET status = 'canceled', updated_at = now() "
+                    "WHERE org_id = %s", (org,))
+    return {"step": step, "status": "completed", "count": 1, "detail": sub_id}
 
 
 # --------------------------------------------------------------------------- #
