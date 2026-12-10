@@ -420,6 +420,19 @@ export function entityToPolyline(entity, markSize = POINT_MARK) {
   const layer = typeof entity.layer === 'string' && entity.layer ? entity.layer : '0'
   const verts = Array.isArray(entity.vertices) ? entity.vertices : []
   const type = String(entity.type || '')
+
+  let color = null
+  if (Array.isArray(entity.trueColor) && entity.trueColor.length === 3 && entity.trueColor.every(c => typeof c === 'number' && c >= 0 && c <= 255)) {
+    color = entity.trueColor
+  } else if (typeof entity.aci === 'number' && entity.aci >= 1 && entity.aci <= 255) {
+    color = entity.aci
+  }
+
+  const addColor = (obj) => {
+    if (color !== null) obj.color = color
+    return obj
+  }
+
   // W4g-5d: a TEXT's bounds and creation previews use an outline box:
   // the insertion point at the box's bottom-left, the box `height` tall and
   // TEXT_ADVANCE * height wide per character (a conventional average glyph
@@ -435,7 +448,7 @@ export function entityToPolyline(entity, markSize = POINT_MARK) {
     const cos = Math.cos(rad)
     const sin = Math.sin(rad)
     const at = (dx, dy) => [c[0] + dx * cos - dy * sin, c[1] + dx * sin + dy * cos, c[2]]
-    return { handle, layer, pts: [at(0, 0), at(w, 0), at(w, h), at(0, h)], closed: true }
+    return addColor({ handle, layer, pts: [at(0, 0), at(w, 0), at(w, h), at(0, h)], closed: true })
   }
   // W4g-4b: a POINT is a marker; an ELLIPSE is sampled from its centre, its
   // major axis (relative to the centre) and its minor-to-major ratio.
@@ -443,7 +456,7 @@ export function entityToPolyline(entity, markSize = POINT_MARK) {
     const c = point(verts[0])
     if (!c) return null
     const s = finite(markSize) && markSize > 0 ? markSize : POINT_MARK
-    return { handle, layer, pts: [[c[0] - s, c[1] - s, c[2]], [c[0] + s, c[1] + s, c[2]], [c[0], c[1], c[2]], [c[0] - s, c[1] + s, c[2]], [c[0] + s, c[1] - s, c[2]]], closed: false }
+    return addColor({ handle, layer, pts: [[c[0] - s, c[1] - s, c[2]], [c[0] + s, c[1] + s, c[2]], [c[0], c[1], c[2]], [c[0] - s, c[1] + s, c[2]], [c[0] + s, c[1] - s, c[2]]], closed: false })
   }
   if (type === 'ELLIPSE') {
     const c = point(verts[0])
@@ -457,16 +470,16 @@ export function entityToPolyline(entity, markSize = POINT_MARK) {
       const sn = Math.sin(t) * ratio
       pts[i] = [c[0] + axis[0] * cs - axis[1] * sn, c[1] + axis[1] * cs + axis[0] * sn, c[2]]
     }
-    return { handle, layer, pts, closed: true }
+    return addColor({ handle, layer, pts, closed: true })
   }
   if (type === 'CIRCLE' || type === 'ARC') {
     const c = point(verts[0])
     const r = entity.radius
     if (!c || !finite(r) || r <= 0) return null
-    if (type === 'CIRCLE') return { handle, layer, pts: circlePoints(c[0], c[1], c[2], r), closed: true }
+    if (type === 'CIRCLE') return addColor({ handle, layer, pts: circlePoints(c[0], c[1], c[2], r), closed: true })
     const { startDeg, endDeg } = entity
     if (!finite(startDeg) || !finite(endDeg)) return null
-    return { handle, layer, pts: arcPoints(c[0], c[1], c[2], r, startDeg, endDeg), closed: false }
+    return addColor({ handle, layer, pts: arcPoints(c[0], c[1], c[2], r, startDeg, endDeg), closed: false })
   }
   if (!['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(type)) return null
   const pts = []
@@ -487,9 +500,9 @@ export function entityToPolyline(entity, markSize = POINT_MARK) {
       out.push(pts[i])
       if (i < last) out.push(...bulgePoints(pts[i], pts[(i + 1) % pts.length], bulges[i], pts[i][2], entity.normal))
     }
-    return { handle, layer, pts: out, closed }
+    return addColor({ handle, layer, pts: out, closed })
   }
-  return { handle, layer, pts, closed }
+  return addColor({ handle, layer, pts, closed })
 }
 
 /**

@@ -8,6 +8,7 @@ import { createCameraChannel } from './cameraChannel.js'
 import { viewportFromCamera } from './viewerMath.js'
 import { validObjectBounds } from '../lib/drawingObjectIndex.js'
 import { expandBulgedPolylines, intakeDimensionPolylines, intakeRoundPolylines, projectServerBlocks } from '../cadedit/engineIntake.js'
+import { partitionByDrawColor } from './entityColor.js'
 import { snapMarkerSegments } from '../cadedit/snapMarker.js'
 import { formatElementId } from '../lib/elementIdentity.js'
 import { marqueeMode, marqueeMapping, marqueeHandles } from '../lib/marqueeSelection.js'
@@ -51,6 +52,7 @@ export function recolorLayerGroups(layerGroups, colorForLayer) {
   for (const [layer, group] of layerGroups) {
     const value = colorForLayer(layer)
     for (const child of group.children) {
+      if (child.userData?.fixedColor === true) continue
       const material = child.material
       if (typeof material?.color?.set !== 'function') continue
       material.color.set(value)
@@ -572,87 +574,94 @@ const Viewer = forwardRef(function Viewer(
 
     const layerGroups = new Map()
     for (const [layer, polys] of byLayer) {
-      const col = new THREE.Color(colorForLayerRef.current(layer))
       const group = new THREE.Group()
 
-      const fillPos = []
-      const linePos = []
-      const lineHandles = []
-      const triHandles = [] // triangle index -> polyline handle (fill pick map)
-      for (const pl of polys) {
-        const pts = pl.pts
-        const topZ = bridge ? 0 : displayZ(pl)
-        const bottomZ = topZ - panelThickness
-        minDisplayZ = Math.min(minDisplayZ, bottomZ)
-        maxDisplayZ = Math.max(maxDisplayZ, topZ)
-        addPickDescriptor(pickIndex, pl.sourceHandle ?? pl.handle, { kind: 'poly', layer: pl.layer, pts, strokeOnly: bridge || !!pl.strokeOnly, closed: !!pl.closed })
-        // fan-triangulate (panels are convex quads) for a subtle fill; an
-        // engine document's OPEN polyline (a line, an arc) is a stroke only.
-        // AutoCAD shows bridge drawings as wireframe, including closed shapes.
-        const fillThis = activeIntake.source !== 'bridge' && !(strokeOnlyOpen && !pl.closed) && !pl.strokeOnly
-        for (let i = 1; fillThis && i < pts.length - 1; i++) {
-          fillPos.push(pts[0][0], pts[0][1], topZ)
-          fillPos.push(pts[i][0], pts[i][1], topZ)
-          fillPos.push(pts[i + 1][0], pts[i + 1][1], topZ)
-          triHandles.push(pl.sourceHandle ?? pl.handle)
-        }
-        if (sculpture && fillThis) {
-          // Bottom and four walls turn each unchanged panel into a thin tile.
-          // The depth is a display-space treatment, not drawing geometry.
-          for (let i = 1; i < pts.length - 1; i++) {
-            fillPos.push(pts[0][0], pts[0][1], bottomZ)
-            fillPos.push(pts[i + 1][0], pts[i + 1][1], bottomZ)
-            fillPos.push(pts[i][0], pts[i][1], bottomZ)
-            triHandles.push(pl.handle)
+      // G7: one fill + one line mesh per colour bucket. ByLayer entities take the
+      // layer colour (re-coloured by recolorLayerGroups); an entity with its own
+      // ACI or true colour draws in it and is marked fixedColor.
+      const drawBucket = (bucketPolys, color, isFixedColor) => {
+        const fillPos = []
+        const linePos = []
+        const lineHandles = []
+        const triHandles = [] // triangle index -> polyline handle (fill pick map)
+        for (const pl of bucketPolys) {
+          const pts = pl.pts
+          const topZ = bridge ? 0 : displayZ(pl)
+          const bottomZ = topZ - panelThickness
+          minDisplayZ = Math.min(minDisplayZ, bottomZ)
+          maxDisplayZ = Math.max(maxDisplayZ, topZ)
+          addPickDescriptor(pickIndex, pl.sourceHandle ?? pl.handle, { kind: 'poly', layer: pl.layer, pts, strokeOnly: bridge || !!pl.strokeOnly, closed: !!pl.closed })
+          // fan-triangulate (panels are convex quads) for a subtle fill; an
+          // engine document's OPEN polyline (a line, an arc) is a stroke only.
+          // AutoCAD shows bridge drawings as wireframe, including closed shapes.
+          const fillThis = activeIntake.source !== 'bridge' && !(strokeOnlyOpen && !pl.closed) && !pl.strokeOnly
+          for (let i = 1; fillThis && i < pts.length - 1; i++) {
+            fillPos.push(pts[0][0], pts[0][1], topZ)
+            fillPos.push(pts[i][0], pts[i][1], topZ)
+            fillPos.push(pts[i + 1][0], pts[i + 1][1], topZ)
+            triHandles.push(pl.sourceHandle ?? pl.handle)
           }
+          if (sculpture && fillThis) {
+            // Bottom and four walls turn each unchanged panel into a thin tile.
+            // The depth is a display-space treatment, not drawing geometry.
+            for (let i = 1; i < pts.length - 1; i++) {
+              fillPos.push(pts[0][0], pts[0][1], bottomZ)
+              fillPos.push(pts[i + 1][0], pts[i + 1][1], bottomZ)
+              fillPos.push(pts[i][0], pts[i][1], bottomZ)
+              triHandles.push(pl.handle)
+            }
+            for (let i = 0; i < pts.length; i++) {
+              const a = pts[i]
+              const b = pts[(i + 1) % pts.length]
+              fillPos.push(a[0], a[1], bottomZ, b[0], b[1], bottomZ, b[0], b[1], topZ)
+              fillPos.push(a[0], a[1], bottomZ, b[0], b[1], topZ, a[0], a[1], topZ)
+              triHandles.push(pl.handle, pl.handle)
+              linePos.push(a[0], a[1], bottomZ, a[0], a[1], topZ)
+              lineHandles.push(pl.sourceHandle ?? null)
+            }
+          }
+          // border segments
+          if (bridge) for (const value of vertexSegments(pts, pl.closed)) linePos.push(value)
           for (let i = 0; i < pts.length; i++) {
             const a = pts[i]
             const b = pts[(i + 1) % pts.length]
-            fillPos.push(a[0], a[1], bottomZ, b[0], b[1], bottomZ, b[0], b[1], topZ)
-            fillPos.push(a[0], a[1], bottomZ, b[0], b[1], topZ, a[0], a[1], topZ)
-            triHandles.push(pl.handle, pl.handle)
-            linePos.push(a[0], a[1], bottomZ, a[0], a[1], topZ)
-            lineHandles.push(pl.sourceHandle ?? null)
+            if (i === pts.length - 1 && !pl.closed) break
+            if (!bridge) linePos.push(a[0], a[1], topZ + 0.05, b[0], b[1], topZ + 0.05)
+            lineHandles.push(pl.sourceHandle ?? pl.handle)
           }
         }
-        // border segments
-        if (bridge) for (const value of vertexSegments(pts, pl.closed)) linePos.push(value)
-        for (let i = 0; i < pts.length; i++) {
-          const a = pts[i]
-          const b = pts[(i + 1) % pts.length]
-          if (i === pts.length - 1 && !pl.closed) break
-          if (!bridge) linePos.push(a[0], a[1], topZ + 0.05, b[0], b[1], topZ + 0.05)
-          lineHandles.push(pl.sourceHandle ?? pl.handle)
+        const fillGeom = new THREE.BufferGeometry()
+        fillGeom.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(fillPos, origin), 3))
+        const fillMat = sculpture
+          ? new THREE.MeshStandardMaterial({
+            color, roughness: 0.72, metalness: 0.14,
+            emissive: color, emissiveIntensity: 0.18, flatShading: true,
+            transparent: true, opacity: 0.82, side: THREE.DoubleSide,
+          })
+          : new THREE.MeshBasicMaterial({
+            color, transparent: true, opacity: 0.14, depthWrite: false,
+          })
+        const fillMesh = new THREE.Mesh(fillGeom, fillMat)
+        fillMesh.userData = { kind: 'polyfill', triHandles, fixedColor: isFixedColor }
+        group.add(fillMesh)
+        pickables.push(fillMesh)
+
+        const lineGeom = new THREE.BufferGeometry()
+        lineGeom.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(linePos, origin), 3))
+        const lineMat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9 })
+        const lines = new THREE.LineSegments(lineGeom, lineMat)
+        if (bridge) { lineMat.depthWrite = false; lines.renderOrder = 1 }
+        group.add(lines)
+        if (lineHandles.some(Boolean)) {
+          lines.userData = { kind: 'blocklines', lineHandles, fixedColor: isFixedColor }
+          pickables.push(lines)
         }
       }
 
-      const fillGeom = new THREE.BufferGeometry()
-      fillGeom.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(fillPos, origin), 3))
-      const fillMat = sculpture
-        ? new THREE.MeshStandardMaterial({
-          color: col, roughness: 0.72, metalness: 0.14,
-          emissive: col, emissiveIntensity: 0.18, flatShading: true,
-          transparent: true, opacity: 0.82, side: THREE.DoubleSide,
-        })
-        : new THREE.MeshBasicMaterial({
-          color: col, transparent: true, opacity: 0.14, depthWrite: false,
-        })
-      const fillMesh = new THREE.Mesh(fillGeom, fillMat)
-      fillMesh.userData = { kind: 'polyfill', triHandles }
-      group.add(fillMesh)
-      pickables.push(fillMesh)
-
-      const lineGeom = new THREE.BufferGeometry()
-      lineGeom.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(linePos, origin), 3))
-      const lineMat = new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.9 })
-      const lines = new THREE.LineSegments(lineGeom, lineMat)
-      if (bridge) { lineMat.depthWrite = false; lines.renderOrder = 1 }
-      group.add(lines)
-      if (lineHandles.some(Boolean)) {
-        lines.userData = { kind: 'blocklines', lineHandles }
-        pickables.push(lines)
+      const buckets = partitionByDrawColor(polys, activeIntake.properties)
+      for (const [color, bucketPolys] of buckets) {
+        drawBucket(bucketPolys, color !== null ? new THREE.Color(color) : new THREE.Color(colorForLayerRef.current(layer)), color !== null)
       }
-
       root.add(group)
       layerGroups.set(layer, group)
     }
