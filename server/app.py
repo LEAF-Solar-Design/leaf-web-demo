@@ -98,6 +98,8 @@ from routers import (
     tools,
     uploads,
     usage, overlay, cost as cost_router)
+from routers import trial as trial_router
+import studio_trial
 
 
 class DemoSessionBoundaryMiddleware:
@@ -411,6 +413,31 @@ def stop_lab_worker() -> None:
                 _lab_worker = None
 
 
+_trial_sweeper_stop: threading.Event | None = None
+
+
+@app.on_event("startup")
+def start_trial_sweeper() -> None:
+    """Settle abandoned guest-trial holds at the full hold (P4-S3a crash
+    backstop). On by default every 120 s (LEAF_TRIAL_SWEEP_INTERVAL_S unset);
+    only an explicit LEAF_TRIAL_SWEEP_INTERVAL_S=0 turns it off."""
+    global _trial_sweeper_stop
+    try:
+        stop = threading.Event()
+        if studio_trial.start_sweeper(stop) is not None:
+            _trial_sweeper_stop = stop
+    except Exception as exc:
+        print(f"[studio-trial] sweeper unavailable: {type(exc).__name__}", file=sys.stderr)
+
+
+@app.on_event("shutdown")
+def stop_trial_sweeper() -> None:
+    global _trial_sweeper_stop
+    if _trial_sweeper_stop is not None:
+        _trial_sweeper_stop.set()
+        _trial_sweeper_stop = None
+
+
 # §19: byte-counting wall on the upload route — bounds multipart pre-parse
 # disk use in-process (chunked bodies included); see UploadBodyLimitMiddleware.
 # Registered BEFORE CORSMiddleware so CORS wraps it (last-added = outermost):
@@ -491,6 +518,7 @@ app.include_router(device_relay.router)
 app.include_router(site.router)  # public site-facing namespace for the leaf_website Next app (/api/site/*)
 app.include_router(investor_exchange.router)
 app.include_router(uploads.router)  # §19 guest/account drawing uploads (+ /api/site/guest-upload-policy in site.router)
+app.include_router(trial_router.router)  # New Studio P4-S3a guest trial: signed cookie, one bound workspace, metered turns
 app.include_router(telemetry.router)  # P2 product-event ingest (always 202; identity server-stamped; docs/PLATFORM_TELEMETRY.md)
 app.include_router(templates_router.router)  # Wave C solar template beta, fail-closed behind LEAF_SOLAR_TEMPLATE_BETA_ENABLED
 app.include_router(overlay.router)  # T1 runtime overlay: propose a preview, decide it, read the resolved tokens

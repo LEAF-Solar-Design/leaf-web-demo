@@ -1,0 +1,826 @@
+"""New Studio guest trial (P4-S3a): money path and tenancy wall.
+
+A signed-out visitor gets one $0.25 Leaf-paid credit, one Trial Service Org
+project bound to the sample drawing, and one ``studio_direct`` conversation.
+Everything here fails closed:
+
+- Identity is the signed HttpOnly ``leaf_trial`` cookie
+  (``<guest_id>.<exp_epoch>.<hmac_hex>``, HMAC-SHA256 over the domain-separated
+  payload ``studio_trial:<guest_id>.<exp>``). A ``guest_uploads`` session token
+  never verifies here and a trial cookie never verifies there.
+- Tenancy is the single ``studio_guest_projects`` row the cookie maps to.
+  Callers never pass a project, session, drawing, model, budget or credential.
+- Money goes through ``platform/studio_credits.py`` only: one hold per turn,
+  settled exactly once from the turn's measured ``total_cost_usd``, at zero
+  when the turn provably never reached the harness, and at the full hold when
+  the outcome is unknown. ``sweep_stale_holds`` is the crash backstop.
+- The trial Anthropic key is read from the environment per turn, rides in
+  memory to ``turn_runner.start_turn`` only, and is never logged, stored or
+  returned. Raw client IPs are never stored or logged, only their HMAC.
+
+Misconfiguration (a missing secret, org, key or a non-Sonnet model) raises
+``TrialError`` with status 503 rather than serving a weaker trial.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple
+
+import requests
+
+from text_match import text_matches
+
+LOG = logging.getLogger("leaf.studio_trial")
+
+COOKIE_NAME = "leaf_trial"
+COOKIE_TTL_S = 604800  # 7 days
+COOKIE_SIGNING_DOMAIN = "studio_trial"
+MAX_COOKIE_CHARS = 256
+GUEST_ID_RE = re.compile(r"guest-[0-9a-f]{16}")
+_SIG_RE = re.compile(r"[0-9a-f]{64}")
+_EXP_RE = re.compile(r"[0-9]{1,12}")
+_DRAWING_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+TURNSTILE_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+TURNSTILE_TIMEOUT_S = 5.0
+MAX_TURNSTILE_TOKEN_CHARS = 2048
+
+START_COUNTER_TABLE = "studio_credit_counters"
+START_NAMESPACE = "studio_trial_starts_ip"
+PAYER = "leaf_trial"
+PRINCIPAL_KIND = "guest"
+TRIAL_PROJECT_NAME = "Free trial project"
+TRIAL_POLICY = "studio_direct"
+# Guests are Sonnet-class only (D7); anything else fails closed.
+SONNET_MODELS = frozenset({"claude-sonnet-5-5", "claude-sonnet-5"})
+USD_PLACES = Decimal("0.000001")
+MAX_ENV_USD = Decimal("1000")
+
+EXHAUSTED_MESSAGE = "Your free building is used up. Create an account to keep this project."
+TURN_IN_PROGRESS_MESSAGE = "Wait for the current turn to finish before sending another message."
+CAP_REACHED_MESSAGE = (
+    "Free trial capacity is full for today. Try again tomorrow or create an account.")
+# Without a real sandbox, guest turns run under a tier that cannot build or
+# run authored tools. With e2b (or an explicit local opt-in) they get the free
+# hosted tier, which can build but never deploy or solve.
+GUEST_TIER_NO_AUTHORING = "restricted"
+GUEST_TIER_AUTHORING = "hosted_free"
+
+
+class TrialError(Exception):
+    """An HTTP-mappable refusal. ``extra`` is merged into the response body."""
+
+    def __init__(self, status_code: int, code: str, message: str, *,
+                 retryable: bool = False, extra: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+        self.extra = extra or {}
+
+    def body(self) -> Dict[str, Any]:
+        return {"code": self.code, "message": self.message,
+                "retryable": self.retryable, **self.extra}
+
+
+def _unavailable(reason: str) -> TrialError:
+    # The reason names the missing setting, never its value.
+    return TrialError(503, "trial_unavailable", f"free trial is unavailable: {reason}")
+
+
+# --------------------------------------------------------------------------- #
+# Configuration (read per call so tests and deploys can change it)
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class TrialConfig:
+    credit_usd: Decimal
+    min_turn_usd: Decimal
+    global_daily_usd: Decimal
+    ip_daily_usd: Decimal
+    starts_per_ip_day: int
+    model: str
+    org_id: str
+    sample_drawing_id: str
+
+
+def _env_usd(name: str, default: str) -> Decimal:
+    raw = (os.environ.get(name) or "").strip() or default
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        raise _unavailable(f"{name} is not a number") from None
+    if (not value.is_finite() or value <= 0 or value > MAX_ENV_USD
+            or value.quantize(USD_PLACES) != value):
+        raise _unavailable(f"{name} must be a positive USD amount with at most six places")
+    return value.quantize(USD_PLACES)
+
+
+def load_config() -> TrialConfig:
+    """The operator-approved D7 constants, env-overridable, validated or 503."""
+    raw_org = (os.environ.get("LEAF_TRIAL_ORG_ID") or "").strip()
+    if not raw_org:
+        raise _unavailable("LEAF_TRIAL_ORG_ID is not set")
+    try:
+        org_id = str(uuid.UUID(raw_org))
+    except ValueError:
+        raise _unavailable("LEAF_TRIAL_ORG_ID is not a UUID") from None
+    model = (os.environ.get("LEAF_TRIAL_MODEL") or "").strip() or "claude-sonnet-5-5"
+    import turn_runner  # noqa: PLC0415 - lazy, keeps this module light to import
+
+    if model not in SONNET_MODELS or not turn_runner.is_allowed_model(model):
+        raise _unavailable("LEAF_TRIAL_MODEL must be an allowlisted Sonnet model")
+    raw_starts = (os.environ.get("LEAF_TRIAL_STARTS_PER_IP_DAY") or "").strip() or "3"
+    if not raw_starts.isdigit() or not 1 <= int(raw_starts) <= 1000:
+        raise _unavailable("LEAF_TRIAL_STARTS_PER_IP_DAY must be an integer from 1 to 1000")
+    drawing = (os.environ.get("LEAF_TRIAL_SAMPLE_DRAWING_ID") or "").strip() or "rooftop_demo"
+    if not _DRAWING_ID_RE.fullmatch(drawing):
+        raise _unavailable("LEAF_TRIAL_SAMPLE_DRAWING_ID is not a drawing id")
+    return TrialConfig(
+        credit_usd=_env_usd("LEAF_TRIAL_CREDIT_USD", "0.25"),
+        min_turn_usd=_env_usd("LEAF_TRIAL_MIN_TURN_USD", "0.05"),
+        global_daily_usd=_env_usd("LEAF_TRIAL_GLOBAL_DAILY_USD", "20.00"),
+        ip_daily_usd=_env_usd("LEAF_TRIAL_IP_DAILY_USD", "0.50"),
+        starts_per_ip_day=int(raw_starts),
+        model=model,
+        org_id=org_id,
+        sample_drawing_id=drawing,
+    )
+
+
+def _required_secret(*names: str) -> str:
+    for name in names:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    raise _unavailable(f"{' or '.join(names)} is not set")
+
+
+def trial_api_key() -> str:
+    """The Leaf-paid trial key. In memory only; never logged or returned."""
+    return _required_secret("LEAF_TRIAL_ANTHROPIC_API_KEY")
+
+
+def guest_authoring_allowed() -> bool:
+    """Authored execution stays blocked for guests without a real sandbox."""
+    if (os.environ.get("LEAF_TOOL_SANDBOX_PROVIDER") or "").strip().lower() == "e2b":
+        return True
+    return (os.environ.get("LEAF_TRIAL_ALLOW_LOCAL_AUTHORING") or "").strip() == "1"
+
+
+# --------------------------------------------------------------------------- #
+# Signed guest cookie (guest_uploads HMAC pattern, domain-separated)
+# --------------------------------------------------------------------------- #
+def _cookie_secret() -> str:
+    return _required_secret("LEAF_TRIAL_COOKIE_SECRET", "LEAF_GUEST_SECRET")
+
+
+def _cookie_sig(guest_id: str, exp: int, secret: str) -> str:
+    payload = f"{COOKIE_SIGNING_DOMAIN}:{guest_id}.{exp}"
+    return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
+def new_guest_id() -> str:
+    return "guest-" + secrets.token_hex(8)
+
+
+def sign_cookie(guest_id: str, expires_epoch: int) -> str:
+    """``<guest_id>.<exp_epoch>.<hmac_hex>``; 503 when no secret is set."""
+    if not GUEST_ID_RE.fullmatch(guest_id):
+        raise ValueError("guest_id must match guest-<16 hex>")
+    exp = int(expires_epoch)
+    return f"{guest_id}.{exp}.{_cookie_sig(guest_id, exp, _cookie_secret())}"
+
+
+def verify_cookie(token: Any, *, now: Optional[float] = None) -> Optional[str]:
+    """Constant-time verify -> guest_id, or None on any defect (malformed,
+    expired, tampered, non-guest id). Raises 503 only when no secret is set."""
+    secret = _cookie_secret()
+    if not isinstance(token, str) or not 1 <= len(token) <= MAX_COOKIE_CHARS:
+        return None
+    parts = token.rsplit(".", 2)
+    if len(parts) != 3:
+        return None
+    guest_id, exp_raw, sig = parts
+    if (not GUEST_ID_RE.fullmatch(guest_id) or not _EXP_RE.fullmatch(exp_raw)
+            or not _SIG_RE.fullmatch(sig)):
+        return None
+    exp = int(exp_raw)
+    if not text_matches(sig, _cookie_sig(guest_id, exp, secret)):
+        return None
+    if (time.time() if now is None else now) >= exp:
+        return None
+    return guest_id
+
+
+def cookie_header(token: str, *, secure: bool) -> str:
+    """The exact Set-Cookie value (Starlette would lower-case SameSite)."""
+    value = (f"{COOKIE_NAME}={token}; Max-Age={COOKIE_TTL_S}; Path=/; "
+             f"HttpOnly; SameSite=Lax")
+    return value + "; Secure" if secure else value
+
+
+# --------------------------------------------------------------------------- #
+# Client IP (never stored) and its HMAC (stored)
+# --------------------------------------------------------------------------- #
+def client_ip(request: Any) -> str:
+    """Cap key; mirrors routers/demand.py:_client_ip exactly. Behind the
+    trusted proxy (LEAF_TRUST_FORWARDED_FOR=1) take the RIGHTMOST
+    X-Forwarded-For entry: the ALB APPENDS the address it observed, so the
+    last entry is proxy-attested while earlier entries are client-supplied
+    and forgeable (rotating them must not dodge the per-IP caps). Without the
+    flag, the socket peer is the truth. Never routers/uploads.py's rule,
+    which trusts the forgeable FIRST entry."""
+    if os.environ.get("LEAF_TRUST_FORWARDED_FOR") == "1":
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded.strip():
+            return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def ip_hash(ip: str) -> str:
+    """HMAC-SHA256 hex of the client IP (64 chars); 503 when no key is set."""
+    secret = _required_secret("LEAF_GUEST_CAP_HMAC_SECRET", "LEAF_TRIAL_COOKIE_SECRET")
+    return hmac.new(secret.encode("utf-8"), str(ip or "unknown").encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
+# --------------------------------------------------------------------------- #
+# Turnstile
+# --------------------------------------------------------------------------- #
+def verify_turnstile(token: str, remote_ip: Optional[str]) -> bool:
+    """Cloudflare siteverify. 503 without a secret or on a transport failure;
+    False unless the answer is exactly ``success: true``."""
+    secret = _required_secret("LEAF_TURNSTILE_SECRET_KEY")
+    data = {"secret": secret, "response": token}
+    if remote_ip:
+        data["remoteip"] = remote_ip
+    try:
+        response = requests.post(TURNSTILE_URL, data=data, timeout=TURNSTILE_TIMEOUT_S)
+        body = response.json()
+    except (requests.RequestException, ValueError):
+        raise TrialError(503, "turnstile_unavailable",
+                         "could not verify the challenge; try again", retryable=True) from None
+    return isinstance(body, dict) and body.get("success") is True
+
+
+# --------------------------------------------------------------------------- #
+# Ledger (PostgreSQL, through studio_credits) and workspace records
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class Binding:
+    """The one workspace a trial cookie can reach."""
+
+    guest_id: str
+    project_id: str
+    drawing_id: str
+    session_id: str
+
+
+@dataclass(frozen=True)
+class Workspace:
+    project_id: str
+    name: str
+    drawing_id: str
+    session_id: str
+
+
+@dataclass(frozen=True)
+class CreditState:
+    granted_usd: Decimal
+    settled_usd: Decimal
+    open_hold_usd: Decimal
+    min_turn_usd: Decimal
+
+    @property
+    def remaining_usd(self) -> Decimal:
+        value = self.granted_usd - self.settled_usd - self.open_hold_usd
+        return value if value > 0 else Decimal("0")
+
+    @property
+    def exhausted(self) -> bool:
+        return self.granted_usd - self.settled_usd < self.min_turn_usd
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "granted_usd": usd(self.granted_usd),
+            "settled_usd": usd(self.settled_usd),
+            "remaining_usd": usd(self.remaining_usd),
+            "open_hold_usd": usd(self.open_hold_usd),
+            "exhausted": self.exhausted,
+        }
+
+
+def usd(value: Decimal) -> str:
+    """Fixed six-place USD string, e.g. ``"0.250000"``; never a float."""
+    return f"{Decimal(value).quantize(USD_PLACES):f}"
+
+
+def _credits():
+    import platform_link  # noqa: PLC0415 - collision-safe package alias
+
+    platform_link.platform_db()
+    from leaf_platform import studio_credits  # noqa: PLC0415
+
+    return studio_credits
+
+
+def _utc_day() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+class PostgresTrialLedger:
+    """Guest rows, the start cap and credit through ``studio_credits``.
+
+    ``connect`` returns a context manager yielding an IDLE psycopg connection
+    (``studio_credits`` owns its transactions). Default: the platform pool.
+    """
+
+    def __init__(self, connect: Optional[Callable[[], ContextManager[Any]]] = None) -> None:
+        self._connect = connect
+
+    def _conn(self) -> ContextManager[Any]:
+        if self._connect is not None:
+            return self._connect()
+        import platform_link  # noqa: PLC0415
+
+        return platform_link.platform_db().get_pool().connection()
+
+    def consume_start(self, ip_digest: str, limit: int) -> Optional[str]:
+        """Charge one start to today's per-IP counter -> its key, or None at the cap."""
+        _credits()  # registers the leaf_platform package alias first
+        from leaf_platform.counters import SharedCounterStore  # noqa: PLC0415
+
+        key = f"{_utc_day()}:{ip_digest}"
+        with self._conn() as conn:
+            with conn.transaction():
+                result = SharedCounterStore(START_COUNTER_TABLE).consume_in_transaction(
+                    conn, namespace=START_NAMESPACE, key=key, amount=1, limit=limit)
+        return key if result.accepted else None
+
+    def refund_start(self, key: str) -> None:
+        with self._conn() as conn:
+            with conn.transaction():
+                conn.execute(
+                    f"UPDATE {START_COUNTER_TABLE} SET value = value - 1, updated_at = NOW() "
+                    "WHERE namespace = %s AND counter_key = %s AND value >= 1",
+                    (START_NAMESPACE, key))
+
+    def create_guest(self, guest_id: str, ip_digest: str, ttl_s: int,
+                     granted_usd: Decimal) -> None:
+        credits = _credits()
+        with self._conn() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "INSERT INTO studio_guests (guest_id, ip_hash, expires_at) "
+                    "VALUES (%s, %s, now() + make_interval(secs => %s::double precision))",
+                    (guest_id, ip_digest, ttl_s))
+            credits.ensure_account(conn, credits.Principal(PRINCIPAL_KIND, guest_id),
+                                   granted_usd=granted_usd)
+
+    def bind_workspace(self, guest_id: str, workspace: Workspace) -> None:
+        with self._conn() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "INSERT INTO studio_guest_projects "
+                    "(guest_id, project_id, drawing_id, session_id) VALUES (%s, %s, %s, %s)",
+                    (guest_id, workspace.project_id, workspace.drawing_id,
+                     workspace.session_id))
+
+    def lookup(self, guest_id: str) -> Optional[Binding]:
+        """The active, unclaimed, unexpired guest's workspace, else None."""
+        with self._conn() as conn:
+            with conn.transaction():
+                row = conn.execute(
+                    "SELECT p.guest_id, p.project_id, p.drawing_id, p.session_id "
+                    "FROM studio_guests g JOIN studio_guest_projects p ON p.guest_id = g.guest_id "
+                    "WHERE g.guest_id = %s AND g.claimed_by_org_id IS NULL "
+                    "AND g.claimed_at IS NULL AND g.expires_at > now()",
+                    (guest_id,)).fetchone()
+        if row is None:
+            return None
+        get = (lambda k, i: row[k]) if isinstance(row, dict) else (lambda k, i: row[i])
+        return Binding(str(get("guest_id", 0)), str(get("project_id", 1)),
+                       str(get("drawing_id", 2)), str(get("session_id", 3)))
+
+    def credit(self, guest_id: str, min_turn_usd: Decimal) -> CreditState:
+        with self._conn() as conn:
+            with conn.transaction():
+                account = conn.execute(
+                    "SELECT granted_usd, settled_usd FROM studio_credit_accounts "
+                    "WHERE principal_kind = %s AND principal_id = %s",
+                    (PRINCIPAL_KIND, guest_id)).fetchone()
+                held = conn.execute(
+                    "SELECT COALESCE(SUM(amount_usd), 0) AS held FROM studio_credit_holds "
+                    "WHERE principal_kind = %s AND principal_id = %s AND settled_at IS NULL",
+                    (PRINCIPAL_KIND, guest_id)).fetchone()
+        if account is None:
+            zero = Decimal("0")
+            return CreditState(zero, zero, zero, min_turn_usd)
+        pick = (lambda r, k, i: r[k]) if isinstance(account, dict) else (lambda r, k, i: r[i])
+        return CreditState(Decimal(pick(account, "granted_usd", 0)),
+                           Decimal(pick(account, "settled_usd", 1)),
+                           Decimal(pick(held, "held", 0)), min_turn_usd)
+
+    def reserve(self, guest_id: str, *, turn_ref: str,
+                daily_caps: List[Tuple[str, Decimal]], min_usd: Decimal) -> Any:
+        credits = _credits()
+        with self._conn() as conn:
+            return credits.reserve(conn, credits.Principal(PRINCIPAL_KIND, guest_id),
+                                   turn_ref=turn_ref, daily_caps=daily_caps,
+                                   min_usd=min_usd, payer=PAYER)
+
+    def settle(self, hold_id: Any, usage_usd: Optional[Decimal]) -> Any:
+        credits = _credits()
+        with self._conn() as conn:
+            return credits.settle(conn, hold_id, usage_usd=usage_usd)
+
+    def sweep(self, older_than_s: int) -> List[Any]:
+        credits = _credits()
+        with self._conn() as conn:
+            return credits.sweep(conn, older_than_s)
+
+
+# --------------------------------------------------------------------------- #
+# Default workspace provisioning and reads (Trial Service Org only)
+# --------------------------------------------------------------------------- #
+def provision_workspace(cfg: TrialConfig, guest_id: str) -> Workspace:
+    """One project in the Trial Service Org on the sample drawing, with one
+    project-scoped ``studio_direct`` conversation."""
+    import platform_link  # noqa: PLC0415
+    import session_policy  # noqa: PLC0415
+    import session_store  # noqa: PLC0415
+
+    project = platform_link.platform_store().create_project(
+        uuid.UUID(cfg.org_id), TRIAL_PROJECT_NAME)
+    project_id = str(project.project_id)
+    session = session_store.get_or_create_session(
+        cfg.org_id, cfg.sample_drawing_id, cfg.model,
+        org_id=cfg.org_id, project_id=project_id,
+        scope_kind="project", scope_handle=project_id)
+    session_policy.set_policy(session["session_id"], cfg.org_id, TRIAL_POLICY)
+    return Workspace(project_id, TRIAL_PROJECT_NAME, cfg.sample_drawing_id,
+                     str(session["session_id"]))
+
+
+def read_versions(cfg: TrialConfig, binding: Binding) -> Dict[str, Any]:
+    import platform_link  # noqa: PLC0415
+
+    store = platform_link.platform_store()
+    org, project = uuid.UUID(cfg.org_id), uuid.UUID(binding.project_id)
+    active = store.get_active_built_tool_id(org, project)
+    return {
+        "active_tool_id": str(active) if active is not None else None,
+        "built_tools": [tool.to_dict() for tool in store.list_built_tools(org, project)],
+    }
+
+
+def read_drawing(cfg: TrialConfig, binding: Binding) -> Any:
+    from routers import session as session_routes  # noqa: PLC0415 - same intake path
+
+    return session_routes.session(dwg=binding.drawing_id, tenant=cfg.org_id)
+
+
+def _default_start_turn(*args: Any, **kwargs: Any) -> str:
+    import turn_runner  # noqa: PLC0415
+
+    return turn_runner.start_turn(*args, **kwargs)
+
+
+@dataclass
+class TrialServices:
+    """Injectable seams: tests replace the ledger, harness and provider calls."""
+
+    ledger: Any
+    provision_workspace: Callable[[TrialConfig, str], Workspace]
+    verify_turnstile: Callable[[str, Optional[str]], bool]
+    start_turn: Callable[..., str]
+    read_versions: Callable[[TrialConfig, Binding], Dict[str, Any]]
+    read_drawing: Callable[[TrialConfig, Binding], Any]
+
+
+_SERVICES: Optional[TrialServices] = None
+_SERVICES_LOCK = threading.Lock()
+
+
+def services() -> TrialServices:
+    global _SERVICES
+    with _SERVICES_LOCK:
+        if _SERVICES is None:
+            _SERVICES = TrialServices(
+                ledger=PostgresTrialLedger(),
+                provision_workspace=provision_workspace,
+                verify_turnstile=verify_turnstile,
+                start_turn=_default_start_turn,
+                read_versions=read_versions,
+                read_drawing=read_drawing,
+            )
+        return _SERVICES
+
+
+def set_services(value: Optional[TrialServices]) -> None:
+    """Install (or with None, reset to the defaults) the service seams."""
+    global _SERVICES
+    with _SERVICES_LOCK:
+        _SERVICES = value
+
+
+def _alarm(event: str, **fields: Any) -> None:
+    """One structured line. Callers pass ids and types only, never secrets."""
+    LOG.error(json.dumps({"event": event, **fields}, sort_keys=True, default=str))
+
+
+# --------------------------------------------------------------------------- #
+# Start
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class StartResult:
+    created: bool
+    guest_id: str
+    workspace: Workspace
+    credit: CreditState
+    cookie: Optional[str]
+
+
+def existing_start(cfg: TrialConfig, token: Optional[str]) -> Optional[StartResult]:
+    """An already-valid cookie returns its workspace without consuming a start."""
+    if not token:
+        return None
+    guest_id = verify_cookie(token)
+    if guest_id is None:
+        return None
+    svc = services()
+    binding = svc.ledger.lookup(guest_id)
+    if binding is None:
+        return None
+    return StartResult(False, guest_id, _workspace_of(binding),
+                       svc.ledger.credit(guest_id, cfg.min_turn_usd), None)
+
+
+def start_trial(cfg: TrialConfig, *, turnstile_token: Any, remote_ip: str) -> StartResult:
+    """Turnstile, then the per-IP start cap, then guest + credit + workspace."""
+    if (not isinstance(turnstile_token, str) or not turnstile_token.strip()
+            or len(turnstile_token) > MAX_TURNSTILE_TOKEN_CHARS):
+        raise TrialError(403, "turnstile_failed", "the challenge was not completed")
+    _cookie_secret()  # fail closed before any write when the cookie cannot be signed
+    trial_api_key()   # a trial that cannot run a turn must not take a start
+    digest = ip_hash(remote_ip)
+    svc = services()
+    if svc.verify_turnstile(turnstile_token, remote_ip) is not True:
+        raise TrialError(403, "turnstile_failed", "the challenge was not completed")
+    try:
+        start_key = svc.ledger.consume_start(digest, cfg.starts_per_ip_day)
+    except Exception as exc:  # noqa: BLE001
+        _alarm("trial_start_cap_unavailable", error_type=type(exc).__name__)
+        raise TrialError(503, "trial_unavailable", "free trial is unavailable; try again",
+                         retryable=True) from None
+    if start_key is None:
+        raise TrialError(429, "trial_start_limit",
+                         "Too many free trials from this network today. Try again tomorrow "
+                         "or create an account.")
+    guest_id = new_guest_id()
+    try:
+        svc.ledger.create_guest(guest_id, digest, COOKIE_TTL_S, cfg.credit_usd)
+        workspace = svc.provision_workspace(cfg, guest_id)
+        svc.ledger.bind_workspace(guest_id, workspace)
+        credit = svc.ledger.credit(guest_id, cfg.min_turn_usd)
+    except Exception as exc:  # noqa: BLE001
+        _alarm("trial_start_provision_failed", error_type=type(exc).__name__)
+        try:
+            svc.ledger.refund_start(start_key)
+        except Exception as refund_exc:  # noqa: BLE001
+            _alarm("trial_start_refund_failed", error_type=type(refund_exc).__name__)
+        raise TrialError(503, "trial_unavailable", "free trial is unavailable; try again",
+                         retryable=True) from None
+    cookie = sign_cookie(guest_id, int(time.time()) + COOKIE_TTL_S)
+    return StartResult(True, guest_id, workspace, credit, cookie)
+
+
+def _workspace_of(binding: Binding) -> Workspace:
+    return Workspace(binding.project_id, TRIAL_PROJECT_NAME, binding.drawing_id,
+                     binding.session_id)
+
+
+def workspace_body(guest_id: str, workspace: Workspace, credit: CreditState) -> Dict[str, Any]:
+    return {
+        "guest_id": guest_id,
+        "project": {"project_id": workspace.project_id, "name": workspace.name,
+                    "drawing_id": workspace.drawing_id},
+        "session_id": workspace.session_id,
+        "credit": credit.to_dict(),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Authentication (every route after /start)
+# --------------------------------------------------------------------------- #
+def authenticate(token: Optional[str]) -> Tuple[TrialConfig, Binding]:
+    """Signed cookie -> the one bound workspace, or 401. Config first so a
+    misconfigured trial answers 503 rather than leaking which cookies exist."""
+    cfg = load_config()
+    if not token:
+        raise TrialError(401, "trial_session_required", "start a free trial first")
+    guest_id = verify_cookie(token)
+    if guest_id is None:
+        raise TrialError(401, "trial_session_required", "start a free trial first")
+    binding = services().ledger.lookup(guest_id)
+    if binding is None or binding.guest_id != guest_id:
+        raise TrialError(401, "trial_session_required", "start a free trial first")
+    return cfg, binding
+
+
+# --------------------------------------------------------------------------- #
+# Metered turn
+# --------------------------------------------------------------------------- #
+def parse_usage_usd(raw: Any) -> Optional[Decimal]:
+    """A finite non-negative number, Decimal or numeric string -> Decimal; else None."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or raw < 0:
+            return None
+        return Decimal(str(raw))
+    if isinstance(raw, (int, Decimal)):
+        value = Decimal(str(raw))
+    elif isinstance(raw, str) and 0 < len(raw) <= 64:
+        try:
+            value = Decimal(raw.strip())
+        except InvalidOperation:
+            return None
+    else:
+        return None
+    if not value.is_finite() or value < 0:
+        return None
+    return value
+
+
+def terminal_settler(ledger: Any, hold_id: Any) -> Callable[[str, Dict[str, Any], str], None]:
+    """The ``on_terminal`` callback: settle once from ``total_cost_usd``.
+
+    Reads the usage dict directly (never the ledger record's ``usd_est``, which
+    defaults to 0.0). Missing or malformed usage settles the full hold and
+    alarms. Never raises: the session CAS release must always follow.
+    """
+    lock = threading.Lock()
+    fired = [False]
+
+    def on_terminal(turn_id: str, usage: Dict[str, Any], stop_reason: str) -> None:
+        try:
+            with lock:
+                if fired[0]:
+                    return
+                fired[0] = True
+            raw = usage.get("total_cost_usd") if isinstance(usage, dict) else None
+            usage_usd = parse_usage_usd(raw)
+            if usage_usd is None:
+                _alarm("trial_turn_missing_usage", turn_id=turn_id, hold_id=hold_id,
+                       stop_reason=stop_reason)
+            try:
+                ledger.settle(hold_id, usage_usd)
+            except ValueError:
+                # Out of NUMERIC range: charge the full hold rather than nothing.
+                _alarm("trial_turn_usage_out_of_range", turn_id=turn_id, hold_id=hold_id)
+                ledger.settle(hold_id, None)
+        except Exception as exc:  # noqa: BLE001 - the sweeper settles it later
+            _alarm("trial_turn_settle_failed", turn_id=turn_id, hold_id=hold_id,
+                   error_type=type(exc).__name__)
+
+    return on_terminal
+
+
+@dataclass(frozen=True)
+class TurnStarted:
+    turn_id: str
+    session_id: str
+    hold_usd: Decimal
+
+
+def _settle_sync(ledger: Any, hold_id: Any, usage_usd: Optional[Decimal]) -> None:
+    try:
+        ledger.settle(hold_id, usage_usd)
+    except Exception as exc:  # noqa: BLE001 - the sweeper settles it later
+        _alarm("trial_turn_settle_failed", hold_id=hold_id, error_type=type(exc).__name__)
+
+
+def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
+                     request_id: Optional[str], ip_digest: str) -> TurnStarted:
+    """Reserve the guest's credit, dispatch with the server's key and model,
+    and settle on every path. Raises ``TrialError`` on refusal."""
+    import turn_runner  # noqa: PLC0415
+
+    key = trial_api_key()
+    svc = services()
+    ledger = svc.ledger
+    # A server nonce is always part of the reference, so a replayed request_id
+    # can never re-attach to an open hold: if it could, the replay's TurnBusy
+    # would settle the RUNNING turn's hold at zero and make that turn free.
+    nonce = uuid.uuid4().hex
+    turn_ref = (f"trial:{binding.guest_id}:{request_id}:{nonce}" if request_id
+                else f"trial:{binding.guest_id}:{nonce}")
+    try:
+        result = ledger.reserve(
+            binding.guest_id, turn_ref=turn_ref,
+            daily_caps=[("trial_day", cfg.global_daily_usd),
+                        (f"trial_ip:{ip_digest}", cfg.ip_daily_usd)],
+            min_usd=cfg.min_turn_usd)
+    except Exception as exc:  # noqa: BLE001 - nothing was held
+        _alarm("trial_turn_reserve_unavailable", error_type=type(exc).__name__)
+        raise TrialError(503, "trial_busy", "the free trial is busy; try again",
+                         retryable=True) from None
+    reason = getattr(result, "reason", None)
+    if reason is not None:
+        if reason == "insufficient_credit":
+            credit = ledger.credit(binding.guest_id, cfg.min_turn_usd)
+            raise TrialError(402, "trial_exhausted", EXHAUSTED_MESSAGE,
+                             extra={"credit": credit.to_dict()})
+        if reason == "daily_cap":
+            raise TrialError(429, "trial_cap_reached", CAP_REACHED_MESSAGE)
+        raise TrialError(409, "turn_in_progress", TURN_IN_PROGRESS_MESSAGE)
+    hold = result
+    tier = GUEST_TIER_AUTHORING if guest_authoring_allowed() else GUEST_TIER_NO_AUTHORING
+    try:
+        turn_id = svc.start_turn(
+            cfg.org_id, binding.session_id,
+            text=text, model=cfg.model,
+            credential_grant={"kind": "api_key", "api_key": key},
+            budget_usd=hold.amount_usd, plan_mode=False,
+            entitlement_tier=tier, entitlement_roles=(), entitlement_elevated=False,
+            on_terminal=terminal_settler(ledger, hold.hold_id))
+    except turn_runner.TurnBusy:
+        _settle_sync(ledger, hold.hold_id, Decimal("0"))
+        raise TrialError(409, "turn_in_progress", TURN_IN_PROGRESS_MESSAGE) from None
+    except turn_runner.TurnRejected as exc:
+        if exc.pre_harness:
+            _settle_sync(ledger, hold.hold_id, Decimal("0"))
+            status = exc.status_code if 400 <= int(exc.status_code) <= 599 else 502
+            raise TrialError(status, "trial_turn_rejected",
+                             "the turn could not start; your credit was not charged",
+                             retryable=status >= 500) from None
+        _settle_sync(ledger, hold.hold_id, None)
+        _alarm("trial_turn_dispatch_unknown", hold_id=hold.hold_id,
+               status_code=exc.status_code)
+        raise TrialError(502, "trial_turn_failed", "the turn failed to start",
+                         retryable=True) from None
+    except Exception as exc:  # noqa: BLE001 - outcome unknown: charge the hold
+        _settle_sync(ledger, hold.hold_id, None)
+        _alarm("trial_turn_dispatch_unknown", hold_id=hold.hold_id,
+               error_type=type(exc).__name__)
+        raise TrialError(503, "trial_turn_failed", "the turn failed to start",
+                         retryable=True) from None
+    return TurnStarted(str(turn_id), binding.session_id, hold.amount_usd)
+
+
+# --------------------------------------------------------------------------- #
+# Stale-hold sweeper
+# --------------------------------------------------------------------------- #
+def sweep_stale_holds(older_than_s: int = 600) -> int:
+    """Settle open holds older than ``older_than_s`` at the full hold."""
+    return len(services().ledger.sweep(older_than_s))
+
+
+DEFAULT_SWEEP_INTERVAL_S = 120
+STALE_HOLD_S = 600
+
+
+def sweep_interval_s() -> int:
+    """LEAF_TRIAL_SWEEP_INTERVAL_S; on by default (120 s) so abandoned holds
+    always settle. Only an explicit "0" turns it off; an unparseable or
+    out-of-range value falls back to the default (fails toward settling)."""
+    raw = (os.environ.get("LEAF_TRIAL_SWEEP_INTERVAL_S") or "").strip()
+    if raw.isdigit() and int(raw) <= 86400:
+        return int(raw)
+    return DEFAULT_SWEEP_INTERVAL_S
+
+
+def start_sweeper(stop: threading.Event) -> Optional[threading.Thread]:
+    """A daemon that every LEAF_TRIAL_SWEEP_INTERVAL_S seconds (default 120,
+    explicit 0: off) settles holds older than STALE_HOLD_S at the full hold."""
+    interval = sweep_interval_s()
+    if interval <= 0:
+        return None
+
+    def loop() -> None:
+        while not stop.wait(interval):
+            try:
+                sweep_stale_holds(STALE_HOLD_S)
+            except Exception as exc:  # noqa: BLE001 - next tick retries
+                _alarm("trial_sweep_failed", error_type=type(exc).__name__)
+
+    thread = threading.Thread(target=loop, name="studio-trial-sweeper", daemon=True)
+    thread.start()
+    return thread

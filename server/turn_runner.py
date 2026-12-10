@@ -73,7 +73,7 @@ import threading
 import time
 import uuid
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import requests
 
@@ -924,7 +924,12 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                journal_claimed: bool = False,
                entity_scope: Optional[Dict[str, Any]] = None,
                project_execution_context: Optional[Dict[str, Any]] = None,
-               integration_capture=None) -> str:
+               integration_capture=None,
+               on_terminal: Optional[Callable[[str, Dict[str, Any], str], None]] = None) -> str:
+    # `on_terminal(turn_id, usage, stop_reason)` (P4-S3a, additive): called once
+    # from the relay's _finalize_terminal with the raw turn_usage dict. Only the
+    # streamed path calls it; a synchronous raise from here is the caller's to
+    # settle. It must never raise; any exception is swallowed there.
     if queued_id is not None or journal_claimed:
         integration_capture = None
     if budget_usd is not None:
@@ -1429,6 +1434,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                  entitlement_elevated=entitlement_elevated,
                  subject=subject,
                  request_id=request_id,
+                 **({"on_terminal": on_terminal} if on_terminal is not None else {}),
                  **({"entity_scope": deepcopy(entity_scope)} if entity_scope is not None else {}),
                  **({"project_execution_context": deepcopy(project_execution_context)} if project_execution_context is not None else {}))
     return turn_id
@@ -2469,7 +2475,8 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                  subject: Optional[str] = None,
                  request_id: Optional[str] = None,
                  entity_scope: Optional[Dict[str, Any]] = None,
-                 project_execution_context: Optional[Dict[str, Any]] = None) -> None:
+                 project_execution_context: Optional[Dict[str, Any]] = None,
+                 on_terminal: Optional[Callable[[str, Dict[str, Any], str], None]] = None) -> None:
     entity_scope = deepcopy(entity_scope)
     project_execution_context = deepcopy(project_execution_context)
     # ONE deadline, shared by both terminal paths (see _drain_terminal). The
@@ -2561,6 +2568,16 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                 f"[leaf-agent] terminal metering failed: {type(exc).__name__}",
                 file=sys.stderr, flush=True,
             )
+        if on_terminal is not None:
+            # Before end_turn, so a caller's settlement lands before the session
+            # accepts its next turn. Never raises into the CAS release below.
+            try:
+                on_terminal(turn_id, dict(usage), stop_reason)
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[leaf-agent] terminal callback failed: {type(exc).__name__}",
+                    file=sys.stderr, flush=True,
+                )
         try:
             session_store.end_turn(session_id, turn_id)
         except Exception:  # noqa: BLE001

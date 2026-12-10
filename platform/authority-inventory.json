@@ -126,6 +126,7 @@
       "0123",
       "0124",
       "0125",
+      "0126",
       "0127",
       "0128"
     ],
@@ -255,6 +256,7 @@
       "0123_ios_ship_source_handoffs.sql",
       "0124_studio_direct_and_project_plugin.sql",
       "0125_studio_credits.sql",
+      "0126_studio_guest_trial.sql",
       "0127_studio_stripe_billing.sql",
       "0128_studio_byok_keys.sql"
     ],
