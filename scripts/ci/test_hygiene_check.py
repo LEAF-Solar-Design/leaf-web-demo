@@ -42,11 +42,7 @@ LARGE_READ_THRESHOLD_BYTES = 16 * 1024 * 1024  # 16 MiB (16777216 bytes)
 
 # Explicit allowlist of repo-wide contract / static tests that legitimately walk
 # Python source trees with `rglob("*.py")`.
-RGLOB_PY_ALLOWLIST: frozenset[str] = frozenset({
-    "platform/tests/test_soft_delete_guard_static.py",
-    "server/tests/test_no_da_imports_static.py",
-    "server/tests/test_postgres_container_wiring.py",
-})
+RGLOB_PY_ALLOWLIST: frozenset[str] = frozenset()
 
 # File-level allowlist for `.read(>= 16 MiB)` (empty by default; prefer inline
 # `# perf-allow: <reason>` on the specific call).

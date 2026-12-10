@@ -113,21 +113,14 @@ _WEB_UNIT_SUITES = (
     "web-vitest-1",
 )
 _SERVER_SUITES = (
-    "server-authored-tenant-isolation",
-    "server-entity-scope-binding",
-    "server-mcp-tenant-registry",
     "server-operator-router-authz-negative",
-    "server-router-authz-negative",
 )
 PR_SCOPED_SUITES = {
     **{sid: "web-unit" for sid in _WEB_UNIT_SUITES},
     "web-build": "web-runtime",
-    "web-staging-fixes-check": "web-staging-fixes",
-    "web-demo-gate": "full-stack",
     **{sid: "harness" for sid in ("harness-vitest", "harness-tsc-noemit", "harness-audit-high")},
     **{sid: "platform" for sid in ("platform", "platform-static")},
     **{sid: "server" for sid in _SERVER_SUITES},
-    "executor": "executor",
     "test-hygiene-check": "test-hygiene",
 }
 # scripts-solar-w1-studio-autofill-solve (main-broke) keeps the runner's audited

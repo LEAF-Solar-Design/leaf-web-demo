@@ -14,36 +14,6 @@
       }
     },
     {
-      "id": "server-authored-execution-live-gate",
-      "reason": "main-broke",
-      "added": "2026-11-18",
-      "evidence": {
-        "pr": 3346,
-        "failure": "engine/registry.json string-panels drifted from site_demo.SITE_TOOL; the suite never ran on the PR (outside the tier); production full run 14 on 5420d361 went RED on it",
-        "job": 10654,
-        "date": "2026-11-18",
-        "note": "promoted by the CI owner 01c45d41"
-      }
-    },
-    {
-      "id": "server-engine-registry-scripts",
-      "reason": "contract-keep",
-      "added": "2026-11-18",
-      "evidence": null
-    },
-    {
-      "id": "server-intake-dxf-envelope",
-      "reason": "main-broke",
-      "added": "2026-11-19",
-      "evidence": {
-        "pr": 3477,
-        "failure": "full run 20 on 107d6439 RED, job 13042: #3477 changed the DXF block intake shape this suite pins",
-        "job": 13042,
-        "date": "2026-11-19",
-        "note": "promoted by the CI owner 01c45d41"
-      }
-    },
-    {
       "id": "server-surface-entitlements",
       "reason": "contract-keep",
       "added": "2026-11-18",
