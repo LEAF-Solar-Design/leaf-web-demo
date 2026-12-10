@@ -798,9 +798,11 @@ def test_service_charges_immediately_before_the_harness_call():
     charge = source.index("author_quota.enforce(")
     harness = source.index("self._harness_stage(tenant_id, description, change)")
     assert charge < harness
-    # Nothing but the assignment sits between them.
+    # Nothing but the assignment sits between them; #4189 added one non-refusing
+    # dispatch guard (the budgeted harness call is its else branch), still no refusal.
     between = source[source.index("\n", charge):harness]
-    assert between.strip() == "body =", between
+    assert " ".join(between.split()) in (
+        "body =", "if budget_usd is None and credential_grant is None: body ="), between
 
     for earlier in (
         'raise CustomizationServiceError("invalid_stage_request", 422)',   # mode/description
@@ -810,8 +812,9 @@ def test_service_charges_immediately_before_the_harness_call():
         # made `_verify_bound_stage_policy` return the changed paths it already
         # read so `_receipt` can stamp the change class without a second
         # `diff-tree`. The ASSERTION is unchanged -- this replay must still
-        # return before the charge.
-        "return self._receipt(change, changed=changed)",
+        # return before the charge. #4189 split the call over lines to add the
+        # zero author_cost_usd a budgeted replay reports.
+        "return self._receipt(\n                change, changed=changed,",
         'raise CustomizationServiceError("stage_not_available")',         # bad state
         # An unconfigured harness 503s every attempt deterministically, so its
         # guard must also refuse before the charge (source.index finds the
