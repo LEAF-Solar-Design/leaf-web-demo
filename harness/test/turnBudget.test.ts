@@ -286,6 +286,27 @@ describe("per-turn USD budget on the live conversation runner", () => {
     expect(events.at(-1)!.data).toEqual({ stop_reason: "cap_hit" });
   });
 
+  it("caps a turn whose terminal result reports a cumulative cost at or above the budget", async () => {
+    // The step estimate stays far under $0.10; only the result's total_cost_usd reaches it.
+    const events = await converseTurn(
+      converseSdk([{ text: "one", usage: { input_tokens: 10, output_tokens: 5 } }], [
+        { ...CONVERSE_RESULT, total_cost_usd: 0.2 },
+      ]),
+      { budget_usd: 0.1 },
+    );
+    const types = events.map((e) => e.type);
+    const usageAt = types.indexOf("turn_usage");
+    const errorAt = types.indexOf("error");
+    expect(usageAt).toBeGreaterThanOrEqual(0);
+    expect(errorAt).toBeGreaterThan(usageAt);
+    expect(types.indexOf("turn_complete")).toBeGreaterThan(errorAt);
+    expect(types.at(-1)).toBe("turn_complete");
+    expect(events[usageAt].data.total_cost_usd).toBe(0.2);
+    expect((events[errorAt].data.error as Record<string, unknown>).error_code).toBe("cap_hit");
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "cap_hit" });
+    expect(texts(events)).toEqual(["one"]);
+  });
+
   it("leaves a converse turn without budget_usd unchanged, and an unreached budget changes nothing", async () => {
     const script = (): unknown => converseSdk([{ text: "fine", usage: { input_tokens: 10, output_tokens: 5 } }], [CONVERSE_RESULT]);
     const plain = await converseTurn(script());

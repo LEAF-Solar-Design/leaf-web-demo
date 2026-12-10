@@ -102,7 +102,7 @@ def test_route_without_budget_forwards_no_budget(monkeypatch):
     assert "budget_usd" not in calls[-1]
 
 
-@pytest.mark.parametrize("bad", [0, -1, "abc", {"usd": 1}, [1]])
+@pytest.mark.parametrize("bad", [0, -1, "abc", "0.5", True, None, {"usd": 1}, [1]])
 def test_route_invalid_budget_is_422(monkeypatch, bad):
     calls: List[Dict[str, Any]] = []
     client = _client(monkeypatch, calls)

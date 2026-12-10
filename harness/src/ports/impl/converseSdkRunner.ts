@@ -84,7 +84,8 @@ class TurnBudgetMeter {
   /** Meter one SDK message; true once the running total has reached the budget. */
   observe(raw: unknown): boolean {
     const msg = (raw ?? {}) as Record<string, unknown>;
-    if (msg.type === "result") return false; // terminal: the turn is already over
+    // The terminal result is metered too: its total_cost_usd is the authoritative
+    // cumulative figure, so a turn whose result reaches the budget settles as cap_hit.
     if (msg.type === "assistant") {
       const message = (msg.message ?? {}) as Record<string, unknown>;
       const usage = (message.usage ?? {}) as Record<string, unknown>;
