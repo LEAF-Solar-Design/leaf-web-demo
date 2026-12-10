@@ -820,8 +820,11 @@ class _SchemaPool:
                 conn.autocommit = False
 
 
-@pytest.fixture
-def private_schema(monkeypatch):
+@pytest.fixture(scope="module")
+def _private_schema_module():
+    """One private schema per module (CREATE SCHEMA is module-scoped by hygiene rule)."""
+    if not os.environ.get("DATABASE_URL"):
+        pytest.skip(DB_SKIP_REASON)
     database = RECONCILE._platform_db()
     database.assert_schema_current()
     schema = "annex_parity_" + uuid.uuid4().hex
@@ -831,12 +834,20 @@ def private_schema(monkeypatch):
         connection.execute(f'CREATE SCHEMA "{schema}"')
         for table in tables:
             connection.execute(f'CREATE TABLE "{schema}".{table} (LIKE "{parent}".{table} INCLUDING ALL)')
-    monkeypatch.setattr(RECONCILE, "_platform_db", lambda: _SchemaPool(database, schema))
     try:
-        yield database, schema
+        yield database, schema, tables
     finally:
         with database.transaction() as connection:
             connection.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+@pytest.fixture
+def private_schema(monkeypatch, _private_schema_module):
+    database, schema, tables = _private_schema_module
+    with database.transaction() as connection:
+        connection.execute("TRUNCATE TABLE " + ", ".join(f'"{schema}".{t}' for t in tables) + " CASCADE")
+    monkeypatch.setattr(RECONCILE, "_platform_db", lambda: _SchemaPool(database, schema))
+    return database, schema
 
 
 @requires_database
