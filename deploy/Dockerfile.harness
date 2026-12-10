@@ -79,6 +79,17 @@ RUN set -eu; for name in good typo-bycli html-escaped-ops allowlist-violation; d
     rc=0; NUGET_PACKAGES=/out/refs /out/bin/tool-check-portable --package /src/parity-net48/net8-only.zip > /tmp/result || rc=$?; \
     test "$rc" = 0; grep -q '"decision":"accept"' /tmp/result
 
+# Archicad compile checker (harness/archicad-compile). Reuses the pinned .NET SDK
+# above; the locked restore and both fixture self-tests run at build time.
+FROM branch-compile AS archicad-compile
+COPY harness/archicad-compile/ /acsrc/
+RUN --mount=type=tmpfs,target=/root set -eu; \
+    dotnet restore /acsrc/Leaf.Archicad.ScriptHost.csproj --locked-mode; \
+    dotnet publish /acsrc/Leaf.Archicad.ScriptHost.csproj -c Release --no-restore -o /out/archicad/bin; \
+    /out/archicad/bin/archicad-check check /acsrc/fixtures/good | grep -q '"decision":"compiled"'; \
+    ! /out/archicad/bin/archicad-check check /acsrc/fixtures/bad > /tmp/bad.json; \
+    grep -q '"decision":"compile_failed"' /tmp/bad.json
+
 FROM node:22-slim AS harness
 
 # The self-hosted build runner cannot reach Debian mirrors over port 80. Seed
@@ -144,6 +155,7 @@ COPY server/glug_adoption_manifest.json /app/glug/glug_adoption_manifest.json
 COPY --from=branch-compile /out/bin /opt/branch-compile/bin
 COPY --from=branch-compile /out/refs /opt/branch-compile/refs
 COPY --from=branch-compile /out/net48 /opt/branch-compile/net48
+COPY --from=archicad-compile /out/archicad/bin /opt/archicad-compile/bin
 
 # Compile TS -> /app/dist (dist/scripts/serve.js + dist/src/**), then drop the
 # dev toolchain (typescript/vitest/@types) — the runtime keeps only the SDK dep.
@@ -208,6 +220,8 @@ USER 10002:10002
 
 RUN ["/bin/sh", "-c", "test -x /opt/branch-compile/bin/tool-check-portable && test -r /opt/branch-compile/refs/autocad.net.core/25.0.0/lib/net8.0/AcCoreMgd.dll && test -r /opt/branch-compile/refs/autocad.net.model/25.0.0/lib/net8.0/AcDbMgd.dll && test -r /opt/branch-compile/refs/autocad.net/25.0.1/lib/net8.0/AcMgd.dll && test -x /opt/branch-compile/net48/bin/tool-check-net48 && test -r /opt/branch-compile/net48/bin/net48-globals/LeafSolarDesign.ScriptHost.dll && test -r /opt/branch-compile/refs/microsoft.netframework.referenceassemblies.net48/1.0.3/build/.NETFramework/v4.8/mscorlib.dll && test -r /opt/branch-compile/refs/microsoft.netframework.referenceassemblies.net48/1.0.3/build/.NETFramework/v4.8/System.dll && test -r /opt/branch-compile/refs/microsoft.netframework.referenceassemblies.net48/1.0.3/build/.NETFramework/v4.8/System.Core.dll && test -r /opt/branch-compile/refs/newtonsoft.json/13.0.3/lib/net45/Newtonsoft.Json.dll && test -r /opt/branch-compile/refs/autocad.net.core/24.2.0/lib/net47/AcCoreMgd.dll && test -r /opt/branch-compile/refs/autocad.net.model/24.2.0/lib/net47/AcDbMgd.dll && test -r /opt/branch-compile/refs/autocad.net/24.2.0/lib/net47/AcMgd.dll"]
 
+RUN ["/bin/sh", "-c", "test -x /opt/archicad-compile/bin/archicad-check"]
+
 RUN ["/bin/sh", "-c", "test -f /app/dist/scripts/forgeMaterialize.js && test -s /app/dist/scripts/forgeMaterialize.js && test -r /app/dist/scripts/forgeMaterialize.js && test -d /app/run/forge && test -w /app/run/forge && test -x /app/run/forge"]
 
 RUN ["/bin/sh", "-c", "test -f /app/scripts/drive.ts && test -s /app/scripts/drive.ts && test -r /app/scripts/drive.ts && test -f /app/scripts/e2b-tool-exec.mjs && test -s /app/scripts/e2b-tool-exec.mjs && test -r /app/scripts/e2b-tool-exec.mjs && test -f /app/scripts/e2b-vendor-eval.mjs && test -s /app/scripts/e2b-vendor-eval.mjs && test -r /app/scripts/e2b-vendor-eval.mjs && test -f /app/scripts/forgeMaterialize.ts && test -s /app/scripts/forgeMaterialize.ts && test -r /app/scripts/forgeMaterialize.ts && test -f /app/scripts/git-worker.cjs && test -s /app/scripts/git-worker.cjs && test -r /app/scripts/git-worker.cjs && test -f /app/scripts/sealLegacyGrants.ts && test -s /app/scripts/sealLegacyGrants.ts && test -r /app/scripts/sealLegacyGrants.ts && test -f /app/scripts/serve.ts && test -s /app/scripts/serve.ts && test -r /app/scripts/serve.ts && test -f /app/scripts/start-harness.sh && test -s /app/scripts/start-harness.sh && test -r /app/scripts/start-harness.sh && test -x /app/scripts/start-harness.sh"]
@@ -223,6 +237,7 @@ ENV HARNESS_PORT=8150 \
     LEAF_BRANCH_COMPILE_BIN=/opt/branch-compile/bin/tool-check-portable \
     LEAF_BRANCH_COMPILE_NET48_BIN=/opt/branch-compile/net48/bin/tool-check-net48 \
     LEAF_BRANCH_COMPILE_REFS=/opt/branch-compile/refs \
+    LEAF_ARCHICAD_COMPILE_BIN=/opt/archicad-compile/bin/archicad-check \
     LEAF_RUNTIME_ENV=production \
     LEAF_AUTHORED_EXECUTION=0 \
     LEAF_INSTANT_EXECUTION_ENABLED=0 \

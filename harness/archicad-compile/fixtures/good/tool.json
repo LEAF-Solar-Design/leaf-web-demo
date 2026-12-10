@@ -1,0 +1,18 @@
+{
+  "name": "fixture-slab",
+  "version": "1.0.0",
+  "description": "Compile fixture: creates one rectangular slab through Ctx.Ac.CreateSlabs.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "width": { "type": "number" },
+      "depth": { "type": "number" }
+    }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.write"],
+  "hosts": { "archicad_min": 28 },
+  "timeout_ms": 60000,
+  "idempotent": false
+}
