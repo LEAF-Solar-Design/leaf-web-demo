@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { isProxy } from "node:util/types";
 import {
   BranchPackageError, prepareBranchPackage, validateBranchPackage,
-  type BranchManifest,
+  type BranchManifest, type CadPackageTarget,
 } from "../../registry/branchPackageSchema.js";
 import { FsTenantRepo } from "./fsTenantRepo.js";
 import { assertApprovedToolName } from "./submitToolProposal.js";
@@ -30,30 +30,32 @@ export function branchPackageDigest(files: Record<string, string>): string {
   return createHash("sha256").update(lines).digest("hex");
 }
 
-export function prepareBoundBranchPackage(proposal: unknown, session: string, now?: Date, toolName?: string) {
+export function prepareBoundBranchPackage(proposal: unknown, session: string, now?: Date, toolName?: string, target: CadPackageTarget = "branch") {
   if (toolName !== undefined && proposal !== null && typeof proposal === "object" && !isProxy(proposal)) {
     // Read only a data property. The package validator handles accessors and malformed objects.
     const name = Object.getOwnPropertyDescriptor(proposal, "name")?.value;
     if (typeof name === "string") assertApprovedToolName(name, toolName);
   }
-  return prepareBranchPackage(proposal, session, now);
+  return prepareBranchPackage(proposal, session, now, target);
 }
 
 export function submitBranchToolProposal(
   repoDir: string,
   proposal: unknown,
-  options: { session?: string; now?: Date; targetToolName?: string; toolName?: string } = {},
+  options: { session?: string; now?: Date; targetToolName?: string; toolName?: string; target?: CadPackageTarget } = {},
 ): BranchSubmissionResult {
-  const { manifest, files } = prepareBoundBranchPackage(proposal, options.session ?? "agent-sdk", options.now, options.toolName);
+  const { manifest, files } = prepareBoundBranchPackage(proposal, options.session ?? "agent-sdk", options.now, options.toolName, options.target);
+  const root = `${options.target ?? "branch"}-tools`;
+  const packagePath = `${root}/${manifest.name}`;
   const refuse = (rule: string, message: string): never => {
-    throw new BranchPackageError([{ rule, path: `branch-tools/${manifest.name}`, message }]);
+    throw new BranchPackageError([{ rule, path: packagePath, message }]);
   };
+  if (options.target === "archicad" && options.targetToolName !== undefined) refuse("V3", "Archicad revisions are unavailable");
   for (const path of [manifest.name, ...Object.keys(files).map(p => p.split("/").at(-1)!)]) {
     if (isWindowsUnsafeRepoComponent(path)) refuse("V16", "unsafe Windows file name");
   }
   const fs = new FsTenantRepo(repoDir);
-  const packagePath = `branch-tools/${manifest.name}`;
-  const parent = resolveContainedRepoPath(fs.root, "branch-tools");
+  const parent = resolveContainedRepoPath(fs.root, root);
   const target = resolveContainedRepoPath(fs.root, packagePath);
   if (!parent || !target) refuse("V16", "unsafe package path");
   if (options.targetToolName !== undefined && options.targetToolName !== manifest.name) refuse("V3", "revision must keep its bound package name");

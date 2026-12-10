@@ -158,7 +158,7 @@ export class FakeAppRunClient implements AppRunClient {
     description: string;
     mode: "build" | "one_off";
     idempotencyKey: string;
-    target?: "branch";
+    target?: "branch" | "archicad";
   }> = [];
   readonly publicationCalls: Array<{ tenantId: string; changeSetId: string }> = [];
   /** Ordered method-name log: proof of which surfaces were touched, and when. */
@@ -219,7 +219,7 @@ export class FakeAppRunClient implements AppRunClient {
     idempotencyKey: string,
     _authority?: { sessionId?: string; turnId?: string },
     _targetToolName?: string,
-    target?: "branch",
+    target?: "branch" | "archicad",
   ): Promise<Record<string, unknown>> {
     this.methodLog.push("authorTool");
     this.authorCalls.push({ tenantId, description, mode, idempotencyKey, ...(target !== undefined ? { target } : {}) });

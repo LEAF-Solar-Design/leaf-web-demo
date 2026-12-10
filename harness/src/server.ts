@@ -1645,6 +1645,9 @@ export function createHarness(ports: HarnessPorts, opts?: {
           });
         }
         const body = await readJsonBody(req);
+        if (body.target === "archicad") {
+          return send(res, 422, { error: { message: "Archicad authoring requires /author/stage" } });
+        }
         const tenant = tenantForRequest(req, body);
         const description = typeof body.description === "string" ? body.description : "";
         if (!description.trim()) {
@@ -1674,8 +1677,9 @@ export function createHarness(ports: HarnessPorts, opts?: {
           });
         }
         const body = await readJsonBody(req);
-        if (body.target !== undefined && body.target !== "studio" && body.target !== "branch") {
-          return send(res, 400, { error: { message: 'target must be "studio" or "branch"' } });
+        const target = body.target;
+        if (target !== undefined && target !== "studio" && target !== "branch" && target !== "archicad") {
+          return send(res, 400, { error: { message: 'target must be "studio", "branch", or "archicad"' } });
         }
         const toolName = PlanToolName.optional().safeParse(body.toolName);
         if (!toolName.success) {
@@ -1689,7 +1693,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
         const tenant = tenantForRequest(req, body);
         const description = requiredText(body, "description");
         const services = req.headers["x-author-services"];
-        const noServices = services === "none" && body.target === "branch"
+        const noServices = services === "none" && (target === "branch" || target === "archicad")
           && !Object.keys(req.headers).some((name) => name.startsWith("x-authority-"));
         if (services !== undefined && !noServices) {
           return send(res, 400, { error: { message: "invalid author services selection" } });
@@ -1702,7 +1706,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
             platformRelease: requiredText(body, "platformRelease"),
             workspaceContractDigest: requiredText(body, "workspaceContractDigest"),
             idempotencyKey: requiredText(body, "idempotencyKey"),
-            ...(body.target === "branch" ? { target: "branch" as const } : {}),
+            ...(target === "branch" || target === "archicad" ? { target } : {}),
             ...(revisionBaseCommit === undefined ? {} : { revisionBaseCommit }),
             ...(toolName.data === undefined ? {} : { toolName: toolName.data }),
             ...(body.targetToolName === undefined

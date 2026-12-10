@@ -849,12 +849,12 @@ export class HttpAppRunClient implements AppRunClient {
     idempotencyKey: string,
     authority?: { sessionId?: string; turnId?: string },
     targetToolName?: string,
-    target?: "branch",
+    target?: "branch" | "archicad",
   ): Promise<Record<string, unknown>> {
     return this.postAuthor(tenantId, {
       description, mode,
       ...(targetToolName ? { target_tool_name: targetToolName } : {}),
-      ...(target === "branch" ? { target: "branch" } : {}),
+      ...(target === "branch" || target === "archicad" ? { target } : {}),
     }, idempotencyKey, authority);
   }
 
