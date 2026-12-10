@@ -1745,12 +1745,12 @@ export function createHarness(ports: HarnessPorts, opts?: {
           });
         }
         const route = classifyRoute({ path, body });
-        if (route === "one-off") {
-          const out = await loop.oneOff(tenant, description, spend.options);
-          return send(res, 200, out);
-        }
-        // default author route = build (author + register + one commit)
-        const out = await loop.build(tenant, description, spend.options);
+        const runAuthor = async () => route === "one-off"
+          ? loop.oneOff(tenant, description, spend.options)
+          : loop.build(tenant, description, spend.options);
+        const out = spend.options.credentialGrant !== undefined
+          ? await withoutAuthorStandardServices(runAuthor)
+          : await runAuthor();
         return send(res, 200, out);
       }
 
@@ -1802,7 +1802,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
             ...(spend.options.credentialGrant === undefined
               ? {} : { credentialGrant: spend.options.credentialGrant }),
           });
-        const out = noServices
+        const out = (noServices || spend.options.credentialGrant !== undefined)
           ? await withoutAuthorStandardServices(stage)
           : authority
           ? await withAuthorStandardServicesAuthority(authority, stage)

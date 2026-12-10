@@ -656,6 +656,51 @@ def test_pre_harness_failure_releases_the_hold_at_zero(trial, error):
     assert _turn(client, cookie).status_code == 202
 
 
+@pytest.mark.parametrize("status, error_code, expected_status", [
+    (401, "grant_required", 503),
+    (429, "llm_quota_exhausted", 429),
+])
+def test_pre_model_rejection_releases_the_hold_at_zero(trial, caplog, status, error_code, expected_status):
+    backend, fakes, client = trial
+    body, cookie = _guest(client)
+    guest_id = body["guest_id"]
+    fakes.turn_error = turn_runner.TurnRejected(
+        status, error_code, "harness rejection", approval_unredeemed=True,
+    )
+    response = _turn(client, cookie)
+    assert response.status_code == expected_status
+    assert response.json() == {
+        "code": "trial_turn_rejected",
+        "message": "the turn could not start; your credit was not charged",
+        "retryable": True,
+    }
+    if status == 401:
+        assert '"event": "trial_turn_rejected_pre_model"' in caplog.text
+    assert "trial_turn_dispatch_unknown" not in caplog.text
+    assert backend.account(guest_id) == (Decimal("0.25"), Decimal("0"))
+    assert backend.open_holds(guest_id) == 0
+    assert backend.cap_micro("trial_day") == 0
+    assert backend.cap_micro(f"trial_ip:{studio_trial.ip_hash('198.51.100.7')}") == 0
+    fakes.turn_error = None
+    assert _turn(client, cookie).status_code == 202
+
+
+def test_ambiguous_dispatch_rejection_charges_the_full_hold(trial, caplog):
+    backend, fakes, client = trial
+    body, cookie = _guest(client)
+    guest_id = body["guest_id"]
+    fakes.turn_error = turn_runner.TurnRejected(
+        502, "broker_unreachable", "read timeout", pre_harness=False, approval_unredeemed=False,
+    )
+    response = _turn(client, cookie)
+    assert response.status_code == 502
+    assert response.json()["code"] == "trial_turn_failed"
+    assert backend.account(guest_id) == (Decimal("0.25"), Decimal("0.25"))
+    assert backend.open_holds(guest_id) == 0
+    assert backend.cap_micro("trial_day") == 250000
+    assert '"event": "trial_turn_dispatch_unknown"' in caplog.text
+
+
 def test_second_turn_while_a_hold_is_open_is_409(trial):
     backend, fakes, client = trial
     body, cookie = _guest(client)
