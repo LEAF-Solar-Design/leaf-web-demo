@@ -176,9 +176,13 @@ def trial_api_key() -> str:
 
 
 def guest_authoring_allowed() -> bool:
-    """Authored execution stays blocked for guests without a real sandbox."""
-    if (os.environ.get("LEAF_TOOL_SANDBOX_PROVIDER") or "").strip().lower() == "e2b":
-        return True
+    """Authored execution stays blocked for guests without a real sandbox.
+
+    Tools run in the harness and broker, not in this app container, so the app
+    may attest the harness sandbox with LEAF_TRIAL_AUTHORING_SANDBOX=e2b."""
+    for name in ("LEAF_TOOL_SANDBOX_PROVIDER", "LEAF_TRIAL_AUTHORING_SANDBOX"):
+        if (os.environ.get(name) or "").strip().lower() == "e2b":
+            return True
     return (os.environ.get("LEAF_TRIAL_ALLOW_LOCAL_AUTHORING") or "").strip() == "1"
 
 
