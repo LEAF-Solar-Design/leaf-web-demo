@@ -150,7 +150,7 @@ it('Test in Studio posts the args and hands the envelope up, labelled as emulate
   expect(call[0]).toBe(`${apiOrigin}/api/author/stages/${changeSetId}/test-run`)
   expect(call[1].method).toBe('POST')
   expect(call[1].headers).toMatchObject({
-    'Content-Type': 'application/json', 'X-Tenant-Id': config.tenant, Authorization: 'Bearer stage-token',
+    'Content-Type': 'application/json', 'X-Tenant-Id': config.tenant, ...authHeaders(),
   })
   expect(JSON.parse(call[1].body)).toEqual({ args: { width: 2.5, count: 4, mirrored: false, height: 0.6 } })
   expect(await screen.findByText("Ran in Studio's Archicad emulator")).toBeInTheDocument()
