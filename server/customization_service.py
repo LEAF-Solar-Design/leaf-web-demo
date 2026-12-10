@@ -32,6 +32,7 @@ except ImportError:  # pragma: no cover - POSIX
     msvcrt = None
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping
@@ -76,6 +77,8 @@ from solar_authored_graph import reads_graph
 
 CONTRACT = "leaf.customization.v1"
 CUSTOMIZATION_ERROR_MESSAGES = {
+    "author_budget_exhausted": "This build reached the turn's spending limit before it finished.",
+    "budget_target_unsupported": "A spending limit is only supported for Studio tool builds.",
     "customization_stage_queue_full": "Tool builds are busy right now. This request was not queued and was not counted against your daily builds. Try again in a few minutes.",
     "customization_stage_queue_unavailable": "Tool builds are temporarily unavailable. This request was not queued and was not counted against your daily builds.",
     "revision_target_missing": "This Branch tool has no published version to revise. Publish a version first, or create a new tool.",
@@ -266,6 +269,24 @@ class CustomizationServiceError(RuntimeError):
              "message": str(item.get("message", ""))[:300]}
             for item in (failures or [])[:50]
         ]
+
+
+def _finite_cost(value: Any) -> float | None:
+    """A reported USD spend: a finite JSON number >= 0 (never bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    cost = float(value)
+    return cost if math.isfinite(cost) and cost >= 0 else None
+
+
+def _author_cost_usd(body: Any) -> float | None:
+    """The harness author spend: top-level author_cost_usd, else telemetry.total_cost_usd."""
+    if not isinstance(body, Mapping):
+        return None
+    cost = _finite_cost(body.get("author_cost_usd"))
+    if cost is None and isinstance(body.get("telemetry"), Mapping):
+        cost = _finite_cost(body["telemetry"].get("total_cost_usd"))
+    return cost
 
 
 class StageBaseMismatchError(CustomizationServiceError):
@@ -1400,20 +1421,87 @@ class CustomizationService:
         authority_session_id: str | None = None,
         authority_turn_id: str | None = None,
         graph_input: Any = None,
+        budget_usd: Decimal | None = None,
+        credential_grant: dict[str, Any] | None = None,
+        plan_confirmation_id: str | None = None,
+        retry_of_change_set_id: str | None = None,
     ) -> dict[str, Any]:
+        if budget_usd is not None:
+            # Money path, fails closed: a budget is an exact finite Decimal > 0,
+            # and only Studio authoring runs on the metered author runner.
+            if (not isinstance(budget_usd, Decimal) or not budget_usd.is_finite()
+                    or budget_usd <= 0):
+                raise CustomizationServiceError("invalid_stage_request", 422)
+            if target in ("branch", "archicad"):
+                raise CustomizationServiceError("budget_target_unsupported", 422)
+        if credential_grant is not None and not isinstance(credential_grant, dict):
+            raise CustomizationServiceError("invalid_stage_request", 422)
         if target == "archicad":
             raise CustomizationServiceError("archicad_target_unavailable", 422)
         if target not in (None, "studio", "branch"):
             raise CustomizationServiceError("invalid_target", 422)
         tenant_id = _tenant_id(tenant)
-        if customization_flags.plan_mode_enabled(tenant_id):
+        plan_enabled = customization_flags.plan_mode_enabled(tenant_id)
+        if plan_enabled and budget_usd is None:
             return self.enqueue_stage(
                 tenant=tenant, description=description, mode=mode, idempotency_key=idempotency_key,
                 target=target, target_tool_name=target_tool_name, graph_input=graph_input,
                 authority_session_id=authority_session_id, authority_turn_id=authority_turn_id,
+                **({"plan_confirmation_id": plan_confirmation_id}
+                   if plan_confirmation_id is not None else {}),
+                **({"retry_of_change_set_id": retry_of_change_set_id}
+                   if retry_of_change_set_id is not None else {}),
             )
         if not enabled(5, tenant_id):
             raise CustomizationServiceError("customization_stage_disabled", 404)
+        # A budgeted stage runs synchronously inside the active turn, never via
+        # the async queue, so its spend settles before the turn does. Under plan
+        # mode it binds to the consumed build plan exactly as enqueue_stage does.
+        plan_fields: dict[str, Any] = {}
+        plan_change_kind: str | None = None
+        named_create_fingerprint = None
+        if plan_enabled:
+            from turn_runner import turn_plan_choice
+
+            turn_choice = turn_plan_choice(tenant_id, authority_session_id, authority_turn_id)
+            if agent_gate.author_plan_mode(tenant_id, authority_session_id, turn_choice):
+                record = agent_gate.consumed_build_plan(
+                    tenant_id, authority_session_id, authority_turn_id,
+                    getattr(tenant, "subject", None), plan_confirmation_id,
+                )
+                if record is None:
+                    raise CustomizationServiceError("plan_required", 409)
+                plan = record["args"]["plan"]
+                if ((target is not None and target != plan["target"])
+                        or (target_tool_name is not None
+                            and target_tool_name != plan.get("target_tool_name"))
+                        or graph_input is not None):
+                    raise CustomizationServiceError("plan_binding_mismatch", 422)
+                if plan["target"] in ("branch", "archicad"):
+                    raise CustomizationServiceError("budget_target_unsupported", 422)
+                target = plan["target"]
+                plan_change_kind = plan["change_kind"]
+                target_tool_name = plan.get("target_tool_name")
+                description = build_plan.render_description(plan)
+                plan_fields = {
+                    "plan_confirmation_id": record["confirmation_id"],
+                    "plan_digest": build_plan.plan_digest(plan),
+                    "plan_json": build_plan.canonical_bytes(plan).decode("utf-8"),
+                }
+                gated_retry = record.get("retry_of_change_set_id")
+                if gated_retry is not None and retry_of_change_set_id not in (None, gated_retry):
+                    raise CustomizationServiceError("retry_target_invalid", 409)
+                retry = gated_retry if gated_retry is not None else retry_of_change_set_id
+                if retry is not None:
+                    if not isinstance(retry, str):
+                        raise CustomizationServiceError("retry_target_invalid", 409)
+                    try:
+                        plan_fields["retry_of_change_set_id"] = require_uuid(retry)
+                    except ValueError as exc:
+                        raise CustomizationServiceError("retry_target_invalid", 409) from exc
+            elif target_tool_name is not None and isinstance(target_tool_name, str):
+                named_create_fingerprint = _stage_request_fingerprint(
+                    description, target, create_name=target_tool_name)
         if mode != "build" or not isinstance(description, str) or not description.strip():
             raise CustomizationServiceError("invalid_stage_request", 422)
         if target_tool_name is not None:
@@ -1447,14 +1535,25 @@ class CustomizationService:
         idempotency_key = self._author_stage_key(
             tenant_id, idempotency_key, binding.subject
         )
-        idempotency_key = self._failed_retry_key(
-            tenant_id, idempotency_key, binding.subject,
-            authority_session_id, authority_turn_id,
-            _stage_request_fingerprint(description, target), graph_input,
-        )
+        if not plan_fields:
+            idempotency_key = self._failed_retry_key(
+                tenant_id, idempotency_key, binding.subject,
+                authority_session_id, authority_turn_id,
+                _stage_request_fingerprint(description, target), graph_input,
+                **({"named_create_fingerprint": named_create_fingerprint}
+                   if named_create_fingerprint is not None else {}),
+            )
         base, predecessor = self._stage_admission_base(
             tenant_id, idempotency_key, graph_input, release
         )
+        change_kind = plan_change_kind or ("revise" if target_tool_name else "create")
+        create_name = None
+        if (named_create_fingerprint is not None
+                and not self._plan_off_revise_target_exists(
+                    tenant_id, base, target, target_tool_name, idempotency_key)):
+            # Same Plan-off named create as enqueue_stage: a name the tenant's
+            # catalog does not hold stages as a create, never a missing revise.
+            change_kind, create_name, target_tool_name = "create", target_tool_name, None
         if target == "branch" and target_tool_name:
             self._branch_revision_base(tenant_id, base, target_tool_name)
         change = self._reserve_stage(
@@ -1462,13 +1561,15 @@ class CustomizationService:
             desired_platform_release=release.release_id,
             workspace_contract_digest=release.workspace_contract_sha256,
             author_subject=binding.subject or "", change_set_id=str(uuid4()),
-            change_kind="revise" if target_tool_name else "create",
+            change_kind=change_kind,
             target_tool_name=target_tool_name,
+            **({"create_tool_name": create_name} if create_name is not None else {}),
+            **plan_fields,
             **({"tool_target": "branch"} if target == "branch" else {}),
             authority_session_id=authority_session_id,
             authority_turn_id=authority_turn_id,
             request_description=description,
-            request_fingerprint=_stage_request_fingerprint(description, target),
+            request_fingerprint=_stage_request_fingerprint(description, target, create_name=create_name),
             request_graph_input=graph_input,
             base_catalog_change_set_id=predecessor,
         )
@@ -1480,7 +1581,12 @@ class CustomizationService:
             )
         if change.state is ChangeState.STAGED:
             changed = self._verify_bound_stage_policy(change)
-            return self._receipt(change, changed=changed)
+            # A durable replay spends nothing on the harness: report that
+            # exactly, so a budgeted caller does not fail closed on the full cap.
+            return self._receipt(
+                change, changed=changed,
+                **({"author_cost_usd": 0.0} if budget_usd is not None else {}),
+            )
         if change.state is not ChangeState.STAGING:
             raise CustomizationServiceError("stage_not_available")
         # An unconfigured or misconfigured harness answers every attempt with
@@ -1499,8 +1605,16 @@ class CustomizationService:
         # that DOES reach here re-invokes the harness and so counts again,
         # which is why the unit is an attempt and not a change-set row.
         author_quota.enforce(tenant_id, tier)
-        body = self._harness_stage(tenant_id, description, change)
-        return self._reconcile_staging(change, body)
+        if budget_usd is None and credential_grant is None:
+            body = self._harness_stage(tenant_id, description, change)
+            return self._reconcile_staging(change, body)
+        body = self._harness_stage(
+            tenant_id, description, change,
+            budget_usd=budget_usd, credential_grant=credential_grant,
+        )
+        return self._reconcile_staging(
+            change, body, author_cost_usd=_author_cost_usd(body),
+        )
 
     def enqueue_stage(
         self, *, tenant: Any, description: str, mode: str,
@@ -1894,6 +2008,7 @@ class CustomizationService:
         self, change: ChangeSet, body: Mapping[str, Any], *,
         lease_owner: str | None = None,
         lease_attempt: int | None = None,
+        author_cost_usd: float | None = None,
     ) -> dict[str, Any]:
         tenant_id = change.tenant_id
         raw_receipt = body.get("receipt")
@@ -1914,6 +2029,8 @@ class CustomizationService:
             change, changed=changed,
             tool=body.get("tool"), preview=body.get("preview"),
             model_id=self._telemetry_model_id(body),
+            **({"author_cost_usd": float(author_cost_usd)}
+               if author_cost_usd is not None else {}),
         )
 
     def _complete_stage(
@@ -2715,7 +2832,11 @@ class CustomizationService:
             return f"The {host} author's last package submission was refused by rule {rule} {counts}"
         return None
 
-    def _harness_stage(self, tenant_id: str, description: str, change: ChangeSet) -> Mapping[str, Any]:
+    def _harness_stage(
+        self, tenant_id: str, description: str, change: ChangeSet, *,
+        budget_usd: Decimal | None = None,
+        credential_grant: dict[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
         # C1: an approved plan build carries its own authority, scoped to this
         # change set's leased attempt, so the harness's later service attach
         # never races the end of the conversation turn that approved it.
@@ -2795,7 +2916,12 @@ class CustomizationService:
                       **({"target": target} if target in _CAD_PACKAGE_ROOTS else {}),
                       **({"revisionBaseCommit": revision_base[1]} if revision_base else {}),
                       **({"targetToolName": getattr(change, "target_tool_name", None)}
-                         if getattr(change, "target_tool_name", None) else {})},
+                         if getattr(change, "target_tool_name", None) else {}),
+                      # Per-turn USD cap and BYO grant: wire only, never logged,
+                      # never stored on the change set.
+                      **({"budget_usd": float(budget_usd)} if budget_usd is not None else {}),
+                      **({"credential_grant": credential_grant}
+                         if credential_grant is not None else {})},
             )
             if getattr(response, "status_code", None) == 409:
                 try:
@@ -2812,6 +2938,27 @@ class CustomizationService:
             raise
         except Exception as exc:
             response = getattr(exc, "response", None)
+            spent = None
+            exhausted = False
+            if response is not None:
+                try:
+                    failed_body = response.json()
+                except Exception:  # noqa: BLE001 - an unparseable body reports no spend
+                    failed_body = None
+                spent = (_finite_cost(failed_body.get("author_cost_usd"))
+                         if isinstance(failed_body, dict) else None)
+                failed_error = failed_body.get("error") if isinstance(failed_body, dict) else None
+                exhausted = (getattr(response, "status_code", None) == 402
+                             and isinstance(failed_error, dict)
+                             and failed_error.get("message") == "author_budget_exhausted")
+            if exhausted:
+                error = CustomizationServiceError(
+                    "author_budget_exhausted", 402,
+                    diagnostic_code="harness_stage_job_failed", cause=exc,
+                )
+                if spent is not None:
+                    error.author_cost_usd = spent
+                raise error from exc
             # Class-qualified: _harness_stage is also exercised unbound
             # (self=None), a convention test_customization_refusal_observability
             # pins for studio requests.
@@ -2842,11 +2989,16 @@ class CustomizationService:
                     refusal = response.json().get("error")
                     if isinstance(refusal, dict):
                         self._record_compile_attempts(change, refusal.get("compile"), staged_commit=None)
+                if spent is not None:
+                    error.author_cost_usd = spent
                 raise error from exc
-            raise CustomizationServiceError(
+            unavailable = CustomizationServiceError(
                 "customization_harness_unavailable", 503,
                 diagnostic_code="harness_stage_failed", cause=exc,
-            ) from exc
+            )
+            if spent is not None:
+                unavailable.author_cost_usd = spent
+            raise unavailable from exc
         if not isinstance(body, Mapping):
             raise CustomizationServiceError(
                 "invalid_staged_receipt", 502,

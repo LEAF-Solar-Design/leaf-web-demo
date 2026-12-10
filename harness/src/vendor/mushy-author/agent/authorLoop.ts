@@ -65,6 +65,7 @@ import {
   type FailureCategory,
 } from "./captureGuards.js";
 import type {
+  AgentGrant,
   AuthorResponse,
   AgentRunResult,
   AuthorToolset,
@@ -103,6 +104,8 @@ export interface StageCustomizationResponse extends Partial<AuthorResponse> {
   receipt: StagedCustomizationReceipt & Partial<BranchStageMetadata>;
   branch_package?: BranchManifest;
   compile_attempts?: BranchCompileAttempt[];
+  /** Settled USD of a metered author session (P4-S2c); absent when unmetered. */
+  author_cost_usd?: number;
 }
 
 export interface StageRemovalRequest extends StageCustomizationRequest {
@@ -221,6 +224,44 @@ export class AuthorLoopError extends Error {
     // round 11).
     withFailureCategory(this, statusFailureCategory(status));
   }
+}
+
+// --------------------------------------------------------------------------- //
+// Author spend across the loop boundary (P4-S2c, money path). The author runner
+// attaches its settled USD (`authorCostUsd`) and the cap mark
+// (`authorBudgetExhausted`) as non-enumerable error properties. Read them here by
+// name, without importing the design-time runner module.
+// --------------------------------------------------------------------------- //
+
+/** The settled author USD an error carries (finite and >= 0), or undefined. */
+export function authorCostOf(error: unknown): number | undefined {
+  if (error === null || typeof error !== "object") return undefined;
+  const value = (error as { authorCostUsd?: unknown }).authorCostUsd;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function withAuthorCostUsd<E extends object>(error: E, costUsd: number | undefined): E {
+  if (costUsd !== undefined) {
+    Object.defineProperty(error, "authorCostUsd", { value: costUsd, enumerable: false, configurable: true });
+  }
+  return error;
+}
+
+/** The runner's USD cap becomes the loop's 402, keeping the spend it settled. */
+function authorSpendError(error: unknown): unknown {
+  if (error !== null && typeof error === "object"
+      && (error as { authorBudgetExhausted?: unknown }).authorBudgetExhausted === true) {
+    return withAuthorCostUsd(new AuthorLoopError("author_budget_exhausted", 402), authorCostOf(error));
+  }
+  return error;
+}
+
+/** Per-call authoring options threaded from the HTTP route (P4-S2c). */
+export interface AuthorCallOptions {
+  /** USD cap for the author session: a finite number > 0. */
+  budgetUsd?: number;
+  /** Per-turn credential from the trusted app. Never logged or persisted. */
+  credentialGrant?: AgentGrant;
 }
 
 /** The loop's OWN status vocabulary, which no caller-supplied text can reach. */
@@ -1199,16 +1240,19 @@ export class AuthorLoop {
     description: string,
     repoDir: string,
     scrubSink?: ScrubState,
-    { toolName, targetToolName }: Pick<StageCustomizationRequest, "toolName" | "targetToolName"> = {},
+    { toolName, targetToolName, budgetUsd, credentialGrant }: Pick<
+      StageCustomizationRequest, "toolName" | "targetToolName" | "budgetUsd" | "credentialGrant"> = {},
   ) {
     // Concern 2 grant ONLY (never the platform JWT). Use the same mounted-account
     // lease router as conversation turns, while retaining legacy single-grant
-    // providers that expose only getGrant().
+    // providers that expose only getGrant(). A per-turn credentialGrant from the
+    // trusted app (P4-S2c) is used directly: no lease is taken or settled, and it
+    // is held for scrubbing exactly like a leased grant. Never logged.
     scrubSink?.progress?.("grant");
-    const lease = this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
+    const lease = credentialGrant === undefined && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
       ? await this.ports.oauth.acquireGrant(tenantId)
       : null;
-    const grant = lease?.grant ?? await this.ports.oauth.getGrant(tenantId);
+    const grant = credentialGrant ?? lease?.grant ?? await this.ports.oauth.getGrant(tenantId);
     // Past this line a grant EXISTS, so an empty scrub list genuinely means
     // "this grant carried nothing to scrub" rather than "we never looked".
     if (scrubSink) scrubSink.grantResolved = true;
@@ -1246,6 +1290,7 @@ export class AuthorLoop {
           repoDir,
           grant,
           toolset,
+          ...(budgetUsd !== undefined ? { budgetUsd } : {}),
         });
       } catch (error) {
         // try/await/catch, NOT .catch(). `run()` can throw SYNCHRONOUSLY before
@@ -1311,7 +1356,9 @@ export class AuthorLoop {
       return run;
     } catch (error) {
       failure = error;
-      throw error;
+      // P4-S2c: the USD cap is a 402 carrying the settled spend; any other error
+      // keeps its authorCostUsd because it is rethrown as the same object.
+      throw authorSpendError(error);
     } finally {
       if (lease && this.ports.oauth.settleGrant) {
         try {
@@ -1327,9 +1374,11 @@ export class AuthorLoop {
     }
   }
 
-  private async author(tenantId: string, description: string, scrubSink?: ScrubState) {
+  private async author(
+    tenantId: string, description: string, scrubSink?: ScrubState, options: AuthorCallOptions = {},
+  ) {
     const repo = await this.ports.tenantRepo.checkout(tenantId);
-    const run = await this.authorInRepo(tenantId, description, repo.dir, scrubSink);
+    const run = await this.authorInRepo(tenantId, description, repo.dir, scrubSink, options);
     return { repo, run };
   }
 
@@ -1363,7 +1412,9 @@ export class AuthorLoop {
   }
 
   /** Legacy auth-off compatibility: author + register + direct commit. */
-  async buildLegacyAuthOff(tenantId: string, description: string): Promise<AuthorResponse> {
+  async buildLegacyAuthOff(
+    tenantId: string, description: string, options: AuthorCallOptions = {},
+  ): Promise<AuthorResponse & { author_cost_usd?: number }> {
     const scrub: ScrubState = {
       held: [],
       grantResolved: false,
@@ -1372,7 +1423,7 @@ export class AuthorLoop {
     };
     try {
       return await this.withTenantRepoLease(tenantId, async () => {
-        const { repo, run } = await this.author(tenantId, description, scrub);
+        const { repo, run } = await this.author(tenantId, description, scrub, options);
         const { commit } = await this.persistTool(repo, run.tool);
         this.captureUpstream({
           tenantId,
@@ -1390,6 +1441,7 @@ export class AuthorLoop {
           code: run.code,
           preview: run.preview,
           ...(run.telemetry ? { telemetry: run.telemetry } : {}),
+          ...(typeof run.telemetry?.total_cost_usd === "number" ? { author_cost_usd: run.telemetry.total_cost_usd } : {}),
         };
       });
     } catch (error) {
@@ -1405,8 +1457,10 @@ export class AuthorLoop {
   }
 
   /** @deprecated Live authenticated customization must use stage() then publish(). */
-  async build(tenantId: string, description: string): Promise<AuthorResponse> {
-    return this.buildLegacyAuthOff(tenantId, description);
+  async build(
+    tenantId: string, description: string, options: AuthorCallOptions = {},
+  ): Promise<AuthorResponse & { author_cost_usd?: number }> {
+    return this.buildLegacyAuthOff(tenantId, description, options);
   }
 
   /**
@@ -1442,6 +1496,11 @@ export class AuthorLoop {
     try {
       if (request.target === "archicad" && (request.targetToolName !== undefined || request.revisionBaseCommit !== undefined)) {
         throw new AuthorLoopError("Archicad revisions are unavailable", 422);
+      }
+      // P4-S2c: only the studio author runner meters USD; never run a budgeted
+      // staging on a runner that cannot enforce the cap (fails closed).
+      if (request.budgetUsd !== undefined && request.target !== undefined && request.target !== "studio") {
+        throw new AuthorLoopError("budget_usd is only supported for studio authoring", 422);
       }
       const result = await this.stageInner(tenantId, description, request, scrub);
       progress("complete");
@@ -1688,6 +1747,7 @@ export class AuthorLoop {
           preview: run.preview,
           receipt,
           ...(run.telemetry ? { telemetry: run.telemetry } : {}),
+          ...(typeof run.telemetry?.total_cost_usd === "number" ? { author_cost_usd: run.telemetry.total_cost_usd } : {}),
         };
       } catch (error) {
         if (error instanceof AuthorLoopError && error.status === 422 && compileAttempts.length) {
@@ -1848,7 +1908,8 @@ export class AuthorLoop {
   async oneOff(
     tenantId: string,
     description: string,
-  ): Promise<AuthorResponse & { run: ResultEnvelope }> {
+    options: AuthorCallOptions = {},
+  ): Promise<AuthorResponse & { run: ResultEnvelope; author_cost_usd?: number }> {
     const scrub: ScrubState = {
       held: [],
       grantResolved: false,
@@ -1857,7 +1918,7 @@ export class AuthorLoop {
     };
     try {
       return await this.withTenantRepoLease(tenantId, async () => {
-        const { run } = await this.author(tenantId, description, scrub);
+        const { run } = await this.author(tenantId, description, scrub, options);
         const envelope = await this.ports.broker.runTool({
           tenantId,
           tool: run.tool,
@@ -1879,6 +1940,7 @@ export class AuthorLoop {
           preview: run.preview,
           run: envelope,
           ...(run.telemetry ? { telemetry: run.telemetry } : {}),
+          ...(typeof run.telemetry?.total_cost_usd === "number" ? { author_cost_usd: run.telemetry.total_cost_usd } : {}),
         };
       });
     } catch (error) {

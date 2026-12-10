@@ -28,6 +28,7 @@ import {
   ProjectPageProposalRequest,
 } from "../ports/impl/appRunClient.js";
 import type { IntegrationTool } from "../ports/impl/appRunClient.js";
+import { UsdBudgetMeter } from "../vendor/mushy-author/ports/impl/usdBudget.js";
 import type { PlanGateCheckContext } from "../ports/index.js";
 import type {
   IntentSynthesizer,
@@ -239,7 +240,38 @@ interface TurnState {
   planActionExecuted: boolean;
   /** Latest author_tool error payload in this turn, cleared if a later call succeeds. */
   authorToolFailure: string | null;
+  /** True while a budgeted author_tool call is in flight; a parallel one is refused (P4-S2c). */
+  authorInFlight: boolean;
 }
+
+/** The author spend an /api/author success body reports (finite and >= 0), or undefined. */
+function authorCostFromResponse(authored: Record<string, unknown>): number | undefined {
+  const usd = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  const direct = usd(authored.author_cost_usd);
+  if (direct !== undefined) return direct;
+  const telemetry = authored.telemetry;
+  return telemetry !== null && typeof telemetry === "object"
+    ? usd((telemetry as Record<string, unknown>).total_cost_usd) : undefined;
+}
+
+/** An async stage job still running: its author spend is not settled yet. */
+function isPendingStageJob(authored: Record<string, unknown>): boolean {
+  return authored.contract === "leaf.customization-stage-job.v1"
+    && (authored.status === "queued" || authored.status === "running");
+}
+
+/** Client errors the app refuses before any author session can spend. */
+const AUTHOR_NO_SPEND_STATUSES = new Set([400, 401, 403, 404, 409, 422]);
+
+/** The host's plan-bound author call, with the P4-S2c budget argument. */
+type BudgetedPlanAuthor = (
+  tenantId: string,
+  request: PlanBuildRequest,
+  idempotencyKey: string,
+  authority: { sessionId?: string; turnId?: string },
+  budgetUsd?: number,
+) => Promise<Record<string, unknown>>;
 
 export class ConverseLoop {
   private readonly model: string;
@@ -663,6 +695,7 @@ export class ConverseLoop {
       pendingBuild: null,
       planActionExecuted: false,
       authorToolFailure: null,
+      authorInFlight: false,
     };
     let emittedText = false;
     let stopReason: ConverseStopReason = "error";
@@ -691,7 +724,13 @@ export class ConverseLoop {
       const planApproved = isApprovedPlanConfirm || (planConfirmation?.kind === "propose_build_plan" &&
         planConfirmation.session_id === session.session_id &&
         planConfirmation.status === "approved" && Date.parse(planConfirmation.expires_at) > Date.now());
+      // P4-S2c: ONE meter per budgeted turn, shared by the runner's own steps and every
+      // author_tool sub-call, so author spend is charged to the same budget. A malformed
+      // budget leaves it null and the runner refuses the turn as before.
+      const budgetMeter = typeof input.budgetUsd === "number" && Number.isFinite(input.budgetUsd)
+        && input.budgetUsd > 0 ? new UsdBudgetMeter(input.budgetUsd, this.model) : null;
       const tools = this.buildExecutor(session, turnId, state, emit, {
+        budgetMeter,
         planMode,
         planApproved,
         approvedPlanId,
@@ -758,6 +797,7 @@ export class ConverseLoop {
           ? { standardServicesContext: input.standardServicesContext }
           : {}),
         ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}),
+        ...(budgetMeter !== null ? { budgetMeter } : {}),
         tools,
         canUseTool,
       });
@@ -916,6 +956,8 @@ export class ConverseLoop {
     state: TurnState,
     emit: (type: ConverseEventType, data: Record<string, unknown>) => Promise<void>,
     instant: {
+      /** The turn's shared USD meter (P4-S2c), or null when unbudgeted. */
+      budgetMeter?: UsdBudgetMeter | null;
       planMode: boolean;
       planApproved: boolean;
       approvedPlanId?: string;
@@ -1610,6 +1652,8 @@ export class ConverseLoop {
       capabilityOf: (toolName: string) => Promise<"drawing.read" | "drawing.write" | "solve">;
       invalidateCatalog: () => void;
       turnState: TurnState;
+      /** The turn's shared USD meter (P4-S2c), or null when unbudgeted. */
+      budgetMeter?: UsdBudgetMeter | null;
       planMode: boolean;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
@@ -1910,6 +1954,10 @@ export class ConverseLoop {
       case "propose_plan":
         return err("propose_plan requires an approval from the gate");
       case "author_tool": {
+        // Validate and build the request first: a refused or malformed call never
+        // reaches the app, so it never spends and is never charged.
+        let authorSend: (budgetUsd?: number) => Promise<Record<string, unknown>>;
+        let authorTarget: "branch" | "archicad" | undefined;
         if (ctx.planMode) {
           if (!appRun.authorToolFromPlan) return err("Plan-bound authoring is unavailable");
           const binding = PlanBuildRequest.parse(args);
@@ -1918,42 +1966,76 @@ export class ConverseLoop {
             plan_confirmation_id: binding.plan_confirmation_id,
             ...(binding.retry_of_change_set_id ? { retry_of_change_set_id: binding.retry_of_change_set_id } : {}),
           })).digest("hex");
-          const authored = await appRun.authorToolFromPlan(tenantId, binding, key,
-            { sessionId: ctx.authoritySessionId, turnId: ctx.authorityTurnId });
-          ctx.turnState.pendingBuild = pendingBuildOf(authored) ?? ctx.turnState.pendingBuild;
-          return ok(JSON.stringify(authorStageModelView(authored)));
+          const authority = { sessionId: ctx.authoritySessionId, turnId: ctx.authorityTurnId };
+          // The host interface predates budget_usd; HttpAppRunClient takes it as a
+          // trailing optional argument. Unbudgeted calls pass exactly four arguments.
+          const fromPlan = appRun.authorToolFromPlan as BudgetedPlanAuthor;
+          authorSend = (budgetUsd) => budgetUsd === undefined
+            ? fromPlan.call(appRun, tenantId, binding, key, authority)
+            : fromPlan.call(appRun, tenantId, binding, key, authority, budgetUsd);
+          authorTarget = undefined;
+        } else {
+          const description = String(args.description ?? "").trim();
+          if (!description) return err("author_tool requires args.description");
+          const normalizedDescription = description.replace(/\s+/g, " ");
+          const mode = args.mode === "one_off" ? "one_off" : "build";
+          const targetToolName = String(args.target_tool_name ?? "").trim() || undefined;
+          const target = args.target === "branch" || args.target === "archicad" ? args.target : undefined;
+          const idempotencyKey = `author:${createHash("sha256")
+            .update(JSON.stringify({
+              action: "author_tool",
+              tenant_id: tenantId,
+              session_id: ctx.session.session_id,
+              description: normalizedDescription,
+              ...(mode === "one_off" ? { mode } : {}),
+              ...(targetToolName ? { target_tool_name: targetToolName } : {}),
+              ...(target ? { target } : {}),
+            }))
+            .digest("hex")}`;
+          const authority = { sessionId: ctx.authoritySessionId, turnId: ctx.authorityTurnId };
+          authorSend = (budgetUsd) => budgetUsd === undefined
+            ? appRun.authorTool(tenantId, normalizedDescription, mode, idempotencyKey, authority, targetToolName, target)
+            : appRun.authorTool(
+              tenantId, normalizedDescription, mode, idempotencyKey, authority, targetToolName, target, budgetUsd,
+            );
+          authorTarget = target;
         }
-        const description = String(args.description ?? "").trim();
-        if (!description) return err("author_tool requires args.description");
-        const normalizedDescription = description.replace(/\s+/g, " ");
-        const mode = args.mode === "one_off" ? "one_off" : "build";
-        const targetToolName = String(args.target_tool_name ?? "").trim() || undefined;
-        const target = args.target === "branch" || args.target === "archicad" ? args.target : undefined;
-        const idempotencyKey = `author:${createHash("sha256")
-          .update(JSON.stringify({
-            action: "author_tool",
-            tenant_id: tenantId,
-            session_id: ctx.session.session_id,
-            description: normalizedDescription,
-            ...(mode === "one_off" ? { mode } : {}),
-            ...(targetToolName ? { target_tool_name: targetToolName } : {}),
-            ...(target ? { target } : {}),
-          }))
-          .digest("hex")}`;
-        const authored = await appRun.authorTool(
-          tenantId,
-          normalizedDescription,
-          mode,
-          idempotencyKey,
-          {
-            sessionId: ctx.authoritySessionId,
-            turnId: ctx.authorityTurnId,
-          },
-          targetToolName,
-          target,
-        );
-        ctx.turnState.pendingBuild = pendingBuildOf(authored, target) ?? ctx.turnState.pendingBuild;
-        return ok(JSON.stringify(authorStageModelView(authored, target)));
+        // P4-S2c (money path): a budgeted turn charges author spend to its own meter.
+        // One author call at a time (a parallel call would each get the full remaining
+        // budget), none once the budget is spent, each capped at what remains.
+        const budgetMeter = ctx.budgetMeter ?? null;
+        if (budgetMeter !== null) {
+          if (ctx.turnState.authorInFlight) return err("budget_in_flight");
+          const remainingUsd = budgetMeter.remainingUsd();
+          if (remainingUsd <= 0) return err("budget_exhausted");
+          ctx.turnState.authorInFlight = true;
+          let authored: Record<string, unknown>;
+          try {
+            try {
+              authored = await authorSend(remainingUsd);
+            } catch (error) {
+              if (error instanceof AppRunClientError && error.authorCostUsd !== undefined
+                  && Number.isFinite(error.authorCostUsd) && error.authorCostUsd >= 0) {
+                budgetMeter.addExternalUsd(error.authorCostUsd);
+              } else if (!(error instanceof AppRunClientError && AUTHOR_NO_SPEND_STATUSES.has(error.status))) {
+                // Unknown, 5xx or timeout: the author may have spent; charge the sub-budget.
+                budgetMeter.addExternalUsd(remainingUsd);
+              }
+              throw error;
+            }
+            const cost = authorCostFromResponse(authored);
+            // Fail closed: an unsettled async stage job or a budgeted reply without a
+            // cost may still be spending, so it is charged the whole sub-budget.
+            budgetMeter.addExternalUsd(cost === undefined || isPendingStageJob(authored) ? remainingUsd : cost);
+          } finally {
+            ctx.turnState.authorInFlight = false;
+          }
+          ctx.turnState.pendingBuild = pendingBuildOf(authored, authorTarget) ?? ctx.turnState.pendingBuild;
+          return ok(JSON.stringify(authorStageModelView(authored, authorTarget)));
+        }
+        const authored = await authorSend();
+        ctx.turnState.pendingBuild = pendingBuildOf(authored, authorTarget) ?? ctx.turnState.pendingBuild;
+        return ok(JSON.stringify(authorStageModelView(authored, authorTarget)));
       }
 
       case "request_publication": {

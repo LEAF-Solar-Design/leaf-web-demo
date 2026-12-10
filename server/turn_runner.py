@@ -372,6 +372,61 @@ def turn_plan_choice(tenant_id: str, session_id: Optional[str],
     return recorded_plan_choice(read_turn_start(tenant_id, session_id, turn_id))
 
 
+def recorded_turn_budget(started: Optional[dict]) -> Optional[Decimal]:
+    """The durable per-turn USD budget on a `turn_started` payload (P4-S2c).
+    Fails closed to None only when absent or unparsable: a finite value > 0
+    (string, Decimal or number, never bool) is returned exactly."""
+    if not isinstance(started, dict):
+        return None
+    raw = started.get("budget_usd")
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (str, int, float, Decimal)):
+        return None
+    try:
+        value = Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        return None
+    if not value.is_finite() or value <= 0:
+        return None
+    return value
+
+
+def turn_budget(tenant_id: str, session_id: Optional[str],
+                turn_id: Optional[str]) -> Optional[Decimal]:
+    """Read the budget recorded on the tenant's app-owned turn (multi-worker safe)."""
+    return recorded_turn_budget(read_turn_start(tenant_id, session_id, turn_id))
+
+
+# Ephemeral, process-local registry of the BYO credential grant of each turn
+# whose harness request is in flight (P4-S2c). Never logged, never persisted:
+# author sub-calls made during the turn read it so the harness can author on
+# the same per-turn grant. Popped on every terminal path of the turn.
+_active_turn_grants_lock = threading.Lock()
+_active_turn_grants: Dict[tuple, Dict[str, Any]] = {}
+
+
+def _register_turn_grant(tenant_id: str, session_id: str, turn_id: str,
+                         grant: Optional[Dict[str, Any]]) -> None:
+    if not isinstance(grant, dict):
+        return
+    with _active_turn_grants_lock:
+        _active_turn_grants[(str(tenant_id), str(session_id), str(turn_id))] = dict(grant)
+
+
+def _drop_turn_grant(tenant_id: str, session_id: str, turn_id: str) -> None:
+    with _active_turn_grants_lock:
+        _active_turn_grants.pop((str(tenant_id), str(session_id), str(turn_id)), None)
+
+
+def active_turn_credential_grant(tenant_id: str, session_id: Optional[str],
+                                 turn_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """A shallow copy of the active turn's credential grant, or None."""
+    if not session_id or not turn_id:
+        return None
+    with _active_turn_grants_lock:
+        grant = _active_turn_grants.get((str(tenant_id), str(session_id), str(turn_id)))
+        return dict(grant) if grant is not None else None
+
+
 def finish_stage_authority(tenant_id: str, session_id: Optional[str],
                            turn_id: Optional[str], subject: Optional[str], *,
                            stop_reason: str = "stage_complete") -> bool:
@@ -1060,7 +1115,11 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         user_data["classifier_hint"] = classifier_hint
     if authority_only:
         user_data["stage_authority"] = True
-    existing_authority = (session_store.turn_started_data(session_id, turn_id, tenant_id)
+    if budget_usd is not None:
+        # Durable per-turn cap (P4-S2c): author sub-calls on ANY worker read it
+        # from this same store so an omitted or larger request budget never widens.
+        user_data["budget_usd"] = str(budget_usd)
+    existing_authority =(session_store.turn_started_data(session_id, turn_id, tenant_id)
                           if authority_only else None)
     if existing_authority is None:
         session_store.append_event(session_id, turn_id, "turn_started", user_data)
@@ -1085,6 +1144,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         # is safe: when THIS start_turn was itself invoked by a kicker, the
         # slot's `starting` claim is still held, so the nested kick returns
         # immediately.
+        _drop_turn_grant(tenant_id, session_id, turn_id)
         session_store.end_turn(session_id, turn_id)
         # BOTH follow-ups, like every other slot releaser (review round 9: the
         # queue kick alone left a policy decision parked against this exact
@@ -1232,6 +1292,9 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         pass  # No credential or provider exception enters diagnostics.
     finally:
         integration_capture = None
+    # Ephemeral, for author sub-calls during THIS turn only; every exit below
+    # drops it (_release_cas, or the relay's _finalize_terminal).
+    _register_turn_grant(tenant_id, session_id, turn_id, credential_grant)
     try:
         resp = requests.post(f"{harness_url}/turn", data=body,
                              headers=harness_headers,
@@ -1268,6 +1331,10 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         _release_cas()
         raise _rejected(502, ErrorCode.BROKER_UNREACHABLE,
                         f"harness request failed: {exc}") from exc
+    except BaseException:
+        # Never strand the ephemeral grant on an unexpected failure.
+        _drop_turn_grant(tenant_id, session_id, turn_id)
+        raise
 
     if resp.status_code == 401:
         _release_cas()
@@ -2450,6 +2517,8 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
         the gap. Pass `event_type=None` to skip the append.
         """
         terminal_data = data or {}
+        # The turn is over: its ephemeral credential grant is gone first.
+        _drop_turn_grant(tenant_id, session_id, turn_id)
         if event_type is not None:
             try:
                 session_store.append_event(

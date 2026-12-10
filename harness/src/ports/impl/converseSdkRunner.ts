@@ -15,119 +15,27 @@ import { DEVICE_TOOL_INPUTS, DEVICE_TOOL_OPERATIONS } from "../../agent/deviceTo
 import type { DeviceToolName } from "../../agent/deviceTools.js";
 import { IntegrationInspectOriginalInput, IntegrationImportOriginalInput } from "../index.js";
 import type { ConverseTurnUsage } from "../index.js";
-import { MODEL_USD_PER_MTOK } from "../../vendor/mushy-author/ports/impl/agentSdkTurnRunner.js";
+import { UsdBudgetMeter } from "../../vendor/mushy-author/ports/impl/usdBudget.js";
 
 // --------------------------------------------------------------------------- //
 // Per-turn USD budget on the live conversation runner (P4-S2 part 2, money path).
-// All arithmetic is in INTEGER units of 1e-8 USD (BigInt): list prices are whole USD
-// per million tokens, so 1 USD/MTok is exactly 100 units per token and the cache
-// multipliers (1.25x write, 0.1x read) stay whole. No float ever accumulates.
-// Fail closed: the budget is floored, reported costs are ceiled, unknown or absent
-// models price at the most expensive family, and an unparseable figure throws.
+// The integer 1e-8 USD meter lives in the shared vendor module (P4-S2c), so this
+// runner, the author runner and ConverseLoop's author_tool accounting share one
+// implementation. usdToUnits is re-exported here so existing imports stay unchanged.
 // --------------------------------------------------------------------------- //
+export { usdToUnits } from "../../vendor/mushy-author/ports/impl/usdBudget.js";
 
-const USD_UNIT_DIGITS = 8;
-
-/** A JSON-carried USD figure to units via its shortest decimal form (never the float's binary expansion). */
-export function usdToUnits(usd: number, mode: "floor" | "ceil"): bigint {
-  const m = Number.isFinite(usd) && usd >= 0 ? /^(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(usd)) : null;
-  if (!m) throw new Error("converse_turn_budget_invalid");
-  const frac = m[2] ?? "";
-  const mantissa = BigInt(m[1] + frac);
-  const shift = Number(m[3] ?? 0) + USD_UNIT_DIGITS - frac.length;
-  if (shift >= 0) return mantissa * 10n ** BigInt(shift);
-  const div = 10n ** BigInt(-shift);
-  const q = mantissa / div;
-  return mode === "ceil" && q * div !== mantissa ? q + 1n : q;
-}
-
-/** Units to a wire USD number, rounded UP to the whole micro-dollar. */
-function unitsToUsd(units: bigint): number {
-  const micro = (units + 99n) / 100n;
-  return Number(micro) / 1_000_000;
-}
-
-function stepUnits(usage: Record<string, unknown>, model: string | undefined): bigint {
-  const price = typeof model === "string" && model.includes("haiku") ? MODEL_USD_PER_MTOK.haiku
-    : typeof model === "string" && model.includes("sonnet") ? MODEL_USD_PER_MTOK.sonnet
-      : MODEL_USD_PER_MTOK.opus;
-  if (!Number.isSafeInteger(price.input) || !Number.isSafeInteger(price.output)) {
-    throw new Error("converse_turn_budget_price_invalid");
-  }
-  const n = (key: string): bigint => {
-    const v = usage[key];
-    return typeof v === "number" && Number.isFinite(v) && v > 0 ? BigInt(Math.ceil(v)) : 0n;
+/** The capped turn's usage: never settle a capped turn without cost_tokens and USD. */
+function settleUsage(meter: UsdBudgetMeter, usage: ConverseTurnUsage): ConverseTurnUsage {
+  const filled = new Set(["total_cost_usd", ...(typeof usage.cost_tokens === "number" ? [] : ["cost_tokens"])]);
+  const { unmetered, ...rest } = usage;
+  const left = (unmetered ?? []).filter(name => !filled.has(name));
+  return {
+    ...rest,
+    cost_tokens: typeof usage.cost_tokens === "number" ? usage.cost_tokens : meter.costTokens,
+    total_cost_usd: meter.settleUsd(typeof usage.total_cost_usd === "number" ? usage.total_cost_usd : undefined),
+    ...(left.length ? { unmetered: left } : {}),
   };
-  const input = BigInt(price.input);
-  return n("input_tokens") * input * 100n
-    + n("output_tokens") * BigInt(price.output) * 100n
-    + n("cache_creation_input_tokens") * input * 125n
-    + n("cache_read_input_tokens") * input * 10n;
-}
-
-/** One run's running USD total against its budget. Per-run, never instance state. */
-class TurnBudgetMeter {
-  private estimated = 0n;
-  private reported = 0n;
-  private costTokens = 0;
-  // True once any assistant step or positive SDK cost figure was metered: a turn that
-  // spent something always settles with a metered total_cost_usd (S2b-1).
-  private observedAny = false;
-  hit = false;
-  private readonly limit: bigint;
-
-  constructor(budgetUsd: number, private readonly model: string | undefined) {
-    this.limit = usdToUnits(budgetUsd, "floor");
-  }
-
-  private get spent(): bigint {
-    return this.estimated > this.reported ? this.estimated : this.reported;
-  }
-
-  /** Meter one SDK message; true once the running total has reached the budget. */
-  observe(raw: unknown): boolean {
-    const msg = (raw ?? {}) as Record<string, unknown>;
-    // The terminal result is metered too: its total_cost_usd is the authoritative
-    // cumulative figure, so a turn whose result reaches the budget settles as cap_hit.
-    if (msg.type === "assistant") {
-      this.observedAny = true;
-      const message = (msg.message ?? {}) as Record<string, unknown>;
-      const usage = (message.usage ?? {}) as Record<string, unknown>;
-      this.estimated += stepUnits(usage, typeof message.model === "string" ? message.model : this.model);
-      for (const key of ["input_tokens", "output_tokens", "cache_creation_input_tokens"]) {
-        const v = usage[key];
-        if (typeof v === "number" && Number.isSafeInteger(v) && v > 0) this.costTokens += v;
-      }
-    }
-    // Prefer the SDK's own running figure whenever a message carries one.
-    if (typeof msg.total_cost_usd === "number" && Number.isFinite(msg.total_cost_usd) && msg.total_cost_usd > 0) {
-      this.observedAny = true;
-      const reported = usdToUnits(msg.total_cost_usd, "ceil");
-      if (reported > this.reported) this.reported = reported;
-    }
-    if (this.spent >= this.limit) this.hit = true;
-    return this.hit;
-  }
-
-  /** True once any spend-bearing SDK message was metered this run. */
-  hasObservedSpend(): boolean {
-    return this.observedAny;
-  }
-
-  /** The capped turn's usage: never settle a capped turn without cost_tokens and USD. */
-  settle(usage: ConverseTurnUsage): ConverseTurnUsage {
-    const sdkUnits = typeof usage.total_cost_usd === "number" && Number.isFinite(usage.total_cost_usd)
-      && usage.total_cost_usd > 0 ? usdToUnits(usage.total_cost_usd, "ceil") : 0n;
-    const filled = new Set(["total_cost_usd", ...(typeof usage.cost_tokens === "number" ? [] : ["cost_tokens"])]);
-    const { unmetered, ...rest } = usage;
-    const left = (unmetered ?? []).filter(name => !filled.has(name));
-    return {
-      ...rest,
-      cost_tokens: typeof usage.cost_tokens === "number" ? usage.cost_tokens : this.costTokens,
-      total_cost_usd: unitsToUsd(sdkUnits > this.spent ? sdkUnits : this.spent),
-      ...(left.length ? { unmetered: left } : {}),
-    };
-  }
 }
 
 /** A valid per-turn budget is a finite number > 0. */
@@ -170,7 +78,27 @@ export class ConverseSdkRunner {
       (() => import(["@anthropic-ai", "claude-agent-sdk"].join("/")));
     const zodImport = this.options.zodImport ?? (() => import(["zod"].join("/")));
     const budgetUsd = turnBudgetOf(input);
-    const meter = budgetUsd === undefined ? null : new TurnBudgetMeter(budgetUsd, input.model ?? this.options.model);
+    // P4-S2c: reuse the loop's turn meter so author_tool spend charged by ConverseLoop
+    // counts against the same budget as this runner's own steps.
+    const meter: UsdBudgetMeter | null = input.budgetMeter
+      ?? (budgetUsd === undefined ? null : new UsdBudgetMeter(budgetUsd, input.model ?? this.options.model));
+    // The live SDK stream's abort controller, captured when the query starts.
+    let streamAbort: AbortController | undefined;
+    // Budgeted: once a tool call (author_tool) pushes the shared meter to its budget,
+    // abort the SDK stream at once so no further model step runs.
+    const runInput: ConverseRunInput = meter === null ? input : {
+      ...input,
+      tools: {
+        list: () => input.tools.list(),
+        execute: async (name: string, args: Record<string, unknown>) => {
+          try {
+            return await input.tools.execute(name, args);
+          } finally {
+            if (meter.hit) streamAbort?.abort();
+          }
+        },
+      },
+    };
     const runner = new VendorConverseSdkRunner({
       ...this.options,
       zodImport,
@@ -221,10 +149,17 @@ export class ConverseSdkRunner {
               // reaches the budget. The vendor runner sees a clean end and reports usage;
               // run() below turns that terminal into cap_hit.
               const abort = query.options.abortController as AbortController | undefined;
+              streamAbort = abort;
               return (async function* () {
                 let stopped = false;
                 try {
                   for await (const message of stream as AsyncIterable<unknown>) {
+                    if (meter.hit) {
+                      // Reached externally (author_tool spend): relay nothing further.
+                      stopped = true;
+                      abort?.abort();
+                      return;
+                    }
                     const reached = meter.observe(message);
                     yield message;
                     if (reached) {
@@ -365,7 +300,7 @@ export class ConverseSdkRunner {
         });
       },
     });
-    for await (const ev of runner.run(input)) {
+    for await (const ev of runner.run(runInput)) {
       if (meter !== null && ev.type === "usage") {
         // S2b-1: a budgeted turn that spent anything settles with a metered USD figure on
         // EVERY terminal path (timeout, rate limit, cancel, stream fault), not only on the
@@ -374,7 +309,7 @@ export class ConverseSdkRunner {
         const sdkCost = ev.usage.total_cost_usd;
         const sdkFigure = typeof sdkCost === "number" && Number.isFinite(sdkCost) && sdkCost >= 0;
         yield meter.hit || meter.hasObservedSpend() || sdkFigure
-          ? { type: "usage", usage: meter.settle(ev.usage) }
+          ? { type: "usage", usage: settleUsage(meter, ev.usage) }
           : ev;
       } else if (!meter?.hit) yield ev;
       else if (ev.type === "done" && (ev.stopReason === "end_turn" || ev.stopReason === "cap_hit"

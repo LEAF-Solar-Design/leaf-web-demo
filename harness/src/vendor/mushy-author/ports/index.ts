@@ -440,6 +440,10 @@ export interface StageCustomizationRequest {
   targetToolName?: string;
   revisionBaseCommit?: string;
   target?: "studio" | "branch" | "archicad";
+  /** Optional USD cap for this staging's author session (P4-S2c): a finite number > 0. */
+  budgetUsd?: number;
+  /** Per-turn credential supplied by the trusted app (P4-S2c). Never logged or persisted. */
+  credentialGrant?: AgentGrant;
 }
 
 /** Immutable fields bound into the leaf.customization.v1 staged receipt. */
@@ -612,6 +616,8 @@ export interface AgentRunInput {
   toolset: AuthorToolset;
   /** Trusted product authority. Never sourced from model arguments. */
   standardServicesContext?: import("./impl/standardServicesRuntime.js").TrustedStandardServicesContext;
+  /** Optional USD cap for this author session (P4-S2c): a finite number > 0. */
+  budgetUsd?: number;
 }
 
 export interface AgentRunResult {
@@ -824,6 +830,10 @@ export interface ConverseRunInput {
   canUseTool: CanUseTool;
   /** Trusted product authority. Never sourced from model arguments. */
   standardServicesContext?: import("./impl/standardServicesRuntime.js").TrustedStandardServicesContext;
+  /** Optional per-turn USD budget (P4-S2): a finite number > 0, enforced by the runner. */
+  budgetUsd?: number;
+  /** The turn's shared USD meter (P4-S2c): author_tool spend is charged to it too. */
+  budgetMeter?: import("./impl/usdBudget.js").UsdBudgetMeter;
 }
 
 /**
@@ -1004,6 +1014,8 @@ export interface AppRunClient {
     authority?: { sessionId?: string; turnId?: string },
     targetToolName?: string,
     target?: "branch" | "archicad",
+    /** Remaining turn budget forwarded as budget_usd (P4-S2c); omitted when unbudgeted. */
+    budgetUsd?: number,
   ): Promise<Record<string, unknown>>;
   /** Request or resume publication of one durable staged change set. */
   requestPublication(

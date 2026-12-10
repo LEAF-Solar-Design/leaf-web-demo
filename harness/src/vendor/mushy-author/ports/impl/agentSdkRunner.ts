@@ -50,6 +50,43 @@ import {
   snapshotTrustedStandardServicesContext,
 } from "./standardServicesRuntime.js";
 import type { StandardServicesResolver } from "./standardServicesRuntime.js";
+import { UsdBudgetMeter } from "./usdBudget.js";
+
+// --------------------------------------------------------------------------- //
+// Author spend on errors (P4-S2c, money path). A budgeted author session that
+// spent money and then failed must still report what it spent, so the caller can
+// charge it. Carried as NON-ENUMERABLE properties so no serializer picks them up.
+// --------------------------------------------------------------------------- //
+
+/** The author-cap failure message and AuthorLoopError code. */
+export const AUTHOR_BUDGET_EXHAUSTED = "author_budget_exhausted";
+
+function isUsdFigure(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** Attach the settled author USD to an error (a no-op for an invalid figure). */
+export function withAuthorCost<E>(error: E, costUsd: number): E {
+  if (isUsdFigure(costUsd) && error !== null && typeof error === "object") {
+    Object.defineProperty(error, "authorCostUsd", { value: costUsd, enumerable: false, configurable: true });
+  }
+  return error;
+}
+
+/** The settled author USD an error carries, or undefined. */
+/** Mark an error as the author session's USD cap. */
+export function markAuthorBudgetExhausted<E>(error: E): E {
+  if (error !== null && typeof error === "object") {
+    Object.defineProperty(error, "authorBudgetExhausted", { value: true, enumerable: false, configurable: true });
+  }
+  return error;
+}
+
+/** True when an error is the author session's USD cap. */
+export function isAuthorBudgetExhausted(error: unknown): boolean {
+  return error !== null && typeof error === "object"
+    && (error as { authorBudgetExhausted?: unknown }).authorBudgetExhausted === true;
+}
 
 // --------------------------------------------------------------------------- //
 // Minimal local views of the SDK / zod surfaces we rely on (documented, not
@@ -571,8 +608,11 @@ export class AgentSdkRunner implements AgentRunner {
    * "unknown" onto errors that carried nothing and make a later brand impossible.
    */
   async run(input: AgentRunInput): Promise<AgentRunResult> {
+    // Per-call (never instance) record of the settled author USD, so a concurrent
+    // run on the same instance can never attach its cost to this run's error.
+    const spend: { costUsd?: number } = {};
     try {
-      return await this.runInner(input);
+      return await this.runInner(input, spend);
     } catch (e) {
       const scrubbed = redactSecrets(
         safeErrorMessage(e),
@@ -582,11 +622,20 @@ export class AgentSdkRunner implements AgentRunner {
       // Drop the original stack: it can quote the offending value too.
       wrapped.stack = `${wrapped.name}: ${scrubbed}`;
       const carried = carriedFailureCategory(e);
+      // P4-S2c: carry the cap mark and the settled spend across the rewrap too.
+      if (isAuthorBudgetExhausted(e)) markAuthorBudgetExhausted(wrapped);
+      if (spend.costUsd !== undefined) withAuthorCost(wrapped, spend.costUsd);
       throw carried ? withFailureCategory(wrapped, carried) : wrapped;
     }
   }
 
-  private async runInner(input: AgentRunInput): Promise<AgentRunResult> {
+  private async runInner(input: AgentRunInput, spend: { costUsd?: number } = {}): Promise<AgentRunResult> {
+    // P4-S2c: a malformed budget fails closed before any SDK load or query.
+    const budgetUsd = input.budgetUsd;
+    if (budgetUsd !== undefined
+        && (typeof budgetUsd !== "number" || !Number.isFinite(budgetUsd) || budgetUsd <= 0)) {
+      throw new Error("agent_sdk_author_budget_invalid");
+    }
     const standardServicesContext = input.standardServicesContext === undefined
       ? undefined
       : snapshotTrustedStandardServicesContext(input.standardServicesContext);
@@ -762,12 +811,15 @@ export class AgentSdkRunner implements AgentRunner {
       ...(services ? { services } : {}),
     });
     const allowed = new Set(composition.allowedTools ?? []);
+    const effectiveModel = input.grant.kind === "api_key" && input.grant.model !== undefined
+      ? input.grant.model : resolveAuthorModel(this.opts.model);
+    // P4-S2c: the author session's USD cap, metered in integer units like the turn.
+    const meter = budgetUsd === undefined ? null : new UsdBudgetMeter(budgetUsd, effectiveModel);
     const q = withFirstAuthorResponseDeadline(sdk.query({
       prompt: authorPrompt(input.systemPrompt, input.description, registry !== null),
       options: {
         env: childEnv,
-        model: input.grant.kind === "api_key" && input.grant.model !== undefined
-          ? input.grant.model : resolveAuthorModel(this.opts.model),
+        model: effectiveModel,
         ...(effort ? { effort } : {}),
         maxTurns,
         settingSources: [],
@@ -809,6 +861,9 @@ export class AgentSdkRunner implements AgentRunner {
       await runAuthorQueryWithDeadline(q, abort, maxWallTimeMs, async () => {
         for await (const raw of q) {
         const msg = raw as Record<string, unknown>;
+        // P4-S2c: meter EVERY message (assistant usage and any total_cost_usd,
+        // including the terminal result) before the existing handling below.
+        const budgetReached = meter?.observe(msg) ?? false;
         if (msg.type === "rate_limit_event") {
           const info = (msg.rate_limit_info ?? {}) as Record<string, unknown>;
           if (typeof info.resetsAt === "number") {
@@ -853,6 +908,11 @@ export class AgentSdkRunner implements AgentRunner {
         } else if (msg.type === "result") {
           result = msg;
         }
+        if (budgetReached) {
+          capHit = AUTHOR_BUDGET_EXHAUSTED;
+          abort.abort();
+          break;
+        }
         }
       });
     } catch (error) {
@@ -892,12 +952,20 @@ export class AgentSdkRunner implements AgentRunner {
         total_tokens:
           totals.input_tokens + totals.output_tokens + totals.cache_creation_input_tokens + totals.cache_read_input_tokens,
       },
-      total_cost_usd: typeof finalResult?.total_cost_usd === "number" ? (finalResult.total_cost_usd as number) : null,
+      total_cost_usd: meter !== null
+        // A budgeted run never settles null: metered spend, or 0 when nothing was spent.
+        ? (meter.hasObservedSpend() || typeof finalResult?.total_cost_usd === "number"
+          ? meter.settleUsd(typeof finalResult?.total_cost_usd === "number"
+            ? (finalResult.total_cost_usd as number) : undefined)
+          : 0)
+        : typeof finalResult?.total_cost_usd === "number" ? (finalResult.total_cost_usd as number) : null,
       models,
       session_id: typeof finalResult?.session_id === "string" ? (finalResult.session_id as string) : null,
       per_turn: usageLog,
       result_subtype: typeof finalResult?.subtype === "string" ? (finalResult.subtype as string) : null,
     };
+    // P4-S2c: every error from here on carries the settled spend (see run()).
+    if (isUsdFigure(this.lastRun.total_cost_usd)) spend.costUsd = this.lastRun.total_cost_usd;
 
     // 6b) Surface a terminal auth / spend-cap failure (usage is now captured above).
     if (loopError) throw loopError;
@@ -906,6 +974,13 @@ export class AgentSdkRunner implements AgentRunner {
         new Error(`Agent SDK auth failure: ${authFailure}`),
         authFailure === "billing_error" ? "quota_exhausted" : "auth_failure",
       );
+    // The drain callback assigns capHit, which TypeScript cannot see across the closure.
+    if ((capHit as string | null) === AUTHOR_BUDGET_EXHAUSTED) {
+      throw withAuthorCost(
+        markAuthorBudgetExhausted(withFailureCategory(new Error(AUTHOR_BUDGET_EXHAUSTED), "quota_exhausted")),
+        this.lastRun.total_cost_usd ?? 0,
+      );
+    }
     if (capHit) throw withFailureCategory(new Error(capHit), "quota_exhausted");
     // B3 (ADDITIVE): rate-limit terminal, with the retry-after horizon exposed on
     // the instance (lastRateLimit) and named in the thrown error.
