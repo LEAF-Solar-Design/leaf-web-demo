@@ -74,12 +74,6 @@ export function withAuthorCost<E>(error: E, costUsd: number): E {
 }
 
 /** The settled author USD an error carries, or undefined. */
-export function authorCostOf(error: unknown): number | undefined {
-  if (error === null || typeof error !== "object") return undefined;
-  const value = (error as { authorCostUsd?: unknown }).authorCostUsd;
-  return isUsdFigure(value) ? value : undefined;
-}
-
 /** Mark an error as the author session's USD cap. */
 export function markAuthorBudgetExhausted<E>(error: E): E {
   if (error !== null && typeof error === "object") {
