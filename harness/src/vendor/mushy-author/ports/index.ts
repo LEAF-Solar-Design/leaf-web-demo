@@ -439,7 +439,7 @@ export interface StageCustomizationRequest {
   toolName?: string;
   targetToolName?: string;
   revisionBaseCommit?: string;
-  target?: "studio" | "branch";
+  target?: "studio" | "branch" | "archicad";
 }
 
 /** Immutable fields bound into the leaf.customization.v1 staged receipt. */
@@ -1003,7 +1003,7 @@ export interface AppRunClient {
      * author from its own record of that turn; the harness asserts no identity. */
     authority?: { sessionId?: string; turnId?: string },
     targetToolName?: string,
-    target?: "branch",
+    target?: "branch" | "archicad",
   ): Promise<Record<string, unknown>>;
   /** Request or resume publication of one durable staged change set. */
   requestPublication(

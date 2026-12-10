@@ -1136,7 +1136,7 @@ export class ConverseLoop {
             args: {
               description: String(args.description ?? ""),
               ...(args.mode === "build" || args.mode === "one_off" ? { mode: args.mode } : {}),
-              ...(args.target === "branch" ? { target: "branch" } : {}),
+              ...(args.target === "branch" || args.target === "archicad" ? { target: args.target } : {}),
               ...(typeof args.confirmation_id === "string"
                 ? { confirmation_id: args.confirmation_id }
                 : {}),
@@ -1923,7 +1923,7 @@ export class ConverseLoop {
         const normalizedDescription = description.replace(/\s+/g, " ");
         const mode = args.mode === "one_off" ? "one_off" : "build";
         const targetToolName = String(args.target_tool_name ?? "").trim() || undefined;
-        const target = args.target === "branch" ? "branch" : undefined;
+        const target = args.target === "branch" || args.target === "archicad" ? args.target : undefined;
         const idempotencyKey = `author:${createHash("sha256")
           .update(JSON.stringify({
             action: "author_tool",
@@ -1947,8 +1947,8 @@ export class ConverseLoop {
           targetToolName,
           target,
         );
-        ctx.turnState.pendingBuild = pendingBuildOf(authored) ?? ctx.turnState.pendingBuild;
-        return ok(JSON.stringify(authorStageModelView(authored)));
+        ctx.turnState.pendingBuild = pendingBuildOf(authored, target) ?? ctx.turnState.pendingBuild;
+        return ok(JSON.stringify(authorStageModelView(authored, target)));
       }
 
       case "request_publication": {
@@ -2372,7 +2372,7 @@ function argsSummary(tool: SpineToolName, args: Record<string, unknown>): string
     case "view_control":
       return `op=${String(args.op ?? "?")}${args.layer ? ` layer=${String(args.layer).slice(0, 40)}` : ""}`;
     case "author_tool":
-      return `mode=${String(args.mode ?? "build")}${args.target === "branch" ? " target=branch" : ""}`;
+      return `mode=${String(args.mode ?? "build")}${args.target === "branch" || args.target === "archicad" ? ` target=${args.target}` : ""}`;
     case "request_publication":
       return `change_set_id=${String(args.change_set_id ?? "?")}`;
     case "propose_project_page":
@@ -2691,13 +2691,19 @@ export const AUTHOR_STAGE_MODEL_GUIDANCE =
 interface PendingBuild {
   changeSetId: string;
   toolName?: string;
+  target?: "archicad";
+}
+
+function isArchicadStage(authored: Record<string, unknown>, target?: "branch" | "archicad"): boolean {
+  const plan = authored.plan as { target?: unknown } | undefined;
+  return target === "archicad" || authored.target === "archicad" || plan?.target === "archicad";
 }
 
 /** Bounded so server text can never inject markup or prose into the chat line. */
 const PENDING_BUILD_TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/;
 
 /** A stage job that is still queued or running when author_tool returns; null otherwise. */
-function pendingBuildOf(authored: Record<string, unknown>): PendingBuild | null {
+function pendingBuildOf(authored: Record<string, unknown>, target?: "branch" | "archicad"): PendingBuild | null {
   if (authored?.contract !== "leaf.customization-stage-job.v1") return null;
   if (authored.status !== "queued" && authored.status !== "running") return null;
   const changeSetId = authored.change_set_id;
@@ -2706,11 +2712,14 @@ function pendingBuildOf(authored: Record<string, unknown>): PendingBuild | null 
     ? authored.plan as Record<string, unknown> : {};
   const name = [plan.tool_name, authored.target_tool_name]
     .find((value): value is string => typeof value === "string" && PENDING_BUILD_TOOL_NAME.test(value));
-  return { changeSetId, ...(name ? { toolName: name } : {}) };
+  return { changeSetId, ...(name ? { toolName: name } : {}), ...(isArchicadStage(authored, target) ? { target: "archicad" } : {}) };
 }
 
 /** The line a build turn ends with: how to run the tool once the card shows it published. */
 function pendingBuildNextStep(build: PendingBuild): string {
+  if (build.target === "archicad") {
+    return "\n\nNext step: download the staged package from the build card and open it in the Archicad runner.";
+  }
   const tool = build.toolName ?? "the new tool";
   const run = build.toolName ? `run ${build.toolName}` : "run it";
   return `\n\nNext step: when the build card shows ${tool} published, say "run it" and I will ${run} on this drawing.`;
@@ -2762,14 +2771,19 @@ function planBuildFailureText(content: string): string {
  * and leave them there after the card shows the build published. Staged and
  * failed are terminal answers the model can act on, so they stay.
  */
-export function authorStageModelView(authored: Record<string, unknown>): Record<string, unknown> {
+export function authorStageModelView(authored: Record<string, unknown>, target?: "branch" | "archicad"): Record<string, unknown> {
   if (authored?.contract !== "leaf.customization-stage-job.v1") return authored;
   const terminal = authored.status === "staged" || authored.status === "failed";
   const keep = ["contract", "change_set_id", "plan_confirmation_id", "change_kind", "target_tool_name",
     ...(terminal ? ["status", "error"] : [])];
   const view: Record<string, unknown> = {};
   for (const key of keep) if (authored[key] !== undefined) view[key] = authored[key];
-  view.guidance = AUTHOR_STAGE_MODEL_GUIDANCE;
+  if (isArchicadStage(authored, target)) {
+    view.target = "archicad";
+    view.guidance = "The build card shows authoring and compile progress and offers the download when the Archicad package is staged.";
+  } else {
+    view.guidance = AUTHOR_STAGE_MODEL_GUIDANCE;
+  }
   return view;
 }
 

@@ -7,9 +7,10 @@ import {
 } from "../ports/impl/agentSdkRunner.js";
 import { grantSecrets, redactSecrets } from "../redact.js";
 import { carriedFailureCategory, safeErrorMessage, withFailureCategory } from "./captureGuards.js";
+import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
 import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js";
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
-import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API } from "../registry/branchPackageSchema.js";
+import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 
 export function branchTargetPrompt(revision?: { packagePath: string; version: string }): string {
   // The explicit import also makes tsc copy the artifact into the harness dist.
@@ -253,6 +254,8 @@ export class BranchAuthorFailure extends Error {
 export interface BranchAuthorInput {
   description: string;
   systemPrompt: string;
+  target?: CadPackageTarget;
+  toolName?: string;
   repoDir: string;
   grant: AgentGrant;
   fsTenantRepo: ReadonlyFsTenantRepoTool;
@@ -268,7 +271,7 @@ export interface BranchAuthorSdk {
   query(input: { prompt: string; options: Record<string, unknown> }): AuthorSdkQuery;
 }
 
-/** Branch-only SDK adapter. Studio continues through its existing AgentRunner. */
+/** SDK adapter for C# authoring targets. Studio continues through its existing AgentRunner. */
 export const BRANCH_ACCEPTED_GRACE_MS = 5_000;
 
 export async function runBranchTargetSession(
@@ -276,6 +279,9 @@ export async function runBranchTargetSession(
   options: { sdkImport?: () => Promise<BranchAuthorSdk>; acceptedGraceMs?: number; timeoutMs?: number } = {},
 ): Promise<BranchAuthorResult> {
   try {
+    const archicad = input.target === "archicad";
+    const targetLabel = archicad ? "Archicad" : "branch";
+    const systemPrompt = archicad ? archicadTargetPrompt(input.toolName) : input.systemPrompt;
     // Keep the SDK's heavy declaration graph out of the harness build.
     const sdk = options.sdkImport ? await options.sdkImport()
       : await import(["@anthropic-ai", "claude-agent-sdk"].join("/")) as BranchAuthorSdk;
@@ -306,11 +312,14 @@ export async function runBranchTargetSession(
       }),
       // A raw shape is wrapped in a stripping object by the SDK. Preserve
       // unknown keys so the submission validator can refuse them with V2.
-      sdk.tool("submitBranchToolProposal", "Validate V1..V18 feedback and publish exactly one branch package; returns rule diagnostics on refusal.", z.looseObject({
+      sdk.tool("submitBranchToolProposal", archicad
+        ? "Validate and stage exactly one Archicad package. Returns V1..V18 diagnostics on refusal."
+        : "Validate V1..V18 feedback and publish exactly one branch package; returns rule diagnostics on refusal.", z.looseObject({
         name: z.string(), version: z.string(), description: z.string(),
         params: z.record(z.string(), z.unknown()), returns: z.record(z.string(), z.unknown()),
         capabilities: z.array(z.string()),
-        hosts: z.looseObject({ min_release: z.number(), min_host_api: z.number() }),
+        hosts: archicad ? z.looseObject({ archicad_min: z.number() })
+          : z.looseObject({ min_release: z.number(), min_host_api: z.number() }),
         timeout_ms: z.number(), idempotent: z.boolean(), main_csx: z.string(),
         lib: z.record(z.string(), z.string()),
       }), async proposal => {
@@ -338,7 +347,7 @@ export async function runBranchTargetSession(
     const allowed = ["mcp__branch_author__fs_tenant_repo", "mcp__branch_author__submitBranchToolProposal"];
     const abort = new AbortController();
     const query = sdk.query({
-      prompt: `${input.systemPrompt}\n\nAuthor this requested branch package:\n${input.description}`,
+      prompt: `${systemPrompt}\n\nAuthor this requested ${targetLabel} package:\n${input.description}`,
       options: {
         cwd: input.repoDir, env: buildScrubbedEnv(input.grant, process.env),
         model: (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined),
@@ -346,9 +355,9 @@ export async function runBranchTargetSession(
         maxTurns: 24, settingSources: [], permissionMode: "default", tools: [],
         abortController: abort, mcpServers: { branch_author: server }, allowedTools: allowed,
         hooks: { PostToolUse: [{ matcher: "mcp__branch_author__submitBranchToolProposal",
-          hooks: [async () => submitted ? { continue: false, stopReason: "branch package accepted" } : {}] }] },
+          hooks: [async () => submitted ? { continue: false, stopReason: `${targetLabel} package accepted` } : {}] }] },
         // The two allowed branch_author tools are approved by allowedTools and never reach this callback; deny every other tool.
-        canUseTool: async () => ({ behavior: "deny", message: "Only branch package submission and read-only repository inspection are permitted." }),
+        canUseTool: async () => ({ behavior: "deny", message: `Only ${targetLabel} package submission and read-only repository inspection are permitted.` }),
       },
     });
     let result: Record<string, unknown> | null = null;
@@ -434,7 +443,8 @@ export async function runBranchTargetSession(
       input: sum.input + message.input, output: sum.output + message.output,
     }), { input: 0, output: 0 });
     return {
-      preview: "Branch C# package authored; awaiting server validation and review.",
+      preview: input.target === "archicad" ? "Archicad C# package authored. Awaiting server validation."
+        : "Branch C# package authored; awaiting server validation and review.",
       telemetry: {
         turns: final ? typeof final.num_turns === "number" ? final.num_turns : turns : messages.size,
         input_tokens: usage.input_tokens ?? (final ? inputTokens : fallback.input),

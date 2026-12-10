@@ -1,6 +1,8 @@
 /** In-loop cad-tool-package v1 feedback. The server's S1 check is authoritative. */
 import { snapshotUntrusted } from "../agent/captureGuards.js";
 
+export type CadPackageTarget = "branch" | "archicad";
+
 export interface BranchToolProposal {
   name: string;
   version: string;
@@ -8,7 +10,7 @@ export interface BranchToolProposal {
   params: Record<string, unknown>;
   returns: Record<string, unknown>;
   capabilities: Array<"drawing.read" | "drawing.write">;
-  hosts: { min_release: number; min_host_api: number };
+  hosts: { min_release: number; min_host_api: number } | { archicad_min: 28 };
   timeout_ms: number;
   idempotent: boolean;
   main_csx: string;
@@ -142,7 +144,7 @@ function schemaValid(v: unknown, depth = 0): boolean {
 
 /** Validate the harness-generated manifest and layout against the V1..V17 rules. */
 export function validateBranchPackage(
-  manifest: unknown, files: Record<string, string>, packageName: string,
+  manifest: unknown, files: Record<string, string>, packageName: string, target: CadPackageTarget = "branch",
 ): BranchDiagnostic[] {
   const errors: BranchDiagnostic[] = [];
   const fail = (rule: string, path: string, message: string) => errors.push({ rule, path, message });
@@ -157,12 +159,16 @@ export function validateBranchPackage(
   if (typeof manifest.description !== "string" || [...manifest.description].length < 1 || [...manifest.description].length > 500) fail("V5", "description", "expected 1..500 characters");
   if (manifest.entry !== "main.csx" || !("main.csx" in files)) fail("V6", "entry", "main.csx is required");
   if (!object(manifest.params) || manifest.params.type !== "object" || !schemaValid(manifest.params)) fail("V7", "params", "expected an object JSON Schema");
-  errors.push(...pickDiagnostics(manifest.params, manifest.hosts));
+  if (target === "branch") errors.push(...pickDiagnostics(manifest.params, manifest.hosts));
   if (!object(manifest.returns) || !schemaValid(manifest.returns)) fail("V7", "returns", "expected a JSON Schema object");
   if (!Array.isArray(manifest.capabilities) || manifest.capabilities.some(c => c !== "drawing.read" && c !== "drawing.write")) fail("V8", "capabilities", "only drawing.read and drawing.write are permitted");
   if (manifest.family !== undefined && (typeof manifest.family !== "string" || !NAME.test(manifest.family) || manifest.family.length < 3 || manifest.family.length > 64)) fail("V9", "family", "invalid family");
   const hosts = manifest.hosts;
-  if (!object(hosts) || Object.keys(hosts).some(k => k !== "min_release" && k !== "min_host_api") || !integer(hosts.min_release) || hosts.min_release < 2018 || hosts.min_release > 2030 || !integer(hosts.min_host_api) || hosts.min_host_api < 1) fail("V10", "hosts", "invalid host requirements");
+  if (target === "archicad") {
+    if (!object(hosts) || Object.keys(hosts).length !== 1 || !Object.hasOwn(hosts, "archicad_min") || hosts.archicad_min !== 28) {
+      fail("V10", "hosts", 'expected exactly {"archicad_min":28}');
+    }
+  } else if (!object(hosts) || Object.keys(hosts).some(k => k !== "min_release" && k !== "min_host_api") || !integer(hosts.min_release) || hosts.min_release < 2018 || hosts.min_release > 2030 || !integer(hosts.min_host_api) || hosts.min_host_api < 1) fail("V10", "hosts", "invalid host requirements");
   if (!integer(manifest.timeout_ms) || manifest.timeout_ms < 1 || manifest.timeout_ms > 600000) fail("V11", "timeout_ms", "expected an integer in 1..600000");
   if (typeof manifest.idempotent !== "boolean") fail("V12", "idempotent", "expected a boolean");
   const p = manifest.provenance;
@@ -174,7 +180,13 @@ export function validateBranchPackage(
     if (typeof v === "string" && CONTROLS.test(v)) fail(RULES[field] ?? "V2", field, "control character in manifest");
     if (typeof v === "number" && !integer(v)) fail("V15", field, "expected a safe integer");
     if (Array.isArray(v)) for (const item of v) walk(item, field, depth + 1);
-    else if (object(v)) for (const [k, item] of Object.entries(v)) { walk(k, field, depth + 1); walk(item, field, depth + 1); }
+    else if (object(v)) for (const [k, item] of Object.entries(v)) {
+      if (target === "archicad" && field === "params" && k === "x-leaf-pick") {
+        fail("V7", "params", "x-leaf-pick is unavailable for Archicad");
+      }
+      walk(k, field, depth + 1);
+      walk(item, field, depth + 1);
+    }
   };
   for (const [k, v] of Object.entries(manifest)) { walk(k, k); walk(v, k); }
   if (Object.keys(files).length > 64) fail("V16", "", "more than 64 files");
@@ -194,7 +206,7 @@ export function validateBranchPackage(
   return errors;
 }
 
-export function prepareBranchPackage(value: unknown, session: string, now = new Date()): PreparedBranchPackage {
+export function prepareBranchPackage(value: unknown, session: string, now = new Date(), target: CadPackageTarget = "branch"): PreparedBranchPackage {
   const proposal = snapshotUntrusted(value);
   if (!object(proposal)) throw new BranchPackageError([{ rule: "V1", path: "", message: "proposal must be a JSON object" }]);
   const errors: BranchDiagnostic[] = [];
@@ -216,7 +228,7 @@ export function prepareBranchPackage(value: unknown, session: string, now = new 
   files["tool.json"] = JSON.stringify(manifest, null, 2) + "\n";
   files["main.csx"] = main_csx as string;
   for (const [name, source] of Object.entries(lib as Record<string, string>)) files[`lib/${name}`] = source;
-  const diagnostics = validateBranchPackage(manifest, files, manifest.name);
+  const diagnostics = validateBranchPackage(manifest, files, manifest.name, target);
   if (diagnostics.length) throw new BranchPackageError(diagnostics);
   return { manifest, files };
 }

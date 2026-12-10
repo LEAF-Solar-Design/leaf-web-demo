@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { crc32 } from "node:zlib";
 import { z } from "zod";
 
@@ -20,11 +20,13 @@ export interface BranchCompileSummary {
 type UnavailableCode = "not_configured" | "timeout" | "spawn_failed" | "bad_output" | "busy";
 export type BranchCompileOutcome = (
   | { status: "accept"; allowlistSha256: string }
+  | { status: "accept"; host: "archicad"; allowlistSha256?: never }
   | { status: "refused"; decision: "malformed" | "compile_failed"; diagnostics: string[]; structured: BranchCompileDiagnostic[] }
   | { status: "unavailable"; code: UnavailableCode }
 ) & { ms: number; summary: BranchCompileSummary };
 
 export interface BranchCompileOptions {
+  host?: "archicad";
   target?: "net8" | "net48";
   bin?: string;
   refs?: string;
@@ -132,6 +134,21 @@ const report = z.strictObject({
   framework: z.string(),
 });
 
+const archicadReport = z.object({
+  mode: z.literal("check"),
+  tool: z.string(),
+  version: z.string(),
+  ok: z.boolean(),
+  decision: z.enum(["compiled", "compile_failed"]),
+  diagnostics: z.array(z.object({
+    code: z.string().min(1),
+    file: z.string(),
+    line: z.number().int().nonnegative(),
+    message: z.string().min(1),
+  })),
+  error: z.string().optional(),
+});
+
 function diagnostic(text: string): BranchCompileDiagnostic {
   const match = /^([A-Za-z0-9_./-]{1,200})\((\d{1,6}),(\d{1,6})\): (CS\d{4}|scan): (.{1,500})$/.exec(text);
   if (!match) return { file: "", line: 0, column: 0, code: "unparsed", message: text.slice(0, 500) };
@@ -141,11 +158,15 @@ function unavailable(code: UnavailableCode, ms: number): BranchCompileOutcome {
   return { status: "unavailable", code, ms, summary: { pass: false, decision: "unavailable", errors: 0 } };
 }
 
+function parseJsonLine(stdout: Buffer): unknown {
+  const line = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(stdout).replace(/\r?\n$/, "");
+  if (/[\r\n]/.test(line)) throw new Error("expected one JSON line");
+  return JSON.parse(line);
+}
+
 function parseOutput(stdout: Buffer, exit: number | null, ms: number): BranchCompileOutcome {
   try {
-    const line = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(stdout).replace(/\r?\n$/, "");
-    if (/[\r\n]/.test(line)) return unavailable("bad_output", ms);
-    const doc = report.parse(JSON.parse(line));
+    const doc = report.parse(parseJsonLine(stdout));
     const { decision, diagnostics } = doc;
     if (exit === 0 && doc.ok && decision === "accept" && doc.allowlist_sha256) {
       return { status: "accept", allowlistSha256: doc.allowlist_sha256, ms, summary: { pass: true, decision, errors: 0 } };
@@ -158,7 +179,33 @@ function parseOutput(stdout: Buffer, exit: number | null, ms: number): BranchCom
   return unavailable("bad_output", ms);
 }
 
-async function runChecker(command: string[], dir: string, refs: string, start: number, deadline: number): Promise<BranchCompileOutcome> {
+function parseArchicadOutput(
+  stdout: Buffer, exit: number | null, ms: number, packageName: string, files: Record<string, string>,
+): BranchCompileOutcome {
+  try {
+    const doc = archicadReport.parse(parseJsonLine(stdout));
+    const { version } = JSON.parse(files["tool.json"]) as { version: string };
+    if (doc.tool !== packageName || doc.version !== version || doc.error !== undefined) return unavailable("bad_output", ms);
+    if (exit === 0 && doc.ok && doc.decision === "compiled" && doc.diagnostics.length === 0) {
+      return { status: "accept", host: "archicad", ms, summary: { pass: true, decision: "accept", errors: 0 } };
+    }
+    if (exit === 1 && !doc.ok && doc.decision === "compile_failed") {
+      const structured = doc.diagnostics.map(d => ({
+        ...d, file: !Object.hasOwn(files, d.file) && Object.hasOwn(files, `lib/${d.file}`) ? `lib/${d.file}` : d.file,
+        column: 0,
+      }));
+      const diagnostics = structured.map(d => `${d.file}(${d.line},0): ${d.code}: ${d.message}`);
+      return { status: "refused", decision: "compile_failed", diagnostics, structured, ms,
+        summary: { pass: false, decision: "compile_failed", errors: diagnostics.length } };
+    }
+  } catch { /* Invalid host output fails closed. */ }
+  return unavailable("bad_output", ms);
+}
+
+async function runChecker(
+  command: string[], argv: string[], dir: string, refs: string | undefined, start: number, deadline: number,
+  parse: typeof parseOutput,
+): Promise<BranchCompileOutcome> {
   const elapsed = () => Math.round(performance.now() - start);
   const remaining = deadline - performance.now();
   if (remaining <= 0) return unavailable("timeout", elapsed());
@@ -169,7 +216,7 @@ async function runChecker(command: string[], dir: string, refs: string, start: n
   // Node otherwise copies its coverage destination from the parent even with
   // an explicit env. An undefined own property suppresses that implicit copy.
   Object.defineProperty(env, "NODE_V8_COVERAGE", { value: undefined });
-  const child = spawn(command[0], [...command.slice(1), "--package", join(dir, "package.zip")], {
+  const child = spawn(command[0], [...command.slice(1), ...argv], {
     cwd: dir, windowsHide: true, shell: false, stdio: ["ignore", "pipe", "ignore"],
     env,
   });
@@ -194,13 +241,14 @@ async function runChecker(command: string[], dir: string, refs: string, start: n
       clearTimeout(timer);
       if (performance.now() >= deadline) failure ??= "timeout";
       resolve(failure || signal ? unavailable(failure ?? "bad_output", elapsed())
-        : parseOutput(Buffer.concat(chunks), exit, elapsed()));
+        : parse(Buffer.concat(chunks), exit, elapsed()));
     });
   });
 }
 
 export async function branchCompileCheck(packageName: string, files: Record<string, string>, opts: BranchCompileOptions = {}): Promise<BranchCompileOutcome> {
-  const check = opts.target === "net48" ? testNet48Check : testCheck;
+  const archicad = opts.host === "archicad";
+  const check = archicad ? null : opts.target === "net48" ? testNet48Check : testCheck;
   if (check) {
     try { return await check(packageName, files, opts); }
     catch (error) {
@@ -210,15 +258,26 @@ export async function branchCompileCheck(packageName: string, files: Record<stri
   }
   const start = performance.now();
   const deadline = start + (opts.timeoutMs ?? 30_000);
-  const bin = opts.bin ?? (opts.target === "net48" ? process.env.LEAF_BRANCH_COMPILE_NET48_BIN : process.env.LEAF_BRANCH_COMPILE_BIN);
-  const refs = opts.refs ?? process.env.LEAF_BRANCH_COMPILE_REFS;
-  if (!bin || !refs) return unavailable("not_configured", 0);
+  const bin = opts.bin ?? (archicad ? process.env.LEAF_ARCHICAD_COMPILE_BIN
+    : opts.target === "net48" ? process.env.LEAF_BRANCH_COMPILE_NET48_BIN : process.env.LEAF_BRANCH_COMPILE_BIN);
+  const refs = archicad ? undefined : opts.refs ?? process.env.LEAF_BRANCH_COMPILE_REFS;
+  if (!bin || (!archicad && !refs)) return unavailable("not_configured", 0);
   if (!await acquire(deadline)) return unavailable("busy", Math.round(performance.now() - start));
   try {
-    const dir = await mkdtemp(join(tmpdir(), "branch-compile-"));
+    const dir = await mkdtemp(join(tmpdir(), archicad ? "archicad-compile-" : "branch-compile-"));
     try {
+      if (archicad) {
+        const entries = Object.entries(files);
+        if (entries.some(([path]) => path !== "main.csx" && path !== "tool.json" && !/^lib\/[a-z0-9][a-z0-9-]*\.csx(?![\s\S])/.test(path))) {
+          return unavailable("bad_output", Math.round(performance.now() - start));
+        }
+        if (entries.some(([path]) => path.startsWith("lib/"))) await mkdir(join(dir, "lib"));
+        for (const [path, source] of entries) await writeFile(join(dir, path), source, "utf8");
+        return await runChecker(opts.command ?? [resolve(bin)], ["check", resolve(dir)], dir, refs, start, deadline,
+          (stdout, exit, ms) => parseArchicadOutput(stdout, exit, ms, packageName, files));
+      }
       await writeFile(join(dir, "package.zip"), storedZip(packageName, files));
-      return await runChecker(opts.command ?? [bin], dir, refs, start, deadline);
+      return await runChecker(opts.command ?? [bin], ["--package", join(dir, "package.zip")], dir, refs, start, deadline, parseOutput);
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 3 });
     }
