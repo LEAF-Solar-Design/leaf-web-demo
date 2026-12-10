@@ -30,6 +30,10 @@ Two values, and the DEFAULT is the whole safety story:
                        run_write, drawing.write, deploy, build, a MISSING
                        capability — always confirms. Fail closed: unknown
                        means confirm.
+    studio_direct      opt-in only on project-scoped sessions with write access.
+                       Honoured only at Step 7 of agent_gate.gate() (for the
+                       explicit allowlist) and author_plan_mode(); all Gates
+                       1-6, tenancy, and daily author quotas stay enforced.
 """
 from __future__ import annotations
 
@@ -47,7 +51,7 @@ SERVER_DIR = Path(__file__).resolve().parent
 # covers this table too (read at import time, matching that module's posture).
 DB_PATH = Path(os.environ.get("SESSIONS_DB", str(SERVER_DIR / "sessions.db")))
 
-POLICIES = frozenset({"confirm_all", "auto_approve_reads", "plan_first"})
+POLICIES = frozenset({"confirm_all", "auto_approve_reads", "plan_first", "studio_direct"})
 DEFAULT_POLICY = "confirm_all"
 
 _lock = threading.Lock()

@@ -838,6 +838,48 @@ def _emit_author_event(name: str, tenant, labels=None) -> None:
         pass
 
 
+def _studio_direct_active_studio_tool_name(
+    tenant_id: str, authority_session_id: str | None,
+) -> str | None:
+    """Re-author backstop for studio_direct project sessions.
+
+    Returns the bound project's active studio plugin name from built_tools when
+    present so re-asks revise the same tool instead of spawning a new slug.
+    Fails closed to None on non-studio targets, missing bindings, or store errors.
+    """
+    if not authority_session_id or not agent_gate._studio_direct_session(
+        tenant_id, authority_session_id,
+    ):
+        return None
+    try:
+        import platform_link
+        import session_store
+
+        sess = session_store.get_session(authority_session_id)
+        if not isinstance(sess, dict) or str(sess.get("tenant_id")) != tenant_id:
+            return None
+        org_raw = sess.get("org_id")
+        project_raw = sess.get("project_id")
+        if not org_raw or not project_raw:
+            return None
+        org_uuid = UUID(str(org_raw))
+        project_uuid = UUID(str(project_raw))
+        active = platform_link.platform_store().get_active_built_tool(
+            org_uuid, project_uuid,
+        )
+        if active is None:
+            return None
+        manifest = active.manifest if isinstance(active.manifest, dict) else {}
+        if manifest.get("target") not in (None, "studio"):
+            return None
+        candidate = manifest.get("tool_name") or active.name
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+        return None
+    except Exception:  # noqa: BLE001 - best-effort backstop must never break authoring
+        return None
+
+
 @router.post("/api/author")
 def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
            idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
@@ -925,6 +967,18 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     try:
         service = CustomizationService.configured()
         enqueue = getattr(service, "enqueue_stage", service.stage)
+        stage_targets = _stage_targets(req, plan_mode)
+        if (
+            not plan_mode
+            and req.target in (None, "studio")
+            and req.target_tool_name is None
+            and "target_tool_name" not in stage_targets
+        ):
+            active_tool_name = _studio_direct_active_studio_tool_name(
+                tenant_id, authority_session_id,
+            )
+            if active_tool_name:
+                stage_targets["target_tool_name"] = active_tool_name
         result = enqueue(
             tenant=tenant, description=req.description, mode=req.mode,
             idempotency_key=_subject_scoped_key(idempotency_key.strip(), tenant),
@@ -934,7 +988,7 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
                 "authority_session_id": authority_session_id,
                 "authority_turn_id": authority_turn_id,
             } if authority_session_id and authority_turn_id else {}),
-            **_stage_targets(req, plan_mode),
+            **stage_targets,
             **({"graph_input": req.graph_input} if req.graph_input is not None else {}),
         )
         if result.get("contract") == "leaf.customization-stage-job.v1":

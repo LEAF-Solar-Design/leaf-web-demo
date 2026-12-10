@@ -1443,6 +1443,21 @@ def create_job(org_id: uuid.UUID, project_id: uuid.UUID, kind: str, *,
         return Job.from_row(cur.fetchone())
 
 
+_BUILT_TOOL_VERSION_RE = re.compile(r"^v([1-9][0-9]*)$")
+
+
+def _next_built_tool_version(existing_versions: List[str]) -> str:
+    max_n = 0
+    for value in existing_versions:
+        if isinstance(value, str):
+            match = _BUILT_TOOL_VERSION_RE.fullmatch(value.strip())
+            if match is not None:
+                max_n = max(max_n, int(match.group(1)))
+    if max_n > 0:
+        return f"v{max_n + 1}"
+    return f"v{len(existing_versions) + 1}"
+
+
 def create_built_tool(org_id: uuid.UUID, project_id: uuid.UUID, name: str,
                       manifest: Dict[str, Any], *, version: str = "1.0.0",
                       source_ref: Optional[str] = None,
@@ -1465,6 +1480,119 @@ def create_built_tool(org_id: uuid.UUID, project_id: uuid.UUID, name: str,
             },
         )
         return BuiltTool.from_row(cur.fetchone())
+
+
+def record_project_built_tool(
+    org_id: uuid.UUID,
+    project_id: uuid.UUID,
+    name: str,
+    manifest: Dict[str, Any],
+    *,
+    version: Optional[str] = None,
+    source_ref: Optional[str] = None,
+    provenance: Optional[Dict[str, Any]] = None,
+    activate: bool = True,
+) -> tuple[BuiltTool, bool]:
+    """Idempotently record a project plugin version and optionally activate it.
+
+    Locks the owning project row so concurrent version allocations (v1, v2, ...)
+    serialize cleanly. When ``source_ref`` is already recorded for this
+    ``(org_id, project_id)``, returns ``(existing_tool, False)`` without
+    creating a duplicate row.
+    """
+    def operation(conn):
+        with conn.cursor() as cur:
+            from .project_lifecycle import LifecycleConflict, require_project_writable
+            require_project_writable(org_id, project_id, cur=cur)
+            cur.execute(
+                "SELECT project_id FROM projects "
+                "WHERE org_id = %(org_id)s AND project_id = %(project_id)s "
+                "AND deleted_at IS NULL FOR UPDATE",
+                {"org_id": org_id, "project_id": project_id},
+            )
+            if source_ref is not None:
+                cur.execute(
+                    "SELECT tool_id, project_id, org_id, name, version, manifest, source_ref, "
+                    "provenance, created_at, deleted_at, purge_requested_at, purge_completed_at "
+                    "FROM built_tools "
+                    "WHERE org_id = %(org_id)s AND project_id = %(project_id)s "
+                    "AND source_ref = %(source_ref)s AND deleted_at IS NULL "
+                    "ORDER BY created_at DESC, tool_id DESC LIMIT 1",
+                    {"org_id": org_id, "project_id": project_id, "source_ref": source_ref},
+                )
+                existing = cur.fetchone()
+                if existing is not None:
+                    return BuiltTool.from_row(existing), False
+            if version is None:
+                cur.execute(
+                    "SELECT version FROM built_tools "
+                    "WHERE org_id = %(org_id)s AND project_id = %(project_id)s "
+                    "AND name = %(name)s",
+                    {"org_id": org_id, "project_id": project_id, "name": name},
+                )
+                resolved_version = _next_built_tool_version(
+                    [r["version"] for r in cur.fetchall()]
+                )
+            else:
+                resolved_version = version
+            try:
+                cur.execute(
+                    "INSERT INTO built_tools "
+                    "(tool_id, project_id, org_id, name, version, manifest, source_ref, provenance) "
+                    "VALUES (%(tool_id)s, %(project_id)s, %(org_id)s, %(name)s, %(version)s, "
+                    "%(manifest)s, %(source_ref)s, %(provenance)s) "
+                    "RETURNING tool_id, project_id, org_id, name, version, manifest, source_ref, "
+                    "provenance, created_at, deleted_at, purge_requested_at, purge_completed_at",
+                    {
+                        "tool_id": new_uuid(), "project_id": project_id, "org_id": org_id,
+                        "name": name, "version": resolved_version, "manifest": Jsonb(manifest),
+                        "source_ref": source_ref,
+                        "provenance": Jsonb(provenance) if provenance is not None else None,
+                    },
+                )
+            except UniqueViolation as exc:
+                raise LifecycleConflict("built tool version already exists") from exc
+            row = cur.fetchone()
+            if activate:
+                cur.execute(
+                    "UPDATE projects SET active_built_tool_id = %(tool_id)s, updated_at = NOW() "
+                    "WHERE org_id = %(org_id)s AND project_id = %(project_id)s "
+                    "AND deleted_at IS NULL",
+                    {"tool_id": row["tool_id"], "org_id": org_id, "project_id": project_id},
+                )
+            return BuiltTool.from_row(row), True
+
+    return run_transaction(operation)
+
+
+def activate_built_tool(
+    org_id: uuid.UUID, project_id: uuid.UUID, tool_id: uuid.UUID,
+) -> Optional[BuiltTool]:
+    """Point ``projects.active_built_tool_id`` at a live tool owned by this project."""
+    def operation(conn):
+        with conn.cursor() as cur:
+            from .project_lifecycle import require_project_writable
+            require_project_writable(org_id, project_id, cur=cur)
+            cur.execute(
+                "SELECT tool_id, project_id, org_id, name, version, manifest, source_ref, "
+                "provenance, created_at, deleted_at, purge_requested_at, purge_completed_at "
+                "FROM built_tools "
+                "WHERE org_id = %(org_id)s AND project_id = %(project_id)s "
+                "AND tool_id = %(tool_id)s AND deleted_at IS NULL",
+                {"org_id": org_id, "project_id": project_id, "tool_id": tool_id},
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            cur.execute(
+                "UPDATE projects SET active_built_tool_id = %(tool_id)s, updated_at = NOW() "
+                "WHERE org_id = %(org_id)s AND project_id = %(project_id)s "
+                "AND deleted_at IS NULL",
+                {"tool_id": tool_id, "org_id": org_id, "project_id": project_id},
+            )
+            return BuiltTool.from_row(row)
+
+    return run_transaction(operation)
 
 
 # --------------------------------------------------------------------------- #
@@ -1609,6 +1737,43 @@ def list_built_tools(org_id: uuid.UUID, project_id: uuid.UUID) -> List[BuiltTool
             {"org_id": org_id, "project_id": project_id},
         )
         return [BuiltTool.from_row(r) for r in cur.fetchall()]
+
+
+def get_active_built_tool(org_id: uuid.UUID, project_id: uuid.UUID) -> Optional[BuiltTool]:
+    """Return the project's active built tool, falling back to the newest live row."""
+    with cursor() as cur:
+        cur.execute(
+            "SELECT bt.tool_id, bt.project_id, bt.org_id, bt.name, bt.version, "
+            "bt.manifest, bt.source_ref, bt.provenance, bt.created_at, "
+            "bt.deleted_at, bt.purge_requested_at, bt.purge_completed_at "
+            "FROM projects p "
+            "JOIN built_tools bt ON bt.tool_id = p.active_built_tool_id "
+            "AND bt.org_id = p.org_id AND bt.project_id = p.project_id "
+            "WHERE p.org_id = %(org_id)s AND p.project_id = %(project_id)s "
+            "AND p.deleted_at IS NULL AND bt.deleted_at IS NULL",
+            {"org_id": org_id, "project_id": project_id},
+        )
+        row = cur.fetchone()
+        if row is not None:
+            return BuiltTool.from_row(row)
+        cur.execute(
+            "SELECT bt.tool_id, bt.project_id, bt.org_id, bt.name, bt.version, "
+            "bt.manifest, bt.source_ref, bt.provenance, bt.created_at, "
+            "bt.deleted_at, bt.purge_requested_at, bt.purge_completed_at "
+            "FROM built_tools bt "
+            "JOIN projects p ON p.org_id = bt.org_id AND p.project_id = bt.project_id "
+            "WHERE bt.org_id = %(org_id)s AND bt.project_id = %(project_id)s "
+            "AND p.deleted_at IS NULL AND bt.deleted_at IS NULL "
+            "ORDER BY bt.created_at DESC, bt.tool_id DESC LIMIT 1",
+            {"org_id": org_id, "project_id": project_id},
+        )
+        fallback = cur.fetchone()
+        return BuiltTool.from_row(fallback) if fallback else None
+
+
+def get_active_built_tool_id(org_id: uuid.UUID, project_id: uuid.UUID) -> Optional[uuid.UUID]:
+    tool = get_active_built_tool(org_id, project_id)
+    return tool.tool_id if tool is not None else None
 
 
 def hydrate_project(org_id: uuid.UUID, project_id: uuid.UUID) -> Optional[Dict[str, Any]]:
