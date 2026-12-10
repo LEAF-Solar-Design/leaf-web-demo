@@ -12,6 +12,7 @@ import hmac
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -128,6 +129,12 @@ CUSTOMIZATION_ERROR_MESSAGES = {
     "stage_grant_unavailable": "This build could not be checked and was not started. Ask for it again.",
     "stage_grant_withdrawn": "This build was withdrawn before it started.",
     "stage_grant_cancelled": "This build was stopped from the conversation before it started.",
+    "invalid_host_run_request": "Invalid test run request. Send an args object and an optional positive units_per_m.",
+    "host_run_request_too_large": "The test run arguments are too large.",
+    "host_run_package_unsupported": "This package is too large or not plain text, so it cannot run in Studio.",
+    "host_emulator_unavailable": "The Studio host emulator is temporarily unavailable. Try again shortly.",
+    "host_run_timeout": "The test run took too long and was stopped.",
+    "host_run_failed": "The test run could not be completed.",
 }
 
 MAX_STAGED_SOURCE_BYTES = 256 * 1024
@@ -2308,6 +2315,39 @@ class CustomizationService:
             raise CustomizationServiceError("stage_source_not_available", 404)
         return data, headers if package else {**headers, "X-Leaf-Source-Path": path}
 
+    def host_test_run(
+        self, *, tenant: Any, change_set_id: str, args: Mapping[str, Any], units_per_m: float,
+        admit_review_call: Callable[[str], bool],
+    ) -> dict[str, Any]:
+        """Run a staged Archicad package in the harness host emulator (leaf.host-run/v1 section 3).
+
+        Eligibility is exactly ``stage_source(package=True)``: the same package bytes the
+        download serves are the ones run. Fails closed: oversize input, a harness that is not
+        configured, or any malformed harness output raises; nothing is passed through unchecked.
+        """
+        if (not isinstance(args, Mapping) or type(units_per_m) not in (int, float)
+                or not math.isfinite(units_per_m) or not 0 < units_per_m <= HOST_RUN_MAX_UNITS_PER_M):
+            raise CustomizationServiceError("invalid_host_run_request", 422)
+        try:
+            encoded_args = json.dumps(dict(args), allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise CustomizationServiceError("invalid_host_run_request", 422) from exc
+        if len(encoded_args.encode("utf-8")) > HOST_RUN_MAX_ARGS_BYTES:
+            raise CustomizationServiceError("host_run_request_too_large", 413)
+        data, headers = self.stage_source(
+            tenant=tenant, change_set_id=change_set_id, admit_review_call=admit_review_call, package=True,
+        )
+        slug, files = _host_run_package_files(data, headers)
+        if _harness_misconfigured():
+            raise CustomizationServiceError("host_emulator_unavailable", 503)
+        url, secret = _harness_config()
+        started = time.monotonic()
+        body = _host_run_post(url, secret, _tenant_id(tenant), {
+            "target": "archicad", "files": files, "args": json.loads(encoded_args),
+        })
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        return _host_run_envelope(body, slug, float(units_per_m), elapsed_ms)
+
     @staticmethod
     def _branch_staged_source(change: ChangeSet, path: str) -> tuple[bytes, dict[str, str]]:
         """Read the Branch source blob from the staged commit; bounded, digest-bound."""
@@ -4461,6 +4501,268 @@ def _harness_publish_lost_code(response: Any) -> str | None:
         return None
     code = body.get("error") if isinstance(body, Mapping) else None
     return code if isinstance(code, str) and code in _HARNESS_PUBLISH_LOST else None
+
+
+# leaf.host-run/v1 section 3 bounds. Every input and every harness answer is checked
+# against these before it is used; anything past a bound fails closed.
+HOST_RUN_TIMEOUT_S = 75.0
+HOST_RUN_MAX_ARGS_BYTES = 16 * 1024
+HOST_RUN_MAX_UNITS_PER_M = 1_000_000.0
+HOST_RUN_MAX_PACKAGE_BYTES = 1024 * 1024
+HOST_RUN_MAX_FILES = 64
+HOST_RUN_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+HOST_RUN_MAX_ELEMENTS = 20_000
+HOST_RUN_MAX_POINTS = 200_000
+HOST_RUN_MAX_OVERLAY_POLYLINES = 5_000
+HOST_RUN_MAX_COORDINATE_M = 1e7
+HOST_RUN_MAX_FIDELITY = 100
+HOST_RUN_MAX_DIAGNOSTICS = 50
+HOST_RUN_COLORS = {"Wall": "#c9a227", "Slab": "#3fb950", "Polyline": "#58a6ff"}
+_HOST_RUN_SLUG = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+_HOST_RUN_PACKAGE_FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
+_HOST_RUN_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_HOST_RUN_TYPE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+_HOST_RUN_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,31}")
+
+
+def _host_run_package_files(data: bytes, headers: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+    """Unpack the staged package zip that stage_source built into {relative path: UTF-8 text}.
+
+    Bounded by the harness limits (<= 1 MiB, <= 64 files) before any member is read.
+    """
+    match = re.fullmatch(r'attachment; filename="([^"/\\]{1,80})\.zip"', headers.get("Content-Disposition", ""))
+    if match is None or not _HOST_RUN_SLUG.fullmatch(match.group(1)):
+        raise CustomizationServiceError("host_run_failed", 502)
+    slug = match.group(1)
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            members = archive.infolist()
+            if not members or len(members) > HOST_RUN_MAX_FILES:
+                raise CustomizationServiceError("host_run_package_unsupported", 422)
+            if sum(member.file_size for member in members) > HOST_RUN_MAX_PACKAGE_BYTES:
+                raise CustomizationServiceError("host_run_package_unsupported", 422)
+            files: dict[str, str] = {}
+            total = 0
+            for member in members:
+                name = member.filename
+                if member.is_dir() or not name.startswith(slug + "/"):
+                    raise CustomizationServiceError("host_run_failed", 502)
+                relative = name[len(slug) + 1:]
+                if (not _HOST_RUN_PACKAGE_FILE.fullmatch(relative) or len(relative) > 200
+                        or any(part in {".", ".."} for part in relative.split("/"))
+                        or relative in files):
+                    raise CustomizationServiceError("host_run_package_unsupported", 422)
+                content = archive.read(member)
+                total += len(content)
+                if total > HOST_RUN_MAX_PACKAGE_BYTES:
+                    raise CustomizationServiceError("host_run_package_unsupported", 422)
+                try:
+                    files[relative] = content.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise CustomizationServiceError("host_run_package_unsupported", 422) from exc
+    except zipfile.BadZipFile as exc:
+        raise CustomizationServiceError("host_run_failed", 502) from exc
+    if "tool.json" not in files or "main.csx" not in files:
+        raise CustomizationServiceError("host_run_failed", 502)
+    return slug, files
+
+
+def _host_run_post(url: str, secret: str, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """POST /internal/host-run; read at most 4 MiB within the 75 s budget; parse one JSON object."""
+    import requests
+
+    deadline = time.monotonic() + HOST_RUN_TIMEOUT_S
+    response = None
+    try:
+        try:
+            response = requests.post(
+                f"{url}/internal/host-run", json=payload, timeout=HOST_RUN_TIMEOUT_S,
+                headers={"X-Harness-Secret": secret, "X-Tenant-Id": tenant_id,
+                         "Accept-Encoding": "identity"},
+                stream=True, allow_redirects=False,
+            )
+        except requests.ConnectTimeout as exc:
+            raise CustomizationServiceError("host_emulator_unavailable", 503) from exc
+        except requests.Timeout as exc:
+            raise CustomizationServiceError("host_run_timeout", 504) from exc
+        except requests.RequestException as exc:
+            raise CustomizationServiceError("host_emulator_unavailable", 503) from exc
+        status = response.status_code
+        if status != 200:
+            if status == 400:
+                raise CustomizationServiceError("invalid_host_run_request", 422)
+            if status in (404, 503):
+                raise CustomizationServiceError("host_emulator_unavailable", 503)
+            if status == 504:
+                raise CustomizationServiceError("host_run_timeout", 504)
+            raise CustomizationServiceError("host_run_failed", 502)
+        length = (response.headers or {}).get("Content-Length")
+        if length is not None and (not re.fullmatch(r"[0-9]{1,8}", str(length))
+                                   or int(length) > HOST_RUN_MAX_RESPONSE_BYTES):
+            raise CustomizationServiceError("host_run_failed", 502)
+        chunks: list[bytes] = []
+        received = 0
+        try:
+            for chunk in response.iter_content(chunk_size=65536):
+                if type(chunk) is not bytes:
+                    raise CustomizationServiceError("host_run_failed", 502)
+                received += len(chunk)
+                if received > HOST_RUN_MAX_RESPONSE_BYTES:
+                    raise CustomizationServiceError("host_run_failed", 502)
+                if time.monotonic() > deadline:
+                    raise CustomizationServiceError("host_run_timeout", 504)
+                chunks.append(chunk)
+        except requests.Timeout as exc:
+            raise CustomizationServiceError("host_run_timeout", 504) from exc
+        except requests.RequestException as exc:
+            raise CustomizationServiceError("host_run_failed", 502) from exc
+
+        def no_constants(_: str) -> Any:
+            raise ValueError("non-finite number")
+
+        try:
+            body = json.loads(b"".join(chunks).decode("utf-8"), parse_constant=no_constants)
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise CustomizationServiceError("host_run_failed", 502) from exc
+        if not isinstance(body, dict):
+            raise CustomizationServiceError("host_run_failed", 502)
+        return body
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:  # noqa: BLE001 - closing must never mask the outcome
+                pass
+
+
+def _host_run_point(value: Any, scale: float) -> list[float]:
+    if (not isinstance(value, (list, tuple)) or len(value) != 2
+            or any(type(axis) not in (int, float) or not math.isfinite(axis)
+                   or abs(axis) > HOST_RUN_MAX_COORDINATE_M for axis in value)):
+        raise CustomizationServiceError("host_run_failed", 502)
+    return [value[0] * scale, value[1] * scale]
+
+
+def _host_run_fidelity(value: Any) -> list[dict[str, str]]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > HOST_RUN_MAX_FIDELITY:
+        raise CustomizationServiceError("host_run_failed", 502)
+    notes = []
+    for item in value:
+        if (not isinstance(item, dict) or not isinstance(item.get("code"), str)
+                or not _HOST_RUN_CODE.fullmatch(item["code"])
+                or not isinstance(item.get("message", ""), str)):
+            raise CustomizationServiceError("host_run_failed", 502)
+        notes.append({"code": item["code"], "message": item.get("message", "")[:500]})
+    return notes
+
+
+def _host_run_diagnostics(value: Any) -> list[dict[str, Any]]:
+    """Informational only (a failed run): malformed entries are normalized, never trusted."""
+    if not isinstance(value, list):
+        return []
+    diagnostics = []
+    for item in value[:HOST_RUN_MAX_DIAGNOSTICS]:
+        if not isinstance(item, dict):
+            continue
+        code, file, line = item.get("code"), item.get("file"), item.get("line")
+        message = item.get("message")
+        diagnostics.append({
+            "code": code if isinstance(code, str) and _ARCHICAD_DIAGNOSTIC_CODE.fullmatch(code) else "unparsed",
+            "file": file if isinstance(file, str) and _DIAGNOSTIC_FILE.fullmatch(file) else "unknown",
+            "line": line if type(line) is int and 0 <= line <= 10_000_000 else 0,
+            **({"message": message[:300]} if isinstance(message, str) else {}),
+        })
+    return diagnostics
+
+
+def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
+                       elapsed_ms: int) -> dict[str, Any]:
+    """Map the C1 emulator object to a Studio tool envelope (engine/envelope_schema.json).
+
+    One pass over the elements, O(total points), bounded by the emulator caps.
+    """
+    from envelopes import ErrorCode, error_obj
+
+    tool = body.get("tool", slug)
+    # A C1 refusal ({"ok": false, "error": "emulator_cap_exceeded"}) may omit mode; a success
+    # must carry mode "emulate", and any mode present must be "emulate".
+    mode = body.get("mode", None if body.get("ok") is False else "")
+    if tool != slug or mode not in ("emulate", None):
+        raise CustomizationServiceError("host_run_failed", 502)
+    version = body.get("version")
+    if not (isinstance(version, str) and _HOST_RUN_VERSION.fullmatch(version)):
+        version = None
+    ms = body.get("ms")
+    timing_ms = ms if type(ms) in (int, float) and math.isfinite(ms) and 0 <= ms <= 3_600_000 else elapsed_ms
+    fidelity = _host_run_fidelity(body.get("fidelity"))
+    if body.get("ok") is not True:
+        if body.get("ok") is not False:
+            raise CustomizationServiceError("host_run_failed", 502)
+        code = body.get("error")
+        code = code if isinstance(code, str) and _HOST_RUN_CODE.fullmatch(code) else (
+            body.get("decision") if isinstance(body.get("decision"), str)
+            and _HOST_RUN_CODE.fullmatch(body["decision"]) else "host_run_failed")
+        return {
+            "ok": False, "tool": slug, "version": version or "", "timing_ms": timing_ms,
+            "result": {"host": "archicad", "emulated": True, "error_code": code,
+                       "diagnostics": _host_run_diagnostics(body.get("diagnostics")),
+                       "fidelity": fidelity},
+            "overlay": None,
+            "error": error_obj(ErrorCode.WORKITEM_FAILED,
+                               f"The tool did not finish in Studio's Archicad emulator ({code}).",
+                               retryable=False),
+        }
+    if version is None:
+        raise CustomizationServiceError("host_run_failed", 502)
+    calls = body.get("archicad_calls", 0)
+    if type(calls) is not int or not 0 <= calls <= 10_000_000:
+        raise CustomizationServiceError("host_run_failed", 502)
+    elements = body.get("elements", [])
+    if not isinstance(elements, list) or len(elements) > HOST_RUN_MAX_ELEMENTS:
+        raise CustomizationServiceError("host_run_failed", 502)
+    counts: dict[str, int] = {}
+    polylines: list[dict[str, Any]] = []
+    drawable = 0
+    points_seen = 0
+    for element in elements:
+        if not isinstance(element, dict):
+            raise CustomizationServiceError("host_run_failed", 502)
+        kind = element.get("type")
+        if not isinstance(kind, str) or not _HOST_RUN_TYPE.fullmatch(kind):
+            raise CustomizationServiceError("host_run_failed", 502)
+        if kind not in counts and len(counts) >= 64:
+            raise CustomizationServiceError("host_run_failed", 502)
+        counts[kind] = counts.get(kind, 0) + 1
+        if kind not in HOST_RUN_COLORS:
+            continue
+        raw = element.get("points" if kind == "Polyline" else "outline")
+        if not isinstance(raw, list) or len(raw) < 2:
+            raise CustomizationServiceError("host_run_failed", 502)
+        points_seen += len(raw)
+        if points_seen > HOST_RUN_MAX_POINTS:
+            raise CustomizationServiceError("host_run_failed", 502)
+        drawable += 1
+        if len(polylines) >= HOST_RUN_MAX_OVERLAY_POLYLINES:
+            continue  # past the overlay cap: counted for the truncation note, point count still capped
+        pts = [_host_run_point(point, units_per_m) for point in raw]
+        closed = kind != "Polyline" or element.get("closed") is True
+        if closed and pts[0] != pts[-1]:
+            pts.append(list(pts[0]))
+        polylines.append({"pts": pts, "color": HOST_RUN_COLORS[kind]})
+    if drawable > len(polylines):
+        fidelity.append({
+            "code": "overlay_truncated",
+            "message": f"Showing {len(polylines)} of {drawable} shapes on the canvas.",
+        })
+    return {
+        "ok": True, "tool": slug, "version": version, "timing_ms": timing_ms,
+        "result": {"host": "archicad", "emulated": True, "returned": body.get("returned"),
+                   "element_counts": counts, "fidelity": fidelity, "archicad_calls": calls},
+        "overlay": {"polylines": polylines},
+        "error": None,
+    }
 
 
 def _unavailable(

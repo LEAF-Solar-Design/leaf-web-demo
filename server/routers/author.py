@@ -26,6 +26,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
 
 import agent_gate
@@ -585,6 +586,9 @@ _CALLER_DRIVEN_CODES = frozenset({
     # state the caller polls for, a target that is not eligible. All expected.
     "invalid_stage_request",
     "invalid_stage_source_request",
+    "invalid_host_run_request",
+    "host_run_request_too_large",
+    "host_run_package_unsupported",
     "invalid_publish_request",
     "invalid_publication_request",
     "inline_review_disabled",
@@ -1162,6 +1166,78 @@ def stage_status_route(
     except Exception as exc:
         response = _customization_error(CustomizationServiceError("stage_source_failed", 503), cause=exc)
     response.headers.update(headers)
+    return response
+
+
+HOST_RUN_MAX_BODY_BYTES = 16 * 1024
+_HOST_RUN_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+
+
+def _host_run_body(raw: bytes) -> tuple[dict[str, Any], float]:
+    """Parse the leaf.host-run/v1 section-3 body; fails closed on anything but the frozen shape."""
+    def no_constants(_: str) -> Any:
+        raise ValueError("non-finite number")
+
+    try:
+        body = json.loads(raw.decode("utf-8"), parse_constant=no_constants) if raw else {}
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise CustomizationServiceError("invalid_host_run_request", 422) from exc
+    if not isinstance(body, dict) or not set(body) <= {"args", "units_per_m"}:
+        raise CustomizationServiceError("invalid_host_run_request", 422)
+    args = body.get("args", {})
+    units = body.get("units_per_m", 1)
+    if (not isinstance(args, dict) or type(units) not in (int, float)
+            or not 0 < units <= customization_service.HOST_RUN_MAX_UNITS_PER_M):
+        raise CustomizationServiceError("invalid_host_run_request", 422)
+    return args, float(units)
+
+
+@router.post("/api/author/stages/{change_set_id}/test-run")
+async def stage_test_run(
+    change_set_id: str, request: Request, tenant=Depends(deps.require_tenant),
+) -> Response:
+    """Run a staged Archicad package in Studio's host emulator; answer a Studio tool envelope."""
+    try:
+        if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", change_set_id):
+            raise CustomizationServiceError("invalid_host_run_request", 422)
+        denied = _customization_gate(5, tenant)
+        if denied is not None:
+            denied.headers.update(_HOST_RUN_HEADERS)
+            return denied
+        length = request.headers.get("content-length")
+        if length is not None and (not re.fullmatch(r"[0-9]{1,12}", length)
+                                   or int(length) > HOST_RUN_MAX_BODY_BYTES):
+            raise CustomizationServiceError("host_run_request_too_large", 413)
+        chunks: list[bytes] = []
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > HOST_RUN_MAX_BODY_BYTES:
+                raise CustomizationServiceError("host_run_request_too_large", 413)
+            chunks.append(chunk)
+        args, units_per_m = _host_run_body(b"".join(chunks))
+        subject = getattr(tenant, "subject", None)
+        if subject and not _admit_review_call(subject):
+            raise CustomizationServiceError("review_rate_limited", 429)
+        envelope = await run_in_threadpool(
+            CustomizationService.configured().host_test_run,
+            tenant=tenant, change_set_id=change_set_id, args=args, units_per_m=units_per_m,
+            # The route already spent this call's review token above.
+            admit_review_call=lambda _: True,
+        )
+        return JSONResponse(envelope, headers=_HOST_RUN_HEADERS)
+    except ChangeSetNotFoundError:
+        response = _customization_error(CustomizationServiceError("stage_source_not_available", 404))
+    except (CustomizationServiceError, AuthorityError) as exc:
+        if isinstance(exc, AuthorityError):
+            response = _customization_error(
+                CustomizationServiceError(exc.reason_code, 403), from_authority=True
+            )
+        else:
+            response = _customization_error(exc, route="host_test_run")
+    except Exception as exc:
+        response = _customization_error(CustomizationServiceError("host_run_failed", 503), cause=exc)
+    response.headers.update(_HOST_RUN_HEADERS)
     return response
 
 
