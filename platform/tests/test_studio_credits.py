@@ -7,11 +7,15 @@ so every test scopes its principals, turn references and cap keys with a fresh
 tag and asserts only on rows carrying it.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from decimal import Decimal
+from types import SimpleNamespace
 import threading
 import uuid
 
 import pytest
+from psycopg import pq
+from psycopg.errors import SerializationFailure
 
 from leaf_platform import studio_credits as credits
 
@@ -122,6 +126,69 @@ def test_identity_inputs_fail_closed():
     for bad in (-1, 1.5, True, "60"):
         with pytest.raises(ValueError, match="older_than_s"):
             credits.sweep(None, bad)
+
+
+def test_max_hold_usd_refuses_bad_values_before_db_access():
+    principal = guest()
+    for bad in (0.05, 1, True, "1.00", D("0"), D("-0.01"), D("NaN"), D("sNaN"),
+                D("Infinity"), D("0.0000001"), D("1000000")):
+        with pytest.raises(ValueError, match="max_hold_usd"):
+            credits.reserve(None, principal, turn_ref="t", max_hold_usd=bad)
+
+
+class _ContendedConn:
+    """Idle fake connection whose first ``failures`` transactions fail to serialize."""
+
+    def __init__(self, failures):
+        self.failures = failures
+        self.attempts = 0
+        self.info = SimpleNamespace(transaction_status=pq.TransactionStatus.IDLE)
+
+    @contextmanager
+    def transaction(self):
+        yield
+
+    def execute(self, query, params=None):
+        # Every attempt starts with SET TRANSACTION ISOLATION LEVEL.
+        self.attempts += 1
+        if self.attempts <= self.failures:
+            raise SerializationFailure("could not serialize access")
+        return self
+
+    def cursor(self, row_factory=None):
+        return _EmptyCursor()
+
+
+class _EmptyCursor:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, query, params=None):
+        return self
+
+    def fetchall(self):
+        return []
+
+
+def test_default_retry_budget_survives_fifteen_serialization_failures(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(credits.time, "sleep", sleeps.append)
+    assert credits.DEFAULT_MAX_ATTEMPTS == 16
+    conn = _ContendedConn(failures=15)
+    assert credits.sweep(conn, 60) == []
+    assert conn.attempts == 16 and len(sleeps) == 15
+
+
+def test_exhausted_retry_budget_propagates_serialization_failure(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(credits.time, "sleep", sleeps.append)
+    conn = _ContendedConn(failures=16)
+    with pytest.raises(SerializationFailure):
+        credits.sweep(conn, 60)
+    assert conn.attempts == 16 and len(sleeps) == 15
 
 
 # --------------------------------------------------------------------------- #
@@ -380,3 +447,76 @@ def test_settle_releases_the_unused_daily_cap(ledger):
     done = credits.settle(conn, hold2.hold_id, usage_usd=D("0.26"))
     assert (done.charged_usd, done.released_usd) == (D("0.26"), D("0"))
     assert ledger.counters() == {"trial_day": 260001, "trial_ip": 260001}
+
+
+def _settled(conn, principal):
+    return one(conn, "SELECT settled_usd FROM studio_credit_accounts "
+                     "WHERE principal_kind = %s AND principal_id = %s",
+               (principal.kind, principal.id))["settled_usd"]
+
+
+def test_max_hold_caps_an_org_turn_hold(ledger):
+    conn = ledger.conn
+    caps = [(ledger.cap("org_day"), D("20"))]
+    org = credits.Principal("org", f"o-{uuid.uuid4().hex}")
+    credits.ensure_account(conn, org, granted_usd=D("50.00"))
+    hold = credits.reserve(conn, org, turn_ref=ledger.ref("1"), daily_caps=caps,
+                           max_hold_usd=D("1.00"))
+    assert isinstance(hold, credits.Hold) and hold.amount_usd == D("1.00")
+    assert hold.payer == "leaf_usage"
+    assert ledger.counters() == {"org_day": 1000000}
+    # A crashed turn bills one turn budget, never the whole plan.
+    done = credits.settle(conn, hold.hold_id, usage_usd=None)
+    assert (done.charged_usd, done.released_usd, done.source) == (
+        D("1.00"), D("0"), "full_hold")
+    assert D("50.00") - _settled(conn, org) == D("49.00")
+    assert ledger.counters() == {"org_day": 1000000}
+
+    # A cap below min_usd refuses without a hold or a cap charge.
+    assert credits.reserve(conn, org, turn_ref=ledger.ref("2"), daily_caps=caps,
+                           min_usd=D("0.05"), max_hold_usd=D("0.04")) == credits.Refusal(
+        "insufficient_credit", D("49.00"))
+    assert ledger.counters() == {"org_day": 1000000}
+    assert one(conn, "SELECT count(*) AS n FROM studio_credit_holds WHERE turn_ref = %s",
+               (ledger.ref("2"),))["n"] == 0
+
+    # Remaining below the cap holds only the remaining credit.
+    small = credits.Principal("org", f"o-{uuid.uuid4().hex}")
+    credits.ensure_account(conn, small, granted_usd=D("0.40"))
+    hold = credits.reserve(conn, small, turn_ref=ledger.ref("3"), max_hold_usd=D("1.00"))
+    assert isinstance(hold, credits.Hold) and hold.amount_usd == D("0.40")
+
+
+def test_pre_dispatch_zero_settle_releases_everything(ledger):
+    conn, principal = ledger.conn, guest()
+    credits.ensure_account(conn, principal, granted_usd=TRIAL)
+    caps = [(ledger.cap("trial_day"), D("20")), (ledger.cap("trial_ip"), D("0.50"))]
+    hold = credits.reserve(conn, principal, turn_ref=ledger.ref("1"), daily_caps=caps)
+    assert hold.amount_usd == TRIAL
+    done = credits.settle(conn, hold.hold_id, usage_usd=D("0"))
+    assert done == credits.Settlement(hold.hold_id, ledger.ref("1"), TRIAL, D("0"), TRIAL,
+                                      "turn_usage", "leaf_trial", False)
+    assert _settled(conn, principal) == D("0")
+    assert ledger.counters() == {"trial_day": 0, "trial_ip": 0}
+    assert one(conn, "SELECT usd, source FROM studio_usage_events WHERE turn_ref = %s",
+               (ledger.ref("1"),)) == {"usd": D("0"), "source": "turn_usage"}
+    # The turn_ref stays consumed; a fresh turn gets the whole trial back.
+    assert credits.reserve(conn, principal, turn_ref=ledger.ref("1"),
+                           daily_caps=caps).reason == "turn_ref_used"
+    nxt = credits.reserve(conn, principal, turn_ref=ledger.ref("2"), daily_caps=caps)
+    assert isinstance(nxt, credits.Hold) and nxt.amount_usd == TRIAL
+    assert ledger.counters() == {"trial_day": 250000, "trial_ip": 250000}
+
+
+def test_overshoot_settle_charges_full_usage_to_account_and_caps(ledger):
+    conn, principal = ledger.conn, guest()
+    credits.ensure_account(conn, principal, granted_usd=TRIAL)
+    caps = [(ledger.cap("trial_day"), D("20")), (ledger.cap("trial_ip"), D("0.50"))]
+    hold = credits.reserve(conn, principal, turn_ref=ledger.ref("1"), daily_caps=caps)
+    done = credits.settle(conn, hold.hold_id, usage_usd=D("0.30"))
+    assert (done.charged_usd, done.released_usd, done.source) == (
+        D("0.30"), D("0"), "turn_usage")
+    assert _settled(conn, principal) == D("0.30")
+    assert one(conn, "SELECT usd FROM studio_usage_events WHERE turn_ref = %s",
+               (ledger.ref("1"),))["usd"] == D("0.30")
+    assert ledger.counters() == {"trial_day": 300000, "trial_ip": 300000}
