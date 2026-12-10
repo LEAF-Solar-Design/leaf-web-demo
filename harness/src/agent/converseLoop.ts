@@ -178,6 +178,8 @@ export interface ConverseMessageInput {
   authorityTurnId?: string;
   /** App-owned identity and lease mount for the standard-service facade. */
   standardServicesContext?: ConverseRunInput["standardServicesContext"];
+  /** Optional per-turn USD budget (P4-S2): a finite number > 0, enforced by the runner. */
+  budgetUsd?: number;
   /** Live event sink (SSE). Every event is ALSO persisted before delivery. */
   onEvent?: (ev: ConverseEvent) => void;
 }
@@ -755,6 +757,7 @@ export class ConverseLoop {
         ...(input.standardServicesContext
           ? { standardServicesContext: input.standardServicesContext }
           : {}),
+        ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}),
         tools,
         canUseTool,
       });

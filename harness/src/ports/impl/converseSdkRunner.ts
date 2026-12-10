@@ -14,6 +14,118 @@ import { ProjectPhotoInspectionShape, photoRequest, projectPhotoResult, PHOTO_FA
 import { DEVICE_TOOL_INPUTS, DEVICE_TOOL_OPERATIONS } from "../../agent/deviceTools.js";
 import type { DeviceToolName } from "../../agent/deviceTools.js";
 import { IntegrationInspectOriginalInput, IntegrationImportOriginalInput } from "../index.js";
+import type { ConverseTurnUsage } from "../index.js";
+import { MODEL_USD_PER_MTOK } from "../../vendor/mushy-author/ports/impl/agentSdkTurnRunner.js";
+
+// --------------------------------------------------------------------------- //
+// Per-turn USD budget on the live conversation runner (P4-S2 part 2, money path).
+// All arithmetic is in INTEGER units of 1e-8 USD (BigInt): list prices are whole USD
+// per million tokens, so 1 USD/MTok is exactly 100 units per token and the cache
+// multipliers (1.25x write, 0.1x read) stay whole. No float ever accumulates.
+// Fail closed: the budget is floored, reported costs are ceiled, unknown or absent
+// models price at the most expensive family, and an unparseable figure throws.
+// --------------------------------------------------------------------------- //
+
+const USD_UNIT_DIGITS = 8;
+
+/** A JSON-carried USD figure to units via its shortest decimal form (never the float's binary expansion). */
+export function usdToUnits(usd: number, mode: "floor" | "ceil"): bigint {
+  const m = Number.isFinite(usd) && usd >= 0 ? /^(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(usd)) : null;
+  if (!m) throw new Error("converse_turn_budget_invalid");
+  const frac = m[2] ?? "";
+  const mantissa = BigInt(m[1] + frac);
+  const shift = Number(m[3] ?? 0) + USD_UNIT_DIGITS - frac.length;
+  if (shift >= 0) return mantissa * 10n ** BigInt(shift);
+  const div = 10n ** BigInt(-shift);
+  const q = mantissa / div;
+  return mode === "ceil" && q * div !== mantissa ? q + 1n : q;
+}
+
+/** Units to a wire USD number, rounded UP to the whole micro-dollar. */
+function unitsToUsd(units: bigint): number {
+  const micro = (units + 99n) / 100n;
+  return Number(micro) / 1_000_000;
+}
+
+function stepUnits(usage: Record<string, unknown>, model: string | undefined): bigint {
+  const price = typeof model === "string" && model.includes("haiku") ? MODEL_USD_PER_MTOK.haiku
+    : typeof model === "string" && model.includes("sonnet") ? MODEL_USD_PER_MTOK.sonnet
+      : MODEL_USD_PER_MTOK.opus;
+  if (!Number.isSafeInteger(price.input) || !Number.isSafeInteger(price.output)) {
+    throw new Error("converse_turn_budget_price_invalid");
+  }
+  const n = (key: string): bigint => {
+    const v = usage[key];
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? BigInt(Math.ceil(v)) : 0n;
+  };
+  const input = BigInt(price.input);
+  return n("input_tokens") * input * 100n
+    + n("output_tokens") * BigInt(price.output) * 100n
+    + n("cache_creation_input_tokens") * input * 125n
+    + n("cache_read_input_tokens") * input * 10n;
+}
+
+/** One run's running USD total against its budget. Per-run, never instance state. */
+class TurnBudgetMeter {
+  private estimated = 0n;
+  private reported = 0n;
+  private costTokens = 0;
+  hit = false;
+  private readonly limit: bigint;
+
+  constructor(budgetUsd: number, private readonly model: string | undefined) {
+    this.limit = usdToUnits(budgetUsd, "floor");
+  }
+
+  private get spent(): bigint {
+    return this.estimated > this.reported ? this.estimated : this.reported;
+  }
+
+  /** Meter one SDK message; true once the running total has reached the budget. */
+  observe(raw: unknown): boolean {
+    const msg = (raw ?? {}) as Record<string, unknown>;
+    if (msg.type === "result") return false; // terminal: the turn is already over
+    if (msg.type === "assistant") {
+      const message = (msg.message ?? {}) as Record<string, unknown>;
+      const usage = (message.usage ?? {}) as Record<string, unknown>;
+      this.estimated += stepUnits(usage, typeof message.model === "string" ? message.model : this.model);
+      for (const key of ["input_tokens", "output_tokens", "cache_creation_input_tokens"]) {
+        const v = usage[key];
+        if (typeof v === "number" && Number.isSafeInteger(v) && v > 0) this.costTokens += v;
+      }
+    }
+    // Prefer the SDK's own running figure whenever a message carries one.
+    if (typeof msg.total_cost_usd === "number" && Number.isFinite(msg.total_cost_usd) && msg.total_cost_usd > 0) {
+      const reported = usdToUnits(msg.total_cost_usd, "ceil");
+      if (reported > this.reported) this.reported = reported;
+    }
+    if (this.spent >= this.limit) this.hit = true;
+    return this.hit;
+  }
+
+  /** The capped turn's usage: never settle a capped turn without cost_tokens and USD. */
+  settle(usage: ConverseTurnUsage): ConverseTurnUsage {
+    const sdkUnits = typeof usage.total_cost_usd === "number" && Number.isFinite(usage.total_cost_usd)
+      && usage.total_cost_usd > 0 ? usdToUnits(usage.total_cost_usd, "ceil") : 0n;
+    const filled = new Set(["total_cost_usd", ...(typeof usage.cost_tokens === "number" ? [] : ["cost_tokens"])]);
+    const { unmetered, ...rest } = usage;
+    const left = (unmetered ?? []).filter(name => !filled.has(name));
+    return {
+      ...rest,
+      cost_tokens: typeof usage.cost_tokens === "number" ? usage.cost_tokens : this.costTokens,
+      total_cost_usd: unitsToUsd(sdkUnits > this.spent ? sdkUnits : this.spent),
+      ...(left.length ? { unmetered: left } : {}),
+    };
+  }
+}
+
+/** A valid per-turn budget is a finite number > 0. */
+function turnBudgetOf(input: ConverseRunInput): number | undefined {
+  const raw = (input as ConverseRunInput & { budgetUsd?: unknown }).budgetUsd;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) throw new Error("converse_turn_budget_invalid");
+  return raw;
+}
 
 const ORIGINAL_TOOLS = {
   integration_inspect_original: {
@@ -46,6 +158,8 @@ export class ConverseSdkRunner {
     const sdkImport = this.options.sdkImport ??
       (() => import(["@anthropic-ai", "claude-agent-sdk"].join("/")));
     const zodImport = this.options.zodImport ?? (() => import(["zod"].join("/")));
+    const budgetUsd = turnBudgetOf(input);
+    const meter = budgetUsd === undefined ? null : new TurnBudgetMeter(budgetUsd, input.model ?? this.options.model);
     const runner = new VendorConverseSdkRunner({
       ...this.options,
       zodImport,
@@ -62,7 +176,7 @@ export class ConverseSdkRunner {
               const prior = query.options.canUseTool as
                 (name: string, args: Record<string, unknown>) => Promise<unknown>;
               const actualQuery = Reflect.get(target, "query") as (value: unknown) => unknown;
-              return actualQuery.call(target, { ...query, options: { ...query.options,
+              const stream = actualQuery.call(target, { ...query, options: { ...query.options,
                 canUseTool: async (name: string, args: Record<string, unknown>) => {
                   if (name === "propose_project_photo_assignments" || name.endsWith("__propose_project_photo_assignments")) {
                     if (name !== "mcp__spine__propose_project_photo_assignments" ||
@@ -91,6 +205,21 @@ export class ConverseSdkRunner {
                   return prior(name, args);
                 },
               } });
+              if (!meter) return stream;
+              // Budgeted: relay each message, then stop the SDK stream at the step that
+              // reaches the budget. The vendor runner sees a clean end and reports usage;
+              // run() below turns that terminal into cap_hit.
+              const abort = query.options.abortController as AbortController | undefined;
+              return (async function* () {
+                for await (const message of stream as AsyncIterable<unknown>) {
+                  const reached = meter.observe(message);
+                  yield message;
+                  if (reached) {
+                    abort?.abort();
+                    return;
+                  }
+                }
+              })();
             };
             if (property === "createSdkMcpServer") return (options: Record<string, unknown>) => {
               if (options.name !== "spine") return target.createSdkMcpServer(options);
@@ -216,6 +345,14 @@ export class ConverseSdkRunner {
         });
       },
     });
-    yield* runner.run(input);
+    for await (const ev of runner.run(input)) {
+      if (!meter?.hit) yield ev;
+      else if (ev.type === "usage") yield { type: "usage", usage: meter.settle(ev.usage) };
+      else if (ev.type === "done" && (ev.stopReason === "end_turn" || ev.stopReason === "cap_hit"
+        || ev.error?.error_code === "agent_sdk_turn_failed")) {
+        yield { ...ev, stopReason: "cap_hit",
+          error: { error_code: "cap_hit", message: "turn reached its budget_usd spend cap", retryable: false } };
+      } else yield ev;
+    }
   }
 }

@@ -1,7 +1,7 @@
 // P4-S2 per-turn USD budget (money path). Hermetic: a scripted fake Agent SDK, no
 // network, no real credential. Asserts the wire order turn_usage -> turn_complete
 // on every cap path, and that a turn without a budget is unchanged.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   AgentSdkTurnRunner,
   estimateStepUsd,
@@ -9,6 +9,26 @@ import {
 } from "../src/ports/impl/agentSdkTurnRunner.js";
 import type { ConverseTurnInput, HarnessTurnEvent } from "../src/ports/index.js";
 import { validateConverseTurnInput } from "../src/server.js";
+import { ConverseSdkRunner, usdToUnits } from "../src/ports/impl/converseSdkRunner.js";
+import { AgentSdkRunner } from "../src/ports/impl/agentSdkRunner.js";
+import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
+import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
+import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
+import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
+import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
+
+// The AUTHOR runner loads the real SDK module by name (no seam); capture its options.
+const authorSdk = vi.hoisted(() => ({ options: [] as Array<Record<string, unknown>> }));
+vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
+  query: ({ options }: { options: Record<string, unknown> }) => {
+    authorSdk.options.push(options);
+    return (async function* () {
+      throw new Error("fixture_stop");
+    })();
+  },
+  tool: (name: string) => ({ name }),
+  createSdkMcpServer: (options: Record<string, unknown>) => ({ ...options }),
+}));
 
 type Chain = { optional(): Chain; min(): Chain; max(): Chain };
 function chain(): Chain {
@@ -148,5 +168,177 @@ describe("POST /turn budget_usd validation", () => {
     for (const bad of [0, -1, "0.5", null, Number.NaN]) {
       expect(validateConverseTurnInput({ ...base, budget_usd: bad }).ok).toBe(false);
     }
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// P4-S2 part 2: the LIVE conversation path (SpineTurnAdapter -> ConverseLoop ->
+// ConverseSdkRunner), driven end to end over a scripted SDK.
+// --------------------------------------------------------------------------- //
+
+type Step = { text: string; usage: Record<string, number> };
+
+function converseSdk(steps: Step[], tail: unknown[] = []) {
+  return {
+    query: ({ options }: { options: Record<string, unknown> }) => {
+      const abort = options.abortController as AbortController;
+      return (async function* () {
+        for (const step of steps) {
+          if (abort.signal.aborted) return;
+          yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: step.text } } };
+          yield { type: "assistant", session_id: "sdk-1", message: { content: [{ type: "text", text: step.text }], usage: step.usage } };
+        }
+        for (const message of tail) {
+          if (abort.signal.aborted) return;
+          yield message;
+        }
+      })();
+    },
+    tool: (name: string, _description: string, _shape: unknown, handler: unknown) => ({ name, handler }),
+    createSdkMcpServer: (options: Record<string, unknown>) => ({ ...options }),
+  };
+}
+
+const CONVERSE_RESULT = {
+  type: "result",
+  subtype: "success",
+  num_turns: 1,
+  usage: { input_tokens: 10, output_tokens: 5, cache_creation_input_tokens: 0 },
+  total_cost_usd: 0.001,
+};
+
+async function converseTurn(sdk: unknown, extra: Record<string, unknown> = {}): Promise<HarnessTurnEvent[]> {
+  const adapter = new SpineTurnAdapter({
+    oauth: new FakeOAuthGrantProvider(),
+    appRun: new FakeAppRunClient(),
+    gate: new FakeGateClient(),
+    store: new FakeSessionStore(),
+    runnerFor: (grant) => new ConverseSdkRunner({ grant, sdkImport: async () => sdk }),
+  });
+  return collect(adapter.runTurn({
+    tenant_id: "demo-tenant",
+    session_id: "app-1",
+    turn_id: "turn-1",
+    drawing_id: "rooftop_demo",
+    text: "hello",
+    messages: [],
+    model: "claude-sonnet-5-5",
+    ...extra,
+  } as ConverseTurnInput));
+}
+
+function texts(events: HarnessTurnEvent[]): unknown[] {
+  return events.filter((e) => e.type === "text_delta").map((e) => e.data.text);
+}
+
+describe("per-turn USD budget on the live conversation runner", () => {
+  it("stops a budgeted converse turn over budget with turn_usage BEFORE turn_complete cap_hit", async () => {
+    // Sonnet list price: 10k in x $3 + 2k out x $15 = $0.06 per step; budget $0.05.
+    const step = { input_tokens: 10_000, output_tokens: 2_000 };
+    const events = await converseTurn(
+      converseSdk([{ text: "one", usage: step }, { text: "two", usage: step }], [CONVERSE_RESULT]),
+      { budget_usd: 0.05 },
+    );
+    const types = events.map((e) => e.type);
+    const usageAt = types.indexOf("turn_usage");
+    expect(usageAt).toBeGreaterThanOrEqual(0);
+    expect(usageAt).toBeLessThan(types.indexOf("turn_complete"));
+    expect(types.at(-1)).toBe("turn_complete");
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "cap_hit" });
+    const usage = events[usageAt].data as Record<string, unknown>;
+    expect(usage.cost_tokens).toBe(12_000);
+    expect(usage.total_cost_usd).toBe(0.06);
+    expect(usage.unmetered ?? []).not.toContain("cost_tokens");
+    const error = events.find((e) => e.type === "error")!.data.error as Record<string, unknown>;
+    expect(error.error_code).toBe("cap_hit");
+    // The step after the one that reached the budget was never relayed.
+    expect(texts(events)).toEqual(["one"]);
+  });
+
+  it("counts in integer units, so steps a float sum would under-count still trip the budget", async () => {
+    // Haiku input $1/MTok: $0.70 + $0.10 is 0.7999999999999999 in floats, < 0.8.
+    const events = await converseTurn(
+      converseSdk([
+        { text: "a", usage: { input_tokens: 700_000 } },
+        { text: "b", usage: { input_tokens: 100_000 } },
+        { text: "c", usage: { input_tokens: 1 } },
+      ], [CONVERSE_RESULT]),
+      { budget_usd: 0.8, model: "claude-haiku-5-5" },
+    );
+    expect(texts(events)).toEqual(["a", "b"]);
+    expect(events.find((e) => e.type === "turn_usage")!.data.total_cost_usd).toBe(0.8);
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "cap_hit" });
+    expect(0.7 + 0.1 < 0.8).toBe(true); // the float trap this guards against
+    expect(usdToUnits(0.7, "floor") + usdToUnits(0.1, "floor")).toBe(usdToUnits(0.8, "floor"));
+  });
+
+  it("prefers an SDK-reported running cost over the token estimate", async () => {
+    const events = await converseTurn(
+      converseSdk([{ text: "one", usage: { input_tokens: 10, output_tokens: 5 } }], [
+        { type: "system", subtype: "status", total_cost_usd: 0.2 },
+        { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "late" } } },
+        CONVERSE_RESULT,
+      ]),
+      { budget_usd: 0.1 },
+    );
+    expect(texts(events)).toEqual(["one"]);
+    expect(events.find((e) => e.type === "turn_usage")!.data.total_cost_usd).toBe(0.2);
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "cap_hit" });
+  });
+
+  it("leaves a converse turn without budget_usd unchanged, and an unreached budget changes nothing", async () => {
+    const script = (): unknown => converseSdk([{ text: "fine", usage: { input_tokens: 10, output_tokens: 5 } }], [CONVERSE_RESULT]);
+    const plain = await converseTurn(script());
+    expect(plain.map((e) => e.type)).toEqual(["text_delta", "turn_usage", "turn_complete"]);
+    expect(plain.at(-1)!.data).toEqual({ stop_reason: "end_turn" });
+    expect(plain[1].data.total_cost_usd).toBe(0.001);
+    expect(await converseTurn(script(), { budget_usd: 1 })).toEqual(plain);
+  });
+
+  it("the existing SDK-turn cap path already emits turn_usage before turn_complete cap_hit", async () => {
+    const events = await converseTurn(converseSdk([{ text: "x", usage: { input_tokens: 10, output_tokens: 5 } }], [
+      { ...CONVERSE_RESULT, subtype: "error_max_turns" },
+    ]));
+    const types = events.map((e) => e.type);
+    expect(types.indexOf("turn_usage")).toBeGreaterThanOrEqual(0);
+    expect(types.indexOf("turn_usage")).toBeLessThan(types.indexOf("turn_complete"));
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "cap_hit" });
+  });
+
+  it("refuses a malformed budget_usd before any stream (fails closed)", async () => {
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, "0.5", null]) {
+      await expect(converseTurn(converseSdk([], [CONVERSE_RESULT]), { budget_usd: bad })).rejects.toThrow(
+        "converse_turn_budget_invalid",
+      );
+    }
+  });
+
+  it("converts USD to integer units from the decimal form, flooring budgets and ceiling costs", () => {
+    expect(usdToUnits(0.29, "floor")).toBe(29_000_000n);
+    expect(usdToUnits(0.1 + 0.2, "floor")).toBe(30_000_000n);
+    expect(usdToUnits(0.1 + 0.2, "ceil")).toBe(30_000_001n);
+    expect(usdToUnits(1e-7, "floor")).toBe(10n);
+    expect(usdToUnits(1.5e-9, "ceil")).toBe(1n);
+    expect(usdToUnits(1.5e-9, "floor")).toBe(0n);
+    expect(() => usdToUnits(Number.NaN, "floor")).toThrow("converse_turn_budget_invalid");
+    expect(() => usdToUnits(-1, "floor")).toThrow("converse_turn_budget_invalid");
+  });
+});
+
+describe("author runner defence in depth (S-1)", () => {
+  it("passes tools: [] to the SDK query while keeping its MCP tools", async () => {
+    authorSdk.options.length = 0;
+    await new AgentSdkRunner({ maxWallTimeMs: 5_000 }).run({
+      description: "fixture",
+      systemPrompt: "fixture",
+      repoDir: ".",
+      grant: { kind: "api_key", apiKey: "fixture" },
+      toolset: {},
+    } as never).catch(() => undefined);
+    expect(authorSdk.options).toHaveLength(1);
+    const options = authorSdk.options[0];
+    expect(options.tools).toEqual([]);
+    expect(Object.keys(options.mcpServers as Record<string, unknown>)).toContain("author");
+    expect(options.allowedTools).toEqual(expect.arrayContaining([expect.stringMatching(/^mcp__author__/)]));
   });
 });
