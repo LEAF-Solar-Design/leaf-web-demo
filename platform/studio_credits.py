@@ -4,24 +4,45 @@ Money path (new Studio P4-S1, decision D9). Every amount is a ``Decimal`` USD
 value that fits NUMERIC(12,6); floats, ints and NaN are refused before any
 database access. Each mutation runs in its own SERIALIZABLE transaction on the
 caller's idle connection and retries only serialization failures and
-deadlocks. Anything unexpected raises and rolls the whole transaction back, so
-a failure never leaves a partial charge.
+deadlocks, up to ``DEFAULT_MAX_ATTEMPTS`` (16) times because every guest
+reserve contends on the one global ``trial_day`` counter row. Anything
+unexpected raises and rolls the whole transaction back, so a failure never
+leaves a partial charge. When every attempt fails with ``SerializationFailure``
+or ``DeadlockDetected`` the last exception propagates with nothing written;
+HTTP callers (P4-S3, P4-S5) map it to a retryable 503.
 
 One turn:
 
 1. :func:`reserve` computes ``remaining = granted - settled - open holds``,
    refuses ``turn_in_progress`` when the principal already has an open hold,
-   refuses ``insufficient_credit`` when ``remaining < min_usd``, charges the
-   hold to every daily cap through :mod:`counters` (refusing ``daily_cap``) and
-   records a hold of exactly ``remaining``. ``granted`` is a CUMULATIVE
-   ceiling (a guest's trial grant is the lifetime total, never refilled by
-   spend). For org usage principals the caller sets ``granted`` to the plan's
-   cumulative ceiling (:func:`set_granted`), never to the current headroom,
-   because ``remaining`` already subtracts what was spent and held.
+   sets ``amount = remaining`` (or ``min(remaining, max_hold_usd)`` when the
+   caller passes ``max_hold_usd``), refuses ``insufficient_credit`` when
+   ``remaining`` or ``amount`` is below ``min_usd``, charges ``amount`` to every
+   daily cap through :mod:`counters` (refusing ``daily_cap``) and records a
+   hold of exactly ``amount``. Guests leave ``max_hold_usd`` unset (their whole
+   remaining trial, at most $0.25, is the hold). Org usage callers pass
+   ``max_hold_usd=LEAF_TURN_BUDGET_MAX_USD`` so a crashed or swept turn bills
+   at most one turn budget, never the whole $50 or $200 plan. ``granted`` is a
+   CUMULATIVE ceiling (a guest's trial grant is the lifetime total, never
+   refilled by spend). For org usage principals the caller sets ``granted`` to
+   the plan's cumulative ceiling (:func:`set_granted`), never to the current
+   headroom, because ``remaining`` already subtracts what was spent and held.
 2. :func:`settle` charges the turn's measured usage, or the full hold when the
    usage is missing, releases the unused part of the daily caps, marks the
    hold settled and writes one ``studio_usage_events`` row. A second settle of
-   the same hold returns the first result unchanged.
+   the same hold returns the first result unchanged. The caller contract:
+
+   - Measured usage (``turn_usage.total_cost_usd``): pass it as ``usage_usd``.
+     Usage above the hold (overshoot) is charged in full and the overshoot is
+     added to the hold's daily counters, because the money is already spent.
+   - Dispatch failed BEFORE the harness ran (``TurnBusy``,
+     ``TurnRejected(..., pre_harness=True)``): pass ``usage_usd=Decimal("0")``.
+     That charges nothing, releases the whole hold and every daily cap charge,
+     and frees the principal for a new hold. The ``turn_ref`` stays consumed:
+     reserving it again is refused ``turn_ref_used``.
+   - Post-dispatch outcome unknown, or ``total_cost_usd`` missing: pass
+     ``usage_usd=None``. The full hold is charged (source ``full_hold``) and
+     the caller alarms.
 3. :func:`sweep` settles stale open holds at the full hold.
 
 Daily caps are stored as integer micro-USD (1 USD = 1000000) in
@@ -50,7 +71,9 @@ _T = TypeVar("_T")
 MICRO_USD = Decimal("0.000001")
 MAX_USD = Decimal("999999.999999")
 DEFAULT_MIN_USD = Decimal("0.05")
-DEFAULT_MAX_ATTEMPTS = 8
+# Every guest reserve contends on the global trial_day counter row, so the
+# retry budget is sized for that hot row, not for per-principal conflicts.
+DEFAULT_MAX_ATTEMPTS = 16
 PRINCIPAL_KINDS = ("guest", "org")
 PAYERS = ("leaf_trial", "leaf_usage", "byok")
 DEFAULT_PAYER = {"guest": "leaf_trial", "org": "leaf_usage"}
@@ -240,6 +263,12 @@ def _serializable(
     ``retry_unique`` also retries a unique violation. That is safe only for
     operations that re-read every decision input; a concurrent insert that the
     stale snapshot missed is then observed on the retry.
+
+    Each failed attempt rolls its transaction back completely, so no hold,
+    counter or account change survives it. When all ``max_attempts`` fail with
+    ``SerializationFailure`` or ``DeadlockDetected`` (for example sustained
+    contention on the global ``trial_day`` counter), the last exception
+    propagates with nothing written; HTTP callers map it to a retryable 503.
     """
     retryable: Tuple[type, ...] = (SerializationFailure, DeadlockDetected)
     if retry_unique:
@@ -348,20 +377,31 @@ def set_granted(
 def reserve(
     conn: Any, principal: Any, *, turn_ref: str,
     daily_caps: Sequence[Tuple[str, Decimal]] = (),
-    min_usd: Decimal = DEFAULT_MIN_USD, payer: Optional[str] = None,
+    min_usd: Decimal = DEFAULT_MIN_USD,
+    max_hold_usd: Optional[Decimal] = None,
+    payer: Optional[str] = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> Union[Hold, Refusal]:
-    """Hold the principal's whole remaining credit for one turn, or refuse.
+    """Hold the principal's remaining credit for one turn, or refuse.
 
-    Replaying the same ``turn_ref`` for the same principal while its hold is
-    open returns that hold without charging anything again. A ``turn_ref``
+    The hold is ``remaining`` (guests, ``max_hold_usd=None``) or
+    ``min(remaining, max_hold_usd)`` (org usage callers pass
+    ``LEAF_TURN_BUDGET_MAX_USD`` so a crashed or swept turn can never bill the
+    whole plan). ``insufficient_credit`` is refused when ``remaining`` or that
+    amount is below ``min_usd``; only the held amount is charged to the daily
+    caps. Replaying the same ``turn_ref`` for the same principal while its hold
+    is open returns that hold without charging anything again. A ``turn_ref``
     that belongs to another principal or to a settled turn is refused with
-    ``turn_ref_used``. A refusal commits nothing.
+    ``turn_ref_used``. A refusal commits nothing. Exhausting ``max_attempts``
+    on ``SerializationFailure`` or ``DeadlockDetected`` re-raises it with
+    nothing written (callers answer a retryable 503).
     """
     principal = _principal(principal)
     turn_ref = _text(turn_ref, "turn_ref", MAX_TEXT)
     caps = _caps(daily_caps)
     minimum = _exact_usd(min_usd, "min_usd", positive=True)
+    max_hold = (None if max_hold_usd is None
+                else _exact_usd(max_hold_usd, "max_hold_usd", positive=True))
     payer = _payer(principal, payer)
     attempts = _attempts(max_attempts)
 
@@ -395,10 +435,10 @@ def reserve(
                 return Refusal("turn_ref_used", _public_remaining(remaining))
             if open_holds:
                 return Refusal("turn_in_progress", _public_remaining(remaining))
-            if remaining < minimum:
+            amount = remaining if max_hold is None else min(remaining, max_hold)
+            if remaining < minimum or amount < minimum:
                 return Refusal("insufficient_credit", _public_remaining(remaining))
 
-            amount = remaining
             amount_micro = _micro(amount)
             day = cur.execute(
                 "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day"
@@ -442,11 +482,31 @@ def settle(
 ) -> Settlement:
     """Settle one hold exactly once.
 
-    ``usage_usd=None`` (usage missing) charges the full hold with source
-    ``full_hold``; the caller should alarm. Measured usage above the hold is
-    charged in full and added to the hold's daily counters without a limit, because
-    the money is already spent. Settling an already settled hold returns the
-    stored result with ``replayed=True`` and changes nothing.
+    Measured usage is rounded UP to the micro-dollar and charged with source
+    ``turn_usage``; the unused part of the hold is released from every daily
+    cap row in ``studio_credit_hold_caps``.
+
+    - Overshoot (``usage_usd > hold``): the full usage is charged
+      (``released_usd = 0``), added to ``studio_credit_accounts.settled_usd``,
+      and the overshoot delta is added to every daily counter the hold charged
+      without a limit, because the money is already spent. That is a direct
+      ``UPDATE ... SET value = value + delta``: ``counters.py``
+      ``consume_in_transaction(..., limit=None)`` cannot be used because
+      PostgreSQL cannot infer the type of the untyped ``%(limit)s IS NULL``
+      parameter (counters.py lines 73 and 77) and raises ``AmbiguousParameter``.
+      A missing counter row raises ``LedgerInconsistent``.
+    - Pre-dispatch failure (``TurnBusy``,
+      ``TurnRejected(..., pre_harness=True)``): callers MUST pass
+      ``usage_usd=Decimal("0")``. That writes ``charged_usd = 0``,
+      ``released_usd = hold``, source ``turn_usage``, adds 0 to the account,
+      releases 100% of every daily cap charge and frees the principal for a new
+      hold. The ``turn_ref`` stays consumed (``turn_ref_used`` on reuse).
+    - Outcome unknown or ``total_cost_usd`` missing: callers MUST pass
+      ``usage_usd=None``, which charges the full hold with source
+      ``full_hold``; the caller alarms.
+
+    Settling an already settled hold returns the stored result with
+    ``replayed=True`` and changes nothing.
     """
     hold_uuid = _hold_uuid(hold_id)
     usage = None if usage_usd is None else _usage_usd(usage_usd)

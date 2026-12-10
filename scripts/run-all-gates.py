@@ -530,7 +530,7 @@ def build_suites() -> List[Suite]:
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         Suite("platform-studio-credits", "platform Studio credits ledger reserve, settle and sweep",
               "pytest", REPO_PARENT,
-              _py_pytest(f"{repo_name}/platform/tests/test_studio_credits.py"), 11,
+              _py_pytest(f"{repo_name}/platform/tests/test_studio_credits.py"), 18,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         # --- scripts/ (cwd=SCRIPTS_DIR) --- #
