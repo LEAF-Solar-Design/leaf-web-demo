@@ -71,6 +71,9 @@ import { handleLabGeneration, handleLabFence, LAB_GENERATION_MAX_BODY_BYTES, LAB
 import { handleLabOps, handleLabChanges, LAB_OPS_MAX_BODY_BYTES, LAB_CHANGES_MAX_BODY_BYTES } from "./lab/labHistory.js";
 import { classifyRoute } from "./routing.js";
 import {
+  HOST_RUN_MAX_BODY_BYTES, HOST_RUN_PATH, runArchicadHostRun, type HostRunOptions,
+} from "./hostRun/archicadHostRun.js";
+import {
   DEFAULT_TENANT,
   PROJECT_REPOSITORY_INVERSE_PRODUCER_CONTRACT,
   PROJECT_REPOSITORY_SOURCE_WITNESS_CONTRACT,
@@ -877,6 +880,9 @@ export function createHarness(ports: HarnessPorts, opts?: {
    * coalesces and caches). Absent -> /ready answers 404, which the app's harness
    * dependency reads as "older harness" and falls back to /health. */
   readiness?: () => Promise<StoreReadiness>;
+  /** POST /internal/host-run spawn overrides (tests). The binary defaults to
+   * LEAF_ARCHICAD_COMPILE_BIN; unset -> 503 host_emulator_unavailable. */
+  hostRun?: Omit<HostRunOptions, "signal">;
 }): Harness {
   const loop = new AuthorLoop(ports);
   const explicitAuth = opts?.auth ?? null;
@@ -1028,6 +1034,39 @@ export function createHarness(ports: HarnessPorts, opts?: {
           res.off("close", onClose);
         }
         return;
+      }
+
+      if (path === HOST_RUN_PATH) {
+        // leaf.host-run/v1: run an authored package in the host emulator. Secret always required.
+        res.setHeader("cache-control", "private, no-store");
+        res.setHeader("x-content-type-options", "nosniff");
+        const requiredAuth = harnessAuthDenial(req, { ...auth, enabled: true });
+        if (requiredAuth) return send(res, 401, requiredAuth);
+        if (method !== "POST") return send(res, 405, { error: { code: "invalid_request" } });
+        let body: Record<string, unknown>;
+        try {
+          if (requestUrl.search) throw new Error();
+          body = await readJsonBody(req, HOST_RUN_MAX_BODY_BYTES, true, false, true);
+        } catch (error) {
+          if (res.destroyed) return;
+          return send(res, error instanceof AuthorLoopError && error.status === 413 ? 413 : 400,
+            { error: { code: "invalid_request" } });
+        }
+        const abort = new AbortController();
+        const onClose = (): void => { if (!res.writableEnded) abort.abort(); };
+        res.on("close", onClose);
+        try {
+          const outcome = await runArchicadHostRun(body, { ...opts?.hostRun, signal: abort.signal });
+          if (res.destroyed) return;
+          if (outcome.status === 200) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(outcome.body);
+            return;
+          }
+          return send(res, outcome.status, { error: { code: outcome.code } });
+        } finally {
+          res.off("close", onClose);
+        }
       }
 
       if (path === "/internal/author/staged-source") {
