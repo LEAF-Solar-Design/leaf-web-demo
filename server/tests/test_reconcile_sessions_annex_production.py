@@ -865,7 +865,9 @@ def test_exact_parity_still_refuses_a_malformed_annex_table(tmp_path, _template,
     conn.close()
     assert RECONCILE.main(["--mode", "parity", "--scope", "all", "--require-exact", "--sqlite", str(path),
                            "--receipt", str(tmp_path / "parity.json")]) == 2
-    assert "SQLite session_checkpoints missing columns" in capsys.readouterr().err
+    receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert not receipt["success"] and not receipt["completed"]
+    assert "SQLite session_checkpoints missing columns" in json.dumps(receipt), receipt
 
 
 @requires_database
