@@ -456,6 +456,10 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
   }
 
   async *run(input: ConverseRunInput) {
+    // This runner cannot meter a per-turn USD budget: refuse before any model call (S2b-5).
+    if ((input as ConverseRunInput & { budgetUsd?: unknown }).budgetUsd !== undefined) {
+      throw new Error("converse_turn_budget_unsupported_provider");
+    }
     const identity = this.options.identity ?? { provider: "openai" as const };
     for await (const event of this.runInner(input)) {
       yield event.type === "usage"

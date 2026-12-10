@@ -72,7 +72,8 @@ import sys
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from decimal import Decimal, InvalidOperation
+from typing import Any, Dict, List, Optional, Union
 
 import requests
 
@@ -123,41 +124,54 @@ def is_allowed_model(model: Optional[str]) -> bool:
 # maximum, never rejected for being high. A missing, unparsable, non-finite or
 # non-positive env value falls back to the default, so a bad deploy setting can
 # never widen the clamp to "unlimited".
-TURN_BUDGET_MAX_USD_DEFAULT = 1.00
+TURN_BUDGET_MAX_USD_DEFAULT = Decimal("1.00")
 
 
-def turn_budget_max_usd() -> float:
+def turn_budget_max_usd() -> Decimal:
+    """The env clamp as an exact Decimal; bad or absent values fall back to the default."""
     raw = (os.environ.get("LEAF_TURN_BUDGET_MAX_USD") or "").strip()
     if not raw:
         return TURN_BUDGET_MAX_USD_DEFAULT
     try:
-        value = float(raw)
-    except ValueError:
+        value = Decimal(raw)
+    except InvalidOperation:
         return TURN_BUDGET_MAX_USD_DEFAULT
-    if not math.isfinite(value) or value <= 0:
+    if not value.is_finite() or value <= 0:
         return TURN_BUDGET_MAX_USD_DEFAULT
     return value
 
 
-def clamp_turn_budget(budget_usd: Any) -> Optional[float]:
-    """None stays None (no budget). A finite number > 0 is clamped to the env
-    maximum. Anything else (bool, string, NaN, inf, <= 0) raises ValueError."""
+def clamp_turn_budget(budget_usd: Any) -> Optional[Decimal]:
+    """None stays None (no budget). A finite number > 0 is clamped, as an exact
+    Decimal, to the env maximum. Anything else (bool, string, NaN, inf, <= 0)
+    raises ValueError. Floats convert via their shortest decimal form."""
     if budget_usd is None:
         return None
-    if isinstance(budget_usd, bool) or not isinstance(budget_usd, (int, float)):
+    if isinstance(budget_usd, bool) or not isinstance(budget_usd, (int, float, Decimal)):
         raise ValueError("budget_usd must be a number")
-    value = float(budget_usd)
-    if not math.isfinite(value) or value <= 0:
+    if isinstance(budget_usd, float):
+        if not math.isfinite(budget_usd):
+            raise ValueError("budget_usd must be a finite number greater than 0")
+        dec = Decimal(str(budget_usd))
+    elif isinstance(budget_usd, int):
+        dec = Decimal(budget_usd)
+    else:
+        if not budget_usd.is_finite():
+            raise ValueError("budget_usd must be a finite number greater than 0")
+        dec = budget_usd
+    if dec <= 0:
         raise ValueError("budget_usd must be a finite number greater than 0")
-    return min(value, turn_budget_max_usd())
+    return min(dec, turn_budget_max_usd())
 
 
-def forward_turn_budget(payload: Dict[str, Any], budget_usd: Optional[float]) -> None:
-    """Add the clamped budget to the harness /turn body. Absent leaves the body
-    byte-identical to a turn without a budget."""
+def forward_turn_budget(
+    payload: Dict[str, Any], budget_usd: Optional[Union[Decimal, float, int]]
+) -> None:
+    """Add the clamped budget to the harness /turn body as a finite JSON number.
+    Absent leaves the body byte-identical to a turn without a budget."""
     clamped = clamp_turn_budget(budget_usd)
     if clamped is not None:
-        payload["budget_usd"] = clamped
+        payload["budget_usd"] = float(clamped)
 
 
 # Keep in step with harness/src/redact.ts MIN_REDACTABLE_SECRET_LEN and with
@@ -843,7 +857,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                credential_grant: Optional[Dict[str, Any]] = None,
                images: Optional[List[Dict[str, str]]] = None,
                answers: Optional[Dict[str, Any]] = None,
-               budget_usd: Optional[float] = None,
+               budget_usd: Optional[Union[Decimal, float, int]] = None,
                tier: Optional[str] = None,
                subject: Optional[str] = None,
                queued_id: Optional[str] = None,
@@ -2567,6 +2581,15 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
     _register_canceller(turn_id, _cancel)
 
     def _drain() -> None:
+        # S2b-2: the harness ends a capped turn turn_usage -> error{cap_hit} ->
+        # turn_complete{cap_hit}. The cap_hit error is published but does NOT claim
+        # the terminal; the turn_complete that follows does, so the durable record,
+        # the ledger and the journal all read stop_reason="cap_hit".
+        pending_cap_hit = False
+
+        def _cap_hit_terminal() -> tuple:
+            return "turn_complete", {"stop_reason": "cap_hit"}
+
         try:
             for raw_line in resp.iter_lines(decode_unicode=True):
                 if terminal_flag.is_set():
@@ -2695,14 +2718,23 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                 # a reload after it lapsed renders Expired, not Approve/Deny.
                 if ev_type in ("proposed_run", "confirmation_required", "plan_proposed"):
                     data = approval_event_with_deadline(tenant_id, data)
+                cap_hit_error = (
+                    ev_type == "error" and isinstance(data, dict)
+                    and isinstance(data.get("error"), dict)
+                    and data["error"].get("error_code") == "cap_hit"
+                )
                 terminal_data: Optional[Dict[str, Any]] = None
                 with terminal_lock:
                     if terminal_flag.is_set():
                         break
                     session_store.append_event(session_id, turn_id, ev_type, data)
-                    if ev_type in ("turn_complete", "error"):
+                    if cap_hit_error:
+                        pending_cap_hit = True  # published; turn_complete claims below
+                    elif ev_type in ("turn_complete", "error"):
                         terminal_data = (
-                            data if ev_type == "turn_complete"
+                            dict(data, stop_reason="cap_hit")
+                            if ev_type == "turn_complete" and pending_cap_hit
+                            else data if ev_type == "turn_complete"
                             else dict(data, stop_reason="error")
                         )
                         terminal_flag.set()  # claimed atomically with the append above
@@ -2716,7 +2748,11 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
             # fault, and must read identically to the watchdog's own terminal
             # event — otherwise which one the caller sees is a coin flip.
             # Decided INSIDE the one-shot lock (see `resolve`), never before it.
-            _end_once(resolve=lambda exc=exc: _drain_terminal(deadline, exc))
+            # A stream that dies after a published cap_hit error still closes as
+            # the cap (S2b-2), never as a generic internal error.
+            _end_once(resolve=(
+                _cap_hit_terminal if pending_cap_hit
+                else (lambda exc=exc: _drain_terminal(deadline, exc))))
         finally:
             # A stream that simply ENDED without a terminal event gets the same
             # treatment: past the deadline it is expiry and must read like the
@@ -2724,7 +2760,10 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
             # terminalize the turn with NO event at all when the drain wins and
             # `turn_complete{timeout}` when the watchdog wins — leaving the CAS
             # released but the client still showing the turn in flight.
-            _end_once(resolve=lambda: _eof_terminal(deadline))
+            # EOF right after error{cap_hit} (no turn_complete line) closes as cap_hit.
+            _end_once(resolve=(
+                _cap_hit_terminal if pending_cap_hit
+                else (lambda: _eof_terminal(deadline))))
             _drop_canceller(turn_id)
             try:
                 resp.close()
