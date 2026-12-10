@@ -117,6 +117,20 @@ class PostgresCustomizationStore(SQLiteCustomizationStore):
 
     ensure_started = initialize
 
+    def _project_plugin_references(self, conn: Any, tenant_id: str, change_set_id: str) -> int:
+        """Live platform ``built_tools`` rows (project plugin versions) recorded from this build.
+
+        Deleting a build a project still lists as a plugin version would leave that
+        version (and possibly ``projects.active_built_tool_id``) pointing at a tool that
+        can no longer be read, so the delete refuses instead of clearing the pointer.
+        """
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM built_tools WHERE org_id::text = ? "
+            "AND source_ref = ? AND deleted_at IS NULL",
+            (tenant_id, change_set_id),
+        ).fetchone()
+        return int(row["n"])
+
     @contextmanager
     def _connection(self) -> Iterator[_PostgresConnection]:
         self.initialize()
