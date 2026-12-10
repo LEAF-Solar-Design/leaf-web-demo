@@ -124,7 +124,7 @@ def refusal_for_store_response(status: int, body: Any) -> StoreSyncRefusal:
     elif status == 403:
         return StoreSyncRefusal("STORE_LOCKED", 409, "The drawing is checked out in AutoCAD or another tab. Try again when it is released.", True)
     elif status == 503:
-        return StoreSyncRefusal("STORE_UNAVAILABLE", 503, "The drawing store is unavailable. Try again.", True)
+        return StoreSyncRefusal("STORE_UNAVAILABLE", 503, "The drawing store is unavailable. Try again." + suffix, True)
     else:
         msg = "The drawing could not be sent to AutoCAD." + suffix
         return StoreSyncRefusal("STORE_SYNC_FAILED", 502, msg, False)
