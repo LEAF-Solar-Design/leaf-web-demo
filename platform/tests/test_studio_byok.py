@@ -1,0 +1,300 @@
+"""New Studio BYO Anthropic key vault (P4-S6b). SECRET PATH.
+
+Invariants proved here: zero-spend validation (one GET /v1/models, no
+/v1/messages), refusal before KMS or storage, KMS context and GCM AAD binding
+to the org, metadata-only reads, rotation, physical delete, and that the
+plaintext key never reaches a raw column. KMS and Anthropic are in-process
+fakes; the PostgreSQL tests use the session database the conftest migrates and
+skip without DATABASE_URL (through ``make_org``) like their neighbours.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import re
+import uuid
+
+import pytest
+
+from leaf_platform import db, studio_byok as byok
+
+KEY_A = "sk-ant-api03-" + "A" * 40 + "wxyz"
+KEY_B = "sk-ant-api03-" + "B" * 40 + "5678"
+SENTINEL = "sk-ant-api03-SENTINEL-DO-NOT-LEAK-9f8e7d6c5b4a1234"
+HMAC_KEY = b"h" * 32
+
+
+class FakeResponse:
+    def __init__(self, status_code):
+        self.status_code = status_code
+
+
+class FakeHttp:
+    """Records every GET; answers a fixed status or raises."""
+
+    def __init__(self, status=200, raises=None):
+        self.status = status
+        self.raises = raises
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if self.raises is not None:
+            raise self.raises
+        return FakeResponse(self.status)
+
+    def post(self, *_a, **_kw):  # pragma: no cover - must never be called
+        raise AssertionError("validation must never POST (token spend)")
+
+
+class FakeKms:
+    """Envelope KMS double. ``strict`` enforces the encryption context."""
+
+    def __init__(self, strict=True):
+        self.strict = strict
+        self.blobs = {}
+        self.calls = []
+
+    def generate_data_key(self, **kwargs):
+        self.calls.append(("generate_data_key", kwargs))
+        plaintext = os.urandom(32)
+        blob = b"kms-blob-" + os.urandom(16)
+        self.blobs[blob] = (plaintext, dict(kwargs["EncryptionContext"]))
+        return {"Plaintext": plaintext, "CiphertextBlob": blob,
+                "KeyId": "arn:aws:kms:us-east-1:000000000000:key/test"}
+
+    def decrypt(self, **kwargs):
+        self.calls.append(("decrypt", kwargs))
+        plaintext, context = self.blobs[bytes(kwargs["CiphertextBlob"])]
+        if self.strict and kwargs.get("EncryptionContext") != context:
+            raise RuntimeError("InvalidCiphertextException")
+        return {"Plaintext": plaintext}
+
+
+def _raw(org_id):
+    with db.connection() as conn:
+        return conn.execute(
+            "SELECT ciphertext, nonce, encrypted_data_key, kms_key_id, fingerprint_hmac, "
+            "last4, created_at, updated_at FROM studio_byok_keys WHERE org_id = %s",
+            (org_id,),
+        ).fetchone()
+
+
+def _count(org_id):
+    with db.connection() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM studio_byok_keys WHERE org_id = %s", (org_id,),
+        ).fetchone()["n"]
+
+
+def _save(org_id, key, kms, http=None):
+    with db.connection() as conn:
+        return byok.save_key(conn, org_id, key, kms=kms, http=http or FakeHttp(200),
+                             hmac_key=HMAC_KEY)
+
+
+def _decrypt(org_id, kms):
+    with db.connection() as conn:
+        # The plan gate belongs to P4-S5's studio_accounts; these prove the envelope.
+        return byok.decrypt_for_turn(conn, org_id, kms=kms, require_active_plan=False)
+
+
+@pytest.mark.parametrize("bad", [
+    None, 12345, "sk-ant-short", "sk-ant-" + "x" * 600, "sk-ant-api03 with space xxxxxx",
+    "sk-ant-api03-é" + "x" * 20, "sk-ant-api03-tab\t" + "x" * 20, "pk-live-" + "x" * 30,
+])
+def test_format_refusals_never_reach_anthropic(bad):
+    http = FakeHttp(200)
+    with pytest.raises(byok.ByokFormatError) as raised:
+        byok.validate_anthropic_key(bad, http=http)
+    assert http.calls == []
+    assert str(raised.value) == "API key format is invalid"
+
+
+def test_validation_is_one_zero_spend_models_call_and_fails_closed():
+    http = FakeHttp(200)
+    byok.validate_anthropic_key(KEY_A, http=http)
+    assert http.calls == [(
+        "https://api.anthropic.com/v1/models?limit=1",
+        {"headers": {"x-api-key": KEY_A, "anthropic-version": "2023-06-01"},
+         "timeout": (2, 5), "allow_redirects": False},
+    )]
+    for status in (401, 403):
+        with pytest.raises(byok.ByokInvalidKeyError):
+            byok.validate_anthropic_key(KEY_A, http=FakeHttp(status))
+    for status in (301, 404, 429, 500, 529):
+        with pytest.raises(byok.ByokValidationUnavailableError):
+            byok.validate_anthropic_key(KEY_A, http=FakeHttp(status))
+    with pytest.raises(byok.ByokValidationUnavailableError) as raised:
+        byok.validate_anthropic_key(KEY_A, http=FakeHttp(raises=OSError("network down")))
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+
+def test_save_get_rotate_delete_round_trip(make_org):
+    org = make_org().org_id
+    kms = FakeKms()
+    http = FakeHttp(200)
+    saved = _save(org, KEY_A, kms, http)
+
+    assert len(http.calls) == 1 and "/v1/models" in http.calls[0][0]
+    assert [name for name, _ in kms.calls] == ["generate_data_key"]
+    generate = kms.calls[0][1]
+    assert generate["KeySpec"] == "AES_256"
+    assert generate["EncryptionContext"] == {"purpose": "leaf-studio-byok", "org_id": str(org)}
+    expected_fp = hmac.new(HMAC_KEY, KEY_A.encode(), hashlib.sha256).hexdigest()
+    assert saved["configured"] is True and saved["last4"] == "wxyz"
+    assert saved["fingerprint_hmac"] == expected_fp and saved["updated_at"]
+
+    first = _raw(org)
+    assert len(bytes(first["nonce"])) == 12
+    assert re.fullmatch(r"[0-9a-f]{64}", first["fingerprint_hmac"])
+    assert first["last4"] == "wxyz" and bytes(first["encrypted_data_key"]).startswith(b"kms-blob-")
+    assert KEY_A.encode() not in bytes(first["ciphertext"])
+
+    kms.calls.clear()
+    with db.connection() as conn:
+        status = byok.get_key_status(conn, org)
+    assert status == {"configured": True, "last4": "wxyz", "fingerprint_hmac": expected_fp,
+                      "updated_at": status["updated_at"]}
+    assert kms.calls == []
+
+    _save(org, KEY_B, kms)
+    second = _raw(org)
+    assert bytes(second["nonce"]) != bytes(first["nonce"])
+    assert bytes(second["ciphertext"]) != bytes(first["ciphertext"])
+    assert second["last4"] == "5678" and second["updated_at"] >= first["updated_at"]
+    assert _decrypt(org, kms) == KEY_B
+
+    with db.connection() as conn:
+        assert byok.delete_key(conn, org) == byok.EMPTY_STATUS
+    assert _count(org) == 0
+    with db.connection() as conn:
+        assert byok.get_key_status(conn, org)["configured"] is False
+    assert _decrypt(org, kms) is None
+
+
+@pytest.mark.parametrize(("http", "error"), [
+    (FakeHttp(401), byok.ByokInvalidKeyError),
+    (FakeHttp(403), byok.ByokInvalidKeyError),
+    (FakeHttp(500), byok.ByokValidationUnavailableError),
+    (FakeHttp(raises=TimeoutError()), byok.ByokValidationUnavailableError),
+])
+def test_unvalidated_key_never_reaches_kms_or_storage(make_org, http, error):
+    org = make_org().org_id
+    kms = FakeKms()
+    with pytest.raises(error):
+        _save(org, KEY_A, kms, http)
+    assert kms.calls == []
+    assert _count(org) == 0
+
+
+def test_decrypt_refuses_tamper_cross_org_aad_and_wrong_context(make_org):
+    org_a, org_b = make_org().org_id, make_org().org_id
+    strict, lenient = FakeKms(strict=True), FakeKms(strict=False)
+    _save(org_a, KEY_A, strict)
+    assert _decrypt(org_a, strict) == KEY_A
+    decrypt_call = strict.calls[-1][1]
+    assert decrypt_call["EncryptionContext"] == {"purpose": "leaf-studio-byok", "org_id": str(org_a)}
+
+    # Tampered ciphertext: GCM authentication fails.
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE studio_byok_keys SET ciphertext = "
+            "set_byte(ciphertext, 0, get_byte(ciphertext, 0) # 1) WHERE org_id = %s", (org_a,))
+    with pytest.raises(byok.ByokDecryptError):
+        _decrypt(org_a, strict)
+
+    # A row copied to another org: KMS refuses the context; with a KMS that
+    # ignored context, the org-bound AAD still refuses it.
+    _save(org_a, KEY_A, lenient)
+    lenient.blobs.update(strict.blobs)
+    strict.blobs.update(lenient.blobs)
+    with db.connection() as conn:
+        conn.execute(
+            "INSERT INTO studio_byok_keys (org_id, ciphertext, nonce, encrypted_data_key, "
+            "kms_key_id, fingerprint_hmac, last4) SELECT %s, ciphertext, nonce, "
+            "encrypted_data_key, kms_key_id, fingerprint_hmac, last4 FROM studio_byok_keys "
+            "WHERE org_id = %s", (org_b, org_a))
+    assert _decrypt(org_a, lenient) == KEY_A
+    with pytest.raises(byok.ByokDecryptError):
+        _decrypt(org_b, strict)
+    with pytest.raises(byok.ByokDecryptError):
+        _decrypt(org_b, lenient)
+
+
+def test_sentinel_never_stored_in_raw_columns(make_org):
+    org = make_org().org_id
+    _save(org, SENTINEL, FakeKms())
+    with db.connection() as conn:
+        row = conn.execute(
+            "SELECT ciphertext, nonce, encrypted_data_key, kms_key_id, fingerprint_hmac, last4, "
+            "row_to_json(k)::text AS whole FROM studio_byok_keys k WHERE org_id = %s",
+            (org,),
+        ).fetchone()
+    needle = SENTINEL.encode()
+    for column in ("ciphertext", "nonce", "encrypted_data_key"):
+        assert needle not in bytes(row[column])
+    for column in ("kms_key_id", "fingerprint_hmac", "last4", "whole"):
+        assert SENTINEL not in row[column]
+        assert needle.hex() not in row[column]
+
+
+def test_vault_routes_return_metadata_only_and_never_decrypt(make_org, client, monkeypatch):
+    org = make_org().org_id
+    kms, http = FakeKms(), FakeHttp(200)
+    monkeypatch.setattr(byok, "_default_kms", lambda: kms)
+    monkeypatch.setattr(byok, "_default_http", lambda: http)
+    monkeypatch.setattr(byok, "fingerprint_hmac_key", lambda: HMAC_KEY)
+    monkeypatch.setattr(byok, "decrypt_for_turn", lambda *_a, **_kw: pytest.fail("route decrypted"))
+    headers = {"X-Org-Id": str(org)}
+
+    monkeypatch.delenv("LEAF_ALLOW_INSECURE_CREDENTIAL", raising=False)
+    monkeypatch.delenv("LEAF_TRUST_FORWARDED_PROTO", raising=False)
+    plain = client.put("/api/studio/byok/key", json={"api_key": KEY_A}, headers=headers)
+    assert plain.status_code == 400 and http.calls == []
+    spoofed = client.put("/api/studio/byok/key", json={"api_key": KEY_A},
+                         headers={**headers, "X-Forwarded-Proto": "https"})
+    assert spoofed.status_code == 400
+
+    monkeypatch.setenv("LEAF_ALLOW_INSECURE_CREDENTIAL", "1")
+    put = client.put("/api/studio/byok/key", json={"api_key": KEY_A}, headers=headers)
+    assert put.status_code == 200, put.text
+    assert put.headers["cache-control"] == "no-store"
+    assert set(put.json()) == {"configured", "last4", "fingerprint_hmac", "updated_at"}
+    assert put.json()["last4"] == "wxyz"
+
+    kms.calls.clear()
+    got = client.get("/api/studio/byok/key", headers=headers)
+    assert got.status_code == 200 and got.headers["cache-control"] == "no-store"
+    assert got.json()["configured"] is True and kms.calls == []
+
+    bad_shape = client.put("/api/studio/byok/key", json={"apiKey": KEY_A}, headers=headers)
+    assert bad_shape.status_code == 422 and KEY_A not in bad_shape.text
+
+    gone = client.delete("/api/studio/byok/key", headers=headers)
+    assert gone.status_code == 200 and gone.headers["cache-control"] == "no-store"
+    assert gone.json() == {"configured": False, "last4": None, "fingerprint_hmac": None,
+                           "updated_at": None}
+    assert _count(org) == 0
+
+
+def test_hmac_key_loader_fails_closed(monkeypatch):
+    class Secrets:
+        def __init__(self, value):
+            self.value = value
+
+        def get_secret_value(self, SecretId):
+            if isinstance(self.value, Exception):
+                raise self.value
+            return {"SecretString": self.value}
+
+    monkeypatch.setenv(byok.HMAC_SECRET_ID_ENV, f"test/{uuid.uuid4().hex}")
+    for value in (RuntimeError("denied"), "short", None):
+        monkeypatch.setattr(byok, "_hmac_cache", None)
+        monkeypatch.setattr(byok, "_secrets_client_factory", lambda value=value: Secrets(value))
+        with pytest.raises(byok.ByokUnavailableError):
+            byok.fingerprint_hmac_key()
+    monkeypatch.setattr(byok, "_hmac_cache", None)
+    monkeypatch.setattr(byok, "_secrets_client_factory", lambda: Secrets("k" * 40))
+    assert byok.fingerprint_hmac_key() == b"k" * 40

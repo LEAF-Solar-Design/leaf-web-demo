@@ -43,6 +43,8 @@ from .binding_grant_issuance import router as binding_grant_router
 router.include_router(binding_grant_router)
 from .workspace_scope import router as workspace_scope_router
 router.include_router(workspace_scope_router)
+from .studio_byok_api import router as studio_byok_router
+router.include_router(studio_byok_router)
 LOGGER = logging.getLogger(__name__)
 
 

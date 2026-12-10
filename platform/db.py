@@ -514,6 +514,11 @@ _REQUIRED_COLUMNS = {
         "event_id", "principal_kind", "principal_id", "turn_ref", "usd", "source",
         "payer", "created_at",
     },
+    # New Studio BYO Anthropic key vault (0128, platform/studio_byok.py).
+    "studio_byok_keys": {
+        "org_id", "ciphertext", "nonce", "encrypted_data_key", "kms_key_id",
+        "fingerprint_hmac", "last4", "created_at", "updated_at",
+    },
 }
 
 # Each selector adds the tables its PostgreSQL implementation reads or writes.
@@ -1375,6 +1380,26 @@ _REQUIRED_CONSTRAINTS = {
     "studio_usage_events_payer_check": _catalog_contract(
         "studio_usage_events", "CHECK",
         "payer = ANY (ARRAY['leaf_trial', 'leaf_usage', 'byok'])"),
+    # 0128 studio BYO key vault. The nonce length and the hex fingerprint are
+    # what decrypt and display rely on, so a drifted check fails readiness.
+    "studio_byok_keys_pkey": _catalog_contract(
+        "studio_byok_keys", "PRIMARY KEY (org_id)"),
+    "studio_byok_keys_org_fkey": _catalog_contract(
+        "studio_byok_keys", "FOREIGN KEY (org_id)", "REFERENCES orgs(org_id)",
+        "ON DELETE CASCADE"),
+    "studio_byok_keys_ciphertext_check": _catalog_contract(
+        "studio_byok_keys", "CHECK", "octet_length(ciphertext) > 16"),
+    "studio_byok_keys_nonce_check": _catalog_contract(
+        "studio_byok_keys", "CHECK", "octet_length(nonce) = 12"),
+    "studio_byok_keys_data_key_check": _catalog_contract(
+        "studio_byok_keys", "CHECK", "octet_length(encrypted_data_key) > 0"),
+    "studio_byok_keys_kms_key_id_check": _catalog_contract(
+        "studio_byok_keys", "CHECK", "char_length(kms_key_id) >= 1",
+        "char_length(kms_key_id) <= 2048"),
+    "studio_byok_keys_fingerprint_check": _catalog_contract(
+        "studio_byok_keys", "CHECK", "fingerprint_hmac ~ '^[0-9a-f]{64}$'"),
+    "studio_byok_keys_last4_check": _catalog_contract(
+        "studio_byok_keys", "CHECK", "char_length(last4) = 4", "last4 ~"),
 }
 
 _REQUIRED_INDEXES = {

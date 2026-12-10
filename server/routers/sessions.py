@@ -422,6 +422,55 @@ def _credential_insecure_transport(request: Request) -> bool:
             scheme = forwarded.split(",")[0].strip().lower()
     return scheme != "https"
 
+
+def _byok_org_id(session: Dict[str, Any], tenant: Any) -> Optional[str]:
+    """The org whose stored BYO key may pay for this turn, or None.
+
+    A project session names its org (ownership was checked by the caller).
+    Otherwise only a verified identity binding names one; auth-off and
+    DB-less deployments have no vault and resolve to None."""
+    if not platform_link._db_configured():
+        return None
+    org_id = session.get("org_id")
+    if org_id:
+        return str(org_id)
+    try:
+        binding = platform_link.resolve_caller_binding(tenant)
+    except Exception:  # noqa: BLE001 - no verified org means no stored key
+        return None
+    tenant_id = getattr(binding, "platform_tenant_id", None) if binding is not None else None
+    return str(tenant_id) if tenant_id else None
+
+
+def _stored_byok_grant(session: Dict[str, Any], tenant: Any):
+    """Resolve the org's stored BYO Anthropic key into an in-memory grant.
+
+    New Studio P4-S6b. Returns None when the org has no usable stored key,
+    ``{"kind": "api_key", "api_key": <key>}`` when it does, or a fixed 503
+    response when a stored key exists but cannot be opened (fail closed: the
+    turn never silently falls back to Leaf's credential). The key is never
+    logged, persisted, queued or returned; it rides only the ephemeral
+    ``credential_grant`` wire field that turn_runner already scrubs from the
+    transcript."""
+    org_id = _byok_org_id(session, tenant)
+    if org_id is None:
+        return None
+    try:
+        platform_db = platform_link.platform_db()
+        from leaf_platform import studio_byok
+        with platform_db.connection() as conn:
+            api_key = studio_byok.decrypt_for_turn(conn, org_id)
+    except Exception as exc:  # noqa: BLE001 - class name only, never the value
+        print(f"[leaf-agent] stored BYO key unavailable: {type(exc).__name__}", file=sys.stderr)
+        return error_response(
+            ErrorCode.INTERNAL, "the stored API key is unavailable",
+            retryable=True, status_code=503,
+        )
+    if api_key is None:
+        return None
+    return {"kind": "api_key", "api_key": api_key}
+
+
 # SSE polling cadence (§2.1.3): cheap poll of the durable event log, a ": ping"
 # comment to keep idle connections alive through proxies, and a bounded
 # lifetime after which the client's own reconnect-with-after_seq logic takes
@@ -1448,6 +1497,20 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
                 "{kind:'oauth',oauth_token}",
                 retryable=False, status_code=400,
             )
+    elif not turn_runner.is_stage_authority_hint(req.classifier_hint):
+        # 2c. A stored org BYO key (new Studio P4-S6b) becomes the same
+        # ephemeral grant, decrypted in memory. It inherits every grant rule:
+        # never queued, never journaled, never persisted.
+        stored_grant = _stored_byok_grant(session, tenant)
+        if isinstance(stored_grant, JSONResponse):
+            return stored_grant
+        if stored_grant is not None:
+            if req.queue:
+                return error_response(
+                    ErrorCode.BAD_PARAMS, "credential_grant turns cannot be queued",
+                    retryable=False, status_code=400,
+                )
+            validated_grant = stored_grant
 
     # 3. entitlement gate (§17): mirrors routers/author.py:76-78 — the tenant's
     # tier must grant the `converse` capability. Off-auth/demo grants everything.
