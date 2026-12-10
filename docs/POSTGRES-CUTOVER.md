@@ -1149,7 +1149,23 @@ Order for production, each step its own one-shot run:
 3. `--mode backfill --scope annex --apply --production --approval ID --receipt -`.
 4. `--mode parity --scope all --require-exact` must exit 0, immediately before
    the `postgres` card. Annex rows written to SQLite after this parity run and
-   before the flip are not copied; re-run steps 3 and 4 if the window was long.
+   before the flip are not copied.
+
+If step 4 fails on the annex tables, an insert-only re-run of step 3 cannot
+fix it when SQLite changed a row in place (`set_policy` upserts) or dropped
+one: it reports a conflict and aborts every time. Run step 3 with `--refresh`
+added instead. Under the same fence (annex selector still `legacy`, so nothing
+serving reads or writes the two target tables) it deletes both target tables'
+rows and re-inserts the whole validated source in one locked transaction; a
+moved source rolls the delete back too. Then repeat step 4.
+
+**Known limit, stated rather than solved.** The one-shot task reads
+`sessions.db` over EFS from a different host than the live app that writes
+it. SQLite's WAL index is not coherent across hosts, so a read-only reader on
+another host can miss the newest committed WAL frames, and the source fence
+cannot see them either. This applies equally to the parity gate. The exposure
+is the handful of annex writes made in the minutes around the run. Keep the
+step 3 to flip window short, and prefer a quiet period for steps 3 and 4.
 
 Also fixed with this change: the annex policy vocabulary is read from
 `session_policy.POLICIES`. The old three-value copy predated 0124's

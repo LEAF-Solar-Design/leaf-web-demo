@@ -2076,6 +2076,10 @@ def _annex_source_fingerprint(source: sqlite3.Connection, manifests: tuple, dead
         for batch in _annex_batches(source, manifest, deadline):
             for row in batch:
                 scanned += 1
+                if _annex_invalid(manifest, row):
+                    # Never equal to the validated digest: an invalid row aborted that run.
+                    digest.update(b"X")
+                    continue
                 digest.update(b"R")
                 for column in manifest.column_constraints:
                     _annex_hash_value(digest, row[column.name], column.pg_type)
@@ -2114,7 +2118,8 @@ def _annex_assert_source_stable(sqlite_path: Path, identity: tuple, manifests: t
 
 
 def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
-                    production: bool = False, approval: str | None = None) -> dict:
+                    production: bool = False, approval: str | None = None,
+                    refresh: bool = False) -> dict:
     """Frozen source, complete validation, complete comparison, then inserts.
 
     Every apply holds both target tables in SHARE ROW EXCLUSIVE mode and, before
@@ -2122,19 +2127,28 @@ def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
     Production additionally passes ``_annex_production_guard`` before any store
     opens: an approval id, the app's own SESSIONS_DB, sessions mirrored
     (dual_write or dual_write_shadow) and the annex still on legacy.
+
+    ``refresh`` (production only) is the recovery for drift after an earlier
+    backfill: ``set_policy`` updates a SQLite row in place, which an insert-only
+    re-run can only report as a conflict. Because the fence proves the annex is
+    still ``legacy`` (nothing serving reads or writes the two target tables),
+    refresh deletes both target tables' rows and re-inserts the whole validated
+    source in the same locked transaction, under the same source fence.
     """
+    if refresh and not production:
+        raise AnnexError("annex: --refresh requires --production")
     selectors = _annex_production_guard(sqlite_path, apply, approval) if production else None
     deadline = time.monotonic() + _ANNEX_DEADLINE_SECONDS
     manifests = _annex_manifests()
     receipt = {"schema": "leaf.sessions-annex-backfill.v1", "mode": "backfill", "scope": "annex",
                "dry_run": not apply, "success": False, "inserted_total": 0,
                "production": production, "approval": approval if production else None,
-               "selectors": selectors, "source_stable": None,
+               "selectors": selectors, "source_stable": None, "refresh": refresh,
                "source_digest": None, "schema_identities": {}, "tables": {}}
     for manifest in manifests:
         receipt["tables"][manifest.target_table] = {
             "scanned": 0, "insert": 0, "equal": 0, "conflict": 0, "invalid": 0, "orphan": 0,
-            "inserted": 0, "key_samples": {k: [] for k in ("insert", "equal", "conflict", "invalid", "orphan")},
+            "inserted": 0, "deleted": 0, "key_samples": {k: [] for k in ("insert", "equal", "conflict", "invalid", "orphan")},
         }
     source = None
     try:
@@ -2209,6 +2223,12 @@ def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
                     "LOCK TABLE " + ",".join(m.target_table for m in manifests) +
                     " IN SHARE ROW EXCLUSIVE MODE")
             receipt["schema_identities"]["postgres"] = _annex_target_schema(connection, manifests, deadline)
+            if refresh:
+                # Safe only because the production guard proved the annex selector
+                # is legacy: no serving path reads or writes these tables.
+                for manifest in manifests:
+                    receipt["tables"][manifest.target_table]["deleted"] = _annex_execute(
+                        connection, deadline, f"DELETE FROM {manifest.target_table}").rowcount
             for manifest_index, manifest in enumerate(manifests):
                 entry = receipt["tables"][manifest.target_table]
                 for batch in _annex_batches(source, manifest, deadline):
@@ -2257,6 +2277,7 @@ def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
             receipt["failure_key"] = exc.key_sample
         for entry in receipt["tables"].values():
             entry["inserted"] = 0
+            entry["deleted"] = 0
     finally:
         if source is not None:
             source.close()
@@ -3035,6 +3056,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--production", action="store_true")
     parser.add_argument("--signed-card", type=Path)
     parser.add_argument("--approval", help="production annex backfill: the rail's approval id")
+    parser.add_argument("--refresh", action="store_true",
+                        help="production annex backfill: replace both target tables from the source")
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--fence-file", type=Path)
@@ -3060,6 +3083,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    annex_backfill = args.mode == "backfill" and args.scope == "annex"
+    if (args.approval is not None or args.refresh) and not (annex_backfill and args.production):
+        print("annex: --approval and --refresh are only valid with --mode backfill --scope annex"
+              " --production", file=sys.stderr)
+        return 2
+    if args.production and args.mode in ("parity", "baseline"):
+        print(f"{args.mode}: --production is not accepted; this mode is read-only", file=sys.stderr)
+        return 2
     if args.mode == "reverse":
         try:
             if args.scope != "all" or args.plan is None:
@@ -3125,9 +3156,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("sessions: --production is implemented only for --mode backfill --scope annex",
               file=sys.stderr)
         return 2
-    if args.approval is not None and not args.production:
-        print("annex: --approval is only meaningful with --production", file=sys.stderr)
-        return 2
     if args.scope == "annex":
         try:
             if args.mode != "backfill":
@@ -3142,7 +3170,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.receipt is not None and str(args.receipt) == "-":
                 # Stdout only: the one-shot rail's container has no writable volume.
                 receipt = reconcile_annex(sqlite_path=sqlite_path, apply=args.apply,
-                                          production=args.production, approval=args.approval)
+                                          production=args.production, approval=args.approval,
+                                          refresh=args.refresh)
                 print(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
                 return 0 if receipt["success"] else 2
             output = args.receipt or Path("annex-backfill-receipt.json")
@@ -3161,7 +3190,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         dir=output.parent, prefix=".annex-receipt-", delete=False) as receipt_output:
                     temporary = Path(receipt_output.name)
                     receipt = reconcile_annex(sqlite_path=sqlite_path, apply=args.apply,
-                                              production=args.production, approval=args.approval)
+                                              production=args.production, approval=args.approval,
+                                              refresh=args.refresh)
                     rendered = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
                     print(rendered)
                     receipt_output.write(rendered + "\n")

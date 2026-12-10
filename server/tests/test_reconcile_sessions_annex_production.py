@@ -211,6 +211,13 @@ class RecordingDb:
             table = match[1]
             found = [self.rows[table][key] for key in params[-1] if key in self.rows[table]]
             return _Result([dict(row, byte_length=1, batch_bytes=4097) for row in found])
+        match = re.fullmatch(r"DELETE FROM (app_session_checkpoints|app_session_policies)", sql)
+        if match:
+            assert not self.read_only, "dry run emitted a delete"
+            result = _Result()
+            result.rowcount = len(self.rows[match[1]])
+            self.rows[match[1]] = {}
+            return result
         match = re.match(r"INSERT INTO (app_session_checkpoints|app_session_policies) \(([^)]+)\)", sql)
         if match:
             assert not self.read_only, "dry run emitted a write"
@@ -621,3 +628,80 @@ def test_sessions_apply_against_postgres_from_a_read_only_source(source, read_on
         cur.execute("SELECT count(*) AS n FROM app_sessions WHERE session_id = %s", (source.session_id,))
         assert cur.fetchone()["n"] == 1
     assert _snapshot_dir(source.path.parent) == before
+
+
+# --------------------------------------------------------------------------- #
+# refresh: recovery when SQLite changed a row after an earlier backfill
+# --------------------------------------------------------------------------- #
+def test_refresh_replaces_drifted_and_stale_rows_from_the_source(source, target, production_env, capsys):
+    policy = source.policy(policy="plan_first")
+    kept = source.checkpoint()
+    assert RECONCILE.reconcile_annex(sqlite_path=source.path, apply=True, production=True,
+                                     approval="txn-annex-8")["success"]
+    # The live app (annex still legacy) changes the policy in place in SQLite only,
+    # and PostgreSQL holds a row the source no longer has.
+    conn = sqlite3.connect(str(source.path))
+    conn.execute("UPDATE session_policies SET policy = 'confirm_all' WHERE session_id = ?",
+                 (policy["session_id"],))
+    conn.commit()
+    conn.close()
+    stale = dict(kept, checkpoint_id=_unique("stale-target-only"))
+    _seed(target, "app_session_checkpoints", stale)
+
+    blocked = RECONCILE.reconcile_annex(sqlite_path=source.path, apply=True, production=True,
+                                        approval="txn-annex-8")
+    assert not blocked["success"] and blocked["tables"]["app_session_policies"]["conflict"] == 1
+
+    before = source.main_bytes()
+    argv = _GOOD + ["--apply", "--refresh", "--approval", "txn-annex-9", "--receipt", "-"]
+    assert RECONCILE.main(argv) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["success"] and receipt["refresh"] is True and receipt["source_stable"] is True, receipt
+    assert receipt["tables"]["app_session_checkpoints"]["deleted"] >= 2
+    assert receipt["tables"]["app_session_policies"]["conflict"] == 0
+    assert _stored(target, "app_session_policies", policy) == [dict(policy, policy="confirm_all")]
+    assert _stored(target, "app_session_checkpoints", kept) == [kept]
+    assert _stored(target, "app_session_checkpoints", stale) == []
+    assert source.main_bytes() == before
+
+
+def test_refresh_rolls_back_entirely_when_the_source_moves(source, target, production_env, monkeypatch):
+    first = source.checkpoint(checkpoint_id=_unique("a-first"))
+    assert RECONCILE.reconcile_annex(sqlite_path=source.path, apply=True, production=True,
+                                     approval="txn-annex-10")["success"]
+    late = {}
+    real = RECONCILE._annex_target_batch
+
+    def write_mid_run(connection, manifest, keys, deadline):
+        if not late:
+            late.update(source.checkpoint(checkpoint_id=_unique("b-late")))
+        return real(connection, manifest, keys, deadline)
+
+    monkeypatch.setattr(RECONCILE, "_annex_target_batch", write_mid_run)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=source.path, apply=True, production=True,
+                                        approval="txn-annex-10", refresh=True)
+    assert not receipt["success"] and receipt["source_stable"] is False
+    assert all(entry["deleted"] == 0 for entry in receipt["tables"].values())
+    assert _stored(target, "app_session_checkpoints", first) == [first]  # delete rolled back
+
+
+@pytest.mark.parametrize("argv", [
+    ["--mode", "backfill", "--scope", "annex", "--apply", "--refresh"],
+    ["--mode", "parity", "--scope", "all", "--require-exact", "--production"],
+    ["--mode", "baseline", "--production", "--cluster", "c", "--receipt", "r.json"],
+    ["--mode", "parity", "--scope", "all", "--require-exact", "--approval", "txn-annex-1"],
+])
+def test_flags_outside_their_mode_refuse_before_any_store(monkeypatch, capsys, argv):
+    _forbid_stores(monkeypatch)
+    assert RECONCILE.main(argv) == 2
+    assert capsys.readouterr().err
+
+
+def test_refresh_api_requires_production(source, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("a refused refresh touched a store")
+
+    monkeypatch.setattr(RECONCILE, "_platform_db", forbidden)
+    monkeypatch.setattr(RECONCILE.sqlite3, "connect", forbidden)
+    with pytest.raises(RECONCILE.AnnexError, match="requires --production"):
+        RECONCILE.reconcile_annex(sqlite_path=source.path, apply=True, refresh=True)
