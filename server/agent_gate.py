@@ -976,9 +976,27 @@ def _plan_first_session(tenant_id: str, session_id: str) -> bool:
         return True
 
 
+def _studio_direct_session(tenant_id: str, session_id: Optional[str]) -> bool:
+    """True only when this authority session's policy is studio_direct.
+
+    Unlike _plan_first_session (which degrades toward ASKING on read failure),
+    studio_direct widens auto-approval and MUST fail closed to False on any
+    missing session id or storage/read error.
+    """
+    if not session_id:
+        return False
+    try:
+        import session_policy
+        return session_policy.get_policy(str(session_id), str(tenant_id)) == "studio_direct"
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def author_plan_mode(tenant_id: str, session_id: Optional[str],
                      turn_choice: Optional[bool]) -> bool:
     """Require an exact authoring plan for plan-first sessions in the rollout."""
+    if _studio_direct_session(tenant_id, session_id):
+        return False
     return customization_flags.effective_plan_mode(tenant_id, turn_choice) or (
         turn_choice is False and customization_flags.plan_mode_enabled(tenant_id)
         and bool(session_id) and _plan_first_session(tenant_id, session_id)
@@ -1101,7 +1119,8 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
          authority_turn_id: Optional[str] = None,
          plan_turn: bool = False,
          plan_mode: Optional[bool] = None,
-         scope_refusal: Optional[str] = None) -> Dict[str, Any]:
+         scope_refusal: Optional[str] = None,
+         studio_direct_scoped: bool = False) -> Dict[str, Any]:
     """Run the full gate chain for one proposed agent action.
 
     `tier_caps` is the caller-resolved entitlement map for the tenant's tier
@@ -1534,6 +1553,11 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
 
     # Plan consent was checked before confirmation redemption. Discovery stays
     # available while a card is pending; ordinary action policy still applies.
+    if (studio_direct_scoped
+            and act.studio_direct == "auto"
+            and _studio_direct_session(str(tenant_id), policy_session_id or session_id)):
+        return _allow("allow_via_studio_direct")
+
     if act.policy == "auto":
         return _allow("allow")
 

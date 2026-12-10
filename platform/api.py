@@ -187,6 +187,23 @@ class CreateJobBody(BaseModel):
     params: Optional[Dict[str, Any]] = None
 
 
+class CreateBuiltToolBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=128)
+    manifest: Dict[str, Any]
+    version: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    source_ref: Optional[str] = Field(default=None, min_length=1, max_length=256)
+    provenance: Optional[Dict[str, Any]] = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("name must not be blank")
+        return stripped
+
+
 class CanonicalRecordBody(BaseModel):
     payload: Dict[str, Any]
     operation_type: Optional[str] = Field(default=None, min_length=1, max_length=100)
@@ -1347,6 +1364,63 @@ def get_job(job_id: uuid.UUID, org_id: uuid.UUID = Depends(get_org_id)):
     if job is None:
         raise HTTPException(status_code=404, detail="job not found")
     return {"job": job.to_dict()}
+
+
+# --------------------------------------------------------------------------- #
+# built tools (project plugin versions & active pointer)
+# --------------------------------------------------------------------------- #
+@router.get("/projects/{project_id}/built-tools")
+def list_built_tools(project_id: uuid.UUID, org_id: uuid.UUID = Depends(get_org_id)):
+    if store.get_project(org_id, project_id) is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    tools = store.list_built_tools(org_id, project_id)
+    active_tool_id = store.get_active_built_tool_id(org_id, project_id)
+    return {
+        "active_tool_id": str(active_tool_id) if active_tool_id is not None else None,
+        "built_tools": [t.to_dict() for t in tools],
+    }
+
+
+@router.post("/projects/{project_id}/built-tools")
+def create_built_tool(
+    project_id: uuid.UUID,
+    body: CreateBuiltToolBody,
+    org_id: uuid.UUID = Depends(get_write_org_id),
+):
+    if store.get_project(org_id, project_id) is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    tool, created = _lifecycle_response(lambda: store.record_project_built_tool(
+        org_id, project_id, body.name, body.manifest,
+        version=body.version, source_ref=body.source_ref, provenance=body.provenance,
+    ))
+    active_tool_id = store.get_active_built_tool_id(org_id, project_id)
+    return JSONResponse(
+        status_code=201 if created else 200,
+        content={
+            "active_tool_id": str(active_tool_id) if active_tool_id is not None else str(tool.tool_id),
+            "tool": tool.to_dict(),
+            "created": created,
+        },
+    )
+
+
+@router.post("/projects/{project_id}/built-tools/{tool_id}/activate")
+def activate_built_tool(
+    project_id: uuid.UUID,
+    tool_id: uuid.UUID,
+    org_id: uuid.UUID = Depends(get_write_org_id),
+):
+    if store.get_project(org_id, project_id) is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    tool = _lifecycle_response(
+        lambda: store.activate_built_tool(org_id, project_id, tool_id)
+    )
+    if tool is None:
+        raise HTTPException(status_code=404, detail="built tool not found")
+    return {
+        "active_tool_id": str(tool.tool_id),
+        "tool": tool.to_dict(),
+    }
 
 
 # Canonical records require a server-owned postgres_canonical cutover.  Clients

@@ -55,7 +55,7 @@ _ACTION_REQUIRED_FIELDS = frozenset({
 })
 _ACTION_KNOWN_FIELDS = _ACTION_REQUIRED_FIELDS | frozenset({
     "args_schema", "timeout_s", "audit_extra", "enabled", "tenant_tightenable",
-    "cost_class", "approval_ttl_s",
+    "cost_class", "approval_ttl_s", "studio_direct",
 })
 _TOP_LEVEL_KNOWN = frozenset({"version", "actions", "rate_limits", "approval_ttl_s",
                               "tier_overrides"})
@@ -127,6 +127,7 @@ class AgentAction:
     tenant_tightenable: bool = True
     cost_class: Optional[str] = None
     approval_ttl_s: Optional[int] = None
+    studio_direct: Optional[str] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -857,13 +858,15 @@ _HARDCODED_DEFAULTS: Dict[str, Any] = {
         "run_read_tool": {
             "description": "Dispatch a registered drawing.read tool via POST /api/run (R2).",
             "rung": 2, "required_capability": "run_read", "policy": "auto",
+            "studio_direct": "auto",
             "dispatch": {"kind": "app_api", "routes": ["POST /api/run"]},
             "args_schema": _RUN_TOOL_SCHEMA,
             "rate_limit_category": "medium", "timeout_s": 60, "audit_extra": ["tool", "dwg"],
         },
         "run_write_tool": {
-            "description": "Dispatch a registered drawing.write tool via POST /api/run (R3; creates vN+1, undoable). Every execution requires a fresh approval.",
+            "description": "Dispatch a registered drawing.write tool via POST /api/run (R3; creates vN+1, undoable). Every execution requires a fresh approval, waived only for studio_direct sessions on their own frozen project drawing.",
             "rung": 3, "required_capability": "run_write", "policy": "always-confirm",
+            "studio_direct": "auto",
             "tenant_tightenable": False,
             "dispatch": {"kind": "app_api", "routes": ["POST /api/run"]},
             "args_schema": _RUN_TOOL_SCHEMA,
@@ -873,6 +876,7 @@ _HARDCODED_DEFAULTS: Dict[str, Any] = {
         "run_drawing_edit_tool": {
             "description": "Dispatch a registered drawing.write tool on the user's own standalone drawing via POST /api/run (R3; creates vN+1, undoable from version history). Runs without an approval card; project drawings, solves, live APS runs, authoring, publishing and platform edits keep their own approval actions.",
             "rung": 3, "required_capability": "run_write", "policy": "auto",
+            "studio_direct": "auto",
             "tenant_tightenable": True,
             "dispatch": {"kind": "app_api", "routes": ["POST /api/run"]},
             "args_schema": _RUN_TOOL_SCHEMA,
@@ -920,6 +924,7 @@ _HARDCODED_DEFAULTS: Dict[str, Any] = {
         "author_tool": {
             "description": "Author a new tool, or revise one explicitly named authored tool, in the design-time sandbox (R5; nothing registered until R6). Progress shows live on the build card. Do not state build, compile or publish status, and do not promise to check later.",
             "rung": 5, "required_capability": "build", "policy": "always-confirm",
+            "studio_direct": "auto",
             "dispatch": {"kind": "harness", "routes": ["POST /author"]},
             "args_schema": {"type": "object",
                             "properties": {"description": {"type": "string"},
@@ -1295,6 +1300,10 @@ def _parse_action(name: str, record: Any) -> AgentAction:
     if cost_class is not None and not isinstance(cost_class, str):
         raise PolicyError(f"actions.{name}.cost_class: must be a string or absent")
 
+    studio_direct = record.get("studio_direct")
+    if studio_direct is not None and not isinstance(studio_direct, str):
+        raise PolicyError(f"actions.{name}.studio_direct: must be a string or absent")
+
     return AgentAction(
         name=name,
         description=str(record["description"]),
@@ -1313,6 +1322,7 @@ def _parse_action(name: str, record: Any) -> AgentAction:
             field=f"actions.{name}.tenant_tightenable", default=True),
         cost_class=cost_class,
         approval_ttl_s=approval_ttl_s,
+        studio_direct=studio_direct,
     )
 
 
@@ -1377,7 +1387,10 @@ def apply_tier_overrides(pol: AgentPolicy, action: AgentAction, tier: Optional[s
     fields = (pol.tier_overrides.get(tier) or {}).get(action.name)
     if not fields:
         return action
-    return dataclasses.replace(action, **fields)
+    updates = dict(fields)
+    if "policy" in fields and fields["policy"] != action.policy:
+        updates["studio_direct"] = None
+    return dataclasses.replace(action, **updates)
 
 
 def apply_tenant_overlay(action: AgentAction, overlay: Optional[Dict[str, Any]]) -> AgentAction:
@@ -1416,6 +1429,7 @@ def apply_tenant_overlay(action: AgentAction, overlay: Optional[Dict[str, Any]])
                 f"tenant overlay for {action.name}: overlays can only TIGHTEN "
                 f"({action.policy} -> {new_policy} is a loosening)")
         updates["policy"] = new_policy
+        updates["studio_direct"] = None
     if "enabled" in entry:
         enabled = security_bool(entry["enabled"], field=f"tenant overlay {action.name}.enabled")
         if enabled and not action.enabled:

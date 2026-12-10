@@ -1098,8 +1098,10 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     # starts, never in the transcript. Reading the policy can never sink a
     # turn — an unreadable policy simply omits the header, which the harness
     # treats as confirm_all: the SAFE direction (nothing widens).
+    current_policy = None
     try:
-        if session_policy.get_policy(session_id, tenant_id) == "plan_first":
+        current_policy = session_policy.get_policy(session_id, tenant_id)
+        if current_policy == "plan_first":
             harness_headers["x-leaf-approval-policy"] = "plan_first"
     except Exception:  # noqa: BLE001
         pass
@@ -1123,11 +1125,12 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         harness_headers["x-leaf-instant-assignment"] = header
 
     try:
+        packet_plan_mode = False if current_policy == "studio_direct" else plan_mode
         # Project turns ground on their bound drawing or explicitly have no drawing.
         payload["context_packet"] = context_packet.build_packet(
             tenant_id, payload["drawing_id"], classifier_hint=classifier_hint,
             viewer_subject=subject,
-            **({"plan_mode": plan_mode} if plan_mode is not None else {}),
+            **({"plan_mode": packet_plan_mode} if packet_plan_mode is not None else {}),
             project_bound=project_execution_context is not None,
             project_without_drawing=(project_execution_context is None and entity_scope is None
                                      and bool(sess.get("project_id"))),

@@ -107,6 +107,92 @@ def _turn_has_project_binding(data) -> bool:
         return False
 
 
+_STUDIO_DIRECT_DRAWING_ACTIONS = frozenset({
+    "run_write_tool", "run_drawing_edit_tool", "run_read_tool",
+})
+
+
+def _frozen_binding_version_seq(
+    binding: Dict[str, Any], live_tenant: Any,
+) -> Optional[int]:
+    """Resolve the frozen binding's integer drawing version seq (fail closed)."""
+    if live_tenant is None:
+        return None
+    try:
+        from uuid import UUID
+        import solar_project_context
+        resolved = solar_project_context.resolve_context(
+            live_tenant,
+            UUID(binding["project_id"]),
+            UUID(binding["input_version_id"]),
+            drawing_id=UUID(binding["drawing_id"]),
+            write=False,
+        )
+        if resolved.intake_sha256 != binding["intake_sha256"]:
+            return None
+        seq = resolved.binding.version.seq
+        return seq if type(seq) is int and seq >= 1 else None
+    except Exception:
+        return None
+
+
+def _studio_direct_scoped(
+    action: str,
+    args: Dict[str, Any],
+    session: Optional[Dict[str, Any]],
+    started: Optional[Dict[str, Any]],
+    tenant_id: str,
+    live_tenant: Any = None,
+) -> bool:
+    """True only when authoritative server state binds this call to a writable project.
+
+    Never reads policy or project scope from wire args: relies exclusively on
+    the verified session row (already write-checked by require_project_session_access)
+    and, for drawing-run actions, the turn's frozen project_execution_context.
+    """
+    if not isinstance(session, dict):
+        return False
+    if session.get("project_id") is None or session.get("org_id") is None:
+        return False
+    if str(session.get("tenant_id")) != str(tenant_id):
+        return False
+    if action in _STUDIO_DIRECT_DRAWING_ACTIONS:
+        if not isinstance(args, dict):
+            return False
+        try:
+            import project_execution_context
+            binding = project_execution_context.stored_binding(started)
+        except Exception:
+            return False
+        if binding is None:
+            return False
+        if (binding.get("project_id") != str(session.get("project_id"))
+                or binding.get("organization_id") != str(session.get("org_id"))):
+            return False
+        dwg = args.get("dwg")
+        if not (isinstance(dwg, str) and bool(dwg) and dwg == binding.get("drawing_id")):
+            return False
+        if "input_version_id" in args and args.get("input_version_id") != binding.get("input_version_id"):
+            return False
+        if "intake_sha256" in args and args.get("intake_sha256") != binding.get("intake_sha256"):
+            return False
+        if ("project_execution_context" in args
+                and args.get("project_execution_context") != binding):
+            return False
+        version_pins = [
+            args.get(key) for key in ("drawing_version", "expected_drawing_head")
+            if key in args
+        ]
+        if version_pins:
+            if any(type(pin) is not int or pin < 1 for pin in version_pins):
+                return False
+            expected_seq = _frozen_binding_version_seq(binding, live_tenant)
+            if expected_seq is None or any(pin != expected_seq for pin in version_pins):
+                return False
+        return True
+    return True
+
+
 def _turn_scope_refusal(started: Optional[dict]) -> Optional[str]:
     if started is None:
         return "entity_scope_unavailable: the turn's start record is unavailable; start a new turn"
@@ -191,6 +277,7 @@ def internal_gate(req: GateRequest,
     turn_subject = session_store.active_turn_subject(
         authority_session_id, authority_turn_id, req.tenant_id,
         turn_runner.turn_max_s())
+    live_tenant = None
     session = session_store.get_session(authority_session_id)
     if session is not None and (
         session.get("org_id") is not None or session.get("project_id") is not None
@@ -225,7 +312,10 @@ def internal_gate(req: GateRequest,
     )
     # Share the same turn-start record across the scope, project and plan checks.
     started = None
-    if scope_checked or req.plan_turn or req.action in {"author_tool", "propose_build_plan"}:
+    if (scope_checked or req.plan_turn
+            or req.action in {"author_tool", "propose_build_plan"}
+            or (session is not None and session.get("project_id") is not None
+                and req.action in _STUDIO_DIRECT_DRAWING_ACTIONS)):
         started = turn_runner.read_turn_start(req.tenant_id, authority_session_id, authority_turn_id)
     scope_refusal = _turn_scope_refusal(started) if scope_checked else None
     if scope_refusal is None:
@@ -233,6 +323,10 @@ def internal_gate(req: GateRequest,
             req.action, req.args, session,
             project_bound=req.action == "propose_build_plan" and _turn_has_project_binding(started),
         )
+    studio_direct_scoped = _studio_direct_scoped(
+        req.action, req.args, session, started, req.tenant_id,
+        live_tenant=live_tenant,
+    )
     result = agent_gate.gate(req.tenant_id, req.session_id, req.turn_id,
                              req.action, req.args, tier_caps, tier=tier,
                              subject=turn_subject,
@@ -243,7 +337,8 @@ def internal_gate(req: GateRequest,
                              # approval policy against — req.session_id is the
                              # harness's private one (review round 1).
                              policy_session_id=authority_session_id,
-                             authority_turn_id=authority_turn_id)
+                             authority_turn_id=authority_turn_id,
+                             studio_direct_scoped=studio_direct_scoped)
     return with_envelope_fields(result)
 
 

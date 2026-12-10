@@ -1,5 +1,6 @@
 {
   "_note": "Operator-owned agent action catalog (agent spine Phase 1). The catalog IS the guardrail: the conversational agent can only be gated through actions defined here, at the policy tier the operator set (auto / confirm-once / always-confirm). Read at request time by server/agent_policy.py (env-overridable LEAF_AGENT_POLICY_FILE); strict-validated \u2014 unknown fields are load errors. tier_overrides may retune a tier's policy but can never loosen an action whose tenant_tightenable is false. Per-tenant overlays (agent_tenants.json beside this file) can only TIGHTEN.",
+  "_studio_direct_note": "run_write_tool's fresh-approval rule is waived only for studio_direct sessions on their own frozen project drawing (when not tightened by tier_overrides or a tenant overlay).",
   "version": 1,
   "approval_ttl_s": 300,
   "rate_limits": {
@@ -1037,6 +1038,7 @@
       "rung": 2,
       "required_capability": "run_read",
       "policy": "auto",
+      "studio_direct": "auto",
       "dispatch": {
         "kind": "app_api",
         "routes": [
@@ -1131,10 +1133,11 @@
       ]
     },
     "run_write_tool": {
-      "description": "Dispatch a registered drawing.write tool via POST /api/run (R3; creates vN+1, undoable). Every execution requires a fresh approval.",
+      "description": "Dispatch a registered drawing.write tool via POST /api/run (R3; creates vN+1, undoable). Every execution requires a fresh approval, waived only for studio_direct sessions on their own frozen project drawing.",
       "rung": 3,
       "required_capability": "run_write",
       "policy": "always-confirm",
+      "studio_direct": "auto",
       "tenant_tightenable": false,
       "dispatch": {
         "kind": "app_api",
@@ -1235,6 +1238,7 @@
       "rung": 3,
       "required_capability": "run_write",
       "policy": "auto",
+      "studio_direct": "auto",
       "tenant_tightenable": true,
       "dispatch": {
         "kind": "app_api",
@@ -1612,6 +1616,7 @@
       "rung": 5,
       "required_capability": "build",
       "policy": "always-confirm",
+      "studio_direct": "auto",
       "dispatch": {
         "kind": "harness",
         "routes": [

@@ -123,7 +123,7 @@ POLICIES_MANIFEST = AnnexManifest(
     "session_policies", PG_POLICIES_TABLE, "session_id", (
         AnnexColumn("session_id", "text", True, "sole primary key; no parent foreign key"),
         AnnexColumn("tenant_id", "text", True, "not part of primary key"),
-        AnnexColumn("policy", "text", True, "confirm_all | auto_approve_reads | plan_first"),
+        AnnexColumn("policy", "text", True, "confirm_all | auto_approve_reads | plan_first | studio_direct"),
         AnnexColumn("updated_at", "double precision", False, "nullable finite binary64, exact"),
     ),
 )

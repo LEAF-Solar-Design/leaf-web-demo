@@ -1076,6 +1076,16 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
             f"policy {req.policy!r} is not allowed; choose one of: {allowed}",
             retryable=False, status_code=400,
         )
+    if req.policy == "studio_direct" and (
+        req.project_id is None
+        or req.scope is None
+        or req.scope.kind != "project"
+    ):
+        return error_response(
+            ErrorCode.BAD_PARAMS,
+            "policy 'studio_direct' requires a project-scoped session",
+            retryable=False, status_code=400,
+        )
     org_id = None
     project_id = None
     if req.project_id is not None:
@@ -1088,7 +1098,7 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
         try:
             project_id = str(uuid.UUID(req.project_id))
             org_id = platform_link.require_project_access(
-                tenant, project_id, write=False,
+                tenant, project_id, write=(req.policy is not None),
             )
         except DemoActorRefused:
             return _demo_refusal()
