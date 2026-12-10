@@ -28,6 +28,14 @@ from cost_meter.ledger import (  # noqa: E402
 from cost_meter.store import CostLedgerStore  # noqa: E402
 
 PERIOD = "2026-09"
+REPO_ROOT = SERVER_DIR.parent.resolve()
+
+
+@pytest.fixture(autouse=True)
+def _stdlib_platform_for_spawn(monkeypatch):
+    """deps.py puts the repo root first on sys.path; spawn children inherit it and the repo platform/ shadows the stdlib."""
+    kept = [p for p in sys.path if not p or Path(p).resolve() != REPO_ROOT]
+    monkeypatch.setattr(sys, "path", kept)
 
 
 def _rp(resource_id="aws:codebuild", total="100", gross="50.00", credits="0",
