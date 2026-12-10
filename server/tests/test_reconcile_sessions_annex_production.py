@@ -705,3 +705,183 @@ def test_refresh_api_requires_production(source, monkeypatch):
     monkeypatch.setattr(RECONCILE.sqlite3, "connect", forbidden)
     with pytest.raises(RECONCILE.AnnexError, match="requires --production"):
         RECONCILE.reconcile_annex(sqlite_path=source.path, apply=True, refresh=True)
+
+
+# --------------------------------------------------------------------------- #
+# a lazily created annex table that production never created
+# --------------------------------------------------------------------------- #
+def _drop(source: Source, table: str) -> None:
+    conn = sqlite3.connect(str(source.path))
+    try:
+        conn.execute(f"DROP TABLE {table}")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_a_missing_checkpoints_table_is_zero_rows_in_a_dry_run(source, target, production_env, capsys):
+    _drop(source, "session_checkpoints")
+    source.policy()
+    assert RECONCILE.main(["--mode", "backfill", "--scope", "annex", "--receipt", "-"]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["success"], receipt
+    assert receipt["schema_identities"]["sqlite"]["session_checkpoints"] is None
+    checkpoints = receipt["tables"]["app_session_checkpoints"]
+    assert checkpoints["scanned"] == checkpoints["insert"] == checkpoints["orphan"] == 0
+    assert receipt["tables"]["app_session_policies"]["insert"] == 1
+
+
+def test_production_apply_with_a_missing_table_and_no_rows_is_a_no_op(source, target, production_env, capsys):
+    # Production's shape: no session_checkpoints table, an empty session_policies.
+    _drop(source, "session_checkpoints")
+    with _read_only_mount(source) as directory:
+        before = _snapshot_dir(directory)
+        argv = _GOOD + ["--apply", "--approval", "txn-annex-empty", "--receipt", "-"]
+        assert RECONCILE.main(argv) == 0
+        receipt = json.loads(capsys.readouterr().out)
+        assert _snapshot_dir(directory) == before
+    assert receipt["success"] and receipt["source_stable"] is True, receipt
+    assert receipt["inserted_total"] == 0
+    assert all(entry["scanned"] == 0 for entry in receipt["tables"].values())
+    # Same answer on a re-run, and with --refresh.
+    assert RECONCILE.reconcile_annex(sqlite_path=source.path, apply=True, production=True,
+                                     approval="txn-annex-empty")["source_digest"] == receipt["source_digest"]
+
+
+def test_a_table_created_mid_run_but_still_empty_is_not_a_moved_source(source, target, production_env,
+                                                                      monkeypatch):
+    _drop(source, "session_checkpoints")
+    created = []
+    real = RECONCILE._annex_target_batch
+
+    def create_mid_run(connection, manifest, keys, deadline):
+        if not created:
+            conn = sqlite3.connect(str(source.path))
+            conn.execute("CREATE TABLE session_checkpoints (checkpoint_id TEXT PRIMARY KEY,"
+                         " session_id TEXT, tenant_id TEXT, drawing_id TEXT, drawing_version TEXT,"
+                         " transcript_seq INTEGER, label TEXT, created_at REAL)")
+            conn.commit()
+            conn.close()
+            created.append(True)
+        return real(connection, manifest, keys, deadline)
+
+    source.policy()
+    monkeypatch.setattr(RECONCILE, "_annex_target_batch", create_mid_run)
+    receipt = RECONCILE.reconcile_annex(sqlite_path=source.path, apply=True, production=True,
+                                        approval="txn-annex-lazy")
+    assert created and receipt["success"] and receipt["source_stable"] is True, receipt
+
+
+@pytest.mark.parametrize("ddl,needle", [
+    ("CREATE TABLE session_checkpoints (checkpoint_id TEXT PRIMARY KEY, session_id TEXT)",
+     "annex: SQLite session_checkpoints missing manifest columns"),
+    ("CREATE TABLE session_checkpoints (checkpoint_id TEXT PRIMARY KEY, session_id TEXT, tenant_id TEXT,"
+     " drawing_id TEXT, drawing_version TEXT, transcript_seq TEXT, label TEXT, created_at REAL)",
+     "annex: SQLite session_checkpoints column types differ"),
+    ("CREATE VIEW session_checkpoints AS SELECT 'k' AS checkpoint_id, 's' AS session_id, 't' AS tenant_id,"
+     " NULL AS drawing_id, NULL AS drawing_version, 0 AS transcript_seq, NULL AS label, 0.0 AS created_at",
+     "annex: SQLite session_checkpoints"),
+])
+def test_an_existing_malformed_annex_table_still_refuses(source, target, production_env, ddl, needle):
+    _drop(source, "session_checkpoints")
+    conn = sqlite3.connect(str(source.path))
+    conn.execute(ddl)
+    conn.commit()
+    conn.close()
+    receipt = RECONCILE.reconcile_annex(sqlite_path=source.path, apply=True, production=True,
+                                        approval="txn-annex-bad")
+    assert not receipt["success"] and receipt["inserted_total"] == 0
+    assert receipt["error"].startswith(needle), receipt["error"]
+
+
+class _SchemaPool:
+    """Pins every borrowed connection to a private schema, so exact parity
+    sees only this test's tables (it rejects target-only rows by design)."""
+
+    def __init__(self, database, schema):
+        self.database, self.schema = database, schema
+
+    def get_pool(self):
+        return self
+
+    @contextmanager
+    def connection(self, *, timeout):
+        with self.database.get_pool().connection(timeout=timeout) as conn:
+            conn.autocommit = True
+            conn.execute(f'SET search_path TO "{self.schema}"')
+            conn.autocommit = False
+            try:
+                yield conn
+            finally:
+                conn.autocommit = True
+                conn.execute("RESET search_path")
+                conn.autocommit = False
+
+
+@pytest.fixture
+def private_schema(monkeypatch):
+    database = RECONCILE._platform_db()
+    database.assert_schema_current()
+    schema = "annex_parity_" + uuid.uuid4().hex
+    tables = tuple(RECONCILE._parity_tables())
+    with database.transaction() as connection:
+        parent = connection.execute("SELECT current_schema() AS schema").fetchone()["schema"]
+        connection.execute(f'CREATE SCHEMA "{schema}"')
+        for table in tables:
+            connection.execute(f'CREATE TABLE "{schema}".{table} (LIKE "{parent}".{table} INCLUDING ALL)')
+    monkeypatch.setattr(RECONCILE, "_platform_db", lambda: _SchemaPool(database, schema))
+    try:
+        yield database, schema
+    finally:
+        with database.transaction() as connection:
+            connection.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+@requires_database
+def test_exact_parity_passes_with_a_missing_annex_table_against_an_empty_target(
+        tmp_path, _template, private_schema, capsys):
+    path = tmp_path / "state" / "sessions.db"
+    path.parent.mkdir()
+    shutil.copy2(_template, path)
+    conn = sqlite3.connect(str(path))
+    conn.execute("DROP TABLE session_checkpoints")
+    conn.commit()
+    conn.close()
+    assert RECONCILE.main(["--mode", "parity", "--scope", "all", "--require-exact", "--sqlite", str(path),
+                           "--receipt", str(tmp_path / "parity.json")]) == 0, capsys.readouterr()
+    receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert receipt["success"] and receipt["completed"], receipt
+
+
+@requires_database
+def test_exact_parity_still_refuses_a_malformed_annex_table(tmp_path, _template, private_schema, capsys):
+    path = tmp_path / "state" / "sessions.db"
+    path.parent.mkdir()
+    shutil.copy2(_template, path)
+    conn = sqlite3.connect(str(path))
+    conn.execute("DROP TABLE session_checkpoints")
+    conn.execute("CREATE TABLE session_checkpoints (checkpoint_id TEXT PRIMARY KEY, session_id TEXT)")
+    conn.commit()
+    conn.close()
+    assert RECONCILE.main(["--mode", "parity", "--scope", "all", "--require-exact", "--sqlite", str(path),
+                           "--receipt", str(tmp_path / "parity.json")]) == 2
+    assert "SQLite session_checkpoints missing columns" in capsys.readouterr().err
+
+
+@requires_database
+def test_exact_parity_sees_a_target_only_row_when_the_source_table_is_missing(
+        tmp_path, _template, private_schema, capsys):
+    database, schema = private_schema
+    path = tmp_path / "state" / "sessions.db"
+    path.parent.mkdir()
+    shutil.copy2(_template, path)
+    conn = sqlite3.connect(str(path))
+    conn.execute("DROP TABLE session_checkpoints")
+    conn.commit()
+    conn.close()
+    with database.transaction() as connection:
+        connection.execute(f'INSERT INTO "{schema}".app_session_checkpoints'
+                           " (checkpoint_id, session_id, tenant_id, transcript_seq, created_at)"
+                           " VALUES (%s, %s, %s, 0, 1.5)", (_unique("checkpoint"), "s", "t"))
+    assert RECONCILE.main(["--mode", "parity", "--scope", "all", "--require-exact", "--sqlite", str(path),
+                           "--receipt", str(tmp_path / "parity.json")]) == 1
