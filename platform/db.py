@@ -512,7 +512,18 @@ _REQUIRED_COLUMNS = {
     "studio_credit_counters": {"namespace", "counter_key", "value", "updated_at"},
     "studio_usage_events": {
         "event_id", "principal_kind", "principal_id", "turn_ref", "usd", "source",
-        "payer", "created_at",
+        "payer", "created_at", "invoiced_window_id",
+    },
+    # New Studio Stripe billing (0127, platform/studio_stripe.py).
+    "studio_accounts": {
+        "org_id", "plan", "status", "stripe_customer", "stripe_subscription_id",
+        "period_end", "paid_invoice_count", "next_invoice_window_seq", "created_at",
+        "updated_at",
+    },
+    "stripe_events": {"event_id", "event_type", "payload_sha256", "received_at"},
+    "studio_usage_invoices": {
+        "invoice_window_id", "org_id", "stripe_invoice_id", "stripe_invoice_item_id",
+        "amount_usd", "status", "created_at", "paid_at",
     },
     # New Studio BYO Anthropic key vault (0128, platform/studio_byok.py).
     "studio_byok_keys": {
@@ -1400,6 +1411,45 @@ _REQUIRED_CONSTRAINTS = {
         "studio_byok_keys", "CHECK", "fingerprint_hmac ~ '^[0-9a-f]{64}$'"),
     "studio_byok_keys_last4_check": _catalog_contract(
         "studio_byok_keys", "CHECK", "char_length(last4) = 4", "last4 ~"),
+    # 0127 Studio Stripe billing.
+    "studio_accounts_pkey": _catalog_contract("studio_accounts", "PRIMARY KEY (org_id)"),
+    "studio_accounts_org_fkey": _catalog_contract(
+        "studio_accounts", "FOREIGN KEY (org_id)", "REFERENCES orgs(org_id)",
+        "ON DELETE CASCADE"),
+    "studio_accounts_plan_check": _catalog_contract(
+        "studio_accounts", "CHECK",
+        "plan = ANY (ARRAY['none', 'studio_byok', 'studio_usage'])"),
+    "studio_accounts_status_check": _catalog_contract(
+        "studio_accounts", "CHECK",
+        "status = ANY (ARRAY['inactive', 'active', 'past_due', 'canceled'])"),
+    "studio_accounts_stripe_customer_key": _catalog_contract(
+        "studio_accounts", "UNIQUE (stripe_customer)"),
+    "studio_accounts_stripe_subscription_id_key": _catalog_contract(
+        "studio_accounts", "UNIQUE (stripe_subscription_id)"),
+    "studio_accounts_paid_invoice_count_check": _catalog_contract(
+        "studio_accounts", "CHECK", "paid_invoice_count >= 0"),
+    "studio_accounts_next_invoice_window_seq_check": _catalog_contract(
+        "studio_accounts", "CHECK", "next_invoice_window_seq >= 1"),
+    "stripe_events_pkey": _catalog_contract("stripe_events", "PRIMARY KEY (event_id)"),
+    "stripe_events_payload_sha256_check": _catalog_contract(
+        "stripe_events", "CHECK", "payload_sha256 ~ '^[0-9a-f]{64}$'"),
+    "studio_usage_invoices_pkey": _catalog_contract(
+        "studio_usage_invoices", "PRIMARY KEY (invoice_window_id)"),
+    "studio_usage_invoices_account_fkey": _catalog_contract(
+        "studio_usage_invoices", "FOREIGN KEY (org_id)",
+        "REFERENCES studio_accounts(org_id)", "ON DELETE CASCADE"),
+    "studio_usage_invoices_stripe_invoice_id_key": _catalog_contract(
+        "studio_usage_invoices", "UNIQUE (stripe_invoice_id)"),
+    "studio_usage_invoices_stripe_invoice_item_id_key": _catalog_contract(
+        "studio_usage_invoices", "UNIQUE (stripe_invoice_item_id)"),
+    "studio_usage_invoices_amount_check": _catalog_contract(
+        "studio_usage_invoices", "CHECK", "amount_usd > 0", "amount_usd <> 'NaN'::numeric"),
+    "studio_usage_invoices_status_check": _catalog_contract(
+        "studio_usage_invoices", "CHECK",
+        "status = ANY (ARRAY['pending', 'paid', 'failed'])"),
+    "studio_usage_events_invoiced_window_fkey": _catalog_contract(
+        "studio_usage_events", "FOREIGN KEY (invoiced_window_id)",
+        "REFERENCES studio_usage_invoices(invoice_window_id)"),
 }
 
 _REQUIRED_INDEXES = {
@@ -1463,6 +1513,12 @@ _REQUIRED_INDEXES = {
         "studio_credit_holds", "(created_at)", "WHERE", "settled_at IS NULL"),
     "studio_usage_events_principal_period": _catalog_contract(
         "studio_usage_events", "(principal_kind, principal_id, created_at)"),
+    # 0127: the unbilled-usage scan the invoicer runs per org.
+    "studio_usage_events_unbilled_org_idx": _catalog_contract(
+        "studio_usage_events", "(principal_id, created_at)", "WHERE",
+        "invoiced_window_id IS NULL"),
+    "studio_usage_invoices_org_status": _catalog_contract(
+        "studio_usage_invoices", "(org_id, status, created_at)"),
 }
 
 _REQUIRED_TRIGGERS = {

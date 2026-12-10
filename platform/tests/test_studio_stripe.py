@@ -1,0 +1,623 @@
+"""Studio Stripe billing (P4-S5). Money path: signed webhook, Decimal, fail closed.
+
+The first four tests open no database connection; the rest share the session
+database the conftest migrates and skip without DATABASE_URL (through
+``make_org``). Nothing is truncated: every test owns a fresh org, fresh Stripe
+ids and fresh event ids, and asserts only on rows carrying them. Stripe itself
+is a fake behind the module's ``http`` seam that replays responses per
+Idempotency-Key, the way Stripe does.
+"""
+from decimal import Decimal
+import hashlib
+import hmac
+import json
+import logging
+import threading
+import time
+import uuid
+
+import pytest
+
+from leaf_platform import studio_stripe as billing
+
+
+D = Decimal
+KEY = "sk_test_unitkey0123456789"
+WEBHOOK_SECRET = "whsec_unit_test_secret"
+ORIGINS = "https://studio.leafautomation.ai, http://localhost:3000"
+OK_SUCCESS = "https://studio.leafautomation.ai/billing/done?s={CHECKOUT_SESSION_ID}"
+OK_CANCEL = "https://studio.leafautomation.ai/billing"
+
+
+class _Response:
+    def __init__(self, status, body):
+        self.status_code = status
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class FakeStripe:
+    """Records every POST; replays the first response for a repeated key."""
+
+    def __init__(self):
+        self.calls = []
+        self.fail = {}
+        self.pay_status = "paid"
+        self._replay = {}
+        self._next = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, method, url, *, headers, data, timeout):
+        assert method == "POST" and url.startswith("https://api.stripe.com/v1/")
+        assert headers["Authorization"] == f"Bearer {KEY}" and timeout
+        path = url[len("https://api.stripe.com"):]
+        params = dict(data)
+        key = headers.get("Idempotency-Key")
+        with self._lock:
+            self.calls.append((path, params, key))
+            for suffix, status in self.fail.items():
+                if path.endswith(suffix):
+                    return _Response(status, {"error": {"type": "card_error"}})
+            if key is not None and key in self._replay:
+                return _Response(200, self._replay[key])
+            self._next += 1
+            n = f"{self._next}{uuid.uuid4().hex[:8]}"
+            if path == "/v1/customers":
+                body = {"id": f"cus_{n}"}
+            elif path == "/v1/checkout/sessions":
+                body = {"id": f"cs_test_{n}", "url": f"https://checkout.stripe.com/c/pay/cs_test_{n}"}
+            elif path == "/v1/invoices":
+                body = {"id": f"in_{n}", "status": "draft"}
+            elif path == "/v1/invoiceitems":
+                body = {"id": f"ii_{n}"}
+            elif path.endswith("/pay"):
+                body = {"id": path.split("/")[3], "status": self.pay_status}
+            else:
+                raise AssertionError(f"unexpected stripe path {path}")
+            if key is not None:
+                self._replay[key] = body
+            return _Response(200, body)
+
+    def paths(self):
+        return [path for path, _params, _key in self.calls]
+
+
+class FakeSecrets:
+    def __init__(self, values):
+        self.values = values
+        self.requested = []
+
+    def get_secret_value(self, SecretId):
+        self.requested.append(SecretId)
+        value = self.values.get(SecretId)
+        if isinstance(value, Exception):
+            raise value
+        return {"SecretString": value}
+
+
+@pytest.fixture
+def secrets(monkeypatch):
+    """Route Secrets Manager to a fake and start every test with an empty cache."""
+    fake = FakeSecrets({})
+    monkeypatch.setattr(billing, "_secret_cache", {})
+    monkeypatch.setattr(billing, "_secrets_client_factory", lambda: fake)
+    monkeypatch.delenv(billing.STRIPE_SECRET_ID_ENV, raising=False)
+    monkeypatch.delenv(billing.WEBHOOK_SECRET_ID_ENV, raising=False)
+    monkeypatch.delenv(billing.ALLOW_LIVE_ENV, raising=False)
+    return fake
+
+
+def signed(event, *, secret=WEBHOOK_SECRET, ts=None):
+    raw = json.dumps(event, separators=(",", ":")).encode("utf-8")
+    ts = int(time.time()) if ts is None else ts
+    digest = hmac.new(secret.encode(), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
+    return raw, f"t={ts},v1={digest}"
+
+
+def event(kind, obj, event_id=None):
+    return {"id": event_id or f"evt_{uuid.uuid4().hex}", "object": "event", "type": kind,
+            "data": {"object": obj}}
+
+
+# --------------------------------------------------------------------------- #
+# No database
+# --------------------------------------------------------------------------- #
+def test_signature_verification_rejects_every_bad_header():
+    raw, header = signed({"id": "evt_1"})
+    now = int(header.split(",")[0][2:])
+    billing.verify_webhook_signature(raw, header, WEBHOOK_SECRET, now=now)
+    billing.verify_webhook_signature(raw, header, WEBHOOK_SECRET, now=now + 300)
+    good_v1 = header.split("v1=")[1]
+    billing.verify_webhook_signature(
+        raw, f"t={now},v1={'0' * 64},v0=legacy,v1={good_v1}", WEBHOOK_SECRET, now=now)
+    bad_headers = [None, "", "garbage", f"v1={good_v1}", f"t=abc,v1={good_v1}",
+                   f"t={now},t={now},v1={good_v1}", f"t={now}", f"t={now},v1=XYZ",
+                   f"t={now},v1={'0' * 64}", "t=" + "9" * 5000]
+    for bad in bad_headers:
+        with pytest.raises(billing.SignatureError):
+            billing.verify_webhook_signature(raw, bad, WEBHOOK_SECRET, now=now)
+    for stale in (now - 301, now + 301):
+        with pytest.raises(billing.SignatureError, match="tolerance"):
+            billing.verify_webhook_signature(raw, header, WEBHOOK_SECRET, now=stale)
+    with pytest.raises(billing.SignatureError, match="mismatch"):
+        billing.verify_webhook_signature(raw + b" ", header, WEBHOOK_SECRET, now=now)
+    with pytest.raises(billing.SignatureError, match="mismatch"):
+        billing.verify_webhook_signature(raw, header, "whsec_other_secret", now=now)
+    with pytest.raises(billing.SignatureError):
+        billing.verify_webhook_signature(raw.decode(), header, WEBHOOK_SECRET, now=now)
+
+
+def test_secret_loaded_by_name_fails_closed_and_refuses_live_keys(secrets, monkeypatch, caplog):
+    leaked = "sk_test_LEAKCANARY0000"
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = RuntimeError(f"denied {leaked}")
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(billing.StripeUnavailable):
+        billing.resolve_api_key()
+    with pytest.raises(billing.StripeUnavailable):
+        billing.resolve_api_key()  # the failure is cached: no second fetch
+    assert secrets.requested == ["leaf-studio/stripe-test-secret-key"]
+    assert leaked not in caplog.text and "RuntimeError" in caplog.text
+
+    monkeypatch.setattr(billing, "_secret_cache", {})
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
+    assert billing.resolve_api_key() == KEY
+    assert billing.resolve_api_key() == KEY
+    assert secrets.requested.count("leaf-studio/stripe-test-secret-key") == 2
+    assert KEY not in caplog.text
+
+    monkeypatch.setattr(billing, "_secret_cache", {})
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = "sk_live_realmoney0123"
+    with pytest.raises(billing.StripeUnavailable, match="live"):
+        billing.resolve_api_key()
+    with pytest.raises(billing.StripeUnavailable, match="live"):
+        billing.resolve_api_key("rk_live_restricted0123")
+    monkeypatch.setenv(billing.ALLOW_LIVE_ENV, "1")
+    assert billing.resolve_api_key() == "sk_live_realmoney0123"
+    for bad in ("", "sk_test bad", "k"):
+        with pytest.raises(billing.StripeUnavailable):
+            billing.resolve_api_key(bad)
+
+    assert billing.resolve_webhook_secret() == ""  # unset webhook secret fails closed
+    secrets.values[billing.DEFAULT_WEBHOOK_SECRET_ID] = WEBHOOK_SECRET
+    monkeypatch.setattr(billing, "_secret_cache", {})
+    assert billing.resolve_webhook_secret() == WEBHOOK_SECRET
+
+
+def test_ceiling_cents_and_checkout_preflight_fail_closed(monkeypatch):
+    assert [billing.usage_ceiling_usd(n) for n in (0, 1, 2, 9)] == [
+        D("50.00"), D("50.00"), D("200.00"), D("200.00")]
+    for bad in (-1, True, 1.0, "2"):
+        with pytest.raises(ValueError):
+            billing.usage_ceiling_usd(bad)
+    assert [billing.to_cents(D(v)) for v in ("20.004999", "20.005", "0.004", "19.995")] == [
+        2000, 2001, 0, 2000]
+    with pytest.raises(ValueError):
+        billing.to_cents(20.0)
+
+    monkeypatch.delenv(billing.ALLOWED_ORIGINS_ENV, raising=False)
+    monkeypatch.setenv(billing.PRICE_ENV["studio_byok"], "price_byok_test")
+    monkeypatch.setenv(billing.PRICE_ENV["studio_usage"], "price_usage_test")
+    with pytest.raises(billing.CheckoutRefused):  # no allow-list: every origin refused
+        billing.checkout_preflight("studio_usage", OK_SUCCESS, OK_CANCEL, api_key=KEY)
+    monkeypatch.setenv(billing.ALLOWED_ORIGINS_ENV, ORIGINS)
+    assert billing.checkout_preflight("studio_usage", OK_SUCCESS, OK_CANCEL, api_key=KEY) == (
+        "price_usage_test", KEY)
+    assert billing.checkout_preflight(
+        "studio_byok", "http://localhost:3000/ok", OK_CANCEL, api_key=KEY)[0] == "price_byok_test"
+    for url in ("https://evil.example/x", "https://studio.leafautomation.ai.evil.com/",
+                "https://user@studio.leafautomation.ai/", "http://studio.leafautomation.ai/",
+                "https://studio.leafautomation.ai:8443/", "javascript:alert(1)",
+                "https://studio.leafautomation.ai/a b", "/relative"):
+        with pytest.raises(billing.CheckoutRefused):
+            billing.checkout_preflight("studio_usage", url, OK_CANCEL, api_key=KEY)
+        with pytest.raises(billing.CheckoutRefused):
+            billing.checkout_preflight("studio_usage", OK_SUCCESS, url, api_key=KEY)
+    with pytest.raises(billing.CheckoutRefused):
+        billing.checkout_preflight("studio_pro", OK_SUCCESS, OK_CANCEL, api_key=KEY)
+    monkeypatch.delenv(billing.PRICE_ENV["studio_usage"])
+    with pytest.raises(billing.StripeUnavailable):
+        billing.checkout_preflight("studio_usage", OK_SUCCESS, OK_CANCEL, api_key=KEY)
+
+
+def test_webhook_route_fails_closed_before_any_database_access(client, secrets, monkeypatch):
+    from leaf_platform import db
+
+    def no_db():
+        raise AssertionError("the webhook took a database connection before verifying")
+
+    monkeypatch.setattr(db, "connection", no_db)
+    raw, header = signed(event("invoice.paid", {}))
+    url = "/api/studio/billing/webhook"
+    secrets.values[billing.DEFAULT_WEBHOOK_SECRET_ID] = RuntimeError("unavailable")
+    response = client.post(url, content=raw, headers={"Stripe-Signature": header})
+    assert response.status_code == 503
+
+    monkeypatch.setattr(billing, "_secret_cache", {})
+    secrets.values[billing.DEFAULT_WEBHOOK_SECRET_ID] = WEBHOOK_SECRET
+    assert client.post(url, content=raw).status_code == 400
+    _, wrong = signed(event("invoice.paid", {}), secret="whsec_attacker_secret")
+    assert client.post(url, content=raw, headers={"Stripe-Signature": wrong}).status_code == 400
+    _, stale = signed(event("invoice.paid", {}), ts=int(time.time()) - 301)
+    assert client.post(url, content=raw, headers={"Stripe-Signature": stale}).status_code == 400
+    big = b"x" * (billing.MAX_WEBHOOK_BYTES + 1)
+    assert client.post(url, content=big, headers={"Stripe-Signature": header}).status_code == 413
+
+
+# --------------------------------------------------------------------------- #
+# PostgreSQL
+# --------------------------------------------------------------------------- #
+class Org:
+    """One test org with its own connection and Stripe ids."""
+
+    def __init__(self, org_id, connect):
+        self.id = org_id
+        self.connect = connect
+        self.conn = connect()
+        self.customer = f"cus_{uuid.uuid4().hex}"
+        self.subscription = f"sub_{uuid.uuid4().hex}"
+
+    def q(self, sql, params=()):
+        cur = self.conn.execute(sql, params)
+        rows = cur.fetchall() if cur.description is not None else None
+        self.conn.commit()
+        return rows
+
+    def account(self):
+        rows = self.q("SELECT plan, status, stripe_customer, stripe_subscription_id, "
+                      "paid_invoice_count, next_invoice_window_seq, period_end, updated_at "
+                      "FROM studio_accounts WHERE org_id = %s", (self.id,))
+        return rows[0] if rows else None
+
+    def activate(self, *, paid=1, plan="studio_usage"):
+        self.q("INSERT INTO studio_accounts (org_id, plan, status, stripe_customer, "
+               "stripe_subscription_id, paid_invoice_count) VALUES (%s, %s, 'active', %s, %s, %s)",
+               (self.id, plan, self.customer, self.subscription, paid))
+
+    def usage(self, *amounts):
+        from leaf_platform import studio_credits
+
+        studio_credits.ensure_account(self.conn, ("org", str(self.id)), granted_usd=D("1000"))
+        for amount in amounts:
+            self.q("INSERT INTO studio_usage_events (event_id, principal_kind, principal_id, "
+                   "turn_ref, usd, source, payer) VALUES (%s, 'org', %s, %s, %s, 'turn_usage', "
+                   "'leaf_usage')", (uuid.uuid4(), str(self.id), f"t-{uuid.uuid4().hex}", D(amount)))
+
+    def windows(self):
+        return self.q("SELECT invoice_window_id, status, amount_usd, stripe_invoice_id, "
+                      "stripe_invoice_item_id FROM studio_usage_invoices WHERE org_id = %s "
+                      "ORDER BY created_at", (self.id,))
+
+    def unbilled(self):
+        return self.q("SELECT count(*) AS n FROM studio_usage_events WHERE principal_id = %s "
+                      "AND invoiced_window_id IS NULL", (str(self.id),))[0]["n"]
+
+    def webhook(self, kind, obj, *, event_id=None, http=None, raw=None):
+        body = event(kind, obj, event_id)
+        data, header = signed(body) if raw is None else (raw, signed_raw(raw))
+        return billing.handle_webhook_event(self.conn, data, header, webhook_secret=WEBHOOK_SECRET,
+                                            http=http, api_key=KEY)
+
+
+def signed_raw(raw):
+    ts = int(time.time())
+    return f"t={ts},v1=" + hmac.new(WEBHOOK_SECRET.encode(), f"{ts}.".encode() + raw,
+                                    hashlib.sha256).hexdigest()
+
+
+@pytest.fixture
+def org(make_org, monkeypatch):
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from leaf_platform import db
+
+    monkeypatch.setenv(billing.PRICE_ENV["studio_byok"], "price_byok_test")
+    monkeypatch.setenv(billing.PRICE_ENV["studio_usage"], "price_usage_test")
+    monkeypatch.setenv(billing.ALLOWED_ORIGINS_ENV, ORIGINS)
+    url = db.get_database_url()
+    opened = []
+
+    def connect():
+        connection = psycopg.connect(url, row_factory=dict_row)
+        opened.append(connection)
+        return connection
+
+    created = make_org(name=f"Studio billing {uuid.uuid4().hex[:10]}")
+    try:
+        yield Org(created.org_id, connect)
+    finally:
+        for connection in opened:
+            connection.close()
+
+
+def test_migration_rejects_invalid_plan_status_and_digest(org):
+    from psycopg.errors import CheckViolation
+
+    bad = [
+        ("INSERT INTO studio_accounts (org_id, plan) VALUES (%s, 'gold')", (org.id,)),
+        ("INSERT INTO studio_accounts (org_id, status) VALUES (%s, 'trial')", (org.id,)),
+        ("INSERT INTO studio_accounts (org_id, paid_invoice_count) VALUES (%s, -1)", (org.id,)),
+        ("INSERT INTO stripe_events (event_id, event_type, payload_sha256) VALUES (%s, 'x', %s)",
+         (f"evt_{uuid.uuid4().hex}", "A" * 64)),
+        ("INSERT INTO stripe_events (event_id, event_type, payload_sha256) VALUES (%s, 'x', %s)",
+         (f"evt_{uuid.uuid4().hex}", "0" * 63)),
+    ]
+    for sql, params in bad:
+        with pytest.raises(CheckViolation):
+            with org.conn.transaction():
+                org.conn.execute(sql, params)
+    org.activate()
+    for amount, status in ((D("0"), "pending"), (D("NaN"), "pending"), (D("1"), "open")):
+        with pytest.raises(CheckViolation):
+            with org.conn.transaction():
+                org.conn.execute(
+                    "INSERT INTO studio_usage_invoices (invoice_window_id, org_id, amount_usd, "
+                    "status) VALUES (%s, %s, %s, %s)",
+                    (f"{org.id}:{uuid.uuid4().hex}", org.id, amount, status))
+    org.conn.commit()
+
+
+def test_checkout_creates_customer_once_and_subscription_sessions(org, client, secrets, monkeypatch):
+    stripe = FakeStripe()
+    first = billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,
+                                            cancel_url=OK_CANCEL, http=stripe, api_key=KEY)
+    second = billing.create_checkout_session(org.conn, org.id, "studio_byok", success_url=OK_SUCCESS,
+                                             cancel_url=OK_CANCEL, http=stripe, api_key=KEY)
+    assert first["checkout_url"].startswith("https://checkout.stripe.com/")
+    assert first["session_id"] != second["session_id"]
+    assert stripe.paths() == ["/v1/customers", "/v1/checkout/sessions", "/v1/checkout/sessions"]
+    assert stripe.calls[0][2] == f"cust:{org.id}"
+    customer = org.account()["stripe_customer"]
+    assert customer.startswith("cus_")
+    for (_path, params, _key), plan, price in zip(stripe.calls[1:], ("studio_usage", "studio_byok"),
+                                                  ("price_usage_test", "price_byok_test")):
+        assert params == {
+            "mode": "subscription", "customer": customer, "line_items[0][price]": price,
+            "line_items[0][quantity]": "1", "success_url": OK_SUCCESS, "cancel_url": OK_CANCEL,
+            "metadata[org_id]": str(org.id), "metadata[plan]": plan,
+            "subscription_data[metadata][org_id]": str(org.id),
+            "subscription_data[metadata][plan]": plan,
+        }
+    assert org.account()["status"] == "inactive"  # checkout alone activates nothing
+
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
+    monkeypatch.setattr(billing, "_default_http", stripe)
+    headers = {"X-Org-Id": str(org.id)}
+    url = "/api/studio/billing/checkout"
+    body = {"plan": "studio_usage", "success_url": OK_SUCCESS, "cancel_url": OK_CANCEL}
+    response = client.post(url, json=body, headers=headers)
+    assert response.status_code == 200 and response.json()["session_id"].startswith("cs_test_")
+    assert stripe.paths().count("/v1/customers") == 1  # the stored customer is reused
+    refused = dict(body, success_url="https://evil.example/steal")
+    assert client.post(url, json=refused, headers=headers).status_code == 422
+    assert client.post(url, json=dict(body, plan="studio_pro"), headers=headers).status_code == 422
+    monkeypatch.delenv(billing.PRICE_ENV["studio_usage"])
+    assert client.post(url, json=body, headers=headers).status_code == 503
+
+
+def test_webhook_lifecycle_replay_and_payload_mismatch(org):
+    org.q("INSERT INTO studio_accounts (org_id, stripe_customer) VALUES (%s, %s)",
+          (org.id, org.customer))
+    session = {"object": "checkout.session", "mode": "subscription", "customer": org.customer,
+               "subscription": org.subscription, "payment_status": "paid",
+               "metadata": {"org_id": str(org.id), "plan": "studio_usage"}}
+    body = event("checkout.session.completed", session)
+    raw, header = signed(body)
+    status, reply = billing.handle_webhook_event(org.conn, raw, header, webhook_secret=WEBHOOK_SECRET)
+    assert (status, reply["status"]) == (200, "active")
+    before = org.account()
+    assert (before["plan"], before["stripe_subscription_id"]) == ("studio_usage", org.subscription)
+
+    assert billing.handle_webhook_event(org.conn, raw, header, webhook_secret=WEBHOOK_SECRET) == (
+        200, {"duplicate": True})
+    assert org.account() == before  # exact replay: zero side effects
+    tampered = json.dumps(dict(body, livemode=False), separators=(",", ":")).encode()
+    assert org.webhook("x", {}, raw=tampered) == (409, {"detail": "event payload mismatch"})
+    assert org.account() == before
+
+    status, reply = billing.handle_webhook_event(org.conn, raw, header.replace("v1=", "v1=0"),
+                                                 webhook_secret=WEBHOOK_SECRET)
+    assert status == 400
+    assert billing.handle_webhook_event(org.conn, raw, header, webhook_secret="")[0] == 503
+
+    period_end = int(time.time()) + 30 * 86400
+    stale = dict(id=f"sub_{uuid.uuid4().hex}", customer=org.customer, status="canceled")
+    assert org.webhook("customer.subscription.deleted", stale)[1]["ignored"] is True
+    updated = {"id": org.subscription, "customer": org.customer, "status": "past_due",
+               "items": {"data": [{"price": {"id": "price_byok_test"},
+                                   "current_period_end": period_end}]}}
+    assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "past_due"
+    after = org.account()
+    assert (after["status"], after["plan"]) == ("past_due", "studio_byok")
+    assert int(after["period_end"].timestamp()) == period_end
+    assert org.webhook("customer.subscription.deleted", dict(updated, status="canceled"))[1][
+        "status"] == "canceled"
+    assert org.webhook("charge.refunded", {"customer": org.customer}) == (
+        200, {"received": True, "ignored": True, "reason": "unhandled type"})
+
+
+def test_usage_gate_blocks_until_paid_caps_month_one_and_raises_after_second_invoice(org):
+    session = {"mode": "subscription", "customer": org.customer, "subscription": org.subscription,
+               "payment_status": "unpaid", "metadata": {"org_id": str(org.id),
+                                                        "plan": "studio_usage"}}
+    assert org.webhook("checkout.session.completed", session)[1]["status"] == "inactive"
+    assert billing.check_usage_turn_allowed(org.conn, org.id).reason == billing.SUBSCRIPTION_INACTIVE
+
+    invoice = {"customer": org.customer, "subscription": org.subscription,
+               "billing_reason": "subscription_create",
+               "lines": {"data": [{"period": {"end": int(time.time()) + 86400}}]}}
+    assert org.webhook("invoice.paid", invoice)[1] == {
+        "received": True, "status": "active", "counted": True}
+    gate = billing.check_usage_turn_allowed(org.conn, org.id)
+    assert (gate.allowed, gate.ceiling_usd, gate.headroom_usd) == (True, D("50.00"), D("50.00"))
+
+    org.usage("30.000000", "19.960000")
+    gate = billing.check_usage_turn_allowed(org.conn, org.id)
+    assert (gate.allowed, gate.reason) == (False, billing.MONTHLY_CEILING_REACHED)
+    assert gate.used_usd == D("49.96")
+
+    org.webhook("invoice.paid", dict(invoice, billing_reason="subscription_cycle"))
+    gate = billing.check_usage_turn_allowed(org.conn, org.id)
+    assert (gate.allowed, gate.ceiling_usd, gate.headroom_usd) == (True, D("200.00"), D("150.04"))
+
+    assert org.webhook("invoice.payment_failed", invoice)[1]["status"] == "past_due"
+    gate = billing.check_usage_turn_allowed(org.conn, org.id)
+    assert (gate.allowed, gate.reason, gate.headroom_usd) == (False, billing.ACCOUNT_PAST_DUE, D("0"))
+
+
+def test_threshold_invoice_claims_once_under_concurrency(org):
+    org.activate()
+    stripe = FakeStripe()
+    org.usage("19.990000")
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
+    assert stripe.calls == [] and org.windows() == []
+    org.usage("0.004000", "0.016000")
+
+    barrier = threading.Barrier(2)
+    results = []
+
+    def run():
+        conn = org.connect()
+        barrier.wait()
+        results.append(billing.maybe_invoice_unbilled_usage(conn, org.id, http=stripe, api_key=KEY))
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    paid = [result for result in results if result is not None]
+    assert len(results) == 2 and len(paid) == 1
+    window = f"{org.id}:1"
+    assert paid[0]["invoice_window_id"] == window and paid[0]["status"] == "paid"
+    assert (paid[0]["amount_usd"], paid[0]["amount_cents"]) == ("20.010000", 2001)
+    assert stripe.paths() == ["/v1/invoices", "/v1/invoiceitems",
+                              f"/v1/invoices/{paid[0]['stripe_invoice_id']}/pay"]
+    assert [key for _path, _params, key in stripe.calls] == [
+        f"{window}:invoice", f"{window}:item", f"{window}:pay"]
+    assert stripe.calls[0][1]["metadata[invoice_window_id]"] == window
+    assert stripe.calls[1][1] == {
+        "customer": org.customer, "invoice": paid[0]["stripe_invoice_id"], "amount": "2001",
+        "currency": "usd", "description": "Leaf Automation Studio API usage",
+        "metadata[invoice_window_id]": window}
+    account = org.account()
+    assert (account["paid_invoice_count"], account["next_invoice_window_seq"]) == (2, 2)
+    assert [(w["status"], w["amount_usd"]) for w in org.windows()] == [("paid", D("20.010000"))]
+    assert org.unbilled() == 0
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
+    assert len(stripe.calls) == 3
+
+
+def test_declined_usage_invoice_sets_past_due_and_blocks_turns(org):
+    org.activate()
+    stripe = FakeStripe()
+    stripe.fail["/pay"] = 402
+    org.usage("25.000000")
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert result["status"] == "failed"
+    assert org.account()["status"] == "past_due"
+    assert org.windows()[0]["status"] == "failed"
+    assert billing.check_usage_turn_allowed(org.conn, org.id).reason == billing.ACCOUNT_PAST_DUE
+    renewal = {"customer": org.customer, "subscription": org.subscription,
+               "billing_reason": "subscription_cycle"}
+    org.webhook("invoice.paid", renewal)  # a renewal never clears a failed usage invoice
+    assert org.account()["status"] == "past_due"
+
+
+def test_interrupted_usage_invoice_resumes_with_same_keys(org):
+    org.activate()
+    stripe = FakeStripe()
+    stripe.fail["/pay"] = 503
+    org.usage("21.500000")
+    with pytest.raises(billing.StripeUnavailable):
+        billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert [w["status"] for w in org.windows()] == ["pending"]
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
+    assert len(stripe.calls) == 3  # a fresh pending window belongs to a caller in flight
+
+    del stripe.fail["/pay"]
+    org.q("UPDATE studio_usage_invoices SET created_at = now() - interval '10 minutes' "
+          "WHERE org_id = %s", (org.id,))
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert result["status"] == "paid" and result["invoice_window_id"] == f"{org.id}:1"
+    keys = [key for _path, _params, key in stripe.calls]
+    assert keys == keys[:3] * 2
+    assert len({params.get("invoice") for path, params, _ in stripe.calls
+                if path == "/v1/invoiceitems"}) == 1
+    assert org.account()["paid_invoice_count"] == 2
+    assert [w["status"] for w in org.windows()] == ["paid"]
+
+
+def test_usage_invoice_paid_webhook_counts_once(org):
+    org.activate()
+    stripe = FakeStripe()
+    stripe.fail["/pay"] = 500
+    org.usage("20.000000")
+    with pytest.raises(billing.StripeUnavailable):
+        billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    window = f"{org.id}:1"
+    paid = {"id": f"in_{uuid.uuid4().hex}", "customer": org.customer,
+            "billing_reason": "manual", "metadata": {"invoice_window_id": window}}
+    assert org.webhook("invoice.paid", paid)[1]["counted"] is True
+    assert org.webhook("invoice.paid", paid)[1]["counted"] is False  # new event id, same invoice
+    assert org.account()["paid_invoice_count"] == 2
+    del stripe.fail["/pay"]
+    org.q("UPDATE studio_usage_invoices SET created_at = now() - interval '10 minutes' "
+          "WHERE org_id = %s", (org.id,))
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
+    assert org.account()["paid_invoice_count"] == 2
+
+
+def test_invoice_upcoming_attaches_remainder_once_and_retries_failed_attach(org):
+    org.activate(paid=2)
+    stripe = FakeStripe()
+    org.usage("3.004000")
+    upcoming = {"object": "invoice", "customer": org.customer, "subscription": org.subscription,
+                "period_end": 1893456000}
+    event_id = f"evt_{uuid.uuid4().hex}"
+    raw, header = signed(event("invoice.upcoming", upcoming, event_id))
+
+    stripe.fail["/v1/invoiceitems"] = 500
+    status, _ = billing.handle_webhook_event(org.conn, raw, header, webhook_secret=WEBHOOK_SECRET,
+                                             http=stripe, api_key=KEY)
+    assert status == 503
+    window = f"{org.id}:renewal:{org.subscription}_1893456000"
+    assert [(w["invoice_window_id"], w["status"], w["stripe_invoice_item_id"])
+            for w in org.windows()] == [(window, "pending", None)]
+    assert org.unbilled() == 0
+
+    del stripe.fail["/v1/invoiceitems"]
+    assert billing.handle_webhook_event(org.conn, raw, header, webhook_secret=WEBHOOK_SECRET,
+                                        http=stripe, api_key=KEY) == (
+        200, {"received": True, "attached": window})
+    assert [key for _path, _params, key in stripe.calls] == [window, window]
+    assert stripe.calls[1][1] == {
+        "customer": org.customer, "subscription": org.subscription, "amount": "300",
+        "currency": "usd", "description": "Leaf Automation Studio API usage",
+        "metadata[invoice_window_id]": window}
+    assert billing.handle_webhook_event(org.conn, raw, header, webhook_secret=WEBHOOK_SECRET,
+                                        http=stripe, api_key=KEY) == (200, {"duplicate": True})
+    assert len(stripe.calls) == 2
+    assert org.windows()[0]["stripe_invoice_item_id"].startswith("ii_")
+
+    org.webhook("invoice.paid", {"customer": org.customer, "subscription": org.subscription,
+                                 "billing_reason": "subscription_cycle"})
+    assert [w["status"] for w in org.windows()] == ["paid"]
+    org.q("UPDATE studio_accounts SET plan = 'studio_byok' WHERE org_id = %s", (org.id,))
+    org.usage("4.000000")
+    assert org.webhook("invoice.upcoming", dict(upcoming, period_end=1893456001),
+                       http=stripe) == (200, {"received": True, "attached": False})
+    assert len(stripe.calls) == 2 and org.unbilled() == 1
+
+
+def test_account_route_reports_decimal_strings(org, client):
+    org.activate()
+    org.usage("1.250000", "0.000100")
+    response = client.get("/api/studio/billing/account", headers={"X-Org-Id": str(org.id)})
+    assert response.status_code == 200
+    body = response.json()
+    assert body == {"plan": "studio_usage", "status": "active", "period_end": None,
+                    "paid_invoice_count": 1, "ceiling_usd": "50.00",
+                    "month_spent_usd": "1.250100", "unbilled_usd": "1.250100"}

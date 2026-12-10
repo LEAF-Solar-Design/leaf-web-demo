@@ -126,6 +126,7 @@
       "0123",
       "0124",
       "0125",
+      "0127",
       "0128"
     ],
     "migration_files": [
@@ -254,6 +255,7 @@
       "0123_ios_ship_source_handoffs.sql",
       "0124_studio_direct_and_project_plugin.sql",
       "0125_studio_credits.sql",
+      "0127_studio_stripe_billing.sql",
       "0128_studio_byok_keys.sql"
     ],
     "completeness": "partial",

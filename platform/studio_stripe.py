@@ -1,0 +1,1129 @@
+"""Studio Stripe billing: subscriptions, signed webhook, metered usage invoices.
+
+Money path (new Studio P4-S5, decisions D7 and D9). Contract:
+
+* Secrets are referenced BY NAME only. The Stripe API key loads lazily from
+  Secrets Manager id ``leaf-studio/stripe-test-secret-key`` (override with
+  ``LEAF_STUDIO_STRIPE_SECRET_ID``) and the webhook signing secret from
+  ``leaf-studio/stripe-test-webhook-secret`` (``LEAF_STUDIO_STRIPE_WEBHOOK_SECRET_ID``),
+  through the platform/billing.py pattern: lock-serialized fetches, bounded
+  AWS timeouts, values cached 300 s, failures cached 30 s, logs carry only the
+  exception class and the secret id. Unit tests inject values through call
+  arguments; there is no hardcoded or env-value fallback.
+* Live keys (``sk_live_``/``rk_live_``) are refused unless
+  ``LEAF_STUDIO_STRIPE_ALLOW_LIVE=1``.
+* Every amount is a ``Decimal``; cents round ROUND_HALF_UP. No Stripe HTTP call
+  ever runs inside a PostgreSQL transaction: each function owns its
+  transactions on the caller's IDLE connection, commits the claim first, then
+  calls Stripe with deterministic ``Idempotency-Key`` values, then records the
+  result in a second transaction.
+* The webhook verifies ``Stripe-Signature`` over the exact raw bytes before
+  JSON decoding, records each event id once with the payload sha256 (exact
+  replay is a no-op, a different payload under the same id is 409), and fails
+  closed (503) when its secret is unavailable.
+
+Uses ``requests`` through an injectable ``http`` seam (same call shape as
+``requests.request``); the ``stripe`` package is deliberately not used.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
+
+from psycopg import pq
+from psycopg.rows import dict_row
+
+_logger = logging.getLogger(__name__)
+
+STRIPE_API_BASE = "https://api.stripe.com"
+DEFAULT_STRIPE_SECRET_ID = "leaf-studio/stripe-test-secret-key"
+DEFAULT_WEBHOOK_SECRET_ID = "leaf-studio/stripe-test-webhook-secret"
+STRIPE_SECRET_ID_ENV = "LEAF_STUDIO_STRIPE_SECRET_ID"
+WEBHOOK_SECRET_ID_ENV = "LEAF_STUDIO_STRIPE_WEBHOOK_SECRET_ID"
+ALLOW_LIVE_ENV = "LEAF_STUDIO_STRIPE_ALLOW_LIVE"
+ALLOWED_ORIGINS_ENV = "LEAF_STUDIO_CHECKOUT_ALLOWED_ORIGINS"
+PRICE_ENV = {
+    "studio_byok": "LEAF_STUDIO_STRIPE_PRICE_BYOK",
+    "studio_usage": "LEAF_STUDIO_STRIPE_PRICE_USAGE",
+}
+PLANS = ("studio_byok", "studio_usage")
+LIVE_KEY_PREFIXES = ("sk_live_", "rk_live_")
+
+SECRET_TTL_S = 300
+SECRET_ERROR_TTL_S = 30
+MAX_CACHED_SECRET_IDS = 8
+HTTP_TIMEOUT_S = (3.05, 10.0)
+WEBHOOK_TOLERANCE_S = 300
+MAX_WEBHOOK_BYTES = 1_048_576
+MAX_SIGNATURE_HEADER = 4096
+MAX_URL = 2048
+MAX_EVENT_TEXT = 255
+MAX_INVOICE_LINES = 100
+
+USAGE_THRESHOLD_USD = Decimal("20.00")
+MIN_TURN_HEADROOM_USD = Decimal("0.05")
+MONTH_ONE_CEILING_USD = Decimal("50.00")
+STANDARD_CEILING_USD = Decimal("200.00")
+STRIPE_MIN_CHARGE_CENTS = 50
+# Bound on usage rows one invoice window claims (bounded allocation); a full
+# batch is invoiced even below the threshold so the scan always drains.
+MAX_INVOICE_EVENTS = 5000
+# A pending usage window older than this is a crashed attempt and resumes with
+# the same idempotency keys; a younger one belongs to a caller still in flight.
+RESUME_PENDING_AFTER_S = 300
+USAGE_DESCRIPTION = "Leaf Automation Studio API usage"
+CENT = Decimal("0.01")
+
+ACCOUNT_PAST_DUE = "ACCOUNT_PAST_DUE"
+SUBSCRIPTION_INACTIVE = "SUBSCRIPTION_INACTIVE"
+MONTHLY_CEILING_REACHED = "MONTHLY_CEILING_REACHED"
+
+_STRIPE_ID = re.compile(r"[A-Za-z0-9_]{1,255}")
+_API_KEY = re.compile(r"[A-Za-z0-9_]{8,255}")
+_SIGNING_SECRET = re.compile(r"[\x21-\x7e]{8,512}")
+_SIG_TIMESTAMP = re.compile(r"[0-9]{1,12}")
+_SIG_V1 = re.compile(r"[0-9a-f]{64}")
+
+_SUBSCRIPTION_STATUS = {
+    "active": "active",
+    "trialing": "active",
+    "past_due": "past_due",
+    "unpaid": "past_due",
+    "canceled": "canceled",
+    "incomplete_expired": "canceled",
+    "incomplete": "inactive",
+    "paused": "inactive",
+}
+
+_ACCOUNT_COLUMNS = (
+    "org_id, plan, status, stripe_customer, stripe_subscription_id, period_end, "
+    "paid_invoice_count, next_invoice_window_seq"
+)
+
+
+class StripeUnavailable(RuntimeError):
+    """Stripe or its configuration is unavailable; the route answers 503."""
+
+
+class StripeRequestError(RuntimeError):
+    """Stripe refused a request with a non-retryable 4xx status."""
+
+    def __init__(self, status: int):
+        super().__init__(f"stripe refused the request with HTTP {status}")
+        self.status = status
+
+
+class StripeCardDeclined(StripeRequestError):
+    """HTTP 402: the customer's payment method was declined."""
+
+
+class CheckoutRefused(ValueError):
+    """The checkout request is invalid (plan or redirect origin); 422."""
+
+
+class SignatureError(ValueError):
+    """The Stripe-Signature header is missing, malformed, stale or wrong."""
+
+
+class LedgerInconsistent(RuntimeError):
+    """Stored billing rows disagree; the transaction was rolled back."""
+
+
+@dataclass(frozen=True)
+class UsageGateResult:
+    allowed: bool
+    reason: Optional[str]
+    headroom_usd: Decimal
+    ceiling_usd: Decimal
+    used_usd: Decimal
+
+
+# --------------------------------------------------------------------------- #
+# Secrets (by name only; fail closed)
+# --------------------------------------------------------------------------- #
+_secret_lock = threading.Lock()
+_secret_cache: Dict[str, Tuple[str, float]] = {}
+
+
+def _secrets_client_factory():
+    import boto3
+    from botocore.config import Config
+
+    return boto3.client(
+        "secretsmanager",
+        config=Config(connect_timeout=2, read_timeout=3,
+                      retries={"max_attempts": 2, "mode": "standard"}),
+    )
+
+
+def _valid_secret_id(secret_id: Any) -> bool:
+    return (isinstance(secret_id, str) and 1 <= len(secret_id) <= 512
+            and not any(char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159
+                        for char in secret_id))
+
+
+def load_secret(secret_id: str) -> str:
+    """Return the SecretString for ``secret_id`` or '' (caller fails closed).
+
+    Fetches are serialized; a value is cached 300 monotonic seconds and a
+    failure 30. Logs carry only the exception class and the id.
+    """
+    if not _valid_secret_id(secret_id):
+        return ""
+    with _secret_lock:
+        now = time.monotonic()
+        cached = _secret_cache.get(secret_id)
+        if cached is not None and now < cached[1]:
+            return cached[0]
+        if len(_secret_cache) >= MAX_CACHED_SECRET_IDS:
+            _secret_cache.clear()
+        try:
+            response = _secrets_client_factory().get_secret_value(SecretId=secret_id)
+            value = response.get("SecretString")
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError
+            value = value.strip()
+        except Exception as exc:  # noqa: BLE001 - any failure fails closed
+            _logger.warning("studio stripe secret unavailable: %s %s",
+                            type(exc).__name__, secret_id)
+            _secret_cache[secret_id] = ("", time.monotonic() + SECRET_ERROR_TTL_S)
+            return ""
+        _secret_cache[secret_id] = (value, time.monotonic() + SECRET_TTL_S)
+        return value
+
+
+def stripe_secret_id() -> str:
+    return os.environ.get(STRIPE_SECRET_ID_ENV, "").strip() or DEFAULT_STRIPE_SECRET_ID
+
+
+def webhook_secret_id() -> str:
+    return os.environ.get(WEBHOOK_SECRET_ID_ENV, "").strip() or DEFAULT_WEBHOOK_SECRET_ID
+
+
+def resolve_api_key(api_key: Optional[str] = None) -> str:
+    """The Stripe API key, or StripeUnavailable. Live keys need the explicit flag."""
+    key = load_secret(stripe_secret_id()) if api_key is None else api_key
+    if not isinstance(key, str) or not _API_KEY.fullmatch(key):
+        raise StripeUnavailable("stripe api key unavailable")
+    if key.startswith(LIVE_KEY_PREFIXES) and os.environ.get(ALLOW_LIVE_ENV, "0") != "1":
+        raise StripeUnavailable("live stripe key refused")
+    return key
+
+
+def resolve_webhook_secret(webhook_secret: Optional[str] = None) -> str:
+    """The webhook signing secret, or '' (the webhook answers 503)."""
+    secret = load_secret(webhook_secret_id()) if webhook_secret is None else webhook_secret
+    if not isinstance(secret, str) or not _SIGNING_SECRET.fullmatch(secret):
+        return ""
+    return secret
+
+
+def price_id(plan: str) -> str:
+    if plan not in PLANS:
+        raise CheckoutRefused("plan must be studio_byok or studio_usage")
+    value = os.environ.get(PRICE_ENV[plan], "").strip()
+    if not _STRIPE_ID.fullmatch(value):
+        raise StripeUnavailable("stripe price is not configured")
+    return value
+
+
+# --------------------------------------------------------------------------- #
+# Validation helpers
+# --------------------------------------------------------------------------- #
+def _org_uuid(value: Any) -> uuid.UUID:
+    if isinstance(value, uuid.UUID):
+        return value
+    if isinstance(value, str):
+        try:
+            return uuid.UUID(value)
+        except ValueError:
+            pass
+    raise ValueError("org_id must be a UUID")
+
+
+def _uuid_or_none(value: Any) -> Optional[uuid.UUID]:
+    try:
+        return _org_uuid(value)
+    except ValueError:
+        return None
+
+
+def _stripe_id(value: Any) -> Optional[str]:
+    if isinstance(value, dict):
+        value = value.get("id")
+    return value if isinstance(value, str) and _STRIPE_ID.fullmatch(value) else None
+
+
+def _event_text(value: Any) -> Optional[str]:
+    if (isinstance(value, str) and 1 <= len(value) <= MAX_EVENT_TEXT
+            and all(32 < ord(char) < 127 for char in value)):
+        return value
+    return None
+
+
+def to_cents(amount_usd: Decimal) -> int:
+    """USD Decimal to integer cents, ROUND_HALF_UP. Floats are refused."""
+    if not isinstance(amount_usd, Decimal) or not amount_usd.is_finite() or amount_usd < 0:
+        raise ValueError("amount_usd must be a finite non-negative Decimal")
+    return int((amount_usd / CENT).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _positive_usd(value: Any, field: str) -> Decimal:
+    if not isinstance(value, Decimal) or not value.is_finite() or value <= 0:
+        raise ValueError(f"{field} must be a positive finite Decimal")
+    return value
+
+
+def usage_ceiling_usd(paid_invoice_count: int) -> Decimal:
+    """$50 in month one (only the first $9.99 paid), $200 from the second paid invoice."""
+    if (isinstance(paid_invoice_count, bool) or not isinstance(paid_invoice_count, int)
+            or paid_invoice_count < 0):
+        raise ValueError("paid_invoice_count must be a non-negative integer")
+    return MONTH_ONE_CEILING_USD if paid_invoice_count <= 1 else STANDARD_CEILING_USD
+
+
+def _origin_of(url: Any) -> Optional[str]:
+    if not isinstance(url, str) or not 1 <= len(url) <= MAX_URL or "\\" in url:
+        return None
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if parts.scheme not in ("https", "http") or not host:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    if parts.scheme == "http" and host not in ("localhost", "127.0.0.1"):
+        return None
+    default_port = 443 if parts.scheme == "https" else 80
+    netloc = host if port in (None, default_port) else f"{host}:{port}"
+    return f"{parts.scheme}://{netloc}"
+
+
+def allowed_checkout_origins() -> frozenset:
+    origins = set()
+    for part in os.environ.get(ALLOWED_ORIGINS_ENV, "").split(","):
+        origin = _origin_of(part.strip())
+        if origin is not None:
+            origins.add(origin)
+    return frozenset(origins)
+
+
+def validate_redirect_url(url: Any, field: str) -> str:
+    """Fail closed: the URL's origin must be in LEAF_STUDIO_CHECKOUT_ALLOWED_ORIGINS."""
+    origin = _origin_of(url)
+    if origin is None or origin not in allowed_checkout_origins():
+        raise CheckoutRefused(f"{field} origin is not allowed")
+    return url
+
+
+def checkout_preflight(plan: Any, success_url: Any, cancel_url: Any, *,
+                       api_key: Optional[str] = None) -> Tuple[str, str]:
+    """Validate a checkout request before any database or Stripe access.
+
+    Returns ``(price_id, api_key)``. CheckoutRefused is a 422, StripeUnavailable
+    a 503.
+    """
+    if plan not in PLANS:
+        raise CheckoutRefused("plan must be studio_byok or studio_usage")
+    validate_redirect_url(success_url, "success_url")
+    validate_redirect_url(cancel_url, "cancel_url")
+    return price_id(plan), resolve_api_key(api_key)
+
+
+# --------------------------------------------------------------------------- #
+# Stripe REST seam (never called inside a database transaction)
+# --------------------------------------------------------------------------- #
+def _default_http(method: str, url: str, **kwargs: Any):
+    import requests
+
+    return requests.request(method, url, **kwargs)
+
+
+def _stripe_post(path: str, params: Sequence[Tuple[str, str]], *, api_key: str,
+                 idempotency_key: Optional[str] = None,
+                 http: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
+    caller = http or _default_http
+    try:
+        response = caller("POST", STRIPE_API_BASE + path, headers=headers,
+                          data=list(params), timeout=HTTP_TIMEOUT_S)
+        status = int(response.status_code)
+    except Exception as exc:  # noqa: BLE001 - transport failure fails closed
+        _logger.warning("studio stripe request failed: %s %s", type(exc).__name__, path)
+        raise StripeUnavailable("stripe request failed") from None
+    if status == 402:
+        raise StripeCardDeclined(status)
+    if status >= 500 or status in (409, 429):
+        # Retryable: an in-flight idempotent twin, rate limiting or an outage.
+        raise StripeUnavailable(f"stripe answered HTTP {status}")
+    if not 200 <= status < 300:
+        raise StripeRequestError(status)
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001
+        raise StripeUnavailable("stripe response unreadable") from None
+    if not isinstance(body, dict):
+        raise StripeUnavailable("stripe response unreadable")
+    return body
+
+
+# --------------------------------------------------------------------------- #
+# Transactions (this module owns the boundary; no HTTP inside)
+# --------------------------------------------------------------------------- #
+def _require_idle(conn: Any) -> None:
+    if conn.info.transaction_status != pq.TransactionStatus.IDLE:
+        raise RuntimeError("studio stripe needs an idle connection; it owns the transaction")
+
+
+class _Tx:
+    """``with _Tx(conn) as cur``: one committed transaction with a dict cursor."""
+
+    def __init__(self, conn: Any):
+        _require_idle(conn)
+        self._conn = conn
+        self._tx = conn.transaction()
+        self._cur = None
+
+    def __enter__(self):
+        self._tx.__enter__()
+        self._cur = self._conn.cursor(row_factory=dict_row)
+        return self._cur
+
+    def __exit__(self, *exc):
+        self._cur.close()
+        return self._tx.__exit__(*exc)
+
+
+# --------------------------------------------------------------------------- #
+# Checkout
+# --------------------------------------------------------------------------- #
+def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: str,
+                            cancel_url: str, http: Optional[Callable[..., Any]] = None,
+                            api_key: Optional[str] = None) -> Dict[str, str]:
+    """Create a Stripe subscription Checkout Session for one $9.99/mo plan."""
+    org = _org_uuid(org_id)
+    price, key = checkout_preflight(plan, success_url, cancel_url, api_key=api_key)
+    with _Tx(conn) as cur:
+        cur.execute("INSERT INTO studio_accounts (org_id) VALUES (%s) "
+                    "ON CONFLICT (org_id) DO NOTHING", (org,))
+        row = cur.execute("SELECT stripe_customer FROM studio_accounts WHERE org_id = %s",
+                          (org,)).fetchone()
+    customer = row["stripe_customer"] if row else None
+    if customer is None:
+        created = _stripe_post("/v1/customers", [("metadata[org_id]", str(org))],
+                               api_key=key, idempotency_key=f"cust:{org}", http=http)
+        customer = _stripe_id(created.get("id"))
+        if customer is None:
+            raise StripeUnavailable("stripe customer response has no id")
+        with _Tx(conn) as cur:
+            cur.execute("UPDATE studio_accounts SET stripe_customer = %s, updated_at = now() "
+                        "WHERE org_id = %s AND stripe_customer IS NULL", (customer, org))
+            stored = cur.execute("SELECT stripe_customer FROM studio_accounts "
+                                 "WHERE org_id = %s", (org,)).fetchone()
+        if stored is None or stored["stripe_customer"] is None:
+            raise LedgerInconsistent("studio account lost its stripe customer")
+        customer = stored["stripe_customer"]
+    session = _stripe_post("/v1/checkout/sessions", [
+        ("mode", "subscription"),
+        ("customer", customer),
+        ("line_items[0][price]", price),
+        ("line_items[0][quantity]", "1"),
+        ("success_url", success_url),
+        ("cancel_url", cancel_url),
+        ("metadata[org_id]", str(org)),
+        ("metadata[plan]", plan),
+        ("subscription_data[metadata][org_id]", str(org)),
+        ("subscription_data[metadata][plan]", plan),
+    ], api_key=key, http=http)
+    url = session.get("url")
+    session_id = _stripe_id(session.get("id"))
+    if not isinstance(url, str) or not url.startswith("https://") or session_id is None:
+        raise StripeUnavailable("stripe checkout response is incomplete")
+    return {"checkout_url": url, "session_id": session_id}
+
+
+# --------------------------------------------------------------------------- #
+# Webhook signature
+# --------------------------------------------------------------------------- #
+def verify_webhook_signature(raw_body: bytes, sig_header: str, secret: str, *,
+                             now: Optional[int] = None,
+                             tolerance_s: int = WEBHOOK_TOLERANCE_S) -> None:
+    """Raise SignatureError unless one ``v1`` HMAC-SHA256 matches within tolerance."""
+    if not isinstance(raw_body, (bytes, bytearray)):
+        raise SignatureError("body must be bytes")
+    if not isinstance(secret, str) or not secret:
+        raise SignatureError("signing secret missing")
+    if (not isinstance(sig_header, str) or not sig_header
+            or len(sig_header) > MAX_SIGNATURE_HEADER):
+        raise SignatureError("signature header missing")
+    timestamp: Optional[int] = None
+    candidates: List[str] = []
+    for item in sig_header.split(","):
+        name, sep, value = item.strip().partition("=")
+        if not sep:
+            raise SignatureError("signature header malformed")
+        if name == "t":
+            if timestamp is not None or not _SIG_TIMESTAMP.fullmatch(value):
+                raise SignatureError("signature header malformed")
+            timestamp = int(value)
+        elif name == "v1" and _SIG_V1.fullmatch(value):
+            candidates.append(value)
+    if timestamp is None or not candidates:
+        raise SignatureError("signature header malformed")
+    current = int(time.time()) if now is None else int(now)
+    if abs(current - timestamp) > tolerance_s:
+        raise SignatureError("signature timestamp outside tolerance")
+    expected = hmac.new(secret.encode("utf-8"), f"{timestamp}.".encode("ascii") + bytes(raw_body),
+                        hashlib.sha256).hexdigest()
+    if not any(hmac.compare_digest(expected, candidate) for candidate in candidates):
+        raise SignatureError("signature mismatch")
+
+
+# --------------------------------------------------------------------------- #
+# Webhook event parsing
+# --------------------------------------------------------------------------- #
+def _event_object(event: Mapping[str, Any]) -> Dict[str, Any]:
+    data = event.get("data")
+    obj = data.get("object") if isinstance(data, dict) else None
+    return obj if isinstance(obj, dict) else {}
+
+
+def _metadata_maps(obj: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    meta = obj.get("metadata")
+    if isinstance(meta, dict):
+        yield meta
+    parent = obj.get("parent")
+    holders = (obj.get("subscription_details"),
+               parent.get("subscription_details") if isinstance(parent, dict) else None)
+    for holder in holders:
+        if isinstance(holder, dict) and isinstance(holder.get("metadata"), dict):
+            yield holder["metadata"]
+
+
+def _meta(obj: Mapping[str, Any], key: str) -> Optional[str]:
+    for meta in _metadata_maps(obj):
+        value = meta.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _own_meta(obj: Mapping[str, Any], key: str) -> Optional[str]:
+    meta = obj.get("metadata")
+    value = meta.get(key) if isinstance(meta, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _subscription_ref(obj: Mapping[str, Any]) -> Optional[str]:
+    found = _stripe_id(obj.get("subscription"))
+    if found is None and isinstance(obj.get("parent"), dict):
+        details = obj["parent"].get("subscription_details")
+        if isinstance(details, dict):
+            found = _stripe_id(details.get("subscription"))
+    return found
+
+
+def _timestamp(value: Any) -> Optional[datetime]:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < 32503680000:
+        return None
+    return datetime.fromtimestamp(value, timezone.utc)
+
+
+def _invoice_period_end(obj: Mapping[str, Any]) -> Optional[datetime]:
+    ends: List[int] = []
+    lines = obj.get("lines")
+    data = lines.get("data") if isinstance(lines, dict) else None
+    if isinstance(data, list):
+        for line in data[:MAX_INVOICE_LINES]:
+            period = line.get("period") if isinstance(line, dict) else None
+            end = period.get("end") if isinstance(period, dict) else None
+            if _timestamp(end) is not None:
+                ends.append(end)
+    return _timestamp(max(ends)) if ends else None
+
+
+def _subscription_items(obj: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+    items = obj.get("items")
+    data = items.get("data") if isinstance(items, dict) else None
+    return [item for item in data[:MAX_INVOICE_LINES] if isinstance(item, dict)] \
+        if isinstance(data, list) else []
+
+
+def _subscription_plan(obj: Mapping[str, Any]) -> Optional[str]:
+    by_price = {os.environ.get(env, "").strip(): plan for plan, env in PRICE_ENV.items()}
+    by_price.pop("", None)
+    for item in _subscription_items(obj):
+        price = _stripe_id(item.get("price"))
+        if price is not None and price in by_price:
+            return by_price[price]
+    plan = _meta(obj, "plan")
+    return plan if plan in PLANS else None
+
+
+def _subscription_period_end(obj: Mapping[str, Any]) -> Optional[datetime]:
+    found = _timestamp(obj.get("current_period_end"))
+    if found is not None:
+        return found
+    ends = [item.get("current_period_end") for item in _subscription_items(obj)
+            if _timestamp(item.get("current_period_end")) is not None]
+    return _timestamp(max(ends)) if ends else None
+
+
+def _renewal_ref(obj: Mapping[str, Any], subscription: str) -> Optional[str]:
+    """A deterministic key for an upcoming renewal invoice (preview ids may be absent)."""
+    invoice_id = _stripe_id(obj.get("id"))
+    if invoice_id is not None:
+        return invoice_id
+    for field in ("period_end", "next_payment_attempt"):
+        stamp = obj.get(field)
+        if _timestamp(stamp) is not None:
+            return f"{subscription}_{stamp}"
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Webhook state transitions (inside the event's transaction; no HTTP)
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class _Attach:
+    window_id: str
+    customer: str
+    subscription: str
+    amount_usd: Decimal
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    body: Dict[str, Any]
+    attach: Optional[_Attach] = None
+
+
+def _ignored(reason: str) -> _Outcome:
+    return _Outcome({"received": True, "ignored": True, "reason": reason})
+
+
+def _find_account(cur: Any, obj: Mapping[str, Any], *, lock: bool = True,
+                  create_from_metadata: bool = False) -> Optional[Dict[str, Any]]:
+    suffix = " FOR UPDATE" if lock else ""
+    customer = _stripe_id(obj.get("customer"))
+    if customer is not None:
+        row = cur.execute(f"SELECT {_ACCOUNT_COLUMNS} FROM studio_accounts "
+                          f"WHERE stripe_customer = %s{suffix}", (customer,)).fetchone()
+        if row is not None:
+            return row
+    org = _uuid_or_none(_meta(obj, "org_id"))
+    if org is None:
+        return None
+    if create_from_metadata:
+        cur.execute("INSERT INTO studio_accounts (org_id) SELECT org_id FROM orgs "
+                    "WHERE org_id = %s ON CONFLICT (org_id) DO NOTHING", (org,))
+    row = cur.execute(f"SELECT {_ACCOUNT_COLUMNS} FROM studio_accounts "
+                      f"WHERE org_id = %s{suffix}", (org,)).fetchone()
+    if row is not None and customer is not None and row["stripe_customer"] not in (None, customer):
+        # Metadata names an account bound to another customer: never cross-wire.
+        return None
+    return row
+
+
+def _has_failed_usage_invoice(cur: Any, org: uuid.UUID) -> bool:
+    return cur.execute("SELECT 1 FROM studio_usage_invoices WHERE org_id = %s "
+                       "AND status = 'failed' LIMIT 1", (org,)).fetchone() is not None
+
+
+def _set_renewal_windows(cur: Any, org: uuid.UUID, status: str) -> None:
+    """Settle attached renewal windows when the subscription cycle invoice settles."""
+    if status not in ("paid", "failed"):
+        raise ValueError("renewal window status must be paid or failed")
+    paid_at = "now()" if status == "paid" else "paid_at"
+    cur.execute(
+        f"UPDATE studio_usage_invoices SET status = %s, paid_at = {paid_at} "
+        "WHERE org_id = %s AND status = 'pending' AND stripe_invoice_item_id IS NOT NULL "
+        "AND strpos(invoice_window_id, ':renewal:') > 0",
+        (status, org))
+
+
+def _on_checkout_completed(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
+    if obj.get("mode") != "subscription":
+        return _ignored("not a subscription checkout")
+    account = _find_account(cur, obj, create_from_metadata=True)
+    if account is None:
+        return _ignored("unknown account")
+    plan = _meta(obj, "plan")
+    plan = plan if plan in PLANS else account["plan"]
+    paid = obj.get("payment_status") == "paid"
+    if paid:
+        status = "active"
+    elif account["status"] == "canceled":
+        status = "inactive"
+    else:
+        status = account["status"]
+    cur.execute(
+        "UPDATE studio_accounts SET stripe_customer = COALESCE(%s, stripe_customer), "
+        "stripe_subscription_id = COALESCE(%s, stripe_subscription_id), plan = %s, "
+        "status = %s, updated_at = now() WHERE org_id = %s",
+        (_stripe_id(obj.get("customer")), _subscription_ref(obj), plan, status,
+         account["org_id"]))
+    return _Outcome({"received": True, "status": status})
+
+
+def _on_invoice_paid(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
+    account = _find_account(cur, obj)
+    if account is None:
+        return _ignored("unknown account")
+    org = account["org_id"]
+    window = _own_meta(obj, "invoice_window_id")
+    count = True
+    period_end = None
+    if window is not None:
+        # One of our usage invoices: count it once, whichever path lands first.
+        row = cur.execute(
+            "UPDATE studio_usage_invoices SET status = 'paid', "
+            "stripe_invoice_id = COALESCE(stripe_invoice_id, %s), paid_at = now() "
+            "WHERE invoice_window_id = %s AND org_id = %s AND status <> 'paid' "
+            "RETURNING invoice_window_id",
+            (_stripe_id(obj.get("id")), window, org)).fetchone()
+        count = row is not None
+    else:
+        period_end = _invoice_period_end(obj)
+        if obj.get("billing_reason") == "subscription_cycle":
+            _set_renewal_windows(cur, org, "paid")
+    if account["status"] == "canceled":
+        status = "canceled"
+    elif _has_failed_usage_invoice(cur, org):
+        status = "past_due"
+    else:
+        status = "active"
+    cur.execute(
+        "UPDATE studio_accounts SET paid_invoice_count = paid_invoice_count + %s, "
+        "period_end = COALESCE(%s, period_end), status = %s, updated_at = now() "
+        "WHERE org_id = %s",
+        (1 if count else 0, period_end, status, org))
+    return _Outcome({"received": True, "status": status, "counted": count})
+
+
+def _on_invoice_payment_failed(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
+    account = _find_account(cur, obj)
+    if account is None:
+        return _ignored("unknown account")
+    org = account["org_id"]
+    window = _own_meta(obj, "invoice_window_id")
+    if window is not None:
+        cur.execute(
+            "UPDATE studio_usage_invoices SET status = 'failed', "
+            "stripe_invoice_id = COALESCE(stripe_invoice_id, %s) "
+            "WHERE invoice_window_id = %s AND org_id = %s AND status = 'pending'",
+            (_stripe_id(obj.get("id")), window, org))
+    elif obj.get("billing_reason") == "subscription_cycle":
+        _set_renewal_windows(cur, org, "failed")
+    status = "canceled" if account["status"] == "canceled" else "past_due"
+    cur.execute("UPDATE studio_accounts SET status = %s, updated_at = now() WHERE org_id = %s",
+                (status, org))
+    return _Outcome({"received": True, "status": status})
+
+
+def _on_subscription_changed(cur: Any, obj: Mapping[str, Any], *, deleted: bool) -> _Outcome:
+    account = _find_account(cur, obj)
+    if account is None:
+        return _ignored("unknown account")
+    subscription = _stripe_id(obj.get("id"))
+    current = account["stripe_subscription_id"]
+    if current is not None and subscription != current:
+        return _ignored("not the current subscription")
+    org = account["org_id"]
+    if deleted:
+        status = "canceled"
+        plan = account["plan"]
+        period_end = None
+    else:
+        mapped = _SUBSCRIPTION_STATUS.get(obj.get("status"))
+        status = mapped or account["status"]
+        if status == "active" and _has_failed_usage_invoice(cur, org):
+            status = "past_due"
+        plan = _subscription_plan(obj) or account["plan"]
+        period_end = _subscription_period_end(obj)
+    cur.execute(
+        "UPDATE studio_accounts SET status = %s, plan = %s, "
+        "period_end = COALESCE(%s, period_end), "
+        "stripe_subscription_id = COALESCE(stripe_subscription_id, %s), updated_at = now() "
+        "WHERE org_id = %s",
+        (status, plan, period_end, subscription, org))
+    return _Outcome({"received": True, "status": status})
+
+
+def _claim_unbilled(cur: Any, org: uuid.UUID, window_id: str,
+                    accept: Callable[[Decimal, int], bool], *,
+                    skip_existing: bool) -> Optional[Decimal]:
+    """Lock this org's unbilled leaf_usage rows, open a pending window, stamp them.
+
+    Returns the window amount, or None when ``accept(total, rows)`` declines or
+    (``skip_existing``) the window already exists. Runs inside the caller's
+    transaction after the studio_accounts row lock.
+    """
+    rows = cur.execute(
+        "SELECT event_id, usd FROM studio_usage_events WHERE principal_kind = 'org' "
+        "AND principal_id = %s AND payer = 'leaf_usage' AND invoiced_window_id IS NULL "
+        "ORDER BY created_at, event_id LIMIT %s FOR UPDATE",
+        (str(org), MAX_INVOICE_EVENTS)).fetchall()
+    total = sum((row["usd"] for row in rows), Decimal("0"))
+    if not rows or total <= 0 or not accept(total, len(rows)):
+        return None
+    conflict = " ON CONFLICT (invoice_window_id) DO NOTHING" if skip_existing else ""
+    inserted = cur.execute(
+        "INSERT INTO studio_usage_invoices (invoice_window_id, org_id, amount_usd, status) "
+        f"VALUES (%s, %s, %s, 'pending'){conflict} RETURNING invoice_window_id",
+        (window_id, org, total)).fetchone()
+    if inserted is None:
+        return None
+    ids = [row["event_id"] for row in rows]
+    stamped = cur.execute(
+        "UPDATE studio_usage_events SET invoiced_window_id = %s "
+        "WHERE event_id = ANY(%s) AND invoiced_window_id IS NULL", (window_id, ids))
+    if stamped.rowcount != len(ids):
+        raise LedgerInconsistent("unbilled usage rows changed while locked")
+    return total
+
+
+def _renewal_window(org: uuid.UUID, obj: Mapping[str, Any],
+                    account: Mapping[str, Any]) -> Optional[Tuple[str, str]]:
+    subscription = _subscription_ref(obj) or account["stripe_subscription_id"]
+    if subscription is None:
+        return None
+    ref = _renewal_ref(obj, subscription)
+    return None if ref is None else (f"{org}:renewal:{ref}", subscription)
+
+
+def _on_invoice_upcoming(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
+    account = _find_account(cur, obj)
+    if account is None:
+        return _ignored("unknown account")
+    if account["plan"] != "studio_usage" or account["stripe_customer"] is None:
+        return _Outcome({"received": True, "attached": False})
+    org = account["org_id"]
+    window = _renewal_window(org, obj, account)
+    if window is None:
+        return _Outcome({"received": True, "attached": False})
+    window_id, subscription = window
+    amount = _claim_unbilled(cur, org, window_id, lambda total, _rows: to_cents(total) >= 1,
+                             skip_existing=True)
+    if amount is None:
+        return _Outcome({"received": True, "attached": False})
+    return _Outcome({"received": True},
+                    _Attach(window_id, account["stripe_customer"], subscription, amount))
+
+
+def _pending_renewal_attach(conn: Any, obj: Mapping[str, Any]) -> Optional[_Attach]:
+    """On a replayed invoice.upcoming, the window whose Stripe attach never landed."""
+    with _Tx(conn) as cur:
+        account = _find_account(cur, obj, lock=False)
+        if account is None or account["stripe_customer"] is None:
+            return None
+        window = _renewal_window(account["org_id"], obj, account)
+        if window is None:
+            return None
+        row = cur.execute(
+            "SELECT amount_usd FROM studio_usage_invoices WHERE invoice_window_id = %s "
+            "AND org_id = %s AND status = 'pending' AND stripe_invoice_item_id IS NULL",
+            (window[0], account["org_id"])).fetchone()
+    if row is None:
+        return None
+    return _Attach(window[0], account["stripe_customer"], window[1], row["amount_usd"])
+
+
+def _attach_renewal(conn: Any, attach: _Attach, *, http: Optional[Callable[..., Any]],
+                    api_key: Optional[str]) -> Tuple[int, Dict[str, Any]]:
+    try:
+        key = resolve_api_key(api_key)
+        item = _stripe_post("/v1/invoiceitems", [
+            ("customer", attach.customer),
+            ("subscription", attach.subscription),
+            ("amount", str(to_cents(attach.amount_usd))),
+            ("currency", "usd"),
+            ("description", USAGE_DESCRIPTION),
+            ("metadata[invoice_window_id]", attach.window_id),
+        ], api_key=key, idempotency_key=attach.window_id, http=http)
+    except (StripeUnavailable, StripeRequestError):
+        # Non-2xx makes Stripe redeliver; the replay path retries this attach
+        # with the same idempotency key.
+        return 503, {"detail": "stripe unavailable; retry"}
+    item_id = _stripe_id(item.get("id"))
+    if item_id is None:
+        return 503, {"detail": "stripe unavailable; retry"}
+    with _Tx(conn) as cur:
+        cur.execute("UPDATE studio_usage_invoices SET stripe_invoice_item_id = %s "
+                    "WHERE invoice_window_id = %s AND stripe_invoice_item_id IS NULL",
+                    (item_id, attach.window_id))
+    return 200, {"received": True, "attached": attach.window_id}
+
+
+_HANDLERS: Dict[str, Callable[[Any, Mapping[str, Any]], _Outcome]] = {
+    "checkout.session.completed": _on_checkout_completed,
+    "invoice.paid": _on_invoice_paid,
+    "invoice.payment_failed": _on_invoice_payment_failed,
+    "customer.subscription.updated":
+        lambda cur, obj: _on_subscription_changed(cur, obj, deleted=False),
+    "customer.subscription.deleted":
+        lambda cur, obj: _on_subscription_changed(cur, obj, deleted=True),
+    "invoice.upcoming": _on_invoice_upcoming,
+}
+
+
+def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], *,
+                         webhook_secret: Optional[str] = None,
+                         http: Optional[Callable[..., Any]] = None,
+                         api_key: Optional[str] = None,
+                         now: Optional[int] = None) -> Tuple[int, Dict[str, Any]]:
+    """Verify, deduplicate and apply one Stripe event. Returns ``(status, body)``."""
+    if not isinstance(raw_body, (bytes, bytearray)):
+        return 400, {"detail": "invalid stripe signature"}
+    raw = bytes(raw_body)
+    if len(raw) > MAX_WEBHOOK_BYTES:
+        return 413, {"detail": "stripe event too large"}
+    secret = resolve_webhook_secret(webhook_secret)
+    if not secret:
+        return 503, {"detail": "stripe webhook secret unavailable"}
+    try:
+        verify_webhook_signature(raw, sig_header, secret, now=now)
+    except SignatureError:
+        return 400, {"detail": "invalid stripe signature"}
+    try:
+        event = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return 400, {"detail": "stripe event is not JSON"}
+    if not isinstance(event, dict):
+        return 400, {"detail": "stripe event is not an object"}
+    event_id = _event_text(event.get("id"))
+    event_type = _event_text(event.get("type"))
+    if event_id is None or event_type is None:
+        return 400, {"detail": "stripe event id or type is invalid"}
+    digest = hashlib.sha256(raw).hexdigest()
+    obj = _event_object(event)
+
+    outcome: Optional[_Outcome] = None
+    with _Tx(conn) as cur:
+        inserted = cur.execute(
+            "INSERT INTO stripe_events (event_id, event_type, payload_sha256) "
+            "VALUES (%s, %s, %s) ON CONFLICT (event_id) DO NOTHING RETURNING event_id",
+            (event_id, event_type, digest)).fetchone()
+        if inserted is None:
+            stored = cur.execute("SELECT payload_sha256 FROM stripe_events WHERE event_id = %s",
+                                 (event_id,)).fetchone()
+            same = stored is not None and hmac.compare_digest(stored["payload_sha256"], digest)
+        else:
+            handler = _HANDLERS.get(event_type)
+            outcome = handler(cur, obj) if handler is not None else _ignored("unhandled type")
+
+    if outcome is None:
+        if not same:
+            return 409, {"detail": "event payload mismatch"}
+        if event_type == "invoice.upcoming":
+            pending = _pending_renewal_attach(conn, obj)
+            if pending is not None:
+                return _attach_renewal(conn, pending, http=http, api_key=api_key)
+        return 200, {"duplicate": True}
+    if outcome.attach is not None:
+        return _attach_renewal(conn, outcome.attach, http=http, api_key=api_key)
+    return 200, outcome.body
+
+
+# --------------------------------------------------------------------------- #
+# Usage gate and summary
+# --------------------------------------------------------------------------- #
+_MONTH_START = "date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+
+
+def _month_settled(cur: Any, org: uuid.UUID) -> Decimal:
+    row = cur.execute(
+        "SELECT COALESCE(SUM(usd), 0) AS total FROM studio_usage_events "
+        "WHERE principal_kind = 'org' AND principal_id = %s AND payer = 'leaf_usage' "
+        f"AND created_at >= {_MONTH_START}", (str(org),)).fetchone()
+    return row["total"]
+
+
+def check_usage_turn_allowed(conn: Any, org_id: Any) -> UsageGateResult:
+    """Gate one studio_usage turn; ``headroom_usd`` feeds studio_credits.set_granted."""
+    org = _org_uuid(org_id)
+    zero = Decimal("0")
+    with _Tx(conn) as cur:
+        account = cur.execute("SELECT plan, status, paid_invoice_count FROM studio_accounts "
+                              "WHERE org_id = %s", (org,)).fetchone()
+        if account is None:
+            return UsageGateResult(False, SUBSCRIPTION_INACTIVE, zero, usage_ceiling_usd(0), zero)
+        ceiling = usage_ceiling_usd(account["paid_invoice_count"])
+        if account["status"] == "past_due":
+            return UsageGateResult(False, ACCOUNT_PAST_DUE, zero, ceiling, zero)
+        if (account["plan"] != "studio_usage" or account["status"] != "active"
+                or account["paid_invoice_count"] < 1):
+            return UsageGateResult(False, SUBSCRIPTION_INACTIVE, zero, ceiling, zero)
+        held = cur.execute(
+            "SELECT COALESCE(SUM(amount_usd), 0) AS total FROM studio_credit_holds "
+            "WHERE principal_kind = 'org' AND principal_id = %s AND payer = 'leaf_usage' "
+            "AND settled_at IS NULL", (str(org),)).fetchone()["total"]
+        used = _month_settled(cur, org) + held
+    headroom = ceiling - used
+    if headroom < MIN_TURN_HEADROOM_USD:
+        return UsageGateResult(False, MONTHLY_CEILING_REACHED, max(headroom, zero), ceiling, used)
+    return UsageGateResult(True, None, headroom, ceiling, used)
+
+
+def _usd_text(value: Decimal) -> str:
+    return format(value, "f")
+
+
+def account_summary(conn: Any, org_id: Any) -> Dict[str, Any]:
+    """The GET /api/studio/billing/account body (decimal strings)."""
+    org = _org_uuid(org_id)
+    with _Tx(conn) as cur:
+        account = cur.execute("SELECT plan, status, period_end, paid_invoice_count "
+                              "FROM studio_accounts WHERE org_id = %s", (org,)).fetchone()
+        spent = _month_settled(cur, org)
+        unbilled = cur.execute(
+            "SELECT COALESCE(SUM(usd), 0) AS total FROM studio_usage_events "
+            "WHERE principal_kind = 'org' AND principal_id = %s AND payer = 'leaf_usage' "
+            "AND invoiced_window_id IS NULL", (str(org),)).fetchone()["total"]
+    account = account or {"plan": "none", "status": "inactive", "period_end": None,
+                          "paid_invoice_count": 0}
+    period_end = account["period_end"]
+    return {
+        "plan": account["plan"],
+        "status": account["status"],
+        "period_end": period_end.isoformat() if period_end is not None else None,
+        "paid_invoice_count": account["paid_invoice_count"],
+        "ceiling_usd": _usd_text(usage_ceiling_usd(account["paid_invoice_count"])),
+        "month_spent_usd": _usd_text(spent),
+        "unbilled_usd": _usd_text(unbilled),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Threshold usage invoicing
+# --------------------------------------------------------------------------- #
+def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
+                                 threshold_usd: Decimal = USAGE_THRESHOLD_USD,
+                                 http: Optional[Callable[..., Any]] = None,
+                                 api_key: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Invoice and charge unbilled leaf_usage once it reaches ``threshold_usd``.
+
+    Claim (commit) -> Stripe invoice, invoice item, pay (deterministic keys from
+    the window id) -> record. A concurrent caller sees the fresh pending window
+    and returns None; a window left pending by a crash resumes after
+    RESUME_PENDING_AFTER_S with the same keys, so Stripe never bills twice.
+    Transport errors propagate and leave the window pending; a decline marks it
+    failed and the account past_due at once.
+    """
+    org = _org_uuid(org_id)
+    threshold = _positive_usd(threshold_usd, "threshold_usd")
+    key = resolve_api_key(api_key)
+    with _Tx(conn) as cur:
+        account = cur.execute(f"SELECT {_ACCOUNT_COLUMNS} FROM studio_accounts "
+                              "WHERE org_id = %s FOR UPDATE", (org,)).fetchone()
+        if account is None or account["stripe_customer"] is None:
+            return None
+        pending = cur.execute(
+            "SELECT invoice_window_id, amount_usd, "
+            "created_at < now() - make_interval(secs => %s::double precision) AS stale "
+            "FROM studio_usage_invoices WHERE org_id = %s AND status = 'pending' "
+            "AND strpos(invoice_window_id, ':renewal:') = 0 ORDER BY created_at LIMIT 1",
+            (RESUME_PENDING_AFTER_S, org)).fetchone()
+        if pending is not None:
+            if not pending["stale"]:
+                return None
+            window_id, amount = pending["invoice_window_id"], pending["amount_usd"]
+        else:
+            window_id = f"{org}:{account['next_invoice_window_seq']}"
+            amount = _claim_unbilled(
+                cur, org, window_id,
+                lambda total, rows: total >= threshold or (
+                    rows >= MAX_INVOICE_EVENTS and to_cents(total) >= STRIPE_MIN_CHARGE_CENTS),
+                skip_existing=False)
+            if amount is None:
+                return None
+            cur.execute("UPDATE studio_accounts SET next_invoice_window_seq = "
+                        "next_invoice_window_seq + 1, updated_at = now() WHERE org_id = %s",
+                        (org,))
+        customer = account["stripe_customer"]
+
+    cents = to_cents(amount)
+    invoice = _stripe_post("/v1/invoices", [
+        ("customer", customer),
+        ("collection_method", "charge_automatically"),
+        ("auto_advance", "false"),
+        # The item below is attached by id, so pending renewal items stay on
+        # the subscription's own invoice.
+        ("pending_invoice_items_behavior", "exclude"),
+        ("metadata[invoice_window_id]", window_id),
+        ("metadata[org_id]", str(org)),
+    ], api_key=key, idempotency_key=f"{window_id}:invoice", http=http)
+    invoice_id = _stripe_id(invoice.get("id"))
+    if invoice_id is None:
+        raise StripeUnavailable("stripe invoice response has no id")
+    item = _stripe_post("/v1/invoiceitems", [
+        ("customer", customer),
+        ("invoice", invoice_id),
+        ("amount", str(cents)),
+        ("currency", "usd"),
+        ("description", USAGE_DESCRIPTION),
+        ("metadata[invoice_window_id]", window_id),
+    ], api_key=key, idempotency_key=f"{window_id}:item", http=http)
+    item_id = _stripe_id(item.get("id"))
+    if item_id is None:
+        raise StripeUnavailable("stripe invoice item response has no id")
+    try:
+        paid = _stripe_post(f"/v1/invoices/{invoice_id}/pay", [], api_key=key,
+                            idempotency_key=f"{window_id}:pay", http=http)
+        succeeded = paid.get("status") == "paid"
+    except StripeCardDeclined:
+        succeeded = False
+
+    with _Tx(conn) as cur:
+        cur.execute("SELECT org_id FROM studio_accounts WHERE org_id = %s FOR UPDATE", (org,))
+        if succeeded:
+            row = cur.execute(
+                "UPDATE studio_usage_invoices SET status = 'paid', "
+                "stripe_invoice_id = COALESCE(stripe_invoice_id, %s), "
+                "stripe_invoice_item_id = COALESCE(stripe_invoice_item_id, %s), "
+                "paid_at = COALESCE(paid_at, now()) "
+                "WHERE invoice_window_id = %s AND status <> 'paid' RETURNING invoice_window_id",
+                (invoice_id, item_id, window_id)).fetchone()
+            if row is not None:
+                cur.execute("UPDATE studio_accounts SET paid_invoice_count = "
+                            "paid_invoice_count + 1, updated_at = now() WHERE org_id = %s",
+                            (org,))
+        else:
+            cur.execute(
+                "UPDATE studio_usage_invoices SET status = 'failed', "
+                "stripe_invoice_id = COALESCE(stripe_invoice_id, %s), "
+                "stripe_invoice_item_id = COALESCE(stripe_invoice_item_id, %s) "
+                "WHERE invoice_window_id = %s AND status = 'pending'",
+                (invoice_id, item_id, window_id))
+            cur.execute("UPDATE studio_accounts SET status = CASE WHEN status = 'canceled' "
+                        "THEN status ELSE 'past_due' END, updated_at = now() WHERE org_id = %s",
+                        (org,))
+    return {
+        "invoice_window_id": window_id,
+        "status": "paid" if succeeded else "failed",
+        "amount_usd": _usd_text(amount),
+        "amount_cents": cents,
+        "stripe_invoice_id": invoice_id,
+    }
