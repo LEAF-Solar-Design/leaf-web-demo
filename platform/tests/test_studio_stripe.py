@@ -266,13 +266,14 @@ class Org:
 
     def account(self):
         rows = self.q("SELECT plan, status, stripe_customer, stripe_subscription_id, "
-                      "paid_invoice_count, next_invoice_window_seq, period_end, updated_at "
+                      "subscription_paid_count, next_invoice_window_seq, period_end, updated_at "
                       "FROM studio_accounts WHERE org_id = %s", (self.id,))
         return rows[0] if rows else None
 
     def activate(self, *, paid=1, plan="studio_usage"):
         self.q("INSERT INTO studio_accounts (org_id, plan, status, stripe_customer, "
-               "stripe_subscription_id, paid_invoice_count) VALUES (%s, %s, 'active', %s, %s, %s)",
+               "stripe_subscription_id, subscription_paid_count) "
+               "VALUES (%s, %s, 'active', %s, %s, %s)",
                (self.id, plan, self.customer, self.subscription, paid))
 
     def usage(self, *amounts):
@@ -338,7 +339,8 @@ def test_migration_rejects_invalid_plan_status_and_digest(org):
     bad = [
         ("INSERT INTO studio_accounts (org_id, plan) VALUES (%s, 'gold')", (org.id,)),
         ("INSERT INTO studio_accounts (org_id, status) VALUES (%s, 'trial')", (org.id,)),
-        ("INSERT INTO studio_accounts (org_id, paid_invoice_count) VALUES (%s, -1)", (org.id,)),
+        ("INSERT INTO studio_accounts (org_id, subscription_paid_count) VALUES (%s, -1)",
+         (org.id,)),
         ("INSERT INTO stripe_events (event_id, event_type, payload_sha256) VALUES (%s, 'x', %s)",
          (f"evt_{uuid.uuid4().hex}", "A" * 64)),
         ("INSERT INTO stripe_events (event_id, event_type, payload_sha256) VALUES (%s, 'x', %s)",
@@ -503,7 +505,8 @@ def test_threshold_invoice_claims_once_under_concurrency(org):
         "currency": "usd", "description": "Leaf Automation Studio API usage",
         "metadata[invoice_window_id]": window}
     account = org.account()
-    assert (account["paid_invoice_count"], account["next_invoice_window_seq"]) == (2, 2)
+    # A paid usage invoice never advances the subscription tier.
+    assert (account["subscription_paid_count"], account["next_invoice_window_seq"]) == (1, 2)
     assert [(w["status"], w["amount_usd"]) for w in org.windows()] == [("paid", D("20.010000"))]
     assert org.unbilled() == 0
     assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
@@ -546,11 +549,11 @@ def test_interrupted_usage_invoice_resumes_with_same_keys(org):
     assert keys == keys[:3] * 2
     assert len({params.get("invoice") for path, params, _ in stripe.calls
                 if path == "/v1/invoiceitems"}) == 1
-    assert org.account()["paid_invoice_count"] == 2
+    assert org.account()["subscription_paid_count"] == 1
     assert [w["status"] for w in org.windows()] == ["paid"]
 
 
-def test_usage_invoice_paid_webhook_counts_once(org):
+def test_usage_invoice_paid_webhook_marks_window_once_and_never_counts(org):
     org.activate()
     stripe = FakeStripe()
     stripe.fail["/pay"] = 500
@@ -560,14 +563,77 @@ def test_usage_invoice_paid_webhook_counts_once(org):
     window = f"{org.id}:1"
     paid = {"id": f"in_{uuid.uuid4().hex}", "customer": org.customer,
             "billing_reason": "manual", "metadata": {"invoice_window_id": window}}
-    assert org.webhook("invoice.paid", paid)[1]["counted"] is True
-    assert org.webhook("invoice.paid", paid)[1]["counted"] is False  # new event id, same invoice
-    assert org.account()["paid_invoice_count"] == 2
+    first = org.webhook("invoice.paid", paid)[1]
+    assert (first["window_paid"], first["counted"]) == (True, False)
+    again = org.webhook("invoice.paid", paid)[1]  # new event id, same invoice
+    assert (again["window_paid"], again["counted"]) == (False, False)
+    assert org.account()["subscription_paid_count"] == 1
+    assert [w["status"] for w in org.windows()] == ["paid"]
     del stripe.fail["/pay"]
     org.q("UPDATE studio_usage_invoices SET created_at = now() - interval '10 minutes' "
           "WHERE org_id = %s", (org.id,))
     assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
-    assert org.account()["paid_invoice_count"] == 2
+    assert org.account()["subscription_paid_count"] == 1
+
+
+def test_usage_invoice_keeps_month_one_ceiling_until_second_subscription_payment(org):
+    session = {"mode": "subscription", "customer": org.customer, "subscription": org.subscription,
+               "payment_status": "unpaid", "metadata": {"org_id": str(org.id),
+                                                        "plan": "studio_usage"}}
+    org.webhook("checkout.session.completed", session)
+    first = {"id": f"in_{uuid.uuid4().hex}", "customer": org.customer,
+             "subscription": org.subscription, "billing_reason": "subscription_create"}
+    assert org.webhook("invoice.paid", first)[1]["counted"] is True
+    assert billing.check_usage_turn_allowed(org.conn, org.id).ceiling_usd == D("50.00")
+
+    stripe = FakeStripe()
+    org.usage("20.000000")
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert (result["status"], result["amount_usd"]) == ("paid", "20.000000")
+    usage_paid = {"id": result["stripe_invoice_id"],
+                  "customer": org.customer, "billing_reason": "manual",
+                  "metadata": {"invoice_window_id": f"{org.id}:1"}}
+    assert org.webhook("invoice.paid", usage_paid)[1]["counted"] is False
+    gate = billing.check_usage_turn_allowed(org.conn, org.id)
+    assert (gate.allowed, gate.ceiling_usd) == (True, D("50.00"))  # still month one
+    assert org.account()["subscription_paid_count"] == 1
+
+    no_reason = {"customer": org.customer, "subscription": org.subscription}
+    assert org.webhook("invoice.paid", no_reason)[1]["counted"] is False
+    assert billing.check_usage_turn_allowed(org.conn, org.id).ceiling_usd == D("50.00")
+
+    renewal = dict(first, id=f"in_{uuid.uuid4().hex}", billing_reason="subscription_cycle")
+    assert org.webhook("invoice.paid", renewal)[1]["counted"] is True
+    gate = billing.check_usage_turn_allowed(org.conn, org.id)
+    assert (gate.allowed, gate.ceiling_usd) == (True, D("200.00"))
+    assert org.account()["subscription_paid_count"] == 2
+
+
+def test_paid_usage_invoice_never_clears_failed_renewal_or_activates(org):
+    org.activate()
+    stripe = FakeStripe()
+    stripe.fail["/pay"] = 500
+    org.usage("20.000000")
+    with pytest.raises(billing.StripeUnavailable):
+        billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    renewal = {"id": f"in_{uuid.uuid4().hex}", "customer": org.customer,
+               "subscription": org.subscription, "billing_reason": "subscription_cycle"}
+    assert org.webhook("invoice.payment_failed", renewal)[1]["status"] == "past_due"
+
+    usage_paid = {"id": f"in_{uuid.uuid4().hex}", "customer": org.customer,
+                  "billing_reason": "manual", "metadata": {"invoice_window_id": f"{org.id}:1"}}
+    reply = org.webhook("invoice.paid", usage_paid)[1]
+    assert (reply["status"], reply["window_paid"]) == ("past_due", True)
+    account = org.account()
+    assert (account["status"], account["subscription_paid_count"]) == ("past_due", 1)
+    assert billing.check_usage_turn_allowed(org.conn, org.id).reason == billing.ACCOUNT_PAST_DUE
+
+    org.q("UPDATE studio_accounts SET status = 'inactive' WHERE org_id = %s", (org.id,))
+    org.usage("21.000000")
+    del stripe.fail["/pay"]
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe,
+                                                api_key=KEY)["status"] == "paid"
+    assert org.account()["status"] == "inactive"  # a paid usage invoice activates nothing
 
 
 def test_invoice_upcoming_attaches_remainder_once_and_retries_failed_attach(org):
@@ -619,5 +685,5 @@ def test_account_route_reports_decimal_strings(org, client):
     assert response.status_code == 200
     body = response.json()
     assert body == {"plan": "studio_usage", "status": "active", "period_end": None,
-                    "paid_invoice_count": 1, "ceiling_usd": "50.00",
+                    "subscription_paid_count": 1, "ceiling_usd": "50.00",
                     "month_spent_usd": "1.250100", "unbilled_usd": "1.250100"}

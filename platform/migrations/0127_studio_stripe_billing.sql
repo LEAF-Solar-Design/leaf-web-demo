@@ -9,6 +9,10 @@
 -- PostgreSQL orders NaN above every number. stripe_invoice_item_id records the
 -- Stripe invoice item a window attached, so a retried webhook or a resumed
 -- usage invoice never attaches the same window twice.
+--
+-- subscription_paid_count counts paid subscription-cycle invoices only (the
+-- $9.99 create, each renewal); usage-window invoices never touch it, so it
+-- alone sets the month-one usage ceiling.
 
 SET lock_timeout = '5s';
 
@@ -19,7 +23,7 @@ CREATE TABLE IF NOT EXISTS studio_accounts (
   stripe_customer TEXT,
   stripe_subscription_id TEXT,
   period_end TIMESTAMPTZ,
-  paid_invoice_count INTEGER NOT NULL DEFAULT 0,
+  subscription_paid_count INTEGER NOT NULL DEFAULT 0,
   next_invoice_window_seq INTEGER NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -32,7 +36,8 @@ CREATE TABLE IF NOT EXISTS studio_accounts (
     CHECK (status IN ('inactive', 'active', 'past_due', 'canceled')),
   CONSTRAINT studio_accounts_stripe_customer_key UNIQUE (stripe_customer),
   CONSTRAINT studio_accounts_stripe_subscription_id_key UNIQUE (stripe_subscription_id),
-  CONSTRAINT studio_accounts_paid_invoice_count_check CHECK (paid_invoice_count >= 0),
+  CONSTRAINT studio_accounts_subscription_paid_count_check
+    CHECK (subscription_paid_count >= 0),
   CONSTRAINT studio_accounts_next_invoice_window_seq_check CHECK (next_invoice_window_seq >= 1)
 );
 

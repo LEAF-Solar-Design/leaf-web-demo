@@ -517,7 +517,7 @@ _REQUIRED_COLUMNS = {
     # New Studio Stripe billing (0127, platform/studio_stripe.py).
     "studio_accounts": {
         "org_id", "plan", "status", "stripe_customer", "stripe_subscription_id",
-        "period_end", "paid_invoice_count", "next_invoice_window_seq", "created_at",
+        "period_end", "subscription_paid_count", "next_invoice_window_seq", "created_at",
         "updated_at",
     },
     "stripe_events": {"event_id", "event_type", "payload_sha256", "received_at"},
@@ -1426,8 +1426,8 @@ _REQUIRED_CONSTRAINTS = {
         "studio_accounts", "UNIQUE (stripe_customer)"),
     "studio_accounts_stripe_subscription_id_key": _catalog_contract(
         "studio_accounts", "UNIQUE (stripe_subscription_id)"),
-    "studio_accounts_paid_invoice_count_check": _catalog_contract(
-        "studio_accounts", "CHECK", "paid_invoice_count >= 0"),
+    "studio_accounts_subscription_paid_count_check": _catalog_contract(
+        "studio_accounts", "CHECK", "subscription_paid_count >= 0"),
     "studio_accounts_next_invoice_window_seq_check": _catalog_contract(
         "studio_accounts", "CHECK", "next_invoice_window_seq >= 1"),
     "stripe_events_pkey": _catalog_contract("stripe_events", "PRIMARY KEY (event_id)"),

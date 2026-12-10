@@ -109,8 +109,13 @@ _SUBSCRIPTION_STATUS = {
 
 _ACCOUNT_COLUMNS = (
     "org_id, plan, status, stripe_customer, stripe_subscription_id, period_end, "
-    "paid_invoice_count, next_invoice_window_seq"
+    "subscription_paid_count, next_invoice_window_seq"
 )
+
+# Only these invoice.paid billing reasons are subscription payments; they alone
+# advance subscription_paid_count and may set the account active.
+_SUBSCRIPTION_BILLING_REASONS = frozenset(
+    {"subscription_create", "subscription_cycle", "subscription_update"})
 
 
 class StripeUnavailable(RuntimeError):
@@ -286,12 +291,13 @@ def _positive_usd(value: Any, field: str) -> Decimal:
     return value
 
 
-def usage_ceiling_usd(paid_invoice_count: int) -> Decimal:
-    """$50 in month one (only the first $9.99 paid), $200 from the second paid invoice."""
-    if (isinstance(paid_invoice_count, bool) or not isinstance(paid_invoice_count, int)
-            or paid_invoice_count < 0):
-        raise ValueError("paid_invoice_count must be a non-negative integer")
-    return MONTH_ONE_CEILING_USD if paid_invoice_count <= 1 else STANDARD_CEILING_USD
+def usage_ceiling_usd(subscription_paid_count: int) -> Decimal:
+    """$50 in month one (only the first $9.99 paid), $200 from the second paid
+    subscription invoice. Usage-window invoices never count toward this."""
+    if (isinstance(subscription_paid_count, bool)
+            or not isinstance(subscription_paid_count, int) or subscription_paid_count < 0):
+        raise ValueError("subscription_paid_count must be a non-negative integer")
+    return MONTH_ONE_CEILING_USD if subscription_paid_count <= 1 else STANDARD_CEILING_USD
 
 
 def _origin_of(url: Any) -> Optional[str]:
@@ -694,21 +700,24 @@ def _on_invoice_paid(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
         return _ignored("unknown account")
     org = account["org_id"]
     window = _own_meta(obj, "invoice_window_id")
-    count = True
-    period_end = None
     if window is not None:
-        # One of our usage invoices: count it once, whichever path lands first.
+        # One of our usage invoices: mark its window paid once, whichever path
+        # lands first. It never counts toward the subscription tier and never
+        # changes account status (it must not clear a failed renewal's past_due).
         row = cur.execute(
             "UPDATE studio_usage_invoices SET status = 'paid', "
             "stripe_invoice_id = COALESCE(stripe_invoice_id, %s), paid_at = now() "
             "WHERE invoice_window_id = %s AND org_id = %s AND status <> 'paid' "
             "RETURNING invoice_window_id",
             (_stripe_id(obj.get("id")), window, org)).fetchone()
-        count = row is not None
-    else:
-        period_end = _invoice_period_end(obj)
-        if obj.get("billing_reason") == "subscription_cycle":
-            _set_renewal_windows(cur, org, "paid")
+        return _Outcome({"received": True, "status": account["status"], "counted": False,
+                         "window_paid": row is not None})
+    reason = obj.get("billing_reason")
+    if reason not in _SUBSCRIPTION_BILLING_REASONS:
+        return _Outcome({"received": True, "status": account["status"], "counted": False})
+    period_end = _invoice_period_end(obj)
+    if reason == "subscription_cycle":
+        _set_renewal_windows(cur, org, "paid")
     if account["status"] == "canceled":
         status = "canceled"
     elif _has_failed_usage_invoice(cur, org):
@@ -716,11 +725,11 @@ def _on_invoice_paid(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
     else:
         status = "active"
     cur.execute(
-        "UPDATE studio_accounts SET paid_invoice_count = paid_invoice_count + %s, "
+        "UPDATE studio_accounts SET subscription_paid_count = subscription_paid_count + 1, "
         "period_end = COALESCE(%s, period_end), status = %s, updated_at = now() "
         "WHERE org_id = %s",
-        (1 if count else 0, period_end, status, org))
-    return _Outcome({"received": True, "status": status, "counted": count})
+        (period_end, status, org))
+    return _Outcome({"received": True, "status": status, "counted": True})
 
 
 def _on_invoice_payment_failed(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
@@ -966,15 +975,15 @@ def check_usage_turn_allowed(conn: Any, org_id: Any) -> UsageGateResult:
     org = _org_uuid(org_id)
     zero = Decimal("0")
     with _Tx(conn) as cur:
-        account = cur.execute("SELECT plan, status, paid_invoice_count FROM studio_accounts "
-                              "WHERE org_id = %s", (org,)).fetchone()
+        account = cur.execute("SELECT plan, status, subscription_paid_count "
+                              "FROM studio_accounts WHERE org_id = %s", (org,)).fetchone()
         if account is None:
             return UsageGateResult(False, SUBSCRIPTION_INACTIVE, zero, usage_ceiling_usd(0), zero)
-        ceiling = usage_ceiling_usd(account["paid_invoice_count"])
+        ceiling = usage_ceiling_usd(account["subscription_paid_count"])
         if account["status"] == "past_due":
             return UsageGateResult(False, ACCOUNT_PAST_DUE, zero, ceiling, zero)
         if (account["plan"] != "studio_usage" or account["status"] != "active"
-                or account["paid_invoice_count"] < 1):
+                or account["subscription_paid_count"] < 1):
             return UsageGateResult(False, SUBSCRIPTION_INACTIVE, zero, ceiling, zero)
         held = cur.execute(
             "SELECT COALESCE(SUM(amount_usd), 0) AS total FROM studio_credit_holds "
@@ -995,7 +1004,7 @@ def account_summary(conn: Any, org_id: Any) -> Dict[str, Any]:
     """The GET /api/studio/billing/account body (decimal strings)."""
     org = _org_uuid(org_id)
     with _Tx(conn) as cur:
-        account = cur.execute("SELECT plan, status, period_end, paid_invoice_count "
+        account = cur.execute("SELECT plan, status, period_end, subscription_paid_count "
                               "FROM studio_accounts WHERE org_id = %s", (org,)).fetchone()
         spent = _month_settled(cur, org)
         unbilled = cur.execute(
@@ -1003,14 +1012,14 @@ def account_summary(conn: Any, org_id: Any) -> Dict[str, Any]:
             "WHERE principal_kind = 'org' AND principal_id = %s AND payer = 'leaf_usage' "
             "AND invoiced_window_id IS NULL", (str(org),)).fetchone()["total"]
     account = account or {"plan": "none", "status": "inactive", "period_end": None,
-                          "paid_invoice_count": 0}
+                          "subscription_paid_count": 0}
     period_end = account["period_end"]
     return {
         "plan": account["plan"],
         "status": account["status"],
         "period_end": period_end.isoformat() if period_end is not None else None,
-        "paid_invoice_count": account["paid_invoice_count"],
-        "ceiling_usd": _usd_text(usage_ceiling_usd(account["paid_invoice_count"])),
+        "subscription_paid_count": account["subscription_paid_count"],
+        "ceiling_usd": _usd_text(usage_ceiling_usd(account["subscription_paid_count"])),
         "month_spent_usd": _usd_text(spent),
         "unbilled_usd": _usd_text(unbilled),
     }
@@ -1099,17 +1108,14 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
     with _Tx(conn) as cur:
         cur.execute("SELECT org_id FROM studio_accounts WHERE org_id = %s FOR UPDATE", (org,))
         if succeeded:
-            row = cur.execute(
+            # A paid usage window touches neither subscription_paid_count nor status.
+            cur.execute(
                 "UPDATE studio_usage_invoices SET status = 'paid', "
                 "stripe_invoice_id = COALESCE(stripe_invoice_id, %s), "
                 "stripe_invoice_item_id = COALESCE(stripe_invoice_item_id, %s), "
                 "paid_at = COALESCE(paid_at, now()) "
-                "WHERE invoice_window_id = %s AND status <> 'paid' RETURNING invoice_window_id",
-                (invoice_id, item_id, window_id)).fetchone()
-            if row is not None:
-                cur.execute("UPDATE studio_accounts SET paid_invoice_count = "
-                            "paid_invoice_count + 1, updated_at = now() WHERE org_id = %s",
-                            (org,))
+                "WHERE invoice_window_id = %s AND status <> 'paid'",
+                (invoice_id, item_id, window_id))
         else:
             cur.execute(
                 "UPDATE studio_usage_invoices SET status = 'failed', "
