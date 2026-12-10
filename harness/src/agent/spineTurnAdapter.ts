@@ -109,7 +109,7 @@ export interface SpineTurnAdapterPorts {
   tenantRunnerFor?: (tenantId: string, grant: AgentGrant) =>
     Promise<{ runner: SpineConverseRunner; secrets: string[] } | null>;
   instantExecutor?: InstantExecutorClient;
-  /** When configured, every turn must reserve a tenant-owned mount for services. */
+  /** When configured, turns using a tenant grant must reserve a mount for services. */
   standardServicesResolver?: StandardServicesResolver;
 }
 
@@ -204,13 +204,13 @@ export class SpineTurnAdapter implements ConverseRunner {
     //    the runner's scrubbed env, never logged, never persisted. Otherwise the
     //    tenant's linked grant is resolved; a missing one must surface as the
     //    non-stream 401 {grant_required:true}, never a half-open 200 stream.
-    const lease = (!input.credential_grant || this.ports.standardServicesResolver) && this.ports.oauth.acquireGrant
+    const lease = !input.credential_grant && this.ports.oauth.acquireGrant
       ? await this.ports.oauth.acquireGrant(input.tenant_id)
       : null;
     const grant: AgentGrant = input.credential_grant
       ? wireGrantToAgentGrant(input.credential_grant)
       : lease?.grant ?? await this.ports.oauth.getGrant(input.tenant_id);
-    if (this.ports.standardServicesResolver && !lease) {
+    if (this.ports.standardServicesResolver && !input.credential_grant && !lease) {
       throw new Error("standard_services_subscription_mount_missing");
     }
     const tenantRunner = this.ports.tenantRunnerFor
@@ -426,12 +426,12 @@ export class SpineTurnAdapter implements ConverseRunner {
       authoritySessionId: input.session_id,
       authorityTurnId: input.turn_id,
       ...(budgetUsd !== undefined ? { budgetUsd } : {}),
-      ...(this.ports.standardServicesResolver
+      ...(this.ports.standardServicesResolver && lease
         ? {
             standardServicesContext: {
               tenant_id: input.tenant_id,
               session_id: input.session_id,
-              subscription_mount_id: lease?.account_id ?? "",
+              subscription_mount_id: lease.account_id,
               authority_session_id: input.session_id,
               authority_turn_id: input.turn_id,
             },

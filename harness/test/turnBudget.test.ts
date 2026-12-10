@@ -2,6 +2,8 @@
 // network, no real credential. Asserts the wire order turn_usage -> turn_complete
 // on every cap path, and that a turn without a budget is unchanged.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
+import { rmSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
@@ -20,8 +22,10 @@ import { UsdBudgetMeter } from "../src/vendor/mushy-author/ports/impl/usdBudget.
 import { FakeTenantRepoProvider } from "../src/ports/fakes/fakeTenantRepo.js";
 import { FakeBrokerApsClient } from "../src/ports/fakes/fakeBrokerApsClient.js";
 import { FakeAgentRunner } from "../src/ports/fakes/fakeAgentRunner.js";
-import type { AgentRunInput, AgentRunner, HarnessPorts } from "../src/ports/index.js";
+import type { AgentGrant, AgentRunInput, AgentRunner, ConverseRunInput, HarnessPorts } from "../src/ports/index.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
+import { AuthorStandardServicesRunner, StandardServicesOAuthGrantProvider } from "../src/ports/impl/leafStandardServicesResolver.js";
+import { GrantRequiredError } from "../src/ports/impl/oauthGrantProvider.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
 import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
@@ -623,6 +627,25 @@ describe("author runner defence in depth (S-1)", () => {
 // --------------------------------------------------------------------------- //
 
 const SENTINEL_KEY = "sk-ant-test-sentinel-1234567890abcdef";
+const TENANT_REPO_FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "tenant-repo");
+const STAGE_BODY = {
+  description: "count entities per layer",
+  changeSetId: "e37919b5-5ccc-4731-8a1c-7f381d5d0954",
+  expectedBaseSha: "a".repeat(40),
+  platformRelease: "fixture-release",
+  workspaceContractDigest: "b".repeat(64),
+  idempotencyKey: "fixture-key",
+};
+
+function captureLogs(): () => string {
+  const lines: string[] = [];
+  for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+      lines.push(args.map((a) => (a instanceof Error ? `${a.message} ${a.stack}` : String(a))).join(" "));
+    });
+  }
+  return () => lines.join("\n");
+}
 
 function authorRunInput(extra: Record<string, unknown> = {}): AgentRunInput {
   return {
@@ -680,15 +703,6 @@ describe("P4-S2c-1: live AgentSdkRunner USD cap", () => {
 });
 
 describe("P4-S2c-1: POST /author and /author/stage budget_usd and credential_grant", () => {
-  const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "tenant-repo");
-  const STAGE_BODY = {
-    description: "count entities per layer",
-    changeSetId: "e37919b5-5ccc-4731-8a1c-7f381d5d0954",
-    expectedBaseSha: "a".repeat(40),
-    platformRelease: "fixture-release",
-    workspaceContractDigest: "b".repeat(64),
-    idempotencyKey: "fixture-key",
-  };
   let server: Server | undefined;
 
   afterEach(() => {
@@ -704,7 +718,7 @@ describe("P4-S2c-1: POST /author and /author/stage budget_usd and credential_gra
     const getGrant = vi.spyOn(oauth, "getGrant");
     const ports = {
       oauth,
-      tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      tenantRepo: new FakeTenantRepoProvider(TENANT_REPO_FIXTURE),
       broker: new FakeBrokerApsClient(),
       agentRunner,
     } as unknown as HarnessPorts;
@@ -721,21 +735,13 @@ describe("P4-S2c-1: POST /author and /author/stage budget_usd and credential_gra
     return { harness, post, getGrant, oauth };
   }
 
-  function captureLogs(): () => string {
-    const lines: string[] = [];
-    for (const method of ["log", "info", "warn", "error", "debug"] as const) {
-      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
-        lines.push(args.map((a) => (a instanceof Error ? `${a.message} ${a.stack}` : String(a))).join(" "));
-      });
-    }
-    return () => lines.join("\n");
-  }
-
-  it("threads budget_usd and a per-turn credential_grant to the author runner without the grant provider", async () => {
+  it("threads budget_usd and credential_grant through /author with standard services enabled", async () => {
     const logs = captureLogs();
     const inputs: AgentRunInput[] = [];
     const fake = new FakeAgentRunner();
-    const { post, getGrant, oauth } = start({ run: async (input) => { inputs.push(input); return fake.run(input); } });
+    const { post, getGrant, oauth } = start(new AuthorStandardServicesRunner({
+      run: async (input) => { inputs.push(input); return fake.run(input); },
+    }, true));
     const acquire = "acquireGrant" in oauth ? vi.spyOn(oauth as never, "acquireGrant" as never) : null;
     const res = await post("/author", {
       description: "count entities per layer",
@@ -746,6 +752,7 @@ describe("P4-S2c-1: POST /author and /author/stage budget_usd and credential_gra
     expect(inputs).toHaveLength(1);
     expect(inputs[0].budgetUsd).toBe(0.19);
     expect(inputs[0].grant).toEqual({ kind: "api_key", apiKey: SENTINEL_KEY });
+    expect(inputs[0].standardServicesContext).toBeUndefined();
     expect(getGrant).not.toHaveBeenCalled();
     if (acquire) expect(acquire).not.toHaveBeenCalled();
     expect(res.text).not.toContain(SENTINEL_KEY);
@@ -809,6 +816,150 @@ describe("P4-S2c-1: POST /author and /author/stage budget_usd and credential_gra
     expect(staged.status).toBe(402);
     expect(staged.json.author_cost_usd).toBe(0.14);
     expect((staged.json.error as Record<string, unknown>).message).toBe("author_budget_exhausted");
+  });
+});
+
+describe("P4-S3 grant: per-turn credential_grant with standardServicesResolver", () => {
+  const wireGrant = { kind: "api_key", api_key: SENTINEL_KEY } as const;
+  let server: Server | undefined;
+  let bareRoot: string | undefined;
+
+  afterEach(() => {
+    server?.close();
+    if (bareRoot) rmSync(bareRoot, { recursive: true, force: true });
+    server = undefined;
+    bareRoot = undefined;
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  function missingMountedGrant() {
+    const reject = async (tenantId: string) => { throw new GrantRequiredError(tenantId); };
+    return { getGrant: vi.fn(reject), acquireGrant: vi.fn(reject), settleGrant: vi.fn(async () => {}) };
+  }
+
+  function spineWithServices(oauth: StandardServicesOAuthGrantProvider) {
+    const resolve = vi.fn(async () => { throw new Error("unexpected standard services resolution"); });
+    const run = vi.fn(async function* (input: ConverseRunInput) {
+      yield { type: "text_delta", text: input.userMessage } as const;
+      yield { type: "done", stopReason: "end_turn", sdkSessionId: null } as const;
+    });
+    const runnerFor = vi.fn((_grant: AgentGrant) => ({ run }));
+    const adapter = new SpineTurnAdapter({
+      oauth,
+      standardServicesResolver: { resolve },
+      appRun: new FakeAppRunClient(),
+      gate: new FakeGateClient(),
+      store: new FakeSessionStore(),
+      runnerFor,
+    });
+    return { adapter, resolve, run, runnerFor };
+  }
+
+  it("runs a budgeted turn without reading a mounted grant or exposing the per-turn key", async () => {
+    const logs = captureLogs();
+    const grants = missingMountedGrant();
+    const { adapter, resolve, run, runnerFor } = spineWithServices(new StandardServicesOAuthGrantProvider(grants));
+    const events = await collect(adapter.runTurn(turn({
+      credential_grant: wireGrant,
+      budget_usd: 0.25,
+      text: `hello ${SENTINEL_KEY}`,
+    })));
+    expect(events.at(-1)).toEqual({ type: "turn_complete", data: { stop_reason: "end_turn" } });
+    expect(runnerFor).toHaveBeenCalledExactlyOnceWith({ kind: "api_key", apiKey: SENTINEL_KEY });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0][0].standardServicesContext).toBeUndefined();
+    expect(run.mock.calls[0][0].budgetUsd).toBe(0.25);
+    expect(grants.getGrant).not.toHaveBeenCalled();
+    expect(grants.acquireGrant).not.toHaveBeenCalled();
+    expect(grants.settleGrant).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(JSON.stringify(events)).not.toContain(SENTINEL_KEY);
+    expect(logs()).not.toContain(SENTINEL_KEY);
+  });
+
+  it("still rejects a turn without either a per-turn credential or a mounted grant", async () => {
+    const grants = missingMountedGrant();
+    const { adapter, runnerFor } = spineWithServices(new StandardServicesOAuthGrantProvider(grants));
+    await expect(collect(adapter.runTurn(turn()))).rejects.toBeInstanceOf(GrantRequiredError);
+    expect(grants.acquireGrant).toHaveBeenCalledExactlyOnceWith("t1");
+    expect(runnerFor).not.toHaveBeenCalled();
+  });
+
+  it("still passes the mounted grant's services context and settles its lease", async () => {
+    const grant = { kind: "oauth", oauthToken: "fixture-mounted-grant" } as const;
+    const grants = {
+      ...missingMountedGrant(),
+      acquireGrant: vi.fn(async () => ({ grant, account_id: "acct-1", lease_id: "lease-1" })),
+    };
+    const { adapter, run, runnerFor } = spineWithServices(new StandardServicesOAuthGrantProvider(grants));
+    await collect(adapter.runTurn(turn()));
+    expect(runnerFor).toHaveBeenCalledExactlyOnceWith(grant);
+    expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      standardServicesContext: {
+        tenant_id: "t1", session_id: "s1", subscription_mount_id: "acct-1",
+        authority_session_id: "s1", authority_turn_id: "turn1",
+      },
+    }));
+    expect(grants.settleGrant).toHaveBeenCalledExactlyOnceWith("t1", "lease-1", expect.objectContaining({
+      stop_reason: "end_turn",
+    }));
+  });
+
+  it("stages with a per-turn grant and still validates authority headers and mounted grants", async () => {
+    vi.stubEnv("LEAF_AUTHORED_EXECUTION", "1");
+    vi.stubEnv("LEAF_TENANT_MCP_BROKER_URL", "https://staging-api.leafdesign.ai");
+    const logs = captureLogs();
+    const tenantId = "p4-s3-tenant";
+    const tenantRepo = new FakeTenantRepoProvider(TENANT_REPO_FIXTURE);
+    const { dir } = await tenantRepo.bare(tenantId);
+    bareRoot = dirname(dir);
+    const expectedBaseSha = execFileSync("git", ["rev-parse", "refs/heads/main"], { cwd: dir, encoding: "utf8" }).trim();
+    const grants = missingMountedGrant();
+    const fake = new FakeAgentRunner();
+    const run = vi.spyOn(fake, "run");
+    const recordStaged = vi.fn(async () => {});
+    const harness = createHarness({
+      oauth: new StandardServicesOAuthGrantProvider(grants),
+      tenantRepo,
+      broker: new FakeBrokerApsClient(),
+      agentRunner: new AuthorStandardServicesRunner(fake, true),
+      customizationCoordination: { recordStaged, authorizePublish: async () => {} },
+    }, { auth: { enabled: false, secret: "" } });
+    server = harness.listen(0);
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/author/stage`;
+    const authority = { "X-Authority-Session-Id": "app-session", "X-Authority-Turn-Id": "app-turn" };
+    const post = (headers: Record<string, string>, body: Record<string, unknown>) => fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ ...STAGE_BODY, tenant_id: tenantId, expectedBaseSha, ...body }),
+    });
+    const spend = { credential_grant: wireGrant, budget_usd: 0.19 };
+
+    const staged = await post(authority, spend);
+    const stagedText = await staged.text();
+    expect(staged.status, stagedText).toBe(200);
+    expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      grant: { kind: "api_key", apiKey: SENTINEL_KEY }, budgetUsd: 0.19,
+    }));
+    expect(run.mock.calls[0][0].standardServicesContext).toBeUndefined();
+    expect(recordStaged).toHaveBeenCalledTimes(1);
+    expect(grants.acquireGrant).not.toHaveBeenCalled();
+    expect(grants.getGrant).not.toHaveBeenCalled();
+
+    const missingHeaders = await post({}, spend);
+    expect(missingHeaders.status).toBe(409);
+    expect(await missingHeaders.text()).not.toContain(SENTINEL_KEY);
+
+    const missingGrant = await post(authority, {
+      changeSetId: "7e22b08a-dbb5-47ed-8477-9154dcf5bf02", idempotencyKey: "mounted-fixture-key",
+    });
+    expect(missingGrant.status).toBe(401);
+    expect(await missingGrant.json()).toMatchObject({ grant_required: true });
+    expect(grants.acquireGrant).toHaveBeenCalledExactlyOnceWith(tenantId);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(stagedText).not.toContain(SENTINEL_KEY);
+    expect(logs()).not.toContain(SENTINEL_KEY);
   });
 });
 

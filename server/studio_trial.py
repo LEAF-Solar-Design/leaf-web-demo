@@ -1177,12 +1177,23 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
         _settle_sync(ledger, hold.hold_id, Decimal("0"))
         raise TrialError(409, "turn_in_progress", TURN_IN_PROGRESS_MESSAGE) from None
     except turn_runner.TurnRejected as exc:
-        if exc.pre_harness:
+        # The harness rejections that turn_runner marks approval_unredeemed
+        # occur before the model starts, even when the request reached it.
+        if exc.pre_harness or exc.approval_unredeemed:
             _settle_sync(ledger, hold.hold_id, Decimal("0"))
-            status = exc.status_code if 400 <= int(exc.status_code) <= 599 else 502
+            raw_status = int(exc.status_code)
+            if not exc.pre_harness and raw_status == 401:
+                # A harness 401 is an internal grant or config error. Return
+                # 503 so the browser keeps the guest's trial session for a retry.
+                _alarm("trial_turn_rejected_pre_model", hold_id=hold.hold_id,
+                       status_code=raw_status, error_code=exc.error_code)
+                raise TrialError(503, "trial_turn_rejected",
+                                 "the turn could not start; your credit was not charged",
+                                 retryable=True) from None
+            status = raw_status if 400 <= raw_status <= 599 else 502
             raise TrialError(status, "trial_turn_rejected",
                              "the turn could not start; your credit was not charged",
-                             retryable=status >= 500) from None
+                             retryable=(status >= 500 or status == 429)) from None
         _settle_sync(ledger, hold.hold_id, None)
         _alarm("trial_turn_dispatch_unknown", hold_id=hold.hold_id,
                status_code=exc.status_code)

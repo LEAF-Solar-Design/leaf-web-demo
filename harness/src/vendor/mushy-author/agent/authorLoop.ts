@@ -610,9 +610,9 @@ export class AuthorLoop {
     const archicad = request.target === "archicad";
     const target = archicad ? "archicad" : "branch";
     scrub.progress?.("grant");
-    const lease = this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
+    const lease = request.credentialGrant === undefined && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
       ? await this.ports.oauth.acquireGrant(tenantId) : null;
-    const grant = lease?.grant ?? await this.ports.oauth.getGrant(tenantId);
+    const grant = request.credentialGrant ?? lease?.grant ?? await this.ports.oauth.getGrant(tenantId);
     scrub.grantResolved = true;
     for (const key of ["oauthToken", "apiKey"]) {
       const value = (grant as unknown as Record<string, unknown>)[key];
