@@ -17,6 +17,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 
 import agent_gate
+import agent_policy
 import build_plan
 import build_stage_authority
 import customization_flags
@@ -33,15 +34,44 @@ from customization_service import CustomizationService, CustomizationServiceErro
 from customization_store import SQLiteCustomizationStore
 from routers import author as author_router
 from routers.author import AuthorRequest, _stage_targets
-from test_agent_gate import FULL_CAPS, agent_env
-from test_customization_async_stage import ALICE, _HarnessErrorResponse, active_author_turn
 
 
 NAME = "panel-gap-check"
 ROOT = f"archicad-tools/{NAME}"
 TENANT = "tenant-a"
-AUTHOR = ALICE
+AUTHOR = "auth0|alice"
+FULL_CAPS = {"build": True, "converse": True}
 REFERENCE = Path(__file__).parent / "fixtures" / "branch_tools" / "reference-package" / NAME
+
+
+@pytest.fixture
+def agent_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEAF_AGENT_STORE", "legacy")
+    monkeypatch.delenv("LEAF_AGENT_POLICY_FILE", raising=False)
+    monkeypatch.delenv("LEAF_AGENT_RATE_LIMIT_EXEMPT_TENANTS", raising=False)
+    for key, path in {
+        "LEAF_AGENT_KILL_FILE": "agent.disabled",
+        "LEAF_AGENT_APPROVALS_DIR": "approvals",
+        "LEAF_AGENT_GRANTS_FILE": "grants.json",
+        "LEAF_AGENT_RATE_FILE": "rate.json",
+        "LEAF_AGENT_AUDIT": "audit.jsonl",
+        "LEAF_AGENT_LEDGER": "ledger.jsonl",
+        "LEAF_AGENT_TENANTS_FILE": "agent_tenants.json",
+    }.items():
+        monkeypatch.setenv(key, str(tmp_path / path))
+
+
+@pytest.fixture
+def active_author_turn(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEAF_SESSIONS_STORE", "legacy")
+    monkeypatch.setattr(session_store, "DB_PATH", tmp_path / "sessions.db")
+    monkeypatch.setattr(session_store, "_conn", None)
+    session_store.ensure_started()
+    session = session_store.get_or_create_session(TENANT, "drawing-a")["session_id"]
+    turn = "turn-author"
+    assert session_store.try_begin_turn(session, turn, 60, tier="hosted_pro", subject=AUTHOR)
+    yield session, turn
+    session_store._conn.close()
 
 
 def archicad_plan():
@@ -78,6 +108,7 @@ def test_archicad_create_plan_and_author_fields():
     ({"tool_name": "a"}, "tool_name"),
     ({"tool_name": "ab"}, "tool_name"),
     ({"tool_name": "a" * 65}, "tool_name"),
+    ({"tool_name": "ab--cd"}, "tool_name"),
     ({"change_kind": "revise", "target_tool_name": NAME}, "change_kind"),
     ({"target_tool_name": NAME}, "target_tool_name"),
     ({"inputs": [{"name": "panel", "type": "pick", "description": "Panel",
@@ -101,6 +132,15 @@ def test_shipped_author_gate_accepts_explicit_archicad_target(agent_env, monkeyp
                              {"target": "archicad", "description": "Check panel gaps."},
                              FULL_CAPS, subject=AUTHOR, plan_mode=False)
     assert result["decision"] == "awaiting_approval", result
+
+
+def test_author_tool_target_enum_matches_fallback(agent_env, tmp_path):
+    shipped = agent_policy.load_policy().actions["author_tool"]
+    fallback = agent_policy.load_policy(tmp_path / "missing-policy.json").actions["author_tool"]
+    shipped_targets = shipped.args_schema["properties"]["target"]["enum"]
+    fallback_targets = fallback.args_schema["properties"]["target"]["enum"]
+    assert "archicad" in shipped_targets
+    assert shipped_targets == fallback_targets
 
 
 def reference_package():
@@ -174,11 +214,13 @@ def commit_package(tmp_path, target):
 
 
 @pytest.fixture
-def stage_environment(tmp_path, monkeypatch, active_author_turn):
+def stage_environment(tmp_path, monkeypatch, agent_env, active_author_turn):
     store = SQLiteCustomizationStore(tmp_path / "customization.db")
     service = CustomizationService(store)
     tenant = deps.TenantContext(TENANT, subject=AUTHOR, tier="hosted_pro")
-    monkeypatch.setattr(customization_service, "enabled", lambda *_: True)
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R6_MODE", "all")
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "off")
     monkeypatch.setattr(deps, "auth_live", lambda: True)
     monkeypatch.setattr(customization_service, "_binding",
                         lambda ctx: TenantBinding(str(ctx), ctx.subject, "owner", True))
@@ -193,7 +235,6 @@ def stage_environment(tmp_path, monkeypatch, active_author_turn):
     monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority", lambda _: (TENANT, "hosted_pro"))
     monkeypatch.setattr(platform_link, "require_project_session_access", lambda session, *_, **__: session)
     monkeypatch.setattr(turn_runner, "turn_plan_choice", lambda *_: False)
-    monkeypatch.setattr(customization_flags, "plan_mode_enabled", lambda _: False)
     monkeypatch.setenv("LEAF_STAGE_GRANT_TTL_S", "600")
     session, turn = active_author_turn
     admission = {
@@ -228,7 +269,7 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
     monkeypatch.setattr(service, "_stage_admission_base", lambda *_, **__: (base, None))
     monkeypatch.setattr(customization_service, "_bare_repo", lambda _: repo / ".git")
     if plan_mode:
-        monkeypatch.setattr(customization_flags, "plan_mode_enabled", lambda _: True)
+        monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
         monkeypatch.setattr(turn_runner, "turn_plan_choice", lambda *_: True)
         monkeypatch.setattr(build_stage_authority, "mint", lambda *_: "leased-turn")
         gate_args = (TENANT, admission["authority_session_id"], admission["authority_turn_id"])
@@ -254,8 +295,10 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
         service.stage_source(tenant=tenant, package=True, **source_args)
     receipt = stage_receipt(change, staged, digest, root, files)
     attempts = [
-        {"n": 1, "decision": "compile_failed", "errors": 1,
-         "diagnostics": [{"code": "ACSDK01", "file": "main.csx", "line": 2}]},
+        {"n": 1, "decision": "compile_failed", "errors": 2, "diagnostics": [
+            {"code": "ACSDK01", "file": "main.csx", "line": 2},
+            {"code": "Unknown SDK diagnostic\n", "file": "source file", "line": 3},
+        ]},
         {"n": 2, "decision": "accept", "errors": 0, "diagnostics": []},
     ]
 
@@ -288,7 +331,12 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
     status = service.stage_status(tenant=tenant, change_set_id=change.change_set_id)
     assert status["target"] == "archicad"
     assert status["result"]["branch_package"]["name"] == NAME
-    assert status["compile"]["attempts"] == attempts
+    assert status["compile"]["attempts"] == [
+        {**attempts[0], "diagnostics": [
+            attempts[0]["diagnostics"][0], {"code": "unparsed", "file": "unknown", "line": 3},
+        ]},
+        attempts[1],
+    ]
     assert status["receipt"] == receipt
 
     source, _ = service.stage_source(tenant=tenant, **source_args)
@@ -368,10 +416,14 @@ def test_branch_source_accept_header_does_not_request_package(tmp_path, monkeypa
     source = author_router.stage_status_route(change.change_set_id, Request({
         "type": "http", "query_string": b"view=source", "headers": [(b"accept", b"application/zip")],
     }), tenant)
+    plain_source = author_router.stage_status_route(change.change_set_id, Request({
+        "type": "http", "query_string": b"view=source",
+    }), tenant)
     assert source.status_code == 200
     assert source.headers["Content-Type"] == "application/octet-stream"
     assert source.headers["X-Leaf-Source-Commit"] == staged
-    assert source.body == files["main.csx"]
+    assert source.raw_headers == plain_source.raw_headers
+    assert source.body == plain_source.body == files["main.csx"]
     package = author_router.stage_status_route(change.change_set_id, Request({
         "type": "http", "query_string": b"view=package",
     }), tenant)
@@ -410,9 +462,10 @@ def test_archicad_worker_refusals(monkeypatch, stage_environment, scenario, reas
 
     def post(*args, **kwargs):
         posts.append(kwargs)
-        return _HarnessErrorResponse(422, {"error": {
+        response = SimpleNamespace(status_code=422, json=lambda: {"error": {
             "message": "Archicad compile refused", "compile": {"compile_attempts": attempts},
         }})
+        raise requests.HTTPError(response=response)
 
     monkeypatch.setattr(service, "dispatch_stage", dispatch)
     monkeypatch.setattr(requests, "post", post)

@@ -1133,7 +1133,7 @@ def stage_status_route(
     """Serve stage status or the requested staged artifact."""
     if "view" not in request.query_params:
         return stage_status(change_set_id, tenant=tenant)
-    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Vary": "Accept"}
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
     try:
         denied = _customization_gate(5, tenant)
         if denied is not None:

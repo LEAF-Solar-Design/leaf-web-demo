@@ -498,6 +498,8 @@ def build_suites() -> List[Suite]:
               "pytest", SERVER, _py_pytest("tests/test_author_quota.py",
                                            "tests/test_hardening_quota.py",
                                            "tests/test_quota_shape.py"), 133),
+        Suite("server-archicad-target", "server Archicad authoring, stage grants, and artifacts",
+              "pytest", SERVER, _py_pytest("tests/test_archicad_target.py"), 20),
         Suite("server-platform-postgres-startup", "server production env-shape boot",
               "pytest", SERVER, _py_pytest("tests/test_production_env_shape_boot.py"), 39),
         Suite("server-site", "server core site and drawings bootstrap smoke", "pytest",
