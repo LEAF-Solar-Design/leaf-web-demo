@@ -367,7 +367,7 @@ def test_portal_route_refuses_non_owner_bad_origin_extra_fields_and_live_key_bef
     org = uuid.uuid4()
     roles = {}
     monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
-    monkeypatch.setattr(platform_deps, "_verified_identity", lambda authorization: SimpleNamespace(
+    monkeypatch.setattr(platform_deps, "_verified_identity", lambda _authz: SimpleNamespace(
         platform_tenant_id=org, binding_id=roles["binding"]))
     monkeypatch.setattr(store, "active_identity_role", lambda org_id, binding_id: roles["role"])
     client.app.dependency_overrides[platform_deps.require_auth_when_live] = lambda: {"sub": "x"}
