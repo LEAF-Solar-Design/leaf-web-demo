@@ -1,0 +1,12 @@
+{
+  "name": "fixture-broken",
+  "version": "1.0.0",
+  "description": "Compile fixture: references an undefined symbol so the checker returns compile_failed.",
+  "entry": "main.csx",
+  "params": { "type": "object", "properties": {} },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.write"],
+  "hosts": { "archicad_min": 28 },
+  "timeout_ms": 60000,
+  "idempotent": false
+}
