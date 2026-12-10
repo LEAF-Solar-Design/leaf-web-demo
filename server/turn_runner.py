@@ -119,6 +119,47 @@ def is_allowed_model(model: Optional[str]) -> bool:
     return isinstance(model, str) and model in ALLOWED_MODELS
 
 
+# Per-turn USD budget (P4-S2). A request's budget_usd is clamped DOWN to this env
+# maximum, never rejected for being high. A missing, unparsable, non-finite or
+# non-positive env value falls back to the default, so a bad deploy setting can
+# never widen the clamp to "unlimited".
+TURN_BUDGET_MAX_USD_DEFAULT = 1.00
+
+
+def turn_budget_max_usd() -> float:
+    raw = (os.environ.get("LEAF_TURN_BUDGET_MAX_USD") or "").strip()
+    if not raw:
+        return TURN_BUDGET_MAX_USD_DEFAULT
+    try:
+        value = float(raw)
+    except ValueError:
+        return TURN_BUDGET_MAX_USD_DEFAULT
+    if not math.isfinite(value) or value <= 0:
+        return TURN_BUDGET_MAX_USD_DEFAULT
+    return value
+
+
+def clamp_turn_budget(budget_usd: Any) -> Optional[float]:
+    """None stays None (no budget). A finite number > 0 is clamped to the env
+    maximum. Anything else (bool, string, NaN, inf, <= 0) raises ValueError."""
+    if budget_usd is None:
+        return None
+    if isinstance(budget_usd, bool) or not isinstance(budget_usd, (int, float)):
+        raise ValueError("budget_usd must be a number")
+    value = float(budget_usd)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("budget_usd must be a finite number greater than 0")
+    return min(value, turn_budget_max_usd())
+
+
+def forward_turn_budget(payload: Dict[str, Any], budget_usd: Optional[float]) -> None:
+    """Add the clamped budget to the harness /turn body. Absent leaves the body
+    byte-identical to a turn without a budget."""
+    clamped = clamp_turn_budget(budget_usd)
+    if clamped is not None:
+        payload["budget_usd"] = clamped
+
+
 # Keep in step with harness/src/redact.ts MIN_REDACTABLE_SECRET_LEN and with
 # routers/sessions.py _MIN_CREDENTIAL_LEN.
 _MIN_REDACTABLE_SECRET_LEN = 24
@@ -802,6 +843,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                credential_grant: Optional[Dict[str, Any]] = None,
                images: Optional[List[Dict[str, str]]] = None,
                answers: Optional[Dict[str, Any]] = None,
+               budget_usd: Optional[float] = None,
                tier: Optional[str] = None,
                subject: Optional[str] = None,
                queued_id: Optional[str] = None,
@@ -816,6 +858,12 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                integration_capture=None) -> str:
     if queued_id is not None or journal_claimed:
         integration_capture = None
+    if budget_usd is not None:
+        # Validate (and clamp) before anything is recorded or sent to the harness.
+        try:
+            budget_usd = clamp_turn_budget(budget_usd)
+        except ValueError as exc:
+            raise TurnRejected(422, ErrorCode.BAD_PARAMS, str(exc), pre_harness=True) from exc
     if answers is not None:
         try:
             validate_answers(answers)
@@ -1082,6 +1130,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         payload["model"] = effective_model
     if credential_grant is not None:
         payload["credential_grant"] = credential_grant
+    #   - budget_usd: per-turn USD cap, clamped to LEAF_TURN_BUDGET_MAX_USD.
+    forward_turn_budget(payload, budget_usd)
     instant_assignment = None
     if entity_scope is None:
         if project_execution_context is not None:

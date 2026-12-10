@@ -189,6 +189,13 @@ export class SpineTurnAdapter implements ConverseRunner {
     input: ConverseTurnInput,
     opts?: ConverseRunOptions & { projectExecution?: "canonical-read" },
   ): AsyncGenerator<HarnessTurnEvent> {
+    // Optional per-turn USD budget (P4-S2), shape-checked at the HTTP boundary. A
+    // malformed value here fails closed before any grant or stream; absent = no budget.
+    const budgetUsd = (input as ConverseTurnInput & { budget_usd?: unknown }).budget_usd;
+    if (budgetUsd !== undefined
+        && (typeof budgetUsd !== "number" || !Number.isFinite(budgetUsd) || budgetUsd <= 0)) {
+      throw new Error("converse_turn_budget_invalid");
+    }
     const appRun = this.ports.appRun.forTurn?.({ tenantId: input.tenant_id,
       sessionId: input.session_id, turnId: input.turn_id }) ?? this.ports.appRun;
     // 1. Grant FIRST, before any yield. A per-session bring-your-own credential
@@ -413,6 +420,7 @@ export class SpineTurnAdapter implements ConverseRunner {
       projectExecution: opts?.projectExecution,
       authoritySessionId: input.session_id,
       authorityTurnId: input.turn_id,
+      ...(budgetUsd !== undefined ? { budgetUsd } : {}),
       ...(this.ports.standardServicesResolver
         ? {
             standardServicesContext: {

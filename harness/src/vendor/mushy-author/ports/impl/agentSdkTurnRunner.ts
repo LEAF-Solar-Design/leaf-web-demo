@@ -307,6 +307,47 @@ function mapResult(msg: Record<string, unknown>): HarnessTurnEvent[] {
   ];
 }
 
+// --------------------------------------------------------------------------- //
+// Per-turn USD budget (P4-S2). The SDK reports total_cost_usd only on the terminal
+// result message, so the running total inside a turn is ESTIMATED from each assistant
+// step's usage x a list-price table. Unknown or absent models price at the most
+// expensive family so the estimate over-counts (fails closed), never under-counts.
+// --------------------------------------------------------------------------- //
+
+/** USD per million tokens: input, output; cache writes 1.25x input, cache reads 0.1x. */
+export const MODEL_USD_PER_MTOK: Readonly<Record<"haiku" | "sonnet" | "opus", { input: number; output: number }>> =
+  Object.freeze({
+    haiku: Object.freeze({ input: 1, output: 5 }),
+    sonnet: Object.freeze({ input: 3, output: 15 }),
+    opus: Object.freeze({ input: 15, output: 75 }),
+  });
+
+function modelPrice(model: string | undefined): { input: number; output: number } {
+  if (typeof model === "string" && model.includes("haiku")) return MODEL_USD_PER_MTOK.haiku;
+  if (typeof model === "string" && model.includes("sonnet")) return MODEL_USD_PER_MTOK.sonnet;
+  return MODEL_USD_PER_MTOK.opus;
+}
+
+/** Estimated USD for one step's usage block. Non-finite or negative counts read as 0. */
+export function estimateStepUsd(usage: Record<string, unknown>, model: string | undefined): number {
+  const n = (key: string): number => {
+    const v = usage[key];
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+  };
+  const price = modelPrice(model);
+  return (
+    n("input_tokens") * price.input
+    + n("output_tokens") * price.output
+    + n("cache_creation_input_tokens") * price.input * 1.25
+    + n("cache_read_input_tokens") * price.input * 0.1
+  ) / 1_000_000;
+}
+
+/** A valid per-turn budget is a finite number > 0; anything else is no budget. */
+export function isTurnBudgetUsd(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
 /**
  * Map ONE raw SDK message to zero or more wire events. `toolUseNames` is the running
  * tool_use_id -> tool_name correlation table for THIS turn; pass the SAME Map instance
@@ -630,6 +671,12 @@ function deepFreeze<T>(value: T, seen: Set<unknown> = new Set()): T {
   return Object.freeze(value);
 }
 
+/** The optional per-turn USD budget rides the turn input as `budget_usd` (additive wire
+ *  field, validated at the HTTP boundary and again in snapshotTurnInput). */
+function turnBudgetOf(input: ConverseTurnInput): unknown {
+  return (input as ConverseTurnInput & { budget_usd?: unknown }).budget_usd;
+}
+
 function snapshotTurnInput(input: ConverseTurnInput): ConverseTurnInput {
   let snapshot: ConverseTurnInput;
   try {
@@ -677,6 +724,7 @@ function snapshotTurnInput(input: ConverseTurnInput): ConverseTurnInput {
     || !confirmValid
     || (snapshot.model !== undefined && typeof snapshot.model !== "string")
     || !grantValid
+    || (turnBudgetOf(snapshot) !== undefined && !isTurnBudgetUsd(turnBudgetOf(snapshot)))
   ) {
     throw cleanError("agent_sdk_turn_input_invalid");
   }
@@ -1005,8 +1053,12 @@ export class AgentSdkTurnRunner implements ConverseRunner {
       throw stageError(error, "agent_sdk_turn_query_failed");
     }
 
+    // Per-turn USD budget: absent means no USD cap (the token and turn caps still hold).
+    const rawBudget = turnBudgetOf(input);
+    const budgetUsd = isTurnBudgetUsd(rawBudget) ? rawBudget : undefined;
     let turnCount = 0;
     let cumulativeTokens = 0;
+    let cumulativeUsd = 0;
     for await (const raw of guardedQuery(q, abort.signal)) {
       const msg = raw as Record<string, unknown>;
       if (msg.type === "assistant") {
@@ -1014,6 +1066,11 @@ export class AgentSdkTurnRunner implements ConverseRunner {
         const message = (msg.message ?? {}) as Record<string, unknown>;
         const u = (message.usage ?? {}) as Record<string, number>;
         cumulativeTokens += (u.input_tokens ?? 0) + (u.output_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+        cumulativeUsd += estimateStepUsd(u, input.model);
+      }
+      // Prefer the SDK's own running figure whenever a message carries one.
+      if (msg.type !== "result" && isTurnBudgetUsd(msg.total_cost_usd)) {
+        cumulativeUsd = Math.max(cumulativeUsd, msg.total_cost_usd);
       }
 
       const events = mapSdkMessage(raw, toolUseNames).map(debarify);
@@ -1031,8 +1088,18 @@ export class AgentSdkTurnRunner implements ConverseRunner {
         yield { type: "turn_complete", data: { stop_reason: "awaiting_approval" } };
         return;
       }
-      if (turnCount > maxTurns || cumulativeTokens > maxTotalTokens) {
+      if (
+        turnCount > maxTurns
+        || cumulativeTokens > maxTotalTokens
+        || (budgetUsd !== undefined && cumulativeUsd >= budgetUsd)
+      ) {
         abort.abort();
+        // Usage BEFORE the terminal event, so the app never settles a capped turn at
+        // usd_est 0.0 (the cap path used to emit turn_complete alone).
+        yield {
+          type: "turn_usage",
+          data: { cost_tokens: cumulativeTokens, total_cost_usd: Math.ceil(cumulativeUsd * 1e6) / 1e6 },
+        };
         yield { type: "turn_complete", data: { stop_reason: "cap_hit" } };
         return;
       }

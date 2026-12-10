@@ -774,6 +774,7 @@ export class AgentSdkRunner implements AgentRunner {
         permissionMode: "default",
         cwd: input.repoDir,
         abortController: abort,
+        tools: [], // no built-in tools (S-1): the author MCP servers are the whole surface
         mcpServers: composition.mcpServers,
         allowedTools: composition.allowedTools,
         canUseTool: async (toolName: string, inp: Record<string, unknown>) => {

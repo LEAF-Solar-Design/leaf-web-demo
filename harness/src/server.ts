@@ -611,7 +611,7 @@ function validateImages(value: unknown): { ok: true; images: NonNullable<Convers
 const MAX_CONTEXT_PACKET_CHARS = 16_384;
 const MAX_CONTEXT_PACKET_DEPTH = 32;
 
-function validateConverseTurnInput(body: Record<string, unknown>): ConverseTurnValidation {
+export function validateConverseTurnInput(body: Record<string, unknown>): ConverseTurnValidation {
   const tenant_id = typeof body.tenant_id === "string" ? body.tenant_id.trim() : "";
   const session_id = typeof body.session_id === "string" ? body.session_id.trim() : "";
   const turn_id = typeof body.turn_id === "string" ? body.turn_id.trim() : "";
@@ -702,6 +702,15 @@ function validateConverseTurnInput(body: Record<string, unknown>): ConverseTurnV
       };
     }
     input.credential_grant = grant;
+  }
+  // OPTIONAL per-turn USD budget (P4-S2), same body path as credential_grant. The app
+  // clamps it to LEAF_TURN_BUDGET_MAX_USD; here it is only shape-checked. Absent keeps
+  // the turn byte-identical to before.
+  if (body.budget_usd !== undefined) {
+    if (typeof body.budget_usd !== "number" || !Number.isFinite(body.budget_usd) || body.budget_usd <= 0) {
+      return { ok: false, message: "budget_usd must be a finite number greater than 0" };
+    }
+    (input as ConverseTurnInput & { budget_usd?: number }).budget_usd = body.budget_usd;
   }
   return { ok: true, input };
 }

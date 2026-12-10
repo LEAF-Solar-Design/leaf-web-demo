@@ -667,6 +667,20 @@ class MessageRequest(BaseModel):
     # Optional bring-your-own Agent SDK credential for THIS turn only. Ephemeral:
     # validated for shape, forwarded over TLS, never persisted, never logged.
     credential_grant: Optional[Dict[str, Any]] = None
+    # Optional per-turn USD budget (P4-S2). A non-number, NaN/inf or <= 0 is a 422
+    # at the model boundary; a value above LEAF_TURN_BUDGET_MAX_USD is clamped down
+    # (never rejected) before it is forwarded to the harness. Absent = no budget.
+    budget_usd: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @field_validator("budget_usd", mode="before")
+    @classmethod
+    def _budget_usd_strict_number(cls, value: Any) -> Any:
+        # Money path, fails closed: a PRESENT budget_usd must be a real JSON number.
+        # A string ("0.5"), a bool (true) or an explicit null is a 422, never coerced.
+        # Absent never reaches here (defaults are not validated).
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("budget_usd must be a JSON number")
+        return value
     # OPT-IN busy-turn queue (cap 1): when the session is mid-turn, park this
     # text prompt and start it at the active turn's terminal event instead of
     # answering 409. Opt-in keeps deployed clients byte-identical: absent (the
@@ -1388,6 +1402,13 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
                 ErrorCode.BAD_PARAMS, "credential_grant turns cannot be queued",
                 retryable=False, status_code=400,
             )
+        if req.budget_usd is not None:
+            # The queue replays a turn without its budget; refuse rather than
+            # run a budgeted turn uncapped later.
+            return error_response(
+                ErrorCode.BAD_PARAMS, "budget_usd turns cannot be queued",
+                retryable=False, status_code=400,
+            )
         if has_images:
             # Queue entries live in this process. Retaining up to 5MB per
             # session turns a small bounded request into an unbounded memory
@@ -1677,6 +1698,8 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
             tenant, session_id,
             text=req.text, confirm=confirm_payload, classifier_hint=req.classifier_hint,
             model=req.model, credential_grant=validated_grant, images=images,
+            **({"budget_usd": turn_runner.clamp_turn_budget(req.budget_usd)}
+               if req.budget_usd is not None else {}),
             **({"plan_mode": req.plan_mode} if req.plan_mode is not None else {}),
             **({"answers": req.answers} if req.answers is not None else {}),
             request_id=journal_request_id,
