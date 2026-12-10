@@ -233,6 +233,26 @@ def test_one_open_hold_per_principal(ledger):
     conn.rollback()
 
 
+def test_grant_is_a_cumulative_ceiling(ledger):
+    conn = ledger.conn
+    principal = credits.Principal("org", f"o-{uuid.uuid4().hex}")
+    credits.ensure_account(conn, principal, granted_usd=D("15"))
+    hold = credits.reserve(conn, principal, turn_ref=ledger.ref("1"))
+    credits.settle(conn, hold.hold_id, usage_usd=D("5"))
+    account = credits.ensure_account(conn, principal, granted_usd=D("15"))
+    assert account.granted_usd - account.settled_usd == D("10")
+    # Setting the grant to the headroom would double-count the spend: refused.
+    with pytest.raises(ValueError, match="cumulative ceiling"):
+        credits.set_granted(conn, principal, granted_usd=D("4"))
+    assert credits.ensure_account(conn, principal, granted_usd=D("1")).granted_usd == D("15")
+    nxt = credits.reserve(conn, principal, turn_ref=ledger.ref("2"))
+    assert nxt.amount_usd == D("10")
+    # Open holds count too: settled 5 + held 10 = 15.
+    with pytest.raises(ValueError, match="cumulative ceiling"):
+        credits.set_granted(conn, principal, granted_usd=D("14.999999"))
+    assert credits.set_granted(conn, principal, granted_usd=D("15")).granted_usd == D("15")
+
+
 def _race(ledger, jobs):
     """Run each job on its own connection, all released at once."""
     connections = [ledger.connect() for _ in jobs]

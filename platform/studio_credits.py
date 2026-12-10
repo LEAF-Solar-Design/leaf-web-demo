@@ -13,8 +13,11 @@ One turn:
    refuses ``turn_in_progress`` when the principal already has an open hold,
    refuses ``insufficient_credit`` when ``remaining < min_usd``, charges the
    hold to every daily cap through :mod:`counters` (refusing ``daily_cap``) and
-   records a hold of exactly ``remaining``. For org usage principals the caller
-   sets ``granted`` to the plan ceiling headroom (:func:`set_granted`).
+   records a hold of exactly ``remaining``. ``granted`` is a CUMULATIVE
+   ceiling (a guest's trial grant is the lifetime total, never refilled by
+   spend). For org usage principals the caller sets ``granted`` to the plan's
+   cumulative ceiling (:func:`set_granted`), never to the current headroom,
+   because ``remaining`` already subtracts what was spent and held.
 2. :func:`settle` charges the turn's measured usage, or the full hold when the
    usage is missing, releases the unused part of the daily caps, marks the
    hold settled and writes one ``studio_usage_events`` row. A second settle of
@@ -296,13 +299,36 @@ def set_granted(
     conn: Any, principal: Any, *, granted_usd: Decimal,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> Account:
-    """Set an existing account's grant (for org usage: the ceiling headroom)."""
+    """Set an existing account's CUMULATIVE grant ceiling.
+
+    Pass the total ever granted (for org usage: the plan's cumulative
+    ceiling), never the current headroom: :func:`reserve` already computes
+    ``remaining = granted - settled - open holds``, so passing headroom would
+    subtract the spend twice. Fails closed with ``ValueError`` (nothing
+    written) when the new grant is below ``settled_usd`` plus open holds.
+    """
     principal = _principal(principal)
     granted = _exact_usd(granted_usd, "granted_usd")
     attempts = _attempts(max_attempts)
 
     def operation(c: Any) -> Account:
         with c.cursor(row_factory=dict_row) as cur:
+            account = cur.execute(
+                "SELECT settled_usd FROM studio_credit_accounts "
+                "WHERE principal_kind = %s AND principal_id = %s FOR UPDATE",
+                (principal.kind, principal.id),
+            ).fetchone()
+            if account is None:
+                raise AccountNotFound("studio credit account not found")
+            held = cur.execute(
+                "SELECT COALESCE(SUM(amount_usd), 0) AS held FROM studio_credit_holds "
+                "WHERE principal_kind = %s AND principal_id = %s AND settled_at IS NULL",
+                (principal.kind, principal.id),
+            ).fetchone()["held"]
+            if granted < account["settled_usd"] + held:
+                raise ValueError(
+                    "granted_usd is a cumulative ceiling and must not be below "
+                    "settled_usd plus open holds")
             row = cur.execute(
                 "UPDATE studio_credit_accounts SET granted_usd = %s "
                 "WHERE principal_kind = %s AND principal_id = %s "
