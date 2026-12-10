@@ -2233,10 +2233,15 @@ class CustomizationService:
                 # A failed lookup still costs a token on the initial check.
                 if charge_review and not is_author and not admit_review_call(binding.subject):
                     raise CustomizationServiceError("review_rate_limited", 429)
+            # Package export: the author may download any target, staged or published
+            # (published rows keep staged_commit/catalog_digest); reviewers stay archicad + STAGED.
+            author_package = package and is_author
             if (change.tenant_id != tenant_id or change.change_set_id != change_set_id
                     or not change.author_subject
-                    or change.state is not ChangeState.STAGED
-                    or (package and change.tool_target != "archicad")
+                    or not (change.state is ChangeState.STAGED
+                            or (author_package and change.state is ChangeState.PUBLISHED))
+                    or (package and change.tool_target != "archicad"
+                        and not (author_package and change.tool_target in {"branch", "studio", None}))
                     or change.change_kind not in {"create", "revise"}
                     or not isinstance(change.staged_commit, str)
                     or not re.fullmatch(r"[a-f0-9]{40}", change.staged_commit)
@@ -2295,7 +2300,18 @@ class CustomizationService:
         if eligible() != (change, reviewer_subject):
             raise CustomizationServiceError("stage_source_not_available", 404)
         if package:
-            _, files = self._verify_branch_stage_policy(change, self._raw_receipt(change))
+            if change.tool_target == "archicad":
+                _, files = self._verify_branch_stage_policy(change, self._raw_receipt(change))
+            elif change.tool_target == "branch":
+                files, name = self._branch_package_files(change)
+                if name != slug:
+                    raise CustomizationServiceError("stage_source_not_available", 404)
+            else:
+                source, _ = self._harness_staged_source(change, slug)
+                files = {
+                    "tool.json": json.dumps(self._staged_tool(change), indent=2, sort_keys=True).encode("utf-8"),
+                    "tool.py": source,
+                }
             archive = io.BytesIO()
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
                 for name, contents in files.items():
@@ -2304,6 +2320,7 @@ class CustomizationService:
             headers = {
                 "Content-Disposition": f'attachment; filename="{slug}.zip"',
                 "X-Leaf-Source-Commit": change.staged_commit,
+                "X-Leaf-Package-Target": change.tool_target or "studio",
             }
         elif change.tool_target in _CAD_PACKAGE_ROOTS:
             data, headers = self._branch_staged_source(change, path)
@@ -2337,6 +2354,9 @@ class CustomizationService:
         data, headers = self.stage_source(
             tenant=tenant, change_set_id=change_set_id, admit_review_call=admit_review_call, package=True,
         )
+        # Authors can export Branch and Studio packages too; only Archicad runs here.
+        if headers.get("X-Leaf-Package-Target", "archicad") != "archicad":
+            raise CustomizationServiceError("stage_source_not_available", 404)
         slug, files = _host_run_package_files(data, headers)
         if _harness_misconfigured():
             raise CustomizationServiceError("host_emulator_unavailable", 503)
