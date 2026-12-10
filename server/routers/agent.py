@@ -112,12 +112,37 @@ _STUDIO_DIRECT_DRAWING_ACTIONS = frozenset({
 })
 
 
+def _frozen_binding_version_seq(
+    binding: Dict[str, Any], live_tenant: Any,
+) -> Optional[int]:
+    """Resolve the frozen binding's integer drawing version seq (fail closed)."""
+    if live_tenant is None:
+        return None
+    try:
+        from uuid import UUID
+        import solar_project_context
+        resolved = solar_project_context.resolve_context(
+            live_tenant,
+            UUID(binding["project_id"]),
+            UUID(binding["input_version_id"]),
+            drawing_id=UUID(binding["drawing_id"]),
+            write=False,
+        )
+        if resolved.intake_sha256 != binding["intake_sha256"]:
+            return None
+        seq = resolved.binding.version.seq
+        return seq if type(seq) is int and seq >= 1 else None
+    except Exception:
+        return None
+
+
 def _studio_direct_scoped(
     action: str,
     args: Dict[str, Any],
     session: Optional[Dict[str, Any]],
     started: Optional[Dict[str, Any]],
     tenant_id: str,
+    live_tenant: Any = None,
 ) -> bool:
     """True only when authoritative server state binds this call to a writable project.
 
@@ -132,6 +157,8 @@ def _studio_direct_scoped(
     if str(session.get("tenant_id")) != str(tenant_id):
         return False
     if action in _STUDIO_DIRECT_DRAWING_ACTIONS:
+        if not isinstance(args, dict):
+            return False
         try:
             import project_execution_context
             binding = project_execution_context.stored_binding(started)
@@ -142,8 +169,27 @@ def _studio_direct_scoped(
         if (binding.get("project_id") != str(session.get("project_id"))
                 or binding.get("organization_id") != str(session.get("org_id"))):
             return False
-        dwg = args.get("dwg") if isinstance(args, dict) else None
-        return isinstance(dwg, str) and bool(dwg) and dwg == binding.get("drawing_id")
+        dwg = args.get("dwg")
+        if not (isinstance(dwg, str) and bool(dwg) and dwg == binding.get("drawing_id")):
+            return False
+        if "input_version_id" in args and args.get("input_version_id") != binding.get("input_version_id"):
+            return False
+        if "intake_sha256" in args and args.get("intake_sha256") != binding.get("intake_sha256"):
+            return False
+        if ("project_execution_context" in args
+                and args.get("project_execution_context") != binding):
+            return False
+        version_pins = [
+            args.get(key) for key in ("drawing_version", "expected_drawing_head")
+            if key in args
+        ]
+        if version_pins:
+            if any(type(pin) is not int or pin < 1 for pin in version_pins):
+                return False
+            expected_seq = _frozen_binding_version_seq(binding, live_tenant)
+            if expected_seq is None or any(pin != expected_seq for pin in version_pins):
+                return False
+        return True
     return True
 
 
@@ -231,6 +277,7 @@ def internal_gate(req: GateRequest,
     turn_subject = session_store.active_turn_subject(
         authority_session_id, authority_turn_id, req.tenant_id,
         turn_runner.turn_max_s())
+    live_tenant = None
     session = session_store.get_session(authority_session_id)
     if session is not None and (
         session.get("org_id") is not None or session.get("project_id") is not None
@@ -278,6 +325,7 @@ def internal_gate(req: GateRequest,
         )
     studio_direct_scoped = _studio_direct_scoped(
         req.action, req.args, session, started, req.tenant_id,
+        live_tenant=live_tenant,
     )
     result = agent_gate.gate(req.tenant_id, req.session_id, req.turn_id,
                              req.action, req.args, tier_caps, tier=tier,

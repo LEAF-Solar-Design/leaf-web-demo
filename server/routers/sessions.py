@@ -1098,7 +1098,7 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
         try:
             project_id = str(uuid.UUID(req.project_id))
             org_id = platform_link.require_project_access(
-                tenant, project_id, write=(req.policy == "studio_direct"),
+                tenant, project_id, write=(req.policy is not None),
             )
         except DemoActorRefused:
             return _demo_refusal()

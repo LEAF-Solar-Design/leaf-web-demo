@@ -976,11 +976,6 @@ def _plan_first_session(tenant_id: str, session_id: str) -> bool:
         return True
 
 
-STUDIO_DIRECT_AUTO_ACTIONS = frozenset({
-    "author_tool", "run_read_tool", "run_drawing_edit_tool", "run_write_tool",
-})
-
-
 def _studio_direct_session(tenant_id: str, session_id: Optional[str]) -> bool:
     """True only when this authority session's policy is studio_direct.
 
@@ -1180,6 +1175,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
     # never a silent fallback that could mask a weakened edit).
     try:
         pol = agent_policy.load_policy()
+        base_act = pol.actions.get(action)
         act = agent_policy.effective_action(pol, action, tier=tier,
                                             tenant_overlay=tenant_state.get("overlay"))
     except PolicyError as exc:
@@ -1227,6 +1223,7 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
     # or a different required_capability.
     try:
         pol = agent_policy.load_policy()
+        base_act = pol.actions.get(action)
         act = agent_policy.effective_action(pol, action, tier=tier,
                                             tenant_overlay=tenant_state.get("overlay"))
     except PolicyError as exc:
@@ -1559,7 +1556,9 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
     # Plan consent was checked before confirmation redemption. Discovery stays
     # available while a card is pending; ordinary action policy still applies.
     if (studio_direct_scoped
-            and action in STUDIO_DIRECT_AUTO_ACTIONS
+            and act.studio_direct == "auto"
+            and base_act is not None
+            and act.policy == base_act.policy
             and _studio_direct_session(str(tenant_id), policy_session_id or session_id)):
         return _allow("allow_via_studio_direct")
 

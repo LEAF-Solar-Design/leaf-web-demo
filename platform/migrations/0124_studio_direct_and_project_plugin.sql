@@ -7,6 +7,8 @@
 -- 2. Add nullable projects.active_built_tool_id pointer for project plugin
 --    version history and 1-click revert (rollback-safe; older binaries ignore).
 
+SET lock_timeout = '5s';
+
 ALTER TABLE app_session_policies DROP CONSTRAINT IF EXISTS app_session_policies_policy_check;
 ALTER TABLE app_session_policies
   ADD CONSTRAINT app_session_policies_policy_check

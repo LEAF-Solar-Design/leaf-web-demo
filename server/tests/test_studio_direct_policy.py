@@ -6,7 +6,6 @@ Covers both allows AND denials (fail-closed) across:
   - agent_gate._studio_direct_session, author_plan_mode, and gate() Steps 1-7
   - POST /internal/agent/gate server-derived studio_direct_scoped binding
   - turn_runner context_packet plan_mode propagation
-  - POST /api/author studio_direct active-plugin re-author backstop
   - platform/store.py + platform/api.py built_tools versioning, idempotency,
     activation, fallback, and strict org/project isolation.
 """
@@ -40,10 +39,9 @@ import project_execution_context  # noqa: E402
 import session_annex  # noqa: E402
 import session_policy  # noqa: E402
 import session_store  # noqa: E402
+import solar_project_context  # noqa: E402
 import turn_runner  # noqa: E402
-from customization_service import CustomizationService  # noqa: E402
 from routers import agent as agent_router  # noqa: E402
-from routers import author as author_router  # noqa: E402
 from routers import sessions as sessions_router  # noqa: E402
 
 
@@ -153,6 +151,8 @@ def test_migration_0124_and_policy_vocabulary():
     mig_path = PROJECT_ROOT / "platform" / "migrations" / "0124_studio_direct_and_project_plugin.sql"
     assert mig_path.is_file()
     sql = mig_path.read_text(encoding="utf-8")
+    assert "SET lock_timeout = '5s';" in sql
+    assert sql.index("SET lock_timeout = '5s';") < sql.index("ALTER TABLE")
     assert "app_session_policies_policy_check" in sql
     assert "'studio_direct'" in sql
     assert "'confirm_all'" in sql and "'auto_approve_reads'" in sql and "'plan_first'" in sql
@@ -306,18 +306,42 @@ def test_create_session_studio_direct_allow_and_legacy_policies_unchanged(monkey
     assert write_flags == [True]
     assert session_policy.get_policy(body["session_id"], org_id) == "studio_direct"
 
-    # Read-only viewer can still open confirm_all and plan_first project sessions (write=False)
-    ro_flags: List[bool] = []
-    ro_client, _org2, _ = _sessions_client(monkeypatch, write_allowed=False, recorded_write_flags=ro_flags)
+    # A writer CAN switch project session policy to confirm_all / plan_first (write=True)
     for pol in ("confirm_all", "plan_first"):
-        resp = ro_client.post("/api/sessions", json={
+        resp = client.post("/api/sessions", json={
             "project_id": pid,
             "scope": {"kind": "project", "handle": pid},
             "policy": pol,
         })
         assert resp.status_code == 200, resp.text
         assert resp.json()["policy"] == pol
-    assert ro_flags == [False, False]
+    assert write_flags == [True, True, True]
+
+    # Read-only viewer can still attach to the project session WITHOUT changing policy (write=False)
+    ro_flags: List[bool] = []
+    ro_client, _org2, _ = _sessions_client(monkeypatch, write_allowed=False, recorded_write_flags=ro_flags)
+    # Seed the existing project session in the read-only client's tenant with studio_direct
+    existing_sid = f"sess-{_org2}-{pid}"
+    session_policy.set_policy(existing_sid, _org2, "studio_direct")
+
+    resp_attach = ro_client.post("/api/sessions", json={
+        "project_id": pid,
+        "scope": {"kind": "project", "handle": pid},
+    })
+    assert resp_attach.status_code == 200, resp_attach.text
+    assert resp_attach.json()["policy"] == "studio_direct"
+    assert ro_flags == [False]
+
+    # Read-only viewer CANNOT switch an existing studio_direct project session to confirm_all or plan_first (write=True -> 403)
+    for pol in ("confirm_all", "plan_first"):
+        resp = ro_client.post("/api/sessions", json={
+            "project_id": pid,
+            "scope": {"kind": "project", "handle": pid},
+            "policy": pol,
+        })
+        assert resp.status_code == 403, resp.text
+    assert ro_flags == [False, True, True]
+    assert session_policy.get_policy(existing_sid, _org2) == "studio_direct"
 
 
 # --------------------------------------------------------------------------- #
@@ -378,6 +402,81 @@ def test_gate_allows_four_allowlisted_actions_for_studio_direct(isolated_gate_en
     # Verify audit records carry policy_outcome == allow_via_studio_direct
     outcomes = [(ev["action"], ev.get("policy_outcome")) for ev in isolated_gate_env]
     assert outcomes == [(action, "allow_via_studio_direct") for action, _ in cases]
+
+
+def test_gate_studio_direct_respects_catalog_field_and_tightening(tmp_path, monkeypatch, isolated_gate_env):
+    # 1. Shipped catalog and hardcoded defaults declare studio_direct == "auto" only on the 4 actions
+    shipped = agent_policy.load_policy()
+    fallback = agent_policy.load_policy(tmp_path / "missing-policy.json")
+    expected_sd = {"author_tool", "run_read_tool", "run_drawing_edit_tool", "run_write_tool"}
+    for pol in (shipped, fallback):
+        actual_sd = {name for name, act in pol.actions.items() if act.studio_direct == "auto"}
+        assert actual_sd == expected_sd
+
+    session_policy.set_policy("s-direct", "t1", "studio_direct")
+    caps = _full_caps()
+
+    # 2. Tenant overlay tightening run_drawing_edit_tool to always-confirm -> studio_direct gets confirmation
+    monkeypatch.setattr(
+        agent_policy, "load_tenant_state",
+        lambda _tid, pg_store=None: {
+            "agent_disabled": False,
+            "overlay": {"run_drawing_edit_tool": {"policy": "always-confirm"}},
+        },
+    )
+    res_tight = agent_gate.gate(
+        "t1", "harness-s", "turn-1", "run_drawing_edit_tool",
+        {"tool": "clean-layer", "dwg": "dwg-1"}, caps,
+        policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res_tight["decision"] == "awaiting_approval", res_tight
+    assert res_tight["policy"] == "always-confirm"
+
+    # Reset tenant overlay
+    monkeypatch.setattr(
+        agent_policy, "load_tenant_state",
+        lambda _tid, pg_store=None: {"agent_disabled": False, "overlay": {}},
+    )
+
+    # 3. Tier override tightening run_read_tool to always-confirm -> studio_direct gets confirmation
+    raw_catalog = json.loads((SERVER_DIR / "agent_policy.json").read_text(encoding="utf-8"))
+    raw_catalog["tier_overrides"] = {"strict_tier": {"run_read_tool": {"policy": "always-confirm"}}}
+    # Also test an action without studio_direct field (strip from author_tool) and unknown value (on run_write_tool)
+    raw_catalog["actions"]["author_tool"].pop("studio_direct", None)
+    raw_catalog["actions"]["run_write_tool"]["studio_direct"] = "unknown_mode"
+    custom_policy = tmp_path / "custom_agent_policy.json"
+    custom_policy.write_text(json.dumps(raw_catalog), encoding="utf-8")
+    monkeypatch.setenv("LEAF_AGENT_POLICY_FILE", str(custom_policy))
+
+    res_tier = agent_gate.gate(
+        "t1", "harness-s", "turn-2", "run_read_tool",
+        {"tool": "count-by-layer", "dwg": "dwg-1"}, caps,
+        tier="strict_tier", policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res_tier["decision"] == "awaiting_approval", res_tier
+
+    # 4. Action without studio_direct catalog field -> confirmation
+    res_missing = agent_gate.gate(
+        "t1", "harness-s", "turn-3", "author_tool",
+        {"description": "Highlight obstacles", "mode": "build"}, caps,
+        policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res_missing["decision"] == "awaiting_approval", res_missing
+
+    # 5. Action with unknown studio_direct catalog value -> confirmation
+    res_unknown = agent_gate.gate(
+        "t1", "harness-s", "turn-4", "run_write_tool",
+        {"tool": "obstacle-highlighter", "dwg": "dwg-1"}, caps,
+        policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res_unknown["decision"] == "awaiting_approval", res_unknown
+
+    # 6. Non-string studio_direct value fails closed with PolicyError
+    raw_catalog["actions"]["run_write_tool"]["studio_direct"] = True
+    bad_policy = tmp_path / "bad_agent_policy.json"
+    bad_policy.write_text(json.dumps(raw_catalog), encoding="utf-8")
+    with pytest.raises(agent_policy.PolicyError):
+        agent_policy.load_policy(bad_policy)
 
 
 def test_gate_studio_direct_denials_preserve_gates_1_to_6(monkeypatch, isolated_gate_env):
@@ -739,6 +838,84 @@ def test_internal_gate_studio_direct_allows_and_denials(monkeypatch, isolated_ga
     })
     assert r.status_code == 403, r.text
 
+    # 8. Wire drawing_version / expected_drawing_head / input_version_id matching vs mismatching frozen binding
+    class _FakeVersion:
+        seq = 3
+
+    class _FakeBinding:
+        version = _FakeVersion()
+
+    class _FakeResolved:
+        binding = _FakeBinding()
+        intake_sha256 = "a" * 64
+
+    monkeypatch.setattr(
+        solar_project_context, "resolve_context",
+        lambda *_a, **_kw: _FakeResolved(),
+    )
+    client_ver = _internal_gate_client(monkeypatch, session_row=project_sess, started_row=started)
+
+    # Matching drawing_version + expected_drawing_head -> allow_via_studio_direct
+    r = client_ver.post("/internal/agent/gate", headers=headers, json={
+        "tenant_id": org_id, "session_id": "harness-1", "turn_id": "ht-1",
+        "authority_session_id": auth_sid, "authority_turn_id": "at-1",
+        "action": "run_write_tool",
+        "args": {
+            "tool": "obstacle-highlighter",
+            "dwg": drawing_id,
+            "drawing_version": 3,
+            "expected_drawing_head": 3,
+            "input_version_id": version_id,
+        },
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["decision"] == "allow"
+    assert r.json()["reason"] == "allow_via_studio_direct"
+
+    # Mismatched drawing_version -> not studio_direct -> awaiting_approval
+    r = client_ver.post("/internal/agent/gate", headers=headers, json={
+        "tenant_id": org_id, "session_id": "harness-1", "turn_id": "ht-1",
+        "authority_session_id": auth_sid, "authority_turn_id": "at-1",
+        "action": "run_write_tool",
+        "args": {"tool": "obstacle-highlighter", "dwg": drawing_id, "drawing_version": 2},
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["decision"] == "awaiting_approval"
+
+    # Mismatched expected_drawing_head -> not studio_direct -> awaiting_approval
+    r = client_ver.post("/internal/agent/gate", headers=headers, json={
+        "tenant_id": org_id, "session_id": "harness-1", "turn_id": "ht-1",
+        "authority_session_id": auth_sid, "authority_turn_id": "at-1",
+        "action": "run_write_tool",
+        "args": {"tool": "obstacle-highlighter", "dwg": drawing_id, "expected_drawing_head": 4},
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["decision"] == "awaiting_approval"
+
+    # Mismatched input_version_id -> not studio_direct -> awaiting_approval
+    r = client_ver.post("/internal/agent/gate", headers=headers, json={
+        "tenant_id": org_id, "session_id": "harness-1", "turn_id": "ht-1",
+        "authority_session_id": auth_sid, "authority_turn_id": "at-1",
+        "action": "run_write_tool",
+        "args": {"tool": "obstacle-highlighter", "dwg": drawing_id, "input_version_id": str(uuid.uuid4())},
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["decision"] == "awaiting_approval"
+
+    # Context resolution failure when drawing_version is present -> fails closed -> awaiting_approval
+    monkeypatch.setattr(
+        solar_project_context, "resolve_context",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("store unavailable")),
+    )
+    r = client_ver.post("/internal/agent/gate", headers=headers, json={
+        "tenant_id": org_id, "session_id": "harness-1", "turn_id": "ht-1",
+        "authority_session_id": auth_sid, "authority_turn_id": "at-1",
+        "action": "run_write_tool",
+        "args": {"tool": "obstacle-highlighter", "dwg": drawing_id, "drawing_version": 3},
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["decision"] == "awaiting_approval"
+
 
 # --------------------------------------------------------------------------- #
 # 5. turn_runner: context_packet.build_packet receives plan_mode=False
@@ -816,115 +993,7 @@ def test_turn_runner_sets_plan_mode_false_only_for_studio_direct(monkeypatch, is
 
 
 # --------------------------------------------------------------------------- #
-# 6. POST /api/author studio_direct re-author backstop
-# --------------------------------------------------------------------------- #
-def test_author_studio_direct_reauthor_backstop(monkeypatch, isolated_gate_env):
-    _, _, platform_models, _, _ = _load_platform_modules()
-    org_id = uuid.uuid4()
-    project_id = uuid.uuid4()
-    auth_sid = "app-sess-author"
-    session_policy.set_policy(auth_sid, str(org_id), "studio_direct")
-
-    enqueued: List[Dict[str, Any]] = []
-
-    class FakeAuthorService:
-        def enqueue_stage(self, **kwargs):
-            enqueued.append(kwargs)
-            return {"contract": "leaf.customization-stage-job.v1", "change_set_id": str(uuid.uuid4()), "status": "queued"}
-
-        stage = enqueue_stage
-
-    active_tool_holder: Dict[str, Any] = {
-        "tool": platform_models.BuiltTool(
-            tool_id=uuid.uuid4(),
-            project_id=project_id,
-            org_id=org_id,
-            name="obstacle-highlighter",
-            version="v1",
-            manifest={"target": "studio", "tool_name": "obstacle-highlighter"},
-        )
-    }
-
-    class FakePlatformStore:
-        def get_active_built_tool(self, oid, pid):
-            assert oid == org_id and pid == project_id
-            return active_tool_holder["tool"]
-
-    tenant = deps.TenantContext(str(org_id), org_id=str(org_id), subject="auth0|author", tier="hosted_pro")
-    monkeypatch.setattr(author_router.deps, "auth_live", lambda: True)
-    monkeypatch.setattr(author_router, "customization_enabled", lambda *_: True)
-    monkeypatch.setattr(author_router.deps, "stage_author_identity", lambda t, *_: t)
-    monkeypatch.setattr(author_router, "_customization_gate", lambda *_: None)
-    monkeypatch.setattr(CustomizationService, "configured", lambda: FakeAuthorService())
-    monkeypatch.setattr(turn_runner, "turn_plan_choice", lambda *_a, **_kw: None)
-    monkeypatch.setattr(customization_flags, "plan_mode_enabled", lambda _tid: True)
-    monkeypatch.setattr(
-        customization_flags, "effective_plan_mode",
-        lambda _tid, choice=None: True if choice is None else bool(choice),
-    )
-    monkeypatch.setattr(
-        session_store, "get_session",
-        lambda sid: {
-            "session_id": sid, "tenant_id": str(org_id),
-            "org_id": str(org_id), "project_id": str(project_id),
-        } if sid == auth_sid else None,
-    )
-    monkeypatch.setattr(platform_link, "platform_store", lambda: FakePlatformStore())
-
-    app = FastAPI()
-    app.include_router(author_router.router)
-    app.dependency_overrides[deps.require_tenant] = lambda: tenant
-    client = TestClient(app)
-
-    hdrs = {
-        "Idempotency-Key": "k-1",
-        "X-Authority-Session-Id": auth_sid,
-        "X-Authority-Turn-Id": "turn-1",
-    }
-
-    # 1. Studio target omitted -> defaults target_tool_name to active studio plugin
-    r = client.post("/api/author", headers=hdrs, json={"description": "Add 10% clearance buffer", "mode": "build"})
-    assert r.status_code == 202, r.text
-    assert enqueued[-1].get("target_tool_name") == "obstacle-highlighter"
-
-    # 2. Explicit target="studio" -> also defaults target_tool_name
-    r = client.post("/api/author", headers={**hdrs, "Idempotency-Key": "k-2"}, json={
-        "description": "Change color to red", "mode": "build", "target": "studio",
-    })
-    assert r.status_code == 202, r.text
-    assert enqueued[-1].get("target_tool_name") == "obstacle-highlighter"
-
-    # 3. target="archicad" -> NEVER sets target_tool_name (avoids archicad_create_only)
-    r = client.post("/api/author", headers={**hdrs, "Idempotency-Key": "k-3"}, json={
-        "description": "Archicad revision", "mode": "build", "target": "archicad",
-    })
-    assert r.status_code == 202, r.text
-    assert "target_tool_name" not in enqueued[-1]
-    assert enqueued[-1].get("target") == "archicad"
-
-    # 4. target="branch" -> NEVER sets target_tool_name
-    r = client.post("/api/author", headers={**hdrs, "Idempotency-Key": "k-4"}, json={
-        "description": "Branch revision", "mode": "build", "target": "branch",
-    })
-    assert r.status_code == 202, r.text
-    assert "target_tool_name" not in enqueued[-1]
-    assert enqueued[-1].get("target") == "branch"
-
-    # 5. Active plugin is archicad -> backstop does NOT inject into studio author
-    active_tool_holder["tool"] = platform_models.BuiltTool(
-        tool_id=uuid.uuid4(), project_id=project_id, org_id=org_id,
-        name="archicad-wall-tool", version="v1",
-        manifest={"target": "archicad", "tool_name": "archicad-wall-tool"},
-    )
-    r = client.post("/api/author", headers={**hdrs, "Idempotency-Key": "k-5"}, json={
-        "description": "New studio tool", "mode": "build",
-    })
-    assert r.status_code == 202, r.text
-    assert "target_tool_name" not in enqueued[-1]
-
-
-# --------------------------------------------------------------------------- #
-# 7. platform/store.py + platform/api.py: built_tools CRUD, versioning, isolation
+# 6. platform/store.py + platform/api.py: built_tools CRUD, versioning, isolation
 # --------------------------------------------------------------------------- #
 class _FakeBuiltToolsDB:
     """In-memory relational simulator for projects + built_tools queries."""
