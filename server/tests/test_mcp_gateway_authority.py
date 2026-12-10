@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from types import SimpleNamespace
 
 import jwt
 import pytest
@@ -11,9 +12,16 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import build_stage_authority
+import customization_service
 import deps
 import mcp_authority
+import platform_link
+import session_policy
 import session_store
+from customization_authority import TenantBinding
+from customization_models import ChangeState
+from customization_store import SQLiteCustomizationStore
 from routers import mcp_gateway
 
 
@@ -1283,3 +1291,203 @@ def test_minted_subject_id_satisfies_the_vendored_id_contract(authority):
     assert contract.fullmatch(body["identity"]["subject_id"])
     assert contract.fullmatch(claims["subject_id"])
     assert "|" not in body["identity"]["subject_id"]
+
+
+def studio_direct_revision(authority_session_id, tmp_path, monkeypatch):
+    """One worker-leased studio_direct revision, admitted by the still-open TURN.
+
+    Returns (service, claimed change, session scope); mutating the scope moves
+    the session out of its project."""
+    scope = {"org_id": TENANT, "project_id": "proj-1"}
+    stored_session = session_store.get_session
+
+    def project_session(session_id):
+        row = stored_session(session_id)
+        return None if row is None else {**row, **scope}
+
+    monkeypatch.setenv("LEAF_SESSION_ANNEX_STORE", "legacy")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.setattr(session_policy, "DB_PATH", tmp_path / "policies.db")
+    monkeypatch.setattr(session_policy, "_conn", None)
+    monkeypatch.setattr(session_store, "get_session", project_session)
+    monkeypatch.setattr(
+        platform_link, "require_project_session_access", lambda session, *_, **__: session
+    )
+    monkeypatch.setattr(
+        customization_service, "_binding",
+        lambda ctx: TenantBinding(str(ctx), ctx.subject, "owner", True),
+    )
+    monkeypatch.setattr(
+        customization_service.entitlements, "entitlements_for",
+        lambda *_, **__: {"build": True},
+    )
+    service = customization_service.CustomizationService(
+        SQLiteCustomizationStore(tmp_path / "customization.db")
+    )
+    monkeypatch.setattr(
+        service, "_authority", lambda: SimpleNamespace(authorize_stage=lambda **_: None)
+    )
+    monkeypatch.setattr(
+        customization_service.CustomizationService, "configured", lambda: service
+    )
+
+    session_policy.set_policy(authority_session_id, TENANT, "studio_direct")
+    description = "Change that tool so the label text height is 3 instead of 1.5"
+    session_store.append_event(
+        authority_session_id, TURN, "turn_started", {"text": description}
+    )
+    change, _created = service.store.reserve_stage(
+        tenant_id=TENANT, idempotency_key="revise-a", base_commit="a" * 40,
+        desired_platform_release="release-a", workspace_contract_digest="d" * 64,
+        author_subject=SUBJECT, change_kind="revise",
+        target_tool_name="module-count-per-array", request_description=description,
+        request_fingerprint=customization_service._stage_request_fingerprint(
+            description, None
+        ),
+        authority_session_id=authority_session_id, authority_turn_id=TURN,
+    )
+    queued = service.store.transition(
+        tenant_id=TENANT, change_set_id=change.change_set_id,
+        next_state=ChangeState.STAGING, expected_version=change.version,
+        idempotency_key="stage:revise-a", expected_state=ChangeState.CREATED,
+    )
+    # An unclaimed (synchronous) stage keeps its live-turn path.
+    assert build_stage_authority.eligible(queued) is False
+    claimed = service.store.claim_stage(owner="worker-1", lease_seconds=600)
+    assert claimed.change_set_id == change.change_set_id
+    assert claimed.plan_confirmation_id is None
+    return service, claimed, scope
+
+
+def end_origin_turn(authority_session_id, stop_reason="end_turn"):
+    session_store.append_event(
+        authority_session_id, TURN, "turn_complete", {"stop_reason": stop_reason}
+    )
+    session_store.end_turn(authority_session_id, TURN)
+
+
+def exchange_author_attachment(client, authority_session_id, authority_turn_id):
+    return client.post(
+        "/internal/mcp/gateway/attachment",
+        json={
+            "session_id": authority_session_id,
+            "authority_session_id": authority_session_id,
+            "authority_turn_id": authority_turn_id,
+            "subscription_mount_id": MOUNT,
+            "runner_profile_id": "author",
+        },
+        headers={"X-Tenant-Id": TENANT, "X-Dispatch-Secret": "dispatch-secret"},
+    )
+
+
+def test_internal_exchange_accepts_studio_direct_revision_build_authority_after_turn_end(
+    authority, tmp_path, monkeypatch
+):
+    """A studio_direct revision is queued without a plan, so its worker used to
+    borrow the turn that admitted it and lose the race with that turn's end."""
+    client, authority_session_id, kms = authority
+    service, claimed, _scope = studio_direct_revision(
+        authority_session_id, tmp_path, monkeypatch
+    )
+    end_origin_turn(authority_session_id)
+
+    borrowed = exchange_author_attachment(client, authority_session_id, TURN)
+    assert borrowed.status_code == 409
+    assert borrowed.json()["detail"] == "the named tenant session and turn are not active"
+    assert kms.sign_calls == []
+
+    assert build_stage_authority.eligible(claimed) is True
+    bsa_id = build_stage_authority.mint(service, claimed)
+    assert bsa_id == f"bsa.{claimed.change_set_id}.{claimed.stage_attempt}"
+
+    posts = []
+
+    def post(url, *, headers, json, timeout):
+        posts.append((url, headers, json))
+        return SimpleNamespace(
+            status_code=200, raise_for_status=lambda: None, json=lambda: {}
+        )
+
+    monkeypatch.setattr(
+        customization_service, "_harness_config",
+        lambda: ("http://harness.invalid", "secret"),
+    )
+    monkeypatch.setattr("requests.post", post)
+    service.dispatch_stage(claimed)
+    [(url, headers, sent)] = posts
+    assert url == "http://harness.invalid/author/stage"
+    assert headers["X-Authority-Session-Id"] == authority_session_id
+    assert headers["X-Authority-Turn-Id"] == bsa_id
+    assert "X-Author-Services" not in headers
+    assert sent["targetToolName"] == "module-count-per-array"
+
+    response = exchange_author_attachment(client, authority_session_id, bsa_id)
+    assert response.status_code == 200, response.text
+    claims = decode(
+        response.json()["bearer_token"], kms.public, "urn:leaf:tenant-mcp-broker"
+    )
+    assert claims["tenant_id"] == TENANT
+    assert claims["session_id"] == authority_session_id
+    assert claims["authority_turn_id"] == bsa_id
+    assert claims["runner_profile_id"] == "author"
+    assert claims["subject_id"] == SAFE_SUBJECT
+
+
+@pytest.mark.parametrize(
+    ("scenario", "code"),
+    [
+        ("policy-tightened", "not_a_plan_build"),
+        ("standalone-session", "not_a_plan_build"),
+        ("turn-cancelled", "origin_turn_not_clean"),
+        ("tampered-request", "request_fingerprint_mismatch"),
+        ("half-populated-plan", "not_a_plan_build"),
+        ("no-worker-lease", "lease_not_held"),
+    ],
+)
+def test_internal_exchange_rejects_studio_direct_build_authority_fail_closed(
+    authority, tmp_path, monkeypatch, scenario, code
+):
+    client, authority_session_id, kms = authority
+    service, claimed, scope = studio_direct_revision(
+        authority_session_id, tmp_path, monkeypatch
+    )
+    bsa_id = build_stage_authority.authority_id_for(claimed)
+    # The same id resolves until the one boundary under test is broken.
+    assert build_stage_authority.resolve(
+        TENANT, authority_session_id, bsa_id
+    ) == (SUBJECT, "hosted_pro")
+
+    columns = {
+        "tampered-request": ("request_fingerprint", "0" * 64),
+        "half-populated-plan": ("plan_confirmation_id", "conf-1"),
+        "no-worker-lease": ("stage_lease_owner", None),
+    }
+    if scenario == "policy-tightened":
+        session_policy.set_policy(authority_session_id, TENANT, "confirm_all")
+    elif scenario == "standalone-session":
+        scope.update(org_id=None, project_id=None)
+    elif scenario in columns:
+        column, value = columns[scenario]
+        with service.store._transaction() as conn:
+            conn.execute(
+                f"UPDATE customization_change_sets SET {column} = ?"
+                " WHERE change_set_id = ?",
+                (value, claimed.change_set_id),
+            )
+    end_origin_turn(
+        authority_session_id,
+        "cancelled" if scenario == "turn-cancelled" else "end_turn",
+    )
+
+    if scenario in ("policy-tightened", "no-worker-lease"):
+        assert build_stage_authority.eligible(service.store.get_change_set(
+            tenant_id=TENANT, change_set_id=claimed.change_set_id
+        )) is False
+    with pytest.raises(build_stage_authority.BuildAuthorityDenied) as refused:
+        build_stage_authority.resolve(TENANT, authority_session_id, bsa_id)
+    assert refused.value.code == code
+    assert build_stage_authority.mint(service, claimed) is None
+
+    response = exchange_author_attachment(client, authority_session_id, bsa_id)
+    assert response.status_code == 409, response.text
+    assert kms.sign_calls == []
