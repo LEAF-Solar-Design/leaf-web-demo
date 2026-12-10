@@ -130,10 +130,18 @@ def _turn_author(session_id, turn_id, session):
             session_id, turn_id, session["tenant_id"], turn_runner.turn_max_s())
         if not subject:
             raise ContextError("project_turn_authority_required", 403)
+        turn_tier = session_store.active_turn_tier(session_id, turn_id, session["tenant_id"])
+        import trial_actor
+        if trial_actor.is_guest_subject(subject):
+            # A trial guest never resolves through Auth0. The context is only a
+            # claim; every use re-checks the live, unclaimed, own-project actor.
+            if org != trial_actor.trial_org_id():
+                raise ContextError("project_context_forbidden", 403)
+            return trial_actor.trial_context(
+                org, subject, tier=turn_tier if isinstance(turn_tier, str) and turn_tier else None)
         platform_tenant, tier = deps.resolve_active_platform_tenant_authority(subject)
         if platform_tenant != org:
             raise ContextError("project_context_forbidden", 403)
-        turn_tier = session_store.active_turn_tier(session_id, turn_id, session["tenant_id"])
         if isinstance(turn_tier, str) and turn_tier:
             tier = turn_tier
         return deps.TenantContext(org, org_id=org, tier=tier, subject=subject,

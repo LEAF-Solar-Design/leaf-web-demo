@@ -159,12 +159,29 @@ def resolve_caller_binding(tenant: Any) -> Any:
     actor = resolve_demo_actor(tenant)
     if actor is not None:
         return actor.binding
+    trial = _resolve_trial_actor(tenant)
+    if trial is not None:
+        return trial.binding
     subject = getattr(tenant, "subject", None)
     if not isinstance(subject, str) or not subject:
         raise ProjectSessionForbidden("project access requires a verified identity")
     _ensure_platform_package()
     store, _db, _platform_deps = _load_platform()
     return store.resolve_active_identity_binding("auth0", subject)
+
+
+def _resolve_trial_actor(tenant: Any) -> Any:
+    """The fail-closed trial actor for a guest-subject context, else None.
+
+    A guest subject never falls through to Auth0: a refusal is forbidden and an
+    infrastructure failure is unavailable (``LookupError``)."""
+    from trial_actor import TrialActorRefused, TrialActorUnavailable, resolve_trial_actor
+    try:
+        return resolve_trial_actor(tenant)
+    except TrialActorRefused as exc:
+        raise ProjectSessionForbidden("trial identity is not active") from exc
+    except TrialActorUnavailable as exc:
+        raise LookupError("project session is unavailable") from exc
 
 
 def require_project_access(tenant: Any, project_id: Any, *, write: bool,
@@ -200,6 +217,17 @@ def require_project_access(tenant: Any, project_id: Any, *, write: bool,
         except Exception as exc:
             raise DemoActorUnavailable() from exc
         return str(actor.org_id)
+    trial = _resolve_trial_actor(tenant)
+    if trial is not None:
+        from trial_actor import TrialActorRefused, require_trial_project
+        try:
+            # Only the guest's own project, never another in the Trial Service Org.
+            require_trial_project(trial, project_id, write=write)
+        except TrialActorRefused as exc:
+            raise ProjectSessionForbidden("trial access is limited to its own project") from exc
+        if binding is not None and getattr(binding, "binding_id", None) != trial.binding_id:
+            raise ProjectSessionForbidden("trial access is limited to its own project")
+        binding = trial.binding  # the membership re-read below still runs
     _ensure_platform_package()
     import leaf_platform.project_lifecycle as lifecycle  # noqa: PLC0415
     try:

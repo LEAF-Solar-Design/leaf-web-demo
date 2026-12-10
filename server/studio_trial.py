@@ -822,17 +822,33 @@ def publish_claimed_drawing(cur: Any, binding: Binding, *, org_id: uuid.UUID,
     artifact and version rows exist, and the version carries ``oss_object``
     and ``intake_ref``, so UUID project drawing routes can read it. -> the new
     drawing artifact UUID."""
+    actor = (uuid.UUID(str(binding_id)) if binding_id is not None
+             else uuid.uuid5(org_id, "trial-claim-actor:" + binding.guest_id))
+    drawing_id, _version_id = publish_sample_drawing(
+        cur, sample_drawing_id=binding.drawing_id, org_id=org_id, project_id=project_id,
+        actor_binding_id=actor,
+        drawing_id=uuid.UUID(claimed_drawing_id(project_id, binding.guest_id)),
+        request_id=uuid.uuid5(project_id, "trial-claim-request:" + binding.guest_id),
+        created_by=CLAIM_CREATED_BY,
+        extra_proof={"claimed_from": {"kind": "trial_sample", "drawing_id": binding.drawing_id}})
+    return drawing_id
+
+
+def publish_sample_drawing(cur: Any, *, sample_drawing_id: str, org_id: uuid.UUID,
+                           project_id: uuid.UUID, actor_binding_id: uuid.UUID,
+                           drawing_id: uuid.UUID, request_id: uuid.UUID, created_by: str,
+                           extra_proof: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+    """Inside the caller's transaction: store the curated sample's source and
+    intake content-addressed under ``project_id`` (before any row exists), then
+    insert its drawing artifact and seq=1 version with the canonical
+    initial-publication proof. -> (drawing artifact UUID, version UUID)."""
     from leaf_platform import project_graph_store as graph  # noqa: PLC0415
     from psycopg.types.json import Jsonb  # noqa: PLC0415
 
-    source, intake = _sample_blobs(binding.drawing_id)
+    source, intake = _sample_blobs(sample_drawing_id)
     source_sha = hashlib.sha256(source).hexdigest()
     intake_sha = hashlib.sha256(intake).hexdigest()
-    drawing_id = uuid.UUID(claimed_drawing_id(project_id, binding.guest_id))
-    request_id = uuid.uuid5(project_id, "trial-claim-request:" + binding.guest_id)
-    actor = (uuid.UUID(str(binding_id)) if binding_id is not None
-             else uuid.uuid5(org_id, "trial-claim-actor:" + binding.guest_id))
-    parameters = json.dumps({"kind": "trial_sample", "sample_drawing_id": binding.drawing_id},
+    parameters = json.dumps({"kind": "trial_sample", "sample_drawing_id": sample_drawing_id},
                             sort_keys=True, separators=(",", ":")).encode("utf-8")
     source_key = graph.publication_source_key(org_id, project_id, drawing_id, source_sha)
     intake_key = graph.publication_intake_key(org_id, project_id, drawing_id, intake_sha)
@@ -842,11 +858,12 @@ def publish_claimed_drawing(cur: Any, binding: Binding, *, org_id: uuid.UUID,
     proof = {"schema": graph.INITIAL_PUBLICATION_SCHEMA, "organization_id": str(org_id),
              "project_id": str(project_id), "drawing_id": str(drawing_id),
              "parent_version_id": None, "request_id": str(request_id),
-             "actor_binding_id": str(actor),
+             "actor_binding_id": str(actor_binding_id),
              "parameters_sha256": hashlib.sha256(parameters).hexdigest(),
              "source": {"ref": source_key, "sha256": source_sha},
              "intake": {"ref": intake_key, "sha256": intake_sha}, "base_object_ref": source_key,
-             "claimed_from": {"kind": "trial_sample", "drawing_id": binding.drawing_id}}
+             **(extra_proof or {})}
+    version_id = uuid.uuid4()
     cur.execute(
         "INSERT INTO drawing_artifacts (drawing_id, project_id, org_id, name) "
         "VALUES (%s, %s, %s, %s)",
@@ -855,10 +872,10 @@ def publish_claimed_drawing(cur: Any, binding: Binding, *, org_id: uuid.UUID,
         "INSERT INTO drawing_versions (version_id, drawing_id, project_id, org_id, seq, "
         "oss_object, intake_ref, created_by, provenance, idempotency_key, import_fingerprint) "
         "VALUES (%s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s)",
-        (uuid.uuid4(), drawing_id, project_id, org_id, source_key, intake_key,
-         CLAIM_CREATED_BY, Jsonb(proof), "sip-r2:" + str(request_id),
+        (version_id, drawing_id, project_id, org_id, source_key, intake_key,
+         created_by, Jsonb(proof), "sip-r2:" + str(request_id),
          graph._publication_fingerprint(proof)))
-    return str(drawing_id)
+    return str(drawing_id), str(version_id)
 
 
 def ensure_claimed_drawing(org_id: str, drawing_id: str) -> None:
@@ -924,16 +941,134 @@ def claim_trial(cfg: TrialConfig, token: Optional[str], *, org_id: str,
 # --------------------------------------------------------------------------- #
 # Default workspace provisioning and reads (Trial Service Org only)
 # --------------------------------------------------------------------------- #
-def provision_workspace(cfg: TrialConfig, guest_id: str) -> Workspace:
-    """One project in the Trial Service Org on the sample drawing, with one
-    project-scoped ``studio_direct`` conversation."""
+TRIAL_PROVISION_CREATED_BY = "trial_provision"
+
+
+def trial_drawing_id(project_id: Any, guest_id: str) -> str:
+    """Deterministic drawing artifact UUID of a guest's own trial project."""
+    return str(uuid.uuid5(uuid.UUID(str(project_id)), "trial-project-drawing:" + guest_id))
+
+
+def _trial_project_rows(cur: Any, cfg: TrialConfig, guest_id: str,
+                        project_id: uuid.UUID) -> Tuple[str, str]:
+    """Inside the caller's transaction (dict-row cursor), idempotently make the
+    guest's trial project canonical: ``postgres_canonical`` authority, one
+    active ``leaf-trial`` identity binding in the Trial Service Org, an editor
+    membership on THIS project only, and the published sample drawing.
+    -> (drawing artifact UUID, head version UUID). Fails closed on any
+    binding that belongs anywhere else."""
     import platform_link  # noqa: PLC0415
+    import trial_actor  # noqa: PLC0415
+
+    if not GUEST_ID_RE.fullmatch(guest_id):
+        raise ValueError("guest_id must match guest-<16 hex>")
+    org = uuid.UUID(cfg.org_id)
+    project = cur.execute(
+        "SELECT project_id FROM projects WHERE org_id = %s AND project_id = %s "
+        "AND deleted_at IS NULL FOR UPDATE", (org, project_id)).fetchone()
+    if project is None:
+        raise LookupError("trial project is missing")
+    cur.execute(
+        "INSERT INTO project_authority_modes (org_id, project_id, authority_mode, selected_by) "
+        "VALUES (%s, %s, 'postgres_canonical', 'server') ON CONFLICT (org_id, project_id) "
+        "DO NOTHING", (org, project_id))
+    bindings = cur.execute(
+        "SELECT binding_id, platform_tenant_id FROM identity_bindings "
+        "WHERE external_authority = %s AND external_subject = %s AND status = 'active'",
+        (trial_actor.TRIAL_AUTHORITY, guest_id)).fetchall()
+    if len(bindings) > 1 or any(str(row["platform_tenant_id"]) != str(org) for row in bindings):
+        raise PermissionError("trial identity binding is not unique to the trial org")
+    if bindings:
+        binding_id = uuid.UUID(str(bindings[0]["binding_id"]))
+    else:
+        binding_id = uuid.uuid4()
+        cur.execute(
+            "INSERT INTO identity_bindings (binding_id, external_authority, external_subject, "
+            "platform_tenant_id, platform_user_id, role) VALUES (%s, %s, %s, %s, %s, %s)",
+            (binding_id, trial_actor.TRIAL_AUTHORITY, guest_id, org,
+             uuid.uuid5(org, "trial-user:" + guest_id), trial_actor.TRIAL_ROLE))
+    others = cur.execute(
+        "SELECT 1 FROM project_member_bindings WHERE org_id = %s AND binding_id = %s "
+        "AND project_id <> %s LIMIT 1", (org, binding_id, project_id)).fetchone()
+    if others is not None:
+        raise PermissionError("trial identity binding reaches another project")
+    platform_link.platform_store()._grant_creator_project_membership(
+        cur, org, project_id, binding_id)
+    head = cur.execute(
+        "SELECT drawing_id, version_id FROM drawing_versions WHERE org_id = %s "
+        "AND project_id = %s ORDER BY seq DESC LIMIT 1", (org, project_id)).fetchone()
+    if head is not None:
+        return str(head["drawing_id"]), str(head["version_id"])
+    return publish_sample_drawing(
+        cur, sample_drawing_id=cfg.sample_drawing_id, org_id=org, project_id=project_id,
+        actor_binding_id=binding_id,
+        drawing_id=uuid.UUID(trial_drawing_id(project_id, guest_id)),
+        request_id=uuid.uuid5(project_id, "trial-provision-request:" + guest_id),
+        created_by=TRIAL_PROVISION_CREATED_BY,
+        extra_proof={"trial_sample": {"drawing_id": cfg.sample_drawing_id}})
+
+
+def _platform_transaction(operation: Callable[[Any], Any]) -> Any:
+    import platform_link  # noqa: PLC0415
+    from psycopg.rows import dict_row  # noqa: PLC0415
+
+    def run(conn: Any) -> Any:
+        with conn.cursor(row_factory=dict_row) as cur:
+            return operation(cur)
+
+    return platform_link.platform_db().run_transaction(run)
+
+
+def provision_trial_project(cfg: TrialConfig, guest_id: str) -> Tuple[str, str, str]:
+    """One transaction: the guest's uniquely named Trial Service Org project
+    plus its canonical rows (``_trial_project_rows``).
+    -> (project_id, drawing_id, version_id)."""
+    def operation(cur: Any) -> Tuple[str, str, str]:
+        project_id = uuid.uuid4()
+        cur.execute(
+            "INSERT INTO projects (project_id, org_id, name) VALUES (%s, %s, %s)",
+            # Unique per guest in the shared org (0041 name uniqueness).
+            (project_id, uuid.UUID(cfg.org_id), f"{TRIAL_PROJECT_NAME} {guest_id}"))
+        drawing_id, version_id = _trial_project_rows(cur, cfg, guest_id, project_id)
+        return str(project_id), drawing_id, version_id
+
+    return _platform_transaction(operation)
+
+
+def ensure_trial_project_drawing(cfg: TrialConfig, binding: Binding) -> Tuple[str, str]:
+    """Idempotent heal for trials provisioned before the project drawing
+    existed. -> (drawing_id, head version_id)."""
+    return _platform_transaction(lambda cur: _trial_project_rows(
+        cur, cfg, binding.guest_id, uuid.UUID(binding.project_id)))
+
+
+def trial_turn_context(cfg: TrialConfig, binding: Binding,
+                       tier: Optional[str]) -> Tuple[Any, Dict[str, Any]]:
+    """The fail-closed trial principal and the frozen ``project_execution_context``
+    for the guest's own project head. Raises on any refusal."""
+    import project_execution_context  # noqa: PLC0415
+    import session_store  # noqa: PLC0415
+    import trial_actor  # noqa: PLC0415
+
+    _drawing_id, version_id = ensure_trial_project_drawing(cfg, binding)
+    principal = trial_actor.trial_context(cfg.org_id, binding.guest_id, tier=tier)
+    session = session_store.get_session(binding.session_id)
+    frozen = project_execution_context.freeze(
+        principal, session,
+        {"project_id": binding.project_id, "input_version_id": version_id}, author=principal)
+    if frozen is None:
+        raise project_execution_context.ContextError("project_execution_context_required")
+    return principal, frozen
+
+
+def provision_workspace(cfg: TrialConfig, guest_id: str) -> Workspace:
+    """One project in the Trial Service Org with its own published sample
+    drawing and fail-closed trial actor, plus one project-scoped
+    ``studio_direct`` conversation."""
     import session_policy  # noqa: PLC0415
     import session_store  # noqa: PLC0415
 
-    project = platform_link.platform_store().create_project(
-        uuid.UUID(cfg.org_id), f"{TRIAL_PROJECT_NAME} {guest_id}")  # unique per guest in the shared org
-    project_id = str(project.project_id)
+    project_id, _drawing_id, _version_id = provision_trial_project(cfg, guest_id)
     session = session_store.get_or_create_session(
         cfg.org_id, cfg.sample_drawing_id, cfg.model,
         org_id=cfg.org_id, project_id=project_id,
@@ -980,6 +1115,9 @@ class TrialServices:
     # (org_id, drawing_id): best-effort sample bootstrap after a claim commits.
     ensure_drawing: Callable[[str, str], None] = lambda org_id, drawing_id: (
         ensure_claimed_drawing(org_id, drawing_id))
+    # (cfg, binding, tier) -> (trial principal, frozen project_execution_context).
+    turn_context: Callable[[TrialConfig, Binding, Optional[str]], Tuple[Any, Dict[str, Any]]] = (
+        lambda cfg, binding, tier: trial_turn_context(cfg, binding, tier))
 
 
 _SERVICES: Optional[TrialServices] = None
@@ -1200,6 +1338,17 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
     key = trial_api_key()
     svc = services()
     ledger = svc.ledger
+    tier = GUEST_TIER_AUTHORING if guest_authoring_allowed() else GUEST_TIER_NO_AUTHORING
+    # Bind the turn to the guest's own project head BEFORE any credit is held:
+    # a project turn without custody would tell the model there is no drawing
+    # and fail every drawing tool, so refuse (uncharged) instead.
+    try:
+        principal, project_context = svc.turn_context(cfg, binding, tier)
+    except Exception as exc:  # noqa: BLE001 - nothing was held
+        _alarm("trial_turn_context_unavailable", guest_id=binding.guest_id,
+               error_type=type(exc).__name__)
+        raise TrialError(503, "trial_busy", "the free trial is busy; try again",
+                         retryable=True) from None
     # A server nonce is always part of the reference, so a replayed request_id
     # can never re-attach to an open hold: if it could, the replay's TurnBusy
     # would settle the RUNNING turn's hold at zero and make that turn free.
@@ -1226,14 +1375,15 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
             raise TrialError(429, "trial_cap_reached", CAP_REACHED_MESSAGE)
         raise TrialError(409, "turn_in_progress", TURN_IN_PROGRESS_MESSAGE)
     hold = result
-    tier = GUEST_TIER_AUTHORING if guest_authoring_allowed() else GUEST_TIER_NO_AUTHORING
     try:
         turn_id = svc.start_turn(
-            cfg.org_id, binding.session_id,
+            principal, binding.session_id,
             text=text, model=cfg.model,
             credential_grant={"kind": "api_key", "api_key": key},
             budget_usd=hold.amount_usd, plan_mode=False,
+            tier=tier, subject=binding.guest_id,
             entitlement_tier=tier, entitlement_roles=(), entitlement_elevated=False,
+            project_execution_context=project_context,
             on_terminal=terminal_settler(ledger, hold.hold_id))
     except turn_runner.TurnBusy:
         _settle_sync(ledger, hold.hold_id, Decimal("0"))
