@@ -2107,6 +2107,13 @@ def save_plan_version_impl(drawing_id: str, file: Any, parent_version: int, sour
     else:
         leg, note = "dwg-plan", "mock writer: the plan applied to the head's intake"
 
+    if project_link is not None and names_an_op and leg != "dwg-plan-live":
+        # G15: a project save syncs the EDIT, not Studio's DXF. The project version
+        # keeps Studio's bytes; the store version is the store head with the plan
+        # applied, which is exactly what AutoCAD holds after it pulls the plan. The
+        # uploaded DXF may legitimately differ from an AutoCAD-published head in
+        # representation (block tables, defaults), so it is not compared here.
+        leg, note = "dwg-plan", "project save: the plan applied to the store head"
     solar_carried = leg == "dxf-sidecar"
     if solar_carried:
         # Keep the sidecar leg's existing solar-state refusal precedence before
