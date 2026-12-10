@@ -2696,7 +2696,8 @@ interface PendingBuild {
 
 function isArchicadStage(authored: Record<string, unknown>, target?: "branch" | "archicad"): boolean {
   const plan = authored.plan as { target?: unknown } | undefined;
-  return target === "archicad" || authored.target === "archicad" || plan?.target === "archicad";
+  return target === "archicad" || authored.tool_target === "archicad" ||
+    authored.target === "archicad" || plan?.target === "archicad";
 }
 
 /** Bounded so server text can never inject markup or prose into the chat line. */

@@ -185,8 +185,8 @@ function parseArchicadOutput(
   try {
     const doc = archicadReport.parse(parseJsonLine(stdout));
     const { version } = JSON.parse(files["tool.json"]) as { version: string };
-    if (doc.tool !== packageName || doc.version !== version || doc.error !== undefined) return unavailable("bad_output", ms);
-    if (exit === 0 && doc.ok && doc.decision === "compiled" && doc.diagnostics.length === 0) {
+    if (doc.tool !== packageName || doc.version !== version) return unavailable("bad_output", ms);
+    if (exit === 0 && doc.ok && doc.decision === "compiled" && doc.diagnostics.length === 0 && doc.error === undefined) {
       return { status: "accept", host: "archicad", ms, summary: { pass: true, decision: "accept", errors: 0 } };
     }
     if (exit === 1 && !doc.ok && doc.decision === "compile_failed") {

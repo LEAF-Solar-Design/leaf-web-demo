@@ -318,7 +318,7 @@ export async function runBranchTargetSession(
         name: z.string(), version: z.string(), description: z.string(),
         params: z.record(z.string(), z.unknown()), returns: z.record(z.string(), z.unknown()),
         capabilities: z.array(z.string()),
-        hosts: archicad ? z.looseObject({ archicad_min: z.number() })
+        hosts: archicad ? z.looseObject({}).describe('Expected {"archicad_min":28}.')
           : z.looseObject({ min_release: z.number(), min_host_api: z.number() }),
         timeout_ms: z.number(), idempotent: z.boolean(), main_csx: z.string(),
         lib: z.record(z.string(), z.string()),

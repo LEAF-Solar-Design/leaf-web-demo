@@ -465,11 +465,11 @@ export class AuthorLoop {
     private readonly branchRunner: BranchAuthorRunner = runBranchTargetSession,
   ) {}
 
-  private branchGit(repoDir: string, args: string[]): string {
+  private branchGit(repoDir: string, args: string[], input?: string): string {
     const resolved = realpathSync(repoDir).replaceAll("\\", "/");
     return execFileSync("git", [
       "-c", "safe.directory=", "-c", `safe.directory=${resolved}`, "-C", resolved, ...args,
-    ], { encoding: "utf8", env: scrubSecrets(process.env), maxBuffer: 8 * 1024 * 1024 });
+    ], { input, encoding: "utf8", env: scrubSecrets(process.env), maxBuffer: 8 * 1024 * 1024 });
   }
 
   /** Reconstruct retry metadata from the immutable tree, never from the prompt. */
@@ -1566,9 +1566,14 @@ export class AuthorLoop {
             const message = `stage ${target} tool: ${submission.manifest.name}`;
             let stagedCommit: string;
             if (target === "archicad") {
-              // Commit on detached HEAD so Git transformations cannot leave an
-              // unchecked package on a private ref that a retry can resume.
-              this.branchGit(change.dir, ["add", "-A"]);
+              // Write the checked bytes directly to the index, bypassing clean
+              // filters. Keep the commit detached until its blobs are verified.
+              for (const [path, source] of Object.entries(submission.contents)) {
+                const blob = this.branchGit(change.dir, ["hash-object", "-w", "--no-filters", "--stdin"], source).trim();
+                this.branchGit(change.dir, [
+                  "update-index", "--add", "--cacheinfo", `100644,${blob},${submission.package_path}/${path}`,
+                ]);
+              }
               this.branchGit(change.dir, [
                 "-c", `user.name=${HARNESS_IDENTITY.name}`, "-c", `user.email=${HARNESS_IDENTITY.email}`,
                 "commit", "-m", message, `--author=${HARNESS_IDENTITY.name} <${HARNESS_IDENTITY.email}>`,
@@ -1780,6 +1785,19 @@ export class AuthorLoop {
       const bareRepo = await runFenced(() => bare.call(this.ports.tenantRepo, receipt.tenant_id));
       const changes = new TenantChangeRepo({ repoDir: bareRepo.dir, identity: HARNESS_IDENTITY });
       const ref = `refs/leaf/changes/${receipt.change_set_id.toLowerCase()}`;
+      await runFenced(() => {
+        const stagedCommit = changes.readChangeRef(receipt.change_set_id);
+        if (stagedCommit === null || stagedCommit !== receipt.staged_commit) {
+          throw new GitRefConflictError(ref, receipt.staged_commit, stagedCommit);
+        }
+        // The immutable commit's parents identify the staged changes even when
+        // the caller omits or substitutes receipt metadata.
+        const paths = this.branchGit(bareRepo.dir, [
+          "diff-tree", "--root", "-m", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z",
+          stagedCommit, "--", "archicad-tools/",
+        ]);
+        if (paths.length > 0) throw new AuthorLoopError("Archicad packages cannot be published", 422);
+      });
       await coordination.authorizePublish(receipt, expectedMainSha);
       if (bareRepo.publishAuthoritatively) {
         await runFenced(async () => {
