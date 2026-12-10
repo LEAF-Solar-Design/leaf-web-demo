@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { config, getAuthorStage, reviewContext } from '../../api.js'
+import { authHeaders, config, getAuthorStage, reviewContext } from '../../api.js'
 import AuthoringCard from './AuthoringCard.jsx'
 
 vi.mock('../../api.js', async importOriginal => {
@@ -116,7 +116,7 @@ it('reads committed source and saves a commit-bound ZIP from the separate API or
   fireEvent.click(source)
   expect(await screen.findByText(sourceText)).toBeInTheDocument()
   const requestOptions = {
-    headers: { 'X-Tenant-Id': config.tenant, Authorization: 'Bearer stage-token' },
+    headers: { 'X-Tenant-Id': config.tenant, ...authHeaders() },
     cache: 'no-store',
     redirect: 'error',
   }
