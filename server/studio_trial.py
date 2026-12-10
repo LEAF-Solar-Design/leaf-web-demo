@@ -928,7 +928,7 @@ def provision_workspace(cfg: TrialConfig, guest_id: str) -> Workspace:
     import session_store  # noqa: PLC0415
 
     project = platform_link.platform_store().create_project(
-        uuid.UUID(cfg.org_id), TRIAL_PROJECT_NAME)
+        uuid.UUID(cfg.org_id), f"{TRIAL_PROJECT_NAME} {guest_id}")  # unique per guest in the shared org
     project_id = str(project.project_id)
     session = session_store.get_or_create_session(
         cfg.org_id, cfg.sample_drawing_id, cfg.model,
