@@ -59,5 +59,10 @@ export function savedStatusSuffix(receipt) {
   ) {
     return ` AutoCAD can Pull it as version ${receipt.store.version}.`
   }
+  // The server answers a store failure after the project commit with an error status, so
+  // this is defence in depth: a receipt that reaches here must still say AutoCAD missed it.
+  if (receipt && receipt.store && receipt.store.status === 'failed') {
+    return ' Not sent to AutoCAD.'
+  }
   return ''
 }

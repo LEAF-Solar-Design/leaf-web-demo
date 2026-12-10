@@ -66,7 +66,7 @@ describe('savedStatusSuffix', () => {
 
   it('returns empty string for other states', () => {
     expect(savedStatusSuffix({ store: { status: 'unbound' } })).toBe('')
-    expect(savedStatusSuffix({ store: { status: 'failed' } })).toBe('')
+    expect(savedStatusSuffix({ store: { status: 'failed' } })).toBe(' Not sent to AutoCAD.')
     expect(savedStatusSuffix({ store: { status: 'synced', version: 0 } })).toBe('')
     expect(savedStatusSuffix(null)).toBe('')
   })
