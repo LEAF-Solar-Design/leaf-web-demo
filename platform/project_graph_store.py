@@ -175,6 +175,23 @@ def import_root_provenance(org_id, project_id, drawing_id, version_id, *, conn=N
     return None if row is None else row["provenance"]
 
 
+def publication_exists(org_id, project_id, drawing_id, request_id, *, conn=None):
+    """G15: True when a live version of this drawing was already published for `request_id`
+    (publish_version's idempotency key), so a cad-sync retry knows the project half is done."""
+    _ids(org_id, project_id, drawing_id, request_id)
+    if conn is None:
+        return db.run_transaction(lambda c: publication_exists(
+            org_id, project_id, drawing_id, request_id, conn=c))
+    with conn.cursor() as cur:
+        _scope(cur, org_id, project_id, drawing_id)
+        cur.execute(
+            "SELECT 1 FROM drawing_versions WHERE org_id = %(org_id)s AND project_id = %(project_id)s "
+            "AND drawing_id = %(drawing_id)s AND idempotency_key = %(key)s AND deleted_at IS NULL",
+            {"org_id": org_id, "project_id": project_id, "drawing_id": drawing_id,
+             "key": "sip-r2:" + str(request_id)})
+        return cur.fetchone() is not None
+
+
 def _state(cur, org_id, project_id, drawing_id, *, for_update):
     cur.execute(
         "SELECT * FROM project_drawing_checkouts WHERE org_id = %(org_id)s "

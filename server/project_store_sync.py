@@ -69,6 +69,36 @@ def linked_store_version(manifest: Any, request_id: Any, source_digest: Optional
                 return v
     return None
 
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def save_workitem(request_id: Any, project_drawing_id: Any, source_digest: str) -> str:
+    """The store version's link to one project save: the request key, the project drawing
+    and the exact edited bytes, so a reused key on another drawing or with other bytes never
+    reads as already synced. ValueError on a malformed part."""
+    if not isinstance(source_digest, str) or not _SHA256.fullmatch(source_digest):
+        raise ValueError("Invalid source digest")
+    drawing = uuid.UUID(str(project_drawing_id))
+    return f"{workitem_for(request_id)}:{drawing}:{source_digest}"
+
+
+def linked_store_entry(manifest: Any, workitem: str) -> Optional[dict]:
+    """The newest manifest entry carrying `workitem`, with an int version >= 1, else None."""
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("versions"), list):
+        return None
+    for entry in reversed(manifest["versions"][-MAX_MANIFEST_SCAN:]):
+        if isinstance(entry, dict) and entry.get("workitem_id") == workitem:
+            v = entry.get("v")
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+                return entry
+    return None
+
+
+def entry_has_plan(entry: Any) -> bool:
+    """True when the store version carries a mutation plan AutoCAD can Pull."""
+    return isinstance(entry, dict) and isinstance(entry.get("plan_sha256"), str)         and _SHA256.fullmatch(entry["plan_sha256"]) is not None
+
+
 def sync_note(project_id: Any, parent_version_id: Any) -> str:
     note = f"Studio project save (project {project_id}, parent {parent_version_id})"
     return note[:200]

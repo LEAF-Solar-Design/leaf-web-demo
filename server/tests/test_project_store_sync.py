@@ -50,6 +50,23 @@ def test_store_source():
     # source missing
     assert sync.store_source({"schema": "leaf.drawing-import.v1"}) is None
 
+def test_save_workitem_and_linked_entry():
+    req, drawing, digest = uuid.uuid4(), uuid.uuid4(), "a" * 64
+    work = sync.save_workitem(req, drawing, digest)
+    assert work == f"{sync.workitem_for(req)}:{drawing}:{digest}"
+    with pytest.raises(ValueError):
+        sync.save_workitem(req, drawing, "A" * 64)
+    with pytest.raises(ValueError):
+        sync.save_workitem(req, "nope", digest)
+    manifest = {"versions": [{"v": 4, "workitem_id": work}, {"v": True, "workitem_id": work}]}
+    assert sync.linked_store_entry(manifest, work)["v"] == 4
+    assert sync.linked_store_entry(manifest, work + "x") is None
+    assert sync.linked_store_entry({"versions": None}, work) is None
+    assert sync.entry_has_plan({"plan_sha256": "b" * 64}) is True
+    assert sync.entry_has_plan({"plan_sha256": None}) is False
+    assert sync.entry_has_plan(None) is False
+
+
 def test_linked_store_version():
     req_a = str(uuid.uuid4())
     req_b = str(uuid.uuid4())

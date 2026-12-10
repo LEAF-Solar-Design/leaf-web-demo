@@ -464,67 +464,93 @@ def _cad_sync(tenant, project_id, drawing_id, parent_version_id, raw, source_dig
     import store  # da/store.py
     import project_store_sync as sync
 
+    def save_project():
+        # Idempotent on request_id: a retry replays the committed version.
+        return drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_version_id, raw,
+                                       request_id=request_id, capability=capability)
+
     org_id, _actor = service._access(tenant, project_id, write=True)
-    root = service.graph_store().import_root_provenance(org_id, project_id, drawing_id, parent_version_id)
+    graph = service.graph_store()
+    root = graph.import_root_provenance(org_id, project_id, drawing_id, parent_version_id)
     source = sync.store_source(root)
     if source is None or root.get("source", {}).get("tenant_id") != str(org_id):
-        result = drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_version_id, raw,
-                                         request_id=request_id, capability=capability)
-        return {**result, "store": {"status": "unbound"}}
-    store_id, store_tenant = source[0], str(org_id)
+        return {**save_project(), "store": {"status": "unbound"}}
     digest = str(source_digest or "").lower()
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise drawing_editor.EditorError("PROJECT_EDITOR_REQUEST_INVALID")
+    store_id, store_tenant = source[0], str(org_id)
+    workitem = sync.save_workitem(request_id, drawing_id, digest)
     backend = store_routes._backend(store_tenant)
-    linked = sync.linked_store_version(store.load_manifest(backend, store_tenant, store_id), request_id, digest)
-    if linked is not None:
-        # Replay: the store half already committed for this request.
-        result = drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_version_id, raw,
-                                         request_id=request_id, capability=capability)
-        return {**result, "store": {"status": "synced", "drawing_id": store_id, "version": linked,
-                                    "replayed": True}}
+
+    def linked():
+        return sync.linked_store_entry(store.load_manifest(backend, store_tenant, store_id), workitem)
+
+    def synced(result, entry, **extra):
+        return {**result, "store": {"status": "synced", "drawing_id": store_id, "version": int(entry["v"]),
+                                    "plan_sha256": entry.get("plan_sha256"), **extra}}
+
+    def partial(result, refusal):
+        # The project version is saved; the AutoCAD side is not. Say both.
+        return JSONResponse(status_code=refusal.status, headers=_NO_STORE, content=with_envelope_fields({
+            **result, "store": {"status": "failed", "drawing_id": store_id, "reason_code": refusal.code,
+                                "message": refusal.message, "retryable": refusal.retryable}}))
+
+    no_plan = sync.StoreSyncRefusal(
+        "STORE_PLAN_MISSING", 409,
+        "Saved in Studio, but AutoCAD cannot Pull this version: the drawing store kept it without a plan. "
+        "Publish from AutoCAD to resynchronise.")
+
+    prior = linked()
+    if prior is not None:
+        # Replay: the store half already committed for this exact save.
+        result = save_project()
+        return synced(result, prior, replayed=True) if sync.entry_has_plan(prior) else partial(result, no_plan)
+    project_done = graph.publication_exists(org_id, project_id, drawing_id, request_id)
 
     lock = store_routes.acquire_checkout_route(
         store_id, store_routes.CheckoutRequest(holder=_CAD_SYNC_HOLDER, ttl_s=_CAD_SYNC_LOCK_TTL_S),
         tenant_id=store_tenant, x_checkout_capability=None)
     if isinstance(lock, Response):
-        return _store_refusal(sync.refusal_for_store_response(
-            403 if lock.status_code == 409 else lock.status_code, _response_json(lock)))
+        refusal = sync.refusal_for_store_response(403 if lock.status_code == 409 else lock.status_code,
+                                                  _response_json(lock))
+        return partial(save_project(), refusal) if project_done else _store_refusal(refusal)
     store_capability = lock["checkout_capability"]
+    result = None
     try:
-        head, _key = store.resolve_version(backend, store_tenant, store_id, "head")
-        link = {"workitem_id": f"{sync.workitem_for(request_id)}:{digest}"}
+        try:
+            head, _key = store.resolve_version(backend, store_tenant, store_id, "head")
+            link = {"workitem_id": workitem}
 
-        def store_write(commit):
-            upload = types.SimpleNamespace(file=io.BytesIO(raw), filename="drawing.dxf")
-            return store_routes.save_plan_version_impl(
-                store_id, upload, int(head), source_digest, plan, store_tenant, store_capability,
-                project_link=link, commit=commit)
+            def store_write(commit):
+                upload = types.SimpleNamespace(file=io.BytesIO(raw), filename="drawing.dxf")
+                return store_routes.save_plan_version_impl(
+                    store_id, upload, int(head), digest, plan, store_tenant, store_capability,
+                    project_link=link, commit=commit)
 
-        refused = store_write(False)
+            refused = store_write(False)
+        except Exception:  # noqa: BLE001 - a store fault before any write
+            _LOG.warning("cad_sync_store_validate_raised drawing=%s", store_id, exc_info=True)
+            refused = JSONResponse(status_code=503, content={})
         if refused is not None:
-            return _store_refusal(sync.refusal_for_store_response(refused.status_code, _response_json(refused)))
-        result = drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_version_id, raw,
-                                         request_id=request_id, capability=capability)
+            refusal = sync.refusal_for_store_response(refused.status_code, _response_json(refused))
+            # A retry whose project half already committed must still report that save.
+            return partial(save_project(), refusal) if project_done else _store_refusal(refusal)
+        result = save_project()
         try:
             written = store_write(True)
         except Exception:  # noqa: BLE001 - the project half is committed; report the partial save
             _LOG.warning("cad_sync_store_commit_raised drawing=%s", store_id, exc_info=True)
             written = None
-        body = _response_json(written) if isinstance(written, Response) else None
         status = written.status_code if isinstance(written, Response) else 500
-        version = (body or {}).get("new_version", {}).get("version") if status == 201 else None
-        if not isinstance(version, int):
-            # The project version is saved; the store half failed after validation.
-            # A retry with the same Idempotency-Key replays the project half and
-            # retries this one.
-            refusal = sync.refusal_for_store_response(status, body)
-            return JSONResponse(status_code=refusal.status, headers=_NO_STORE, content=with_envelope_fields({
-                **result, "store": {"status": "failed", "drawing_id": store_id,
-                                    "reason_code": refusal.code, "message": refusal.message,
-                                    "retryable": True}}))
-        return {**result, "store": {"status": "synced", "drawing_id": store_id, "version": version,
-                                    "plan_sha256": body.get("plan_sha256"), "commit": body.get("commit")}}
+        if status != 201:
+            refusal = sync.refusal_for_store_response(status, _response_json(written) if written is not None else None)
+            return partial(result, sync.StoreSyncRefusal(refusal.code, refusal.status, refusal.message, True))
+        entry = linked()
+        if entry is None or not sync.entry_has_plan(entry):
+            # A 201 is not proof of a pullable version: the store can keep it without its plan.
+            return partial(result, no_plan)
+        body = _response_json(written) or {}
+        return synced(result, entry, commit=body.get("commit"))
     finally:
         try:
             store_routes.release_checkout_route(store_id, tenant_id=store_tenant,

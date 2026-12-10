@@ -15,6 +15,7 @@ from routers import project_drawings as route
 
 ORG = uuid4()
 PROJECT, DRAWING, PARENT, REQUEST = uuid4(), uuid4(), uuid4(), uuid4()
+WORK = sync.save_workitem(REQUEST, DRAWING, "d" * 64)
 IMPORT = {"schema": "leaf.drawing-import.v1",
           "source": {"kind": "account_upload", "drawing_id": "roof-a2", "version": 1,
                      "tenant_id": str(ORG)}}
@@ -22,12 +23,13 @@ IMPORT = {"schema": "leaf.drawing-import.v1",
 
 class World:
     def __init__(self, monkeypatch, *, root=IMPORT, manifest=None, dry=None, write=None,
-                 lock=None, save_error=None):
+                 lock=None, save_error=None, project_done=False, plan_stored=True):
         self.calls = []
         self.manifest = manifest or {"versions": [{"v": 1, "workitem_id": None}]}
         monkeypatch.setattr(route.service, "_access", lambda *a, **k: (ORG, uuid4()))
         monkeypatch.setattr(route.service, "graph_store", lambda: type(
-            "G", (), {"import_root_provenance": staticmethod(lambda *a, **k: root)}))
+            "G", (), {"import_root_provenance": staticmethod(lambda *a, **k: root),
+                      "publication_exists": staticmethod(lambda *a, **k: project_done)}))
         import store
         monkeypatch.setattr(store, "load_manifest", lambda *a, **k: self.manifest)
         monkeypatch.setattr(store, "resolve_version", lambda *a, **k: (4, "key"))
@@ -45,9 +47,13 @@ class World:
                                project_link["workitem_id"], cap))
             if not commit:
                 return dry
-            return write if write is not None else JSONResponse(status_code=201, content={
+            if write is not None:
+                return write
+            self.manifest["versions"].append({"v": 5, "workitem_id": project_link["workitem_id"],
+                                              "plan_sha256": ("b" * 64) if plan_stored else None})
+            return JSONResponse(status_code=201, content={
                 "new_version": {"drawing_id": drawing_id, "version": 5, "parent": 4},
-                "plan_sha256": "p" * 64, "commit": "dxf-sidecar"})
+                "plan_sha256": "b" * 64, "commit": "dxf-sidecar"})
 
         def save(*a, **k):
             self.calls.append(("project_save", k["request_id"]))
@@ -72,9 +78,27 @@ def test_validates_then_saves_project_then_commits_store_and_releases(monkeypatc
     world = World(monkeypatch)
     result = world.run()
     assert world.kinds() == ["store_lock", "store_validate", "project_save", "store_commit", "store_release"]
-    assert world.calls[1][1] == 4 and world.calls[1][2] == f"{sync.workitem_for(REQUEST)}:{'d' * 64}"
+    assert world.calls[1][1] == 4 and world.calls[1][2] == WORK
     assert result["store"] == {"status": "synced", "drawing_id": "roof-a2", "version": 5,
-                               "plan_sha256": "p" * 64, "commit": "dxf-sidecar"}
+                               "plan_sha256": "b" * 64, "commit": "dxf-sidecar"}
+
+
+def test_a_201_without_a_stored_plan_is_reported_as_not_pullable(monkeypatch):
+    world = World(monkeypatch, plan_stored=False)
+    response = world.run()
+    body = json.loads(response.body)
+    assert body["drawing_version"] and body["store"]["reason_code"] == "STORE_PLAN_MISSING"
+    assert world.kinds()[-1] == "store_release"
+
+
+def test_retry_after_project_commit_reports_the_saved_version_when_the_store_moved(monkeypatch):
+    dry = JSONResponse(status_code=409, content={"ok": False})
+    world = World(monkeypatch, dry=dry, project_done=True)
+    response = world.run()
+    body = json.loads(response.body)
+    assert response.status_code == 409 and body["drawing_version"]
+    assert body["store"]["status"] == "failed" and body["store"]["reason_code"] == "STORE_DIVERGED"
+    assert world.kinds() == ["store_lock", "store_validate", "project_save", "store_release"]
 
 
 def test_store_divergence_refuses_before_anything_is_written(monkeypatch):
@@ -103,15 +127,17 @@ def test_store_write_failure_reports_project_saved_and_retryable(monkeypatch):
 
 
 def test_replay_skips_the_store_half(monkeypatch):
-    manifest = {"versions": [{"v": 1}, {"v": 5, "workitem_id": f"{sync.workitem_for(REQUEST)}:{'d' * 64}"}]}
+    manifest = {"versions": [{"v": 1}, {"v": 5, "workitem_id": WORK, "plan_sha256": "b" * 64}]}
     world = World(monkeypatch, manifest=manifest)
     result = world.run()
     assert world.kinds() == ["project_save"]
-    assert result["store"] == {"status": "synced", "drawing_id": "roof-a2", "version": 5, "replayed": True}
+    assert result["store"] == {"status": "synced", "drawing_id": "roof-a2", "version": 5,
+                               "plan_sha256": "b" * 64, "replayed": True}
 
 
 def test_reused_key_with_other_bytes_is_not_a_replay(monkeypatch):
-    manifest = {"versions": [{"v": 5, "workitem_id": f"{sync.workitem_for(REQUEST)}:{'e' * 64}"}]}
+    manifest = {"versions": [{"v": 5, "workitem_id": sync.save_workitem(REQUEST, DRAWING, "e" * 64)},
+                             {"v": 6, "workitem_id": sync.save_workitem(REQUEST, uuid4(), "d" * 64)}]}
     world = World(monkeypatch, manifest=manifest)
     world.run()
     assert world.kinds()[:2] == ["store_lock", "store_validate"]
