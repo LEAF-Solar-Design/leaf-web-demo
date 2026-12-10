@@ -534,6 +534,8 @@ _REQUIRED_COLUMNS = {
     "studio_guests": {
         "guest_id", "ip_hash", "created_at", "expires_at", "claimed_by_org_id",
         "claimed_at",
+        # 0129 trial claim: what the claim created, for an exact idempotent replay.
+        "claimed_project_id", "claimed_versions_copied",
     },
     "studio_guest_projects": {
         "guest_id", "project_id", "drawing_id", "session_id", "created_at",
@@ -1474,6 +1476,10 @@ _REQUIRED_CONSTRAINTS = {
         "studio_guest_projects", "UNIQUE (project_id)"),
     "studio_guest_projects_session_id_key": _catalog_contract(
         "studio_guest_projects", "UNIQUE (session_id)"),
+    # 0129 trial claim: a recorded version count is never negative.
+    "studio_guests_claimed_versions_check": _catalog_contract(
+        "studio_guests", "CHECK", "claimed_versions_copied IS NULL",
+        "claimed_versions_copied >= 0"),
 }
 
 _REQUIRED_INDEXES = {
