@@ -2,6 +2,8 @@
 
 * ``GET  /api/studio/billing/account``  caller org's plan, status and usage.
 * ``POST /api/studio/billing/checkout`` owner-only; a Stripe Checkout URL.
+* ``POST /api/studio/billing/portal``   owner-only; a Stripe Customer Portal URL
+  for the org's stored customer (manage payment methods, cancel online).
 * ``POST /api/studio/billing/webhook``  Stripe only. No Auth0: the request is
   authenticated by its ``Stripe-Signature`` over the exact raw bytes, checked
   before any database connection is taken. Bodies over 1 MiB are refused
@@ -37,6 +39,14 @@ class StudioCheckoutBody(BaseModel):
         default=None, min_length=1, max_length=studio_legal.MAX_VERSION_CHARS)
     privacy_version: Optional[StrictStr] = Field(
         default=None, min_length=1, max_length=studio_legal.MAX_VERSION_CHARS)
+
+
+class StudioPortalBody(BaseModel):
+    """Only the return URL: the Stripe customer always comes from the org row."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    return_url: str = Field(min_length=1, max_length=studio_stripe.MAX_URL)
 
 
 def _owner_write_actor(
@@ -103,6 +113,34 @@ def studio_billing_checkout(
         raise HTTPException(status_code=503, detail="stripe billing unavailable") from None
     except studio_stripe.StripeRequestError:
         raise HTTPException(status_code=502, detail="stripe refused the request") from None
+
+
+@router.post("/portal")
+def studio_billing_portal(
+    body: StudioPortalBody,
+    org_id: uuid.UUID = Depends(platform_deps.get_owner_write_org_id),
+    _auth: Any = Depends(require_auth_when_live),
+):
+    try:
+        # Redirect origin, key (live refusal) and configuration fail before a
+        # connection is taken.
+        studio_stripe.portal_preflight(body.return_url)
+        with db.connection() as conn:
+            session = studio_stripe.create_portal_session(conn, org_id,
+                                                          return_url=body.return_url)
+    except studio_stripe.CheckoutRefused as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except studio_stripe.NoBillingCustomer:
+        return JSONResponse(
+            status_code=409,
+            content={"code": "no_billing_customer",
+                     "detail": "No billing account exists for this organization yet."},
+            headers={"Cache-Control": "no-store"})
+    except studio_stripe.StripeUnavailable:
+        raise HTTPException(status_code=503, detail="stripe billing unavailable") from None
+    except studio_stripe.StripeRequestError:
+        raise HTTPException(status_code=502, detail="stripe refused the request") from None
+    return JSONResponse(status_code=200, content=session, headers={"Cache-Control": "no-store"})
 
 
 def _webhook(raw: bytes, signature: Optional[str]) -> Tuple[int, dict]:
