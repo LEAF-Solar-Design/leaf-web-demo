@@ -328,7 +328,7 @@ _REQUIRED_COLUMNS = {
     "overlay_audit": {"audit_id", "proposal_id", "tenant_id", "from_state",
                       "to_state", "token_count"},
     "orgs": {"org_id", "tier", "status", "account_class"},
-    "projects": {"project_id", "org_id", "status", "archived_at"},
+    "projects": {"project_id", "org_id", "status", "archived_at", "active_built_tool_id"},
     "project_artifact_sweep": {"project_id", "object_key", "object_version_or_sha256", "queued_at", "swept_at"},
     "built_tools": {"tool_id", "project_id", "org_id", "name"},
     "drawing_versions": {
@@ -1670,7 +1670,7 @@ _AUTHORITY_REQUIRED_CONSTRAINTS = {
         # is a runtime error, not a silent fallback.
         "app_session_policies_policy_check": _catalog_contract(
             "app_session_policies", "CHECK",
-            "confirm_all", "auto_approve_reads", "plan_first"),
+            "confirm_all", "auto_approve_reads", "plan_first", "studio_direct"),
         "app_session_checkpoints_transcript_seq_check": _catalog_contract(
             "app_session_checkpoints", "CHECK", "transcript_seq >= 0"),
     },
