@@ -29,7 +29,8 @@ from .deps import (get_org_id, get_review_binding_id, get_write_binding_id, get_
                    require_auth_when_live)
 from .models import JOB_KINDS, TIERS
 from .mutation_fence import drawing_mutation_refusal_guard, fence_refusal_message
-from .offboard import OrgNotFound, PurgeHook, offboard_org
+from .offboard import (OrgNotFound, PurgeHook, StripeCancelHook, default_blob_purge_hook,
+                       default_key_purge_hook, default_stripe_cancel_hook, offboard_org)
 from . import org_export
 from . import billing_statement, db, tenant_cost_store
 from . import org_invitations
@@ -1661,11 +1662,12 @@ def resolve_shared_evidence_bundle(bundle_id: uuid.UUID, body: ShareTokenBody):
 # --------------------------------------------------------------------------- #
 # offboarding (admin/operator-gated — the only hard-delete path)
 # --------------------------------------------------------------------------- #
-# Integration seam: the credential-broker / OSS siblings inject the real purge hooks
-# by overriding these module attributes. Defaults are no-ops so a standalone deploy
-# does not silently believe secrets/blobs were purged.
-key_purge_hook: PurgeHook = lambda ref: None
-blob_purge_hook: PurgeHook = lambda ref: None
+# Integration seam: a deploy may override these module attributes. The defaults purge
+# the EFS drawing store, the tenant git repo and (when enabled) the vault secret, and
+# cancel the Stripe subscription; `steps` reports what each one actually did.
+key_purge_hook: PurgeHook = default_key_purge_hook
+blob_purge_hook: PurgeHook = default_blob_purge_hook
+stripe_cancel_hook: StripeCancelHook = default_stripe_cancel_hook
 
 
 @router.delete("/orgs/{org_id}")
@@ -1683,7 +1685,8 @@ def offboard(org_id: uuid.UUID, x_admin_token: str | None = Header(default=None)
         raise HTTPException(status_code=403, detail="admin token required")
     try:
         result = offboard_org(
-            org_id, key_purge_hook=key_purge_hook, blob_purge_hook=blob_purge_hook
+            org_id, key_purge_hook=key_purge_hook, blob_purge_hook=blob_purge_hook,
+            stripe_cancel_hook=stripe_cancel_hook,
         )
     except OrgNotFound:
         raise HTTPException(status_code=404, detail="org not found")
@@ -1700,6 +1703,9 @@ def offboard(org_id: uuid.UUID, x_admin_token: str | None = Header(default=None)
         "purge_completed_at": (
             result.purge_completed_at.isoformat() if result.purge_completed_at else None
         ),
+        # what the operator may confirm in writing (terms section 9, privacy section 6)
+        "steps": result.steps,
+        "retained_records": result.retained_records,
     }
 
 
