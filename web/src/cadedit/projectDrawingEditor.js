@@ -113,7 +113,9 @@ export function createProjectDrawingEditor({ getScope, importFile, transport, ge
       documentId: typeof result.documentId === 'string' && result.documentId ? result.documentId : 'project.dxf' })
   }
 
-  async function publish(kind, value, parent, expectedDigest, captured) {
+  // G15: `plan` is the engine's mutation plan for a save (null when it has none); the transport
+  // sends a save with one to cad-sync so AutoCAD can Pull it.
+  async function publish(kind, value, parent, expectedDigest, captured, plan = null) {
     assertCurrent(captured)
     const scope = captured.scope
     if (!scope.drawing_id || parent !== scope.input_version_id) throw refused()
@@ -143,7 +145,7 @@ export function createProjectDrawingEditor({ getScope, importFile, transport, ge
       // A held project checkout publishes first: acquiring a second one would be refused.
       if (!request.capability && typeof publishHeld === 'function') {
         const held = await publishHeld(kind, scope, kind === 'save' ? request.bytes : value,
-          { requestId: request.requestId })
+          { requestId: request.requestId, plan, sourceDigest: expectedDigest })
         if (held !== null && held !== undefined) {
           const receipt = verifyPublication(held, scope, request.requestId, expectedDigest)
           settled = true
@@ -163,7 +165,7 @@ export function createProjectDrawingEditor({ getScope, importFile, transport, ge
         if (typeof request.capability !== 'string' || !request.capability) throw refused('Take the project edit lock before saving.')
       }
       assertCurrent(captured)
-      const options = { requestId: request.requestId, capability: request.capability }
+      const options = { requestId: request.requestId, capability: request.capability, plan, sourceDigest: expectedDigest }
       const result = kind === 'save'
         ? await transport.save(scope, request.bytes, options)
         : await transport.restore(scope, value, options)
@@ -190,12 +192,12 @@ export function createProjectDrawingEditor({ getScope, importFile, transport, ge
     return Object.freeze({ kind: 'project', scopeKey: captured.key, headVersion: captured.scope.input_version_id,
       drawingId: captured.scope.drawing_id, openFile: (file) => openFile(file, captured),
       readVersion: (versionId) => readVersion(versionId, captured),
-      save: (bytes, parent, digest) => publish('save', bytes, parent, digest, captured),
+      save: (bytes, parent, digest, plan = null) => publish('save', bytes, parent, digest, captured, plan),
       restoreVersion: (versionId) => publish('restore', versionId, captured.scope.input_version_id, null, captured) })
   }
 
   return Object.freeze({ getSaveTarget, openFile, readVersion,
-    save: (bytes, parent, digest) => publish('save', bytes, parent, digest, capture(true)),
+    save: (bytes, parent, digest, plan = null) => publish('save', bytes, parent, digest, capture(true), plan),
     restoreVersion: (versionId) => { const captured = capture(true); return publish('restore', versionId, captured.scope.input_version_id, null, captured) },
   })
 }
