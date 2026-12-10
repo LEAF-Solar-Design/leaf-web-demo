@@ -527,6 +527,47 @@ def test_declined_usage_invoice_sets_past_due_and_blocks_turns(org):
                "billing_reason": "subscription_cycle"}
     org.webhook("invoice.paid", renewal)  # a renewal never clears a failed usage invoice
     assert org.account()["status"] == "past_due"
+    session = {"mode": "subscription", "customer": org.customer, "subscription": org.subscription,
+               "payment_status": "paid", "metadata": {"org_id": str(org.id),
+                                                      "plan": "studio_usage"}}
+    # A paid checkout never clears past_due, neither the stored status nor a
+    # failed usage invoice behind an account another path set back to inactive.
+    assert org.webhook("checkout.session.completed", session)[1]["status"] == "past_due"
+    assert org.account()["status"] == "past_due"
+    org.q("UPDATE studio_accounts SET status = 'inactive' WHERE org_id = %s", (org.id,))
+    assert org.webhook("checkout.session.completed", session)[1]["status"] == "past_due"
+    assert org.account()["status"] == "past_due"
+
+
+def test_open_usage_invoice_stays_pending_until_the_webhook_settles_it(org):
+    org.activate()
+    stripe = FakeStripe()
+    stripe.pay_status = "open"
+    org.usage("22.000000")
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    window = f"{org.id}:1"
+    assert (result["status"], result["invoice_window_id"]) == ("pending", window)
+    rows = org.windows()
+    assert [(w["status"], w["stripe_invoice_id"]) for w in rows] == [
+        ("pending", result["stripe_invoice_id"])]
+    assert rows[0]["stripe_invoice_item_id"].startswith("ii_")
+    account = org.account()
+    assert (account["status"], account["subscription_paid_count"]) == ("active", 1)
+    assert billing.check_usage_turn_allowed(org.conn, org.id).allowed is True
+
+    failed = {"id": result["stripe_invoice_id"], "customer": org.customer,
+              "billing_reason": "manual", "metadata": {"invoice_window_id": window}}
+    assert org.webhook("invoice.payment_failed", failed)[1]["status"] == "past_due"
+    assert [w["status"] for w in org.windows()] == ["failed"]
+
+    for seq, pay_status in ((2, "uncollectible"), (3, "void")):
+        org.q("UPDATE studio_accounts SET status = 'active' WHERE org_id = %s", (org.id,))
+        stripe.pay_status = pay_status
+        org.usage("23.000000")
+        result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+        assert (result["status"], result["invoice_window_id"]) == ("failed", f"{org.id}:{seq}")
+        assert [w["status"] for w in org.windows()] == ["failed"] * seq
+        assert org.account()["status"] == "past_due"
 
 
 def test_interrupted_usage_invoice_resumes_with_same_keys(org):
@@ -600,6 +641,17 @@ def test_usage_invoice_keeps_month_one_ceiling_until_second_subscription_payment
 
     no_reason = {"customer": org.customer, "subscription": org.subscription}
     assert org.webhook("invoice.paid", no_reason)[1]["counted"] is False
+    assert billing.check_usage_turn_allowed(org.conn, org.id).ceiling_usd == D("50.00")
+
+    # A paid plan-change proration refreshes period_end but never raises the tier.
+    proration_end = int(time.time()) + 20 * 86400
+    proration = dict(first, id=f"in_{uuid.uuid4().hex}", billing_reason="subscription_update",
+                     lines={"data": [{"period": {"end": proration_end}}]})
+    reply = org.webhook("invoice.paid", proration)[1]
+    assert (reply["counted"], reply["status"]) == (False, "active")
+    account = org.account()
+    assert account["subscription_paid_count"] == 1
+    assert int(account["period_end"].timestamp()) == proration_end
     assert billing.check_usage_turn_allowed(org.conn, org.id).ceiling_usd == D("50.00")
 
     renewal = dict(first, id=f"in_{uuid.uuid4().hex}", billing_reason="subscription_cycle")

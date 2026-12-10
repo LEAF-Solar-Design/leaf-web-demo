@@ -112,10 +112,18 @@ _ACCOUNT_COLUMNS = (
     "subscription_paid_count, next_invoice_window_seq"
 )
 
-# Only these invoice.paid billing reasons are subscription payments; they alone
-# advance subscription_paid_count and may set the account active.
-_SUBSCRIPTION_BILLING_REASONS = frozenset(
-    {"subscription_create", "subscription_cycle", "subscription_update"})
+# Only these invoice.paid billing reasons are full subscription payments; they
+# alone advance subscription_paid_count (the ceiling tier) and may set the
+# account active. A paid "subscription_update" (plan-change proration) only
+# refreshes period_end: counting it would let a mid-month plan switch raise the
+# month-one ceiling early.
+_SUBSCRIPTION_BILLING_REASONS = frozenset({"subscription_create", "subscription_cycle"})
+_PRORATION_BILLING_REASON = "subscription_update"
+
+# Pay-response statuses that are an explicit payment failure. Anything else that
+# is not "paid" (for example "open": payment still processing) leaves the usage
+# window pending for the invoice.paid / invoice.payment_failed webhook to settle.
+_FAILED_INVOICE_STATUSES = frozenset({"uncollectible", "void"})
 
 
 class StripeUnavailable(RuntimeError):
@@ -679,12 +687,22 @@ def _on_checkout_completed(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
     plan = _meta(obj, "plan")
     plan = plan if plan in PLANS else account["plan"]
     paid = obj.get("payment_status") == "paid"
-    if paid:
+    current = account["status"]
+    if current == "past_due":
+        # A checkout never clears a failed renewal or a failed usage invoice;
+        # only the payment that settles the debt (invoice.paid) or Stripe's own
+        # subscription status may move the account off past_due.
+        status = "past_due"
+    elif paid and _has_failed_usage_invoice(cur, account["org_id"]):
+        status = "past_due"
+    elif paid:
+        # Activation is only from inactive; a canceled account resets to
+        # inactive first, so a paid re-subscription activates it.
         status = "active"
-    elif account["status"] == "canceled":
+    elif current == "canceled":
         status = "inactive"
     else:
-        status = account["status"]
+        status = current
     cur.execute(
         "UPDATE studio_accounts SET stripe_customer = COALESCE(%s, stripe_customer), "
         "stripe_subscription_id = COALESCE(%s, stripe_subscription_id), plan = %s, "
@@ -713,6 +731,13 @@ def _on_invoice_paid(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
         return _Outcome({"received": True, "status": account["status"], "counted": False,
                          "window_paid": row is not None})
     reason = obj.get("billing_reason")
+    if reason == _PRORATION_BILLING_REASON:
+        # Plan-change proration: refresh period_end only. Never counts toward the
+        # ceiling tier and never changes status (the plan follows
+        # customer.subscription.updated).
+        cur.execute("UPDATE studio_accounts SET period_end = COALESCE(%s, period_end), "
+                    "updated_at = now() WHERE org_id = %s", (_invoice_period_end(obj), org))
+        return _Outcome({"received": True, "status": account["status"], "counted": False})
     if reason not in _SUBSCRIPTION_BILLING_REASONS:
         return _Outcome({"received": True, "status": account["status"], "counted": False})
     period_end = _invoice_period_end(obj)
@@ -1038,8 +1063,11 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
     the window id) -> record. A concurrent caller sees the fresh pending window
     and returns None; a window left pending by a crash resumes after
     RESUME_PENDING_AFTER_S with the same keys, so Stripe never bills twice.
-    Transport errors propagate and leave the window pending; a decline marks it
-    failed and the account past_due at once.
+    Transport errors propagate and leave the window pending; an explicit payment
+    failure (HTTP 402 decline, or status uncollectible/void) marks it failed and
+    the account past_due at once. Any other unpaid status (for example "open",
+    payment processing) leaves the window pending and the account untouched, so
+    the invoice.paid or invoice.payment_failed webhook decides it.
     """
     org = _org_uuid(org_id)
     threshold = _positive_usd(threshold_usd, "threshold_usd")
@@ -1101,9 +1129,34 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
     try:
         paid = _stripe_post(f"/v1/invoices/{invoice_id}/pay", [], api_key=key,
                             idempotency_key=f"{window_id}:pay", http=http)
-        succeeded = paid.get("status") == "paid"
+        pay_status = paid.get("status")
+        if pay_status == "paid":
+            outcome = "paid"
+        elif pay_status in _FAILED_INVOICE_STATUSES:
+            outcome = "failed"
+        else:
+            outcome = "pending"
     except StripeCardDeclined:
-        succeeded = False
+        outcome = "failed"
+
+    if outcome == "pending":
+        # Payment not settled yet: record the Stripe ids, keep the window pending
+        # and leave the account status alone; the webhook settles it.
+        with _Tx(conn) as cur:
+            cur.execute(
+                "UPDATE studio_usage_invoices SET "
+                "stripe_invoice_id = COALESCE(stripe_invoice_id, %s), "
+                "stripe_invoice_item_id = COALESCE(stripe_invoice_item_id, %s) "
+                "WHERE invoice_window_id = %s AND status = 'pending'",
+                (invoice_id, item_id, window_id))
+        return {
+            "invoice_window_id": window_id,
+            "status": "pending",
+            "amount_usd": _usd_text(amount),
+            "amount_cents": cents,
+            "stripe_invoice_id": invoice_id,
+        }
+    succeeded = outcome == "paid"
 
     with _Tx(conn) as cur:
         cur.execute("SELECT org_id FROM studio_accounts WHERE org_id = %s FOR UPDATE", (org,))
