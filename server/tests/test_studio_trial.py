@@ -539,15 +539,17 @@ def test_failed_provisioning_refunds_the_start_slot(trial):
     assert backend.start_count("198.51.100.7") == 0
 
 
-@pytest.mark.parametrize("change", ["no_key", "no_org", "opus_model"])
+@pytest.mark.parametrize("change", ["no_key", "no_org", "opus_model", "unknown_model"])
 def test_misconfigured_trial_fails_closed(mtrial, monkeypatch, change):
     backend, fakes, client = mtrial
     if change == "no_key":
         monkeypatch.delenv("LEAF_TRIAL_ANTHROPIC_API_KEY")
     elif change == "no_org":
         monkeypatch.delenv("LEAF_TRIAL_ORG_ID")
-    else:
+    elif change == "opus_model":
         monkeypatch.setenv("LEAF_TRIAL_MODEL", "claude-opus-4-8")
+    else:
+        monkeypatch.setenv("LEAF_TRIAL_MODEL", "claude-haiku-9-unknown")
     response = _start(client)
     assert response.status_code == 503
     assert response.json()["code"] == "trial_unavailable"
@@ -665,7 +667,8 @@ def test_turn_gets_server_key_sonnet_and_hold_budget(trial, caplog):
     response = _turn(client, cookie, request_id="req-1")
     assert response.status_code == 202, response.text
     sent = fakes.turns[0]
-    assert sent["credential_grant"] == {"kind": "api_key", "api_key": TRIAL_KEY}
+    assert sent["credential_grant"] == {"kind": "api_key", "api_key": TRIAL_KEY,
+                                        "model": "claude-sonnet-5-5"}
     assert sent["model"] == "claude-sonnet-5-5"
     assert isinstance(sent["budget_usd"], Decimal) and sent["budget_usd"] == Decimal("0.25")
     assert sent["plan_mode"] is False
@@ -858,3 +861,78 @@ def test_usage_parser_accepts_only_finite_non_negative_amounts():
     assert studio_trial.parse_usage_usd(Decimal("0")) == Decimal("0")
     for bad in (None, True, float("nan"), float("inf"), -0.01, "abc", "-1", [], {}):
         assert studio_trial.parse_usage_usd(bad) is None
+
+
+# --------------------------------------------------------------------------- #
+# D15: the guest trial runs on Haiku, turn and authoring alike
+# --------------------------------------------------------------------------- #
+def test_haiku_trial_model_is_accepted_and_reaches_the_turn(mtrial, monkeypatch):
+    assert studio_trial.TRIAL_MODELS <= turn_runner.ALLOWED_MODELS
+    backend, fakes, client = mtrial
+    monkeypatch.setenv("LEAF_TRIAL_MODEL", "claude-haiku-5-5")
+    assert studio_trial.load_config().model == "claude-haiku-5-5"
+    body, cookie = _guest(client)
+    response = _turn(client, cookie)
+    assert response.status_code == 202, response.text
+    sent = fakes.turns[0]
+    assert sent["model"] == "claude-haiku-5-5"
+    # The hold still caps the turn: the budget meter stays authoritative.
+    assert sent["budget_usd"] == Decimal("0.25")
+
+
+def test_trial_turn_author_stage_request_carries_the_trial_model(mtrial, monkeypatch):
+    from types import SimpleNamespace
+
+    import requests
+
+    import customization_service
+    from routers import author as author_router
+
+    backend, fakes, client = mtrial
+    monkeypatch.setenv("LEAF_TRIAL_MODEL", "claude-haiku-5-5")
+    body, cookie = _guest(client)
+    assert _turn(client, cookie).status_code == 202
+    sent = fakes.turns[0]
+    session_id, turn_id = sent["session_id"], "turn-1"
+    # The app resolves the author sub-call's grant from the active turn, server side.
+    turn_runner._register_turn_grant(ORG_ID, session_id, turn_id, sent["credential_grant"])
+    try:
+        grant = author_router._server_credential_grant(ORG_ID, session_id, turn_id)
+    finally:
+        turn_runner._drop_turn_grant(ORG_ID, session_id, turn_id)
+    assert grant is not None and grant["model"] == "claude-haiku-5-5"
+
+    captured: Dict[str, Any] = {}
+
+    class _Sent(Exception):
+        pass
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured["json"] = kwargs["json"]
+        raise _Sent()
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(customization_service, "_harness_config",
+                        lambda: ("http://harness.test", "harness-secret"))
+    monkeypatch.setattr(customization_service.deps, "active_stage_author_subject",
+                        lambda *args: body["guest_id"])
+    change = SimpleNamespace(
+        tenant_id=ORG_ID, authority_session_id=session_id, authority_turn_id=turn_id,
+        author_subject=body["guest_id"], tool_target=None, change_kind="edit",
+        request_description="make a tool", plan_json=None, target_tool_name=None,
+        change_set_id="cs-trial-1", stage_attempt=1, base_commit="0" * 40,
+        desired_platform_release="release-1", workspace_contract_digest="digest-1",
+        idempotency_key="idem-1")
+    with pytest.raises(Exception):
+        customization_service.CustomizationService._harness_stage(
+            None, ORG_ID, "make a tool", change,
+            budget_usd=Decimal("0.25"), credential_grant=grant)
+    assert captured["url"] == "http://harness.test/author/stage"
+    assert captured["json"]["model"] == "claude-haiku-5-5"
+    assert captured["json"]["credential_grant"]["model"] == "claude-haiku-5-5"
+    # A grant that pins no allowlisted model leaves non-trial authoring unchanged.
+    assert customization_service.author_model_from_grant(
+        {"kind": "api_key", "api_key": TRIAL_KEY}) is None
+    assert customization_service.author_model_from_grant(
+        {"kind": "api_key", "api_key": TRIAL_KEY, "model": "claude-unknown-1"}) is None

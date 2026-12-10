@@ -18,7 +18,8 @@ Everything here fails closed:
   memory to ``turn_runner.start_turn`` only, and is never logged, stored or
   returned. Raw client IPs are never stored or logged, only their HMAC.
 
-Misconfiguration (a missing secret, org, key or a non-Sonnet model) raises
+Misconfiguration (a missing secret, org, key or a model outside
+``TRIAL_MODELS``) raises
 ``TrialError`` with status 503 rather than serving a weaker trial.
 """
 from __future__ import annotations
@@ -65,8 +66,10 @@ PAYER = "leaf_trial"
 PRINCIPAL_KIND = "guest"
 TRIAL_PROJECT_NAME = "Free trial project"
 TRIAL_POLICY = "studio_direct"
-# Guests are Sonnet-class only (D7); anything else fails closed.
-SONNET_MODELS = frozenset({"claude-sonnet-5-5", "claude-sonnet-5"})
+# Guests run on Sonnet- or Haiku-class models only (D7, D15: "keep it all
+# haiku"); anything else fails closed. Every id is in turn_runner.ALLOWED_MODELS.
+TRIAL_MODELS = frozenset({"claude-sonnet-5-5", "claude-sonnet-5",
+                          "claude-haiku-5-5", "claude-haiku-4-5"})
 USD_PLACES = Decimal("0.000001")
 MAX_ENV_USD = Decimal("1000")
 
@@ -142,8 +145,8 @@ def load_config() -> TrialConfig:
     model = (os.environ.get("LEAF_TRIAL_MODEL") or "").strip() or "claude-sonnet-5-5"
     import turn_runner  # noqa: PLC0415 - lazy, keeps this module light to import
 
-    if model not in SONNET_MODELS or not turn_runner.is_allowed_model(model):
-        raise _unavailable("LEAF_TRIAL_MODEL must be an allowlisted Sonnet model")
+    if model not in TRIAL_MODELS or not turn_runner.is_allowed_model(model):
+        raise _unavailable("LEAF_TRIAL_MODEL must be an allowlisted Sonnet or Haiku model")
     raw_starts = (os.environ.get("LEAF_TRIAL_STARTS_PER_IP_DAY") or "").strip() or "3"
     if not raw_starts.isdigit() or not 1 <= int(raw_starts) <= 1000:
         raise _unavailable("LEAF_TRIAL_STARTS_PER_IP_DAY must be an integer from 1 to 1000")
@@ -1379,7 +1382,11 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
         turn_id = svc.start_turn(
             principal, binding.session_id,
             text=text, model=cfg.model,
-            credential_grant={"kind": "api_key", "api_key": key},
+            # The grant's ``model`` pins tool authoring to the trial model: the
+            # app forwards this per-turn grant on every author_tool sub-call
+            # (routers/author.py _server_credential_grant), and the stage
+            # request names it as the author model.
+            credential_grant={"kind": "api_key", "api_key": key, "model": cfg.model},
             budget_usd=hold.amount_usd, plan_mode=False,
             tier=tier, subject=binding.guest_id,
             entitlement_tier=tier, entitlement_roles=(), entitlement_elevated=False,
