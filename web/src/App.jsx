@@ -4210,6 +4210,17 @@ export default function App() {
     }
   }, [adoptEnvelope, setRunErr])
 
+  // An authored host tool's Studio test run (leaf.host-run/v1, AuthoringCard "Test in Studio")
+  // lands in the same result state as a catalog run, so the canvas overlay and result panel show it.
+  const onHostTestResult = useCallback((env) => {
+    if (!env || typeof env !== 'object' || Array.isArray(env)) return
+    const toolName = typeof env.tool === 'string' && env.tool ? env.tool : 'tool'
+    setSelectedTool({ name: toolName })
+    adoptEnvelope(env, { toolName })
+    setOverlayStale(false)
+    viewResult()
+  }, [adoptEnvelope, setOverlayStale, viewResult])
+
   // "Details" in the result receipt area -> the run's DT2 provenance drawer.
   const openRunDetails = useCallback(() => {
     if (!result) return
@@ -7125,6 +7136,7 @@ export default function App() {
             userTurns={agentTurns}
             onCatalogChanged={refreshCatalog}
             consumeCatalogPublication={catalogController.consumeCatalogPublication}
+            onHostTestResult={onHostTestResult}
             onDismiss={() => { clearAgentMode(); if (boardConversation) setProjectPane(null) }}
             onNewConversation={startNewConversation}
             onLinkClaude={() => setClaudeOpen(true)}

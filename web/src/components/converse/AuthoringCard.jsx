@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { authHeaders, config, getAuthorStage, getAuthorStageSource, postReview, reviewContext, withdrawAuthorStage } from '../../api.js'
+import { authHeaders, config, getAuthorStage, getAuthorStageSource, postReview, reviewContext, testRunAuthorStage, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
 import { announceCatalogPublication } from '../../lib/catalogPublications.js'
@@ -34,6 +34,179 @@ export function publishLabel(state, reasonCode) {
   const code = string(reasonCode)
   return (state === 'superseded' && Object.hasOwn(supersededReasonLabels, code) && supersededReasonLabels[code])
     || publishLabels[state]
+}
+
+// --- Staged package tool.json (leaf.host-run/v1, slice C4) ---
+// The package download is a ZIP of `<slug>/<file>` entries, STORED or DEFLATE. This reader
+// fails closed: bounded archive, bounded entry count, bounded tool.json, exactly one match.
+const PACKAGE_ZIP_LIMIT = 8 * 1024 * 1024
+const PACKAGE_ZIP_ENTRIES = 256
+const TOOL_JSON_LIMIT = 256 * 1024
+const PARAM_FIELD_LIMIT = 64
+const PARAM_TEXT_LIMIT = 4096
+
+function packageError(message) {
+  const error = new Error(message)
+  error.code = 'package_unreadable'
+  return error
+}
+
+async function inflateRaw(bytes, limit) {
+  if (typeof DecompressionStream !== 'function') throw packageError('deflate unsupported')
+  const stream = new DecompressionStream('deflate-raw')
+  const writer = stream.writable.getWriter()
+  writer.write(bytes).catch(() => {})
+  writer.close().catch(() => {})
+  const reader = stream.readable.getReader()
+  const chunks = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > limit) {
+      reader.cancel().catch(() => {})
+      throw packageError('tool.json too large')
+    }
+    chunks.push(value)
+  }
+  const out = new Uint8Array(total)
+  let at = 0
+  for (const chunk of chunks) { out.set(chunk, at); at += chunk.byteLength }
+  return out
+}
+
+export async function readPackageToolJson(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer)
+  if (bytes.byteLength < 22 || bytes.byteLength > PACKAGE_ZIP_LIMIT) throw packageError('bad archive size')
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  let end = -1
+  for (let i = bytes.byteLength - 22; i >= Math.max(0, bytes.byteLength - 22 - 0xffff); i--) {
+    if (view.getUint32(i, true) === 0x06054b50) { end = i; break }
+  }
+  if (end < 0) throw packageError('no end of central directory')
+  const count = view.getUint16(end + 10, true)
+  const dirSize = view.getUint32(end + 12, true)
+  const dirOffset = view.getUint32(end + 16, true)
+  if (count > PACKAGE_ZIP_ENTRIES || dirOffset + dirSize > end) throw packageError('bad central directory')
+  const names = new TextDecoder('utf-8', { fatal: true })
+  let found = null
+  for (let i = 0, at = dirOffset; i < count; i++) {
+    if (at + 46 > end || view.getUint32(at, true) !== 0x02014b50) throw packageError('bad central entry')
+    const nameLength = view.getUint16(at + 28, true)
+    const next = at + 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true)
+    if (next > end) throw packageError('bad central entry')
+    const name = names.decode(bytes.subarray(at + 46, at + 46 + nameLength))
+    if (/^(?:[^/\\]+\/)?tool\.json$/.test(name)) {
+      if (found) throw packageError('more than one tool.json')
+      found = {
+        method: view.getUint16(at + 10, true), compressed: view.getUint32(at + 20, true),
+        size: view.getUint32(at + 24, true), local: view.getUint32(at + 42, true),
+      }
+    }
+    at = next
+  }
+  if (!found) throw packageError('no tool.json')
+  if (found.size > TOOL_JSON_LIMIT || found.compressed > PACKAGE_ZIP_LIMIT) throw packageError('tool.json too large')
+  const local = found.local
+  if (local + 30 > dirOffset || view.getUint32(local, true) !== 0x04034b50) throw packageError('bad local entry')
+  const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true)
+  if (start + found.compressed > dirOffset) throw packageError('bad local entry')
+  const data = bytes.subarray(start, start + found.compressed)
+  let raw
+  if (found.method === 0) {
+    if (found.compressed !== found.size) throw packageError('bad stored entry')
+    raw = data
+  } else if (found.method === 8) {
+    raw = await inflateRaw(data, TOOL_JSON_LIMIT)
+    if (raw.byteLength !== found.size) throw packageError('bad deflate entry')
+  } else {
+    throw packageError('unsupported compression')
+  }
+  const tool = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw))
+  if (!tool || typeof tool !== 'object' || Array.isArray(tool)) throw packageError('tool.json is not an object')
+  return tool
+}
+
+const paramTypes = new Set(['number', 'integer', 'boolean', 'string'])
+
+function paramDefault(type, schema) {
+  const declared = schema.default
+  const match = typeof declared === 'undefined' && typeof schema.description === 'string'
+    ? /\(default:?\s+([^)]{1,64})\)/i.exec(schema.description) : null
+  const text = match ? match[1].trim().replace(/^["'`](.*)["'`]$/, '$1') : null
+  if (type === 'boolean') {
+    if (typeof declared === 'boolean') return declared
+    if (text && /^(true|yes|on)$/i.test(text)) return true
+    return false
+  }
+  if (type === 'number' || type === 'integer') {
+    const value = typeof declared === 'number' ? declared : text != null ? Number(text) : NaN
+    return Number.isFinite(value) && (type === 'number' || Number.isInteger(value)) ? String(value) : ''
+  }
+  const value = typeof declared === 'string' ? declared : text ?? ''
+  return value.slice(0, PARAM_TEXT_LIMIT)
+}
+
+// tool.json `params` (a JSON Schema object) -> form fields. Unknown types are kept so a
+// required one blocks the run instead of being silently dropped.
+export function paramFields(tool) {
+  const params = tool?.params
+  const properties = params && typeof params === 'object' && !Array.isArray(params) ? params.properties : null
+  if (properties == null) return []
+  if (typeof properties !== 'object' || Array.isArray(properties)) throw packageError('params.properties is not an object')
+  const required = new Set(Array.isArray(params.required) ? params.required.filter(name => typeof name === 'string') : [])
+  const entries = Object.entries(properties)
+  if (entries.length > PARAM_FIELD_LIMIT) throw packageError('too many params')
+  return entries.map(([name, schema]) => {
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name)) throw packageError('bad param name')
+    const spec = schema && typeof schema === 'object' && !Array.isArray(schema) ? schema : {}
+    const type = paramTypes.has(spec.type) ? spec.type : null
+    return {
+      name, type, required: required.has(name),
+      description: string(spec.description).slice(0, 300),
+      initial: type ? paramDefault(type, spec) : '',
+    }
+  })
+}
+
+// Form values -> the args object; returns { args } or { error } and never sends a partial set.
+function paramArgs(fields, values) {
+  const args = {}
+  for (const field of fields) {
+    const value = values[field.name]
+    if (!field.type) {
+      if (field.required) return { error: `${field.name} cannot be set in Studio yet.` }
+      continue
+    }
+    if (field.type === 'boolean') { args[field.name] = value === true; continue }
+    const text = typeof value === 'string' ? value.trim() : ''
+    if (!text) {
+      if (field.required) return { error: `Enter a value for ${field.name}.` }
+      continue
+    }
+    if (field.type === 'string') { args[field.name] = text.slice(0, PARAM_TEXT_LIMIT); continue }
+    const number = Number(text)
+    if (!Number.isFinite(number) || (field.type === 'integer' && !Number.isInteger(number))) {
+      return { error: `${field.name} must be ${field.type === 'integer' ? 'a whole number' : 'a number'}.` }
+    }
+    args[field.name] = number
+  }
+  return { args }
+}
+
+function hostRunNote(env) {
+  if (!env) return ''
+  const counts = env.result?.element_counts
+  const summary = counts && typeof counts === 'object' && !Array.isArray(counts)
+    ? Object.entries(counts).filter(([, n]) => Number.isInteger(n) && n >= 0).slice(0, 12)
+      .map(([kind, n]) => `${n} ${kind}`).join(', ') : ''
+  if (!env.ok) {
+    const error = env.error
+    return `Test run failed${typeof error === 'string' ? `: ${error.slice(0, 300)}`
+      : string(error?.message) ? `: ${error.message.slice(0, 300)}` : ''}`
+  }
+  return ['Test run finished', summary].filter(Boolean).join(': ')
 }
 
 function useCardVisibility(ref) {
@@ -177,7 +350,8 @@ function ReviewDetails({ plan, files, source, loadingSource, compile }) {
   </div>
 }
 
-export default function AuthoringCard({ sessionId, changeSetId, proposal, disabled, active = true, sendTurn, onRetry }) {
+export default function AuthoringCard({ sessionId, changeSetId, proposal, disabled, active = true, sendTurn, onRetry,
+  onHostTestResult }) {
   const card = useRef(null)
   const inView = useCardVisibility(card)
   const visible = active && inView
@@ -201,6 +375,14 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const [withdrawing, setWithdrawing] = useState(false)
   const [withdrawMessage, setWithdrawMessage] = useState('')
   const [withdrawClosed, setWithdrawClosed] = useState(false)
+  // Staged host package: tool.json params form and the Studio emulator test run.
+  const [toolSpec, setToolSpec] = useState(null) // { commit, fields } | { commit, error }
+  const [paramValues, setParamValues] = useState({})
+  const [hostRunBusy, setHostRunBusy] = useState(false)
+  const [hostRun, setHostRun] = useState(null)
+  const [hostRunError, setHostRunError] = useState('')
+  const hostRunController = useRef(null)
+  useEffect(() => () => hostRunController.current?.abort(), [])
   const pollAfter = useRef(0)
   const pollUntil = useRef(Infinity)
   const publishedPollUntil = useRef(null)
@@ -476,6 +658,65 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       setActionError('Could not download the Archicad package. Try again.')
     }
   }
+  const stagedCommit = receipt?.staged_commit
+  const hostTestable = archicadBuild && stage?.status === 'staged' && !!stagedCommit
+  useEffect(() => {
+    if (!visible || !hostTestable || toolSpec?.commit === stagedCommit) return
+    const controller = new AbortController()
+    const { signal } = controller
+    const read = async () => {
+      try {
+        const response = await fetch(`${config.apiBase}${stageArtifactPath}?view=package`, {
+          headers: { 'X-Tenant-Id': config.tenant, ...authHeaders() }, cache: 'no-store', redirect: 'error', signal,
+        })
+        if (!response.ok || response.headers.get('X-Leaf-Source-Commit') !== stagedCommit) throw new Error()
+        const declared = Number(response.headers.get('Content-Length'))
+        if (Number.isFinite(declared) && declared > PACKAGE_ZIP_LIMIT) throw new Error()
+        const fields = paramFields(await readPackageToolJson(await response.arrayBuffer()))
+        if (signal.aborted) return
+        setToolSpec({ commit: stagedCommit, fields })
+        setParamValues(Object.fromEntries(fields.filter(field => field.type).map(field => [field.name, field.initial])))
+      } catch {
+        if (!signal.aborted) setToolSpec({ commit: stagedCommit, error: true })
+      }
+    }
+    void read()
+    return () => controller.abort()
+  }, [visible, hostTestable, stagedCommit, stageArtifactPath, toolSpec?.commit])
+  // Before the stage read both commits are undefined, so the match alone does not prove a spec exists.
+  const currentToolSpec = toolSpec && stagedCommit && toolSpec.commit === stagedCommit ? toolSpec : null
+  const toolFields = Array.isArray(currentToolSpec?.fields) ? currentToolSpec.fields : null
+  const testInStudio = async event => {
+    event.preventDefault()
+    if (hostRunBusy || !toolFields || !hostTestable) return
+    const built = paramArgs(toolFields, paramValues)
+    if (built.error) {
+      setHostRunError(built.error)
+      return
+    }
+    hostRunController.current?.abort()
+    const controller = new AbortController()
+    hostRunController.current = controller
+    setHostRunBusy(true)
+    setHostRunError('')
+    setHostRun(null)
+    try {
+      const env = await testRunAuthorStage(changeSetId, built.args, controller.signal)
+      if (controller.signal.aborted) return
+      setHostRun(env)
+      onHostTestResult?.(env)
+      track('build.host_test_run', { ok: env.ok === true })
+    } catch (e) {
+      if (controller.signal.aborted) return
+      setHostRunError(e.status === 429 ? 'Too many test runs. Try again in a minute.'
+        : 'Could not run the tool in Studio. Try again.')
+    } finally {
+      if (hostRunController.current === controller) {
+        hostRunController.current = null
+        setHostRunBusy(false)
+      }
+    }
+  }
   const queue = stage?.status === 'queued' && stage.queue && typeof stage.queue === 'object'
     && !Array.isArray(stage.queue) && Number.isInteger(stage.queue.ahead) && stage.queue.ahead >= 0 ? stage.queue : null
   const waiting = queue ? `Waiting, ${queue.ahead === 0 ? 'next in line' : `${queue.ahead} ahead`}${
@@ -572,6 +813,33 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
           </div>
           {readingArchicadSource && <p>Reading source…</p>}
           {sourceReady && source.file && <pre><code>{source.file.text}</code></pre>}
+        </dd>
+        <dt>Try it</dt><dd>
+          {toolFields ? <form className="inline-host-run" aria-label="Tool inputs" noValidate onSubmit={testInStudio}>
+            {toolFields.map(field => field.type === 'boolean'
+              ? <label key={field.name} title={field.description || undefined}>
+                <input type="checkbox" name={field.name} checked={paramValues[field.name] === true} disabled={hostRunBusy}
+                  onChange={e => setParamValues(previous => ({ ...previous, [field.name]: e.target.checked }))} /> {field.name}
+              </label>
+              : field.type ? <label key={field.name} title={field.description || undefined}>{field.name}
+                <input type={field.type === 'string' ? 'text' : 'number'} name={field.name}
+                  step={field.type === 'integer' ? 1 : 'any'} required={field.required} disabled={hostRunBusy}
+                  maxLength={field.type === 'string' ? PARAM_TEXT_LIMIT : undefined}
+                  value={typeof paramValues[field.name] === 'string' ? paramValues[field.name] : ''}
+                  onChange={e => setParamValues(previous => ({ ...previous, [field.name]: e.target.value }))} />
+              </label>
+                : <p key={field.name}>{field.name}: set in Archicad{field.required ? ' (required)' : ''}</p>)}
+            <div className="inline-actions">
+              <button type="submit" className="chip-act" disabled={hostRunBusy}>
+                {hostRunBusy ? 'Testing...' : 'Test in Studio'}</button>
+              <button type="button" className="chip-neutral" onClick={downloadArchicadPackage}>Run in Archicad</button>
+            </div>
+          </form> : currentToolSpec?.error ?<p>Could not read the tool's inputs.{' '}
+            <button type="button" className="chip-neutral" onClick={() => setToolSpec(null)}>Read again</button></p>
+            : <p>Reading the tool's inputs…</p>}
+          {hostRun?.result?.emulated === true && <p className="inline-note">Ran in Studio's Archicad emulator</p>}
+          {hostRun && <p role="status">{hostRunNote(hostRun)}</p>}
+          {hostRunError && <p className="inline-alert" role="alert">{hostRunError}</p>}
         </dd>
       </>}
     </dl>
