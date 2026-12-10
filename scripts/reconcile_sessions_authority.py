@@ -1832,9 +1832,25 @@ def _annex_source_execute(source: sqlite3.Connection, deadline: float,
     return source.execute(sql, params)
 
 
+def _annex_source_present(source: sqlite3.Connection, table: str, deadline: float) -> bool:
+    """True when ``table`` exists in the source under any object type.
+
+    The legacy annex writers create their tables lazily on first use, so a
+    production store that never took a checkpoint has no session_checkpoints
+    table at all. Absent means zero rows; anything present (even a view) is
+    checked in full and refused if malformed.
+    """
+    return _annex_source_execute(source, deadline,
+        # SQLite object names are case-insensitive; a differently cased table is present.
+        "SELECT 1 FROM sqlite_master WHERE name = ? COLLATE NOCASE LIMIT 1", (table,)).fetchone() is not None
+
+
 def _annex_source_schema(source: sqlite3.Connection, manifests: tuple, deadline: float) -> dict:
     identities = {}
     for manifest in manifests:
+        if not _annex_source_present(source, manifest.source_table, deadline):
+            identities[manifest.source_table] = None  # never created: zero rows
+            continue
         rows = _annex_source_execute(source, deadline, f"PRAGMA table_info({manifest.source_table})").fetchall()
         present = {row["name"] for row in rows}
         if not set(manifest.columns) <= present:
@@ -1868,6 +1884,8 @@ def _annex_source_schema(source: sqlite3.Connection, manifests: tuple, deadline:
 
 def _annex_batches(source: sqlite3.Connection, manifest: Any, deadline: float) -> Iterator[list[dict]]:
     table, key = manifest.source_table, manifest.primary_key
+    if not _annex_source_present(source, table, deadline):
+        return  # a lazily created table that was never created holds zero rows
     size = " + ".join(f"coalesce(length(CAST({c} AS BLOB)), 0)" for c in manifest.columns)
     # The CASE also prevents fetching an oversized PRIMARY KEY whole. Stream
     # metadata so 500 individually legal large keys cannot overflow the budget.
@@ -2072,7 +2090,7 @@ def _annex_source_fingerprint(source: sqlite3.Connection, manifests: tuple, dead
             _annex_hash_value(digest, column)
         scanned = _annex_source_execute(source, deadline,
             f"SELECT count(*) FROM {manifest.source_table} WHERE {manifest.primary_key} IS NULL"
-        ).fetchone()[0]
+        ).fetchone()[0] if _annex_source_present(source, manifest.source_table, deadline) else 0
         for batch in _annex_batches(source, manifest, deadline):
             for row in batch:
                 scanned += 1
@@ -2167,6 +2185,11 @@ def reconcile_annex(*, sqlite_path: Path, apply: bool = False,
             _annex_hash_value(digest, manifest.source_table)
             for column in manifest.columns:
                 _annex_hash_value(digest, column)
+            if receipt["schema_identities"]["sqlite"][manifest.source_table] is None:
+                # Never created: zero rows, hashed as an empty table.
+                digest.update(b"E")
+                digest.update(struct.pack(">Q", 0))
+                continue
             # SQLite TEXT PRIMARY KEY permits NULL. Count these explicitly;
             # the ordered non-NULL keyset below must never skip them silently.
             nulls = _annex_source_execute(source, deadline,
@@ -2306,6 +2329,8 @@ def _parity_tables() -> dict[str, dict]:
             "columns": {c.name: kinds[c.pg_type] for c in manifest.column_constraints},
             "keys": (manifest.primary_key,),
             "required": tuple(c.name for c in manifest.column_constraints if c.required),
+            # Lazily created by the legacy annex writers: absent means zero rows.
+            "optional_source": True,
         }
     return tables
 
@@ -2426,15 +2451,19 @@ def _parity_schema(source: sqlite3.Connection, connection: Any,
                 BOOL: ("boolean",), JSON: ("jsonb",)}
     sqlite_types = {TEXT: "TEXT", FLOAT: "REAL", INT: "INTEGER", BOOL: "INTEGER", JSON: "TEXT"}
     for table, spec in tables.items():
-        source_columns = _annex_source_execute(source, deadline,
-            f"PRAGMA table_info({spec['source']})").fetchmany(201)
-        found = {r["name"]: r for r in source_columns}
-        if any(c not in found or found[c]["type"].upper() != sqlite_types[k]
-               for c, k in spec["columns"].items()):
-            raise ParityError(f"parity: SQLite {spec['source']} missing columns or wrong types")
-        keys = tuple(r["name"] for r in sorted(source_columns, key=lambda r: r["pk"]) if r["pk"])
-        if keys != spec["keys"]:
-            raise ParityError(f"parity: SQLite {spec['source']} primary key differs")
+        if spec.get("optional_source") and not _annex_source_present(source, spec["source"], deadline):
+            source_columns = None  # never created: compared as an empty table
+        else:
+            source_columns = _annex_source_execute(source, deadline,
+                f"PRAGMA table_info({spec['source']})").fetchmany(201)
+        if source_columns is not None:
+            found = {r["name"]: r for r in source_columns}
+            if any(c not in found or found[c]["type"].upper() != sqlite_types[k]
+                   for c, k in spec["columns"].items()):
+                raise ParityError(f"parity: SQLite {spec['source']} missing columns or wrong types")
+            keys = tuple(r["name"] for r in sorted(source_columns, key=lambda r: r["pk"]) if r["pk"])
+            if keys != spec["keys"]:
+                raise ParityError(f"parity: SQLite {spec['source']} primary key differs")
         found_pg = {r["column_name"]: r["data_type"] for r in target_columns if r["table_name"] == table}
         if any(found_pg.get(c) not in pg_types[k] for c, k in spec["columns"].items()):
             raise ParityError(f"parity: PostgreSQL {table} missing columns or wrong types")
@@ -2452,6 +2481,8 @@ def _parity_rows(connection: Any, table: str, spec: Mapping,
     """
     execute = _annex_source_execute if sqlite else _annex_execute
     name = spec["source"] if sqlite else table
+    if sqlite and spec.get("optional_source") and not _annex_source_present(connection, name, deadline):
+        return  # never created: zero rows
     mark = "?" if sqlite else "%s"
     collate = "BINARY" if sqlite else '"C"'
     keys = list(spec["keys"])
@@ -2729,7 +2760,8 @@ def _reverse_identities(source: sqlite3.Connection, connection: Any,
         row = _annex_source_execute(source, deadline,
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
             (spec["source"],)).fetchone()
-        schema[spec["source"]] = hashlib.sha256(row[0].encode()).hexdigest()
+        # None: a lazily created annex table that was never created (zero rows).
+        schema[spec["source"]] = hashlib.sha256(row[0].encode()).hexdigest() if row else None
     stat = sqlite_path.stat()
     return {"postgres": postgres,
             "sqlite": {"path": str(sqlite_path), "device": stat.st_dev,
