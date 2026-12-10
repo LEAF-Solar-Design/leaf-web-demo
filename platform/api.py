@@ -45,6 +45,8 @@ from .workspace_scope import router as workspace_scope_router
 router.include_router(workspace_scope_router)
 from .studio_byok_api import router as studio_byok_router
 router.include_router(studio_byok_router)
+from .studio_stripe_api import router as studio_stripe_router
+router.include_router(studio_stripe_router)
 LOGGER = logging.getLogger(__name__)
 
 

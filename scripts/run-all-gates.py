@@ -367,6 +367,7 @@ PLATFORM_SINGLE_OWNER_FILES = {
     "test_billing_statement.py": "platform-billing-statement",
     "test_studio_credits.py": "platform-studio-credits",
     "test_studio_byok.py": "platform-studio-byok",
+    "test_studio_stripe.py": "platform-studio-stripe",
     "test_db_readiness_static.py": "platform-static",
     "test_org_self_provision_gate_static.py": "platform-static",
 }
@@ -539,6 +540,11 @@ def build_suites() -> List[Suite]:
         Suite("platform-studio-byok", "platform Studio BYO key vault envelope, validation and routes",
               "pytest", REPO_PARENT,
               _py_pytest(f"{repo_name}/platform/tests/test_studio_byok.py"), 18,
+              uses_database=True, database_skip_reasons=(
+                  r"PostgreSQL integration test requires DATABASE_URL",)),
+        Suite("platform-studio-stripe", "platform Studio Stripe subscriptions, webhook and usage invoices",
+              "pytest", REPO_PARENT,
+              _py_pytest(f"{repo_name}/platform/tests/test_studio_stripe.py"), 14,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         # --- scripts/ (cwd=SCRIPTS_DIR) --- #
