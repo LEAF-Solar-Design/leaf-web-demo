@@ -1,5 +1,6 @@
-// Leaf Archicad SDK: the API surface an authored tool may use. Out-of-process: every call is one
-// JSON POST to the Tapir add-on (localhost:19723). Units are metres. Fails loudly on any Archicad error.
+// Leaf Archicad SDK: the API surface an authored tool may use. Every call goes through one ITransport:
+// by default one JSON POST to the Tapir add-on (localhost:19723); ArchicadEmulator answers in memory.
+// Units are metres. Fails loudly on any Archicad error.
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 
@@ -8,22 +9,28 @@ namespace Leaf.Archicad;
 public readonly record struct Pt(double X, double Y);
 public readonly record struct ElementId(string Guid);
 
-public sealed class ArchicadException(string message) : Exception(message);
+public sealed class ArchicadException(string message) : Exception(message)
+{
+    /// The one error shape for a failed command: "<command>: <response json>", from Tapir or the emulator.
+    public static ArchicadException ForResponse(string command, JsonNode response) =>
+        new($"{command}: {response.ToJsonString()}");
+}
 
-public sealed class Archicad : IDisposable
+/// Carries one Tapir add-on command and returns its addOnCommandResponse, or throws ArchicadException.
+public interface ITransport
+{
+    JsonNode Execute(string command, JsonObject parameters);
+}
+
+/// The real host: one JSON POST per command to the Tapir add-on on localhost.
+public sealed class TapirHttpTransport : ITransport, IDisposable
 {
     private readonly HttpClient _http;
-    private readonly List<string> _log = new();
-    public IReadOnlyList<string> LogLines => _log;
-    public int Calls { get; private set; }
 
-    public Archicad(int port = 19723) =>
+    public TapirHttpTransport(int port = 19723) =>
         _http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(120) };
 
-    public void Log(string line) => _log.Add(line);
-
-    /// Raw Tapir command (namespace TapirCommand). Prefer the typed helpers below.
-    public JsonNode Call(string command, JsonObject? parameters = null)
+    public JsonNode Execute(string command, JsonObject parameters)
     {
         var body = new JsonObject
         {
@@ -31,17 +38,41 @@ public sealed class Archicad : IDisposable
             ["parameters"] = new JsonObject
             {
                 ["addOnCommandId"] = new JsonObject { ["commandNamespace"] = "TapirCommand", ["commandName"] = command },
-                ["addOnCommandParameters"] = parameters ?? new JsonObject(),
+                ["addOnCommandParameters"] = parameters,
             },
         };
-        Calls++;
         using var resp = _http.PostAsJsonAsync("", body).GetAwaiter().GetResult();
         resp.EnsureSuccessStatusCode();
         var node = JsonNode.Parse(resp.Content.ReadAsStringAsync().GetAwaiter().GetResult())
                    ?? throw new ArchicadException($"{command}: empty response");
         if (node["succeeded"]?.GetValue<bool>() != true)
-            throw new ArchicadException($"{command}: {node.ToJsonString()}");
+            throw ArchicadException.ForResponse(command, node);
         return node["result"]?["addOnCommandResponse"] ?? new JsonObject();
+    }
+
+    public void Dispose() => _http.Dispose();
+}
+
+public sealed class Archicad : IDisposable
+{
+    private readonly ITransport _transport;
+    private readonly List<string> _log = new();
+    public IReadOnlyList<string> LogLines => _log;
+    public int Calls { get; private set; }
+
+    /// Default: HTTP to Tapir on localhost:port (unchanged behaviour).
+    public Archicad(int port = 19723) : this(new TapirHttpTransport(port)) { }
+
+    /// Any transport, e.g. ArchicadEmulator for an in-memory run.
+    public Archicad(ITransport transport) => _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+
+    public void Log(string line) => _log.Add(line);
+
+    /// Raw Tapir command (namespace TapirCommand). Prefer the typed helpers below.
+    public JsonNode Call(string command, JsonObject? parameters = null)
+    {
+        Calls++;
+        return _transport.Execute(command, parameters ?? new JsonObject());
     }
 
     private static JsonArray Coords(IEnumerable<Pt> pts) =>
@@ -113,5 +144,5 @@ public sealed class Archicad : IDisposable
 
     public void FitInWindow() => Call("FitInWindow");
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose() => (_transport as IDisposable)?.Dispose();
 }
