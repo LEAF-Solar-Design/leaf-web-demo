@@ -71,10 +71,11 @@ def _write_actor(request: Request):
     from leaf_platform import deps as platform_deps  # noqa: PLC0415
 
     headers = request.headers
+    authz = headers.get("authorization")
     return platform_deps.get_write_actor(
         x_org_id=headers.get("x-org-id"),
         x_actor_binding_id=headers.get("x-actor-binding-id"),
-        authorization=headers.get("authorization"),
+        authorization=authz,
         x_demo_session=headers.get("x-demo-session"),
         request=request,
     )
