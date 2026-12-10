@@ -949,26 +949,38 @@ def test_a_failed_hold_close_is_503_and_the_retry_finishes_it(mclaim):
 # --------------------------------------------------------------------------- #
 # Trial project drawing and the fail-closed trial actor (PostgreSQL only)
 # --------------------------------------------------------------------------- #
+@pytest.fixture(scope="module")
+def _trial_pool(claim_pg_schema):
+    """Point the real platform pool at the migrated private schema once per
+    module; tests reset rows with TRUNCATE, never the pool."""
+    patch = pytest.MonkeyPatch()
+    patch.setenv("DATABASE_URL", claim_pg_schema.schema_url)
+    db = platform_link.platform_db()
+    db.reset_pool()  # once per module: rebind to the private schema
+    try:
+        yield claim_pg_schema
+    finally:
+        patch.undo()
+        db.reset_pool()  # once per module: release the private-schema pool
+
+
 @pytest.fixture
-def trial_db(env, claim_pg_schema, monkeypatch, blob_store):
-    """The real platform pool pointed at the migrated private schema, so the
-    project store, lifecycle and trial actor read the same rows as the ledger."""
+def trial_db(env, _trial_pool, monkeypatch, blob_store):
+    """The real platform pool on the migrated private schema, so the project
+    store, lifecycle and trial actor read the same rows as the ledger."""
     import write_loop
 
-    claim_pg_schema.truncate()
-    backend = ClaimPostgresBackend(claim_pg_schema)
+    _trial_pool.truncate()
+    backend = ClaimPostgresBackend(_trial_pool)
     for org in (ORG_ID, ORG_A):
         backend.seed_org(org)
-    db = platform_link.platform_db()
-    db.reset_pool()
-    monkeypatch.setenv("DATABASE_URL", claim_pg_schema.schema_url)
+    monkeypatch.setenv("DATABASE_URL", _trial_pool.schema_url)
     monkeypatch.setattr(write_loop, "upload_backend_for_tenant", lambda org_id: blob_store)
     try:
         yield SimpleNamespace(backend=backend, cfg=studio_trial.load_config(),
                               blobs=blob_store.blobs)
     finally:
         studio_trial.set_services(None)
-        db.reset_pool()
 
 
 def _provisioned_guest(trial_db):
