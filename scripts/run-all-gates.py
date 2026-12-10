@@ -456,7 +456,7 @@ def build_suites() -> List[Suite]:
         Suite("server-guest-session-auth", "server tests/test_guest_session_auth.py", "pytest",
               SERVER, _py_pytest("tests/test_guest_session_auth.py"), 14),
         Suite("server-studio-trial", "server Studio guest trial: cookie, tenancy wall, metered turns",
-              "pytest", SERVER, _py_pytest("tests/test_studio_trial.py"), 48,
+              "pytest", SERVER, _py_pytest("tests/test_studio_trial.py"), 61,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL test requires DATABASE_URL",)),
         Suite("server-studio-trial-claim",
@@ -558,7 +558,7 @@ def build_suites() -> List[Suite]:
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         Suite("platform-studio-stripe", "platform Studio Stripe subscriptions, webhook and usage invoices",
               "pytest", REPO_PARENT,
-              _py_pytest(f"{repo_name}/platform/tests/test_studio_stripe.py"), 14,
+              _py_pytest(f"{repo_name}/platform/tests/test_studio_stripe.py"), 18,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         # --- scripts/ (cwd=SCRIPTS_DIR) --- #

@@ -45,6 +45,8 @@ from urllib.parse import urlsplit
 from psycopg import pq
 from psycopg.rows import dict_row
 
+from . import studio_legal
+
 _logger = logging.getLogger(__name__)
 
 STRIPE_API_BASE = "https://api.stripe.com"
@@ -89,6 +91,8 @@ CENT = Decimal("0.01")
 ACCOUNT_PAST_DUE = "ACCOUNT_PAST_DUE"
 SUBSCRIPTION_INACTIVE = "SUBSCRIPTION_INACTIVE"
 MONTHLY_CEILING_REACHED = "MONTHLY_CEILING_REACHED"
+CHECKOUT_TERMS_REQUIRED_MESSAGE = (
+    "You must accept the current Terms of Service and Privacy Policy before subscribing.")
 
 _STRIPE_ID = re.compile(r"[A-Za-z0-9_]{1,255}")
 _API_KEY = re.compile(r"[A-Za-z0-9_]{8,255}")
@@ -433,12 +437,38 @@ class _Tx:
 # --------------------------------------------------------------------------- #
 # Checkout
 # --------------------------------------------------------------------------- #
+def checkout_terms_gate(*, auto_renew_accepted: Any, terms_version: Optional[str],
+                        privacy_version: Optional[str]) -> Tuple[str, str]:
+    """The legal gates that need no database: current versions, then the
+    separate auto-renewal consent. -> (terms_version, privacy_version) in force.
+    Raises ``studio_legal.TermsRequiredError`` (409) before any Stripe call."""
+    versions = studio_legal.validate_versions(terms_version, privacy_version)
+    if auto_renew_accepted is not True:
+        raise studio_legal.TermsRequiredError(studio_legal.AUTO_RENEW_REQUIRED_MESSAGE)
+    return versions
+
+
 def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: str,
-                            cancel_url: str, http: Optional[Callable[..., Any]] = None,
+                            cancel_url: str, terms_accepted: Any, auto_renew_accepted: Any,
+                            terms_version: Optional[str] = None,
+                            privacy_version: Optional[str] = None,
+                            ip_hash: Optional[str] = None, actor_binding_id: Any = None,
+                            http: Optional[Callable[..., Any]] = None,
                             api_key: Optional[str] = None) -> Dict[str, str]:
-    """Create a Stripe subscription Checkout Session for one $9.99/mo plan."""
+    """Create a Stripe subscription Checkout Session for one $9.99/mo plan.
+
+    Money/legal invariant: no Stripe call runs unless the current versions,
+    ``auto_renew_accepted is True`` and either ``terms_accepted is True`` or a
+    stored current acceptance hold, and no checkout URL is returned unless the
+    ``context='checkout'`` acceptance row naming the session is committed."""
     org = _org_uuid(org_id)
+    terms, privacy = checkout_terms_gate(auto_renew_accepted=auto_renew_accepted,
+                                         terms_version=terms_version,
+                                         privacy_version=privacy_version)
     price, key = checkout_preflight(plan, success_url, cancel_url, api_key=api_key)
+    if terms_accepted is not True and not studio_legal.has_current_acceptance(
+            conn, principal_kind="org", principal_id=str(org)):
+        raise studio_legal.TermsRequiredError(CHECKOUT_TERMS_REQUIRED_MESSAGE)
     with _Tx(conn) as cur:
         cur.execute("INSERT INTO studio_accounts (org_id) VALUES (%s) "
                     "ON CONFLICT (org_id) DO NOTHING", (org,))
@@ -470,11 +500,24 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
         ("metadata[plan]", plan),
         ("subscription_data[metadata][org_id]", str(org)),
         ("subscription_data[metadata][plan]", plan),
+        ("metadata[terms_version]", terms),
+        ("metadata[privacy_version]", privacy),
+        ("metadata[auto_renew_accepted]", "true"),
+        ("subscription_data[metadata][terms_version]", terms),
+        ("subscription_data[metadata][privacy_version]", privacy),
+        ("subscription_data[metadata][auto_renew_accepted]", "true"),
     ], api_key=key, http=http)
     url = session.get("url")
     session_id = _stripe_id(session.get("id"))
     if not isinstance(url, str) or not url.startswith("https://") or session_id is None:
         raise StripeUnavailable("stripe checkout response is incomplete")
+    # Committed before the URL leaves this function; a failure here returns none.
+    with _Tx(conn) as cur:
+        studio_legal.record_acceptance(
+            cur, principal_kind="org", principal_id=str(org), context="checkout",
+            terms_version=terms, privacy_version=privacy, auto_renew_accepted=True,
+            ip_hash=ip_hash, actor_binding_id=actor_binding_id,
+            stripe_checkout_session_id=session_id)
     return {"checkout_url": url, "session_id": session_id}
 
 

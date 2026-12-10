@@ -47,6 +47,8 @@ from .studio_byok_api import router as studio_byok_router
 router.include_router(studio_byok_router)
 from .studio_stripe_api import router as studio_stripe_router
 router.include_router(studio_stripe_router)
+from .studio_legal_api import router as studio_legal_router
+router.include_router(studio_legal_router)
 LOGGER = logging.getLogger(__name__)
 
 

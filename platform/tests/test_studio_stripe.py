@@ -18,10 +18,13 @@ import uuid
 
 import pytest
 
+from leaf_platform import studio_legal
 from leaf_platform import studio_stripe as billing
 
 
 D = Decimal
+VERSION = studio_legal.DEFAULT_TERMS_VERSION
+TERMS = {"terms_accepted": True, "auto_renew_accepted": True}
 KEY = "sk_test_unitkey0123456789"
 WEBHOOK_SECRET = "whsec_unit_test_secret"
 ORIGINS = "https://studio.leafautomation.ai, http://localhost:3000"
@@ -106,6 +109,8 @@ def secrets(monkeypatch):
     monkeypatch.delenv(billing.STRIPE_SECRET_ID_ENV, raising=False)
     monkeypatch.delenv(billing.WEBHOOK_SECRET_ID_ENV, raising=False)
     monkeypatch.delenv(billing.ALLOW_LIVE_ENV, raising=False)
+    monkeypatch.delenv(studio_legal.TERMS_VERSION_ENV, raising=False)
+    monkeypatch.delenv(studio_legal.PRIVACY_VERSION_ENV, raising=False)
     return fake
 
 
@@ -245,6 +250,72 @@ def test_webhook_route_fails_closed_before_any_database_access(client, secrets, 
     assert client.post(url, content=big, headers={"Stripe-Signature": header}).status_code == 413
 
 
+def test_checkout_without_auto_renew_or_current_versions_is_409_before_any_stripe_call(
+        client, secrets, monkeypatch):
+    from leaf_platform import db
+
+    def no_db():
+        raise AssertionError("checkout took a database connection before the terms gate")
+
+    stripe = FakeStripe()
+    monkeypatch.setattr(db, "connection", no_db)
+    monkeypatch.setattr(billing, "_default_http", stripe)
+    monkeypatch.setenv(billing.PRICE_ENV["studio_usage"], "price_usage_test")
+    monkeypatch.setenv(billing.ALLOWED_ORIGINS_ENV, ORIGINS)
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
+    base = {"plan": "studio_usage", "success_url": OK_SUCCESS, "cancel_url": OK_CANCEL}
+    refused = [
+        {}, {"terms_accepted": True}, {"terms_accepted": True, "auto_renew_accepted": False},
+        {"terms_accepted": True, "auto_renew_accepted": None},
+        dict(TERMS, terms_version="2025-01-old"), dict(TERMS, privacy_version="2025-01-old"),
+    ]
+    for terms in refused:
+        response = client.post("/api/studio/billing/checkout", json=dict(base, **terms),
+                               headers={"X-Org-Id": str(uuid.uuid4())})
+        assert response.status_code == 409, (terms, response.text)
+        assert response.json()["code"] == "terms_required"
+    assert stripe.calls == []
+    for bad in ({"auto_renew_accepted": "true"}, dict(TERMS, accepted_marketing=True)):
+        response = client.post("/api/studio/billing/checkout", json=dict(base, **bad),
+                               headers={"X-Org-Id": str(uuid.uuid4())})
+        assert response.status_code == 422
+    with pytest.raises(studio_legal.TermsRequiredError):
+        studio_legal.record_acceptance(None, principal_kind="org", principal_id="x",
+                                       context="checkout", auto_renew_accepted=False)
+    assert stripe.calls == []
+
+
+def test_legal_accept_requires_a_write_actor_and_explicit_current_acceptance(
+        client, secrets, monkeypatch):
+    from fastapi import HTTPException
+
+    from leaf_platform import db
+    from leaf_platform import deps as platform_deps
+
+    def no_db():
+        raise AssertionError("legal accept took a database connection before its gate")
+
+    monkeypatch.setattr(db, "connection", no_db)
+    url = "/api/studio/legal/accept"
+    headers = {"X-Org-Id": str(uuid.uuid4())}
+    assert client.post(url, json={"terms_accepted": True}).status_code == 400  # no org
+    for body in ({}, {"terms_accepted": False}, {"terms_accepted": None},
+                 {"terms_accepted": True, "terms_version": "2025-01-old"},
+                 {"terms_accepted": True, "privacy_version": "2025-01-old"}):
+        response = client.post(url, json=body, headers=headers)
+        assert response.status_code == 409, (body, response.text)
+        assert response.json()["code"] == "terms_required"
+    for body in ({"terms_accepted": True, "context": "checkout"},
+                 {"terms_accepted": True, "org_id": str(uuid.uuid4())}):
+        assert client.post(url, json=body, headers=headers).status_code == 422
+
+    def refuse():
+        raise HTTPException(status_code=401, detail="authentication required")
+
+    client.app.dependency_overrides[platform_deps.get_write_actor] = refuse
+    assert client.post(url, json={"terms_accepted": True}, headers=headers).status_code == 401
+
+
 # --------------------------------------------------------------------------- #
 # PostgreSQL
 # --------------------------------------------------------------------------- #
@@ -285,6 +356,12 @@ class Org:
                    "turn_ref, usd, source, payer) VALUES (%s, 'org', %s, %s, %s, 'turn_usage', "
                    "'leaf_usage')", (uuid.uuid4(), str(self.id), f"t-{uuid.uuid4().hex}", D(amount)))
 
+    def acceptances(self):
+        return self.q("SELECT principal_kind, context, auto_renew_accepted, terms_version, "
+                      "privacy_version, actor_binding_id, stripe_checkout_session_id, ip_hash "
+                      "FROM studio_terms_acceptances WHERE principal_id = %s "
+                      "ORDER BY accepted_at, acceptance_id", (str(self.id),))
+
     def windows(self):
         return self.q("SELECT invoice_window_id, status, amount_usd, stripe_invoice_id, "
                       "stripe_invoice_item_id FROM studio_usage_invoices WHERE org_id = %s "
@@ -317,6 +394,8 @@ def org(make_org, monkeypatch):
     monkeypatch.setenv(billing.PRICE_ENV["studio_byok"], "price_byok_test")
     monkeypatch.setenv(billing.PRICE_ENV["studio_usage"], "price_usage_test")
     monkeypatch.setenv(billing.ALLOWED_ORIGINS_ENV, ORIGINS)
+    monkeypatch.delenv(studio_legal.TERMS_VERSION_ENV, raising=False)
+    monkeypatch.delenv(studio_legal.PRIVACY_VERSION_ENV, raising=False)
     url = db.get_database_url()
     opened = []
 
@@ -364,9 +443,11 @@ def test_migration_rejects_invalid_plan_status_and_digest(org):
 def test_checkout_creates_customer_once_and_subscription_sessions(org, client, secrets, monkeypatch):
     stripe = FakeStripe()
     first = billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,
-                                            cancel_url=OK_CANCEL, http=stripe, api_key=KEY)
+                                            cancel_url=OK_CANCEL, http=stripe, api_key=KEY,
+                                            **TERMS)
     second = billing.create_checkout_session(org.conn, org.id, "studio_byok", success_url=OK_SUCCESS,
-                                             cancel_url=OK_CANCEL, http=stripe, api_key=KEY)
+                                             cancel_url=OK_CANCEL, http=stripe, api_key=KEY,
+                                             **TERMS)
     assert first["checkout_url"].startswith("https://checkout.stripe.com/")
     assert first["session_id"] != second["session_id"]
     assert stripe.paths() == ["/v1/customers", "/v1/checkout/sessions", "/v1/checkout/sessions"]
@@ -381,14 +462,22 @@ def test_checkout_creates_customer_once_and_subscription_sessions(org, client, s
             "metadata[org_id]": str(org.id), "metadata[plan]": plan,
             "subscription_data[metadata][org_id]": str(org.id),
             "subscription_data[metadata][plan]": plan,
+            "metadata[terms_version]": VERSION, "metadata[privacy_version]": VERSION,
+            "metadata[auto_renew_accepted]": "true",
+            "subscription_data[metadata][terms_version]": VERSION,
+            "subscription_data[metadata][privacy_version]": VERSION,
+            "subscription_data[metadata][auto_renew_accepted]": "true",
         }
     assert org.account()["status"] == "inactive"  # checkout alone activates nothing
+    assert [(r["context"], r["auto_renew_accepted"], r["stripe_checkout_session_id"])
+            for r in org.acceptances()] == [("checkout", True, first["session_id"]),
+                                            ("checkout", True, second["session_id"])]
 
     secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
     monkeypatch.setattr(billing, "_default_http", stripe)
     headers = {"X-Org-Id": str(org.id)}
     url = "/api/studio/billing/checkout"
-    body = {"plan": "studio_usage", "success_url": OK_SUCCESS, "cancel_url": OK_CANCEL}
+    body = {"plan": "studio_usage", "success_url": OK_SUCCESS, "cancel_url": OK_CANCEL, **TERMS}
     response = client.post(url, json=body, headers=headers)
     assert response.status_code == 200 and response.json()["session_id"].startswith("cs_test_")
     assert stripe.paths().count("/v1/customers") == 1  # the stored customer is reused
@@ -399,7 +488,86 @@ def test_checkout_creates_customer_once_and_subscription_sessions(org, client, s
     assert client.post(url, json=body, headers=headers).status_code == 503
 
 
-def test_webhook_lifecycle_replay_and_payload_mismatch(org):
+def test_checkout_needs_terms_or_a_current_signup_acceptance_and_always_auto_renew(
+        org, client, secrets, monkeypatch):
+    stripe = FakeStripe()
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
+    monkeypatch.setattr(billing, "_default_http", stripe)
+    binding = uuid.uuid4()
+    headers = {"X-Org-Id": str(org.id), "X-Actor-Binding-Id": str(binding)}
+    url = "/api/studio/billing/checkout"
+    body = {"plan": "studio_usage", "success_url": OK_SUCCESS, "cancel_url": OK_CANCEL}
+    for terms in ({"auto_renew_accepted": True},
+                  {"auto_renew_accepted": True, "terms_accepted": False}):
+        response = client.post(url, json=dict(body, **terms), headers=headers)
+        assert response.status_code == 409 and response.json()["code"] == "terms_required"
+    with pytest.raises(studio_legal.TermsRequiredError):  # the function gates too
+        billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,
+                                        cancel_url=OK_CANCEL, http=stripe, api_key=KEY,
+                                        terms_accepted=False, auto_renew_accepted=True)
+    assert stripe.calls == [] and org.acceptances() == []
+
+    accept = "/api/studio/legal/accept"
+    assert client.post(accept, json={"terms_accepted": False}, headers=headers).status_code == 409
+    assert org.acceptances() == []
+    signed_up = client.post(accept, json={"terms_accepted": True, "terms_version": VERSION},
+                            headers=headers)
+    assert signed_up.status_code == 201, signed_up.text
+    assert signed_up.headers["cache-control"] == "no-store"
+    assert signed_up.json()["context"] == "signup"
+    rows = org.acceptances()
+    assert [(r["principal_kind"], r["context"], r["auto_renew_accepted"], r["actor_binding_id"],
+             r["terms_version"], r["privacy_version"]) for r in rows] == [
+        ("org", "signup", False, binding, VERSION, VERSION)]
+
+    # A prior sign-up acceptance never stands in for the auto-renewal consent.
+    for terms in ({}, {"auto_renew_accepted": False}, {"terms_accepted": True}):
+        response = client.post(url, json=dict(body, **terms), headers=headers)
+        assert response.status_code == 409 and response.json()["code"] == "terms_required"
+    assert stripe.calls == []
+
+    response = client.post(url, json=dict(body, auto_renew_accepted=True), headers=headers)
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+    params = stripe.calls[-1][1]
+    assert stripe.calls[-1][0] == "/v1/checkout/sessions"
+    assert (params["metadata[auto_renew_accepted]"], params["metadata[terms_version]"],
+            params["subscription_data[metadata][auto_renew_accepted]"]) == ("true", VERSION, "true")
+    last = org.acceptances()[-1]
+    assert (last["context"], last["auto_renew_accepted"], last["stripe_checkout_session_id"],
+            last["actor_binding_id"]) == ("checkout", True, session_id, binding)
+
+    # A newer policy version voids the old acceptance: a fresh explicit one is required.
+    monkeypatch.setenv(studio_legal.TERMS_VERSION_ENV, "2027-01-update")
+    calls = len(stripe.calls)
+    response = client.post(url, json=dict(body, auto_renew_accepted=True), headers=headers)
+    assert response.status_code == 409 and len(stripe.calls) == calls
+    stale = dict(body, terms_accepted=True, auto_renew_accepted=True, terms_version=VERSION)
+    assert client.post(url, json=stale, headers=headers).status_code == 409
+    assert len(stripe.calls) == calls
+
+
+def test_terms_acceptance_table_refuses_checkout_without_auto_renew(org):
+    from psycopg.errors import CheckViolation
+
+    insert = ("INSERT INTO studio_terms_acceptances (principal_kind, principal_id, terms_version, "
+              "privacy_version, context, auto_renew_accepted, ip_hash) "
+              "VALUES (%s, %s, %s, %s, %s, %s, %s)")
+    bad = [
+        ("org", str(org.id), VERSION, VERSION, "checkout", False, None),
+        ("tenant", str(org.id), VERSION, VERSION, "signup", False, None),
+        ("org", "", VERSION, VERSION, "signup", False, None),
+        ("org", str(org.id), "", VERSION, "signup", False, None),
+        ("org", str(org.id), VERSION, VERSION, "renewal", False, None),
+        ("org", str(org.id), VERSION, VERSION, "signup", False, "203.0.113.9"),
+    ]
+    for params in bad:
+        with pytest.raises(CheckViolation):
+            with org.conn.transaction():
+                org.conn.execute(insert, params)
+    org.conn.commit()
+    assert org.acceptances() == []
+
     org.q("INSERT INTO studio_accounts (org_id, stripe_customer) VALUES (%s, %s)",
           (org.id, org.customer))
     session = {"object": "checkout.session", "mode": "subscription", "customer": org.customer,

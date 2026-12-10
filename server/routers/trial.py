@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
 import deps
 import session_fanout
@@ -38,6 +38,10 @@ class StartRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     turnstile_token: StrictStr = Field(max_length=studio_trial.MAX_TURNSTILE_TOKEN_CHARS)
+    # Optional so an omission is a 409 terms_required, never a 422.
+    terms_accepted: Optional[StrictBool] = None
+    terms_version: Optional[StrictStr] = Field(default=None, min_length=1, max_length=64)
+    privacy_version: Optional[StrictStr] = Field(default=None, min_length=1, max_length=64)
 
 
 class TurnRequest(BaseModel):
@@ -123,7 +127,9 @@ def start(req: StartRequest, request: Request):
                 existing.guest_id, existing.workspace, existing.credit))
         result = studio_trial.start_trial(
             cfg, turnstile_token=req.turnstile_token,
-            remote_ip=studio_trial.client_ip(request))
+            remote_ip=studio_trial.client_ip(request),
+            terms_accepted=req.terms_accepted, terms_version=req.terms_version,
+            privacy_version=req.privacy_version)
     except TrialError as exc:
         return _refusal(exc)
     response = _json(201, studio_trial.workspace_body(
