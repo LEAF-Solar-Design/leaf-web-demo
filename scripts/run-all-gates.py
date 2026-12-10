@@ -558,7 +558,7 @@ def build_suites() -> List[Suite]:
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         Suite("platform-studio-stripe", "platform Studio Stripe subscriptions, webhook and usage invoices",
               "pytest", REPO_PARENT,
-              _py_pytest(f"{repo_name}/platform/tests/test_studio_stripe.py"), 18,
+              _py_pytest(f"{repo_name}/platform/tests/test_studio_stripe.py"), 20,
               uses_database=True, database_skip_reasons=(
                   r"PostgreSQL integration test requires DATABASE_URL",)),
         # --- scripts/ (cwd=SCRIPTS_DIR) --- #

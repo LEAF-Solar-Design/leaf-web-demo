@@ -48,6 +48,7 @@ class FakeStripe:
         self.calls = []
         self.fail = {}
         self.pay_status = "paid"
+        self.portal_body = None
         self._replay = {}
         self._next = 0
         self._lock = threading.Lock()
@@ -77,6 +78,10 @@ class FakeStripe:
                 body = {"id": f"ii_{n}"}
             elif path.endswith("/pay"):
                 body = {"id": path.split("/")[3], "status": self.pay_status}
+            elif path == "/v1/billing_portal/sessions":
+                body = {"id": f"bps_{n}", "url": f"https://billing.stripe.com/p/session/test_{n}"}
+                if self.portal_body is not None:
+                    body = self.portal_body
             else:
                 raise AssertionError(f"unexpected stripe path {path}")
             if key is not None:
@@ -109,6 +114,7 @@ def secrets(monkeypatch):
     monkeypatch.delenv(billing.STRIPE_SECRET_ID_ENV, raising=False)
     monkeypatch.delenv(billing.WEBHOOK_SECRET_ID_ENV, raising=False)
     monkeypatch.delenv(billing.ALLOW_LIVE_ENV, raising=False)
+    monkeypatch.delenv(billing.PORTAL_CONFIG_ENV, raising=False)
     monkeypatch.delenv(studio_legal.TERMS_VERSION_ENV, raising=False)
     monkeypatch.delenv(studio_legal.PRIVACY_VERSION_ENV, raising=False)
     return fake
@@ -316,6 +322,62 @@ def test_legal_accept_requires_a_write_actor_and_explicit_current_acceptance(
     assert client.post(url, json={"terms_accepted": True}, headers=headers).status_code == 401
 
 
+def test_portal_route_refuses_non_owner_bad_origin_extra_fields_and_live_key_before_stripe(
+        client, secrets, monkeypatch):
+    from types import SimpleNamespace
+
+    from leaf_platform import db, store
+    from leaf_platform import deps as platform_deps
+
+    def no_db():
+        raise AssertionError("the portal route took a database connection before its gates")
+
+    stripe = FakeStripe()
+    monkeypatch.setattr(db, "connection", no_db)
+    monkeypatch.setattr(billing, "_default_http", stripe)
+    monkeypatch.setenv(billing.ALLOWED_ORIGINS_ENV, ORIGINS)
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
+    url = "/api/studio/billing/portal"
+    good = {"return_url": "https://studio.leafautomation.ai/?billing=portal"}
+    headers = {"X-Org-Id": str(uuid.uuid4())}
+
+    for bad in ("https://evil.example/return", "javascript:alert(1)",
+                "http://studio.leafautomation.ai/", "https://studio.leafautomation.ai.evil.com/"):
+        response = client.post(url, json={"return_url": bad}, headers=headers)
+        assert response.status_code == 422, (bad, response.text)
+    for extra in ({"customer": "cus_other"}, {"org_id": str(uuid.uuid4())}):
+        response = client.post(url, json=dict(good, **extra), headers=headers)
+        assert response.status_code == 422, (extra, response.text)
+    assert client.post(url, json={}, headers=headers).status_code == 422
+
+    monkeypatch.setattr(billing, "_secret_cache", {})
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = "sk_live_realmoney0123"
+    response = client.post(url, json=good, headers=headers)
+    assert response.status_code == 503 and response.json()["detail"] == "stripe billing unavailable"
+    monkeypatch.setattr(billing, "_secret_cache", {})
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
+    monkeypatch.setenv(billing.PORTAL_CONFIG_ENV, "bpc bad id")
+    assert client.post(url, json=good, headers=headers).status_code == 503
+    monkeypatch.delenv(billing.PORTAL_CONFIG_ENV)
+    with pytest.raises(billing.StripeUnavailable, match="live"):
+        billing.portal_preflight(good["return_url"], api_key="rk_live_restricted0123")
+    assert billing.portal_preflight(good["return_url"], api_key=KEY) == (KEY, None)
+
+    # Live auth: only a verified owner reaches the handler; editors and viewers are 403.
+    org = uuid.uuid4()
+    roles = {}
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    monkeypatch.setattr(platform_deps, "_verified_identity", lambda _authz: SimpleNamespace(
+        platform_tenant_id=org, binding_id=roles["binding"]))
+    monkeypatch.setattr(store, "active_identity_role", lambda org_id, binding_id: roles["role"])
+    client.app.dependency_overrides[platform_deps.require_auth_when_live] = lambda: {"sub": "x"}
+    for role in ("editor", "viewer"):
+        roles.update(role=role, binding=uuid.uuid4())
+        response = client.post(url, json=good, headers={"Authorization": "Bearer test"})
+        assert response.status_code == 403, (role, response.text)
+    assert stripe.calls == []
+
+
 # --------------------------------------------------------------------------- #
 # PostgreSQL
 # --------------------------------------------------------------------------- #
@@ -467,6 +529,12 @@ def test_checkout_creates_customer_once_and_subscription_sessions(org, client, s
             "subscription_data[metadata][terms_version]": VERSION,
             "subscription_data[metadata][privacy_version]": VERSION,
             "subscription_data[metadata][auto_renew_accepted]": "true",
+            "subscription_data[description]": {
+                "studio_usage": "Leaf Automation Studio Usage ($9.99/month + metered API usage "
+                                "at cost, renews monthly until canceled)",
+                "studio_byok": "Leaf Automation Studio BYOK ($9.99/month, renews monthly "
+                               "until canceled)",
+            }[plan],
         }
     assert org.account()["status"] == "inactive"  # checkout alone activates nothing
     assert [(r["context"], r["auto_renew_accepted"], r["stripe_checkout_session_id"])
@@ -898,6 +966,59 @@ def test_invoice_upcoming_attaches_remainder_once_and_retries_failed_attach(org)
     assert org.webhook("invoice.upcoming", dict(upcoming, period_end=1893456001),
                        http=stripe) == (200, {"received": True, "attached": False})
     assert len(stripe.calls) == 2 and org.unbilled() == 1
+
+
+def test_portal_uses_only_the_stored_customer_and_never_creates_one(
+        org, client, secrets, monkeypatch):
+    stripe = FakeStripe()
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
+    monkeypatch.setattr(billing, "_default_http", stripe)
+    url = "/api/studio/billing/portal"
+    return_url = "https://studio.leafautomation.ai/?billing=portal"
+    headers = {"X-Org-Id": str(org.id)}
+    missing = {"code": "no_billing_customer",
+               "detail": "No billing account exists for this organization yet."}
+
+    response = client.post(url, json={"return_url": return_url}, headers=headers)  # no row
+    assert (response.status_code, response.json()) == (409, missing)
+    assert org.account() is None  # the portal never inserts an account
+    org.q("INSERT INTO studio_accounts (org_id) VALUES (%s)", (org.id,))  # customer NULL
+    response = client.post(url, json={"return_url": return_url}, headers=headers)
+    assert (response.status_code, response.json()) == (409, missing)
+    with pytest.raises(billing.NoBillingCustomer):
+        billing.create_portal_session(org.conn, org.id, return_url=return_url, http=stripe,
+                                      api_key=KEY)
+    assert stripe.calls == [] and org.account()["stripe_customer"] is None
+
+    org.q("UPDATE studio_accounts SET stripe_customer = %s WHERE org_id = %s",
+          (org.customer, org.id))
+    response = client.post(url, json={"return_url": return_url}, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert set(body) == {"portal_url", "session_id"}
+    assert body["portal_url"].startswith("https://billing.stripe.com/")
+    assert body["session_id"].startswith("bps_")
+    assert stripe.calls == [("/v1/billing_portal/sessions",
+                             {"customer": org.customer, "return_url": return_url}, None)]
+
+    monkeypatch.setenv(billing.PORTAL_CONFIG_ENV, "bpc_test_config")
+    billing.create_portal_session(org.conn, org.id, return_url=return_url, http=stripe,
+                                  api_key=KEY)
+    assert stripe.calls[-1][1] == {"customer": org.customer, "return_url": return_url,
+                                   "configuration": "bpc_test_config"}
+    monkeypatch.delenv(billing.PORTAL_CONFIG_ENV)
+
+    for incomplete in ({"id": "bps_1", "url": "http://billing.stripe.com/x"},
+                       {"id": "bps_1"}, {"url": "https://billing.stripe.com/x"}):
+        stripe.portal_body = incomplete
+        assert client.post(url, json={"return_url": return_url},
+                           headers=headers).status_code == 503
+    stripe.portal_body = None
+    stripe.fail["/v1/billing_portal/sessions"] = 400
+    assert client.post(url, json={"return_url": return_url}, headers=headers).status_code == 502
+    assert stripe.paths().count("/v1/customers") == 0
+    assert org.account()["stripe_customer"] == org.customer
 
 
 def test_account_route_reports_decimal_strings(org, client):

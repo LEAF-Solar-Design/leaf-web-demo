@@ -56,11 +56,21 @@ STRIPE_SECRET_ID_ENV = "LEAF_STUDIO_STRIPE_SECRET_ID"
 WEBHOOK_SECRET_ID_ENV = "LEAF_STUDIO_STRIPE_WEBHOOK_SECRET_ID"
 ALLOW_LIVE_ENV = "LEAF_STUDIO_STRIPE_ALLOW_LIVE"
 ALLOWED_ORIGINS_ENV = "LEAF_STUDIO_CHECKOUT_ALLOWED_ORIGINS"
+# Optional Stripe Customer Portal configuration id (bpc_...); unset uses the
+# account's default portal configuration.
+PORTAL_CONFIG_ENV = "LEAF_STUDIO_STRIPE_PORTAL_CONFIGURATION"
 PRICE_ENV = {
     "studio_byok": "LEAF_STUDIO_STRIPE_PRICE_BYOK",
     "studio_usage": "LEAF_STUDIO_STRIPE_PRICE_USAGE",
 }
 PLANS = ("studio_byok", "studio_usage")
+# Sent as subscription_data[description] so Stripe's own invoices and billing
+# records carry the recurring plan terms (Cal. Bus. & Prof. Code 17602(a)(3)).
+_SUBSCRIPTION_DESCRIPTIONS = {
+    "studio_byok": "Leaf Automation Studio BYOK ($9.99/month, renews monthly until canceled)",
+    "studio_usage": ("Leaf Automation Studio Usage ($9.99/month + metered API usage at cost, "
+                     "renews monthly until canceled)"),
+}
 LIVE_KEY_PREFIXES = ("sk_live_", "rk_live_")
 
 SECRET_TTL_S = 300
@@ -148,6 +158,10 @@ class StripeCardDeclined(StripeRequestError):
 
 class CheckoutRefused(ValueError):
     """The checkout request is invalid (plan or redirect origin); 422."""
+
+
+class NoBillingCustomer(ValueError):
+    """The org has no Stripe customer yet; the portal route answers 409."""
 
 
 class SignatureError(ValueError):
@@ -506,6 +520,7 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
         ("subscription_data[metadata][terms_version]", terms),
         ("subscription_data[metadata][privacy_version]", privacy),
         ("subscription_data[metadata][auto_renew_accepted]", "true"),
+        ("subscription_data[description]", _SUBSCRIPTION_DESCRIPTIONS[plan]),
     ], api_key=key, http=http)
     url = session.get("url")
     session_id = _stripe_id(session.get("id"))
@@ -519,6 +534,57 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
             ip_hash=ip_hash, actor_binding_id=actor_binding_id,
             stripe_checkout_session_id=session_id)
     return {"checkout_url": url, "session_id": session_id}
+
+
+# --------------------------------------------------------------------------- #
+# Customer Portal (manage payment methods, invoices, online cancellation)
+# --------------------------------------------------------------------------- #
+def portal_preflight(return_url: Any, *,
+                     api_key: Optional[str] = None) -> Tuple[str, Optional[str]]:
+    """Validate a portal request before any database or Stripe access.
+
+    Returns ``(api_key, portal_configuration_id or None)``. A return URL whose
+    origin is not allow-listed is CheckoutRefused (422); a missing or refused
+    live key, or a malformed configuration id, is StripeUnavailable (503).
+    """
+    validate_redirect_url(return_url, "return_url")
+    key = resolve_api_key(api_key)
+    configuration = os.environ.get(PORTAL_CONFIG_ENV, "").strip()
+    if not configuration:
+        return key, None
+    if not _STRIPE_ID.fullmatch(configuration):
+        raise StripeUnavailable("stripe portal configuration is invalid")
+    return key, configuration
+
+
+def create_portal_session(conn: Any, org_id: Any, *, return_url: str,
+                          http: Optional[Callable[..., Any]] = None,
+                          api_key: Optional[str] = None) -> Dict[str, str]:
+    """Create a Stripe Customer Portal session for the org's stored customer.
+
+    Money invariant: the customer is read only from ``studio_accounts`` (never
+    from the caller) and is never created here; an org without one raises
+    NoBillingCustomer before any Stripe call. The read transaction commits
+    before the Stripe request.
+    """
+    org = _org_uuid(org_id)
+    key, configuration = portal_preflight(return_url, api_key=api_key)
+    with _Tx(conn) as cur:
+        row = cur.execute("SELECT stripe_customer FROM studio_accounts WHERE org_id = %s",
+                          (org,)).fetchone()
+    customer = row["stripe_customer"] if row else None
+    if customer is None:
+        raise NoBillingCustomer("no billing customer for this organization")
+    params = [("customer", customer), ("return_url", return_url)]
+    if configuration is not None:
+        params.append(("configuration", configuration))
+    session = _stripe_post("/v1/billing_portal/sessions", params, api_key=key, http=http)
+    url = session.get("url")
+    session_id = _stripe_id(session.get("id"))
+    if (not isinstance(url, str) or not url.startswith("https://") or len(url) > MAX_URL
+            or session_id is None):
+        raise StripeUnavailable("stripe portal response is incomplete")
+    return {"portal_url": url, "session_id": session_id}
 
 
 # --------------------------------------------------------------------------- #
