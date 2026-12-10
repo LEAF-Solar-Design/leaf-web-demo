@@ -434,7 +434,7 @@ def env(monkeypatch):
     monkeypatch.setenv("LEAF_GUEST_SECRET", "guest-upload-secret-for-tests")
     monkeypatch.setenv("LEAF_GUEST_CAP_HMAC_SECRET", "guest-cap-hmac-for-tests")
     monkeypatch.setenv("LEAF_TURNSTILE_SECRET_KEY", "turnstile-secret-for-tests")
-    monkeypatch.setenv("LEAF_TRIAL_ANTHROPIC_API_KEY", "sk-ant-trial-test-0123456789abcdef")
+    monkeypatch.setenv("LEAF_TRIAL_ANTHROPIC_API_KEY", "trial-test-key-not-real")
     monkeypatch.setenv("LEAF_TRIAL_ORG_ID", ORG_ID)
 
 
