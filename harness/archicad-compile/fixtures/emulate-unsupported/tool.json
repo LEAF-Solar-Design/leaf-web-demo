@@ -1,0 +1,17 @@
+{
+  "name": "fixture-emulate-unsupported",
+  "version": "1.0.0",
+  "description": "Emulator fixture: walls, a slab and polylines read back, deleted and moved, then (unless probe_unsupported is false) a raw Ctx.Ac.Call to CreateZones, which the emulator does not implement.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "probe_unsupported": { "type": "boolean", "description": "Call the unimplemented CreateZones command (default true)." }
+    }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.write"],
+  "hosts": { "archicad_min": 28 },
+  "timeout_ms": 60000,
+  "idempotent": false
+}

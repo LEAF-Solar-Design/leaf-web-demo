@@ -1,0 +1,14 @@
+bool probe = Ctx.Args.Value<bool?>("probe_unsupported") ?? true;
+var walls = Ctx.Ac.CreateWalls(new[] { (new Pt(0, 0), new Pt(4, 0)), (new Pt(4, 0), new Pt(4, 3)) }, 3.0, 0.3);
+var slabs = Ctx.Ac.CreateSlabs(new List<IReadOnlyList<Pt>> { new List<Pt> { new Pt(0, 0), new Pt(4, 0), new Pt(4, 3), new Pt(0, 3) } }, 0.0, 0.2);
+Ctx.Ac.CreatePolylines(new List<IReadOnlyList<Pt>> { new List<Pt> { new Pt(0, -1), new Pt(4, -1) } });
+var scratch = Ctx.Ac.CreatePolylines(new List<IReadOnlyList<Pt>> { new List<Pt> { new Pt(9, 9), new Pt(10, 10) } });
+Ctx.Ac.Delete(scratch);
+var readWalls = Ctx.Ac.GetElements("Wall");
+var details = Ctx.Ac.GetDetails(readWalls);
+Ctx.Ac.Move(slabs, 0, 0, 0.5);
+Ctx.Ac.FitInWindow();
+Ctx.Log("walls " + readWalls.Count + ", details " + details.Count);
+Ctx.Cancel.ThrowIfCancellationRequested();
+if (probe) Ctx.Ac.Call("CreateZones");
+return new { walls = readWalls.Count, details = details.Count, polylines = Ctx.Ac.GetElements("Polyline").Count };
