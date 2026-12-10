@@ -427,7 +427,12 @@ def test_branch_source_accept_header_does_not_request_package(tmp_path, monkeypa
     package = author_router.stage_status_route(change.change_set_id, Request({
         "type": "http", "query_string": b"view=package",
     }), tenant)
-    assert package.status_code == 404
+    assert package.status_code == 200
+    assert package.headers["Content-Type"] == "application/zip"
+    reviewer = author_router.stage_status_route(change.change_set_id, Request({
+        "type": "http", "query_string": b"view=package",
+    }), deps.TenantContext(TENANT, subject="auth0|reviewer", tier="hosted_pro"))
+    assert reviewer.status_code == 404
 
 
 @pytest.mark.parametrize(("scenario", "reason"), [
