@@ -25,7 +25,6 @@ from collections.abc import Mapping
 SAFE_PATHS = frozenset({
     "docs/adn-purchase-walkthrough.md",
     "docs/adn-membership-reinstate-email-draft.md",
-    "server/tests/test_catalog_digest_boundary.py",
 })
 
 # Audit: no file under web/, harness/, dispatch/, vendor/, .codebuild/ or the
@@ -46,7 +45,7 @@ DEPENDENCY_ROOTS = frozenset({
     "deploy", "auth0", "contract", "data", "da", "engine", "executor",
     "device-agent", "tools", "docs", ".codebuild", ".github",
 })
-ROOT_FAMILY_IDS = frozenset({"web-demo-gate"})
+ROOT_FAMILY_IDS = frozenset()
 _COLLECTIONS = (list, tuple, set, frozenset)
 
 
