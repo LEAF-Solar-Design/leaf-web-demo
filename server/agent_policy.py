@@ -975,6 +975,7 @@ _HARDCODED_DEFAULTS: Dict[str, Any] = {
             "description": "Platform self-edit (R7, W14 admin lane): propose a BRANCH-ONLY change to the platform repo itself, then land it into the standing branch->PR->review->merge->staging-canary->prod pipeline. Reachable only by the operator-granted `admin` tier (the sole platform_customize grant), only when LEAF_CUSTOMIZATION_R7_MODE=internal lists the tenant, and every invocation takes a fresh approval. Fundamental paths (auth, billing, agent spine) additionally require the out-of-band co-sign secret before landing (docs/ADMIN-SELF-EDIT-LANE.md).",
             "rung": 7, "required_capability": "platform_customize",
             "policy": "always-confirm", "tenant_tightenable": False,
+            "studio_direct": "deny",
             "dispatch": {"kind": "app_api",
                          "routes": ["POST /api/platform/customize",
                                     "GET /api/platform/customize/*",
@@ -1388,7 +1389,10 @@ def apply_tier_overrides(pol: AgentPolicy, action: AgentAction, tier: Optional[s
     if not fields:
         return action
     updates = dict(fields)
-    if "policy" in fields and fields["policy"] != action.policy:
+    # A retuned policy voids a studio_direct auto-allow, but never a deny
+    # (clearing "deny" would loosen the action for Studio sessions).
+    if ("policy" in fields and fields["policy"] != action.policy
+            and action.studio_direct != "deny"):
         updates["studio_direct"] = None
     return dataclasses.replace(action, **updates)
 
@@ -1429,7 +1433,8 @@ def apply_tenant_overlay(action: AgentAction, overlay: Optional[Dict[str, Any]])
                 f"tenant overlay for {action.name}: overlays can only TIGHTEN "
                 f"({action.policy} -> {new_policy} is a loosening)")
         updates["policy"] = new_policy
-        updates["studio_direct"] = None
+        if action.studio_direct != "deny":
+            updates["studio_direct"] = None
     if "enabled" in entry:
         enabled = security_bool(entry["enabled"], field=f"tenant overlay {action.name}.enabled")
         if enabled and not action.enabled:

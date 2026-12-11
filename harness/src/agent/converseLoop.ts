@@ -66,6 +66,11 @@ import type {
 const SPINE_TOOL_NAMES = BASE_SPINE_TOOL_NAMES;
 type SpineToolName = (typeof SPINE_TOOL_NAMES)[number];
 
+/** Refusal for platform self-edits in a studio_direct session (the app gate denies
+ *  the same call as platform_edit_disabled_in_studio). */
+export const STUDIO_PLATFORM_EDIT_DENIED =
+  "Studio sessions cannot edit platform code. Use the Builds panel Test tool or author_tool.";
+
 // --------------------------------------------------------------------------- //
 // Structured errors (the HTTP shell maps these onto section-18 status codes).
 // --------------------------------------------------------------------------- //
@@ -755,6 +760,9 @@ export class ConverseLoop {
         if ((name === "finish_project" || name === "integration_import_original") && planMode && !planApproved) {
           return { behavior: "deny", message: "propose a plan first and wait for approval" };
         }
+        if (name === "customize_platform" && isStudioDirect(input.contextPacket)) {
+          return { behavior: "deny", message: STUDIO_PLATFORM_EDIT_DENIED };
+        }
         if (isSpineTool(name)) {
           return { behavior: "allow", updatedInput: toolInput };
         }
@@ -1321,6 +1329,9 @@ export class ConverseLoop {
         return err(`unknown tool: ${toolName}`);
       }
       if (tool === "propose_plan" && !instant.planMode) return err("plan mode is off");
+      if (tool === "customize_platform" && instant.studioDirect === true) {
+        return err(STUDIO_PLATFORM_EDIT_DENIED);
+      }
       if ((tool === "finish_project" || tool === "integration_import_original") && instant.planMode && (!instant.planApproved || planProposed)) {
         return err("propose a plan first and wait for approval");
       }
@@ -1652,6 +1663,7 @@ export class ConverseLoop {
     };
 
     const names = SPINE_TOOL_NAMES.filter(name =>
+      (instant.studioDirect !== true || name !== "customize_platform") &&
       (instant.planMode || name !== "propose_plan") &&
       (!instant.planMode || instant.planApproved || name !== "finish_project"));
     return { list: () => names, execute };

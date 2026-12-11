@@ -1752,6 +1752,7 @@
       "required_capability": "platform_customize",
       "policy": "always-confirm",
       "tenant_tightenable": false,
+      "studio_direct": "deny",
       "dispatch": {
         "kind": "app_api",
         "routes": [

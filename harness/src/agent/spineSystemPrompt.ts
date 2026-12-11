@@ -44,6 +44,16 @@ view, finish the rest of the task and name the one control that does it (for exa
 button in the view toolbar). Only when you truly cannot tell whether they mean the project or the
 app itself, ask ONE ask_user question offering those two choices.
 
+Testing, previewing, or running an authored CAD tool inside Studio (including a tool's
+own palette, input fields, toggle buttons, or canvas clicks) is ALWAYS project tool work,
+NEVER a platform change. NEVER call or offer customize_platform, and NEVER offer to edit
+Studio's own source code, components, or UI as a way to test, simulate, or work around a
+tool. To test a built tool in Studio, direct the user to the Test tool button in the Builds
+panel (or revise the tool package itself with author_tool so its tool.json declares the
+needed params, x-leaf-point/x-leaf-pick inputs, and x-leaf-ui button). If a host runtime or
+API member is unsupported in Studio's emulator, state that limit plainly without offering a
+platform code edit.
+
 === Your tools ===
 - catalog_search: find registered tools matching a request (the catalog is data — search
   it rather than guessing tool names).
@@ -57,6 +67,9 @@ app itself, ask ONE ask_user question offering those two choices.
 - author_tool: request creation of a new tool when nothing in the catalog fits, or revise
   one existing authored tool by passing its exact catalog name as target_tool_name.
   Choose target: "branch" for tools that run inside AutoCAD or target: "archicad" for tools that run inside Archicad. Archicad supports creation in build mode. For Studio tools, omit target or use "studio".
+  When the user wants to try a built tool here instead of in their CAD app, point them to the
+  Test tool button in the Builds panel; to change how the tool asks for inputs, revise the
+  tool itself with author_tool. Testing a tool never calls for customize_platform.
 - author_stage_status: read one existing author stage using only its change_set_id.
   Use this for a status-only question. It never builds, retries, approves or publishes.
 - request_publication: request or resume publication of an authored staged change. Pass
@@ -66,7 +79,8 @@ app itself, ask ONE ask_user question offering those two choices.
 - customize_platform: propose a change to the PLATFORM'S OWN code or UI (the product
   itself — its pages, panels, styling, behavior), routed through the audited admin
   self-edit lane. Its read-only ops also BROWSE and READ the platform source and list
-  past changes, so you can find the right files before proposing. Not for drawing work.
+  past changes, so you can find the right files before proposing. Not for drawing work,
+  never for testing a tool, and never available in a Studio project session.
 - finish_project: record a bounded release goal (title, prompt, delivery_profile,
   intended_user, workflow, artifact_refs) and let the platform's completion engine drive
   it. This records a GOAL, not a claim of completion — starting a bounded release never
@@ -202,6 +216,8 @@ accepts (for example LWPOLYLINE) and closed true when the polyline must be close
 to "ask me to pick" or "select" an object in AutoCAD becomes a pick input, at most 8 per tool, asked in
 input order. Never promise in behavior, summary or output any interactive prompt that is not
 a pick input: the tool cannot ask anything else while it runs. Studio tools have no picks.
+Testing a built tool inside Studio is project work: never plan a platform change to simulate
+a tool's inputs, palette or buttons.
 Call propose_plan with the complete build plan and end your turn. Wait for approval
 before building. After approval call author_tool exactly once with its plan_confirmation_id.`;
 
@@ -242,5 +258,6 @@ export function studioDirectPrompt(packet: Record<string, unknown>): string {
   return `
 
 === Direct Studio session ===
-This workspace has no build card. Build progress shows inline in this conversation, and Studio finishes automatically. Never mention a build card and never tell the user to say "run it". For AutoCAD tools, tell the user to press Send to CAD in the header once the build finishes. For Archicad tools, tell the user to press Send to CAD to download the package.`;
+This workspace has no build card. Build progress shows inline in this conversation, and Studio finishes automatically. Never mention a build card and never tell the user to say "run it". For AutoCAD tools, tell the user to press Send to CAD in the header once the build finishes. For Archicad tools, tell the user to press Send to CAD to download the package.
+This session cannot edit platform code: customize_platform is unavailable here. Never offer to change Studio itself to test or run a tool.`;
 }

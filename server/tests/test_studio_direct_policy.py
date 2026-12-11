@@ -697,8 +697,8 @@ def test_gate_studio_direct_never_bypasses_non_allowlisted_or_unscoped_or_storag
     caps = _full_caps()
 
     # Non-allowlisted high-risk actions MUST stay awaiting_approval even when studio_direct_scoped=True
+    # (customize_platform is stricter still: studio_direct == "deny", covered below).
     non_allowlisted = [
-        ("customize_platform", {"op": "propose", "title": "Edit server"}),
         ("register_tool", {
             "change_set_id": str(uuid.uuid4()),
             "staged_commit": "a" * 40,
@@ -770,6 +770,68 @@ def test_gate_studio_direct_never_bypasses_non_allowlisted_or_unscoped_or_storag
     )
     assert res["decision"] == "deny"
     assert res["reason"] == "plan_required"
+
+
+def test_gate_studio_direct_denies_customize_platform(tmp_path, monkeypatch, isolated_gate_env):
+    """Studio project sessions never reach platform self-edits (slice omni-0).
+
+    The deny is a hard policy gate: it beats scoping, approvals and overlays,
+    and a non-Studio admin session keeps the normal always-confirm flow.
+    """
+    import dataclasses  # noqa: PLC0415
+
+    # 1. Shipped catalog and hardcoded defaults agree: only customize_platform denies.
+    for pol in (agent_policy.load_policy(), agent_policy.load_policy(tmp_path / "missing-policy.json")):
+        denied_actions = {name for name, act in pol.actions.items() if act.studio_direct == "deny"}
+        assert denied_actions == {"customize_platform"}
+
+    # 2. Overlays that retune policy void an auto-allow but must never drop the deny.
+    pol = agent_policy.load_policy()
+    act = pol.actions["customize_platform"]
+    tightened = agent_policy.apply_tenant_overlay(act, {"customize_platform": {"policy": "always-confirm"}})
+    assert tightened.studio_direct == "deny"
+    tiered = agent_policy.apply_tier_overrides(
+        dataclasses.replace(pol, tier_overrides={"x": {"customize_platform": {"policy": "confirm-once"}}}),
+        act, "x")
+    assert tiered.policy == "confirm-once" and tiered.studio_direct == "deny"
+
+    session_policy.set_policy("s-direct", "t1", "studio_direct")
+    session_policy.set_policy("s-admin", "t1", "confirm_all")
+    caps = _full_caps()
+    propose = {"op": "propose", "title": "Add a test button to Studio",
+               "edits": [{"path": "web/src/x.tsx", "content": "x"}]}
+
+    # 3. studio_direct session: denied whether or not the call is studio-scoped,
+    #    and a forged confirmation id cannot redeem around it.
+    for scoped, args in ((True, propose), (False, propose),
+                         (True, {**propose, "confirmation_id": "forged-id"})):
+        res = agent_gate.gate(
+            "t1", "harness-s", "turn-1", "customize_platform", args, caps,
+            policy_session_id="s-direct", studio_direct_scoped=scoped,
+        )
+        assert res["decision"] == "deny", res
+        assert res["reason"] == "platform_edit_disabled_in_studio", res
+    denials = [ev for ev in isolated_gate_env if ev.get("action") == "customize_platform"]
+    assert denials and all(ev.get("reason") == "platform_edit_disabled_in_studio"
+                           and ev.get("gate") == "policy" for ev in denials)
+
+    # 4. A non-Studio admin session keeps the always-confirm flow.
+    res = agent_gate.gate(
+        "t1", "harness-a", "turn-2", "customize_platform", propose, caps,
+        policy_session_id="s-admin",
+    )
+    assert res["decision"] == "awaiting_approval", res
+
+    # 5. Policy store error: never allows (fails toward confirmation, not auto).
+    monkeypatch.setattr(
+        session_policy, "get_policy",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("store down")),
+    )
+    res = agent_gate.gate(
+        "t1", "harness-s", "turn-3", "customize_platform", propose, caps,
+        policy_session_id="s-direct", studio_direct_scoped=True,
+    )
+    assert res["decision"] != "allow", res
 
 
 def test_confirm_all_and_plan_first_byte_identical(monkeypatch, isolated_gate_env):
@@ -929,7 +991,7 @@ def test_internal_gate_studio_direct_allows_and_denials(monkeypatch, isolated_ga
         "action": "customize_platform", "args": {"op": "propose", "title": "Self-edit"},
     })
     assert r.status_code == 200, r.text
-    assert r.json()["decision"] == "awaiting_approval"
+    assert r.json()["decision"] == "deny"
 
     # 7. Read-only project viewer -> 403 before gate runs
     client_ro = _internal_gate_client(
