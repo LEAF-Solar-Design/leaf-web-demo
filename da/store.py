@@ -407,6 +407,10 @@ def manifest_key(tenant_id: str, drawing_id: str) -> str:
     return f"{drawing_prefix(tenant_id, drawing_id)}/manifest.json"
 
 
+def cad_sync_state_key(tenant_id: str, drawing_id: str) -> str:
+    return f"{drawing_prefix(tenant_id, drawing_id)}/cad-sync-state.json"
+
+
 def checkout_lock_key(tenant_id: str, drawing_id: str) -> str:
     """Object key of the drawing's cross-process checkout lock file.
 
@@ -1089,9 +1093,8 @@ def _read(local_path: str) -> bytes:
         return fh.read()
 
 
-def _pg_manifest(tenant_id: str, drawing_id: str) -> dict:
-    db = _db()
-    with db.cursor() as cur:
+def _pg_manifest(tenant_id: str, drawing_id: str, *, cursor=None) -> dict:
+    with (_db().cursor() if cursor is None else contextlib.nullcontext(cursor)) as cur:
         cur.execute(
             """
             SELECT head, latest, checkout_holder, checkout_acquired_at,
@@ -1152,6 +1155,32 @@ def load_manifest(backend: StorageBackend, tenant_id: str, drawing_id: str) -> d
         return _pg_manifest(sanitize_id(tenant_id), sanitize_id(drawing_id))
     raw = backend.get(manifest_key(tenant_id, drawing_id))
     return json.loads(raw.decode("utf-8"))
+
+
+@contextlib.contextmanager
+def cad_sync_state_guard(backend: StorageBackend, tenant_id: str, drawing_id: str):
+    """Serialize sidecar writes with drawing head changes and upload purge."""
+    if authority_mode() == "postgres":
+        tid, did = sanitize_id(tenant_id), sanitize_id(drawing_id)
+        with _db().cursor() as cur:
+            # Take locks in the same order as upload purge and guarded ingest.
+            cur.execute("""
+                SELECT status FROM drawing_upload_attempts
+                WHERE tenant_id = %s AND drawing_id = %s FOR UPDATE
+                """, (tid, did))
+            upload = cur.fetchone()
+            if upload is not None and upload["status"] in {"purging", "purged"}:
+                raise KeyError(manifest_key(tid, did))
+            cur.execute("""
+                SELECT 1 FROM drawing_store_manifests
+                WHERE tenant_id = %s AND drawing_id = %s FOR UPDATE
+                """, (tid, did))
+            if cur.fetchone() is None:
+                raise KeyError(manifest_key(tid, did))
+            yield _pg_manifest(tid, did, cursor=cur)
+    else:
+        with legacy_drawing_guard(backend, tenant_id, drawing_id):
+            yield load_manifest(backend, tenant_id, drawing_id)
 
 
 def save_manifest(backend: StorageBackend, tenant_id: str, drawing_id: str, manifest: dict) -> None:

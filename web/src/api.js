@@ -1930,6 +1930,21 @@ export async function getDrawingVersionPlan(drawingId, version) {
   })
 }
 
+export async function getDrawingSyncStatus(drawingId) {
+  return http(`/api/drawings/${encodeURIComponent(drawingId)}/sync-status`, {
+    headers: { 'X-Tenant-Id': TENANT, ...guestDrawingHeaders(drawingId) },
+    cache: 'no-store',
+  }, 5000)
+}
+
+export async function ackDrawingSync(drawingId, { cursorVersion, direction }) {
+  return http(`/api/drawings/${encodeURIComponent(drawingId)}/sync-ack`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT, ...guestDrawingHeaders(drawingId) },
+    body: JSON.stringify({ cursor_version: cursorVersion, direction }),
+  }, 5000)
+}
+
 // GET /api/operator/sessions -> {sessions:[...]}. Slice 10b's act-scope
 // palette artifact index. Operator-gated at the server (contract/OPERATOR.md
 // §1-2): a caller with no granted operator principal gets 404. That is not a
