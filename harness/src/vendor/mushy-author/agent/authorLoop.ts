@@ -19,6 +19,7 @@ import {
   type BranchAuthorResult, type BranchAuthorRunner,
 } from "./branchTargetPrompt.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
+import { revitTargetPrompt } from "./revitTargetPrompt.js";
 import {
   prepareBoundBranchPackage, submitBranchToolProposal, type BranchSubmissionResult,
 } from "./tools/submitBranchToolProposal.js";
@@ -607,8 +608,8 @@ export class AuthorLoop {
     compileAttempts: BranchCompileAttempt[],
     revision?: { packagePath: string; version: string },
   ): Promise<{ submission: BranchSubmissionResult; run: BranchAuthorResult }> {
-    const archicad = request.target === "archicad";
-    const target = archicad ? "archicad" : "branch";
+    const target = request.target === "archicad" || request.target === "revit" ? request.target : "branch";
+    const scriptHost = target !== "branch";
     scrub.progress?.("grant");
     const lease = request.credentialGrant === undefined && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
       ? await this.ports.oauth.acquireGrant(tenantId) : null;
@@ -625,9 +626,10 @@ export class AuthorLoop {
     try {
       scrub.progress?.("model");
       run = await this.branchRunner({
-        description, systemPrompt: archicad ? archicadTargetPrompt(request.toolName)
+        description, systemPrompt: target === "archicad" ? archicadTargetPrompt(request.toolName)
+          : target === "revit" ? revitTargetPrompt(request.toolName)
           : withApprovedToolName(branchTargetPrompt(revision), request.toolName), repoDir, grant,
-        ...(archicad ? { target, toolName: request.toolName } : {}),
+        ...(scriptHost ? { target, toolName: request.toolName } : {}),
         fsTenantRepo: new FsTenantRepo(repoDir),
         submitBranchToolProposal: async proposal => {
           if (submission) throw new AuthorLoopError("V16: only one branch package may be submitted", 422);
@@ -636,12 +638,12 @@ export class AuthorLoop {
           let { manifest, files } = prepareBoundBranchPackage(proposal, session, now, request.toolName, target);
           let sourceDecoded: BranchCompileAttempt["source_decoded"];
           let decodedRefusal: { entities: number; diagnostics: string[] } | undefined;
-          if (archicad || !branchCompileDisabled()) {
+          if (scriptHost || !branchCompileDisabled()) {
             scrub.progress?.("compile", compileAttempts.length + 1);
             // Keep the checked proposal stable across the asynchronous compiler call.
             proposal = snapshotUntrusted(proposal);
-            let outcome = await branchCompileCheck(manifest.name, files, archicad ? { host: "archicad" } : undefined);
-            if (!archicad && outcome.status === "refused" && outcome.decision === "compile_failed" &&
+            let outcome = await branchCompileCheck(manifest.name, files, scriptHost ? { host: target } : undefined);
+            if (!scriptHost && outcome.status === "refused" && outcome.decision === "compile_failed" &&
                 outcome.structured.some(d => (d.file === "main.csx" || d.file === `${manifest.name}/main.csx` ||
                   d.file === `branch-tools/${manifest.name}/main.csx`) && CSHARP_PARSER_ERROR_CODES.has(d.code))) {
               // Decode only what the bounded attempt row can disclose (8 rows, 10000 entities).
@@ -687,7 +689,7 @@ export class AuthorLoop {
               });
             }
             if (outcome.status === "refused") {
-              const hint = !archicad && Object.entries(files).some(([p, src]) => p.endsWith(".csx") && /&(?:amp|lt|gt|quot);/.test(src))
+              const hint = !scriptHost && Object.entries(files).some(([p, src]) => p.endsWith(".csx") && /&(?:amp|lt|gt|quot);/.test(src))
                 ? " (source contains HTML entities; write C# operators such as && < > literally)" : "";
               let message = ("compile failed: " + outcome.diagnostics.slice(0, 10).join("; ")).slice(0, 1500 - hint.length) + hint;
               if (decodedRefusal) {
@@ -697,7 +699,7 @@ export class AuthorLoop {
               }
               throw new BranchCompileRefusal(path, message, { summary: outcome.summary, diagnostics: outcome.structured });
             }
-            if (!archicad) {
+            if (!scriptHost) {
               const outcome48 = await branchCompileCheck(manifest.name, files, { target: "net48" });
               const floor = branchHostFloor(outcome48);
               const hosts = manifest.hosts;
@@ -1482,9 +1484,9 @@ export class AuthorLoop {
       console.info(`[harness] author job change_set_id=${changeSetId} attempt=${attempt} stage=${stage} elapsed_ms=${Date.now() - startedAt}`);
     };
     progress("start");
-    if (request.target !== undefined && request.target !== "studio" && request.target !== "branch" && request.target !== "archicad") {
+    if (request.target !== undefined && request.target !== "studio" && request.target !== "branch" && request.target !== "archicad" && request.target !== "revit") {
       progress("failure");
-      throw new AuthorLoopError('target must be "studio", "branch", or "archicad"', 400);
+      throw new AuthorLoopError('target must be "studio", "branch", "archicad", or "revit"', 400);
     }
     const scrub: ScrubState = {
       held: [],
@@ -1494,8 +1496,8 @@ export class AuthorLoop {
       progress,
     };
     try {
-      if (request.target === "archicad" && (request.targetToolName !== undefined || request.revisionBaseCommit !== undefined)) {
-        throw new AuthorLoopError("Archicad revisions are unavailable", 422);
+      if ((request.target === "archicad" || request.target === "revit") && (request.targetToolName !== undefined || request.revisionBaseCommit !== undefined)) {
+        throw new AuthorLoopError(`${request.target === "revit" ? "Revit" : "Archicad"} revisions are unavailable`, 422);
       }
       // P4-S2c: only the studio author runner meters USD; never run a budgeted
       // staging on a runner that cannot enforce the cap (fails closed).
@@ -1550,7 +1552,8 @@ export class AuthorLoop {
           const paths = await runFenced(() => this.branchGit(change.dir, [
             "diff", "--name-only", "--no-renames", "-z", change.expectedBaseSha, stagedSha,
           ]).split("\0"));
-          const stagedTarget = paths.some(path => path.startsWith("archicad-tools/")) ? "archicad"
+          const stagedTarget = paths.some(path => path.startsWith("revit-tools/")) ? "revit"
+            : paths.some(path => path.startsWith("archicad-tools/")) ? "archicad"
             : paths.some(path => path.startsWith("branch-tools/")) ? "branch" : "studio";
           if (stagedTarget !== target) {
             throw new AuthorLoopError(`staged ${stagedTarget} change cannot be resumed as ${target}`, 409);
@@ -1561,12 +1564,12 @@ export class AuthorLoop {
             branchMetadata.package_path !== `${target}-tools/${request.targetToolName}`) {
             throw new AuthorLoopError("branch retry target does not match the staged package", 409);
           }
-          if (target === "archicad" && request.toolName !== undefined &&
-            branchMetadata?.package_path !== `archicad-tools/${request.toolName}`) {
-            throw new AuthorLoopError("Archicad retry tool name does not match the staged package", 409);
+          if ((target === "archicad" || target === "revit") && request.toolName !== undefined &&
+            branchMetadata?.package_path !== `${target}-tools/${request.toolName}`) {
+            throw new AuthorLoopError(`${target} retry tool name does not match the staged package`, 409);
           }
           const catalogDigest = await runFenced(() => createHash("sha256")
-            .update(target === "archicad"
+            .update(target === "archicad" || target === "revit"
               ? this.branchGit(change.dir, ["show", `${request.expectedBaseSha}:${REGISTRY_FILE}`])
               : readFileSync(join(change.dir, REGISTRY_FILE)))
             .digest("hex"));
@@ -1624,7 +1627,7 @@ export class AuthorLoop {
             ).digest("hex");
             const message = `stage ${target} tool: ${submission.manifest.name}`;
             let stagedCommit: string;
-            if (target === "archicad") {
+            if (target === "archicad" || target === "revit") {
               // Write the checked bytes directly to the index, bypassing clean
               // filters. Keep the commit detached until its blobs are verified.
               for (const [path, source] of Object.entries(submission.contents)) {
@@ -1647,17 +1650,17 @@ export class AuthorLoop {
             }
             for (const [path, source] of Object.entries(submission.contents)) {
               const blob = `${stagedCommit}:${submission.package_path}/${path}`;
-              if (target === "archicad") {
+              if (target === "archicad" || target === "revit") {
                 const bytes = Buffer.from(source, "utf8");
                 const expectedBlob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
                 if (this.branchGit(change.dir, ["rev-parse", blob]).trim() !== expectedBlob) {
-                  throw new AuthorLoopError("committed Archicad package differs from compiled bytes", 422);
+                  throw new AuthorLoopError(`committed ${target === "revit" ? "Revit" : "Archicad"} package differs from compiled bytes`, 422);
                 }
               } else if (this.branchGit(change.dir, ["show", blob]) !== source) {
                 throw new AuthorLoopError("committed branch package differs from submitted bytes", 422);
               }
             }
-            if (target === "archicad") {
+            if (target === "archicad" || target === "revit") {
               try {
                 this.branchGit(change.dir, ["update-ref", change.ref, stagedCommit, change.expectedBaseSha]);
               } catch (error) {
@@ -1781,10 +1784,13 @@ export class AuthorLoop {
         changes.createOrResume(request.changeSetId, request.expectedBaseSha));
       try {
         const existingStage = change.stagedSha;
-        if (existingStage !== null && await runFenced(() => this.branchGit(change.dir, [
-          "diff", "--name-only", "--no-renames", "-z", change.expectedBaseSha, existingStage, "--", "archicad-tools/",
-        ]).length > 0)) {
-          throw new AuthorLoopError("staged archicad change cannot be resumed as a removal", 409);
+        const cadChanges = existingStage !== null ? await runFenced(() => this.branchGit(change.dir, [
+          "diff", "--name-only", "--no-renames", "-z", change.expectedBaseSha, existingStage, "--", "archicad-tools/", "revit-tools/",
+        ])) : "";
+        if (cadChanges.length > 0) {
+          throw new AuthorLoopError(cadChanges.split("\0").some(path => path.startsWith("revit-tools/"))
+            ? "staged revit change cannot be resumed as a removal"
+            : "staged archicad change cannot be resumed as a removal", 409);
         }
         if (existingStage === null) {
           const registryPath = join(change.dir, REGISTRY_FILE);
@@ -1839,7 +1845,7 @@ export class AuthorLoop {
    * and CAS-updates main.
    */
   async publish(receipt: StagedCustomizationReceipt & { target?: StageCustomizationRequest["target"] }, expectedMainSha: string): Promise<{ commit: string }> {
-    if (receipt.target === "archicad") throw new AuthorLoopError("Archicad packages cannot be published", 422);
+    if (receipt.target === "archicad" || receipt.target === "revit") throw new AuthorLoopError(`${receipt.target === "revit" ? "Revit" : "Archicad"} packages cannot be published`, 422);
     return this.withTenantRepoLease(receipt.tenant_id, async (runFenced) => {
       const { bare, coordination } = this.lifecyclePorts();
       const bareRepo = await runFenced(() => bare.call(this.ports.tenantRepo, receipt.tenant_id));
@@ -1854,9 +1860,10 @@ export class AuthorLoop {
         // the caller omits or substitutes receipt metadata.
         const paths = this.branchGit(bareRepo.dir, [
           "diff-tree", "--root", "-m", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z",
-          stagedCommit, "--", "archicad-tools/",
+          stagedCommit, "--", "archicad-tools/", "revit-tools/",
         ]);
-        if (paths.length > 0) throw new AuthorLoopError("Archicad packages cannot be published", 422);
+        if (paths.length > 0) throw new AuthorLoopError(paths.split("\0").some(path => path.startsWith("revit-tools/"))
+          ? "Revit packages cannot be published" : "Archicad packages cannot be published", 422);
       });
       await coordination.authorizePublish(receipt, expectedMainSha);
       if (bareRepo.publishAuthoritatively) {

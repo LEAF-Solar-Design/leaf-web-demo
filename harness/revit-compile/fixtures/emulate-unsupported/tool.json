@@ -1,0 +1,1 @@
+{"name":"fixture-emulate-unsupported","version":"1.0.0","description":"Exercises Revit emulator commands.","entry":"main.csx","params":{"type":"object","properties":{"probe_unsupported":{"type":"boolean"}}},"returns":{"type":"object"},"capabilities":["drawing.read","drawing.write"],"hosts":{"revit_min":2025},"timeout_ms":60000,"idempotent":false}

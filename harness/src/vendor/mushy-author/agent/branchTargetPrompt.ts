@@ -8,6 +8,7 @@ import {
 import { grantSecrets, redactSecrets } from "../redact.js";
 import { carriedFailureCategory, safeErrorMessage, withFailureCategory } from "./captureGuards.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
+import { revitTargetPrompt } from "./revitTargetPrompt.js";
 import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js";
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
@@ -310,8 +311,9 @@ export async function runBranchTargetSession(
 ): Promise<BranchAuthorResult> {
   try {
     const archicad = input.target === "archicad";
-    const targetLabel = archicad ? "Archicad" : "branch";
-    const systemPrompt = archicad ? archicadTargetPrompt(input.toolName) : input.systemPrompt;
+    const revit = input.target === "revit";
+    const targetLabel = archicad ? "Archicad" : revit ? "Revit" : "branch";
+    const systemPrompt = archicad ? archicadTargetPrompt(input.toolName) : revit ? revitTargetPrompt(input.toolName) : input.systemPrompt;
     // Keep the SDK's heavy declaration graph out of the harness build.
     const sdk = options.sdkImport ? await options.sdkImport()
       : await import(["@anthropic-ai", "claude-agent-sdk"].join("/")) as BranchAuthorSdk;
@@ -344,11 +346,13 @@ export async function runBranchTargetSession(
       // unknown keys so the submission validator can refuse them with V2.
       sdk.tool("submitBranchToolProposal", archicad
         ? "Validate and stage exactly one Archicad package. Returns V1..V18 diagnostics on refusal."
+        : revit ? "Validate and stage exactly one Revit package. Returns V1..V18 diagnostics on refusal."
         : "Validate V1..V18 feedback and publish exactly one branch package; returns rule diagnostics on refusal.", z.looseObject({
         name: z.string(), version: z.string(), description: z.string(),
         params: z.record(z.string(), z.unknown()), returns: z.record(z.string(), z.unknown()),
         capabilities: z.array(z.string()),
         hosts: archicad ? z.looseObject({}).describe('Expected {"archicad_min":28}.')
+          : revit ? z.looseObject({}).describe('Expected {"revit_min":2025} (integer 2025..2027).')
           : z.looseObject({ min_release: z.number(), min_host_api: z.number() }),
         timeout_ms: z.number(), idempotent: z.boolean(), main_csx: z.string(),
         lib: z.record(z.string(), z.string()),
@@ -474,6 +478,7 @@ export async function runBranchTargetSession(
     }), { input: 0, output: 0 });
     return {
       preview: input.target === "archicad" ? "Archicad C# package authored. Awaiting server validation."
+        : input.target === "revit" ? "Revit C# package authored. Awaiting server validation."
         : "Branch C# package authored; awaiting server validation and review.",
       telemetry: {
         turns: final ? typeof final.num_turns === "number" ? final.num_turns : turns : messages.size,

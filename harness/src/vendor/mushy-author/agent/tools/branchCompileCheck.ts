@@ -20,13 +20,13 @@ export interface BranchCompileSummary {
 type UnavailableCode = "not_configured" | "timeout" | "spawn_failed" | "bad_output" | "busy";
 export type BranchCompileOutcome = (
   | { status: "accept"; allowlistSha256: string }
-  | { status: "accept"; host: "archicad"; allowlistSha256?: never }
+  | { status: "accept"; host: "archicad" | "revit"; allowlistSha256?: never }
   | { status: "refused"; decision: "malformed" | "compile_failed"; diagnostics: string[]; structured: BranchCompileDiagnostic[] }
   | { status: "unavailable"; code: UnavailableCode }
 ) & { ms: number; summary: BranchCompileSummary };
 
 export interface BranchCompileOptions {
-  host?: "archicad";
+  host?: "archicad" | "revit";
   target?: "net8" | "net48";
   bin?: string;
   refs?: string;
@@ -180,14 +180,14 @@ function parseOutput(stdout: Buffer, exit: number | null, ms: number): BranchCom
 }
 
 function parseArchicadOutput(
-  stdout: Buffer, exit: number | null, ms: number, packageName: string, files: Record<string, string>,
+  stdout: Buffer, exit: number | null, ms: number, packageName: string, files: Record<string, string>, host: "archicad" | "revit",
 ): BranchCompileOutcome {
   try {
     const doc = archicadReport.parse(parseJsonLine(stdout));
     const { version } = JSON.parse(files["tool.json"]) as { version: string };
     if (doc.tool !== packageName || doc.version !== version) return unavailable("bad_output", ms);
     if (exit === 0 && doc.ok && doc.decision === "compiled" && doc.diagnostics.length === 0 && doc.error === undefined) {
-      return { status: "accept", host: "archicad", ms, summary: { pass: true, decision: "accept", errors: 0 } };
+      return { status: "accept", host, ms, summary: { pass: true, decision: "accept", errors: 0 } };
     }
     if (exit === 1 && !doc.ok && doc.decision === "compile_failed") {
       const structured = doc.diagnostics.map(d => ({
@@ -247,8 +247,8 @@ async function runChecker(
 }
 
 export async function branchCompileCheck(packageName: string, files: Record<string, string>, opts: BranchCompileOptions = {}): Promise<BranchCompileOutcome> {
-  const archicad = opts.host === "archicad";
-  const check = archicad ? null : opts.target === "net48" ? testNet48Check : testCheck;
+  const scriptHost = opts.host === "archicad" || opts.host === "revit" ? opts.host : null;
+  const check = scriptHost ? null : opts.target === "net48" ? testNet48Check : testCheck;
   if (check) {
     try { return await check(packageName, files, opts); }
     catch (error) {
@@ -258,15 +258,16 @@ export async function branchCompileCheck(packageName: string, files: Record<stri
   }
   const start = performance.now();
   const deadline = start + (opts.timeoutMs ?? 30_000);
-  const bin = opts.bin ?? (archicad ? process.env.LEAF_ARCHICAD_COMPILE_BIN
+  const bin = opts.bin ?? (scriptHost === "archicad" ? process.env.LEAF_ARCHICAD_COMPILE_BIN
+    : scriptHost === "revit" ? process.env.LEAF_REVIT_COMPILE_BIN
     : opts.target === "net48" ? process.env.LEAF_BRANCH_COMPILE_NET48_BIN : process.env.LEAF_BRANCH_COMPILE_BIN);
-  const refs = archicad ? undefined : opts.refs ?? process.env.LEAF_BRANCH_COMPILE_REFS;
-  if (!bin || (!archicad && !refs)) return unavailable("not_configured", 0);
+  const refs = scriptHost ? undefined : opts.refs ?? process.env.LEAF_BRANCH_COMPILE_REFS;
+  if (!bin || (!scriptHost && !refs)) return unavailable("not_configured", 0);
   if (!await acquire(deadline)) return unavailable("busy", Math.round(performance.now() - start));
   try {
-    const dir = await mkdtemp(join(tmpdir(), archicad ? "archicad-compile-" : "branch-compile-"));
+    const dir = await mkdtemp(join(tmpdir(), scriptHost ? `${scriptHost}-compile-` : "branch-compile-"));
     try {
-      if (archicad) {
+      if (scriptHost) {
         const entries = Object.entries(files);
         if (entries.some(([path]) => path !== "main.csx" && path !== "tool.json" && !/^lib\/[a-z0-9][a-z0-9-]*\.csx(?![\s\S])/.test(path))) {
           return unavailable("bad_output", Math.round(performance.now() - start));
@@ -274,7 +275,7 @@ export async function branchCompileCheck(packageName: string, files: Record<stri
         if (entries.some(([path]) => path.startsWith("lib/"))) await mkdir(join(dir, "lib"));
         for (const [path, source] of entries) await writeFile(join(dir, path), source, "utf8");
         return await runChecker(opts.command ?? [resolve(bin)], ["check", resolve(dir)], dir, refs, start, deadline,
-          (stdout, exit, ms) => parseArchicadOutput(stdout, exit, ms, packageName, files));
+          (stdout, exit, ms) => parseArchicadOutput(stdout, exit, ms, packageName, files, scriptHost));
       }
       await writeFile(join(dir, "package.zip"), storedZip(packageName, files));
       return await runChecker(opts.command ?? [bin], ["--package", join(dir, "package.zip")], dir, refs, start, deadline, parseOutput);

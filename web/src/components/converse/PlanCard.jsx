@@ -165,12 +165,14 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
     <header className="inline-card-header"><small>Plan · Revision {revision}</small><h4>{plan.title}</h4>
       <div className="inline-meta">
         <span>{plan.target === 'archicad' ? 'Runs inside Archicad'
-          : plan.target === 'branch' ? 'Runs inside AutoCAD' : 'Runs in Studio'}</span>
+          : plan.target === 'revit' ? 'Runs inside Revit'
+            : plan.target === 'branch' ? 'Runs inside AutoCAD' : 'Runs in Studio'}</span>
         <span>{plan.change_kind === 'revise' ? `Revise ${plan.target_tool_name}` : `New tool ${plan.tool_name}`}</span>
       </div>
     </header>
     <p>{plan.summary}</p>
     {plan.target === 'archicad' && <p>Studio stages the package for the Archicad runner.</p>}
+    {plan.target === 'revit' && <p>Studio stages a Revit package to download from the build card; it is not published.</p>}
     <Items title="Behavior" items={plan.behavior} ordered />
     <div><h5>Inputs</h5>{plan.inputs?.length ? <div className="inline-table-wrap"><table aria-label="Inputs">
       <thead><tr>{['Name', 'Type', 'Default', 'Description'].map((name) => <th key={name}>{name}</th>)}</tr></thead>

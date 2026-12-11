@@ -5,6 +5,7 @@ import subprocess
 import time
 import zipfile
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -161,6 +162,64 @@ def archicad_package():
     }
 
 
+def revit_plan():
+    return {**archicad_plan(), "target": "revit"}
+
+
+def revit_package():
+    files = archicad_package()
+    manifest = json.loads(files["tool.json"])
+    manifest["hosts"] = {"revit_min": 2025}
+    return {**files, "tool.json": json.dumps(manifest).encode(),
+            "main.csx": b'return new { count = Ctx.Rv.GetSelection().Count };\n'}
+
+
+def test_revit_plan_policy_and_target(agent_env, tmp_path, monkeypatch):
+    plan = revit_plan()
+    assert build_plan.validate_plan(plan) == plan
+    assert "Target: Revit tool" in build_plan.render_description(plan)
+    contract = json.loads((Path(__file__).parents[2] / "contract/build-plan.v1.schema.json").read_text())
+    Draft202012Validator(contract).validate(plan)
+    with pytest.raises(build_plan.BuildPlanError, match="change_kind"):
+        build_plan.validate_plan({**plan, "change_kind": "revise", "target_tool_name": NAME})
+    with pytest.raises(build_plan.BuildPlanError, match="tool_name"):
+        build_plan.validate_plan({**plan, "tool_name": "ab"})
+    assert "revit" in agent_policy.load_policy().actions["author_tool"].args_schema["properties"]["target"]["enum"]
+    assert "revit" in agent_policy.load_policy(tmp_path / "missing-policy.json").actions["author_tool"].args_schema["properties"]["target"]["enum"]
+    monkeypatch.setattr(customization_flags, "plan_mode_enabled", lambda _: False)
+    assert agent_gate.gate(TENANT, "session-a", "turn-a", "author_tool",
+                           {"target": "revit", "description": "Create a floor."}, FULL_CAPS,
+                           subject=AUTHOR, plan_mode=False)["decision"] == "awaiting_approval"
+    assert _stage_targets(AuthorRequest(target="revit"), True) == {"target": "revit"}
+    with pytest.raises(CustomizationServiceError, match="revit_target_unavailable"):
+        _stage_targets(AuthorRequest(target="revit", mode="one_off"), False)
+
+
+def test_revit_package_host_range_and_pick_refusal():
+    files = revit_package()
+    for year in (2025, 2026, 2027):
+        manifest = json.loads(files["tool.json"])
+        manifest["hosts"] = {"revit_min": year}
+        checked = check_branch_package({**files, "tool.json": json.dumps(manifest).encode()}, NAME, target="revit")
+        assert checked.ok, checked.failures
+    for hosts in ({"revit_min": 2024}, {"revit_min": 2028}, {"revit_min": 2025, "extra": 1},
+                  {"archicad_min": 28}, {"min_release": 2025, "min_host_api": 2}):
+        manifest["hosts"] = hosts
+        checked = check_branch_package({**files, "tool.json": json.dumps(manifest).encode()}, NAME, target="revit")
+        assert "V10" in {f["rule"] for f in checked.failures}
+    manifest["hosts"] = {"revit_min": 2025}
+    manifest["params"]["properties"] = {"nested": {"type": "array", "items": {"type": "string", "x-leaf-pick": {}}}}
+    checked = check_branch_package({**files, "tool.json": json.dumps(manifest).encode()}, NAME, target="revit")
+    assert "V7" in {f["rule"] for f in checked.failures}
+
+
+def test_revit_budgeted_stage_fails_closed(stage_environment):
+    service, _, admission = stage_environment
+    with pytest.raises(CustomizationServiceError, match="budget_target_unsupported") as error:
+        service.stage(**admission, target="revit", budget_usd=Decimal("1.00"))
+    assert error.value.status_code == 422
+
+
 def test_archicad_package_hosts_and_nested_picks():
     branch = reference_package()
     assert check_branch_package(branch, NAME).ok
@@ -198,9 +257,9 @@ def commit_package(tmp_path, target):
     git("add", "registry.json")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD")
-    root = ROOT if target == "archicad" else f"branch-tools/{NAME}"
-    files = archicad_package() if target == "archicad" else reference_package()
-    if target == "archicad":
+    root = f"{target}-tools/{NAME}"
+    files = archicad_package() if target == "archicad" else revit_package() if target == "revit" else reference_package()
+    if target in ("archicad", "revit"):
         files["main.csx"] = b"// Long script fixture\n" * 13_000 + files["main.csx"]
     for path, data in files.items():
         destination = repo / root / path
@@ -261,7 +320,7 @@ def stage_receipt(change, staged, digest, root, files):
     }
 
 
-@pytest.mark.parametrize("target", ["branch", "archicad"])
+@pytest.mark.parametrize("target", ["branch", "archicad", "revit"])
 def test_plan_off_unpublished_cad_iteration_keeps_tool_name(tmp_path, monkeypatch, stage_environment, target):
     service, _, admission = stage_environment
     repo, base, _, _, _, _ = commit_package(tmp_path, target)
@@ -295,11 +354,12 @@ def test_plan_off_published_branch_iteration_stays_revision(monkeypatch, stage_e
     assert revision_base == [(TENANT, base, NAME)]
 
 
+@pytest.mark.parametrize("target", ["archicad", "revit"])
 @pytest.mark.parametrize("plan_mode", [True, False], ids=["approved-plan", "plan-off-named-create"])
-def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stage_environment, plan_mode):
+def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stage_environment, plan_mode, target):
     service, tenant, admission = stage_environment
     store = service.store
-    repo, base, staged, digest, root, files = commit_package(tmp_path, "archicad")
+    repo, base, staged, digest, root, files = commit_package(tmp_path, target)
     monkeypatch.setattr(service, "_stage_admission_base", lambda *_, **__: (base, None))
     monkeypatch.setattr(customization_service, "_bare_repo", lambda _: repo / ".git")
     if plan_mode:
@@ -307,7 +367,7 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
         monkeypatch.setattr(turn_runner, "turn_plan_choice", lambda *_: True)
         monkeypatch.setattr(build_stage_authority, "mint", lambda *_: "leased-turn")
         gate_args = (TENANT, admission["authority_session_id"], admission["authority_turn_id"])
-        proposed = agent_gate.gate(*gate_args, "propose_build_plan", {"plan": archicad_plan()},
+        proposed = agent_gate.gate(*gate_args, "propose_build_plan", {"plan": {**archicad_plan(), "target": target}},
                                    FULL_CAPS, subject=AUTHOR, plan_mode=True)
         assert proposed["decision"] == "awaiting_approval", proposed
         confirmation = proposed["confirmation_id"]
@@ -319,9 +379,9 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
         with pytest.raises(CustomizationServiceError, match="plan_binding_mismatch"):
             service.enqueue_stage(**admission, target="branch")
     else:
-        admission.update(target="archicad", target_tool_name=NAME)
+        admission.update(target=target, target_tool_name=NAME)
     queued = service.enqueue_stage(**admission)
-    assert queued["target"] == "archicad"
+    assert queued["target"] == target
     change = store.get_change_set(tenant_id=TENANT, change_set_id=queued["change_set_id"])
     assert store.get_stage_grant(TENANT, change.change_set_id)["dispatches"] == 0
     source_args = {"change_set_id": change.change_set_id, "admit_review_call": lambda _: True}
@@ -338,7 +398,7 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
 
     def post(url, *, json, headers, **_):
         assert url == "http://harness.invalid/author/stage"
-        assert json["target"] == "archicad"
+        assert json["target"] == target
         assert json["toolName"] == NAME
         assert "targetToolName" not in json
         if not plan_mode:
@@ -353,7 +413,7 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
     with pytest.raises(CustomizationServiceError, match="invalid_staged_receipt"):
         service._validate_receipt({**receipt, "target": "branch"}, change)
     if not plan_mode:
-        other_root = "archicad-tools/other-name"
+        other_root = f"{target}-tools/other-name"
         wrong_name = stage_receipt(change, staged, digest, other_root, files)
         with pytest.raises(CustomizationServiceError, match="plan_binding_mismatch"):
             service._validate_receipt(wrong_name, change)
@@ -363,7 +423,7 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
     assert customization_stage_worker.run_once("worker-a", service=service)
     assert store.get_stage_grant(TENANT, change.change_set_id)["dispatches"] == (0 if plan_mode else 1)
     status = service.stage_status(tenant=tenant, change_set_id=change.change_set_id)
-    assert status["target"] == "archicad"
+    assert status["target"] == target
     assert status["result"]["branch_package"]["name"] == NAME
     assert status["compile"]["attempts"] == [
         {**attempts[0], "diagnostics": [
@@ -418,6 +478,7 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
     assert download.headers["Content-Type"] == "application/zip"
     assert download.headers["Cache-Control"] == "private, no-store"
     assert download.headers["X-Leaf-Source-Commit"] == staged
+    assert download.headers["X-Leaf-Package-Target"] == target
     with pytest.raises(ChangeSetNotFoundError):
         service.stage_source(tenant=deps.TenantContext("tenant-b", subject=AUTHOR), package=True, **source_args)
     monkeypatch.setattr(customization_flags, "inline_review_enabled", lambda _: False)
@@ -431,7 +492,7 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
         lambda: service.publish(tenant=tenant, request=publish, confirmation_id="approval", idempotency_key="publish-a"),
         lambda: service.authorize_publish_callback(tenant_id=TENANT, receipt=receipt, expected_main_sha=base),
     ):
-        with pytest.raises(CustomizationServiceError, match="archicad_publication_unavailable") as error:
+        with pytest.raises(CustomizationServiceError, match=f"{target}_publication_unavailable") as error:
             entry()
         assert error.value.status_code == 409
     assert store.get_publication_request(tenant_id=TENANT, change_set_id=change.change_set_id) is None

@@ -431,7 +431,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         const published = [next.status, next.publication?.state, decision?.status].includes('published')
         const awaitingRun = published && next.target === 'branch' && !next.branch?.last_run
         pollStopped.current = next.status === 'failed' || next.status === 'deleted' || denied || next.review?.decision === 'request_changes'
-          || (next.target === 'archicad' && next.status === 'staged')
+          || ((next.target === 'archicad' || next.target === 'revit') && next.status === 'staged')
           || ['denied', 'superseded', 'rolled_back'].includes(next.publication?.state)
           || [next.status, decision?.status].includes('denied')
           || (published && !awaitingRun)
@@ -466,9 +466,12 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const receipt = stage?.receipt
   const reportedReview = stage?.review?.decision
   const reportedPublication = stage?.publication?.state
-  const archicadBuild = [stage?.target, stage?.plan?.target, receipt?.target, proposal?.plan?.target].includes('archicad')
+  const packageHost = [stage?.target, stage?.plan?.target, receipt?.target, proposal?.plan?.target]
+    .find(target => target === 'archicad' || target === 'revit')
+  const packageBuild = !!packageHost
+  const packageLabel = packageHost === 'revit' ? 'Revit' : 'Archicad'
   useEffect(() => {
-    if (!visible || !receipt?.staged_commit || decision || archicadBuild) return
+    if (!visible || !receipt?.staged_commit || decision || packageBuild) return
     const controller = new AbortController()
     const { signal } = controller
     const read = async () => {
@@ -494,12 +497,12 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     }
     void read()
     return () => controller.abort()
-  }, [changeSetId, receipt?.staged_commit, visible, decision, refresh, reportedReview, reportedPublication, archicadBuild])
+  }, [changeSetId, receipt?.staged_commit, visible, decision, refresh, reportedReview, reportedPublication, packageBuild])
 
   const plan = reviewPlan(stage, proposal)
   const branchBuild = plan?.target === 'branch' || stage?.target === 'branch'
   // A Studio build is a Python tool that runs only in Studio; AutoCAD syncs Branch packages only.
-  const studioBuild = !branchBuild && !archicadBuild
+  const studioBuild = !branchBuild && !packageBuild
     && [stage?.target, stage?.plan?.target, plan?.target, proposal?.plan?.target].includes('studio')
   const startedAt = Date.parse(stage?.stage_started_at)
   const elapsed = Date.now() - startedAt
@@ -518,7 +521,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const approvalReady = Boolean(plan && sourceReady)
   const self = context?.approval_kind_if_approved === 'self'
   const latest = attempts.at(-1)
-  const cadBuild = branchBuild || archicadBuild
+  const cadBuild = branchBuild || packageBuild
   const compile = latest ? attemptLabel(latest) : cadBuild ? '' : notApplicable
   const files = receipt?.package_files || stage?.result?.package_files || [stage?.result?.tool?.entry].filter(Boolean)
   const publicationState = terminalPublicationStates.includes(reportedPublication) ? reportedPublication
@@ -530,7 +533,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     && packageVersion.trim() === packageVersion && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(packageVersion)
   const failedCompile = ['refused', 'failed', 'compile_failed'].includes(resultLabel(latest))
     || /compile/.test(string(stage?.error?.reason_code))
-  const published = !archicadBuild && publicationState === 'published'
+  const published = !packageBuild && publicationState === 'published'
   // Tell the catalog owners (App, ToolCast) when this card sees the tool reach
   // the catalog, so the "/" picker lists it without a page reload. Only a
   // publication watched here, or one younger than the poll window, counts: an
@@ -638,7 +641,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       if (!file) throw new Error()
       setSource({ commit: receipt.staged_commit, file })
     } catch {
-      setActionError('Could not read the Archicad source. Try again.')
+      setActionError(`Could not read the ${packageLabel} source. Try again.`)
     } finally {
       setReadingArchicadSource(false)
     }
@@ -658,11 +661,11 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       link.click()
       setTimeout(() => URL.revokeObjectURL(url), 0)
     } catch {
-      setActionError('Could not download the Archicad package. Try again.')
+      setActionError(`Could not download the ${packageLabel} package. Try again.`)
     }
   }
   const stagedCommit = receipt?.staged_commit
-  const hostTestable = archicadBuild && stage?.status === 'staged' && !!stagedCommit
+  const hostTestable = packageBuild && stage?.status === 'staged' && !!stagedCommit
   useEffect(() => {
     if (!visible || !hostTestable || toolSpec?.commit === stagedCommit) return
     const controller = new AbortController()
@@ -796,7 +799,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         {stage?.status === 'failed' && (failedCompile || stage.error?.retryable === true) && <div><p>Trying again uses one of your daily builds. Claude starts again from the same plan.</p>
           <button type="button" className="chip-neutral" disabled={busy || retried || disabled} onClick={retry}>
             {retried ? 'Retry requested' : 'Try the build again'}</button></div>}</dd>
-      {!archicadBuild && <>
+      {!packageBuild && <>
       <dt>{selfDeploy ? 'Deploy' : 'Review'}</dt><dd>{selfDeploy ? review ? <p>
         {published ? <>{studioBuild ? 'Added to your Studio tools' : 'Deployed to AutoCAD'}<DecisionTime at={publication?.published_at ?? review.decided_at} /></>
           : publicationState === 'rolled_back' ? 'Rolled back'
@@ -844,11 +847,11 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       {studioBuild ? <><dt>AutoCAD</dt><dd>Runs in Studio. AutoCAD needs its own build.</dd></>
         : published ? <DeployTarget renderAutoCADRow={autoCADRow} /> : autoCADRow()}
       </>}
-      {archicadBuild && stage?.status === 'staged' && receipt?.staged_commit && stagedPackageName && <>
-        <dt>Archicad package</dt><dd>{stagedPackageName}
+      {packageBuild && stage?.status === 'staged' && receipt?.staged_commit && stagedPackageName && <>
+        <dt>{packageLabel} package</dt><dd>{stagedPackageName}
           <div className="inline-actions">
             <a href={`${stageArtifactPath}?view=source`} onClick={viewArchicadSource}>View source</a>
-            <a href={`${stageArtifactPath}?view=package`} onClick={downloadArchicadPackage}>Download Archicad package</a>
+            <a href={`${stageArtifactPath}?view=package`} onClick={downloadArchicadPackage}>Download {packageLabel} package</a>
           </div>
           {readingArchicadSource && <p>Reading source…</p>}
           {sourceReady && source.file && <pre><code>{source.file.text}</code></pre>}
@@ -867,16 +870,16 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
                   value={typeof paramValues[field.name] === 'string' ? paramValues[field.name] : ''}
                   onChange={e => setParamValues(previous => ({ ...previous, [field.name]: e.target.value }))} />
               </label>
-                : <p key={field.name}>{field.name}: set in Archicad{field.required ? ' (required)' : ''}</p>)}
+                : <p key={field.name}>{field.name}: set in {packageLabel}{field.required ? ' (required)' : ''}</p>)}
             <div className="inline-actions">
               <button type="submit" className="chip-act" disabled={hostRunBusy}>
                 {hostRunBusy ? 'Testing...' : 'Test in Studio'}</button>
-              <button type="button" className="chip-neutral" onClick={downloadArchicadPackage}>Run in Archicad</button>
+              <button type="button" className="chip-neutral" onClick={downloadArchicadPackage}>Run in {packageLabel}</button>
             </div>
           </form> : currentToolSpec?.error ?<p>Could not read the tool's inputs.{' '}
             <button type="button" className="chip-neutral" onClick={() => setToolSpec(null)}>Read again</button></p>
             : <p>Reading the tool's inputs…</p>}
-          {hostRun?.result?.emulated === true && <p className="inline-note">Ran in Studio's Archicad emulator</p>}
+          {hostRun?.result?.emulated === true && <p className="inline-note">Ran in Studio's {packageLabel} emulator</p>}
           {hostRun && <p role="status">{hostRunNote(hostRun)}</p>}
           {hostRunError && <p className="inline-alert" role="alert">{hostRunError}</p>}
         </dd>

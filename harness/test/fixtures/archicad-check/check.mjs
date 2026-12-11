@@ -10,7 +10,8 @@ const files = Object.fromEntries(["tool.json", "main.csx", "lib/shared.csx"]
   .map(path => [path, readFileSync(join(dir, path))]));
 const manifest = JSON.parse(files["tool.json"].toString("utf8"));
 const main = files["main.csx"].toString("utf8");
-if (manifest.entry !== "main.csx" || manifest.hosts.archicad_min !== 28 ||
+if (manifest.entry !== "main.csx" || !(manifest.hosts.archicad_min === 28 ||
+    (Number.isInteger(manifest.hosts.revit_min) && manifest.hosts.revit_min >= 2025 && manifest.hosts.revit_min <= 2027)) ||
     files["lib/shared.csx"].toString("utf8") !== "int answer = 42;\n") process.exit(2);
 
 const report = { mode, tool: manifest.name, version: manifest.version };

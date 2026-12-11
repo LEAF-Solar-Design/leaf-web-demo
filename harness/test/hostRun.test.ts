@@ -336,6 +336,27 @@ describe("POST /internal/host-run", () => {
     expect(doc.returned).toEqual({ argv: 4, args, seed: null });
   });
 
+  it("runs a revit package with LEAF_REVIT_COMPILE_BIN and passes drawing_seed as --seed", async () => {
+    const root = mkdtempSync(join(tmpdir(), "host-run-revit-"));
+    roots.push(root);
+    const executable = join(root, "revit-check.mjs");
+    writeFileSync(executable, BRANCH_FAKE.replace('type: "Polyline"', 'type: "Floor"')
+      .replace('  delta: {', '  revit_calls: 1, delta: {'), { mode: 0o700 });
+    vi.stubEnv("LEAF_REVIT_COMPILE_BIN", executable);
+    const base = start(process.platform === "win32" ? { command: [process.execPath, executable] } : {});
+    const seed = { walls: [{ uniqueId: "W1", begin: [0, 0], end: [2, 0], height: 3, thickness: 0.2 }] };
+    const args = { width: 5 };
+    let r = await post(base, { ...request("return 1;", {}, args), target: "revit", drawing_seed: seed });
+    expect(r.status).toBe(200);
+    let doc = await r.json() as { returned: { argv: number; args: unknown; seed: unknown }; revit_calls: number; elements: Array<{ type: string }> };
+    expect(doc).toMatchObject({ ok: true, mode: "emulate", revit_calls: 1 });
+    expect(doc.returned).toEqual({ argv: 6, args, seed });
+    expect(doc.elements[0].type).toBe("Floor");
+    r = await post(base, { ...request("return 1;", {}, args), target: "revit" });
+    doc = await r.json() as typeof doc;
+    expect(doc.returned).toEqual({ argv: 4, args, seed: null });
+  });
+
   it("answers 503 for a target whose emulator binary is unset", async () => {
     const base = start(installFixture());
     vi.stubEnv("LEAF_BRANCH_EMULATE_BIN", undefined);

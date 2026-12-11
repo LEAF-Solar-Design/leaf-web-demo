@@ -90,6 +90,19 @@ RUN --mount=type=tmpfs,target=/root set -eu; \
     ! /out/archicad/bin/archicad-check check /acsrc/fixtures/bad > /tmp/bad.json; \
     grep -q '"decision":"compile_failed"' /tmp/bad.json
 
+# Revit compile checker and emulator, using the pinned .NET SDK and locked restore.
+FROM branch-compile AS revit-compile
+COPY harness/revit-compile/ /rvsrc/
+RUN --mount=type=tmpfs,target=/root set -eu; \
+    dotnet restore /rvsrc/Leaf.Revit.ScriptHost.csproj --locked-mode; \
+    dotnet publish /rvsrc/Leaf.Revit.ScriptHost.csproj -c Release --no-restore -o /out/revit/bin; \
+    /out/revit/bin/revit-check check /rvsrc/fixtures/good | grep -q '"decision":"compiled"'; \
+    ! /out/revit/bin/revit-check check /rvsrc/fixtures/bad > /tmp/rv-bad.json; \
+    grep -q '"decision":"compile_failed"' /tmp/rv-bad.json; \
+    printf '%s' '{"width":5,"depth":2}' > /tmp/rv-args.json; \
+    /out/revit/bin/revit-check run /rvsrc/fixtures/good /tmp/rv-args.json --emulate | grep -q '"ok":true'; \
+    rm -f /tmp/rv-bad.json /tmp/rv-args.json
+
 # AutoCAD (Branch) host emulator for the Studio Test tool (harness/branch-emulate).
 # Compiles with the branch-compile ScriptHost sources already in /src; the
 # rect-placer fixture must compile, run and place its rectangle at build time.
@@ -173,6 +186,7 @@ COPY --from=branch-compile /out/bin /opt/branch-compile/bin
 COPY --from=branch-compile /out/refs /opt/branch-compile/refs
 COPY --from=branch-compile /out/net48 /opt/branch-compile/net48
 COPY --from=archicad-compile /out/archicad/bin /opt/archicad-compile/bin
+COPY --from=revit-compile /out/revit/bin /opt/revit-compile/bin
 COPY --from=branch-emulate /out/branch-emulate/bin /opt/branch-emulate/bin
 
 # Compile TS -> /app/dist (dist/scripts/serve.js + dist/src/**), then drop the
@@ -238,7 +252,7 @@ USER 10002:10002
 
 RUN ["/bin/sh", "-c", "test -x /opt/branch-compile/bin/tool-check-portable && test -r /opt/branch-compile/refs/autocad.net.core/25.0.0/lib/net8.0/AcCoreMgd.dll && test -r /opt/branch-compile/refs/autocad.net.model/25.0.0/lib/net8.0/AcDbMgd.dll && test -r /opt/branch-compile/refs/autocad.net/25.0.1/lib/net8.0/AcMgd.dll && test -x /opt/branch-compile/net48/bin/tool-check-net48 && test -r /opt/branch-compile/net48/bin/net48-globals/LeafSolarDesign.ScriptHost.dll && test -r /opt/branch-compile/refs/microsoft.netframework.referenceassemblies.net48/1.0.3/build/.NETFramework/v4.8/mscorlib.dll && test -r /opt/branch-compile/refs/microsoft.netframework.referenceassemblies.net48/1.0.3/build/.NETFramework/v4.8/System.dll && test -r /opt/branch-compile/refs/microsoft.netframework.referenceassemblies.net48/1.0.3/build/.NETFramework/v4.8/System.Core.dll && test -r /opt/branch-compile/refs/newtonsoft.json/13.0.3/lib/net45/Newtonsoft.Json.dll && test -r /opt/branch-compile/refs/autocad.net.core/24.2.0/lib/net47/AcCoreMgd.dll && test -r /opt/branch-compile/refs/autocad.net.model/24.2.0/lib/net47/AcDbMgd.dll && test -r /opt/branch-compile/refs/autocad.net/24.2.0/lib/net47/AcMgd.dll"]
 
-RUN ["/bin/sh", "-c", "test -x /opt/archicad-compile/bin/archicad-check && test -x /opt/branch-emulate/bin/branch-emulate"]
+RUN ["/bin/sh", "-c", "test -x /opt/archicad-compile/bin/archicad-check && test -x /opt/branch-emulate/bin/branch-emulate && test -x /opt/revit-compile/bin/revit-check"]
 
 RUN ["/bin/sh", "-c", "test -f /app/dist/scripts/forgeMaterialize.js && test -s /app/dist/scripts/forgeMaterialize.js && test -r /app/dist/scripts/forgeMaterialize.js && test -d /app/run/forge && test -w /app/run/forge && test -x /app/run/forge"]
 
@@ -256,6 +270,7 @@ ENV HARNESS_PORT=8150 \
     LEAF_BRANCH_COMPILE_NET48_BIN=/opt/branch-compile/net48/bin/tool-check-net48 \
     LEAF_BRANCH_COMPILE_REFS=/opt/branch-compile/refs \
     LEAF_ARCHICAD_COMPILE_BIN=/opt/archicad-compile/bin/archicad-check \
+    LEAF_REVIT_COMPILE_BIN=/opt/revit-compile/bin/revit-check \
     LEAF_BRANCH_EMULATE_BIN=/opt/branch-emulate/bin/branch-emulate \
     LEAF_RUNTIME_ENV=production \
     LEAF_AUTHORED_EXECUTION=0 \

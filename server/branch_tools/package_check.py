@@ -224,18 +224,21 @@ def check_branch_package(files: Mapping[str, bytes], name: str, *, target: str =
             for path, data in package.items()
         ):
             raise TypeError("expected a string name and a mapping of paths to bytes")
-        if target not in ("branch", "archicad"):
+        if target not in ("branch", "archicad", "revit"):
             raise ValueError("unsupported CAD package target")
         runner = _load_runner()
         schema = None
-        if target == "archicad":
+        if target in ("archicad", "revit"):
             schema = json.loads((_VENDOR / "tool.schema.json").read_text(encoding="utf-8"))
-            schema["properties"]["hosts"] = {
-                "type": "object",
-                "additionalProperties": False,
+            schema["properties"]["hosts"] = ({
+                "type": "object", "additionalProperties": False,
                 "required": ["archicad_min"],
                 "properties": {"archicad_min": {"type": "integer", "const": 28}},
-            }
+            } if target == "archicad" else {
+                "type": "object", "additionalProperties": False,
+                "required": ["revit_min"],
+                "properties": {"revit_min": {"type": "integer", "minimum": 2025, "maximum": 2027}},
+            })
         else:
             allowlist_sha256 = hashlib.sha256((_VENDOR / "api-allowlist.json").read_bytes()).hexdigest()
         messages = []
@@ -249,7 +252,7 @@ def check_branch_package(files: Mapping[str, bytes], name: str, *, target: str =
                 failures.extend(pick_failures(manifest.get("params"), manifest.get("hosts")))
             elif _contains_pick(manifest.get("params")):
                 failures.append({"rule": "V7", "path": "params",
-                                 "message": "V7: x-leaf-pick is unavailable for Archicad"})
+                                 "message": f"V7: x-leaf-pick is unavailable for {target.title()}"})
             failures.extend(interaction_failures(manifest.get("params")))
         if not isinstance(manifest, dict):
             manifest = None
