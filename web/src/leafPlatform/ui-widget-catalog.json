@@ -1,0 +1,64 @@
+{
+  "schema": "leaf.ui-widget-catalog.v1",
+  "catalogVersion": 1,
+  "doc": "Single source of truth for how a tool's params render, identically, in Studio (web) and in the AutoCAD plugin (WinForms). A param picks its control with x-leaf-widget; without it, the inference table applies (same table on every host). planControls(params) on every host must return the same ordered control plan for the same schema. Sources: Branch2025 WinForms inventory, CAD input conventions (AutoCAD, Dynamo, Grasshopper), JSON Forms / rjsf / Adaptive Cards prior art, 2026-12-11.",
+  "widgets": {
+    "text":        { "types": ["string"],             "winforms": "TextBox",                                    "web": "input[type=text]",               "keys": ["default", "minLength", "maxLength"] },
+    "multiline":   { "types": ["string"],             "winforms": "TextBox(Multiline)",                         "web": "textarea",                       "keys": ["default", "maxLength"] },
+    "number":      { "types": ["number", "integer"],  "winforms": "TextBox + parse (house style)",              "web": "input[type=number]",             "keys": ["default", "minimum", "maximum", "x-leaf-step", "x-leaf-step-divisor", "x-leaf-precision"] },
+    "slider":      { "types": ["number", "integer"],  "winforms": "TrackBar + TextBox showing the value",       "web": "input[type=range] + input[type=number]", "keys": ["default", "minimum", "maximum", "x-leaf-step", "x-leaf-step-divisor", "x-leaf-precision"], "requires": ["minimum", "maximum"], "maxSpan": 10000, "optIn": true },
+    "length":      { "types": ["number"],             "winforms": "TextBox accepting decimals or feet-inches (5'-6 1/2\") + unit suffix", "web": "input[type=text] + unit suffix", "keys": ["default", "minimum", "maximum", "x-leaf-unit", "x-leaf-precision"], "units": ["drawing", "mm", "cm", "m", "in", "ft"], "storedAs": "number in x-leaf-unit (drawing = drawing units)" },
+    "angle":       { "types": ["number"],             "winforms": "TextBox + degree suffix",                    "web": "input[type=number] + degree suffix", "keys": ["default", "minimum", "maximum", "x-leaf-precision"], "storedAs": "degrees" },
+    "checkbox":    { "types": ["boolean"],            "winforms": "CheckBox",                                   "web": "input[type=checkbox]",           "keys": ["default"] },
+    "radio":       { "types": ["string", "integer"],  "winforms": "RadioButton group in a GroupBox",            "web": "radio group",                    "keys": ["enum", "x-leaf-enum-names", "default"], "requires": ["enum"], "maxOptions": 8, "optIn": true },
+    "dropdown":    { "types": ["string", "integer"],  "winforms": "ComboBox(DropDownList)",                     "web": "select",                         "keys": ["enum", "x-leaf-enum-names", "default"], "requires": ["enum"], "maxOptions": 200 },
+    "multiselect": { "types": ["array"],              "winforms": "ListView with checkboxes (house pattern)",   "web": "checkbox list",                  "keys": ["items", "uniqueItems", "default", "minItems", "maxItems"], "requires": ["items.enum", "uniqueItems=true"], "itemTypes": ["string"], "maxOptions": 200 },
+    "color":       { "types": ["integer"],            "winforms": "owner-drawn ACI swatch ComboBox (ByBlock, 1-255, ByLayer)", "web": "ACI swatch select", "keys": ["default"], "range": [0, 256], "special": { "0": "ByBlock", "256": "ByLayer" } },
+    "layer":       { "types": ["string"],             "winforms": "editable ComboBox of drawing layers (house SetLayerCombo; typing a new name creates it)", "web": "select of drawing layers + free text", "keys": ["default"] },
+    "linetype":    { "types": ["string"],             "winforms": "ComboBox(DropDownList) of loaded linetypes + ByLayer, ByBlock", "web": "select of drawing linetypes", "keys": ["default"] },
+    "lineweight":  { "types": ["integer"],            "winforms": "ComboBox(DropDownList)",                     "web": "select",                         "keys": ["default"], "values": [-1, -2, -3, 0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211], "names": { "-1": "ByLayer", "-2": "ByBlock", "-3": "Default" }, "unit": "hundredths of a mm" },
+    "path":        { "types": ["string"],             "winforms": "TextBox + Browse (OpenFileDialog / SaveFileDialog / FolderBrowserDialog)", "web": "input[type=text], Browse disabled with a note (no local files in the browser)", "keys": ["default", "x-leaf-path"], "pathSpec": { "mode": ["open", "save", "folder"], "filter": "e.g. \"CSV (*.csv)|*.csv\"" } }
+  },
+  "hostInputs": {
+    "doc": "Not form controls: the host collects these interactively (the dialog hides while AutoCAD prompts), and planControls skips them.",
+    "x-leaf-pick": "entity pick (string handle)",
+    "x-leaf-point": "point click ([x, y] or [x, y, z])"
+  },
+  "inference": [
+    { "when": "x-leaf-widget present",                 "widget": "<that widget>" },
+    { "when": "type boolean",                          "widget": "checkbox" },
+    { "when": "enum present (string or integer)",      "widget": "dropdown" },
+    { "when": "type array with items.enum",            "widget": "multiselect" },
+    { "when": "type number or integer",                "widget": "number" },
+    { "when": "type string",                           "widget": "text" }
+  ],
+  "fallback": "Resolution when a renderer cannot draw the requested widget (older host, unknown name): x-leaf-widget-fallback (a widget name) if present, else the inferred widget (inference table without x-leaf-widget), else text. planControls reports the requested widget and the ordered fallback chain; the renderer takes the first it supports and logs once.",
+  "step": "x-leaf-step if present; else x-leaf-step-divisor d -> 1/d (V15 keeps the manifest whole-numbered); else integer -> 1; else slider -> min(1, 10^floor(log10(span/100))); else null (free decimal entry).",
+  "precision": "x-leaf-precision = decimal places shown (number, slider, length, angle); null if absent.",
+  "layout": {
+    "order": "params-level x-leaf-order (array of param names) if present, else the properties' key order in tool.json.",
+    "sections": "params-level x-leaf-sections: [{\"title\": string, \"params\": [names]}] -> WinForms GroupBox / web fieldset, in that order; params not listed follow in a final untitled section.",
+    "label": "title if present, else the param name with _ and - as spaces, first letter capitalized.",
+    "help": "description -> tooltip on the control and a helper line under it (truncated to 200 characters on WinForms).",
+    "required": "from the parent params object's required array; required controls show a marker."
+  },
+  "controlPlan": {
+    "doc": "planControls(params) returns an ordered array of these objects; hosts render from it and nothing else.",
+    "fields": ["param", "section", "label", "widget", "fallback", "valueType", "required", "default", "minimum", "maximum", "step", "precision", "unit", "options", "optionLabels", "help"]
+  },
+  "limits": { "maxControls": 24 },
+  "theme": "WinForms follows Branch2025 PaletteTheme (Segoe UI, Leaf green primary, light only, AutoScaleMode.Dpi); web preview mimics it.",
+  "refusals": [
+    "unknown x-leaf-widget or x-leaf-widget-fallback value",
+    "widget type mismatch (e.g. slider on a string)",
+    "slider without both minimum and maximum, or span <= 0 or > 10000",
+    "radio with more than 8 options; dropdown or multiselect with more than 200",
+    "multiselect without items.enum of strings or without uniqueItems true",
+    "x-leaf-enum-names length different from enum length",
+    "color default outside 0..256; lineweight default not in the lineweight list",
+    "length x-leaf-unit not in the unit list; path x-leaf-path.mode not open|save|folder",
+    "x-leaf-sections or x-leaf-order naming a param that does not exist, or a param listed twice",
+    "more than 24 form controls (renderers never silently drop inputs)"
+  ],
+  "later": ["true color (RGB) and color books", "range (min-max pair)", "typed point/vector entry", "table of rows", "block / text style / dim style pickers", "date", "conditional visibility"]
+}
