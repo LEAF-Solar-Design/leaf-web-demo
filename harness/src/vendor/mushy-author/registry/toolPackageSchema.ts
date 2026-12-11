@@ -21,7 +21,12 @@ const SEMVER = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+(?:\+[0-9A-Za-z.-]+)*)?$/;
 const ISO8601 = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?$/;
 
 const VALID_KINDS = new Set(["script", "appbundle", "view"]);
-const VALID_CAPS = new Set(["drawing.read", "drawing.write"]);
+export function validCapabilities(value: unknown, integrations = true): value is ToolPackage["capabilities"] {
+  if (!Array.isArray(value) || value.length > 8 || new Set(value).size !== value.length) return false;
+  const scoped = value.filter(c => c !== "drawing.read" && c !== "drawing.write");
+  return scoped.length <= (integrations ? 6 : 0) && scoped.every(c =>
+    typeof c === "string" && c.length <= 61 && /^integration\.call:[a-z0-9]+(?:-[a-z0-9]+)*$/.test(c));
+}
 const VALID_AUTHORS = new Set(["agent", "user"]);
 
 /**
@@ -85,16 +90,7 @@ export function validateToolPackage(value: unknown): string[] {
     errs.push("returns: required JSON Schema object");
   }
 
-  // capabilities: array subset of {drawing.read, drawing.write}
-  if (!Array.isArray(t.capabilities)) {
-    errs.push("capabilities: required array");
-  } else {
-    for (const c of t.capabilities) {
-      if (typeof c !== "string" || !VALID_CAPS.has(c)) {
-        errs.push(`capabilities: unknown capability ${JSON.stringify(c)}`);
-      }
-    }
-  }
+  if (!validCapabilities(t.capabilities)) errs.push("capabilities: invalid capabilities");
 
   // view packages: rendered by the shell, never run by the engine, so they
   // take no engine capabilities and MUST name the session that authored them

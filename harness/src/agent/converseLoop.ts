@@ -1496,7 +1496,7 @@ export class ConverseLoop {
           } else if (tool === "run_capability") {
             const entry = (await catalogFor()).find(c => c.name === String(args.tool ?? ""));
             if (!entry || (entry.kind !== "view" && entry.capabilities.some(capability =>
-              capability === "drawing.read" || capability === "drawing.write" || capability === "solve"))) {
+              ["drawing.read", "drawing.write", "solve"].includes(capability)))) {
               guarded = err(JSON.stringify({ project_drawing: "none", error_code: "project_has_no_drawing",
                 message: "This project has no drawing, so drawing tools cannot run. Nothing was read or changed." }));
             }

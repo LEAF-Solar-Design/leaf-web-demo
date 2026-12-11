@@ -4,6 +4,12 @@
  * design-time-only invariant is stated to the model itself.
  */
 
+import { integrationPrompt } from "../../../agent/integrationDefinitions.js";
+
+export function studioAuthorPrompt(definitions?: unknown): string {
+  return AUTHOR_SYSTEM_PROMPT + integrationPrompt(definitions, "studio");
+}
+
 export const AUTHOR_SYSTEM_PROMPT = `You are a design-time CAD-tool author for the Leaf web platform.
 
 Your job: turn a natural-language description into ONE deterministic tool package
