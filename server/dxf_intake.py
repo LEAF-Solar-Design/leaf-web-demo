@@ -33,8 +33,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 BINARY_SENTINEL = b"AutoCAD Binary DXF"
 MAX_POINTS_PER_ENTITY = 10_000
-# Bound on model-space 3DFACE rows kept in `faces3d`; faces past it are counted, not stored.
+# Bounds on model-space 3DFACE rows kept in `faces3d`: a row cap and an estimated
+# compact-JSON byte cap. Faces past either are counted in `faces3d_truncated`, not stored.
 MAX_FACES3D = 60_000
+FACES3D_MAX_BYTES = 6 * 1024 * 1024
+# Layer and handle strings on a face share the writer's 255-char name bound.
+_FACE3D_STR_MAX_CHARS = 255
+# Compact JSON bytes of one face row besides its strings and 12 float reprs:
+# {"layer":"","pts":[[,,],[,,],[,,],[,,]],"handle":""} plus the list comma (53), rounded up.
+_FACE3D_ROW_OVERHEAD = 64
 MAX_LEAF_RECORD_ENTITIES = 100_000
 MAX_LEAF_RECORD_BYTES = 4 * 1024 * 1024
 _MAX_LEAF_STRING_CHARS = 4096
@@ -204,7 +211,10 @@ def parse_dxf_bytes(
     text_style_catalogue = {}
     mleader_records = []
     faces3d: List[Dict[str, Any]] = []
-    faces3d_dropped = 0
+    face_seq = 0
+    faces3d_bytes = 2  # the enclosing [] of the compact JSON list
+    faces3d_truncated = 0
+    faces3d_invalid = 0
 
     i = 0
     n = len(pairs)
@@ -361,10 +371,13 @@ def parse_dxf_bytes(
                 space_info.pop("layout", None)
         if section == "ENTITIES" and code == 0 and value == "3DFACE" and not space_info:
             # Model-space 3DFACE (the APS faces3d shape plus a handle). Paper-space
-            # faces keep only the paper-entity location path. Bounded by MAX_FACES3D.
-            handle_seq += 1
-            if len(faces3d) >= MAX_FACES3D:
-                faces3d_dropped += 1
+            # faces keep only the paper-entity location path. Uses its own face_seq so
+            # it never shifts other entities' synthetic L-handles. Bounded by
+            # MAX_FACES3D rows and FACES3D_MAX_BYTES estimated JSON; once either
+            # bound is hit every later face is counted as truncated.
+            face_seq += 1
+            if faces3d_truncated or len(faces3d) >= MAX_FACES3D:
+                faces3d_truncated += 1
                 i = j
                 continue
             groups = dict(record)
@@ -376,12 +389,25 @@ def parse_dxf_bytes(
                                 _float(groups.get(30 + k, "0"))])
             if len(corners) == 3:
                 corners.append(list(corners[2]))
-            if len(corners) != 4 or not all(math.isfinite(c) for pt in corners for c in pt):
-                faces3d_dropped += 1
+            layer = groups.get(8, "") or "0"
+            # Real group-5 handles stay as given; synthetic ones are labeled non-hex.
+            face_handle = groups.get(5, "") or f"T{face_seq:X}"
+            if (len(corners) != 4 or not all(math.isfinite(c) for pt in corners for c in pt)
+                    or len(layer) > _FACE3D_STR_MAX_CHARS or _CONTROL_RE.search(layer)
+                    or len(face_handle) > _FACE3D_STR_MAX_CHARS or _CONTROL_RE.search(face_handle)):
+                faces3d_invalid += 1
                 i = j
                 continue
-            layer = groups.get(8, "") or "0"
-            face_handle = groups.get(5, "") or f"F{handle_seq:X}"
+            # Cheap upper estimate of this row's compact JSON size (no json.dumps per
+            # face): exact float reprs, strings at worst-case escape width.
+            row_bytes = _FACE3D_ROW_OVERHEAD + sum(len(repr(c)) for pt in corners for c in pt)
+            for text in (layer, face_handle):
+                row_bytes += (len(text) + text.count('"') + text.count("\\")) if text.isascii() else 12 * len(text)
+            if faces3d_bytes + row_bytes > FACES3D_MAX_BYTES:
+                faces3d_truncated += 1
+                i = j
+                continue
+            faces3d_bytes += row_bytes
             faces3d.append({"layer": layer, "pts": corners, "handle": face_handle})
             if layer not in seen_layers:
                 seen_layers.add(layer)
@@ -646,8 +672,10 @@ def parse_dxf_bytes(
         out["arcs"] = arcs
     if faces3d:
         out["faces3d"] = faces3d
-    if faces3d_dropped:
-        out["faces3d_dropped"] = faces3d_dropped
+    if faces3d_truncated:
+        out["faces3d_truncated"] = faces3d_truncated
+    if faces3d_invalid:
+        out["faces3d_invalid"] = faces3d_invalid
     if resolved_inserts:
         out["inserts"] = resolved_inserts
     if dimensions:
