@@ -731,6 +731,34 @@ def _git(bare: Path, *args: str, strip: bool = True) -> str:
     return result.stdout.strip() if strip else result.stdout
 
 
+def _git_object_types(bare: Path, object_names: list[str]) -> list[str | None]:
+    """One ``git cat-file --batch-check`` for many objects; the type per name, None if missing.
+
+    Bounded: callers pass at most a few hundred validated ``<sha>:<path>`` names, so a
+    lookup over many published rows is one subprocess, never one per row. Fails closed:
+    a git failure or a reply that does not line up with the request raises.
+    """
+    if not object_names:
+        return []
+    if any(not name or "\n" in name or " " in name for name in object_names):
+        raise CustomizationServiceError("tenant_repository_unavailable", 503, diagnostic_code="git_failed")
+    try:
+        result = subprocess.run(
+            ["git", *_git_trust(bare), "--git-dir", str(bare), "cat-file", "--batch-check=%(objecttype)"],
+            check=True, text=True, input="\n".join(object_names) + "\n",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CustomizationServiceError(
+            "tenant_repository_unavailable", 503,
+            diagnostic_code="git_failed", cause=exc,
+        ) from exc
+    lines = result.stdout.splitlines()
+    if len(lines) != len(object_names):
+        raise CustomizationServiceError("tenant_repository_unavailable", 503, diagnostic_code="git_failed")
+    return [None if line.endswith(" missing") else line.strip() for line in lines]
+
+
 def _git_blob(bare: Path, object_name: str) -> bytes:
     try:
         result = subprocess.run(
@@ -3486,6 +3514,37 @@ class CustomizationService:
             raise missing
         raise missing
 
+    def _published_branch_package_exists(self, tenant_id: str, bare: Path, name: str) -> bool:
+        """Whether a published Branch change set staged the package branch-tools/<name>.
+
+        list_published_branch_change_sets(tool_name=...) also returns every published
+        CREATE (target_tool_name IS NULL), whatever tool it built, so a row's presence is
+        not existence. This applies the package match _branch_revision_base applies: a
+        row counts only when its staged package path is branch-tools/<name>. One batched
+        git lookup drops rows whose staged tree has no such directory before the
+        per-row receipt read, so the cost stays one subprocess for unrelated rows.
+        A row whose staged paths are malformed (422) is skipped, as
+        _branch_revision_base skips it; a git or store failure raises (fails closed).
+        """
+        package = f"{_CAD_PACKAGE_ROOTS['branch']}/{name}"
+        published = self.store.list_published_branch_change_sets(tenant_id=tenant_id, tool_name=name)
+        rows = [row for row in published
+                if row.tenant_id == tenant_id and isinstance(row.staged_commit, str)
+                and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", row.staged_commit)]
+        kinds = _git_object_types(bare, [f"{row.staged_commit}:{package}" for row in rows])
+        for row, kind in zip(rows, kinds):
+            if kind != "tree":
+                continue
+            try:
+                fields = self._branch_receipt_fields(row)
+            except CustomizationServiceError as exc:
+                if exc.status_code >= 500:
+                    raise
+                continue
+            if fields["package_path"] == package:
+                return True
+        return False
+
     def _plan_off_revise_target_exists(
         self, tenant_id: str, base: str, target: str | None, name: str, idempotency_key: str,
     ) -> bool:
@@ -3493,8 +3552,9 @@ class CustomizationService:
 
         Reads only, before any reservation or charge. A Studio tool exists when the base
         registry.json lists it (the catalog a revise is validated against); a Branch tool
-        exists when the base tree holds its package or a published change set carries it
-        (the reads _branch_revision_base makes). A replay keeps the kind it was first
+        exists when the base tree holds its package or a published change set staged that
+        exact package (the match _branch_revision_base makes; an unrelated published create
+        is not this tool). A replay keeps the kind it was first
         reserved with. Fails closed: any read failure raises the retryable
         customization_stage_queue_unavailable, never a guessed create.
         """
@@ -3515,8 +3575,7 @@ class CustomizationService:
                     return True
                 if target in ("archicad", "revit"):
                     return False
-                published = self.store.list_published_branch_change_sets(tenant_id=tenant_id, tool_name=name)
-                return any(row.tenant_id == tenant_id for row in published)
+                return self._published_branch_package_exists(tenant_id, bare, name)
             registry = json.loads(_git_blob(bare, f"{base}:registry.json"))
             tools = registry.get("tools") if isinstance(registry, dict) else None
             if not isinstance(tools, list):

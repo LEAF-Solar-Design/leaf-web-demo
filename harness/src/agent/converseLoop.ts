@@ -3021,11 +3021,11 @@ function pendingBuildNextStep(
   const studioDirect = options?.studioDirect === true;
   if (studioDirect) {
     if (build.target === "branch") {
-      return "\n\nNext step: Studio is building and compile-checking this AutoCAD tool now. When it finishes, press Send to CAD in the header to publish it to AutoCAD.";
+      return "\n\nNext step: Studio is building and compile-checking this AutoCAD tool now. When it finishes, press Launch in AutoCAD on the build card to load the tool into AutoCAD.";
     }
     if (build.target === "archicad" || build.target === "revit") {
       const host = build.target === "revit" ? "Revit" : "Archicad";
-      return `\n\nNext step: Studio is building and checking this ${host} tool now. When it finishes, press Send to CAD in the header to download the package for ${host}.`;
+      return `\n\nNext step: Studio is building and checking this ${host} tool now. When it finishes, press Launch in ${host} on the build card to load the tool into ${host}.`;
     }
     if (options?.projectWithoutDrawing) {
       return "\n\nNext step: Studio is building this tool now. Upload a drawing or load the sample drawing on the canvas to run it.";

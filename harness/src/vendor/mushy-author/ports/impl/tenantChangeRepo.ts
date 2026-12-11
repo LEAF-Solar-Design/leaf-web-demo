@@ -5,7 +5,7 @@
 
 import { execFileSync } from "node:child_process";
 import { withFailureCategory } from "../../agent/captureGuards.js";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scrubSecrets } from "./envScrub.js";
@@ -22,6 +22,12 @@ export interface TenantChangeRepoOptions {
   workBase?: string;
   /** Identity used for staged commits. */
   identity: HarnessIdentity;
+  /**
+   * Timing only: called after each ref and worktree substep with its duration in ms.
+   * The worktree_add detail carries the registration count under `<repo>/worktrees`,
+   * because `git worktree add` and `remove` read every registered entry.
+   */
+  onStep?: (step: string, ms: number, detail?: string) => void;
 }
 
 export interface TenantChangeSet {
@@ -140,6 +146,28 @@ export class TenantChangeRepo {
     }
   }
 
+  private step(step: string, startedAtMs: number, detail = "", finishedAtMs = Date.now()): void {
+    try { this.opts.onStep?.(step, finishedAtMs - startedAtMs, detail); } catch { /* timing never fails a stage */ }
+  }
+
+  /**
+   * Add one detached change-set worktree. Never prunes: the app's long-lived effective
+   * catalog worktrees share this registry and may live on another host's filesystem.
+   */
+  private addWorktree(dir: string, commitSha: string): void {
+    const addStartedAt = Date.now();
+    this.git(["-c", "core.autocrlf=false", "worktree", "add", "--detach", dir, commitSha]);
+    const addFinishedAt = Date.now();
+    if (!this.opts.onStep) return;
+    let registered = -1;
+    try {
+      registered = readdirSync(join(this.opts.repoDir, "worktrees")).length;
+    } catch {
+      registered = -1; // unreadable: timing only, never a failure
+    }
+    this.step("worktree_add", addStartedAt, ` registered_worktrees=${registered}`, addFinishedAt);
+  }
+
   /**
    * Reserve a deterministic change ref at the expected base and add a detached,
    * isolated worktree. The source tenant checkout is never modified.
@@ -147,12 +175,14 @@ export class TenantChangeRepo {
   create(changeSetId: string, expectedBaseSha: string): TenantChangeSet {
     assertSha(expectedBaseSha, "expected base SHA");
     const ref = changeRef(changeSetId);
+    const reserveStartedAt = Date.now();
     this.updateRef(ref, expectedBaseSha, null);
+    this.step("ref_reserve", reserveStartedAt);
     const workBase = this.opts.workBase ?? tmpdir();
     mkdirSync(workBase, { recursive: true });
     const dir = mkdtempSync(join(workBase, `leaf-change-${changeSetId}-`));
     try {
-      this.git(["-c", "core.autocrlf=false", "worktree", "add", "--detach", dir, expectedBaseSha]);
+      this.addWorktree(dir, expectedBaseSha);
     } catch (error) {
       // Delete only the ref reserved by this call, and only if it still names the base.
       try {
@@ -173,7 +203,9 @@ export class TenantChangeRepo {
   createOrResume(changeSetId: string, expectedBaseSha: string): TenantChangeSet {
     assertSha(expectedBaseSha, "expected base SHA");
     const ref = changeRef(changeSetId);
+    const readStartedAt = Date.now();
     const observed = this.readRef(ref);
+    this.step("ref_read", readStartedAt);
     if (observed === null) return this.create(changeSetId, expectedBaseSha);
     assertSha(observed, "observed change SHA");
     const mergeBase = this.git(["merge-base", expectedBaseSha, observed]).trim();
@@ -183,7 +215,7 @@ export class TenantChangeRepo {
     const workBase = this.opts.workBase ?? tmpdir();
     mkdirSync(workBase, { recursive: true });
     const dir = mkdtempSync(join(workBase, `leaf-change-${changeSetId}-`));
-    this.git(["-c", "core.autocrlf=false", "worktree", "add", "--detach", dir, observed]);
+    this.addWorktree(dir, observed);
     return {
       id: changeSetId,
       ref,
@@ -226,7 +258,9 @@ export class TenantChangeRepo {
 
   /** Remove the isolated worktree. Its immutable change ref remains for recovery. */
   cleanupWorktree(change: TenantChangeSet): void {
+    const startedAt = Date.now();
     this.git(["worktree", "remove", "--force", change.dir]);
+    this.step("worktree_remove", startedAt);
   }
 
   /** Resolve the exact tree of one committed object. Callers can never supply it. */
