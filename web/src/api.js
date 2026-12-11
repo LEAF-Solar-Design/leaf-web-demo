@@ -1654,7 +1654,7 @@ export function editedUploadName(fileName) {
 export async function saveEditedDrawingVersion(drawingId, bytes, parentVersion, digest, capability = null, opts = {}) {
   const form = new FormData()
   form.append('file', new Blob([bytes], { type: 'application/dxf' }), editedUploadName(opts.fileName))
-  if (opts.origin === 'autocad') form.append('origin', 'autocad')
+  if (['autocad', 'archicad', 'revit'].includes(opts.origin)) form.append('origin', opts.origin)
   form.append('parent_version', String(parentVersion))
   form.append('source_digest', digest)
   const headers = { 'X-Tenant-Id': TENANT, ...authHeaders() }

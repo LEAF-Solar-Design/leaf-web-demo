@@ -5,7 +5,12 @@ const fieldStyle = { boxSizing: 'border-box', width: '100%', minWidth: 0, minHei
   padding: '9px 12px', border: '1px solid var(--leaf-ink-muted)', borderRadius: 'var(--leaf-radius-control)',
   background: 'var(--leaf-surface)', color: 'var(--leaf-ink)', font: 'inherit' }
 
-function ToolForm({ bridge, tool, busy, onBusy }) {
+function decisionMessage(code, hostName) {
+  const message = describeDecision(code)
+  return typeof message === 'string' ? message.replaceAll('AutoCAD', hostName) : message
+}
+
+function ToolForm({ bridge, tool, busy, onBusy, hostName, onRunAccepted }) {
   const [model] = useState(() => buildFormModel(tool.params ?? tool.manifest?.params))
   const [values, setValues] = useState(() => Object.fromEntries(model.map((field) => [field.name, field.initial])))
   const [outcome, setOutcome] = useState(null)
@@ -29,9 +34,12 @@ function ToolForm({ bridge, tool, busy, onBusy }) {
     onBusy(operation)
     try {
       const result = await bridge.runTool({ name: tool.name, version: tool.version, packageDigest: tool.packageDigest, args })
-      if (active.current) setOutcome(result.decision === 'accept'
-        ? { result: JSON.stringify(result.result, null, 2), truncated: result.resultTruncated }
-        : { reason: result.reason })
+      if (active.current) {
+        setOutcome(result.decision === 'accept'
+          ? { result: JSON.stringify(result.result, null, 2), truncated: result.resultTruncated }
+          : { reason: result.reason })
+        if (result.decision === 'accept') onRunAccepted?.(tool)
+      }
     } catch (error) {
       if (active.current) setOutcome({ reason: error.message })
     } finally {
@@ -42,7 +50,7 @@ function ToolForm({ bridge, tool, busy, onBusy }) {
   function update(field, value) { setValues((previous) => ({ ...previous, [field.name]: value })) }
   return <article>
     <h3>{tool.name} <small>{tool.version}</small></h3>
-    <p>{describeDecision(tool.decision)}</p>
+    <p>{decisionMessage(tool.decision, hostName)}</p>
     <form onSubmit={run} style={{ display: 'grid', gap: 14 }}>
       {model.map((field) => <label key={field.name}>
         {field.label}
@@ -58,13 +66,13 @@ function ToolForm({ bridge, tool, busy, onBusy }) {
       </label>)}
       <button type="submit" disabled={busy || !tool.runnable || tool.decision !== 'accept'}>Run {tool.name}</button>
     </form>
-    {outcome && <div role="status">{outcome.reason ? describeDecision(outcome.reason) : <>
+    {outcome && <div role="status">{outcome.reason ? decisionMessage(outcome.reason, hostName) : <>
       <pre style={{ maxHeight: 320, overflow: 'auto' }}>{outcome.result}</pre>{outcome.truncated && <p>The result was truncated by the host.</p>}
     </>}</div>}
   </article>
 }
 
-export default function BranchToolsPanel({ bridge, working, setWorking }) {
+export default function BranchToolsPanel({ bridge, working, setWorking, hostName = 'AutoCAD', onRunAccepted }) {
   const [tools, setTools] = useState([])
   const [error, setError] = useState(null)
   const [localWorking, setLocalWorking] = useState(false)
@@ -94,12 +102,13 @@ export default function BranchToolsPanel({ bridge, working, setWorking }) {
         setBusy((current) => current === operation ? false : current)
       })
   }, [bridge, busy, loadRequested, setBusy])
-  return <section aria-label="Branch tools">
-    <h2>Branch tools</h2>
+  const heading = hostName === 'AutoCAD' ? 'Branch tools' : `${hostName} tools`
+  return <section aria-label={heading}>
+    <h2>{heading}</h2>
     <button type="button" disabled={busy || loadRequested} onClick={() => { setAttempt((value) => value + 1); setLoadRequested(true) }}>Refresh tools</button>
-    {error && <p role="status">{describeDecision(error)}</p>}
-    {busy && <p role="status">Waiting for AutoCAD…</p>}
+    {error && <p role="status">{decisionMessage(error, hostName)}</p>}
+    {busy && <p role="status">Waiting for {hostName}…</p>}
     {!busy && !error && tools.length === 0 && <p>No tools are installed.</p>}
-    {tools.map((tool) => <ToolForm key={`${attempt}:${tool.name}:${tool.version}:${tool.packageDigest}`} bridge={bridge} tool={tool} busy={busy} onBusy={setBusy} />)}
+    {tools.map((tool) => <ToolForm key={`${attempt}:${tool.name}:${tool.version}:${tool.packageDigest}`} bridge={bridge} tool={tool} busy={busy} onBusy={setBusy} hostName={hostName} onRunAccepted={onRunAccepted} />)}
   </section>
 }

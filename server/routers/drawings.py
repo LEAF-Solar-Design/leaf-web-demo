@@ -62,6 +62,13 @@ router = APIRouter()
 LOGGER = logging.getLogger(__name__)
 SUMMARY_LAYER_CAP = 50
 
+_HOST_ORIGINS = {
+    "autocad": ("autocad-palette", "autocad_publish", "published from AutoCAD through the Leaf palette"),
+    "archicad": ("archicad-companion", "archicad_publish", "published from Archicad through the Leaf companion"),
+    "revit": ("revit-addin", "revit_publish", "published from Revit through the Leaf add-in"),
+}
+_HOST_PUBLISH_SOURCES = {tool: source for tool, source, _ in _HOST_ORIGINS.values()}
+
 # Serializes restore commits in this process (see restore_version): the legacy
 # filesystem authority accepts any parent_version, so two racing restores
 # would fork the chain without it.
@@ -1498,6 +1505,8 @@ def _drawing_sync_status(drawing_id: str, manifest: dict, sync: dict) -> dict:
     if entry is None:
         raise ValueError("drawing manifest has no entry for its head")
     source = entry.get("source") or entry.get("tool")
+    if isinstance(source, str):
+        source = _HOST_PUBLISH_SOURCES.get(source, source)
     requested = sync.get("pull_requested_version")
     pulled = sync.get("last_pulled_version")
     published = sync.get("last_published_version")
@@ -1518,7 +1527,7 @@ def _drawing_sync_status(drawing_id: str, manifest: dict, sync: dict) -> dict:
         "drawing_id": drawing_id,
         "head": head,
         "head_created_at": entry.get("created"),
-        "head_source": "autocad_publish" if source == "autocad-palette" else source,
+        "head_source": source,
         "head_has_plan": "plan_sha256" in entry,
         "pull_requested_version": requested,
         "pull_requested_at": sync.get("pull_requested_at"),
@@ -2071,7 +2080,8 @@ def save_edited_version(drawing_id: str,
         return refused
     intake_payload = json.dumps(intake, separators=(",", ":")).encode("utf-8")
     intake_digest = hashlib.sha256(intake_payload).hexdigest()
-    autocad = origin == "autocad"
+    host_origin = _HOST_ORIGINS.get(origin)
+    tool, source, note = host_origin or ("cad-edit-surface", "cad_edit", "browser edit via the isolated engine worker")
     try:
         with write_loop.drawing_mutation_refusal_guard() as refusal:
             if refusal is not None:
@@ -2080,12 +2090,11 @@ def save_edited_version(drawing_id: str,
             new_v = write_loop._put_bytes_version(
                 backend, str(tenant_id), drawing_id, intake_payload,
                 parent_version=int(parent_version),
-                meta={"tool": "autocad-palette" if autocad else "cad-edit-surface",
-                      "source": "autocad_publish" if autocad else "cad_edit",
+                meta={"tool": tool,
+                      "source": source,
                       "source_sha256": actual_digest,
                       "intake_sha256": intake_digest,
-                      "note": ("published from AutoCAD through the Leaf palette" if autocad else
-                               "browser edit via the isolated engine worker")},
+                      "note": note},
                 holder=holder, fence=fence,
                 require_parent_is_head=True)
     except store.CheckoutDenied as exc:
@@ -2125,7 +2134,7 @@ def save_edited_version(drawing_id: str,
     except Exception:  # noqa: BLE001
         source_stored = False
 
-    if autocad:
+    if host_origin:
         try:
             tid = str(tenant_id)
             with store.cad_sync_state_guard(backend, tid, drawing_id):
@@ -2133,7 +2142,7 @@ def save_edited_version(drawing_id: str,
                 if _record_drawing_sync(sync, new_v, "publish"):
                     _write_sync_state(backend, tid, drawing_id, sync)
         except Exception:  # noqa: BLE001 - the drawing version has already committed
-            LOGGER.warning("Could not record drawing sync state after AutoCAD Publish")
+            LOGGER.warning("Could not record drawing sync state after CAD Publish")
 
     view = deps.tenant_echo({
         "drawing_id": drawing_id,
