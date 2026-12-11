@@ -1,3 +1,6 @@
+import catalog from './ui-widget-catalog.json'
+import { planControls, resolveWidget } from './controlPlan.js'
+
 export const MAX_TOOL_ARGS_BYTES = 64 * 1024
 const plain = (value) => !!value && typeof value === 'object' &&
   [Object.prototype, null].includes(Object.getPrototypeOf(value))
@@ -73,24 +76,73 @@ export function isToolResponse(action, value) {
       new TextEncoder().encode(JSON.stringify(value.result)).byteLength <= 256 * 1024
   } catch { return false }
 }
-export function buildFormModel(params) {
-  if (!plain(params) || params.type !== 'object' || !plain(params.properties) ||
-      Object.keys(params).some((key) => !['type', 'properties', 'required', 'additionalProperties', 'title', 'description', '$schema'].includes(key))) {
-    return [{ name: '$args', label: 'Arguments JSON', type: 'json', initial: '{}', wholeArgs: true }]
+// Every widget in the shared control catalog has a web rendering in BranchToolsPanel.
+export const WEB_WIDGETS = Object.freeze(new Set(Object.keys(catalog.widgets)))
+export const LINEWEIGHTS = Object.freeze(catalog.widgets.lineweight.values.map((value) => Object.freeze({
+  value, label: catalog.widgets.lineweight.names[String(value)] ?? `${(value / 100).toFixed(2)} mm` })))
+const LENGTH_PER_INCH = { drawing: 1, in: 1, ft: 1 / 12, mm: 25.4, cm: 2.54, m: 0.0254 }
+// Parses a length typed as a decimal in the stored unit (12.5) or as feet-inches (5'-6 1/2", 5', 6 1/2",
+// 5'6). Feet-inches convert to the stored unit; "drawing" units take inches, as AutoCAD's architectural
+// input does. Returns NaN for anything else; never throws.
+export function parseLength(text, unit = 'drawing') {
+  const s = String(text ?? '').trim()
+  if (s === '') return NaN
+  if (/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(s)) return Number(s)
+  const m = s.match(/^([-+])?\s*(?:(\d+(?:\.\d*)?|\.\d+)\s*'\s*-?\s*)?(?:(\d+(?:\.\d*)?|\.\d+)?\s*(?:(\d+)\s*\/\s*(\d+))?\s*"?)$/)
+  if (!m || (m[2] === undefined && m[3] === undefined && m[4] === undefined)) return NaN
+  if (m[2] === undefined && !s.endsWith('"')) return NaN // bare "6 1/2" is ambiguous; inches need the mark
+  if (m[4] !== undefined && Number(m[5]) === 0) return NaN
+  const inches = Number(m[2] ?? 0) * 12 + Number(m[3] ?? 0) + (m[4] === undefined ? 0 : Number(m[4]) / Number(m[5]))
+  const factor = LENGTH_PER_INCH[unit] ?? 1
+  const value = (m[1] === '-' ? -1 : 1) * inches * factor
+  return Number.isFinite(value) ? value : NaN
+}
+const warnedWidgets = new Set()
+// The widget's catalog types must hold the param's value; dropdown and radio carry their enum's own values.
+const fits = (widget, field) => WEB_WIDGETS.has(widget) && (
+  ['dropdown', 'radio'].includes(widget) ? Array.isArray(field.options) && field.options.length > 0
+    : catalog.widgets[widget].types.includes(field.valueType) &&
+      (widget !== 'multiselect' || (Array.isArray(field.options) && field.options.length > 0)))
+function widgetFor(row) {
+  const chosen = resolveWidget(row, WEB_WIDGETS)
+  const widget = [row.widget, ...row.fallback].find((candidate) => fits(candidate, row)) ?? null
+  if ((chosen !== row.widget || widget !== row.widget) && !warnedWidgets.has(`${row.param}:${row.widget}`)) {
+    warnedWidgets.add(`${row.param}:${row.widget}`)
+    console.warn(`Leaf tool form: ${row.param} asks for widget ${JSON.stringify(row.widget)}; drawing ${widget ?? 'raw JSON'} instead.`)
   }
-  // R2-11: AutoCAD asks the user to pick an x-leaf-pick input in the drawing, so the form never shows one.
-  return Object.entries(params.properties).filter(([, schema]) => !(plain(schema) && Object.hasOwn(schema, 'x-leaf-pick'))).map(([name, schema]) => {
-    const supported = plain(schema) && Object.keys(schema).every((key) =>
-      ['type', 'enum', 'default', 'title', 'description', 'minimum', 'maximum', 'minLength', 'maxLength'].includes(key))
-    const type = supported && Array.isArray(schema.enum) && schema.enum.length ? 'enum'
-      : supported && ['string', 'integer', 'number', 'boolean'].includes(schema.type) ? schema.type : 'json'
-    const initial = type === 'enum'
-      ? (schema.enum.some((option) => Object.is(option, schema.default)) ? schema.default : schema.enum[0])
-      : schema?.default ?? (type === 'boolean' ? false : '')
-    return { name, label: typeof schema?.title === 'string' ? schema.title : name, type,
-      options: type === 'enum' ? schema.enum : null, required: params.required?.includes(name) === true,
-      initial: type === 'json' ? (Object.hasOwn(schema ?? {}, 'default') ? JSON.stringify(schema.default) : '') : initial }
-  })
+  return widget
+}
+function fieldFromRow(row, schema) {
+  const widget = widgetFor(row)
+  const type = widget === null ? 'json'
+    : widget === 'checkbox' ? 'boolean'
+      : ['dropdown', 'radio'].includes(widget) ? 'enum'
+        : widget === 'multiselect' ? 'array'
+          : widget === 'length' ? 'length'
+            : row.valueType
+  const base = { ...row, name: row.param, widget: widget ?? 'json', type, maxLength: Number.isSafeInteger(schema.maxLength) ? schema.maxLength : null }
+  const fallbackDefault = row.default ?? null
+  let initial
+  if (type === 'json') initial = Object.hasOwn(schema, 'default') ? JSON.stringify(schema.default) : ''
+  else if (type === 'enum') initial = row.options.some((option) => Object.is(option, row.default)) ? row.default : row.options[0]
+  else if (type === 'boolean') initial = typeof row.default === 'boolean' ? row.default : false
+  else if (type === 'array') initial = Array.isArray(row.default) ? row.options.filter((option) => row.default.includes(option)) : []
+  else if (type === 'length') initial = typeof row.default === 'number' ? String(row.default) : ''
+  else if (widget === 'slider') initial = fallbackDefault ?? row.minimum ?? ''
+  else initial = fallbackDefault ?? ''
+  return { ...base, initial }
+}
+export function buildFormModel(params) {
+  const wholeArgs = [{ name: '$args', label: 'Arguments JSON', type: 'json', widget: 'json', initial: '{}', wholeArgs: true }]
+  if (!plain(params) || params.type !== 'object' || !plain(params.properties) ||
+      Object.keys(params).some((key) => !['type', 'properties', 'required', 'additionalProperties', 'title', 'description', '$schema',
+        'x-leaf-order', 'x-leaf-sections'].includes(key))) return wholeArgs
+  let plan
+  try { plan = planControls(params) } catch { return wholeArgs }
+  // R2-11: AutoCAD asks the user to pick an x-leaf-pick (or click an x-leaf-point) input in the drawing,
+  // so the form never shows one; planControls already skips both.
+  return plan.filter((row) => !(plain(params.properties[row.param]) && Object.hasOwn(params.properties[row.param], 'x-leaf-pick')))
+    .map((row) => fieldFromRow(row, plain(params.properties[row.param]) ? params.properties[row.param] : {}))
 }
 export function formArgs(model, values) {
   function parseJson(value, field) {
@@ -109,7 +161,22 @@ export function formArgs(model, values) {
   for (const field of model) {
     const value = values[field.name]
     if (value === '' && !field.required) continue
-    if (field.type === 'integer' || field.type === 'number') {
+    if (field.type === 'array') {
+      if (!Array.isArray(value)) throw new Error('invalid_command')
+      if (value.length === 0 && !field.required) continue
+      args[field.name] = value
+    } else if (field.type === 'length') {
+      const length = parseLength(value, field.unit)
+      if (!Number.isFinite(length) || (typeof field.minimum === 'number' && length < field.minimum) ||
+          (typeof field.maximum === 'number' && length > field.maximum)) {
+        const error = new Error(`Enter a length for ${field.label}, like 12.5 or 5'-6 1/2"` +
+          (typeof field.minimum === 'number' ? `, at least ${field.minimum}` : '') +
+          (typeof field.maximum === 'number' ? `, at most ${field.maximum}` : '') + '.')
+        error.field = field.name
+        throw error
+      }
+      args[field.name] = length
+    } else if (field.type === 'integer' || field.type === 'number') {
       const number = Number(value)
       if ((typeof value === 'string' && value.trim() === '') || !Number.isFinite(number) || (field.type === 'integer' && !Number.isSafeInteger(number))) throw new Error('invalid_command')
       args[field.name] = number
