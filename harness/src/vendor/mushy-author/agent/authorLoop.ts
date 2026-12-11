@@ -20,6 +20,7 @@ import {
 } from "./branchTargetPrompt.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
 import { revitTargetPrompt } from "./revitTargetPrompt.js";
+import { withLeafStdProposal } from "./leafStd.js";
 import {
   prepareBoundBranchPackage, submitBranchToolProposal, type BranchSubmissionResult,
 } from "./tools/submitBranchToolProposal.js";
@@ -668,6 +669,11 @@ export class AuthorLoop {
           if (submission) throw new AuthorLoopError("V16: only one branch package may be submitted", 422);
           const session = `${target}-author:${request.changeSetId}`;
           const now = new Date();
+          // Branch only: every package carries the vetted lib/leaf-std.csx (a model copy is
+          // overwritten) and main.csx gets its #load when it calls a Leaf_ piece. Applied once,
+          // here, so both compile checks, the decoded recheck and the staged package see the same
+          // files, and the 64-file / 4 MiB caps count the library.
+          if (!scriptHost) proposal = withLeafStdProposal(proposal);
           let { manifest, files } = prepareBoundBranchPackage(proposal, session, now, request.toolName, target);
           let sourceDecoded: BranchCompileAttempt["source_decoded"];
           let decodedRefusal: { entities: number; diagnostics: string[] } | undefined;
