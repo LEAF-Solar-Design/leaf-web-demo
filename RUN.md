@@ -140,12 +140,13 @@ moves. Data persists in `~/leaf-local` (or `--data-dir DIR`). To inspect the
 launcher environment without starting services, use `--print-env`; secrets are
 redacted. Ctrl-C stops the stack.
 
-In full mode, Pro web needs the local identity token pasted once into the
-browser console:
-
-```js
-localStorage.setItem('leaf.jwt', '<contents of ~/leaf-local/identity/token>')
-```
+In full mode, open the `Sign in` URL printed by the launcher in your browser.
+For the AutoCAD palette, click **Sign in** and enter the code printed by the
+launcher. Each code works once. The launcher prints a fresh code when the
+current one is used or expires after five failed attempts.
+Full mode allows browser requests from `127.0.0.1:5175` and `localhost:5175`
+by default. If Pro Studio uses another port, include its origin in
+`LEAF_CORS_ORIGINS` before starting the launcher.
 
 On Windows, run `scripts/build-local-checkers.ps1` once for Archicad tool compile checks.
 In full mode, set these variables for the Archicad or Revit Leaf bridge using the

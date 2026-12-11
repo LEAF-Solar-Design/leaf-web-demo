@@ -207,8 +207,8 @@ export function subscribeTokenStored(listener) {
   return () => tokenStoredListeners.delete(listener)
 }
 
-function storeToken(token) {
-  try { localStorage.setItem(JWT_KEY, token) } catch { return false }
+export function storeToken(token, win = window) {
+  try { win.localStorage.setItem(JWT_KEY, token) } catch { return false }
   serviceSession().human()
   for (const listener of tokenStoredListeners) {
     try { listener(token) } catch { /* observers cannot change the auth result */ }
@@ -297,6 +297,11 @@ export async function login() {
   const { isCurrent = () => true } = arguments[0] || {}
   if (!isCurrent()) return
   serviceSession().human()
+  if (!humanAuthConfigured) {
+    const { promptLocalLogin } = await import('./localLogin.js')
+    if (isCurrent() && await promptLocalLogin() && isCurrent()) window.location.reload()
+    return
+  }
   const c = await client()
   if (c && isCurrent()) {
     const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`
