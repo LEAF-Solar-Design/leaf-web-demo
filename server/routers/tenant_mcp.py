@@ -279,9 +279,9 @@ def _bounded_json(resp: "requests.Response") -> Any:
     return json.loads(bytes(body).decode("utf-8"))
 
 
-def _fetch_metadata(url: str) -> Dict[str, Any]:
+def _fetch_metadata(url: str, *, send=None) -> Dict[str, Any]:
     try:
-        resp = _outbound("get", url, timeout=_HTTP_TIMEOUT_S, stream=True)
+        resp = (send or _outbound)("get", url, timeout=_HTTP_TIMEOUT_S, stream=True)
     except TenantEgressRefused as exc:
         raise McpConnectError("egress_refused", exc.reason) from exc
     except requests.Timeout as exc:
@@ -301,7 +301,7 @@ def _fetch_metadata(url: str) -> Dict[str, Any]:
     return data
 
 
-def _register_client(registration_endpoint: str, redirect_uri: str) -> Dict[str, Optional[str]]:
+def _register_client(registration_endpoint: str, redirect_uri: str, *, send=None) -> Dict[str, Optional[str]]:
     body = {
         "redirect_uris": [redirect_uri],
         "token_endpoint_auth_method": "none",  # public client; PKCE carries the proof (RFC 7636)
@@ -310,7 +310,7 @@ def _register_client(registration_endpoint: str, redirect_uri: str) -> Dict[str,
         "client_name": "Leaf tenant MCP link",
     }
     try:
-        resp = _outbound("post", registration_endpoint, json=body, timeout=_HTTP_TIMEOUT_S, stream=True)
+        resp = (send or _outbound)("post", registration_endpoint, json=body, timeout=_HTTP_TIMEOUT_S, stream=True)
     except TenantEgressRefused as exc:
         raise McpConnectError("egress_refused", exc.reason) from exc
     except requests.Timeout as exc:
@@ -376,7 +376,7 @@ def _check_audience(token: Dict[str, Any], resource: str) -> None:
         raise McpConnectError("audience_mismatch", "token audience does not match the requested resource")
 
 
-def _exchange_code(pending: Dict[str, Any], code: str) -> Dict[str, Any]:
+def _exchange_code(pending: Dict[str, Any], code: str, *, send=None) -> Dict[str, Any]:
     body = {
         "grant_type": "authorization_code",
         "code": code,
@@ -388,7 +388,7 @@ def _exchange_code(pending: Dict[str, Any], code: str) -> Dict[str, Any]:
     if pending.get("client_secret"):
         body["client_secret"] = pending["client_secret"]
     try:
-        resp = _outbound("post", pending["token_endpoint"], data=body, timeout=_HTTP_TIMEOUT_S, stream=True)
+        resp = (send or _outbound)("post", pending["token_endpoint"], data=body, timeout=_HTTP_TIMEOUT_S, stream=True)
     except TenantEgressRefused as exc:
         raise McpConnectError("egress_refused", exc.reason) from exc
     except requests.Timeout as exc:
@@ -418,18 +418,26 @@ def _start_connect(tenant_id: str, record: Dict[str, Any], redirect_uri: str) ->
     pending_url = tenant_mcp_store.pending_authorize_url(tenant_id, record["id"], redirect_uri)
     if pending_url is not None:
         return pending_url
+    url, state, pending = _prepare_connect(tenant_id, record, redirect_uri)
+    tenant_mcp_store.create_pending(state, pending)
+    return url
+
+
+def _prepare_connect(tenant_id, record, redirect_uri, *, send=None, validate=None):
+    """Build a flow without choosing the caller's storage or transport."""
+    options = {"send": send} if send else {}
     parsed = urlsplit(record["url"])
     origin = f"{parsed.scheme}://{parsed.netloc}"
-    if _fake_resource(record["url"]):
+    if not send and _fake_resource(record["url"]):
         if not _fake_enabled():
             raise McpConnectError("metadata_missing", "fake OAuth disabled")
         origin += _FAKE_PREFIX
-    pr_meta = _fetch_metadata(origin + "/.well-known/oauth-protected-resource")
+    pr_meta = _fetch_metadata(origin + "/.well-known/oauth-protected-resource", **options)
     as_list = pr_meta.get("authorization_servers")
     if not isinstance(as_list, list) or not as_list or not isinstance(as_list[0], str):
         raise McpConnectError("metadata_missing", "no authorization_servers in protected-resource metadata")
     as_issuer = as_list[0].rstrip("/")
-    as_meta = _fetch_metadata(as_issuer + "/.well-known/oauth-authorization-server")
+    as_meta = _fetch_metadata(as_issuer + "/.well-known/oauth-authorization-server", **options)
     registration_endpoint = as_meta.get("registration_endpoint")
     authorization_endpoint = as_meta.get("authorization_endpoint")
     token_endpoint = as_meta.get("token_endpoint")
@@ -446,7 +454,9 @@ def _start_connect(tenant_id: str, record: Dict[str, Any], redirect_uri: str) ->
             tenant_mcp_egress.check_outbound_url(revocation_endpoint)
     except TenantEgressRefused as exc:
         raise McpConnectError("egress_refused", exc.reason) from exc
-    client = _register_client(registration_endpoint, redirect_uri)
+    if validate:
+        validate(as_issuer, as_meta)
+    client = _register_client(registration_endpoint, redirect_uri, **options)
 
     verifier, challenge = _pkce_pair()
     state = secrets.token_urlsafe(32)
@@ -463,7 +473,7 @@ def _start_connect(tenant_id: str, record: Dict[str, Any], redirect_uri: str) ->
     sep = "&" if "?" in authorization_endpoint else "?"
     authorize_url = authorization_endpoint + sep + urlencode(params)
 
-    tenant_mcp_store.create_pending(state, {
+    return authorize_url, state, {
         "tenant_id": tenant_id,
         "server_id": record["id"],
         "code_verifier": verifier,
@@ -476,8 +486,7 @@ def _start_connect(tenant_id: str, record: Dict[str, Any], redirect_uri: str) ->
         "authorization_server": as_issuer,
         "revocation_endpoint": as_meta.get("revocation_endpoint")
         if isinstance(as_meta.get("revocation_endpoint"), str) else None,
-    })
-    return authorize_url
+    }
 
 
 def _base_url(request: Request) -> str:
