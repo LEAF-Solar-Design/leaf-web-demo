@@ -162,6 +162,43 @@ def test_aps_plan_geometry_uses_intake_units_and_exact_handle_identity():
     assert not plan_export.intake_has_handle_evidence({"polylines": [{"layer": "0"}], "inserts": []})
 
 
+def test_aps_plan_export_keeps_polyline_z_and_compares_every_unset_field():
+    # Vertex Z is the polyline plane; it is never dropped to Z=0.
+    raised = {"type": "Polyline", "closed": True, "points": [[0, 0, 5], [1, 0, 5], [1, 1, 5]]}
+    text, warnings = plan_export.emulated_deltas_to_plan({"created": [raised]})
+    assert (text, warnings) == ("ADD|0|0,0,1|5|0,0;1,0;1,1", [])
+    for bad in ({**raised, "points": [[0, 0, 5], [1, 0, 6], [1, 1, 5]]},
+                {**raised, "elevation": 0},
+                {**raised, "points": [[0, 0, 5], [1, 0], [1, 1, 5]]}):
+        assert plan_export.emulated_deltas_to_plan({"created": [bad]}) == ("", ["non-planar Polyline"])
+    base = {"polylines": [], "inserts": []}
+    pts = [[0, 0, 5], [1, 0, 5], [1, 1, 5]]
+    made = {"handle": "B", "layer": "0", "closed": True, "pts": pts, "xdata": None}
+    assert plan_export.plan_geometry_matches([text], base, {**base, "polylines": [made]})
+    flat = {**made, "pts": [[x, y, 0] for x, y, _ in pts]}
+    assert not plan_export.plan_geometry_matches([text], base, {**base, "polylines": [flat]})
+    # A modify op exempts only the fields it writes; any other changed field fails.
+    circle = {"handle": "C", "layer": "0", "c": [0, 0, 0], "r": 1, "nrm": [0, 0, 1]}
+    arc = {"handle": "D", "layer": "0", "c": [0, 0, 0], "r": 1, "start_deg": 0, "end_deg": 90, "nrm": [0, 0, 1]}
+    line = {"handle": "A", "layer": "0", "closed": False, "pts": [[0, 0, 0], [1, 0, 0], [1, 1, 0]], "xdata": None}
+    before = {"polylines": [line], "circles": [circle], "arcs": [arc], "inserts": []}
+    cases = [
+        (["SETCIRCLE|C|0,0,0|2"], "circles", {**circle, "r": 2}, {"nrm": [0, 0, -1]}),
+        (["SETARC|D|0,0,0|2|10|80"], "arcs", {**arc, "r": 2, "start_deg": 10, "end_deg": 80}, {"nrm": [0, 0, -1]}),
+        (["TRANSFORM|A|0,0,1|0|0,0;2,0;2,2"], "polylines",
+         {**line, "pts": [[0, 0, 0], [2, 0, 0], [2, 2, 0]]}, {"closed": True}),
+    ]
+    for plan, key, expected, extra in cases:
+        assert plan_export.plan_geometry_matches(plan, before, {**before, key: [expected]})
+        assert not plan_export.plan_geometry_matches(plan, before, {**before, key: [{**expected, **extra}]})
+    # Added circles carry the implied world normal.
+    added = {"handle": "E", "layer": "0", "c": [3, 3, 0], "r": 1, "nrm": [0, 0, 1]}
+    grown = {**before, "circles": [circle, added]}
+    assert plan_export.plan_geometry_matches(["ADDCIRCLE|0|3,3,0|1"], before, grown)
+    tilted = {**before, "circles": [circle, {**added, "nrm": [1, 0, 0]}]}
+    assert not plan_export.plan_geometry_matches(["ADDCIRCLE|0|3,3,0|1"], before, tilted)
+
+
 def test_aps_verify_route_forwards_valid_plan_and_preserves_headers(env, monkeypatch):
     client, _, _, _ = env
     monkeypatch.setattr(CustomizationService, "configured",

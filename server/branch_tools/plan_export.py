@@ -241,6 +241,10 @@ def _pts_match(item: Mapping[str, Any], expected: list[list[float]]) -> bool:
 def _added_matches(op: str, fields: list[str], key: str, item: Mapping[str, Any]) -> bool:
     if str(item.get("layer", "")).upper() != fields[1].upper():
         return False
+    # Circles, arcs, inserts and dimensions are entmade with an implied 0,0,1 normal;
+    # an output record carrying any other normal is not the planned entity.
+    if "nrm" in item and not _point_near(item.get("nrm"), _WORLD_Z):
+        return False
     if op == "ADDLINE":
         return key == "polylines" and item.get("closed") is False and _pts_match(item, [_floats(fields[2]), _floats(fields[3])])
     if op in {"ADD", "ADDOPEN"}:
@@ -332,19 +336,33 @@ def plan_geometry_matches(plan_lines: Sequence[str], base_intake: Mapping[str, A
                 continue
             if handle not in after or not _modified_matches(fields[0], fields, *after[handle]):
                 return False
-    # Every surviving entity the plan never touched must be unchanged; an entity the plan
-    # only relayered keeps its geometry, and one it only reshaped keeps its layer.
+    # Generic structural compare for every surviving entity: each field the plan does not
+    # set must equal its pre-change value. A touched entity exempts only the fields its
+    # final op writes (already proven above); everything else, e.g. a circle's normal
+    # under SETCIRCLE, must be unchanged.
     for handle in before.keys() & after.keys():
         (base_key, base_item), (out_key, out_item) = before[handle], after[handle]
         if base_key != out_key:
             return False
+        ignore: set[str] = set()
         if handle in final_geometry:
-            if handle not in final_layer and not _same_value(base_item.get("layer"), out_item.get("layer")):
-                return False
-            continue
-        if not _same_record(base_item, out_item, frozenset({"layer"}) if handle in final_layer else frozenset()):
+            ignore |= _OP_SET_FIELDS[final_geometry[handle][0]]
+        if handle in final_layer:
+            ignore.add("layer")
+        if not _same_record(base_item, out_item, frozenset(ignore)):
             return False
     return True
+
+
+# The intake fields each modify op writes. Polyline elevation and normal are folded into
+# WCS "pts" by the intake parser, so "pts" carries all three of them.
+_OP_SET_FIELDS: dict[str, frozenset[str]] = {
+    "TRANSFORM": frozenset({"pts"}),
+    "SETPOINTS": frozenset({"pts", "closed"}),
+    "SETCIRCLE": frozenset({"c", "r"}),
+    "SETARC": frozenset({"c", "r", "start_deg", "end_deg"}),
+}
+_WORLD_Z = (0.0, 0.0, 1.0)
 
 
 # Fields that never describe an entity's drawn state: the identity key and attached app data.
@@ -367,6 +385,26 @@ def _same_value(base: Any, out: Any) -> bool:
 def _same_record(base: Mapping[str, Any], out: Mapping[str, Any], ignore: frozenset[str]) -> bool:
     keys = (set(base) | set(out)) - _UNCOMPARED_KEYS - ignore
     return all(k in base and k in out and _same_value(base[k], out[k]) for k in keys)
+
+
+def _polyline_elevation(explicit: Any, pts: Sequence[Any], num) -> str | None:
+    """The single plane Z of a world-normal polyline, formatted; None when it has none.
+
+    Vertex Z is never dropped: 3D vertices must all share one Z, every vertex must then
+    carry it, and an explicit ``elevation`` must agree with it. A bare 2D outline uses
+    ``elevation`` (default 0). Raises ValueError on a non-numeric Z or elevation.
+    """
+    zs = [p[2] for p in pts if isinstance(p, (list, tuple)) and len(p) == 3]
+    if not zs:
+        return num(0.0 if explicit is None else explicit)
+    if len(zs) != len(pts):
+        return None
+    plane = num(zs[0])
+    if any(num(z) != plane for z in zs[1:]):
+        return None
+    if explicit is not None and num(explicit) != plane:
+        return None
+    return plane
 
 
 def emulated_deltas_to_plan(deltas: Mapping[str, Any] | Sequence[Mapping[str, Any]], *, base_sha256: str | None = None) -> tuple[str, list[str]]:
@@ -410,7 +448,10 @@ def emulated_deltas_to_plan(deltas: Mapping[str, Any] | Sequence[Mapping[str, An
                     closed = bool(entity.get("closed", False))
                     if closed and len(pts) >= 4 and pts[0][:2] == pts[-1][:2]: pts = pts[:-1]
                     op = "ADD" if closed else "ADDOPEN"
-                    line = f"{op}|{layer}|0,0,1|{num(entity.get('elevation', 0.0))}|" + ";".join(point(p, 2) for p in pts)
+                    elevation = _polyline_elevation(entity.get("elevation"), pts, num)
+                    if elevation is None:
+                        warn("non-planar Polyline"); continue
+                    line = f"{op}|{layer}|0,0,1|{elevation}|" + ";".join(point(p, 2) for p in pts)
                 elif kind == "LINE":
                     pts = entity.get("points") or [entity.get("start"), entity.get("end")]
                     line = f"ADDLINE|{layer}|{point(pts[0])}|{point(pts[1])}"
