@@ -617,7 +617,7 @@ const MAX_CONTEXT_PACKET_DEPTH = 32;
  * branch/archicad runners do not meter USD, so a budget there fails closed with 422).
  * credential_grant follows the /turn contract. The grant is never logged.
  */
-export function parseAuthorSpendFields(body: Record<string, unknown>, options?: { allowCadTargetBudget?: boolean }):
+export function parseAuthorSpendFields(body: Record<string, unknown>, parseOptions?: { allowCadTargetBudget?: boolean }):
   | { ok: true; options: { budgetUsd?: number; credentialGrant?: AgentGrant } }
   | { ok: false; status: 400 | 422; message: string } {
   const options: { budgetUsd?: number; credentialGrant?: AgentGrant } = {};
@@ -626,7 +626,7 @@ export function parseAuthorSpendFields(body: Record<string, unknown>, options?: 
     if (typeof budget !== "number" || !Number.isFinite(budget) || budget <= 0) {
       return { ok: false, status: 400, message: "budget_usd must be a finite number > 0" };
     }
-    if (!options?.allowCadTargetBudget && body.target !== undefined && body.target !== "studio") {
+    if (!parseOptions?.allowCadTargetBudget && body.target !== undefined && body.target !== "studio") {
       return { ok: false, status: 422, message: "budget_usd is only supported for studio authoring" };
     }
     options.budgetUsd = budget;

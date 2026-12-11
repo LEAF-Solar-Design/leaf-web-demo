@@ -213,3 +213,105 @@ def test_guest_tier_denies_everything_but_upload():
     assert caps["upload"] is True
     denied = {k: v for k, v in caps.items() if k != "upload"}
     assert all(v is False for v in denied.values()), denied
+
+
+# --------------------------------------------------------------------------- #
+# guest trial turn authority (F12): a guest's own active turn may build and
+# edit ITS OWN trial project, and nothing else, never through Auth0.
+# --------------------------------------------------------------------------- #
+TRIAL_ORG = "4f1c2d3e-0000-4000-8000-00000000a11e"
+OTHER_ORG = "9a8b7c6d-0000-4000-8000-0000000000b2"
+TRIAL_GUEST = "guest-0123456789abcdef"
+TRIAL_SESSION = "guest-session-a"
+LIVE_TURN = "turn-a"
+
+
+@pytest.fixture()
+def trial_turn(monkeypatch):
+    """One live guest turn (TRIAL_SESSION/LIVE_TURN) in the trial org; the
+    durable trial actor is stubbed to the guest's single own project."""
+    import uuid
+    from types import SimpleNamespace
+
+    import deps
+    import session_store
+    import trial_actor
+
+    monkeypatch.setenv("LEAF_TRIAL_ORG_ID", TRIAL_ORG)
+    monkeypatch.setenv("LEAF_TRIAL_AUTHORING_SANDBOX", "e2b")
+    monkeypatch.setattr(deps, "auth_live", lambda: True)
+    monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority",
+                        lambda _: pytest.fail("guest subject reached Auth0"))
+    # Only the live turn has an author; an ended/expired turn has none. The
+    # subject is returned for ANY org so the trial-org check is what refuses.
+    monkeypatch.setattr(session_store, "active_turn_subject",
+                        lambda _sid, tid, _org, _max: TRIAL_GUEST if tid == LIVE_TURN else None)
+    actor = trial_actor.TrialActor(SimpleNamespace(binding_id=uuid.uuid4()),
+                                   uuid.UUID(TRIAL_ORG), uuid.uuid4(), "editor",
+                                   TRIAL_GUEST, TRIAL_SESSION)
+    monkeypatch.setattr(trial_actor, "resolve_trial_actor", lambda _ctx: actor)
+    return actor
+
+
+def test_guest_own_trial_turn_granted_build_and_edit_authority(trial_turn):
+    import deps
+    import platform_link
+    import trial_actor
+
+    # build-stage (stage_author_identity) and conversational run/edit
+    # (backedge_run_identity) both resolve the guest on its own trial org.
+    for resolver in (deps.stage_author_identity, deps.backedge_run_identity):
+        ctx = resolver(deps.backedge_tenant(TRIAL_ORG), TRIAL_SESSION, LIVE_TURN)
+        assert ctx is not None and str(ctx) == TRIAL_ORG
+        assert (ctx.subject, ctx.tier, ctx.backedge, ctx.authority_resolved,
+                ctx.verified_trial) == (TRIAL_GUEST, "hosted_free", True, True, True)
+    org, tier, actor = trial_actor.resolve_trial_turn_authority(
+        TRIAL_ORG, TRIAL_GUEST, session_id=TRIAL_SESSION)
+    assert (org, tier, actor) == (TRIAL_ORG, "hosted_free", trial_turn)
+    platform_link._ensure_platform_package()
+    trial_actor.require_trial_project(actor, trial_turn.project_id, write=True)
+
+
+def test_guest_other_session_or_ended_turn_refused(trial_turn, monkeypatch):
+    import deps
+    import trial_actor
+
+    tenant = deps.backedge_tenant(TRIAL_ORG)
+    for resolver in (deps.stage_author_identity, deps.backedge_run_identity):
+        # a different guest session cannot borrow the turn's authority
+        assert resolver(tenant, "guest-session-b", LIVE_TURN) is None
+        # an expired or ended turn carries no author, so no authority
+        assert resolver(tenant, TRIAL_SESSION, "turn-ended") is None
+    with pytest.raises(trial_actor.TrialActorRefused) as exc:
+        trial_actor.resolve_trial_turn_authority(
+            TRIAL_ORG, TRIAL_GUEST, session_id="guest-session-b")
+    assert exc.value.status_code == 403
+    # a claimed or expired guest (the durable actor refuses) loses both paths
+    def refused(_ctx):
+        raise trial_actor.TrialActorRefused()
+    monkeypatch.setattr(trial_actor, "resolve_trial_actor", refused)
+    for resolver in (deps.stage_author_identity, deps.backedge_run_identity):
+        assert resolver(tenant, TRIAL_SESSION, LIVE_TURN) is None
+
+
+def test_guest_never_gains_authority_over_non_trial_or_foreign_project(trial_turn):
+    import uuid
+
+    import deps
+    import platform_link
+    import trial_actor
+
+    # another account's org: the guest subject is refused, never sent to Auth0
+    foreign = deps.backedge_tenant(OTHER_ORG)
+    for resolver in (deps.stage_author_identity, deps.backedge_run_identity):
+        assert resolver(foreign, TRIAL_SESSION, LIVE_TURN) is None
+    with pytest.raises(trial_actor.TrialActorRefused):
+        trial_actor.resolve_trial_turn_authority(OTHER_ORG, TRIAL_GUEST, session_id=TRIAL_SESSION)
+    with pytest.raises(trial_actor.TrialActorRefused):
+        trial_actor.trial_context(OTHER_ORG, TRIAL_GUEST)
+    # any project other than the guest's own trial project, read or write
+    platform_link._ensure_platform_package()
+    for project_id in (uuid.uuid4(), "not-a-uuid", None):
+        for write in (False, True):
+            with pytest.raises(trial_actor.TrialActorRefused):
+                trial_actor.require_trial_project(trial_turn, project_id, write=write)
