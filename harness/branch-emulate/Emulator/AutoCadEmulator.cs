@@ -125,7 +125,7 @@ namespace Leaf.AutoCAD.Emulator
                 foreach (var p in Items(seed, "polylines"))
                 {
                     var pl = new Polyline();
-                    var pts = Arr(p, "points");
+                    var pts = Arr(p, p["points"] != null ? "points" : "pts");
                     var bulges = p["bulges"] as JsonArray;
                     if (pts.Count < 2) throw new FormatException("drawing_seed: a polyline needs at least 2 points");
                     for (int i = 0; i < pts.Count; i++)
@@ -145,11 +145,14 @@ namespace Leaf.AutoCAD.Emulator
                         Height = t["height"] == null ? 1 : Positive(t["height"]) });
                 foreach (var b in Items(seed, "inserts"))
                 {
+                    if (b["name"] == null) continue;
+                    if (b["name"] is JsonValue nameValue && nameValue.TryGetValue<string>(out var blankName)
+                        && string.IsNullOrWhiteSpace(blankName)) continue;
                     var name = Str(b, "name");
                     var blocks = db.Blocks();
                     var def = blocks.Has(name) ? blocks[name]
                         : db.SeedObject(blocks, new BlockTableRecord { Name = name }, null).ObjectId;
-                    var br = new BlockReference(Pt(b["position"]), def);
+                    var br = new BlockReference(Pt(b["position"] ?? b["pt"]), def);
                     if (b["rotation"] != null) br.Rotation = Num(b["rotation"]);
                     Place(b, br);
                 }
@@ -374,183 +377,6 @@ namespace Leaf.AutoCAD.Emulator
             if (index < 1 || index > 255 || index != Math.Floor(index)) throw new FormatException("drawing_seed: color must be ACI 1..255 or #rrggbb");
             return Color.FromColorIndex(ColorMethod.ByAci, (short)index);
         }
-    }
-}
-
-namespace Autodesk.AutoCAD.Geometry
-{
-    public struct Vector2d : IEquatable<Vector2d>
-    {
-        public Vector2d(double x, double y) { X = x; Y = y; }
-        public double X { get; }
-        public double Y { get; }
-        public static Vector2d XAxis => new Vector2d(1, 0);
-        public static Vector2d YAxis => new Vector2d(0, 1);
-        public double Length => Math.Sqrt(X * X + Y * Y);
-        public double Angle { get { var a = Math.Atan2(Y, X); return a < 0 ? a + 2 * Math.PI : a; } }
-        public Vector2d GetNormal() { var l = Length; return l == 0 ? this : new Vector2d(X / l, Y / l); }
-        public Vector2d GetPerpendicularVector() => new Vector2d(-Y, X);
-        public Vector2d MultiplyBy(double s) => new Vector2d(X * s, Y * s);
-        public Vector2d Negate() => new Vector2d(-X, -Y);
-        public double DotProduct(Vector2d v) => X * v.X + Y * v.Y;
-        public Vector2d RotateBy(double angle) =>
-            new Vector2d(X * Math.Cos(angle) - Y * Math.Sin(angle), X * Math.Sin(angle) + Y * Math.Cos(angle));
-        public static Vector2d operator +(Vector2d a, Vector2d b) => new Vector2d(a.X + b.X, a.Y + b.Y);
-        public static Vector2d operator -(Vector2d a, Vector2d b) => new Vector2d(a.X - b.X, a.Y - b.Y);
-        public static Vector2d operator -(Vector2d a) => a.Negate();
-        public static Vector2d operator *(Vector2d a, double s) => a.MultiplyBy(s);
-        public static Vector2d operator *(double s, Vector2d a) => a.MultiplyBy(s);
-        public static Vector2d operator /(Vector2d a, double s) => new Vector2d(a.X / s, a.Y / s);
-        public static bool operator ==(Vector2d a, Vector2d b) => a.Equals(b);
-        public static bool operator !=(Vector2d a, Vector2d b) => !a.Equals(b);
-        public bool Equals(Vector2d o) => X == o.X && Y == o.Y;
-        public override bool Equals(object obj) => obj is Vector2d o && Equals(o);
-        public override int GetHashCode() => HashCode.Combine(X, Y);
-        public override string ToString() => Point3d.Format(X, Y);
-    }
-
-    public struct Point2d : IEquatable<Point2d>
-    {
-        public Point2d(double x, double y) { X = x; Y = y; }
-        public double X { get; }
-        public double Y { get; }
-        public static Point2d Origin => new Point2d(0, 0);
-        public double GetDistanceTo(Point2d p) => Math.Sqrt((p.X - X) * (p.X - X) + (p.Y - Y) * (p.Y - Y));
-        public Vector2d GetVectorTo(Point2d p) => new Vector2d(p.X - X, p.Y - Y);
-        public Point2d Add(Vector2d v) => new Point2d(X + v.X, Y + v.Y);
-        public Point2d Subtract(Vector2d v) => new Point2d(X - v.X, Y - v.Y);
-        public bool IsEqualTo(Point2d p) => GetDistanceTo(p) <= 1e-10;
-        public static Point2d operator +(Point2d p, Vector2d v) => p.Add(v);
-        public static Point2d operator -(Point2d p, Vector2d v) => p.Subtract(v);
-        public static Vector2d operator -(Point2d a, Point2d b) => new Vector2d(a.X - b.X, a.Y - b.Y);
-        public static bool operator ==(Point2d a, Point2d b) => a.Equals(b);
-        public static bool operator !=(Point2d a, Point2d b) => !a.Equals(b);
-        public bool Equals(Point2d o) => X == o.X && Y == o.Y;
-        public override bool Equals(object obj) => obj is Point2d o && Equals(o);
-        public override int GetHashCode() => HashCode.Combine(X, Y);
-        public override string ToString() => Point3d.Format(X, Y);
-    }
-
-    public struct Vector3d : IEquatable<Vector3d>
-    {
-        public Vector3d(double x, double y, double z) { X = x; Y = y; Z = z; }
-        public double X { get; }
-        public double Y { get; }
-        public double Z { get; }
-        public static Vector3d XAxis => new Vector3d(1, 0, 0);
-        public static Vector3d YAxis => new Vector3d(0, 1, 0);
-        public static Vector3d ZAxis => new Vector3d(0, 0, 1);
-        public double Length => Math.Sqrt(LengthSqrd);
-        public double LengthSqrd => X * X + Y * Y + Z * Z;
-        public bool IsZeroLength() => Length <= 1e-10;
-        public Vector3d GetNormal() { var l = Length; return l == 0 ? this : new Vector3d(X / l, Y / l, Z / l); }
-        public Vector3d Negate() => new Vector3d(-X, -Y, -Z);
-        public Vector3d MultiplyBy(double s) => new Vector3d(X * s, Y * s, Z * s);
-        public Vector3d DivideBy(double s) => new Vector3d(X / s, Y / s, Z / s);
-        public double DotProduct(Vector3d v) => X * v.X + Y * v.Y + Z * v.Z;
-        public Vector3d CrossProduct(Vector3d v) => new Vector3d(Y * v.Z - Z * v.Y, Z * v.X - X * v.Z, X * v.Y - Y * v.X);
-        public double GetAngleTo(Vector3d v)
-        {
-            var d = Length * v.Length;
-            return d == 0 ? 0 : Math.Acos(Math.Max(-1, Math.Min(1, DotProduct(v) / d)));
-        }
-        public Vector3d GetPerpendicularVector() => Math.Abs(X) < 0.9 ? CrossProduct(XAxis).GetNormal() : CrossProduct(YAxis).GetNormal();
-        public Vector3d RotateBy(double angle, Vector3d axis) => Matrix3d.Rotation(angle, axis, Point3d.Origin).Apply(this);
-        public Vector3d TransformBy(Matrix3d m) => m.Apply(this);
-        public static Vector3d operator +(Vector3d a, Vector3d b) => new Vector3d(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
-        public static Vector3d operator -(Vector3d a, Vector3d b) => new Vector3d(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
-        public static Vector3d operator -(Vector3d a) => a.Negate();
-        public static Vector3d operator *(Vector3d a, double s) => a.MultiplyBy(s);
-        public static Vector3d operator *(double s, Vector3d a) => a.MultiplyBy(s);
-        public static Vector3d operator /(Vector3d a, double s) => a.DivideBy(s);
-        public static bool operator ==(Vector3d a, Vector3d b) => a.Equals(b);
-        public static bool operator !=(Vector3d a, Vector3d b) => !a.Equals(b);
-        public bool Equals(Vector3d o) => X == o.X && Y == o.Y && Z == o.Z;
-        public override bool Equals(object obj) => obj is Vector3d o && Equals(o);
-        public override int GetHashCode() => HashCode.Combine(X, Y, Z);
-        public override string ToString() => Point3d.Format(X, Y, Z);
-    }
-
-    public struct Point3d : IEquatable<Point3d>
-    {
-        public Point3d(double x, double y, double z) { X = x; Y = y; Z = z; }
-        public double X { get; }
-        public double Y { get; }
-        public double Z { get; }
-        public static Point3d Origin => new Point3d(0, 0, 0);
-        public double DistanceTo(Point3d p) => (p - this).Length;
-        public Vector3d GetVectorTo(Point3d p) => p - this;
-        public Vector3d GetAsVector() => new Vector3d(X, Y, Z);
-        public Point3d Add(Vector3d v) => new Point3d(X + v.X, Y + v.Y, Z + v.Z);
-        public Point3d Subtract(Vector3d v) => new Point3d(X - v.X, Y - v.Y, Z - v.Z);
-        public Point3d MultiplyBy(double s) => new Point3d(X * s, Y * s, Z * s);
-        public Point3d DivideBy(double s) => new Point3d(X / s, Y / s, Z / s);
-        public bool IsEqualTo(Point3d p) => DistanceTo(p) <= 1e-10;
-        public Point3d TransformBy(Matrix3d m) => m.Apply(this);
-        public static Point3d operator +(Point3d p, Vector3d v) => p.Add(v);
-        public static Point3d operator -(Point3d p, Vector3d v) => p.Subtract(v);
-        public static Vector3d operator -(Point3d a, Point3d b) => new Vector3d(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
-        public static Point3d operator *(Matrix3d m, Point3d p) => m.Apply(p);
-        public static bool operator ==(Point3d a, Point3d b) => a.Equals(b);
-        public static bool operator !=(Point3d a, Point3d b) => !a.Equals(b);
-        public bool Equals(Point3d o) => X == o.X && Y == o.Y && Z == o.Z;
-        public override bool Equals(object obj) => obj is Point3d o && Equals(o);
-        public override int GetHashCode() => HashCode.Combine(X, Y, Z);
-        public override string ToString() => Format(X, Y, Z);
-        internal static string Format(params double[] v) =>
-            "(" + string.Join(",", v.Select(d => d.ToString("R", CultureInfo.InvariantCulture))) + ")";
-    }
-
-    public struct Scale3d
-    {
-        public Scale3d(double factor) : this(factor, factor, factor) { }
-        public Scale3d(double x, double y, double z) { X = x; Y = y; Z = z; }
-        public double X { get; }
-        public double Y { get; }
-        public double Z { get; }
-    }
-
-    /// Affine 3D transform stored as a 3x4 matrix (rows of [rotation/scale | translation]).
-    public struct Matrix3d
-    {
-        private readonly double a, b, c, d, e, f, g, h, i, tx, ty, tz;
-        private Matrix3d(double a, double b, double c, double tx, double d, double e, double f, double ty,
-                         double g, double h, double i, double tz)
-        {
-            this.a = a; this.b = b; this.c = c; this.tx = tx; this.d = d; this.e = e; this.f = f; this.ty = ty;
-            this.g = g; this.h = h; this.i = i; this.tz = tz;
-        }
-        public static Matrix3d Identity => new Matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0);
-        public static Matrix3d Displacement(Vector3d v) => new Matrix3d(1, 0, 0, v.X, 0, 1, 0, v.Y, 0, 0, 1, v.Z);
-        public static Matrix3d Scaling(double s, Point3d center) =>
-            new Matrix3d(s, 0, 0, center.X * (1 - s), 0, s, 0, center.Y * (1 - s), 0, 0, s, center.Z * (1 - s));
-        /// Rodrigues rotation about an axis through center (right-handed, radians).
-        public static Matrix3d Rotation(double angle, Vector3d axis, Point3d center)
-        {
-            var n = axis.GetNormal();
-            double cs = Math.Cos(angle), sn = Math.Sin(angle), t = 1 - cs, x = n.X, y = n.Y, z = n.Z;
-            var r = new Matrix3d(t * x * x + cs, t * x * y - sn * z, t * x * z + sn * y, 0,
-                                 t * x * y + sn * z, t * y * y + cs, t * y * z - sn * x, 0,
-                                 t * x * z - sn * y, t * y * z + sn * x, t * z * z + cs, 0);
-            return Displacement(center.GetAsVector()) * r * Displacement(center.GetAsVector().Negate());
-        }
-        public static Matrix3d Mirroring(Point3d p) => Scaling(-1, p);
-        public Matrix3d PreMultiplyBy(Matrix3d left) => left * this;
-        public Matrix3d PostMultiplyBy(Matrix3d right) => this * right;
-        public static Matrix3d operator *(Matrix3d l, Matrix3d r) => new Matrix3d(
-            l.a * r.a + l.b * r.d + l.c * r.g, l.a * r.b + l.b * r.e + l.c * r.h, l.a * r.c + l.b * r.f + l.c * r.i,
-            l.a * r.tx + l.b * r.ty + l.c * r.tz + l.tx,
-            l.d * r.a + l.e * r.d + l.f * r.g, l.d * r.b + l.e * r.e + l.f * r.h, l.d * r.c + l.e * r.f + l.f * r.i,
-            l.d * r.tx + l.e * r.ty + l.f * r.tz + l.ty,
-            l.g * r.a + l.h * r.d + l.i * r.g, l.g * r.b + l.h * r.e + l.i * r.h, l.g * r.c + l.h * r.f + l.i * r.i,
-            l.g * r.tx + l.h * r.ty + l.i * r.tz + l.tz);
-        internal Point3d Apply(Point3d p) =>
-            new Point3d(a * p.X + b * p.Y + c * p.Z + tx, d * p.X + e * p.Y + f * p.Z + ty, g * p.X + h * p.Y + i * p.Z + tz);
-        internal Vector3d Apply(Vector3d v) =>
-            new Vector3d(a * v.X + b * v.Y + c * v.Z, d * v.X + e * v.Y + f * v.Z, g * v.X + h * v.Y + i * v.Z);
-        /// Uniform XY scale factor (used for radii and text heights under TransformBy).
-        internal double ScaleXY => Math.Sqrt(Math.Abs(a * e - b * d));
-        internal double RotationZ => Math.Atan2(d, a);
     }
 }
 
@@ -1252,11 +1078,11 @@ namespace Autodesk.AutoCAD.DatabaseServices
             for (int i = 0; i < vertices.Count; i++)
             {
                 var v = vertices[i];
-                var p = m.Apply(new Point3d(v.Point.X, v.Point.Y, elevation));
+                var p = m * (new Point3d(v.Point.X, v.Point.Y, elevation));
                 v.Point = new Point2d(p.X, p.Y);
                 vertices[i] = v;
             }
-            elevation = m.Apply(new Point3d(0, 0, elevation)).Z;
+            elevation = (m * new Point3d(0, 0, elevation)).Z;
         }
 
         internal override DBObject Copy()
@@ -1284,7 +1110,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public double Angle { get { var a = Math.Atan2(end.Y - start.Y, end.X - start.X); return a < 0 ? a + 2 * Math.PI : a; } }
         internal override string Kind => "Line";
         internal override IReadOnlyList<Point3d> Outline() => new[] { start, end };
-        internal override void Transform(Matrix3d m) { start = m.Apply(start); end = m.Apply(end); }
+        internal override void Transform(Matrix3d m) { start = m * (start); end = m * (end); }
     }
 
     public class Circle : Curve
@@ -1308,7 +1134,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         internal override bool OutlineClosed => true;
         internal override IReadOnlyList<Point3d> Outline() { var p = ArcPoints(center, radius, 0, 2 * Math.PI, 48); p.RemoveAt(48); return p; }
         internal override void Describe(JsonObject record) { record["center"] = Xy(center); record["radius"] = R(radius); }
-        internal override void Transform(Matrix3d m) { center = m.Apply(center); radius *= m.ScaleXY; }
+        internal override void Transform(Matrix3d m) { center = m * (center); radius *= m.ScaleXY; }
     }
 
     public class Arc : Curve
@@ -1339,7 +1165,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         }
         internal override void Transform(Matrix3d m)
         {
-            center = m.Apply(center); radius *= m.ScaleXY;
+            center = m * (center); radius *= m.ScaleXY;
             startAngle = Norm(startAngle + m.RotationZ); endAngle = Norm(endAngle + m.RotationZ);
         }
         private Point3d At(double a) => new Point3d(center.X + radius * Math.Cos(a), center.Y + radius * Math.Sin(a), center.Z);
@@ -1363,7 +1189,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         /// Corner order is Z-shaped (p0, p1, p3, p2) for the fill; the outline walks the ring.
         internal override IReadOnlyList<Point3d> Outline() =>
             corners[2] == corners[3] ? new[] { corners[0], corners[1], corners[2] } : new[] { corners[0], corners[1], corners[3], corners[2] };
-        internal override void Transform(Matrix3d m) { for (int i = 0; i < 4; i++) corners[i] = m.Apply(corners[i]); }
+        internal override void Transform(Matrix3d m) { for (int i = 0; i < 4; i++) corners[i] = m * (corners[i]); }
         internal override DBObject Copy() { var c = (Solid)base.Copy(); c.corners = (Point3d[])corners.Clone(); return c; }
         private static void Check(short index) { if (index < 0 || index > 3) throw new ArgumentOutOfRangeException(nameof(index), "eInvalidIndex"); }
     }
@@ -1384,7 +1210,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         internal override string Kind => "DBText";
         internal override Point3d Anchor => position;
         internal override void Describe(JsonObject record) { record["position"] = Xy(position); record["text"] = Clip(text); record["height"] = R(height); }
-        internal override void Transform(Matrix3d m) { position = m.Apply(position); alignment = m.Apply(alignment); height *= m.ScaleXY; rotation += m.RotationZ; }
+        internal override void Transform(Matrix3d m) { position = m * (position); alignment = m * (alignment); height *= m.ScaleXY; rotation += m.RotationZ; }
         internal static string Clip(string s) => s.Length > 500 ? s.Substring(0, 500) : s;
     }
 
@@ -1404,7 +1230,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         internal override string Kind => "MText";
         internal override Point3d Anchor => location;
         internal override void Describe(JsonObject record) { record["position"] = Xy(location); record["text"] = DBText.Clip(Text); record["height"] = R(textHeight); }
-        internal override void Transform(Matrix3d m) { location = m.Apply(location); textHeight *= m.ScaleXY; rotation += m.RotationZ; }
+        internal override void Transform(Matrix3d m) { location = m * (location); textHeight *= m.ScaleXY; rotation += m.RotationZ; }
     }
 
     public class DBPoint : Entity
@@ -1416,7 +1242,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         internal override string Kind => "DBPoint";
         internal override Point3d Anchor => position;
         internal override void Describe(JsonObject record) => record["position"] = Xy(position);
-        internal override void Transform(Matrix3d m) => position = m.Apply(position);
+        internal override void Transform(Matrix3d m) => position = m * (position);
     }
 
     public class BlockReference : Entity
@@ -1446,7 +1272,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         internal override string Kind => "BlockReference";
         internal override Point3d Anchor => position;
         internal override void Describe(JsonObject record) { record["position"] = Xy(position); record["name"] = Name; record["rotation"] = R(rotation); }
-        internal override void Transform(Matrix3d m) { position = m.Apply(position); rotation += m.RotationZ; }
+        internal override void Transform(Matrix3d m) { position = m * (position); rotation += m.RotationZ; }
     }
 
     public abstract class Dimension : Entity
@@ -1481,7 +1307,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
             return new[] { x1, x1 + offset, x2 + offset, x2 };
         }
         internal override void Describe(JsonObject record) => record["text"] = DimensionText.Length > 0 ? DBText.Clip(DimensionText) : R(Measurement).ToString("0.###", CultureInfo.InvariantCulture);
-        internal override void Transform(Matrix3d m) { x1 = m.Apply(x1); x2 = m.Apply(x2); dimLine = m.Apply(dimLine); }
+        internal override void Transform(Matrix3d m) { x1 = m * (x1); x2 = m * (x2); dimLine = m * (dimLine); }
     }
 
     public abstract class SymbolTableRecord : DBObject

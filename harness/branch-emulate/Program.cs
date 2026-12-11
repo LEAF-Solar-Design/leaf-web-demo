@@ -13,6 +13,7 @@
 // cancellation deadline and a ToolBudget step deadline; a tool that swallows the emulator's cap exception still
 // fails closed; any exception becomes a coded failure line, never a stack trace on stdout.
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -431,13 +432,28 @@ namespace LeafAutomation.BranchEmulate
             if (value == null) return null;
             try
             {
-                var json = JToken.FromObject(value, JsonSerializer.Create(new JsonSerializerSettings
-                    { ReferenceLoopHandling = ReferenceLoopHandling.Error, MaxDepth = MaxJsonDepth })).ToString(Formatting.None);
-                if (json.Length <= MaxReturnedChars) return JsonNode.Parse(json);
+                if (value is JToken token)
+                {
+                    var json = token.ToString(Formatting.None);
+                    if (json.Length <= MaxReturnedChars) return JsonNode.Parse(json);
+                }
+                else
+                {
+                    var buffer = new ArrayBufferWriter<byte>();
+                    using (var writer = new System.Text.Json.Utf8JsonWriter(buffer, new System.Text.Json.JsonWriterOptions
+                    {
+                        Indented = false,
+                        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+                    }))
+                    {
+                        new LeafPorts.PortSerializer(writer).Write(value, 0);
+                    }
+                    if (buffer.WrittenCount <= MaxReturnedChars) return JsonNode.Parse(buffer.WrittenSpan);
+                }
                 emulator.Note("returned_truncated", "The tool's return value is over 64 KiB and is not shown.");
             }
             catch (Exception ex) when (ex is JsonException || ex is InvalidOperationException || ex is NotSupportedException
-                || ex is System.Text.Json.JsonException || ex is ArgumentException)
+                || ex is System.Text.Json.JsonException || ex is ArgumentException || ex is LeafPorts.PortResultException)
             {
                 emulator.Note("returned_unserializable", "The tool's return value could not be shown: " + Clip(ex.Message, 200));
             }
