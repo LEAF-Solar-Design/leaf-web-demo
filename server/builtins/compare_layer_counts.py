@@ -20,7 +20,7 @@ def run(intake, params):
         result["error"]["reason_code"] = "LAYER_COMPARISON_UNVERIFIED"
         return result
     if any(intake.get(key) for key in ("parseErrors", "blocksCapped", "dimensions_unsupported",
-                                     "mleaders_unsupported")):
+                                     "mleaders_unsupported", "faces3d_truncated", "faces3d_invalid")):
         result = err_envelope(
             ErrorCode.BAD_PARAMS, "The saved drawing reports incomplete entity capture.",
             False, tool="compare-layer-counts", version="1.0.0",

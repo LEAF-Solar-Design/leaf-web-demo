@@ -37,6 +37,11 @@ MAX_POINTS_PER_ENTITY = 10_000
 # compact-JSON byte cap. Faces past either are counted in `faces3d_truncated`, not stored.
 MAX_FACES3D = 60_000
 FACES3D_MAX_BYTES = 6 * 1024 * 1024
+# Whole-intake compact-JSON budget faces3d must fit under (margin below the 8 MiB tool limit).
+# Faces are dropped from the end (file order kept) and counted in `faces3d_truncated`.
+INTAKE_MAX_BYTES = int(7.5 * 1024 * 1024)
+# Reserve for `,"faces3d":` plus `,"faces3d_truncated":<up to 20 digits>`.
+_FACES3D_KEYS_RESERVE = 64
 # Layer and handle strings on a face share the writer's 255-char name bound.
 _FACE3D_STR_MAX_CHARS = 255
 # Compact JSON bytes of one face row besides its strings and 12 float reprs:
@@ -211,6 +216,7 @@ def parse_dxf_bytes(
     text_style_catalogue = {}
     mleader_records = []
     faces3d: List[Dict[str, Any]] = []
+    faces3d_row_bytes: List[int] = []  # per-face upper size estimate, parallel to faces3d
     face_seq = 0
     faces3d_bytes = 2  # the enclosing [] of the compact JSON list
     faces3d_truncated = 0
@@ -382,11 +388,18 @@ def parse_dxf_bytes(
                 continue
             groups = dict(record)
             corners = []
+            malformed = False
             for k in range(4):
                 if (10 + k) not in groups and (20 + k) not in groups and (30 + k) not in groups:
                     break
-                corners.append([_float(groups.get(10 + k, "0")), _float(groups.get(20 + k, "0")),
-                                _float(groups.get(30 + k, "0"))])
+                point = [_face_float(groups.get(10 + k, "0")), _face_float(groups.get(20 + k, "0")),
+                         _face_float(groups.get(30 + k, "0"))]
+                if None in point:
+                    malformed = True
+                    break
+                corners.append(point)
+            if malformed:
+                corners = []  # an unparseable corner value makes the face invalid, never 0.0
             if len(corners) == 3:
                 corners.append(list(corners[2]))
             layer = groups.get(8, "") or "0"
@@ -408,6 +421,7 @@ def parse_dxf_bytes(
                 i = j
                 continue
             faces3d_bytes += row_bytes
+            faces3d_row_bytes.append(row_bytes)
             faces3d.append({"layer": layer, "pts": corners, "handle": face_handle})
             if layer not in seen_layers:
                 seen_layers.add(layer)
@@ -781,7 +795,40 @@ def parse_dxf_bytes(
         leaf_pairs = _group_pairs(raw.decode("utf-8-sig", errors="surrogateescape"),
                                   leaf_literals=leaf_literals)
         out.update(_leaf_intake_fields(leaf_pairs, leaf_literals))
+    if faces3d:
+        _fit_faces3d_to_intake_budget(out, faces3d, faces3d_row_bytes, faces3d_truncated)
     return out
+
+
+def _fit_faces3d_to_intake_budget(out, faces3d, row_bytes, truncated):
+    """Keep the file-order prefix of faces3d whose estimated size fits the whole intake under
+    INTAKE_MAX_BYTES. One json.dumps of the rest of the intake; per-face sizes are the upper
+    estimates already computed during the ENTITIES pass. Dropped faces join faces3d_truncated."""
+    rest = {key: value for key, value in out.items() if key not in ("faces3d", "faces3d_truncated")}
+    base = len(json.dumps(rest, separators=(",", ":"), default=str))
+    room = INTAKE_MAX_BYTES - base - _FACES3D_KEYS_RESERVE - 2  # 2: the faces3d [] brackets
+    keep = 0
+    for size in row_bytes:
+        if size > room:
+            break
+        room -= size
+        keep += 1
+    if keep == len(faces3d):
+        return
+    truncated += len(faces3d) - keep
+    if keep:
+        out["faces3d"] = faces3d[:keep]
+    else:
+        out.pop("faces3d", None)
+    out["faces3d_truncated"] = truncated
+
+
+def _face_float(value: str) -> Optional[float]:
+    """Strict 3DFACE corner parse: None (face invalid) instead of _float's 0.0 fallback."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _leaf_string(value):
