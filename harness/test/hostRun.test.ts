@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createHarness } from "../src/server.js";
-import type { HostRunOptions } from "../src/hostRun/archicadHostRun.js";
+import { closeHostRunWorkers, type HostRunOptions } from "../src/hostRun/archicadHostRun.js";
 import { FakeAgentRunner } from "../src/ports/fakes/fakeAgentRunner.js";
 import { FakeBrokerApsClient } from "../src/ports/fakes/fakeBrokerApsClient.js";
 import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
@@ -96,9 +96,134 @@ async function errorCode(response: Response): Promise<string> {
 }
 
 afterEach(() => {
+  closeHostRunWorkers();
   for (const server of servers.splice(0)) server.close();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   vi.unstubAllEnvs();
+});
+
+const WARM_BRANCH_FAKE = `#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+let calls = 0;
+function answer(dir, argsPath, seedPath) {
+  const main = readFileSync(join(dir, "main.csx"), "utf8");
+  if (main === "crash") process.exit(1);
+  if (main === "malformed") { process.stdout.write("not json\\n"); return; }
+  if (main === "two lines") { process.stdout.write('{}\\n{}\\n'); return; }
+  if (main === "timeout") return;
+  if (main === "cap") { process.stdout.write(JSON.stringify({ ok: false, error: "emulator_cap_exceeded" }) + "\\n"); return; }
+  calls++;
+  const write = () => {
+    process.stdout.write(JSON.stringify({ ok: true, mode: "emulate", pid: process.pid, callCount: calls,
+      server: process.argv[2] === "--server",
+      returned: { args: JSON.parse(readFileSync(argsPath, "utf8")),
+        seed: seedPath ? JSON.parse(readFileSync(seedPath, "utf8")) : null,
+        env_keys: Object.keys(process.env) } }) + "\\n", () => {
+      if (main === "exit-after-one") process.exit(0);
+    });
+  };
+  if (main === "sleep") setTimeout(write, 150); else write();
+}
+if (process.argv[2] === "--server") {
+  process.stdout.write('{"ready":true,"protocol":1}\\n');
+  createInterface({ input: process.stdin }).on("line", line => {
+    const req = JSON.parse(line);
+    answer(req.dir, req.argsPath, req.seedPath);
+  });
+} else {
+  const argv = process.argv.slice(2);
+  if (argv[0] !== "run") process.exit(2);
+  answer(argv[1], argv[2], argv[3] === "--seed" ? argv[4] : undefined);
+}
+`;
+
+function installWarmFake(): Omit<HostRunOptions, "signal"> {
+  const root = mkdtempSync(join(tmpdir(), "host-run-warm-"));
+  roots.push(root);
+  const executable = join(root, "warm.mjs");
+  writeFileSync(executable, WARM_BRANCH_FAKE, { mode: 0o700 });
+  vi.stubEnv("LEAF_BRANCH_EMULATE_BIN", executable);
+  return { command: [process.execPath, executable] };
+}
+
+const warmRequest = (main: string, args: unknown = { point: 1 }, drawing_seed?: unknown) =>
+  ({ ...request(main, {}, args), target: "branch", ...(drawing_seed ? { drawing_seed } : {}) });
+
+describe("warm pooled --server worker", () => {
+  it("reuses a child with fresh args and seed and a minimal environment", async () => {
+    vi.stubEnv("LEAF_HOST_RUN_SENTINEL", "private");
+    const base = start(installWarmFake());
+    const docs = [];
+    for (let i = 1; i <= 3; i++) {
+      const response = await post(base, warmRequest("ok", { point: i }, { point: i }));
+      expect(response.status).toBe(200);
+      docs.push(await response.json() as { pid: number; callCount: number; returned: { args: unknown; seed: unknown; env_keys: string[] } });
+    }
+    expect(docs.map(d => d.pid)).toEqual([docs[0].pid, docs[0].pid, docs[0].pid]);
+    expect(docs.map(d => d.callCount)).toEqual([1, 2, 3]);
+    expect(docs.map(d => d.returned.args)).toEqual([{ point: 1 }, { point: 2 }, { point: 3 }]);
+    expect(docs.map(d => d.returned.seed)).toEqual([{ point: 1 }, { point: 2 }, { point: 3 }]);
+    expect(docs[0].returned.env_keys).not.toContain("LEAF_HOST_RUN_SENTINEL");
+    expect(docs[0].returned.env_keys).not.toContain("LEAF_HARNESS_SECRET");
+  });
+
+  it("kills a timed out child and spawns another", async () => {
+    const base = start({ ...installWarmFake(), timeoutMs: 1000 });
+    const first = await (await post(base, warmRequest("ok"))).json() as { pid: number };
+    const failed = await post(base, warmRequest("timeout"));
+    expect(failed.status).toBe(504);
+    expect(await errorCode(failed)).toBe("host_run_timeout");
+    const next = await (await post(base, warmRequest("ok"))).json() as { pid: number };
+    expect(next.pid).not.toBe(first.pid);
+  });
+
+  it.each(["crash", "malformed", "two lines"])("evicts after %s", async main => {
+    const base = start(installWarmFake());
+    const first = await (await post(base, warmRequest("ok"))).json() as { pid: number };
+    const failed = await post(base, warmRequest(main));
+    expect(failed.status).toBe(502);
+    expect(await errorCode(failed)).toBe("host_run_bad_output");
+    const next = await (await post(base, warmRequest("ok"))).json() as { pid: number };
+    expect(next.pid).not.toBe(first.pid);
+  });
+
+  it("passes through a cap failure and evicts the child", async () => {
+    const base = start(installWarmFake());
+    const first = await (await post(base, warmRequest("ok"))).json() as { pid: number };
+    const cap = await post(base, warmRequest("cap"));
+    expect(cap.status).toBe(200);
+    expect(await cap.json()).toEqual({ ok: false, error: "emulator_cap_exceeded" });
+    const next = await (await post(base, warmRequest("ok"))).json() as { pid: number };
+    expect(next.pid).not.toBe(first.pid);
+  });
+
+  it("starts a new child after a clean exit", async () => {
+    const base = start(installWarmFake());
+    const first = await (await post(base, warmRequest("exit-after-one"))).json() as { pid: number };
+    const response = await post(base, warmRequest("ok"));
+    expect(response.status).toBe(200);
+    const next = await response.json() as { pid: number };
+    expect(next.pid).not.toBe(first.pid);
+  });
+
+  it("starts at most one warm child for concurrent cold requests", async () => {
+    const base = start(installWarmFake());
+    const [a, b] = await Promise.all([
+      post(base, warmRequest("sleep", { point: 1 })), post(base, warmRequest("ok", { point: 2 })),
+    ]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    const docs = [await a.json(), await b.json()] as Array<{
+      pid: number; server: boolean; returned: { args: { point: number } };
+    }>;
+    expect(docs.map(d => d.returned.args.point).sort()).toEqual([1, 2]);
+    expect(docs.filter(d => d.server)).toHaveLength(1);
+    const third = await post(base, warmRequest("ok"));
+    expect(third.status).toBe(200);
+    expect((await third.json() as { pid: number }).pid).toBe(docs.find(d => d.server)!.pid);
+  });
 });
 
 describe("POST /internal/host-run", () => {

@@ -16,10 +16,12 @@
  * emulator processes run at once, each run has a 60 s deadline (queue wait
  * included) and its stdout is capped at 4 MiB.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { mkdtempSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import type { Readable, Writable } from "node:stream";
 
 export const HOST_RUN_PATH = "/internal/host-run";
 export const HOST_RUN_MAX_FILES = 64;
@@ -70,6 +72,8 @@ export interface HostRunOptions {
   timeoutMs?: number;
   /** Aborting kills the emulator (the caller went away). */
   signal?: AbortSignal;
+  /** Reuse a warm --server worker per target. */
+  warm?: boolean;
 }
 
 interface HostRunRequest {
@@ -196,6 +200,179 @@ function parseEmulatorOutput(stdout: Buffer, exit: number | null): HostRunOutcom
   return fail(502, "host_run_bad_output");
 }
 
+interface WarmWorker {
+  child: ChildProcessByStdio<Writable, Readable, null>;
+  commandKey: string;
+  workDir: string;
+  state: "starting" | "idle" | "busy";
+  retireAfterRun: boolean;
+  closed: boolean;
+  buffer: Buffer;
+  received: number;
+  onLine?: (line: Buffer) => void;
+  onFailure?: (kind: "close" | "error", exit?: number | null) => void;
+}
+const warmWorkers = new Map<HostRunTarget, WarmWorker>();
+const noServerCommands = new Set<string>();
+function childEnv(home: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? "", HOME: home,
+    DOTNET_CLI_TELEMETRY_OPTOUT: "1", DOTNET_NOLOGO: "1", DOTNET_gcServer: "0",
+  };
+  Object.defineProperty(env, "NODE_V8_COVERAGE", { value: undefined });
+  return env;
+}
+function retire(host: HostRunTarget, worker: WarmWorker): void {
+  if (warmWorkers.get(host) === worker) warmWorkers.delete(host);
+  worker.child.kill("SIGKILL");
+}
+/** Kill every idle or in-flight warm emulator worker and clear pool state. */
+export function closeHostRunWorkers(): void {
+  for (const [host, worker] of warmWorkers) retire(host, worker);
+  warmWorkers.clear();
+  noServerCommands.clear();
+}
+process.once("exit", () => closeHostRunWorkers());
+
+function parseWarmOutput(line: Buffer): HostRunOutcome {
+  return parseEmulatorOutput(line, 0);
+}
+
+async function spawnWarm(host: HostRunTarget, command: string[], commandKey: string, deadline: number,
+  signal: AbortSignal | undefined): Promise<WarmWorker | HostRunOutcome | "unsupported"> {
+  if (deadline <= performance.now()) return fail(504, "host_run_timeout");
+  let workDir: string;
+  try { workDir = mkdtempSync(join(tmpdir(), `${host}-host-worker-`)); }
+  catch { return fail(503, "host_emulator_unavailable"); }
+  const child = spawn(command[0], [...command.slice(1), "--server"], {
+    cwd: workDir, windowsHide: true, shell: false, stdio: ["pipe", "pipe", "ignore"], env: childEnv(workDir),
+  });
+  const worker: WarmWorker = { child, commandKey, workDir, state: "starting", retireAfterRun: false,
+    closed: false, buffer: Buffer.alloc(0), received: 0 };
+  warmWorkers.set(host, worker);
+  child.once("close", (exit) => {
+    worker.closed = true;
+    if (warmWorkers.get(host) === worker) warmWorkers.delete(host);
+    void rm(workDir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+    worker.onFailure?.("close", exit);
+  });
+  child.on("error", () => worker.onFailure?.("error"));
+  child.stdout.on("error", () => worker.onFailure?.("error"));
+  child.stdout.on("data", (chunk: Buffer) => {
+    if (worker.closed) return;
+    if (worker.state === "idle" || !worker.onLine) { retire(host, worker); return; }
+    worker.received += chunk.length;
+    worker.buffer = Buffer.concat([worker.buffer, chunk]);
+    if (worker.buffer.length > HOST_RUN_STDOUT_CAP) { worker.onFailure?.("error"); retire(host, worker); return; }
+    const end = worker.buffer.indexOf(0x0a);
+    if (end < 0) return;
+    const line = worker.buffer.subarray(0, end);
+    const trailing = worker.buffer.subarray(end + 1);
+    worker.buffer = Buffer.alloc(0);
+    if (trailing.length > 0) { worker.onFailure?.("error"); retire(host, worker); return; }
+    worker.onLine(line.length > 0 && line[line.length - 1] === 0x0d ? line.subarray(0, -1) : line);
+  });
+  return await new Promise(resolveStart => {
+    let done = false;
+    const finish = (value: WarmWorker | HostRunOutcome | "unsupported") => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      worker.onLine = undefined; worker.onFailure = undefined;
+      resolveStart(value);
+    };
+    const onAbort = () => { retire(host, worker); finish(fail(502, "host_run_bad_output")); };
+    const timer = setTimeout(() => { retire(host, worker); finish(fail(504, "host_run_timeout")); },
+      Math.max(0, deadline - performance.now()));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    worker.onLine = line => {
+      try {
+        const doc: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line));
+        if (!isRecord(doc) || doc.ready !== true || doc.protocol !== 1 || Object.keys(doc).length !== 2) throw new Error();
+        worker.state = "idle";
+        finish(worker);
+      } catch { retire(host, worker); finish(fail(502, "host_run_bad_output")); }
+    };
+    worker.onFailure = (kind, exit) => {
+      if (kind === "close" && exit === 2 && worker.received === 0) {
+        noServerCommands.add(commandKey);
+        if (noServerCommands.size > 64) noServerCommands.delete(noServerCommands.values().next().value!);
+        finish("unsupported");
+      } else finish(fail(kind === "error" ? 503 : 502, kind === "error" ? "host_emulator_unavailable" : "host_run_bad_output"));
+    };
+    if (signal?.aborted) onAbort();
+  });
+}
+
+async function warmRequest(host: HostRunTarget, worker: WarmWorker, request: string, deadline: number,
+  signal: AbortSignal | undefined): Promise<{ outcome: HostRunOutcome; retry: boolean }> {
+  worker.state = "busy";
+  worker.received = 0; worker.buffer = Buffer.alloc(0);
+  return await new Promise(resolveRun => {
+    let done = false;
+    const finish = (outcome: HostRunOutcome, retry = false) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      worker.onLine = undefined; worker.onFailure = undefined;
+      resolveRun({ outcome, retry });
+    };
+    const onAbort = () => { retire(host, worker); finish(fail(502, "host_run_bad_output")); };
+    const timer = setTimeout(() => { retire(host, worker); finish(fail(504, "host_run_timeout")); },
+      Math.max(0, deadline - performance.now()));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    worker.onLine = line => {
+      const outcome = parseWarmOutput(line);
+      if (outcome.status !== 200) { retire(host, worker); finish(outcome); return; }
+      const doc = JSON.parse(outcome.body.toString("utf8")) as { ok: boolean; error?: string };
+      if (!doc.ok && ["emulator_cap_exceeded", "timeout", "host_error"].includes(doc.error ?? "")) retire(host, worker);
+      else if (worker.retireAfterRun) retire(host, worker);
+      else worker.state = "idle";
+      finish(outcome);
+    };
+    worker.onFailure = (kind, exit) => {
+      const retry = kind === "close" && exit === 0 && worker.received === 0;
+      retire(host, worker);
+      finish(fail(502, "host_run_bad_output"), retry);
+    };
+    if (signal?.aborted) { onAbort(); return; }
+    worker.child.stdin.write(request, error => {
+      if (error && !done) { retire(host, worker); finish(fail(502, "host_run_bad_output"), worker.closed); }
+    });
+  });
+}
+
+async function runWarm(host: HostRunTarget, command: string[], argv: string[], dir: string, argsPath: string,
+  seedPath: string | undefined, deadline: number, signal: AbortSignal | undefined): Promise<HostRunOutcome> {
+  const key = JSON.stringify(command);
+  if (noServerCommands.has(key)) return runEmulator(command, argv, dir, deadline, signal);
+  let worker = warmWorkers.get(host);
+  if (worker && worker.commandKey !== key) {
+    if (worker.state === "idle") retire(host, worker);
+    else { worker.retireAfterRun = true; return runEmulator(command, argv, dir, deadline, signal); }
+    worker = undefined;
+  }
+  if (worker && worker.state !== "idle") return runEmulator(command, argv, dir, deadline, signal);
+  const reused = !!worker;
+  if (!worker) {
+    const started = await spawnWarm(host, command, key, deadline, signal);
+    if (started === "unsupported") return runEmulator(command, argv, dir, deadline, signal);
+    if (!("child" in started)) return started;
+    worker = started;
+  }
+  const request = JSON.stringify({ dir, argsPath, ...(seedPath ? { seedPath } : {}) }) + "\n";
+  const first = await warmRequest(host, worker, request, deadline, signal);
+  if (reused && first.retry && deadline > performance.now()) {
+    const started = await spawnWarm(host, command, key, deadline, signal);
+    if (started === "unsupported") return runEmulator(command, argv, dir, deadline, signal);
+    if (!("child" in started)) return started;
+    return (await warmRequest(host, started, request, deadline, signal)).outcome;
+  }
+  return first.outcome;
+}
+
 type SpawnFailure = "timeout" | "spawn_failed" | "bad_output";
 
 function runEmulator(
@@ -203,13 +380,7 @@ function runEmulator(
 ): Promise<HostRunOutcome> {
   const remaining = deadline - performance.now();
   if (remaining <= 0) return Promise.resolve(fail(504, "host_run_timeout"));
-  const env: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH ?? "", HOME: dir,
-    DOTNET_CLI_TELEMETRY_OPTOUT: "1", DOTNET_NOLOGO: "1", DOTNET_gcServer: "0",
-  };
-  // Node otherwise copies its coverage destination from the parent even with
-  // an explicit env. An undefined own property suppresses that implicit copy.
-  Object.defineProperty(env, "NODE_V8_COVERAGE", { value: undefined });
+  const env = childEnv(dir);
   const child = spawn(command[0], [...command.slice(1), ...argv], {
     cwd: dir, windowsHide: true, shell: false, stdio: ["ignore", "pipe", "ignore"], env,
   });
@@ -271,13 +442,17 @@ export async function runHostRun(body: unknown, opts: HostRunOptions = {}): Prom
       const argsPath = join(dir, ARGS_FILE);
       await writeFile(argsPath, argsJson, { encoding: "utf8", flag: "wx" });
       const argv = ["run", dir, argsPath];
+      let seedPath: string | undefined;
       if (seedJson !== undefined) {
-        const seedPath = join(dir, SEED_FILE);
+        seedPath = join(dir, SEED_FILE);
         await writeFile(seedPath, seedJson, { encoding: "utf8", flag: "wx" });
         argv.push("--seed", seedPath);
       }
       argv.push("--emulate");
-      return await runEmulator(opts.command ?? [resolve(bin)], argv, dir, deadline, opts.signal);
+      const command = opts.command ?? [resolve(bin)];
+      return await (opts.warm === false || process.env.LEAF_HOST_RUN_WARM === "0"
+        ? runEmulator(command, argv, dir, deadline, opts.signal)
+        : runWarm(host, command, argv, dir, argsPath, seedPath, deadline, opts.signal));
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 3 });
     }

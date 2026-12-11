@@ -47,6 +47,7 @@ namespace LeafAutomation.BranchEmulate
         private const int MaxReturnedChars = 64 * 1024;
         private const int MaxDiagnostics = 50;
         private const int DefaultTimeoutMs = 60_000;
+        private const int MaxCachedScripts = 16;
         // C# compiler ids that mean "the emulator lacks this allowlisted type or member" for a package that already
         // compiled against the real AutoCAD references at authoring time.
         private static readonly HashSet<string> MissingApiIds = new HashSet<string>(StringComparer.Ordinal)
@@ -56,6 +57,15 @@ namespace LeafAutomation.BranchEmulate
 
         public static int Main(string[] args)
         {
+            if (args?.Contains("--server") == true)
+            {
+                try { return Serve(args); }
+                catch (UsageException ex)
+                {
+                    Console.WriteLine(new JsonObject { ["ok"] = false, ["error"] = "usage", ["message"] = ex.Message }.ToJsonString());
+                    return 2;
+                }
+            }
             var result = new JsonObject();
             int exit;
             try { exit = Run(args ?? Array.Empty<string>(), result); }
@@ -83,7 +93,9 @@ namespace LeafAutomation.BranchEmulate
             internal UsageException(string message) : base(message) { }
         }
 
-        private static int Run(string[] argv, JsonObject result)
+        private static int Run(string[] argv, JsonObject result, ScriptCompiler compiler = null,
+            ReferenceSet refs = null, LinkedList<string> lru = null,
+            Dictionary<string, (LinkedListNode<string> Node, CompiledScript Script)> cache = null)
         {
             const string usage = "usage: check <pkgdir> | run <pkgdir> [args.json] [--seed <seed.json>] --emulate";
             bool emulate = false;
@@ -124,8 +136,22 @@ namespace LeafAutomation.BranchEmulate
             CompileResult compiled;
             try
             {
-                compiled = new ScriptCompiler().Compile(new CompileRequest(PackageIdentity.Digest(package), package.Files,
-                    manifest["capabilities"].Values<string>().ToArray(), ReferenceSet.ForCurrentProcess()));
+                var digest = PackageIdentity.Digest(package);
+                compiled = (compiler ?? new ScriptCompiler()).Compile(new CompileRequest(digest, package.Files,
+                    manifest["capabilities"].Values<string>().ToArray(), refs ?? ReferenceSet.ForCurrentProcess()));
+                if (cache != null && compiled.Decision == ToolDecision.Accept)
+                {
+                    if (cache.TryGetValue(digest, out var existing)) lru.Remove(existing.Node);
+                    var node = lru.AddLast(digest);
+                    cache[digest] = (node, compiled.Script);
+                    if (cache.Count > MaxCachedScripts)
+                    {
+                        var oldest = lru.First.Value;
+                        lru.RemoveFirst();
+                        cache[oldest].Script.Dispose();
+                        cache.Remove(oldest);
+                    }
+                }
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException))
             {
@@ -151,7 +177,78 @@ namespace LeafAutomation.BranchEmulate
                 if (mode == "check") { result["ok"] = true; return 0; }
                 return Execute(compiled.Script, manifest, pos.Count > 2 ? pos[2] : null, seedPath, emulator, result);
             }
-            finally { compiled.Script?.Dispose(); }
+            finally { if (cache == null) compiled.Script?.Dispose(); }
+        }
+
+        private static int Serve(string[] argv)
+        {
+            const string usage = "usage: --server [--idle-ms <100..3600000>] [--max-requests <1..10000>]";
+            int idleMs = 300_000, maxRequests = 500;
+            bool idleSeen = false, maxSeen = false;
+            if (argv.Length == 0 || argv[0] != "--server") throw new UsageException(usage);
+            for (int i = 1; i < argv.Length; i++)
+            {
+                if (argv[i] == "--idle-ms" && !idleSeen && i + 1 < argv.Length
+                    && int.TryParse(argv[++i], out var value) && value >= 100 && value <= 3_600_000)
+                { idleMs = value; idleSeen = true; }
+                else if (argv[i] == "--max-requests" && !maxSeen && i + 1 < argv.Length
+                    && int.TryParse(argv[++i], out var count) && count >= 1 && count <= 10_000)
+                { maxRequests = count; maxSeen = true; }
+                else throw new UsageException(usage);
+            }
+            using var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false, true));
+            using var protocolOut = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { NewLine = "\n", AutoFlush = true };
+            Console.SetOut(TextWriter.Null);
+            protocolOut.WriteLine("{\"ready\":true,\"protocol\":1}");
+            var compiler = new ScriptCompiler();
+            var refs = ReferenceSet.ForCurrentProcess();
+            var lru = new LinkedList<string>();
+            var cache = new Dictionary<string, (LinkedListNode<string> Node, CompiledScript Script)>(StringComparer.Ordinal);
+            try
+            {
+                for (int handled = 0; handled < maxRequests; handled++)
+                {
+                    var read = input.ReadLineAsync();
+                    if (System.Threading.Tasks.Task.WhenAny(read, System.Threading.Tasks.Task.Delay(idleMs)).GetAwaiter().GetResult() != read) return 0;
+                    var line = read.GetAwaiter().GetResult();
+                    if (line == null) return 0;
+                    string dir, argsPath, seedPath;
+                    try
+                    {
+                        if (line.Length > 65_536) throw new FormatException();
+                        var doc = JObject.Parse(line);
+                        if (doc.Properties().Any(p => p.Name != "dir" && p.Name != "argsPath" && p.Name != "seedPath")
+                            || doc["dir"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)doc["dir"])
+                            || (doc["argsPath"] != null && doc["argsPath"].Type != JTokenType.String && doc["argsPath"].Type != JTokenType.Null)
+                            || (doc["seedPath"] != null && doc["seedPath"].Type != JTokenType.String && doc["seedPath"].Type != JTokenType.Null)) throw new FormatException();
+                        dir = (string)doc["dir"]; argsPath = (string)doc["argsPath"]; seedPath = (string)doc["seedPath"];
+                    }
+                    catch
+                    {
+                        protocolOut.WriteLine("{\"ok\":false,\"mode\":\"emulate\",\"error\":\"invalid_request\"}");
+                        return 1;
+                    }
+                    var result = new JsonObject();
+                    try
+                    {
+                        var runArgs = new List<string> { "run", dir };
+                        if (argsPath != null) runArgs.Add(argsPath);
+                        if (seedPath != null) { runArgs.Add("--seed"); runArgs.Add(seedPath); }
+                        runArgs.Add("--emulate");
+                        Run(runArgs.ToArray(), result, compiler, refs, lru, cache);
+                    }
+                    catch (Exception ex)
+                    {
+                        result = new JsonObject { ["ok"] = false, ["mode"] = "emulate", ["error"] = "host_error",
+                            ["message"] = Clip(ex.GetType().Name + ": " + ex.Message, 500) };
+                    }
+                    protocolOut.WriteLine(result.ToJsonString());
+                    var error = (string)result["error"];
+                    if (error == "emulator_cap_exceeded" || error == "timeout" || error == "host_error") return 0;
+                }
+                return 0;
+            }
+            finally { foreach (var entry in cache.Values) entry.Script.Dispose(); }
         }
 
         private static int Execute(CompiledScript script, JObject manifest, string argsPath, string seedPath,
