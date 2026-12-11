@@ -1,6 +1,7 @@
 """Tenant-local immutable packages; signature creation belongs to the publisher."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ from pathlib import Path
 import shutil
 import tempfile
 from threading import Lock
+import time
 from uuid import UUID
 
 import tool_envelopes
@@ -27,9 +29,13 @@ VALID_TARGETS = tool_envelopes.VALID_TARGETS
 TARGET_FILE = "target.txt"
 TARGET_LIMIT = 32
 PIN_FILE = "pin.txt"
-PIN_LIMIT = 64
+PIN_LIMIT = 64  # longest pinnable version; the file holds it plus one newline
 REMOVED_FILE = ".removed.json"
-REMOVED_LIMIT = 1024
+REMOVED_REASON_LIMIT = 200  # matches BranchRemoveRequest.reason max_length (code points)
+# ASCII JSON escapes one code point to at most 12 bytes, so any accepted reason fits.
+REMOVED_LIMIT = 4096
+PLUGIN_CHECK_LOCK_FILE = ".plugin-check.lock"
+PLUGIN_CHECK_LOCK_ATTEMPTS = 50  # bounded wait for the per-tenant check-in lock
 _PLUGIN_CHECK_CACHE_MAX = 10000
 _PLUGIN_CHECK_CACHE: OrderedDict[tuple[str, str], datetime] = OrderedDict()
 _PLUGIN_CHECK_LOCK = Lock()
@@ -183,14 +189,14 @@ def read_pin(root: str | Path, tenant_id: str, name: str) -> str | None:
         _safe_path(pin_path)
         if not pin_path.exists():
             return None
-        version = _read(pin_path, PIN_LIMIT).decode("ascii").strip()
+        version = _read(pin_path, PIN_LIMIT + 1).decode("ascii").strip()
         return version if tool_envelopes.valid_identity(name, version) else None
     except (*_READ_ERRORS, TenantCatalogError):
         return None
 
 
 def set_pin(root: str | Path, tenant_id: str, name: str, version: str) -> dict:
-    if not tool_envelopes.valid_identity(name, version):
+    if len(version) > PIN_LIMIT or not tool_envelopes.valid_identity(name, version):
         raise TenantCatalogError("invalid_identity")
     name_dir = _tool_dir(root, tenant_id, name)
     if is_removed(name_dir):
@@ -230,21 +236,30 @@ def _valid_utc_stamp(value: object) -> str | None:
     return value
 
 
-def mark_removed(root: str | Path, tenant_id: str, name: str, at_utc: datetime | str,
-                 *, reason: str | None = None) -> dict:
-    name_dir = _tool_dir(root, tenant_id, name)
-    if not name_dir.is_dir():
-        raise TenantCatalogError("tool_not_found")
+def removal_marker(at_utc: datetime | str, reason: str | None = None) -> tuple[str, bytes]:
+    """Serialize a removal marker; pure, so callers validate before any irreversible step."""
     stamp = (at_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
              if isinstance(at_utc, datetime) else at_utc)
     if _valid_utc_stamp(stamp) is None:
         raise TenantCatalogError("invalid_timestamp")
     payload = {"removed_at": stamp}
-    if isinstance(reason, str) and reason:
-        payload["reason"] = reason
-    data = json.dumps(payload).encode("utf-8")
+    if reason is not None:
+        if not isinstance(reason, str) or len(reason) > REMOVED_REASON_LIMIT:
+            raise TenantCatalogError("invalid_reason")
+        if reason:
+            payload["reason"] = reason
+    data = json.dumps(payload).encode("ascii")
     if len(data) > REMOVED_LIMIT:
         raise TenantCatalogError("size_limit")
+    return stamp, data
+
+
+def mark_removed(root: str | Path, tenant_id: str, name: str, at_utc: datetime | str,
+                 *, reason: str | None = None) -> dict:
+    stamp, data = removal_marker(at_utc, reason)
+    name_dir = _tool_dir(root, tenant_id, name)
+    if not name_dir.is_dir():
+        raise TenantCatalogError("tool_not_found")
     _atomic_replace(name_dir, REMOVED_FILE, data, prefix=".removed-")
     clear_pin(root, tenant_id, name)
     return {"name": name, "removed": True, "removed_at": stamp}
@@ -487,37 +502,80 @@ def _cache_plugin_check(tenant_id: str, target: str, stamp: datetime) -> None:
             _PLUGIN_CHECK_CACHE.popitem(last=False)
 
 
+@contextmanager
+def _tenant_check_lock(directory: Path):
+    """Exclusive per-tenant lock across threads and processes; bounded wait, released on close."""
+    lock_path = directory / PLUGIN_CHECK_LOCK_FILE
+    _safe_path(lock_path)
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire() -> None:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+
+            def release() -> None:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def acquire() -> None:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release() -> None:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        for attempt in range(PLUGIN_CHECK_LOCK_ATTEMPTS):
+            try:
+                acquire()
+                break
+            except OSError:
+                if attempt == PLUGIN_CHECK_LOCK_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.01)
+        try:
+            yield
+        finally:
+            release()
+    finally:
+        os.close(descriptor)
+
+
 def record_plugin_check(root: str | Path, tenant_id: str, now: datetime,
                         *, target: str = "branch") -> bool:
+    """Stamp one target's check-in; the read/merge/write runs under the tenant lock so targets never lose stamps."""
     target = _validate_target(target)
     try:
         with _PLUGIN_CHECK_LOCK:
             cached = _PLUGIN_CHECK_CACHE.get((tenant_id, target))
         if cached is not None and 0 <= (now - cached).total_seconds() < PLUGIN_CHECK_INTERVAL_S:
             return False
-        try:
-            top, by_target = _read_plugin_check(root, tenant_id)
-        except (*_READ_ERRORS, TenantCatalogError):
-            top, by_target = None, {}
-        stored = by_target.get(target)
-        if stored is None and target == "branch" and not by_target:
-            stored = top
-        if stored is not None:
-            stamp = datetime.strptime(stored, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            if 0 <= (now - stamp).total_seconds() < PLUGIN_CHECK_INTERVAL_S:
-                _cache_plugin_check(tenant_id, target, stamp)
-                return False
         directory = _tenant(root, tenant_id)
         directory.mkdir(parents=True, exist_ok=True)
         _safe_path(directory)
-        stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if top is not None and not by_target:
-            by_target = {"branch": top}
-        by_target[target] = stamp
-        latest = max([stamp, *by_target.values()])
-        _atomic_replace(directory, PLUGIN_CHECK_FILE,
-                        json.dumps({"last_plugin_check_at": latest, "by_target": by_target}).encode("utf-8"),
-                        prefix=".plugin-check-")
+        with _tenant_check_lock(directory):
+            try:
+                top, by_target = _read_plugin_check(root, tenant_id)
+            except (*_READ_ERRORS, TenantCatalogError):
+                top, by_target = None, {}
+            stored = by_target.get(target)
+            if stored is None and target == "branch" and not by_target:
+                stored = top
+            if stored is not None:
+                stamp = datetime.strptime(stored, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                if 0 <= (now - stamp).total_seconds() < PLUGIN_CHECK_INTERVAL_S:
+                    _cache_plugin_check(tenant_id, target, stamp)
+                    return False
+            stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if top is not None and not by_target:
+                by_target = {"branch": top}
+            by_target[target] = stamp
+            latest = max([stamp, *by_target.values()])
+            _atomic_replace(directory, PLUGIN_CHECK_FILE,
+                            json.dumps({"last_plugin_check_at": latest, "by_target": by_target}).encode("utf-8"),
+                            prefix=".plugin-check-")
         _cache_plugin_check(tenant_id, target, now)
         return True
     except (*_READ_ERRORS, TenantCatalogError, KeyError, TypeError):

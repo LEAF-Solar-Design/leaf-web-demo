@@ -4316,11 +4316,25 @@ class CustomizationService:
                         else "branch_dev_catalog_unavailable")
                 raise CustomizationServiceError(code, 503) from exc
             try:
-                self.store.publish_branch(
-                    tenant_id=tenant_id, change_set_id=change.change_set_id,
-                    expected_version=publishing.version, idempotency_key=idempotency_key,
-                    approver_subject=confirmation.approver_subject,
-                )
+                if change.tool_target == "branch":
+                    self.store.publish_branch(
+                        tenant_id=tenant_id, change_set_id=change.change_set_id,
+                        expected_version=publishing.version, idempotency_key=idempotency_key,
+                        approver_subject=confirmation.approver_subject,
+                    )
+                else:
+                    # The store's publish_branch admits only Branch rows, so every other
+                    # CAD target finishes through the same audited PUBLISHING -> PUBLISHED
+                    # CAS, after the same prepared-approval preconditions publish_branch checks.
+                    if (not publishing.staged_commit or not publishing.catalog_digest
+                            or publishing.approver_subject != confirmation.approver_subject):
+                        raise CustomizationServiceError("publish_not_available")
+                    self.store.transition(
+                        tenant_id=tenant_id, change_set_id=change.change_set_id,
+                        next_state=ChangeState.PUBLISHED, expected_version=publishing.version,
+                        idempotency_key=idempotency_key, expected_state=ChangeState.PUBLISHING,
+                        approver_subject=confirmation.approver_subject,
+                    )
             except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
                 raise CustomizationServiceError("record_fields_write_failed", 503) from exc
             return self._branch_publish_result(change, result)

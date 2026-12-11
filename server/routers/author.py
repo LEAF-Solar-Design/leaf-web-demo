@@ -1547,12 +1547,13 @@ class BranchRevokeRequest(BaseModel):
 
 class BranchPinRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    version: StrictStr = Field(min_length=5, max_length=64)
+    version: StrictStr = Field(min_length=5, max_length=tenant_catalog.PIN_LIMIT)
 
 
 class BranchRemoveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    reason: StrictStr | None = Field(default=None, min_length=1, max_length=200)
+    reason: StrictStr | None = Field(default=None, min_length=1,
+                                     max_length=tenant_catalog.REMOVED_REASON_LIMIT)
     revoke: bool = False
 
 
@@ -1682,6 +1683,8 @@ def remove_branch_tool(name: str, req: BranchRemoveRequest = Body(default_factor
         if not tenant_catalog._tool_dir(root, str(tenant), name).is_dir():
             return JSONResponse({"detail": "tool_not_published"}, status_code=404,
                                 headers={"Cache-Control": "no-store"})
+        # Validate the marker before any revocation, which cannot be undone.
+        tenant_catalog.removal_marker(now, req.reason)
         revoked_versions: list[str] = []
         if req.revoke:
             active = tenant_catalog.list_versions(root, str(tenant), include_revoked=False, name=name)
