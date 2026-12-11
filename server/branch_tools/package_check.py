@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import unicodedata
@@ -114,6 +115,175 @@ def pick_failures(params, hosts=None) -> list[dict[str, str]]:
     if picks and not (type(host_api) is int and host_api >= PICK_MIN_HOST_API):
         failures.append({"rule": "V10", "path": "hosts",
                          "message": f"V10: x-leaf-pick inputs need hosts.min_host_api >= {PICK_MIN_HOST_API}"})
+    return failures
+
+
+# UI control catalog refusals (harness registry/ui-widget-catalog.json `refusals`): twin of
+# widgetDiagnostics in harness branchPackageSchema.ts; rule ids and messages stay identical.
+MAX_FORM_CONTROLS = 24
+SLIDER_MAX_SPAN = 10000
+RADIO_MAX_OPTIONS = 8
+LIST_MAX_OPTIONS = 200
+WIDGET_TYPES = {
+    "text": ("string",), "multiline": ("string",), "number": ("number", "integer"),
+    "slider": ("number", "integer"), "length": ("number",), "angle": ("number",), "checkbox": ("boolean",),
+    "radio": ("string", "integer"), "dropdown": ("string", "integer"), "multiselect": ("array",),
+    "color": ("integer",), "layer": ("string",), "linetype": ("string",), "lineweight": ("integer",),
+    "path": ("string",),
+}
+LENGTH_UNITS = ("drawing", "mm", "cm", "m", "in", "ft")
+LINEWEIGHTS = (-1, -2, -3, 0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140,
+               158, 200, 211)
+PATH_MODES = ("open", "save", "folder")
+_WIDGET_NAMES = ", ".join(WIDGET_TYPES)
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_whole(value) -> bool:
+    return _is_number(value) and float(value).is_integer()
+
+
+def _js(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _inferred_widget(prop: dict) -> str:
+    items = prop.get("items") if isinstance(prop.get("items"), dict) else None
+    if prop.get("type") == "boolean":
+        return "checkbox"
+    if isinstance(prop.get("enum"), list):
+        return "dropdown"
+    if prop.get("type") == "array" and items is not None and isinstance(items.get("enum"), list):
+        return "multiselect"
+    if prop.get("type") in ("number", "integer"):
+        return "number"
+    return "text"
+
+
+def widget_failures(params) -> list[dict[str, str]]:
+    """Check x-leaf-widget declarations and params-level x-leaf-sections / x-leaf-order (rule V7)."""
+    if not isinstance(params, dict) or not isinstance(params.get("properties"), dict):
+        return []
+    failures: list[dict[str, str]] = []
+
+    def add(path: str, message: str) -> None:
+        failures.append({"rule": "V7", "path": path, "message": f"V7: {path}: {message}"})
+
+    names = set(params["properties"])
+    controls = 0
+    for name, prop in params["properties"].items():
+        if not isinstance(prop, dict) or "x-leaf-pick" in prop or "x-leaf-point" in prop:
+            continue
+        controls += 1
+        base = f"params.properties.{name}"
+
+        def fail(key: str, message: str, base=base) -> None:
+            add(f"{base}.{key}", message)
+
+        requested = prop.get("x-leaf-widget")
+        has_requested = "x-leaf-widget" in prop
+        widget = _inferred_widget(prop)
+        if has_requested:
+            if not isinstance(requested, str) or requested not in WIDGET_TYPES:
+                fail("x-leaf-widget", f"unknown widget {_js(requested)}; use one of: {_WIDGET_NAMES}")
+            else:
+                widget = requested
+        if "x-leaf-widget-fallback" in prop:
+            fallback = prop["x-leaf-widget-fallback"]
+            if not isinstance(fallback, str) or fallback not in WIDGET_TYPES:
+                fail("x-leaf-widget-fallback",
+                     f"unknown fallback widget {_js(fallback)}; use one of: {_WIDGET_NAMES}")
+        allowed = WIDGET_TYPES.get(widget)
+        if has_requested and allowed is not None and not (isinstance(prop.get("type"), str) and prop["type"] in allowed):
+            fail("x-leaf-widget", f"widget {widget} needs \"type\" {' or '.join(chr(34) + t + chr(34) for t in allowed)}, "
+                                  f"got {_js(prop.get('type'))}")
+        items = prop.get("items") if isinstance(prop.get("items"), dict) else None
+        if "x-leaf-enum-names" in prop:
+            enum_names = prop["x-leaf-enum-names"]
+            if not isinstance(prop.get("enum"), list):
+                fail("x-leaf-enum-names", "x-leaf-enum-names needs an enum on the same property")
+            elif (not isinstance(enum_names, list) or len(enum_names) != len(prop["enum"])
+                  or not all(isinstance(n, str) for n in enum_names)):
+                fail("x-leaf-enum-names",
+                     f"x-leaf-enum-names must be a list of {len(prop['enum'])} strings, one per enum value")
+        if widget == "slider":
+            minimum, maximum = prop.get("minimum"), prop.get("maximum")
+            if not _is_number(minimum) or not _is_number(maximum):
+                fail("x-leaf-widget", "a slider needs both minimum and maximum")
+            elif maximum - minimum <= 0 or maximum - minimum > SLIDER_MAX_SPAN:
+                fail("x-leaf-widget",
+                     f"a slider needs maximum - minimum in 1..{SLIDER_MAX_SPAN}; use a number widget for wider ranges")
+        elif widget in ("radio", "dropdown"):
+            limit = RADIO_MAX_OPTIONS if widget == "radio" else LIST_MAX_OPTIONS
+            enum = prop.get("enum")
+            if not isinstance(enum, list) or not enum:
+                fail("enum", f"widget {widget} needs a non-empty enum")
+            elif len(enum) > limit:
+                fail("enum", f"widget {widget} allows at most {limit} options, got {len(enum)}"
+                             f"{'; use dropdown' if widget == 'radio' else ''}")
+        elif widget == "multiselect":
+            options = items.get("enum") if items is not None else None
+            if not isinstance(options, list) or not options or not all(isinstance(o, str) for o in options):
+                fail("items", "multiselect needs items.enum, a non-empty list of strings")
+            elif len(options) > LIST_MAX_OPTIONS:
+                fail("items", f"multiselect allows at most {LIST_MAX_OPTIONS} options, got {len(options)}")
+            if prop.get("uniqueItems") is not True:
+                fail("uniqueItems", 'multiselect needs "uniqueItems": true')
+        elif widget == "color":
+            if "default" in prop and not (_is_whole(prop["default"]) and 0 <= prop["default"] <= 256):
+                fail("default", "color default must be an integer in 0..256 (0 ByBlock, 256 ByLayer)")
+        elif widget == "lineweight":
+            if "default" in prop and not (_is_number(prop["default"]) and prop["default"] in LINEWEIGHTS):
+                fail("default", f"lineweight default must be one of: {', '.join(str(w) for w in LINEWEIGHTS)}")
+        elif widget == "length":
+            if "x-leaf-unit" in prop and not (isinstance(prop["x-leaf-unit"], str) and prop["x-leaf-unit"] in LENGTH_UNITS):
+                fail("x-leaf-unit", f"length x-leaf-unit must be one of: {', '.join(LENGTH_UNITS)}")
+        elif widget == "path":
+            spec = prop.get("x-leaf-path")
+            if "x-leaf-path" in prop and not (isinstance(spec, dict) and isinstance(spec.get("mode"), str)
+                                              and spec["mode"] in PATH_MODES):
+                fail("x-leaf-path", f"x-leaf-path needs mode: one of {', '.join(PATH_MODES)}")
+    if controls > MAX_FORM_CONTROLS:
+        failures.append({"rule": "V7", "path": "params.properties",
+                         "message": f"V7: at most {MAX_FORM_CONTROLS} form controls (pick and point inputs excluded), "
+                                    f"got {controls}; remove or merge inputs"})
+
+    def check_names(path: str, value) -> None:
+        if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
+            add(path, "expected a list of param names")
+            return
+        seen: set[str] = set()
+        for n in value:
+            if n not in names:
+                add(path, f"names {_js(n)}, which is not a params property")
+            elif n in seen:
+                add(path, f"lists {_js(n)} twice")
+            seen.add(n)
+
+    if "x-leaf-order" in params:
+        check_names("params.x-leaf-order", params["x-leaf-order"])
+    if "x-leaf-sections" in params:
+        sections = params["x-leaf-sections"]
+        if not isinstance(sections, list):
+            add("params.x-leaf-sections", 'expected a list of {"title": string, "params": [names]}')
+        else:
+            listed: set[str] = set()
+            for i, section in enumerate(sections):
+                path = f"params.x-leaf-sections[{i}]"
+                if not isinstance(section, dict) or not isinstance(section.get("title"), str) or section["title"].strip() == "":
+                    add(path, 'expected {"title": non-empty string, "params": [names]}')
+                    continue
+                check_names(f"{path}.params", section.get("params"))
+                if isinstance(section.get("params"), list):
+                    for n in section["params"]:
+                        if not isinstance(n, str) or n not in names:
+                            continue
+                        if n in listed:
+                            add(f"{path}.params", f"lists {_js(n)} twice (already in an earlier section)")
+                        listed.add(n)
     return failures
 
 
@@ -250,6 +420,7 @@ def check_branch_package(files: Mapping[str, bytes], name: str, *, target: str =
         if isinstance(manifest, dict):
             if target == "branch":
                 failures.extend(pick_failures(manifest.get("params"), manifest.get("hosts")))
+                failures.extend(widget_failures(manifest.get("params")))
             elif _contains_pick(manifest.get("params")):
                 failures.append({"rule": "V7", "path": "params",
                                  "message": f"V7: x-leaf-pick is unavailable for {target.title()}"})

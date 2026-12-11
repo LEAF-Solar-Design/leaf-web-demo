@@ -103,6 +103,154 @@ export function pickDiagnostics(params: unknown, hosts?: unknown): BranchDiagnos
 }
 
 /**
+ * UI control catalog refusals (registry/ui-widget-catalog.json `refusals`). Twin of widget_failures in
+ * server/branch_tools/package_check.py; keep rule ids and messages identical. Branch target only.
+ * x-leaf-pick and x-leaf-point params are host inputs, never form controls.
+ */
+export const MAX_FORM_CONTROLS = 24;
+export const SLIDER_MAX_SPAN = 10000;
+export const RADIO_MAX_OPTIONS = 8;
+export const LIST_MAX_OPTIONS = 200;
+export const WIDGET_TYPES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  text: ["string"], multiline: ["string"], number: ["number", "integer"], slider: ["number", "integer"],
+  length: ["number"], angle: ["number"], checkbox: ["boolean"], radio: ["string", "integer"],
+  dropdown: ["string", "integer"], multiselect: ["array"], color: ["integer"], layer: ["string"],
+  linetype: ["string"], lineweight: ["integer"], path: ["string"],
+});
+export const LENGTH_UNITS: readonly string[] = Object.freeze(["drawing", "mm", "cm", "m", "in", "ft"]);
+export const LINEWEIGHTS: readonly number[] = Object.freeze([-1, -2, -3, 0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40,
+  50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211]);
+export const PATH_MODES: readonly string[] = Object.freeze(["open", "save", "folder"]);
+const WIDGET_NAMES = Object.keys(WIDGET_TYPES).join(", ");
+const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** Inference without x-leaf-widget: the same table on every host (catalog `inference`). */
+function inferredWidget(p: Record<string, unknown>): string {
+  const items = object(p.items) ? p.items : undefined;
+  if (p.type === "boolean") return "checkbox";
+  if (Array.isArray(p.enum)) return "dropdown";
+  if (p.type === "array" && items !== undefined && Array.isArray(items.enum)) return "multiselect";
+  if (p.type === "number" || p.type === "integer") return "number";
+  return "text";
+}
+
+/** Check x-leaf-widget declarations and params-level x-leaf-sections / x-leaf-order against the catalog. */
+export function widgetDiagnostics(params: unknown): BranchDiagnostic[] {
+  if (!object(params) || !object(params.properties)) return [];
+  const errors: BranchDiagnostic[] = [];
+  const names = new Set<string>();
+  let controls = 0;
+  for (const [name, property] of Object.entries(params.properties)) {
+    names.add(name);
+    if (!object(property) || Object.hasOwn(property, "x-leaf-pick") || Object.hasOwn(property, "x-leaf-point")) continue;
+    controls++;
+    const base = `params.properties.${name}`;
+    const fail = (key: string, message: string) => errors.push({ rule: "V7", path: `${base}.${key}`, message });
+    const requested = property["x-leaf-widget"];
+    const fallback = property["x-leaf-widget-fallback"];
+    let widget = inferredWidget(property);
+    if (requested !== undefined) {
+      if (typeof requested !== "string" || !Object.hasOwn(WIDGET_TYPES, requested)) {
+        fail("x-leaf-widget", `unknown widget ${JSON.stringify(requested)}; use one of: ${WIDGET_NAMES}`);
+      } else widget = requested;
+    }
+    if (fallback !== undefined && (typeof fallback !== "string" || !Object.hasOwn(WIDGET_TYPES, fallback))) {
+      fail("x-leaf-widget-fallback", `unknown fallback widget ${JSON.stringify(fallback)}; use one of: ${WIDGET_NAMES}`);
+    }
+    const allowed = WIDGET_TYPES[widget];
+    if (requested !== undefined && allowed !== undefined && !(typeof property.type === "string" && allowed.includes(property.type))) {
+      fail("x-leaf-widget", `widget ${widget} needs "type" ${allowed.map(t => `"${t}"`).join(" or ")}, got ${JSON.stringify(property.type ?? null)}`);
+    }
+    const items = object(property.items) ? property.items : undefined;
+    if (property["x-leaf-enum-names"] !== undefined) {
+      const enumNames = property["x-leaf-enum-names"];
+      if (!Array.isArray(property.enum)) fail("x-leaf-enum-names", "x-leaf-enum-names needs an enum on the same property");
+      else if (!Array.isArray(enumNames) || enumNames.length !== property.enum.length || !enumNames.every(n => typeof n === "string")) {
+        fail("x-leaf-enum-names", `x-leaf-enum-names must be a list of ${property.enum.length} strings, one per enum value`);
+      }
+    }
+    if (widget === "slider") {
+      const { minimum, maximum } = property;
+      if (!finite(minimum) || !finite(maximum)) fail("x-leaf-widget", "a slider needs both minimum and maximum");
+      else if (maximum - minimum <= 0 || maximum - minimum > SLIDER_MAX_SPAN) {
+        fail("x-leaf-widget", `a slider needs maximum - minimum in 1..${SLIDER_MAX_SPAN}; use a number widget for wider ranges`);
+      }
+    } else if (widget === "radio" || widget === "dropdown") {
+      const limit = widget === "radio" ? RADIO_MAX_OPTIONS : LIST_MAX_OPTIONS;
+      if (!Array.isArray(property.enum) || property.enum.length === 0) fail("enum", `widget ${widget} needs a non-empty enum`);
+      else if (property.enum.length > limit) {
+        fail("enum", `widget ${widget} allows at most ${limit} options, got ${property.enum.length}${widget === "radio" ? "; use dropdown" : ""}`);
+      }
+    } else if (widget === "multiselect") {
+      const options = items?.enum;
+      if (!Array.isArray(options) || options.length === 0 || !options.every(o => typeof o === "string")) {
+        fail("items", "multiselect needs items.enum, a non-empty list of strings");
+      } else if (options.length > LIST_MAX_OPTIONS) {
+        fail("items", `multiselect allows at most ${LIST_MAX_OPTIONS} options, got ${options.length}`);
+      }
+      if (property.uniqueItems !== true) fail("uniqueItems", "multiselect needs \"uniqueItems\": true");
+    } else if (widget === "color") {
+      const value = property.default;
+      if (value !== undefined && !(typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 256)) {
+        fail("default", "color default must be an integer in 0..256 (0 ByBlock, 256 ByLayer)");
+      }
+    } else if (widget === "lineweight") {
+      const value = property.default;
+      if (value !== undefined && !(typeof value === "number" && LINEWEIGHTS.includes(value))) {
+        fail("default", `lineweight default must be one of: ${LINEWEIGHTS.join(", ")}`);
+      }
+    } else if (widget === "length") {
+      const unit = property["x-leaf-unit"];
+      if (unit !== undefined && !(typeof unit === "string" && LENGTH_UNITS.includes(unit))) {
+        fail("x-leaf-unit", `length x-leaf-unit must be one of: ${LENGTH_UNITS.join(", ")}`);
+      }
+    } else if (widget === "path") {
+      const spec = property["x-leaf-path"];
+      if (spec !== undefined && !(object(spec) && typeof spec.mode === "string" && PATH_MODES.includes(spec.mode))) {
+        fail("x-leaf-path", `x-leaf-path needs mode: one of ${PATH_MODES.join(", ")}`);
+      }
+    }
+  }
+  if (controls > MAX_FORM_CONTROLS) {
+    errors.push({ rule: "V7", path: "params.properties",
+      message: `at most ${MAX_FORM_CONTROLS} form controls (pick and point inputs excluded), got ${controls}; remove or merge inputs` });
+  }
+  const listed = new Set<string>();
+  const checkNames = (path: string, value: unknown): void => {
+    if (!Array.isArray(value) || !value.every(n => typeof n === "string")) {
+      errors.push({ rule: "V7", path, message: "expected a list of param names" });
+      return;
+    }
+    const seen = new Set<string>();
+    for (const n of value) {
+      if (!names.has(n)) errors.push({ rule: "V7", path, message: `names ${JSON.stringify(n)}, which is not a params property` });
+      else if (seen.has(n)) errors.push({ rule: "V7", path, message: `lists ${JSON.stringify(n)} twice` });
+      seen.add(n);
+    }
+  };
+  if (params["x-leaf-order"] !== undefined) checkNames("params.x-leaf-order", params["x-leaf-order"]);
+  const sections = params["x-leaf-sections"];
+  if (sections !== undefined) {
+    if (!Array.isArray(sections)) {
+      errors.push({ rule: "V7", path: "params.x-leaf-sections", message: "expected a list of {\"title\": string, \"params\": [names]}" });
+    } else sections.forEach((section, i) => {
+      const path = `params.x-leaf-sections[${i}]`;
+      if (!object(section) || typeof section.title !== "string" || section.title.trim() === "") {
+        errors.push({ rule: "V7", path, message: "expected {\"title\": non-empty string, \"params\": [names]}" });
+        return;
+      }
+      checkNames(`${path}.params`, section.params);
+      if (Array.isArray(section.params)) for (const n of section.params) {
+        if (typeof n !== "string" || !names.has(n)) continue;
+        if (listed.has(n)) errors.push({ rule: "V7", path: `${path}.params`, message: `lists ${JSON.stringify(n)} twice (already in an earlier section)` });
+        listed.add(n);
+      }
+    });
+  }
+  return errors;
+}
+
+/**
  * Interactive test inputs (Studio Test tool, leaf-studio slice 2). `x-leaf-point` on a
  * params.properties entry asks the host for a clicked world point ([x, y] or [x, y, z]);
  * `x-leaf-ui` on params declares the palette action button. Both are data only: every
@@ -221,7 +369,10 @@ export function validateBranchPackage(
   if (typeof manifest.description !== "string" || [...manifest.description].length < 1 || [...manifest.description].length > 500) fail("V5", "description", "expected 1..500 characters");
   if (manifest.entry !== "main.csx" || !("main.csx" in files)) fail("V6", "entry", "main.csx is required");
   if (!object(manifest.params) || manifest.params.type !== "object" || !schemaValid(manifest.params)) fail("V7", "params", "expected an object JSON Schema");
-  if (target === "branch") errors.push(...pickDiagnostics(manifest.params, manifest.hosts));
+  if (target === "branch") {
+    errors.push(...pickDiagnostics(manifest.params, manifest.hosts));
+    errors.push(...widgetDiagnostics(manifest.params));
+  }
   errors.push(...interactionDiagnostics(manifest.params));
   if (!object(manifest.returns) || !schemaValid(manifest.returns)) fail("V7", "returns", "expected a JSON Schema object");
   if (!Array.isArray(manifest.capabilities) || manifest.capabilities.some(c => c !== "drawing.read" && c !== "drawing.write")) fail("V8", "capabilities", "only drawing.read and drawing.write are permitted");
