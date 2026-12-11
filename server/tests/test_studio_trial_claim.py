@@ -27,10 +27,11 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 import app as app_module
+import deps
 import guest_uploads
 import platform_link
 import studio_trial
@@ -1117,6 +1118,27 @@ def test_trial_actor_fails_closed_after_claim(trial_db):
 # --------------------------------------------------------------------------- #
 def _sample_route_setup(trial_db, monkeypatch):
     ids = _install_identities(monkeypatch, trial_db.backend)
+    tenants_by_token = {
+        f"Bearer {token}": deps.TenantContext(
+            org_id,
+            org_id=org_id,
+            subject=f"auth0|{ids[token]}",
+            authority_resolved=True,
+        )
+        for token, org_id in (("tok-a", ORG_A), ("tok-viewer", ORG_A), ("tok-b", ORG_B))
+    }
+
+    def fake_require_active_tenant(request: Request):
+        tenant = tenants_by_token.get(request.headers.get("authorization") or "")
+        if tenant is None:
+            raise HTTPException(status_code=401, detail="unauthorized")
+        return tenant
+
+    monkeypatch.setitem(
+        app_module.app.dependency_overrides,
+        deps.require_active_tenant,
+        fake_require_active_tenant,
+    )
     project_id = str(uuid.uuid4())
     trial_db.backend._exec(
         "INSERT INTO projects (project_id, org_id, name) VALUES (%s, %s, %s)",
