@@ -1739,7 +1739,7 @@ class CustomizationService:
         )
         named_create_fingerprint = None
         if (not plan_applied and target_tool_name is not None
-                and (target == "archicad" or customization_flags.plan_mode_enabled(tenant_id))):
+                and (target in ("archicad", "branch") or customization_flags.plan_mode_enabled(tenant_id))):
             named_create_fingerprint = _stage_request_fingerprint(description, target, create_name=target_tool_name)
         if not plan_fields:
             idempotency_key = self._failed_retry_key(
@@ -2681,6 +2681,10 @@ class CustomizationService:
                 result["queue"] = queue
         if change.target_tool_name:
             result["target_tool_name"] = change.target_tool_name
+        _, create_name = _stage_request_details(change)
+        resolved_tool_name = change.target_tool_name or _stage_tool_name(change, create_name)
+        if resolved_tool_name:
+            result["tool_name"] = resolved_tool_name
         if change.plan_json and change.plan_digest:
             plan = json.loads(change.plan_json)
             result["plan"] = {key: plan[key] for key in ("title", "tool_name", "target", "change_kind")}
@@ -2689,8 +2693,8 @@ class CustomizationService:
             result["compile"] = {"attempts": json.loads(change.compile_summary_json)}
         if change.tool_target in _CAD_PACKAGE_ROOTS:
             result["target"] = change.tool_target
-            if change.target_tool_name:
-                result["package_path"] = f"{_CAD_PACKAGE_ROOTS[change.tool_target]}/{change.target_tool_name}"
+            if resolved_tool_name and "package_path" not in result:
+                result["package_path"] = f"{_CAD_PACKAGE_ROOTS[change.tool_target]}/{resolved_tool_name}"
         if status == "staged":
             key = {"tenant_id": change.tenant_id, "change_set_id": change.change_set_id}
             review = self.store.get_review_decision(**key, staged_commit=change.staged_commit)
