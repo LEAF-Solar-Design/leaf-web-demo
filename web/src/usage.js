@@ -98,7 +98,11 @@ export function modelDisplayName(id) {
   const claude = /^claude-([a-z]+)-(\d+(?:-\d+)*)$/i.exec(value)
   if (claude) return `Claude ${claude[1][0].toUpperCase()}${claude[1].slice(1).toLowerCase()} ${claude[2].replace(/-/g, '.')}`
   const qwen = /^qwen(\d+(?:\.\d+)*)-(.+)$/i.exec(value)
-  if (qwen) return `Qwen${qwen[1]}-${qwen[2].replace(/(\d)b$/i, '$1B')}`
+  if (qwen) {
+    // Size and active-parameter tokens read upper case: 27b -> 27B, a3b -> A3B.
+    const rest = qwen[2].split('-').map((t) => (/^a?\d+(?:\.\d+)?b$/i.test(t) ? t.toUpperCase() : t)).join('-')
+    return `Qwen${qwen[1]}-${rest}`
+  }
   return value
 }
 
@@ -106,18 +110,20 @@ const BADGE_LABEL_MAX = 64
 
 /**
  * Which model answered a turn, from that turn's own turn_usage (the runner's
- * real provider and model, never a constant). Returns null when the turn did
- * not report a model. `where` names a non-default provider: the label a
- * tenant's self-hosted provider reports (for example "local on Mac mini"), or
- * "OpenAI"; the default Claude path has none.
+ * real provider and model, never a constant). `where` names the path: "API"
+ * for Anthropic (a turn with no reported model still reads "Claude · API"),
+ * "local" for a self-hosted Anthropic- or OpenAI-compatible provider (its
+ * reported provider_label rides along as `title`), or "OpenAI". Returns null
+ * when the turn reported neither a usable model nor the Anthropic provider.
  */
 export function modelBadge(usage) {
   const models = Array.isArray(usage?.models) ? usage.models : (usage?.model ? [usage.model] : [])
-  const name = modelDisplayName(models.find((m) => typeof m === 'string' && m.trim()))
-  if (!name) return null
   const provider = typeof usage?.provider === 'string' ? usage.provider : null
+  const reported = modelDisplayName(models.find((m) => typeof m === 'string' && m.trim()))
+  const name = reported || (provider === 'anthropic' ? 'Claude' : null)
+  if (!name) return null
   const label = typeof usage?.provider_label === 'string' ? usage.provider_label.trim().slice(0, BADGE_LABEL_MAX) : ''
-  const local = provider === 'openai_compatible'
-  const where = local ? (label || 'self-hosted') : provider === 'openai' ? 'OpenAI' : null
-  return { name, where, local, text: where ? `${name} · ${where}` : name }
+  const local = provider === 'anthropic_compatible' || provider === 'openai_compatible'
+  const where = local ? 'local' : provider === 'anthropic' ? 'API' : provider === 'openai' ? 'OpenAI' : null
+  return { name, where, local, title: label || null, text: where ? `${name} · ${where}` : name }
 }

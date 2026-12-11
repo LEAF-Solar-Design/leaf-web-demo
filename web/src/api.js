@@ -1197,6 +1197,22 @@ export async function getClaudeGrant() {
   return http('/api/tenant/claude-grant', { headers: { 'X-Tenant-Id': TENANT } })
 }
 
+// Workspace model switch: which model answers this workspace's turns.
+//   GET /api/tenant/model-route -> {choice, options:[{id,label,available,health?}]}
+//   PUT /api/tenant/model-route {choice: "claude"|"local_mini"} -> same; 409 when
+//   the local model is not available on this deployment.
+export async function getModelRoute() {
+  return http('/api/tenant/model-route', { headers: { 'X-Tenant-Id': TENANT } })
+}
+
+export async function setModelRoute(choice) {
+  return http('/api/tenant/model-route', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT },
+    body: JSON.stringify({ choice }),
+  })
+}
+
 // POST the token ONCE. Callers must clear their field immediately after; this
 // layer keeps no reference to it beyond the request body and logs nothing.
 // `kind` ("api_key" = an Anthropic API key billed at API rates) is sent explicitly

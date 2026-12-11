@@ -58,6 +58,7 @@ import type {
   ConverseRunner,
   ConverseTurnInput,
   GateClient,
+  GrantLease,
   HarnessTurnEvent,
   OAuthGrantProvider,
   ProjectDrawingState,
@@ -204,12 +205,31 @@ export class SpineTurnAdapter implements ConverseRunner {
     //    the runner's scrubbed env, never logged, never persisted. Otherwise the
     //    tenant's linked grant is resolved; a missing one must surface as the
     //    non-stream 401 {grant_required:true}, never a half-open 200 stream.
-    const lease = !input.credential_grant && this.ports.oauth.acquireGrant
-      ? await this.ports.oauth.acquireGrant(input.tenant_id)
-      : null;
-    const grant: AgentGrant = input.credential_grant
-      ? wireGrantToAgentGrant(input.credential_grant)
-      : lease?.grant ?? await this.ports.oauth.getGrant(input.tenant_id);
+    let lease: GrantLease | null;
+    let grant: AgentGrant;
+    try {
+      lease = !input.credential_grant && this.ports.oauth.acquireGrant
+        ? await this.ports.oauth.acquireGrant(input.tenant_id)
+        : null;
+      grant = input.credential_grant
+        ? wireGrantToAgentGrant(input.credential_grant)
+        : lease?.grant ?? await this.ports.oauth.getGrant(input.tenant_id);
+    } catch (err) {
+      if ((err as Error)?.name === "TenantProviderUnavailableError") {
+        yield {
+          type: "error",
+          data: {
+            error: {
+              error_code: "local_model_unavailable",
+              message: "The local model (Qwen4 on the Mac mini) is offline. Switch this workspace to Claude (API) to keep going.",
+            },
+            stop_reason: "error",
+          },
+        };
+        return;
+      }
+      throw err;
+    }
     if (this.ports.standardServicesResolver && !input.credential_grant && !lease) {
       throw new Error("standard_services_subscription_mount_missing");
     }
@@ -376,11 +396,42 @@ export class SpineTurnAdapter implements ConverseRunner {
     // one per event on the signal); it only wakes the wait — the loop below
     // observes `aborted` and returns.
     opts?.signal?.addEventListener("abort", push, { once: true });
+    // The tenant route's identity is authoritative: the compatible endpoint may echo any model name,
+    // so the harness's own record of what it called overwrites the runner's report. The default path
+    // only fills keys the runner left unset.
+    const routedTurn = grant.kind === "api_key" && !!grant.baseUrl;
+    const baseStamp: Record<string, unknown> = (() => {
+      if (grant.kind === "api_key" && grant.baseUrl) {
+        return {
+          provider: "anthropic_compatible",
+          provider_label: grant.label || "local",
+          ...(typeof grant.model === "string" ? { models: [grant.model] } : {}),
+        };
+      }
+      if (!tenantRunner) {
+        return {
+          provider: "anthropic",
+          provider_label: "API",
+          ...(grant.kind === "api_key" && typeof grant.model === "string" ? { models: [grant.model] } : {}),
+        };
+      }
+      return {};
+    })();
     const onEvent = (ev: ConverseEvent): void => {
       if (!WIRE_EVENT_TYPES.has(ev.type)) return;
-      if (ev.type === "turn_usage" && typeof ev.data.cost_tokens === "number") {
-        routingUsage = { cost_tokens: Math.max(0, Math.trunc(ev.data.cost_tokens)) };
-      } else if (ev.type === "turn_complete" && typeof ev.data.stop_reason === "string") {
+      if (ev.type === "turn_usage") {
+        if (typeof ev.data.cost_tokens === "number") {
+          routingUsage = { cost_tokens: Math.max(0, Math.trunc(ev.data.cost_tokens)) };
+        }
+        const stamp: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(baseStamp)) {
+          if (routedTurn || ev.data[key] === undefined) stamp[key] = value;
+        }
+        queue.push({ type: "turn_usage", data: { ...ev.data, ...stamp } });
+        push();
+        return;
+      }
+      if (ev.type === "turn_complete" && typeof ev.data.stop_reason === "string") {
         routingStopReason = ev.data.stop_reason as import("../ports/index.js").ConverseStopReason;
       } else if (ev.type === "error") {
         const detail = ev.data.error;

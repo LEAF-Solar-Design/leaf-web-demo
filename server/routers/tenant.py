@@ -8,6 +8,9 @@ carry only ``{linked, linked_at}`` (never the token).
     POST   /api/tenant/claude-grant  {token, kind?} -> §10 {linked:true, linked_at, kind}
     GET    /api/tenant/claude-grant                 -> §10 {linked:bool, linked_at, kind}
     DELETE /api/tenant/claude-grant                 -> §10 {linked:false, linked_at:null}
+    GET    /api/tenant/model-route                  -> §10 {choice, options:[{id,label,available,health?}]}
+    PUT    /api/tenant/model-route  {choice}        -> §10 {choice, options}; 409 when the
+                                                       local model is not available here
 
 Grant KIND (§17): "oauth" for an owner-attested Claude subscription,
 or "api_key" for a tenant-owned Anthropic API key. POST may carry an optional ``kind``
@@ -27,7 +30,7 @@ from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 import deps
 from envelopes import DEFAULT_HTTP_STATUS, ErrorCode, err_envelope, with_envelope_fields
@@ -50,6 +53,13 @@ class GrantLinkRequest(BaseModel):
 
 class GrantActivateRequest(BaseModel):
     account_id: str
+
+
+class ModelRouteRequest(BaseModel):
+    """Workspace model switch. Only the two supported choices; unknown fields refuse."""
+    model_config = ConfigDict(extra="forbid")
+
+    choice: Literal["claude", "local_mini"]
 
 
 def _harness_url() -> str:
@@ -384,3 +394,93 @@ def unlink_grant(account_id: Optional[str] = None, tenant=Depends(_require_grant
         hj = {"linked": False, "linked_at": None}
     _emit_grant_event("grant.unlinked", tenant, hj)
     return deps.tenant_echo(_status_body(hj), tenant)
+
+
+def _model_route_url(tenant: str) -> Optional[str]:
+    base = _harness_url()
+    if not base:
+        return None
+    return f"{base}/model-route/{urllib.parse.quote(str(tenant), safe='')}"
+
+
+_MODEL_ROUTE_OPTION_KEYS = ("id", "label", "available", "health")
+
+
+def _model_route_body(harness_json: Any) -> Dict[str, Any]:
+    """Whitelist the harness model-route answer to exactly {choice, options}.
+
+    Each option keeps only id, label, available and health; unknown keys
+    (endpoints, hostnames, anything a future harness adds) are dropped."""
+    hj = harness_json if isinstance(harness_json, dict) else {}
+    choice = hj.get("choice")
+    options = []
+    raw_options = hj.get("options")
+    if isinstance(raw_options, list):
+        for option in raw_options:
+            if not isinstance(option, dict):
+                continue
+            options.append({k: option[k] for k in _MODEL_ROUTE_OPTION_KEYS if k in option})
+    return with_envelope_fields({
+        "choice": choice if isinstance(choice, str) else "claude",
+        "options": options,
+    })
+
+
+@router.get("/api/tenant/model-route")
+def model_route_status(tenant=Depends(_require_grant_owner)):
+    """Which model THIS workspace's authoring turns use, plus the choices."""
+    url = _model_route_url(str(tenant))
+    if url is None:
+        return _unreachable("LEAF_AUTHOR_HARNESS_URL not configured")
+    try:
+        import requests
+        import broker_client
+        r = requests.get(url, headers=broker_client.harness_headers(), timeout=30)
+    except Exception as exc:  # noqa: BLE001
+        return _unreachable(f"harness request failed: {type(exc).__name__}")
+    if r.status_code >= 500:
+        return _unreachable(f"harness returned HTTP {r.status_code}")
+    if r.status_code >= 400:
+        return _rejected(r.status_code)
+    try:
+        hj = r.json()
+    except ValueError:
+        return _unreachable("harness returned non-JSON")
+    return deps.tenant_echo(_model_route_body(hj), tenant)
+
+
+@router.put("/api/tenant/model-route")
+def set_model_route(req: ModelRouteRequest, tenant=Depends(_require_grant_owner)):
+    """Switch THIS workspace between Claude (API) and the local model."""
+    url = _model_route_url(str(tenant))
+    if url is None:
+        return _unreachable("LEAF_AUTHOR_HARNESS_URL not configured")
+    try:
+        import requests
+        import broker_client
+        r = requests.put(
+            url,
+            json={"choice": req.choice},
+            headers=broker_client.harness_headers(),
+            timeout=30,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _unreachable(f"harness request failed: {type(exc).__name__}")
+    if r.status_code >= 500:
+        return _unreachable(f"harness returned HTTP {r.status_code}")
+    if r.status_code == 409:
+        return JSONResponse(
+            status_code=409,
+            content=err_envelope(
+                ErrorCode.BAD_PARAMS,
+                "the local model is not available on this deployment",
+                retryable=False,
+            ),
+        )
+    if r.status_code >= 400:
+        return _rejected(r.status_code)
+    try:
+        hj = r.json()
+    except ValueError:
+        return _unreachable("harness returned non-JSON")
+    return deps.tenant_echo(_model_route_body(hj), tenant)
