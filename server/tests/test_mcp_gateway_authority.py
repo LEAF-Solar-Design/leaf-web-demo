@@ -1544,7 +1544,7 @@ def test_sync_stage_owns_its_row_so_no_second_author_job_runs_or_rides_free(tmp_
     worker = service.store.claim_stage(owner="worker-2", lease_seconds=600)
     assert worker.change_set_id == queued.change_set_id
     assert service._claim_sync_stage(worker, f"{SYNC_STAGE_OWNER_PREFIX}late") is None
-    refusal = service._stage_in_progress()
+    refusal = service._stage_in_progress(worker)
     assert (refusal.code, refusal.harness_not_called, refusal.author_cost_usd) == (
         "customization_stage_in_progress", True, 0.0)
     service.store.fail_stage_claim(tenant_id=TENANT, change_set_id=queued.change_set_id,
@@ -1553,6 +1553,12 @@ def test_sync_stage_owns_its_row_so_no_second_author_job_runs_or_rides_free(tmp_
     with service.store._transaction() as conn:
         conn.execute("UPDATE customization_change_sets SET stage_lease_expires_at = 1"
                      " WHERE change_set_id = ?", (change.change_set_id,))
+    # A replay of the same request after the sync lease expired never takes the
+    # row over (the dead caller's model work may have run): refused at $0.
+    assert service._claim_sync_stage(change, f"{SYNC_STAGE_OWNER_PREFIX}replay") is None
+    previous = service._stage_in_progress(change)
+    assert (previous.code, previous.harness_not_called, previous.author_cost_usd) == (
+        "customization_stage_previous_attempt", True, 0.0)
     # A worker that fails (or restarts) while ending an abandoned sync row rolls
     # the whole claim back; the row stays sync-owned, and even with the reaper
     # skipped no claim ever selects it, so nothing is dispatched off-budget.
@@ -1577,3 +1583,28 @@ def test_sync_stage_owns_its_row_so_no_second_author_job_runs_or_rides_free(tmp_
     assert failed.state is ChangeState.FAILED
     assert failed.stage_error_code == SYNC_STAGE_ABANDONED
     assert posts == []
+
+    # A misconfigured harness refuses before this call takes the row: no lease
+    # is left behind, so a retry after the fix is not told "already running".
+    from decimal import Decimal
+
+    monkeypatch.delenv("LEAF_AUTHOR_HARNESS_URL", raising=False)
+    monkeypatch.setattr(customization_service.customization_flags, "plan_mode_enabled", lambda *_: False)
+    monkeypatch.setattr(customization_service, "_binding",
+                        lambda ctx: TenantBinding(str(ctx), ctx.subject, "owner", True))
+    monkeypatch.setattr(customization_service.entitlements, "resolve_tier", lambda *_: "hosted_pro")
+    monkeypatch.setattr(customization_service.entitlements, "resolve_roles", lambda *_: ((), False))
+    monkeypatch.setattr(customization_service.entitlements, "entitlements_for",
+                        lambda *_, **__: {"build": True})
+    monkeypatch.setattr(service, "_authority", lambda: SimpleNamespace(authorize_stage=lambda **_: None))
+    monkeypatch.setattr(service, "_release", lambda: SimpleNamespace(
+        release_id="release-a", workspace_contract_sha256="d" * 64))
+    monkeypatch.setattr(service, "_stage_admission_base", lambda *_a, **_k: ("a" * 40, None))
+    with pytest.raises(customization_service.CustomizationServiceError) as unconfigured:
+        service.stage(tenant=deps.TenantContext(TENANT, subject=SUBJECT), description="a box tool",
+                      mode="build", idempotency_key="cfg-c", budget_usd=Decimal("0.25"))
+    assert unconfigured.value.code == "customization_harness_unavailable"
+    with service.store._transaction() as conn:
+        leased = conn.execute("SELECT COUNT(*) AS n FROM customization_change_sets "
+                              "WHERE stage_lease_owner IS NOT NULL").fetchone()["n"]
+    assert leased == 0 and posts == []

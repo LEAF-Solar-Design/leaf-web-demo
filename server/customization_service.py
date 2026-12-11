@@ -90,6 +90,7 @@ CUSTOMIZATION_ERROR_MESSAGES = {
     "customization_author_job_failed": "Build failed: the tool could not be built. Try again, or describe the tool differently.",
     "stage_sync_abandoned": "Build failed: the build stopped before it finished. Ask for it again.",
     "customization_stage_in_progress": "Build not started: this build is already running. Wait for it to finish.",
+    "customization_stage_previous_attempt": "Build not started: the previous attempt is still finishing or was abandoned. Try again shortly.",
     "budget_target_unsupported": "A spending limit is only supported for Studio tool builds.",
     "customization_stage_queue_full": "Tool builds are busy right now. This request was not queued and was not counted against your daily builds. Try again in a few minutes.",
     "customization_stage_queue_unavailable": "Tool builds are temporarily unavailable. This request was not queued and was not counted against your daily builds.",
@@ -1629,18 +1630,6 @@ class CustomizationService:
             request_graph_input=graph_input,
             base_catalog_change_set_id=predecessor,
         )
-        # One request, one author job. A fresh reservation enters STAGING already
-        # leased to this synchronous caller in ONE atomic write, so the stage
-        # worker never sees it unleased (2026-12-11: the worker dispatched this
-        # same change set ~1 s after the live-turn dispatch, unbudgeted, and its
-        # lease-held failure failed the real build).
-        sync_owner = f"{SYNC_STAGE_OWNER_PREFIX}{uuid4()}"
-        claimed = None
-        if change.state is ChangeState.CREATED:
-            claimed = self._claim_sync_stage(change, sync_owner, reserve=f"stage:{idempotency_key}")
-            if claimed is None:
-                raise self._stage_in_progress()
-            change = claimed
         if change.state is ChangeState.STAGED:
             changed = self._verify_bound_stage_policy(change)
             # A durable replay spends nothing on the harness: report that
@@ -1649,25 +1638,34 @@ class CustomizationService:
                 change, changed=changed,
                 **({"author_cost_usd": 0.0} if budget_usd is not None else {}),
             )
-        if change.state is not ChangeState.STAGING:
+        if change.state not in (ChangeState.CREATED, ChangeState.STAGING):
             raise CustomizationServiceError("stage_not_available")
         # An unconfigured or misconfigured harness answers every attempt with
         # the same 503 without spending anything, so those deterministic
         # refusals must also come before the charge (_harness_stage re-checks
-        # the URL and raises the identical error).
+        # the URL and raises the identical error). It also runs before this
+        # call takes the row, so a refusal here never leaves a leased row.
         if _harness_misconfigured():
             exc = CustomizationServiceError("customization_harness_unavailable", 503)
             exc.harness_not_called = True
             raise exc
-        if claimed is None:
-            # A replay of a reservation already in STAGING: run it only if no live
-            # lease holds it. A job this caller did not start (a worker's, or
-            # another request's) is refused as busy, $0 and nothing started, so
-            # that job's own owner is the one charged for it.
+        # One request, one author job. A fresh reservation enters STAGING already
+        # leased to this synchronous caller in ONE atomic write, so the stage
+        # worker never sees it unleased (2026-12-11: the worker dispatched this
+        # same change set ~1 s after the live-turn dispatch, unbudgeted, and its
+        # lease-held failure failed the real build). A replay of a row already in
+        # STAGING runs only if it was never a synchronous build's and no live
+        # lease holds it; anything else is refused at $0 and starts nothing, so
+        # a running job's owner is the one charged and an abandoned synchronous
+        # attempt is resolved only by the worker's reaper (to FAILED).
+        sync_owner = f"{SYNC_STAGE_OWNER_PREFIX}{uuid4()}"
+        if change.state is ChangeState.CREATED:
+            claimed = self._claim_sync_stage(change, sync_owner, reserve=f"stage:{idempotency_key}")
+        else:
             claimed = self._claim_sync_stage(change, sync_owner)
-            if claimed is None:
-                raise self._stage_in_progress()
-            change = claimed
+        if claimed is None:
+            raise self._stage_in_progress(change)
+        change = claimed
         try:
             # The daily authoring cap is charged HERE, at the last point before
             # authoring spends money, and never refunded. Everything deterministic
@@ -1724,14 +1722,22 @@ class CustomizationService:
             error.harness_not_called = True
             raise error from exc
 
-    @staticmethod
-    def _stage_in_progress() -> CustomizationServiceError:
-        """A second request for a change set some other job is authoring.
+    def _stage_in_progress(self, change: ChangeSet) -> CustomizationServiceError:
+        """A second request for a change set another job owns.
 
         Option (b): refused before the harness and the quota, $0, nothing
-        started. Never a free attach: the running job's owner pays for it.
+        started. Never a free attach: the running job's owner pays for it. A
+        row a synchronous build owned (live or expired) gets its own code.
         """
-        error = CustomizationServiceError("customization_stage_in_progress", 409)
+        from customization_store import is_sync_stage_owner
+        try:
+            fresh = self.store.get_change_set(
+                tenant_id=change.tenant_id, change_set_id=change.change_set_id)
+            previous_sync = is_sync_stage_owner(fresh.stage_lease_owner)
+        except Exception:  # noqa: BLE001 - the refusal stands either way
+            previous_sync = False
+        code = "customization_stage_previous_attempt" if previous_sync else "customization_stage_in_progress"
+        error = CustomizationServiceError(code, 409)
         error.harness_not_called = True
         error.author_cost_usd = 0.0
         return error

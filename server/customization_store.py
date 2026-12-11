@@ -1090,7 +1090,10 @@ class SQLiteCustomizationStore(CustomizationRepository):
             "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), "
             "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
             "WHERE tenant_id = ? AND change_set_id = ? AND state = ? "
-            "AND (stage_lease_owner IS NULL OR stage_lease_expires_at <= ?)",
+            "AND (stage_lease_owner IS NULL OR stage_lease_expires_at <= ?) "
+            # Never take over a synchronous build's row, live or expired: its
+            # model work may have run; only the worker's reaper resolves it.
+            f"AND NOT ({_SYNC_OWNER_CLAIMED})",
             (owner, expires_ms, now_ms, False, tenant_id, change_set_id,
              ChangeState.STAGING.value, now_ms),
         )
