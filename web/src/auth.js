@@ -419,9 +419,9 @@ export async function handleRedirectCallback() {
 }
 
 export function isSignedIn() {
+  if (isHostAuthMode()) return hostAuthState().signedIn
   const service = serviceState()
   if (service.mode) return !!service.identity
-  if (isHostAuthMode()) return hostAuthState().signedIn
   try { return !!localStorage.getItem(JWT_KEY) } catch { return false }
 }
 
@@ -430,6 +430,7 @@ export function isSignedIn() {
 export async function logout(hint) {
   if (isHostAuthMode()) {
     for (const listener of beforeLogoutListeners) { try { await listener() } catch { /* observer */ } }
+    clearComposerDrafts()
     clearAccountIdentity()
     hostSignOut()
     return

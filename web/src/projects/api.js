@@ -80,12 +80,13 @@ function requireUuid(value, label) {
 
 // Read at call time (not module load) so a sign-in mid-session is picked up.
 function identityHeaders(orgId) {
+  const host = isHostAuthMode()
   const service = serviceState()
-  if (service.mode) {
+  if (!host && service.mode) {
     return { ...serviceHeaders(config.apiBase), ...(service.identity?.org_id ? { 'X-Org-Id': service.identity.org_id } : {}) }
   }
   const headers = {}
-  const tok = isHostAuthMode() ? null : readStored(AUTH_KEY)
+  const tok = host ? null : readStored(AUTH_KEY)
   if (tok) headers.Authorization = `Bearer ${tok}`
   const org = orgId || readStored(WORKSPACE_ORG_KEY)
   if (org) headers['X-Org-Id'] = org

@@ -5,10 +5,12 @@ import { createLeafHostBridge, PROTOCOL_VERSION_V2 } from './hostBridge.js'
 import { pull } from './drawingSync.js'
 import { applyHostAuthState, hostAuthState, hostReauth } from '../lib/hostAuthSession.js'
 import { authHeaders, noteUnauthorized } from '../api.js'
-import { isSignedIn } from '../auth.js'
+import { isSignedIn, logout } from '../auth.js'
 import { readActiveScope } from '../auth/activeScope.js'
 import { readAccountIdentity } from '../auth/accountIdentity.js'
-import { authorityKey, serviceSession, serviceState } from '../lib/serviceAuthSession.js'
+import { authorityKey, serviceHeaders, serviceRequestAuthority, serviceSession, serviceState } from '../lib/serviceAuthSession.js'
+import { composerDraftAccountScope, composerDraftKey, createComposerDraft } from '../lib/composerDraft.js'
+import { listProjectPhotos } from '../projects/api.js'
 
 const id = '11111111-1111-4111-8111-111111111111'
 const versionId = '44444444-4444-4444-4444-444444444444'
@@ -167,11 +169,63 @@ it('uses host auth headers when a verified service session is also active', asyn
     await service.probe({ origin, fetchImpl: async () => ({ ok: true, json: async () => ({
       authenticated: true, identity, binding_id: id, expires_at: new Date(Date.now() + 60000).toISOString(),
     }) }) })
-    expect(serviceState().identity).toEqual(identity)
+    expect(service.snapshot().identity).toEqual(identity)
     expect(applyHostAuthState({ kind: 'host_auth_state', signedIn: true,
       account: { sub: 'person', iss: 'issuer', orgId: 'org', email: null, expiresAt: null } })).toBe(true)
+    expect(serviceState().mode).toBe(false)
     expect(authHeaders()).toEqual({})
-    noteUnauthorized({ status: 401 }, 'host', `LeafServiceSession ${id}`, { serviceAuthority: serviceState() })
-    expect(serviceState().identity).toEqual(identity)
+    noteUnauthorized({ status: 401 }, 'host', `LeafServiceSession ${id}`, { serviceAuthority: service.snapshot() })
+    expect(service.snapshot().identity).toEqual(identity)
   } finally { service.human() }
+})
+
+it('lets host mode outrank a retained service selector before request guards and project headers', async () => {
+  const service = serviceSession()
+  service.select(id)
+  try {
+    expect(applyHostAuthState({ kind: 'host_auth_state', signedIn: true,
+      account: { sub: 'host-person', iss: 'host-issuer', orgId: null, email: null, expiresAt: null } })).toBe(true)
+    expect(service.snapshot().mode).toBe(true)
+    expect(serviceState().mode).toBe(false)
+    expect(serviceState(localStorage).mode).toBe(false)
+    expect(serviceHeaders()).toEqual({})
+    expect(serviceRequestAuthority().mode).toBe(false)
+    expect(authHeaders()).toEqual({})
+    expect(isSignedIn()).toBe(true)
+    const fetchImpl = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ photos: [] }) })
+    vi.stubGlobal('fetch', fetchImpl)
+    await listProjectPhotos(id)
+    expect(fetchImpl).toHaveBeenCalledOnce()
+    expect(fetchImpl.mock.calls[0][1].headers).not.toHaveProperty('Authorization')
+    applyHostAuthState({ kind: 'host_auth_state', signedIn: false, account: null })
+    expect(isSignedIn()).toBe(false)
+    expect(serviceRequestAuthority().mode).toBe(false)
+  } finally { service.human() }
+})
+
+it('keys host composer drafts by account and clears them on host logout', async () => {
+  localStorage.clear()
+  const native = channel()
+  window.chrome = { webview: native }
+  const account = { sub: 'host-person', iss: 'host-issuer', orgId: null, email: null, expiresAt: null }
+  applyHostAuthState({ kind: 'host_auth_state', signedIn: false, account: null })
+  expect(composerDraftAccountScope()).toBe('guest')
+  expect(isSignedIn()).toBe(false)
+  applyHostAuthState({ kind: 'host_auth_state', signedIn: true, account })
+  const scope = `account:${JSON.stringify([account.iss, account.sub])}`
+  expect(composerDraftAccountScope()).toBe(scope)
+  expect(composerDraftAccountScope({ getItem: () => null })).toBe(scope)
+  applyHostAuthState({ kind: 'host_auth_state', signedIn: true, account: { ...account, sub: 'other-person' } })
+  expect(composerDraftAccountScope()).not.toBe(scope)
+  applyHostAuthState({ kind: 'host_auth_state', signedIn: true, account })
+  const key = composerDraftKey(scope, '/host-draft')
+  localStorage.setItem(key, 'saved draft')
+  const draft = createComposerDraft({ storage: localStorage, accountScope: scope, route: '/pending-draft' })
+  draft.update('pending draft')
+  await logout()
+  expect(localStorage.getItem(key)).toBeNull()
+  draft.flush()
+  expect(localStorage.getItem(draft.key)).toBeNull()
+  expect(native.sent).toContainEqual({ kind: 'host_auth_signout' })
+  draft.dispose()
 })

@@ -203,6 +203,9 @@ export function serviceSession() {
 // Explicit foreign storage seams must never borrow the browser's identity.
 export function serviceState(storage) {
   if (storage === null) return { mode: false, identity: null }
+  try {
+    if (isHostAuthMode() && (storage === undefined || storage === globalThis.localStorage)) return { mode: false, identity: null }
+  } catch { return { mode: false, identity: null } }
   if (storage !== undefined) {
     try { if (!managedStorages.has(storage) && storage !== globalThis.localStorage && storage !== tabStorage()) return { mode: false, identity: null } }
     catch { return { mode: false, identity: null } }
