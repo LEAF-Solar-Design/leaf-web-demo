@@ -77,7 +77,7 @@ import { prepareBranchPackage } from "../src/vendor/mushy-author/registry/branch
 import { AgentSdkRunner } from "../src/ports/impl/agentSdkRunner.js";
 import { BrokerApsClientHttp } from "../src/ports/impl/brokerApsClient.js";
 import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
-import { allowedProviderHosts } from "../src/ports/impl/tenantProviderStore.js";
+import { allowedProviderHosts, createModelRouteAdmin } from "../src/ports/impl/tenantProviderStore.js";
 import { createTenantRunnerFor } from "../src/ports/impl/tenantRunnerFor.js";
 import { HttpAppRunClient } from "../src/ports/impl/appRunClient.js";
 import { HttpGateClient } from "../src/ports/impl/gateClient.js";
@@ -333,6 +333,7 @@ function buildPorts(standardServicesResolver: StandardServicesResolver | undefin
   const basePorts = {
     oauth,
     grantAdmin: grantStore,
+    modelRoute: createModelRouteAdmin({ grantsDir, env: process.env }),
     tenantRepo,
     ...(labDocuments ? { labDocuments } : {}),
     broker,

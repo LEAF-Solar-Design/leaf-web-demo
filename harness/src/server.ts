@@ -61,6 +61,7 @@ import { redactTokens } from "./redact.js";
 import { createFileStoreProbe, createReadinessCheck } from "./storeReadiness.js";
 import type { StoreReadiness } from "./storeReadiness.js";
 import { GrantPoolUnavailableError, GrantRequiredError } from "./ports/impl/oauthGrantProvider.js";
+import { LocalModelNotAvailableError } from "./ports/impl/tenantProviderStore.js";
 import { GitRefConflictError } from "./ports/impl/tenantChangeRepo.js";
 import { ForgePublicationError } from "./vendor/mushy-author/ports/impl/forgeRemoteAuthority.js";
 import { LAB_GENERATION_CAPABILITY, type LabDocumentPort } from "./vendor/mushy-author/ports/labDocumentPort.js";
@@ -1720,6 +1721,38 @@ export function createHarness(ports: HarnessPorts, opts?: {
         return send(res, 405, { error: { message: `method ${method} not allowed on ${path}` } });
       }
 
+      if (path.startsWith("/model-route/")) {
+        let tenantId: string;
+        try {
+          tenantId = decodeURIComponent(path.slice("/model-route/".length));
+        } catch {
+          return send(res, 400, { error: { message: "invalid tenant id" } });
+        }
+        if (!tenantId) return send(res, 400, { error: { message: "tenant id required" } });
+        if (!ports.modelRoute) {
+          return send(res, 501, { error: { message: "model route store not configured" } });
+        }
+        try {
+          if (method === "GET") {
+            return send(res, 200, await ports.modelRoute.get(tenantId));
+          }
+          if (method === "PUT") {
+            const mbody = await readJsonBody(req, 16 * 1024);
+            if (!isRecord(mbody)) {
+              return send(res, 400, { error: { message: "invalid JSON body" } });
+            }
+            return send(res, 200, await ports.modelRoute.set(tenantId, mbody.choice));
+          }
+        } catch (e) {
+          if (e instanceof AuthorLoopError && e.status === 413) throw e;
+          if (e instanceof LocalModelNotAvailableError) {
+            return send(res, 409, { error: { code: "local_model_not_available" } });
+          }
+          return send(res, 400, { error: { message: (e as Error).message } });
+        }
+        return send(res, 405, { error: { message: `method ${method} not allowed on ${path}` } });
+      }
+
       if (method === "POST" && path === "/author") {
         if (!authoredExecutionEnabled()) {
           return send(res, 403, {
@@ -2142,7 +2175,7 @@ export async function startReal(port = 8130): Promise<Server> {
   });
   // Per-tenant provider override (default off): a record beside the tenant's grant files routes
   // only that tenant's turns to an allowlisted OpenAI-compatible server. See tenantProviderStore.ts.
-  const { allowedProviderHosts } = await import("./ports/impl/tenantProviderStore.js");
+  const { allowedProviderHosts, createModelRouteAdmin } = await import("./ports/impl/tenantProviderStore.js");
   const { createTenantRunnerFor } = await import("./ports/impl/tenantRunnerFor.js");
   console.log(`tenant_provider_hosts=${allowedProviderHosts(process.env).size}`);
   const converseRunner = sessionStore
@@ -2197,6 +2230,7 @@ export async function startReal(port = 8130): Promise<Server> {
     broker: new BrokerApsClientHttp(),
     oauth,
     grantAdmin: grantStore,
+    modelRoute: createModelRouteAdmin({ grantsDir, env: process.env }),
     tenantRepo: new TenantRepoProviderImpl({
       locator: { async repoRef(t) { return `${tenantsDir}/${t}`; } },
       inPlace: true,

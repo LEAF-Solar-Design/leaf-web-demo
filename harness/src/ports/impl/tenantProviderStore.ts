@@ -14,6 +14,12 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import type {
+  ModelRouteAdmin,
+  ModelRouteChoice,
+  ModelRouteHealth,
+  ModelRouteState,
+} from "../index.js";
 
 /** Same tenant-id rule as the grant store (server/tenant_id_validator.py). */
 const TENANT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -41,6 +47,101 @@ export class TenantProviderConfigError extends Error {
     super(message);
     this.name = "TenantProviderConfigError";
   }
+}
+
+export class TenantProviderUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TenantProviderUnavailableError";
+  }
+}
+
+export class LocalModelNotAvailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LocalModelNotAvailableError";
+  }
+}
+
+export const LOCAL_MINI_PRESET: TenantProviderOverride = {
+  provider: "anthropic_compatible",
+  base_url: "https://llm-mini.leafdesign.ai",
+  model: "qwen4-35b-a3b",
+  api_key_env: "LEAF_PROVIDER_KEY_MINI",
+  label: "local on Mac mini",
+  turn_timeout_s: 600,
+};
+
+const LOCAL_MINI_HOST = "llm-mini.leafdesign.ai";
+const HEALTH_CACHE_TTL_MS = 10_000;
+const HEALTH_CACHE_MAX_ENTRIES = 16;
+const DEFAULT_HEALTH_TIMEOUT_MS = 2500;
+const providerHealthCache = new Map<string, { status: "up" | "down"; expiresAt: number }>();
+
+/** True only when the preset host is allowlisted and its server-side key env is non-empty. Never throws. */
+export function localMiniAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
+  try {
+    return allowedProviderHosts(env).has(LOCAL_MINI_HOST) && Boolean(env.LEAF_PROVIDER_KEY_MINI?.trim());
+  } catch {
+    return false;
+  }
+}
+
+export function resetProviderHealthCache(): void {
+  providerHealthCache.clear();
+}
+
+/**
+ * Unauthenticated GET `${baseUrl}/health` with `User-Agent: leaf-harness/1` and an
+ * AbortSignal timeout. Cached per baseUrl for 10 s (max 16 entries, drop oldest).
+ */
+export async function probeProviderHealth(
+  baseUrl: string,
+  opts?: { fetchImpl?: typeof fetch; timeoutMs?: number; nowMs?: () => number },
+): Promise<"up" | "down"> {
+  const key = baseUrl.replace(/\/+$/, "");
+  const now = (opts?.nowMs ?? Date.now)();
+  const cached = providerHealthCache.get(key);
+  if (cached && now < cached.expiresAt) {
+    return cached.status;
+  }
+
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
+  const fetchImpl = opts?.fetchImpl ?? fetch;
+  const ac = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let status: "up" | "down" = "down";
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        ac.abort();
+        reject(new Error("provider health probe timeout"));
+      }, timeoutMs);
+    });
+    const res = await Promise.race([
+      fetchImpl(`${key}/health`, {
+        method: "GET",
+        headers: { "User-Agent": "leaf-harness/1" },
+        signal: ac.signal,
+      }),
+      timeoutPromise,
+    ]);
+    status = res?.status === 200 ? "up" : "down";
+    await res?.body?.cancel?.().catch(() => {});
+  } catch {
+    status = "down";
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+
+  if (providerHealthCache.has(key)) {
+    providerHealthCache.delete(key);
+  } else if (providerHealthCache.size >= HEALTH_CACHE_MAX_ENTRIES) {
+    const oldest = providerHealthCache.keys().next().value;
+    if (oldest !== undefined) providerHealthCache.delete(oldest);
+  }
+  providerHealthCache.set(key, { status, expiresAt: now + HEALTH_CACHE_TTL_MS });
+  return status;
 }
 
 function tenantBase(tenantId: string): string {
@@ -174,4 +275,56 @@ export async function resolveTenantProvider(store: Pick<FileTenantProviderStore,
   const apiKey = env[override.api_key_env]?.trim();
   if (!apiKey) throw new TenantProviderConfigError("provider key unavailable");
   return { override, apiKey };
+}
+
+export function createModelRouteAdmin(options: {
+  grantsDir: string;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+}): ModelRouteAdmin {
+  const store = new FileTenantProviderStore(options.grantsDir);
+  const env = options.env ?? process.env;
+  const { fetchImpl } = options;
+
+  const get = async (tenantId: string): Promise<ModelRouteState> => {
+    const raw = await store.get(tenantId);
+    let choice: ModelRouteChoice = "claude";
+    if (raw !== null) {
+      const rec = typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+      if (rec && rec.base_url === LOCAL_MINI_PRESET.base_url && rec.model === LOCAL_MINI_PRESET.model) {
+        choice = "local_mini";
+      } else {
+        choice = "custom";
+      }
+    }
+    const available = localMiniAvailable(env);
+    const health: ModelRouteHealth = available
+      ? await probeProviderHealth(LOCAL_MINI_PRESET.base_url, { fetchImpl })
+      : "unknown";
+    return {
+      choice,
+      options: [
+        { id: "claude", label: "Claude (API)", available: true },
+        { id: "local_mini", label: "Local: Qwen4 on mini", available, health },
+      ],
+    };
+  };
+
+  const set = async (tenantId: string, choice: unknown): Promise<ModelRouteState> => {
+    tenantBase(tenantId);
+    if (choice === "claude") {
+      await store.remove(tenantId);
+      return get(tenantId);
+    }
+    if (choice === "local_mini") {
+      if (!localMiniAvailable(env)) {
+        throw new LocalModelNotAvailableError("local model is not available");
+      }
+      await store.put(tenantId, LOCAL_MINI_PRESET, allowedProviderHosts(env));
+      return get(tenantId);
+    }
+    throw new TenantProviderConfigError("invalid model route choice");
+  };
+
+  return { get, set };
 }

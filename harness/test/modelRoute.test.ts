@@ -1,0 +1,432 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
+import { createHarness } from "../src/server.js";
+import { FakeAgentRunner } from "../src/ports/fakes/fakeAgentRunner.js";
+import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
+import { FakeBrokerApsClient } from "../src/ports/fakes/fakeBrokerApsClient.js";
+import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
+import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
+import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
+import { FakeTenantRepoProvider } from "../src/ports/fakes/fakeTenantRepo.js";
+import type { AgentGrant, GrantLease, HarnessTurnEvent, OAuthGrantProvider } from "../src/ports/index.js";
+import { TenantAnthropicGrantProvider } from "../src/ports/impl/tenantAnthropicGrant.js";
+import {
+  LOCAL_MINI_PRESET,
+  TenantProviderConfigError,
+  TenantProviderUnavailableError,
+  createModelRouteAdmin,
+  localMiniAvailable,
+  probeProviderHealth,
+  resetProviderHealthCache,
+} from "../src/ports/impl/tenantProviderStore.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const FIXTURE = join(HERE, "fixtures", "tenant-repo");
+const SECRET = "test-model-route-secret-123";
+
+const AVAILABLE_ENV: NodeJS.ProcessEnv = {
+  LEAF_TENANT_PROVIDER_HOSTS: "llm-mini.leafdesign.ai",
+  LEAF_PROVIDER_KEY_MINI: "fake-mini-key-value",
+};
+
+function makeFetch(status: number, onCall?: (url: string, init?: RequestInit) => void): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    onCall?.(String(input), init);
+    return { status } as Response;
+  }) as typeof fetch;
+}
+
+function listenHarness(
+  grantsDir: string,
+  env: NodeJS.ProcessEnv,
+  opts?: { fetchImpl?: typeof fetch; withModelRoute?: boolean; authEnabled?: boolean },
+): { server: Server; baseUrl: string } {
+  const modelRoute = opts?.withModelRoute === false
+    ? undefined
+    : createModelRouteAdmin({ grantsDir, env, fetchImpl: opts?.fetchImpl });
+  const server = createHarness(
+    {
+      oauth: new FakeOAuthGrantProvider(),
+      tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(),
+      agentRunner: new FakeAgentRunner(),
+      ...(modelRoute ? { modelRoute } : {}),
+    },
+    opts?.authEnabled ? { auth: { enabled: true, secret: SECRET } } : undefined,
+  ).listen(0);
+  const addr = server.address() as AddressInfo;
+  return { server, baseUrl: `http://127.0.0.1:${addr.port}` };
+}
+
+describe("model route & offline fallback", () => {
+  let dir: string;
+  const servers: Server[] = [];
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "leaf-model-route-"));
+    resetProviderHealthCache();
+  });
+
+  afterEach(async () => {
+    for (const s of servers.splice(0)) {
+      await new Promise<void>((resolve) => s.close(() => resolve()));
+    }
+    rmSync(dir, { recursive: true, force: true });
+    resetProviderHealthCache();
+  });
+
+  it("localMiniAvailable requires both allowlisted host and non-empty key without throwing", () => {
+    expect(localMiniAvailable({})).toBe(false);
+    expect(localMiniAvailable({ LEAF_TENANT_PROVIDER_HOSTS: "llm-mini.leafdesign.ai" })).toBe(false);
+    expect(localMiniAvailable({ LEAF_TENANT_PROVIDER_HOSTS: "llm-mini.leafdesign.ai", LEAF_PROVIDER_KEY_MINI: "   " })).toBe(false);
+    expect(localMiniAvailable({ LEAF_TENANT_PROVIDER_HOSTS: "bad host name!!", LEAF_PROVIDER_KEY_MINI: "k" })).toBe(false);
+    expect(localMiniAvailable(AVAILABLE_ENV)).toBe(true);
+  });
+
+  it("probeProviderHealth sends User-Agent, caches for 10 s, and evicts oldest past 16 entries", async () => {
+    let calls = 0;
+    let seenHeaders: RequestInit["headers"];
+    let now = 1000;
+    const fetchImpl = makeFetch(200, (_url, init) => {
+      calls++;
+      seenHeaders = init?.headers;
+    });
+
+    expect(await probeProviderHealth("https://llm-mini.leafdesign.ai", { fetchImpl, nowMs: () => now })).toBe("up");
+    expect(calls).toBe(1);
+    expect((seenHeaders as Record<string, string>)["User-Agent"]).toBe("leaf-harness/1");
+
+    now = 10_999;
+    expect(await probeProviderHealth("https://llm-mini.leafdesign.ai", { fetchImpl, nowMs: () => now })).toBe("up");
+    expect(calls).toBe(1);
+
+    now = 11_000;
+    const downFetch = makeFetch(503, () => { calls++; });
+    expect(await probeProviderHealth("https://llm-mini.leafdesign.ai", { fetchImpl: downFetch, nowMs: () => now })).toBe("down");
+    expect(calls).toBe(2);
+
+    resetProviderHealthCache();
+    let totalCalls = 0;
+    const countFetch = makeFetch(200, () => { totalCalls++; });
+    for (let i = 0; i < 17; i++) {
+      await probeProviderHealth(`https://host-${i}.example`, { fetchImpl: countFetch, nowMs: () => 100 });
+    }
+    expect(totalCalls).toBe(17);
+    // host-1 is still cached; host-0 was evicted.
+    await probeProviderHealth("https://host-1.example", { fetchImpl: countFetch, nowMs: () => 200 });
+    expect(totalCalls).toBe(17);
+    await probeProviderHealth("https://host-0.example", { fetchImpl: countFetch, nowMs: () => 200 });
+    expect(totalCalls).toBe(18);
+  });
+
+  it("GET with no record = claude, PUT local_mini writes preset file and GET says local_mini, PUT claude removes it", async () => {
+    const fetchImpl = makeFetch(200);
+    const { server, baseUrl } = listenHarness(dir, AVAILABLE_ENV, { fetchImpl });
+    servers.push(server);
+
+    const r1 = await fetch(`${baseUrl}/model-route/acme`);
+    expect(r1.status).toBe(200);
+    expect(await r1.json()).toEqual({
+      choice: "claude",
+      options: [
+        { id: "claude", label: "Claude (API)", available: true },
+        { id: "local_mini", label: "Local: Qwen4 on mini", available: true, health: "up" },
+      ],
+    });
+
+    const r2 = await fetch(`${baseUrl}/model-route/acme`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        choice: "local_mini",
+        base_url: "https://evil.example.com",
+        model: "evil-model",
+      }),
+    });
+    expect(r2.status).toBe(200);
+    const body2 = await r2.json();
+    expect(body2).toEqual({
+      choice: "local_mini",
+      options: [
+        { id: "claude", label: "Claude (API)", available: true },
+        { id: "local_mini", label: "Local: Qwen4 on mini", available: true, health: "up" },
+      ],
+    });
+
+    const recordPath = join(dir, "acme.provider.json");
+    expect(existsSync(recordPath)).toBe(true);
+    const written = JSON.parse(readFileSync(recordPath, "utf8")) as Record<string, unknown>;
+    expect(written).toMatchObject(LOCAL_MINI_PRESET);
+
+    const r3 = await fetch(`${baseUrl}/model-route/acme`);
+    expect(r3.status).toBe(200);
+    expect((await r3.json() as { choice: string }).choice).toBe("local_mini");
+
+    const r4 = await fetch(`${baseUrl}/model-route/acme`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ choice: "claude" }),
+    });
+    expect(r4.status).toBe(200);
+    expect((await r4.json() as { choice: string }).choice).toBe("claude");
+    expect(existsSync(recordPath)).toBe(false);
+  });
+
+  it("PUT local_mini when unavailable = 409; PUT unknown choice = 400; invalid tenant = 400; auth & 501 enforced", async () => {
+    const { server, baseUrl } = listenHarness(dir, {}, { fetchImpl: makeFetch(200) });
+    servers.push(server);
+
+    const g1 = await fetch(`${baseUrl}/model-route/acme`);
+    expect(g1.status).toBe(200);
+    expect(await g1.json()).toEqual({
+      choice: "claude",
+      options: [
+        { id: "claude", label: "Claude (API)", available: true },
+        { id: "local_mini", label: "Local: Qwen4 on mini", available: false, health: "unknown" },
+      ],
+    });
+
+    const pUnavail = await fetch(`${baseUrl}/model-route/acme`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ choice: "local_mini" }),
+    });
+    expect(pUnavail.status).toBe(409);
+    expect(await pUnavail.json()).toEqual({ error: { code: "local_model_not_available" } });
+
+    const pBad = await fetch(`${baseUrl}/model-route/acme`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ choice: "custom" }),
+    });
+    expect(pBad.status).toBe(400);
+
+    const pBadTenant = await fetch(`${baseUrl}/model-route/BAD!TENANT`);
+    expect(pBadTenant.status).toBe(400);
+
+    const { server: s501, baseUrl: u501 } = listenHarness(dir, AVAILABLE_ENV, { withModelRoute: false });
+    servers.push(s501);
+    expect((await fetch(`${u501}/model-route/acme`)).status).toBe(501);
+
+    const { server: sAuth, baseUrl: uAuth } = listenHarness(dir, AVAILABLE_ENV, {
+      fetchImpl: makeFetch(200),
+      authEnabled: true,
+    });
+    servers.push(sAuth);
+    expect((await fetch(`${uAuth}/model-route/acme`)).status).toBe(401);
+    expect((await fetch(`${uAuth}/model-route/acme`, { headers: { "x-harness-secret": SECRET } })).status).toBe(200);
+  });
+
+  it("probe down makes routedGrant throw TenantProviderUnavailableError; up returns labeled api_key grant", async () => {
+    const admin = createModelRouteAdmin({ grantsDir: dir, env: AVAILABLE_ENV, fetchImpl: makeFetch(200) });
+    await admin.set("acme", "local_mini");
+
+    const inner: OAuthGrantProvider = {
+      async getGrant() { return { kind: "oauth", oauthToken: "inner-oauth-token" }; },
+      async acquireGrant() {
+        return { grant: { kind: "oauth", oauthToken: "inner-oauth-token" }, account_id: "acct-1", lease_id: "lease-1" };
+      },
+      async settleGrant() {},
+    };
+
+    const downProvider = new TenantAnthropicGrantProvider(inner, dir, AVAILABLE_ENV, {
+      probe: async () => "down",
+    });
+    await expect(downProvider.getGrant("acme")).rejects.toBeInstanceOf(TenantProviderUnavailableError);
+    await expect(downProvider.acquireGrant!("acme")).rejects.toBeInstanceOf(TenantProviderUnavailableError);
+
+    const upProvider = new TenantAnthropicGrantProvider(inner, dir, AVAILABLE_ENV, {
+      probe: async () => "up",
+    });
+    expect(await upProvider.getGrant("acme")).toEqual({
+      kind: "api_key",
+      apiKey: "fake-mini-key-value",
+      baseUrl: LOCAL_MINI_PRESET.base_url,
+      model: LOCAL_MINI_PRESET.model,
+      label: LOCAL_MINI_PRESET.label,
+    });
+    const lease = await upProvider.acquireGrant!("acme");
+    expect(lease.grant).toEqual({
+      kind: "api_key",
+      apiKey: "fake-mini-key-value",
+      baseUrl: LOCAL_MINI_PRESET.base_url,
+      model: LOCAL_MINI_PRESET.model,
+      label: LOCAL_MINI_PRESET.label,
+    });
+
+    // Missing key still fails closed with TenantProviderConfigError before probing.
+    let probed = false;
+    const noKeyProvider = new TenantAnthropicGrantProvider(
+      inner,
+      dir,
+      { LEAF_TENANT_PROVIDER_HOSTS: "llm-mini.leafdesign.ai" },
+      { probe: async () => { probed = true; return "up"; } },
+    );
+    await expect(noKeyProvider.getGrant("acme")).rejects.toBeInstanceOf(TenantProviderConfigError);
+    expect(probed).toBe(false);
+  });
+
+  it("SpineTurnAdapter yields local_model_unavailable error event and rethrows other grant errors", async () => {
+    const adapter = new SpineTurnAdapter({
+      oauth: {
+        async getGrant() {
+          throw new TenantProviderUnavailableError("offline");
+        },
+      },
+      appRun: new FakeAppRunClient(),
+      gate: new FakeGateClient(),
+      store: new FakeSessionStore(),
+      runnerFor: () => ({ async *run() { /* unused */ } }),
+    });
+
+    const events: HarnessTurnEvent[] = [];
+    for await (const ev of adapter.runTurn({
+      tenant_id: "acme",
+      session_id: "sess-1",
+      turn_id: "turn-1",
+      drawing_id: "rooftop_demo",
+      text: "hello",
+      messages: [],
+    })) {
+      events.push(ev);
+    }
+
+    expect(events).toEqual([
+      {
+        type: "error",
+        data: {
+          error: {
+            error_code: "local_model_unavailable",
+            message: "The local model (Qwen4 on the Mac mini) is offline. Switch this workspace to Claude (API) to keep going.",
+          },
+          stop_reason: "error",
+        },
+      },
+    ]);
+
+    const rethrowAdapter = new SpineTurnAdapter({
+      oauth: {
+        async getGrant() {
+          throw new Error("boom");
+        },
+      },
+      appRun: new FakeAppRunClient(),
+      gate: new FakeGateClient(),
+      store: new FakeSessionStore(),
+      runnerFor: () => ({ async *run() { /* unused */ } }),
+    });
+
+    await expect(async () => {
+      for await (const _ev of rethrowAdapter.runTurn({
+        tenant_id: "acme",
+        session_id: "sess-2",
+        turn_id: "turn-2",
+        drawing_id: "rooftop_demo",
+        text: "hello",
+        messages: [],
+      })) { /* drain */ }
+    }).rejects.toThrow("boom");
+  });
+
+  it("stamps turn_usage for both the tenant route and default Claude without overwriting runner fields", async () => {
+    const runWithGrant = async (
+      grant: AgentGrant,
+      usageData: Record<string, unknown>,
+      withTenantRunner = false,
+    ): Promise<HarnessTurnEvent[]> => {
+      const adapter = new SpineTurnAdapter({
+        oauth: {
+          async getGrant() { return grant; },
+          async acquireGrant(): Promise<GrantLease> {
+            return { grant, account_id: "acct-1", lease_id: "lease-1" };
+          },
+          async settleGrant() {},
+        },
+        appRun: new FakeAppRunClient(),
+        gate: new FakeGateClient(),
+        store: new FakeSessionStore(),
+        runnerFor: () => ({
+          async *run() {
+            yield { type: "usage", usage: usageData };
+            yield { type: "done", stopReason: "end_turn", sdkSessionId: "sdk-1" };
+          },
+        }),
+        ...(withTenantRunner
+          ? {
+              tenantRunnerFor: async () => ({
+                secrets: [],
+                runner: {
+                  async *run() {
+                    yield {
+                      type: "usage",
+                      usage: { cost_tokens: 15, provider: "openai_compatible", provider_label: "local openai" },
+                    };
+                    yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+                  },
+                },
+              }),
+            }
+          : {}),
+      });
+
+      const out: HarnessTurnEvent[] = [];
+      for await (const ev of adapter.runTurn({
+        tenant_id: "acme",
+        session_id: "sess-stamp",
+        turn_id: "turn-stamp",
+        drawing_id: "rooftop_demo",
+        text: "hello",
+        messages: [],
+      })) {
+        out.push(ev);
+      }
+      return out;
+    };
+
+    const tenantEvents = await runWithGrant(
+      {
+        kind: "api_key",
+        apiKey: "sk-local",
+        baseUrl: LOCAL_MINI_PRESET.base_url,
+        model: LOCAL_MINI_PRESET.model,
+        label: LOCAL_MINI_PRESET.label,
+      },
+      { cost_tokens: 42 },
+    );
+    expect(tenantEvents.find(e => e.type === "turn_usage")?.data).toEqual({
+      cost_tokens: 42,
+      provider: "anthropic_compatible",
+      provider_label: "local on Mac mini",
+      models: ["qwen4-35b-a3b"],
+    });
+
+    const claudeEvents = await runWithGrant(
+      { kind: "oauth", oauthToken: "oauth-tok" },
+      { cost_tokens: 20, models: ["claude-sonnet-4-5"] },
+    );
+    expect(claudeEvents.find(e => e.type === "turn_usage")?.data).toEqual({
+      cost_tokens: 20,
+      models: ["claude-sonnet-4-5"],
+      provider: "anthropic",
+      provider_label: "API",
+    });
+
+    const openaiEvents = await runWithGrant(
+      { kind: "oauth", oauthToken: "oauth-tok" },
+      {},
+      true,
+    );
+    expect(openaiEvents.find(e => e.type === "turn_usage")?.data).toEqual({
+      cost_tokens: 15,
+      provider: "openai_compatible",
+      provider_label: "local openai",
+    });
+  });
+});

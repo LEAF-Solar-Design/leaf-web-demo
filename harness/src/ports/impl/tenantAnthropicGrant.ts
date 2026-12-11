@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { AgentGrant, GrantLease, OAuthGrantProvider } from "../index.js";
 import {
   FileTenantProviderStore, allowedProviderHosts, isLoopbackHostname, loopbackLlmAllowed,
-  parseTenantProviderOverride, TenantProviderConfigError,
+  parseTenantProviderOverride, probeProviderHealth, TenantProviderConfigError,
+  TenantProviderUnavailableError,
 } from "./tenantProviderStore.js";
 
 /** Per-tenant SDK routing; credentials are resolved only on the trusted harness host. */
 export class TenantAnthropicGrantProvider implements OAuthGrantProvider {
   private readonly store: FileTenantProviderStore;
+  private readonly probe: (baseUrl: string) => Promise<"up" | "down">;
   readonly acquireGrant?: OAuthGrantProvider["acquireGrant"];
   readonly settleGrant?: OAuthGrantProvider["settleGrant"];
 
@@ -15,8 +17,10 @@ export class TenantAnthropicGrantProvider implements OAuthGrantProvider {
     private readonly inner: OAuthGrantProvider,
     grantsDir: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
+    opts?: { probe?: (baseUrl: string) => Promise<"up" | "down"> },
   ) {
     this.store = new FileTenantProviderStore(grantsDir);
+    this.probe = opts?.probe ?? ((baseUrl) => probeProviderHealth(baseUrl));
     // Chat turns take a lease (acquireGrant) when the inner provider pools grants; a tenant with an
     // anthropic_compatible record must get its own route on that path too, never a pooled grant.
     if (inner.acquireGrant) {
@@ -49,7 +53,12 @@ export class TenantAnthropicGrantProvider implements OAuthGrantProvider {
     if (override.provider === "openai_compatible" && !localOpenAi) return null;
     const apiKey = this.env[override.api_key_env]?.trim();
     if (!apiKey) throw new TenantProviderConfigError("provider key unavailable");
+    if (override.provider === "anthropic_compatible" && !isLoopbackHostname(new URL(override.base_url).hostname)) {
+      if (await this.probe(override.base_url) === "down") {
+        throw new TenantProviderUnavailableError("local model provider is unavailable");
+      }
+    }
     const baseUrl = localOpenAi ? override.base_url.replace(/\/v1$/, "") : override.base_url;
-    return { kind: "api_key", apiKey, baseUrl, model: override.model };
+    return { kind: "api_key", apiKey, baseUrl, model: override.model, label: override.label };
   }
 }

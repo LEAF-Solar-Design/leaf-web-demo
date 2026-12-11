@@ -37,3 +37,24 @@ One JSON record per tenant in the harness grants directory, read by `FileTenantP
 ## Rollback
 
 Delete the tenant's record. The tenant returns to its own linked Claude account on the next turn.
+
+## Workspace model switch
+
+The harness admin route `GET` / `PUT /model-route/{tenantId}` (protected by the same `X-Harness-Secret` gate as `/grants/{tenantId}`) replaces the hand-run ECS override (`<grantsDir>/<tenant>.provider.json`) for toggling a workspace between Claude and the fixed staging local preset (`LOCAL_MINI_PRESET`):
+
+```json
+{
+  "provider": "anthropic_compatible",
+  "base_url": "https://llm-mini.leafdesign.ai",
+  "model": "qwen4-35b-a3b",
+  "api_key_env": "LEAF_PROVIDER_KEY_MINI",
+  "label": "local on Mac mini",
+  "turn_timeout_s": 600
+}
+```
+
+- `GET /model-route/{tenantId}` returns `{ choice, options }` where `choice` is `"claude"`, `"local_mini"`, or `"custom"`. `local_mini` is available only when `LEAF_TENANT_PROVIDER_HOSTS` includes `llm-mini.leafdesign.ai` and `LEAF_PROVIDER_KEY_MINI` is non-empty.
+- `PUT /model-route/{tenantId}` accepts `{ "choice": "claude" | "local_mini" }` only (client-supplied URLs, models, key env names, or labels are never accepted). Selecting `"local_mini"` when unavailable returns `409` (`local_model_not_available`).
+- Health check: when `local_mini` is available, `probeProviderHealth` sends an unauthenticated `GET ${baseUrl}/health` with `User-Agent: leaf-harness/1` (2500 ms timeout; HTTP 200 -> `"up"`, else `"down"`). Results are cached per `baseUrl` for 10 s (up to 16 entries, dropping oldest).
+- Offline fallback: when a non-loopback `anthropic_compatible` route probes `"down"`, `TenantAnthropicGrantProvider` throws `TenantProviderUnavailableError` and `SpineTurnAdapter` ends the turn with an `error` event carrying `error.error_code = "local_model_unavailable"` and `stop_reason = "error"`.
+- `turn_usage` stamp: `SpineTurnAdapter` fills `provider`, `provider_label`, and `models` on forwarded `turn_usage` events when not already set by the runner (`anthropic_compatible` / `<grant.label || "local">` / `[grant.model]` for the tenant route, or `anthropic` / `"API"` / `[grant.model]` when `grant.model` is a string for default Claude).

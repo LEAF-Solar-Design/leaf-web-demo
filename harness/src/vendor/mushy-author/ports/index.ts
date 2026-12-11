@@ -223,7 +223,7 @@ export interface AuthorResponse {
  */
 export type AgentGrant =
   | { kind: "oauth"; oauthToken: string } // consumed as CLAUDE_CODE_OAUTH_TOKEN
-  | { kind: "api_key"; apiKey: string; baseUrl?: string; model?: string }; //  consumed as ANTHROPIC_API_KEY
+  | { kind: "api_key"; apiKey: string; baseUrl?: string; model?: string; label?: string }; //  consumed as ANTHROPIC_API_KEY
 
 /** The credential kind of a linked grant (web-lane OAuth vs enterprise BYO API key). */
 export type GrantKind = AgentGrant["kind"];
@@ -354,6 +354,22 @@ export interface TenantGrantAdminStore {
   remove(tenantId: string, accountId?: string): Promise<void>;
   /** Report token-free storage and ownership facts for operator diagnosis. */
   diagnostic?(tenantId: string): Promise<GrantDiagnostic>;
+}
+
+export type ModelRouteChoice = "claude" | "local_mini" | "custom";
+export type ModelRouteHealth = "up" | "down" | "unknown";
+
+export interface ModelRouteState {
+  choice: ModelRouteChoice;
+  options: [
+    { id: "claude"; label: string; available: boolean },
+    { id: "local_mini"; label: string; available: boolean; health: ModelRouteHealth },
+  ];
+}
+
+export interface ModelRouteAdmin {
+  get(tenantId: string): Promise<ModelRouteState>;
+  set(tenantId: string, choice: unknown): Promise<ModelRouteState>;
 }
 
 // --------------------------------------------------------------------------- //
@@ -1519,6 +1535,12 @@ export interface HarnessPortsBase {
    * hermetic author tests wire the four required ports and omit this.
    */
   grantAdmin?: TenantGrantAdminStore;
+  /**
+   * OPTIONAL per-tenant model route admin (staging workspace model switch). When
+   * present, the harness serves GET/PUT /model-route/{tenantId}; when absent those
+   * routes return 501.
+   */
+  modelRoute?: ModelRouteAdmin;
   /**
    * OPTIONAL converse-turn runner (sessions wire, leaf-backend-gaps.md §2.1).
    * When present, the harness serves `POST /turn` (NDJSON) for the FastAPI
