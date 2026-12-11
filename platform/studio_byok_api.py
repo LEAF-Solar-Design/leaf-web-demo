@@ -3,6 +3,8 @@
     PUT    /api/studio/byok/key   owner write, TLS only; validate, seal, store
     GET    /api/studio/byok/key   org read; metadata only, no KMS call
     DELETE /api/studio/byok/key   owner write; physical delete
+    GET    /api/studio/byok/settings   org read; model and effort, no key material
+    PUT    /api/studio/byok/settings   owner write; allowlisted model and effort
 
 Contract: every response carries ``Cache-Control: no-store`` and metadata only
 (``configured``, ``last4``, ``fingerprint_hmac``, ``updated_at``). No route
@@ -119,3 +121,38 @@ async def get_byok_key(org_id: uuid.UUID = Depends(get_org_id)):
 async def delete_byok_key(org_id: uuid.UUID = Depends(get_owner_write_org_id),
                           _auth: Any = Depends(require_auth_when_live)):
     return await run_in_threadpool(_run, studio_byok.delete_key, org_id)
+
+
+async def _read_settings_changes(request: Request) -> Any:
+    """Parsed ``{model?, effort?}`` changes, or None for any malformed body.
+
+    Hand-parsed under a byte cap like the key route, so FastAPI's 422 envelope
+    never echoes input. Each present field is an allowlisted string or null.
+    """
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_BODY_BYTES:
+            return None
+        raw.extend(chunk)
+    try:
+        body = json.loads(bytes(raw).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(body, dict) or not body or set(body) - {"model", "effort"}:
+        return None
+    return body
+
+
+@router.get("/studio/byok/settings")
+async def get_byok_settings(org_id: uuid.UUID = Depends(get_org_id)):
+    return await run_in_threadpool(_run, studio_byok.get_settings, org_id)
+
+
+@router.put("/studio/byok/settings")
+async def put_byok_settings(request: Request,
+                            org_id: uuid.UUID = Depends(get_owner_write_org_id),
+                            _auth: Any = Depends(require_auth_when_live)):
+    changes = await _read_settings_changes(request)
+    if changes is None:
+        return _fail(422, 'body must be {"model"?: <id|null>, "effort"?: <level|null>}')
+    return await run_in_threadpool(_run, studio_byok.save_settings, org_id, changes)

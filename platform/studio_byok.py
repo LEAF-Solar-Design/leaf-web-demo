@@ -64,6 +64,14 @@ HMAC_FAILURE_CACHE_S = 30.0
 
 _logger = logging.getLogger(__name__)
 
+# Per-org model and effort for turns that run on the org's own key. These are
+# the ONLY values the app will ever forward to the SDK; keep in lockstep with
+# the CHECKs in migration 0132 and harness/src/agent/byokEffort.ts.
+BYOK_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+BYOK_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_CHAT_EFFORT = "medium"
+DEFAULT_BUILD_EFFORT = "high"
+
 EMPTY_STATUS: Dict[str, Any] = {
     "configured": False, "last4": None, "fingerprint_hmac": None, "updated_at": None,
 }
@@ -102,6 +110,16 @@ class ByokUnavailableError(ByokError):
 
     status_code = 503
     public_message = "API key vault is unavailable"
+
+
+class ByokSettingsFormatError(ByokError):
+    status_code = 422
+    public_message = "model or effort is not an allowed value"
+
+
+class ByokNoKeyError(ByokError):
+    status_code = 409
+    public_message = "link an API key before choosing a model"
 
 
 class ByokDecryptError(ByokError):
@@ -471,3 +489,112 @@ def decrypt_for_turn(conn: Any, org_id: Any, *, kms: Any = None,
     if row is None:
         return None
     return _open(org, row, kms if kms is not None else _default_kms())
+
+
+# --------------------------------------------------------------------------- #
+# Per-org model and effort (migration 0132). BYOK-only: the row cascades with
+# the key row and is never read for a turn that did not decrypt the org's key.
+# --------------------------------------------------------------------------- #
+def settings_options() -> Dict[str, Any]:
+    return {
+        "models": list(BYOK_MODELS),
+        "efforts": list(BYOK_EFFORTS),
+        "default_effort": {"chat": DEFAULT_CHAT_EFFORT, "building": DEFAULT_BUILD_EFFORT},
+    }
+
+
+def _settings_status(row: Optional[Mapping[str, Any]], configured: bool) -> Dict[str, Any]:
+    return {
+        "configured": configured,
+        "model": row["model"] if row is not None else None,
+        "effort": row["effort"] if row is not None else None,
+        **settings_options(),
+    }
+
+
+def _settings_row(conn: Any, org: uuid.UUID) -> Optional[Mapping[str, Any]]:
+    """The org's settings row, or None when absent or the table is not migrated yet."""
+    present = _row(conn.execute("SELECT to_regclass('studio_byok_settings') IS NOT NULL AS ok"))
+    if present is None or not present["ok"]:
+        return None
+    return _row(conn.execute(
+        "SELECT model, effort FROM studio_byok_settings WHERE org_id = %s", (org,)))
+
+
+def get_settings(conn: Any, org_id: Any) -> Dict[str, Any]:
+    """Metadata only; never selects ciphertext and never calls KMS."""
+    org = _org(org_id)
+    _require_idle(conn)
+    with conn.transaction():
+        keyed = _row(conn.execute(
+            "SELECT to_regclass('studio_byok_keys') IS NOT NULL AS ok"))
+        configured = False
+        if keyed is not None and keyed["ok"]:
+            configured = _row(conn.execute(
+                "SELECT 1 AS one FROM studio_byok_keys WHERE org_id = %s", (org,))) is not None
+        row = _settings_row(conn, org) if configured else None
+    return _settings_status(row, configured)
+
+
+def check_settings_value(field: str, value: Any) -> Optional[str]:
+    """None clears; otherwise the value must be on the allowlist (exact, case-sensitive)."""
+    if value is None:
+        return None
+    allowed = BYOK_MODELS if field == "model" else BYOK_EFFORTS
+    if not isinstance(value, str) or value not in allowed:
+        raise ByokSettingsFormatError()
+    return value
+
+
+def save_settings(conn: Any, org_id: Any, changes: Mapping[str, Any]) -> Dict[str, Any]:
+    """Merge ``changes`` (keys among model, effort; None clears) into the org's row.
+
+    Refuses with :class:`ByokNoKeyError` unless a key is linked. Allowlist is
+    enforced here before any SQL; the migration CHECKs are the backstop.
+    """
+    org = _org(org_id)
+    _require_idle(conn)
+    if not changes or set(changes) - {"model", "effort"}:
+        raise ByokSettingsFormatError()
+    checked = {field: check_settings_value(field, value) for field, value in changes.items()}
+    with conn.transaction():
+        present = _row(conn.execute(
+            "SELECT to_regclass('studio_byok_settings') IS NOT NULL AS ok"))
+        if present is None or not present["ok"]:
+            raise ByokUnavailableError()
+        if _row(conn.execute(
+                "SELECT 1 AS one FROM studio_byok_keys WHERE org_id = %s", (org,))) is None:
+            raise ByokNoKeyError()
+        current = _settings_row(conn, org)
+        model = checked["model"] if "model" in checked else (current["model"] if current else None)
+        effort = checked["effort"] if "effort" in checked else (current["effort"] if current else None)
+        conn.execute(
+            "INSERT INTO studio_byok_settings (org_id, model, effort) VALUES (%s, %s, %s) "
+            "ON CONFLICT (org_id) DO UPDATE SET model = EXCLUDED.model, "
+            " effort = EXCLUDED.effort, updated_at = now()",
+            (org, model, effort),
+        )
+    return _settings_status({"model": model, "effort": effort}, True)
+
+
+def turn_settings(conn: Any, org_id: Any) -> Dict[str, Optional[str]]:
+    """INTERNAL turn path: the org's stored model and effort, allowlist re-checked.
+
+    Called only after :func:`decrypt_for_turn` returned a key. Any stored value
+    outside the allowlist, a missing table or a read failure reads as "unset".
+    """
+    org = _org(org_id)
+    _require_idle(conn)
+    out: Dict[str, Optional[str]] = {"model": None, "effort": None}
+    try:
+        with conn.transaction():
+            row = _settings_row(conn, org)
+    except Exception as exc:  # noqa: BLE001 - a settings fault must never block the turn
+        _logger.warning("studio byok settings unavailable: %s", type(exc).__name__)
+        return out
+    if row is not None:
+        if row["model"] in BYOK_MODELS:
+            out["model"] = row["model"]
+        if row["effort"] in BYOK_EFFORTS:
+            out["effort"] = row["effort"]
+    return out

@@ -279,6 +279,29 @@ def test_vault_routes_return_metadata_only_and_never_decrypt(make_org, client, m
     assert _count(org) == 0
 
 
+def test_settings_store_allowlist_check_and_cascade_with_the_key(make_org):
+    org = make_org().org_id
+    with db.connection() as conn:
+        with pytest.raises(byok.ByokNoKeyError):
+            byok.save_settings(conn, org, {"model": "claude-opus-5-5"})
+    _save(org, KEY_A, FakeKms())
+    with db.connection() as conn:
+        for bad in ({"model": "claude-fable-5"}, {"effort": "ultra"}, {"x": "high"}, {}):
+            with pytest.raises(byok.ByokSettingsFormatError):
+                byok.save_settings(conn, org, bad)
+        saved = byok.save_settings(conn, org, {"model": "claude-haiku-5-5", "effort": "max"})
+        assert (saved["model"], saved["effort"]) == ("claude-haiku-5-5", "max")
+        assert byok.turn_settings(conn, org) == {"model": "claude-haiku-5-5", "effort": "max"}
+        # The migration CHECKs are the backstop behind the app allowlist.
+        with pytest.raises(Exception):
+            with conn.transaction():
+                conn.execute("UPDATE studio_byok_settings SET effort = 'ultra' WHERE org_id = %s", (org,))
+        byok.delete_key(conn, org)
+        assert byok.turn_settings(conn, org) == {"model": None, "effort": None}
+        assert conn.execute("SELECT COUNT(*) AS n FROM studio_byok_settings WHERE org_id = %s",
+                            (org,)).fetchone()["n"] == 0
+
+
 def test_hmac_key_loader_fails_closed(monkeypatch):
     class Secrets:
         def __init__(self, value):
