@@ -142,17 +142,6 @@ export function buildScrubbedEnv(grant: AgentGrant, base: NodeJS.ProcessEnv): No
   } else {
     env.ANTHROPIC_API_KEY = grant.apiKey;
     if (grant.baseUrl !== undefined) env.ANTHROPIC_BASE_URL = grant.baseUrl;
-    if (grant.baseUrl !== undefined) {
-      try {
-        const hostname = new URL(grant.baseUrl).hostname.toLowerCase();
-        if (["127.0.0.1", "localhost", "[::1]", "::1"].includes(hostname)) {
-          env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
-          env.DISABLE_AUTOUPDATER = "1";
-        }
-      } catch {
-        // Invalid base URLs retain the existing SDK error path.
-      }
-    }
     if (grant.model !== undefined) {
       env.ANTHROPIC_MODEL = grant.model;
       env.ANTHROPIC_SMALL_FAST_MODEL = grant.model;

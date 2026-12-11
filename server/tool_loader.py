@@ -177,11 +177,6 @@ def _sandbox_tier() -> str:
             return "off"
         if val == "e2b":
             return "microvm"
-        if val == "local-subprocess":
-            if (os.environ.get("LEAF_OFFLINE_MODE", "").strip() == "1" and
-                    os.environ.get("LEAF_RUNTIME_ENV", "").strip().lower() == "local"):
-                return "subprocess"
-            return "invalid"
         return "invalid"
     val = os.environ.get("LEAF_SANDBOX", "").strip().lower()
     if val == "e2b":
