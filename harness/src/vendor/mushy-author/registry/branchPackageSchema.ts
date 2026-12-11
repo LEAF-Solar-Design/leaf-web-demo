@@ -1,7 +1,7 @@
 /** In-loop cad-tool-package v1 feedback. The server's S1 check is authoritative. */
 import { snapshotUntrusted } from "../agent/captureGuards.js";
 
-export type CadPackageTarget = "branch" | "archicad";
+export type CadPackageTarget = "branch" | "archicad" | "revit";
 
 export interface BranchToolProposal {
   name: string;
@@ -10,7 +10,7 @@ export interface BranchToolProposal {
   params: Record<string, unknown>;
   returns: Record<string, unknown>;
   capabilities: Array<"drawing.read" | "drawing.write">;
-  hosts: { min_release: number; min_host_api: number } | { archicad_min: 28 };
+  hosts: { min_release: number; min_host_api: number } | { archicad_min: 28 } | { revit_min: 2025 | 2026 | 2027 };
   timeout_ms: number;
   idempotent: boolean;
   main_csx: string;
@@ -231,6 +231,10 @@ export function validateBranchPackage(
     if (!object(hosts) || Object.keys(hosts).length !== 1 || !Object.hasOwn(hosts, "archicad_min") || hosts.archicad_min !== 28) {
       fail("V10", "hosts", 'expected exactly {"archicad_min":28}');
     }
+  } else if (target === "revit") {
+    if (!object(hosts) || Object.keys(hosts).length !== 1 || !integer(hosts.revit_min) || hosts.revit_min < 2025 || hosts.revit_min > 2027) {
+      fail("V10", "hosts", 'expected {"revit_min":2025..2027}');
+    }
   } else if (!object(hosts) || Object.keys(hosts).some(k => k !== "min_release" && k !== "min_host_api") || !integer(hosts.min_release) || hosts.min_release < 2018 || hosts.min_release > 2030 || !integer(hosts.min_host_api) || hosts.min_host_api < 1) fail("V10", "hosts", "invalid host requirements");
   if (!integer(manifest.timeout_ms) || manifest.timeout_ms < 1 || manifest.timeout_ms > 600000) fail("V11", "timeout_ms", "expected an integer in 1..600000");
   if (typeof manifest.idempotent !== "boolean") fail("V12", "idempotent", "expected a boolean");
@@ -244,8 +248,8 @@ export function validateBranchPackage(
     if (typeof v === "number" && !integer(v)) fail("V15", field, "expected a safe integer");
     if (Array.isArray(v)) for (const item of v) walk(item, field, depth + 1);
     else if (object(v)) for (const [k, item] of Object.entries(v)) {
-      if (target === "archicad" && field === "params" && k === "x-leaf-pick") {
-        fail("V7", "params", "x-leaf-pick is unavailable for Archicad");
+      if (target !== "branch" && field === "params" && k === "x-leaf-pick") {
+        fail("V7", "params", `x-leaf-pick is unavailable for ${target === "revit" ? "Revit" : "Archicad"}`);
       }
       walk(k, field, depth + 1);
       walk(item, field, depth + 1);

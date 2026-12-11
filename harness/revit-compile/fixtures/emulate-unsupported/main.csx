@@ -1,0 +1,13 @@
+bool probe = Ctx.Args.Value<bool?>("probe_unsupported") ?? true;
+var walls = Ctx.Rv.CreateWalls(new[] { (new Pt(0,0), new Pt(4,0)), (new Pt(4,0), new Pt(4,3)) }, 3, 0.3);
+var floors = Ctx.Rv.CreateFloors(new List<IReadOnlyList<Pt>> { new List<Pt> { new Pt(0,0), new Pt(4,0), new Pt(4,3), new Pt(0,3) } });
+var conduits = Ctx.Rv.CreateConduits(new[] { (new Pt(0,-1), new Pt(4,-1)) });
+var lines = Ctx.Rv.CreateModelLines(new List<IReadOnlyList<Pt>> { new List<Pt> { new Pt(0,5), new Pt(4,5) } });
+var scratch = Ctx.Rv.CreateModelLines(new List<IReadOnlyList<Pt>> { new List<Pt> { new Pt(9,9), new Pt(10,10) } });
+Ctx.Rv.Delete(scratch);
+var readWalls = Ctx.Rv.GetElements("Wall");
+var details = Ctx.Rv.GetDetails(readWalls);
+Ctx.Rv.Move(floors, 0, 0, 0.5);
+Ctx.Rv.ZoomToFit();
+if (probe) Ctx.Rv.Call("CreateRoofs");
+return new { walls = readWalls.Count, details = details.Count, conduits = conduits.Count, lines = lines.Count };

@@ -8,7 +8,7 @@
   "required": ["schema", "target", "change_kind", "tool_name", "title", "summary", "behavior", "inputs", "output", "capabilities", "undo", "assumptions", "acceptance", "answers"],
   "properties": {
     "schema": {"const": "leaf.build-plan.v1"},
-    "target": {"enum": ["branch", "studio", "archicad"]},
+    "target": {"enum": ["branch", "studio", "archicad", "revit"]},
     "change_kind": {"enum": ["create", "revise"]},
     "tool_name": {"$ref": "#/$defs/toolName"},
     "target_tool_name": {"$ref": "#/$defs/toolName"},
@@ -40,7 +40,7 @@
   "else": {"not": {"required": ["target_tool_name"]}},
   "allOf": [
     {
-      "if": {"properties": {"target": {"const": "archicad"}}},
+      "if": {"properties": {"target": {"enum": ["archicad", "revit"]}}},
       "then": {"properties": {"change_kind": {"const": "create"}, "tool_name": {"minLength": 3}}}
     },
     {

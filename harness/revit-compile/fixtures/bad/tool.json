@@ -1,0 +1,1 @@
+{"name":"fixture-broken","version":"1.0.0","description":"Compile failure fixture.","entry":"main.csx","params":{"type":"object"},"returns":{"type":"object"},"capabilities":["drawing.write"],"hosts":{"revit_min":2025},"timeout_ms":60000,"idempotent":false}

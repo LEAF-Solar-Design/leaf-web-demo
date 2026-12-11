@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConverseLoop, authorStageModelView, projectAuthorStageResult, type ConverseMessageInput, type ConversePorts } from "../src/agent/converseLoop.js";
+import { BuildPlan } from "../src/agent/buildPlan.js";
 import { FakeAgentRunner } from "../src/ports/fakes/fakeAgentRunner.js";
 import { FakeBrokerApsClient } from "../src/ports/fakes/fakeBrokerApsClient.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
@@ -12,6 +13,7 @@ import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
 import { HttpAppRunClient } from "../src/ports/impl/appRunClient.js";
 import type { HarnessPorts, SpineToolResult, StageCustomizationRequest } from "../src/ports/index.js";
 import { AuthorLoop } from "../src/vendor/mushy-author/agent/authorLoop.js";
+import { revitTargetPrompt } from "../src/vendor/mushy-author/agent/revitTargetPrompt.js";
 import {
   branchTargetPrompt, runBranchTargetSession, type BranchAuthorSdk,
 } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
@@ -117,6 +119,46 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe("Revit target invariants", () => {
+  const revitProposal = { ...proposal, hosts: { revit_min: 2025 as const } };
+
+  it("validates Revit hosts and refuses picks", () => {
+    const prepared = prepareBranchPackage(revitProposal, "fixture", undefined, "revit");
+    expect(validateBranchPackage(prepared.manifest, prepared.files, proposal.name, "revit")).toEqual([]);
+    for (const hosts of [{ revit_min: 2024 }, { revit_min: 2028 }, { revit_min: 2025, extra: 1 }, { archicad_min: 28 }]) {
+      expect(() => prepareBranchPackage({ ...revitProposal, hosts: hosts as never }, "fixture", undefined, "revit")).toThrow("V10");
+    }
+    expect(() => prepareBranchPackage({ ...revitProposal, params: { type: "object", properties: { nested: {
+      type: "array", items: { type: "string", "x-leaf-pick": {} },
+    } } } }, "fixture", undefined, "revit")).toThrow("V7");
+  });
+
+  it("keeps Revit in the plan and stage projection", () => {
+    const plan = { schema: "leaf.build-plan.v1", target: "revit", change_kind: "create", tool_name: "floor-bay",
+      title: "Create floor", summary: "Create a floor", behavior: ["Create a floor"], inputs: [], output: "Floor",
+      capabilities: ["drawing.write"], undo: "", assumptions: [], acceptance: [], answers: {} };
+    expect(BuildPlan.safeParse(plan).success).toBe(true);
+    expect(BuildPlan.safeParse({ ...plan, tool_name: "ab" }).success).toBe(false);
+    expect(BuildPlan.safeParse({ ...plan, change_kind: "revise", target_tool_name: "floor-bay" }).success).toBe(false);
+    expect(revitTargetPrompt()).toContain("Leaf's Revit ScriptHost");
+    expect(revitTargetPrompt()).toContain("Ctx.Rv.CreateWalls");
+    const job = { ...stageJob, tool_target: "revit" };
+    expect(authorStageModelView(job, "revit")).toMatchObject({ target: "revit" });
+    expect(projectAuthorStageResult(JSON.stringify(job))).toMatchObject({ target: "revit" });
+  });
+
+  it("routes Revit compile checks to the configured checker", async () => {
+    const { options } = configureChecker();
+    vi.stubEnv("LEAF_REVIT_COMPILE_BIN", process.env.LEAF_ARCHICAD_COMPILE_BIN);
+    const files = prepareBranchPackage(revitProposal, "fixture", undefined, "revit").files;
+    expect(await checker.branchCompileCheck(proposal.name, files, { ...options, host: "revit" }))
+      .toMatchObject({ status: "accept", host: "revit" });
+    vi.stubEnv("LEAF_REVIT_COMPILE_BIN", undefined);
+    expect(await checker.branchCompileCheck(proposal.name, files, { host: "revit" }))
+      .toMatchObject({ status: "unavailable", code: "not_configured" });
+  });
 });
 
 describe("Archicad authoring target", () => {

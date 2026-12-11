@@ -931,7 +931,7 @@ _HARDCODED_DEFAULTS: Dict[str, Any] = {
                                            "mode": {"type": "string", "enum": ["build", "one_off"]},
                                            "target_tool_name": {"type": "string"},
                                            # Optional authoring target (#3553); absent = studio.
-                                           "target": {"type": "string", "enum": ["studio", "branch", "archicad"]},
+                                           "target": {"type": "string", "enum": ["studio", "branch", "archicad", "revit"]},
                                            "plan_confirmation_id": {"type": "string"},
                                            "retry_of_change_set_id": {"type": "string", "format": "uuid"},
                                            "confirmation_id": {"type": "string"}},

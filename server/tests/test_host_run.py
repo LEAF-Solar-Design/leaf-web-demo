@@ -383,3 +383,45 @@ def test_stage_source_refusal_passes_through(env, monkeypatch):
     assert response.status_code == 404
     assert response.json()["reason_code"] == "stage_source_not_available"
     assert posts == []
+
+
+def test_revit_host_run_maps_bim_entities_and_calls(env):
+    client, service, posts, answer = env
+    service.package = package_zip(target="revit")
+    elements = [
+        {"uniqueId": "w", "type": "Wall", "points": [[0, 0], [2, 0], [2, 1], [0, 1]], "closed": True},
+        {"uniqueId": "f", "type": "Floor", "points": [[0, 0], [1, 0], [1, 1]], "closed": True},
+        {"uniqueId": "c", "type": "Conduit", "points": [[0, 0], [1, 1]], "closed": False},
+        {"uniqueId": "l", "type": "ModelLine", "points": [[1, 1], [2, 2]], "closed": False},
+    ]
+    answer(emulated(elements, revit_calls=4, delta={"created": elements, "updated": [], "erased": []}, plan_lines=[]))
+    response = client.post(URL, json={"args": {}, "drawing_seed": {"walls": []}})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is True and body["result"]["host"] == "revit"
+    assert body["result"]["revit_calls"] == 4 and body["result"]["element_counts"] == {
+        "Wall": 1, "Floor": 1, "Conduit": 1, "ModelLine": 1}
+    assert [line["color"] for line in body["overlay"]["polylines"]] == [
+        "#c9a227", "#3fb950", "#f0883e", "#58a6ff"]
+    assert posts[0]["json"]["drawing_seed"] == {"walls": []}
+
+
+def test_revit_failure_names_the_revit_emulator(env):
+    client, service, _, answer = env
+    service.package = package_zip(target="revit")
+    answer({"ok": False, "mode": "emulate", "tool": NAME, "version": "1.2.0",
+            "error": "unsupported_command", "fidelity": [], "diagnostics": []})
+    response = client.post(URL, json={"args": {}})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is False and body["result"]["host"] == "revit"
+    assert "Revit emulator" in body["error"]["message"]
+
+
+@pytest.mark.parametrize("calls", ["4", -1, True])
+def test_malformed_revit_calls_fails_closed(env, calls):
+    client, service, _, answer = env
+    service.package = package_zip(target="revit")
+    answer(emulated([], revit_calls=calls, delta={"created": [], "updated": [], "erased": []}, plan_lines=[]))
+    response = client.post(URL, json={"args": {}})
+    assert response.status_code == 502 and response.json()["reason_code"] == "host_run_failed"

@@ -1,0 +1,309 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace Leaf.Revit;
+
+public sealed class EmulatorCapExceededException() : Exception("emulator_cap_exceeded");
+
+public sealed class RevitEmulator : ITransport
+{
+    public const int MaxElements = 20_000;
+    public const int MaxPoints = 200_000;
+    public const int MaxFidelity = 64;
+    public const int MaxCommandChars = 128;
+    public const int WallOutlinePoints = 4;
+
+    private sealed class Element
+    {
+        public required string UniqueId { get; init; }
+        public required string Type { get; init; }
+        public Pt[] Points { get; set; } = [];
+        public Pt Begin { get; set; }
+        public Pt End { get; set; }
+        public double Thickness { get; init; }
+        public double Height { get; init; }
+        public double Diameter { get; init; }
+        public double Level { get; set; }
+        public bool Closed { get; init; }
+        public bool Seeded { get; set; }
+        public bool WasSeeded { get; init; }
+        public int PointCount => Type == "Wall" ? WallOutlinePoints : Points.Length;
+        public Element Translated(string id, double dx, double dy, double dz) => new()
+        {
+            UniqueId = id, Type = Type, Thickness = Thickness, Height = Height, Diameter = Diameter,
+            Closed = Closed, WasSeeded = id == UniqueId && WasSeeded,
+            Begin = new Pt(Begin.X + dx, Begin.Y + dy, Begin.Z + dz),
+            End = new Pt(End.X + dx, End.Y + dy, End.Z + dz),
+            Points = Points.Select(p => new Pt(p.X + dx, p.Y + dy, p.Z + dz)).ToArray(), Level = Level + dz,
+        };
+    }
+
+    private readonly object _gate = new();
+    private readonly List<Element> _order = new();
+    private readonly Dictionary<string, Element> _byId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _createdIds = new(), _updatedIds = new(), _erasedIds = new();
+    private readonly List<(string Code, string Message)> _fidelity = new() { ("emulated_host", "Ran against the Studio Revit emulator, not Revit.") };
+    private readonly HashSet<string> _fidelityKeys = new(StringComparer.Ordinal);
+    private long _points;
+    public bool CapExceeded { get; private set; }
+
+    public JsonNode Execute(string command, JsonObject parameters)
+    {
+        if (string.IsNullOrEmpty(command)) throw Bad("(empty)", "command name is required");
+        lock (_gate)
+        {
+            if (CapExceeded) throw new EmulatorCapExceededException();
+            return command switch
+            {
+                "CreateWalls" => Create(command, parameters, "wallsData", "Wall"),
+                "CreateFloors" => Create(command, parameters, "floorsData", "Floor"),
+                "CreateConduits" => Create(command, parameters, "conduitsData", "Conduit"),
+                "CreateModelLines" => Create(command, parameters, "linesData", "ModelLine"),
+                "GetElementsByType" => Ids(_order.Where(e => e.Type == Str(command, parameters, "elementType")).Select(e => e.UniqueId)),
+                "GetSelectedElements" => Selection(),
+                "GetDetailsOfElements" => Details(command, parameters),
+                "DeleteElements" => Delete(command, parameters),
+                "MoveElements" => Move(command, parameters),
+                "ZoomToFit" => new JsonObject(),
+                _ => Unsupported(command),
+            };
+        }
+    }
+
+    public void Seed(JsonObject seed)
+    {
+        ArgumentNullException.ThrowIfNull(seed);
+        lock (_gate)
+        {
+            const string cmd = "drawing_seed";
+            var pending = new List<Element>();
+            long points = 0;
+            foreach (var (key, type) in new[] { ("floors", "Floor"), ("slabs", "Floor"), ("walls", "Wall"),
+                ("conduits", "Conduit"), ("modelLines", "ModelLine"), ("polylines", "ModelLine") })
+            {
+                if (seed[key] is not JsonArray entries) continue;
+                foreach (var item in entries)
+                {
+                    if (item is not JsonObject obj) throw Bad(cmd, "seed entries must be objects");
+                    string id = (obj["uniqueId"] ?? obj["guid"] ?? obj["handle"]) is JsonNode raw
+                        ? Text(cmd, raw) : NewId();
+                    var element = ParseElement(cmd, obj, type, id, true);
+                    if (_order.Count + pending.Count + 1 > MaxElements || _points + points + element.PointCount > MaxPoints) throw Cap();
+                    pending.Add(element); points += element.PointCount;
+                }
+            }
+            if (pending.Select(e => e.UniqueId).Concat(_byId.Keys).Distinct(StringComparer.OrdinalIgnoreCase).Count()
+                != pending.Count + _byId.Count) throw Bad(cmd, "duplicate element id in drawing seed");
+            foreach (var e in pending) Add(e, false);
+        }
+    }
+
+    public JsonArray SnapshotElements()
+    {
+        lock (_gate) return new JsonArray(_order.Where(e => !e.Seeded).Select(e => (JsonNode)Snapshot(e)).ToArray());
+    }
+    public JsonObject SnapshotDelta()
+    {
+        lock (_gate) return new JsonObject
+        {
+            ["created"] = new JsonArray(_createdIds.Where(_byId.ContainsKey).Select(id => (JsonNode)Snapshot(_byId[id])).ToArray()),
+            ["updated"] = new JsonArray(_updatedIds.Where(_byId.ContainsKey).Select(id => (JsonNode)Snapshot(_byId[id])).ToArray()),
+            ["erased"] = new JsonArray(_erasedIds.Select(id => (JsonNode)JsonValue.Create(id)!).ToArray()),
+        };
+    }
+    public JsonArray SnapshotFidelity()
+    {
+        lock (_gate) return new JsonArray(_fidelity.Select(f => (JsonNode)new JsonObject { ["code"] = f.Code, ["message"] = f.Message }).ToArray());
+    }
+
+    private JsonNode Create(string cmd, JsonObject p, string key, string type)
+    {
+        var data = Arr(cmd, p, key);
+        var pending = new List<Element>();
+        long points = 0;
+        foreach (var item in data)
+        {
+            if (item is not JsonObject obj) throw Bad(cmd, "data entries must be objects");
+            var e = ParseElement(cmd, obj, type, NewId(), false);
+            if (_order.Count + pending.Count + 1 > MaxElements || _points + points + e.PointCount > MaxPoints) throw Cap();
+            pending.Add(e); points += e.PointCount;
+        }
+        foreach (var e in pending) Add(e, true);
+        return Ids(pending.Select(e => e.UniqueId));
+    }
+
+    private Element ParseElement(string cmd, JsonObject obj, string type, string id, bool seeded)
+    {
+        double level = obj["level"] is null ? 0 : Num(cmd, obj, "level");
+        if (type == "Wall" || type == "Conduit")
+        {
+            var begin = Coord(cmd, obj["begin"]);
+            var end = Coord(cmd, obj["end"]);
+            if (type == "Wall" ? begin.X == end.X && begin.Y == end.Y : begin == end)
+                throw Bad(cmd, "begin and end must differ");
+            double thickness = type == "Wall" ? Num(cmd, obj, "thickness") : 0;
+            double height = type == "Wall" ? Num(cmd, obj, "height") : 0;
+            double diameter = type == "Conduit" ? Num(cmd, obj, "diameter") : 0;
+            if (type == "Wall" && (thickness <= 0 || height <= 0) || type == "Conduit" && diameter <= 0)
+                throw Bad(cmd, "dimensions must be positive");
+            return new Element { UniqueId = id, Type = type, Begin = begin, End = end,
+                Points = type == "Conduit" ? [begin, end] : [], Thickness = thickness, Height = height,
+                Diameter = diameter, Level = level, Seeded = seeded, WasSeeded = seeded };
+        }
+        var raw = Arr(cmd, obj, type == "Floor" ? "outline" : obj.ContainsKey("coordinates") ? "coordinates" : "points");
+        if (raw.Count > MaxPoints) throw Cap();
+        var pts = raw.Select(node => Coord(cmd, node)).ToArray();
+        if (type == "Floor" && pts.Length > 1 && pts[0] == pts[^1]) pts = pts[..^1];
+        if (pts.Length < (type == "Floor" ? 3 : 2) || type == "Floor" && pts.Distinct().Count() < 3)
+            throw Bad(cmd, "insufficient distinct points");
+        var t = type == "Floor" ? Num(cmd, obj, "thickness") : 0;
+        if (type == "Floor" && t <= 0) throw Bad(cmd, "thickness must be positive");
+        return new Element { UniqueId = id, Type = type, Points = pts, Thickness = t, Level = level,
+            Closed = type == "Floor" || pts.Length >= 3 && pts[0].X == pts[^1].X && pts[0].Y == pts[^1].Y,
+            Seeded = seeded, WasSeeded = seeded };
+    }
+
+    private JsonNode Selection()
+    {
+        Note("emulated_selection", "GetSelectedElements: the emulator has no user selection, so it returned none.");
+        return Ids([]);
+    }
+    private JsonNode Details(string cmd, JsonObject p)
+    {
+        var details = new JsonArray();
+        foreach (var id in ReadIds(cmd, Arr(cmd, p, "elements")))
+        {
+            if (!_byId.TryGetValue(id, out var e))
+            {
+                details.Add(new JsonObject { ["error"] = new JsonObject { ["code"] = -1, ["message"] = $"element not found: {id}" } });
+                continue;
+            }
+            details.Add(new JsonObject { ["elementId"] = Id(e.UniqueId), ["type"] = e.Type, ["level"] = R(e.Level),
+                ["details"] = Snapshot(e) });
+        }
+        return new JsonObject { ["detailsOfElements"] = details };
+    }
+    private JsonNode Delete(string cmd, JsonObject p)
+    {
+        var ids = ReadIds(cmd, Arr(cmd, p, "elements"));
+        var doomed = ids.Where(_byId.ContainsKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in doomed)
+        {
+            var e = _byId[id]; _points -= e.PointCount; _byId.Remove(id);
+            _createdIds.Remove(id); _updatedIds.Remove(id);
+            if (e.WasSeeded && !_erasedIds.Contains(id)) _erasedIds.Add(id);
+        }
+        _order.RemoveAll(e => doomed.Contains(e.UniqueId));
+        return new JsonObject { ["executionResults"] = new JsonArray(ids.Select(id => (JsonNode)new JsonObject { ["success"] = doomed.Contains(id) }).ToArray()) };
+    }
+    private JsonNode Move(string cmd, JsonObject p)
+    {
+        var plan = new List<(Element? Element, double X, double Y, double Z, bool Copy)>();
+        long newElements = 0, newPoints = 0;
+        foreach (var item in Arr(cmd, p, "elementsWithMoveVectors"))
+        {
+            var id = IdOf(cmd, item);
+            var v = (item as JsonObject)?["moveVector"];
+            double dx = Num(cmd, v, "x"), dy = Num(cmd, v, "y"), dz = (v as JsonObject)?["z"] is null ? 0 : Num(cmd, v, "z");
+            var copyNode = (item as JsonObject)?["copy"];
+            bool copy = copyNode is null ? false : copyNode is JsonValue cv && cv.TryGetValue<bool>(out var b)
+                ? b : throw Bad(cmd, "copy must be boolean");
+            _byId.TryGetValue(id, out var target);
+            if (copy && target is not null)
+            {
+                newElements++; newPoints += target.PointCount;
+                if (_order.Count + newElements > MaxElements || _points + newPoints > MaxPoints) throw Cap();
+            }
+            plan.Add((target, dx, dy, dz, copy));
+        }
+        var results = new JsonArray();
+        foreach (var (target, dx, dy, dz, copy) in plan)
+        {
+            if (target is null) { results.Add(new JsonObject { ["success"] = false }); continue; }
+            var moved = target.Translated(copy ? NewId() : target.UniqueId, dx, dy, dz);
+            if (copy) Add(moved, true);
+            else
+            {
+                target.Points = moved.Points; target.Begin = moved.Begin; target.End = moved.End;
+                target.Level = moved.Level; target.Seeded = false;
+                if (target.WasSeeded && !_updatedIds.Contains(target.UniqueId)) _updatedIds.Add(target.UniqueId);
+            }
+            results.Add(new JsonObject { ["success"] = true });
+        }
+        return new JsonObject { ["executionResults"] = results };
+    }
+    private JsonNode Unsupported(string command)
+    {
+        var name = command.Length > MaxCommandChars ? command[..MaxCommandChars] : command;
+        Note("unsupported_command", name);
+        throw RevitException.ForResponse(name, Failure(-1, $"'{name}' is not implemented by the Studio Revit emulator"));
+    }
+
+    private JsonObject Snapshot(Element e)
+    {
+        Pt[] pts = e.Type == "Wall" ? WallOutline(e) : e.Points;
+        var obj = new JsonObject { ["uniqueId"] = e.UniqueId, ["type"] = e.Type, ["points"] = PtArr(pts),
+            ["closed"] = e.Type is "Wall" or "Floor" || e.Closed, ["level"] = R(e.Level) };
+        if (e.Type == "Wall") { obj["begin"] = Pair(e.Begin); obj["end"] = Pair(e.End); obj["thickness"] = R(e.Thickness); obj["height"] = R(e.Height); }
+        if (e.Type == "Floor") obj["thickness"] = R(e.Thickness);
+        if (e.Type == "Conduit") obj["diameter"] = R(e.Diameter);
+        return obj;
+    }
+    private void Add(Element e, bool created)
+    {
+        _order.Add(e); _byId.Add(e.UniqueId, e); _points += e.PointCount;
+        if (created) _createdIds.Add(e.UniqueId);
+    }
+    private void Note(string code, string message)
+    {
+        if (_fidelity.Count < MaxFidelity && _fidelityKeys.Add(code + "\n" + message)) _fidelity.Add((code, message));
+    }
+    private EmulatorCapExceededException Cap() { CapExceeded = true; return new(); }
+    private static string NewId() => Guid.NewGuid().ToString().ToUpperInvariant();
+    private static JsonObject Failure(int code, string message) => new() { ["succeeded"] = false,
+        ["error"] = new JsonObject { ["code"] = code, ["message"] = message } };
+    private static RevitException Bad(string cmd, string message) => RevitException.ForResponse(cmd, Failure(-2, message));
+    private static JsonObject Id(string id) => new() { ["uniqueId"] = id };
+    private static JsonObject Ids(IEnumerable<string> ids) => new() { ["elements"] = new JsonArray(ids.Select(id => (JsonNode)new JsonObject { ["elementId"] = Id(id) }).ToArray()) };
+    private static JsonArray Arr(string cmd, JsonNode? obj, string key) => (obj as JsonObject)?[key] as JsonArray ?? throw Bad(cmd, $"{key} must be an array");
+    private static string Text(string cmd, JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0 && s.Length <= MaxCommandChars
+        ? s : throw Bad(cmd, "expected nonempty string");
+    private static string Str(string cmd, JsonNode? obj, string key) => Text(cmd, (obj as JsonObject)?[key]);
+    private static double Num(string cmd, JsonNode? obj, string key)
+    {
+        var n = (obj as JsonObject)?[key];
+        if (n is JsonValue v)
+        {
+            if (v.TryGetValue<double>(out var d) && double.IsFinite(d)) return d;
+            if (v.TryGetValue<int>(out var i)) return i;
+            if (v.TryGetValue<long>(out var l)) return l;
+            if (v.TryGetValue<float>(out var f) && double.IsFinite(f)) return f;
+            if (v.TryGetValue<decimal>(out var m)) return (double)m;
+            if (v.TryGetValue<JsonElement>(out var e) && e.ValueKind == JsonValueKind.Number
+                && e.TryGetDouble(out d) && double.IsFinite(d)) return d;
+        }
+        throw Bad(cmd, $"{key} must be a finite number");
+    }
+    private static Pt Coord(string cmd, JsonNode? node)
+    {
+        if (node is JsonArray arr && arr.Count is 2 or 3)
+        {
+            var obj = new JsonObject { ["x"] = arr[0]?.DeepClone(), ["y"] = arr[1]?.DeepClone(),
+                ["z"] = arr.Count == 3 ? arr[2]?.DeepClone() : JsonValue.Create(0) };
+            return new Pt(Num(cmd, obj, "x"), Num(cmd, obj, "y"), Num(cmd, obj, "z"));
+        }
+        return new Pt(Num(cmd, node, "x"), Num(cmd, node, "y"), (node as JsonObject)?["z"] is null ? 0 : Num(cmd, node, "z"));
+    }
+    private static string IdOf(string cmd, JsonNode? item) => Str(cmd, (item as JsonObject)?["elementId"], "uniqueId");
+    private static List<string> ReadIds(string cmd, JsonArray items) => items.Select(item => IdOf(cmd, item)).ToList();
+    private static Pt[] WallOutline(Element w)
+    {
+        double dx = w.End.X - w.Begin.X, dy = w.End.Y - w.Begin.Y, len = Math.Sqrt(dx * dx + dy * dy);
+        double h = w.Thickness / 2, nx = -dy / len * h, ny = dx / len * h;
+        return [new(w.Begin.X + nx, w.Begin.Y + ny), new(w.End.X + nx, w.End.Y + ny),
+            new(w.End.X - nx, w.End.Y - ny), new(w.Begin.X - nx, w.Begin.Y - ny)];
+    }
+    private static double R(double v) => Math.Round(v, 9) + 0.0;
+    private static JsonArray Pair(Pt p) => new((JsonNode)R(p.X), (JsonNode)R(p.Y));
+    private static JsonArray PtArr(IEnumerable<Pt> points) => new(points.Select(p => (JsonNode)Pair(p)).ToArray());
+}

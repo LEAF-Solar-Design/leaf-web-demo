@@ -84,7 +84,7 @@ class _AuthorFields(BaseModel):
     description: str = Field(..., max_length=MAX_AUTHOR_DESCRIPTION)
     mode: Literal["build", "one_off"] = "build"
     target_tool_name: str | None = Field(default=None, min_length=1, max_length=64)
-    target: Literal["studio", "branch", "archicad"] | None = None
+    target: Literal["studio", "branch", "archicad", "revit"] | None = None
     # Optional presentation the author chooses for the tool record itself (see
     # server/tool_record_fields.py). Length-bounded here as well as validated
     # there, so an over-long body is rejected before any validator runs.
@@ -178,8 +178,8 @@ def _finite_cost(value: Any) -> float | None:
 
 
 def _stage_targets(req: _AuthorFields, plan_mode: bool) -> dict[str, str]:
-    if req.target == "archicad" and req.mode != "build":
-        raise CustomizationServiceError("archicad_target_unavailable", 422)
+    if req.target in ("archicad", "revit") and req.mode != "build":
+        raise CustomizationServiceError(f"{req.target}_target_unavailable", 422)
     if plan_mode:
         targets = {}
         for field in ("target", "target_tool_name"):
@@ -190,7 +190,7 @@ def _stage_targets(req: _AuthorFields, plan_mode: bool) -> dict[str, str]:
                 targets[field] = value
         return targets
     targets = {"target_tool_name": req.target_tool_name} if req.target_tool_name else {}
-    if req.target in ("branch", "archicad"):
+    if req.target in ("branch", "archicad", "revit"):
         targets["target"] = req.target
     return targets
 
@@ -442,7 +442,7 @@ def _with_author_cost(result: Any, author_cost: float | None) -> Any:
 def _legacy_author_body(req: AuthorRequest, tenant, *, budget_usd: Decimal | None = None,
                         credential_grant: Dict[str, Any] | None = None,
                         reported_cost: list[float] | None = None) -> Any:
-    if req.target in ("branch", "archicad"):
+    if req.target in ("branch", "archicad", "revit"):
         return _customization_error(CustomizationServiceError(f"{req.target}_target_unavailable", 422))
     # ENTITLEMENT GATE (§17): the Build lane requires the tenant tier's `build` capability.
     # Enforced FIRST — before the harness delegation or the templater — so a plan without
@@ -689,6 +689,7 @@ def _subject_scoped_key(idempotency_key: str, tenant: Any) -> str:
 _CALLER_DRIVEN_CODES = frozenset({
     "plan_required", "plan_binding_mismatch", "retry_target_invalid",
     "archicad_target_unavailable", "archicad_create_only", "archicad_publication_unavailable",
+    "revit_target_unavailable", "revit_create_only", "revit_publication_unavailable",
     "revision_target_missing",
     # Fixed deployment posture. Monitor these as configuration, not once per public
     # request: auth being off, or a rollout rung being closed, does not vary by call.
@@ -1002,7 +1003,7 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     _emit_author_event("author.requested", tenant, {
         "mode": req.mode, "desc_len": len(req.description or "")})
     if not deps.auth_live() and not customization_enabled(5, str(tenant).strip()):
-        if req.target in ("branch", "archicad"):
+        if req.target in ("branch", "archicad", "revit"):
             return _customization_error(
                 CustomizationServiceError(f"{req.target}_target_unavailable", 422), route="author",
             )
@@ -1056,7 +1057,7 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
             CustomizationServiceError("idempotency_key_required", 422), route="author",
         )
     try:
-        if effective_budget is not None and req.target in ("branch", "archicad"):
+        if effective_budget is not None and req.target in ("branch", "archicad", "revit"):
             raise CustomizationServiceError("budget_target_unsupported", 422)
         service = CustomizationService.configured()
         if effective_budget is None:
@@ -1156,7 +1157,7 @@ def stage(
         # Never wider than the authority turn's durable budget (P4-S2c).
         effective_budget = _effective_author_budget(
             req.budget_usd, tenant_id, authority_session_id, authority_turn_id)
-        if effective_budget is not None and req.target in ("branch", "archicad"):
+        if effective_budget is not None and req.target in ("branch", "archicad", "revit"):
             raise CustomizationServiceError("budget_target_unsupported", 422)
         service = CustomizationService.configured()
         if effective_budget is None:

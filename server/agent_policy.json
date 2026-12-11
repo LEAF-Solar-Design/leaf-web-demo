@@ -1663,7 +1663,8 @@
             "enum": [
               "studio",
               "branch",
-              "archicad"
+              "archicad",
+              "revit"
             ]
           },
           "confirmation_id": {
