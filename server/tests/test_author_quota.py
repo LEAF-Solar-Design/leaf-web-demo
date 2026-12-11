@@ -1181,3 +1181,153 @@ def test_plan_bound_author_request_needs_no_description(monkeypatch, plan_mode):
         assert result.status_code == 422
         assert b"description_required" in result.body
         assert staged == []
+
+
+# --------------------------------------------------------------------------- #
+# F13 (money path): a turn is charged only what it actually spent. Re-homed from
+# the retired test_turn_budget / test_studio_trial suites.
+# --------------------------------------------------------------------------- #
+from decimal import Decimal  # noqa: E402
+
+import studio_trial  # noqa: E402
+import turn_runner  # noqa: E402
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_quota_refusals_tell_the_turn_meter_the_harness_was_never_called(
+        monkeypatch, r5_author, outage):
+    monkeypatch.setenv("LEAF_DAILY_AUTHOR_QUOTA", "5" if outage else "0")
+    if outage:
+        def down(*_a, **_k):
+            raise author_quota.AuthorQuotaStoreError("down")
+        monkeypatch.setattr(author_quota, "charge", down)
+    response = r5_author.call()
+    assert response.status_code == (503 if outage else 429)
+    assert json.loads(response.body)["harness_not_called"] is True
+    assert r5_author.staged == []
+    monkeypatch.setattr(deps, "auth_live", lambda: False)
+    gate = author_router._customization_gate(5, "tenant-a")
+    assert json.loads(gate.body)["harness_not_called"] is True
+
+
+class _TrialLedger:
+    """Records reserve/settle; settle(hold, None) charges the full hold."""
+
+    def __init__(self, reason=None):
+        self.reason, self.caps, self.settles = reason, None, []
+
+    def reserve(self, guest_id, *, turn_ref, daily_caps, min_usd):
+        self.caps = daily_caps
+        if self.reason:
+            return SimpleNamespace(reason=self.reason)
+        return SimpleNamespace(hold_id="hold-1", amount_usd=Decimal("0.25"))
+
+    def settle(self, hold_id, usage_usd):
+        self.settles.append((hold_id, usage_usd))
+
+
+def _trial_turn(monkeypatch, ledger, start_turn):
+    monkeypatch.setenv("LEAF_TRIAL_ANTHROPIC_API_KEY", "test-trial-key")
+    monkeypatch.setattr(studio_trial, "_SERVICES", studio_trial.TrialServices(
+        ledger=ledger, provision_workspace=None, verify_turnstile=None, start_turn=start_turn,
+        read_versions=None, read_drawing=None, turn_context=lambda cfg, b, tier: ("org", None)))
+    cfg = studio_trial.TrialConfig(Decimal("1"), Decimal("0.05"), Decimal("20"), Decimal("0.5"),
+                                   3, "claude-haiku-5-5", str(uuid4()), "rooftop_demo")
+    binding = studio_trial.Binding("guest-1", "proj-1", "draw-1", "sess-1")
+    return studio_trial.start_trial_turn(cfg, binding, text="hi", request_id=None, ip_digest="ip")
+
+
+@pytest.mark.parametrize("reason,error,status", [
+    ("daily_cap", None, 429),
+    (None, turn_runner.TurnRejected(422, "bad_params", "bad", pre_harness=True), 422),
+    (None, turn_runner.TurnRejected(409, "authority_refused", "no", approval_unredeemed=True), 409),
+    (None, turn_runner.TurnBusy(), 409),
+])
+def test_trial_turn_refused_before_the_model_charges_zero(monkeypatch, reason, error, status):
+    ledger, calls = _TrialLedger(reason), []
+
+    def start_turn(*_a, **_k):
+        calls.append(1)
+        raise error
+
+    with pytest.raises(studio_trial.TrialError) as refused:
+        _trial_turn(monkeypatch, ledger, start_turn)
+    assert refused.value.status_code == status
+    assert calls == ([] if reason else [1])
+    assert ledger.settles == ([] if reason else [("hold-1", Decimal("0"))])
+
+
+@pytest.mark.parametrize("usage,stop,charged", [
+    ({"total_cost_usd": 0.045}, "error", Decimal("0.045")),     # every tool call failed
+    ({"total_cost_usd": 0.045}, "end_turn", Decimal("0.045")),  # every tool call refused
+    ({"total_cost_usd": 0.12}, "end_turn", Decimal("0.12")),    # normal successful turn
+    ({"total_cost_usd": 0}, "error", Decimal("0")),
+    ({}, "error", None),                                         # unknown spend: full hold
+])
+def test_trial_turn_settles_its_measured_model_cost_once(monkeypatch, usage, stop, charged):
+    ledger, terminal = _TrialLedger(), []
+
+    def start_turn(*_a, on_terminal, budget_usd, **_k):
+        assert budget_usd == Decimal("0.25")
+        terminal.append(on_terminal)
+        return "turn-1"
+
+    started = _trial_turn(monkeypatch, ledger, start_turn)
+    assert started.hold_usd == Decimal("0.25") and ledger.settles == []
+    assert ledger.caps == [("trial_day", Decimal("20")), ("trial_ip:ip", Decimal("0.5"))]
+    terminal[0]("turn-1", usage, stop)
+    terminal[0]("turn-1", usage, stop)  # a replayed terminal never settles twice
+    assert ledger.settles == [("hold-1", charged)]
+
+
+class _HarnessFailure:
+    """A harness /author/stage error response, as requests returns it."""
+
+    def __init__(self, status_code, body):
+        self.status_code, self._body = status_code, body
+
+    def json(self):
+        return self._body
+
+    def raise_for_status(self):
+        import requests
+        raise requests.HTTPError(f"{self.status_code}", response=self)
+
+
+@pytest.mark.parametrize("status,body,charged", [
+    # Post-model tool-name / CONTRACT refusal with no figure: spend unknown, so the
+    # turn meter charges the held sub-budget (never $0).
+    (422, {"error": {"message": "V-name: tool name must be x", "diagnostics": []}}, None),
+    (500, {"error": {"message": "internal error: Error"}}, None),
+    (409, {"error": {"message": "x", "diagnostics": []}, "author_spend_unknown": True}, None),
+    # The harness's metered figure always wins, including its explicit pre-model 0.
+    (422, {"error": {"message": "authored tool failed CONTRACT section 2 validation",
+                     "diagnostics": []}, "author_cost_usd": 0.031}, 0.031),
+    (422, {"error": {"message": "budget_usd is only supported for studio authoring",
+                     "diagnostics": []}, "author_cost_usd": 0}, 0.0),
+    # A positively pre-model quota refusal settles at $0.
+    (429, {"errorCode": "llm_quota_exhausted", "message": "busy", "retry_after_s": 5}, 0.0),
+])
+def test_failed_budgeted_stage_is_never_zero_charged_without_pre_model_proof(
+        monkeypatch, status, body, charged):
+    import requests
+    import customization_service
+    from customization_service import CustomizationService, CustomizationServiceError
+
+    monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", "http://harness.invalid")
+    monkeypatch.setenv("LEAF_HARNESS_SECRET", "test-secret")
+    monkeypatch.setattr(deps, "active_stage_author_subject", lambda *_a: "subject-1")
+    monkeypatch.setattr(requests, "post", lambda *_a, **_k: _HarnessFailure(status, body))
+    change = SimpleNamespace(
+        tenant_id="tenant-a", authority_session_id="sess-1", authority_turn_id="turn-1",
+        author_subject="subject-1", tool_target=None, change_kind="revise", plan_json=None,
+        request_description="draw a box", request_fingerprint="fp", target_tool_name=None,
+        base_commit="a" * 40, change_set_id=str(uuid4()), desired_platform_release="r1",
+        workspace_contract_digest="d" * 64, idempotency_key="idem-1", stage_attempt=1)
+    with pytest.raises(CustomizationServiceError) as failed:
+        CustomizationService._harness_stage(
+            None, "tenant-a", "draw a box", change, budget_usd=Decimal("0.25"))
+    assert customization_service._finite_cost(
+        getattr(failed.value, "author_cost_usd", None)) == charged
+    wire = json.loads(author_router._customization_error(failed.value).body)
+    assert wire.get("author_cost_usd") == charged

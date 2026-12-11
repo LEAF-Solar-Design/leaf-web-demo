@@ -242,18 +242,22 @@ export interface HttpAppRunClientOptions {
 export class AppRunClientError extends Error {
   /** Author USD the app reported spending on a failed /api/author (P4-S2c); finite and >= 0. */
   readonly authorCostUsd?: number;
+  /** True only when the app stated it refused before calling the harness (no author spend). */
+  readonly harnessNotCalled?: boolean;
 
   constructor(
     message: string,
     readonly status: number,
     readonly errorCode?: string,
     authorCostUsd?: number,
+    harnessNotCalled?: boolean,
   ) {
     super(message);
     this.name = "AppRunClientError";
     if (typeof authorCostUsd === "number" && Number.isFinite(authorCostUsd) && authorCostUsd >= 0) {
       this.authorCostUsd = authorCostUsd;
     }
+    if (harnessNotCalled === true) this.harnessNotCalled = true;
   }
 }
 
@@ -774,11 +778,13 @@ export class HttpAppRunClient implements AppRunClient {
       const reasonCode = typeof json.reason_code === "string" ? json.reason_code : undefined;
       const authorCostUsd = typeof json.author_cost_usd === "number" && Number.isFinite(json.author_cost_usd)
         && json.author_cost_usd >= 0 ? json.author_cost_usd : undefined;
+      const harnessNotCalled = json.harness_not_called === true ? true : undefined;
       throw new AppRunClientError(
         typeof err.message === "string" ? err.message : `app back-edge ${res.status} on ${path}`,
         res.status,
         reasonCode ?? (typeof err.error_code === "string" ? err.error_code : undefined),
         authorCostUsd,
+        harnessNotCalled,
       );
     }
     return { status: res.status, body: json };

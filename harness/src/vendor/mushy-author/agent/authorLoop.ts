@@ -254,6 +254,35 @@ function authorSpendError(error: unknown): unknown {
   return error;
 }
 
+/**
+ * Money path (F13), fails toward charging. Attest what a failed authoring call spent:
+ * the figure the error already carries always wins; otherwise the run's metered USD;
+ * otherwise an explicit 0 only when no model step ran in this call; otherwise the
+ * non-enumerable `authorSpendUnknown` mark, which forbids any status-based $0 upstream.
+ * A non-object or frozen error is left as is (unknown spend: the caller charges the hold).
+ */
+function attestAuthorSpend(error: unknown, modelCalled: boolean, meteredUsd: number | undefined): unknown {
+  if (error === null || typeof error !== "object" || authorCostOf(error) !== undefined) return error;
+  try {
+    if (!modelCalled) {
+      withAuthorCostUsd(error, 0);
+    } else if (typeof meteredUsd === "number" && Number.isFinite(meteredUsd) && meteredUsd >= 0) {
+      withAuthorCostUsd(error, meteredUsd);
+    } else {
+      Object.defineProperty(error, "authorSpendUnknown", { value: true, enumerable: false, configurable: true });
+    }
+  } catch {
+    // A frozen error carries no figure: the caller treats the spend as unknown.
+  }
+  return error;
+}
+
+/** True when a failed authoring call ran the model but could not meter it. */
+export function authorSpendUnknown(error: unknown): boolean {
+  return error !== null && typeof error === "object"
+    && (error as { authorSpendUnknown?: unknown }).authorSpendUnknown === true;
+}
+
 /** Per-call authoring options threaded from the HTTP route (P4-S2c). */
 export interface AuthorCallOptions {
   /** USD cap for the author session: a finite number > 0. */
@@ -331,6 +360,8 @@ interface ScrubState {
   progress?: (stage: string, attempt?: number) => void;
   held: string[];
   grantResolved: boolean;
+  /** Money path (F13): the author run's metered USD once it returned, for failures after it. */
+  authorCostUsd?: number;
   /**
    * One authoring invocation makes AT MOST ONE CAPTURE ATTEMPT, and the first
    * attempt wins. Not "exactly one row": this flag is set before the transport
@@ -1274,6 +1305,8 @@ export class AuthorLoop {
     let run: AgentRunResult | undefined;
     let failure: unknown;
     let trustedAuthRefusal: ReturnType<typeof runnerAuthRefusalCode>;
+    // Money path (F13): the run's metered USD, read from the snapshot only.
+    let meteredCostUsd: number | undefined;
     try {
       const { toolset, verifyRevision } =
         this.toolsetFor(repoDir, tenantId, targetToolName, toolName);
@@ -1340,6 +1373,11 @@ export class AuthorLoop {
         );
       }
       run = snapshot;
+      const runCostUsd = run.telemetry?.total_cost_usd;
+      if (typeof runCostUsd === "number" && Number.isFinite(runCostUsd) && runCostUsd >= 0) {
+        meteredCostUsd = runCostUsd;
+        if (scrubSink) scrubSink.authorCostUsd = runCostUsd;
+      }
       if (toolName !== undefined && run.tool.name !== toolName) {
         throw new AuthorLoopError(`V-name: tool name must be ${toolName}`, 422);
       }
@@ -1363,7 +1401,9 @@ export class AuthorLoop {
       failure = error;
       // P4-S2c: the USD cap is a 402 carrying the settled spend; any other error
       // keeps its authorCostUsd because it is rethrown as the same object.
-      throw authorSpendError(error);
+      // F13: a refusal after the run returned (tool name, CONTRACT validation)
+      // carries the run's metered USD, so paid model work is never reported as $0.
+      throw authorSpendError(meteredCostUsd === undefined ? error : attestAuthorSpend(error, true, meteredCostUsd));
     } finally {
       if (lease && this.ports.oauth.settleGrant) {
         try {
@@ -1482,7 +1522,11 @@ export class AuthorLoop {
     // The request carries no durable retry counter; attempts count model/compile
     // attempts within this invocation, starting at one.
     let attempt = 1;
+    // Money path (F13): set at the only two model entry points (studio and branch
+    // authoring both report progress "model" immediately before the runner call).
+    let modelCalled = false;
     const progress = (stage: string, nextAttempt?: number) => {
+      if (stage === "model") modelCalled = true;
       if (nextAttempt !== undefined) attempt = Math.max(1, nextAttempt);
       console.info(`[harness] author job change_set_id=${changeSetId} attempt=${attempt} stage=${stage} elapsed_ms=${Date.now() - startedAt}`);
     };
@@ -1512,6 +1556,7 @@ export class AuthorLoop {
       return result;
     } catch (error) {
       progress("failure");
+      attestAuthorSpend(error, modelCalled, scrub.authorCostUsd);
       this.captureUpstream({
         tenantId,
         route: "stage",
@@ -1762,9 +1807,9 @@ export class AuthorLoop {
         };
       } catch (error) {
         if (error instanceof AuthorLoopError && error.status === 422 && compileAttempts.length) {
-          throw new AuthorLoopError(error.message, error.status, error.diagnostics, error.reason, {
+          throw withAuthorCostUsd(new AuthorLoopError(error.message, error.status, error.diagnostics, error.reason, {
             ...error.compile, compile_attempts: compileAttempts,
-          });
+          }), authorCostOf(error));
         }
         throw error;
       } finally {
