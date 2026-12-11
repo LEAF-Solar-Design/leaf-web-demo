@@ -17,7 +17,8 @@ _SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _DXF_FIELDS = frozenset(("dwg", "layers", "polylines", "texts", "circles", "arcs", "inserts",
     "dimensions", "dimstyles", "dimensions_unsupported", "blocks", "blocksCapped", "mlstyles",
     "mleaders", "mleaders_unsupported", "mleaders_unsupported_handles", "properties",
-    "propertiesDropped", "groups", "memberEvidenceCovered", "parseErrors", "polylineWidthCovered"))
+    "propertiesDropped", "groups", "memberEvidenceCovered", "parseErrors", "polylineWidthCovered",
+    "faces3d", "faces3d_truncated", "faces3d_invalid"))
 _GEOMETRY = ("polylines", "texts", "circles", "arcs", "inserts", "dimensions", "blocks", "mleaders", "groups")
 
 
