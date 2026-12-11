@@ -132,7 +132,10 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
         const base = /^LEAF_MUTATION_PLAN\|[1-3]\r?\nBASE_SHA256\|([a-f0-9]{64})(?:\r?\n|$)/.exec(plan.plan_text || '')
         if (!base) throw new Error('plan_base_missing')
         const exported = await boundBridge.exportDxf()
-        if (exported.sha256 !== base[1]) throw new Error('plan_base_mismatch')
+        // A DWG-backed plan hashes the stored DWG, while exportDxf hashes DXF bytes.
+        // The host's document fingerprint and the plan base are both DWG digests.
+        const hostSourceSha256 = /^sha256:([a-f0-9]{64})$/.exec(ready.documentFingerprint || '')?.[1]
+        if (exported.sha256 !== base[1] && hostSourceSha256 !== base[1]) throw new Error('plan_base_mismatch')
         const adopted = await boundBridge.syncCursor({ drawingStoreId, version: boundVersion, exportSha256: exported.sha256 })
         if (adopted.status !== 'applied') throw new Error(adopted.reason || adopted.status)
         pullCursor = boundVersion
@@ -142,7 +145,7 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
       const fileName = artifacts.find((row) => row?.drawing_id === drawingStoreId)?.name
       const result = kind === 'pull' ? await pull(args) : await publish({ ...args, fileName })
       if (operation.current !== token) return
-      if (!result.reason && result.cursor != null) {
+      if (result.cursor != null && (!result.reason || (kind === 'pull' && result.applied?.length > 0))) {
         pendingAck.current = { drawingStoreId, cursorVersion: result.cursor, direction: kind }
         void flushAck()
       }

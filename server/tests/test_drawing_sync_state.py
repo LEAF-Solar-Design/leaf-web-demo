@@ -106,6 +106,31 @@ def test_autocad_publish_does_not_ack_a_queued_pull(drawing_sync):
     assert published_ack["state"] == "waiting_for_cad_pull"
 
 
+def test_undo_after_pull_ack_marks_cad_cursor_divergent(drawing_sync):
+    client, backend = drawing_sync
+    second = _append_plan(backend)
+    plan = b"LEAF_MUTATION_PLAN|1\n"
+    third = write_loop._put_bytes_version(
+        backend, TENANT, DRAWING, b"{}", parent_version=second,
+        meta={"tool": "studio-edit", "plan_sha256": hashlib.sha256(plan).hexdigest()},
+        mutation_plan_bytes=plan,
+    )
+    acked = client.post(f"{URL}/sync-ack", headers=HEADERS,
+                        json={"cursor_version": third, "direction": "pull"}).json()
+    assert acked["state"] == "synced"
+
+    assert store.undo(backend, TENANT, DRAWING) == second
+    status = client.get(f"{URL}/sync-status", headers=HEADERS).json()
+    assert status["head"] == second
+    assert status["last_pulled_version"] == third
+    assert status["state"] == "diverged"
+    assert "Redo" in status["detail"]
+    request = client.post(f"{URL}/sync-request", headers=HEADERS)
+    assert request.status_code == 409
+    assert request.json()["error"]["error_code"] == "cad_cursor_ahead"
+    assert client.get(f"{URL}/sync-status", headers=HEADERS).json()["pull_requested_version"] is None
+
+
 def test_sync_state_is_tenant_scoped_even_when_drawing_ids_match(drawing_sync):
     client, backend = drawing_sync
     head = _append_plan(backend)

@@ -1506,9 +1506,13 @@ def _drawing_sync_status(drawing_id: str, manifest: dict, sync: dict) -> dict:
     pending = requested is not None and (pulled or 0) < requested <= head
     synced_at = max((stamp for stamp in (pulled_at, published_at) if stamp is not None), default=None)
     state = "idle"
-    if pending:
+    # Undo can move head behind a cursor already acknowledged by AutoCAD.
+    # That cursor cannot pull backwards; redo or reopen the current head first.
+    if max(pulled or 0, published or 0) > head:
+        state = "diverged"
+    elif pending:
         state = "waiting_for_cad_pull"
-    elif synced_at is not None and max(pulled or 0, published or 0) >= head:
+    elif synced_at is not None and max(pulled or 0, published or 0) == head:
         state = "synced"
     return {
         "drawing_id": drawing_id,
@@ -1525,6 +1529,8 @@ def _drawing_sync_status(drawing_id: str, manifest: dict, sync: dict) -> dict:
         "pending_pull": pending,
         "synced_at": synced_at,
         "state": state,
+        "detail": ("AutoCAD is ahead of the drawing head. Redo the drawing or reopen the current head in AutoCAD before syncing."
+                   if state == "diverged" else None),
     }
 
 
@@ -1578,6 +1584,10 @@ def request_drawing_sync(drawing_id: str = Depends(_sync_drawing_id),
             sync = _read_sync_state(backend, tid, drawing_id)
             status = _drawing_sync_status(drawing_id, manifest, sync)
             head = status["head"]
+            if status["state"] == "diverged":
+                error = error_obj(ErrorCode.BAD_PARAMS, status["detail"], False)
+                error["error_code"] = "cad_cursor_ahead"
+                return JSONResponse(status_code=409, content=with_envelope_fields({"error": error}))
             if status["state"] == "synced":
                 return status
             if not status["head_has_plan"]:

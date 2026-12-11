@@ -22,8 +22,9 @@ const project = { drawing_versions: [
 ] }
 const digest = 'a'.repeat(64)
 
-async function renderSyncRow(cursor) {
-  const ready = { drawingVersionId, syncCursor: cursor == null ? null : { drawingStoreId, version: cursor } }
+async function renderSyncRow(cursor, documentFingerprint = null) {
+  const ready = { drawingVersionId, documentFingerprint,
+    syncCursor: cursor == null ? null : { drawingStoreId, version: cursor } }
   const bridge = {
     applyPlan: vi.fn().mockResolvedValue({ status: 'applied' }),
     exportDxf: vi.fn().mockResolvedValue({ bytes: new Uint8Array([1]), sha256: digest }),
@@ -80,6 +81,39 @@ describe('DrawingSyncRow', () => {
     expect(bridge.syncCursor.mock.invocationCallOrder[0]).toBeLessThan(bridge.applyPlan.mock.invocationCallOrder[0])
     expect(drawingApi.saveEditedDrawingVersion).not.toHaveBeenCalled()
     expect(drawingApi.ackDrawingSync).toHaveBeenCalledWith(drawingStoreId, { cursorVersion: 2, direction: 'pull' })
+  })
+
+  it('adopts a DWG-backed base using the host DWG fingerprint rather than its DXF export digest', async () => {
+    const dwgDigest = 'b'.repeat(64)
+    drawingApi.getDrawingVersionPlan.mockResolvedValue({
+      plan_text: `LEAF_MUTATION_PLAN|1\nBASE_SHA256|${dwgDigest}\n`,
+      plan_sha256: digest, result_sha256: digest,
+    })
+    const bridge = await renderSyncRow(null, `sha256:${dwgDigest}`)
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(bridge.exportDxf).toHaveBeenCalledTimes(1)
+    expect(bridge.syncCursor).toHaveBeenCalledWith({ drawingStoreId, version: 1, exportSha256: digest })
+    expect(bridge.applyPlan).toHaveBeenCalledWith(expect.objectContaining({ parentVersion: 1, resultVersion: 2 }))
+    expect(drawingApi.ackDrawingSync).toHaveBeenCalledWith(drawingStoreId, { cursorVersion: 2, direction: 'pull' })
+  })
+
+  it('acknowledges an applied requested version even when the next head has no plan', async () => {
+    drawingApi.getDrawingSyncStatus.mockResolvedValue({ head: 3, pending_pull: true, pull_requested_version: 2 })
+    drawingApi.getDrawingVersions.mockResolvedValue({ head: 3, versions: [
+      { v: 2, parent: 1 }, { v: 3, parent: 2 },
+    ] })
+    drawingApi.getDrawingVersionPlan.mockImplementation(async (_id, version) => {
+      if (version === 3) throw Object.assign(new Error('no_plan'), { status: 404 })
+      return { plan_text: `LEAF_MUTATION_PLAN|1\nBASE_SHA256|${digest}\n`,
+        plan_sha256: digest, result_sha256: digest }
+    })
+    const bridge = await renderSyncRow(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(bridge.applyPlan).toHaveBeenCalledWith(expect.objectContaining({ resultVersion: 2 }))
+    expect(drawingApi.ackDrawingSync).toHaveBeenCalledWith(drawingStoreId, { cursorVersion: 2, direction: 'pull' })
+    expect(screen.getByText('no_plan')).toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(bridge.applyPlan).toHaveBeenCalledTimes(1)
   })
 
   it('retries a failed pull ack on a later poll after the cursor already reached the request', async () => {
