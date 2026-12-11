@@ -1532,8 +1532,12 @@ export class AuthorLoop {
     return this.withTenantRepoLease(tenantId, async (runFenced) => {
       scrub.progress?.("checkout");
       const { bare, coordination } = this.lifecyclePorts();
+      scrub.progress?.("repo");
       const bareRepo = await runFenced(() => bare.call(this.ports.tenantRepo, tenantId));
-      if (bareRepo.refreshMain) await runFenced(() => bareRepo.refreshMain!());
+      if (bareRepo.refreshMain) {
+        scrub.progress?.("refresh");
+        await runFenced(() => bareRepo.refreshMain!());
+      }
       const changes = new TenantChangeRepo({ repoDir: bareRepo.dir, identity: HARNESS_IDENTITY });
       const { observedMainSha, existingChangeSha } = await runFenced(() => ({
         observedMainSha: changes.readRef("refs/heads/main"),
@@ -1542,6 +1546,7 @@ export class AuthorLoop {
       if (existingChangeSha === null && observedMainSha !== request.expectedBaseSha) {
         throw new AuthorLoopError("staging base no longer matches main", 409);
       }
+      scrub.progress?.("create_or_resume");
       const change = await runFenced(() =>
         changes.createOrResume(request.changeSetId, request.expectedBaseSha));
       const compileAttempts: BranchCompileAttempt[] = [];
