@@ -27,6 +27,7 @@ import { validateBranchPackage, type BranchManifest, type CadPackageTarget } fro
 import { branchCompileCheck, branchCompileDecision, branchCompileDisabled, branchHostFloor } from "./tools/branchCompileCheck.js";
 import { CSHARP_PARSER_ERROR_CODES, decodeOperatorEntities } from "./tools/decodeHtmlEntities.js";
 import { FsTenantRepo } from "./tools/fsTenantRepo.js";
+import { authorSettlementTokens } from "../ports/impl/usdBudget.js";
 import { makeApsTestRun } from "./tools/apsTestRun.js";
 import {
   REVISION_ERROR,
@@ -82,10 +83,6 @@ import type {
 } from "../ports/index.js";
 
 export type { StageCustomizationRequest } from "../ports/index.js";
-
-function withApprovedToolName(prompt: string, toolName?: string): string {
-  return toolName === undefined ? prompt : `${prompt}\n\nThe approved tool name is ${toolName}. Submit the package with exactly that name.`;
-}
 
 export interface BranchStageMetadata {
   target: CadPackageTarget;
@@ -297,32 +294,32 @@ export function authorGrantSettlement(
   /** A refusal read by runnerAuthRefusalCode before the untrusted mark (trustRunnerAuthRefusals). */
   trustedAuthRefusal?: "oauth_org_not_allowed" | "authentication_failed",
 ): GrantSettlement {
-  const inputTokens = Math.max(0, Math.trunc(run?.telemetry?.input_tokens ?? 0));
-  const outputTokens = Math.max(0, Math.trunc(run?.telemetry?.output_tokens ?? 0));
+  // Input + output + cache writes + cache reads: a prompt-cached build settles every token it used.
+  const costTokens = authorSettlementTokens(run?.telemetry);
   if (failure === undefined) {
-    return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "end_turn" };
+    return { usage: { cost_tokens: costTokens }, stop_reason: "end_turn" };
   }
 
   const message = failure instanceof Error ? failure.message : String(failure);
   const rateLimit = message.match(/^Agent SDK rate limited(?: \(retry after ~?(\d+)s\)| \(retry horizon unknown\))?$/);
   if (rateLimit) {
     return {
-      usage: { cost_tokens: inputTokens + outputTokens },
+      usage: { cost_tokens: costTokens },
       stop_reason: "llm_rate_limited",
       ...(rateLimit[1] ? { retry_after_s: Number(rateLimit[1]) } : {}),
     };
   }
   if (message === "Agent SDK auth failure: billing_error") {
-    return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "llm_quota_exhausted" };
+    return { usage: { cost_tokens: costTokens }, stop_reason: "llm_quota_exhausted" };
   }
   const authFailure = /^Agent SDK auth failure: (oauth_org_not_allowed|authentication_failed)$/.exec(message);
   if (authFailure && failureCategory(failure) === "auth_failure") {
-    return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "error", error_code: authFailure[1]! };
+    return { usage: { cost_tokens: costTokens }, stop_reason: "error", error_code: authFailure[1]! };
   }
   if (trustedAuthRefusal === "oauth_org_not_allowed" || trustedAuthRefusal === "authentication_failed") {
-    return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "error", error_code: trustedAuthRefusal };
+    return { usage: { cost_tokens: costTokens }, stop_reason: "error", error_code: trustedAuthRefusal };
   }
-  return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "error" };
+  return { usage: { cost_tokens: costTokens }, stop_reason: "error" };
 }
 
 /**
@@ -625,11 +622,15 @@ export class AuthorLoop {
     let failure: unknown;
     try {
       scrub.progress?.("model");
+      // The system prompt is static per target so it hits the prompt cache across builds;
+      // the approved tool name and revision base travel in the runner's user message.
       run = await this.branchRunner({
-        description, systemPrompt: target === "archicad" ? archicadTargetPrompt(request.toolName)
-          : target === "revit" ? revitTargetPrompt(request.toolName)
-          : withApprovedToolName(branchTargetPrompt(revision), request.toolName), repoDir, grant,
-        ...(scriptHost ? { target, toolName: request.toolName } : {}),
+        description, systemPrompt: target === "archicad" ? archicadTargetPrompt()
+          : target === "revit" ? revitTargetPrompt()
+          : branchTargetPrompt(), repoDir, grant,
+        ...(scriptHost ? { target } : {}),
+        ...(request.toolName !== undefined ? { toolName: request.toolName } : {}),
+        ...(!scriptHost && revision ? { revision } : {}),
         fsTenantRepo: new FsTenantRepo(repoDir),
         submitBranchToolProposal: async proposal => {
           if (submission) throw new AuthorLoopError("V16: only one branch package may be submitted", 422);
@@ -1288,7 +1289,9 @@ export class AuthorLoop {
         scrubSink?.progress?.("model");
         run = await this.ports.agentRunner.run({
           description,
-          systemPrompt: withApprovedToolName(AUTHOR_SYSTEM_PROMPT, toolName),
+          // Static so the SDK prompt cache hits across builds; the name goes in the user message.
+          systemPrompt: AUTHOR_SYSTEM_PROMPT,
+          ...(toolName !== undefined ? { toolName } : {}),
           repoDir,
           grant,
           toolset,

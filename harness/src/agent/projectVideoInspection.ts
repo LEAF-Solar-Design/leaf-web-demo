@@ -158,7 +158,8 @@ export class SdkProjectVideoInspector implements ProjectVideoInspector {
           terminal = message;
           const usage = message.usage as Record<string, unknown> | undefined;
           const safe = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
-          telemetry = { input_tokens: safe(usage?.input_tokens), output_tokens: safe(usage?.output_tokens) };
+          telemetry = { input_tokens: safe(usage?.input_tokens), output_tokens: safe(usage?.output_tokens),
+            cache_creation_input_tokens: safe(usage?.cache_creation_input_tokens), cache_read_input_tokens: safe(usage?.cache_read_input_tokens) };
         }
       }
       if (abort.signal.aborted || terminal?.subtype !== "success" || terminal.is_error ||
