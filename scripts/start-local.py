@@ -154,6 +154,11 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
                 "LEAF_CORS_ORIGINS": "http://127.0.0.1:5175,http://localhost:5175",
                 # Enable uploads for single-user loopback Studio. Production defaults to disabled.
                 "LEAF_UPLOAD_IMPORT_MUTATIONS_ENABLED": "1",
+                # Account-upload import (platform store) reads PostgreSQL drawing and upload rows;
+                # the legacy stores leave none, so "Open in Studio" imports 404 without these.
+                "LEAF_DRAWING_STORE": "postgres",
+                "LEAF_UPLOAD_STORE": "postgres",
+                "LEAF_BLOB_STORE": "filesystem",
                 "LEAF_CUSTOMIZATION_R5_MODE": "all",
                 "LEAF_CUSTOMIZATION_R6_MODE": "all",
                 "LEAF_CUSTOMIZATION_DB": str(layout["state"] / "customization.db"),
