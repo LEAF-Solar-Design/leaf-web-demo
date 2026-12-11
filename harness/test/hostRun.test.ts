@@ -117,6 +117,7 @@ function answer(dir, argsPath, seedPath) {
   calls++;
   const write = () => {
     process.stdout.write(JSON.stringify({ ok: true, mode: "emulate", pid: process.pid, callCount: calls,
+      server: process.argv[2] === "--server",
       returned: { args: JSON.parse(readFileSync(argsPath, "utf8")),
         seed: seedPath ? JSON.parse(readFileSync(seedPath, "utf8")) : null,
         env_keys: Object.keys(process.env) } }) + "\\n", () => {
@@ -207,16 +208,21 @@ describe("warm pooled --server worker", () => {
     expect(next.pid).not.toBe(first.pid);
   });
 
-  it("uses a one-shot child for concurrent overlap", async () => {
+  it("starts at most one warm child for concurrent cold requests", async () => {
     const base = start(installWarmFake());
     const [a, b] = await Promise.all([
       post(base, warmRequest("sleep", { point: 1 })), post(base, warmRequest("ok", { point: 2 })),
     ]);
     expect(a.status).toBe(200);
     expect(b.status).toBe(200);
-    const docs = [await a.json(), await b.json()] as Array<{ returned: { args: { point: number } } }>;
+    const docs = [await a.json(), await b.json()] as Array<{
+      pid: number; server: boolean; returned: { args: { point: number } };
+    }>;
     expect(docs.map(d => d.returned.args.point).sort()).toEqual([1, 2]);
-    expect((await post(base, warmRequest("ok"))).status).toBe(200);
+    expect(docs.filter(d => d.server)).toHaveLength(1);
+    const third = await post(base, warmRequest("ok"));
+    expect(third.status).toBe(200);
+    expect((await third.json() as { pid: number }).pid).toBe(docs.find(d => d.server)!.pid);
   });
 });
 

@@ -17,6 +17,7 @@
  * included) and its stdout is capped at 4 MiB.
  */
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { mkdtempSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -241,7 +242,7 @@ async function spawnWarm(host: HostRunTarget, command: string[], commandKey: str
   signal: AbortSignal | undefined): Promise<WarmWorker | HostRunOutcome | "unsupported"> {
   if (deadline <= performance.now()) return fail(504, "host_run_timeout");
   let workDir: string;
-  try { workDir = await mkdtemp(join(tmpdir(), `${host}-host-worker-`)); }
+  try { workDir = mkdtempSync(join(tmpdir(), `${host}-host-worker-`)); }
   catch { return fail(503, "host_emulator_unavailable"); }
   const child = spawn(command[0], [...command.slice(1), "--server"], {
     cwd: workDir, windowsHide: true, shell: false, stdio: ["pipe", "pipe", "ignore"], env: childEnv(workDir),
