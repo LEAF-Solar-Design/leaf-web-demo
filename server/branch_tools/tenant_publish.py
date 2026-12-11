@@ -118,7 +118,7 @@ def publish_tenant_tool(files, name, tenant_id, signer, root, now, *, target: st
                 not _matches_publication(result, digest, files_in, name, target=target)):
             raise TenantPublishError("branch_version_conflict", 409)
         refresh_revocations(root, tenant_id, signer, now)
-        tenant_catalog.clear_removed(root, tenant_id, name)
+        # A same-version retry never restores a removed tool; only a newly written version does.
         return result
     if tenant_catalog.version_count(root, tenant_id, name,
                                     tenant_catalog.VERSION_SCAN_LIMIT) >= tenant_catalog.VERSION_SCAN_LIMIT:
@@ -149,7 +149,6 @@ def publish_tenant_tool(files, name, tenant_id, signer, root, now, *, target: st
         if (tenant_catalog._entry_target(destination) != target or
                 not _matches_publication(result, digest, files_in, name, target=target)):
             raise TenantPublishError("branch_version_conflict", 409) from exc
-        tenant_catalog.clear_removed(root, tenant_id, name)
         return result
     return TenantPublishResult(name, version, digest)
 

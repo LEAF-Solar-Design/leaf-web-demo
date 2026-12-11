@@ -5,6 +5,7 @@ import subprocess
 import time
 import zipfile
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +30,7 @@ import platform_link
 import session_store
 import turn_runner
 from branch_tools.package_check import check_branch_package
-from branch_tools import online_signer, tenant_catalog
+from branch_tools import online_signer, tenant_catalog, tenant_publish
 from customization_authority import PublishRequest, TenantBinding
 from customization_models import ChangeSetNotFoundError
 from customization_service import CustomizationService, CustomizationServiceError
@@ -470,6 +471,19 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
     assert replay["target"] == "archicad"
     served = tenant_catalog.list_latest_versions(tmp_path / "tenant-tools", TENANT, target="archicad")
     assert [(item["name"], item["version"]) for item in served] == [(NAME, published["version"])]
+
+    # Removal survives a same-version publication retry; only a new version restores visibility.
+    tenant_root = tmp_path / "tenant-tools"
+    tenant_catalog.mark_removed(tenant_root, TENANT, NAME, "2026-12-10T00:00:00Z", reason="replaced")
+    package_files, package_name = service._branch_package_files(durable)
+    retried = tenant_publish.publish_tenant_tool(
+        package_files, package_name, TENANT, signer, tenant_root, datetime.now(timezone.utc), target="archicad")
+    assert retried.version == published["version"]
+    assert tenant_catalog.is_removed(tenant_root / TENANT / NAME)
+    assert tenant_catalog.list_latest_versions(tenant_root, TENANT, target="archicad") == []
+    assert tenant_catalog.envelope_bytes(tenant_root, TENANT, NAME, published["version"]) is None
+    assert service.request_publication(tenant=tenant, change_set_id=change.change_set_id)["status"] == "published"
+    assert tenant_catalog.is_removed(tenant_root / TENANT / NAME)
 
 
 def test_branch_source_accept_header_does_not_request_package(tmp_path, monkeypatch, stage_environment):
