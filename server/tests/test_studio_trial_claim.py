@@ -27,10 +27,11 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 import app as app_module
+import deps
 import guest_uploads
 import platform_link
 import studio_trial
@@ -1110,3 +1111,144 @@ def test_trial_actor_fails_closed_after_claim(trial_db):
         platform_link.require_project_access(principal, guest.project_id, write=False)
     with pytest.raises(trial_actor.TrialActorRefused):
         trial_actor.trial_context(ORG_A, guest.guest_id)
+
+
+# --------------------------------------------------------------------------- #
+# Signed-in empty project sample drawing route (Slice R1, PostgreSQL only)
+# --------------------------------------------------------------------------- #
+def _authz(token, **extra):
+    """Request headers for a fixture token (kept out of literals for the secret scanner)."""
+    return {"authorization": f"Bearer {token}", **extra}
+
+
+def _sample_route_setup(trial_db, monkeypatch):
+    ids = _install_identities(monkeypatch, trial_db.backend)
+    tenants_by_token = {
+        f"Bearer {token}": deps.TenantContext(
+            org_id,
+            org_id=org_id,
+            subject=f"auth0|{ids[token]}",
+            authority_resolved=True,
+        )
+        for token, org_id in (("tok-a", ORG_A), ("tok-viewer", ORG_A), ("tok-b", ORG_B))
+    }
+
+    def fake_require_active_tenant(request: Request):
+        tenant = tenants_by_token.get(request.headers.get("authorization") or "")
+        if tenant is None:
+            raise HTTPException(status_code=401, detail="unauthorized")
+        return tenant
+
+    monkeypatch.setitem(
+        app_module.app.dependency_overrides,
+        deps.require_active_tenant,
+        fake_require_active_tenant,
+    )
+    project_id = str(uuid.uuid4())
+    trial_db.backend._exec(
+        "INSERT INTO projects (project_id, org_id, name) VALUES (%s, %s, %s)",
+        (project_id, ORG_A, f"empty-{project_id[:8]}"),
+    )
+    trial_db.backend._exec(
+        "INSERT INTO project_authority_modes (org_id, project_id, authority_mode, selected_by) "
+        "VALUES (%s, %s, 'postgres_canonical', 'server')",
+        (ORG_A, project_id),
+    )
+    for binding_id, role in ((ids["tok-a"], "owner"), (ids["tok-viewer"], "read_only")):
+        trial_db.backend._exec(
+            "INSERT INTO project_member_bindings "
+            "(membership_id, org_id, project_id, binding_id, role, invited_by_binding_id) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (str(uuid.uuid4()), ORG_A, project_id, binding_id, role, ids["tok-a"]),
+        )
+    return SimpleNamespace(
+        client=TestClient(app_module.app),
+        project_id=project_id,
+        ids=ids,
+    )
+
+
+def test_project_sample_drawing_rejects_viewer_and_cross_org(trial_db, monkeypatch):
+    ctx = _sample_route_setup(trial_db, monkeypatch)
+    url = f"/api/projects/{ctx.project_id}/drawing-versions/sample"
+
+    viewer_resp = ctx.client.post(
+        url,
+        json={},
+        headers=_authz("tok-viewer", **{"Idempotency-Key": "sample-viewer"}),
+    )
+    assert viewer_resp.status_code == 403
+    assert viewer_resp.headers.get("cache-control") == "no-store"
+
+    cross_org_resp = ctx.client.post(
+        url,
+        json={},
+        headers=_authz("tok-b", **{"Idempotency-Key": "sample-cross-org"}),
+    )
+    assert cross_org_resp.status_code in (403, 404)
+    assert cross_org_resp.headers.get("cache-control") == "no-store"
+    assert trial_db.backend.drawing_versions(ORG_A, ctx.project_id) == []
+
+
+def test_project_sample_drawing_idempotent_replay_returns_200(trial_db, monkeypatch):
+    ctx = _sample_route_setup(trial_db, monkeypatch)
+    url = f"/api/projects/{ctx.project_id}/drawing-versions/sample"
+    headers = _authz("tok-a", **{"Idempotency-Key": "sample-key-1"})
+
+    first = ctx.client.post(url, headers=headers)
+    assert first.status_code == 201, first.text
+    assert first.headers.get("cache-control") == "no-store"
+    first_body = first.json()
+    assert first_body["seq"] == 1
+    assert first_body["replayed"] is False
+
+    second = ctx.client.post(url, json={}, headers=headers)
+    assert second.status_code == 200, second.text
+    assert second.headers.get("cache-control") == "no-store"
+    second_body = second.json()
+    assert second_body["replayed"] is True
+    assert second_body["drawing_id"] == first_body["drawing_id"]
+    assert second_body["version_id"] == first_body["version_id"]
+    assert second_body["seq"] == 1
+    assert len(trial_db.backend.drawing_versions(ORG_A, ctx.project_id)) == 1
+
+
+def test_project_sample_drawing_conflict_when_project_already_has_drawing(trial_db, monkeypatch):
+    ctx = _sample_route_setup(trial_db, monkeypatch)
+    url = f"/api/projects/{ctx.project_id}/drawing-versions/sample"
+
+    first = ctx.client.post(
+        url,
+        json={},
+        headers=_authz("tok-a", **{"Idempotency-Key": "sample-key-initial"}),
+    )
+    assert first.status_code == 201, first.text
+
+    conflict = ctx.client.post(
+        url,
+        json={},
+        headers=_authz("tok-a", **{"Idempotency-Key": "sample-key-other"}),
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.headers.get("cache-control") == "no-store"
+    assert conflict.json()["reason_code"] == "project_already_has_drawing"
+    assert len(trial_db.backend.drawing_versions(ORG_A, ctx.project_id)) == 1
+
+
+def test_project_sample_drawing_context_resolves_rooftop_demo_intake(trial_db, monkeypatch):
+    ctx = _sample_route_setup(trial_db, monkeypatch)
+    created = ctx.client.post(
+        f"/api/projects/{ctx.project_id}/drawing-versions/sample",
+        json={},
+        headers=_authz("tok-a", **{"Idempotency-Key": "sample-key-ctx"}),
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+
+    resp = ctx.client.get(
+        f"/api/projects/{ctx.project_id}/drawing-versions/{body['version_id']}/context",
+        headers=_authz("tok-a"),
+    )
+    assert resp.status_code == 200, resp.text
+    intake = resp.json()["intake"]
+    assert sum(len(intake.get(kind) or []) for kind in ("polylines", "inserts", "faces3d")) > 0

@@ -5,7 +5,7 @@ import logging
 import math
 import re
 from typing import Annotated, Optional
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -22,7 +22,7 @@ router = APIRouter()
 _LOG = logging.getLogger(__name__)
 _NO_STORE = {"Cache-Control": "no-store"}
 _PROJECT_DRAWING_PATH = re.compile(
-    r"^/api/projects/[^/]+/(?:solar-layout|drawing-versions/[^/]+/context|drawings/[^/]+/checkout|"
+    r"^/api/projects/[^/]+/(?:solar-layout|drawing-versions/sample|drawing-versions/[^/]+/context|drawings/[^/]+/checkout|"
     r"drawings/[^/]+/versions/[^/]+/(?:physical|solar-reads|solar-schedule-comparison|"
     r"solar-engineering-comparison|imports/solaredge-pdf(?:/report)?|editor(?:/restore|/cad-sync)?|dxf|solar-layout(?:/operations)?)|"
     r"drawings/[^/]+/solar-artifacts/[^/]+)/?$")
@@ -106,7 +106,10 @@ def _identity(tenant, project_id, drawing_id):
 
 def _dispatch(operation):
     try:
-        return JSONResponse(content=with_envelope_fields(operation()), headers=_NO_STORE)
+        result = operation()
+        if isinstance(result, Response):
+            return result
+        return JSONResponse(content=with_envelope_fields(result), headers=_NO_STORE)
     except service.ProjectContextError as exc:
         reason = exc.reason_code
         if reason not in _FAILURES:
@@ -143,6 +146,100 @@ def _add_solve_history(context, preparation):
     preparation["solve_history_available"] = True
     for frame in frames:
         frame["latest_solve"] = history.get(frame["id"])
+
+
+class SampleDrawingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+@router.post("/api/projects/{project_id}/drawing-versions/sample")
+def sample_drawing_route(
+    project_id: UUID,
+    req: Optional[SampleDrawingRequest] = None,
+    tenant=Depends(deps.require_active_tenant),
+    idempotency_key: Optional[str] = Header(default=None),
+):
+    del req
+    import studio_trial  # noqa: PLC0415
+    import write_loop  # noqa: PLC0415
+
+    key = (idempotency_key or "").strip()
+    if not key or len(key) > 200:
+        raise HTTPException(
+            status_code=422,
+            detail="Idempotency-Key header is required (1-200 chars)",
+            headers=_NO_STORE,
+        )
+    refusal = write_loop.drawing_mutations_refusal()
+    if refusal is not None:
+        return JSONResponse(
+            content=with_envelope_fields(
+                {"detail": "drawing mutations temporarily unavailable", "reason_code": refusal}
+            ),
+            status_code=503,
+            headers=_NO_STORE,
+        )
+
+    def operation():
+        org_id, actor_binding_id = service._access(tenant, project_id, write=True)
+        request_id = uuid5(project_id, f"project-sample-req:{key}")
+        idem_key = f"sip-r2:{request_id}"
+        drawing_id = uuid5(project_id, f"project-sample:{key}")
+
+        def tx(cur):
+            cur.execute(
+                "SELECT project_id FROM projects WHERE org_id = %s AND project_id = %s AND deleted_at IS NULL FOR UPDATE",
+                (org_id, project_id),
+            )
+            if cur.fetchone() is None:
+                return JSONResponse(content={"detail": "project not found"}, status_code=404, headers=_NO_STORE)
+            cur.execute(
+                "SELECT drawing_id, version_id, seq FROM drawing_versions "
+                "WHERE org_id = %s AND project_id = %s AND idempotency_key = %s AND deleted_at IS NULL LIMIT 1",
+                (org_id, project_id, idem_key),
+            )
+            existing = cur.fetchone()
+            if existing is not None:
+                return JSONResponse(
+                    content={
+                        "drawing_id": str(existing["drawing_id"]),
+                        "version_id": str(existing["version_id"]),
+                        "seq": int(existing["seq"]),
+                        "replayed": True,
+                    },
+                    status_code=200,
+                    headers=_NO_STORE,
+                )
+            cur.execute(
+                "SELECT 1 FROM drawing_versions WHERE org_id = %s AND project_id = %s AND deleted_at IS NULL LIMIT 1",
+                (org_id, project_id),
+            )
+            if cur.fetchone() is not None:
+                return JSONResponse(
+                    content={"detail": "project already has a drawing", "reason_code": "project_already_has_drawing"},
+                    status_code=409,
+                    headers=_NO_STORE,
+                )
+            drawing_id_s, version_id_s = studio_trial.publish_sample_drawing(
+                cur,
+                sample_drawing_id="rooftop_demo",
+                org_id=org_id,
+                project_id=project_id,
+                actor_binding_id=actor_binding_id,
+                drawing_id=drawing_id,
+                request_id=request_id,
+                created_by="project_sample",
+                extra_proof={"source_kind": "project_sample"},
+            )
+            return JSONResponse(
+                content={"drawing_id": drawing_id_s, "version_id": version_id_s, "seq": 1, "replayed": False},
+                status_code=201,
+                headers=_NO_STORE,
+            )
+
+        return studio_trial._platform_transaction(tx)
+
+    return _dispatch(operation)
 
 
 @router.get("/api/projects/{project_id}/drawing-versions/{input_version_id}/context")
