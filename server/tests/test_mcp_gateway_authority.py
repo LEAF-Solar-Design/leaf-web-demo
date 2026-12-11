@@ -1493,15 +1493,15 @@ def test_internal_exchange_rejects_studio_direct_build_authority_fail_closed(
     assert kms.sign_calls == []
 
 
-def test_sync_stage_owns_its_row_so_a_second_dispatch_attaches_and_never_runs(tmp_path, monkeypatch):
+
+def test_sync_stage_owns_its_row_so_no_second_author_job_runs_or_rides_free(tmp_path, monkeypatch):
     """2026-12-11 studio-staging: one chat request started two author jobs for one
     change set (the live-turn stage, then the stage worker ~1 s later on the same
     unleased STAGING row); the duplicate's lease-held failure failed the build.
-    A synchronous stage now holds its own row: a second claimant attaches at $0,
-    the worker never dispatches it, and an abandoned sync lease fails instead of
-    re-authoring outside the turn's budget."""
-    from decimal import Decimal
-
+    A synchronous reservation enters STAGING already leased in one write (the
+    worker can never claim it in between), a second caller is refused at $0 and
+    starts nothing (never a free attach to work someone else is charged for),
+    and an abandoned sync lease fails instead of re-authoring off-budget."""
     import customization_stage_worker
     from customization_store import SYNC_STAGE_ABANDONED, SYNC_STAGE_OWNER_PREFIX
 
@@ -1510,28 +1510,46 @@ def test_sync_stage_owns_its_row_so_a_second_dispatch_attaches_and_never_runs(tm
     monkeypatch.setattr("requests.post", lambda *a, **k: posts.append(a) or None)
     service = customization_service.CustomizationService(
         SQLiteCustomizationStore(tmp_path / "customization.db"))
-    change, _created = service.store.reserve_stage(
-        tenant_id=TENANT, idempotency_key="sync-a", base_commit="a" * 40,
-        desired_platform_release="release-a", workspace_contract_digest="d" * 64,
-        author_subject=SUBJECT, change_kind="create", target_tool_name=None,
-        request_description="a rectangle tool", request_fingerprint="f" * 64,
-        authority_session_id="sess-a", authority_turn_id=TURN,
-    )
-    service.store.transition(
-        tenant_id=TENANT, change_set_id=change.change_set_id,
-        next_state=ChangeState.STAGING, expected_version=change.version,
-        idempotency_key="stage:sync-a", expected_state=ChangeState.CREATED,
-    )
-    first = service._claim_sync_stage(change, f"{SYNC_STAGE_OWNER_PREFIX}first")
-    assert first is not None and first.stage_attempt == 1
+
+    def reserve(key):
+        change, _created = service.store.reserve_stage(
+            tenant_id=TENANT, idempotency_key=key, base_commit="a" * 40,
+            desired_platform_release="release-a", workspace_contract_digest="d" * 64,
+            author_subject=SUBJECT, change_kind="create", target_tool_name=None,
+            request_description="a rectangle tool", request_fingerprint="f" * 64,
+            authority_session_id="sess-a", authority_turn_id=TURN,
+        )
+        return change
+
+    change = reserve("sync-a")
+    assert customization_stage_worker.run_once("worker-1", service=service) is False
+    first = service._claim_sync_stage(
+        change, f"{SYNC_STAGE_OWNER_PREFIX}first", reserve="stage:sync-a")
+    assert first.state is ChangeState.STAGING and first.stage_attempt == 1
+    assert first.stage_lease_owner == f"{SYNC_STAGE_OWNER_PREFIX}first"
     # A sync lease is never worker build authority: the live turn backs it.
     assert build_stage_authority.eligible(first) is False
-    assert service._claim_sync_stage(change, f"{SYNC_STAGE_OWNER_PREFIX}second") is None
-    attached = service._attached_stage_status(change, Decimal("0.25"))
-    assert attached["status"] == "running" and attached["attached_to_running_stage"] is True
-    assert attached["author_cost_usd"] == 0.0
-
     assert customization_stage_worker.run_once("worker-1", service=service) is False
+    assert service._claim_sync_stage(first, f"{SYNC_STAGE_OWNER_PREFIX}second") is None
+
+    # A replay that finds the worker already authoring the row is refused as busy
+    # before the harness and quota: $0 because it caused no work, and the worker
+    # job is never handed to it as a free result.
+    queued = reserve("queued-b")
+    service.store.transition(
+        tenant_id=TENANT, change_set_id=queued.change_set_id,
+        next_state=ChangeState.STAGING, expected_version=queued.version,
+        idempotency_key="stage:queued-b", expected_state=ChangeState.CREATED,
+    )
+    worker = service.store.claim_stage(owner="worker-2", lease_seconds=600)
+    assert worker.change_set_id == queued.change_set_id
+    assert service._claim_sync_stage(worker, f"{SYNC_STAGE_OWNER_PREFIX}late") is None
+    refusal = service._stage_in_progress()
+    assert (refusal.code, refusal.harness_not_called, refusal.author_cost_usd) == (
+        "customization_stage_in_progress", True, 0.0)
+    service.store.fail_stage_claim(tenant_id=TENANT, change_set_id=queued.change_set_id,
+                                   owner="worker-2", reason_code="test_done", retryable=False)
+
     with service.store._transaction() as conn:
         conn.execute("UPDATE customization_change_sets SET stage_lease_expires_at = 1"
                      " WHERE change_set_id = ?", (change.change_set_id,))

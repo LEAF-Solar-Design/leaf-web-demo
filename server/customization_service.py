@@ -89,6 +89,7 @@ CUSTOMIZATION_ERROR_MESSAGES = {
     "customization_tenant_repo_busy": "Build failed: the tool repository is busy with another build. Try again in a minute.",
     "customization_author_job_failed": "Build failed: the tool could not be built. Try again, or describe the tool differently.",
     "stage_sync_abandoned": "Build failed: the build stopped before it finished. Ask for it again.",
+    "customization_stage_in_progress": "Build not started: this build is already running. Wait for it to finish.",
     "budget_target_unsupported": "A spending limit is only supported for Studio tool builds.",
     "customization_stage_queue_full": "Tool builds are busy right now. This request was not queued and was not counted against your daily builds. Try again in a few minutes.",
     "customization_stage_queue_unavailable": "Tool builds are temporarily unavailable. This request was not queued and was not counted against your daily builds.",
@@ -1628,12 +1629,18 @@ class CustomizationService:
             request_graph_input=graph_input,
             base_catalog_change_set_id=predecessor,
         )
+        # One request, one author job. A fresh reservation enters STAGING already
+        # leased to this synchronous caller in ONE atomic write, so the stage
+        # worker never sees it unleased (2026-12-11: the worker dispatched this
+        # same change set ~1 s after the live-turn dispatch, unbudgeted, and its
+        # lease-held failure failed the real build).
+        sync_owner = f"{SYNC_STAGE_OWNER_PREFIX}{uuid4()}"
+        claimed = None
         if change.state is ChangeState.CREATED:
-            change = self.store.transition(
-                tenant_id=tenant_id, change_set_id=change.change_set_id,
-                next_state=ChangeState.STAGING, expected_version=change.version,
-                idempotency_key=f"stage:{idempotency_key}", expected_state=ChangeState.CREATED,
-            )
+            claimed = self._claim_sync_stage(change, sync_owner, reserve=f"stage:{idempotency_key}")
+            if claimed is None:
+                raise self._stage_in_progress()
+            change = claimed
         if change.state is ChangeState.STAGED:
             changed = self._verify_bound_stage_policy(change)
             # A durable replay spends nothing on the harness: report that
@@ -1652,17 +1659,15 @@ class CustomizationService:
             exc = CustomizationServiceError("customization_harness_unavailable", 503)
             exc.harness_not_called = True
             raise exc
-        # One request, one author job: this call takes its own row under a
-        # synchronous lease before anything spends, so the stage worker never
-        # claims it (2026-12-11: the worker dispatched this same change set a
-        # second time ~1 s after the live-turn dispatch, unbudgeted, and its
-        # lease-held failure failed the real build). A replay that finds the row
-        # already leased attaches to that running job and spends nothing.
-        sync_owner = f"{SYNC_STAGE_OWNER_PREFIX}{uuid4()}"
-        claimed = self._claim_sync_stage(change, sync_owner)
         if claimed is None:
-            return self._attached_stage_status(change, budget_usd)
-        change = claimed
+            # A replay of a reservation already in STAGING: run it only if no live
+            # lease holds it. A job this caller did not start (a worker's, or
+            # another request's) is refused as busy, $0 and nothing started, so
+            # that job's own owner is the one charged for it.
+            claimed = self._claim_sync_stage(change, sync_owner)
+            if claimed is None:
+                raise self._stage_in_progress()
+            change = claimed
         try:
             # The daily authoring cap is charged HERE, at the last point before
             # authoring spends money, and never refunded. Everything deterministic
@@ -1690,15 +1695,24 @@ class CustomizationService:
             self._fail_sync_stage(change, sync_owner, exc)
             raise
 
-    def _claim_sync_stage(self, change: ChangeSet, owner: str) -> ChangeSet | None:
+    def _claim_sync_stage(
+        self, change: ChangeSet, owner: str, *, reserve: str | None = None,
+    ) -> ChangeSet | None:
         """This request's own lease on its row, or None when a live job already holds it.
 
-        The lease outlasts the harness call (its request timeout) so it never
-        lapses under a running job; a caller that dies leaves it to expire and
-        the worker then fails the row instead of authoring it.
+        With ``reserve`` the CREATED row is moved to STAGING and leased in one
+        transaction. The lease outlasts the harness call (its request timeout);
+        a caller that dies leaves it to expire and the worker then fails the
+        row instead of authoring it.
         """
         lease_s = min(_harness_stage_timeout_s() + 120.0, 3600.0)
         try:
+            if reserve is not None:
+                return self.store.stage_sync_reserved(
+                    tenant_id=change.tenant_id, change_set_id=change.change_set_id,
+                    expected_version=change.version, idempotency_key=reserve,
+                    owner=owner, lease_seconds=lease_s,
+                )
             return self.store.claim_sync_stage(
                 tenant_id=change.tenant_id, change_set_id=change.change_set_id,
                 owner=owner, lease_seconds=lease_s,
@@ -1710,25 +1724,17 @@ class CustomizationService:
             error.harness_not_called = True
             raise error from exc
 
-    def _attached_stage_status(self, change: ChangeSet, budget_usd: Decimal | None) -> dict[str, Any]:
-        """Answer a duplicate dispatch with the ONE job already running for this row.
+    @staticmethod
+    def _stage_in_progress() -> CustomizationServiceError:
+        """A second request for a change set some other job is authoring.
 
-        It started no authoring, so a budgeted caller reports $0: the running
-        job's own caller reports (and is charged) its spend exactly once.
+        Option (b): refused before the harness and the quota, $0, nothing
+        started. Never a free attach: the running job's owner pays for it.
         """
-        try:
-            fresh = self.store.get_change_set(
-                tenant_id=change.tenant_id, change_set_id=change.change_set_id,
-            )
-        except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
-            raise CustomizationServiceError("record_fields_read_failed", 503) from exc
-        zero = {"author_cost_usd": 0.0} if budget_usd is not None else {}
-        if fresh.state is ChangeState.STAGED:
-            changed = self._verify_bound_stage_policy(fresh)
-            return self._receipt(fresh, changed=changed, **zero)
-        _LOG.info("customization_stage_attached: change_set=%s attempt=%s",
-                  fresh.change_set_id, fresh.stage_attempt)
-        return {**self.stage_status_change(fresh), "attached_to_running_stage": True, **zero}
+        error = CustomizationServiceError("customization_stage_in_progress", 409)
+        error.harness_not_called = True
+        error.author_cost_usd = 0.0
+        return error
 
     def _fail_sync_stage(self, change: ChangeSet, owner: str, exc: BaseException) -> None:
         """Fail this caller's own row (best effort) with the real reason.

@@ -2229,14 +2229,9 @@ export class ConverseLoop {
               throw error;
             }
             const cost = authorCostFromResponse(authored);
-            // A duplicate dispatch the app attached to the one job already running for
-            // this change set started no authoring: that job's own caller is charged its
-            // spend once, so this call adds its explicit $0, never a second sub-budget.
-            const attached = authored.attached_to_running_stage === true && cost === 0;
             // Fail closed: an unsettled async stage job or a budgeted reply without a
             // cost may still be spending, so it is charged the whole sub-budget.
-            budgetMeter.addExternalUsd(attached ? 0
-              : cost === undefined || isPendingStageJob(authored) ? remainingUsd : cost);
+            budgetMeter.addExternalUsd(cost === undefined || isPendingStageJob(authored) ? remainingUsd : cost);
           } finally {
             ctx.turnState.authorInFlight = false;
           }
