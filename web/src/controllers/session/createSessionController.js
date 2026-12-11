@@ -1,4 +1,5 @@
 import { serviceState, authorityKey, authorityStorage } from '../../lib/serviceAuthSession.js'
+import { isHostAuthMode } from '../../lib/hostAuthSession.js'
 import { isInvestorSession } from '../../investorDemo.js'
 
 const initialState = Object.freeze({
@@ -48,11 +49,13 @@ export function createSessionController({
 
   const readToken = () => {
     if (serviceState(storage).mode) return authorityKey(storage)
+    if (isHostAuthMode()) return authorityKey(storage)
     try { return storage?.getItem('leaf.jwt') || null } catch { return null }
   }
 
   const clearToken = () => {
     if (serviceState(storage).mode) return
+    if (isHostAuthMode()) return
     try { storage?.removeItem('leaf.jwt') } catch { /* storage unavailable */ }
   }
 

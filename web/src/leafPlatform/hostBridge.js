@@ -4,6 +4,7 @@ import { isToolResponse, validateToolPayload } from './branchTools.js'
 
 export const LEAF_PLATFORM_CONTRACT_VERSION = 'leaf.platform.v1alpha1'
 export const PROTOCOL_VERSION = 'leaf.web-bridge.v1'
+export const PROTOCOL_VERSION_V2 = 'leaf.web-bridge.v2'
 export const DISPATCH_MODE = 'autocad_idle_document_lock'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -81,6 +82,17 @@ async function signatureIsValid(value, supplied, keyBase64) {
 
 function isHandshake(value, kind, extra) {
   if (!isRecord(value)) return false
+  if (value.protocolVersion === PROTOCOL_VERSION_V2) {
+    const exact = ['kind', 'protocolVersion', 'contractVersion', 'sessionId', 'sessionNonce', 'origin',
+      'connectedAt', 'documentFingerprint', ...extra]
+    return Object.keys(value).length === exact.length && exact.every((key) => Object.hasOwn(value, key)) &&
+      value.kind === kind && value.contractVersion === LEAF_PLATFORM_CONTRACT_VERSION &&
+      typeof value.sessionId === 'string' && value.sessionId.length >= 16 &&
+      typeof value.sessionNonce === 'string' && /^[a-f0-9]{64}$/.test(value.sessionNonce) &&
+      typeof value.connectedAt === 'string' && Number.isFinite(Date.parse(value.connectedAt)) &&
+      typeof value.origin === 'string' && typeof value.documentFingerprint === 'string' &&
+      /^sha256:[a-f0-9]{64}$/.test(value.documentFingerprint)
+  }
   const exact = ['kind', 'protocolVersion', 'contractVersion', 'sessionId', 'nonce', 'origin',
     'sessionKey', 'connectedAt', 'documentFingerprint', ...extra]
   return Object.keys(value).length === exact.length && exact.every((key) => Object.hasOwn(value, key)) &&
@@ -180,6 +192,9 @@ function isSendCopyFileName(value) {
 
 /** Signed WebView2 channel. Session keys stay in memory and are used only for HMAC. */
 export class LeafHostBridge {
+  #sessionKey = null
+  #sessionNonce = null
+
   constructor({ channel, location, replayCapacity = 4096, diagnostics = getDiagnostics(), now = Date.now,
     negotiateSnapshotOpen = false } = {}) {
     this.injectedChannel = channel
@@ -199,6 +214,7 @@ export class LeafHostBridge {
     this.pendingSend = null
     this.negotiateSnapshotOpen = negotiateSnapshotOpen
     this.legacyHelloTimer = null
+    this.bareHelloTimer = null
     this.snapshotReceiveQueue = null
   }
 
@@ -237,13 +253,24 @@ export class LeafHostBridge {
     const channel = this.channel
     const hello = { kind: 'host_bridge_hello', contractVersion: LEAF_PLATFORM_CONTRACT_VERSION }
     clearTimeout(this.legacyHelloTimer)
+    clearTimeout(this.bareHelloTimer)
     if (this.negotiateSnapshotOpen) {
       this.legacyHelloTimer = setTimeout(() => {
         this.legacyHelloTimer = null
-        if (this.channel === channel) channel.postMessage(hello)
+        if (this.channel === channel && !this.state.ready) channel.postMessage({ ...hello, snapshotOpen: true })
       }, LEGACY_HELLO_DELAY)
-      channel.postMessage({ ...hello, snapshotOpen: true })
-    } else channel.postMessage(hello)
+      this.bareHelloTimer = setTimeout(() => {
+        this.bareHelloTimer = null
+        if (this.channel === channel && !this.state.ready) channel.postMessage(hello)
+      }, 2 * LEGACY_HELLO_DELAY)
+    } else {
+      this.bareHelloTimer = setTimeout(() => {
+        this.bareHelloTimer = null
+        if (this.channel === channel && !this.state.ready) channel.postMessage(hello)
+      }, LEGACY_HELLO_DELAY)
+    }
+    channel.postMessage({ ...hello, protocolVersions: [PROTOCOL_VERSION_V2, PROTOCOL_VERSION],
+      ...(this.negotiateSnapshotOpen ? { snapshotOpen: true } : {}) })
     this.diagnose('hello-sent')
     clearTimeout(this.handshakeTimer)
     if (!this.state.ready) this.handshakeTimer = setTimeout(() => {
@@ -257,6 +284,9 @@ export class LeafHostBridge {
     clearTimeout(this.handshakeTimer)
     clearTimeout(this.bindTimer)
     clearTimeout(this.legacyHelloTimer)
+    clearTimeout(this.bareHelloTimer)
+    this.#sessionKey = null
+    this.#sessionNonce = null
     this.snapshotReceiveQueue = null
     this.finishCommand('superseded', null, false)
     this.finishSend({ status: 'failed', reason: 'session_changed' })
@@ -304,9 +334,18 @@ export class LeafHostBridge {
     return this.sendCommand('drawing.focus_objects', action, payload)
   }
 
-  applyPlan({ planText, planSha256, parentVersion, resultVersion, drawingStoreId, resultContentSha256 }) {
+  applyPlan({ planText, planSha256, expectedPlanSha256, parentVersion, resultVersion, drawingStoreId, resultContentSha256, expectedResultContentSha256 }) {
     if (!Number.isSafeInteger(parentVersion) || parentVersion < 1 || resultVersion !== parentVersion + 1) {
       return Promise.reject(new Error('invalid_plan_version'))
+    }
+    if (this.state.ready?.protocolVersion === PROTOCOL_VERSION_V2) {
+      const planDigest = expectedPlanSha256 ?? planSha256
+      const resultDigest = expectedResultContentSha256 ?? resultContentSha256
+      if (typeof drawingStoreId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(drawingStoreId) ||
+        typeof planDigest !== 'string' || !HEX64.test(planDigest) ||
+        typeof resultDigest !== 'string' || !HEX64.test(resultDigest)) return Promise.reject(new Error('invalid_plan_reference'))
+      return this.sendCommand('drawing.apply_plan', 'apply_plan', { drawingStoreId, parentVersion,
+        resultVersion, expectedPlanSha256: planDigest, expectedResultContentSha256: resultDigest }, 'leaf.mutation_plan.v1')
     }
     if (typeof resultContentSha256 !== 'string' || resultContentSha256.length !== 64 || !/^[a-f0-9]{64}$/.test(resultContentSha256)) {
       return Promise.reject(new Error('invalid_result_digest'))
@@ -319,11 +358,17 @@ export class LeafHostBridge {
 
   exportDxf() { return this.sendCommand('drawing.export_dxf', 'export_dxf', {}) }
 
-  async openSnapshot({ bytes, source_sha256, versionId }, expectedReady, isCurrent = () => true) {
+  async openSnapshot({ bytes, source_sha256, expectedSha256, versionId }, expectedReady, isCurrent = () => true) {
     const ready = this.state.ready
     if (!isCurrent() || ready !== expectedReady || ready?.snapshotOpen !== true ||
-        typeof versionId !== 'string' || versionId.toLowerCase() !== ready.drawingVersionId.toLowerCase()) {
+        typeof versionId !== 'string' || !UUID.test(versionId) || versionId.toLowerCase() !== ready.drawingVersionId.toLowerCase()) {
       throw new Error('AutoCAD snapshot connection changed')
+    }
+    if (ready.protocolVersion === PROTOCOL_VERSION_V2) {
+      const digest = expectedSha256 ?? source_sha256
+      if (typeof digest !== 'string' || !HEX64.test(digest)) throw new Error('Invalid snapshot digest')
+      return this.sendCommand('drawing.open_snapshot', 'open_snapshot', { versionId, expectedSha256: digest },
+        'leaf.open_snapshot.v1', isCurrent)
     }
     if (Object.prototype.toString.call(bytes) !== '[object Uint8Array]' ||
         !bytes.length || bytes.length > MAX_SNAPSHOT_BYTES ||
@@ -350,6 +395,14 @@ export class LeafHostBridge {
     return this.sendCommand('drawing.sync_cursor', 'sync_cursor', { drawingStoreId, version, exportSha256 }, 'leaf.sync_cursor.v1')
   }
 
+  #signOrAttach(body, ready) {
+    if (ready.protocolVersion === PROTOCOL_VERSION_V2) {
+      if (!this.#sessionNonce) throw new Error('Host bridge session changed')
+      return { ...body, sessionNonce: this.#sessionNonce }
+    }
+    return signature(body, this.#sessionKey).then((signed) => ({ ...body, signature: signed }))
+  }
+
   async sendCommand(verb, action, payload, allowedMutation, isCurrent = () => true) {
     if (this.state.status !== 'connected' || !this.channel) throw new Error('AutoCAD bridge unavailable')
     if (this.pendingCommand?.action === 'open_snapshot' || this.snapshotReceiveQueue) {
@@ -370,7 +423,7 @@ export class LeafHostBridge {
       ...(allowedMutation ? { allowedMutation } : {}),
     }
     const body = {
-      protocolVersion: PROTOCOL_VERSION, sessionId: ready.sessionId,
+      protocolVersion: ready.protocolVersion, sessionId: ready.sessionId,
       messageId: crypto.randomUUID(), issuedAt: dotNetTimestamp(now),
       expiresAt: dotNetTimestamp(expires), origin: ready.origin,
       verb, drawingFingerprint: ready.documentFingerprint,
@@ -387,10 +440,10 @@ export class LeafHostBridge {
         this.finishCommand('unknown', 'timeout')
       }
     }, ['export_dxf', 'open_snapshot'].includes(action) ? 60_000 : sync ? 30_000 : 15_000)
-    void signature(body, ready.sessionKey).then((signed) => {
+    void Promise.resolve(this.#signOrAttach(body, ready)).then((wire) => {
       if (this.pendingCommand !== pending) return
       if (!isCurrent() || this.channel !== channel || this.state.ready !== ready) throw new Error('AutoCAD connection changed')
-      channel.postMessage({ ...body, signature: signed })
+      channel.postMessage(wire)
       this.diagnose('command-sent', { action })
     }).catch((error) => {
       if (this.pendingCommand !== pending) return
@@ -413,7 +466,7 @@ export class LeafHostBridge {
     const now = new Date()
     const expires = new Date(now.getTime() + 60_000)
     const body = {
-      protocolVersion: PROTOCOL_VERSION, sessionId: ready.sessionId,
+      protocolVersion: ready.protocolVersion, sessionId: ready.sessionId,
       messageId: crypto.randomUUID(), issuedAt: dotNetTimestamp(now),
       expiresAt: dotNetTimestamp(expires), origin: ready.origin,
       verb: 'drawing.bind', drawingFingerprint: ready.documentFingerprint,
@@ -422,9 +475,9 @@ export class LeafHostBridge {
     }
     this.state = { ...this.state, bindingResult: 'Waiting for confirmation in AutoCAD.' }
     this.publish()
-    const signed = await signature(body, ready.sessionKey)
+    const wire = await this.#signOrAttach(body, ready)
     if (this.channel !== channel || this.state.ready !== ready) throw new Error('AutoCAD connection changed')
-    channel.postMessage({ ...body, signature: signed })
+    channel.postMessage(wire)
     this.diagnose('bind-sent')
     clearTimeout(this.bindTimer)
     this.bindTimer = setTimeout(() => {
@@ -441,7 +494,7 @@ export class LeafHostBridge {
     const channel = this.channel
     const now = new Date()
     const body = {
-      protocolVersion: PROTOCOL_VERSION, sessionId: ready.sessionId,
+      protocolVersion: ready.protocolVersion, sessionId: ready.sessionId,
       messageId: crypto.randomUUID(), issuedAt: dotNetTimestamp(now),
       expiresAt: dotNetTimestamp(new Date(now.getTime() + 60_000)), origin: ready.origin,
       verb: 'drawing.bind_grant', drawingFingerprint: ready.documentFingerprint,
@@ -449,9 +502,9 @@ export class LeafHostBridge {
     }
     this.state = { ...this.state, bindingResult: 'Waiting for confirmation in AutoCAD.' }
     this.publish()
-    const signed = await signature(body, ready.sessionKey)
+    const wire = await this.#signOrAttach(body, ready)
     if (this.channel !== channel || this.state.ready !== ready) throw new Error('AutoCAD connection changed')
-    channel.postMessage({ ...body, signature: signed })
+    channel.postMessage(wire)
     this.diagnose('bind-sent')
     clearTimeout(this.bindTimer)
     this.bindTimer = setTimeout(() => {
@@ -475,7 +528,7 @@ export class LeafHostBridge {
     const requestId = crypto.randomUUID()
     const now = new Date()
     const body = {
-      protocolVersion: PROTOCOL_VERSION, sessionId: ready.sessionId,
+      protocolVersion: ready.protocolVersion, sessionId: ready.sessionId,
       messageId: crypto.randomUUID(), issuedAt: dotNetTimestamp(now),
       expiresAt: dotNetTimestamp(new Date(now.getTime() + 60_000)), origin: ready.origin,
       verb: 'drawing.send_copy', drawingFingerprint: ready.documentFingerprint,
@@ -486,10 +539,10 @@ export class LeafHostBridge {
     const pending = { requestId, ready, resolve, timer: null }
     this.pendingSend = pending
     try {
-      const signed = await signature(body, ready.sessionKey)
+      const wire = await this.#signOrAttach(body, ready)
       if (this.pendingSend !== pending) return result
       if (this.channel !== channel || this.state.ready !== ready) throw new Error('AutoCAD connection changed')
-      channel.postMessage({ ...body, signature: signed })
+      channel.postMessage(wire)
     } catch (error) {
       if (this.pendingSend === pending) this.pendingSend = null
       throw error
@@ -564,6 +617,7 @@ export class LeafHostBridge {
 
   async receive(value) {
     if (!this.channel) return
+    if (isRecord(value) && value.kind === 'host_auth_state') return
     const origin = (this.location ?? globalThis.window?.location)?.origin
     if (isReady(value) || isUnbound(value)) {
       if (value.origin !== origin) {
@@ -574,12 +628,18 @@ export class LeafHostBridge {
       clearTimeout(this.bindTimer)
       this.bindTimer = null
       clearTimeout(this.legacyHelloTimer)
+      clearTimeout(this.bareHelloTimer)
       this.finishCommand('superseded', null, false)
       this.finishSend({ status: 'failed', reason: 'session_changed' })
       this.seenHostMessages.clear()
+      this.#sessionKey = null
+      this.#sessionNonce = null
+      if (value.protocolVersion === PROTOCOL_VERSION_V2) this.#sessionNonce = value.sessionNonce
+      else this.#sessionKey = value.sessionKey
+      const { sessionKey: _sessionKey, sessionNonce: _sessionNonce, ...publicReady } = value
       this.state = isReady(value)
-        ? { ...unavailable(), status: 'connected', ready: value }
-        : { ...unavailable(), status: 'unbound', ready: value, bindingResult: null,
+        ? { ...unavailable(), status: 'connected', ready: publicReady }
+        : { ...unavailable(), status: 'unbound', ready: publicReady, bindingResult: null,
           bindingGrantVersion: Object.hasOwn(value, 'bindingGrantVersion') ? value.bindingGrantVersion : null }
       this.diagnose('handshake', { kind: isReady(value) ? 'ready' : 'unbound' })
       this.publish()
@@ -595,7 +655,11 @@ export class LeafHostBridge {
       return
     }
     const envelope = value
-    if (envelope.protocolVersion !== PROTOCOL_VERSION) return rejectEnvelope('shape')
+    if (envelope.protocolVersion !== ready.protocolVersion) return rejectEnvelope('shape')
+    if (ready.protocolVersion === PROTOCOL_VERSION_V2 &&
+      (Object.hasOwn(envelope, 'signature') || Object.hasOwn(envelope, 'sessionNonce') ||
+        !exactKeys(envelope, ['drawingFingerprint', 'drawingRevision', 'expiresAt', 'issuedAt',
+          'messageId', 'origin', 'payload', 'protocolVersion', 'sessionId', 'verb']))) return rejectEnvelope('shape')
     if (envelope.sessionId !== ready.sessionId || envelope.origin !== origin ||
         envelope.drawingRevision !== (unbound ? ready.drawingRevision : ready.drawingVersionId) ||
         envelope.drawingFingerprint !== ready.documentFingerprint) return rejectEnvelope('session')
@@ -604,18 +668,20 @@ export class LeafHostBridge {
     if (this.seenHostMessages.get(envelope.messageId) > Date.now()) return rejectEnvelope('replay')
     if (typeof envelope.issuedAt !== 'string' || typeof envelope.expiresAt !== 'string' ||
         !signedTimestamp(envelope.issuedAt) || !signedTimestamp(envelope.expiresAt)) return rejectEnvelope('timestamp-format')
-    if (typeof envelope.signature !== 'string') return rejectEnvelope('shape')
+    if (ready.protocolVersion !== PROTOCOL_VERSION_V2 && typeof envelope.signature !== 'string') return rejectEnvelope('shape')
     const now = Date.now()
     const issuedAt = Date.parse(envelope.issuedAt)
     const expiresAt = Date.parse(envelope.expiresAt)
     if (!Number.isFinite(issuedAt) || !Number.isFinite(expiresAt) ||
         issuedAt > now + 15_000 || expiresAt <= now || expiresAt <= issuedAt ||
         expiresAt - issuedAt > 120_000) return rejectEnvelope('lifetime')
-    try {
-      if (!await signatureIsValid(envelope, envelope.signature, ready.sessionKey)) return rejectEnvelope('signature')
-    } catch (error) {
-      rejectEnvelope('signature')
-      throw error
+    if (ready.protocolVersion !== PROTOCOL_VERSION_V2) {
+      try {
+        if (!await signatureIsValid(envelope, envelope.signature, this.#sessionKey)) return rejectEnvelope('signature')
+      } catch (error) {
+        rejectEnvelope('signature')
+        throw error
+      }
     }
     // Verification yields. A new session or concurrent duplicate must not cross it.
     const verifiedAt = Date.now()

@@ -1,14 +1,11 @@
 import { serviceState, serviceScope } from '../lib/serviceAuthSession.js'
+import { readAuthClaims } from '../lib/hostAuthSession.js'
 // Comparison key only: the server remains the authority for authentication.
 export function readActiveScope(storage) {
   if (serviceState(storage).mode) return serviceScope(storage)
   try {
     const target = storage === undefined ? globalThis.localStorage : storage
-    const token = target?.getItem('leaf.jwt')
-    const part = token?.split('.')[1]
-    if (!part) return null
-    const base64 = part.replace(/-/g, '+').replace(/_/g, '/')
-    const claims = JSON.parse(globalThis.atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')))
+    const claims = readAuthClaims(storage)
     if (typeof claims?.sub !== 'string' || !claims.sub.trim()) return null
     const iss = typeof claims.iss === 'string' ? claims.iss : ''
     const org = target?.getItem('leaf.org_id')

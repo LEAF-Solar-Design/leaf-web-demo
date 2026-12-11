@@ -24,6 +24,7 @@
 // is exactly how a customer name reaches BigQuery inside a pathname.
 import { sceneForPath } from './site/routeScene.js'
 import { serviceState, serviceHeaders, serviceRequestAuthority, invalidateServiceResponse } from './lib/serviceAuthSession.js'
+import { isHostAuthMode } from './lib/hostAuthSession.js'
 // The consent rail (slice 13c). A second leaf module — pure, no imports of
 // its own beyond the platform — so it cannot form a cycle either. The rule it
 // carries is documented at buildEvent: usage-shaped events need the viewer's
@@ -134,6 +135,7 @@ function endpoint() {
 
 function identityHeaders() {
   if (serviceState().mode) return serviceHeaders(API_BASE)
+  if (isHostAuthMode()) return {}
   // Auth-off parity with every other client call: the ingest door resolves
   // this stub tenant exactly as api.js's calls do. Built OUTSIDE the storage
   // try so a throwing localStorage can never drop it.

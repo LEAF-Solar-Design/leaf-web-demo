@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { serviceState } from '../lib/serviceAuthSession.js'
+import { readAuthClaims, isHostAuthMode, hostAuthState, subscribeHostAuth } from '../lib/hostAuthSession.js'
 
 export const ACCOUNT_EMAIL_KEY = 'leaf.account_email'
 
@@ -14,18 +15,13 @@ function validEmail(value) {
 
 // Display comparison only; the server remains the authentication authority.
 function readSubject() {
-  try {
-    const part = localStorage.getItem('leaf.jwt')?.split('.')[1]
-    if (!part) return null
-    const base64 = part.replace(/-/g, '+').replace(/_/g, '/')
-    const claims = JSON.parse(globalThis.atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')))
-    return typeof claims?.sub === 'string' && claims.sub.trim() ? claims.sub : null
-  } catch { return null }
+  return readAuthClaims()?.sub ?? null
 }
 
 function readEmail() {
   try {
     if (serviceState().mode) return null
+    if (isHostAuthMode()) return validEmail(hostAuthState().account?.email)
     const sub = readSubject()
     if (!sub) return null
     const stored = JSON.parse(localStorage.getItem(ACCOUNT_EMAIL_KEY))
@@ -79,6 +75,7 @@ export function clearAccountIdentity() {
 
 export function subscribeAccountIdentity(listener) {
   listeners.add(listener)
+  const unsubscribeHost = subscribeHostAuth(() => { readAccountIdentity(); listener() })
   const onStorage = (event) => {
     if (event.key === ACCOUNT_EMAIL_KEY || event.key === 'leaf.jwt' || event.key === null) {
       readAccountIdentity()
@@ -88,6 +85,7 @@ export function subscribeAccountIdentity(listener) {
   if (typeof window !== 'undefined') window.addEventListener('storage', onStorage)
   return () => {
     listeners.delete(listener)
+    unsubscribeHost()
     if (typeof window !== 'undefined') window.removeEventListener('storage', onStorage)
   }
 }

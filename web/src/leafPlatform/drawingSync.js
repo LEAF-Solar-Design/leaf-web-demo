@@ -93,7 +93,11 @@ export async function pull({ api, bridge, drawingStoreId, cursor }) {
       return { cursor, applied, reason: 'plugin_grammar_too_old', neededGrammar, hostGrammar }
     }
     for (const { version, plan } of pending) {
-      const outcome = await bridge.applyPlan({
+      const reference = bridge.state?.ready?.protocolVersion === PROTOCOL_VERSION_V2
+      const outcome = await bridge.applyPlan(reference ? {
+        drawingStoreId, parentVersion: version - 1, resultVersion: version,
+        expectedPlanSha256: plan.plan_sha256, expectedResultContentSha256: plan.result_sha256,
+      } : {
         planText: plan.plan_text, planSha256: plan.plan_sha256,
         parentVersion: version - 1, resultVersion: version, drawingStoreId,
         resultContentSha256: plan.result_sha256,
@@ -127,3 +131,4 @@ export async function publish({ api, bridge, drawingStoreId, cursor, fileName, o
     return { cursor: version }
   } catch (error) { return { reason: reasonFor(error) } }
 }
+import { PROTOCOL_VERSION_V2 } from './hostBridge.js'

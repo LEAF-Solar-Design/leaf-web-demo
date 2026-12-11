@@ -36,6 +36,7 @@ import { sameSolarDrawingBinding } from './solar/solarDrawingBinding.js'
 import { notifyActiveScopeChanged, readActiveScope } from './auth/activeScope.js'
 import { setAccountWorkspace } from './auth/accountIdentity.js'
 import { serviceState, serviceHeaders, serviceRequestAuthority, authorityStorage, rememberServiceResponse, invalidateServiceResponse } from './lib/serviceAuthSession.js'
+import { isHostAuthMode, hostAuthState, hostReauth } from './lib/hostAuthSession.js'
 
 // A deployed static bundle talks to the app through the same public origin.
 // Local stacks pass VITE_API_BASE explicitly from .env or docker-compose.
@@ -61,7 +62,7 @@ const AUTH_KEY = 'leaf.jwt'
 const GUEST_SESSION_KEY = 'leaf.guest_session'
 const unauthorizedListeners = new Set()
 
-export const config = { apiBase: API_BASE, get mockDefault() { return serviceState().mode ? false : MOCK_DEFAULT }, tenant: TENANT }
+export const config = { apiBase: API_BASE, get mockDefault() { return serviceState().mode || isHostAuthMode() ? false : MOCK_DEFAULT }, tenant: TENANT }
 
 const SOURCE_UUID = /^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const sourceHash = (value, size) => typeof value === 'string' && new RegExp(`^[0-9a-f]{${size}}$`).test(value)
@@ -312,6 +313,7 @@ export function isMockConversation() { return conversationMock }
 // is picked up. Returns {} when absent -> merging it is a no-op off-auth.
 export function authHeaders() {
   if (serviceState().mode) return serviceHeaders(API_BASE)
+  if (isHostAuthMode()) return {}
   try {
     const tok = localStorage.getItem(AUTH_KEY)
     return tok ? { Authorization: `Bearer ${tok}` } : {}
@@ -376,6 +378,16 @@ export function noteUnauthorized(response, source = 'api', sentAuth = undefined,
     return response
   }
   if (serviceState().mode) return response
+  if (isHostAuthMode()) {
+    if (hostAuthState().signedIn) {
+      hostReauth()
+      notifyActiveScopeChanged()
+      for (const listener of unauthorizedListeners) {
+        try { listener(source) } catch { /* observer */ }
+      }
+    }
+    return response
+  }
   const sentToken = typeof sentAuth === 'string' && sentAuth.startsWith('Bearer ')
     ? sentAuth.slice('Bearer '.length)
     : null
@@ -883,6 +895,7 @@ const ORG_KEY = 'leaf.org_id'
 export function getStoredOrgId() {
   const service = serviceState()
   if (service.mode) return service.identity?.org_id || null
+  if (isHostAuthMode() && hostAuthState().account?.orgId) return hostAuthState().account.orgId
   try { return authorityStorage()?.getItem(ORG_KEY) || null } catch { return null }
 }
 export function setStoredOrgId(id) {

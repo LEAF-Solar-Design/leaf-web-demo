@@ -1,4 +1,5 @@
 // The public selector is a routing hint, never a bearer or an identity proof.
+import { isHostAuthMode, hostAuthorityKey } from './hostAuthSession.js'
 const MODE = 'leaf.service.mode'
 const SELECTOR = 'leaf.service.selector'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -227,6 +228,8 @@ export function serviceRequestAuthority() {
 export function authorityKey(storage) {
   const state = serviceState(storage)
   if (state.mode) return state.identity ? `service:${state.authority}:${state.selector}:${state.generation}` : null
+  try { if (isHostAuthMode() && (storage === undefined || storage === globalThis.localStorage)) return hostAuthorityKey(storage) }
+  catch { return null }
   try { return (storage === undefined ? globalThis.localStorage : storage)?.getItem('leaf.jwt') || null } catch { return null }
 }
 export function serviceScope(storage) {

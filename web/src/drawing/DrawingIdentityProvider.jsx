@@ -64,11 +64,13 @@ const DrawingIdentityContext = createContext(null)
 // api.js's own key. Read here, never written: this module observes the
 // principal, it never manages it.
 import { serviceState, serviceScope } from '../lib/serviceAuthSession.js'
+import { isHostAuthMode, hostScope } from '../lib/hostAuthSession.js'
 
 const AUTH_TOKEN_KEY = 'leaf.jwt'
 
 function principalScope(readAuthToken) {
   if (readAuthToken === readStoredAuthToken && serviceState().mode) return serviceScope()
+  if (readAuthToken === readStoredAuthToken && isHostAuthMode()) return hostScope()
   return authTenantScope(readAuthToken())
 }
 

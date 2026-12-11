@@ -18,6 +18,7 @@ import { clearComposerDrafts } from './lib/composerDraft.js'
 import { clearAccountIdentity, setAccountEmail } from './auth/accountIdentity.js'
 import { clearInvestorWorkspace, INVESTOR_ORG_KEY, isInvestorSession } from './investorDemo.js'
 import { serviceSession, serviceState, serviceScope, serviceHeaders, authorityStorage } from './lib/serviceAuthSession.js'
+import { isHostAuthMode, hostAuthState, hostReauth, hostSignOut, subscribeHostAuth } from './lib/hostAuthSession.js'
 import {
   stageCheckoutAuthReturn,
   clearCheckoutAuthReturn,
@@ -65,7 +66,7 @@ function trackAuthCompleted(ok) {
 const humanAuthConfigured = !!(DOMAIN && CLIENT_ID && AUDIENCE)
 // True only after a loopback page confirmed start-local's one-time sign-in route.
 let localLoginAvailable = false
-export let authConfigured = humanAuthConfigured || serviceState().mode
+export let authConfigured = humanAuthConfigured || serviceState().mode || isHostAuthMode()
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 
@@ -96,9 +97,17 @@ const beforeLogoutListeners = new Set()
 
 serviceSession().subscribe(() => {
   const state = serviceState()
-  authConfigured = humanAuthConfigured || state.mode || localLoginAvailable
+  authConfigured = humanAuthConfigured || state.mode || isHostAuthMode() || localLoginAvailable
   for (const listener of tokenStoredListeners) {
     try { listener(state.identity ? `service:${state.selector}:${state.generation}` : null) } catch { /* observer */ }
+  }
+  if (typeof window !== 'undefined') window.dispatchEvent(new window.Event('leaf:active-scope'))
+})
+
+subscribeHostAuth(() => {
+  authConfigured = humanAuthConfigured || serviceState().mode || isHostAuthMode() || localLoginAvailable
+  for (const listener of tokenStoredListeners) {
+    try { listener(hostAuthState().signedIn ? `host:${hostAuthState().generation}` : null) } catch { /* observer */ }
   }
   if (typeof window !== 'undefined') window.dispatchEvent(new window.Event('leaf:active-scope'))
 })
@@ -228,6 +237,7 @@ export function subscribeTokenStored(listener) {
 }
 
 export function storeToken(token, win = window) {
+  if (isHostAuthMode()) return false
   try { win.localStorage.setItem(JWT_KEY, token) } catch { return false }
   serviceSession().human()
   for (const listener of tokenStoredListeners) {
@@ -290,6 +300,7 @@ export function preloadAuthClient() {
 }
 
 export async function loginWithPopupFromClick() {
+  if (isHostAuthMode()) { hostReauth(); return { ok: true } }
   if (!humanAuthConfigured) return { ok: false, reason: 'unconfigured' }
   serviceSession().human()
   let popup
@@ -316,6 +327,7 @@ export async function login() {
   // Keep the no-argument declaration used by the checkout wiring checker.
   const { isCurrent = () => true } = arguments[0] || {}
   if (!isCurrent()) return
+  if (isHostAuthMode()) { hostReauth(); return }
   serviceSession().human()
   if (!humanAuthConfigured) {
     const { promptLocalLogin } = await import('./localLogin.js')
@@ -409,12 +421,19 @@ export async function handleRedirectCallback() {
 export function isSignedIn() {
   const service = serviceState()
   if (service.mode) return !!service.identity
+  if (isHostAuthMode()) return hostAuthState().signedIn
   try { return !!localStorage.getItem(JWT_KEY) } catch { return false }
 }
 
 // Clear the local token and (best-effort) end the Auth0 session, returning to
 // the app origin -- which comes back up in the calm signed-out gate.
 export async function logout(hint) {
+  if (isHostAuthMode()) {
+    for (const listener of beforeLogoutListeners) { try { await listener() } catch { /* observer */ } }
+    clearAccountIdentity()
+    hostSignOut()
+    return
+  }
   clearCheckoutAuthReturn()
   const service = serviceState()
   let investor = !service.mode && (hint?.investor === true || isInvestorSession())

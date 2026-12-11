@@ -5,6 +5,7 @@ import { resolveDrawingStore, pull, publish, bindBridge } from './drawingSync.js
 import { isSignedIn, login, subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import useSessionOrgAdoption from '../controllers/workspace/useSessionOrgAdoption.js'
 import { getLeafHostBridge } from './hostBridge.js'
+import { subscribeHostAuth } from '../lib/hostAuthSession.js'
 import { hostCommand, hostFromLocation, hostLabel } from './hostLabel.js'
 import { createProjectDrawingEditor } from '../cadedit/projectDrawingEditor.js'
 import DiagnosticsDetails from './DiagnosticsDetails.jsx'
@@ -305,12 +306,14 @@ export default function LeafPlatformScene() {
       }
     }
     const unsubscribe = subscribeTokenStored(tokenChanged)
+    const unsubscribeHost = subscribeHostAuth(tokenChanged)
     const offLogout = subscribeBeforeLogout(invalidateSnapshot)
     window.addEventListener('storage', changed)
     return () => {
       authGeneration.current += 1
       offLogout()
       unsubscribe()
+      unsubscribeHost()
       window.removeEventListener('storage', changed)
     }
   }, [])
@@ -593,7 +596,9 @@ export default function LeafPlatformScene() {
       })
       const snapshot = await editor.readVersion(scope.input_version_id)
       if (!stillSignedIn()) return
-      const outcome = await bridge.openSnapshot(snapshot, ready, stillSignedIn)
+      const outcome = await bridge.openSnapshot(ready.protocolVersion === 'leaf.web-bridge.v2'
+        ? { versionId: snapshot.versionId, expectedSha256: snapshot.source_sha256 }
+        : snapshot, ready, stillSignedIn)
       if (stillSignedIn()) setSnapshotOutcome({ org: scope.organization_id, status: outcome.status })
     }, 'open_snapshot')
   }
