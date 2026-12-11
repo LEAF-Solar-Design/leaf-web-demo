@@ -161,6 +161,11 @@ def run_once(
             _active_tenants.remove(change.tenant_id)
 
 
+# Harness contention codes: another job holds the tenant repository. The row is
+# deferred like a transport loss, never failed, so a duplicate can never fail a build.
+_DEFER_CODES = frozenset({"customization_harness_unavailable", "customization_tenant_repo_busy"})
+
+
 def _run_claimed(service: CustomizationService, change: Any, owner: str, lease_seconds: float) -> bool:
     guard = StageLeaseGuard(service.store, change, owner, lease_seconds)
     guard.start()
@@ -232,7 +237,7 @@ def _run_claimed(service: CustomizationService, change: Any, owner: str, lease_s
         )
         if durable.state is ChangeState.STAGED:
             return True
-        if exc.code == "customization_harness_unavailable":
+        if exc.code in _DEFER_CODES:
             if change.stage_attempt >= 3:
                 _LOG.warning(
                     "customization_stage_failed: tenant=%s change_set=%s "
