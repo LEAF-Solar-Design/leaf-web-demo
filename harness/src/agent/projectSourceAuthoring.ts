@@ -5,6 +5,7 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFil
 import { dirname, join } from "node:path";
 import type { OAuthGrantProvider } from "../ports/index.js";
 import type { RepoEditor, RepoEditResult } from "../vendor/mushy-author/ports/impl/repoEditRunner.js";
+import { authorSettlementTokens } from "../vendor/mushy-author/ports/impl/usdBudget.js";
 import type { CampaignSourceService } from "./campaignSourceIntegration.js";
 import { ProjectRepositoryEditError } from "./projectRepositoryEditCoordinator.js";
 import { nativeProjectSourceProfile } from "./nativeProjectSourceProfile.js";
@@ -253,10 +254,10 @@ export function authorProjectSource(service: CampaignSourceService, deps: Projec
         throw error;
       } finally {
         if (lease && deps.oauth.settleGrant) {
-          const tokens = (n: number | undefined) => Number.isFinite(n) ? Math.max(0, Math.trunc(n!)) : 0;
+          // Input + output + cache writes + cache reads for both model calls (authorSettlementTokens).
           await deps.oauth.settleGrant(body.tenant_id as string, lease.lease_id, {
-            usage: { cost_tokens: tokens(result?.telemetry?.input_tokens) + tokens(result?.telemetry?.output_tokens) +
-              tokens(visualTelemetry?.input_tokens) + tokens(visualTelemetry?.output_tokens) },
+            usage: { cost_tokens: Math.min(Number.MAX_SAFE_INTEGER,
+              authorSettlementTokens(result?.telemetry) + authorSettlementTokens(visualTelemetry)) },
             stop_reason: success ? "end_turn" : "error",
           });
         }

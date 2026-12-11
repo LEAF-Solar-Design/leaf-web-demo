@@ -5,6 +5,7 @@ import {
   buildScrubbedEnv, resolveAuthorEffort, resolveAuthorModel,
   resolveAuthorTimeoutMs, type AuthorSdkQuery,
 } from "../ports/impl/agentSdkRunner.js";
+import { estimateStepsUsd } from "../ports/impl/usdBudget.js";
 import { grantSecrets, redactSecrets } from "../redact.js";
 import { carriedFailureCategory, safeErrorMessage, withFailureCategory } from "./captureGuards.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
@@ -434,6 +435,7 @@ export async function runBranchTargetSession(
     const server = sdk.createSdkMcpServer({ name: "branch_author", version: "1.0.0", tools });
     const allowed = ["mcp__branch_author__fs_tenant_repo", "mcp__branch_author__submitBranchToolProposal"];
     const abort = new AbortController();
+    const authorModel = (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined);
     const query = sdk.query({
       prompt: branchAuthorUserPrompt({
         targetLabel, description: input.description,
@@ -446,7 +448,7 @@ export async function runBranchTargetSession(
         // byte-identical across builds turns the prefix into a cache read.
         systemPrompt,
         cwd: input.repoDir, env: buildScrubbedEnv(input.grant, process.env),
-        model: (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined),
+        model: authorModel,
         effort: resolveAuthorEffort(undefined),
         maxTurns: 24, settingSources: [], permissionMode: "default", tools: [],
         abortController: abort, mcpServers: { branch_author: server }, allowedTools: allowed,
@@ -462,7 +464,9 @@ export async function runBranchTargetSession(
     let outputTokens = 0;
     let costTokens = 0;
     const models = new Set<string>();
-    const messages = new Map<string | symbol, { input: number; output: number; cacheCreation: number; cacheRead: number }>();
+    const messages = new Map<string | symbol, {
+      input: number; output: number; cacheCreation: number; cacheRead: number; model: string | undefined;
+    }>();
     let finishResult!: () => void;
     const resultSeen = new Promise<void>(resolve => { finishResult = resolve; });
     const timeoutMs = options.timeoutMs ?? resolveAuthorTimeoutMs(undefined);
@@ -493,7 +497,8 @@ export async function runBranchTargetSession(
           messages.set(id, { input: Math.max(previous?.input ?? 0, usage.input_tokens ?? 0),
             output: Math.max(previous?.output ?? 0, usage.output_tokens ?? 0),
             cacheCreation: Math.max(previous?.cacheCreation ?? 0, usage.cache_creation_input_tokens ?? 0),
-            cacheRead: Math.max(previous?.cacheRead ?? 0, usage.cache_read_input_tokens ?? 0) });
+            cacheRead: Math.max(previous?.cacheRead ?? 0, usage.cache_read_input_tokens ?? 0),
+            model: typeof message.model === "string" ? message.model : previous?.model });
           inputTokens += usage.input_tokens ?? 0;
           outputTokens += usage.output_tokens ?? 0;
           costTokens += (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
@@ -540,7 +545,17 @@ export async function runBranchTargetSession(
     const usage = (final?.usage ?? {}) as Record<string, number>;
     const fallback = [...messages.values()].reduce((sum, message) => ({
       input: sum.input + message.input, output: sum.output + message.output,
-    }), { input: 0, output: 0 });
+      cacheCreation: sum.cacheCreation + message.cacheCreation, cacheRead: sum.cacheRead + message.cacheRead,
+    }), { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 });
+    // Money path: the SDK's total_cost_usd already prices cache writes and reads. When it is
+    // absent, charge the list-price estimate (stepUnits: writes 1.25x, reads 0.1x input) over
+    // every observed step, so a run with usage is never charged nothing.
+    const costUsd = typeof final?.total_cost_usd === "number" ? final.total_cost_usd
+      : messages.size > 0 ? estimateStepsUsd([...messages.values()].map(message => ({
+        usage: { input_tokens: message.input, output_tokens: message.output,
+          cache_creation_input_tokens: message.cacheCreation, cache_read_input_tokens: message.cacheRead },
+        model: message.model ?? authorModel,
+      }))) : undefined;
     return {
       preview: input.target === "archicad" ? "Archicad C# package authored. Awaiting server validation."
         : input.target === "revit" ? "Revit C# package authored. Awaiting server validation."
@@ -549,8 +564,11 @@ export async function runBranchTargetSession(
         turns: final ? typeof final.num_turns === "number" ? final.num_turns : turns : messages.size,
         input_tokens: usage.input_tokens ?? (final ? inputTokens : fallback.input),
         output_tokens: usage.output_tokens ?? (final ? outputTokens : fallback.output),
+        // Settled by authorGrantSettlement: cache tokens must reach the grant charge.
+        cache_creation_input_tokens: usage.cache_creation_input_tokens ?? fallback.cacheCreation,
+        cache_read_input_tokens: usage.cache_read_input_tokens ?? fallback.cacheRead,
         models: [...models],
-        ...(typeof final?.total_cost_usd === "number" ? { total_cost_usd: final.total_cost_usd } : {}),
+        ...(costUsd !== undefined ? { total_cost_usd: costUsd } : {}),
         ...(!final ? { usage_incomplete: true as const } : {}),
       },
     };

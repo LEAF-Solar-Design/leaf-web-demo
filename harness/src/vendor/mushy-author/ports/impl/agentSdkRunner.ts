@@ -50,7 +50,7 @@ import {
   snapshotTrustedStandardServicesContext,
 } from "./standardServicesRuntime.js";
 import type { StandardServicesResolver } from "./standardServicesRuntime.js";
-import { UsdBudgetMeter } from "./usdBudget.js";
+import { UsdBudgetMeter, estimateStepsUsd } from "./usdBudget.js";
 
 // --------------------------------------------------------------------------- //
 // Author spend on errors (P4-S2c, money path). A budgeted author session that
@@ -1263,8 +1263,18 @@ function telemetryFromSummary(summary: RunUsageSummary): AuthorTelemetry {
     turns: summary.turns,
     input_tokens: summary.usage_totals.input_tokens,
     output_tokens: summary.usage_totals.output_tokens,
+    // Settled by authorGrantSettlement: cache tokens must reach the grant charge.
+    cache_creation_input_tokens: summary.usage_totals.cache_creation_input_tokens,
+    cache_read_input_tokens: summary.usage_totals.cache_read_input_tokens,
   };
   if (typeof summary.total_cost_usd === "number") t.total_cost_usd = summary.total_cost_usd;
+  // Money path: with no SDK or metered figure, charge the stepUnits list-price estimate
+  // (cache writes 1.25x, reads 0.1x input) so a run with usage is never charged nothing.
+  else if (summary.per_turn.length > 0) {
+    t.total_cost_usd = estimateStepsUsd(summary.per_turn.map((step) => ({
+      usage: step as unknown as Record<string, unknown>, model: step.model,
+    })));
+  }
   if (summary.models.length > 0) t.models = summary.models;
   return t;
 }

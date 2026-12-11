@@ -186,6 +186,10 @@ export interface AuthorTelemetry {
   input_tokens?: number;
   /** Completion (output) tokens across the session. */
   output_tokens?: number;
+  /** Prompt-cache write tokens across the session (billed at 1.25x input; see usdBudget.ts). */
+  cache_creation_input_tokens?: number;
+  /** Prompt-cache read tokens across the session (billed at 0.1x input; see usdBudget.ts). */
+  cache_read_input_tokens?: number;
   /** SDK-reported total cost of the author session in USD (omitted when unknown). */
   total_cost_usd?: number;
   /** Distinct model id(s) the author session used. */

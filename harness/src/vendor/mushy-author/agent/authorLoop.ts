@@ -27,6 +27,7 @@ import { validateBranchPackage, type BranchManifest, type CadPackageTarget } fro
 import { branchCompileCheck, branchCompileDecision, branchCompileDisabled, branchHostFloor } from "./tools/branchCompileCheck.js";
 import { CSHARP_PARSER_ERROR_CODES, decodeOperatorEntities } from "./tools/decodeHtmlEntities.js";
 import { FsTenantRepo } from "./tools/fsTenantRepo.js";
+import { authorSettlementTokens } from "../ports/impl/usdBudget.js";
 import { makeApsTestRun } from "./tools/apsTestRun.js";
 import {
   REVISION_ERROR,
@@ -293,32 +294,32 @@ export function authorGrantSettlement(
   /** A refusal read by runnerAuthRefusalCode before the untrusted mark (trustRunnerAuthRefusals). */
   trustedAuthRefusal?: "oauth_org_not_allowed" | "authentication_failed",
 ): GrantSettlement {
-  const inputTokens = Math.max(0, Math.trunc(run?.telemetry?.input_tokens ?? 0));
-  const outputTokens = Math.max(0, Math.trunc(run?.telemetry?.output_tokens ?? 0));
+  // Input + output + cache writes + cache reads: a prompt-cached build settles every token it used.
+  const costTokens = authorSettlementTokens(run?.telemetry);
   if (failure === undefined) {
-    return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "end_turn" };
+    return { usage: { cost_tokens: costTokens }, stop_reason: "end_turn" };
   }
 
   const message = failure instanceof Error ? failure.message : String(failure);
   const rateLimit = message.match(/^Agent SDK rate limited(?: \(retry after ~?(\d+)s\)| \(retry horizon unknown\))?$/);
   if (rateLimit) {
     return {
-      usage: { cost_tokens: inputTokens + outputTokens },
+      usage: { cost_tokens: costTokens },
       stop_reason: "llm_rate_limited",
       ...(rateLimit[1] ? { retry_after_s: Number(rateLimit[1]) } : {}),
     };
   }
   if (message === "Agent SDK auth failure: billing_error") {
-    return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "llm_quota_exhausted" };
+    return { usage: { cost_tokens: costTokens }, stop_reason: "llm_quota_exhausted" };
   }
   const authFailure = /^Agent SDK auth failure: (oauth_org_not_allowed|authentication_failed)$/.exec(message);
   if (authFailure && failureCategory(failure) === "auth_failure") {
-    return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "error", error_code: authFailure[1]! };
+    return { usage: { cost_tokens: costTokens }, stop_reason: "error", error_code: authFailure[1]! };
   }
   if (trustedAuthRefusal === "oauth_org_not_allowed" || trustedAuthRefusal === "authentication_failed") {
-    return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "error", error_code: trustedAuthRefusal };
+    return { usage: { cost_tokens: costTokens }, stop_reason: "error", error_code: trustedAuthRefusal };
   }
-  return { usage: { cost_tokens: inputTokens + outputTokens }, stop_reason: "error" };
+  return { usage: { cost_tokens: costTokens }, stop_reason: "error" };
 }
 
 /**
