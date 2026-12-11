@@ -144,6 +144,16 @@ describe("Revit target invariants", () => {
     expect(BuildPlan.safeParse({ ...plan, change_kind: "revise", target_tool_name: "floor-bay" }).success).toBe(false);
     expect(revitTargetPrompt()).toContain("Leaf's Revit ScriptHost");
     expect(revitTargetPrompt()).toContain("Ctx.Rv.CreateWalls");
+    // Every worked example is a valid Revit package whose required inputs the build card can set.
+    const examples = revitTargetPrompt().split("\n").filter(line => /^(tool\.json )?params: \{/.test(line))
+      .map(line => JSON.parse(line.slice(line.indexOf("{"))) as { properties: Record<string, { type?: string }>; required?: string[] });
+    expect(examples).toHaveLength(2);
+    for (const params of examples) {
+      expect(() => prepareBranchPackage({ ...revitProposal, params } as never, "fixture", undefined, "revit")).not.toThrow();
+      for (const name of params.required ?? []) {
+        expect(["string", "number", "integer", "boolean"]).toContain(params.properties[name]?.type);
+      }
+    }
     const job = { ...stageJob, tool_target: "revit" };
     expect(authorStageModelView(job, "revit")).toMatchObject({ target: "revit" });
     expect(projectAuthorStageResult(JSON.stringify(job))).toMatchObject({ target: "revit" });

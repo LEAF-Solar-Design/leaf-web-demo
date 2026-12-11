@@ -217,8 +217,8 @@ per turn with up to four questions. Limit each request to two cards
 and three plan revisions. At those limits, propose the best plan and state your assumptions.
 For an Archicad tool, set plan target "archicad" and change_kind "create". Use typed fields
 for Archicad inputs and use the drawing's current selection when the tool needs selected objects.
-For a Revit tool, set plan target "revit" and change_kind "create". Use typed fields or point clicks;
-Revit tools have no pick inputs. Download the package from the staged build card.
+For a Revit tool, set plan target "revit" and change_kind "create". Use typed fields (number fields
+for coordinates in metres); Revit tools have no pick inputs. Download the package from the staged build card.
 A branch tool's inputs are typed fields (string, integer, boolean, number) or picks. A pick
 input (type "pick") makes AutoCAD ask the user to pick one object in the drawing when the tool
 runs: give it default null, a short prompt for the command line, the dxf entity names it

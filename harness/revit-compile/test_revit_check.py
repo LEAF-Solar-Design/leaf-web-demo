@@ -73,9 +73,15 @@ def test_bad_fixture_fails_compile(checker_dll: Path) -> None:
 def test_v18_banned_api_refused(checker_dll: Path, tmp_path: Path) -> None:
     package = tmp_path / "package"
     shutil.copytree(FIXTURES / "good", package)
-    (package / "main.csx").write_text('System.IO.File.ReadAllText("x");', encoding="utf-8")
+    (package / "main.csx").write_text('var n = 1;\nSystem.IO.File.ReadAllText("x");', encoding="utf-8")
     rc, doc = invoke(checker_dll, "check", str(package))
     assert rc == 1 and "V18 allowlist" in doc["error"]
+    # The refusal is a structured compile_failed report the authoring loop can parse and repair from.
+    assert doc["ok"] is False and doc["decision"] == "compile_failed" and doc["mode"] == "check"
+    assert doc["tool"] == "fixture-floor" and doc["version"] == "1.0.0"
+    assert len(doc["diagnostics"]) == 1
+    diag = doc["diagnostics"][0]
+    assert diag["code"] == "V18" and diag["file"] == "main.csx" and diag["line"] == 2 and "System.IO" in diag["message"]
 
 
 def test_good_fixture_runs_in_emulator(checker_dll: Path, tmp_path: Path) -> None:
@@ -114,6 +120,25 @@ def test_emulator_seed_prepopulates_and_tracks_moves_and_erases(checker_dll: Pat
     assert [e["uniqueId"] for e in doc["elements"]] == ["W1"]
     assert [e["uniqueId"] for e in doc["delta"]["updated"]] == ["W1"]
     assert doc["delta"]["erased"] == ["L1"]
+
+
+def test_emulator_details_preserve_elevation(checker_dll: Path, tmp_path: Path) -> None:
+    package = tmp_path / "package"
+    shutil.copytree(FIXTURES / "good", package)
+    (package / "main.csx").write_text(
+        'var runs = Ctx.Rv.CreateConduits(new[] { (new Pt(0,0,0), new Pt(0,0,3)) });\n'
+        'var walls = Ctx.Rv.CreateWalls(new[] { (new Pt(0,0,1), new Pt(4,0,1)) }, 3, 0.2);\n'
+        'return Ctx.Rv.GetDetails(runs.Concat(walls)).ToJsonString();', encoding="utf-8")
+    arg_file = tmp_path / "args.json"
+    arg_file.write_text("{}", encoding="utf-8")
+    rc, doc = invoke(checker_dll, "run", str(package), str(arg_file), "--emulate")
+    assert rc == 0 and doc["ok"], doc
+    conduit, wall = (entry["details"] for entry in json.loads(doc["returned"]))
+    # Element details keep XYZ, so a vertical run's length and endpoint elevations survive.
+    assert conduit["type"] == "Conduit" and conduit["points"] == [[0, 0, 0], [0, 0, 3]]
+    assert wall["begin"] == [0, 0, 1] and wall["end"] == [4, 0, 1] and all(len(p) == 3 for p in wall["points"])
+    # The overlay snapshot stays an XY projection.
+    assert doc["elements"][0]["points"] == [[0, 0], [0, 0]] and doc["elements"][1]["begin"] == [0, 0]
 
 
 def test_emulator_unsupported_command_fails_closed(checker_dll: Path, tmp_path: Path) -> None:

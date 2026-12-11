@@ -179,7 +179,7 @@ public sealed class RevitEmulator : ITransport
                 continue;
             }
             details.Add(new JsonObject { ["elementId"] = Id(e.UniqueId), ["type"] = e.Type, ["level"] = R(e.Level),
-                ["details"] = Snapshot(e) });
+                ["details"] = Snapshot(e, xyz: true) });
         }
         return new JsonObject { ["detailsOfElements"] = details };
     }
@@ -239,12 +239,15 @@ public sealed class RevitEmulator : ITransport
         throw RevitException.ForResponse(name, Failure(-1, $"'{name}' is not implemented by the Studio Revit emulator"));
     }
 
-    private JsonObject Snapshot(Element e)
+    // Overlay snapshots project to XY [x,y]; element details (xyz) keep elevation as [x,y,z].
+    private JsonObject Snapshot(Element e, bool xyz = false)
     {
         Pt[] pts = e.Type == "Wall" ? WallOutline(e) : e.Points;
-        var obj = new JsonObject { ["uniqueId"] = e.UniqueId, ["type"] = e.Type, ["points"] = PtArr(pts),
+        Func<Pt, JsonArray> coord = xyz ? Triple : Pair;
+        var obj = new JsonObject { ["uniqueId"] = e.UniqueId, ["type"] = e.Type,
+            ["points"] = new JsonArray(pts.Select(p => (JsonNode)coord(p)).ToArray()),
             ["closed"] = e.Type is "Wall" or "Floor" || e.Closed, ["level"] = R(e.Level) };
-        if (e.Type == "Wall") { obj["begin"] = Pair(e.Begin); obj["end"] = Pair(e.End); obj["thickness"] = R(e.Thickness); obj["height"] = R(e.Height); }
+        if (e.Type == "Wall") { obj["begin"] = coord(e.Begin); obj["end"] = coord(e.End); obj["thickness"] = R(e.Thickness); obj["height"] = R(e.Height); }
         if (e.Type == "Floor") obj["thickness"] = R(e.Thickness);
         if (e.Type == "Conduit") obj["diameter"] = R(e.Diameter);
         return obj;
@@ -300,10 +303,10 @@ public sealed class RevitEmulator : ITransport
     {
         double dx = w.End.X - w.Begin.X, dy = w.End.Y - w.Begin.Y, len = Math.Sqrt(dx * dx + dy * dy);
         double h = w.Thickness / 2, nx = -dy / len * h, ny = dx / len * h;
-        return [new(w.Begin.X + nx, w.Begin.Y + ny), new(w.End.X + nx, w.End.Y + ny),
-            new(w.End.X - nx, w.End.Y - ny), new(w.Begin.X - nx, w.Begin.Y - ny)];
+        return [new(w.Begin.X + nx, w.Begin.Y + ny, w.Begin.Z), new(w.End.X + nx, w.End.Y + ny, w.End.Z),
+            new(w.End.X - nx, w.End.Y - ny, w.End.Z), new(w.Begin.X - nx, w.Begin.Y - ny, w.Begin.Z)];
     }
     private static double R(double v) => Math.Round(v, 9) + 0.0;
     private static JsonArray Pair(Pt p) => new((JsonNode)R(p.X), (JsonNode)R(p.Y));
-    private static JsonArray PtArr(IEnumerable<Pt> points) => new(points.Select(p => (JsonNode)Pair(p)).ToArray());
+    private static JsonArray Triple(Pt p) => new((JsonNode)R(p.X), (JsonNode)R(p.Y), (JsonNode)R(p.Z));
 }

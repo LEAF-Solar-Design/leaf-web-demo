@@ -31,15 +31,15 @@ var ids = Ctx.Rv.CreateFloors(new[] { new[] { new Pt(0,0), new Pt(w,0), new Pt(w
 Ctx.Log($"created {ids.Count} floor(s)");
 return new { floors = ids.Count };
 
-Interactive tools: declare a point input with x-leaf-point on an array of 2 or 3 numbers, and params-level
-x-leaf-ui with action, mode once or toggle, and point_param naming that input. The host collects the click and
-passes coordinates in metres in Ctx.Args; x-leaf-pick is unavailable for Revit.
-Worked example point floor:
-params: {"type":"object","properties":{"point":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":3,"x-leaf-point":{"prompt":"Click floor corner"}}},"required":["point"],"x-leaf-ui":{"action":"Place Floor","mode":"once","point_param":"point"}}
+Positions: Studio tests a Revit build from its build card, which sets only typed string, number, integer and
+boolean fields. Take coordinates as number params in metres (for example x and y), never as a required array.
+x-leaf-pick is unavailable for Revit, and a required x-leaf-point input cannot be set in Studio, so do not
+require one.
+Worked example point floor (typed coordinate fields):
+params: {"type":"object","properties":{"x":{"type":"number","default":0,"description":"Floor corner X in metres"},"y":{"type":"number","default":0,"description":"Floor corner Y in metres"},"size":{"type":"integer","minimum":1,"default":2}},"required":["x","y"]}
 main.csx:
-var at = (JArray)Ctx.Args["point"];
-double x = (double)at[0], y = (double)at[1];
-var ids = Ctx.Rv.CreateFloors(new[] { new[] { new Pt(x,y), new Pt(x+2,y), new Pt(x+2,y+2), new Pt(x,y+2) } });
+double x = Ctx.Args.Value<double?>("x") ?? 0, y = Ctx.Args.Value<double?>("y") ?? 0, s = Ctx.Args.Value<double?>("size") ?? 2;
+var ids = Ctx.Rv.CreateFloors(new[] { new[] { new Pt(x,y), new Pt(x+s,y), new Pt(x+s,y+s), new Pt(x,y+s) } });
 return new { placed = ids.Count };
 After submitBranchToolProposal accepts, stop.`;
   return toolName === undefined ? prompt : `${prompt}\n\nThe approved tool name is ${toolName}. Submit the package with exactly that name.`;

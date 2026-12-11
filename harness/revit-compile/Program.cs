@@ -32,8 +32,18 @@ try
     var banned = new Regex(@"\b(System\.IO|System\.Net|System\.Diagnostics\.Process|System\.Reflection|Process\.Start|File\.|Directory\.|HttpClient|Assembly\.|#r\b)");
     foreach (var file in Directory.EnumerateFiles(dir, "*.csx", SearchOption.AllDirectories))
     {
-        var match = banned.Match(File.ReadAllText(file));
-        if (match.Success) throw new InvalidOperationException($"V18 allowlist: '{match.Value}' in {Path.GetRelativePath(dir, file)}");
+        var text = File.ReadAllText(file);
+        var match = banned.Match(text);
+        if (!match.Success) continue;
+        // A V18 refusal is a structured compile_failed report, so the author sees the rule, file and line to repair.
+        var rel = Path.GetRelativePath(dir, file).Replace('\\', '/');
+        var message = $"V18 allowlist: '{match.Value}' is not allowed (disk, network, process and reflection APIs are refused)";
+        result["ok"] = false; result["decision"] = "compile_failed";
+        result["diagnostics"] = new JArray(new JObject { ["code"] = "V18", ["file"] = rel,
+            ["line"] = text.Take(match.Index).Count(c => c == '\n') + 1, ["message"] = message });
+        result["error"] = $"{message} in {rel}";
+        Console.WriteLine(result.ToString(Formatting.None));
+        return 1;
     }
     var options = ScriptOptions.Default
         .WithReferences(typeof(Revit).Assembly, typeof(JObject).Assembly, typeof(Enumerable).Assembly, typeof(System.Text.Json.Nodes.JsonNode).Assembly)

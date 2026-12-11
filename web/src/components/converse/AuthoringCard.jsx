@@ -431,7 +431,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         const published = [next.status, next.publication?.state, decision?.status].includes('published')
         const awaitingRun = published && next.target === 'branch' && !next.branch?.last_run
         pollStopped.current = next.status === 'failed' || next.status === 'deleted' || denied || next.review?.decision === 'request_changes'
-          || (next.target === 'archicad' && next.status === 'staged')
+          || ((next.target === 'archicad' || next.target === 'revit') && next.status === 'staged')
           || ['denied', 'superseded', 'rolled_back'].includes(next.publication?.state)
           || [next.status, decision?.status].includes('denied')
           || (published && !awaitingRun)
