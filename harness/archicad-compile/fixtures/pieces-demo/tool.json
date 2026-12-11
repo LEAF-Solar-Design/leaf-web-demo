@@ -1,0 +1,20 @@
+{
+  "name": "fixture-pieces-demo",
+  "version": "1.0.0",
+  "description": "Pieces fixture: a rows x cols grid of square slabs on a named layer (layer.ensure, geom.grid, draw.region as slab), an offset border polyline (geom.offset, draw.lwpolyline), a centre circle (geom.center, draw.circle), then select.by_kind counts, entity.props and geom.area.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "rows": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3, "x-leaf-widget": "slider", "description": "Panel rows." },
+      "cols": { "type": "integer", "minimum": 1, "maximum": 10, "default": 4, "x-leaf-widget": "slider", "description": "Panel columns." },
+      "size": { "type": "number", "minimum": 0.1, "maximum": 5, "default": 1.0, "x-leaf-unit": "m", "description": "Panel side in metres." },
+      "gap": { "type": "number", "minimum": 0, "maximum": 2, "default": 0.2, "x-leaf-unit": "m", "description": "Gap between panels and border offset in metres." }
+    }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.write"],
+  "hosts": { "archicad_min": 28 },
+  "timeout_ms": 60000,
+  "idempotent": false
+}

@@ -1,5 +1,5 @@
 // Leaf Archicad ScriptHost: compiles and runs a cad-tool-package (tool.json + main.csx + lib/*.csx)
-// against the Leaf Archicad SDK. Mirrors Branch's ScriptHost contract: globals Ctx {Ac, Args, Log, Cancel}.
+// against the Leaf Archicad SDK. Mirrors Branch's ScriptHost contract: globals Ctx {Ac, Leaf, Args, Log, Cancel}.
 // Usage: check <pkgdir>  |  run <pkgdir> [args.json] [--seed <seed.json>] [--emulate]     Output: one JSON line on stdout.
 // --emulate (run only) swaps the SDK transport for the in-memory ArchicadEmulator and adds "elements" and
 // "fidelity" to the output (contract leaf.host-run/v1 section 1); check and plain run are unchanged.
@@ -244,6 +244,8 @@ sealed class RunnerCache
 public sealed class ToolContext(Archicad ac, JObject args, CancellationToken cancel)
 {
     public Archicad Ac { get; } = ac;
+    /// The Leaf Pieces v1 verbs over the same connection (Sdk/LeafPieces.cs).
+    public LeafPieces Leaf { get; } = new(ac);
     public JObject Args { get; } = args;
     public CancellationToken Cancel { get; } = cancel;
     public void Log(string line) => Ac.Log(line);

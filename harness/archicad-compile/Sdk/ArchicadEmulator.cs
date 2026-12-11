@@ -20,6 +20,9 @@ public sealed class ArchicadEmulator : ITransport
     private const int MaxFidelity = 64;
     private const int MaxCommandChars = 128;
     private const int WallOutlinePoints = 4;
+    private const int MaxLayers = 1024;
+    private const int MaxLayerNameChars = 255;
+    private const int CurveSegmentsPerTurn = 64;   // arcs and circles are stored (and previewed) as polylines
     // Tapir 2.2 / Archicad 30 ElementType JSON schema enum (case-sensitive; note "PolyLine", not "Polyline").
     private static readonly HashSet<string> ValidElementTypes = new(StringComparer.Ordinal)
     {
@@ -41,14 +44,18 @@ public sealed class ArchicadEmulator : ITransport
     private sealed class Element
     {
         public required string Guid { get; init; }
-        public required string Type { get; init; }   // "Wall" | "Slab" | "PolyLine"
-        public Pt[] Points { get; set; } = [];       // slab outline (closed ring, first not repeated) or polyline points
-        public Pt Begin { get; set; }
+        public required string Type { get; init; }   // "Wall" | "Slab" | "PolyLine" | "Circle" | "Arc"
+        public Pt[] Points { get; set; } = [];       // slab outline (closed ring, first not repeated), polyline points, or curve tessellation
+        public Pt Begin { get; set; }                // wall begin, or the origin of a circle or arc
         public Pt End { get; set; }
         public double Thickness { get; init; }
         public double Height { get; init; }
         public double Level { get; set; }
         public bool Closed { get; init; }
+        public double Radius { get; init; }
+        public double BegAngle { get; init; }        // radians, counter-clockwise
+        public double EndAngle { get; init; }
+        public int? LayerIndex { get; init; }
         /// Loaded from the drawing seed: the tool can query and edit it, the snapshot omits it until it moves.
         public bool Seeded { get; set; }
         public int PointCount => Type == "Wall" ? WallOutlinePoints : Points.Length;
@@ -56,6 +63,7 @@ public sealed class ArchicadEmulator : ITransport
         public Element Translated(string guid, double dx, double dy, double dz) => new()
         {
             Guid = guid, Type = Type, Thickness = Thickness, Height = Height, Closed = Closed,
+            Radius = Radius, BegAngle = BegAngle, EndAngle = EndAngle, LayerIndex = LayerIndex,
             Points = Points.Select(p => new Pt(p.X + dx, p.Y + dy)).ToArray(),
             Begin = new Pt(Begin.X + dx, Begin.Y + dy), End = new Pt(End.X + dx, End.Y + dy), Level = Level + dz,
         };
@@ -66,6 +74,8 @@ public sealed class ArchicadEmulator : ITransport
     private readonly Dictionary<string, Element> _byGuid = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<(string Code, string Message)> _fidelity = new() { ("emulated_host", "Ran against the Studio Archicad emulator, not Archicad.") };
     private readonly HashSet<string> _fidelityKeys = new(StringComparer.Ordinal);
+    // Layer attributes: index 1 is Archicad's built-in layer; CreateLayers appends (bounded by MaxLayers).
+    private readonly List<(int Index, string Guid, string Name)> _layers = new() { (1, "00000000-0000-0000-0000-000000000001", "Archicad Layer") };
     private long _points;
 
     /// Latched once a cap is passed; the run must then fail closed with "emulator_cap_exceeded".
@@ -83,6 +93,10 @@ public sealed class ArchicadEmulator : ITransport
                 "CreateSlabs" => CreateSlabs(command, parameters),
                 "CreateWalls" => CreateWalls(command, parameters),
                 "CreatePolylines" => CreatePolylines(command, parameters),
+                "CreateCircles" => CreateCurves(command, parameters, arc: false),
+                "CreateArcs" => CreateCurves(command, parameters, arc: true),
+                "CreateLayers" => CreateLayers(command, parameters),
+                "GetAttributesByType" => GetAttributesByType(command, parameters),
                 "GetElementsByType" => GetElementsByType(command, parameters),
                 "GetSelectedElements" => GetSelectedElements(),
                 "GetDetailsOfElements" => GetDetails(command, parameters),
@@ -229,7 +243,7 @@ public sealed class ArchicadEmulator : ITransport
             if (outline.Length < 3) throw Bad(cmd, "a slab polygon needs at least 3 distinct points");
             var thickness = Num(cmd, item, "thickness");
             if (thickness <= 0) throw Bad(cmd, "'thickness' must be positive");
-            pending.Add(new Element { Guid = NewGuid(), Type = "Slab", Points = outline, Thickness = thickness, Level = Num(cmd, item, "level") });
+            pending.Add(new Element { Guid = NewGuid(), Type = "Slab", Points = outline, Thickness = thickness, Level = Num(cmd, item, "level"), LayerIndex = LayerOf(cmd, item) });
             pts += outline.Length;
         }
         return Commit(pending);
@@ -267,10 +281,100 @@ public sealed class ArchicadEmulator : ITransport
             if (_points + pts + coords.Count > MaxPoints) throw Cap();
             if (coords.Count < 2) throw Bad(cmd, "a polyline needs at least 2 points");
             var points = coords.Select(c => Coord(cmd, c)).ToArray();
-            pending.Add(new Element { Guid = NewGuid(), Type = "PolyLine", Points = points, Closed = points.Length >= 3 && points[0] == points[^1] });
+            pending.Add(new Element { Guid = NewGuid(), Type = "PolyLine", Points = points, Closed = points.Length >= 3 && points[0] == points[^1], LayerIndex = LayerOf(cmd, item) });
             pts += points.Length;
         }
         return Commit(pending);
+    }
+
+    /// CreateCircles / CreateArcs: origin {x, y}, radius > 0, arcs also begAngle and endAngle in radians
+    /// (counter-clockwise). Stored as their tessellation so the preview and the point cap see real geometry.
+    private JsonNode CreateCurves(string cmd, JsonObject p, bool arc)
+    {
+        var data = Arr(cmd, p, arc ? "arcsData" : "circlesData");
+        var pending = new List<Element>(Math.Min(data.Count, MaxElements));
+        long pts = 0;
+        foreach (var item in data)
+        {
+            if (_order.Count + pending.Count >= MaxElements) throw Cap();
+            var origin = Coord(cmd, (item as JsonObject)?["origin"]);
+            var radius = Num(cmd, item, "radius");
+            if (radius <= 0) throw Bad(cmd, "'radius' must be positive");
+            double beg = 0, end = 2 * Math.PI;
+            if (arc)
+            {
+                beg = Num(cmd, item, "begAngle");
+                end = Num(cmd, item, "endAngle");
+                if (beg == end) throw Bad(cmd, "'begAngle' and 'endAngle' must differ");
+            }
+            var layer = LayerOf(cmd, item);
+            var points = Tessellate(origin, radius, beg, end, closed: !arc);
+            if (_points + pts + points.Length > MaxPoints) throw Cap();
+            pending.Add(new Element
+            {
+                Guid = NewGuid(), Type = arc ? "Arc" : "Circle", Begin = origin, Radius = radius,
+                BegAngle = beg, EndAngle = end, Points = points, Closed = !arc, LayerIndex = layer,
+            });
+            pts += points.Length;
+        }
+        if (pending.Count > 0) Note("emulated_curve", "Arcs and circles are previewed as polylines (64 segments per full turn).");
+        return Commit(pending);
+    }
+
+    /// GetAttributesByType: only "Layer" is emulated; answers {attributes: [{attributeId, index, name}]}.
+    private JsonNode GetAttributesByType(string cmd, JsonObject p)
+    {
+        var type = Str(cmd, p, "attributeType");
+        if (!string.Equals(type, "Layer", StringComparison.Ordinal))
+        {
+            Note("unsupported_attribute_type", type);
+            throw Bad(cmd, $"attributeType '{type}' is not emulated (only 'Layer')");
+        }
+        return new JsonObject
+        {
+            ["attributes"] = new JsonArray(_layers.Select(l => (JsonNode)new JsonObject
+            {
+                ["attributeId"] = new JsonObject { ["guid"] = l.Guid }, ["index"] = l.Index, ["name"] = l.Name,
+            }).ToArray()),
+        };
+    }
+
+    /// CreateLayers: one attributeId (or error item) per layerDataArray entry, in order. An existing name
+    /// (case-insensitive) is an error item unless overwriteExisting is true, which answers the existing layer.
+    private JsonNode CreateLayers(string cmd, JsonObject p)
+    {
+        var data = Arr(cmd, p, "layerDataArray");
+        var overwrite = p["overwriteExisting"] is JsonNode o
+            ? (o is JsonValue ov && ov.TryGetValue<bool>(out var b) ? b : throw Bad(cmd, "'overwriteExisting' must be a boolean"))
+            : false;
+        var names = new List<string>(Math.Min(data.Count, MaxLayers));
+        foreach (var item in data)
+        {
+            if (names.Count >= MaxLayers) throw Bad(cmd, $"at most {MaxLayers} layers per call");
+            names.Add((item as JsonObject)?["name"] is JsonValue v && v.TryGetValue<string>(out var s)
+                      && !string.IsNullOrWhiteSpace(s) && s.Length <= MaxLayerNameChars
+                ? s : throw Bad(cmd, $"'name' must be a non-empty string of at most {MaxLayerNameChars} characters"));
+        }
+        var fresh = names.Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count(n => !_layers.Any(l => string.Equals(l.Name, n, StringComparison.OrdinalIgnoreCase)));
+        if (_layers.Count + fresh > MaxLayers) throw Bad(cmd, $"the emulator holds at most {MaxLayers} layers");
+        var results = new JsonArray();
+        foreach (var name in names)
+        {
+            var existing = _layers.FindIndex(l => string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (existing >= 0 && !overwrite)
+            {
+                results.Add(new JsonObject { ["error"] = new JsonObject { ["code"] = -1, ["message"] = $"layer already exists: {name}" } });
+                continue;
+            }
+            if (existing < 0)
+            {
+                _layers.Add((_layers[^1].Index + 1, NewGuid(), name));
+                existing = _layers.Count - 1;
+            }
+            results.Add(new JsonObject { ["attributeId"] = new JsonObject { ["guid"] = _layers[existing].Guid } });
+        }
+        return new JsonObject { ["attributeIds"] = results };
     }
 
     private JsonNode GetElementsByType(string cmd, JsonObject p)
@@ -314,15 +418,21 @@ public sealed class ArchicadEmulator : ITransport
                     ["thickness"] = R(e.Thickness), ["level"] = 0.0, ["zCoordinate"] = R(e.Level),
                     ["polygonOutline"] = ClosedOutline(e.Points), ["holes"] = new JsonArray(),
                 },
+                "Circle" or "Arc" => new JsonObject
+                {
+                    ["origin"] = XY(e.Begin), ["radius"] = R(e.Radius), ["begAngle"] = R(e.BegAngle), ["endAngle"] = R(e.EndAngle),
+                },
                 _ => new JsonObject
                 {
                     ["coordinates"] = new JsonArray(e.Points.Select(pt => (JsonNode)XY(pt)).ToArray()), ["arcs"] = new JsonArray(),
                 },
             };
-            details.Add(new JsonObject
+            var entry = new JsonObject
             {
                 ["elementId"] = new JsonObject { ["guid"] = e.Guid }, ["type"] = e.Type, ["floorIndex"] = 0, ["details"] = body,
-            });
+            };
+            if (e.LayerIndex is int layerIndex) entry["layerIndex"] = layerIndex;   // only for elements placed on a named layer
+            details.Add(entry);
         }
         return new JsonObject { ["detailsOfElements"] = details };
     }
@@ -454,6 +564,37 @@ public sealed class ArchicadEmulator : ITransport
     }
 
     private static Pt Coord(string cmd, JsonNode? n) => new(Num(cmd, n, "x"), Num(cmd, n, "y"));
+
+    /// Optional "layerIndex" of a create item: absent -> null (tool default layer); present -> an existing layer index.
+    private int? LayerOf(string cmd, JsonNode? item)
+    {
+        if ((item as JsonObject)?["layerIndex"] is null) return null;
+        var d = Num(cmd, item, "layerIndex");
+        if (d != Math.Floor(d) || d < 1 || d > int.MaxValue || !_layers.Any(l => l.Index == (int)d))
+            throw Bad(cmd, $"'layerIndex' {d} is not an existing layer");
+        return (int)d;
+    }
+
+    /// Counter-clockwise points from beg to end (radians); a full turn when closed (closing point not repeated).
+    private static Pt[] Tessellate(Pt origin, double radius, double beg, double end, bool closed)
+    {
+        const double turn = 2 * Math.PI;
+        double sweep = closed ? turn : end - beg;
+        if (!closed)
+        {
+            sweep -= turn * Math.Floor(sweep / turn);
+            if (sweep == 0) sweep = turn;
+        }
+        int segments = Math.Max(2, (int)Math.Ceiling(sweep / turn * CurveSegmentsPerTurn));
+        int count = closed ? segments : segments + 1;
+        var pts = new Pt[count];
+        for (int i = 0; i < count; i++)
+        {
+            double a = beg + sweep * i / segments;
+            pts[i] = new Pt(origin.X + radius * Math.Cos(a), origin.Y + radius * Math.Sin(a));
+        }
+        return pts;
+    }
 
     private static string GuidOf(string cmd, JsonNode? item) => Str(cmd, (item as JsonObject)?["elementId"], "guid");
 
