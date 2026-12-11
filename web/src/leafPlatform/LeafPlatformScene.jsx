@@ -58,10 +58,11 @@ function snapshotMessage(status, hostName = 'AutoCAD') {
   return `${hostName} could not open the saved version.`
 }
 
-function syncStatus({ cursor, head }, hostName = 'AutoCAD') {
+function syncStatus({ cursor, head }, hostName = 'AutoCAD', canPull = true) {
   if (cursor == null) return 'Not published from this drawing yet.'
   if (head == null || head < cursor) return `${hostName} has version ${cursor}.`
   if (head === cursor) return `Up to date with version ${cursor}.`
+  if (!canPull) return `Studio has version ${head}. Pulling into ${hostName} is not supported in this version.`
   return `Studio has version ${head}. Pull to update ${hostName}.`
 }
 
@@ -83,9 +84,12 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking, ho
   const onPublishedRef = useRef(onPublished)
   onPublishedRef.current = onPublished
   const hostName = hostLabel(host)
-  const { drawingStoreId, cursor, pendingPull } = sync || {}
+  // Archicad and Revit v1 refuse every apply_plan, so Pull is neither offered nor required there.
+  const canPull = host !== 'archicad' && host !== 'revit' && ready?.capabilities?.apply !== false
+  const { drawingStoreId, cursor } = sync || {}
+  const pendingPull = canPull && !!sync?.pendingPull
   useEffect(() => {
-    onPendingPullChange?.(!!pendingPull)
+    onPendingPullChange?.(pendingPull)
   }, [onPendingPullChange, pendingPull])
 
   useEffect(() => {
@@ -199,7 +203,7 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking, ho
         const status = await drawingApi.getDrawingSyncStatus(drawingStoreId)
         if (!live || document.hidden || operation.current || !Number.isSafeInteger(status?.head)) return
         const requested = status.pull_requested_version
-        const pendingPull = status.pending_pull === true && Number.isSafeInteger(requested) && requested <= status.head
+        const pendingPull = canPull && status.pending_pull === true && Number.isSafeInteger(requested) && requested <= status.head
         setSync((value) => ({ ...value, head: status.head, pendingPull }))
         if (pendingPull && (cursor == null || requested > cursor)) {
           void run('pull')
@@ -211,19 +215,19 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking, ho
       }
     }, 5000)
     return () => { live = false; clearInterval(timer) }
-  }, [cursor, drawingStoreId, flushAck, ready, run, working])
+  }, [canPull, cursor, drawingStoreId, flushAck, ready, run, working])
 
   return <div className="leaf-platform-summary" aria-label="Drawing sync">
     <h2>Drawing sync</h2>
     {sync?.drawingStoreId && <>
-      <p title={sync.drawingStoreId}>{syncStatus(sync, hostName)}</p>
+      <p title={sync.drawingStoreId}>{syncStatus(sync, hostName, canPull)}</p>
       <div className="leaf-platform-actions">
-        <button type="button" disabled={(sync.cursor == null && !sync.pendingPull) || !!working} onClick={() => run('pull')}>Pull</button>
-        <button type="button" disabled={!!working || !!sync.pendingPull} onClick={() => run('publish')}>{sync.cursor == null ? 'Publish drawing' : 'Publish'}</button>
+        {canPull && <button type="button" disabled={(sync.cursor == null && !pendingPull) || !!working} onClick={() => run('pull')}>Pull</button>}
+        <button type="button" disabled={!!working || pendingPull} onClick={() => run('publish')}>{sync.cursor == null ? 'Publish drawing' : 'Publish'}</button>
       </div>
     </>}
     <p aria-live="polite">{sync?.message}</p>
-    {sync?.pendingPull && sync.cursor == null && <p role="status">Studio requested sync — Pull Studio's changes before publishing.</p>}
+    {pendingPull && sync.cursor == null && <p role="status">Studio requested sync — Pull Studio's changes before publishing.</p>}
   </div>
 }
 
