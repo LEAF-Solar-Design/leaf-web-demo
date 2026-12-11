@@ -135,8 +135,10 @@ python scripts/start-local.py --slim-dir /path/to/leaf-studio
 ```
 
 Pro Studio opens at `http://127.0.0.1:5175`; Slim Studio at
-`http://127.0.0.1:8080`. The launcher prints the actual Pro URL if its port
-moves. Data persists in `~/leaf-local` (or `--data-dir DIR`). To inspect the
+`http://127.0.0.1:8080`. The launcher passes `--strict-ports`, so a busy port
+stops the launch with a message instead of moving the web port. The web dev
+server also proxies `/api` to the local app, so `http://127.0.0.1:5175` is the
+one origin CAD hosts need. Data persists in `~/leaf-local` (or `--data-dir DIR`). To inspect the
 launcher environment without starting services, use `--print-env`; secrets are
 redacted. Ctrl-C stops the stack.
 
@@ -145,10 +147,14 @@ For the AutoCAD palette, click **Sign in** and enter the code printed by the
 launcher. Each code works once. The launcher prints a fresh code when the
 current one is used or expires after five failed attempts.
 Full mode allows browser requests from `127.0.0.1:5175` and `localhost:5175`
-by default. If Pro Studio uses another port, include its origin in
-`LEAF_CORS_ORIGINS` before starting the launcher.
+by default.
 
 On Windows, run `scripts/build-local-checkers.ps1` once for Archicad tool compile checks.
+AutoCAD tool builds need the Branch compile checker: publish
+`harness/branch-compile/ToolCheckPortable.csproj` self-contained into
+`<data>/bin/branch-compile` (or pass `--compile-checker DIR`) with its `refs/`
+folder beside it. The launcher uses it when present and prints a hint when not.
+In full mode, staged tools are approved inline by the local owner.
 In full mode, set these variables for the Archicad or Revit Leaf bridge using the
 paths and URL printed by the launcher.
 

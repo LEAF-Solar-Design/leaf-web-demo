@@ -89,8 +89,37 @@ def validate_llm_base_url(url: str) -> str:
     return trimmed
 
 
+COMPILE_CHECKER_NAMES = ("tool-check", "tool-check-portable", "tool-check-portable.exe")
+
+
+def find_compile_checker(directory: Path | None) -> dict[str, str] | None:
+    """Return the Branch compile checker binary and refs in DIR, or None. Never raises."""
+    if directory is None:
+        return None
+    try:
+        refs = directory / "refs"
+        if not refs.is_dir():
+            return None
+        for name in COMPILE_CHECKER_NAMES:
+            candidate = directory / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return {"bin": str(candidate), "refs": str(refs)}
+    except OSError:
+        return None
+    return None
+
+
+def compile_checker_hint() -> str:
+    rid = ("win-x64" if os.name == "nt" else
+           "osx-arm64" if sys.platform == "darwin" else "linux-x64")
+    return ("AutoCAD tool builds need the Branch compile checker (tool-check plus refs/) in "
+            "--compile-checker: dotnet publish harness/branch-compile/ToolCheckPortable.csproj "
+            f"-r {rid} --self-contained")
+
+
 def build_env(base: dict, layout: dict, *, database_url: str | None,
-              identity: dict | None, signer: dict | None = None) -> dict:
+              identity: dict | None, signer: dict | None = None,
+              compile_checker: Path | None = None) -> dict:
     env = dict(base)
     env.update({
         "APS_LIVE": "0", "LEAF_OFFLINE_MODE": "1", "LEAF_RUNTIME_ENV": "local",
@@ -105,6 +134,10 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
         "LEAF_BIND_HOST": "127.0.0.1",
     })
     env.setdefault("LEAF_TENANT_GIT_DIR", str(layout["tenant-git"]))
+    found_checker = find_compile_checker(compile_checker)
+    if found_checker is not None:
+        env.setdefault("LEAF_BRANCH_COMPILE_BIN", found_checker["bin"])
+        env.setdefault("LEAF_BRANCH_COMPILE_REFS", found_checker["refs"])
     if database_url:
         if identity is None:
             raise ValueError("identity is required with DATABASE_URL")
@@ -125,6 +158,8 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
                 "LEAF_HARNESS_SECRET": identity["harness_secret"],
                 "LEAF_TENANT_TOOLS_DIR": str(layout["tenant-tools"]),
                 "LEAF_PLUGIN_BUILDER": "all",
+                "LEAF_STUDIO_INLINE_REVIEW": "internal",
+                "LEAF_CUSTOMIZATION_INTERNAL_TENANTS": LOCAL_ORG_ID,
         }.items():
             env.setdefault(key, value)
         if signer is not None:
@@ -325,6 +360,8 @@ def main(argv=None) -> int:
     parser.add_argument("--slim-web-port", type=int, default=8080)
     parser.add_argument("--print-env", action="store_true")
     parser.add_argument("--no-web", action="store_true")
+    parser.add_argument("--compile-checker", type=Path,
+                        help="Branch compile checker dir (default <data>/bin/branch-compile)")
     args = parser.parse_args(argv)
     database_url = os.environ.get("DATABASE_URL")
     try:
@@ -351,8 +388,10 @@ def main(argv=None) -> int:
         signer = ensure_local_signer(layout["identity"]) if database_url else None
         if database_url and not args.print_env:
             seed_database(repo, database_url)
+        checker_dir = (args.compile_checker.expanduser().resolve() if args.compile_checker
+                       else layout["bin"] / "branch-compile")
         env = build_env(os.environ, layout, database_url=database_url, identity=identity,
-                        signer=signer)
+                        signer=signer, compile_checker=checker_dir)
         if args.print_env:
             shown = {key: _redact_env_value(key, value) for key, value in env.items()
                      if os.environ.get(key) != value}
@@ -364,7 +403,8 @@ def main(argv=None) -> int:
         ready = layout["state"] / "ready.json"
         ready.unlink(missing_ok=True)
         command = [sys.executable, str(repo / "scripts" / "start-leaf.py"),
-                   "--with-harness", "--no-canonical-worker", "--ready-file", str(ready)]
+                   "--with-harness", "--no-canonical-worker", "--strict-ports",
+                   "--ready-file", str(ready)]
         if args.no_web:
             command.append("--no-web")
         previous_term = signal.signal(signal.SIGTERM, _operator_stop)
@@ -420,6 +460,8 @@ def main(argv=None) -> int:
                 print(f"Slim Studio: http://127.0.0.1:{args.slim_web_port}", flush=True)
             print(f"Local LLM: {llm_url} ({args.llm_model})", flush=True)
             print(f"Data: {root}", flush=True)
+            if not env.get("LEAF_BRANCH_COMPILE_BIN"):
+                print(compile_checker_hint(), flush=True)
             if login_hash is not None:
                 code = mint_login_code(layout["identity"])
                 if "web" in ports:

@@ -63,7 +63,27 @@ function trackAuthCompleted(ok) {
 // Explicit service mode also keeps auth failures on the signed-out gate; it
 // must never trigger the unconfigured-human demo fallback.
 const humanAuthConfigured = !!(DOMAIN && CLIENT_ID && AUDIENCE)
+// True only after a loopback page confirmed start-local's one-time sign-in route.
+let localLoginAvailable = false
 export let authConfigured = humanAuthConfigured || serviceState().mode
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+
+// Loopback hosts only: production hosts never send this probe. Errors are swallowed.
+export async function probeLocalLogin(win = window) {
+  try {
+    if (!win || !LOOPBACK_HOSTS.has(win.location.hostname)) return false
+    const response = await win.fetch(`${API_BASE}/api/local/login`, { cache: 'no-store' })
+    if (response.status !== 200) return false
+    const body = await response.json()
+    if (body?.enabled !== true) return false
+    localLoginAvailable = true
+    authConfigured = true
+    return true
+  } catch {
+    return false
+  }
+}
 
 // Token-arrival seam. The `storage` event only fires in OTHER tabs, so a
 // same-tab write (the post-callback code exchange below) is invisible to every
@@ -76,7 +96,7 @@ const beforeLogoutListeners = new Set()
 
 serviceSession().subscribe(() => {
   const state = serviceState()
-  authConfigured = humanAuthConfigured || state.mode
+  authConfigured = humanAuthConfigured || state.mode || localLoginAvailable
   for (const listener of tokenStoredListeners) {
     try { listener(state.identity ? `service:${state.selector}:${state.generation}` : null) } catch { /* observer */ }
   }
