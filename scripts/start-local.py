@@ -28,7 +28,8 @@ KEY_ENV = "LEAF_PROVIDER_KEY_LOCAL"
 
 def data_layout(root: Path) -> dict[str, Path]:
     layout = {name: root / name for name in
-              ("drawings", "uploads", "tenants", "grants", "sessions", "state", "identity")}
+              ("drawings", "uploads", "tenants", "grants", "sessions", "state", "identity",
+               "tenant-tools", "bin")}
     for directory in layout.values():
         directory.mkdir(parents=True, exist_ok=True)
     return layout
@@ -78,7 +79,7 @@ def validate_llm_base_url(url: str) -> str:
 
 
 def build_env(base: dict, layout: dict, *, database_url: str | None,
-              identity: dict | None) -> dict:
+              identity: dict | None, signer: dict | None = None) -> dict:
     env = dict(base)
     env.update({
         "APS_LIVE": "0", "LEAF_OFFLINE_MODE": "1", "LEAF_RUNTIME_ENV": "local",
@@ -107,8 +108,16 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
                 "LEAF_CUSTOMIZATION_DB": str(layout["state"] / "customization.db"),
                 "LEAF_CUSTOMIZATION_CONFIRMATION_SECRET": identity["customization_secret"],
                 "LEAF_HARNESS_SECRET": identity["harness_secret"],
+                "LEAF_TENANT_TOOLS_DIR": str(layout["tenant-tools"]),
+                "LEAF_PLUGIN_BUILDER": "all",
         }.items():
             env.setdefault(key, value)
+        if signer is not None:
+            env.setdefault("LEAF_TOOL_SIGNER_KEY_FILE", signer["signer_pem"])
+        checker = layout["bin"] / ("archicad-check-win/archicad-check.exe" if os.name == "nt"
+                                   else "archicad-check")
+        if checker.is_file():
+            env.setdefault("LEAF_ARCHICAD_COMPILE_BIN", str(checker))
     else:
         env.pop("DATABASE_URL", None)
         env["LEAF_AUTH_LIVE"] = "0"
@@ -176,6 +185,20 @@ def ensure_identity(identity_dir: Path) -> dict:
     token = f"{head}.{body}.{_b64(signature)}"
     _atomic_write(identity_dir / "token", token + "\n", 0o600)
     return {"jwks_file": str(jwks_file), "token": token, **identity_secrets}
+
+
+def ensure_local_signer(identity_dir: Path) -> dict:
+    signer_pem = identity_dir / "local-signer.pem"
+    keyring = identity_dir / "local-keyring.json"
+    server_dir = str(Path(__file__).resolve().parent.parent / "server")
+    sys.path.insert(0, server_dir)
+    try:
+        from branch_tools.online_signer import generate_local_signer
+
+        key_id = generate_local_signer(signer_pem, keyring)
+    finally:
+        sys.path.remove(server_dir)
+    return {"signer_pem": str(signer_pem), "keyring": str(keyring), "key_id": key_id}
 
 
 def seed_database(repo: Path, database_url: str) -> None:
@@ -308,9 +331,11 @@ def main(argv=None) -> int:
     repo = Path(__file__).resolve().parent.parent
     try:
         identity = ensure_identity(layout["identity"]) if database_url else None
+        signer = ensure_local_signer(layout["identity"]) if database_url else None
         if database_url and not args.print_env:
             seed_database(repo, database_url)
-        env = build_env(os.environ, layout, database_url=database_url, identity=identity)
+        env = build_env(os.environ, layout, database_url=database_url, identity=identity,
+                        signer=signer)
         if args.print_env:
             shown = {key: _redact_env_value(key, value) for key, value in env.items()
                      if os.environ.get(key) != value}
@@ -380,6 +405,11 @@ def main(argv=None) -> int:
                       f"{layout['identity'] / 'token'} (paste into the browser console: "
                       "localStorage.setItem('leaf.jwt', '<contents of that file>'))",
                       flush=True)
+            if signer is not None:
+                print("CAD hosts (Archicad/Revit Leaf bridge): set LEAF_LOCAL_MODE=1 "
+                      f"LEAF_PLATFORM_ORIGIN={pro_url}\n"
+                      f"  LEAF_LOCAL_TOKEN_FILE={layout['identity'] / 'token'} "
+                      f"LEAF_LOCAL_KEYRING_FILE={signer['keyring']}", flush=True)
             while pro.poll() is None:
                 if any(proc.poll() is not None for proc in slim):
                     raise RuntimeError("Slim Studio exited")

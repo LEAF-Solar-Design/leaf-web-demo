@@ -1,14 +1,18 @@
 """Canonical online signing for tenant-bound envelopes and revocations.
 
-Key material stays in KMS in production. LocalKeySigner is a test adapter.
+Key material stays in KMS in production. Offline mode can opt into a local key.
 """
 from __future__ import annotations
 
+import argparse
+import base64
 import hashlib
 import json
 import os
 import re
+import tempfile
 from datetime import datetime
+from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
@@ -19,6 +23,7 @@ from tool_envelopes import valid_identity
 
 _ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 _ENV = "LEAF_TOOL_SIGNER_KMS_KEY_ID"
+_MAX_PEM_BYTES = 16 * 1024
 
 
 class SignerUnavailable(RuntimeError):
@@ -183,10 +188,27 @@ def sign_revocations(signer, *, entries, issued_at) -> bytes:
                             "issued_at": issued_at})
 
 
+def _load_local_key(path: Path):
+    if not path.is_file():
+        raise ValueError("local signer key must be a file")
+    with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size > _MAX_PEM_BYTES:
+            raise ValueError("local signer key exceeds its size limit")
+        return serialization.load_pem_private_key(stream.read(_MAX_PEM_BYTES), password=None)
+
+
 def configured_signer() -> Signer | None:
     key = os.environ.get(_ENV)
     if not key:
-        return None
+        if os.environ.get("LEAF_OFFLINE_MODE") != "1":
+            return None
+        pem_path = os.environ.get("LEAF_TOOL_SIGNER_KEY_FILE")
+        if not pem_path:
+            return None
+        try:
+            return LocalKeySigner(_load_local_key(Path(pem_path)))
+        except Exception:
+            raise SignerUnavailable("local signer unavailable") from None
     try:
         import boto3
         from botocore.config import Config
@@ -196,3 +218,54 @@ def configured_signer() -> Signer | None:
         return KmsSigner(key, client)
     except Exception:
         raise SignerUnavailable("signer configuration unavailable") from None
+
+
+def generate_local_signer(pem_path, keyring_path) -> str:
+    """Initialize a private PEM and publish its public keyring for local hosts."""
+    pem_path, keyring_path = Path(pem_path), Path(keyring_path)
+    if pem_path.resolve() == keyring_path.resolve():
+        raise ValueError("PEM and keyring paths must be distinct")
+    keyring_path.parent.mkdir(parents=True, exist_ok=True)
+    if pem_path.exists():
+        key = _load_local_key(pem_path)
+    else:
+        pem_path.parent.mkdir(parents=True, exist_ok=True)
+        key = ec.generate_private_key(ec.SECP256R1())
+        pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption())
+        fd = os.open(pem_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(pem)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError:
+            pem_path.unlink(missing_ok=True)
+            raise
+
+    signer = LocalKeySigner(key)
+    spki = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    keyring = {"schema": "leaf.local-keyring.v1", "keys": [{
+        "key_id": signer.key_id, "alg": "ECDSA_P256_SHA256", "spki_der_b64": base64.b64encode(spki).decode("ascii"),
+    }]}
+    fd, temp_path = tempfile.mkstemp(dir=keyring_path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(keyring, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, keyring_path)
+    except BaseException:
+        Path(temp_path).unlink(missing_ok=True)
+        raise
+    return signer.key_id
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Manage the offline local tool signer.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    init_local = commands.add_parser("init-local", help="Create or reuse a local signing key.")
+    init_local.add_argument("--pem", required=True, type=Path)
+    init_local.add_argument("--keyring", required=True, type=Path)
+    args = parser.parse_args()
+    print(generate_local_signer(args.pem, args.keyring))
