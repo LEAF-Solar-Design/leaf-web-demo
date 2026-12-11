@@ -20,11 +20,28 @@ public sealed class ArchicadEmulator : ITransport
     private const int MaxFidelity = 64;
     private const int MaxCommandChars = 128;
     private const int WallOutlinePoints = 4;
+    // Tapir 2.2 / Archicad 30 ElementType JSON schema enum (case-sensitive; note "PolyLine", not "Polyline").
+    private static readonly HashSet<string> ValidElementTypes = new(StringComparer.Ordinal)
+    {
+        "Wall", "Column", "Beam", "Window", "Door", "Object", "Lamp", "Slab", "Roof", "Mesh",
+        "Dimension", "RadialDimension", "LevelDimension", "AngleDimension", "Text", "Label",
+        "Zone", "Hatch", "Line", "PolyLine", "Arc", "Circle", "Spline", "Hotspot", "CutPlane",
+        "Camera", "CamSet", "Group", "SectElem", "Drawing", "Picture", "Detail", "Elevation",
+        "InteriorElevation", "Worksheet", "Hotlink", "CurtainWall", "CurtainWallSegment",
+        "CurtainWallFrame", "CurtainWallPanel", "CurtainWallJunction", "CurtainWallAccessory",
+        "Shell", "Skylight", "Morph", "ChangeMarker", "Stair", "Riser", "Tread", "StairStructure",
+        "Railing", "RailingToprail", "RailingHandrail", "RailingRail", "RailingPost",
+        "RailingInnerPost", "RailingBaluster", "RailingPanel", "RailingSegment", "RailingNode",
+        "RailingBalusterSet", "RailingPattern", "RailingToprailEnd", "RailingHandrailEnd",
+        "RailingRailEnd", "RailingToprailConnection", "RailingHandrailConnection",
+        "RailingRailConnection", "RailingEndFinish", "BeamSegment", "ColumnSegment",
+        "Opening", "SymbolLabel",
+    };
 
     private sealed class Element
     {
         public required string Guid { get; init; }
-        public required string Type { get; init; }   // "Wall" | "Slab" | "Polyline"
+        public required string Type { get; init; }   // "Wall" | "Slab" | "PolyLine"
         public Pt[] Points { get; set; } = [];       // slab outline (closed ring, first not repeated) or polyline points
         public Pt Begin { get; set; }
         public Pt End { get; set; }
@@ -186,7 +203,7 @@ public sealed class ArchicadEmulator : ITransport
                 {
                     var points = Ring(p, "points", 2);
                     var closed = (p as JsonObject)?["closed"] is JsonValue c && c.TryGetValue<bool>(out var b) && b;
-                    Push(new Element { Guid = Id(p), Type = "Polyline", Points = points, Closed = closed });
+                    Push(new Element { Guid = Id(p), Type = "PolyLine", Points = points, Closed = closed });
                 }
             if (pending.Select(e => e.Guid).Concat(_byGuid.Keys).Distinct(StringComparer.OrdinalIgnoreCase).Count()
                 != pending.Count + _byGuid.Count)
@@ -250,7 +267,7 @@ public sealed class ArchicadEmulator : ITransport
             if (_points + pts + coords.Count > MaxPoints) throw Cap();
             if (coords.Count < 2) throw Bad(cmd, "a polyline needs at least 2 points");
             var points = coords.Select(c => Coord(cmd, c)).ToArray();
-            pending.Add(new Element { Guid = NewGuid(), Type = "Polyline", Points = points, Closed = points.Length >= 3 && points[0] == points[^1] });
+            pending.Add(new Element { Guid = NewGuid(), Type = "PolyLine", Points = points, Closed = points.Length >= 3 && points[0] == points[^1] });
             pts += points.Length;
         }
         return Commit(pending);
@@ -259,6 +276,11 @@ public sealed class ArchicadEmulator : ITransport
     private JsonNode GetElementsByType(string cmd, JsonObject p)
     {
         var type = Str(cmd, p, "elementType");
+        if (!ValidElementTypes.Contains(type))
+        {
+            var hint = string.Equals(type, "Polyline", StringComparison.Ordinal) ? " (use 'PolyLine')" : "";
+            throw Bad(cmd, $"schema enum error: 'elementType' value '{type}' is not in the Tapir ElementType enum{hint}");
+        }
         return IdsNode(_order.Where(e => string.Equals(e.Type, type, StringComparison.Ordinal)).Select(e => e.Guid));
     }
 
@@ -289,8 +311,8 @@ public sealed class ArchicadEmulator : ITransport
                 },
                 "Slab" => new JsonObject
                 {
-                    ["thickness"] = R(e.Thickness), ["level"] = R(e.Level),
-                    ["polygonCoordinates"] = new JsonArray(e.Points.Select(pt => (JsonNode)XY(pt)).ToArray()), ["holes"] = new JsonArray(),
+                    ["thickness"] = R(e.Thickness), ["level"] = 0.0, ["zCoordinate"] = R(e.Level),
+                    ["polygonOutline"] = ClosedOutline(e.Points), ["holes"] = new JsonArray(),
                 },
                 _ => new JsonObject
                 {
@@ -457,4 +479,12 @@ public sealed class ArchicadEmulator : ITransport
     private static JsonArray PtArr(IEnumerable<Pt> pts) => new(pts.Select(p => (JsonNode)PtNode(p)).ToArray());
 
     private static JsonObject XY(Pt p) => new() { ["x"] = R(p.X), ["y"] = R(p.Y) };
+
+    /// Tapir 2.2 GetDetailsOfElements slab outline: closed ring with the closing point repeated.
+    private static JsonArray ClosedOutline(Pt[] pts)
+    {
+        var arr = new JsonArray(pts.Select(pt => (JsonNode)XY(pt)).ToArray());
+        if (pts.Length > 0 && pts[0] != pts[^1]) arr.Add(XY(pts[0]));
+        return arr;
+    }
 }

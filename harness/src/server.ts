@@ -888,7 +888,7 @@ async function streamTurn(
 
 export interface Harness {
   handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
-  listen(port?: number): Server;
+  listen(port?: number, host?: string): Server;
   loop: AuthorLoop;
 }
 
@@ -1960,7 +1960,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
   return {
     handler,
     loop,
-    listen(port = 0): Server {
+    listen(port = 0, host?: string): Server {
       const server = createHttpServer((req, res) => {
         void handler(req, res);
       });
@@ -1971,7 +1971,8 @@ export function createHarness(ports: HarnessPorts, opts?: {
       // in 120s is 70 KB/s, far below anything a real client does.
       server.requestTimeout = REQUEST_TIMEOUT_MS;
       server.once("close", () => { closeHostRunWorkers(); });
-      server.listen(port);
+      if (host === undefined) server.listen(port);
+      else server.listen(port, host);
       return server;
     },
   };

@@ -552,7 +552,7 @@ async function main(): Promise<void> {
   const server: Server = createHarness(
     ports,
     Object.keys(serverOptions).length ? serverOptions : undefined,
-  ).listen(HARNESS_PORT);
+  ).listen(HARNESS_PORT, process.env.LEAF_BIND_HOST?.trim() || undefined);
   server.on("listening", () => {
     log(
       `[harness] listening on http://127.0.0.1:${HARNESS_PORT}` +

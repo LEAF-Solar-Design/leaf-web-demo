@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -24,12 +25,14 @@ ISSUER = "https://test-identity.leaf.invalid/local/"
 AUDIENCE = "https://test-identity.leaf.invalid/api"
 CLAIM_NS = "https://test-identity.leaf.invalid/"
 KEY_ENV = "LEAF_PROVIDER_KEY_LOCAL"
+LOGIN_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 def data_layout(root: Path) -> dict[str, Path]:
     layout = {name: root / name for name in
               ("drawings", "uploads", "tenants", "grants", "sessions", "state", "identity",
                "tenant-tools", "bin")}
+    layout["tenant-git"] = layout["tenants"] / "tenant-git"
     for directory in layout.values():
         directory.mkdir(parents=True, exist_ok=True)
     return layout
@@ -48,6 +51,14 @@ def _atomic_write(path: Path, content: str, mode: int | None = None) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def mint_login_code(identity_dir: Path) -> str:
+    code = "".join(secrets.choice(LOGIN_CODE_ALPHABET) for _ in range(8))
+    digest = hashlib.sha256(code.encode("ascii")).hexdigest()
+    (identity_dir / "login-code.failures").unlink(missing_ok=True)
+    _atomic_write(identity_dir / "login-code.sha256", digest, 0o600)
+    return f"{code[:4]}-{code[4:]}"
 
 
 def write_provider_records(grants: Path, base_url: str, model: str, label: str) -> list[Path]:
@@ -78,8 +89,37 @@ def validate_llm_base_url(url: str) -> str:
     return trimmed
 
 
+COMPILE_CHECKER_NAMES = ("tool-check", "tool-check-portable", "tool-check-portable.exe")
+
+
+def find_compile_checker(directory: Path | None) -> dict[str, str] | None:
+    """Return the Branch compile checker binary and refs in DIR, or None. Never raises."""
+    if directory is None:
+        return None
+    try:
+        refs = directory / "refs"
+        if not refs.is_dir():
+            return None
+        for name in COMPILE_CHECKER_NAMES:
+            candidate = directory / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return {"bin": str(candidate), "refs": str(refs)}
+    except OSError:
+        return None
+    return None
+
+
+def compile_checker_hint() -> str:
+    rid = ("win-x64" if os.name == "nt" else
+           "osx-arm64" if sys.platform == "darwin" else "linux-x64")
+    return ("AutoCAD tool builds need the Branch compile checker (tool-check plus refs/) in "
+            "--compile-checker: dotnet publish harness/branch-compile/ToolCheckPortable.csproj "
+            f"-r {rid} --self-contained")
+
+
 def build_env(base: dict, layout: dict, *, database_url: str | None,
-              identity: dict | None, signer: dict | None = None) -> dict:
+              identity: dict | None, signer: dict | None = None,
+              compile_checker: Path | None = None) -> dict:
     env = dict(base)
     env.update({
         "APS_LIVE": "0", "LEAF_OFFLINE_MODE": "1", "LEAF_RUNTIME_ENV": "local",
@@ -91,7 +131,13 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
         "BROKER_TENANTS": str(layout["state"] / "broker_tenants.json"),
         "LEAF_ALLOW_LOOPBACK_LLM": "1", KEY_ENV: base.get(KEY_ENV) or "local-no-key",
         "LEAF_TOOL_SANDBOX_PROVIDER": "local-subprocess",
+        "LEAF_BIND_HOST": "127.0.0.1",
     })
+    env.setdefault("LEAF_TENANT_GIT_DIR", str(layout["tenant-git"]))
+    found_checker = find_compile_checker(compile_checker)
+    if found_checker is not None:
+        env.setdefault("LEAF_BRANCH_COMPILE_BIN", found_checker["bin"])
+        env.setdefault("LEAF_BRANCH_COMPILE_REFS", found_checker["refs"])
     if database_url:
         if identity is None:
             raise ValueError("identity is required with DATABASE_URL")
@@ -101,8 +147,18 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
             "LEAF_AUTH0_JWKS_FILE": identity["jwks_file"], "LEAF_AUTH0_ISSUER": ISSUER,
             "LEAF_AUTH0_AUDIENCE": AUDIENCE, "LEAF_TENANT_CLAIM_NS": CLAIM_NS,
             "LEAF_BROKER_SECRET": identity["broker_secret"],
+            "LEAF_LOCAL_LOGIN_DIR": str(layout["identity"]),
         })
         for key, value in {
+                # Live local auth needs an allowlist that start-leaf.py can extend.
+                "LEAF_CORS_ORIGINS": "http://127.0.0.1:5175,http://localhost:5175",
+                # Enable uploads for single-user loopback Studio. Production defaults to disabled.
+                "LEAF_UPLOAD_IMPORT_MUTATIONS_ENABLED": "1",
+                # Account-upload import (platform store) reads PostgreSQL drawing and upload rows;
+                # the legacy stores leave none, so "Open in Studio" imports 404 without these.
+                "LEAF_DRAWING_STORE": "postgres",
+                "LEAF_UPLOAD_STORE": "postgres",
+                "LEAF_BLOB_STORE": "filesystem",
                 "LEAF_CUSTOMIZATION_R5_MODE": "all",
                 "LEAF_CUSTOMIZATION_R6_MODE": "all",
                 "LEAF_CUSTOMIZATION_DB": str(layout["state"] / "customization.db"),
@@ -110,6 +166,8 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
                 "LEAF_HARNESS_SECRET": identity["harness_secret"],
                 "LEAF_TENANT_TOOLS_DIR": str(layout["tenant-tools"]),
                 "LEAF_PLUGIN_BUILDER": "all",
+                "LEAF_STUDIO_INLINE_REVIEW": "internal",
+                "LEAF_CUSTOMIZATION_INTERNAL_TENANTS": LOCAL_ORG_ID,
         }.items():
             env.setdefault(key, value)
         if signer is not None:
@@ -120,6 +178,7 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
             env.setdefault("LEAF_ARCHICAD_COMPILE_BIN", str(checker))
     else:
         env.pop("DATABASE_URL", None)
+        env.pop("LEAF_LOCAL_LOGIN_DIR", None)
         env["LEAF_AUTH_LIVE"] = "0"
     return env
 
@@ -177,7 +236,7 @@ def ensure_identity(identity_dir: Path) -> dict:
               "iat": now, "nbf": now, "exp": now + 30 * 24 * 60 * 60,
               CLAIM_NS + "tenant_id": LOCAL_ORG_ID,
               CLAIM_NS + "org_id": LOCAL_ORG_ID,
-              CLAIM_NS + "tier": "hosted_starter"}
+              CLAIM_NS + "tier": "self_hosted"}
     head = _b64(json.dumps({"alg": "RS256", "kid": "local-1", "typ": "JWT"}).encode())
     body = _b64(json.dumps(claims).encode())
     message = f"{head}.{body}".encode("ascii")
@@ -309,6 +368,8 @@ def main(argv=None) -> int:
     parser.add_argument("--slim-web-port", type=int, default=8080)
     parser.add_argument("--print-env", action="store_true")
     parser.add_argument("--no-web", action="store_true")
+    parser.add_argument("--compile-checker", type=Path,
+                        help="Branch compile checker dir (default <data>/bin/branch-compile)")
     args = parser.parse_args(argv)
     database_url = os.environ.get("DATABASE_URL")
     try:
@@ -329,22 +390,29 @@ def main(argv=None) -> int:
     layout = data_layout(root)
     write_provider_records(layout["grants"], llm_url, args.llm_model, args.llm_label)
     repo = Path(__file__).resolve().parent.parent
+    login_hash = None
     try:
         identity = ensure_identity(layout["identity"]) if database_url else None
         signer = ensure_local_signer(layout["identity"]) if database_url else None
         if database_url and not args.print_env:
             seed_database(repo, database_url)
+        checker_dir = (args.compile_checker.expanduser().resolve() if args.compile_checker
+                       else layout["bin"] / "branch-compile")
         env = build_env(os.environ, layout, database_url=database_url, identity=identity,
-                        signer=signer)
+                        signer=signer, compile_checker=checker_dir)
         if args.print_env:
             shown = {key: _redact_env_value(key, value) for key, value in env.items()
                      if os.environ.get(key) != value}
             print(json.dumps(shown, sort_keys=True), flush=True)
             return 0
+        login_hash = layout["identity"] / "login-code.sha256" if identity else None
+        if login_hash is not None:
+            login_hash.unlink(missing_ok=True)
         ready = layout["state"] / "ready.json"
         ready.unlink(missing_ok=True)
         command = [sys.executable, str(repo / "scripts" / "start-leaf.py"),
-                   "--with-harness", "--no-canonical-worker", "--ready-file", str(ready)]
+                   "--with-harness", "--no-canonical-worker", "--strict-ports",
+                   "--ready-file", str(ready)]
         if args.no_web:
             command.append("--no-web")
         previous_term = signal.signal(signal.SIGTERM, _operator_stop)
@@ -400,11 +468,14 @@ def main(argv=None) -> int:
                 print(f"Slim Studio: http://127.0.0.1:{args.slim_web_port}", flush=True)
             print(f"Local LLM: {llm_url} ({args.llm_model})", flush=True)
             print(f"Data: {root}", flush=True)
-            if identity:
-                print("Pro Studio uses the local identity token in "
-                      f"{layout['identity'] / 'token'} (paste into the browser console: "
-                      "localStorage.setItem('leaf.jwt', '<contents of that file>'))",
-                      flush=True)
+            if not env.get("LEAF_BRANCH_COMPILE_BIN"):
+                print(compile_checker_hint(), flush=True)
+            if login_hash is not None:
+                code = mint_login_code(layout["identity"])
+                if "web" in ports:
+                    print(f"Sign in: {pro_url}/#leaf-local-login={code} (one use)", flush=True)
+                else:
+                    print(f"Sign-in code: {code} (one use)", flush=True)
             if signer is not None:
                 print("CAD hosts (Archicad/Revit Leaf bridge): set LEAF_LOCAL_MODE=1 "
                       f"LEAF_PLATFORM_ORIGIN={pro_url}\n"
@@ -413,6 +484,9 @@ def main(argv=None) -> int:
             while pro.poll() is None:
                 if any(proc.poll() is not None for proc in slim):
                     raise RuntimeError("Slim Studio exited")
+                if login_hash is not None and not login_hash.exists():
+                    code = mint_login_code(layout["identity"])
+                    print(f"Sign-in code for another window: {code} (one use)", flush=True)
                 time.sleep(1)
             return pro.returncode
         except (KeyboardInterrupt, SystemExit):
@@ -433,6 +507,9 @@ def main(argv=None) -> int:
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"start-local: {exc}", file=sys.stderr, flush=True)
         return 1
+    finally:
+        if login_hash is not None:
+            login_hash.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

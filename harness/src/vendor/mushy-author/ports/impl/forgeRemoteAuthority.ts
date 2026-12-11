@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, rm, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import type { AuthoritativePublishRequest, TenantBareRepo } from "../index.js";
 import { LAB_GENERATION_REF, GitGenerationConflictError } from "../labDocumentPort.js";
 import { GitRefConflictError } from "./tenantChangeRepo.js";
@@ -161,10 +161,16 @@ export class ForgeRemoteAuthority {
       if ((!credential.token && !this.opts.allowLocalPathsForTests)
         || (credential.token !== undefined && !/^[A-Za-z0-9_-]+$/.test(credential.token))
         || (credential.username !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(credential.username))) this.refuse();
-      // All network commands use a fresh bare transport, so cached local config
-      // cannot rewrite URLs, install helpers or change the upload/receive program.
-      await this.execute(["init", "--bare", "--template=", scratch], scratch, env);
-      const networkEnv = { ...env, GIT_OBJECT_DIRECTORY: join(safeDir, "objects") };
+      // All network commands use a fresh per-call bare transport, so cached local
+      // config cannot rewrite URLs, install helpers or change the upload/receive
+      // program. It is never reused across calls: fetch writes refs into it and
+      // concurrent tenants share this process. `ls-remote` needs no repository,
+      // so the transport is initialized lazily before the first command that
+      // does; until then the ceiling keeps Git from discovering a parent repo.
+      let transportReady = false;
+      const networkEnv = {
+        ...env, GIT_OBJECT_DIRECTORY: join(safeDir, "objects"), GIT_CEILING_DIRECTORIES: dirname(scratch),
+      };
       const config: Array<[string, string]> = [
         ["credential.helper", ""], ["http.followRedirects", "false"],
         ["http.sslVerify", "true"], ["http.extraHeader", ""],
@@ -176,9 +182,14 @@ export class ForgeRemoteAuthority {
         (networkEnv as NodeJS.ProcessEnv)[`GIT_CONFIG_KEY_${i}`] = key;
         (networkEnv as NodeJS.ProcessEnv)[`GIT_CONFIG_VALUE_${i}`] = value;
       });
-      return await action((args, cwd) => cwd === dir
-        ? local(args)
-        : this.execute([...cfg, ...args], scratch, networkEnv), remote,
+      const network = async (args: string[]) => {
+        if (!transportReady && args[0] !== "ls-remote") {
+          await this.execute(["init", "--bare", "--template=", scratch], scratch, env);
+          transportReady = true;
+        }
+        return this.execute([...cfg, ...args], scratch, networkEnv);
+      };
+      return await action((args, cwd) => cwd === dir ? local(args) : network(args), remote,
         (args) => this.executeRaw([...cfg, ...args], dir, env));
     } finally {
       await rm(scratch, { recursive: true, force: true });
@@ -223,23 +234,33 @@ export class ForgeRemoteAuthority {
   }
 
   async refresh(tenantId: string, dir: string, sourceRef: string): Promise<void> {
+    const startedAt = Date.now();
+    let fetchSkipped = false;
     await this.session(tenantId, dir, sourceRef, async (git, remote) => {
+      // Credential, stored-origin and tenant checks already ran in session();
+      // the authenticated ls-remote below proves the credential against Forge.
       const observed = await this.head(git, remote, MAIN);
       if (!observed) throw new ForgePublicationError("unknown", "Forge main is missing");
+      const refs = await git(["for-each-ref", "--format=%(objectname)", MAIN], dir);
+      if (refs && !SHA.test(refs)) this.refuse();
+      // The cache already names the authenticated remote head: a fetch would
+      // download nothing and leave main unchanged, so skip it and the transport.
+      if (refs === observed) {
+        fetchSkipped = true;
+        return;
+      }
       await git(["fetch", "--no-tags", "--no-write-fetch-head", remote, `${MAIN}:refs/leaf/observed`]);
       // Fetch can race a publisher. Never cache a different commit than observed.
       if (await git(["rev-parse", "refs/leaf/observed"]) !== observed) {
         throw new ForgePublicationError("unknown", "Forge main changed during refresh; retry");
       }
-      const refs = await git(["for-each-ref", "--format=%(objectname)", MAIN], dir);
-      if (refs && !SHA.test(refs)) this.refuse();
-      if (refs === observed) return;
       if (refs) {
         try { await git(["merge-base", "--is-ancestor", refs, observed]); }
         catch { throw new GitRefConflictError(MAIN, refs, observed); }
       }
       await git(["update-ref", MAIN, observed, refs || ZERO], dir);
     });
+    console.info(`[harness] forge refresh tenant=${tenantId} fetch_skipped=${fetchSkipped} elapsed_ms=${Date.now() - startedAt}`);
   }
 
   /** Publish only the separate Lab document branch with exact remote CAS. */

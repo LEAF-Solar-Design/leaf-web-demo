@@ -11,4 +11,4 @@ Ctx.Ac.FitInWindow();
 Ctx.Log("walls " + readWalls.Count + ", details " + details.Count);
 Ctx.Cancel.ThrowIfCancellationRequested();
 if (probe) Ctx.Ac.Call("CreateZones");
-return new { walls = readWalls.Count, details = details.Count, polylines = Ctx.Ac.GetElements("Polyline").Count };
+return new { walls = readWalls.Count, details = details.Count, polylines = Ctx.Ac.GetElements("PolyLine").Count };

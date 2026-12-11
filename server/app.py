@@ -39,6 +39,7 @@ from starlette.routing import Match
 import dependency_health
 import demo_sessions
 import investor_demo
+import local_login
 import deps
 import conversations as conversation_crud
 import ios_ship_provider as ios_ship_provider_client
@@ -779,6 +780,7 @@ from service_browser_sessions import ServiceBrowserSessionMiddleware
 
 app.include_router(service_browser_auth.router)
 app.include_router(integration_browser.router)
+app.include_router(local_login.router)
 app.add_middleware(ServiceBrowserSessionMiddleware)
 
 # Last-added is outermost among the application's own middleware, including
@@ -789,4 +791,5 @@ app.add_middleware(DemoSessionBoundaryMiddleware, router=app.router)
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("APP_PORT", "8130")))
+    uvicorn.run(app, host=os.environ.get("LEAF_BIND_HOST") or "0.0.0.0",
+                port=int(os.environ.get("APP_PORT", "8130")))

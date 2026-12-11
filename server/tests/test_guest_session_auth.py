@@ -11,6 +11,12 @@ Run:  cd server && python -m pytest tests/test_guest_session_auth.py -q
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import httpx
+from fastapi import FastAPI
+from local_login import router as local_login_router
+
 import io
 import json
 import time
@@ -315,3 +321,83 @@ def test_guest_never_gains_authority_over_non_trial_or_foreign_project(trial_tur
         for write in (False, True):
             with pytest.raises(trial_actor.TrialActorRefused):
                 trial_actor.require_trial_project(trial_turn, project_id, write=write)
+
+
+# ---- offline one-time local sign-in (start-local): gated, loopback-only, single-use ----
+
+
+
+LOCAL_LOGIN = "/api/local/login"
+
+
+@pytest.fixture
+def local_login_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("LEAF_OFFLINE_MODE", "1")
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "local")
+    monkeypatch.setenv("LEAF_LOCAL_LOGIN_DIR", str(tmp_path))
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    (tmp_path / "token").write_text("local-token\n", encoding="ascii")
+    (tmp_path / "login-code.sha256").write_text(
+        hashlib.sha256(b"ABCD2345").hexdigest(), encoding="ascii")
+    return tmp_path
+
+
+@pytest.fixture
+def local_login_request():
+    app = FastAPI()
+    app.include_router(local_login_router)
+
+    def request(method, *, host="127.0.0.1", **kwargs):
+        async def send():
+            transport = httpx.ASGITransport(app=app, client=(host, 12345))
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+                return await client.request(method, LOCAL_LOGIN, **kwargs)
+
+        return asyncio.run(send())
+
+    return request
+
+
+@pytest.mark.parametrize("flag", ["LEAF_OFFLINE_MODE", "LEAF_RUNTIME_ENV", "LEAF_LOCAL_LOGIN_DIR"])
+def test_local_login_disabled(local_login_dir, local_login_request, monkeypatch, flag):
+    monkeypatch.delenv(flag)
+    assert local_login_request("GET").status_code == 404
+    assert local_login_request("POST", json={"code": "ABCD-2345"}).status_code == 404
+    assert (local_login_dir / "login-code.sha256").is_file()
+
+
+def test_local_login_requires_existing_directory(local_login_dir, local_login_request, monkeypatch):
+    monkeypatch.setenv("LEAF_LOCAL_LOGIN_DIR", str(local_login_dir / "missing"))
+    assert local_login_request("GET").status_code == 404
+    assert local_login_request("POST", json={"code": "ABCD-2345"}).status_code == 404
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_local_login_code_is_consumed_once(local_login_dir, local_login_request, host):
+    status = local_login_request("GET", host=host)
+    assert status.status_code == 200
+    assert status.json() == {"enabled": True}
+    body = {"code": " abcd - 2345 "}
+    response = local_login_request("POST", host=host, json=body)
+    assert response.status_code == 200
+    assert response.json() == {"token": "local-token"}
+    assert response.headers["cache-control"] == "no-store"
+    assert not (local_login_dir / "login-code.sha256").exists()
+    assert not (local_login_dir / "login-code.used").exists()
+    assert local_login_request("POST", host=host, json=body).status_code == 401
+
+
+def test_local_login_five_failures_kill_the_code(local_login_dir, local_login_request):
+    code_hash = local_login_dir / "login-code.sha256"
+    for count in range(1, 6):
+        assert local_login_request("POST", json={"code": "wrong"}).status_code == 401
+        assert (local_login_dir / "login-code.failures").read_text(encoding="ascii") == str(count)
+        assert code_hash.exists() == (count < 5)
+    assert local_login_request("POST", json={"code": "ABCD-2345"}).status_code == 401
+
+
+def test_local_login_non_loopback_cannot_spend_code(local_login_dir, local_login_request):
+    response = local_login_request("POST", host="192.0.2.10", json={"code": "ABCD-2345"})
+    assert response.status_code == 403
+    assert (local_login_dir / "login-code.sha256").is_file()
+    assert not (local_login_dir / "login-code.failures").exists()

@@ -742,6 +742,9 @@ export class SdkRepoEditor implements RepoEditor {
             ...(typeof m.num_turns === "number" ? { turns: m.num_turns } : {}),
             ...(typeof u.input_tokens === "number" ? { input_tokens: u.input_tokens } : {}),
             ...(typeof u.output_tokens === "number" ? { output_tokens: u.output_tokens } : {}),
+            // Settled per tenant by projectSourceAuthoring: cache tokens must reach the charge.
+            ...(typeof u.cache_creation_input_tokens === "number" ? { cache_creation_input_tokens: u.cache_creation_input_tokens } : {}),
+            ...(typeof u.cache_read_input_tokens === "number" ? { cache_read_input_tokens: u.cache_read_input_tokens } : {}),
             ...(typeof m.total_cost_usd === "number" ? { total_cost_usd: m.total_cost_usd } : {}),
             ...(m.modelUsage ? { models: Object.keys(m.modelUsage) } : {}),
           };

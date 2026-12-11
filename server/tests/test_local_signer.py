@@ -70,3 +70,65 @@ def test_invalid_local_key_failure_does_not_expose_path_or_contents(tmp_path, mo
     assert str(exc.value) == "local signer unavailable"
     assert str(pem) not in str(exc.value)
     assert contents not in str(exc.value)
+
+
+def _start_local():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "start-local.py"
+    spec = importlib.util.spec_from_file_location("_leaf_start_local_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_LOCAL_IDENTITY = {"jwks_file": "jwks.json", "broker_secret": "b", "customization_secret": "c",
+                   "harness_secret": "h"}
+
+
+def test_start_local_inline_review_defaults_full_mode_only_and_caller_wins(tmp_path):
+    start_local = _start_local()
+    layout = start_local.data_layout(tmp_path / "data")
+
+    env = start_local.build_env({}, layout, database_url="postgresql://local/db",
+                                identity=_LOCAL_IDENTITY)
+    assert env["LEAF_STUDIO_INLINE_REVIEW"] == "internal"
+    assert env["LEAF_CUSTOMIZATION_INTERNAL_TENANTS"] == start_local.LOCAL_ORG_ID
+
+    caller = {"LEAF_STUDIO_INLINE_REVIEW": "off", "LEAF_CUSTOMIZATION_INTERNAL_TENANTS": "other"}
+    env = start_local.build_env(caller, layout, database_url="postgresql://local/db",
+                                identity=_LOCAL_IDENTITY)
+    assert env["LEAF_STUDIO_INLINE_REVIEW"] == "off"
+    assert env["LEAF_CUSTOMIZATION_INTERNAL_TENANTS"] == "other"
+
+    env = start_local.build_env({}, layout, database_url=None, identity=None)
+    assert "LEAF_STUDIO_INLINE_REVIEW" not in env
+    assert "LEAF_CUSTOMIZATION_INTERNAL_TENANTS" not in env
+
+
+def test_start_local_compile_checker_needs_binary_and_refs_and_caller_wins(tmp_path):
+    start_local = _start_local()
+    layout = start_local.data_layout(tmp_path / "data")
+    checker_dir = tmp_path / "branch-compile"
+
+    assert start_local.find_compile_checker(checker_dir) is None  # missing dir never raises
+    checker_dir.mkdir()
+    binary = checker_dir / "tool-check-portable"
+    binary.write_bytes(b"")
+    binary.chmod(0o755)
+    assert start_local.find_compile_checker(checker_dir) is None  # refs/ is required
+    (checker_dir / "refs").mkdir()
+
+    env = start_local.build_env({}, layout, database_url=None, identity=None,
+                                compile_checker=checker_dir)
+    assert env["LEAF_BRANCH_COMPILE_BIN"] == str(binary)
+    assert env["LEAF_BRANCH_COMPILE_REFS"] == str(checker_dir / "refs")
+
+    caller = {"LEAF_BRANCH_COMPILE_BIN": "/opt/check", "LEAF_BRANCH_COMPILE_REFS": "/opt/refs"}
+    env = start_local.build_env(caller, layout, database_url=None, identity=None,
+                                compile_checker=checker_dir)
+    assert env["LEAF_BRANCH_COMPILE_BIN"] == "/opt/check"
+    assert env["LEAF_BRANCH_COMPILE_REFS"] == "/opt/refs"
+    assert "dotnet publish harness/branch-compile/ToolCheckPortable.csproj" in \
+        start_local.compile_checker_hint()

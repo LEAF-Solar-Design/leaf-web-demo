@@ -5,6 +5,13 @@ import { elementRefEnabled, environmentDefinitions, flagAwareCacheVersion, produ
 
 const webRoot = path.dirname(fileURLToPath(import.meta.url))
 
+// Exactly http://127.0.0.1:<port> or http://localhost:<port> (no path), else null.
+function loopbackApiBase(value) {
+  const match = /^http:\/\/(127\.0\.0\.1|localhost):(\d{1,5})\/?$/.exec(value || '')
+  if (!match || Number(match[2]) < 1 || Number(match[2]) > 65535) return null
+  return `http://${match[1]}:${match[2]}`
+}
+
 export default function nextConfig(phase) {
   // Next loads .env* before invoking this configuration function.
   const development = phase === 'phase-development-server'
@@ -49,11 +56,16 @@ export default function nextConfig(phase) {
     // Dev deliberately renders the root shell for all extensionless browser
     // routes. The island reads the original window URL; no export params are
     // invented for unknown legacy subpaths. Assets keep normal Next handling.
+    // A loopback VITE_API_BASE (start-local) also proxies /api so CAD hosts need one origin.
     ...(development ? { async rewrites() {
-      return { beforeFiles: [{
-        source: '/:leafPath((?!_next(?:/|$)|engine(?:/|$)|fonts(?:/|$)|.*\\.[^/]+$).+)',
-        destination: '/',
-      }] }
+      const apiProxy = loopbackApiBase(process.env.VITE_API_BASE)
+      return { beforeFiles: [
+        ...(apiProxy ? [{ source: '/api/:path*', destination: `${apiProxy}/api/:path*` }] : []),
+        {
+          source: '/:leafPath((?!_next(?:/|$)|engine(?:/|$)|fonts(?:/|$)|.*\\.[^/]+$).+)',
+          destination: '/',
+        },
+      ] }
     } } : {}),
   }
 }
