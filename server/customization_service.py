@@ -94,7 +94,6 @@ CUSTOMIZATION_ERROR_MESSAGES = {
     "archicad_create_only": "Archicad authoring only supports creating a new tool.",
     "invalid_tool_identity": "Invalid tool name or version.",
     "branch_version_revoked": "That tool version has been revoked and cannot be pinned.",
-    "branch_tool_removed": "This tool has been removed from the workspace. Publish a new version to restore it.",
     "customization_stage_disabled": (
         "Tool authoring is not enabled for this workspace in this environment. "
         "The approved request was not executed."

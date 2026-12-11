@@ -118,7 +118,6 @@ def publish_tenant_tool(files, name, tenant_id, signer, root, now, *, target: st
                 not _matches_publication(result, digest, files_in, name, target=target)):
             raise TenantPublishError("branch_version_conflict", 409)
         refresh_revocations(root, tenant_id, signer, now)
-        # A same-version retry never restores a removed tool; only a newly written version does.
         return result
     if tenant_catalog.version_count(root, tenant_id, name,
                                     tenant_catalog.VERSION_SCAN_LIMIT) >= tenant_catalog.VERSION_SCAN_LIMIT:
@@ -151,26 +150,6 @@ def publish_tenant_tool(files, name, tenant_id, signer, root, now, *, target: st
             raise TenantPublishError("branch_version_conflict", 409) from exc
         return result
     return TenantPublishResult(name, version, digest)
-
-
-def revoke_tenant_versions(root, tenant_id, name, versions, reason, signer, now):
-    """Revoke several versions in ONE signed revocations write, so all land or none do."""
-    results = [read_publication(root, tenant_id, name, version) for version in versions]
-    if signer is None:
-        raise TenantPublishError("signer_unavailable")
-    if not results:
-        return []
-    with _revocations_lock:
-        entries = _entries(root, tenant_id)
-        known = {item["package_digest"] for item in entries}
-        for result in results:
-            if result.package_digest not in known:
-                entries.append({"name": name, "version": result.version,
-                                "package_digest": result.package_digest,
-                                "reason": reason, "revoked_at": timestamp(now)})
-                known.add(result.package_digest)
-        refresh_revocations(root, tenant_id, signer, now, entries=entries)
-    return results
 
 
 def revoke_tenant_tool(root, tenant_id, name, version, reason, signer, now):

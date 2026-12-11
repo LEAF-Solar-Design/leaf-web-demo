@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import (BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr,
@@ -690,7 +690,7 @@ def _subject_scoped_key(idempotency_key: str, tenant: Any) -> str:
 _CALLER_DRIVEN_CODES = frozenset({
     "plan_required", "plan_binding_mismatch", "retry_target_invalid",
     "archicad_target_unavailable", "archicad_create_only", "invalid_tool_identity",
-    "branch_version_revoked", "branch_tool_removed",
+    "branch_version_revoked",
     "revision_target_missing",
     # Fixed deployment posture. Monitor these as configuration, not once per public
     # request: auth being off, or a rollout rung being closed, does not vary by call.
@@ -1550,13 +1550,6 @@ class BranchPinRequest(BaseModel):
     version: StrictStr = Field(min_length=5, max_length=tenant_catalog.PIN_LIMIT)
 
 
-class BranchRemoveRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    reason: StrictStr | None = Field(default=None, min_length=1,
-                                     max_length=tenant_catalog.REMOVED_REASON_LIMIT)
-    revoke: bool = False
-
-
 @router.get("/api/author/branch-tools")
 def branch_tools(target: str | None = None, tenant=Depends(deps.require_active_tenant)) -> Response:
     if not customization_flags.plugin_builder_enabled(str(tenant)):
@@ -1643,8 +1636,6 @@ def pin_branch_tool(name: str, req: BranchPinRequest,
                                 headers={"Cache-Control": "no-store"})
         if exc.code == "version_revoked":
             return _customization_error(CustomizationServiceError("branch_version_revoked", 409))
-        if exc.code == "tool_removed":
-            return _customization_error(CustomizationServiceError("branch_tool_removed", 409))
         return _customization_error(CustomizationServiceError("tenant_catalog_unavailable", 503))
     except OSError:
         return _customization_error(CustomizationServiceError("tenant_catalog_unavailable", 503))
@@ -1671,69 +1662,6 @@ def unpin_branch_tool(name: str, target: str | None = None,
                             headers={"Cache-Control": "no-store"})
     except CustomizationServiceError as exc:
         return _customization_error(exc)
-    except (tenant_catalog.TenantCatalogError, OSError):
-        return _customization_error(CustomizationServiceError("tenant_catalog_unavailable", 503))
-
-
-def _partial_removal(name: str, marked: dict, pending: list[str],
-                     exc: CustomizationServiceError) -> JSONResponse:
-    """The tool is hidden but its revocations did not land; repeating the call finishes them."""
-    error = _customization_error(exc)
-    body = json.loads(error.body)
-    body.update({"name": name, "removed": True, "removed_at": marked["removed_at"], "partial": True,
-                 "revoked_versions": [], "pending_versions": pending})
-    return JSONResponse(body, status_code=error.status_code, headers={"Cache-Control": "no-store"})
-
-
-@router.post("/api/author/branch-tools/{name}/remove")
-def remove_branch_tool(name: str, req: BranchRemoveRequest = Body(default_factory=BranchRemoveRequest),
-                       tenant=Depends(deps.require_active_tenant)) -> Response:
-    try:
-        denied = _branch_management_gate(tenant)
-        if denied is not None:
-            return denied
-        if not tool_envelopes.valid_identity(name, "0.0.0"):
-            return JSONResponse({"detail": "tool_not_published"}, status_code=404,
-                                headers={"Cache-Control": "no-store"})
-        root = os.environ["LEAF_TENANT_TOOLS_DIR"]
-        now = datetime.now(timezone.utc)
-        if not tenant_catalog._tool_dir(root, str(tenant), name).is_dir():
-            return JSONResponse({"detail": "tool_not_published"}, status_code=404,
-                                headers={"Cache-Control": "no-store"})
-        # Validate everything that can refuse before the first write.
-        tenant_catalog.removal_marker(now, req.reason)
-        active: list[str] = []
-        signer = None
-        if req.revoke:
-            # Raises on an unreadable revocation list, which would otherwise read as "nothing active".
-            tenant_publish._entries(root, str(tenant))
-            active = [item["version"] for item in tenant_catalog.list_versions(
-                root, str(tenant), include_revoked=False, name=name)]
-            signer = online_signer.configured_signer()
-            if active and signer is None:
-                return _customization_error(CustomizationServiceError("signer_unavailable", 503))
-        # Hide first: whatever fails after this, the tool is never visible with some versions revoked.
-        marked = tenant_catalog.mark_removed(root, str(tenant), name, now, reason=req.reason)
-        if active:
-            try:
-                # One signed revocations write: every active version is revoked or none is.
-                tenant_publish.revoke_tenant_versions(
-                    root, str(tenant), name, active, req.reason or "tool_removed", signer, now)
-            except tenant_publish.TenantPublishError as exc:
-                return _partial_removal(name, marked, active, CustomizationServiceError(exc.code, exc.status_code))
-            except online_signer.SignerUnavailable:
-                return _partial_removal(name, marked, active, CustomizationServiceError("signer_unavailable", 503))
-            except (tenant_catalog.TenantCatalogError, OSError):
-                return _partial_removal(name, marked, active,
-                                        CustomizationServiceError("tenant_catalog_unavailable", 503))
-        return JSONResponse({"name": name, "removed": True, "removed_at": marked["removed_at"],
-                             "revoked_versions": active}, headers={"Cache-Control": "no-store"})
-    except CustomizationServiceError as exc:
-        return _customization_error(exc)
-    except tenant_publish.TenantPublishError as exc:
-        return _customization_error(CustomizationServiceError(exc.code, exc.status_code))
-    except online_signer.SignerUnavailable:
-        return _customization_error(CustomizationServiceError("signer_unavailable", 503))
     except (tenant_catalog.TenantCatalogError, OSError):
         return _customization_error(CustomizationServiceError("tenant_catalog_unavailable", 503))
 

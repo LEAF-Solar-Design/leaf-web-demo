@@ -30,10 +30,6 @@ TARGET_FILE = "target.txt"
 TARGET_LIMIT = 32
 PIN_FILE = "pin.txt"  # legacy single pin; read only, as the Branch pin
 PIN_LIMIT = 64  # longest pinnable version; the file holds it plus one newline
-REMOVED_FILE = ".removed.json"
-REMOVED_REASON_LIMIT = 200  # matches BranchRemoveRequest.reason max_length (code points)
-# ASCII JSON escapes one code point to at most 12 bytes, so any accepted reason fits.
-REMOVED_LIMIT = 4096
 PLUGIN_CHECK_LOCK_FILE = ".plugin-check.lock"
 PLUGIN_CHECK_LOCK_ATTEMPTS = 50  # bounded wait for the per-tenant check-in lock
 _PLUGIN_CHECK_CACHE_MAX = 10000
@@ -177,12 +173,6 @@ def published_digest(root, tenant_id: str, name: str, version: str) -> str | Non
     return None
 
 
-def is_removed(name_dir: Path) -> bool:
-    marker = name_dir / REMOVED_FILE
-    _safe_path(marker)
-    return marker.exists()
-
-
 def _pin_file(target: str) -> str:
     # One pin per (tool, target): pinning one CAD target never moves another target's pin.
     return f".pin.{_validate_target(target)}"
@@ -219,8 +209,6 @@ def set_pin(root: str | Path, tenant_id: str, name: str, version: str) -> dict:
     if len(version) > PIN_LIMIT or not tool_envelopes.valid_identity(name, version):
         raise TenantCatalogError("invalid_identity")
     name_dir = _tool_dir(root, tenant_id, name)
-    if is_removed(name_dir):
-        raise TenantCatalogError("tool_removed")
     _, revoked = _revocations(_tenant(root, tenant_id))
     entry = _entry(root, tenant_id, name, version, set())
     if entry is None:
@@ -262,61 +250,6 @@ def _valid_utc_stamp(value: object) -> str | None:
     return value
 
 
-def removal_marker(at_utc: datetime | str, reason: str | None = None) -> tuple[str, bytes]:
-    """Serialize a removal marker; pure, so callers validate before any irreversible step."""
-    stamp = (at_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-             if isinstance(at_utc, datetime) else at_utc)
-    if _valid_utc_stamp(stamp) is None:
-        raise TenantCatalogError("invalid_timestamp")
-    payload = {"removed_at": stamp}
-    if reason is not None:
-        if not isinstance(reason, str) or len(reason) > REMOVED_REASON_LIMIT:
-            raise TenantCatalogError("invalid_reason")
-        if reason:
-            payload["reason"] = reason
-    data = json.dumps(payload).encode("ascii")
-    if len(data) > REMOVED_LIMIT:
-        raise TenantCatalogError("size_limit")
-    return stamp, data
-
-
-def _removed_at(name_dir: Path) -> str | None:
-    try:
-        value = _json(_read(name_dir / REMOVED_FILE, REMOVED_LIMIT))
-        return _valid_utc_stamp(value.get("removed_at")) if isinstance(value, dict) else None
-    except (*_READ_ERRORS, TenantCatalogError):
-        return None
-
-
-def mark_removed(root: str | Path, tenant_id: str, name: str, at_utc: datetime | str,
-                 *, reason: str | None = None) -> dict:
-    """Hide the tool first, then clear every target's pin; a repeat call keeps the first marker."""
-    stamp, data = removal_marker(at_utc, reason)
-    name_dir = _tool_dir(root, tenant_id, name)
-    if not name_dir.is_dir():
-        raise TenantCatalogError("tool_not_found")
-    existing = _removed_at(name_dir) if is_removed(name_dir) else None
-    if existing is None:
-        _atomic_replace(name_dir, REMOVED_FILE, data, prefix=".removed-")
-    else:
-        stamp = existing
-    clear_pin(root, tenant_id, name)
-    return {"name": name, "removed": True, "removed_at": stamp}
-
-
-def clear_removed(root: str | Path, tenant_id: str, name: str) -> bool:
-    name_dir = _tool_dir(root, tenant_id, name)
-    marker = name_dir / REMOVED_FILE
-    _safe_path(marker)
-    if marker.exists():
-        # A removal that stopped before clearing pins must not resurrect them on restore.
-        clear_pin(root, tenant_id, name)
-        marker.unlink()
-        _sync_directory(name_dir)
-        return True
-    return False
-
-
 def list_versions(root: str | Path, tenant_id: str, *, include_revoked: bool = False,
                   target: str | None = None, name: str | None = None) -> list[dict]:
     if target is not None:
@@ -334,7 +267,6 @@ def list_versions(root: str | Path, tenant_id: str, *, include_revoked: bool = F
                 continue
             _safe_path(name_dir)
             pins = read_pins(root, tenant_id, name_dir.name)
-            removed = is_removed(name_dir)
             for version_dir in tool_envelopes._directories(name_dir, VERSION_SCAN_LIMIT if name is not None else 50):
                 entry = _entry(root, tenant_id, name_dir.name, version_dir.name,
                                set() if include_revoked else revoked)
@@ -347,9 +279,7 @@ def list_versions(root: str | Path, tenant_id: str, *, include_revoked: bool = F
                     result.append({"name": name_dir.name, "version": version_dir.name,
                                    "package_digest": value["package"]["package_digest"],
                                    "signed_at": value["signed_at"], "target": entry_target,
-                                   "pinned": (version_dir.name == pins.get(entry_target)
-                                              and not is_rev and not removed),
-                                   "removed": removed})
+                                   "pinned": version_dir.name == pins.get(entry_target) and not is_rev})
                     if include_revoked:
                         result[-1]["revoked"] = is_rev
         return sorted(result, key=lambda item: (item["name"], item["version"]))
@@ -379,7 +309,7 @@ def list_latest_versions(root: str | Path, tenant_id: str, *, target: str | None
         _, revoked = _revocations(directory)
         result = []
         for name in tool_envelopes._directories(directory, 200):
-            if not tool_envelopes.valid_identity(name.name, "0.0.0") or is_removed(name):
+            if not tool_envelopes.valid_identity(name.name, "0.0.0"):
                 continue
             _safe_path(name)
             versions = [version.name for version in tool_envelopes._directories(name, VERSION_SCAN_LIMIT)
@@ -424,7 +354,7 @@ def list_tool_versions(root: str | Path, tenant_id: str, name: str,
     empty = {"name": name, "pinned_version": None, "versions": []}
     try:
         name_dir = _tool_dir(root, tenant_id, name)
-        if not name_dir.is_dir() or is_removed(name_dir):
+        if not name_dir.is_dir():
             return empty
         _, revoked = _revocations(_tenant(root, tenant_id))
         items = []
@@ -454,9 +384,7 @@ def list_tool_versions(root: str | Path, tenant_id: str, name: str,
 
 def _visible_entry(root: str | Path, tenant_id: str, name: str, version: str):
     try:
-        path = _version(root, tenant_id, name, version)
-        if is_removed(path.parent):
-            return None
+        _version(root, tenant_id, name, version)
         _, revoked = _revocations(_tenant(root, tenant_id))
         return _entry(root, tenant_id, name, version, revoked)
     except (*_READ_ERRORS, TenantCatalogError):
@@ -664,15 +592,7 @@ def write_version(root: str | Path, tenant_id: str, name: str, version: str,
         _safe_path(destination)
         if destination.exists():
             raise TenantCatalogError("version_exists")
-        marker = destination.parent / REMOVED_FILE
-        _safe_path(marker)
-        if marker.exists():
-            # Clear pins a stopped removal left behind before anything becomes visible again;
-            # a failure here aborts before the version lands, so a retry starts clean.
-            clear_pin(root, tenant_id, name)
         temporary.rename(destination)
-        if marker.exists():
-            marker.unlink()
         _sync_directory(destination.parent)
         _sync_directory(directory)
         return TenantEntry(name, version, digest, destination)
