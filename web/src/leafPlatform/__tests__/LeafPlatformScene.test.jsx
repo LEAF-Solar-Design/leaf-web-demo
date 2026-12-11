@@ -47,7 +47,7 @@ describe('DrawingSyncRow', () => {
     drawingApi.getDrawingVersions.mockResolvedValue({ head: 2, versions: [{ v: 2, parent: 1 }] })
     drawingApi.getDrawingSyncStatus.mockResolvedValue({ head: 2, pending_pull: true, pull_requested_version: 2 })
     drawingApi.getDrawingVersionPlan.mockResolvedValue({
-      plan_text: 'LEAF_MUTATION_PLAN|1\n', plan_sha256: digest, result_sha256: digest,
+      plan_text: `LEAF_MUTATION_PLAN|1\nBASE_SHA256|${digest}\n`, plan_sha256: digest, result_sha256: digest,
     })
     drawingApi.ackDrawingSync.mockResolvedValue({})
     drawingApi.takeCheckout.mockResolvedValue({ acquired: true, checkout_capability: 'checkout-token' })
@@ -71,13 +71,27 @@ describe('DrawingSyncRow', () => {
     expect(bridge.applyPlan).toHaveBeenCalledTimes(1)
   })
 
-  it('asks for a Publish before pulling into a drawing without a cursor', async () => {
+  it('adopts a matching base and pulls before allowing Publish when Studio requested sync', async () => {
     const bridge = await renderSyncRow(null)
     await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
-    expect(screen.getByText('Studio requested sync — click Publish drawing first.')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Pull' })).toBeDisabled()
-    expect(bridge.applyPlan).not.toHaveBeenCalled()
-    expect(drawingApi.ackDrawingSync).not.toHaveBeenCalled()
+    expect(bridge.exportDxf).toHaveBeenCalledTimes(1)
+    expect(bridge.syncCursor).toHaveBeenCalledWith({ drawingStoreId, version: 1, exportSha256: digest })
+    expect(bridge.applyPlan).toHaveBeenCalledWith(expect.objectContaining({ parentVersion: 1, resultVersion: 2 }))
+    expect(bridge.syncCursor.mock.invocationCallOrder[0]).toBeLessThan(bridge.applyPlan.mock.invocationCallOrder[0])
+    expect(drawingApi.saveEditedDrawingVersion).not.toHaveBeenCalled()
+    expect(drawingApi.ackDrawingSync).toHaveBeenCalledWith(drawingStoreId, { cursorVersion: 2, direction: 'pull' })
+  })
+
+  it('retries a failed pull ack on a later poll after the cursor already reached the request', async () => {
+    const bridge = await renderSyncRow(1)
+    drawingApi.ackDrawingSync.mockRejectedValueOnce(new Error('unreachable'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(bridge.applyPlan).toHaveBeenCalledTimes(1)
+    expect(drawingApi.ackDrawingSync).toHaveBeenCalledTimes(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(drawingApi.ackDrawingSync).toHaveBeenCalledTimes(2)
+    expect(drawingApi.ackDrawingSync).toHaveBeenLastCalledWith(drawingStoreId, { cursorVersion: 2, direction: 'pull' })
+    expect(bridge.applyPlan).toHaveBeenCalledTimes(1)
   })
 
   it('suppresses automatic Pull while the palette is hidden', async () => {

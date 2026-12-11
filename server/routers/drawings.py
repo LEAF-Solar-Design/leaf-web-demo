@@ -1537,7 +1537,7 @@ def _record_drawing_sync(sync: dict, version: int, direction: str) -> bool:
         sync[f"{cursor}_at"] = datetime.now(timezone.utc)
         changed = True
     requested = sync.get("pull_requested_version")
-    if requested is not None and version >= requested:
+    if direction == "pull" and requested is not None and version >= requested:
         sync.pop("pull_requested_version")
         sync.pop("pull_requested_at", None)
         changed = True

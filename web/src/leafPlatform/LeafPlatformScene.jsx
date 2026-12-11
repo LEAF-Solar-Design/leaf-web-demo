@@ -74,10 +74,13 @@ function syncMessage(kind, result) {
 export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) {
   const [sync, setSync] = useState(null)
   const operation = useRef(null)
+  const pendingAck = useRef(null)
+  const ackInFlight = useRef(false)
   const { drawingStoreId, cursor } = sync || {}
   useEffect(() => {
     let live = true
     operation.current = null
+    pendingAck.current = null
     try {
       const { drawingStoreId } = resolveDrawingStore(project, ready)
       const cursor = ready.syncCursor?.drawingStoreId === drawingStoreId ? ready.syncCursor.version : null
@@ -97,6 +100,22 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
     return () => { live = false; operation.current = null }
   }, [project, ready])
 
+  const flushAck = useCallback(async () => {
+    const ack = pendingAck.current
+    if (!ack || ackInFlight.current) return
+    ackInFlight.current = true
+    try {
+      await drawingApi.ackDrawingSync(ack.drawingStoreId, {
+        cursorVersion: ack.cursorVersion, direction: ack.direction,
+      })
+      if (pendingAck.current === ack) pendingAck.current = null
+    } catch {
+      // Retain the receipt until a later poll can deliver it.
+    } finally {
+      ackInFlight.current = false
+    }
+  }, [])
+
   const run = useCallback(async (kind) => {
     if (operation.current || !drawingStoreId || working) return
     const token = {}
@@ -106,13 +125,26 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
     // A session change invalidates subsequent host commands, including a late export/save result.
     const boundBridge = bindBridge(bridge, () => operation.current === token)
     try {
-      const args = { api: drawingApi, bridge: boundBridge, drawingStoreId, cursor }
+      let pullCursor = cursor
+      if (kind === 'pull' && pullCursor == null) {
+        const { boundVersion } = resolveDrawingStore(project, ready)
+        const plan = await drawingApi.getDrawingVersionPlan(drawingStoreId, boundVersion + 1)
+        const base = /^LEAF_MUTATION_PLAN\|[1-3]\r?\nBASE_SHA256\|([a-f0-9]{64})(?:\r?\n|$)/.exec(plan.plan_text || '')
+        if (!base) throw new Error('plan_base_missing')
+        const exported = await boundBridge.exportDxf()
+        if (exported.sha256 !== base[1]) throw new Error('plan_base_mismatch')
+        const adopted = await boundBridge.syncCursor({ drawingStoreId, version: boundVersion, exportSha256: exported.sha256 })
+        if (adopted.status !== 'applied') throw new Error(adopted.reason || adopted.status)
+        pullCursor = boundVersion
+      }
+      const args = { api: drawingApi, bridge: boundBridge, drawingStoreId, cursor: pullCursor }
       const artifacts = Array.isArray(project.drawing_artifacts) ? project.drawing_artifacts : []
       const fileName = artifacts.find((row) => row?.drawing_id === drawingStoreId)?.name
       const result = kind === 'pull' ? await pull(args) : await publish({ ...args, fileName })
       if (operation.current !== token) return
       if (!result.reason && result.cursor != null) {
-        void drawingApi.ackDrawingSync(drawingStoreId, { cursorVersion: result.cursor, direction: kind }).catch(() => {})
+        pendingAck.current = { drawingStoreId, cursorVersion: result.cursor, direction: kind }
+        void flushAck()
       }
       setSync((value) => ({ ...value, cursor: result.cursor ?? value.cursor,
         head: result.cursor != null && !result.reason ? Math.max(value.head ?? 0, result.cursor) : value.head,
@@ -128,7 +160,7 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
       }
       setWorking((current) => current === token ? false : current)
     }
-  }, [bridge, cursor, drawingStoreId, project, setWorking, working])
+  }, [bridge, cursor, drawingStoreId, flushAck, project, ready, setWorking, working])
 
   useEffect(() => {
     if (!drawingStoreId || working) return
@@ -138,12 +170,13 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
       if (document.hidden || operation.current || polling) return
       polling = true
       try {
+        await flushAck()
         const status = await drawingApi.getDrawingSyncStatus(drawingStoreId)
         if (!live || document.hidden || operation.current || !Number.isSafeInteger(status?.head)) return
         const requested = status.pull_requested_version
         const pendingPull = status.pending_pull === true && Number.isSafeInteger(requested) && requested <= status.head
         setSync((value) => ({ ...value, head: status.head, pendingPull }))
-        if (pendingPull && cursor != null && requested > cursor) {
+        if (pendingPull && (cursor == null || requested > cursor)) {
           void run('pull')
         }
       } catch {
@@ -153,19 +186,19 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
       }
     }, 5000)
     return () => { live = false; clearInterval(timer) }
-  }, [cursor, drawingStoreId, ready, run, working])
+  }, [cursor, drawingStoreId, flushAck, ready, run, working])
 
   return <div className="leaf-platform-summary" aria-label="Drawing sync">
     <h2>Drawing sync</h2>
     {sync?.drawingStoreId && <>
       <p title={sync.drawingStoreId}>{syncStatus(sync)}</p>
       <div className="leaf-platform-actions">
-        <button type="button" disabled={sync.cursor == null || !!working} onClick={() => run('pull')}>Pull</button>
-        <button type="button" disabled={!!working} onClick={() => run('publish')}>{sync.cursor == null ? 'Publish drawing' : 'Publish'}</button>
+        <button type="button" disabled={(sync.cursor == null && !sync.pendingPull) || !!working} onClick={() => run('pull')}>Pull</button>
+        <button type="button" disabled={!!working || !!sync.pendingPull} onClick={() => run('publish')}>{sync.cursor == null ? 'Publish drawing' : 'Publish'}</button>
       </div>
     </>}
     <p aria-live="polite">{sync?.message}</p>
-    {sync?.pendingPull && sync.cursor == null && <p role="status">Studio requested sync — click Publish drawing first.</p>}
+    {sync?.pendingPull && sync.cursor == null && <p role="status">Studio requested sync — Pull Studio's changes before publishing.</p>}
   </div>
 }
 

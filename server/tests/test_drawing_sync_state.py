@@ -80,7 +80,7 @@ def test_queue_and_ack_are_idempotent_and_stale_ack_cannot_move_cursor_back(draw
     assert client.post(f"{URL}/sync-request", headers=HEADERS).json() == synced
 
 
-def test_autocad_publish_records_committed_head_and_clears_queue(drawing_sync):
+def test_autocad_publish_does_not_ack_a_queued_pull(drawing_sync):
     client, backend = drawing_sync
     head = _append_plan(backend)
     assert client.post(f"{URL}/sync-request", headers=HEADERS).json()["pending_pull"]
@@ -93,14 +93,17 @@ def test_autocad_publish_records_committed_head_and_clears_queue(drawing_sync):
     )
     assert saved.status_code == 201, saved.text
     status = client.get(f"{URL}/sync-status", headers=HEADERS).json()
-    assert status["state"] == "synced"
+    assert status["state"] == "waiting_for_cad_pull"
     assert status["head"] == status["last_published_version"] == saved.json()["head"]
     assert status["head_source"] == "autocad_publish"
     assert status["head_created_at"]
     assert status["synced_at"] == status["last_published_at"]
-    assert status["pull_requested_version"] is None
-    assert not status["pending_pull"]
-    assert client.post(f"{URL}/sync-request", headers=HEADERS).json() == status
+    assert status["pull_requested_version"] == head
+    assert status["pending_pull"]
+    published_ack = client.post(f"{URL}/sync-ack", headers=HEADERS,
+                                json={"cursor_version": status["head"], "direction": "publish"}).json()
+    assert published_ack["pending_pull"]
+    assert published_ack["state"] == "waiting_for_cad_pull"
 
 
 def test_sync_state_is_tenant_scoped_even_when_drawing_ids_match(drawing_sync):
