@@ -1553,7 +1553,26 @@ def test_sync_stage_owns_its_row_so_no_second_author_job_runs_or_rides_free(tmp_
     with service.store._transaction() as conn:
         conn.execute("UPDATE customization_change_sets SET stage_lease_expires_at = 1"
                      " WHERE change_set_id = ?", (change.change_set_id,))
-    assert customization_stage_worker.run_once("worker-1", service=service) is True
+    # A worker that fails (or restarts) while ending an abandoned sync row rolls
+    # the whole claim back; the row stays sync-owned, and even with the reaper
+    # skipped no claim ever selects it, so nothing is dispatched off-budget.
+    store_type = type(service.store)
+    reaper = store_type._fail_abandoned_sync_stages
+
+    def broken(self, conn, now_ms):
+        raise RuntimeError("database blip")
+
+    monkeypatch.setattr(store_type, "_fail_abandoned_sync_stages", broken)
+    with pytest.raises(RuntimeError):
+        customization_stage_worker.run_once("worker-1", service=service)
+    monkeypatch.setattr(store_type, "_fail_abandoned_sync_stages", lambda self, conn, now_ms: None)
+    assert service.store.claim_stage(owner="worker-3", lease_seconds=30) is None
+    assert customization_stage_worker.run_once("worker-3", service=service) is False
+    kept = service.store.get_change_set(tenant_id=TENANT, change_set_id=change.change_set_id)
+    assert kept.state is ChangeState.STAGING
+    assert kept.stage_lease_owner == f"{SYNC_STAGE_OWNER_PREFIX}first"
+    monkeypatch.setattr(store_type, "_fail_abandoned_sync_stages", reaper)
+    assert customization_stage_worker.run_once("worker-1", service=service) is False
     failed = service.store.get_change_set(tenant_id=TENANT, change_set_id=change.change_set_id)
     assert failed.state is ChangeState.FAILED
     assert failed.stage_error_code == SYNC_STAGE_ABANDONED
