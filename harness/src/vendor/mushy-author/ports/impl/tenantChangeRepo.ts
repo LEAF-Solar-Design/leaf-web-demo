@@ -81,6 +81,77 @@ export class GitRefConflictError extends Error {
   }
 }
 
+/**
+ * A create change that cannot be replayed onto the catalog main moved to: the
+ * main no longer descends from its base, its tool name is already published, or
+ * a commit since its base touched its tool paths. Deterministic, never retryable.
+ */
+export class StaleCatalogBaseError extends Error {
+  override readonly name = "StaleCatalogBaseError";
+
+  constructor(readonly reason: string) {
+    super(`stale catalog base: ${reason}`);
+    withFailureCategory(this, "validation_failed");
+  }
+}
+
+const REGISTRY_PATH = "registry.json";
+const ADDITION_ROOTS = new Set(["tools", "branch-tools", "archicad-tools", "revit-tools"]);
+/** Bound on the files one replayed addition may carry. Fails closed above it. */
+const MAX_ADDITION_PATHS = 512;
+/** Read bound for one registry.json blob (execFileSync's 1 MiB default is too small for a large catalog). */
+const REGISTRY_MAX_BYTES = 64 * 1024 * 1024;
+
+interface AdditionShape {
+  readonly root: string;
+  readonly paths: readonly string[];
+  readonly name: string;
+  readonly entry: unknown;
+}
+
+type Registry = { tools: unknown[] } & Record<string, unknown>;
+
+function parseRegistry(raw: string): Registry {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { throw new StaleCatalogBaseError("registry is malformed"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+    || !Array.isArray((parsed as { tools?: unknown }).tools)) {
+    throw new StaleCatalogBaseError("registry is malformed");
+  }
+  return parsed as Registry;
+}
+
+function registryRows(registry: Registry): Map<string, unknown> {
+  const rows = new Map<string, unknown>();
+  for (const row of registry.tools) {
+    const name = row && typeof row === "object" && !Array.isArray(row) ? (row as { name?: unknown }).name : undefined;
+    if (typeof name !== "string" || rows.has(name)) throw new StaleCatalogBaseError("registry rows are invalid");
+    rows.set(name, row);
+  }
+  return rows;
+}
+
+/** Order-insensitive structural equality for parsed JSON values. */
+function sameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) return false;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  if (Array.isArray(left)) {
+    const other = right as unknown[];
+    return left.length === other.length && left.every((value, index) => sameJson(value, other[index]));
+  }
+  const leftKeys = Object.keys(left).sort();
+  const rightKeys = Object.keys(right).sort();
+  return leftKeys.length === rightKeys.length
+    && leftKeys.every((key, index) => key === rightKeys[index]
+      && sameJson((left as Record<string, unknown>)[key], (right as Record<string, unknown>)[key]));
+}
+
+function sameRegistryHeader(left: Registry, right: Registry): boolean {
+  const strip = (registry: Registry) => Object.fromEntries(Object.entries(registry).filter(([key]) => key !== "tools"));
+  return sameJson(strip(left), strip(right));
+}
+
 function assertSha(sha: string, label: string): void {
   if (!SHA_RE.test(sha)) throw withFailureCategory(new Error(`${label} must be a 40-character Git SHA`), "validation_failed");
 }
@@ -102,7 +173,10 @@ export class TenantChangeRepo {
     }
   }
 
-  private git(args: string[], cwd = this.opts.repoDir): string {
+  private git(
+    args: string[], cwd = this.opts.repoDir,
+    extra?: { input?: string; env?: Record<string, string>; maxBuffer?: number },
+  ): string {
     try {
       const safeDirectories = new Set([cwd, this.opts.repoDir].map((dir) =>
         realpathSync(dir).replaceAll("\\", "/")));
@@ -111,11 +185,17 @@ export class TenantChangeRepo {
       return execFileSync("git", [...safeConfig, ...args], {
         cwd,
         encoding: "utf8",
-        env: scrubSecrets(process.env),
+        env: { ...scrubSecrets(process.env), ...(extra?.env ?? {}) },
+        ...(extra?.input !== undefined ? { input: extra.input } : {}),
+        ...(extra?.maxBuffer !== undefined ? { maxBuffer: extra.maxBuffer } : {}),
       });
     } catch (error) {
       const err = error as { status?: number; stderr?: string; stdout?: string };
-      throw new Error(`git ${args[0]} failed: status=${err.status} stderr=${err.stderr ?? ""} stdout=${err.stdout ?? ""}`);
+      // gitStatus lets a caller tell a predicate's "no" (exit 1) from a failure to run.
+      throw Object.assign(
+        new Error(`git ${args[0]} failed: status=${err.status} stderr=${err.stderr ?? ""} stdout=${err.stdout ?? ""}`),
+        { gitStatus: typeof err.status === "number" ? err.status : null },
+      );
     }
   }
 
@@ -254,6 +334,188 @@ export class TenantChangeRepo {
     }
     this.updateRef("refs/heads/main", change.stagedSha, expectedMainSha);
     return change.stagedSha;
+  }
+
+  /**
+   * merge-base --is-ancestor: false only for git's determinate "no" (exit 1).
+   * Any other git failure (missing object, I/O, timeout) is rethrown, so a
+   * transient error never becomes a terminal StaleCatalogBaseError.
+   */
+  private isAncestor(ancestor: string, descendant: string): boolean {
+    try {
+      this.git(["merge-base", "--is-ancestor", ancestor, descendant]);
+      return true;
+    } catch (error) {
+      if ((error as { gitStatus?: unknown }).gitStatus === 1) return false;
+      throw error;
+    }
+  }
+
+  /**
+   * The parsed registry at one commit. A commit with no registry file is stale
+   * (a determinate shape); any other read failure is rethrown, never stale.
+   */
+  private registryAt(commitSha: string): Registry {
+    const listed = this.git(["ls-tree", "-z", commitSha, "--", REGISTRY_PATH]);
+    if (listed === "") throw new StaleCatalogBaseError("registry is missing");
+    const raw = this.git(["show", `${commitSha}:${REGISTRY_PATH}`], undefined, { maxBuffer: REGISTRY_MAX_BYTES });
+    return parseRegistry(raw);
+  }
+
+  /** Non-recursive `ls-tree -z` entries of one tree-ish, as raw "mode type sha\tname" records. */
+  private treeEntries(treeish: string): string[] {
+    return this.git(["ls-tree", "-z", treeish]).split("\0").filter(Boolean);
+  }
+
+  private mktree(entries: string[]): string {
+    return this.git(["mktree", "-z"], undefined, { input: entries.map((entry) => `${entry}\0`).join("") }).trim();
+  }
+
+  /**
+   * The create policy for `from..to`: files added under exactly one tool root plus
+   * a registry.json edit that adds exactly that one row by name and changes nothing
+   * else. Anything else is not a replayable addition.
+   */
+  private additionShape(fromSha: string, toSha: string): AdditionShape {
+    const fields = this.git([
+      "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-status", "-z", fromSha, toSha,
+    ]).split("\0");
+    if (fields.pop() !== "" || fields.length % 2 !== 0 || fields.length < 4
+      || fields.length > 2 * MAX_ADDITION_PATHS) {
+      throw new StaleCatalogBaseError("change is not a single tool addition");
+    }
+    const roots = new Set<string>();
+    const paths: string[] = [];
+    let registryEdited = false;
+    for (let index = 0; index < fields.length; index += 2) {
+      const status = fields[index];
+      const path = fields[index + 1]!;
+      if (path === REGISTRY_PATH) {
+        if (status !== "M") throw new StaleCatalogBaseError("registry edit is not a modification");
+        registryEdited = true;
+        continue;
+      }
+      const parts = path.split("/");
+      if (status !== "A" || parts.length < 3 || !ADDITION_ROOTS.has(parts[0]!) || !parts[1]) {
+        throw new StaleCatalogBaseError("change touches files outside one added tool");
+      }
+      roots.add(`${parts[0]}/${parts[1]}/`);
+      paths.push(path);
+    }
+    if (!registryEdited || roots.size !== 1) {
+      throw new StaleCatalogBaseError("change is not a single tool addition");
+    }
+    const before = this.registryAt(fromSha);
+    const after = this.registryAt(toSha);
+    const beforeRows = registryRows(before);
+    const afterRows = registryRows(after);
+    if (!sameRegistryHeader(before, after) || afterRows.size !== beforeRows.size + 1) {
+      throw new StaleCatalogBaseError("registry edit is not one added row");
+    }
+    let added: [string, unknown] | null = null;
+    for (const [name, row] of afterRows) {
+      if (!beforeRows.has(name)) {
+        if (added) throw new StaleCatalogBaseError("registry edit is not one added row");
+        added = [name, row];
+      } else if (!sameJson(beforeRows.get(name), row)) {
+        throw new StaleCatalogBaseError("registry edit changes an existing row");
+      }
+    }
+    if (!added) throw new StaleCatalogBaseError("registry edit is not one added row");
+    return { root: [...roots][0]!, paths: paths.sort(), name: added[0], entry: added[1] };
+  }
+
+  /**
+   * Replay one staged create (`base..staged`) onto `onto`, a later catalog main that
+   * descends from base. The new commit's only parent is `onto`; its tree is onto's
+   * tree plus the staged tool's subtree, and onto's registry plus the staged row by
+   * name (row content identical). Object writes only: no ref, index or worktree is
+   * touched. Deterministic (the staged commit's identity, dates and message), so a
+   * retry rebuilds the same SHA. Throws StaleCatalogBaseError for a divergent main,
+   * a name already published, a path overlap, or a change that is not one addition.
+   */
+  buildRebasedAddition(baseSha: string, stagedSha: string, ontoSha: string): string {
+    assertSha(baseSha, "base SHA");
+    assertSha(stagedSha, "staged SHA");
+    assertSha(ontoSha, "catalog main SHA");
+    if (!this.isAncestor(baseSha, stagedSha) || !this.isAncestor(baseSha, ontoSha)) {
+      throw new StaleCatalogBaseError("catalog main does not descend from the change base");
+    }
+    const shape = this.additionShape(baseSha, stagedSha);
+    const onto = this.registryAt(ontoSha);
+    if (registryRows(onto).has(shape.name)) {
+      throw new StaleCatalogBaseError(`a tool named ${shape.name} was published since this change was built`);
+    }
+    const rootPath = shape.root.slice(0, -1);
+    if (this.git(["diff", "--name-only", "--no-renames", "-z", baseSha, ontoSha, "--", rootPath]) !== "") {
+      throw new StaleCatalogBaseError(`files under ${rootPath} changed since this change was built`);
+    }
+    const [top, toolDir] = rootPath.split("/") as [string, string];
+    const toolTree = this.git(["rev-parse", `${stagedSha}:${rootPath}`]).trim();
+    assertSha(toolTree, "tool tree SHA");
+    const rootEntries = this.treeEntries(ontoSha);
+    const entryName = (entry: string) => entry.slice(entry.indexOf("\t") + 1);
+    const topEntry = rootEntries.find((entry) => entryName(entry) === top);
+    if (topEntry !== undefined && !topEntry.startsWith("040000 tree ")) {
+      throw new StaleCatalogBaseError(`${top} is not a directory on catalog main`);
+    }
+    const topEntries = topEntry === undefined ? [] : this.treeEntries(`${ontoSha}:${top}`);
+    const newTop = this.mktree([
+      ...topEntries.filter((entry) => entryName(entry) !== toolDir),
+      `040000 tree ${toolTree}\t${toolDir}`,
+    ]);
+    const registryEntry = rootEntries.find((entry) => entryName(entry) === REGISTRY_PATH);
+    const registryMode = registryEntry?.split(" ")[0];
+    if (!registryEntry || !registryEntry.includes(" blob ") || (registryMode !== "100644" && registryMode !== "100755")) {
+      throw new StaleCatalogBaseError("registry is not a file on catalog main");
+    }
+    const registryText = JSON.stringify({ ...onto, tools: [...onto.tools, shape.entry] }, null, 2) + "\n";
+    const registryBlob = this.git(["hash-object", "-w", "--stdin"], undefined, { input: registryText }).trim();
+    const tree = this.mktree([
+      ...rootEntries.filter((entry) => entryName(entry) !== top && entryName(entry) !== REGISTRY_PATH),
+      `040000 tree ${newTop}\t${top}`,
+      `${registryMode} blob ${registryBlob}\t${REGISTRY_PATH}`,
+    ]);
+    const ident = this.git([
+      "show", "-s", "--date=raw", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd", stagedSha,
+    ]).replace(/\r?\n$/, "").split("\0");
+    if (ident.length !== 6) throw new Error("staged commit identity is unreadable");
+    const message = this.git(["show", "-s", "--format=%B", stagedSha]);
+    const commit = this.git(["commit-tree", tree, "-p", ontoSha], undefined, {
+      input: message,
+      env: {
+        GIT_AUTHOR_NAME: ident[0]!, GIT_AUTHOR_EMAIL: ident[1]!, GIT_AUTHOR_DATE: ident[2]!,
+        GIT_COMMITTER_NAME: ident[3]!, GIT_COMMITTER_EMAIL: ident[4]!, GIT_COMMITTER_DATE: ident[5]!,
+      },
+    }).trim();
+    assertSha(commit, "rebased commit SHA");
+    // The stage-time create policy again, on the commit that will become main.
+    const replayed = this.additionShape(ontoSha, commit);
+    if (replayed.root !== shape.root || replayed.name !== shape.name
+      || replayed.paths.join("\0") !== shape.paths.join("\0") || !sameJson(replayed.entry, shape.entry)) {
+      throw new StaleCatalogBaseError("rebased commit does not replay the staged addition");
+    }
+    return commit;
+  }
+
+  /**
+   * Select a rebased addition (built by buildRebasedAddition) as main with the
+   * same local compare-and-swap as publishToMain. The private ref must still name
+   * the staged commit and the rebased commit's only parent must be the expected main.
+   */
+  publishRebasedToMain(change: TenantChangeSet, rebasedSha: string, expectedMainSha: string): string {
+    assertSha(rebasedSha, "rebased SHA");
+    assertSha(expectedMainSha, "expected main SHA");
+    if (!change.stagedSha) throw new Error("change set has no staged commit");
+    const refSha = this.readRef(change.ref);
+    if (refSha !== change.stagedSha) {
+      throw new GitRefConflictError(change.ref, change.stagedSha, refSha);
+    }
+    if (this.git(["rev-parse", `${rebasedSha}^@`]).trim() !== expectedMainSha) {
+      throw new StaleCatalogBaseError("rebased commit is not built on the expected main");
+    }
+    this.updateRef("refs/heads/main", rebasedSha, expectedMainSha);
+    return rebasedSha;
   }
 
   /** Remove the isolated worktree. Its immutable change ref remains for recovery. */

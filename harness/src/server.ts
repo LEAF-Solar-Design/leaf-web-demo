@@ -62,7 +62,7 @@ import { createFileStoreProbe, createReadinessCheck } from "./storeReadiness.js"
 import type { StoreReadiness } from "./storeReadiness.js";
 import { GrantPoolUnavailableError, GrantRequiredError } from "./ports/impl/oauthGrantProvider.js";
 import { LocalModelNotAvailableError } from "./ports/impl/tenantProviderStore.js";
-import { GitRefConflictError } from "./ports/impl/tenantChangeRepo.js";
+import { GitRefConflictError, StaleCatalogBaseError } from "./ports/impl/tenantChangeRepo.js";
 import { ForgePublicationError } from "./vendor/mushy-author/ports/impl/forgeRemoteAuthority.js";
 import { LAB_GENERATION_CAPABILITY, type LabDocumentPort } from "./vendor/mushy-author/ports/labDocumentPort.js";
 import { handleLabCommit, LAB_COMMIT_MAX_BODY_BYTES } from "./lab/labCommit.js";
@@ -509,7 +509,8 @@ function send(res: ServerResponse, status: number, body: unknown): void {
 }
 
 export type PublishErrorCode =
-  "publish_conflict" | "publish_not_accepted" | "publish_refused" | "publish_outcome_unknown";
+  "publish_conflict" | "publish_not_accepted" | "publish_refused" | "publish_outcome_unknown"
+  | "publish_stale_base";
 
 /**
  * Closed mapping of a /author/publish failure to the status the app keys its
@@ -517,11 +518,15 @@ export type PublishErrorCode =
  * terminally), 403 means the remote refused the credential, 503 means the outcome
  * is unknown and stays recoverable. The body is a fixed code only: a conflict
  * message names refs and SHAs the app never needs. Null leaves the error to the
- * shared catch-all, so every existing mapping is unchanged.
+ * shared catch-all, so every existing mapping is unchanged. publish_stale_base is
+ * a create that cannot be replayed onto the moved catalog (name or path conflict).
  */
 export function publishErrorResponse(
   err: unknown,
 ): { status: 409 | 403 | 503; body: { error: PublishErrorCode } } | null {
+  if (err instanceof StaleCatalogBaseError) {
+    return { status: 409, body: { error: "publish_stale_base" } };
+  }
   if (err instanceof GitRefConflictError) {
     return { status: 409, body: { error: "publish_conflict" } };
   }

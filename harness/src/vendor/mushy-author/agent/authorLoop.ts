@@ -69,6 +69,7 @@ import {
 } from "./captureGuards.js";
 import type {
   AgentGrant,
+  AuthoritativePublishRequest,
   AuthorResponse,
   AgentRunResult,
   AuthorToolset,
@@ -1935,6 +1936,17 @@ export class AuthorLoop {
         if (paths.length > 0) throw new AuthorLoopError(paths.split("\0").some(path => path.startsWith("revit-tools/"))
           ? "Revit packages cannot be published" : "Archicad packages cannot be published", 422);
       });
+      // A create staged on an older catalog publishes onto the catalog main moved
+      // to: the app names that main as expectedMainSha, and the staged addition is
+      // replayed onto it as a new commit (tool files plus its registry row by name).
+      // A divergent main, a published name or a path overlap is StaleCatalogBaseError.
+      const rebase = expectedMainSha !== receipt.base_commit;
+      let publishCommit = receipt.staged_commit;
+      if (rebase) {
+        if (bareRepo.refreshMain) await runFenced(() => bareRepo.refreshMain!());
+        publishCommit = await runFenced(() =>
+          changes.buildRebasedAddition(receipt.base_commit, receipt.staged_commit, expectedMainSha));
+      }
       await coordination.authorizePublish(receipt, expectedMainSha);
       if (bareRepo.publishAuthoritatively) {
         await runFenced(async () => {
@@ -1943,14 +1955,16 @@ export class AuthorLoop {
             throw new GitRefConflictError(ref, receipt.staged_commit, observedRef);
           }
           const observedMain = changes.readRef("refs/heads/main");
-          if (observedMain !== expectedMainSha && observedMain !== receipt.staged_commit) {
+          if (observedMain !== expectedMainSha && observedMain !== publishCommit) {
             throw new GitRefConflictError("refs/heads/main", expectedMainSha, observedMain);
           }
-          const accepted = await bareRepo.publishAuthoritatively!({
+          const request: AuthoritativePublishRequest & { rebasedCommit?: string } = {
             tenantId: receipt.tenant_id, receipt, expectedMainSha,
             changeRef: ref, stagedCommit: receipt.staged_commit,
-          });
-          if (accepted.commit !== receipt.staged_commit) {
+            ...(rebase ? { rebasedCommit: publishCommit } : {}),
+          };
+          const accepted = await bareRepo.publishAuthoritatively!(request);
+          if (accepted.commit !== publishCommit) {
             throw new AuthorLoopError("remote publication did not prove the staged commit", 503);
           }
         });
@@ -1963,8 +1977,8 @@ export class AuthorLoop {
           throw new GitRefConflictError(ref, receipt.staged_commit, observedRef);
         }
         const observedMain = changes.readRef("refs/heads/main");
-        if (observedMain === receipt.staged_commit) {
-          return { commit: receipt.staged_commit };
+        if (observedMain === publishCommit) {
+          return { commit: publishCommit };
         }
         if (observedMain !== expectedMainSha) {
           throw new GitRefConflictError("refs/heads/main", expectedMainSha, observedMain);
@@ -1976,6 +1990,7 @@ export class AuthorLoop {
           expectedBaseSha: receipt.base_commit,
           stagedSha: receipt.staged_commit,
         };
+        if (rebase) return { commit: changes.publishRebasedToMain(change, publishCommit, expectedMainSha) };
         return { commit: changes.publishToMain(change, expectedMainSha) };
       });
     });
