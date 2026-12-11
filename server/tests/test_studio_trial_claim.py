@@ -1127,7 +1127,7 @@ def _sample_route_setup(trial_db, monkeypatch):
         "VALUES (%s, %s, 'postgres_canonical', 'server')",
         (ORG_A, project_id),
     )
-    for binding_id, role in ((ids["tok-a"], "owner"), (ids["tok-viewer"], "viewer")):
+    for binding_id, role in ((ids["tok-a"], "owner"), (ids["tok-viewer"], "read_only")):
         trial_db.backend._exec(
             "INSERT INTO project_member_bindings "
             "(membership_id, org_id, project_id, binding_id, role, invited_by_binding_id) "
