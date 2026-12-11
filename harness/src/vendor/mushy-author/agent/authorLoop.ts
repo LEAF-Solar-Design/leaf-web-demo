@@ -1532,9 +1532,25 @@ export class AuthorLoop {
     return this.withTenantRepoLease(tenantId, async (runFenced) => {
       scrub.progress?.("checkout");
       const { bare, coordination } = this.lifecyclePorts();
+      scrub.progress?.("repo");
       const bareRepo = await runFenced(() => bare.call(this.ports.tenantRepo, tenantId));
-      if (bareRepo.refreshMain) await runFenced(() => bareRepo.refreshMain!());
       const changes = new TenantChangeRepo({ repoDir: bareRepo.dir, identity: HARNESS_IDENTITY });
+      if (bareRepo.refreshMain) {
+        // The remote refresh is a credentialed Forge network round trip (ls-remote
+        // plus fetch). Skip it only when the fenced local main already names the
+        // caller's expected base: refresh fast-forwards main to the remote head, so
+        // it cannot make main equal an expected base it already equals unless Forge
+        // moved, and publish re-proves the base with its own remote CAS. Any other
+        // local main (absent, older, newer) refreshes exactly as before.
+        await runFenced(async () => {
+          if (changes.readRef("refs/heads/main") === request.expectedBaseSha) {
+            scrub.progress?.("refresh_skipped");
+            return;
+          }
+          scrub.progress?.("refresh");
+          await bareRepo.refreshMain!();
+        });
+      }
       const { observedMainSha, existingChangeSha } = await runFenced(() => ({
         observedMainSha: changes.readRef("refs/heads/main"),
         existingChangeSha: changes.readChangeRef(request.changeSetId),
@@ -1542,6 +1558,7 @@ export class AuthorLoop {
       if (existingChangeSha === null && observedMainSha !== request.expectedBaseSha) {
         throw new AuthorLoopError("staging base no longer matches main", 409);
       }
+      scrub.progress?.("create_or_resume");
       const change = await runFenced(() =>
         changes.createOrResume(request.changeSetId, request.expectedBaseSha));
       const compileAttempts: BranchCompileAttempt[] = [];
