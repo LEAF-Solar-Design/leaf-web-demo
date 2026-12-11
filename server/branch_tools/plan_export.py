@@ -151,73 +151,186 @@ def count_intake_entity_delta(base_intake: Mapping[str, Any] | None, output_inta
     return len(after - before), len(before - after)
 
 
-def plan_added_geometry_matches(plan_lines: Sequence[str], base_intake: Mapping[str, Any],
-                                output_intake: Mapping[str, Any]) -> bool:
-    """Match every additive plan operation to a newly handled intake entity.
+_ENTITY_KEYS = ("polylines", "circles", "arcs", "inserts", "dimensions", "mleaders", "texts")
+# Intake extraction rounds points and radii to 3 decimals, after an OCS->WCS rotation for
+# polylines; 1e-3 absorbs that rounding and still rejects any visibly different shape.
+_POINT_TOL = 1e-3
+_DEG_TOL = 1e-4          # arc and dimension angles arrive in degrees at 6 decimals
+_INSERT_ROT_TOL = 1e-5   # insert rotation arrives in radians at 5 decimals
+_SCALE_TOL = 1e-4        # insert scale arrives at 4 decimals
 
-    Intake coordinates are rounded to three decimals by AutoCAD extraction.
-    Matching uses that same precision and consumes each new entity only once.
-    """
-    keys = ("polylines", "circles", "arcs", "inserts", "dimensions", "mleaders", "texts")
-    before = {str(item["handle"]).upper() for key in keys
-              for item in (base_intake.get(key) or [])
-              if isinstance(item, Mapping) and item.get("handle")}
-    remaining = [(key, item) for key in keys for item in (output_intake.get(key) or [])
-                 if isinstance(item, Mapping) and item.get("handle")
-                 and str(item["handle"]).upper() not in before]
 
-    def near(actual, expected, places=3):
-        try:
-            return math.isfinite(float(actual)) and abs(float(actual) - float(expected)) <= 0.5 * 10 ** -places + 1e-9
-        except (TypeError, ValueError, OverflowError):
-            return False
-
-    def point(actual, expected):
-        return (isinstance(actual, (list, tuple)) and len(actual) == len(expected)
-                and all(near(a, e) for a, e in zip(actual, expected)))
-
-    for line in plan_lines:
-        fields = line.split("|")
-        op = fields[0]
-        if op not in ADD_OPS:
+def intake_has_handle_evidence(intake: Any) -> bool:
+    """True when every entity record carries a hex handle, so handle sets are complete evidence."""
+    if not isinstance(intake, Mapping) or intake.get("parseErrors"):
+        return False
+    if not isinstance(intake.get("polylines"), list) or not isinstance(intake.get("inserts"), list):
+        return False
+    for key in _ENTITY_KEYS:
+        items = intake.get(key)
+        if items is None:
             continue
-        layer = fields[1]
-        matches = []
-        for index, (key, item) in enumerate(remaining):
-            if item.get("layer") != layer:
-                continue
-            if op in {"ADD", "ADDOPEN", "ADDLINE"} and key == "polylines":
-                if op == "ADDLINE":
-                    expected = [[float(v) for v in endpoint.split(",")] for endpoint in fields[2:4]]
-                    closed = False
-                else:
-                    elevation = float(fields[3])
-                    expected = [[float(x), float(y), elevation]
-                                for x, y in (pair.split(",") for pair in fields[4].split(";"))]
-                    closed = op == "ADD"
-                match = item.get("closed") is closed and isinstance(item.get("pts"), list) and len(item["pts"]) == len(expected) and all(
-                    point(actual, wanted) for actual, wanted in zip(item["pts"], expected))
-            elif op in {"ADDCIRCLE", "ADDARC"} and key == ("circles" if op == "ADDCIRCLE" else "arcs"):
-                match = point(item.get("c"), [float(v) for v in fields[2].split(",")]) and near(item.get("r"), fields[3])
-                if match and op == "ADDARC":
-                    match = near(item.get("start_deg"), fields[4], 6) and near(item.get("end_deg"), fields[5], 6)
-            elif op == "ADDINSERT" and key == "inserts":
-                match = (item.get("name") == fields[2]
-                         and point([item.get("x"), item.get("y"), item.get("z")], [float(v) for v in fields[3].split(",")])
-                         and near(item.get("rot"), fields[4], 6)
-                         and point(item.get("scale"), [float(v) for v in fields[5].split(",")]))
-            elif op in {"ADDDIMLINEAR", "ADDDIMALIGNED"} and key == "dimensions":
-                match = (item.get("style") == fields[2]
-                         and all(point(item.get(name), [float(v) for v in value.split(",")])
-                                 for name, value in zip(("p1", "p2", "dimline"), fields[3:6]))
-                         and (op != "ADDDIMLINEAR" or near(item.get("rotation_deg"), fields[6], 6)))
-            else:
-                match = False
-            if match:
-                matches.append(index)
-        if not matches:
+        if not isinstance(items, list):
             return False
-        remaining.pop(matches[0])
+        for item in items:
+            if not isinstance(item, Mapping) or not isinstance(item.get("handle"), str) or not _HANDLE.fullmatch(item["handle"]):
+                return False
+    return True
+
+
+def _intake_entities(intake: Mapping[str, Any]) -> dict[str, tuple[str, Mapping[str, Any]]]:
+    return {item["handle"].upper(): (key, item) for key in _ENTITY_KEYS for item in (intake.get(key) or [])
+            if isinstance(item, Mapping) and isinstance(item.get("handle"), str) and item["handle"]}
+
+
+def _near(actual: Any, expected: float, tol: float = _POINT_TOL) -> bool:
+    try:
+        value = float(actual)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(value) and abs(value - expected) <= tol
+
+
+def _angle_near(actual: Any, expected: float, tol: float, period: float = 360.0) -> bool:
+    """AutoCAD normalizes stored angles, so compare modulo one full turn."""
+    try:
+        value = float(actual)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(value):
+        return False
+    delta = (value - expected) % period
+    return min(delta, period - delta) <= tol
+
+
+def _point_near(actual: Any, expected: Sequence[float], tol: float = _POINT_TOL) -> bool:
+    return (isinstance(actual, (list, tuple)) and len(actual) == len(expected)
+            and all(_near(a, e, tol) for a, e in zip(actual, expected)))
+
+
+def _floats(value: str) -> list[float]:
+    return [float(v) for v in value.split(",")]
+
+
+def _ocs_to_wcs(point: Sequence[float], normal: Sequence[float]) -> list[float]:
+    """Arbitrary-axis OCS->WCS, the same transform the intake parser applies (normal is normalized first)."""
+    length = math.sqrt(sum(n * n for n in normal))
+    nx, ny, nz = (n / length for n in normal)
+
+    def cross(a, b):
+        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+    ax = cross((0.0, 1.0, 0.0) if abs(nx) < 1 / 64.0 and abs(ny) < 1 / 64.0 else (0.0, 0.0, 1.0), (nx, ny, nz))
+    al = math.sqrt(sum(v * v for v in ax))
+    ax = tuple(v / al for v in ax)
+    ay = cross((nx, ny, nz), ax)
+    x, y, z = point
+    return [x * ax[i] + y * ay[i] + z * (nx, ny, nz)[i] for i in range(3)]
+
+
+def _plan_polyline(normal: str, elevation: str, points: str) -> list[list[float]]:
+    n, elev = _floats(normal), float(elevation)
+    return [_ocs_to_wcs((x, y, elev), n) for x, y in (map(float, pair.split(",")) for pair in points.split(";"))]
+
+
+def _pts_match(item: Mapping[str, Any], expected: list[list[float]]) -> bool:
+    pts = item.get("pts")
+    return isinstance(pts, list) and len(pts) == len(expected) and all(_point_near(a, e) for a, e in zip(pts, expected))
+
+
+def _added_matches(op: str, fields: list[str], key: str, item: Mapping[str, Any]) -> bool:
+    if str(item.get("layer", "")).upper() != fields[1].upper():
+        return False
+    if op == "ADDLINE":
+        return key == "polylines" and item.get("closed") is False and _pts_match(item, [_floats(fields[2]), _floats(fields[3])])
+    if op in {"ADD", "ADDOPEN"}:
+        return (key == "polylines" and item.get("closed") is (op == "ADD")
+                and _pts_match(item, _plan_polyline(fields[2], fields[3], fields[4])))
+    if op in {"ADDCIRCLE", "ADDARC"}:
+        if key != ("circles" if op == "ADDCIRCLE" else "arcs"):
+            return False
+        if not (_point_near(item.get("c"), _floats(fields[2])) and _near(item.get("r"), float(fields[3]))):
+            return False
+        return op == "ADDCIRCLE" or (_angle_near(item.get("start_deg"), float(fields[4]), _DEG_TOL)
+                                     and _angle_near(item.get("end_deg"), float(fields[5]), _DEG_TOL))
+    if op == "ADDINSERT":
+        return (key == "inserts" and item.get("name") == fields[2]
+                and _point_near([item.get("x"), item.get("y"), item.get("z")], _floats(fields[3]))
+                and _angle_near(item.get("rot"), math.radians(float(fields[4])), _INSERT_ROT_TOL, 2 * math.pi)
+                and _point_near(item.get("scale"), _floats(fields[5]), _SCALE_TOL))
+    if op in {"ADDDIMLINEAR", "ADDDIMALIGNED"}:
+        return (key == "dimensions" and str(item.get("style", "")).upper() == fields[2].upper()
+                and item.get("type") == ("LINEAR" if op == "ADDDIMLINEAR" else "ALIGNED")
+                and all(_point_near(item.get(name), _floats(value)) for name, value in zip(("p1", "p2", "dimline"), fields[3:6]))
+                and (op != "ADDDIMLINEAR" or _angle_near(item.get("rotation_deg"), float(fields[6]), _DEG_TOL)))
+    return False
+
+
+def _modified_matches(op: str, fields: list[str], key: str, item: Mapping[str, Any]) -> bool:
+    if op == "RELAYER":
+        return str(item.get("layer", "")).upper() == fields[2].upper()
+    if op in {"TRANSFORM", "SETPOINTS"}:
+        if key != "polylines":
+            return False
+        if op == "SETPOINTS" and item.get("closed") is not (fields[2] == "1"):
+            return False
+        normal, elevation, points = fields[3:6] if op == "SETPOINTS" else fields[2:5]
+        return _pts_match(item, _plan_polyline(normal, elevation, points))
+    if op in {"SETCIRCLE", "SETARC"}:
+        if key != ("circles" if op == "SETCIRCLE" else "arcs"):
+            return False
+        # SETCIRCLE/SETARC substitute the OCS centre and keep the entity's own normal.
+        nrm = item.get("nrm", [0.0, 0.0, 1.0])
+        try:
+            if not isinstance(nrm, (list, tuple)) or len(nrm) != 3:
+                return False
+            center = _ocs_to_wcs(_floats(fields[2]), [float(v) for v in nrm])
+        except (TypeError, ValueError, ZeroDivisionError):
+            return False
+        if not (_point_near(item.get("c"), center) and _near(item.get("r"), float(fields[3]))):
+            return False
+        return op == "SETCIRCLE" or (_angle_near(item.get("start_deg"), float(fields[4]), _DEG_TOL)
+                                     and _angle_near(item.get("end_deg"), float(fields[5]), _DEG_TOL))
+    return False
+
+
+def plan_geometry_matches(plan_lines: Sequence[str], base_intake: Mapping[str, Any],
+                          output_intake: Mapping[str, Any]) -> bool:
+    """Prove the AutoCAD output carries the plan's effect, not only its entity counts.
+
+    Fails closed. Every ADD* op must consume one distinct new entity of the right kind,
+    layer and geometry, and no unplanned new entity may remain. The removed handle set
+    must equal the plan's REMOVE handles exactly. Every surviving handle a TRANSFORM,
+    RELAYER, SETPOINTS, SETCIRCLE or SETARC op touched must show that op's final state.
+    """
+    before, after = _intake_entities(base_intake), _intake_entities(output_intake)
+    parsed = [line.split("|") for line in plan_lines]
+    removed = {fields[1].upper() for fields in parsed if fields[0] == "REMOVE"}
+    if set(before) - set(after) != removed:
+        return False
+    remaining = [after[h] for h in after if h not in before]
+    for fields in parsed:
+        if fields[0] not in ADD_OPS:
+            continue
+        index = next((i for i, (key, item) in enumerate(remaining) if _added_matches(fields[0], fields, key, item)), None)
+        if index is None:
+            return False
+        remaining.pop(index)
+    if remaining:
+        return False
+    final_geometry: dict[str, list[str]] = {}
+    final_layer: dict[str, list[str]] = {}
+    for fields in parsed:
+        if fields[0] == "RELAYER":
+            final_layer[fields[1].upper()] = fields
+        elif fields[0] in {"TRANSFORM", "SETPOINTS", "SETCIRCLE", "SETARC"}:
+            final_geometry[fields[1].upper()] = fields
+    for expectations in (final_geometry, final_layer):
+        for handle, fields in expectations.items():
+            if handle in removed:
+                continue
+            if handle not in after or not _modified_matches(fields[0], fields, *after[handle]):
+                return False
     return True
 
 

@@ -70,7 +70,11 @@ def test_aps_verify_missing_source_refuses_before_workitem(monkeypatch):
     assert status == 422 and body["reason_code"] == "no_source_dwg"
 
 
-def test_aps_verify_missing_base_intake_refuses_before_workitem(monkeypatch):
+@pytest.mark.parametrize("read_intake", [
+    lambda *_a: (_ for _ in ()).throw(KeyError("missing")),
+    lambda *_a: (1, {"polylines": [{"layer": "0", "closed": False, "pts": []}], "inserts": []}),
+])
+def test_aps_verify_missing_base_intake_refuses_before_workitem(monkeypatch, read_intake):
     import guest_uploads
     import store
 
@@ -86,7 +90,7 @@ def test_aps_verify_missing_base_intake_refuses_before_workitem(monkeypatch):
     monkeypatch.setattr(broker, "_get_da", lambda: FakeDa())
     monkeypatch.setattr(write_loop, "backend_for_tenant", lambda *_a, **_k: FakeBackend())
     monkeypatch.setattr(write_loop, "_live_execution_source_bytes", lambda source: (source, False))
-    monkeypatch.setattr(write_loop, "read_intake", lambda *_a: (_ for _ in ()).throw(KeyError("missing")))
+    monkeypatch.setattr(write_loop, "read_intake", read_intake)
     monkeypatch.setattr(store, "load_manifest", lambda *_a: {})
     monkeypatch.setattr(store, "resolve_version", lambda *_a: (1, "source-key"))
     monkeypatch.setattr(guest_uploads, "read_marker", lambda *_a: {"source_ext": ".dwg"})

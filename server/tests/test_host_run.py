@@ -104,8 +104,33 @@ def test_aps_plan_geometry_rejects_wrong_shape_with_same_handle_counts():
                            {"handle": "B", "layer": "0", "closed": False,
                             "pts": [[2, 0, 0], [4, 0, 0]]}]}
     assert plan_export.count_intake_entity_delta(before, wrong) == (1, 0)
-    assert plan_export.plan_added_geometry_matches(requested, before, correct)
-    assert not plan_export.plan_added_geometry_matches(requested, before, wrong)
+    assert plan_export.plan_geometry_matches(requested, before, correct)
+    assert not plan_export.plan_geometry_matches(requested, before, wrong)
+
+
+def test_aps_plan_geometry_uses_intake_units_and_exact_handle_identity():
+    base = {"polylines": [{"handle": "A", "layer": "0", "closed": False, "pts": [[0, 0, 0], [1, 0, 0]]}],
+            "inserts": [],
+            "circles": [{"handle": "C", "layer": "0", "c": [0, 0, 0], "r": 1, "nrm": [0, 0, 1]},
+                        {"handle": "D", "layer": "0", "c": [5, 5, 0], "r": 1, "nrm": [0, 0, 1]}]}
+    plan = ["ADDINSERT|0|Door|1,2,0|90|1,1,1", "ADDARC|0|0,0,0|2|-90|90",
+            "SETCIRCLE|C|3,3,0|2", "REMOVE|D"]
+    insert = {"handle": "E", "layer": "0", "name": "Door", "x": 1, "y": 2, "z": 0,
+              "rot": 1.5708, "scale": [1, 1, 1], "nrm": [0, 0, 1]}
+    arc = {"handle": "F", "layer": "0", "c": [0, 0, 0], "r": 2, "start_deg": 270, "end_deg": 90, "nrm": [0, 0, 1]}
+    moved = {"handle": "C", "layer": "0", "c": [3, 3, 0], "r": 2, "nrm": [0, 0, 1]}
+    good = {"polylines": base["polylines"], "inserts": [insert], "circles": [moved], "arcs": [arc]}
+    assert plan_export.intake_has_handle_evidence(base) and plan_export.intake_has_handle_evidence(good)
+    assert plan_export.plan_geometry_matches(plan, base, good)
+    # Insert rotation in degrees where intake reports radians.
+    assert not plan_export.plan_geometry_matches(plan, base, {**good, "inserts": [{**insert, "rot": 90.0}]})
+    # Right removal count, wrong handle removed.
+    wrong_removed = {**good, "polylines": [], "circles": [moved, base["circles"][1]]}
+    assert not plan_export.plan_geometry_matches(plan, base, wrong_removed)
+    # Modified entity left in place.
+    assert not plan_export.plan_geometry_matches(plan, base, {**good, "circles": [base["circles"][0]]})
+    # A base intake missing a handle is not count evidence.
+    assert not plan_export.intake_has_handle_evidence({"polylines": [{"layer": "0"}], "inserts": []})
 
 
 def test_aps_verify_route_forwards_valid_plan_and_preserves_headers(env, monkeypatch):
