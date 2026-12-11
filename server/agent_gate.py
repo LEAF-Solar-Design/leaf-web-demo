@@ -1120,7 +1120,8 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
          plan_turn: bool = False,
          plan_mode: Optional[bool] = None,
          scope_refusal: Optional[str] = None,
-         studio_direct_scoped: bool = False) -> Dict[str, Any]:
+         studio_direct_scoped: bool = False,
+         approvals_available: bool = True) -> Dict[str, Any]:
     """Run the full gate chain for one proposed agent action.
 
     `tier_caps` is the caller-resolved entitlement map for the tenant's tier
@@ -1320,6 +1321,10 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
 
     def _create_and_await() -> Dict[str, Any]:
         is_plan = act.name == "propose_build_plan"
+        if not approvals_available and not is_plan:
+            # A free-trial guest has no approve control: never file an approval it
+            # cannot answer. Refuse instead, so the model says an account is needed.
+            return _deny(TRIAL_APPROVAL_UNAVAILABLE, act=act, extra={"gate": "policy"})
         record = _new_pending_record(
             tenant_id=tenant_id, session_id=(policy_session_id or session_id) if is_plan else session_id,
             turn_id=(authority_turn_id or turn_id) if is_plan else turn_id,
@@ -1594,6 +1599,11 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
             accepted_event=event, rejected_event=_rate_rejected_event())
         return _deny_result(reason if accepted else info["reason"])
     return _deny(f"unknown_policy: {act.policy}", act=act, extra={"gate": "policy"})
+
+
+TRIAL_APPROVAL_UNAVAILABLE = (
+    "trial_approval_unavailable: this action needs an approval the free trial cannot give; "
+    "sign up to run it")
 
 
 def list_pending(tenant_id: Optional[str] = None) -> List[Dict[str, Any]]:

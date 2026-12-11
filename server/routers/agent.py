@@ -339,8 +339,18 @@ def internal_gate(req: GateRequest,
                              # harness's private one (review round 1).
                              policy_session_id=authority_session_id,
                              authority_turn_id=authority_turn_id,
-                             studio_direct_scoped=studio_direct_scoped)
+                             studio_direct_scoped=studio_direct_scoped,
+                             # A trial guest has no approve control (F22).
+                             approvals_available=not _trial_guest_turn(req.tenant_id, turn_subject))
     return with_envelope_fields(result)
+
+
+def _trial_guest_turn(tenant_id: str, subject: Any) -> bool:
+    """True when the active turn's stored subject is a guest in the Trial Service Org."""
+    import trial_actor  # noqa: PLC0415
+
+    return (trial_actor.is_guest_subject(subject)
+            and trial_actor.trial_org_id() == str(tenant_id))
 
 
 # --------------------------------------------------------------------------- #

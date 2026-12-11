@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -52,6 +52,8 @@ class TurnRequest(BaseModel):
 
     text: StrictStr = Field(min_length=1, max_length=MAX_TURN_TEXT_CHARS)
     request_id: Optional[StrictStr] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    # The composer's CAD target: a build hint only, never identity, project or budget.
+    target: Optional[Literal["branch", "archicad", "revit", "studio"]] = None
 
 
 class ClaimRequest(BaseModel):
@@ -169,7 +171,10 @@ def drawing(request: Request):
     if intake is None:
         return _refusal(TrialError(502, "trial_drawing_unavailable",
                                    "the sample drawing is unavailable", retryable=True))
-    return _json(200, {"drawing_id": binding.drawing_id, "intake": intake})
+    # The served head's version id and seq, so the header shows v2 after a new blank drawing.
+    head = {key: result[key] for key in ("version_id", "seq")
+            if isinstance(result, dict) and result.get(key) is not None}
+    return _json(200, {"drawing_id": binding.drawing_id, **head, "intake": intake})
 
 
 @router.get("/api/trial/versions")
@@ -191,11 +196,45 @@ def turns(req: TurnRequest, request: Request):
         cfg, binding = studio_trial.authenticate(_cookie(request))
         digest = studio_trial.ip_hash(studio_trial.client_ip(request))
         started = studio_trial.start_trial_turn(
-            cfg, binding, text=req.text, request_id=req.request_id, ip_digest=digest)
+            cfg, binding, text=req.text, request_id=req.request_id, ip_digest=digest,
+            target=req.target)
     except TrialError as exc:
         return _refusal(exc)
     return _json(202, {"turn_id": started.turn_id, "session_id": started.session_id,
                        "hold_usd": studio_trial.usd(started.hold_usd)})
+
+
+# --------------------------------------------------------------------------- #
+# GET /api/trial/builds/{id}/manifest and POST .../test-run (guest's own staged build)
+# --------------------------------------------------------------------------- #
+def _build_principal(token: Optional[str], change_set_id: str):
+    cfg, binding = _authenticate_owned(token)
+    return studio_trial.trial_build_principal(cfg, binding, change_set_id)
+
+
+@router.get("/api/trial/builds/{change_set_id}/manifest")
+async def build_manifest(change_set_id: str, request: Request):
+    """The Test tool palette's tool.json for a build the guest's own conversation staged."""
+    from routers import author as author_routes  # noqa: PLC0415
+
+    try:
+        principal = await asyncio.to_thread(_build_principal, _cookie(request), change_set_id)
+    except TrialError as exc:
+        return _refusal(exc)
+    return _no_store(await asyncio.to_thread(
+        author_routes.stage_manifest_route, change_set_id, principal))
+
+
+@router.post("/api/trial/builds/{change_set_id}/test-run")
+async def build_test_run(change_set_id: str, request: Request):
+    """Run the guest's own STAGED build in the host emulator. No publish, no launch."""
+    from routers import author as author_routes  # noqa: PLC0415
+
+    try:
+        principal = await asyncio.to_thread(_build_principal, _cookie(request), change_set_id)
+    except TrialError as exc:
+        return _refusal(exc)
+    return _no_store(await author_routes.stage_test_run(change_set_id, request, tenant=principal))
 
 
 # --------------------------------------------------------------------------- #

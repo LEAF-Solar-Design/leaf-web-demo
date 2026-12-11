@@ -1106,7 +1106,10 @@ def read_drawing(cfg: TrialConfig, binding: Binding) -> Any:
             principal, uuid.UUID(binding.project_id), uuid.UUID(version_id),
             drawing_id=uuid.UUID(drawing_id), write=False,
         )
-        return {"drawing_id": drawing_id, "version_id": version_id, "intake": context.intake}
+        seq = getattr(getattr(context.binding, "version", None), "seq", None)
+        return {"drawing_id": drawing_id, "version_id": version_id,
+                **({"seq": seq} if type(seq) is int and seq >= 1 else {}),
+                "intake": context.intake}
     from routers import session as session_routes  # noqa: PLC0415 - legacy fallback
     return session_routes.session(dwg=binding.drawing_id, tenant=cfg.org_id)
 
@@ -1344,8 +1347,40 @@ def _settle_sync(ledger: Any, hold_id: Any, usage_usd: Optional[Decimal]) -> Non
         _alarm("trial_turn_settle_failed", hold_id=hold_id, error_type=type(exc).__name__)
 
 
+TRIAL_BUILD_TARGETS = frozenset(("branch", "archicad", "revit", "studio"))
+TRIAL_BUILD_SCAN_EVENTS = 500
+_CHANGE_SET_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def trial_build_principal(cfg: TrialConfig, binding: Binding, change_set_id: Any) -> Any:
+    """The guest's trial principal for one of ITS OWN staged builds, else 404.
+
+    Fails closed: the change set must be an ``author_tool`` result in the guest's
+    own bound conversation (bounded scan), and the stage service still requires
+    the guest to be the change set's author. Never another guest's build, never a
+    publish: callers only read the manifest or run the staged build in the
+    emulator."""
+    import session_store  # noqa: PLC0415
+    import trial_actor  # noqa: PLC0415
+
+    not_found = TrialError(404, "trial_build_not_found", "that build is not in this free trial")
+    if not isinstance(change_set_id, str) or not _CHANGE_SET_RE.fullmatch(change_set_id):
+        raise not_found
+    events = session_store.recent_events(binding.session_id, TRIAL_BUILD_SCAN_EVENTS)
+    for event in events if isinstance(events, list) else []:
+        data = event.get("data") if isinstance(event, dict) else None
+        result = data.get("result") if isinstance(data, dict) else None
+        if (event.get("type") == "tool_result" and data.get("tool") == "author_tool"
+                and data.get("ok") is not False and isinstance(result, dict)
+                and result.get("change_set_id") == change_set_id):
+            return trial_actor.trial_context(cfg.org_id, binding.guest_id,
+                                             tier=trial_actor.guest_tier())
+    raise not_found
+
+
 def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
-                     request_id: Optional[str], ip_digest: str) -> TurnStarted:
+                     request_id: Optional[str], ip_digest: str,
+                     target: Optional[str] = None) -> TurnStarted:
     """Reserve the guest's credit, dispatch with the server's key and model,
     and settle on every path. Raises ``TrialError`` on refusal."""
     import turn_runner  # noqa: PLC0415
@@ -1403,6 +1438,8 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
             tier=tier, subject=binding.guest_id,
             entitlement_tier=tier, entitlement_roles=(), entitlement_elevated=False,
             project_execution_context=project_context,
+            # The composer's selected CAD target, same hint a signed-in turn sends.
+            **({"classifier_hint": {"target": target}} if target in TRIAL_BUILD_TARGETS else {}),
             on_terminal=terminal_settler(ledger, hold.hold_id))
     except turn_runner.TurnBusy:
         _settle_sync(ledger, hold.hold_id, Decimal("0"))
