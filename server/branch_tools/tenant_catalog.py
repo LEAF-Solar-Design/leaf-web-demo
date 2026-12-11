@@ -1,6 +1,7 @@
 """Tenant-local immutable packages; signature creation belongs to the publisher."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ from pathlib import Path
 import shutil
 import tempfile
 from threading import Lock
+import time
 from uuid import UUID
 
 import tool_envelopes
@@ -23,8 +25,15 @@ VERSION_SCAN_LIMIT = 2000  # bounded per-tool scan; names only, no file reads
 PLUGIN_CHECK_FILE = ".plugin-check.json"
 PLUGIN_CHECK_INTERVAL_S = 300
 PLUGIN_CHECK_LIMIT = 1024
+VALID_TARGETS = tool_envelopes.VALID_TARGETS
+TARGET_FILE = "target.txt"
+TARGET_LIMIT = 32
+PIN_FILE = "pin.txt"  # legacy single pin; read only, as the Branch pin
+PIN_LIMIT = 64  # longest pinnable version; the file holds it plus one newline
+PLUGIN_CHECK_LOCK_FILE = ".plugin-check.lock"
+PLUGIN_CHECK_LOCK_ATTEMPTS = 50  # bounded wait for the per-tenant check-in lock
 _PLUGIN_CHECK_CACHE_MAX = 10000
-_PLUGIN_CHECK_CACHE: OrderedDict[str, datetime] = OrderedDict()
+_PLUGIN_CHECK_CACHE: OrderedDict[tuple[str, str], datetime] = OrderedDict()
 _PLUGIN_CHECK_LOCK = Lock()
 _READ_ERRORS = (OSError, ValueError, UnicodeError, RecursionError)
 
@@ -72,6 +81,34 @@ def _version(root: str | Path, tenant_id: str, name: str, version: str) -> Path:
     return path
 
 
+def _validate_target(target: str) -> str:
+    if not isinstance(target, str) or target not in VALID_TARGETS:
+        raise TenantCatalogError("invalid_target")
+    return target
+
+
+def _tool_dir(root: str | Path, tenant_id: str, name: str) -> Path:
+    if not tool_envelopes.valid_identity(name, "0.0.0"):
+        raise TenantCatalogError("invalid_identity")
+    path = _tenant(root, tenant_id) / name
+    _safe_path(path)
+    return path
+
+
+def _entry_target(path: Path) -> str:
+    target_path = path / TARGET_FILE
+    _safe_path(target_path)
+    if not target_path.exists():
+        return "branch"
+    try:
+        target = _read(target_path, TARGET_LIMIT).decode("ascii").strip()
+    except _READ_ERRORS as exc:
+        raise TenantCatalogError("invalid_target") from exc
+    if target not in VALID_TARGETS:
+        raise TenantCatalogError("invalid_target")
+    return target
+
+
 def _read(path: Path, limit: int) -> bytes:
     _safe_path(path)
     return tool_envelopes._read(path, limit)
@@ -108,6 +145,7 @@ def _entry(root: str | Path, tenant_id: str, name: str, version: str,
            revoked: set[str]) -> tuple[dict, bytes, Path] | None:
     try:
         path = _version(root, tenant_id, name, version)
+        _entry_target(path)
         raw = _read(path / "envelope.json", ENVELOPE_LIMIT)
         value = _json(raw)
         if not _envelope(value, tenant_id, name, version):
@@ -135,25 +173,115 @@ def published_digest(root, tenant_id: str, name: str, version: str) -> str | Non
     return None
 
 
-def list_versions(root: str | Path, tenant_id: str, *, include_revoked: bool = False) -> list[dict]:
+def _pin_file(target: str) -> str:
+    # One pin per (tool, target): pinning one CAD target never moves another target's pin.
+    return f".pin.{_validate_target(target)}"
+
+
+def _pin_paths(target: str) -> tuple[str, ...]:
+    # The legacy single pin file is the Branch pin; the per-target file wins when both exist.
+    return (_pin_file(target), PIN_FILE) if target == "branch" else (_pin_file(target),)
+
+
+def read_pin(root: str | Path, tenant_id: str, name: str, target: str) -> str | None:
+    """The version pinned for one target, or None; fails closed to None on any bad file."""
+    _validate_target(target)
+    try:
+        name_dir = _tool_dir(root, tenant_id, name)
+        for filename in _pin_paths(target):
+            pin_path = name_dir / filename
+            _safe_path(pin_path)
+            if not pin_path.exists():
+                continue
+            version = _read(pin_path, PIN_LIMIT + 1).decode("ascii").strip()
+            return version if tool_envelopes.valid_identity(name, version) else None
+        return None
+    except (*_READ_ERRORS, TenantCatalogError):
+        return None
+
+
+def read_pins(root: str | Path, tenant_id: str, name: str) -> dict[str, str | None]:
+    return {target: read_pin(root, tenant_id, name, target) for target in sorted(VALID_TARGETS)}
+
+
+def set_pin(root: str | Path, tenant_id: str, name: str, version: str) -> dict:
+    """Pin one version for the version's own target only; other targets' pins are untouched."""
+    if len(version) > PIN_LIMIT or not tool_envelopes.valid_identity(name, version):
+        raise TenantCatalogError("invalid_identity")
+    name_dir = _tool_dir(root, tenant_id, name)
+    _, revoked = _revocations(_tenant(root, tenant_id))
+    entry = _entry(root, tenant_id, name, version, set())
+    if entry is None:
+        raise TenantCatalogError("version_not_found")
+    digest = entry[0]["package"]["package_digest"]
+    if digest in revoked:
+        raise TenantCatalogError("version_revoked")
+    entry_target = _entry_target(_version(root, tenant_id, name, version))
+    _atomic_replace(name_dir, _pin_file(entry_target), (version + "\n").encode("ascii"), prefix=".pin-")
+    return {"name": name, "version": version, "package_digest": digest,
+            "target": entry_target, "pinned": True}
+
+
+def clear_pin(root: str | Path, tenant_id: str, name: str, target: str | None = None) -> bool:
+    """Clear one target's pin, or every target's pin when target is None; idempotent."""
+    targets = sorted(VALID_TARGETS) if target is None else (_validate_target(target),)
+    name_dir = _tool_dir(root, tenant_id, name)
+    filenames = dict.fromkeys(filename for each in targets for filename in _pin_paths(each))
+    cleared = False
+    for filename in filenames:
+        pin_path = name_dir / filename
+        _safe_path(pin_path)
+        if pin_path.exists():
+            pin_path.unlink()
+            cleared = True
+    if cleared:
+        _sync_directory(name_dir)
+    return cleared
+
+
+def _valid_utc_stamp(value: object) -> str | None:
+    if not isinstance(value, str) or re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value) is None:
+        return None
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    return value
+
+
+def list_versions(root: str | Path, tenant_id: str, *, include_revoked: bool = False,
+                  target: str | None = None, name: str | None = None) -> list[dict]:
+    if target is not None:
+        _validate_target(target)
+    if name is not None and not tool_envelopes.valid_identity(name, "0.0.0"):
+        raise TenantCatalogError("invalid_identity")
     try:
         directory = _tenant(root, tenant_id)
         _, revoked = _revocations(directory)
         result = []
-        for name in tool_envelopes._directories(directory, 200):
-            if not tool_envelopes.valid_identity(name.name, "0.0.0"):
+        names = ([directory / name] if name is not None and (directory / name).is_dir()
+                 and not (directory / name).is_symlink() else []) if name is not None else tool_envelopes._directories(directory, 200)
+        for name_dir in names:
+            if not tool_envelopes.valid_identity(name_dir.name, "0.0.0"):
                 continue
-            _safe_path(name)
-            for version in tool_envelopes._directories(name, 50):
-                entry = _entry(root, tenant_id, name.name, version.name,
+            _safe_path(name_dir)
+            pins = read_pins(root, tenant_id, name_dir.name)
+            for version_dir in tool_envelopes._directories(name_dir, VERSION_SCAN_LIMIT if name is not None else 50):
+                entry = _entry(root, tenant_id, name_dir.name, version_dir.name,
                                set() if include_revoked else revoked)
                 if entry is not None:
                     value = entry[0]
-                    result.append({"name": name.name, "version": version.name,
+                    entry_target = _entry_target(version_dir)
+                    if target is not None and entry_target != target:
+                        continue
+                    is_rev = value["package"]["package_digest"] in revoked
+                    result.append({"name": name_dir.name, "version": version_dir.name,
                                    "package_digest": value["package"]["package_digest"],
-                                   "signed_at": value["signed_at"]})
+                                   "signed_at": value["signed_at"], "target": entry_target,
+                                   "pinned": version_dir.name == pins.get(entry_target) and not is_rev})
                     if include_revoked:
-                        result[-1]["revoked"] = value["package"]["package_digest"] in revoked
+                        result[-1]["revoked"] = is_rev
         return sorted(result, key=lambda item: (item["name"], item["version"]))
     except (*_READ_ERRORS, TenantCatalogError):
         return []
@@ -172,8 +300,10 @@ def _semver(version: str) -> tuple[int, int, int]:
     return int(major), int(minor), int(patch)
 
 
-def list_latest_versions(root: str | Path, tenant_id: str) -> list[dict]:
-    """Newest non-revoked, verifiable version per tool; bounded scan, fails closed to []."""
+def list_latest_versions(root: str | Path, tenant_id: str, *, target: str | None = "branch") -> list[dict]:
+    """Newest non-revoked, verifiable version per tool and target; bounded scan, fails closed to []."""
+    if target is not None:
+        _validate_target(target)
     try:
         directory = _tenant(root, tenant_id)
         _, revoked = _revocations(directory)
@@ -184,17 +314,72 @@ def list_latest_versions(root: str | Path, tenant_id: str) -> list[dict]:
             _safe_path(name)
             versions = [version.name for version in tool_envelopes._directories(name, VERSION_SCAN_LIMIT)
                         if tool_envelopes.valid_identity(name.name, version.name)]
-            for version in sorted(versions, key=_semver, reverse=True):
-                entry = _entry(root, tenant_id, name.name, version, revoked)
-                if entry is not None:
-                    value = entry[0]
-                    result.append({"name": name.name, "version": version,
-                                   "package_digest": value["package"]["package_digest"],
-                                   "signed_at": value["signed_at"]})
-                    break
-        return sorted(result, key=lambda item: item["name"])
+            for selected_target in sorted(VALID_TARGETS) if target is None else (target,):
+                pinned = read_pin(root, tenant_id, name.name, selected_target)
+                if pinned is not None and pinned in versions:
+                    entry = _entry(root, tenant_id, name.name, pinned, revoked)
+                    if entry is not None and _entry_target(name / pinned) == selected_target:
+                        value = entry[0]
+                        result.append({"name": name.name, "version": pinned,
+                                       "package_digest": value["package"]["package_digest"],
+                                       "signed_at": value["signed_at"], "target": selected_target,
+                                       "pinned": True})
+                        continue
+                for version in sorted(versions, key=_semver, reverse=True):
+                    try:
+                        entry_target = _entry_target(name / version)
+                    except (*_READ_ERRORS, TenantCatalogError):
+                        continue
+                    if entry_target != selected_target:
+                        continue
+                    entry = _entry(root, tenant_id, name.name, version, revoked)
+                    if entry is not None:
+                        value = entry[0]
+                        result.append({"name": name.name, "version": version,
+                                       "package_digest": value["package"]["package_digest"],
+                                       "signed_at": value["signed_at"], "target": entry_target,
+                                       "pinned": False})
+                        break
+        return sorted(result, key=lambda item: (item["name"], item["target"]))
     except (*_READ_ERRORS, TenantCatalogError):
         return []
+
+
+def list_tool_versions(root: str | Path, tenant_id: str, name: str,
+                       *, target: str | None = "branch") -> dict:
+    if not tool_envelopes.valid_identity(name, "0.0.0"):
+        raise TenantCatalogError("invalid_identity")
+    if target is not None:
+        _validate_target(target)
+    empty = {"name": name, "pinned_version": None, "versions": []}
+    try:
+        name_dir = _tool_dir(root, tenant_id, name)
+        if not name_dir.is_dir():
+            return empty
+        _, revoked = _revocations(_tenant(root, tenant_id))
+        items = []
+        for version_dir in tool_envelopes._directories(name_dir, VERSION_SCAN_LIMIT):
+            entry = _entry(root, tenant_id, name, version_dir.name, revoked)
+            if entry is None:
+                continue
+            entry_target = _entry_target(version_dir)
+            if target is not None and entry_target != target:
+                continue
+            value = entry[0]
+            items.append({"name": name, "version": version_dir.name,
+                          "package_digest": value["package"]["package_digest"],
+                          "signed_at": value["signed_at"], "target": entry_target})
+        pins = read_pins(root, tenant_id, name)
+        for item in items:
+            item["pinned"] = item["version"] == pins.get(item["target"])
+        # pinned_version names only the requested target's active pin; across every target it is
+        # None (each item carries its own target and pinned flag), so no pin reads as another's.
+        active_pin = (next((item["version"] for item in items if item["pinned"]), None)
+                      if target is not None else None)
+        return {"name": name, "pinned_version": active_pin,
+                "versions": sorted(items, key=lambda item: _semver(item["version"]), reverse=True)}
+    except (*_READ_ERRORS, TenantCatalogError):
+        return empty
 
 
 def _visible_entry(root: str | Path, tenant_id: str, name: str, version: str):
@@ -240,68 +425,140 @@ def _sync_directory(path: Path) -> None:
             os.close(descriptor)
 
 
-def plugin_check_at(root: str | Path, tenant_id: str) -> str | None:
+def _atomic_replace(parent: Path, filename: str, data: bytes, *, prefix: str) -> None:
+    _safe_path(parent)
+    temporary = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
     try:
-        value = _json(_read(_tenant(root, tenant_id) / PLUGIN_CHECK_FILE, PLUGIN_CHECK_LIMIT))
-        if not isinstance(value, dict):
-            return None
-        stamp = value["last_plugin_check_at"]
-        if not isinstance(stamp, str) or re.fullmatch(
-                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", stamp) is None:
-            return None
-        datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
-        return stamp
+        _safe_path(temporary)
+        source = temporary / filename
+        _write(source, data)
+        destination = parent / filename
+        _safe_path(destination)
+        os.replace(source, destination)
+        _sync_directory(parent)
+    finally:
+        shutil.rmtree(temporary)
+
+
+def _read_plugin_check(root: str | Path, tenant_id: str) -> tuple[str | None, dict[str, str]]:
+    value = _json(_read(_tenant(root, tenant_id) / PLUGIN_CHECK_FILE, PLUGIN_CHECK_LIMIT))
+    if not isinstance(value, dict):
+        return None, {}
+    top = _valid_utc_stamp(value.get("last_plugin_check_at"))
+    by_target = value.get("by_target")
+    valid = ({key: stamp for key, stamp in by_target.items()
+              if key in VALID_TARGETS and _valid_utc_stamp(stamp) is not None}
+             if isinstance(by_target, dict) else {})
+    return top, valid
+
+
+def plugin_check_at(root: str | Path, tenant_id: str, *, target: str | None = None) -> str | None:
+    if target is not None:
+        _validate_target(target)
+    try:
+        top, by_target = _read_plugin_check(root, tenant_id)
+        if target is None:
+            return top
+        if target in by_target:
+            return by_target[target]
+        return top if target == "branch" and not by_target else None
     except (*_READ_ERRORS, TenantCatalogError, KeyError, TypeError):
         return None
 
 
-def _cache_plugin_check(tenant_id: str, stamp: datetime) -> None:
+def _cache_plugin_check(tenant_id: str, target: str, stamp: datetime) -> None:
     with _PLUGIN_CHECK_LOCK:
-        _PLUGIN_CHECK_CACHE[tenant_id] = stamp
-        _PLUGIN_CHECK_CACHE.move_to_end(tenant_id)
+        key = (tenant_id, target)
+        _PLUGIN_CHECK_CACHE[key] = stamp
+        _PLUGIN_CHECK_CACHE.move_to_end(key)
         while len(_PLUGIN_CHECK_CACHE) > _PLUGIN_CHECK_CACHE_MAX:
             _PLUGIN_CHECK_CACHE.popitem(last=False)
 
 
-def record_plugin_check(root: str | Path, tenant_id: str, now: datetime) -> bool:
-    temporary = None
+@contextmanager
+def _tenant_check_lock(directory: Path):
+    """Exclusive per-tenant lock across threads and processes; bounded wait, released on close."""
+    lock_path = directory / PLUGIN_CHECK_LOCK_FILE
+    _safe_path(lock_path)
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire() -> None:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+
+            def release() -> None:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def acquire() -> None:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release() -> None:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        for attempt in range(PLUGIN_CHECK_LOCK_ATTEMPTS):
+            try:
+                acquire()
+                break
+            except OSError:
+                if attempt == PLUGIN_CHECK_LOCK_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.01)
+        try:
+            yield
+        finally:
+            release()
+    finally:
+        os.close(descriptor)
+
+
+def record_plugin_check(root: str | Path, tenant_id: str, now: datetime,
+                        *, target: str = "branch") -> bool:
+    """Stamp one target's check-in; the read/merge/write runs under the tenant lock so targets never lose stamps."""
+    target = _validate_target(target)
     try:
         with _PLUGIN_CHECK_LOCK:
-            cached = _PLUGIN_CHECK_CACHE.get(tenant_id)
+            cached = _PLUGIN_CHECK_CACHE.get((tenant_id, target))
         if cached is not None and 0 <= (now - cached).total_seconds() < PLUGIN_CHECK_INTERVAL_S:
             return False
-        stored = plugin_check_at(root, tenant_id)
-        if stored is not None:
-            stamp = datetime.strptime(stored, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            if 0 <= (now - stamp).total_seconds() < PLUGIN_CHECK_INTERVAL_S:
-                _cache_plugin_check(tenant_id, stamp)
-                return False
         directory = _tenant(root, tenant_id)
         directory.mkdir(parents=True, exist_ok=True)
         _safe_path(directory)
-        destination = directory / PLUGIN_CHECK_FILE
-        _safe_path(destination)
-        temporary = Path(tempfile.mkdtemp(prefix=".plugin-check-", dir=directory))
-        source = temporary / PLUGIN_CHECK_FILE
-        stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        _write(source, json.dumps({"last_plugin_check_at": stamp}).encode("utf-8"))
-        _safe_path(destination)
-        os.replace(source, destination)
-        _sync_directory(directory)
-        _cache_plugin_check(tenant_id, now)
+        with _tenant_check_lock(directory):
+            try:
+                top, by_target = _read_plugin_check(root, tenant_id)
+            except (*_READ_ERRORS, TenantCatalogError):
+                top, by_target = None, {}
+            stored = by_target.get(target)
+            if stored is None and target == "branch" and not by_target:
+                stored = top
+            if stored is not None:
+                stamp = datetime.strptime(stored, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                if 0 <= (now - stamp).total_seconds() < PLUGIN_CHECK_INTERVAL_S:
+                    _cache_plugin_check(tenant_id, target, stamp)
+                    return False
+            stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if top is not None and not by_target:
+                by_target = {"branch": top}
+            by_target[target] = stamp
+            latest = max([stamp, *by_target.values()])
+            _atomic_replace(directory, PLUGIN_CHECK_FILE,
+                            json.dumps({"last_plugin_check_at": latest, "by_target": by_target}).encode("utf-8"),
+                            prefix=".plugin-check-")
+        _cache_plugin_check(tenant_id, target, now)
         return True
     except (*_READ_ERRORS, TenantCatalogError, KeyError, TypeError):
         return False
-    finally:
-        if temporary is not None:
-            try:
-                shutil.rmtree(temporary)
-            except _READ_ERRORS:
-                pass
 
 
 def write_version(root: str | Path, tenant_id: str, name: str, version: str,
-                  package: bytes, envelope: bytes, package_digest: str) -> TenantEntry:
+                  package: bytes, envelope: bytes, package_digest: str,
+                  *, target: str = "branch") -> TenantEntry:
+    target = _validate_target(target)
     destination = _version(root, tenant_id, name, version)
     if len(package) > PACKAGE_LIMIT or len(envelope) > ENVELOPE_LIMIT:
         raise TenantCatalogError("size_limit")
@@ -330,6 +587,7 @@ def write_version(root: str | Path, tenant_id: str, name: str, version: str,
         _write(temporary / "envelope.json", envelope)
         _write(temporary / "digest.txt", (digest + "\n").encode("ascii"))
         _write(temporary / "package.sha256", (hashlib.sha256(package).hexdigest() + "\n").encode("ascii"))
+        _write(temporary / TARGET_FILE, (target + "\n").encode("ascii"))
         _sync_directory(temporary)
         _safe_path(destination)
         if destination.exists():

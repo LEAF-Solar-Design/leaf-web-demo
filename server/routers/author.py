@@ -49,6 +49,7 @@ from deps import fb
 from envelopes import ErrorCode, error_obj, with_envelope_fields
 from tenant_id_validator import is_valid_tenant_id
 import tool_record_fields
+import tool_envelopes
 import turn_runner
 from tool_record_fields import ToolRecordFieldError
 from tool_validate import static_scan
@@ -689,8 +690,8 @@ def _subject_scoped_key(idempotency_key: str, tenant: Any) -> str:
 # visible; demote only what is provably caller-driven.
 _CALLER_DRIVEN_CODES = frozenset({
     "plan_required", "plan_binding_mismatch", "retry_target_invalid",
-    "archicad_target_unavailable", "archicad_create_only", "archicad_publication_unavailable",
-    "revit_target_unavailable", "revit_create_only", "revit_publication_unavailable",
+    "archicad_target_unavailable", "archicad_create_only", "invalid_tool_identity",
+    "branch_version_revoked", "revit_target_unavailable", "revit_create_only",
     "revision_target_missing",
     # Fixed deployment posture. Monitor these as configuration, not once per public
     # request: auth being off, or a rollout rung being closed, does not vary by call.
@@ -1694,13 +1695,26 @@ class BranchRevokeRequest(BaseModel):
     reason: StrictStr = Field(min_length=1, max_length=200)
 
 
+class BranchPinRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: StrictStr = Field(min_length=5, max_length=tenant_catalog.PIN_LIMIT)
+
+
 @router.get("/api/author/branch-tools")
-def branch_tools(tenant=Depends(deps.require_active_tenant)) -> Response:
+def branch_tools(target: str | None = None, tenant=Depends(deps.require_active_tenant)) -> Response:
     if not customization_flags.plugin_builder_enabled(str(tenant)):
         return JSONResponse({"detail": "tool_not_published"}, status_code=404,
                             headers={"Cache-Control": "no-store"})
+    if target is None or target == "all":
+        effective_target = None
+    elif target in tenant_catalog.VALID_TARGETS:
+        effective_target = target
+    else:
+        return JSONResponse({"detail": "invalid_target"}, status_code=400,
+                            headers={"Cache-Control": "no-store"})
     return JSONResponse({"tools": tenant_catalog.list_versions(
-        os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant), include_revoked=True)},
+        os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant), include_revoked=True,
+        target=effective_target)},
         headers={"Cache-Control": "no-store"})
 
 
@@ -1735,6 +1749,69 @@ def revoke_branch_tool(name: str, version: str, req: BranchRevokeRequest,
         return _customization_error(CustomizationServiceError(exc.code, exc.status_code))
     except online_signer.SignerUnavailable:
         return _customization_error(CustomizationServiceError("signer_unavailable", 503))
+    except (tenant_catalog.TenantCatalogError, OSError):
+        return _customization_error(CustomizationServiceError("tenant_catalog_unavailable", 503))
+
+
+def _branch_management_gate(tenant) -> JSONResponse | None:
+    if not customization_flags.plugin_builder_enabled(str(tenant)):
+        return JSONResponse({"detail": "tool_not_published"}, status_code=404,
+                            headers={"Cache-Control": "no-store"})
+    binding = customization_service._binding(tenant)
+    if binding.role not in {"owner", "editor"}:
+        return _customization_error(CustomizationServiceError("tenant_role_denied", 403))
+    if not _admit_review_call(binding.subject):
+        return _customization_error(CustomizationServiceError("review_rate_limited", 429))
+    return None
+
+
+@router.put("/api/author/branch-tools/{name}/pin")
+def pin_branch_tool(name: str, req: BranchPinRequest,
+                    tenant=Depends(deps.require_active_tenant)) -> Response:
+    try:
+        denied = _branch_management_gate(tenant)
+        if denied is not None:
+            return denied
+        if not tool_envelopes.valid_identity(name, req.version):
+            return _customization_error(CustomizationServiceError("invalid_tool_identity", 422))
+        result = tenant_catalog.set_pin(os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant), name, req.version)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except CustomizationServiceError as exc:
+        return _customization_error(exc)
+    except tenant_catalog.TenantCatalogError as exc:
+        if exc.code == "invalid_identity":
+            return _customization_error(CustomizationServiceError("invalid_tool_identity", 422))
+        if exc.code == "version_not_found":
+            return JSONResponse({"detail": "tool_not_published"}, status_code=404,
+                                headers={"Cache-Control": "no-store"})
+        if exc.code == "version_revoked":
+            return _customization_error(CustomizationServiceError("branch_version_revoked", 409))
+        return _customization_error(CustomizationServiceError("tenant_catalog_unavailable", 503))
+    except OSError:
+        return _customization_error(CustomizationServiceError("tenant_catalog_unavailable", 503))
+
+
+@router.delete("/api/author/branch-tools/{name}/pin")
+def unpin_branch_tool(name: str, target: str | None = None,
+                      tenant=Depends(deps.require_active_tenant)) -> Response:
+    try:
+        denied = _branch_management_gate(tenant)
+        if denied is not None:
+            return denied
+        if not tool_envelopes.valid_identity(name, "0.0.0"):
+            return JSONResponse({"detail": "tool_not_published"}, status_code=404,
+                                headers={"Cache-Control": "no-store"})
+        # No target (or "all") clears every target's pin; a named target clears only its own.
+        if target == "all":
+            target = None
+        if target is not None and target not in tenant_catalog.VALID_TARGETS:
+            return JSONResponse({"detail": "invalid_target"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        cleared = tenant_catalog.clear_pin(os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant), name, target)
+        return JSONResponse({"name": name, "pinned": False, "cleared": cleared},
+                            headers={"Cache-Control": "no-store"})
+    except CustomizationServiceError as exc:
+        return _customization_error(exc)
     except (tenant_catalog.TenantCatalogError, OSError):
         return _customization_error(CustomizationServiceError("tenant_catalog_unavailable", 503))
 

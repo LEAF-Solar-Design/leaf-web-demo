@@ -53,10 +53,9 @@ set -euo pipefail
 trap 'exit 143' TERM
 echo "LEAF_T start chromium $(date +%s%3N)"
 # The runner sets LEAF_CI_BROWSER_REQUIRED=0 only when no planned suite can
-# launch Chromium (suite_needs_browser fails closed). Full, non-PR and
-# LEAF_CI_ALWAYS_SETUP=1 builds always seed and check the browser.
-if [[ "${LEAF_CI_BROWSER_REQUIRED:-1}" == 0 && "${LEAF_CI_FULL:-}" != 1 && "${LEAF_CI_ALWAYS_SETUP:-}" != 1 \
-    && "${CODEBUILD_WEBHOOK_EVENT:-}" == PULL_REQUEST_* ]]; then
+# launch Chromium (suite_needs_browser fails closed). LEAF_CI_ALWAYS_SETUP=1
+# forces browser install regardless.
+if [[ "${LEAF_CI_BROWSER_REQUIRED:-1}" == 0 && "${LEAF_CI_ALWAYS_SETUP:-}" != 1 ]]; then
   echo "chromium: skipped (0 browser suites on this shard)"
   echo "LEAF_T end chromium $(date +%s%3N) rc=0"
   exit 0
@@ -970,22 +969,53 @@ echo "LEAF_T end corpus-cage-supply $(date +%s%3N) rc=0"
 # LEAF_CI_CORPUS_CAGE_SUPPLY_END
 echo "LEAF_T end setup $(date +%s%3N) rc=0"
 
-if [[ "${CI_SHARD_MODE:-all}" == all || "$CI_SHARD_INDEX_N" == 0 ]]; then
-echo "LEAF_T start contract $(date +%s%3N)"
-echo "=== job contract ==="
-cd "$CODEBUILD_SRC_DIR"
-echo "--- 1/2 Install contract test dependencies"
-if ! python -c 'import pytest, yaml' >/dev/null 2>&1; then
-  python -m pip install pytest "PyYAML>=6"
+# Hard-ceiling anti-regrowth guard (PRs only, fails fast before heavy setup).
+if [[ "${CODEBUILD_WEBHOOK_EVENT:-}" == PULL_REQUEST* ]] && [[ "${CI_SHARD_MODE:-all}" == all || "$CI_SHARD_INDEX_N" == 0 ]]; then
+  echo "LEAF_T start test-regrowth-guard $(date +%s%3N)"
+  echo "=== job test-regrowth-guard ==="
+  cd "$CODEBUILD_SRC_DIR"
+  python scripts/ci/check_test_regrowth.py --base "${BASE:-origin/main}"
+  echo "LEAF_T end test-regrowth-guard $(date +%s%3N) rc=0"
 fi
-cd "$CODEBUILD_SRC_DIR"
-echo "--- 2/2 Run workflow shape contract"
-PYTHONSAFEPATH=1 python -m pytest -q \
-  tests/test_contract_workflow_shape.py \
-  tests/test_dispatch_staging_deploys_shape.py
-echo "LEAF_T end contract $(date +%s%3N) rc=0"
-else
-  echo "contract: runs on shard 0"
+
+# Plan shard dependency needs before copying node_modules so non-web / non-harness
+# shards skip 600 MB+ node_modules seeds and avoid concurrent I/O storms on workers.
+setup_webdeps=1
+setup_harness_deps=1
+if [[ "${LEAF_CI_ALWAYS_SETUP:-}" != 1 && -z "${LEAF_DIAGNOSTIC_PROFILE:-}" ]]; then
+  dep_plan_args=("${only_args[@]}")
+  if [[ "${CI_SHARD_MODE:-all}" == shard && ${#only_args[@]} == 0 ]]; then
+    dep_plan_args+=(--shard-count "$CI_SHARD_TOTAL_N" --shard-index "$CI_SHARD_INDEX_N")
+  elif [[ "$selected_partition_ready" == 1 ]]; then
+    dep_plan_args+=(--shard-count "$CI_SHARD_TOTAL_N" --shard-index "$CI_SHARD_INDEX_N" --selected-shard-plan "$selected_plan")
+  fi
+  if [[ "$pr_tier_active" == 1 ]]; then
+    dep_plan_args+=(--tier-file scripts/ci/pr-tier.json)
+  fi
+  if dep_plan_line="$(cd "$CODEBUILD_SRC_DIR" && PYTHONSAFEPATH= timeout --kill-after=5 60 python scripts/run-all-gates.py --plan-needs "${dep_plan_args[@]}" 2>/dev/null | tail -n 1)" \
+    && dep_plan_flags="$(python -I -B - "$dep_plan_line" "${CI_SHARD_MODE:-all}" "$CI_SHARD_INDEX_N" <<'LEAF_DEP_PLAN_VALIDATE'
+import json
+import sys
+
+plan = json.loads(sys.argv[1])
+shard_mode, shard_idx = sys.argv[2], int(sys.argv[3])
+if plan.get("schema") != "leaf.ci.plan-needs.v1":
+    raise SystemExit(2)
+web_suites = plan.get("web_suites")
+web_family = plan.get("web_family_required")
+harness_suites = plan.get("harness_suites")
+if not all(isinstance(v, bool) for v in (web_suites, web_family, harness_suites)):
+    raise SystemExit(2)
+need_web = web_suites or ((shard_mode == "all" or shard_idx == 0) and web_family)
+need_harness = harness_suites
+print(f"{int(need_web)} {int(need_harness)}")
+LEAF_DEP_PLAN_VALIDATE
+)"; then
+    read -r setup_webdeps setup_harness_deps <<< "$dep_plan_flags"
+    echo "setup plan (deps): webdeps=$setup_webdeps harness_deps=$setup_harness_deps"
+  else
+    echo "WARNING: dep setup plan unavailable; installing web and harness dependencies as before" >&2
+  fi
 fi
 
 # LEAF_CI_SETUP_DEPS_BEGIN
@@ -997,6 +1027,11 @@ dep_cache_py_venv_path=/tmp/leaf-ci-venv
 set -euo pipefail
 if [[ "${dep_cache_npm_seeded:-0}" == 1 ]]; then export npm_config_prefer_offline=true; fi
 echo "LEAF_T start webdeps $(date +%s%3N)"
+if [[ "${setup_webdeps:-1}" == 0 ]]; then
+  echo "webdeps: skipped (0 web suites on this shard)"
+  echo "LEAF_T end webdeps $(date +%s%3N) rc=0"
+  exit 0
+fi
 cd "$CODEBUILD_SRC_DIR/web"
 echo "--- 1/4 Install web dependencies"
 dep_cache_line=""
@@ -1091,6 +1126,11 @@ pydeps_pid=$!
 set -euo pipefail
 if [[ "${dep_cache_npm_seeded:-0}" == 1 ]]; then export npm_config_prefer_offline=true; fi
 echo "LEAF_T start harness-deps $(date +%s%3N)"
+if [[ "${setup_harness_deps:-1}" == 0 ]]; then
+  echo "harness-deps: skipped (0 harness suites on this shard)"
+  echo "LEAF_T end harness-deps $(date +%s%3N) rc=0"
+  exit 0
+fi
 cd "$CODEBUILD_SRC_DIR/harness"
 echo "--- 3/6 Install harness dependencies"
 dep_cache_line=""
@@ -1144,6 +1184,25 @@ for setup_step in webdeps pydeps harness-deps; do
 done
 if (( setup_rc != 0 )); then exit "$setup_rc"; fi
 # LEAF_CI_SETUP_DEPS_END
+# Run workflow shape contract after pydeps activates the cached venv so pytest
+# and PyYAML are already available without hitting PyPI over the network.
+if [[ "${CI_SHARD_MODE:-all}" == all || "$CI_SHARD_INDEX_N" == 0 ]]; then
+echo "LEAF_T start contract $(date +%s%3N)"
+echo "=== job contract ==="
+cd "$CODEBUILD_SRC_DIR"
+echo "--- 1/2 Install contract test dependencies"
+if ! python -c 'import pytest, yaml' >/dev/null 2>&1; then
+  python -m pip install pytest "PyYAML>=6"
+fi
+cd "$CODEBUILD_SRC_DIR"
+echo "--- 2/2 Run workflow shape contract"
+PYTHONSAFEPATH=1 python -m pytest -q \
+  tests/test_contract_workflow_shape.py \
+  tests/test_dispatch_staging_deploys_shape.py
+echo "LEAF_T end contract $(date +%s%3N) rc=0"
+else
+  echo "contract: runs on shard 0"
+fi
 # LEAF_DEP_CACHE_PUBLISH_BEGIN
 dep_cache_publish_pid=""
 if [[ -n "${LEAF_DEP_CACHE_HELPER:-}" && -n "${LEAF_CI_CACHE_DIR:-}" && "${LEAF_CI_CACHE_WRITABLE:-0}" == 1 ]]; then
@@ -1549,9 +1608,9 @@ plan_tier_args=()
 if [[ "$pr_tier_active" == 1 ]]; then
   plan_tier_args=(--tier-file scripts/ci/pr-tier.json)
 fi
-if [[ "${LEAF_CI_FULL:-}" == 1 || "${LEAF_CI_ALWAYS_SETUP:-}" == 1 || -n "${LEAF_DIAGNOSTIC_PROFILE:-}" \
-      || "${CODEBUILD_WEBHOOK_EVENT:-}" != PULL_REQUEST_* ]]; then
-  echo "setup plan: forced (full, non-PR, diagnostic or LEAF_CI_ALWAYS_SETUP build)"
+if [[ "${LEAF_CI_ALWAYS_SETUP:-}" == 1 || -n "${LEAF_DIAGNOSTIC_PROFILE:-}" \
+      || ( "${CI_SHARD_MODE:-all}" != shard && ( "${LEAF_CI_FULL:-}" == 1 || "${CODEBUILD_WEBHOOK_EVENT:-}" != PULL_REQUEST_* ) ) ]]; then
+  echo "setup plan: forced (unsharded full, non-PR, diagnostic or LEAF_CI_ALWAYS_SETUP build)"
 elif setup_plan_line="$(PYTHONSAFEPATH= timeout --kill-after=5 120 python scripts/run-all-gates.py --plan-needs \
       "${only_args[@]}" "${plan_tier_args[@]}" 2>/dev/null | tail -n 1)" \
     && setup_plan_postgres="$(python -I -B - "$setup_plan_line" <<'LEAF_SETUP_PLAN_VALIDATE'
@@ -1560,7 +1619,7 @@ import sys
 
 plan = json.loads(sys.argv[1])
 ids = plan["suite_ids"]
-if (plan.get("schema") != "leaf.ci.plan-needs.v1" or not isinstance(ids, list) or not ids
+if (plan.get("schema") != "leaf.ci.plan-needs.v1" or not isinstance(ids, list)
         or not all(isinstance(item, str) and item for item in ids) or plan["suite_count"] != len(ids)
         or not isinstance(plan["postgres"], bool) or not isinstance(plan["postgres_suites"], list)
         or plan["postgres"] != bool(plan["postgres_suites"])):

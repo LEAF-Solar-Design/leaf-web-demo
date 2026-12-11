@@ -5,6 +5,7 @@ import { resolveDrawingStore, pull, publish, bindBridge } from './drawingSync.js
 import { isSignedIn, login, subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import useSessionOrgAdoption from '../controllers/workspace/useSessionOrgAdoption.js'
 import { getLeafHostBridge } from './hostBridge.js'
+import { hostCommand, hostFromLocation, hostLabel } from './hostLabel.js'
 import { createProjectDrawingEditor } from '../cadedit/projectDrawingEditor.js'
 import DiagnosticsDetails from './DiagnosticsDetails.jsx'
 import BranchToolsPanel from './BranchToolsPanel.jsx'
@@ -30,53 +31,63 @@ function versionLabel(version, drawings) {
   return `Version ${version.seq ?? '?'}: ${drawingName(version, drawings)}${suffix}`
 }
 
-function StudioRecovery() {
-  return <p><a href="/app">Open Leaf Automation Studio</a>. Then run LEAFPLATFORM again in AutoCAD to come back.</p>
+function StudioRecovery({ host = 'autocad', hostName = 'AutoCAD' }) {
+  return <p><a href="/app">Open Leaf Automation Studio</a>{host === 'autocad'
+    ? `. Then run LEAFPLATFORM again in ${hostName} to come back.`
+    : `. Then open ${hostCommand(host)} in ${hostName} to come back.`}</p>
 }
 
-function commandMessage(outcome) {
+function commandMessage(outcome, hostName = 'AutoCAD') {
   if (!outcome || outcome.status === 'superseded') return null
   if (!['select', 'focus'].includes(outcome.action)) return null
   if (outcome.status === 'applied') return outcome.action === 'select'
-    ? 'Selected in AutoCAD.' : 'Zoomed to the selection in AutoCAD.'
-  if (outcome.status === 'stale') return 'This drawing changed in AutoCAD. Select the objects again.'
-  if (outcome.status === 'unknown') return 'AutoCAD did not answer. Check AutoCAD, then try again.'
+    ? `Selected in ${hostName}.` : `Zoomed to the selection in ${hostName}.`
+  if (outcome.status === 'stale') return `This drawing changed in ${hostName}. Select the objects again.`
+  if (outcome.status === 'unknown') return `${hostName} did not answer. Check ${hostName}, then try again.`
   if (outcome.status === 'rejected') return outcome.reason === 'selection_apply_failed'
-    ? 'AutoCAD could not find those objects. Select them again in AutoCAD.'
-    : `AutoCAD did not run that request (${(outcome.reason || 'unknown reason').replaceAll('_', ' ')}).`
+    ? `${hostName} could not find those objects. Select them again in ${hostName}.`
+    : `${hostName} did not run that request (${(outcome.reason || 'unknown reason').replaceAll('_', ' ')}).`
   return null
 }
 
-function snapshotMessage(status) {
-  if (status === 'applied') return 'Opened the saved version in AutoCAD.'
+function snapshotMessage(status, hostName = 'AutoCAD') {
+  if (status === 'applied') return `Opened the saved version in ${hostName}.`
   if (status === 'unknown' || status === 'superseded') {
-    return 'AutoCAD did not confirm the open. Check the drawing tabs before retrying.'
+    return `${hostName} did not confirm the open. Check the drawing tabs before retrying.`
   }
-  return 'AutoCAD could not open the saved version.'
+  return `${hostName} could not open the saved version.`
 }
 
-function syncStatus({ cursor, head }) {
+function syncStatus({ cursor, head }, hostName = 'AutoCAD') {
   if (cursor == null) return 'Not published from this drawing yet.'
-  if (head == null || head < cursor) return `AutoCAD has version ${cursor}.`
+  if (head == null || head < cursor) return `${hostName} has version ${cursor}.`
   if (head === cursor) return `Up to date with version ${cursor}.`
-  return `Studio has version ${head}. Pull to update AutoCAD.`
+  return `Studio has version ${head}. Pull to update ${hostName}.`
 }
 
-function syncMessage(kind, result) {
-  if (result.reason) return result.reason
+function syncMessage(kind, result, hostName = 'AutoCAD') {
+  if (result.reason) return typeof result.reason === 'string' ? result.reason.replaceAll('AutoCAD', hostName) : result.reason
   if (kind === 'publish') return `Published as version ${result.cursor}.`
   const versions = result.applied
   if (!versions.length) return 'Already up to date.'
-  if (versions.length === 1) return `Pulled version ${versions[0]} into AutoCAD.`
-  return `Pulled versions ${versions[0]} to ${versions[versions.length - 1]} into AutoCAD.`
+  if (versions.length === 1) return `Pulled version ${versions[0]} into ${hostName}.`
+  return `Pulled versions ${versions[0]} to ${versions[versions.length - 1]} into ${hostName}.`
 }
 
-export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) {
+export function DrawingSyncRow({ project, ready, bridge, working, setWorking, host = 'autocad', publishRequest = 0, onPublished, onPendingPullChange }) {
   const [sync, setSync] = useState(null)
   const operation = useRef(null)
   const pendingAck = useRef(null)
   const ackInFlight = useRef(false)
-  const { drawingStoreId, cursor } = sync || {}
+  const lastPublishRequest = useRef(publishRequest)
+  const onPublishedRef = useRef(onPublished)
+  onPublishedRef.current = onPublished
+  const hostName = hostLabel(host)
+  const { drawingStoreId, cursor, pendingPull } = sync || {}
+  useEffect(() => {
+    onPendingPullChange?.(!!pendingPull)
+  }, [onPendingPullChange, pendingPull])
+
   useEffect(() => {
     let live = true
     operation.current = null
@@ -118,6 +129,10 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
 
   const run = useCallback(async (kind) => {
     if (operation.current || !drawingStoreId || working) return
+    if (kind === 'publish' && pendingPull) {
+      setSync((value) => ({ ...value, message: "Pull Studio's changes before publishing." }))
+      return
+    }
     const token = {}
     operation.current = token
     setWorking(token)
@@ -143,15 +158,16 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
       const args = { api: drawingApi, bridge: boundBridge, drawingStoreId, cursor: pullCursor }
       const artifacts = Array.isArray(project.drawing_artifacts) ? project.drawing_artifacts : []
       const fileName = artifacts.find((row) => row?.drawing_id === drawingStoreId)?.name
-      const result = kind === 'pull' ? await pull(args) : await publish({ ...args, fileName })
+      const result = kind === 'pull' ? await pull(args) : await publish({ ...args, fileName, origin: host })
       if (operation.current !== token) return
       if (result.cursor != null && (!result.reason || (kind === 'pull' && result.applied?.length > 0))) {
         pendingAck.current = { drawingStoreId, cursorVersion: result.cursor, direction: kind }
         void flushAck()
+        if (kind === 'publish') onPublishedRef.current?.()
       }
       setSync((value) => ({ ...value, cursor: result.cursor ?? value.cursor,
         head: result.cursor != null && !result.reason ? Math.max(value.head ?? 0, result.cursor) : value.head,
-        message: syncMessage(kind, result) }))
+        message: syncMessage(kind, result, hostName) }))
       const versions = await drawingApi.getDrawingVersions(false, drawingStoreId).catch(() => null)
       if (versions && operation.current === token) setSync((value) => ({ ...value,
         head: result.cursor != null && !result.reason ? Math.max(result.cursor, versions.head ?? 0) : versions.head }))
@@ -163,7 +179,13 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
       }
       setWorking((current) => current === token ? false : current)
     }
-  }, [bridge, cursor, drawingStoreId, flushAck, project, ready, setWorking, working])
+  }, [bridge, cursor, drawingStoreId, flushAck, host, hostName, pendingPull, project, ready, setWorking, working])
+
+  useEffect(() => {
+    if (publishRequest <= lastPublishRequest.current || !drawingStoreId || working || operation.current) return
+    lastPublishRequest.current = publishRequest
+    void run('publish')
+  }, [drawingStoreId, publishRequest, run, working])
 
   useEffect(() => {
     if (!drawingStoreId || working) return
@@ -194,7 +216,7 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
   return <div className="leaf-platform-summary" aria-label="Drawing sync">
     <h2>Drawing sync</h2>
     {sync?.drawingStoreId && <>
-      <p title={sync.drawingStoreId}>{syncStatus(sync)}</p>
+      <p title={sync.drawingStoreId}>{syncStatus(sync, hostName)}</p>
       <div className="leaf-platform-actions">
         <button type="button" disabled={(sync.cursor == null && !sync.pendingPull) || !!working} onClick={() => run('pull')}>Pull</button>
         <button type="button" disabled={!!working || !!sync.pendingPull} onClick={() => run('publish')}>{sync.cursor == null ? 'Publish drawing' : 'Publish'}</button>
@@ -206,6 +228,9 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking }) 
 }
 
 export default function LeafPlatformScene() {
+  const [host] = useState(() => hostFromLocation())
+  const hostName = hostLabel(host)
+  const drawingType = host === 'autocad' ? 'DWG' : 'drawing'
   const [bridge] = useState(getLeafHostBridge)
   const [state, setState] = useState(initial)
   const [projects, setProjects] = useState([])
@@ -234,6 +259,10 @@ export default function LeafPlatformScene() {
   const grantRequest = useRef(null)
   const grantAttempt = useRef(false)
   const [working, setWorking] = useState(false)
+  const [publishPrompt, setPublishPrompt] = useState(null)
+  const clearPublishPrompt = useCallback(() => setPublishPrompt(null), [])
+  const [publishRequest, setPublishRequest] = useState(0)
+  const [pendingPull, setPendingPull] = useState(false)
   const [sending, setSending] = useState(false)
   const [focusConnect, setFocusConnect] = useState(false)
   const headingRef = useRef(null)
@@ -403,48 +432,53 @@ export default function LeafPlatformScene() {
     setWorking(false)
   }, [state.ready, state.status])
 
+  useLayoutEffect(() => { setPublishPrompt(null) }, [boundIdentity, state.ready?.sessionId])
+
   useEffect(() => {
     const previous = previousConnection.current
     previousConnection.current = { status: state.status, fingerprint: state.ready?.documentFingerprint }
     if (state.status === 'connected') {
       setActionMessage(signedIn && isUuid(orgId) && !otherWorkspace
-        ? 'DWG connected.' : '')
+        ? (host === 'autocad' ? 'DWG connected.' : 'Drawing connected.') : '')
     } else if (state.status !== previous.status || state.ready?.documentFingerprint !== previous.fingerprint) {
       setActionMessage('')
     }
-  }, [state.status, state.ready, boundProject?.name, signedIn, orgId, otherWorkspace])
+  }, [state.status, state.ready, boundProject?.name, signedIn, orgId, otherWorkspace, host])
 
   useEffect(() => {
     setHelloTimedOut(false)
     if (state.status !== 'connecting') return undefined
-    setActionMessage('Waiting for AutoCAD.')
+    setActionMessage(`Waiting for ${hostName}.`)
     const timer = setTimeout(() => {
       setHelloTimedOut(true)
-      setActionMessage('AutoCAD has not answered yet. Check that AutoCAD is open, then try again.')
+      setActionMessage(`${hostName} has not answered yet. Check that ${hostName} is open, then try again.`)
     }, Math.max(0, 10_000 - (Date.now() - (state.helloSentAt ?? Date.now()))))
     return () => clearTimeout(timer)
-  }, [state.status, state.helloSentAt, helloAttempt])
+  }, [state.status, state.helloSentAt, helloAttempt, hostName])
 
   useEffect(() => {
-    const message = commandMessage(state.lastCommand)
+    const message = commandMessage(state.lastCommand, hostName)
     if (message) setActionMessage(message)
-  }, [state.lastCommand])
+  }, [state.lastCommand, hostName])
 
   useEffect(() => {
-    if (state.bindingResult) setActionMessage(state.bindingResult === 'DWG connected. Starting the signed cross-probe session.'
-      ? 'Waiting for AutoCAD to confirm the drawing connection.'
-      : grantAttempt.current && state.bindingResult === 'Waiting for confirmation in AutoCAD.'
-        ? 'Confirm in AutoCAD' : state.bindingResult)
-    if (state.status === 'unbound' && grantAttempt.current && state.bindingResult === 'DWG connected. Starting the signed cross-probe session.') setAwaitingReady(true)
-    if (state.status !== 'unbound' || (state.bindingResult && state.bindingResult !== 'Waiting for confirmation in AutoCAD.')) {
-      if (state.bindingResult !== 'DWG connected. Starting the signed cross-probe session.') {
+    const accepted = state.bindingResult === 'DWG connected. Starting the signed cross-probe session.'
+    const waiting = state.bindingResult === 'Waiting for confirmation in AutoCAD.'
+    const bindingMessage = host === 'autocad' ? state.bindingResult
+      : state.bindingResult?.replace(/^DWG /, 'Drawing ').replaceAll('AutoCAD', hostName)
+    if (bindingMessage) setActionMessage(accepted
+      ? `Waiting for ${hostName} to confirm the drawing connection.`
+      : grantAttempt.current && waiting ? `Confirm in ${hostName}` : bindingMessage)
+    if (state.status === 'unbound' && grantAttempt.current && accepted) setAwaitingReady(true)
+    if (state.status !== 'unbound' || (state.bindingResult && !waiting)) {
+      if (!accepted) {
         if (bindingPending.current && state.status === 'unbound') setFocusConnect(true)
         if (grantAttempt.current && state.status === 'unbound' && state.bindingResult) setGrantFailed(true)
         bindingPending.current = false
       }
       setBinding(false)
     }
-  }, [state.status, state.bindingResult])
+  }, [state.status, state.bindingResult, host, hostName])
 
   useEffect(() => {
     if (!binding) return undefined
@@ -457,11 +491,11 @@ export default function LeafPlatformScene() {
       setBinding(false)
       bridge.retryHello()
       setActionMessage(grantAttempt.current
-        ? 'The connection outcome is unknown. Check AutoCAD. Waiting for a new AutoCAD connection before retrying.'
-        : 'AutoCAD did not answer. Look for a confirmation window in AutoCAD, then try again.')
+        ? `The connection outcome is unknown. Check ${hostName}. Waiting for a new ${hostName} connection before retrying.`
+        : `${hostName} did not answer. Look for a confirmation window in ${hostName}, then try again.`)
     }, 60_000)
     return () => clearTimeout(timer)
-  }, [binding, bridge])
+  }, [binding, bridge, hostName])
 
   useEffect(() => {
     if (!awaitingReady) return undefined
@@ -469,10 +503,10 @@ export default function LeafPlatformScene() {
     const timer = setTimeout(() => {
       setAwaitingReady(false)
       setReadyTimedOut(true)
-      setActionMessage(humanizeError('AutoCAD has not confirmed the drawing connection. Check its status or reopen the palette.'))
+      setActionMessage(humanizeError(`${hostName} has not confirmed the drawing connection. Check its status or reopen the palette.`))
     }, 10_000)
     return () => clearTimeout(timer)
-  }, [awaitingReady, helloAttempt])
+  }, [awaitingReady, helloAttempt, hostName])
 
   useEffect(() => {
     if (!focusConnect || binding) return
@@ -489,7 +523,7 @@ export default function LeafPlatformScene() {
     grantAttempt.current = state.bindingGrantVersion === 1
     setGrantFailed(false)
     setBinding(true)
-    setActionMessage(grantAttempt.current ? 'Checking your access in Leaf Automation Studio' : 'Waiting for confirmation in AutoCAD.')
+    setActionMessage(grantAttempt.current ? 'Checking your access in Leaf Automation Studio' : `Waiting for confirmation in ${hostName}.`)
     try {
       if (grantAttempt.current) {
         const controller = new AbortController()
@@ -501,7 +535,7 @@ export default function LeafPlatformScene() {
         }, { signal: controller.signal })
         if (controller.signal.aborted || actionInFlight.current !== operation) return
         if (bridge.channel !== channel || bridge.state?.ready !== ready || !isSignedIn() || getStoredOrgId() !== orgId) throw new Error('AutoCAD connection changed')
-        setActionMessage('Confirm in AutoCAD')
+        setActionMessage(`Confirm in ${hostName}`)
         await bridge.bindDrawingWithGrant(grant)
       } else await bridge.bindDrawing({
         platformTenantId: version.org_id, projectId: version.project_id,
@@ -531,7 +565,7 @@ export default function LeafPlatformScene() {
     try {
       const outcome = await action()
       if (actionInFlight.current !== operation) return
-      const message = commandMessage(outcome)
+      const message = commandMessage(outcome, hostName)
       if (message) setActionMessage(message)
     } catch {
       if (actionInFlight.current === operation) setActionMessage('The request could not be completed. Please try again.')
@@ -564,6 +598,14 @@ export default function LeafPlatformScene() {
     }, 'open_snapshot')
   }
 
+  function handleRunAccepted(tool) {
+    const capabilities = tool.capabilities ?? tool.manifest?.capabilities
+    if (Array.isArray(capabilities) && capabilities.some((capability) =>
+      typeof capability === 'string' && (capability === 'drawing.write' || capability.startsWith('drawing.write:')))) {
+      setPublishPrompt(tool.name)
+    }
+  }
+
   const selectedTarget = state.selectedObjectId || (state.selectedHandles?.length ? { objectHandles: state.selectedHandles } : null)
   const selectedLabel = state.selectedObjectId || (state.selectedHandles?.length === 1 ? state.selectedHandles[0] : null)
   const selectionMessage = selectedLabel ? `Selected object: ${selectedLabel}` : state.selectedHandles?.length
@@ -573,24 +615,24 @@ export default function LeafPlatformScene() {
   return (
     <main className="leaf-platform" data-leaf-theme="paper" aria-labelledby="leaf-platform-title">
       <header>
-        <p className="leaf-platform-context">Studio in AutoCAD</p>
+        <p className="leaf-platform-context">Studio in {hostName}</p>
         <h1 id="leaf-platform-title" ref={headingRef} tabIndex={-1}>Drawing connection</h1>
       </header>
       <p role="status" aria-live="polite" className="leaf-platform-status">{actionMessage}</p>
       {signedIn && sameId(snapshotOutcome?.org, orgId) &&
-        <p role="status">{snapshotMessage(snapshotOutcome.status)}</p>}
+        <p role="status">{snapshotMessage(snapshotOutcome.status, hostName)}</p>}
       {readyTimedOut && <section>
         <button type="button" onClick={() => {
           setReadyTimedOut(false)
           bridge.retryHello()
           setHelloAttempt((attempt) => attempt + 1)
         }}>Check connection status</button>
-        <StudioRecovery />
+        <StudioRecovery host={host} hostName={hostName} />
       </section>}
       <div role="status" aria-live="polite" aria-atomic="true" aria-label="Selection" style={{ position: 'absolute', width: 1, height: 1, padding: 0, margin: -1, overflow: 'hidden', clip: 'rect(0, 0, 0, 0)', whiteSpace: 'nowrap', border: 0 }}>{selectionMessage}</div>
       {state.status === 'unavailable' && <section>
-        <p>This page connects an AutoCAD drawing to a drawing version in your Leaf Automation Studio workspace.</p>
-        <p>Open this page from AutoCAD with the LEAFPLATFORM command.</p>
+        <p>This page connects {host === 'revit' ? 'a' : 'an'} {hostName} drawing to a drawing version in your Leaf Automation Studio workspace.</p>
+        <p>Open this page from {hostName} with {hostCommand(host)}.</p>
         <a href="/app">Back to Studio</a>
       </section>}
       {state.status === 'connecting' && helloTimedOut && <button type="button" onClick={() => {
@@ -605,7 +647,7 @@ export default function LeafPlatformScene() {
           <OpenInStudioPanel key={state.ready?.sessionId} bridge={bridge} disabled={binding || awaitingReady} onBusyChange={setSending} />
           <h2>Or connect to a drawing version already in Studio</h2>
           {catalogMessage && <p>{catalogMessage}</p>}
-          {(!isUuid(orgId) || catalogMessage === 'This workspace has no projects yet.') && <StudioRecovery />}
+          {(!isUuid(orgId) || catalogMessage === 'This workspace has no projects yet.') && <StudioRecovery host={host} hostName={hostName} />}
           {projectsFailed && <button type="button" disabled={binding} onClick={() => setProjectsAttempt((attempt) => attempt + 1)}>Try again</button>}
           {projects.length > 0 && <label>
             Project
@@ -615,7 +657,7 @@ export default function LeafPlatformScene() {
             </select>
           </label>}
           {versionMessage && <p>{versionMessage}</p>}
-          {versionMessage === 'This project has no drawing versions available to connect.' && <StudioRecovery />}
+          {versionMessage === 'This project has no drawing versions available to connect.' && <StudioRecovery host={host} hostName={hostName} />}
           {versionsFailed && <button type="button" disabled={binding} onClick={() => setVersionsAttempt((attempt) => attempt + 1)}>Try again</button>}
           {versions.length > 0 && <>
             <label>
@@ -627,7 +669,7 @@ export default function LeafPlatformScene() {
                 </option>)}
               </select>
             </label>
-            {chosenVersion && <p className="leaf-platform-summary">Connect this DWG to {typeof chosenProject?.name === 'string' && chosenProject.name.trim() ? chosenProject.name : 'Untitled project'} / {drawingName(chosenVersion, drawings)} / Version {chosenVersion.seq ?? '?'}. You cannot change this from the palette later.</p>}
+            {chosenVersion && <p className="leaf-platform-summary">Connect this {drawingType} to {typeof chosenProject?.name === 'string' && chosenProject.name.trim() ? chosenProject.name : 'Untitled project'} / {drawingName(chosenVersion, drawings)} / Version {chosenVersion.seq ?? '?'}. You cannot change this from the palette later.</p>}
             <button ref={connectRef} type="button" disabled={!versionId || binding || awaitingReady || sending} onClick={() => connect(versionId)}>Connect drawing</button>
             {grantFailed && <button type="button" disabled={binding || awaitingReady || sending} onClick={() => connect(versionId)}>Try again</button>}
           </>}
@@ -635,30 +677,37 @@ export default function LeafPlatformScene() {
       </section>}
       {state.status === 'connected' && <section>
         {!signedIn ? <>
-          <p>This DWG is connected. Sign in to use this connection.</p>
+          <p>This {drawingType} is connected. Sign in to use this connection.</p>
           <button type="button" disabled={working} onClick={() => runAction(() => login())}>Sign in</button>
-        </> : !isUuid(orgId) ? <><p>Choose a workspace in Studio, then reopen this palette.</p><StudioRecovery /></>
-          : otherWorkspace ? <><p>This DWG belongs to another workspace. Open that workspace in Studio to use this connection.</p><StudioRecovery /></> : <>
+        </> : !isUuid(orgId) ? <><p>Choose a workspace in Studio, then reopen this palette.</p><StudioRecovery host={host} hostName={hostName} /></>
+          : otherWorkspace ? <><p>This {drawingType} belongs to another workspace. Open that workspace in Studio to use this connection.</p><StudioRecovery host={host} hostName={hostName} /></> : <>
           <p>{boundProject?.name ? `Connected to ${boundProject.name}.` : 'Drawing connected; project name unavailable.'}</p>
           {!boundProject?.name && <button type="button" onClick={() => setProjectsAttempt((attempt) => attempt + 1)}>Retry project name</button>}
           {boundDetail?.identity === boundIdentity && boundDetail.label && <p>{boundDetail.label}</p>}
           <p>{selectedLabel ? <>Selected object: <span>{selectedLabel}</span></> : state.selectedHandles?.length
             ? selectionMessage
-            : 'Select objects in your AutoCAD drawing to use these buttons.'}</p>
+            : `Select objects in your ${hostName} drawing to use these buttons.`}</p>
           <div className="leaf-platform-actions">
             {state.ready?.snapshotOpen === true &&
               <button type="button" disabled={!!working} onClick={openBoundSnapshot}>
-                {working === 'open_snapshot' ? 'Opening...' : 'Open in AutoCAD'}
+                {working === 'open_snapshot' ? 'Opening...' : `Open in ${hostName}`}
               </button>}
             <button type="button" disabled={!selectedTarget || !!working} onClick={() => runAction(() => bridge.focusObject(selectedTarget, 'select'), 'select')}>{working === 'select' ? 'Selecting...' : 'Select'}</button>
             <button type="button" disabled={!selectedTarget || !!working} onClick={() => runAction(() => bridge.focusObject(selectedTarget, 'focus'), 'focus')}>{working === 'focus' ? 'Zooming...' : 'Zoom to'}</button>
           </div>
           {boundDetail?.identity === boundIdentity && boundDetail.project &&
             (studioFeatureAvailable('cad.drawing-sync') && studioFeatureAvailable('profile.cad.drawing-sync')
-              ?<DrawingSyncRow key={boundIdentity} project={boundDetail.project} ready={state.ready} bridge={bridge} working={working} setWorking={setWorking} />
-              : <div className="leaf-platform-summary" aria-label="Drawing sync"><h2>Drawing sync</h2><p>Sync back to AutoCAD is coming soon.</p></div>)}
+              ? <>
+                {publishPrompt && <div role="status" className="leaf-platform-summary">
+                  <p>{publishPrompt} changed the drawing in {hostName}.</p>
+                  {pendingPull && <p>Pull the Studio changes first, then publish.</p>}
+                  <button type="button" disabled={!!working || pendingPull} onClick={() => setPublishRequest((n) => n + 1)}>Publish changes to Studio</button>
+                </div>}
+                <DrawingSyncRow key={boundIdentity} project={boundDetail.project} ready={state.ready} bridge={bridge} working={working} setWorking={setWorking} host={host} publishRequest={publishRequest} onPendingPullChange={setPendingPull} onPublished={clearPublishPrompt} />
+              </>
+              : <div className="leaf-platform-summary" aria-label="Drawing sync"><h2>Drawing sync</h2><p>Sync back to {hostName} is coming soon.</p></div>)}
           {state.ready?.capabilities?.runTool === true &&
-            <BranchToolsPanel key={boundIdentity + ':' + state.ready.sessionId} bridge={bridge} working={working} setWorking={setWorking} />}
+            <BranchToolsPanel key={boundIdentity + ':' + state.ready.sessionId} bridge={bridge} working={working} setWorking={setWorking} hostName={hostName} onRunAccepted={handleRunAccepted} />}
         </>}
       </section>}
       <DiagnosticsDetails />

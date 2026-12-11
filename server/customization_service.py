@@ -92,10 +92,10 @@ CUSTOMIZATION_ERROR_MESSAGES = {
     "stage_source_failed": "Staged source could not be read.",
     "archicad_target_unavailable": "Archicad builds require staged authoring in build mode.",
     "archicad_create_only": "Archicad authoring only supports creating a new tool.",
-    "archicad_publication_unavailable": "Archicad publication is unavailable. Use the staged build to get the package.",
+    "invalid_tool_identity": "Invalid tool name or version.",
+    "branch_version_revoked": "That tool version has been revoked and cannot be pinned.",
     "revit_target_unavailable": "Revit builds require staged authoring in build mode.",
     "revit_create_only": "Revit authoring only supports creating a new tool.",
-    "revit_publication_unavailable": "Revit publication is unavailable. Use the staged build to get the package.",
     "customization_stage_disabled": (
         "Tool authoring is not enabled for this workspace in this environment. "
         "The approved request was not executed."
@@ -316,8 +316,8 @@ def _valid_cad_package_path(path: str, target: str | None) -> bool:
 
 
 def _require_publishable_target(change: ChangeSet) -> None:
-    if change.tool_target in ("archicad", "revit"):
-        raise CustomizationServiceError(f"{change.tool_target}_publication_unavailable", 409)
+    # F3: every CAD target (Branch, Archicad, Revit) publishes through the tenant catalog.
+    return None
 
 
 def _stage_request_fingerprint(
@@ -2729,7 +2729,7 @@ class CustomizationService:
                 )}
             if change.state is ChangeState.PUBLISHED:
                 result["publication"] = {"state": "published", "published_at": change.updated_at}
-                if change.tool_target == "branch":
+                if change.tool_target in _CAD_PACKAGE_ROOTS:
                     try:
                         published = self._published_branch_result(change)
                         result["publication"].update({
@@ -2775,7 +2775,7 @@ class CustomizationService:
             if change.tool_target in _CAD_PACKAGE_ROOTS:
                 self._verified_record_fields(change, set())
                 result["package_path"] = receipt["package_path"]
-                if change.tool_target == "branch" and change.state is ChangeState.PUBLISHED:
+                if change.tool_target in _CAD_PACKAGE_ROOTS and change.state is ChangeState.PUBLISHED:
                     from branch_tools import run_receipts, sync_receipts
                     from branch_tools.vendor.cad_tool_package.runner import package_digest
 
@@ -3782,8 +3782,8 @@ class CustomizationService:
             "change_set_id": change.change_set_id,
             "status": status,
         }
-        if change.tool_target == "branch":
-            result["target"] = "branch"
+        if change.tool_target in _CAD_PACKAGE_ROOTS:
+            result["target"] = change.tool_target
             if change.staged_commit:
                 manifest = CustomizationService._staged_tool(change)
                 result.update(name=manifest["name"], version=manifest["version"])
@@ -4020,7 +4020,7 @@ class CustomizationService:
             ) from exc
 
         if change.state is ChangeState.PUBLISHED:
-            if change.tool_target == "branch":
+            if change.tool_target in _CAD_PACKAGE_ROOTS:
                 self._published_branch_result(change)
                 return self._publication_status(change, "published")
             try:
@@ -4035,7 +4035,9 @@ class CustomizationService:
             raise CustomizationServiceError("publish_superseded", 409)
         if change.state not in {ChangeState.STAGED, ChangeState.PUBLISHING}:
             raise CustomizationServiceError("publication_request_not_available")
-        if change.tool_target == "branch" and not customization_flags.plugin_builder_enabled(tenant_id):
+        if change.tool_target in _CAD_PACKAGE_ROOTS and not customization_flags.plugin_builder_enabled(tenant_id):
+            if change.tool_target != "branch":
+                raise CustomizationServiceError("tenant_catalog_unavailable", 503)
             self._branch_dev_root(tenant_id)
 
         # Denial is terminal for the durable request regardless of later
@@ -4048,7 +4050,7 @@ class CustomizationService:
         publication_enabled, approval_required = self._publication_policy_state(
             tenant_id
         )
-        if change.tool_target == "branch":
+        if change.tool_target in _CAD_PACKAGE_ROOTS:
             # Branch entries always need a human review.
             approval_required = True
         if not publication_enabled:
@@ -4238,12 +4240,14 @@ class CustomizationService:
             raise CustomizationServiceError("staged_receipt_mismatch")
         if change.state not in {ChangeState.STAGED, ChangeState.PUBLISHING, ChangeState.PUBLISHED}:
             raise CustomizationServiceError("publish_not_available")
-        if change.tool_target == "branch" and not customization_flags.plugin_builder_enabled(tenant_id):
+        if change.tool_target in _CAD_PACKAGE_ROOTS and not customization_flags.plugin_builder_enabled(tenant_id):
+            if change.tool_target != "branch":
+                raise CustomizationServiceError("tenant_catalog_unavailable", 503)
             self._branch_dev_root(tenant_id)
         self._verify_catalog(tenant_id, request.staged_commit, request.catalog_digest)
         self._verified_record_fields(change, set())
         if change.state is ChangeState.PUBLISHED:
-            if change.tool_target == "branch":
+            if change.tool_target in _CAD_PACKAGE_ROOTS:
                 return self._published_branch_result(change)
             effective = self._record_fields_pin(tenant_id)
             if self._pin_matches_change(effective, change):
@@ -4253,7 +4257,7 @@ class CustomizationService:
                         "platform_release": effective.effective_platform_release,
                         "workspace_contract_digest": effective.workspace_contract_digest}
             raise CustomizationServiceError("publish_not_available")
-        if change.tool_target != "branch":
+        if change.tool_target not in _CAD_PACKAGE_ROOTS:
             self._verify_record_fields_predecessor(change)
         if change.state is ChangeState.PUBLISHING:
             try:
@@ -4279,9 +4283,9 @@ class CustomizationService:
             )
             # Before prepare_publish: a stale addition must leave the change
             # STAGED and its confirmation unconsumed.
-            if change.tool_target != "branch":
+            if change.tool_target not in _CAD_PACKAGE_ROOTS:
                 self._refuse_stale_addition_base(change)
-        if (change.tool_target == "branch"
+        if (change.tool_target in _CAD_PACKAGE_ROOTS
                 and confirmation.approver_subject == "leaf:server:auto-publication-policy"):
             raise CustomizationServiceError("independent_approval_pending", 409)
         if confirmation.approval_kind is not None and require_actor_binding:
@@ -4295,7 +4299,7 @@ class CustomizationService:
             idempotency_key=idempotency_key,
             require_bound_confirmation=not require_actor_binding,
         )
-        if change.tool_target == "branch":
+        if change.tool_target in _CAD_PACKAGE_ROOTS:
             try:
                 files, name = self._branch_package_files(change)
                 review = None
@@ -4305,7 +4309,8 @@ class CustomizationService:
                     try:
                         result = tenant_publish.publish_tenant_tool(
                             files, name, tenant_id, online_signer.configured_signer(),
-                            os.environ["LEAF_TENANT_TOOLS_DIR"], datetime.now(timezone.utc))
+                            os.environ["LEAF_TENANT_TOOLS_DIR"], datetime.now(timezone.utc),
+                            target=change.tool_target)
                     except online_signer.SignerUnavailable as exc:
                         raise tenant_publish.TenantPublishError("signer_unavailable") from exc
                     except tenant_catalog.TenantCatalogError as exc:
@@ -4335,11 +4340,25 @@ class CustomizationService:
                         else "branch_dev_catalog_unavailable")
                 raise CustomizationServiceError(code, 503) from exc
             try:
-                self.store.publish_branch(
-                    tenant_id=tenant_id, change_set_id=change.change_set_id,
-                    expected_version=publishing.version, idempotency_key=idempotency_key,
-                    approver_subject=confirmation.approver_subject,
-                )
+                if change.tool_target == "branch":
+                    self.store.publish_branch(
+                        tenant_id=tenant_id, change_set_id=change.change_set_id,
+                        expected_version=publishing.version, idempotency_key=idempotency_key,
+                        approver_subject=confirmation.approver_subject,
+                    )
+                else:
+                    # The store's publish_branch admits only Branch rows, so every other
+                    # CAD target finishes through the same audited PUBLISHING -> PUBLISHED
+                    # CAS, after the same prepared-approval preconditions publish_branch checks.
+                    if (not publishing.staged_commit or not publishing.catalog_digest
+                            or publishing.approver_subject != confirmation.approver_subject):
+                        raise CustomizationServiceError("publish_not_available")
+                    self.store.transition(
+                        tenant_id=tenant_id, change_set_id=change.change_set_id,
+                        next_state=ChangeState.PUBLISHED, expected_version=publishing.version,
+                        idempotency_key=idempotency_key, expected_state=ChangeState.PUBLISHING,
+                        approver_subject=confirmation.approver_subject,
+                    )
             except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
                 raise CustomizationServiceError("record_fields_write_failed", 503) from exc
             return self._branch_publish_result(change, result)
@@ -4402,7 +4421,7 @@ class CustomizationService:
     ) -> dict[str, Any]:
         return {
             "contract": CONTRACT, "tenant_id": change.tenant_id,
-            "change_set_id": change.change_set_id, "target": "branch",
+            "change_set_id": change.change_set_id, "target": change.tool_target or "branch",
             "name": result.name, "version": result.version,
             "package_digest": result.package_digest,
             **({"catalog": "/api/tool-envelopes/tenant"}
@@ -4411,15 +4430,17 @@ class CustomizationService:
         }
 
     def _published_branch_result(self, change: ChangeSet) -> dict[str, Any]:
+        target = change.tool_target or "branch"
         if customization_flags.plugin_builder_enabled(change.tenant_id):
             files, name = self._branch_package_files(change)
             try:
-                _, checked = tenant_publish.reviewed_package(files, name)
+                _, checked = tenant_publish.reviewed_package(files, name, target=target)
                 result = tenant_publish.read_publication(
                     os.environ["LEAF_TENANT_TOOLS_DIR"], change.tenant_id,
                     name, checked.manifest["version"])
                 if result.package_digest != checked.package_digest:
-                    _, legacy_checked = tenant_publish.reviewed_package(files, name, timeout_cap_ms=None)
+                    _, legacy_checked = tenant_publish.reviewed_package(files, name, timeout_cap_ms=None,
+                                                                        target=target)
                     if result.package_digest != legacy_checked.package_digest:
                         raise tenant_publish.TenantPublishError("branch_version_conflict", 409)
             except (tenant_publish.TenantPublishError, OSError) as exc:

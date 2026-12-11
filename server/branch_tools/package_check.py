@@ -233,7 +233,7 @@ def check_branch_package(files: Mapping[str, bytes], name: str, *, target: str =
             schema["properties"]["hosts"] = ({
                 "type": "object", "additionalProperties": False,
                 "required": ["archicad_min"],
-                "properties": {"archicad_min": {"type": "integer", "const": 28}},
+                "properties": {"archicad_min": {"type": "integer", "minimum": 28, "maximum": 30}},
             } if target == "archicad" else {
                 "type": "object", "additionalProperties": False,
                 "required": ["revit_min"],

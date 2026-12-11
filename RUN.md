@@ -147,6 +147,16 @@ browser console:
 localStorage.setItem('leaf.jwt', '<contents of ~/leaf-local/identity/token>')
 ```
 
+On Windows, run `scripts/build-local-checkers.ps1` once for Archicad tool compile checks.
+In full mode, set these variables for the Archicad or Revit Leaf bridge using the
+paths and URL printed by the launcher.
+
+```text
+LEAF_LOCAL_MODE=1 LEAF_PLATFORM_ORIGIN=<pro_url>
+LEAF_LOCAL_TOKEN_FILE=<data>/identity/token LEAF_LOCAL_KEYRING_FILE=<data>/identity/local-keyring.json
+```
+Start the Archicad Studio window with `Leaf.Archicad.Bridge.exe --studio`.
+
 For AutoCAD, create a launcher `.bat` that sets these variables in that process
 only, starts AutoCAD, then run `LEAFPLATFORM` inside AutoCAD:
 

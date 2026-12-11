@@ -49,8 +49,12 @@ def authored_view_source(name: str, project_id: str, session_id: str, catalog_co
 
 
 @router.get("/api/tool-envelopes")
-def published_tools(tenant=Depends(deps.require_active_tenant)) -> Response:
-    return JSONResponse({"tools": tool_envelopes.published_catalog().list(str(tenant))}, headers=_PUBLISHED_CACHE)
+def published_tools(target: str | None = None, tenant=Depends(deps.require_active_tenant)) -> Response:
+    effective_target, valid = _parse_catalog_target(target)
+    if not valid:
+        return JSONResponse({"detail": "invalid_target"}, status_code=400, headers=_PUBLISHED_CACHE)
+    return JSONResponse({"tools": tool_envelopes.published_catalog().list(str(tenant), target=effective_target)},
+                        headers=_PUBLISHED_CACHE)
 
 
 @router.get("/api/tool-envelopes/revocations")
@@ -127,16 +131,32 @@ def _tenant_missing(detail: str = "tool_not_published") -> Response:
     return JSONResponse({"detail": detail}, status_code=404, headers=_TENANT_CACHE)
 
 
+def _parse_catalog_target(target: str | None) -> tuple[str | None, bool]:
+    if target is None:
+        return "branch", True
+    if target == "all":
+        return None, True
+    if target in tenant_catalog.VALID_TARGETS:
+        return target, True
+    return None, False
+
+
 @router.get("/api/tool-envelopes/tenant")
-def tenant_tools(tenant=Depends(deps.require_active_tenant)) -> Response:
+def tenant_tools(target: str | None = None, tenant=Depends(deps.require_active_tenant)) -> Response:
     if not _plugin_builder_visible(tenant):
         return _tenant_missing()
-    entries = tenant_catalog.list_latest_versions(os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant))
-    try:
-        tenant_catalog.record_plugin_check(
-            os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant), datetime.now(timezone.utc))
-    except Exception:
-        pass
+    effective_target, valid = _parse_catalog_target(target)
+    if not valid:
+        return JSONResponse({"detail": "invalid_target"}, status_code=400, headers=_TENANT_CACHE)
+    entries = tenant_catalog.list_latest_versions(os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant),
+                                                  target=effective_target)
+    if effective_target is not None:
+        try:
+            tenant_catalog.record_plugin_check(
+                os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant), datetime.now(timezone.utc),
+                target=effective_target)
+        except Exception:
+            pass
     return JSONResponse({"tools": entries, "workspace_id": str(tenant)}, headers=_TENANT_CACHE)
 
 
@@ -160,15 +180,17 @@ def tenant_revocations(tenant=Depends(deps.require_active_tenant)) -> Response:
 
 
 @router.get("/api/tool-envelopes/tenant/status")
-def tenant_status(tenant=Depends(deps.require_active_tenant)) -> Response:
+def tenant_status(target: str | None = None, tenant=Depends(deps.require_active_tenant)) -> Response:
     if not _plugin_builder_visible(tenant):
         return _tenant_missing()
+    if target is not None and target not in tenant_catalog.VALID_TARGETS:
+        return JSONResponse({"detail": "invalid_target"}, status_code=400, headers=_TENANT_CACHE)
     workspace = deps.workspace_view(tenant)
     return JSONResponse({
         "workspace_id": str(tenant),
         "workspace_name": workspace.get("name") if isinstance(workspace, dict) else None,
         "last_plugin_check_at": tenant_catalog.plugin_check_at(
-            os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant)),
+            os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant), target=target),
     }, headers=_TENANT_CACHE)
 
 
@@ -216,6 +238,19 @@ async def tenant_receipt(name: str, version: str, request: Request,
     except Exception:
         return refused(503, "receipt_store_unavailable")
     return Response(status_code=204, headers=_TENANT_CACHE)
+
+
+@router.get("/api/tool-envelopes/tenant/{name}/versions")
+def tenant_tool_versions(name: str, target: str | None = None,
+                         tenant=Depends(deps.require_active_tenant)) -> Response:
+    if not _plugin_builder_visible(tenant) or not tool_envelopes.valid_identity(name, "0.0.0"):
+        return _tenant_missing()
+    effective_target, valid = _parse_catalog_target(target)
+    if not valid:
+        return JSONResponse({"detail": "invalid_target"}, status_code=400, headers=_TENANT_CACHE)
+    return JSONResponse(tenant_catalog.list_tool_versions(
+        os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant), name, target=effective_target),
+        headers=_TENANT_CACHE)
 
 
 @router.get("/api/tool-envelopes/tenant/{name:path}/{version}/envelope")
