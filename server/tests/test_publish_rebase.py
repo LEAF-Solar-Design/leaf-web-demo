@@ -215,3 +215,107 @@ def test_conflicting_create_is_still_refused_as_stale_base(catalog, conflict):
     assert _git(catalog.bare, "rev-parse", "refs/heads/main") == catalog.commits["alpha"]
     pin = catalog.service.store.get_effective_catalog(tenant_id=TENANT)
     assert pin.change_set_id == first.change_set_id
+
+
+def _republish(cat, change, key: str):
+    """The client's recovery retry: the same request, confirmation and idempotency key."""
+    request = PublishRequest(change.change_set_id, change.staged_commit, change.catalog_digest,
+                             RELEASE, CONTRACT_DIGEST)
+    return cat.service.publish(tenant=TENANT, request=request, confirmation_id=f"confirm-{key}",
+                               idempotency_key=f"publish-{key}")
+
+
+def _main_names(cat, commit: str) -> list[str]:
+    return [row["name"] for row in json.loads(_blob(cat.bare, f"{commit}:registry.json"))["tools"]]
+
+
+def test_rollback_to_a_rebased_create_keeps_the_tool_published_before_it(catalog):
+    first = _staged(catalog, "alpha", catalog.commits["alpha"])
+    _publish(catalog, first, "alpha")
+    second = _staged(catalog, "beta", catalog.commits["beta"])
+    published, _request, _cid = _publish(catalog, second, "beta")
+    rebased = published["catalog_commit"]
+    assert rebased != catalog.commits["beta"]
+
+    result = catalog.service.rollback(tenant=TENANT, change_set_id=second.change_set_id,
+                                      idempotency_key="rollback-beta")
+
+    pin = catalog.service.store.get_effective_catalog(tenant_id=TENANT)
+    # The replayed commit main held, never the pre-rebase staged commit that lacks alpha.
+    assert (pin.change_set_id, pin.catalog_commit, pin.catalog_digest) == (
+        second.change_set_id, rebased, published["catalog_digest"])
+    assert result["catalog_commit"] == rebased
+    assert _main_names(catalog, pin.catalog_commit) == ["alpha", "beta"]
+    stored = catalog.service.store.get_change_set(tenant_id=TENANT, change_set_id=second.change_set_id)
+    assert catalog.service._pin_is_change(pin, stored)
+
+
+def test_create_is_not_replayed_onto_a_record_fields_pin(catalog):
+    first = _staged(catalog, "alpha", catalog.commits["alpha"])
+    _publish(catalog, first, "alpha")
+    store = catalog.service.store
+    # The effective pin's change carries record-field lineage (graph_input bindings).
+    with store._transaction() as conn:
+        conn.execute("UPDATE customization_change_sets SET base_catalog_change_set_id = ? "
+                     "WHERE change_set_id = ?", (first.change_set_id, first.change_set_id))
+    calls = len(catalog.harness_calls)
+
+    second = _staged(catalog, "beta", catalog.commits["beta"])
+    assert catalog.service._addition_rebase_target(second) is None
+    with pytest.raises(CustomizationServiceError) as stale:
+        catalog.service._refuse_stale_addition_base(second)
+    assert (stale.value.code, stale.value.status_code) == ("stale_base", 409)
+    with pytest.raises(CustomizationServiceError) as refused:
+        _publish(catalog, second, "beta")
+
+    assert refused.value.status_code == 409
+    stored = store.get_change_set(tenant_id=TENANT, change_set_id=second.change_set_id)
+    assert stored.state is ChangeState.STAGED
+    assert store.get_confirmation(confirmation_id="confirm-beta")["consumed"] is False
+    assert len(catalog.harness_calls) == calls
+    assert _git(catalog.bare, "rev-parse", "refs/heads/main") == catalog.commits["alpha"]
+
+
+def test_publish_recovery_stays_retryable_on_a_transient_git_failure(catalog, monkeypatch):
+    first = _staged(catalog, "alpha", catalog.commits["alpha"])
+    _publish(catalog, first, "alpha")
+    second = _staged(catalog, "beta", catalog.commits["beta"])
+    harness = catalog.service._harness_publish
+
+    def outcome_unknown(change, *, expected_main_sha=None):
+        raise CustomizationServiceError("publish_outcome_unknown", 503)
+
+    catalog.service._harness_publish = outcome_unknown
+    with pytest.raises(CustomizationServiceError) as unknown:
+        _publish(catalog, second, "beta")
+    assert unknown.value.status_code == 503
+    store = catalog.service.store
+    assert store.get_change_set(tenant_id=TENANT, change_set_id=second.change_set_id).state \
+        is ChangeState.PUBLISHING
+    catalog.service._harness_publish = harness
+    calls = len(catalog.harness_calls)
+
+    real_git = customization_service._git
+
+    def flaky_git(bare, *args, **kwargs):
+        if args and args[0] == "merge-base":
+            raise CustomizationServiceError(
+                "tenant_repository_unavailable", 503, cause=subprocess.TimeoutExpired("git", 15))
+        return real_git(bare, *args, **kwargs)
+
+    monkeypatch.setattr(customization_service, "_git", flaky_git)
+    with pytest.raises(CustomizationServiceError) as transient:
+        _republish(catalog, second, "beta")
+    assert transient.value.status_code == 503
+    stored = store.get_change_set(tenant_id=TENANT, change_set_id=second.change_set_id)
+    assert stored.state is ChangeState.PUBLISHING  # never superseded
+    assert len(catalog.harness_calls) == calls
+    assert _git(catalog.bare, "rev-parse", "refs/heads/main") == catalog.commits["alpha"]
+
+    monkeypatch.setattr(customization_service, "_git", real_git)
+    recovered = _republish(catalog, second, "beta")
+    main = _git(catalog.bare, "rev-parse", "refs/heads/main")
+    assert recovered["catalog_commit"] == main
+    assert _main_names(catalog, main) == ["alpha", "beta"]
+    assert store.get_change_set(tenant_id=TENANT, change_set_id=second.change_set_id).state \
+        is ChangeState.PUBLISHED

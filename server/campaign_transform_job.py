@@ -148,8 +148,8 @@ def published_tool(context, supplied):
     if (pin is None or pin.tenant_id != tenant or pin.change_set_id != context["change_set_id"]
             or pin.catalog_commit != context["catalog_commit"] or pin.catalog_digest != context["effective_catalog_digest"]
             or change.tenant_id != tenant or change.change_set_id != context["change_set_id"]
-            or change.state != ChangeState.PUBLISHED or change.staged_commit != context["catalog_commit"]
-            or change.catalog_digest != context["effective_catalog_digest"]):
+            or change.state != ChangeState.PUBLISHED
+            or service.published_catalog(change) != (context["catalog_commit"], context["effective_catalog_digest"])):
         raise ValueError("published change set changed")
     winners = [(tool, source) for tool, source in deps.effective_tools_with_provenance(tenant)
                if tool.get("name") == context["tool_name"]]

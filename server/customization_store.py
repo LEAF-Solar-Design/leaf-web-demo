@@ -2292,9 +2292,55 @@ class SQLiteCustomizationStore(CustomizationRepository):
                 "audit_id": audit_id,
             }
 
+    # Keys a rebased create's PUBLISHED audit payload carries: the commit main
+    # holds (the staged addition replayed onto a later catalog) and its registry digest.
+    PUBLISHED_COMMIT_KEY = "published_commit"
+    PUBLISHED_DIGEST_KEY = "published_catalog_digest"
+
+    @classmethod
+    def _published_pin_in(cls, conn: Any, tenant_id: str, change_set_id: str) -> Optional[tuple[str, str]]:
+        """(commit, digest) recorded for a rebased publication; None when the staged commit was published.
+
+        Fails closed (ChangeSetConflictError) on an unreadable or half-recorded pin.
+        """
+        row = conn.execute(
+            "SELECT payload_json FROM customization_audit_events "
+            "WHERE tenant_id = ? AND change_set_id = ? AND next_state = ? "
+            "ORDER BY created_at DESC, event_id DESC LIMIT 1",
+            (tenant_id, change_set_id, ChangeState.PUBLISHED.value),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError) as exc:
+            raise ChangeSetConflictError("published audit payload is unreadable") from exc
+        if not isinstance(payload, dict):
+            raise ChangeSetConflictError("published audit payload is unreadable")
+        commit = payload.get(cls.PUBLISHED_COMMIT_KEY)
+        digest = payload.get(cls.PUBLISHED_DIGEST_KEY)
+        if commit is None and digest is None:
+            return None
+        try:
+            return require_sha(commit, 40, "published_commit"), require_sha(digest, 64, "published_catalog_digest")
+        except ValueError as exc:
+            raise ChangeSetConflictError("published pin record is malformed") from exc
+
+    def get_published_pin(self, *, tenant_id: str, change_set_id: str) -> Optional[tuple[str, str]]:
+        """The recorded rebased publication of one change, or None (see _published_pin_in)."""
+        with self._connection() as conn:
+            return self._published_pin_in(conn, tenant_id, change_set_id)
+
     def restore_effective_catalog(self, *, tenant_id: str, target_change_set_id: str,
-                                  prior_change_set_id: str, idempotency_key: str) -> EffectiveCatalog:
-        """Restore a published pin and append one idempotent rollback audit."""
+                                  prior_change_set_id: str, idempotency_key: str,
+                                  expected_catalog_commit: Optional[str] = None) -> EffectiveCatalog:
+        """Restore a published pin and append one idempotent rollback audit.
+
+        A create published by replay onto a later catalog restores the commit main
+        held (its recorded published pin), never its pre-rebase staged commit, so
+        the tools published before it stay in the catalog. expected_catalog_commit,
+        when given, must name the commit restored (the caller verified it).
+        """
         with self._transaction() as conn:
             existing = conn.execute("SELECT * FROM customization_audit_events WHERE tenant_id = ? AND idempotency_key = ?",
                                     (tenant_id, idempotency_key)).fetchone()
@@ -2306,6 +2352,10 @@ class SQLiteCustomizationStore(CustomizationRepository):
             target = self._find_change_set(conn, tenant_id, target_change_set_id)
             if target.state is not ChangeState.PUBLISHED or not target.staged_commit or not target.catalog_digest:
                 raise ChangeSetConflictError("rollback target must be published")
+            published = self._published_pin_in(conn, tenant_id, target.change_set_id)
+            commit, digest = published if published is not None else (target.staged_commit, target.catalog_digest)
+            if expected_catalog_commit is not None and expected_catalog_commit != commit:
+                raise ChangeSetConflictError("rollback target pin changed")
             prior = self._find_change_set(conn, tenant_id, prior_change_set_id)
             conn.execute("INSERT INTO effective_catalogs "
                          "(tenant_id, change_set_id, catalog_commit, catalog_digest, effective_platform_release, workspace_contract_digest) "
@@ -2314,7 +2364,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
                          "catalog_digest=excluded.catalog_digest, effective_platform_release=excluded.effective_platform_release, "
                          "workspace_contract_digest=excluded.workspace_contract_digest, "
                          "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-                         (tenant_id, target.change_set_id, target.staged_commit, target.catalog_digest,
+                         (tenant_id, target.change_set_id, commit, digest,
                           target.desired_platform_release, target.workspace_contract_digest))
             self._append_audit(conn, prior, prior.state, ChangeState.ROLLED_BACK, idempotency_key,
                                reason_code="effective_catalog_restored")

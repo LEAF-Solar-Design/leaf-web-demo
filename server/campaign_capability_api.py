@@ -82,7 +82,7 @@ def _publication(tenant_id):
     change = service.store.get_change_set(tenant_id=tenant_id, change_set_id=pin.change_set_id)
     if (pin.tenant_id != tenant_id or change.tenant_id != tenant_id
             or change.change_set_id != pin.change_set_id or change.state != ChangeState.PUBLISHED
-            or change.staged_commit != pin.catalog_commit or change.catalog_digest != pin.catalog_digest):
+            or service.published_catalog(change) != (pin.catalog_commit, pin.catalog_digest)):
         raise CapabilityError()
     candidate = service._staged_tool(change)
     if candidate.get('name') != 'campaign-host-enrollment':

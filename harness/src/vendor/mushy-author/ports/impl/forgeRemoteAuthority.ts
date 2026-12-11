@@ -110,7 +110,13 @@ export class ForgeRemoteAuthority {
         cwd, env, encoding: "utf8", timeout: this.timeoutMs,
         maxBuffer: 1024 * 1024, windowsHide: true,
       }, (error, stdout) => {
-        if (error) reject(new ForgePublicationError("unknown", "Forge Git operation failed; remote state requires readback"));
+        // gitExitCode lets a predicate caller tell git's "no" (exit 1) from a failure.
+        if (error) {
+          reject(Object.assign(
+            new ForgePublicationError("unknown", "Forge Git operation failed; remote state requires readback"),
+            { gitExitCode: typeof error.code === "number" ? error.code : null },
+          ));
+        }
         else resolve(stdout.trim());
       });
     });
@@ -353,8 +359,14 @@ export class ForgeRemoteAuthority {
         if (await git(["rev-parse", `${target}^@`]) !== expectedMainSha) {
           throw new GitRefConflictError(MAIN, expectedMainSha, target);
         }
+        // Only git's "no" (exit 1) is a conflict; any other failure stays unknown (retryable).
         try { await git(["merge-base", "--is-ancestor", receipt.base_commit, expectedMainSha]); }
-        catch { throw new GitRefConflictError(MAIN, receipt.base_commit, expectedMainSha); }
+        catch (error) {
+          if ((error as { gitExitCode?: unknown }).gitExitCode === 1) {
+            throw new GitRefConflictError(MAIN, receipt.base_commit, expectedMainSha);
+          }
+          throw error;
+        }
       } else {
         try { await git(["merge-base", "--is-ancestor", expectedMainSha, stagedCommit]); }
         catch { throw new GitRefConflictError(MAIN, expectedMainSha, stagedCommit); }

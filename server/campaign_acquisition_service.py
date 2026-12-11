@@ -162,7 +162,7 @@ def _publication(tenant_id, params, tool_name=None):
         _refuse()
     if (pin.tenant_id != tenant_id or change.tenant_id != tenant_id
             or change.change_set_id != pin.change_set_id or change.state != ChangeState.PUBLISHED
-            or change.staged_commit != pin.catalog_commit or change.catalog_digest != pin.catalog_digest):
+            or service.published_catalog(change) != (pin.catalog_commit, pin.catalog_digest)):
         _refuse()
     raw = customization._git_blob(customization._bare_repo(tenant_id), f'{pin.catalog_commit}:registry.json')
     if not isinstance(raw, bytes) or len(raw) > 2 * 1024 * 1024 or _hash(raw) != pin.catalog_digest:

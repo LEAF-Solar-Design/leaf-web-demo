@@ -100,6 +100,15 @@ describe("publish rebase onto a moved catalog", () => {
     expect(() => repo.buildRebasedAddition(base, samePath, alpha)).toThrow(StaleCatalogBaseError);
   });
 
+  it("rethrows an unreadable object instead of calling it stale (stays retryable)", () => {
+    const { base, beta, repo } = catalog();
+    const missing = "0123456789abcdef0123456789abcdef01234567";
+    let thrown: unknown;
+    try { repo.buildRebasedAddition(base, beta, missing); } catch (error) { thrown = error; }
+    expect(thrown).toBeInstanceOf(Error);
+    expect(thrown).not.toBeInstanceOf(StaleCatalogBaseError);
+  });
+
   it("refuses when main moves again mid-publish", () => {
     const { bare, base, alpha, beta, repo } = catalog();
     const rebased = repo.buildRebasedAddition(base, beta, alpha);

@@ -99,6 +99,8 @@ const REGISTRY_PATH = "registry.json";
 const ADDITION_ROOTS = new Set(["tools", "branch-tools", "archicad-tools", "revit-tools"]);
 /** Bound on the files one replayed addition may carry. Fails closed above it. */
 const MAX_ADDITION_PATHS = 512;
+/** Read bound for one registry.json blob (execFileSync's 1 MiB default is too small for a large catalog). */
+const REGISTRY_MAX_BYTES = 64 * 1024 * 1024;
 
 interface AdditionShape {
   readonly root: string;
@@ -173,7 +175,7 @@ export class TenantChangeRepo {
 
   private git(
     args: string[], cwd = this.opts.repoDir,
-    extra?: { input?: string; env?: Record<string, string> },
+    extra?: { input?: string; env?: Record<string, string>; maxBuffer?: number },
   ): string {
     try {
       const safeDirectories = new Set([cwd, this.opts.repoDir].map((dir) =>
@@ -185,10 +187,15 @@ export class TenantChangeRepo {
         encoding: "utf8",
         env: { ...scrubSecrets(process.env), ...(extra?.env ?? {}) },
         ...(extra?.input !== undefined ? { input: extra.input } : {}),
+        ...(extra?.maxBuffer !== undefined ? { maxBuffer: extra.maxBuffer } : {}),
       });
     } catch (error) {
       const err = error as { status?: number; stderr?: string; stdout?: string };
-      throw new Error(`git ${args[0]} failed: status=${err.status} stderr=${err.stderr ?? ""} stdout=${err.stdout ?? ""}`);
+      // gitStatus lets a caller tell a predicate's "no" (exit 1) from a failure to run.
+      throw Object.assign(
+        new Error(`git ${args[0]} failed: status=${err.status} stderr=${err.stderr ?? ""} stdout=${err.stdout ?? ""}`),
+        { gitStatus: typeof err.status === "number" ? err.status : null },
+      );
     }
   }
 
@@ -329,22 +336,29 @@ export class TenantChangeRepo {
     return change.stagedSha;
   }
 
+  /**
+   * merge-base --is-ancestor: false only for git's determinate "no" (exit 1).
+   * Any other git failure (missing object, I/O, timeout) is rethrown, so a
+   * transient error never becomes a terminal StaleCatalogBaseError.
+   */
   private isAncestor(ancestor: string, descendant: string): boolean {
     try {
       this.git(["merge-base", "--is-ancestor", ancestor, descendant]);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      if ((error as { gitStatus?: unknown }).gitStatus === 1) return false;
+      throw error;
     }
   }
 
+  /**
+   * The parsed registry at one commit. A commit with no registry file is stale
+   * (a determinate shape); any other read failure is rethrown, never stale.
+   */
   private registryAt(commitSha: string): Registry {
-    let raw: string;
-    try {
-      raw = this.git(["show", `${commitSha}:${REGISTRY_PATH}`]);
-    } catch {
-      throw new StaleCatalogBaseError("registry is unreadable");
-    }
+    const listed = this.git(["ls-tree", "-z", commitSha, "--", REGISTRY_PATH]);
+    if (listed === "") throw new StaleCatalogBaseError("registry is missing");
+    const raw = this.git(["show", `${commitSha}:${REGISTRY_PATH}`], undefined, { maxBuffer: REGISTRY_MAX_BYTES });
     return parseRegistry(raw);
   }
 
