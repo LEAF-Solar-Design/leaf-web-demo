@@ -166,7 +166,9 @@ import { fetchIosSurfaceStatus } from './ios/iosSurfaceStatus.js'
 // `logout` is no longer imported here: the session controller owns ending a
 // session (useSessionController defaults endSession to auth.js logout).
 import { authConfigured, login as authLogin, isSignedIn, handleRedirectCallback, isAuthRedirectCallback } from './auth.js'
-import { readActiveScope } from './auth/activeScope.js'
+import { readActiveScope, subscribeActiveScope } from './auth/activeScope.js'
+import IntegrationsPanel from './components/IntegrationsPanel.jsx'
+import { JobIntegrationApproval } from './components/IntegrationApprovalCard.jsx'
 import { consumeInvestorNotice, isInvestorSession } from './investorDemo.js'
 import { serviceState } from './lib/serviceAuthSession.js'
 import { shouldAutoDemo, explicitDemo } from './demoState.js'
@@ -4893,6 +4895,13 @@ export default function App() {
     }
   }, [drafting, surfaceSlots.toolbar.profile])
   const studioShell = !!studioGround && surfaceSlots.chrome.shell === 'cockpit'
+  const integrationAccount = React.useSyncExternalStore(subscribeActiveScope, readActiveScope, () => null)
+  const integrationsVisible = !!(studioShell && signedIn && !mock && !knownGuest && !signedOut && !investorDemo && !serviceState().mode
+    && integrationAccount && tenant && session.status === 'active')
+  const integrationsOpen = integrationsVisible && studioDrawer === 'integrations'
+  useEffect(() => {
+    if (!integrationsVisible && studioDrawer === 'integrations') setStudioDrawer('none')
+  }, [integrationsVisible, studioDrawer])
   // The rail lives in the Studio sidebar on the studio shell, so opening it opens that panel.
   const openToolRail = useCallback(() => {
     setNavExpanded(true)
@@ -5801,6 +5810,9 @@ export default function App() {
       toast={{ toast, onDone: onToastDone }}
       integrations={{
         mock,
+        workspaceTrigger: integrationsVisible && (!drawerViewport || browserAssetActive) ? {
+          open: integrationsOpen, toggle: () => toggleStudioDrawer('integrations'),
+        } : null,
         servers: mcpRegistry.servers,
         loading: mcpRegistry.loading,
         busy: mcpRegistry.busy,
@@ -5898,6 +5910,7 @@ export default function App() {
         <ProjectWorkspaceControls {...projectLayout} active={!studioShell && projectLayout.active} />
         <div className="spacer" />
         <div className="who">
+          <SurfaceFrame.Integrations triggerOnly />
           <AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} />
           {browserAssetActive && (
             <button type="button" className="chip-act browser-header-actions-toggle"
@@ -7306,11 +7319,13 @@ export default function App() {
           (components/JobRail.jsx), not as a separate sibling here. */}
 
       {studioShell && (
-        <div className="studio-drawer-tabs" role="group" aria-label="Workspace panels">
+        <div className={integrationsVisible ? 'studio-drawer-tabs has-integrations' : 'studio-drawer-tabs'} role="group" aria-label="Workspace panels">
           <button type="button" aria-expanded={studioDrawer === 'nav'} onClick={() => toggleStudioDrawer('nav')}>Catalog</button>
           <button type="button" aria-expanded={studioDrawer === 'jobs'} onClick={() => toggleStudioDrawer('jobs')}>Jobs</button>
           <button type="button" aria-expanded={studioDrawer === 'result'} onClick={() => toggleStudioDrawer('result')}>Result</button>
           <button type="button" aria-expanded={studioDrawer === 'plan'} onClick={() => toggleStudioDrawer('plan')}>Plan</button>
+          {integrationsVisible && <button type="button" aria-expanded={integrationsOpen}
+            onClick={() => toggleStudioDrawer('integrations')}>Integrations</button>}
         </div>
       )}
       {/* The authoring demo profile's signed-out first screen: one card over
@@ -7360,6 +7375,11 @@ export default function App() {
             list note above already states for this column. */}
         <SurfaceFrame.Integrations />
       </div>
+      {integrationsOpen && <IntegrationsPanel enabled account={integrationAccount} workspace={tenant}
+        entitled={entitlements?.entitlements?.link_service === true} onClose={() => setStudioDrawer('none')} />}
+      {integrationsVisible && currentJobId && currentJob?.status === 'approval_required'
+        && <JobIntegrationApproval key={JSON.stringify([integrationAccount, tenant, currentJobId])}
+          jobId={currentJobId} workspace={tenant} account={integrationAccount} />}
 
       <footer className="foot-bar" data-checkout-instance={checkout.instanceId} data-controller-instance={workspaceInstanceId}>
         {/* P1: on the studio's drafting surfaces the bar is three REGIONS —

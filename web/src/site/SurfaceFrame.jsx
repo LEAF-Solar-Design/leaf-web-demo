@@ -581,10 +581,13 @@ function OpsIntegrationsSeat({ children }) {
   </>
 }
 
-function Integrations() {
+function Integrations({ triggerOnly = false } = {}) {
   const frame = useSlot()
   const wiring = frame?.integrations
   if (!wiring && !frame?.devices) return null
+  const trigger = wiring?.workspaceTrigger
+  if (triggerOnly) return trigger ? <button type="button" className="integration-trigger"
+    aria-expanded={trigger.open} onClick={trigger.toggle}>Integrations</button> : null
   if (frame.contract.integrations?.link !== 'standard-flow') return null
   // A scene may ask to leave the trigger out while nothing is linked (the
   // authoring demo profile); an open drawer always stays.

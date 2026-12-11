@@ -48,6 +48,7 @@ export default function usePhoneDrawerEscape(state, onClose) {
       jobs: ':scope > .rail-stack > aside.rail',
       result: '.result-block',
       plan: '.studio-profile-info, main.center-scroll > section.ent-panel',
+      integrations: '#workspace-integrations',
     }
     const panel = shell.querySelector(selectors[name])
     const trigger = shell.querySelectorAll('.studio-drawer-tabs button')[STUDIO_DRAWERS.indexOf(name)]
