@@ -11,7 +11,6 @@ import { grantSecrets, redactSecrets } from "../redact.js";
 import { carriedFailureCategory, safeErrorMessage, withFailureCategory } from "./captureGuards.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
 import { revitTargetPrompt } from "./revitTargetPrompt.js";
-import { LEAF_STD_SIGNATURES } from "./leafStd.js";
 import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js";
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
@@ -287,34 +286,6 @@ using (var tr = Ctx.Db.TransactionManager.StartTransaction()) {
   tr.Commit();
 }
 return new { placed = 1, at = new[] { x, y } };
-
-=== Leaf pieces ===
-Studio always includes the vetted library lib/leaf-std.csx in every package (it counts toward the 64 files)
-and overwrites any copy you send, so leave it out of lib. Start main_csx with #load "lib/leaf-std.csx" (Studio
-adds the line if you call a piece without it), then your using lines. Prefer these pieces over raw transaction,
-layer and entity code: they already pass the allowlist and both compile checks. Never declare a function whose
-name starts with Leaf_. Pieces are plain functions; call them directly from main_csx or your own lib files.
-${LEAF_STD_SIGNATURES}
-Worked example grid-rects (drawing.write; idempotent=false; width and height are sliders):
-params: {"type": "object", "properties": {"rows": {"type": "integer", "minimum": 1, "maximum": 50, "default": 3}, "cols": {"type": "integer", "minimum": 1, "maximum": 50, "default": 4}, "width": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 20}, "height": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 10}, "gap": {"type": "integer", "minimum": 0, "maximum": 500, "default": 5}}, "additionalProperties": false}
-main_csx:
-#load "lib/leaf-std.csx"
-using Autodesk.AutoCAD.DatabaseServices;
-using Autodesk.AutoCAD.Geometry;
-int rows = Leaf_Int("rows", 3), cols = Leaf_Int("cols", 4);
-double w = Leaf_Num("width", 20), h = Leaf_Num("height", 10), gap = Leaf_Num("gap", 5);
-int placed = Leaf_Write((tr, ms) => {
-  Leaf_EnsureLayer(tr, "GRID-RECTS", 3);
-  int n = 0;
-  foreach (var p in Leaf_Grid(0, 0, rows, cols, w + gap, h + gap)) {
-    Ctx.Cancel.ThrowIfCancellationRequested();
-    Leaf_Add(tr, ms, Leaf_Rect(p.X, p.Y, w, h), "GRID-RECTS");
-    n++;
-  }
-  return n;
-});
-return new { placed };
-lib: {}
 
 Pinned API allowlist (types, members, namespaces, denials and capability gates):
 ${JSON.stringify(allowlist, null, 2)}`;

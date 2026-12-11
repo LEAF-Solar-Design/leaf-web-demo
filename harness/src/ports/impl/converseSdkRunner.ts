@@ -16,6 +16,7 @@ import type { DeviceToolName } from "../../agent/deviceTools.js";
 import { IntegrationInspectOriginalInput, IntegrationImportOriginalInput } from "../index.js";
 import type { ConverseTurnUsage, ToolUseStartObserver } from "../index.js";
 import { UsdBudgetMeter } from "../../vendor/mushy-author/ports/impl/usdBudget.js";
+import { byokEffortOptions, isByokEffort } from "../../agent/byokEffort.js";
 
 // --------------------------------------------------------------------------- //
 // Per-turn USD budget on the live conversation runner (P4-S2 part 2, money path).
@@ -97,6 +98,10 @@ export class ConverseSdkRunner {
       (() => import(["@anthropic-ai", "claude-agent-sdk"].join("/")));
     const zodImport = this.options.zodImport ?? (() => import(["zod"].join("/")));
     const budgetUsd = turnBudgetOf(input);
+    // BYOK effort: the SDK's own `effort` plus adaptive thinking, nothing else (no token budget).
+    const rawEffort = (input as ConverseRunInput & { effort?: unknown }).effort;
+    if (rawEffort !== undefined && !isByokEffort(rawEffort)) throw new Error("converse_turn_effort_invalid");
+    const effortOptions = isByokEffort(rawEffort) ? byokEffortOptions(rawEffort) : {};
     const onToolUseStart = (input as ConverseRunInput & ToolUseStartObserver).onToolUseStart;
     // P4-S2c: reuse the loop's turn meter so author_tool spend charged by ConverseLoop
     // counts against the same budget as this runner's own steps.
@@ -136,6 +141,7 @@ export class ConverseSdkRunner {
                 (name: string, args: Record<string, unknown>) => Promise<unknown>;
               const actualQuery = Reflect.get(target, "query") as (value: unknown) => unknown;
               const stream = actualQuery.call(target, { ...query, options: { ...query.options,
+                ...effortOptions,
                 canUseTool: async (name: string, args: Record<string, unknown>) => {
                   if (name === "propose_project_photo_assignments" || name.endsWith("__propose_project_photo_assignments")) {
                     if (name !== "mcp__spine__propose_project_photo_assignments" ||

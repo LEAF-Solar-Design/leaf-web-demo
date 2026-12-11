@@ -29,6 +29,7 @@ import {
 } from "../ports/impl/appRunClient.js";
 import type { IntegrationTool } from "../ports/impl/appRunClient.js";
 import { UsdBudgetMeter } from "../vendor/mushy-author/ports/impl/usdBudget.js";
+import type { ByokEffort } from "./byokEffort.js";
 import type { PlanGateCheckContext } from "../ports/index.js";
 import type {
   IntentSynthesizer,
@@ -188,6 +189,8 @@ export interface ConverseMessageInput {
   standardServicesContext?: ConverseRunInput["standardServicesContext"];
   /** Optional per-turn USD budget (P4-S2): a finite number > 0, enforced by the runner. */
   budgetUsd?: number;
+  /** BYOK reasoning effort (the org's own key only); the runner turns it into SDK options. */
+  effort?: ByokEffort;
   /** Live event sink (SSE). Every event is ALSO persisted before delivery. */
   onEvent?: (ev: ConverseEvent) => void;
 }
@@ -863,6 +866,7 @@ export class ConverseLoop {
           ? { standardServicesContext: input.standardServicesContext }
           : {}),
         ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}),
+        ...(input.effort !== undefined ? { effort: input.effort } : {}),
         ...(budgetMeter !== null ? { budgetMeter } : {}),
         tools,
         canUseTool,

@@ -336,7 +336,7 @@ async def inspect_project_materials(
 # "Mount your LLM" input validation (model allowlist + BYO credential hygiene).
 # --------------------------------------------------------------------------- #
 def _invalid_model_response(model: Any) -> JSONResponse:
-    allowed = ", ".join(sorted(turn_runner.ALLOWED_MODELS))
+    allowed = ", ".join(sorted(turn_runner.ALLOWED_MODELS - turn_runner.BYOK_ONLY_MODELS))
     return error_response(
         ErrorCode.BAD_PARAMS,
         f"model {model!r} is not allowed; choose one of: {allowed}",
@@ -469,6 +469,33 @@ def _stored_byok_grant(session: Dict[str, Any], tenant: Any):
     if api_key is None:
         return None
     return {"kind": "api_key", "api_key": api_key}
+
+
+def _stored_byok_settings(session: Dict[str, Any], tenant: Any) -> Dict[str, Optional[str]]:
+    """The org's stored model and effort for a turn that runs on its own key.
+
+    Called only after :func:`_stored_byok_grant` returned a key, so a turn on
+    Leaf's credential never reads these. Both values are allowlist-checked in
+    ``studio_byok.turn_settings``; any fault reads as "unset" (defaults)."""
+    unset: Dict[str, Optional[str]] = {"model": None, "effort": None}
+    org_id = _byok_org_id(session, tenant)
+    if org_id is None:
+        return unset
+    try:
+        platform_db = platform_link.platform_db()
+        from leaf_platform import studio_byok
+        with platform_db.connection() as conn:
+            return studio_byok.turn_settings(conn, org_id)
+    except Exception as exc:  # noqa: BLE001 - class name only
+        print(f"[leaf-agent] stored BYO settings unavailable: {type(exc).__name__}", file=sys.stderr)
+        return unset
+
+
+def _byok_turn_effort(stored: Optional[str], *, building: bool) -> str:
+    """Stored effort, else high for building (plan or confirm) turns and medium for chat."""
+    if stored in turn_runner.BYOK_EFFORTS:
+        return stored  # type: ignore[return-value]
+    return "high" if building else "medium"
 
 
 # SSE polling cadence (§2.1.3): cheap poll of the durable event log, a ": ping"
@@ -1130,7 +1157,7 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
     the allowlist) is persisted as the session's per-session model choice."""
     if is_demo_context(tenant):
         return _demo_refusal()
-    if req.model is not None and not turn_runner.is_allowed_model(req.model):
+    if req.model is not None and not turn_runner.is_client_selectable_model(req.model):
         return _invalid_model_response(req.model)
     if req.policy is not None and not session_policy.is_valid_policy(req.policy):
         allowed = ", ".join(sorted(session_policy.POLICIES))
@@ -1479,9 +1506,11 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
     # TurnBusy handler at the bottom of this function gives that consume back
     # (see APPROVAL GIVE-BACK in the module docstring), which is what makes the
     # retryable 409 actually retryable.
-    if req.model is not None and not turn_runner.is_allowed_model(req.model):
+    if req.model is not None and not turn_runner.is_client_selectable_model(req.model):
         return _invalid_model_response(req.model)
     validated_grant: Optional[Dict[str, Any]] = None
+    byok_model: Optional[str] = None  # stored-key turns only: the org's chosen model
+    byok_effort: Optional[str] = None  # stored-key turns only: the SDK effort level
     if req.credential_grant is not None:
         if _credential_insecure_transport(request):
             return error_response(
@@ -1511,6 +1540,10 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
                     retryable=False, status_code=400,
                 )
             validated_grant = stored_grant
+            byok_settings = _stored_byok_settings(session, tenant)
+            byok_model = byok_settings["model"]
+            byok_effort = _byok_turn_effort(
+                byok_settings["effort"], building=bool(req.plan_mode) or has_confirm)
 
     # 3. entitlement gate (§17): mirrors routers/author.py:76-78 — the tenant's
     # tier must grant the `converse` capability. Off-auth/demo grants everything.
@@ -1760,7 +1793,8 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
         turn_id = turn_runner.start_turn(
             tenant, session_id,
             text=req.text, confirm=confirm_payload, classifier_hint=req.classifier_hint,
-            model=req.model, credential_grant=validated_grant, images=images,
+            model=byok_model or req.model, credential_grant=validated_grant, images=images,
+            effort=byok_effort,
             **({"budget_usd": turn_runner.clamp_turn_budget(req.budget_usd)}
                if req.budget_usd is not None else {}),
             **({"plan_mode": req.plan_mode} if req.plan_mode is not None else {}),
