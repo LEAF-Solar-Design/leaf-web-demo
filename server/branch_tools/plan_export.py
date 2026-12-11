@@ -301,7 +301,8 @@ def plan_geometry_matches(plan_lines: Sequence[str], base_intake: Mapping[str, A
     Fails closed. Every ADD* op must consume one distinct new entity of the right kind,
     layer and geometry, and no unplanned new entity may remain. The removed handle set
     must equal the plan's REMOVE handles exactly. Every surviving handle a TRANSFORM,
-    RELAYER, SETPOINTS, SETCIRCLE or SETARC op touched must show that op's final state.
+    RELAYER, SETPOINTS, SETCIRCLE or SETARC op touched must show that op's final state,
+    and every other surviving entity must match its base intake record.
     """
     before, after = _intake_entities(base_intake), _intake_entities(output_intake)
     parsed = [line.split("|") for line in plan_lines]
@@ -331,7 +332,41 @@ def plan_geometry_matches(plan_lines: Sequence[str], base_intake: Mapping[str, A
                 continue
             if handle not in after or not _modified_matches(fields[0], fields, *after[handle]):
                 return False
+    # Every surviving entity the plan never touched must be unchanged; an entity the plan
+    # only relayered keeps its geometry, and one it only reshaped keeps its layer.
+    for handle in before.keys() & after.keys():
+        (base_key, base_item), (out_key, out_item) = before[handle], after[handle]
+        if base_key != out_key:
+            return False
+        if handle in final_geometry:
+            if handle not in final_layer and not _same_value(base_item.get("layer"), out_item.get("layer")):
+                return False
+            continue
+        if not _same_record(base_item, out_item, frozenset({"layer"}) if handle in final_layer else frozenset()):
+            return False
     return True
+
+
+# Fields that never describe an entity's drawn state: the identity key and attached app data.
+_UNCOMPARED_KEYS = frozenset({"handle", "xdata"})
+
+
+def _same_value(base: Any, out: Any) -> bool:
+    """Structural equality with intake rounding tolerance on numbers; fails closed on type drift."""
+    if isinstance(base, bool) or isinstance(out, bool):
+        return type(base) is type(out) and base == out
+    if isinstance(base, (int, float)) and isinstance(out, (int, float)):
+        return math.isfinite(base) and math.isfinite(out) and abs(base - out) <= _POINT_TOL
+    if isinstance(base, (list, tuple)) and isinstance(out, (list, tuple)):
+        return len(base) == len(out) and all(_same_value(a, b) for a, b in zip(base, out))
+    if isinstance(base, Mapping) and isinstance(out, Mapping):
+        return set(base) == set(out) and all(_same_value(base[k], out[k]) for k in base)
+    return type(base) is type(out) and base == out
+
+
+def _same_record(base: Mapping[str, Any], out: Mapping[str, Any], ignore: frozenset[str]) -> bool:
+    keys = (set(base) | set(out)) - _UNCOMPARED_KEYS - ignore
+    return all(k in base and k in out and _same_value(base[k], out[k]) for k in keys)
 
 
 def emulated_deltas_to_plan(deltas: Mapping[str, Any] | Sequence[Mapping[str, Any]], *, base_sha256: str | None = None) -> tuple[str, list[str]]:
@@ -339,6 +374,10 @@ def emulated_deltas_to_plan(deltas: Mapping[str, Any] | Sequence[Mapping[str, An
         deltas = [deltas]
     if not isinstance(deltas, Sequence) or isinstance(deltas, (str, bytes)) or any(not isinstance(d, Mapping) for d in deltas):
         raise ValueError("invalid emulator deltas")
+    for delta in deltas:
+        for field in ("created", "updated", "erased"):
+            if field in delta and not isinstance(delta[field], list):
+                raise ValueError(f"invalid emulator delta field: {field}")
     lines: list[str | None] = []
     created: dict[str, int] = {}
     warnings: list[str] = []

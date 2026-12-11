@@ -1438,6 +1438,10 @@ def _aps_verify_body(raw: bytes) -> dict[str, Any]:
     if "deltas" in body and not (isinstance(deltas, dict) or
             (isinstance(deltas, list) and all(isinstance(item, dict) for item in deltas))):
         raise CustomizationServiceError("invalid_aps_verify_request", 422)
+    if any(field in delta and not isinstance(delta[field], list)
+           for delta in ([deltas] if isinstance(deltas, dict) else deltas or [])
+           for field in ("created", "updated", "erased")):
+        raise CustomizationServiceError("invalid_aps_verify_request", 422)
     return body
 
 
@@ -1475,7 +1479,10 @@ async def stage_aps_verify(change_set_id: str, request: Request,
             raise CustomizationServiceError("aps_verify_branch_only", 422)
         lines: list[str] = []
         if body.get("deltas") is not None:
-            converted, unsupported_ops = plan_export.emulated_deltas_to_plan(body["deltas"])
+            try:
+                converted, unsupported_ops = plan_export.emulated_deltas_to_plan(body["deltas"])
+            except (ValueError, TypeError) as exc:
+                raise CustomizationServiceError("invalid_aps_verify_request", 422) from exc
             if converted:
                 lines.extend(converted.splitlines())
         if body.get("plan_lines") is not None:

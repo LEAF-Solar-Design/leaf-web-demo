@@ -65,6 +65,9 @@ class FakeResponse:
         for start in range(0, len(self._raw), chunk_size):
             yield self._raw[start:start + chunk_size]
 
+    def close(self):
+        pass
+
 
 def test_aps_plan_export_closed_grammar_and_ephemeral_cancel():
     first = {"created": [{"type": "Polyline", "handle": "A1", "closed": True,
@@ -106,6 +109,32 @@ def test_aps_plan_geometry_rejects_wrong_shape_with_same_handle_counts():
     assert plan_export.count_intake_entity_delta(before, wrong) == (1, 0)
     assert plan_export.plan_geometry_matches(requested, before, correct)
     assert not plan_export.plan_geometry_matches(requested, before, wrong)
+
+
+def test_aps_plan_geometry_rejects_changes_to_untouched_entities():
+    line = {"handle": "A", "layer": "0", "closed": False, "pts": [[0, 0, 0], [1, 0, 0]], "xdata": None}
+    circle = {"handle": "C", "layer": "0", "c": [0, 0, 0], "r": 1, "nrm": [0, 0, 1]}
+    before = {"polylines": [line], "circles": [circle], "inserts": []}
+    added = {"handle": "B", "layer": "0", "closed": False, "pts": [[2, 0, 0], [3, 0, 0]], "xdata": None}
+    plan = ["ADDLINE|0|2,0,0|3,0,0"]
+    # Intake rounding and attached xdata never count as a change.
+    same = {"polylines": [{**line, "pts": [[0, 0, 0], [1.0004, 0, 0]], "xdata": [{"app": "X", "strings": []}]}, added],
+            "circles": [circle], "inserts": []}
+    assert plan_export.plan_geometry_matches(plan, before, same)
+    for changed in ({**line, "pts": [[0, 0, 0], [5, 0, 0]]}, {**line, "layer": "OTHER"},
+                    {**line, "closed": True}, {k: v for k, v in line.items() if k != "pts"}):
+        output = {"polylines": [changed, added], "circles": [circle], "inserts": []}
+        assert plan_export.count_intake_entity_delta(before, output) == (1, 0)
+        assert not plan_export.plan_geometry_matches(plan, before, output)
+    # An entity only relayered keeps its geometry; one only reshaped keeps its layer.
+    relayer = ["RELAYER|C|NEW"]
+    assert plan_export.plan_geometry_matches(relayer, before, {**before, "circles": [{**circle, "layer": "NEW"}]})
+    assert not plan_export.plan_geometry_matches(
+        relayer, before, {**before, "circles": [{**circle, "layer": "NEW", "r": 2}]})
+    reshape = ["SETCIRCLE|C|0,0,0|2"]
+    assert plan_export.plan_geometry_matches(reshape, before, {**before, "circles": [{**circle, "r": 2}]})
+    assert not plan_export.plan_geometry_matches(
+        reshape, before, {**before, "circles": [{**circle, "r": 2, "layer": "NEW"}]})
 
 
 def test_aps_plan_geometry_uses_intake_units_and_exact_handle_identity():
@@ -168,8 +197,22 @@ def test_aps_verify_route_rejects_bad_input_before_broker(env, monkeypatch):
         assert response.status_code == 422, response.text
         assert response.headers["Cache-Control"] == "private, no-store"
 
-    def close(self):
-        pass
+
+def test_aps_verify_rejects_non_list_delta_fields_as_caller_error(env, monkeypatch):
+    client, _, _, _ = env
+    monkeypatch.setattr(CustomizationService, "configured",
+                        lambda: FakeService(package_zip(target="branch")))
+    monkeypatch.setattr(author_router, "_aps_verify_calls", OrderedDict())
+    monkeypatch.setattr(author_router.broker_client, "aps_verify_via_broker",
+                        lambda **_: pytest.fail("broker reached"))
+    for deltas in ({"created": None}, {"erased": {"A": 1}}, [{"updated": "x"}]):
+        with pytest.raises(ValueError):
+            plan_export.emulated_deltas_to_plan(deltas)
+        response = client.post(f"/api/author/stages/{CHANGE}/aps-verify",
+                               json={"drawing_id": "sample", "deltas": deltas})
+        assert response.status_code == 422, response.text
+        assert response.json()["reason_code"] == "invalid_aps_verify_request"
+        assert response.headers["Cache-Control"] == "private, no-store"
 
 
 def emulated(elements, **extra):
