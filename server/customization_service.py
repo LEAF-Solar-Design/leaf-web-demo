@@ -2476,39 +2476,75 @@ class CustomizationService:
 
     def host_test_run(
         self, *, tenant: Any, change_set_id: str, args: Mapping[str, Any], units_per_m: float,
-        admit_review_call: Callable[[str], bool],
+        admit_review_call: Callable[[str], bool], drawing_seed: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Run a staged Archicad package in the harness host emulator (leaf.host-run/v1 section 3).
+        """Run a staged CAD package in the harness host emulator (leaf.host-run/v1 section 3).
 
-        Eligibility is exactly ``stage_source(package=True)``: the same package bytes the
-        download serves are the ones run. Fails closed: oversize input, a harness that is not
-        configured, or any malformed harness output raises; nothing is passed through unchecked.
+        Archicad, Branch (AutoCAD) and Revit packages run; Studio packages do not. Eligibility
+        is exactly ``stage_source(package=True)``: the same package bytes the download serves
+        are the ones run. ``drawing_seed`` (optional, <= 448 KiB of JSON) pre-populates the
+        emulated drawing. Fails closed: oversize input, a harness that is not configured, or
+        any malformed harness output raises; nothing is passed through unchecked.
         """
         if (not isinstance(args, Mapping) or type(units_per_m) not in (int, float)
-                or not math.isfinite(units_per_m) or not 0 < units_per_m <= HOST_RUN_MAX_UNITS_PER_M):
+                or not math.isfinite(units_per_m) or not 0 < units_per_m <= HOST_RUN_MAX_UNITS_PER_M
+                or (drawing_seed is not None and not isinstance(drawing_seed, Mapping))):
             raise CustomizationServiceError("invalid_host_run_request", 422)
         try:
             encoded_args = json.dumps(dict(args), allow_nan=False, separators=(",", ":"))
+            encoded_seed = (None if drawing_seed is None
+                            else json.dumps(dict(drawing_seed), allow_nan=False, separators=(",", ":")))
         except (TypeError, ValueError, RecursionError) as exc:
             raise CustomizationServiceError("invalid_host_run_request", 422) from exc
         if len(encoded_args.encode("utf-8")) > HOST_RUN_MAX_ARGS_BYTES:
             raise CustomizationServiceError("host_run_request_too_large", 413)
+        if encoded_seed is not None and len(encoded_seed.encode("utf-8")) > HOST_RUN_MAX_SEED_BYTES:
+            raise CustomizationServiceError("host_run_request_too_large", 413)
+        # Eligibility comes from the staged change's own tool_target, before any package read.
+        staged_target = _host_run_staged_target(self, tenant, change_set_id)
         data, headers = self.stage_source(
             tenant=tenant, change_set_id=change_set_id, admit_review_call=admit_review_call, package=True,
         )
-        # Authors can export Branch and Studio packages too; only Archicad runs here.
-        if headers.get("X-Leaf-Package-Target", "archicad") != "archicad":
-            raise CustomizationServiceError("stage_source_not_available", 404)
+        # Authors can export Studio packages too; only CAD host packages run here.
+        target = _host_run_package_target(staged_target, headers)
         slug, files = _host_run_package_files(data, headers)
         if _harness_misconfigured():
             raise CustomizationServiceError("host_emulator_unavailable", 503)
         url, secret = _harness_config()
         started = time.monotonic()
-        body = _host_run_post(url, secret, _tenant_id(tenant), {
-            "target": "archicad", "files": files, "args": json.loads(encoded_args),
-        })
+        payload: dict[str, Any] = {"target": target, "files": files, "args": json.loads(encoded_args)}
+        if encoded_seed is not None:
+            payload["drawing_seed"] = json.loads(encoded_seed)
+        body = _host_run_post(url, secret, _tenant_id(tenant), payload)
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        return _host_run_envelope(body, slug, float(units_per_m), elapsed_ms)
+        return _host_run_envelope(body, slug, float(units_per_m), elapsed_ms, host=target)
+
+    def stage_manifest(
+        self, *, tenant: Any, change_set_id: str, admit_review_call: Callable[[str], bool],
+    ) -> dict[str, Any]:
+        """The parsed tool.json of a staged package (Studio Test tool palette).
+
+        Same eligibility as ``stage_source(package=True)``: no new read surface, only the
+        manifest out of the package the author can already download.
+        """
+        staged_target = _host_run_staged_target(self, tenant, change_set_id)
+        data, headers = self.stage_source(
+            tenant=tenant, change_set_id=change_set_id, admit_review_call=admit_review_call, package=True,
+        )
+        target = _host_run_package_target(staged_target, headers)
+        slug, files = _host_run_package_files(data, headers, require_entry=False)
+        try:
+            manifest = json.loads(files["tool.json"], parse_constant=_refuse_json_constant)
+        except (ValueError, RecursionError) as exc:
+            raise CustomizationServiceError("stage_source_not_available", 404) from exc
+        if not isinstance(manifest, dict):
+            raise CustomizationServiceError("stage_source_not_available", 404)
+        return {
+            "change_set_id": change_set_id, "name": slug,
+            "target": target,
+            "source_commit": headers.get("X-Leaf-Source-Commit"),
+            "manifest": manifest,
+        }
 
     @staticmethod
     def _branch_staged_source(change: ChangeSet, path: str) -> tuple[bytes, dict[str, str]]:
@@ -4747,6 +4783,8 @@ def _harness_publish_lost_code(response: Any) -> str | None:
 # against these before it is used; anything past a bound fails closed.
 HOST_RUN_TIMEOUT_S = 75.0
 HOST_RUN_MAX_ARGS_BYTES = 16 * 1024
+HOST_RUN_MAX_SEED_BYTES = 448 * 1024
+HOST_RUN_TARGETS = frozenset({"archicad", "branch", "revit"})
 HOST_RUN_MAX_UNITS_PER_M = 1_000_000.0
 HOST_RUN_MAX_PACKAGE_BYTES = 1024 * 1024
 HOST_RUN_MAX_FILES = 64
@@ -4758,6 +4796,18 @@ HOST_RUN_MAX_COORDINATE_M = 1e7
 HOST_RUN_MAX_FIDELITY = 100
 HOST_RUN_MAX_DIAGNOSTICS = 50
 HOST_RUN_COLORS = {"Wall": "#c9a227", "Slab": "#3fb950", "Polyline": "#58a6ff"}
+# Branch (AutoCAD) emulator entities. Curves arrive pre-tessellated as "points"; the point-like
+# entities ("position") become canvas markers. An entity "color" (#rrggbb) wins over the default.
+HOST_RUN_BRANCH_COLORS = {
+    "Polyline": "#58a6ff", "Line": "#58a6ff", "Circle": "#d2a8ff", "Arc": "#d2a8ff",
+    "Solid": "#3fb950", "AlignedDimension": "#8b949e",
+}
+HOST_RUN_BRANCH_MARKERS = frozenset({"DBText", "MText", "BlockReference", "DBPoint"})
+HOST_RUN_MAX_MARKERS = 5_000
+HOST_RUN_MAX_PLAN_LINES = 20_000
+HOST_RUN_MAX_PLAN_LINE_CHARS = 2_000
+HOST_RUN_MAX_DELTA_BYTES = 2 * 1024 * 1024
+_HOST_RUN_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 _HOST_RUN_SLUG = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 _HOST_RUN_PACKAGE_FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
 _HOST_RUN_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
@@ -4765,10 +4815,58 @@ _HOST_RUN_TYPE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 _HOST_RUN_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,31}")
 
 
-def _host_run_package_files(data: bytes, headers: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+def _refuse_json_constant(_: str) -> Any:
+    raise ValueError("non-finite number")
+
+
+_HOST_RUN_TARGET_UNREAD = object()
+
+
+def _host_run_staged_target(service: Any, tenant: Any, change_set_id: str) -> Any:
+    """The staged change's own tool_target; 404 when it is not a host-run target.
+
+    Runs before the package read and before the harness-config check, so a Studio
+    (or unknown) target fails closed as ``stage_source_not_available`` and never
+    reaches the harness. A failed lookup returns a sentinel and defers to
+    ``stage_source``, which owns the authoritative (rate-charged) lookup.
+    """
+    store = getattr(service, "store", None)
+    if store is None:
+        return _HOST_RUN_TARGET_UNREAD
+    try:
+        change = store.get_change_set(tenant_id=_tenant_id(tenant), change_set_id=change_set_id)
+    except Exception:
+        return _HOST_RUN_TARGET_UNREAD
+    target = getattr(change, "tool_target", None)
+    if target not in HOST_RUN_TARGETS:
+        raise CustomizationServiceError("stage_source_not_available", 404)
+    return target
+
+
+def _host_run_package_target(staged_target: Any, headers: Mapping[str, str]) -> str:
+    """The run target: the staged tool_target when read, else the package header.
+
+    Archicad packages carry no header, so the header defaults to "archicad". A header
+    that disagrees with the staged tool_target, or names a non-host target, is 404.
+    """
+    header = headers.get("X-Leaf-Package-Target")
+    if staged_target is _HOST_RUN_TARGET_UNREAD:
+        target = header or "archicad"
+    else:
+        target = staged_target
+        if header is not None and header != staged_target:
+            raise CustomizationServiceError("stage_source_not_available", 404)
+    if target not in HOST_RUN_TARGETS:
+        raise CustomizationServiceError("stage_source_not_available", 404)
+    return target
+
+
+def _host_run_package_files(data: bytes, headers: Mapping[str, str], *,
+                            require_entry: bool = True) -> tuple[str, dict[str, str]]:
     """Unpack the staged package zip that stage_source built into {relative path: UTF-8 text}.
 
     Bounded by the harness limits (<= 1 MiB, <= 64 files) before any member is read.
+    ``require_entry=False`` (manifest reads) needs only tool.json.
     """
     match = re.fullmatch(r'attachment; filename="([^"/\\]{1,80})\.zip"', headers.get("Content-Disposition", ""))
     if match is None or not _HOST_RUN_SLUG.fullmatch(match.group(1)):
@@ -4802,7 +4900,7 @@ def _host_run_package_files(data: bytes, headers: Mapping[str, str]) -> tuple[st
                     raise CustomizationServiceError("host_run_package_unsupported", 422) from exc
     except zipfile.BadZipFile as exc:
         raise CustomizationServiceError("host_run_failed", 502) from exc
-    if "tool.json" not in files or "main.csx" not in files:
+    if "tool.json" not in files or (require_entry and "main.csx" not in files):
         raise CustomizationServiceError("host_run_failed", 502)
     return slug, files
 
@@ -4917,8 +5015,93 @@ def _host_run_diagnostics(value: Any) -> list[dict[str, Any]]:
     return diagnostics
 
 
+_HOST_RUN_LABELS = {"archicad": "Archicad", "branch": "AutoCAD", "revit": "Revit"}
+
+
+def _host_run_plan_lines(value: Any) -> list[str]:
+    """LeafApplyMutations plan lines (APS final check). Bounded, one line per entry."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > HOST_RUN_MAX_PLAN_LINES:
+        raise CustomizationServiceError("host_run_failed", 502)
+    for line in value:
+        if (not isinstance(line, str) or len(line) > HOST_RUN_MAX_PLAN_LINE_CHARS
+                or "\n" in line or "\r" in line):
+            raise CustomizationServiceError("host_run_failed", 502)
+    return list(value)
+
+
+def _host_run_delta(value: Any) -> dict[str, list[Any]]:
+    """Created/updated/erased entity records for the client-side test session (Undo)."""
+    if value is None:
+        return {"created": [], "updated": [], "erased": []}
+    if (not isinstance(value, dict) or not set(value) <= {"created", "updated", "erased"}
+            or any(not isinstance(value.get(key, []), list) for key in ("created", "updated", "erased"))):
+        raise CustomizationServiceError("host_run_failed", 502)
+    delta = {key: value.get(key, []) for key in ("created", "updated", "erased")}
+    if len(json.dumps(delta, separators=(",", ":")).encode("utf-8")) > HOST_RUN_MAX_DELTA_BYTES:
+        raise CustomizationServiceError("host_run_failed", 502)
+    return delta
+
+
+def _host_run_branch_overlay(elements: list[Any], units_per_m: float,
+                             fidelity: list[dict[str, str]]) -> tuple[dict[str, int], dict[str, Any]]:
+    """Branch (AutoCAD) and Revit emulator entities -> overlay polylines and markers.
+
+    One pass, O(total points), bounded by the emulator caps and the overlay caps.
+    """
+    counts: dict[str, int] = {}
+    polylines: list[dict[str, Any]] = []
+    markers: list[dict[str, Any]] = []
+    drawable = 0
+    points_seen = 0
+    for element in elements:
+        if not isinstance(element, dict):
+            raise CustomizationServiceError("host_run_failed", 502)
+        kind = element.get("type")
+        if not isinstance(kind, str) or not _HOST_RUN_TYPE.fullmatch(kind):
+            raise CustomizationServiceError("host_run_failed", 502)
+        if kind not in counts and len(counts) >= 64:
+            raise CustomizationServiceError("host_run_failed", 502)
+        counts[kind] = counts.get(kind, 0) + 1
+        color = element.get("color")
+        if color is not None and not (isinstance(color, str) and _HOST_RUN_COLOR.fullmatch(color)):
+            raise CustomizationServiceError("host_run_failed", 502)
+        if kind in HOST_RUN_BRANCH_MARKERS:
+            position = element.get("position")
+            if position is None:
+                continue
+            if len(markers) >= HOST_RUN_MAX_MARKERS:
+                continue
+            label = element.get("text") if isinstance(element.get("text"), str) else (
+                element.get("name") if isinstance(element.get("name"), str) else kind)
+            markers.append({"pt": _host_run_point(position, units_per_m), "label": label[:200]})
+            continue
+        raw = element.get("points")
+        if raw is None:
+            continue
+        if not isinstance(raw, list) or len(raw) < 2:
+            raise CustomizationServiceError("host_run_failed", 502)
+        points_seen += len(raw)
+        if points_seen > HOST_RUN_MAX_POINTS:
+            raise CustomizationServiceError("host_run_failed", 502)
+        drawable += 1
+        if len(polylines) >= HOST_RUN_MAX_OVERLAY_POLYLINES:
+            continue
+        pts = [_host_run_point(point, units_per_m) for point in raw]
+        if element.get("closed") is True and pts[0] != pts[-1]:
+            pts.append(list(pts[0]))
+        polylines.append({"pts": pts, "color": (color or HOST_RUN_BRANCH_COLORS.get(kind, "#58a6ff")).lower()})
+    if drawable > len(polylines):
+        fidelity.append({
+            "code": "overlay_truncated",
+            "message": f"Showing {len(polylines)} of {drawable} shapes on the canvas.",
+        })
+    return counts, {"polylines": polylines, "markers": markers}
+
+
 def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
-                       elapsed_ms: int) -> dict[str, Any]:
+                       elapsed_ms: int, *, host: str = "archicad") -> dict[str, Any]:
     """Map the C1 emulator object to a Studio tool envelope (engine/envelope_schema.json).
 
     One pass over the elements, O(total points), bounded by the emulator caps.
@@ -4946,16 +5129,32 @@ def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
             and _HOST_RUN_CODE.fullmatch(body["decision"]) else "host_run_failed")
         return {
             "ok": False, "tool": slug, "version": version or "", "timing_ms": timing_ms,
-            "result": {"host": "archicad", "emulated": True, "error_code": code,
+            "result": {"host": host, "emulated": True, "error_code": code,
                        "diagnostics": _host_run_diagnostics(body.get("diagnostics")),
                        "fidelity": fidelity},
             "overlay": None,
             "error": error_obj(ErrorCode.WORKITEM_FAILED,
-                               f"The tool did not finish in Studio's Archicad emulator ({code}).",
+                               f"The tool did not finish in Studio's {_HOST_RUN_LABELS.get(host, host)} "
+                               f"emulator ({code}).",
                                retryable=False),
         }
     if version is None:
         raise CustomizationServiceError("host_run_failed", 502)
+    if host != "archicad":
+        elements = body.get("elements", [])
+        if not isinstance(elements, list) or len(elements) > HOST_RUN_MAX_ELEMENTS:
+            raise CustomizationServiceError("host_run_failed", 502)
+        delta = _host_run_delta(body.get("delta"))
+        plan_lines = _host_run_plan_lines(body.get("plan_lines"))
+        counts, overlay = _host_run_branch_overlay(elements, units_per_m, fidelity)
+        return {
+            "ok": True, "tool": slug, "version": version, "timing_ms": timing_ms,
+            "result": {"host": host, "emulated": True, "returned": body.get("returned"),
+                       "element_counts": counts, "fidelity": fidelity,
+                       "delta": delta, "plan_lines": plan_lines},
+            "overlay": overlay,
+            "error": None,
+        }
     calls = body.get("archicad_calls", 0)
     if type(calls) is not int or not 0 <= calls <= 10_000_000:
         raise CustomizationServiceError("host_run_failed", 502)

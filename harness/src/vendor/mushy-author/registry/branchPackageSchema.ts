@@ -102,6 +102,68 @@ export function pickDiagnostics(params: unknown, hosts?: unknown): BranchDiagnos
   return errors;
 }
 
+/**
+ * Interactive test inputs (Studio Test tool, leaf-studio slice 2). `x-leaf-point` on a
+ * params.properties entry asks the host for a clicked world point ([x, y] or [x, y, z]);
+ * `x-leaf-ui` on params declares the palette action button. Both are data only: every
+ * host that does not know them still runs the tool with ordinary params. Twin of
+ * interaction_failures in server/branch_tools/package_check.py.
+ */
+export const POINT_KEYWORD = "x-leaf-point";
+export const UI_KEYWORD = "x-leaf-ui";
+export const MAX_POINT_INPUTS = 8;
+export const UI_MODES: readonly string[] = Object.freeze(["once", "toggle"]);
+const POINT_KEYS = ["prompt"];
+const UI_KEYS = ["action", "mode", "point_param", "pick_param"];
+const printableLabel = (v: unknown, max: number): boolean => typeof v === "string" && v.length >= 1
+  && v.length <= max && v.trim().length > 0 && !PICK_PROMPT_REFUSED.test(v);
+
+/** Check every x-leaf-point property and the optional params-level x-leaf-ui block. */
+export function interactionDiagnostics(params: unknown): BranchDiagnostic[] {
+  if (!object(params)) return [];
+  const errors: BranchDiagnostic[] = [];
+  const properties = object(params.properties) ? params.properties : {};
+  const points = new Set<string>();
+  const picks = new Set<string>();
+  for (const [name, property] of Object.entries(properties)) {
+    if (!object(property)) continue;
+    if (Object.hasOwn(property, "x-leaf-pick")) picks.add(name);
+    if (!Object.hasOwn(property, POINT_KEYWORD)) continue;
+    points.add(name);
+    const path = `params.properties.${name}.${POINT_KEYWORD}`;
+    const fail = (message: string) => errors.push({ rule: "V7", path, message });
+    const point = property[POINT_KEYWORD];
+    if (property.type !== "array" && property.type !== "object") {
+      fail(`${POINT_KEYWORD} is only valid on a "type": "array" or "type": "object" property`);
+    }
+    if (Object.hasOwn(property, "x-leaf-pick")) fail(`${POINT_KEYWORD} and x-leaf-pick cannot share a property`);
+    if (!object(point)) { fail("expected an object with prompt"); continue; }
+    for (const key of Object.keys(point)) if (!POINT_KEYS.includes(key)) fail(`unknown key ${key}; allowed: ${POINT_KEYS.join(", ")}`);
+    if (!printablePrompt(point.prompt)) fail("prompt must be 1..120 printable characters");
+  }
+  if (points.size > MAX_POINT_INPUTS) {
+    errors.push({ rule: "V7", path: "params.properties", message: `at most ${MAX_POINT_INPUTS} ${POINT_KEYWORD} inputs` });
+  }
+  if (!Object.hasOwn(params, UI_KEYWORD)) return errors;
+  const path = `params.${UI_KEYWORD}`;
+  const fail = (message: string) => errors.push({ rule: "V7", path, message });
+  const ui = params[UI_KEYWORD];
+  if (!object(ui)) { fail("expected an object with action and mode"); return errors; }
+  for (const key of Object.keys(ui)) if (!UI_KEYS.includes(key)) fail(`unknown key ${key}; allowed: ${UI_KEYS.join(", ")}`);
+  if (!printableLabel(ui.action, 60)) fail("action must be 1..60 printable characters");
+  if (typeof ui.mode !== "string" || !UI_MODES.includes(ui.mode)) fail(`mode must be one of: ${UI_MODES.join(", ")}`);
+  if (ui.point_param !== undefined && (typeof ui.point_param !== "string" || !points.has(ui.point_param))) {
+    fail(`point_param must name a params property that declares ${POINT_KEYWORD}`);
+  }
+  if (ui.pick_param !== undefined && (typeof ui.pick_param !== "string" || !picks.has(ui.pick_param))) {
+    fail("pick_param must name a params property that declares x-leaf-pick");
+  }
+  if (ui.mode === "toggle" && ui.point_param === undefined && ui.pick_param === undefined) {
+    fail("a toggle action needs point_param or pick_param so each canvas click has an input");
+  }
+  return errors;
+}
+
 /** Check common 2020-12 meta-schema constraints without interpreting user schemas. */
 function schemaValid(v: unknown, depth = 0): boolean {
   if (depth > 100) return false;
@@ -160,6 +222,7 @@ export function validateBranchPackage(
   if (manifest.entry !== "main.csx" || !("main.csx" in files)) fail("V6", "entry", "main.csx is required");
   if (!object(manifest.params) || manifest.params.type !== "object" || !schemaValid(manifest.params)) fail("V7", "params", "expected an object JSON Schema");
   if (target === "branch") errors.push(...pickDiagnostics(manifest.params, manifest.hosts));
+  errors.push(...interactionDiagnostics(manifest.params));
   if (!object(manifest.returns) || !schemaValid(manifest.returns)) fail("V7", "returns", "expected a JSON Schema object");
   if (!Array.isArray(manifest.capabilities) || manifest.capabilities.some(c => c !== "drawing.read" && c !== "drawing.write")) fail("V8", "capabilities", "only drawing.read and drawing.write are permitted");
   if (manifest.family !== undefined && (typeof manifest.family !== "string" || !NAME.test(manifest.family) || manifest.family.length < 3 || manifest.family.length > 64)) fail("V9", "family", "invalid family");

@@ -37,6 +37,37 @@ function installFixture(): Omit<HostRunOptions, "signal"> {
   return process.platform === "win32" ? { command: [process.execPath, executable] } : {};
 }
 
+// Fake `branch-emulate run <dir> <dir>/_args.json [--seed <dir>/_seed.json] --emulate`: echoes argv, args and seed.
+const BRANCH_FAKE = `#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+const argv = process.argv.slice(2);
+const dir = argv[1];
+const seeded = argv.length === 6;
+if (argv[0] !== "run" || argv[2] !== join(dir, "_args.json") || argv[argv.length - 1] !== "--emulate"
+    || (seeded && (argv[3] !== "--seed" || argv[4] !== join(dir, "_seed.json"))) || (!seeded && argv.length !== 4)) process.exit(2);
+const manifest = JSON.parse(readFileSync(join(dir, "tool.json"), "utf8"));
+console.log(JSON.stringify({
+  ok: true, mode: "emulate", tool: manifest.name, version: manifest.version, decision: "compiled",
+  diagnostics: [], ms: 3, elements: [{ handle: "2A", type: "Polyline", layer: "0", closed: true,
+    points: [[100, 200], [110, 200], [110, 205], [100, 205]] }],
+  delta: { created: [], updated: [], erased: [] }, plan_lines: [],
+  fidelity: [{ code: "emulated_host", message: "Ran against the Studio AutoCAD emulator, not AutoCAD." }],
+  returned: { argv: argv.length, args: JSON.parse(readFileSync(argv[2], "utf8")),
+    seed: seeded ? JSON.parse(readFileSync(argv[4], "utf8")) : null },
+  log: [],
+}));
+`;
+
+function installBranchFake(): Omit<HostRunOptions, "signal"> {
+  const root = mkdtempSync(join(tmpdir(), "host-run-branch-"));
+  roots.push(root);
+  const executable = join(root, "branch-emulate.mjs");
+  writeFileSync(executable, BRANCH_FAKE, { mode: 0o700 });
+  vi.stubEnv("LEAF_BRANCH_EMULATE_BIN", executable);
+  return process.platform === "win32" ? { command: [process.execPath, executable] } : {};
+}
+
 function start(hostRun: Omit<HostRunOptions, "signal"> = {}): string {
   const server = createHarness({
     oauth: new FakeOAuthGrantProvider(),
@@ -161,6 +192,50 @@ describe("POST /internal/host-run", () => {
     expect(r.status).toBe(504);
     expect(await errorCode(r)).toBe("host_run_timeout");
     expect(performance.now() - started).toBeLessThan(15_000);
+  });
+
+  it("runs a branch (AutoCAD) package with LEAF_BRANCH_EMULATE_BIN and passes drawing_seed as --seed", async () => {
+    const base = start(installBranchFake());
+    const seed = { layers: [{ name: "WALLS", color: 1 }], polylines: [{ handle: "1F", layer: "WALLS", points: [[0, 0], [5, 0]] }] };
+    const args = { width: 10, height: 5, point: [100, 200] };
+    let r = await post(base, { ...request("return 1;", {}, args), target: "branch", drawing_seed: seed });
+    expect(r.status).toBe(200);
+    type BranchRunDoc = { returned: unknown; elements: Array<Record<string, unknown>> };
+    let doc = (await r.json()) as BranchRunDoc;
+    expect(doc).toMatchObject({ ok: true, mode: "emulate", tool: "wall-run", plan_lines: [] });
+    expect(doc.returned).toEqual({ argv: 6, args, seed });
+    expect(doc.elements[0]).toMatchObject({ type: "Polyline", closed: true });
+    // No drawing_seed: the argv stays the four-argument archicad shape.
+    r = await post(base, { ...request("return 1;", {}, args), target: "branch" });
+    doc = (await r.json()) as BranchRunDoc;
+    expect(doc.returned).toEqual({ argv: 4, args, seed: null });
+  });
+
+  it("answers 503 for a target whose emulator binary is unset", async () => {
+    const base = start(installFixture());
+    vi.stubEnv("LEAF_BRANCH_EMULATE_BIN", undefined);
+    vi.stubEnv("LEAF_REVIT_COMPILE_BIN", undefined);
+    for (const target of ["branch", "revit"]) {
+      const r = await post(base, { ...request("return 1;"), target });
+      expect(r.status, target).toBe(503);
+      expect(await errorCode(r)).toBe("host_emulator_unavailable");
+    }
+  });
+
+  it("refuses a malformed or oversize drawing_seed with 400", async () => {
+    const base = start(installBranchFake());
+    const cases: unknown[] = [
+      { ...request("return 1;"), target: "branch", drawing_seed: [] },
+      { ...request("return 1;"), target: "branch", drawing_seed: "x" },
+      { ...request("return 1;"), target: "branch", drawing_seed: null },
+      { ...request("return 1;"), target: "branch", drawing_seed: { blob: "s".repeat(1024 * 1024) } },
+      { ...request("return 1;", { "_seed.json": "{}" }), target: "branch" },
+    ];
+    for (const body of cases) {
+      const r = await post(base, body);
+      expect(r.status).toBe(400);
+      expect(await errorCode(r)).toBe("invalid_request");
+    }
   });
 
   it("fails closed with 502 on malformed emulator output", async () => {

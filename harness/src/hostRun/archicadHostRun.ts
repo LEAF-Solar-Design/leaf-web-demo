@@ -1,14 +1,17 @@
 /**
  * POST /internal/host-run (contract leaf.host-run/v1, section 2).
  *
- * Runs an authored Archicad package against the ScriptHost emulator:
- * `LEAF_ARCHICAD_COMPILE_BIN run <tmpdir> <tmpdir>/_args.json --emulate`.
+ * Runs an authored CAD package against its host emulator:
+ * `<bin> run <tmpdir> <tmpdir>/_args.json [--seed <tmpdir>/_seed.json] --emulate`, where the
+ * binary comes from the target: archicad -> LEAF_ARCHICAD_COMPILE_BIN, branch (AutoCAD) ->
+ * LEAF_BRANCH_EMULATE_BIN, revit -> LEAF_REVIT_COMPILE_BIN. A target whose binary is not
+ * configured answers 503 host_emulator_unavailable.
  * The spawn gate, minimal env and one-JSON-line parsing follow
  * vendor/mushy-author/agent/tools/branchCompileCheck.ts `runChecker`.
  *
  * Hardening contract: fails closed on any malformed request or host output.
  * Every input is bounded before anything touches the disk (<= 64 files,
- * <= 1 MiB of UTF-8 file text, <= 64 KiB of args JSON), every path is
+ * <= 1 MiB of UTF-8 file text, <= 64 KiB of args JSON, <= 1 MiB of drawing_seed JSON), every path is
  * validated as a plain relative path under a fresh temp dir, at most two
  * emulator processes run at once, each run has a 60 s deadline (queue wait
  * included) and its stdout is capped at 4 MiB.
@@ -22,6 +25,7 @@ export const HOST_RUN_PATH = "/internal/host-run";
 export const HOST_RUN_MAX_FILES = 64;
 export const HOST_RUN_MAX_FILE_BYTES = 1024 * 1024;
 export const HOST_RUN_MAX_ARGS_BYTES = 64 * 1024;
+export const HOST_RUN_MAX_SEED_BYTES = 1024 * 1024;
 export const HOST_RUN_TIMEOUT_MS = 60_000;
 export const HOST_RUN_STDOUT_CAP = 4 * 1024 * 1024;
 /**
@@ -29,13 +33,23 @@ export const HOST_RUN_STDOUT_CAP = 4 * 1024 * 1024;
  * JSON escaping can inflate it (a control character is six bytes on the wire),
  * so the wire cap is the decoded cap times six plus room for args and framing.
  */
-export const HOST_RUN_MAX_BODY_BYTES = 6 * HOST_RUN_MAX_FILE_BYTES + 2 * HOST_RUN_MAX_ARGS_BYTES;
+export const HOST_RUN_MAX_BODY_BYTES =
+  6 * HOST_RUN_MAX_FILE_BYTES + 2 * HOST_RUN_MAX_ARGS_BYTES + 2 * HOST_RUN_MAX_SEED_BYTES;
 
 const MAX_PATH_CHARS = 256;
 const MAX_PATH_DEPTH = 8;
 const MAX_CONCURRENT = 2;
 const ARGS_FILE = "_args.json";
-const TARGETS = new Set(["archicad"]);
+const SEED_FILE = "_seed.json";
+export type HostRunTarget = "archicad" | "branch" | "revit";
+/** Target -> the env var naming its emulator binary, read per call. */
+export const HOST_RUN_BIN_ENV: Readonly<Record<HostRunTarget, string>> = Object.freeze({
+  archicad: "LEAF_ARCHICAD_COMPILE_BIN",
+  branch: "LEAF_BRANCH_EMULATE_BIN",
+  revit: "LEAF_REVIT_COMPILE_BIN",
+});
+const TARGETS = new Set<string>(Object.keys(HOST_RUN_BIN_ENV));
+const BODY_KEYS = new Set(["target", "files", "args", "drawing_seed"]);
 const SEGMENT = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 const WINDOWS_DEVICE = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i;
 
@@ -48,7 +62,7 @@ export type HostRunOutcome =
   | { status: 400 | 404 | 502 | 503 | 504; code: HostRunErrorCode };
 
 export interface HostRunOptions {
-  /** Defaults to process.env.LEAF_ARCHICAD_COMPILE_BIN, read per call. */
+  /** Overrides the per-target binary (HOST_RUN_BIN_ENV), read per call. */
   bin?: string;
   /** Replaces `[resolve(bin)]` as the spawned command (tests run an .mjs through node). */
   command?: string[];
@@ -59,9 +73,11 @@ export interface HostRunOptions {
 }
 
 interface HostRunRequest {
-  target: "archicad";
+  target: HostRunTarget;
   files: Array<[string, string]>;
   argsJson: string;
+  /** Present only when the caller sent a drawing_seed object. */
+  seedJson?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -86,7 +102,7 @@ export function parseHostRunRequest(body: unknown):
   const invalid = { ok: false as const, outcome: fail(400, "invalid_request") };
   if (!isRecord(body)) return invalid;
   const keys = Object.keys(body);
-  if (keys.some(key => key !== "target" && key !== "files" && key !== "args")) return invalid;
+  if (keys.some(key => !BODY_KEYS.has(key))) return invalid;
   const { target, files, args } = body;
   if (typeof target !== "string" || target.length === 0 || target.length > 64) return invalid;
   if (!TARGETS.has(target)) return { ok: false, outcome: fail(404, "unknown_target") };
@@ -100,7 +116,7 @@ export function parseHostRunRequest(body: unknown):
   for (const [path, text] of entries) {
     if (typeof text !== "string" || !validHostRunPath(path)) return invalid;
     const folded = path.toLowerCase();
-    if (folded === ARGS_FILE || seen.has(folded)) return invalid;
+    if (folded === ARGS_FILE || folded === SEED_FILE || seen.has(folded)) return invalid;
     seen.add(folded);
     const bytes = Buffer.byteLength(text, "utf8");
     total += bytes;
@@ -121,7 +137,23 @@ export function parseHostRunRequest(body: unknown):
     return invalid;
   }
   if (Buffer.byteLength(argsJson, "utf8") > HOST_RUN_MAX_ARGS_BYTES) return invalid;
-  return { ok: true, request: { target: "archicad", files: entries as Array<[string, string]>, argsJson } };
+  let seedJson: string | undefined;
+  if (Object.hasOwn(body, "drawing_seed")) {
+    if (!isRecord(body.drawing_seed)) return invalid;
+    try {
+      seedJson = JSON.stringify(body.drawing_seed);
+    } catch {
+      return invalid;
+    }
+    if (Buffer.byteLength(seedJson, "utf8") > HOST_RUN_MAX_SEED_BYTES) return invalid;
+  }
+  return {
+    ok: true,
+    request: {
+      target: target as HostRunTarget, files: entries as Array<[string, string]>, argsJson,
+      ...(seedJson === undefined ? {} : { seedJson }),
+    },
+  };
 }
 
 let running = 0;
@@ -213,18 +245,18 @@ function runEmulator(
   });
 }
 
-/** Validate, materialize into a fresh temp dir, run the emulator once, clean up. */
-export async function runArchicadHostRun(body: unknown, opts: HostRunOptions = {}): Promise<HostRunOutcome> {
+/** Validate, materialize into a fresh temp dir, run the target's emulator once, clean up. */
+export async function runHostRun(body: unknown, opts: HostRunOptions = {}): Promise<HostRunOutcome> {
   const parsed = parseHostRunRequest(body);
   if (!parsed.ok) return parsed.outcome;
-  const { files, argsJson } = parsed.request;
-  const bin = opts.bin ?? process.env.LEAF_ARCHICAD_COMPILE_BIN;
+  const { target: host, files, argsJson, seedJson } = parsed.request;
+  const bin = opts.bin ?? process.env[HOST_RUN_BIN_ENV[host]];
   if (!bin || !bin.trim()) return fail(503, "host_emulator_unavailable");
   const start = performance.now();
   const deadline = start + Math.max(0, opts.timeoutMs ?? HOST_RUN_TIMEOUT_MS);
   if (!await acquire(deadline)) return fail(503, "host_emulator_busy");
   try {
-    const dir = resolve(await mkdtemp(join(tmpdir(), "archicad-host-run-")));
+    const dir = resolve(await mkdtemp(join(tmpdir(), `${host}-host-run-`)));
     try {
       for (const [path, text] of files) {
         const target = resolve(dir, ...path.split("/"));
@@ -238,7 +270,14 @@ export async function runArchicadHostRun(body: unknown, opts: HostRunOptions = {
       }
       const argsPath = join(dir, ARGS_FILE);
       await writeFile(argsPath, argsJson, { encoding: "utf8", flag: "wx" });
-      return await runEmulator(opts.command ?? [resolve(bin)], ["run", dir, argsPath, "--emulate"], dir, deadline, opts.signal);
+      const argv = ["run", dir, argsPath];
+      if (seedJson !== undefined) {
+        const seedPath = join(dir, SEED_FILE);
+        await writeFile(seedPath, seedJson, { encoding: "utf8", flag: "wx" });
+        argv.push("--seed", seedPath);
+      }
+      argv.push("--emulate");
+      return await runEmulator(opts.command ?? [resolve(bin)], argv, dir, deadline, opts.signal);
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 3 });
     }
@@ -248,3 +287,6 @@ export async function runArchicadHostRun(body: unknown, opts: HostRunOptions = {
     release();
   }
 }
+
+/** The original Archicad-only name; server.ts and older callers keep using it. */
+export const runArchicadHostRun = runHostRun;

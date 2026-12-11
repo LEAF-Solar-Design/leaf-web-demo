@@ -1,0 +1,139 @@
+"""branch-emulate build smoke: the rect-placer package validates, compiles and runs against the AutoCAD emulator.
+
+The package check needs only Python. The emulator tests build harness/branch-emulate once per session in a temp
+directory outside the repository (framework-dependent, so `dotnet <dll>` runs on any host OS; the image publishes
+self-contained linux-x64), then run `branch-emulate run <pkgdir> <args.json> [--seed <seed.json>] --emulate` on a
+copy of the fixture under pytest's tmp_path and parse its single JSON stdout line. They skip only when `dotnet` is
+not on PATH. The compile-check test runs the real tool-check-portable (pinned Autodesk references) when
+LEAF_BRANCH_COMPILE_BIN names it, as in the harness image.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+FIXTURE = HERE / "fixtures" / "rect-placer"
+TIMEOUT_S = 600  # bounded: a cold NuGet restore plus build; a hang fails, never blocks the run.
+_SOURCES = ("BranchEmulate.csproj", "Leaf.AutoCAD.Emulator.csproj", "Program.cs", "Emulator/AutoCadEmulator.cs")
+RECT = [[100, 200], [110, 200], [110, 205], [100, 205]]
+RECT_PLAN = "ADD|RECTANGLES|0,0,1|0|100,200;110,200;110,205;100,205"
+
+
+def _run(cmd: list[str], cwd: Path = REPO, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT_S, env=env)
+
+
+def _fixture_files() -> dict[str, bytes]:
+    return {path.relative_to(FIXTURE).as_posix(): path.read_bytes() for path in FIXTURE.rglob("*") if path.is_file()}
+
+
+def test_fixture_passes_the_package_check() -> None:
+    sys.path.insert(0, str(REPO / "server"))
+    try:
+        from branch_tools.package_check import check_branch_package
+    finally:
+        sys.path.remove(str(REPO / "server"))
+    result = check_branch_package(_fixture_files(), "rect-placer", target="branch")
+    assert result.ok, result.failures
+    assert result.manifest["params"]["x-leaf-ui"]["mode"] == "toggle"
+
+
+@pytest.fixture(scope="session")
+def emulator_dll() -> Iterator[Path]:
+    if shutil.which("dotnet") is None:
+        pytest.skip("dotnet is not on PATH")
+    tmp = Path(tempfile.mkdtemp(prefix="branch-emulate-"))
+    try:
+        src = tmp / "src"
+        for name in _SOURCES:
+            (src / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(HERE / name, src / name)
+        project = src / "BranchEmulate.csproj"
+        compile_dir = f"-p:BranchCompileDir={(REPO / 'harness' / 'branch-compile').as_posix()}/"
+        restore = _run(["dotnet", "restore", str(project), compile_dir], cwd=src)
+        assert restore.returncode == 0, restore.stdout + restore.stderr
+        out = tmp / "bin"
+        build = _run([
+            "dotnet", "build", str(project), "-c", "Release", "--no-restore", "-o", str(out), compile_dir,
+            "-p:SelfContained=false", "-p:UseAppHost=false", "-p:RollForward=Major",
+        ], cwd=src)
+        assert build.returncode == 0, build.stdout + build.stderr
+        dll = out / "branch-emulate.dll"
+        assert dll.is_file(), f"missing {dll}"
+        yield dll
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _emulate(dll: Path, tmp_path: Path, args: dict, seed: dict | None = None, main: str | None = None) -> tuple[int, dict]:
+    pkg = tmp_path / "pkg"
+    shutil.copytree(FIXTURE, pkg)
+    if main is not None:
+        (pkg / "main.csx").write_text(main, encoding="utf-8")
+    (pkg / "_args.json").write_text(json.dumps(args), encoding="utf-8")
+    cmd = ["dotnet", str(dll), "run", str(pkg), str(pkg / "_args.json")]
+    if seed is not None:
+        (pkg / "_seed.json").write_text(json.dumps(seed), encoding="utf-8")
+        cmd += ["--seed", str(pkg / "_seed.json")]
+    proc = _run(cmd + ["--emulate"])
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert len(lines) == 1, f"expected one JSON line, got {proc.stdout!r} stderr={proc.stderr!r}"
+    return proc.returncode, json.loads(lines[0])
+
+
+def test_rect_placer_runs_and_places_a_closed_rectangle(emulator_dll: Path, tmp_path: Path) -> None:
+    rc, doc = _emulate(emulator_dll, tmp_path, {"width": 10, "height": 5, "point": [100, 200]})
+    assert rc == 0 and doc["ok"] is True, doc
+    assert doc["mode"] == "emulate" and doc["tool"] == "rect-placer" and doc["version"] == "1.0.0"
+    (rect,) = doc["elements"]
+    assert rect["type"] == "Polyline" and rect["layer"] == "RECTANGLES" and rect["closed"] is True
+    assert rect["points"] == RECT
+    assert doc["delta"] == {"created": [rect["handle"]], "updated": [], "erased": []}
+    assert doc["plan_lines"] == [RECT_PLAN]
+    assert doc["returned"] == {"placed": 1, "at": [100.0, 200.0]}
+    assert doc["fidelity"][0]["code"] == "emulated_host"
+
+
+def test_seeded_drawing_is_visible_and_left_out_of_the_output(emulator_dll: Path, tmp_path: Path) -> None:
+    seed = {"layers": [{"name": "RECTANGLES", "color": 1}],
+            "polylines": [{"handle": "1F", "layer": "RECTANGLES", "points": [[0, 0], [5, 0], [5, 5]], "closed": True}]}
+    rc, doc = _emulate(emulator_dll, tmp_path, {"point": [100, 200]}, seed)
+    assert rc == 0 and doc["ok"] is True, doc
+    (rect,) = doc["elements"]
+    assert rect["handle"] != "1F" and rect["color"] == "#ff0000"
+
+
+def test_runtime_error_fails_closed_with_a_code(emulator_dll: Path, tmp_path: Path) -> None:
+    rc, doc = _emulate(emulator_dll, tmp_path, {"point": [1, 2]}, main='throw new System.InvalidOperationException("boom");\n')
+    assert rc == 1 and doc["ok"] is False and doc["error"] == "script_error", doc
+    assert any("boom" in line for line in doc["log"])
+
+
+def test_rect_placer_compiles_against_the_real_autocad_references(tmp_path: Path) -> None:
+    checker = os.environ.get("LEAF_BRANCH_COMPILE_BIN")
+    if not checker:
+        pytest.skip("LEAF_BRANCH_COMPILE_BIN (tool-check-portable) is not set")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for path, data in sorted(_fixture_files().items()):
+            archive.writestr(f"rect-placer/{path}", data)
+    package = tmp_path / "rect-placer.zip"
+    package.write_bytes(buffer.getvalue())
+    env = dict(os.environ)
+    if os.environ.get("LEAF_BRANCH_COMPILE_REFS"):
+        env["NUGET_PACKAGES"] = os.environ["LEAF_BRANCH_COMPILE_REFS"]
+    proc = _run([checker, "--package", str(package)], env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout.strip().splitlines()[-1])["decision"] == "accept"

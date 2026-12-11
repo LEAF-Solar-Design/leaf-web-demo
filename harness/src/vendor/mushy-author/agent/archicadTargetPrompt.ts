@@ -44,6 +44,21 @@ var ids = Ctx.Ac.CreateSlabs(outlines, 3.0, 0.04);
 Ctx.Ac.FitInWindow();
 return new { panels = ids.Count };
 
+Interactive tools (Studio Test tool): when the user wants to click in the plan to place things, or a button that
+stays on, declare a point input with x-leaf-point ({"prompt": 1..120 printable characters}, on a "type": "array"
+property of 2 or 3 numbers) and a params-level x-leaf-ui ({"action": 1..60 printable characters, "mode": "once" or
+"toggle", "point_param" naming that input}). The host renders the other params as a palette, collects the click and
+runs the tool once per click with Ctx.Args carrying the clicked [x, y] in metres; toggle keeps the button on between
+clicks. The tool never prompts or loops itself. x-leaf-pick is unavailable for Archicad.
+Worked example slab-placer (drawing.write; idempotent=false):
+tool.json params: {"type":"object","properties":{"size":{"type":"integer","minimum":1,"default":2},"point":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":3,"x-leaf-point":{"prompt":"Click slab corner"}}},"required":["point"],"x-leaf-ui":{"action":"Place Slab","mode":"toggle","point_param":"point"}}
+main.csx:
+double s = Ctx.Args.Value<double?>("size") ?? 2;
+var at = (JArray)Ctx.Args["point"];
+double x = (double)at[0], y = (double)at[1];
+var ids = Ctx.Ac.CreateSlabs(new[] { new[] { new Pt(x, y), new Pt(x + s, y), new Pt(x + s, y + s), new Pt(x, y + s) } }, 0, 0.2);
+return new { placed = ids.Count };
+
 After submitBranchToolProposal accepts the package, stop.`;
   return toolName === undefined ? prompt : `${prompt}\n\nThe approved tool name is ${toolName}. Submit the package with exactly that name.`;
 }

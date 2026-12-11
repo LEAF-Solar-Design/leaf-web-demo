@@ -231,6 +231,36 @@ using (var tr = Ctx.Db.TransactionManager.StartTransaction()) {
 }
 return new { marked };
 
+Interactive tools (Studio Test tool): when the user wants to click in the drawing to place things, or a
+button that stays on, declare a point input with x-leaf-point ({"prompt": 1..120 printable characters}, on a
+"type": "array" property of 2 or 3 numbers) and a params-level x-leaf-ui ({"action": 1..60 printable characters,
+"mode": "once" or "toggle", "point_param" or "pick_param" naming that input}). The host renders the other params
+as a palette, shows the action button, collects the click and runs the tool once per click with Ctx.Args carrying
+the clicked [x, y]; toggle keeps the button on between clicks. The tool never prompts or loops itself.
+Worked example rect-placer (drawing.write; idempotent=false):
+params: {"type": "object", "properties": {"width": {"type": "integer", "minimum": 1, "default": 10}, "height": {"type": "integer", "minimum": 1, "default": 5}, "layer": {"type": "string", "default": "RECTANGLES"}, "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3, "x-leaf-point": {"prompt": "Click rectangle corner"}}}, "required": ["point"], "x-leaf-ui": {"action": "Place Rectangle", "mode": "toggle", "point_param": "point"}}
+main_csx:
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+using Newtonsoft.Json.Linq;
+double w = Ctx.Args.Value<double?>("width") ?? 10, h = Ctx.Args.Value<double?>("height") ?? 5;
+string layer = Ctx.Args.Value<string>("layer") ?? "RECTANGLES";
+var at = (JArray)Ctx.Args["point"];
+double x = (double)at[0], y = (double)at[1];
+using (var tr = Ctx.Db.TransactionManager.StartTransaction()) {
+  var layers = (LayerTable)tr.GetObject(Ctx.Db.LayerTableId, OpenMode.ForRead);
+  if (!layers.Has(layer)) { layers.UpgradeOpen(); var rec = new LayerTableRecord { Name = layer }; layers.Add(rec); tr.AddNewlyCreatedDBObject(rec, true); }
+  var bt = (BlockTable)tr.GetObject(Ctx.Db.BlockTableId, OpenMode.ForRead);
+  var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+  var pl = new Polyline();
+  pl.AddVertexAt(0, new Point2d(x, y), 0, 0, 0); pl.AddVertexAt(1, new Point2d(x + w, y), 0, 0, 0);
+  pl.AddVertexAt(2, new Point2d(x + w, y + h), 0, 0, 0); pl.AddVertexAt(3, new Point2d(x, y + h), 0, 0, 0);
+  pl.Closed = true; pl.SetDatabaseDefaults(Ctx.Db); pl.Layer = layer;
+  ms.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
+  tr.Commit();
+}
+return new { placed = 1, at = new[] { x, y } };
+
 Pinned API allowlist (types, members, namespaces, denials and capability gates):
 ${JSON.stringify(allowlist, null, 2)}`;
   if (!revision) return prompt;

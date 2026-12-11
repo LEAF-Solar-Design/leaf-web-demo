@@ -32,6 +32,8 @@ public sealed class ArchicadEmulator : ITransport
         public double Height { get; init; }
         public double Level { get; set; }
         public bool Closed { get; init; }
+        /// Loaded from the drawing seed: the tool can query and edit it, the snapshot omits it until it moves.
+        public bool Seeded { get; set; }
         public int PointCount => Type == "Wall" ? WallOutlinePoints : Points.Length;
 
         public Element Translated(string guid, double dx, double dy, double dz) => new()
@@ -85,6 +87,7 @@ public sealed class ArchicadEmulator : ITransport
             var arr = new JsonArray();
             foreach (var e in _order)
             {
+                if (e.Seeded) continue;   // the project drawing already shows it
                 switch (e.Type)
                 {
                     case "Wall":
@@ -119,6 +122,77 @@ public sealed class ArchicadEmulator : ITransport
     {
         lock (_gate)
             return new JsonArray(_fidelity.Select(f => (JsonNode)new JsonObject { ["code"] = f.Code, ["message"] = f.Message }).ToArray());
+    }
+
+    /// Pre-populates the model from the project's drawing intake before the tool runs (Studio Test tool).
+    /// Shape: {"slabs": [{"guid"?, "outline": [[x, y]...], "thickness", "level"?}],
+    ///         "walls": [{"guid"?, "begin": [x, y], "end": [x, y], "thickness", "height"}],
+    ///         "polylines": [{"guid"?, "points": [[x, y]...], "closed"?}]}; any other key is ignored.
+    /// Bounded by the same caps as tool-created elements; a malformed entry fails the whole seed (nothing loaded).
+    public void Seed(JsonObject seed)
+    {
+        ArgumentNullException.ThrowIfNull(seed);
+        lock (_gate)
+        {
+            const string cmd = "drawing_seed";
+            var pending = new List<Element>();
+            long pts = 0;
+            void Push(Element e)
+            {
+                if (_order.Count + pending.Count >= MaxElements || _points + pts + e.PointCount > MaxPoints) throw Cap();
+                e.Seeded = true;
+                pending.Add(e);
+                pts += e.PointCount;
+            }
+            string Id(JsonNode? item)
+            {
+                var g = (item as JsonObject)?["guid"];
+                return g is null ? NewGuid() : Str(cmd, item, "guid");
+            }
+            Pt[] Ring(JsonNode? item, string key, int min)
+            {
+                var raw = Arr(cmd, item, key);
+                if (raw.Count > MaxPoints) throw Cap();
+                var points = raw.Select(XYPair).ToArray();
+                if (points.Length < min) throw Bad(cmd, $"'{key}' needs at least {min} points");
+                return points;
+            }
+            Pt XYPair(JsonNode? n) => n is JsonArray a && a.Count is 2 or 3 && a[0] is JsonValue x && a[1] is JsonValue y
+                && TryDouble(x, out var dx) && TryDouble(y, out var dy) && double.IsFinite(dx) && double.IsFinite(dy)
+                ? new Pt(dx, dy) : throw Bad(cmd, "a point must be [x, y] with finite numbers");
+            if (seed["slabs"] is JsonArray slabs)
+                foreach (var s in slabs)
+                {
+                    var outline = Ring(s, "outline", 3);
+                    if (outline.Length > 3 && outline[0] == outline[^1]) outline = outline[..^1];
+                    var thickness = Num(cmd, s, "thickness");
+                    if (thickness <= 0) throw Bad(cmd, "'thickness' must be positive");
+                    var level = (s as JsonObject)?["level"] is null ? 0 : Num(cmd, s, "level");
+                    Push(new Element { Guid = Id(s), Type = "Slab", Points = outline, Thickness = thickness, Level = level });
+                }
+            if (seed["walls"] is JsonArray walls)
+                foreach (var w in walls)
+                {
+                    var begin = XYPair((w as JsonObject)?["begin"]);
+                    var end = XYPair((w as JsonObject)?["end"]);
+                    if (begin == end) throw Bad(cmd, "a wall needs distinct begin and end points");
+                    var thickness = Num(cmd, w, "thickness");
+                    var height = Num(cmd, w, "height");
+                    if (thickness <= 0 || height <= 0) throw Bad(cmd, "'thickness' and 'height' must be positive");
+                    Push(new Element { Guid = Id(w), Type = "Wall", Begin = begin, End = end, Thickness = thickness, Height = height });
+                }
+            if (seed["polylines"] is JsonArray polylines)
+                foreach (var p in polylines)
+                {
+                    var points = Ring(p, "points", 2);
+                    var closed = (p as JsonObject)?["closed"] is JsonValue c && c.TryGetValue<bool>(out var b) && b;
+                    Push(new Element { Guid = Id(p), Type = "Polyline", Points = points, Closed = closed });
+                }
+            if (pending.Select(e => e.Guid).Concat(_byGuid.Keys).Distinct(StringComparer.OrdinalIgnoreCase).Count()
+                != pending.Count + _byGuid.Count)
+                throw Bad(cmd, "duplicate element guid in the drawing seed");
+            foreach (var e in pending) Add(e);
+        }
     }
 
     // ---- commands ----------------------------------------------------------------------------------------
@@ -278,7 +352,7 @@ public sealed class ArchicadEmulator : ITransport
             if (target is null) { results.Add(new JsonObject { ["success"] = false, ["error"] = new JsonObject { ["code"] = -1, ["message"] = "element not found" } }); continue; }
             var moved = target.Translated(copy ? NewGuid() : target.Guid, dx, dy, dz);
             if (copy) { Add(moved); }
-            else { target.Points = moved.Points; target.Begin = moved.Begin; target.End = moved.End; target.Level = moved.Level; }
+            else { target.Points = moved.Points; target.Begin = moved.Begin; target.End = moved.End; target.Level = moved.Level; target.Seeded = false; }
             results.Add(Ok());
         }
         return new JsonObject { ["executionResults"] = results };

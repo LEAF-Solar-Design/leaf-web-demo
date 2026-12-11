@@ -1,0 +1,47 @@
+<Project>
+  <!-- Two projects share this directory: each keeps its own obj/ and bin/ (set before the SDK props import). -->
+  <PropertyGroup>
+    <BaseIntermediateOutputPath>obj/branch-emulate/</BaseIntermediateOutputPath>
+    <BaseOutputPath>bin/branch-emulate/</BaseOutputPath>
+  </PropertyGroup>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+  <!--
+    branch-emulate: runs an authored Branch (AutoCAD) cad-tool-package against Leaf.AutoCAD.Emulator.
+    Reuses Branch's vendored ScriptHost compiler (V1-V18 validation, API allowlist scan, BudgetRewriter,
+    collectible ScriptLoadContext) from harness/branch-compile; only the AutoCAD references differ.
+    BranchCompileDir lets the image build point at the branch-compile sources copied elsewhere.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>branch-emulate</AssemblyName>
+    <RootNamespace>LeafSolarDesign.ScriptHost</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>false</PublishSingleFile>
+    <PublishTrimmed>false</PublishTrimmed>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
+    <EnableDefaultNoneItems>false</EnableDefaultNoneItems>
+    <BranchCompileDir Condition="'$(BranchCompileDir)' == ''">$(MSBuildThisFileDirectory)../branch-compile/</BranchCompileDir>
+    <ScriptHostDir>$(BranchCompileDir)vendor/LeafSolarDesign.ScriptHost/</ScriptHostDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(ScriptHostDir)Compile/*.cs" />
+    <Compile Include="$(ScriptHostDir)Package/*.cs" />
+    <Compile Include="$(ScriptHostDir)Abstractions/*.cs" />
+    <Compile Include="$(ScriptHostDir)Run/ToolBudget.cs" />
+    <Compile Include="Program.cs" />
+    <EmbeddedResource Include="$(ScriptHostDir)Compile/api-allowlist.v2.json" LogicalName="LeafSolarDesign.ScriptHost.api-allowlist.v2.json" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" Version="4.9.2" />
+    <ProjectReference Include="Leaf.AutoCAD.Emulator.csproj" />
+  </ItemGroup>
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+</Project>

@@ -29,18 +29,20 @@ PACKAGE = {
 }
 
 
-def package_zip(files=PACKAGE, slug=NAME):
+def package_zip(files=PACKAGE, slug=NAME, target=None):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for path, text in files.items():
             archive.writestr(f"{slug}/{path}", text)
     return buffer.getvalue(), {"Content-Disposition": f'attachment; filename="{slug}.zip"',
-                               "X-Leaf-Source-Commit": "a" * 40}
+                               "X-Leaf-Source-Commit": "a" * 40,
+                               **({"X-Leaf-Package-Target": target} if target else {})}
 
 
 class FakeService:
     """The real host_test_run over a stubbed stage_source (stage_source has its own suite)."""
     host_test_run = CustomizationService.host_test_run
+    stage_manifest = CustomizationService.stage_manifest
 
     def __init__(self, package=None, error=None):
         self.package, self.error, self.calls = package or package_zip(), error, []
@@ -157,9 +159,9 @@ def test_overlay_truncation_is_reported(env):
 
 
 @pytest.mark.parametrize("change", [
-    {"tool_target": "branch"},
+    {"tool_target": "studio"},
     {"state": ChangeState.STAGING, "staged_commit": None, "catalog_digest": None},
-], ids=["non-archicad", "unstaged"])
+], ids=["non-cad", "unstaged"])
 def test_ineligible_stage_is_404_before_the_harness(env, monkeypatch, change):
     client, _, posts, answer = env
     answer(emulated([]))
@@ -263,6 +265,113 @@ def test_package_over_harness_limits_is_refused(env, monkeypatch):
     assert response.status_code == 422
     assert response.json()["reason_code"] == "host_run_package_unsupported"
     assert posts == []
+
+
+BRANCH_RECT = {"handle": "2A", "type": "Polyline", "layer": "RECTANGLES", "closed": True,
+               "points": [[100, 200], [110, 200], [110, 205], [100, 205]]}
+
+
+def test_branch_package_runs_with_drawing_seed_and_maps_autocad_entities(env, monkeypatch):
+    client, _, posts, answer = env
+    service = FakeService(package_zip(target="branch"))
+    monkeypatch.setattr(CustomizationService, "configured", lambda: service)
+    delta = {"created": [BRANCH_RECT], "updated": [], "erased": ["1F"]}
+    plan = ["2", "LWPOLYLINE RECTANGLES 1 100,200 110,200 110,205 100,205"]
+    answer({**emulated([
+        BRANCH_RECT,
+        {"handle": "2B", "type": "Line", "layer": "0", "color": "#FF0000", "points": [[0, 0], [1, 1]]},
+        {"handle": "2C", "type": "DBText", "layer": "0", "position": [5, 6], "text": "A-1"},
+        {"handle": "2D", "type": "Hatch", "layer": "0"},
+    ], delta=delta, plan_lines=plan)})
+    seed = {"layers": [{"name": "WALLS", "color": 1}],
+            "polylines": [{"handle": "1F", "layer": "WALLS", "points": [[0, 0], [5, 0]], "closed": False}]}
+    args = {"width": 10, "height": 5, "point": [100, 200]}
+    response = client.post(URL, json={"args": args, "drawing_seed": seed})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is True and body["error"] is None
+    result = body["result"]
+    assert result["host"] == "branch" and result["emulated"] is True
+    assert result["element_counts"] == {"Polyline": 1, "Line": 1, "DBText": 1, "Hatch": 1}
+    assert result["delta"] == delta and result["plan_lines"] == plan
+    rect, line = body["overlay"]["polylines"]
+    assert rect == {"pts": [[100, 200], [110, 200], [110, 205], [100, 205], [100, 200]], "color": "#58a6ff"}
+    assert line == {"pts": [[0, 0], [1, 1]], "color": "#ff0000"}
+    assert body["overlay"]["markers"] == [{"pt": [5, 6], "label": "A-1"}]
+    (post,) = posts
+    assert post["json"] == {"target": "branch", "files": PACKAGE, "args": args, "drawing_seed": seed}
+
+
+def test_branch_failure_names_the_autocad_emulator(env, monkeypatch):
+    client, _, _, answer = env
+    monkeypatch.setattr(CustomizationService, "configured", lambda: FakeService(package_zip(target="branch")))
+    answer({"ok": False, "mode": "emulate", "tool": NAME, "error": "unsupported_api",
+            "fidelity": [{"code": "unsupported_api", "message": "Autodesk.AutoCAD.DatabaseServices.Hatch"}]})
+    body = client.post(URL, json={"args": {}}).json()
+    assert body["ok"] is False and body["result"]["host"] == "branch"
+    assert body["result"]["error_code"] == "unsupported_api"
+    assert "AutoCAD emulator" in body["error"]["message"]
+
+
+@pytest.mark.parametrize("answer_body", [
+    {"plan_lines": ["a\nb"]},
+    {"plan_lines": "2"},
+    {"delta": {"created": {}}},
+    {"delta": {"moved": []}},
+    {"elements": [{**BRANCH_RECT, "color": "red"}]},
+    {"elements": [{"type": "DBText", "position": [1, "x"]}]},
+], ids=["multiline-plan", "plan-not-list", "delta-not-list", "delta-unknown-key", "bad-color", "bad-position"])
+def test_malformed_branch_output_fails_closed(env, monkeypatch, answer_body):
+    client, _, _, answer = env
+    monkeypatch.setattr(CustomizationService, "configured", lambda: FakeService(package_zip(target="branch")))
+    answer({**emulated([]), **answer_body})
+    response = client.post(URL, json={"args": {}})
+    assert response.status_code == 502 and response.json()["reason_code"] == "host_run_failed"
+
+
+def test_studio_package_is_not_runnable(env, monkeypatch):
+    client, _, posts, answer = env
+    monkeypatch.setattr(CustomizationService, "configured", lambda: FakeService(package_zip(target="studio")))
+    answer(emulated([]))
+    response = client.post(URL, json={"args": {}})
+    assert response.status_code == 404 and response.json()["reason_code"] == "stage_source_not_available"
+    assert posts == []
+
+
+@pytest.mark.parametrize(("send", "status", "reason"), [
+    ({"json": {"args": {}, "drawing_seed": []}}, 422, "invalid_host_run_request"),
+    ({"json": {"args": {}, "drawing_seed": None}}, 422, "invalid_host_run_request"),
+    ({"json": {"args": {}, "drawing_seed": {"blob": "s" * (449 * 1024)}}}, 413, "host_run_request_too_large"),
+    ({"content": b'{"args": {}, "drawing_seed": {"b": "' + b"s" * (513 * 1024) + b'"}}'},
+     413, "host_run_request_too_large"),
+])
+def test_drawing_seed_is_bounded_before_any_work(env, send, status, reason):
+    client, service, posts, answer = env
+    answer(emulated([]))
+    response = client.post(URL, **send)
+    assert response.status_code == status, response.text
+    assert response.json()["reason_code"] == reason
+    assert posts == [] and service.calls == []
+
+
+def test_manifest_returns_the_staged_tool_json(env, monkeypatch):
+    client, _, posts, _ = env
+    tool = {"name": NAME, "version": "1.2.0", "params": {
+        "type": "object", "properties": {"point": {"type": "array", "x-leaf-point": {"prompt": "Click"}}},
+        "x-leaf-ui": {"action": "Place", "mode": "toggle", "point_param": "point"}}}
+    service = FakeService(package_zip({**PACKAGE, "tool.json": json.dumps(tool)}, target="branch"))
+    monkeypatch.setattr(CustomizationService, "configured", lambda: service)
+    response = client.get(f"/api/author/stages/{CHANGE}/manifest")
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert response.json() == {"change_set_id": CHANGE, "name": NAME, "target": "branch",
+                               "source_commit": "a" * 40, "manifest": tool}
+    assert service.calls == [{"change_set_id": CHANGE, "package": True}] and posts == []
+    assert client.get("/api/author/stages/not-a-uuid/manifest").status_code == 422
+    refused = FakeService(error=CustomizationServiceError("stage_source_not_available", 404))
+    monkeypatch.setattr(CustomizationService, "configured", lambda: refused)
+    response = client.get(f"/api/author/stages/{CHANGE}/manifest")
+    assert response.status_code == 404 and response.json()["reason_code"] == "stage_source_not_available"
 
 
 def test_stage_source_refusal_passes_through(env, monkeypatch):
