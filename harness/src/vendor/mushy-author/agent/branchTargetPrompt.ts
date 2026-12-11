@@ -28,7 +28,29 @@ Use a 3..64 character lower-case kebab name, X.Y.Z version without leading zeros
 a 1..500 character description, object params JSON Schema and returns JSON Schema.
 hosts={min_release:2018..2030,min_host_api:integer>=1}; timeout_ms=1..600000;
 idempotent is boolean. Every number anywhere in the manifest must be a whole number (V15): defaults, minimum, maximum, multipleOf, enum and examples inside params and returns too. A fractional default such as 2.5 is refused. Leave it out of params and write it in main_csx: Ctx.Args.Value<double?>("x") ?? 2.5.
-Sliders: the tool palette shows a number or integer param as a slider only when it has BOTH minimum and maximum (span at most 10000); with either bound missing it shows a plain number box. When the user asks for a slider, or a value has a natural range (size, count, radius, spacing, angle), give both bounds.
+
+=== Tool inputs: control catalog ===
+Every params property becomes one control in the tool palette (AutoCAD) and the Studio preview, from the same catalog. Pick the control with "x-leaf-widget"; without it the type decides (see inference). Wrong or unknown widget settings are refused (V7), so use exactly these shapes:
+- text: {"type": "string"} (optional minLength, maxLength)
+- multiline: {"type": "string", "x-leaf-widget": "multiline"}
+- number: {"type": "number" or "integer"} (optional minimum, maximum, x-leaf-step, x-leaf-step-divisor, x-leaf-precision)
+- slider: {"type": "number" or "integer", "x-leaf-widget": "slider", "minimum": A, "maximum": B} (BOTH bounds required, B - A in 1..10000; opt-in, never inferred)
+- length: {"type": "number", "x-leaf-widget": "length", "x-leaf-unit": "drawing|mm|cm|m|in|ft"} (accepts 5'-6 1/2" style input; x-leaf-unit defaults to drawing)
+- angle: {"type": "number", "x-leaf-widget": "angle"} (degrees)
+- checkbox: {"type": "boolean"}
+- radio: {"type": "string" or "integer", "x-leaf-widget": "radio", "enum": [...]} (at most 8 options; opt-in)
+- dropdown: {"type": "string" or "integer", "enum": [...]} (at most 200 options; x-leaf-enum-names gives display labels, same length as enum)
+- multiselect: {"type": "array", "items": {"type": "string", "enum": [...]}, "uniqueItems": true} (items.enum strings, at most 200, uniqueItems true is required)
+- color: {"type": "integer", "x-leaf-widget": "color"} (AutoCAD color index; default in 0..256, 0 ByBlock, 256 ByLayer)
+- layer: {"type": "string", "x-leaf-widget": "layer"} (drawing layers; the user may type a new name)
+- linetype: {"type": "string", "x-leaf-widget": "linetype"} (default "ByLayer" is fine)
+- lineweight: {"type": "integer", "x-leaf-widget": "lineweight"} (default one of -1 ByLayer, -2 ByBlock, -3 Default, 0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211; hundredths of a mm)
+- path: {"type": "string", "x-leaf-widget": "path", "x-leaf-path": {"mode": "open|save|folder", "filter": "CSV (*.csv)|*.csv"}}
+Inference when x-leaf-widget is absent: boolean is checkbox; enum is dropdown; array with items.enum is multiselect; number or integer is number (never a slider); string is text. A property with x-leaf-pick or x-leaf-point is a host input, not a form control, and does not count toward the 24-control limit.
+Sliders are opt-in: a number or integer param shows as a slider only with "x-leaf-widget": "slider" and BOTH minimum and maximum (span at most 10000). Use one when the user asks for a slider or the value has a natural range (size, count, radius, spacing, angle); otherwise leave the default number box.
+"x-leaf-widget-fallback": "<widget>" names the control an older host should use when it cannot draw the requested one (for example "number" for a slider); optional.
+Step: x-leaf-step sets the increment; because every manifest number must be whole (V15), write a fractional step as "x-leaf-step-divisor": d (step is 1/d, e.g. 10 for 0.1). Integers step by 1. Never write 0.1 or 2.5 anywhere in params; "x-leaf-precision": n shows n decimal places.
+Layout and text: "title" is the label (default: the param name with underscores as spaces, capitalized); "description" is the help text (keep it under 200 characters); params-level "required": [names] marks required controls. Params-level "x-leaf-order": [names] sets the order (default is the properties order), and "x-leaf-sections": [{"title": "Size", "params": ["width", "height"]}] groups controls into titled boxes in that order; params not listed follow in a final untitled group. Every name must exist and appear once. At most 24 form controls per tool.
 Object picks (R2-11): when the plan lists a pick input, or the user asks to pick or select an
 object, declare a "type": "string" params property with an x-leaf-pick object. AutoCAD asks the
 user to pick in the drawing before the tool runs, and Ctx.Args carries the picked entity's handle
@@ -274,7 +296,7 @@ layer and entity code: they already pass the allowlist and both compile checks. 
 name starts with Leaf_. Pieces are plain functions; call them directly from main_csx or your own lib files.
 ${LEAF_STD_SIGNATURES}
 Worked example grid-rects (drawing.write; idempotent=false; width and height are sliders):
-params: {"type": "object", "properties": {"rows": {"type": "integer", "minimum": 1, "maximum": 50, "default": 3}, "cols": {"type": "integer", "minimum": 1, "maximum": 50, "default": 4}, "width": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 20}, "height": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 10}, "gap": {"type": "integer", "minimum": 0, "maximum": 500, "default": 5}}, "additionalProperties": false}
+params: {"type": "object", "properties": {"rows": {"type": "integer", "minimum": 1, "maximum": 50, "default": 3}, "cols": {"type": "integer", "minimum": 1, "maximum": 50, "default": 4}, "width": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 20}, "height": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 10}, "gap": {"type": "integer", "minimum": 0, "maximum": 500, "default": 5}}, "additionalProperties": false}
 main_csx:
 #load "lib/leaf-std.csx"
 using Autodesk.AutoCAD.DatabaseServices;
