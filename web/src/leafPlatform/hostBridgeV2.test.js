@@ -7,7 +7,7 @@ import { applyHostAuthState, createHostAuthSession, hostAuthState, hostReauth, i
 import { authHeaders, noteUnauthorized } from '../api.js'
 import { isSignedIn } from '../auth.js'
 import { isInvestorSession } from '../investorDemo.js'
-import { bootWantsApp } from '../site/authBoot.js'
+import { armsAuthCallback, bootWantsApp } from '../site/authBoot.js'
 import { readActiveScope } from '../auth/activeScope.js'
 import { readAccountIdentity } from '../auth/accountIdentity.js'
 import { authorityKey, serviceHeaders, serviceRequestAuthority, serviceSession, serviceState } from '../lib/serviceAuthSession.js'
@@ -210,6 +210,15 @@ it('keeps every bridge query on the bridge shell', () => {
       expect(bootWantsApp(search, path)).toBe(false)
     }
   }
+})
+
+it('arms the Auth0 callback gate on browser routes but never on either bridge route', () => {
+  for (const path of ['/app/leaf-platform', '/app/leaf-platform/']) {
+    expect(armsAuthCallback('?code=abc&state=xyz', path)).toBe(false)
+  }
+  expect(armsAuthCallback('?code=abc&state=xyz', '/')).toBe(true)
+  expect(armsAuthCallback('?code=abc&state=xyz', '/app')).toBe(true)
+  expect(armsAuthCallback('?code=abc', '/')).toBe(false)
 })
 
 it('discards redirect callbacks that enter or become host mode', async () => {

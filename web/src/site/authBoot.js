@@ -11,8 +11,8 @@
 // 401s later the session controller was latched into `required` holding a valid
 // token, and the user sat on a signed-out-looking surface until a manual reload.
 //
-// The gate is armed by the callback QUERY, not by the path, so the token is
-// persisted before the first authed render on every landing.
+// The gate is armed by the callback QUERY on browser routes, so the token is
+// persisted before the first authed render. The bridge route belongs to host auth.
 
 import { isAuthRedirectCallback } from '../auth.js'
 
@@ -36,6 +36,10 @@ export function canonicalizeDemoEntry(win = window) {
 // Nothing that talks to /api may render until it resolves.
 export function shouldDeferForAuthCallback(search = window.location.search) {
   return isAuthRedirectCallback(search)
+}
+
+export function armsAuthCallback(search, path) {
+  return shouldDeferForAuthCallback(search) && path !== '/app/leaf-platform' && path !== '/app/leaf-platform/'
 }
 
 // BOOT BACK-COMPAT: any of ?fixture= ?dev= ?drawing= (or ?demo=/?ops= off /try)
