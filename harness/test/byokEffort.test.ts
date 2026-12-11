@@ -1,0 +1,130 @@
+// BYOK model and effort: the harness side of "bring your own key" settings. Covers the wire
+// allowlist (nothing reaches sdk.query unless the org's own api_key grant rides with it), the
+// exact SDK options produced (effort + adaptive thinking, never a token budget), and the
+// server-recorded stamp on turn_usage.
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
+import { byokEffortOptions } from "../src/agent/byokEffort.js";
+import { validateConverseTurnInput } from "../src/server.js";
+import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
+import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
+import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
+import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
+import type { AgentGrant, ConverseRunInput, HarnessTurnEvent } from "../src/ports/index.js";
+
+const BASE = { tenant_id: "acme", session_id: "s1", turn_id: "t1", drawing_id: "d1", text: "hi" };
+const OWN_KEY = { kind: "api_key", api_key: "sk-ant-api03-test-key-value-0000" };
+
+describe("BYOK wire allowlist", () => {
+  it("accepts effort and the BYOK-only model only with an api_key credential_grant", () => {
+    const ok = validateConverseTurnInput({
+      ...BASE, credential_grant: OWN_KEY, model: "claude-opus-5-5", effort: "xhigh",
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect((ok.input as { effort?: string }).effort).toBe("xhigh");
+
+    for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
+      expect(validateConverseTurnInput({ ...BASE, credential_grant: OWN_KEY, effort }).ok).toBe(true);
+    }
+    expect(validateConverseTurnInput({ ...BASE, effort: "high" }).ok).toBe(false);
+    expect(validateConverseTurnInput({ ...BASE, model: "claude-opus-5-5" }).ok).toBe(false);
+    expect(validateConverseTurnInput({
+      ...BASE, model: "claude-opus-5-5", credential_grant: { kind: "oauth", oauth_token: "tok" },
+    }).ok).toBe(false);
+    for (const effort of ["ultra", "HIGH", "", 5, null, { budgetTokens: 9000 }]) {
+      expect(validateConverseTurnInput({ ...BASE, credential_grant: OWN_KEY, effort }).ok).toBe(false);
+    }
+    // The other models keep working without a key, exactly as before.
+    expect(validateConverseTurnInput({ ...BASE, model: "claude-sonnet-5-5" }).ok).toBe(true);
+  });
+
+  it("produces adaptive thinking plus effort and never a token budget", () => {
+    const options = byokEffortOptions("max");
+    expect(options).toEqual({ effort: "max", thinking: { type: "adaptive" } });
+    expect(JSON.stringify(options)).not.toMatch(/budget/i);
+  });
+});
+
+describe("BYOK turns through the adapter and the SDK runner", () => {
+  const adapterWith = (grant: AgentGrant, seen: ConverseRunInput[]) => new SpineTurnAdapter({
+    oauth: { async getGrant() { return grant; } },
+    appRun: new FakeAppRunClient(),
+    gate: new FakeGateClient(),
+    store: new FakeSessionStore(),
+    runnerFor: () => ({
+      async *run(input: ConverseRunInput) {
+        seen.push(input);
+        yield { type: "usage", usage: { cost_tokens: 9, models: ["claude-opus-5-5", "claude-haiku-5-5"] } };
+        yield { type: "done", stopReason: "end_turn", sdkSessionId: "sdk-1" };
+      },
+    }),
+  });
+  const drain = async (adapter: SpineTurnAdapter, extra: Record<string, unknown>) => {
+    const events: HarnessTurnEvent[] = [];
+    for await (const ev of adapter.runTurn({ ...BASE, messages: [], ...extra } as never)) events.push(ev);
+    return events;
+  };
+
+  it("hands effort to the runner and records effort and model on turn_usage", async () => {
+    const seen: ConverseRunInput[] = [];
+    const events = await drain(
+      adapterWith({ kind: "api_key", apiKey: "sk-ant-own" }, seen),
+      { model: "claude-opus-5-5", effort: "xhigh" },
+    );
+    expect((seen[0] as { effort?: string }).effort).toBe("xhigh");
+    expect(seen[0]!.model).toBe("claude-opus-5-5");
+    expect(events.find(e => e.type === "turn_usage")?.data).toMatchObject({
+      effort: "xhigh", model: "claude-opus-5-5", provider: "anthropic",
+      models: ["claude-opus-5-5", "claude-haiku-5-5"],
+    });
+  });
+
+  it("refuses effort on a turn that is not on the org's own key, and leaves other turns untouched", async () => {
+    const seen: ConverseRunInput[] = [];
+    await expect(drain(adapterWith({ kind: "oauth", oauthToken: "leaf" }, seen), { effort: "high" }))
+      .rejects.toThrow("converse_turn_effort_invalid");
+    expect(seen).toEqual([]);
+    await expect(drain(adapterWith({ kind: "api_key", apiKey: "k" }, seen), { effort: "ultra" }))
+      .rejects.toThrow("converse_turn_effort_invalid");
+
+    const plain = await drain(adapterWith({ kind: "oauth", oauthToken: "leaf" }, seen), {});
+    expect("effort" in seen[0]!).toBe(false);
+    expect(plain.find(e => e.type === "turn_usage")?.data).not.toHaveProperty("effort");
+  });
+
+  it("sends exactly effort and adaptive thinking to sdk.query, and nothing when no effort is set", async () => {
+    const queries: Array<{ options: Record<string, unknown> }> = [];
+    const fakeSdk = {
+      tool: () => ({}),
+      createSdkMcpServer: () => ({ type: "sdk", name: "spine", instance: {} }),
+      query(args: { options: Record<string, unknown> }) {
+        queries.push(args);
+        return (async function* () {
+          yield { type: "result", subtype: "success", result: "ok", num_turns: 1, usage: {}, modelUsage: {} };
+        })();
+      },
+    };
+    const run = async (effort: string | undefined) => {
+      const runner = new ConverseSdkRunner({
+        grant: { kind: "api_key", apiKey: "sk-ant-own" },
+        sdkImport: async () => fakeSdk,
+        zodImport: async () => ({ z }),
+      });
+      const input = {
+        systemPrompt: "s", userMessage: "u", model: "claude-opus-5-5",
+        tools: { list: () => [], execute: async () => ({ content: "" }) },
+        canUseTool: async () => ({ behavior: "deny", message: "no" }),
+        ...(effort ? { effort } : {}),
+      } as unknown as ConverseRunInput;
+      for await (const _ of runner.run(input)) { /* drain */ }
+    };
+    await run("max");
+    expect(queries[0]!.options).toMatchObject({ model: "claude-opus-5-5", effort: "max", thinking: { type: "adaptive" } });
+    expect(queries[0]!.options).not.toHaveProperty("maxThinkingTokens");
+    await run(undefined);
+    expect(queries[1]!.options).not.toHaveProperty("effort");
+    expect(queries[1]!.options).not.toHaveProperty("thinking");
+  });
+});

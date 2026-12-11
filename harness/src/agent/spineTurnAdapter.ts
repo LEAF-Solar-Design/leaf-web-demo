@@ -48,6 +48,7 @@ import { ConverseLoop } from "./converseLoop.js";
 import { PLAN_CONFIRMATION_TTL_S } from "../ports/index.js";
 import { wireGrantToAgentGrant } from "../ports/wireGrant.js";
 import { grantSecrets, isRedactableSecret, stripSecrets } from "../redact.js";
+import { isByokEffort, type ByokEffort } from "./byokEffort.js";
 import type {
   IntentSynthesizer,
   AgentGrant,
@@ -236,6 +237,14 @@ export class SpineTurnAdapter implements ConverseRunner {
     const tenantRunner = this.ports.tenantRunnerFor
       ? await this.ports.tenantRunnerFor(input.tenant_id, grant)
       : null;
+    // BYOK effort (the org's own key): shape-checked at the HTTP boundary, re-checked here. It is
+    // honoured only on the SDK runner with an api_key grant; a tenant provider runner ignores it.
+    const rawEffort = (input as ConverseTurnInput & { effort?: unknown }).effort;
+    if (rawEffort !== undefined && !isByokEffort(rawEffort)) throw new Error("converse_turn_effort_invalid");
+    if (rawEffort !== undefined && grant.kind !== "api_key") throw new Error("converse_turn_effort_invalid");
+    const byokEffort: ByokEffort | undefined =
+      isByokEffort(rawEffort) && tenantRunner === null ? rawEffort : undefined;
+    const byokModel = byokEffort !== undefined ? (input.model ?? this.opts.model) : undefined;
     // A budgeted turn needs the metered SDK runner; a tenant provider runner cannot
     // enforce budget_usd, so refuse before any loop or event (fails closed, S2b-5).
     if (budgetUsd !== undefined && tenantRunner !== null) {
@@ -427,6 +436,11 @@ export class SpineTurnAdapter implements ConverseRunner {
         for (const [key, value] of Object.entries(baseStamp)) {
           if (routedTurn || ev.data[key] === undefined) stamp[key] = value;
         }
+        // What this harness passed to the SDK is recorded here, never read back from model prose.
+        if (byokEffort !== undefined) {
+          stamp.effort = byokEffort;
+          if (byokModel !== undefined) stamp.model = byokModel;
+        }
         queue.push({ type: "turn_usage", data: { ...ev.data, ...stamp } });
         push();
         return;
@@ -477,6 +491,7 @@ export class SpineTurnAdapter implements ConverseRunner {
       authoritySessionId: input.session_id,
       authorityTurnId: input.turn_id,
       ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+      ...(byokEffort !== undefined ? { effort: byokEffort } : {}),
       ...(this.ports.standardServicesResolver && lease
         ? {
             standardServicesContext: {

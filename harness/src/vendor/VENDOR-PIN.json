@@ -9,6 +9,10 @@
       "reason": "w22-d2b1: lossless server revision classification and exact version production; retire when upstream includes equivalent behavior. SIA-W2-BIND: Reject a proposal that differs from the approved name. Retire when upstream includes equivalent behavior.",
       "sha256": "1be5d22fe853f905e870846bfd2ab4406ebee9d5601bc9a24cdc7fb445589128"
     },
+    "ports/modelAllowlist.ts": {
+      "reason": "BYOK-MODEL (byok-model-effort-20261211): claude-opus-5-5 joins the per-turn model allowlist; the harness accepts it only with an api_key credential_grant (agent/byokEffort.ts, server.ts validateConverseTurnInput); downstream only, retire when upstream includes equivalent behavior.",
+      "sha256": "2f99b8dabd31d82663c0553b6abbb0e1a00614e9e24f3dabeeb16247606f0ef1"
+    },
     "ports/converse.ts": {
       "reason": "Optional app-built ContextPacket grounding on the live POST /turn wire; absent-safe downstream addition for platform-context-packet-live-caller.; plus the claude-sonnet-5-5 default from mushy-code 14334d8 (retire at the next re-pin past 14334d8)",
       "sha256": "4f5fccd7162350df3fc151403633e890f7bdca05fab47a23813fcc62715b235e"
@@ -162,7 +166,7 @@
     "ports/index.ts": "8982beb1c8a18ffdaee6b4a3300ccc5338111a60ecb7a2dcb02a2ae710775c3d",
     "ports/integrationTools.ts": "5dd38008c3abeae5b84235c84fa5f2465f85a78110f8ef79814251e0b6dc7735",
     "ports/labDocumentPort.ts": "5af5dd550c66eceffa5321bf32b9525eac26ee9350642977010fafa4420b3578",
-    "ports/modelAllowlist.ts": "0b69a3894fb7c54e06829cc3d8803bacb9502fc27a0c3d82fb66e82a2ce4fd17",
+    "ports/modelAllowlist.ts": "2f99b8dabd31d82663c0553b6abbb0e1a00614e9e24f3dabeeb16247606f0ef1",
     "ports/surfaceAnnotations.ts": "8fba9c1d4373c2e9600e29a68ee78c801dd75bc56411baf9a33570b65cd52e5b",
     "ports/wireGrant.ts": "ac9619a708b426ff3920c796497727497bc7e707d70a5a5503c759324e379904",
     "redact.ts": "1f0d0b8e7010b7789719c4a56c40fe0f61cfdc94fba06b5559b443f47cc14b2e",

@@ -64,6 +64,7 @@ class FakeConn:
     def __init__(self):
         self.info = self._Info()
         self.rows: Dict[str, Dict[str, Any]] = {}
+        self.settings: Dict[str, Dict[str, Any]] = {}
 
     @contextmanager
     def transaction(self):
@@ -83,6 +84,19 @@ class FakeConn:
             return _Result(self.rows.get(str(params[0])))
         if text.startswith("DELETE FROM studio_byok_keys"):
             self.rows.pop(str(params[0]), None)
+            self.settings.pop(str(params[0]), None)  # ON DELETE CASCADE
+            return _Result(None)
+        if text.startswith("SELECT to_regclass('studio_byok_settings')"):
+            return _Result({"ok": True})
+        if text.startswith("SELECT to_regclass('studio_byok_keys') IS NOT NULL AS ok"):
+            return _Result({"ok": True})
+        if text.startswith("SELECT 1 AS one FROM studio_byok_keys"):
+            return _Result({"one": 1} if str(params[0]) in self.rows else None)
+        if text.startswith("SELECT model, effort FROM studio_byok_settings"):
+            return _Result(self.settings.get(str(params[0])))
+        if text.startswith("INSERT INTO studio_byok_settings"):
+            org, model, effort = params
+            self.settings[str(org)] = {"model": model, "effort": effort}
             return _Result(None)
         if text.startswith("SELECT to_regclass"):
             return _Result({"vault": True, "accounts": False})
@@ -346,3 +360,76 @@ def test_turn_runner_keeps_the_sentinel_out_of_the_transcript(monkeypatch):
     body = json.loads(wire[-1])
     assert body["credential_grant"] == {"kind": "api_key", "api_key": SENTINEL}
     _assert_clean({k: v for k, v in body.items() if k != "credential_grant"})
+
+
+# --------------------------------------------------------------------------- #
+# Model and effort settings (BYOK-only, allowlisted, never spend on Leaf credit)
+# --------------------------------------------------------------------------- #
+def test_settings_routes_allowlist_and_need_a_linked_key(vault):
+    client, conn, _kms, _state, org_id = vault
+    url = "/api/studio/byok/settings"
+
+    refused = client.put(url, json={"model": "claude-opus-5-5"})
+    assert refused.status_code == 409 and conn.settings == {}
+
+    assert client.put("/api/studio/byok/key", json={"api_key": SENTINEL}).status_code == 200
+    for bad in ({}, {"model": "claude-fable-5"}, {"model": "claude-opus-4-8"},
+                {"effort": "ultra"}, {"effort": "HIGH"}, {"effort": 5},
+                {"model": "claude-opus-5-5", "thinking_budget": 9999}, [1]):
+        response = client.put(url, json=bad)
+        assert response.status_code == 422, bad
+        assert conn.settings == {}
+
+    ok = client.put(url, json={"model": "claude-opus-5-5", "effort": "xhigh"})
+    assert ok.status_code == 200, ok.text
+    assert ok.headers["cache-control"] == "no-store"
+    assert ok.json()["model"] == "claude-opus-5-5" and ok.json()["effort"] == "xhigh"
+    assert set(ok.json()["efforts"]) == {"low", "medium", "high", "xhigh", "max"}
+    # A partial change keeps the other field; null clears.
+    assert client.put(url, json={"effort": "low"}).json()["model"] == "claude-opus-5-5"
+    cleared = client.put(url, json={"model": None}).json()
+    assert cleared["model"] is None and cleared["effort"] == "low"
+    assert client.get(url).json()["effort"] == "low"
+
+    # Deleting the key deletes the settings with it.
+    client.delete("/api/studio/byok/key")
+    assert conn.settings == {}
+    assert client.get(url).json()["configured"] is False
+
+
+def test_turn_path_applies_stored_model_and_effort_only_to_the_stored_key(monkeypatch):
+    org_id = str(uuid.uuid4())
+    conn, kms = FakeConn(), FakeKms()
+    byok.save_key(conn, org_id, SENTINEL, kms=kms, http=FakeHttp(200), hmac_key=HMAC_KEY)
+    calls: List[Dict[str, Any]] = []
+    client = _turn_client(monkeypatch, org_id, conn, kms, calls)
+
+    # No settings stored: chat defaults to medium, a plan-mode turn to high, model untouched.
+    client.post("/api/sessions/s-byok/messages", json={"text": "hi"})
+    assert calls[-1]["effort"] == "medium" and calls[-1]["model"] is None
+    client.post("/api/sessions/s-byok/messages", json={"text": "build it", "plan_mode": True})
+    assert calls[-1]["effort"] == "high"
+
+    byok.save_settings(conn, org_id, {"model": "claude-opus-5-5", "effort": "max"})
+    client.post("/api/sessions/s-byok/messages", json={"text": "hi"})
+    assert calls[-1]["model"] == "claude-opus-5-5" and calls[-1]["effort"] == "max"
+
+    # A client cannot name the BYOK-only model, on a message or when creating a session.
+    refused = client.post("/api/sessions/s-byok/messages",
+                          json={"text": "hi", "model": "claude-opus-5-5"})
+    assert refused.status_code == 400 and "claude-opus-5-5" in refused.text
+    assert "claude-opus-5-5" not in refused.text.split("choose one of:")[1]
+
+    # No stored key: no effort, no stored model; Leaf-paid turns are unchanged.
+    conn.rows.clear()
+    plain = client.post("/api/sessions/s-byok/messages", json={"text": "hi"})
+    assert plain.status_code == 202
+    assert calls[-1]["effort"] is None and calls[-1]["model"] is None
+
+
+def test_start_turn_forwards_effort_and_byok_model_only_with_the_stored_grant():
+    assert turn_runner.is_client_selectable_model("claude-sonnet-5-5")
+    assert turn_runner.is_allowed_model("claude-opus-5-5")
+    assert not turn_runner.is_client_selectable_model("claude-opus-5-5")
+    assert set(byok.BYOK_EFFORTS) == set(turn_runner.BYOK_EFFORTS)
+    assert set(byok.BYOK_MODELS) - set(turn_runner.ALLOWED_MODELS) == set()

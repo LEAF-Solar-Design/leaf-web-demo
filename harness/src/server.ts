@@ -87,6 +87,7 @@ import type { AgentGrant, ConverseRunner, ConverseTurnInput, HarnessPorts, Harne
   ProjectRepositoryInversePreparationRequest, TenantRepoProvider,
   ProjectRepositorySourceVerificationRequest } from "./ports/index.js";
 import { ALLOWED_MODELS, isAllowedModel } from "./ports/modelAllowlist.js";
+import { BYOK_EFFORTS, BYOK_ONLY_MODELS, isByokEffort } from "./agent/byokEffort.js";
 import { parseWireGrant, wireGrantToAgentGrant } from "./ports/wireGrant.js";
 import { PlanToolName, TurnAnswers } from "./agent/buildPlan.js";
 import { BadMessageError, ConfirmationInvalidError } from "./agent/converseLoop.js";
@@ -737,6 +738,19 @@ export function validateConverseTurnInput(body: Record<string, unknown>): Conver
       };
     }
     input.credential_grant = grant;
+  }
+  // BYOK model and effort ride only with an api_key grant (the org's own key): a turn on Leaf's
+  // credential can neither pick the BYOK-only model nor set an effort level.
+  const ownKey = input.credential_grant?.kind === "api_key";
+  if (!ownKey && typeof body.model === "string" && BYOK_ONLY_MODELS.includes(body.model)) {
+    return { ok: false, message: "model requires an api_key credential_grant" };
+  }
+  if (body.effort !== undefined) {
+    if (!isByokEffort(body.effort)) {
+      return { ok: false, message: `effort must be one of: ${BYOK_EFFORTS.join(", ")}` };
+    }
+    if (!ownKey) return { ok: false, message: "effort requires an api_key credential_grant" };
+    (input as ConverseTurnInput & { effort?: string }).effort = body.effort;
   }
   // OPTIONAL per-turn USD budget (P4-S2), same body path as credential_grant. The app
   // clamps it to LEAF_TURN_BUDGET_MAX_USD; here it is only shape-checked. Absent keeps

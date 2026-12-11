@@ -110,7 +110,14 @@ ALLOWED_MODELS = frozenset({
     "claude-haiku-5-5",
     "claude-haiku-4-5",
     "claude-fable-5",
+    "claude-opus-5-5",
 })
+# Models only an org's own linked key may select (its stored BYOK setting). A
+# client-supplied model never reaches these, so they cannot spend Leaf credit.
+BYOK_ONLY_MODELS = frozenset({"claude-opus-5-5"})
+# Effort levels forwarded to the SDK on a BYOK turn. Lockstep with
+# platform/studio_byok.py BYOK_EFFORTS and harness/src/agent/byokEffort.ts.
+BYOK_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 CONTEXT_PACKET_GRANT_TIMEOUT_S = 2.0
 
@@ -118,6 +125,11 @@ CONTEXT_PACKET_GRANT_TIMEOUT_S = 2.0
 def is_allowed_model(model: Optional[str]) -> bool:
     """True iff `model` is one of the allowed Claude-family ids."""
     return isinstance(model, str) and model in ALLOWED_MODELS
+
+
+def is_client_selectable_model(model: Optional[str]) -> bool:
+    """A model a client request or a stored session may name (never BYOK-only)."""
+    return is_allowed_model(model) and model not in BYOK_ONLY_MODELS
 
 
 # Per-turn USD budget (P4-S2). A request's budget_usd is clamped DOWN to this env
@@ -910,6 +922,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                classifier_hint: Optional[Dict[str, Any]] = None,
                model: Optional[str] = None,
                credential_grant: Optional[Dict[str, Any]] = None,
+               effort: Optional[str] = None,
                images: Optional[List[Dict[str, str]]] = None,
                answers: Optional[Dict[str, Any]] = None,
                budget_usd: Optional[Union[Decimal, float, int]] = None,
@@ -1205,7 +1218,12 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     #     erroring (the app router already 400s unknown ids at the entry).
     #   - credential_grant: forwarded verbatim, NEVER logged, NEVER persisted.
     effective_model = model if model is not None else sess.get("model")
-    if is_allowed_model(effective_model):
+    # effort rides only a turn that runs on the org's own key (credential_grant is
+    # the stored BYOK grant). A BYOK-only model needs the same proof.
+    byok_turn = credential_grant is not None and effort in BYOK_EFFORTS
+    if byok_turn:
+        payload["effort"] = effort
+    if is_allowed_model(effective_model) and (byok_turn or effective_model not in BYOK_ONLY_MODELS):
         payload["model"] = effective_model
     if credential_grant is not None:
         payload["credential_grant"] = credential_grant
