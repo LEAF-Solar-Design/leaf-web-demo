@@ -4917,7 +4917,12 @@ class CustomizationService:
         if change.tool_target in _CAD_PACKAGE_ROOTS:
             self._verified_record_fields(change, set())
             body.update(target=change.tool_target, package_path=body["receipt"]["package_path"])
-        klass = self._change_class(change, changed)
+        # CAD packages (branch-tools/<name>/**, archicad-tools/..., revit-tools/...) are validated
+        # by _verify_branch_stage_policy, not the tenant mutability vocabulary, which claims only
+        # tools/** and config/**. Classifying them there reads every CAD build as "denied" ("no
+        # tenant-repository mutability rule claims ...main.csx"), and the chat model then warned
+        # the user that the build could not land. The class is decorative, so it is left absent.
+        klass = None if change.tool_target in _CAD_PACKAGE_ROOTS else self._change_class(change, changed)
         if klass is not None:
             body["change_class"] = klass
         return body
