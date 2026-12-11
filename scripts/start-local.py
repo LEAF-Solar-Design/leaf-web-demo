@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import importlib.util
 import json
 import os
 import secrets
@@ -329,6 +330,8 @@ def main(argv=None) -> int:
             signal.signal(signal.SIGTERM, previous_term)
             raise
         slim: list[subprocess.Popen] = []
+        slim_job = None
+        slim_launcher = None
         try:
             deadline = time.monotonic() + 600
             while not ready.exists():
@@ -340,6 +343,15 @@ def main(argv=None) -> int:
             ports = json.loads(ready.read_text(encoding="utf-8"))["ports"]
             pro_url = f"http://127.0.0.1:{ports['web']}" if "web" in ports else "(web disabled)"
             if args.slim_dir:
+                if os.name == "nt":
+                    try:
+                        spec = importlib.util.spec_from_file_location(
+                            "_leaf_start_leaf", repo / "scripts" / "start-leaf.py")
+                        slim_launcher = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(slim_launcher)
+                        slim_job = slim_launcher._make_win_job()
+                    except Exception:
+                        slim_launcher = None  # taskkill remains the fallback
                 for name, argv, cwd, extra in slim_commands(
                         args.slim_dir, api_port=args.slim_api_port, web_port=args.slim_web_port,
                         upstream=f"http://127.0.0.1:{ports['app']}", pro_url=pro_url,
@@ -349,6 +361,11 @@ def main(argv=None) -> int:
                                                            if os.name == "nt" else 0),
                                             start_new_session=os.name != "nt")
                     slim.append(proc)
+                    if slim_job is not None:
+                        try:
+                            slim_launcher._assign_to_job(proc)
+                        except Exception:
+                            pass
                     url = (f"http://127.0.0.1:{args.slim_api_port}/api/auth/config"
                            if name == "slim-api" else f"http://127.0.0.1:{args.slim_web_port}/")
                     _wait_http(url, proc, pro)
@@ -372,6 +389,14 @@ def main(argv=None) -> int:
         finally:
             for proc in reversed(slim):
                 _stop_slim(proc)
+            if slim_job is not None:
+                try:
+                    from ctypes import wintypes
+                    k32, job = slim_job
+                    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                    k32.CloseHandle(job)
+                except Exception:
+                    pass
             _stop_pro(pro)
             signal.signal(signal.SIGTERM, previous_term)
     except (OSError, RuntimeError, ValueError) as exc:
