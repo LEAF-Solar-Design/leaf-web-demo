@@ -376,7 +376,7 @@ export function safeLocalReturnTo(value, fallback = '/') {
 // and return true so the caller can reload into an authenticated session.
 export async function handleRedirectCallback() {
   const { isCurrent = () => true } = arguments[0] || {}
-  if (!humanAuthConfigured || !isCurrent()) return false
+  if (isHostAuthMode() || !humanAuthConfigured || !isCurrent()) return false
   const q = window.location.search
   if (!isAuthRedirectCallback(q)) return false
   serviceSession().human()
@@ -384,12 +384,14 @@ export async function handleRedirectCallback() {
   const clean = () => window.history.replaceState({}, document.title, safeLocalReturnTo(returnTo, '/'))
   try {
     const c = await client()
-    if (!c || !isCurrent()) return false
+    if (!c || !isCurrent() || isHostAuthMode()) return false
     const result = await c.handleRedirectCallback()
-    if (!isCurrent()) return false
+    if (!isCurrent() || isHostAuthMode()) return false
     returnTo = result?.appState?.returnTo || returnTo
-    const token = await c.getTokenSilently({ authorizationParams: { audience: await resolveAudience() } })
-    if (!isCurrent()) return false
+    const audience = await resolveAudience()
+    if (!isCurrent() || isHostAuthMode()) return false
+    const token = await c.getTokenSilently({ authorizationParams: { audience } })
+    if (!isCurrent() || isHostAuthMode()) return false
     if (token) storeToken(token)
     if (token) completeCheckoutAuthReturn()
     clean()
@@ -397,12 +399,12 @@ export async function handleRedirectCallback() {
     if (token) {
       try {
         const user = await c.getUser()
-        if (isCurrent()) setAccountEmail(user?.email)
+        if (isCurrent() && !isHostAuthMode()) setAccountEmail(user?.email)
       } catch { /* account display must not prevent authentication */ }
     }
-    return !!token
+    return !isHostAuthMode() && !!token
   } catch (error) {
-    if (!isCurrent()) return false
+    if (!isCurrent() || isHostAuthMode()) return false
     // Auth0's authentication error type carries the transaction appState. Restore
     // its exact local target and permit one clean reload so a checkout fallback
     // is not stranded when the user cancels Universal Login.
@@ -430,7 +432,6 @@ export function isSignedIn() {
 export async function logout(hint) {
   if (isHostAuthMode()) {
     for (const listener of beforeLogoutListeners) { try { await listener() } catch { /* observer */ } }
-    clearComposerDrafts()
     clearAccountIdentity()
     hostSignOut()
     return

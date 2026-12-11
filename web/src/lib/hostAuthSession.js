@@ -7,8 +7,12 @@ function browserStorage() {
   try { return globalThis.localStorage } catch { return null }
 }
 const defaultStorage = (storage) => storage === undefined || (storage != null && storage === browserStorage())
+const bridgeRoute = () => {
+  const path = globalThis.window?.location?.pathname
+  return path === '/app/leaf-platform' || path === '/app/leaf-platform/'
+}
 
-export function createHostAuthSession({ channel, storage = browserStorage(), now = Date.now } = {}) {
+export function createHostAuthSession({ channel, storage = browserStorage(), now = Date.now, isBridgeRoute = bridgeRoute } = {}) {
   let current = Object.freeze({ mode: false, signedIn: false, account: null, generation: 0 })
   let attached = false
   let purged = false
@@ -23,6 +27,7 @@ export function createHostAuthSession({ channel, storage = browserStorage(), now
     } catch { /* browser or SSR */ }
   }
   const applyHostAuthState = (message) => {
+    if (!isBridgeRoute()) return false
     if (!exact(message, ['kind', 'signedIn', 'account']) || message.kind !== 'host_auth_state' ||
       typeof message.signedIn !== 'boolean') return false
     const account = message.account
@@ -47,11 +52,11 @@ export function createHostAuthSession({ channel, storage = browserStorage(), now
   attach()
   return {
     applyHostAuthState,
-    snapshot() { attach(); return current },
+    snapshot() { attach(); return isBridgeRoute() ? current : Object.freeze({ mode: false, signedIn: false, account: null, generation: current.generation }) },
     subscribe(listener) { attach(); listeners.add(listener); return () => listeners.delete(listener) },
     signOut() { post('host_auth_signout') },
     reauth() {
-      if (!current.mode || reauthGeneration === current.generation) return
+      if (!isBridgeRoute() || !current.mode || reauthGeneration === current.generation) return
       reauthGeneration = current.generation
       post('host_auth_reauth')
     },
@@ -76,7 +81,9 @@ export function readAuthClaims(storage) {
     const part = token?.split('.')[1]
     if (!part) return null
     const base64 = part.replace(/-/g, '+').replace(/_/g, '/')
-    const claims = JSON.parse(globalThis.atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')))
+    const bytes = globalThis.atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='))
+    const claims = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(
+      Uint8Array.from(bytes, (char) => char.charCodeAt(0))))
     return typeof claims?.sub === 'string' && claims.sub.trim() ? claims : null
   } catch { return null }
 }

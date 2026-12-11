@@ -1,6 +1,5 @@
 import { guardedText } from './secretGuardTransport.js'
 import { authorityStorage, serviceState } from './serviceAuthSession.js'
-import { hostAuthState, isHostAuthMode, readAuthClaims } from './hostAuthSession.js'
 
 export const COMPOSER_DRAFT_PREFIX = 'leaf.composerDraft.v1:'
 export const COMPOSER_DRAFT_MAX_CHARS = 4000
@@ -20,11 +19,6 @@ export function composerDraftRoute() {
 // issuer + subject, never the bearer itself, and never share a signed-in
 // fallback bucket when the token cannot be decoded.
 export function composerDraftAccountScope(storage = composerDraftStorage()) {
-  if (isHostAuthMode()) {
-    const { signedIn, account } = hostAuthState()
-    if (!signedIn) return 'guest'
-    return account ? `account:${JSON.stringify([account.iss, account.sub])}` : null
-  }
   const service = serviceState(storage)
   if (service.mode) {
     const value = service.identity
@@ -32,11 +26,17 @@ export function composerDraftAccountScope(storage = composerDraftStorage()) {
   }
   try {
     if (!storage) return null
-    if (!storage.getItem('leaf.jwt')) return 'guest'
-    const claims = readAuthClaims(storage)
-    if (typeof claims?.sub !== 'string' || !claims.sub ||
-        typeof claims.iss !== 'string' || !claims.iss) return null
-    return `account:${JSON.stringify([claims.iss, claims.sub])}`
+    const token = storage.getItem('leaf.jwt')
+    if (!token) return 'guest'
+    const part = token.split('.')[1]
+    if (!part) return null
+    const base64 = part.replace(/-/g, '+').replace(/_/g, '/')
+    const bytes = globalThis.atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='))
+    const payload = JSON.parse(decodeURIComponent(Array.from(bytes, (char) =>
+      `%${char.charCodeAt(0).toString(16).padStart(2, '0')}`).join('')))
+    if (typeof payload.sub !== 'string' || !payload.sub ||
+        typeof payload.iss !== 'string' || !payload.iss) return null
+    return `account:${JSON.stringify([payload.iss, payload.sub])}`
   } catch { return null }
 }
 

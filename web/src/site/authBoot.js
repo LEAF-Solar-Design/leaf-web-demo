@@ -49,6 +49,7 @@ export function shouldDeferForAuthCallback(search = window.location.search) {
 // stay on the stage as before.
 // Never throws on a malformed search: the catch falls through to path routing.
 export function bootWantsApp(search, path = window.location.pathname) {
+  if (path === '/app/leaf-platform' || path === '/app/leaf-platform/') return false
   try {
     const q = new URLSearchParams(search)
     if (APP_BOOT_PARAMS.some((k) => q.has(k))) return true

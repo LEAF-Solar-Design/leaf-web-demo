@@ -1,5 +1,4 @@
 import { serviceState, serviceScope, authorityStorage } from './serviceAuthSession.js'
-import { readAuthClaims } from './hostAuthSession.js'
 
 export const RECENT_PROJECTS_KEY = 'leaf.studio.recentProjects.v1'
 export const RECENT_PROJECTS_LIMIT = 5
@@ -20,7 +19,11 @@ export function recentProjectsKey(principal) {
 export function readProjectPrincipal(storage) {
   if (serviceState(storage).mode) return serviceScope(storage)
   try {
-    const claims = readAuthClaims(storage)
+    const target = authorityStorage(storage)
+    const token = target?.getItem('leaf.jwt')
+    const payload = token?.split('.')[1]?.replace(/-/g, '+').replace(/_/g, '/')
+    if (!payload) return null
+    const claims = JSON.parse(globalThis.atob(payload.padEnd(Math.ceil(payload.length / 4) * 4, '=')))
     if (!validId(claims?.sub)) return null
     return JSON.stringify([claims.iss || '', claims.sub, claims.org_id || ''])
   } catch { return null }

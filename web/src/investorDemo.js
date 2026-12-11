@@ -26,6 +26,7 @@ let lastToken = null
 let lastInvestor = false
 export function isInvestorSession(storage) {
   try {
+    if ((storage === undefined || storage === globalThis.localStorage) && isHostAuthMode()) return false
     const token = (storage === undefined ? globalThis.localStorage : storage).getItem(JWT_KEY)
     if (token !== lastToken) {
       lastInvestor = isInvestorToken(token)

@@ -32,7 +32,6 @@ import { config, noteUnauthorized } from '../api.js'
 import { WORKSPACE_ORG_KEY } from '../controllers/workspace/createWorkspaceController.js'
 import { readActiveScope } from '../auth/activeScope.js'
 import { serviceState, serviceHeaders, serviceRequestAuthority } from '../lib/serviceAuthSession.js'
-import { isHostAuthMode } from '../lib/hostAuthSession.js'
 
 const AUTH_KEY = 'leaf.jwt'
 // The actor's platform identity binding. platform/api.py has NO
@@ -80,13 +79,12 @@ function requireUuid(value, label) {
 
 // Read at call time (not module load) so a sign-in mid-session is picked up.
 function identityHeaders(orgId) {
-  const host = isHostAuthMode()
   const service = serviceState()
-  if (!host && service.mode) {
+  if (service.mode) {
     return { ...serviceHeaders(config.apiBase), ...(service.identity?.org_id ? { 'X-Org-Id': service.identity.org_id } : {}) }
   }
   const headers = {}
-  const tok = host ? null : readStored(AUTH_KEY)
+  const tok = readStored(AUTH_KEY)
   if (tok) headers.Authorization = `Bearer ${tok}`
   const org = orgId || readStored(WORKSPACE_ORG_KEY)
   if (org) headers['X-Org-Id'] = org

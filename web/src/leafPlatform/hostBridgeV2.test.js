@@ -1,16 +1,16 @@
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { webcrypto } from 'node:crypto'
 import golden from './__fixtures__/leaf.web-bridge.v1.golden.json'
 import { createLeafHostBridge, PROTOCOL_VERSION_V2 } from './hostBridge.js'
 import { pull } from './drawingSync.js'
-import { applyHostAuthState, hostAuthState, hostReauth } from '../lib/hostAuthSession.js'
+import { applyHostAuthState, createHostAuthSession, hostAuthState, hostReauth, isHostAuthMode, readAuthClaims } from '../lib/hostAuthSession.js'
 import { authHeaders, noteUnauthorized } from '../api.js'
-import { isSignedIn, logout } from '../auth.js'
+import { isSignedIn } from '../auth.js'
+import { isInvestorSession } from '../investorDemo.js'
+import { bootWantsApp } from '../site/authBoot.js'
 import { readActiveScope } from '../auth/activeScope.js'
 import { readAccountIdentity } from '../auth/accountIdentity.js'
 import { authorityKey, serviceHeaders, serviceRequestAuthority, serviceSession, serviceState } from '../lib/serviceAuthSession.js'
-import { composerDraftAccountScope, composerDraftKey, createComposerDraft } from '../lib/composerDraft.js'
-import { listProjectPhotos } from '../projects/api.js'
 
 const id = '11111111-1111-4111-8111-111111111111'
 const versionId = '44444444-4444-4444-4444-444444444444'
@@ -33,7 +33,14 @@ const bridge = (protocolVersion = PROTOCOL_VERSION_V2, kind) => {
   instance.start()
   return { instance, wire, diagnostics, handshake: ready(protocolVersion, kind) }
 }
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
+beforeEach(() => { window.history.replaceState({}, '', '/app/leaf-platform') })
+afterEach(() => {
+  window.history.replaceState({}, '', '/')
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
+  vi.doUnmock('@auth0/auth0-spa-js')
+})
 
 it('strips v2 sessionNonce and v1 sessionKey on ready and unbound handshakes', async () => {
   for (const protocol of [PROTOCOL_VERSION_V2, 'leaf.web-bridge.v1']) for (const kind of ['host_bridge_ready', 'host_bridge_unbound']) {
@@ -160,6 +167,80 @@ it('accepts only public host auth state, purges a legacy JWT and coalesces 401 r
   expect(native.sent).toHaveLength(1)
 })
 
+it('accepts host auth only on the exact bridge route, including its trailing slash', () => {
+  let path = '/app/leaf-platform'
+  const storage = { removeItem: vi.fn() }
+  const session = createHostAuthSession({ channel: channel(), storage,
+    isBridgeRoute: () => path === '/app/leaf-platform' || path === '/app/leaf-platform/' })
+  const state = { kind: 'host_auth_state', signedIn: false, account: null }
+  path = '/app/leaf-platform/other'
+  expect(session.applyHostAuthState(state)).toBe(false)
+  expect(storage.removeItem).not.toHaveBeenCalled()
+  path = '/app/leaf-platform/'
+  expect(session.applyHostAuthState(state)).toBe(true)
+  expect(session.snapshot().mode).toBe(true)
+  path = '/app'
+  expect(session.snapshot().mode).toBe(false)
+  expect(session.applyHostAuthState(state)).toBe(false)
+  window.history.replaceState({}, '', '/app')
+  expect(isHostAuthMode()).toBe(false)
+  expect(applyHostAuthState(state)).toBe(false)
+})
+
+it('does not read the default JWT storage for investor status in host mode', () => {
+  expect(applyHostAuthState({ kind: 'host_auth_state', signedIn: false, account: null })).toBe(true)
+  const read = vi.spyOn(Storage.prototype, 'getItem')
+  expect(isInvestorSession()).toBe(false)
+  expect(isInvestorSession(localStorage)).toBe(false)
+  expect(read).not.toHaveBeenCalled()
+  read.mockRestore()
+})
+
+it('decodes UTF-8 browser JWT claims', () => {
+  window.history.replaceState({}, '', '/app')
+  const claims = { sub: 'person', email: 'josé@example.com' }
+  const payload = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(claims))))
+  localStorage.setItem('leaf.jwt', `header.${payload}.signature`)
+  expect(readAuthClaims()).toEqual(claims)
+})
+
+it('keeps every bridge query on the bridge shell', () => {
+  for (const path of ['/app/leaf-platform', '/app/leaf-platform/']) {
+    for (const search of ['?drawing=123', '?demo=1', '?ops=1', '?code=abc&state=xyz']) {
+      expect(bootWantsApp(search, path)).toBe(false)
+    }
+  }
+})
+
+it('discards redirect callbacks that enter or become host mode', async () => {
+  vi.stubEnv('VITE_AUTH0_DOMAIN', 'auth.example.com')
+  vi.stubEnv('VITE_AUTH0_CLIENT_ID', 'client')
+  vi.stubEnv('VITE_AUTH0_AUDIENCE', 'https://api.example.com/')
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ audience: 'https://api.example.com/' }) }))
+  let finishCallback
+  const authClient = { handleRedirectCallback: vi.fn(() => new Promise(resolve => { finishCallback = resolve })),
+    getTokenSilently: vi.fn().mockResolvedValue('browser-token') }
+  const createAuth0Client = vi.fn(() => authClient)
+  vi.doMock('@auth0/auth0-spa-js', () => ({ createAuth0Client }))
+  vi.resetModules()
+  const host = await import('../lib/hostAuthSession.js')
+  const { handleRedirectCallback } = await import('../auth.js')
+  window.history.replaceState({}, '', '/app/leaf-platform?code=abc&state=xyz')
+  expect(host.applyHostAuthState({ kind: 'host_auth_state', signedIn: false, account: null })).toBe(true)
+  expect(await handleRedirectCallback()).toBe(false)
+  expect(createAuth0Client).not.toHaveBeenCalled()
+
+  window.history.replaceState({}, '', '/app?code=abc&state=xyz')
+  const pending = handleRedirectCallback()
+  await vi.waitFor(() => expect(authClient.handleRedirectCallback).toHaveBeenCalledOnce())
+  window.history.replaceState({}, '', '/app/leaf-platform?code=abc&state=xyz')
+  expect(host.applyHostAuthState({ kind: 'host_auth_state', signedIn: false, account: null })).toBe(true)
+  finishCallback({ appState: { returnTo: '/app' } })
+  expect(await pending).toBe(false)
+  expect(authClient.getTokenSilently).not.toHaveBeenCalled()
+  expect(localStorage.getItem('leaf.jwt')).toBeNull()
+})
+
 it('uses host auth headers when a verified service session is also active', async () => {
   const service = serviceSession()
   const identity = { subject: 'machine', sub: 'machine', iss: 'issuer', org_id: null,
@@ -179,7 +260,7 @@ it('uses host auth headers when a verified service session is also active', asyn
   } finally { service.human() }
 })
 
-it('lets host mode outrank a retained service selector before request guards and project headers', async () => {
+it('lets host mode outrank a retained service selector before request guards', async () => {
   const service = serviceSession()
   service.select(id)
   try {
@@ -192,40 +273,8 @@ it('lets host mode outrank a retained service selector before request guards and
     expect(serviceRequestAuthority().mode).toBe(false)
     expect(authHeaders()).toEqual({})
     expect(isSignedIn()).toBe(true)
-    const fetchImpl = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ photos: [] }) })
-    vi.stubGlobal('fetch', fetchImpl)
-    await listProjectPhotos(id)
-    expect(fetchImpl).toHaveBeenCalledOnce()
-    expect(fetchImpl.mock.calls[0][1].headers).not.toHaveProperty('Authorization')
     applyHostAuthState({ kind: 'host_auth_state', signedIn: false, account: null })
     expect(isSignedIn()).toBe(false)
     expect(serviceRequestAuthority().mode).toBe(false)
   } finally { service.human() }
-})
-
-it('keys host composer drafts by account and clears them on host logout', async () => {
-  localStorage.clear()
-  const native = channel()
-  window.chrome = { webview: native }
-  const account = { sub: 'host-person', iss: 'host-issuer', orgId: null, email: null, expiresAt: null }
-  applyHostAuthState({ kind: 'host_auth_state', signedIn: false, account: null })
-  expect(composerDraftAccountScope()).toBe('guest')
-  expect(isSignedIn()).toBe(false)
-  applyHostAuthState({ kind: 'host_auth_state', signedIn: true, account })
-  const scope = `account:${JSON.stringify([account.iss, account.sub])}`
-  expect(composerDraftAccountScope()).toBe(scope)
-  expect(composerDraftAccountScope({ getItem: () => null })).toBe(scope)
-  applyHostAuthState({ kind: 'host_auth_state', signedIn: true, account: { ...account, sub: 'other-person' } })
-  expect(composerDraftAccountScope()).not.toBe(scope)
-  applyHostAuthState({ kind: 'host_auth_state', signedIn: true, account })
-  const key = composerDraftKey(scope, '/host-draft')
-  localStorage.setItem(key, 'saved draft')
-  const draft = createComposerDraft({ storage: localStorage, accountScope: scope, route: '/pending-draft' })
-  draft.update('pending draft')
-  await logout()
-  expect(localStorage.getItem(key)).toBeNull()
-  draft.flush()
-  expect(localStorage.getItem(draft.key)).toBeNull()
-  expect(native.sent).toContainEqual({ kind: 'host_auth_signout' })
-  draft.dispose()
 })
