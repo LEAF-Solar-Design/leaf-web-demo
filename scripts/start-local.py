@@ -119,7 +119,7 @@ def _b64(data: bytes) -> str:
 
 
 def _redact_env_value(key: str, value: str) -> str:
-    if any(word in key.upper() for word in ("SECRET", "TOKEN", "PASSWORD", "KEY")):
+    if any(word in key.upper() for word in ("SECRET", "TOKEN", "PASSWORD", "KEY", "DATABASE")):
         return "<redacted>"
     try:
         parsed = urllib.parse.urlsplit(value)

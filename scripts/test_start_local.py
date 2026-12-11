@@ -160,13 +160,23 @@ def test_print_env_redacts_full_mode(tmp_path, monkeypatch, capsys):
     assert local.main(["--print-env", "--data-dir", str(tmp_path)]) == 0
     output = capsys.readouterr().out
     env = json.loads(output)
-    assert env["DATABASE_URL"] == "postgresql://leaf:<redacted>@127.0.0.1:5433/leaf"
+    assert env["DATABASE_URL"] == "<redacted>"
     assert env["INHERITED_URL"] == "https://user:<redacted>@example.com/path"
     assert "leaf:pw@" not in output
     assert "user:otherpw@" not in output
     assert env["INHERITED_TOKEN"] == "<redacted>"
     assert all(value == "<redacted>" for key, value in env.items()
                if any(word in key.upper() for word in ("SECRET", "TOKEN", "KEY")))
+
+
+def test_print_env_redacts_database_query_password(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("cryptography")
+    monkeypatch.setenv("DATABASE_URL",
+                       "postgresql://leaf@127.0.0.1:5433/leaf?password=private-password")
+    assert local.main(["--print-env", "--data-dir", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)["DATABASE_URL"] == "<redacted>"
+    assert "private-password" not in output
 
 
 def test_database_url_option_is_rejected(monkeypatch):
