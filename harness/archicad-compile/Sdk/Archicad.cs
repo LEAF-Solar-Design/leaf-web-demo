@@ -113,14 +113,14 @@ public sealed class Archicad : IDisposable
         return data.Count == 0 ? new() : Ids(Call("CreatePolylines", new JsonObject { ["polylinesData"] = data }));
     }
 
-    /// Every element of a type on the plan, e.g. "Slab", "Wall", "Object", "Zone", "Polyline".
+    /// Every element of a type on the plan, e.g. "Slab", "Wall", "Object", "Zone", "PolyLine".
     public List<ElementId> GetElements(string elementType) =>
         Ids(Call("GetElementsByType", new JsonObject { ["elementType"] = elementType }));
 
     /// The user's current selection in Archicad.
     public List<ElementId> GetSelection() => Ids(Call("GetSelectedElements"));
 
-    /// Raw details (type, floor, geometry fields) for elements.
+    /// Raw Tapir 2.2 details (type e.g. "Slab", "Wall", "PolyLine"; floorIndex; details: slabs return zCoordinate, level 0, and polygonOutline with the closing point repeated).
     public JsonArray GetDetails(IEnumerable<ElementId> ids) =>
         Call("GetDetailsOfElements", new JsonObject { ["elements"] = IdArray(ids) })["detailsOfElements"]?.AsArray() ?? new JsonArray();
 
