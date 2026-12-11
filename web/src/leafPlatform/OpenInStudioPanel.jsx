@@ -35,7 +35,7 @@ export default function OpenInStudioPanel({ bridge, disabled = false, onBusyChan
   const live = useRef(true)
   const run = useRef(null)
 
-  useEffect(() => () => { live.current = false; run.current = null }, [])
+  useEffect(() => { live.current = true; return () => { live.current = false; run.current = null } }, [])
   useEffect(() => { onBusyChange(busy) }, [busy, onBusyChange])
   useEffect(() => {
     if (!done) return undefined
