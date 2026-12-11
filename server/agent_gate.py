@@ -1236,6 +1236,14 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
         return _deny(f"entitlement_required: tier lacks '{act.required_capability}'",
                      act=act, extra={"gate": "revalidate"})
 
+    # 5b. studio_direct hard deny. A Studio project session never reaches an
+    # action whose catalog entry says studio_direct == "deny" (platform
+    # self-edits): no approval, grant, or confirmation redemption can unlock
+    # it, and the refusal lands before the rate limit so it burns no budget.
+    if (act.studio_direct == "deny"
+            and _studio_direct_session(str(tenant_id), policy_session_id or session_id)):
+        return _deny("platform_edit_disabled_in_studio", act=act, extra={"gate": "policy"})
+
     # 6. rate limit — per-tenant per-hour by category.
     postgres_store = _using_postgres()
     rate_category = act.rate_limit_category
