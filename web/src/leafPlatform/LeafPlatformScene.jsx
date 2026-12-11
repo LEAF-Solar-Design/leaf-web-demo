@@ -74,7 +74,7 @@ function syncMessage(kind, result, hostName = 'AutoCAD') {
   return `Pulled versions ${versions[0]} to ${versions[versions.length - 1]} into ${hostName}.`
 }
 
-export function DrawingSyncRow({ project, ready, bridge, working, setWorking, host = 'autocad', publishRequest = 0 }) {
+export function DrawingSyncRow({ project, ready, bridge, working, setWorking, host = 'autocad', publishRequest = 0, onPublished, onPendingPullChange }) {
   const [sync, setSync] = useState(null)
   const operation = useRef(null)
   const pendingAck = useRef(null)
@@ -82,6 +82,10 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking, ho
   const lastPublishRequest = useRef(publishRequest)
   const hostName = hostLabel(host)
   const { drawingStoreId, cursor, pendingPull } = sync || {}
+  useEffect(() => {
+    onPendingPullChange?.(!!pendingPull)
+  }, [onPendingPullChange, pendingPull])
+
   useEffect(() => {
     let live = true
     operation.current = null
@@ -157,6 +161,7 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking, ho
       if (result.cursor != null && (!result.reason || (kind === 'pull' && result.applied?.length > 0))) {
         pendingAck.current = { drawingStoreId, cursorVersion: result.cursor, direction: kind }
         void flushAck()
+        if (kind === 'publish') onPublished?.()
       }
       setSync((value) => ({ ...value, cursor: result.cursor ?? value.cursor,
         head: result.cursor != null && !result.reason ? Math.max(value.head ?? 0, result.cursor) : value.head,
@@ -172,7 +177,7 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking, ho
       }
       setWorking((current) => current === token ? false : current)
     }
-  }, [bridge, cursor, drawingStoreId, flushAck, host, hostName, pendingPull, project, ready, setWorking, working])
+  }, [bridge, cursor, drawingStoreId, flushAck, host, hostName, onPublished, pendingPull, project, ready, setWorking, working])
 
   useEffect(() => {
     if (publishRequest <= lastPublishRequest.current || !drawingStoreId || working || operation.current) return
@@ -254,6 +259,7 @@ export default function LeafPlatformScene() {
   const [working, setWorking] = useState(false)
   const [publishPrompt, setPublishPrompt] = useState(null)
   const [publishRequest, setPublishRequest] = useState(0)
+  const [pendingPull, setPendingPull] = useState(false)
   const [sending, setSending] = useState(false)
   const [focusConnect, setFocusConnect] = useState(false)
   const headingRef = useRef(null)
@@ -691,9 +697,10 @@ export default function LeafPlatformScene() {
               ? <>
                 {publishPrompt && <div role="status" className="leaf-platform-summary">
                   <p>{publishPrompt} changed the drawing in {hostName}.</p>
-                  <button type="button" disabled={!!working} onClick={() => { setPublishPrompt(null); setPublishRequest((n) => n + 1) }}>Publish changes to Studio</button>
+                  {pendingPull && <p>Pull the Studio changes first, then publish.</p>}
+                  <button type="button" disabled={!!working || pendingPull} onClick={() => setPublishRequest((n) => n + 1)}>Publish changes to Studio</button>
                 </div>}
-                <DrawingSyncRow key={boundIdentity} project={boundDetail.project} ready={state.ready} bridge={bridge} working={working} setWorking={setWorking} host={host} publishRequest={publishRequest} />
+                <DrawingSyncRow key={boundIdentity} project={boundDetail.project} ready={state.ready} bridge={bridge} working={working} setWorking={setWorking} host={host} publishRequest={publishRequest} onPendingPullChange={setPendingPull} onPublished={() => setPublishPrompt(null)} />
               </>
               : <div className="leaf-platform-summary" aria-label="Drawing sync"><h2>Drawing sync</h2><p>Sync back to {hostName} is coming soon.</p></div>)}
           {state.ready?.capabilities?.runTool === true &&
