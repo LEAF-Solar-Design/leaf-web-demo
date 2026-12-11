@@ -150,6 +150,32 @@ describe("Archicad authoring target", () => {
       expect.objectContaining({ method: "POST", body: JSON.stringify(args) }));
   });
 
+  it("keeps a named Branch iteration in the gate, pending guidance, and tool result", async () => {
+    const store = new FakeSessionStore();
+    const check = vi.fn<ConversePorts["gate"]["check"]>(async () => ({ decision: "allow" }));
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      ...stageJob, target: "branch", tool_target: "branch", tool_name: "draw-box",
+    }));
+    const args = { description: "Fix the box tool", mode: "build", target: "branch", target_tool_name: "draw-box" };
+    const send = await conversation(store, { check }, {
+      async *run({ tools }) {
+        await tools.execute("author_tool", args);
+        yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+      },
+    }, fetchImpl, false);
+
+    const events = await send({ text: args.description });
+    expect(check).toHaveBeenCalledWith("author_tool", args, expect.anything());
+    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith("https://app.example.invalid/api/author",
+      expect.objectContaining({ method: "POST" }));
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))).toEqual(args);
+    expect(events.find(event => event.type === "tool_result")?.data.result).toMatchObject({
+      tool_name: "draw-box", target: "branch",
+    });
+    expect(events.filter(event => event.type === "text_delta").map(event => event.data.text).join(""))
+      .toContain("draw-box");
+  });
+
   it("sends only the approved plan binding, rejects picks, and guides a queued Archicad build", async () => {
     const store = new FakeSessionStore();
     const confirmationId = "archicad-approved-plan";
@@ -205,8 +231,9 @@ describe("Archicad authoring target", () => {
   });
 
   it.each(["queued", "running", "staged", "failed"])("uses tool_target for %s stage guidance without a plan", status => {
-    const view = authorStageModelView({ ...stageJob, status });
+    const view = authorStageModelView({ ...stageJob, status, tool_name: "panel-gap-check" });
     expect(view).toMatchObject({ target: "archicad", guidance: expect.stringContaining("download") });
+    expect(view.tool_name).toBe("panel-gap-check");
     expect(view.status).toBe(status === "staged" || status === "failed" ? status : undefined);
   });
 
@@ -438,6 +465,15 @@ describe("Archicad authoring target", () => {
       plan_confirmation_id: "plan-1",
       target: "branch",
       target_tool_name: "rect-placer",
+      tool_name: "rect-placer",
+    });
+
+    expect(projectAuthorStageResult(JSON.stringify({ ...base, target: "studio", tool_name: "panel-gap-check" }))).toEqual({
+      contract: "leaf.customization-stage-job.v1",
+      change_set_id: base.change_set_id,
+      plan_confirmation_id: "plan-1",
+      target: "studio",
+      tool_name: "panel-gap-check",
     });
 
     expect(projectAuthorStageResult(JSON.stringify({ ...base, tool_target: "archicad" }))).toEqual({
@@ -459,6 +495,7 @@ describe("Archicad authoring target", () => {
       target: "evil-arbitrary-target",
       tool_target: "x".repeat(256),
       target_tool_name: "bad tool name with spaces!",
+      tool_name: "x".repeat(129),
     }));
     expect(rejected).toEqual({
       contract: "leaf.customization-stage-job.v1",
@@ -467,6 +504,7 @@ describe("Archicad authoring target", () => {
     });
     expect(rejected).not.toHaveProperty("target");
     expect(rejected).not.toHaveProperty("target_tool_name");
+    expect(rejected).not.toHaveProperty("tool_name");
     expect(rejected).not.toHaveProperty("summary");
     expect(rejected).not.toHaveProperty("extra_key");
   });

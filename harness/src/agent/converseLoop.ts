@@ -1207,6 +1207,8 @@ export class ConverseLoop {
               description: String(args.description ?? ""),
               ...(args.mode === "build" || args.mode === "one_off" ? { mode: args.mode } : {}),
               ...(args.target === "branch" || args.target === "archicad" ? { target: args.target } : {}),
+              ...(typeof args.target_tool_name === "string" && args.target_tool_name.trim()
+                ? { target_tool_name: args.target_tool_name.trim() } : {}),
               ...(typeof args.confirmation_id === "string"
                 ? { confirmation_id: args.confirmation_id }
                 : {}),
@@ -2857,7 +2859,7 @@ function pendingBuildOf(authored: Record<string, unknown>, target?: "branch" | "
   if (typeof changeSetId !== "string" || !changeSetId) return null;
   const plan = authored.plan && typeof authored.plan === "object" && !Array.isArray(authored.plan)
     ? authored.plan as Record<string, unknown> : {};
-  const name = [plan.tool_name, authored.target_tool_name]
+  const name = [plan.tool_name, authored.target_tool_name, authored.tool_name]
     .find((value): value is string => typeof value === "string" && PENDING_BUILD_TOOL_NAME.test(value));
   const resolvedTarget = stageTargetOf(authored, target);
   return { changeSetId, ...(name ? { toolName: name } : {}), ...(resolvedTarget ? { target: resolvedTarget } : {}) };
@@ -2948,7 +2950,7 @@ export function authorStageModelView(
 ): Record<string, unknown> {
   if (authored?.contract !== "leaf.customization-stage-job.v1") return authored;
   const terminal = authored.status === "staged" || authored.status === "failed";
-  const keep = ["contract", "change_set_id", "plan_confirmation_id", "change_kind", "target_tool_name",
+  const keep = ["contract", "change_set_id", "plan_confirmation_id", "change_kind", "target_tool_name", "tool_name",
     ...(terminal ? ["status", "error"] : [])];
   const view: Record<string, unknown> = {};
   for (const key of keep) if (authored[key] !== undefined) view[key] = authored[key];
@@ -2987,17 +2989,21 @@ export function projectAuthorStageResult(
     return undefined;
   }
   const target = [response.target, response.tool_target, requestedTarget]
-    .find((value): value is "branch" | "archicad" => value === "branch" || value === "archicad");
+    .find((value): value is "studio" | "branch" | "archicad" =>
+      value === "studio" || value === "branch" || value === "archicad");
   const targetToolName = typeof response.target_tool_name === "string"
     && PENDING_BUILD_TOOL_NAME.test(response.target_tool_name)
     ? response.target_tool_name
     : undefined;
+  const toolName = [response.target_tool_name, response.tool_name]
+    .find((value): value is string => typeof value === "string" && PENDING_BUILD_TOOL_NAME.test(value));
   return {
     contract: response.contract,
     change_set_id: response.change_set_id,
     ...(boundedString(response.plan_confirmation_id) ? { plan_confirmation_id: response.plan_confirmation_id } : {}),
     ...(target ? { target } : {}),
     ...(targetToolName ? { target_tool_name: targetToolName } : {}),
+    ...(toolName ? { tool_name: toolName } : {}),
   };
 }
 

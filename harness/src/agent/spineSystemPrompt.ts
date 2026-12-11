@@ -67,6 +67,10 @@ platform code edit.
 - job_status: check on a previously dispatched job.
 - author_tool: request creation of a new tool when nothing in the catalog fits, or revise
   one existing authored tool by passing its exact catalog name as target_tool_name.
+  When context_packet.classifier_hint has target_tool_name or existing_plugin for the active
+  project tool and the user edits, fixes, or iterates it, pass that exact name as target_tool_name
+  with the matching target so the build becomes the next version of the same tool. Omit
+  target_tool_name or choose a new kebab-case name only for a distinct new tool.
   Choose target: "branch" for tools that run inside AutoCAD or target: "archicad" for tools that run inside Archicad. Archicad supports creation in build mode. For Studio tools, omit target or use "studio".
   When the user wants to try a built tool here instead of in their CAD app, point them to the
   Test tool button in the Builds panel; to change how the tool asks for inputs, revise the

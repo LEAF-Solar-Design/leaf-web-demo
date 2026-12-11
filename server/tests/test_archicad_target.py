@@ -261,6 +261,40 @@ def stage_receipt(change, staged, digest, root, files):
     }
 
 
+@pytest.mark.parametrize("target", ["branch", "archicad"])
+def test_plan_off_unpublished_cad_iteration_keeps_tool_name(tmp_path, monkeypatch, stage_environment, target):
+    service, _, admission = stage_environment
+    repo, base, _, _, _, _ = commit_package(tmp_path, target)
+    monkeypatch.setattr(service, "_stage_admission_base", lambda *_, **__: (base, None))
+    monkeypatch.setattr(customization_service, "_bare_repo", lambda _: repo / ".git")
+
+    queued = service.enqueue_stage(**admission, target=target, target_tool_name=NAME)
+    change = service.store.get_change_set(tenant_id=TENANT, change_set_id=queued["change_set_id"])
+    assert queued["change_kind"] == change.change_kind == "create"
+    assert queued["tool_name"] == NAME
+    assert queued["package_path"] == f"{customization_service._CAD_PACKAGE_ROOTS[target]}/{NAME}"
+    assert change.target_tool_name is None
+    assert customization_service._stage_request_details(change) == (admission["description"], NAME)
+
+
+def test_plan_off_published_branch_iteration_stays_revision(monkeypatch, stage_environment):
+    service, _, admission = stage_environment
+    base = "a" * 40
+    monkeypatch.setattr(service, "_stage_admission_base", lambda *_, **__: (base, None))
+    monkeypatch.setattr(service, "_plan_off_revise_target_exists", lambda *_, **__: True)
+    revision = ("prior-change", "b" * 40)
+    revision_base = []
+    monkeypatch.setattr(service, "_branch_revision_base",
+                        lambda *args: revision_base.append(args) or revision)
+
+    queued = service.enqueue_stage(**admission, target="branch", target_tool_name=NAME)
+    change = service.store.get_change_set(tenant_id=TENANT, change_set_id=queued["change_set_id"])
+    assert queued["change_kind"] == change.change_kind == "revise"
+    assert queued["target_tool_name"] == queued["tool_name"] == change.target_tool_name == NAME
+    assert queued["package_path"] == f"branch-tools/{NAME}"
+    assert revision_base == [(TENANT, base, NAME)]
+
+
 @pytest.mark.parametrize("plan_mode", [True, False], ids=["approved-plan", "plan-off-named-create"])
 def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stage_environment, plan_mode):
     service, tenant, admission = stage_environment
