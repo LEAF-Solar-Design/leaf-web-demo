@@ -42,6 +42,7 @@ import type {
   SpineConverseRunner,
   ConverseRunInput,
   ConverseStopReason,
+  ConverseTurnUsage,
   GateClient,
   SessionRecord,
   SessionStore,
@@ -273,7 +274,7 @@ function isPendingStageJob(authored: Record<string, unknown>): boolean {
 }
 
 /** Client errors the app refuses before any author session can spend. */
-const AUTHOR_NO_SPEND_STATUSES = new Set([400, 401, 403, 404, 409, 422]);
+const AUTHOR_NO_SPEND_STATUSES = new Set([400, 401, 403, 404, 409, 422, 429]);
 
 /** The host's plan-bound author call, with the P4-S2c budget argument. */
 type BudgetedPlanAuthor = (
@@ -711,6 +712,10 @@ export class ConverseLoop {
     let emittedText = false;
     let stopReason: ConverseStopReason = "error";
     let sdkSessionId: string | null = null;
+    // Money path (F13): hoisted so the catch below can settle observed model spend.
+    let turnMeter: UsdBudgetMeter | null = null;
+    let lastUsage: ConverseTurnUsage | null = null;
+    let lastSdkCostUsd: number | undefined;
 
     try {
       await store.updateSession(sessionId, { status: "active" });
@@ -740,6 +745,7 @@ export class ConverseLoop {
       // budget leaves it null and the runner refuses the turn as before.
       const budgetMeter = typeof input.budgetUsd === "number" && Number.isFinite(input.budgetUsd)
         && input.budgetUsd > 0 ? new UsdBudgetMeter(input.budgetUsd, this.model) : null;
+      turnMeter = budgetMeter;
       const tools = this.buildExecutor(session, turnId, state, emit, {
         budgetMeter,
         planMode,
@@ -822,6 +828,11 @@ export class ConverseLoop {
           if (ev.text.trim()) emittedText = true;
           await emit("text_delta", { text: ev.text });
         } else if (ev.type === "usage") {
+          lastUsage = { ...ev.usage };
+          if (typeof ev.usage.total_cost_usd === "number" && Number.isFinite(ev.usage.total_cost_usd)
+              && ev.usage.total_cost_usd >= 0) {
+            lastSdkCostUsd = ev.usage.total_cost_usd;
+          }
           await store.appendUsage(sessionId, turnId, ev.usage);
           await emit("turn_usage", { ...ev.usage });
         } else if (ev.type === "done") {
@@ -857,10 +868,41 @@ export class ConverseLoop {
         stopReason === "end_turn" &&
         this.ports.appRun.authorToolFromPlan
       ) {
+        // The fallback runs after turn_usage was emitted: re-emit a settled usage only
+        // when it actually added spend (or hit the cap). A refused fallback adds $0.
+        const beforeFallbackUsd = budgetMeter ? budgetMeter.settleUsd(lastSdkCostUsd) : 0;
         const fallback = await tools.execute("author_tool", {
           plan_confirmation_id: approvedPlanId,
           mode: "build",
         });
+        if (budgetMeter !== null) {
+          const afterFallbackUsd = budgetMeter.settleUsd(lastSdkCostUsd);
+          if (afterFallbackUsd > beforeFallbackUsd || budgetMeter.hit) {
+            // Add only the fallback's own delta to the figure already settled, so spend
+            // counted in the earlier turn_usage is never counted twice.
+            const priorUsd: number = lastUsage !== null && typeof lastUsage.total_cost_usd === "number"
+              ? lastUsage.total_cost_usd : beforeFallbackUsd;
+            const delta = afterFallbackUsd > beforeFallbackUsd ? afterFallbackUsd - beforeFallbackUsd : 0;
+            const { unmetered, ...priorFields }: ConverseTurnUsage = lastUsage ?? {};
+            const stillUnmetered = (unmetered ?? []).filter((n) => n !== "total_cost_usd" && n !== "cost_tokens");
+            const updatedUsage: ConverseTurnUsage = {
+              ...priorFields,
+              cost_tokens: lastUsage?.cost_tokens ?? budgetMeter.costTokens,
+              total_cost_usd: Math.round((priorUsd + delta) * 1_000_000) / 1_000_000,
+              ...(stillUnmetered.length ? { unmetered: stillUnmetered } : {}),
+            };
+            await store.appendUsage(sessionId, turnId, updatedUsage);
+            await emit("turn_usage", { ...updatedUsage });
+            lastUsage = updatedUsage;
+            if (budgetMeter.hit) {
+              stopReason = "cap_hit";
+              await emit("error", {
+                error: { error_code: "cap_hit", message: "turn reached its budget_usd spend cap", retryable: false },
+                degraded_mode: false,
+              });
+            }
+          }
+        }
         if (fallback.isError) {
           const prefix = emittedText ? "\n\n" : "";
           await emit("text_delta", { text: prefix + planBuildFailureText(fallback.content) });
@@ -881,6 +923,21 @@ export class ConverseLoop {
       console.error(
         `[leaf-harness] conversation runner failed code=${runnerDiagnosticCode(e)}`,
       );
+      // Money path (F13): a runner that throws after metering model steps settles the
+      // observed spend, never the full hold. Nothing observed: no usage, fail closed.
+      const meter = turnMeter as UsdBudgetMeter | null;
+      if ((lastUsage as ConverseTurnUsage | null) === null && meter !== null && meter.hasObservedSpend()) {
+        try {
+          const settled: ConverseTurnUsage = {
+            cost_tokens: meter.costTokens,
+            total_cost_usd: meter.settleUsd(),
+          };
+          await store.appendUsage(sessionId, turnId, settled);
+          await emit("turn_usage", { ...settled });
+        } catch {
+          // best-effort; error emission and finalization below must still run
+        }
+      }
       try {
         await emit("error", {
           error: {
@@ -2073,8 +2130,10 @@ export class ConverseLoop {
             } catch (error) {
               if (error instanceof AppRunClientError && error.authorCostUsd !== undefined
                   && Number.isFinite(error.authorCostUsd) && error.authorCostUsd >= 0) {
-                budgetMeter.addExternalUsd(error.authorCostUsd);
-              } else if (!(error instanceof AppRunClientError && AUTHOR_NO_SPEND_STATUSES.has(error.status))) {
+                // An explicit 0 (a pre-model refusal) adds nothing.
+                if (error.authorCostUsd > 0) budgetMeter.addExternalUsd(error.authorCostUsd);
+              } else if (!(error instanceof AppRunClientError
+                  && (AUTHOR_NO_SPEND_STATUSES.has(error.status) || error.harnessNotCalled === true))) {
                 // Unknown, 5xx or timeout: the author may have spent; charge the sub-budget.
                 budgetMeter.addExternalUsd(remainingUsd);
               }

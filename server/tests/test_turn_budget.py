@@ -607,3 +607,79 @@ def test_turn_credential_grant_is_forwarded_server_side_only_while_the_turn_is_a
     captured = capsys.readouterr()
     assert SENTINEL not in captured.out + captured.err
     assert SENTINEL not in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# F13 (money path): a refused author call reports $0 or harness_not_called, so the
+# harness turn meter never charges the whole remaining hold for it.
+# --------------------------------------------------------------------------- #
+import author_quota  # noqa: E402
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("error,status", [
+    (author_quota.AuthorQuotaExceeded("hosted_pro", 2, 2, "2026-12-11"), 429),
+    (author_quota.AuthorQuotaStoreError("store down"), 503),
+])
+def test_pre_harness_quota_refusals_mark_harness_not_called(monkeypatch, route, error, status):
+    client = _author_client(monkeypatch, _FakeService(stage_error=error), recorded="0.25")
+    r = _post_author(client, route, headers=AUTH)
+    assert r.status_code == status, r.text
+    assert r.json()["harness_not_called"] is True
+
+
+def test_customization_gate_auth_off_marks_harness_not_called(monkeypatch):
+    monkeypatch.setattr(deps, "auth_live", lambda: False)
+    denied = author_router._customization_gate(5, TENANT_ID)
+    assert denied is not None and denied.status_code == 503
+    body = json.loads(denied.body)
+    assert body["reason_code"] == "customization_auth_required"
+    assert body["harness_not_called"] is True
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_unconfigured_harness_url_marks_harness_not_called(monkeypatch, route):
+    posts: List[Any] = []
+    service = _harness_stage_service(monkeypatch, lambda url, **kw: posts.append(url))
+    monkeypatch.setattr(customization_service, "_harness_config", lambda: ("", ""))
+    client = _author_client(monkeypatch, service, recorded="0.25")
+    r = _post_author(client, route, headers=AUTH)
+    assert r.status_code == 503, r.text
+    assert r.json()["harness_not_called"] is True
+    assert posts == []
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("status,body", [
+    (400, {"error": {"message": "bad"}}),
+    (401, {"grant_required": True, "error": {"message": "no grant"}}),
+    (403, {"error": {"message": "disabled"}}),
+    (409, {"error": {"message": "authority"}}),
+    (429, {"errorCode": "llm_quota_exhausted"}),
+    (422, {"error": {"message": "budget_usd is only supported for studio authoring"}}),
+])
+def test_pre_model_harness_refusal_reports_zero_author_cost(monkeypatch, route, status, body):
+    service = _harness_stage_service(monkeypatch, lambda url, **kw: _JsonResponse(status, body))
+    client = _author_client(monkeypatch, service, recorded="0.25")
+    r = _post_author(client, route, headers=AUTH)
+    assert r.status_code >= 400, r.text
+    assert r.json()["author_cost_usd"] == 0.0
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_unknown_harness_5xx_without_cost_still_omits_author_cost(monkeypatch, route):
+    service = _harness_stage_service(
+        monkeypatch, lambda url, **kw: _JsonResponse(500, {"error": {"message": "boom"}}))
+    client = _author_client(monkeypatch, service, recorded="0.25")
+    r = _post_author(client, route, headers=AUTH)
+    assert r.status_code >= 500, r.text
+    assert "author_cost_usd" not in r.json()
+
+
+def test_harness_5xx_telemetry_cost_surfaces_as_author_cost(monkeypatch):
+    service = _harness_stage_service(monkeypatch, lambda url, **kw: _JsonResponse(
+        500, {"error": {"message": "boom"}, "telemetry": {"total_cost_usd": 0.11}}))
+    client = _author_client(monkeypatch, service, recorded="0.25")
+    r = _post_author(client, "stage", headers=AUTH)
+    assert r.status_code >= 500, r.text
+    assert r.json()["author_cost_usd"] == 0.11

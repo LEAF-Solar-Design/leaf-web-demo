@@ -69,6 +69,8 @@ export class UsdBudgetMeter {
   private observed = false;
   hit = false;
   private readonly limit: bigint;
+  // Per message.id: the largest step cost and cost-token count already metered.
+  private readonly seenMessages = new Map<string, { units: bigint; tokens: number }>();
 
   constructor(budgetUsd: number, private readonly model: string | undefined) {
     this.limit = usdToUnits(budgetUsd, "floor");
@@ -99,10 +101,35 @@ export class UsdBudgetMeter {
       this.observed = true;
       const message = (msg.message ?? {}) as Record<string, unknown>;
       const usage = (message.usage ?? {}) as Record<string, unknown>;
-      this.estimated += stepUnits(usage, typeof message.model === "string" ? message.model : this.model);
+      const units = stepUnits(usage, typeof message.model === "string" ? message.model : this.model);
+      let tokens = 0;
       for (const key of ["input_tokens", "output_tokens", "cache_creation_input_tokens"]) {
         const v = usage[key];
-        if (typeof v === "number" && Number.isSafeInteger(v) && v > 0) this.costTokenCount += v;
+        if (typeof v === "number" && Number.isSafeInteger(v) && v > 0) tokens += v;
+      }
+      // One API response with several content blocks arrives as several assistant
+      // frames sharing message.id and usage: count it once, adding only monotonic
+      // positive deltas when a later frame of the same message reports more usage.
+      const messageId = typeof message.id === "string" && message.id.length > 0 ? message.id : null;
+      if (messageId !== null) {
+        const prev = this.seenMessages.get(messageId);
+        if (prev === undefined) {
+          this.seenMessages.set(messageId, { units, tokens });
+          this.estimated += units;
+          this.costTokenCount += tokens;
+        } else {
+          if (units > prev.units) {
+            this.estimated += units - prev.units;
+            prev.units = units;
+          }
+          if (tokens > prev.tokens) {
+            this.costTokenCount += tokens - prev.tokens;
+            prev.tokens = tokens;
+          }
+        }
+      } else {
+        this.estimated += units;
+        this.costTokenCount += tokens;
       }
     }
     // Prefer the SDK's own running figure whenever a message carries one.

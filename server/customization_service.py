@@ -287,6 +287,11 @@ def _finite_cost(value: Any) -> float | None:
     return cost if math.isfinite(cost) and cost >= 0 else None
 
 
+# Harness /author/stage refusals that come before any model step (validation, grant,
+# disabled, authority, pool cooldown): a budgeted call spent nothing on them.
+_HARNESS_PRE_MODEL_REFUSAL_STATUSES = frozenset({400, 401, 403, 404, 409, 429})
+
+
 def _author_cost_usd(body: Any) -> float | None:
     """The harness author spend: top-level author_cost_usd, else telemetry.total_cost_usd."""
     if not isinstance(body, Mapping):
@@ -1613,7 +1618,9 @@ class CustomizationService:
         # refusals must also come before the charge (_harness_stage re-checks
         # the URL and raises the identical error).
         if _harness_misconfigured():
-            raise CustomizationServiceError("customization_harness_unavailable", 503)
+            exc = CustomizationServiceError("customization_harness_unavailable", 503)
+            exc.harness_not_called = True
+            raise exc
         # The daily authoring cap is charged HERE, at the last point before
         # authoring spends money, and never refunded. Everything deterministic
         # has already refused above — a disabled rollout, an invalid mode or
@@ -2974,7 +2981,9 @@ class CustomizationService:
                 raise exc
         url, secret = _harness_config()
         if not url:
-            raise CustomizationServiceError("customization_harness_unavailable", 503)
+            exc = CustomizationServiceError("customization_harness_unavailable", 503)
+            exc.harness_not_called = True
+            raise exc
         revision_base = None
         target = getattr(change, "tool_target", None)
         prompt, create_name = _stage_request_details(change)
@@ -3056,9 +3065,17 @@ class CustomizationService:
                     failed_body = response.json()
                 except Exception:  # noqa: BLE001 - an unparseable body reports no spend
                     failed_body = None
-                spent = (_finite_cost(failed_body.get("author_cost_usd"))
-                         if isinstance(failed_body, dict) else None)
+                spent = _author_cost_usd(failed_body)
                 failed_error = failed_body.get("error") if isinstance(failed_body, dict) else None
+                # Money path (F13): a budgeted call the harness refused before any model
+                # step reports no spend; say $0 so the turn meter does not charge the
+                # whole sub-budget. Timeouts and 5xx without a figure stay unknown.
+                status_code = getattr(response, "status_code", None)
+                has_compile = isinstance(failed_error, dict) and failed_error.get("compile") is not None
+                if budget_usd is not None and spent is None and (
+                        status_code in _HARNESS_PRE_MODEL_REFUSAL_STATUSES
+                        or (status_code == 422 and not has_compile)):
+                    spent = 0.0
                 exhausted = (getattr(response, "status_code", None) == 402
                              and isinstance(failed_error, dict)
                              and failed_error.get("message") == "author_budget_exhausted")

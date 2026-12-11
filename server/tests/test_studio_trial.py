@@ -936,3 +936,116 @@ def test_trial_turn_author_stage_request_carries_the_trial_model(mtrial, monkeyp
         {"kind": "api_key", "api_key": TRIAL_KEY}) is None
     assert customization_service.author_model_from_grant(
         {"kind": "api_key", "api_key": TRIAL_KEY, "model": "claude-unknown-1"}) is None
+
+
+# --------------------------------------------------------------------------- #
+# F13 (money path): a guest turn whose tools all fail or are refused settles the
+# measured model tokens through the REAL turn_runner relay, never the full hold.
+# --------------------------------------------------------------------------- #
+_TURN_BUDGET_HELPERS: List[Any] = []
+
+
+def _turn_budget_helpers():
+    """test_turn_budget's turn_runner seams, loaded by path (never re-collected)."""
+    if not _TURN_BUDGET_HELPERS:
+        _TURN_BUDGET_HELPERS.append(_load_sibling("test_turn_budget"))
+    return _TURN_BUDGET_HELPERS[0]
+
+
+def _failed_tool_stream(total_cost_usd, cost_tokens, terminal):
+    stream: List[Dict[str, Any]] = []
+    for tool in ("author_tool", "run_capability", "create_blank_drawing"):
+        stream.append({"type": "tool_call", "data": {"tool": tool}})
+        stream.append({"type": "tool_result", "data": {"tool": tool, "ok": False, "summary": "refused"}})
+    stream.append({"type": "turn_usage", "data": {"total_cost_usd": total_cost_usd, "cost_tokens": cost_tokens}})
+    if terminal == "error":
+        stream.append({"type": "error", "data": {"error": {"error_code": "internal", "message": "failed"}}})
+    else:
+        stream.append({"type": "turn_complete", "data": {"stop_reason": "end_turn"}})
+    return stream
+
+
+def _real_relay(monkeypatch, backend, streams: List[List[Dict[str, Any]]]):
+    """Route trial turns through the real turn_runner.start_turn; each harness
+    POST answers the next scripted NDJSON stream."""
+    helpers = _turn_budget_helpers()
+    pending = list(streams)
+
+    def post(url, *, data=None, **_kw):
+        return helpers._NdjsonResponse(pending.pop(0))
+
+    relay = helpers._patch_turn_env(monkeypatch, post, tenant=ORG_ID)
+    fakes = Fakes()
+    studio_trial.set_services(studio_trial.TrialServices(
+        ledger=backend.ledger,
+        provision_workspace=fakes.provision,
+        verify_turnstile=fakes.verify_turnstile,
+        start_turn=turn_runner.start_turn,
+        read_versions=lambda cfg, b: {"active_tool_id": None, "built_tools": [],
+                                      "seen_project": b.project_id},
+        read_drawing=lambda cfg, b: {"intake": {"drawing": b.drawing_id}},
+        turn_context=lambda cfg, b, tier: (cfg.org_id, None),
+    ))
+    return relay
+
+
+def _dollar_trial_env(monkeypatch):
+    monkeypatch.setenv("LEAF_TRIAL_CREDIT_USD", "1.00")
+    monkeypatch.setenv("LEAF_TRIAL_IP_DAILY_USD", "2.00")
+    monkeypatch.setenv("LEAF_TRIAL_MODEL", "claude-haiku-5-5")
+
+
+@pytest.mark.parametrize("terminal", ["end_turn", "error"])
+def test_failed_tool_guest_turn_settles_model_tokens_through_the_real_relay(trial, monkeypatch, terminal):
+    backend, _fakes, client = trial
+    _dollar_trial_env(monkeypatch)
+    relay = _real_relay(monkeypatch, backend, [_failed_tool_stream(0.045, 26404, terminal)])
+    body, cookie = _guest(client)
+    guest_id = body["guest_id"]
+    ip_cap = f"trial_ip:{studio_trial.ip_hash('198.51.100.7')}"
+    response = _turn(client, cookie)
+    assert response.status_code == 202, response.text
+    assert response.json()["hold_usd"] == "1.000000"
+    assert relay.released.wait(5.0), "relay never finalized the turn"
+    granted, settled = backend.account(guest_id)
+    assert (granted, settled) == (Decimal("1.00"), Decimal("0.045000"))
+    assert granted - settled == Decimal("0.955000")
+    assert backend.open_holds(guest_id) == 0
+    assert backend.cap_micro("trial_day") == 45_000
+    assert backend.cap_micro(ip_cap) == 45_000
+    credit = client.get("/api/trial/me", headers=_h(cookie)).json()["credit"]
+    assert credit["remaining_usd"] == "0.955000" and credit["exhausted"] is False
+
+
+def test_four_failed_tool_guest_turns_charge_only_their_model_tokens(trial, monkeypatch):
+    backend, _fakes, client = trial
+    _dollar_trial_env(monkeypatch)
+    costs = [0.04, 0.045, 0.035, 0.04]
+    relay = _real_relay(monkeypatch, backend,
+                        [_failed_tool_stream(cost, 20000, "end_turn") for cost in costs])
+    body, cookie = _guest(client)
+    guest_id = body["guest_id"]
+    for _ in costs:
+        response = _turn(client, cookie)
+        assert response.status_code == 202, response.text
+        assert relay.released.wait(5.0), "relay never finalized the turn"
+        relay.released.clear()
+        assert backend.open_holds(guest_id) == 0
+    assert backend.account(guest_id) == (Decimal("1.00"), Decimal("0.160000"))
+    assert backend.open_holds(guest_id) == 0
+    assert backend.cap_micro("trial_day") == 160_000
+    assert backend.cap_micro(f"trial_ip:{studio_trial.ip_hash('198.51.100.7')}") == 160_000
+    credit = client.get("/api/trial/me", headers=_h(cookie)).json()["credit"]
+    assert credit["remaining_usd"] == "0.840000" and credit["exhausted"] is False
+
+
+def test_zero_measured_usage_settles_at_zero_and_releases_every_cap(trial):
+    backend, fakes, client = trial
+    body, cookie = _guest(client)
+    assert _turn(client, cookie).status_code == 202
+    assert backend.cap_micro("trial_day") == 250000
+    fakes.terminal()("turn-1", {"total_cost_usd": 0}, "error")
+    assert backend.account(body["guest_id"]) == (Decimal("0.25"), Decimal("0"))
+    assert backend.open_holds(body["guest_id"]) == 0
+    assert backend.cap_micro("trial_day") == 0
+    assert backend.cap_micro(f"trial_ip:{studio_trial.ip_hash('198.51.100.7')}") == 0

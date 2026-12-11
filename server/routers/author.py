@@ -887,6 +887,8 @@ def _quota_exceeded_response(tenant_id: str,
     usage = author_quota.usage_policy()
     body = usage.daily_author_envelope(tenant_id, exc.tier, exc.limit, exc.used)
     body["degraded_mode"] = False  # the wire schema requires a boolean
+    # Refused before any harness call: the turn meter must charge nothing for it.
+    body["harness_not_called"] = True
     return JSONResponse(status_code=429, content=body)
 
 
@@ -895,9 +897,11 @@ def _quota_store_error(exc: author_quota.AuthorQuotaStoreError) -> JSONResponse:
     would silently restore the unbounded state this gate exists to end. Type only
     in the log: a store error message can carry a connection string, and the code
     is absent from _CALLER_DRIVEN_CODES on purpose, so this warns."""
-    return _customization_error(CustomizationServiceError(
+    error = CustomizationServiceError(
         "author_quota_unavailable", 503,
-        diagnostic_code="author_quota_store_failed", cause=exc))
+        diagnostic_code="author_quota_store_failed", cause=exc)
+    error.harness_not_called = True
+    return _customization_error(error)
 
 
 def _legacy_quota_denied(tenant: Any) -> JSONResponse | None:
@@ -941,9 +945,9 @@ def _legacy_quota_denied(tenant: Any) -> JSONResponse | None:
 def _customization_gate(wave: int, tenant: Any) -> JSONResponse | None:
     """Reject unsafe or disabled lifecycle calls before opening SQLite."""
     if not deps.auth_live():
-        return _customization_error(
-            CustomizationServiceError("customization_auth_required", 503)
-        )
+        error = CustomizationServiceError("customization_auth_required", 503)
+        error.harness_not_called = True
+        return _customization_error(error)
     tenant_id = str(tenant).strip()
     if not is_valid_tenant_id(tenant_id):
         return _customization_error(

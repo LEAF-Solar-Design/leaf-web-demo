@@ -1179,3 +1179,227 @@ describe("P4-S2c-1: shared UsdBudgetMeter", () => {
     expect(() => meter.addExternalUsd(-1)).toThrow("converse_turn_budget_invalid");
   });
 });
+
+// --------------------------------------------------------------------------- //
+// F13 (money path): a failed or refused guest turn charges actual model tokens only.
+// --------------------------------------------------------------------------- //
+
+// One Haiku API response (text + tool_use blocks) as metered on staging: 4,521,025
+// units = $0.04521025, ceiled to $0.045211; cost tokens 10 + 1,333 + 25,061.
+const HAIKU_STEP = {
+  input_tokens: 10, output_tokens: 1_333, cache_creation_input_tokens: 25_061, cache_read_input_tokens: 72_090,
+};
+
+function haikuFrame(id: string, usage: Record<string, number>, text = "t") {
+  return {
+    type: "assistant", session_id: "sdk-1",
+    message: { id, model: "claude-haiku-5-5", content: [{ type: "text", text }], usage },
+  };
+}
+
+describe("F13: UsdBudgetMeter counts one API message once", () => {
+  it("dedupes frames sharing message.id and adds only monotonic deltas", () => {
+    const meter = new UsdBudgetMeter(1.0, "claude-haiku-5-5");
+    meter.observe(haikuFrame("msg_1", HAIKU_STEP));
+    meter.observe(haikuFrame("msg_1", HAIKU_STEP));
+    expect(meter.settleUsd()).toBe(0.045211); // never ~2x (0.090421)
+    expect(meter.costTokens).toBe(26_404);
+    meter.observe(haikuFrame("msg_2", { input_tokens: 100, output_tokens: 20 }));
+    expect(meter.settleUsd()).toBe(0.045411);
+    expect(meter.costTokens).toBe(26_524);
+    meter.observe(haikuFrame("msg_1", { ...HAIKU_STEP, output_tokens: 1_433 }));
+    expect(meter.settleUsd()).toBe(0.045911);
+    expect(meter.costTokens).toBe(26_624);
+    meter.observe(haikuFrame("msg_1", HAIKU_STEP)); // a smaller repeat never subtracts or re-adds
+    expect(meter.settleUsd()).toBe(0.045911);
+    expect(meter.costTokens).toBe(26_624);
+  });
+
+  it("settles a live ConverseSdkRunner turn at the single-count cost", async () => {
+    const sdk = {
+      query: () => (async function* () {
+        yield haikuFrame("msg_1", HAIKU_STEP, "one");
+        yield haikuFrame("msg_1", HAIKU_STEP, "one");
+        yield { ...CONVERSE_RESULT, total_cost_usd: 0.001 };
+      })(),
+      tool: (name: string, _description: string, _shape: unknown, handler: unknown) => ({ name, handler }),
+      createSdkMcpServer: (options: Record<string, unknown>) => ({ ...options }),
+    };
+    const events = await converseTurn(sdk, { budget_usd: 1.0 });
+    expect(usageOf(events).total_cost_usd).toBe(0.045211);
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "end_turn" });
+  });
+});
+
+type SpineScriptItem =
+  | { step: Step }
+  | { call: string; args: Record<string, unknown> }
+  | { message: unknown };
+
+/** A converse SDK that calls any spine tool handler between steps. */
+function spineToolSdk(script: SpineScriptItem[], toolResults: ToolCallResult[]) {
+  return {
+    query: ({ options }: { options: Record<string, unknown> }) => {
+      const abort = options.abortController as AbortController;
+      const servers = options.mcpServers as Record<string, { tools?: Array<{ name: string; handler: (a: Record<string, unknown>) => Promise<ToolCallResult> }> }>;
+      return (async function* () {
+        for (const item of script) {
+          if (abort.signal.aborted) return;
+          if ("step" in item) {
+            yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: item.step.text } } };
+            yield { type: "assistant", session_id: "sdk-1", message: { content: [{ type: "text", text: item.step.text }], usage: item.step.usage } };
+          } else if ("call" in item) {
+            const handler = servers.spine.tools!.find((t) => t.name === item.call)?.handler;
+            try {
+              toolResults.push(handler
+                ? await handler(item.args)
+                : { content: [{ type: "text", text: `missing ${item.call}` }], isError: true });
+            } catch (e) {
+              toolResults.push({ content: [{ type: "text", text: String(e) }], isError: true });
+            }
+          } else {
+            yield item.message;
+          }
+        }
+      })();
+    },
+    tool: (name: string, _description: string, _shape: unknown, handler: unknown) => ({ name, handler }),
+    createSdkMcpServer: (options: Record<string, unknown>) => ({ ...options }),
+  };
+}
+
+async function budgetedLoopTurn(runner: ConversePorts["runner"], appRun: FakeAppRunClient, budgetUsd: number) {
+  const store = new FakeSessionStore();
+  const gate = { check: async () => ({ decision: "allow" as const }) };
+  const loop = new ConverseLoop({ runner, appRun, store, gate } as unknown as ConversePorts, { model: "claude-sonnet-5-5" });
+  const session = await loop.createOrGetSession("budget-tenant", "rooftop_demo");
+  const { turnId, done } = await loop.handleMessage({
+    text: "build a panel gap checker",
+    sessionId: session.session_id,
+    tenantId: "budget-tenant",
+    contextPacket: {},
+    authoritySessionId: "app-budget-session",
+    authorityTurnId: "app-budget-turn",
+    budgetUsd,
+  });
+  await done;
+  return (await store.eventsAfter(session.session_id, 0))
+    .filter((event) => event.turn_id === turnId) as unknown as HarnessTurnEvent[];
+}
+
+describe("F13: a refused author_tool call never charges the remaining hold", () => {
+  const refusals: Array<[string, () => AppRunClientError]> = [
+    ["409 stage_authority_invalid", () => new AppRunClientError("refused", 409, "stage_authority_invalid")],
+    ["429 author_quota_exceeded", () => new AppRunClientError("quota", 429, "author_quota_exceeded")],
+    ["503 harness_not_called", () => new AppRunClientError("store", 503, "author_quota_unavailable", undefined, true)],
+    ["502 with author_cost_usd 0", () => new AppRunClientError("job failed", 502, "customization_author_job_failed", 0)],
+  ];
+
+  for (const [name, refusal] of refusals) {
+    it(`charges only model tokens on ${name}`, async () => {
+      const appRun = new FakeAppRunClient();
+      let calls = 0;
+      appRun.authorResponder = () => {
+        calls += 1;
+        if (calls === 1) throw refusal();
+        return { ...AUTHORED, author_cost_usd: 0 };
+      };
+      const { events, toolResults } = await budgetedAuthorTurn([
+        STEP_ONE,
+        { author: [AUTHOR_CALL, { description: "try again" }] },
+        { message: CONVERSE_RESULT },
+      ], appRun, 1.0);
+      expect(toolResults[0].isError).toBe(true);
+      expect(appRun.authorCalls).toHaveLength(2); // the next call is not budget_exhausted
+      expect(toolResults[1].content[0].text).not.toContain("budget_exhausted");
+      expect(usageOf(events).total_cost_usd).toBe(0.06);
+      expect(events.at(-1)!.data).toEqual({ stop_reason: "end_turn" });
+    });
+  }
+
+  it("settles an all-refused mixed tool turn at the model tokens only", async () => {
+    const appRun = new FakeAppRunClient();
+    appRun.authorResponder = () => {
+      throw new AppRunClientError("quota", 429, "author_quota_exceeded");
+    };
+    Object.assign(appRun, {
+      createBlankDrawing: vi.fn(async () => {
+        throw new AppRunClientError("forbidden", 403);
+      }),
+    });
+    const toolResults: ToolCallResult[] = [];
+    const grant = await new FakeOAuthGrantProvider().getGrant("budget-tenant");
+    const runner = new ConverseSdkRunner({
+      grant, model: "claude-sonnet-5-5",
+      sdkImport: async () => spineToolSdk([
+        STEP_ONE,
+        { call: "run_capability", args: { tool: "not-in-catalog" } },
+        { call: "author_tool", args: AUTHOR_CALL },
+        { call: "author_tool", args: { description: "again" } },
+        { call: "create_blank_drawing", args: { target: "current_project" } },
+        { message: CONVERSE_RESULT },
+      ], toolResults),
+    });
+    const events = await budgetedLoopTurn(runner, appRun, 1.0);
+    expect(toolResults).toHaveLength(4);
+    expect(toolResults.every((r) => r.isError === true)).toBe(true);
+    for (const ev of events.filter((e) => e.type === "tool_result")) expect(ev.data.ok).toBe(false);
+    expect(usageOf(events).total_cost_usd).toBe(0.06);
+    expect(events.at(-1)!.data).toEqual({ stop_reason: "end_turn" });
+  });
+});
+
+describe("F13: a runner that throws after metered spend settles that spend", () => {
+  it("emits turn_usage before error{internal} with the observed model tokens", async () => {
+    const runner: ConversePorts["runner"] = {
+      // eslint-disable-next-line require-yield
+      async *run(input) {
+        input.budgetMeter!.observe({ type: "assistant", message: { id: "m1", usage: SONNET_STEP } });
+        throw new Error("unexpected_runner_crash");
+      },
+    };
+    const events = await budgetedLoopTurn(runner, new FakeAppRunClient(), 1.0);
+    const types = events.map((e) => e.type);
+    const usageAt = types.indexOf("turn_usage");
+    const errorAt = types.indexOf("error");
+    expect(usageAt).toBeGreaterThanOrEqual(0);
+    expect(usageAt).toBeLessThan(errorAt);
+    expect(usageOf(events)).toMatchObject({ total_cost_usd: 0.06, cost_tokens: 12_000 });
+    expect((events[errorAt].data.error as Record<string, unknown>).error_code).toBe("internal");
+  });
+
+  it("emits no turn_usage when it throws before any metered step (fails closed)", async () => {
+    const runner: ConversePorts["runner"] = {
+      // eslint-disable-next-line require-yield
+      async *run() {
+        throw new Error("unexpected_runner_crash");
+      },
+    };
+    const events = await budgetedLoopTurn(runner, new FakeAppRunClient(), 1.0);
+    expect(events.some((e) => e.type === "turn_usage")).toBe(false);
+    expect(events.some((e) => e.type === "error")).toBe(true);
+  });
+});
+
+describe("F13: HttpAppRunClient reads harness_not_called", () => {
+  function client(response: () => Response) {
+    const fetchImpl = vi.fn<typeof fetch>(async () => response());
+    return new HttpAppRunClient({ baseUrl: "http://app.test", dispatchSecret: "fixture", fetchImpl });
+  }
+
+  it("sets harnessNotCalled only when the app body says so", async () => {
+    const refused = await client(() => Response.json({
+      error: { message: "quota store unavailable" }, reason_code: "author_quota_unavailable", harness_not_called: true,
+    }, { status: 503 })).authorTool("t1", "describe", "build", "key-1", undefined, undefined, undefined, 0.19)
+      .then(() => null, (e: unknown) => e);
+    expect(refused).toBeInstanceOf(AppRunClientError);
+    expect((refused as AppRunClientError).status).toBe(503);
+    expect((refused as AppRunClientError).harnessNotCalled).toBe(true);
+
+    const timeout = await client(() => Response.json({ error: { message: "gateway" } }, { status: 504 }))
+      .authorTool("t1", "describe", "build", "key-2", undefined, undefined, undefined, 0.19)
+      .then(() => null, (e: unknown) => e);
+    expect(timeout).toBeInstanceOf(AppRunClientError);
+    expect((timeout as AppRunClientError).harnessNotCalled).toBeUndefined();
+  });
+});
