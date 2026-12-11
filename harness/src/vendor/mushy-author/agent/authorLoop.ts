@@ -630,6 +630,7 @@ export class AuthorLoop {
           : target === "revit" ? revitTargetPrompt(request.toolName)
           : withApprovedToolName(branchTargetPrompt(revision), request.toolName), repoDir, grant,
         ...(scriptHost ? { target, toolName: request.toolName } : {}),
+        ...(request.budgetUsd !== undefined ? { budgetUsd: request.budgetUsd } : {}),
         fsTenantRepo: new FsTenantRepo(repoDir),
         submitBranchToolProposal: async proposal => {
           if (submission) throw new AuthorLoopError("V16: only one branch package may be submitted", 422);
@@ -731,7 +732,14 @@ export class AuthorLoop {
       return { submission, run };
     } catch (error) {
       failure = error;
-      if (error instanceof BranchAuthorFailure) throw new AuthorLoopError(error.message, 422, [], error.reason, error.compile);
+      const spendError = authorSpendError(error);
+      if (spendError !== error) throw spendError;
+      if (error instanceof BranchAuthorFailure) {
+        throw withAuthorCostUsd(
+          new AuthorLoopError(error.message, 422, [], error.reason, error.compile),
+          authorCostOf(error),
+        );
+      }
       throw error;
     } finally {
       sessionOpen = false;
@@ -1499,11 +1507,6 @@ export class AuthorLoop {
       if ((request.target === "archicad" || request.target === "revit") && (request.targetToolName !== undefined || request.revisionBaseCommit !== undefined)) {
         throw new AuthorLoopError(`${request.target === "revit" ? "Revit" : "Archicad"} revisions are unavailable`, 422);
       }
-      // P4-S2c: only the studio author runner meters USD; never run a budgeted
-      // staging on a runner that cannot enforce the cap (fails closed).
-      if (request.budgetUsd !== undefined && request.target !== undefined && request.target !== "studio") {
-        throw new AuthorLoopError("budget_usd is only supported for studio authoring", 422);
-      }
       const result = await this.stageInner(tenantId, description, request, scrub);
       progress("complete");
       return result;
@@ -1699,6 +1702,7 @@ export class AuthorLoop {
             ...history,
             code: submission.contents["main.csx"], preview: run.preview,
             ...(run.telemetry ? { telemetry: run.telemetry } : {}),
+            ...(typeof run.telemetry?.total_cost_usd === "number" ? { author_cost_usd: run.telemetry.total_cost_usd } : {}),
           };
         }
         if (request.targetToolName) {

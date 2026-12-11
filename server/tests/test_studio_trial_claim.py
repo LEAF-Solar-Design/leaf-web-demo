@@ -1252,3 +1252,33 @@ def test_project_sample_drawing_context_resolves_rooftop_demo_intake(trial_db, m
     assert resp.status_code == 200, resp.text
     intake = resp.json()["intake"]
     assert sum(len(intake.get(kind) or []) for kind in ("polylines", "inserts", "faces3d")) > 0
+
+
+def test_guest_backedge_uses_live_trial_binding_and_head(trial_db, monkeypatch):
+    import deps
+    import session_store
+    import trial_actor
+
+    a, b = _provisioned_guest(trial_db), _provisioned_guest(trial_db)
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    monkeypatch.setenv("LEAF_TRIAL_AUTHORING_SANDBOX", "e2b")
+    monkeypatch.setattr(session_store, "active_turn_subject",
+                        lambda sid, _turn, org, _max: a.guest_id if org == ORG_ID else None)
+    for resolver in (deps.stage_author_identity, deps.backedge_run_identity):
+        own = resolver(deps.backedge_tenant(ORG_ID), a.session_id, "turn-a")
+        assert own.subject == a.guest_id and own.tier == "hosted_free"
+        assert trial_actor.resolve_trial_actor(own).project_id == uuid.UUID(a.project_id)
+        assert resolver(deps.backedge_tenant(ORG_ID), b.session_id, "turn-a") is None
+        assert resolver(deps.backedge_tenant(ORG_A), a.session_id, "turn-a") is None
+    binding = trial_db.backend.ledger.lookup(a.guest_id)
+    drawing = studio_trial.read_drawing(trial_db.cfg, binding)
+    assert drawing["drawing_id"] == a.drawing_id
+    assert drawing["version_id"] == a.version_id
+    assert sum(len(drawing["intake"].get(kind) or [])
+               for kind in ("polylines", "inserts", "faces3d")) > 0
+    trial_db.backend.ledger.claim(trial_db.cfg, a.guest_id, org_id=ORG_A,
+                                  binding_id=None, project_name=None)
+    assert deps.stage_author_identity(deps.backedge_tenant(ORG_ID), a.session_id, "turn-a") is None
+    assert deps.backedge_run_identity(deps.backedge_tenant(ORG_ID), a.session_id, "turn-a") is None
+    with pytest.raises(trial_actor.TrialActorRefused):
+        studio_trial.read_drawing(trial_db.cfg, binding)

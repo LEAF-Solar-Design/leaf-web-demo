@@ -420,22 +420,25 @@ def test_author_budget_without_authority_is_clamped(monkeypatch, route):
 
 @pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize("fields,recorded", [({"budget_usd": 0.2}, None), ({}, "0.25")])
-def test_budgeted_branch_target_is_refused(monkeypatch, route, fields, recorded):
+def test_budgeted_branch_target_runs_synchronously(monkeypatch, route, fields, recorded):
     service = _FakeService()
     client = _author_client(monkeypatch, service, recorded=recorded)
     r = _post_author(client, route, headers=AUTH, target="branch", **fields)
-    assert r.status_code == 422, r.text
-    assert r.json()["reason_code"] == "budget_target_unsupported"
-    assert service.calls == []
+    assert r.status_code == 200, r.text
+    assert [name for name, _ in service.calls] == ["stage"]
+    assert service.calls[0][1]["target"] == "branch"
+    assert service.calls[0][1]["budget_usd"] == Decimal("0.2" if fields else "0.25")
+    assert "credential_grant" in service.calls[0][1]
 
 
-def test_service_stage_refuses_budgeted_cad_targets_and_bad_budgets():
+def test_service_stage_accepts_budgeted_cad_targets_and_rejects_bad_budgets():
     service = CustomizationService.__new__(CustomizationService)
-    for target in ("branch", "archicad"):
+    for target in ("branch", "archicad", "revit"):
         with pytest.raises(CustomizationServiceError) as exc:
             service.stage(tenant=TENANT_ID, description="x", mode="build", idempotency_key="k",
                           target=target, budget_usd=Decimal("0.25"))
-        assert (exc.value.code, exc.value.status_code) == ("budget_target_unsupported", 422)
+        assert exc.value.code not in {"budget_target_unsupported", "archicad_target_unavailable",
+                                      "revit_target_unavailable"}
     for bad in (0.25, Decimal("0"), Decimal("NaN"), "0.25"):
         with pytest.raises(CustomizationServiceError) as exc:
             service.stage(tenant=TENANT_ID, description="x", mode="build", idempotency_key="k",

@@ -617,7 +617,7 @@ const MAX_CONTEXT_PACKET_DEPTH = 32;
  * branch/archicad runners do not meter USD, so a budget there fails closed with 422).
  * credential_grant follows the /turn contract. The grant is never logged.
  */
-export function parseAuthorSpendFields(body: Record<string, unknown>):
+export function parseAuthorSpendFields(body: Record<string, unknown>, options?: { allowCadTargetBudget?: boolean }):
   | { ok: true; options: { budgetUsd?: number; credentialGrant?: AgentGrant } }
   | { ok: false; status: 400 | 422; message: string } {
   const options: { budgetUsd?: number; credentialGrant?: AgentGrant } = {};
@@ -626,7 +626,7 @@ export function parseAuthorSpendFields(body: Record<string, unknown>):
     if (typeof budget !== "number" || !Number.isFinite(budget) || budget <= 0) {
       return { ok: false, status: 400, message: "budget_usd must be a finite number > 0" };
     }
-    if (body.target !== undefined && body.target !== "studio") {
+    if (!options?.allowCadTargetBudget && body.target !== undefined && body.target !== "studio") {
       return { ok: false, status: 422, message: "budget_usd is only supported for studio authoring" };
     }
     options.budgetUsd = budget;
@@ -1765,7 +1765,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
         if (target !== undefined && target !== "studio" && target !== "branch" && target !== "archicad" && target !== "revit") {
           return send(res, 400, { error: { message: 'target must be "studio", "branch", "archicad", or "revit"' } });
         }
-        const spend = parseAuthorSpendFields(body);
+        const spend = parseAuthorSpendFields(body, { allowCadTargetBudget: true });
         if (!spend.ok) return send(res, spend.status, { error: { message: spend.message } });
         const toolName = PlanToolName.optional().safeParse(body.toolName);
         if (!toolName.success) {

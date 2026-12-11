@@ -213,11 +213,21 @@ def test_revit_package_host_range_and_pick_refusal():
     assert "V7" in {f["rule"] for f in checked.failures}
 
 
-def test_revit_budgeted_stage_fails_closed(stage_environment):
+def test_revit_budgeted_stage_reaches_synchronous_admission(stage_environment, monkeypatch):
     service, _, admission = stage_environment
-    with pytest.raises(CustomizationServiceError, match="budget_target_unsupported") as error:
+    def admitted(*_args, **_kwargs):
+        raise CustomizationServiceError("stage_admission_reached", 409)
+    monkeypatch.setattr(service, "_stage_admission_base", admitted)
+    with pytest.raises(CustomizationServiceError, match="stage_admission_reached") as error:
         service.stage(**admission, target="revit", budget_usd=Decimal("1.00"))
-    assert error.value.status_code == 422
+    assert error.value.code == "stage_admission_reached"
+    with pytest.raises(CustomizationServiceError, match="revit_target_unavailable"):
+        service.stage(**{**admission, "mode": "one_off"}, target="revit", budget_usd=Decimal("1.00"))
+    monkeypatch.setattr(service, "_stage_admission_base", lambda *_, **__: ("a" * 40, None))
+    monkeypatch.setattr(service, "_plan_off_revise_target_exists", lambda *_, **__: True)
+    with pytest.raises(CustomizationServiceError, match="revit_create_only"):
+        service.stage(**admission, target="revit", target_tool_name=NAME,
+                      budget_usd=Decimal("1.00"))
 
 
 def test_archicad_package_hosts_and_nested_picks():

@@ -16,7 +16,8 @@ import {
 import type { ConverseTurnInput, HarnessTurnEvent } from "../src/ports/index.js";
 import { createHarness, validateConverseTurnInput } from "../src/server.js";
 import { ConverseSdkRunner, usdToUnits } from "../src/ports/impl/converseSdkRunner.js";
-import { AgentSdkRunner, markAuthorBudgetExhausted, withAuthorCost } from "../src/ports/impl/agentSdkRunner.js";
+import { AgentSdkRunner, isAuthorBudgetExhausted, markAuthorBudgetExhausted, withAuthorCost } from "../src/ports/impl/agentSdkRunner.js";
+import { runBranchTargetSession } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
 import { AppRunClientError, HttpAppRunClient } from "../src/ports/impl/appRunClient.js";
 import { UsdBudgetMeter } from "../src/vendor/mushy-author/ports/impl/usdBudget.js";
 import { FakeTenantRepoProvider } from "../src/ports/fakes/fakeTenantRepo.js";
@@ -783,19 +784,21 @@ describe("P4-S2c-1: POST /author and /author/stage budget_usd and credential_gra
     expect("credentialGrant" in requests[1]).toBe(false);
   });
 
-  it("refuses budget_usd on a non-studio target (422) and a malformed budget_usd (400)", async () => {
+  it("accepts budget_usd on CAD stage targets and rejects malformed budgets", async () => {
     const { harness, post } = start(new FakeAgentRunner());
-    const stage = vi.spyOn(harness.loop, "stage");
-    for (const target of ["branch", "archicad"]) {
-      expect((await post("/author/stage", { ...STAGE_BODY, target, budget_usd: 0.19 })).status).toBe(422);
+    const stage = vi.spyOn(harness.loop, "stage").mockResolvedValue({ receipt: { contract: "leaf.customization.v1" } } as never);
+    for (const target of ["branch", "archicad", "revit"]) {
+      expect((await post("/author/stage", { ...STAGE_BODY, target, budget_usd: 0.19 })).status).toBe(200);
     }
+    expect(stage).toHaveBeenCalledTimes(3);
+    expect(stage.mock.calls.map(call => call[2].budgetUsd)).toEqual([0.19, 0.19, 0.19]);
     expect((await post("/author", { description: "x", target: "branch", budget_usd: 0.19 })).status).toBe(422);
     for (const bad of [0, -1, "0.5", null]) {
       expect((await post("/author/stage", { ...STAGE_BODY, budget_usd: bad })).status).toBe(400);
       expect((await post("/author", { description: "x", budget_usd: bad })).status).toBe(400);
     }
     expect((await post("/author/stage", { ...STAGE_BODY, credential_grant: { kind: "nope" } })).status).toBe(400);
-    expect(stage).not.toHaveBeenCalled();
+    expect(stage).toHaveBeenCalledTimes(3);
   });
 
   it("maps author budget exhaustion to 402 with author_cost_usd and no reason", async () => {
@@ -1177,5 +1180,52 @@ describe("P4-S2c-1: shared UsdBudgetMeter", () => {
     expect(meter.hit).toBe(true);
     expect(meter.remainingUsd()).toBe(0);
     expect(() => meter.addExternalUsd(-1)).toThrow("converse_turn_budget_invalid");
+  });
+});
+
+describe("CAD author USD cap", () => {
+  it("settles successful spend and brands an exhausted run", async () => {
+    const makeSdk = (submit: boolean, usage: number) => {
+      let submitTool: ((proposal: unknown) => Promise<unknown>) | undefined;
+      let aborted = false;
+      return {
+        get aborted() { return aborted; },
+        tool: (name: string, _description: string, _shape: unknown, handler: (proposal: unknown) => Promise<unknown>) => {
+          if (name === "submitBranchToolProposal") submitTool = handler;
+          return { name };
+        },
+        createSdkMcpServer: () => ({}),
+        query: ({ options }: { options: { abortController: AbortController } }) => {
+          options.abortController.signal.addEventListener("abort", () => { aborted = true; });
+          const stream = (async function* () {
+            if (submit) await submitTool?.({});
+            yield { type: "assistant", message: { id: "a", model: "claude-sonnet-5-5",
+              usage: { input_tokens: usage, output_tokens: 0 } } };
+            yield { type: "result", subtype: "success", total_cost_usd: 0.001,
+              usage: { input_tokens: usage, output_tokens: 0 } };
+          })();
+          return Object.assign(stream, { close: () => undefined });
+        },
+      };
+    };
+    const input = { description: "create package", systemPrompt: "create", repoDir: ".",
+      grant: { kind: "api_key", apiKey: "fixture", model: "claude-sonnet-5-5" },
+      fsTenantRepo: { readFile: () => "", listDir: () => [], exists: () => false },
+      submitBranchToolProposal: async () => ({ manifest: {}, files: {}, package_digest: "digest" }),
+    } as unknown as Parameters<typeof runBranchTargetSession>[0];
+    const ok = makeSdk(true, 10);
+    const result = await runBranchTargetSession({ ...input, budgetUsd: 1 },
+      { sdkImport: async () => ok as never, acceptedGraceMs: 1 });
+    expect(Number.isFinite(result.telemetry?.total_cost_usd ?? NaN)).toBe(true);
+    const capped = makeSdk(false, 1000);
+    try {
+      await runBranchTargetSession({ ...input, budgetUsd: 0.000001 },
+        { sdkImport: async () => capped as never });
+      throw new Error("expected budget exhaustion");
+    } catch (error) {
+      expect(isAuthorBudgetExhausted(error)).toBe(true);
+      expect((error as { authorCostUsd?: number }).authorCostUsd).toBeGreaterThan(0);
+    }
+    expect(capped.aborted).toBe(true);
   });
 });

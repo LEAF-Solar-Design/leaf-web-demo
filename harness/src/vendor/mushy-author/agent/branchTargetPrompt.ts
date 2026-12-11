@@ -2,9 +2,11 @@ import { z } from "zod";
 import branchApiAllowlist from "../registry/api-allowlist.json" with { type: "json" };
 import type { AgentGrant, AuthorTelemetry, ReadonlyFsTenantRepoTool } from "../ports/index.js";
 import {
+  AUTHOR_BUDGET_EXHAUSTED, markAuthorBudgetExhausted, withAuthorCost, isAuthorBudgetExhausted,
   buildScrubbedEnv, resolveAuthorEffort, resolveAuthorModel,
   resolveAuthorTimeoutMs, type AuthorSdkQuery,
 } from "../ports/impl/agentSdkRunner.js";
+import { UsdBudgetMeter } from "../ports/impl/usdBudget.js";
 import { grantSecrets, redactSecrets } from "../redact.js";
 import { carriedFailureCategory, safeErrorMessage, withFailureCategory } from "./captureGuards.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
@@ -289,6 +291,7 @@ export interface BranchAuthorInput {
   toolName?: string;
   repoDir: string;
   grant: AgentGrant;
+  budgetUsd?: number;
   fsTenantRepo: ReadonlyFsTenantRepoTool;
   submitBranchToolProposal(proposal: unknown): BranchSubmissionResult | Promise<BranchSubmissionResult>;
 }
@@ -309,6 +312,13 @@ export async function runBranchTargetSession(
   input: BranchAuthorInput,
   options: { sdkImport?: () => Promise<BranchAuthorSdk>; acceptedGraceMs?: number; timeoutMs?: number } = {},
 ): Promise<BranchAuthorResult> {
+  if (input.budgetUsd !== undefined && (typeof input.budgetUsd !== "number"
+      || !Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0)) {
+    throw new Error("budget_usd must be a finite number > 0");
+  }
+  const effectiveModel = (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined);
+  const meter = input.budgetUsd === undefined ? null : new UsdBudgetMeter(input.budgetUsd, effectiveModel);
+  let budgetExhausted = false;
   try {
     const archicad = input.target === "archicad";
     const revit = input.target === "revit";
@@ -384,7 +394,7 @@ export async function runBranchTargetSession(
       prompt: `${systemPrompt}\n\nAuthor this requested ${targetLabel} package:\n${input.description}`,
       options: {
         cwd: input.repoDir, env: buildScrubbedEnv(input.grant, process.env),
-        model: (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined),
+        model: effectiveModel,
         effort: resolveAuthorEffort(undefined),
         maxTurns: 24, settingSources: [], permissionMode: "default", tools: [],
         abortController: abort, mcpServers: { branch_author: server }, allowedTools: allowed,
@@ -415,6 +425,7 @@ export async function runBranchTargetSession(
       for await (const raw of query) {
         if (sessionClosed) break;
         const msg = raw as Record<string, unknown>;
+        const budgetReached = meter?.observe(msg) ?? false;
         if (msg.type === "rate_limit_event") {
           const info = msg.rate_limit_info as { status?: string; resetsAt?: number } | undefined;
           if (info?.status !== "rejected") continue;
@@ -440,6 +451,12 @@ export async function runBranchTargetSession(
           if (msg.error === "rate_limit") throw withFailureCategory(new Error("Agent SDK rate limited (retry horizon unknown)"), "rate_limited");
           if (turns > 24 || costTokens > 500_000) throw withFailureCategory(new Error("Agent SDK branch author spend cap exceeded"), "quota_exhausted");
         }
+        if (budgetReached) {
+          budgetExhausted = true;
+          sessionClosed = true;
+          abort.abort();
+          break;
+        }
         if (msg.type === "result") { result = msg; finishResult(); break; }
       }
     };
@@ -457,6 +474,13 @@ export async function runBranchTargetSession(
       abort.abort();
     }
     const final = result as Record<string, unknown> | null;
+    const finalCost = typeof final?.total_cost_usd === "number" ? final.total_cost_usd : undefined;
+    const settledCost = meter !== null
+      ? (meter.hasObservedSpend() || finalCost !== undefined ? meter.settleUsd(finalCost) : 0)
+      : finalCost;
+    if (budgetExhausted && !submitted) {
+      throw markAuthorBudgetExhausted(withAuthorCost(new Error(AUTHOR_BUDGET_EXHAUSTED), settledCost ?? 0));
+    }
     if (!submitted && (!final || final.is_error || final.subtype !== "success")) {
       throw new BranchAuthorFailure("branch author session did not finish successfully", {
         code: "branch_author_unsuccessful", turns,
@@ -485,16 +509,22 @@ export async function runBranchTargetSession(
         input_tokens: usage.input_tokens ?? (final ? inputTokens : fallback.input),
         output_tokens: usage.output_tokens ?? (final ? outputTokens : fallback.output),
         models: [...models],
-        ...(typeof final?.total_cost_usd === "number" ? { total_cost_usd: final.total_cost_usd } : {}),
+        ...(settledCost !== undefined ? { total_cost_usd: settledCost } : {}),
         ...(!final ? { usage_incomplete: true as const } : {}),
       },
     };
   } catch (error) {
-    if (error instanceof BranchAuthorFailure) throw error;
+    if (isAuthorBudgetExhausted(error)) throw error;
+    if (error instanceof BranchAuthorFailure) {
+      throw meter !== null && meter.hasObservedSpend()
+        ? withAuthorCost(error, meter.settleUsd(undefined)) : error;
+    }
     const message = redactSecrets(safeErrorMessage(error), grantSecrets(input.grant));
     const wrapped = new Error(message);
     wrapped.stack = `${wrapped.name}: ${message}`;
     const category = carriedFailureCategory(error);
-    throw category ? withFailureCategory(wrapped, category) : wrapped;
+    const thrown = category ? withFailureCategory(wrapped, category) : wrapped;
+    throw meter !== null && meter.hasObservedSpend()
+      ? withAuthorCost(thrown, meter.settleUsd(undefined)) : thrown;
   }
 }

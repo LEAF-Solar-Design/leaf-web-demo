@@ -226,7 +226,19 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
         origin = _origin_turn_refusal(change)
         if origin is not None:
             raise BuildAuthorityDenied(origin)
-        tenant_id, tier = deps.resolve_active_platform_tenant_authority(change.author_subject)
+        import trial_actor
+        if trial_actor.is_guest_subject(change.author_subject):
+            try:
+                tenant_id, tier, _actor = trial_actor.resolve_trial_turn_authority(
+                    change.tenant_id, change.author_subject,
+                    session_id=change.authority_session_id,
+                )
+            except trial_actor.TrialActorRefused as exc:
+                raise BuildAuthorityDenied("tenant_changed") from exc
+            except trial_actor.TrialActorUnavailable as exc:
+                raise BuildAuthorityDenied("unavailable") from exc
+        else:
+            tenant_id, tier = deps.resolve_active_platform_tenant_authority(change.author_subject)
         if tenant_id != change.tenant_id or not isinstance(tier, str) or not tier:
             raise BuildAuthorityDenied("tenant_changed")
         if customization_stage_grants.live_check(service, change) != tier:

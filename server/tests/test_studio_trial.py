@@ -936,3 +936,79 @@ def test_trial_turn_author_stage_request_carries_the_trial_model(mtrial, monkeyp
         {"kind": "api_key", "api_key": TRIAL_KEY}) is None
     assert customization_service.author_model_from_grant(
         {"kind": "api_key", "api_key": TRIAL_KEY, "model": "claude-unknown-1"}) is None
+
+
+def test_guest_backedge_turn_and_stage_authority_is_session_bound(monkeypatch):
+    from types import SimpleNamespace
+    import deps
+    import trial_actor
+
+    guest = "guest-0123456789abcdef"
+    session = "guest-session-a"
+    monkeypatch.setenv("LEAF_TRIAL_ORG_ID", ORG_ID)
+    monkeypatch.setenv("LEAF_TRIAL_AUTHORING_SANDBOX", "e2b")
+    monkeypatch.delenv("LEAF_TOOL_SANDBOX_PROVIDER", raising=False)
+    monkeypatch.delenv("LEAF_TRIAL_ALLOW_LOCAL_AUTHORING", raising=False)
+    monkeypatch.setattr(deps, "auth_live", lambda: True)
+    monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority",
+                        lambda _: pytest.fail("guest reached Auth0"))
+    monkeypatch.setattr(session_store, "active_turn_subject",
+                        lambda sid, _tid, org, _max: guest if org == ORG_ID else None)
+    monkeypatch.setattr(deps, "active_stage_author_subject",
+                        lambda org, _sid, _tid: guest if org == ORG_ID else None)
+    real_resolve_trial_actor = trial_actor.resolve_trial_actor
+    actor = trial_actor.TrialActor(SimpleNamespace(binding_id=uuid.uuid4()),
+                                   uuid.UUID(ORG_ID), uuid.uuid4(), "editor", guest, session)
+    monkeypatch.setattr(trial_actor, "resolve_trial_actor", lambda _: actor)
+    for resolver in (deps.stage_author_identity, deps.backedge_run_identity):
+        resolved = resolver(deps.backedge_tenant(ORG_ID), session, "turn-a")
+        assert str(resolved) == ORG_ID
+        assert (resolved.subject, resolved.tier, resolved.backedge,
+                resolved.authority_resolved, resolved.verified_trial) == (
+                    guest, "hosted_free", True, True, True)
+        assert trial_actor.is_trial_context(resolved)
+        assert resolver(deps.backedge_tenant(ORG_ID), "guest-session-b", "turn-a") is None
+        assert resolver(deps.backedge_tenant(str(uuid.uuid4())), session, "turn-a") is None
+    monkeypatch.delenv("LEAF_TRIAL_AUTHORING_SANDBOX")
+    assert deps.backedge_run_identity(deps.backedge_tenant(ORG_ID), session, "turn-a").tier == "restricted"
+    monkeypatch.setattr(trial_actor, "resolve_trial_actor", lambda _: (_ for _ in ()).throw(
+        trial_actor.TrialActorRefused()))
+    assert deps.stage_author_identity(deps.backedge_tenant(ORG_ID), session, "turn-a") is None
+    assert deps.backedge_run_identity(deps.backedge_tenant(ORG_ID), session, "turn-a") is None
+    unverified = deps.TenantContext(ORG_ID, subject=guest, backedge=True)
+    assert trial_actor.is_trial_context(unverified)
+    monkeypatch.setattr(trial_actor, "resolve_trial_actor", real_resolve_trial_actor)
+    with pytest.raises(trial_actor.TrialActorRefused):
+        trial_actor.resolve_trial_actor(unverified)
+
+
+def test_guest_binding_and_project_reader_never_use_auth0(monkeypatch):
+    from types import SimpleNamespace
+    import customization_service
+    import deps
+    import project_blank_drawing
+    import platform_link
+    from routers import jobs
+    import trial_actor
+
+    guest = "guest-0123456789abcdef"
+    monkeypatch.setenv("LEAF_TRIAL_ORG_ID", ORG_ID)
+    monkeypatch.setattr(deps, "auth_live", lambda: True)
+    monkeypatch.setattr(trial_actor, "resolve_trial_actor", lambda _: trial_actor.TrialActor(
+        SimpleNamespace(binding_id=uuid.uuid4()), uuid.UUID(ORG_ID), uuid.uuid4(), "editor", guest))
+    monkeypatch.setattr(jobs.platform_link, "platform_store",
+                        lambda: pytest.fail("guest reached Auth0"))
+    tenant = trial_actor.trial_context(ORG_ID, guest, tier="hosted_free", backedge=True)
+    binding = customization_service._binding(tenant)
+    assert (binding.tenant_id, binding.subject, binding.role, binding.verified) == (
+        ORG_ID, guest, "editor", True)
+    assert jobs._active_binding_tenant(tenant) == ORG_ID
+    with pytest.raises(platform_link.ProjectSessionForbidden):
+        project_blank_drawing.create_as_new_project(
+            tenant, request_id=uuid.uuid4())
+    monkeypatch.setattr(trial_actor, "resolve_trial_actor", lambda _: (_ for _ in ()).throw(
+        trial_actor.TrialActorRefused()))
+    with pytest.raises(customization_service.CustomizationServiceError) as exc:
+        customization_service._binding(tenant)
+    assert (exc.value.code, exc.value.status_code) == ("tenant_identity_binding_unavailable", 403)
+    assert jobs._active_binding_tenant(tenant) is None
