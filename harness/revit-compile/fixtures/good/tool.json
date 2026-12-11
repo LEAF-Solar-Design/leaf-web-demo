@@ -1,0 +1,1 @@
+{"name":"fixture-floor","version":"1.0.0","description":"Creates one rectangular floor.","entry":"main.csx","params":{"type":"object","properties":{"width":{"type":"number"},"depth":{"type":"number"}}},"returns":{"type":"object"},"capabilities":["drawing.write"],"hosts":{"revit_min":2025},"timeout_ms":60000,"idempotent":false}

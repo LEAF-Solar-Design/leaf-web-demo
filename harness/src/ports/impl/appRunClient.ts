@@ -859,13 +859,13 @@ export class HttpAppRunClient implements AppRunClient {
     idempotencyKey: string,
     authority?: { sessionId?: string; turnId?: string },
     targetToolName?: string,
-    target?: "branch" | "archicad",
+    target?: "branch" | "archicad" | "revit",
     budgetUsd?: number,
   ): Promise<Record<string, unknown>> {
     return this.postAuthor(tenantId, {
       description, mode,
       ...(targetToolName ? { target_tool_name: targetToolName } : {}),
-      ...(target === "branch" || target === "archicad" ? { target } : {}),
+      ...(target === "branch" || target === "archicad" || target === "revit" ? { target } : {}),
       // P4-S2c: the turn's remaining budget; omitted (byte-identical body) when unbudgeted.
       ...(budgetUsd !== undefined ? { budget_usd: budgetUsd } : {}),
     }, idempotencyKey, authority);

@@ -158,7 +158,7 @@ export class FakeAppRunClient implements AppRunClient {
     description: string;
     mode: "build" | "one_off";
     idempotencyKey: string;
-    target?: "branch" | "archicad";
+    target?: "branch" | "archicad" | "revit";
     /** The forwarded remaining turn budget (P4-S2c); absent when unbudgeted. */
     budgetUsd?: number;
   }> = [];
@@ -228,7 +228,7 @@ export class FakeAppRunClient implements AppRunClient {
     idempotencyKey: string,
     _authority?: { sessionId?: string; turnId?: string },
     _targetToolName?: string,
-    target?: "branch" | "archicad",
+    target?: "branch" | "archicad" | "revit",
     budgetUsd?: number,
   ): Promise<Record<string, unknown>> {
     this.methodLog.push("authorTool");

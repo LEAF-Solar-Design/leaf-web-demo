@@ -91,7 +91,7 @@ function canonical(value: unknown): string {
 
 export const BuildPlan = z.strictObject({
   schema: z.literal("leaf.build-plan.v1"),
-  target: z.enum(["branch", "studio", "archicad"]),
+  target: z.enum(["branch", "studio", "archicad", "revit"]),
   change_kind: z.enum(["create", "revise"]),
   tool_name: PlanToolName,
   target_tool_name: PlanToolName.optional(),
@@ -107,9 +107,9 @@ export const BuildPlan = z.strictObject({
   answers: planAnswers,
 }).refine(plan => (plan.change_kind === "revise") === (plan.target_tool_name !== undefined),
   "target_tool_name is required only for revisions")
-  .refine(plan => plan.target !== "archicad" || plan.change_kind === "create",
+  .refine(plan => !["archicad", "revit"].includes(plan.target) || plan.change_kind === "create",
     { path: ["change_kind"], message: "plan_invalid_field:change_kind" })
-  .refine(plan => plan.target !== "archicad" || plan.tool_name.length >= 3,
+  .refine(plan => !["archicad", "revit"].includes(plan.target) || plan.tool_name.length >= 3,
     { path: ["tool_name"], message: "plan_invalid_field:tool_name" })
   .refine(plan => plan.change_kind !== "revise" || plan.target_tool_name === undefined || plan.tool_name === plan.target_tool_name,
     { path: ["tool_name"], message: "plan_invalid_field:tool_name" })

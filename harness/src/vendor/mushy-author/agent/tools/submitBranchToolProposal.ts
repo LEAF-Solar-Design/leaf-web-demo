@@ -51,6 +51,7 @@ export function submitBranchToolProposal(
     throw new BranchPackageError([{ rule, path: packagePath, message }]);
   };
   if (options.target === "archicad" && options.targetToolName !== undefined) refuse("V3", "Archicad revisions are unavailable");
+  if (options.target === "revit" && options.targetToolName !== undefined) refuse("V3", "Revit revisions are unavailable");
   for (const path of [manifest.name, ...Object.keys(files).map(p => p.split("/").at(-1)!)]) {
     if (isWindowsUnsafeRepoComponent(path)) refuse("V16", "unsafe Windows file name");
   }

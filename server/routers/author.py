@@ -37,7 +37,8 @@ import author_quota
 import catalog
 import customization_flags
 import customization_service
-from branch_tools import online_signer, tenant_catalog, tenant_publish
+from branch_tools import online_signer, plan_export, tenant_catalog, tenant_publish
+import broker_client
 import deps
 import entitlements
 from customization_authority import AuthorityError, PublishRequest
@@ -85,7 +86,7 @@ class _AuthorFields(BaseModel):
     description: str = Field(..., max_length=MAX_AUTHOR_DESCRIPTION)
     mode: Literal["build", "one_off"] = "build"
     target_tool_name: str | None = Field(default=None, min_length=1, max_length=64)
-    target: Literal["studio", "branch", "archicad"] | None = None
+    target: Literal["studio", "branch", "archicad", "revit"] | None = None
     # Optional presentation the author chooses for the tool record itself (see
     # server/tool_record_fields.py). Length-bounded here as well as validated
     # there, so an over-long body is rejected before any validator runs.
@@ -179,8 +180,8 @@ def _finite_cost(value: Any) -> float | None:
 
 
 def _stage_targets(req: _AuthorFields, plan_mode: bool) -> dict[str, str]:
-    if req.target == "archicad" and req.mode != "build":
-        raise CustomizationServiceError("archicad_target_unavailable", 422)
+    if req.target in ("archicad", "revit") and req.mode != "build":
+        raise CustomizationServiceError(f"{req.target}_target_unavailable", 422)
     if plan_mode:
         targets = {}
         for field in ("target", "target_tool_name"):
@@ -191,7 +192,7 @@ def _stage_targets(req: _AuthorFields, plan_mode: bool) -> dict[str, str]:
                 targets[field] = value
         return targets
     targets = {"target_tool_name": req.target_tool_name} if req.target_tool_name else {}
-    if req.target in ("branch", "archicad"):
+    if req.target in ("branch", "archicad", "revit"):
         targets["target"] = req.target
     return targets
 
@@ -443,7 +444,7 @@ def _with_author_cost(result: Any, author_cost: float | None) -> Any:
 def _legacy_author_body(req: AuthorRequest, tenant, *, budget_usd: Decimal | None = None,
                         credential_grant: Dict[str, Any] | None = None,
                         reported_cost: list[float] | None = None) -> Any:
-    if req.target in ("branch", "archicad"):
+    if req.target in ("branch", "archicad", "revit"):
         return _customization_error(CustomizationServiceError(f"{req.target}_target_unavailable", 422))
     # ENTITLEMENT GATE (§17): the Build lane requires the tenant tier's `build` capability.
     # Enforced FIRST — before the harness delegation or the templater — so a plan without
@@ -690,7 +691,7 @@ def _subject_scoped_key(idempotency_key: str, tenant: Any) -> str:
 _CALLER_DRIVEN_CODES = frozenset({
     "plan_required", "plan_binding_mismatch", "retry_target_invalid",
     "archicad_target_unavailable", "archicad_create_only", "invalid_tool_identity",
-    "branch_version_revoked",
+    "branch_version_revoked", "revit_target_unavailable", "revit_create_only",
     "revision_target_missing",
     # Fixed deployment posture. Monitor these as configuration, not once per public
     # request: auth being off, or a rollout rung being closed, does not vary by call.
@@ -710,6 +711,9 @@ _CALLER_DRIVEN_CODES = frozenset({
     "invalid_stage_request",
     "invalid_stage_source_request",
     "invalid_host_run_request",
+    "invalid_aps_verify_request", "aps_verify_request_too_large",
+    "aps_verify_rate_limited", "aps_verify_branch_only",
+    "aps_verify_empty_plan", "no_source_dwg",
     "host_run_request_too_large",
     "host_run_package_unsupported",
     "invalid_publish_request",
@@ -730,6 +734,20 @@ _CALLER_DRIVEN_CODES = frozenset({
     "rollback_target_invalid",
     "staged_receipt_mismatch",
 })
+
+_APS_VERIFY_ERROR_MESSAGES = {
+    "invalid_aps_verify_request": "The AutoCAD verification request is invalid.",
+    "aps_verify_request_too_large": "The AutoCAD verification request is too large.",
+    "aps_verify_rate_limited": "Too many AutoCAD verification requests. Try again shortly.",
+    "aps_verify_branch_only": "AutoCAD verification requires a staged Branch tool.",
+    "aps_verify_empty_plan": "The emulator produced no supported drawing changes to verify.",
+    "no_source_dwg": "This drawing has no native DWG source; upload a DWG to verify in AutoCAD.",
+    "aps_verify_broker_unavailable": "AutoCAD verification is temporarily unavailable.",
+    "aps_unavailable": "AutoCAD verification is temporarily unavailable.",
+    "aps_activity_not_ready": "The AutoCAD verification Activity is not ready.",
+    "aps_workitem_failed": "AutoCAD could not complete verification.",
+    "aps_verification_mismatch": "AutoCAD output did not match the requested changes.",
+}
 
 # Two codes cover opposite cases and split on status: the 4xx is the caller's, the
 # 5xx is the deployment's or the trusted harness's.
@@ -829,10 +847,8 @@ def _customization_error(
             level, "customization_refused: code=%s detail=%s exception_type=%s",
             exc.code, diagnostic.diagnostic_code, exception_type,
         )
-    message = _CUSTOMIZATION_ERROR_MESSAGES.get(
-        exc.code,
-        "Protected tool authoring could not complete. The approved request was not executed.",
-    )
+    message = _CUSTOMIZATION_ERROR_MESSAGES.get(exc.code, _APS_VERIFY_ERROR_MESSAGES.get(
+        exc.code, "Protected tool authoring could not complete. The approved request was not executed."))
     retryable = exc.code in {"customization_stage_queue_full", "customization_stage_queue_unavailable"}
     # Spend the harness reported before failing, so the turn meter keeps it.
     author_cost = _finite_cost(getattr(exc, "author_cost_usd", None))
@@ -1004,7 +1020,7 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     _emit_author_event("author.requested", tenant, {
         "mode": req.mode, "desc_len": len(req.description or "")})
     if not deps.auth_live() and not customization_enabled(5, str(tenant).strip()):
-        if req.target in ("branch", "archicad"):
+        if req.target in ("branch", "archicad", "revit"):
             return _customization_error(
                 CustomizationServiceError(f"{req.target}_target_unavailable", 422), route="author",
             )
@@ -1058,7 +1074,7 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
             CustomizationServiceError("idempotency_key_required", 422), route="author",
         )
     try:
-        if effective_budget is not None and req.target in ("branch", "archicad"):
+        if effective_budget is not None and req.target in ("branch", "archicad", "revit"):
             raise CustomizationServiceError("budget_target_unsupported", 422)
         service = CustomizationService.configured()
         if effective_budget is None:
@@ -1158,7 +1174,7 @@ def stage(
         # Never wider than the authority turn's durable budget (P4-S2c).
         effective_budget = _effective_author_budget(
             req.budget_usd, tenant_id, authority_session_id, authority_turn_id)
-        if effective_budget is not None and req.target in ("branch", "archicad"):
+        if effective_budget is not None and req.target in ("branch", "archicad", "revit"):
             raise CustomizationServiceError("budget_target_unsupported", 422)
         service = CustomizationService.configured()
         if effective_budget is None:
@@ -1379,6 +1395,144 @@ def stage_status_route(
 # body cap leaves room for both plus framing.
 HOST_RUN_MAX_BODY_BYTES = 512 * 1024
 _HOST_RUN_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+APS_VERIFY_MAX_BODY_BYTES = 1024 * 1024
+_aps_verify_calls: OrderedDict[str, deque[float]] = OrderedDict()
+_aps_verify_calls_lock = threading.Lock()
+
+
+def _admit_aps_verify_call(subject: str) -> bool:
+    with _aps_verify_calls_lock:
+        now = time.monotonic()
+        if subject not in _aps_verify_calls and len(_aps_verify_calls) >= 10_000:
+            _aps_verify_calls.popitem(last=False)
+        calls = _aps_verify_calls.setdefault(subject, deque())
+        while calls and calls[0] <= now - 60:
+            calls.popleft()
+        if len(calls) >= 5:
+            return False
+        calls.append(now)
+        return True
+
+
+def _aps_verify_body(raw: bytes) -> dict[str, Any]:
+    def no_constants(_: str) -> Any:
+        raise ValueError("non-finite number")
+    try:
+        body = json.loads(raw.decode("utf-8"), parse_constant=no_constants)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise CustomizationServiceError("invalid_aps_verify_request", 422) from exc
+    if not isinstance(body, dict) or not set(body) <= {"drawing_id", "source_version_id", "plan_lines", "deltas"}:
+        raise CustomizationServiceError("invalid_aps_verify_request", 422)
+    drawing_id = body.get("drawing_id")
+    version = body.get("source_version_id")
+    if not isinstance(drawing_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", drawing_id):
+        raise CustomizationServiceError("invalid_aps_verify_request", 422)
+    if version is not None and not ((type(version) is int and version >= 1) or
+            (isinstance(version, str) and (version in {"head", "latest"} or
+            re.fullmatch(r"[1-9][0-9]{0,8}", version)))):
+        raise CustomizationServiceError("invalid_aps_verify_request", 422)
+    if "plan_lines" not in body and "deltas" not in body:
+        raise CustomizationServiceError("invalid_aps_verify_request", 422)
+    if "plan_lines" in body and (not isinstance(body["plan_lines"], list) or
+            any(not isinstance(line, str) for line in body["plan_lines"])):
+        raise CustomizationServiceError("invalid_aps_verify_request", 422)
+    deltas = body.get("deltas")
+    if "deltas" in body and not (isinstance(deltas, dict) or
+            (isinstance(deltas, list) and all(isinstance(item, dict) for item in deltas))):
+        raise CustomizationServiceError("invalid_aps_verify_request", 422)
+    if any(field in delta and not isinstance(delta[field], list)
+           for delta in ([deltas] if isinstance(deltas, dict) else deltas or [])
+           for field in ("created", "updated", "erased")):
+        raise CustomizationServiceError("invalid_aps_verify_request", 422)
+    return body
+
+
+@router.post("/api/author/stages/{change_set_id}/aps-verify")
+async def stage_aps_verify(change_set_id: str, request: Request,
+                           tenant=Depends(deps.require_tenant)) -> Response:
+    unsupported_ops: list[str] = []
+    try:
+        try:
+            UUID(change_set_id)
+        except (TypeError, ValueError):
+            raise CustomizationServiceError("invalid_aps_verify_request", 422)
+        denied = _customization_gate(5, tenant)
+        if denied is not None:
+            denied.headers.update(_HOST_RUN_HEADERS)
+            return denied
+        length = request.headers.get("content-length")
+        if length is not None and (not re.fullmatch(r"[0-9]{1,12}", length) or int(length) > APS_VERIFY_MAX_BODY_BYTES):
+            raise CustomizationServiceError("aps_verify_request_too_large", 413)
+        chunks: list[bytes] = []
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > APS_VERIFY_MAX_BODY_BYTES:
+                raise CustomizationServiceError("aps_verify_request_too_large", 413)
+            chunks.append(chunk)
+        body = _aps_verify_body(b"".join(chunks))
+        subject = getattr(tenant, "subject", None)
+        if subject and not _admit_aps_verify_call(subject):
+            raise CustomizationServiceError("aps_verify_rate_limited", 429)
+        manifest = await run_in_threadpool(
+            CustomizationService.configured().stage_manifest,
+            tenant=tenant, change_set_id=change_set_id, admit_review_call=lambda _: True)
+        if manifest.get("target") != "branch":
+            raise CustomizationServiceError("aps_verify_branch_only", 422)
+        lines: list[str] = []
+        if body.get("deltas") is not None:
+            try:
+                converted, unsupported_ops = plan_export.emulated_deltas_to_plan(body["deltas"])
+            except (ValueError, TypeError) as exc:
+                raise CustomizationServiceError("invalid_aps_verify_request", 422) from exc
+            # Fail closed: one unconvertible element refuses the whole request, so a
+            # partial plan can never come back ok:true. Nothing reaches the broker.
+            if unsupported_ops:
+                return JSONResponse(with_envelope_fields({
+                    "ok": False, "error": "unsupported_delta", "reason_code": "unsupported_delta",
+                    "message": "Some emulator changes cannot be verified in AutoCAD; nothing was submitted.",
+                    "elements": list(unsupported_ops), "unsupported_ops": list(unsupported_ops)}),
+                    status_code=422, headers=_HOST_RUN_HEADERS)
+            if converted:
+                lines.extend(converted.splitlines())
+        if body.get("plan_lines") is not None:
+            lines.extend(body["plan_lines"])
+        if not lines:
+            raise CustomizationServiceError("aps_verify_empty_plan", 422)
+        try:
+            canonical_lines, _, _, _ = plan_export.validate_plan_lines(lines)
+        except ValueError as exc:
+            raise CustomizationServiceError("invalid_aps_verify_request", 422) from exc
+        try:
+            broker_body, status = await run_in_threadpool(
+                broker_client.aps_verify_via_broker, tenant_id=str(tenant),
+                drawing_id=body["drawing_id"], source_version_id=body.get("source_version_id"),
+                plan_lines=canonical_lines, change_set_id=change_set_id,
+                tool_name=manifest.get("name"))
+        except broker_client.BrokerUnreachable as exc:
+            raise CustomizationServiceError("aps_verify_broker_unavailable", 502) from exc
+        if status != 200 or not isinstance(broker_body, dict) or not broker_body.get("ok"):
+            reason = (broker_body.get("reason_code") or (broker_body.get("error") or {}).get("reason_code") or "aps_verify_failed") if isinstance(broker_body, dict) else "aps_verify_failed"
+            response = _customization_error(CustomizationServiceError(reason, status if 400 <= status <= 599 else 502))
+            response_body = json.loads(response.body)
+            response_body["unsupported_ops"] = unsupported_ops
+            return JSONResponse(response_body, status_code=response.status_code, headers=_HOST_RUN_HEADERS)
+        result = broker_body.get("result") or {}
+        return JSONResponse({"ok": True, "change_set_id": change_set_id,
+                             "tool": manifest.get("name"), **result,
+                             "unsupported_ops": unsupported_ops}, headers=_HOST_RUN_HEADERS)
+    except ChangeSetNotFoundError:
+        response = _customization_error(CustomizationServiceError("stage_source_not_available", 404))
+    except (CustomizationServiceError, AuthorityError) as exc:
+        response = _customization_error(CustomizationServiceError(exc.reason_code, 403), from_authority=True) if isinstance(exc, AuthorityError) else _customization_error(exc, route="aps_verify")
+    except Exception as exc:
+        response = _customization_error(CustomizationServiceError("aps_verify_failed", 503), cause=exc)
+    response.headers.update(_HOST_RUN_HEADERS)
+    if unsupported_ops or (response.status_code == 422 and json.loads(response.body).get("reason_code") == "aps_verify_empty_plan"):
+        response_body = json.loads(response.body)
+        response_body["unsupported_ops"] = unsupported_ops
+        return JSONResponse(response_body, status_code=response.status_code, headers=_HOST_RUN_HEADERS)
+    return response
 
 
 def _host_run_body(raw: bytes) -> tuple[dict[str, Any], float, dict[str, Any] | None]:

@@ -1206,7 +1206,7 @@ export class ConverseLoop {
             args: {
               description: String(args.description ?? ""),
               ...(args.mode === "build" || args.mode === "one_off" ? { mode: args.mode } : {}),
-              ...(args.target === "branch" || args.target === "archicad" ? { target: args.target } : {}),
+              ...(args.target === "branch" || args.target === "archicad" || args.target === "revit" ? { target: args.target } : {}),
               ...(typeof args.target_tool_name === "string" && args.target_tool_name.trim()
                 ? { target_tool_name: args.target_tool_name.trim() } : {}),
               ...(typeof args.confirmation_id === "string"
@@ -1642,7 +1642,7 @@ export class ConverseLoop {
         ? projectPublicationResult(result.content)
         : undefined;
       const requestedAuthorTarget = tool === "author_tool" && !instant.planMode
-        && (args.target === "branch" || args.target === "archicad")
+        && (args.target === "branch" || args.target === "archicad" || args.target === "revit")
         ? args.target
         : undefined;
       const authoredStage = tool === "author_tool" && !result.isError
@@ -2014,7 +2014,7 @@ export class ConverseLoop {
         // Validate and build the request first: a refused or malformed call never
         // reaches the app, so it never spends and is never charged.
         let authorSend: (budgetUsd?: number) => Promise<Record<string, unknown>>;
-        let authorTarget: "branch" | "archicad" | undefined;
+        let authorTarget: "branch" | "archicad" | "revit" | undefined;
         if (ctx.planMode) {
           if (!appRun.authorToolFromPlan) return err("Plan-bound authoring is unavailable");
           const binding = PlanBuildRequest.parse(args);
@@ -2037,7 +2037,7 @@ export class ConverseLoop {
           const normalizedDescription = description.replace(/\s+/g, " ");
           const mode = args.mode === "one_off" ? "one_off" : "build";
           const targetToolName = String(args.target_tool_name ?? "").trim() || undefined;
-          const target = args.target === "branch" || args.target === "archicad" ? args.target : undefined;
+          const target = args.target === "branch" || args.target === "archicad" || args.target === "revit" ? args.target : undefined;
           const idempotencyKey = `author:${createHash("sha256")
             .update(JSON.stringify({
               action: "author_tool",
@@ -2518,7 +2518,7 @@ function argsSummary(tool: SpineToolName, args: Record<string, unknown>): string
     case "view_control":
       return `op=${String(args.op ?? "?")}${args.layer ? ` layer=${String(args.layer).slice(0, 40)}` : ""}`;
     case "author_tool":
-      return `mode=${String(args.mode ?? "build")}${args.target === "branch" || args.target === "archicad" ? ` target=${args.target}` : ""}`;
+      return `mode=${String(args.mode ?? "build")}${args.target === "branch" || args.target === "archicad" || args.target === "revit" ? ` target=${args.target}` : ""}`;
     case "request_publication":
       return `change_set_id=${String(args.change_set_id ?? "?")}`;
     case "propose_project_page":
@@ -2837,13 +2837,13 @@ export const AUTHOR_STAGE_MODEL_GUIDANCE =
 interface PendingBuild {
   changeSetId: string;
   toolName?: string;
-  target?: "branch" | "archicad";
+  target?: "branch" | "archicad" | "revit";
 }
 
-function stageTargetOf(authored: Record<string, unknown>, target?: "branch" | "archicad"): "branch" | "archicad" | undefined {
+function stageTargetOf(authored: Record<string, unknown>, target?: "branch" | "archicad" | "revit"): "branch" | "archicad" | "revit" | undefined {
   const plan = authored.plan as { target?: unknown } | undefined;
   for (const candidate of [authored.tool_target, authored.target, plan?.target, target]) {
-    if (candidate === "archicad" || candidate === "branch") return candidate;
+    if (candidate === "archicad" || candidate === "branch" || candidate === "revit") return candidate;
   }
   return undefined;
 }
@@ -2852,7 +2852,7 @@ function stageTargetOf(authored: Record<string, unknown>, target?: "branch" | "a
 const PENDING_BUILD_TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/;
 
 /** A stage job that is still queued or running when author_tool returns; null otherwise. */
-function pendingBuildOf(authored: Record<string, unknown>, target?: "branch" | "archicad"): PendingBuild | null {
+function pendingBuildOf(authored: Record<string, unknown>, target?: "branch" | "archicad" | "revit"): PendingBuild | null {
   if (authored?.contract !== "leaf.customization-stage-job.v1") return null;
   if (authored.status !== "queued" && authored.status !== "running") return null;
   const changeSetId = authored.change_set_id;
@@ -2875,8 +2875,9 @@ function pendingBuildNextStep(
     if (build.target === "branch") {
       return "\n\nNext step: Studio is building and compile-checking this AutoCAD tool now. When it finishes, press Send to CAD in the header to publish it to AutoCAD.";
     }
-    if (build.target === "archicad") {
-      return "\n\nNext step: Studio is building and checking this Archicad tool now. When it finishes, press Send to CAD in the header to download the package for Archicad.";
+    if (build.target === "archicad" || build.target === "revit") {
+      const host = build.target === "revit" ? "Revit" : "Archicad";
+      return `\n\nNext step: Studio is building and checking this ${host} tool now. When it finishes, press Send to CAD in the header to download the package for ${host}.`;
     }
     if (options?.projectWithoutDrawing) {
       return "\n\nNext step: Studio is building this tool now. Upload a drawing or load the sample drawing on the canvas to run it.";
@@ -2887,8 +2888,8 @@ function pendingBuildNextStep(
   if (build.target === "branch") {
     return `\n\nNext step: when the build card shows ${tool} compiled, press Deploy to AutoCAD or Approve on the build card to publish it to AutoCAD.`;
   }
-  if (build.target === "archicad") {
-    return "\n\nNext step: download the staged package from the build card and open it in the Archicad runner.";
+  if (build.target === "archicad" || build.target === "revit") {
+    return `\n\nNext step: download the staged package from the build card and open it in the ${build.target === "revit" ? "Revit" : "Archicad"} runner.`;
   }
   const run = build.toolName ? `run ${build.toolName}` : "run it";
   return `\n\nNext step: when the build card shows ${tool} published, say "run it" and I will ${run} on this drawing.`;
@@ -2945,7 +2946,7 @@ export const STUDIO_DIRECT_STAGE_GUIDANCE =
 
 export function authorStageModelView(
   authored: Record<string, unknown>,
-  target?: "branch" | "archicad",
+  target?: "branch" | "archicad" | "revit",
   options?: { studioDirect?: boolean },
 ): Record<string, unknown> {
   if (authored?.contract !== "leaf.customization-stage-job.v1") return authored;
@@ -2955,13 +2956,13 @@ export function authorStageModelView(
   const view: Record<string, unknown> = {};
   for (const key of keep) if (authored[key] !== undefined) view[key] = authored[key];
   const resolvedTarget = stageTargetOf(authored, target);
-  if (resolvedTarget === "archicad") {
-    view.target = "archicad";
+  if (resolvedTarget === "archicad" || resolvedTarget === "revit") {
+    view.target = resolvedTarget;
   }
   if (options?.studioDirect === true) {
     view.guidance = STUDIO_DIRECT_STAGE_GUIDANCE;
-  } else if (resolvedTarget === "archicad") {
-    view.guidance = "The build card shows authoring and compile progress and offers the download when the Archicad package is staged.";
+  } else if (resolvedTarget === "archicad" || resolvedTarget === "revit") {
+    view.guidance = `The build card shows authoring and compile progress and offers the download when the ${resolvedTarget === "revit" ? "Revit" : "Archicad"} package is staged.`;
   } else {
     view.guidance = AUTHOR_STAGE_MODEL_GUIDANCE;
   }
@@ -2972,7 +2973,7 @@ export function authorStageModelView(
 /** The authoring card mounts from this: the change set id, never the app's whole answer. */
 export function projectAuthorStageResult(
   content: string,
-  requestedTarget?: "branch" | "archicad",
+  requestedTarget?: "branch" | "archicad" | "revit",
 ): Record<string, unknown> | undefined {
   let parsed: unknown;
   try {
@@ -2989,8 +2990,8 @@ export function projectAuthorStageResult(
     return undefined;
   }
   const target = [response.target, response.tool_target, requestedTarget]
-    .find((value): value is "studio" | "branch" | "archicad" =>
-      value === "studio" || value === "branch" || value === "archicad");
+    .find((value): value is "studio" | "branch" | "archicad" | "revit" =>
+      value === "studio" || value === "branch" || value === "archicad" || value === "revit");
   const targetToolName = typeof response.target_tool_name === "string"
     && PENDING_BUILD_TOOL_NAME.test(response.target_tool_name)
     ? response.target_tool_name

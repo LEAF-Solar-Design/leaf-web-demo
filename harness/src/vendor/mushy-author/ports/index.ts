@@ -439,7 +439,7 @@ export interface StageCustomizationRequest {
   toolName?: string;
   targetToolName?: string;
   revisionBaseCommit?: string;
-  target?: "studio" | "branch" | "archicad";
+  target?: "studio" | "branch" | "archicad" | "revit";
   /** Optional USD cap for this staging's author session (P4-S2c): a finite number > 0. */
   budgetUsd?: number;
   /** Per-turn credential supplied by the trusted app (P4-S2c). Never logged or persisted. */
@@ -1013,7 +1013,7 @@ export interface AppRunClient {
      * author from its own record of that turn; the harness asserts no identity. */
     authority?: { sessionId?: string; turnId?: string },
     targetToolName?: string,
-    target?: "branch" | "archicad",
+    target?: "branch" | "archicad" | "revit",
     /** Remaining turn budget forwarded as budget_usd (P4-S2c); omitted when unbudgeted. */
     budgetUsd?: number,
   ): Promise<Record<string, unknown>>;

@@ -71,7 +71,7 @@ import { handleLabGeneration, handleLabFence, LAB_GENERATION_MAX_BODY_BYTES, LAB
 import { handleLabOps, handleLabChanges, LAB_OPS_MAX_BODY_BYTES, LAB_CHANGES_MAX_BODY_BYTES } from "./lab/labHistory.js";
 import { classifyRoute } from "./routing.js";
 import {
-  HOST_RUN_MAX_BODY_BYTES, HOST_RUN_PATH, runArchicadHostRun, type HostRunOptions,
+  HOST_RUN_MAX_BODY_BYTES, HOST_RUN_PATH, runArchicadHostRun, closeHostRunWorkers, type HostRunOptions,
 } from "./hostRun/archicadHostRun.js";
 import {
   DEFAULT_TENANT,
@@ -1727,8 +1727,8 @@ export function createHarness(ports: HarnessPorts, opts?: {
           });
         }
         const body = await readJsonBody(req);
-        if (body.target === "archicad") {
-          return send(res, 422, { error: { message: "Archicad authoring requires /author/stage" } });
+        if (body.target === "archicad" || body.target === "revit") {
+          return send(res, 422, { error: { message: `${body.target === "revit" ? "Revit" : "Archicad"} authoring requires /author/stage` } });
         }
         const spend = parseAuthorSpendFields(body);
         if (!spend.ok) return send(res, spend.status, { error: { message: spend.message } });
@@ -1762,8 +1762,8 @@ export function createHarness(ports: HarnessPorts, opts?: {
         }
         const body = await readJsonBody(req);
         const target = body.target;
-        if (target !== undefined && target !== "studio" && target !== "branch" && target !== "archicad") {
-          return send(res, 400, { error: { message: 'target must be "studio", "branch", or "archicad"' } });
+        if (target !== undefined && target !== "studio" && target !== "branch" && target !== "archicad" && target !== "revit") {
+          return send(res, 400, { error: { message: 'target must be "studio", "branch", "archicad", or "revit"' } });
         }
         const spend = parseAuthorSpendFields(body);
         if (!spend.ok) return send(res, spend.status, { error: { message: spend.message } });
@@ -1779,7 +1779,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
         const tenant = tenantForRequest(req, body);
         const description = requiredText(body, "description");
         const services = req.headers["x-author-services"];
-        const noServices = services === "none" && (target === "branch" || target === "archicad")
+        const noServices = services === "none" && (target === "branch" || target === "archicad" || target === "revit")
           && !Object.keys(req.headers).some((name) => name.startsWith("x-authority-"));
         if (services !== undefined && !noServices) {
           return send(res, 400, { error: { message: "invalid author services selection" } });
@@ -1792,7 +1792,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
             platformRelease: requiredText(body, "platformRelease"),
             workspaceContractDigest: requiredText(body, "workspaceContractDigest"),
             idempotencyKey: requiredText(body, "idempotencyKey"),
-            ...(target === "branch" || target === "archicad" ? { target } : {}),
+            ...(target === "branch" || target === "archicad" || target === "revit" ? { target } : {}),
             ...(revisionBaseCommit === undefined ? {} : { revisionBaseCommit }),
             ...(toolName.data === undefined ? {} : { toolName: toolName.data }),
             ...(body.targetToolName === undefined
@@ -1970,6 +1970,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
       // occupy a connection for a request already known to be refused. 8 MiB
       // in 120s is 70 KB/s, far below anything a real client does.
       server.requestTimeout = REQUEST_TIMEOUT_MS;
+      server.once("close", () => { closeHostRunWorkers(); });
       server.listen(port);
       return server;
     },

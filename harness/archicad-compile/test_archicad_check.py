@@ -172,3 +172,46 @@ def test_emulate_is_refused_for_check(checker_dll: Path) -> None:
     proc = _run(["dotnet", str(checker_dll), "check", f"{FIXTURES}/good", "--emulate"])
     assert json.loads(proc.stdout.strip())["ok"] is False
     assert proc.returncode == 2
+
+
+def test_server_reuses_compiled_script_and_isolates_runs(checker_dll: Path, tmp_path: Path) -> None:
+    proc = subprocess.Popen(["dotnet", str(checker_dll), "--server", "--max-requests", "2"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert json.loads(proc.stdout.readline()) == {"ready": True, "protocol": 1}
+        for width, depth in ((5, 2), (8, 3)):
+            args_path = tmp_path / "_args.json"
+            args_path.write_text(json.dumps({"width": width, "depth": depth}), encoding="utf-8")
+            proc.stdin.write(json.dumps({"dir": str(REPO / FIXTURES / "good"), "argsPath": str(args_path)}) + "\n")
+            proc.stdin.flush()
+            doc = json.loads(proc.stdout.readline())
+            assert doc["ok"] is True and doc["mode"] == "emulate", doc
+            assert len(doc["elements"]) == 1
+            assert _approx_ring(doc["elements"][0]["outline"], [[0, 0], [width, 0], [width, depth], [0, depth]])
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_server_compile_failure_does_not_poison_worker(checker_dll: Path, tmp_path: Path) -> None:
+    proc = subprocess.Popen(["dotnet", str(checker_dll), "--server"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert json.loads(proc.stdout.readline()) == {"ready": True, "protocol": 1}
+        for fixture, expected in (("bad", False), ("good", True)):
+            args_path = tmp_path / "_args.json"
+            args_path.write_text("{}", encoding="utf-8")
+            proc.stdin.write(json.dumps({"dir": str(REPO / FIXTURES / fixture), "argsPath": str(args_path)}) + "\n")
+            proc.stdin.flush()
+            doc = json.loads(proc.stdout.readline())
+            assert doc["ok"] is expected, doc
+            if not expected:
+                assert doc["decision"] == "compile_failed"
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

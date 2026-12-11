@@ -94,6 +94,8 @@ CUSTOMIZATION_ERROR_MESSAGES = {
     "archicad_create_only": "Archicad authoring only supports creating a new tool.",
     "invalid_tool_identity": "Invalid tool name or version.",
     "branch_version_revoked": "That tool version has been revoked and cannot be pinned.",
+    "revit_target_unavailable": "Revit builds require staged authoring in build mode.",
+    "revit_create_only": "Revit authoring only supports creating a new tool.",
     "customization_stage_disabled": (
         "Tool authoring is not enabled for this workspace in this environment. "
         "The approved request was not executed."
@@ -302,7 +304,7 @@ class StageBaseMismatchError(CustomizationServiceError):
         super().__init__("customization_stage_base_mismatch", 409)
 
 
-_CAD_PACKAGE_ROOTS = {"branch": "branch-tools", "archicad": "archicad-tools"}
+_CAD_PACKAGE_ROOTS = {"branch": "branch-tools", "archicad": "archicad-tools", "revit": "revit-tools"}
 _ARCHICAD_DIAGNOSTIC_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _DIAGNOSTIC_FILE = re.compile(r"[A-Za-z0-9_./-]{1,120}")
 
@@ -314,6 +316,7 @@ def _valid_cad_package_path(path: str, target: str | None) -> bool:
 
 
 def _require_publishable_target(change: ChangeSet) -> None:
+    # F3: every CAD target (Branch, Archicad, Revit) publishes through the tenant catalog.
     return None
 
 
@@ -401,7 +404,7 @@ def _valid_compile_attempts(attempts: Any, target: str | None = None) -> bool:
                     or not isinstance(diagnostic["file"], str)
                     or not integer(diagnostic["line"], 0, 1000000)):
                 return False
-            if target != "archicad" and (
+            if target not in ("archicad", "revit") and (
                 not re.fullmatch(r"CS[0-9]{4}|scan|unparsed", diagnostic["code"])
                 or not _DIAGNOSTIC_FILE.fullmatch(diagnostic["file"])
             ):
@@ -1448,12 +1451,12 @@ class CustomizationService:
             if (not isinstance(budget_usd, Decimal) or not budget_usd.is_finite()
                     or budget_usd <= 0):
                 raise CustomizationServiceError("invalid_stage_request", 422)
-            if target in ("branch", "archicad"):
+            if target in ("branch", "archicad", "revit"):
                 raise CustomizationServiceError("budget_target_unsupported", 422)
         if credential_grant is not None and not isinstance(credential_grant, dict):
             raise CustomizationServiceError("invalid_stage_request", 422)
-        if target == "archicad":
-            raise CustomizationServiceError("archicad_target_unavailable", 422)
+        if target in ("archicad", "revit"):
+            raise CustomizationServiceError(f"{target}_target_unavailable", 422)
         if target not in (None, "studio", "branch"):
             raise CustomizationServiceError("invalid_target", 422)
         tenant_id = _tenant_id(tenant)
@@ -1493,7 +1496,7 @@ class CustomizationService:
                             and target_tool_name != plan.get("target_tool_name"))
                         or graph_input is not None):
                     raise CustomizationServiceError("plan_binding_mismatch", 422)
-                if plan["target"] in ("branch", "archicad"):
+                if plan["target"] in ("branch", "archicad", "revit"):
                     raise CustomizationServiceError("budget_target_unsupported", 422)
                 target = plan["target"]
                 plan_change_kind = plan["change_kind"]
@@ -1643,7 +1646,7 @@ class CustomizationService:
         retry_of_change_set_id: str | None = None,
     ) -> dict[str, Any]:
         """Reserve and charge one exact stage request without calling the harness."""
-        if target not in (None, "studio", "branch", "archicad"):
+        if target not in (None, "studio", "branch", "archicad", "revit"):
             raise CustomizationServiceError("invalid_target", 422)
         tenant_id = _tenant_id(tenant)
         if not enabled(5, tenant_id):
@@ -1691,9 +1694,9 @@ class CustomizationService:
                     plan_fields["retry_of_change_set_id"] = require_uuid(retry)
                 except ValueError as exc:
                     raise CustomizationServiceError("retry_target_invalid", 409) from exc
-        if target == "archicad":
+        if target in ("archicad", "revit"):
             if mode != "build":
-                raise CustomizationServiceError("archicad_target_unavailable", 422)
+                raise CustomizationServiceError(f"{target}_target_unavailable", 422)
             if graph_input is not None:
                 raise CustomizationServiceError("graph_input_consumer_unsupported", 422)
         if (mode != "build" or not isinstance(description, str)
@@ -1703,10 +1706,10 @@ class CustomizationService:
             not isinstance(target_tool_name, str)
             or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", target_tool_name)
             or len(target_tool_name) > 64
-            or (target == "archicad" and not _valid_cad_package_path(
-                f"archicad-tools/{target_tool_name}", target
+            or (target in ("archicad", "revit") and not _valid_cad_package_path(
+                f"{_CAD_PACKAGE_ROOTS[target]}/{target_tool_name}", target
             ))
-            or (target == "archicad" and len(target_tool_name) < 3)
+            or (target in ("archicad", "revit") and len(target_tool_name) < 3)
         ):
             raise CustomizationServiceError("invalid_stage_request", 422)
         authority_required = bool(
@@ -1739,7 +1742,7 @@ class CustomizationService:
         )
         named_create_fingerprint = None
         if (not plan_applied and target_tool_name is not None
-                and (target in ("archicad", "branch") or customization_flags.plan_mode_enabled(tenant_id))):
+                and (target in _CAD_PACKAGE_ROOTS or customization_flags.plan_mode_enabled(tenant_id))):
             named_create_fingerprint = _stage_request_fingerprint(description, target, create_name=target_tool_name)
         if not plan_fields:
             idempotency_key = self._failed_retry_key(
@@ -1763,8 +1766,8 @@ class CustomizationService:
             _LOG.info("plan_off_stage_named_create: tenant_id=%s target=%s",
                       tenant_id, target or "studio")
             change_kind, create_name, target_tool_name = "create", target_tool_name, None
-        elif target == "archicad" and change_kind != "create":
-            raise CustomizationServiceError("archicad_create_only", 422)
+        elif target in ("archicad", "revit") and change_kind != "create":
+            raise CustomizationServiceError(f"{target}_create_only", 422)
         elif target == "branch" and target_tool_name:
             self._branch_revision_base(tenant_id, base, target_tool_name)
         elif (target == "branch" and change_kind == "create" and planned_tool_name is not None
@@ -2382,7 +2385,7 @@ class CustomizationService:
                     or not change.author_subject
                     or not (change.state is ChangeState.STAGED
                             or (author_package and change.state is ChangeState.PUBLISHED))
-                    or (package and change.tool_target != "archicad"
+                    or (package and change.tool_target not in ("archicad", "revit")
                         and not (author_package and change.tool_target in {"branch", "studio", None}))
                     or change.change_kind not in {"create", "revise"}
                     or not isinstance(change.staged_commit, str)
@@ -2423,7 +2426,7 @@ class CustomizationService:
             return slug, tool["entry"]
 
         change, reviewer_subject = eligible(charge_review=True)
-        if reviewer_subject is not None or change.tool_target == "archicad":
+        if reviewer_subject is not None or change.tool_target in ("archicad", "revit"):
             # CAD packages can share the same registry digest across commits.
             # Compare both values with the durable staging transition before reading.
             staged = {
@@ -2442,7 +2445,7 @@ class CustomizationService:
         if eligible() != (change, reviewer_subject):
             raise CustomizationServiceError("stage_source_not_available", 404)
         if package:
-            if change.tool_target == "archicad":
+            if change.tool_target in ("archicad", "revit"):
                 _, files = self._verify_branch_stage_policy(change, self._raw_receipt(change))
             elif change.tool_target == "branch":
                 files, name = self._branch_package_files(change)
@@ -2553,7 +2556,7 @@ class CustomizationService:
             data = _git_blob(_bare_repo(change.tenant_id), f"{change.staged_commit}:{path}")
         except CustomizationServiceError as exc:
             raise CustomizationServiceError("stage_source_failed", 503) from exc
-        limit = MAX_PACKAGE_BYTES if change.tool_target == "archicad" else MAX_STAGED_SOURCE_BYTES
+        limit = MAX_PACKAGE_BYTES if change.tool_target in ("archicad", "revit") else MAX_STAGED_SOURCE_BYTES
         if type(data) is not bytes or len(data) > limit:
             raise CustomizationServiceError("stage_source_failed", 503)
         blob = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).hexdigest()
@@ -2916,7 +2919,7 @@ class CustomizationService:
         if not isinstance(reason, dict):
             return None
         code = reason.get("code")
-        host = "Archicad" if target == "archicad" else "Branch"
+        host = {"archicad": "Archicad", "revit": "Revit"}.get(target, "Branch")
         if code == "branch_revision_target_missing" and reason.keys() == {"code"}:
             return "The Branch tool to revise has no published version to start from."
         turns = reason.get("turns")
@@ -3188,7 +3191,7 @@ class CustomizationService:
         if not _valid_compile_attempts(attempts, target):
             _LOG.warning("invalid_compile_attempts")
             return None
-        if target == "archicad":
+        if target in ("archicad", "revit"):
             attempts = [
                 {**attempt, "diagnostics": [
                     {"code": item["code"] if _ARCHICAD_DIAGNOSTIC_CODE.fullmatch(item["code"]) else "unparsed",
@@ -3346,7 +3349,7 @@ class CustomizationService:
                 entry = _git(bare, "ls-tree", base, "--", path)
                 if re.fullmatch(r"[0-7]+ blob [0-9a-f]+\t" + re.escape(path), entry):
                     return True
-                if target == "archicad":
+                if target in ("archicad", "revit"):
                     return False
                 published = self.store.list_published_branch_change_sets(tenant_id=tenant_id, tool_name=name)
                 return any(row.tenant_id == tenant_id for row in published)
@@ -3432,8 +3435,8 @@ class CustomizationService:
         self, change: ChangeSet, receipt: Mapping[str, Any],
     ) -> tuple[tuple[str, ...], dict[str, bytes]]:
         receipt = self._validate_receipt(receipt, change)
-        if change.tool_target == "archicad" and (change.change_kind != "create" or change.target_tool_name):
-            raise CustomizationServiceError("archicad_create_only", 422)
+        if change.tool_target in ("archicad", "revit") and (change.change_kind != "create" or change.target_tool_name):
+            raise CustomizationServiceError(f"{change.tool_target}_create_only", 422)
         bare = _bare_repo(change.tenant_id)
         package_path = receipt["package_path"]
         changed = tuple(path for path in _git(
@@ -3478,7 +3481,7 @@ class CustomizationService:
         elif base_entries:
             raise CustomizationServiceError("branch_tool_exists", 409)
         files = {path[len(package_path) + 1:]: _git_blob(bare, oid) for path, oid in entries.items()}
-        checked = (check_branch_package(files, name, target="archicad") if change.tool_target == "archicad"
+        checked = (check_branch_package(files, name, target=change.tool_target) if change.tool_target in ("archicad", "revit")
                    else check_branch_package(files, name))
         if (change.target_tool_name and checked.manifest is not None
                 and isinstance(checked.manifest.get("name"), str)
@@ -4824,6 +4827,7 @@ HOST_RUN_COLORS = {"Wall": "#c9a227", "Slab": "#3fb950", "Polyline": "#58a6ff"}
 # Branch (AutoCAD) emulator entities. Curves arrive pre-tessellated as "points"; the point-like
 # entities ("position") become canvas markers. An entity "color" (#rrggbb) wins over the default.
 HOST_RUN_BRANCH_COLORS = {
+    "Wall": "#c9a227", "Floor": "#3fb950", "Conduit": "#f0883e", "ModelLine": "#58a6ff",
     "Polyline": "#58a6ff", "Line": "#58a6ff", "Circle": "#d2a8ff", "Arc": "#d2a8ff",
     "Solid": "#3fb950", "AlignedDimension": "#8b949e",
 }
@@ -5166,6 +5170,9 @@ def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
     if version is None:
         raise CustomizationServiceError("host_run_failed", 502)
     if host != "archicad":
+        calls = body.get("revit_calls", 0) if host == "revit" else None
+        if host == "revit" and (type(calls) is not int or not 0 <= calls <= 10_000_000):
+            raise CustomizationServiceError("host_run_failed", 502)
         elements = body.get("elements", [])
         if not isinstance(elements, list) or len(elements) > HOST_RUN_MAX_ELEMENTS:
             raise CustomizationServiceError("host_run_failed", 502)
@@ -5176,7 +5183,8 @@ def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
             "ok": True, "tool": slug, "version": version, "timing_ms": timing_ms,
             "result": {"host": host, "emulated": True, "returned": body.get("returned"),
                        "element_counts": counts, "fidelity": fidelity,
-                       "delta": delta, "plan_lines": plan_lines},
+                       "delta": delta, "plan_lines": plan_lines,
+                       **({"revit_calls": calls} if host == "revit" else {})},
             "overlay": overlay,
             "error": None,
         }

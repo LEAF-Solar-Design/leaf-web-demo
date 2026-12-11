@@ -110,7 +110,7 @@ def issue(service, change) -> bool:
     try:
         ttl = ttl_s()
         if (ttl is None or change.state is not ChangeState.STAGING
-                or change.tool_target not in ("branch", "archicad") or not change.author_subject
+                or change.tool_target not in ("branch", "archicad", "revit") or not change.author_subject
                 or not change.authority_session_id or not change.authority_turn_id):
             return False
         tier = live_check(service, change)
@@ -171,7 +171,7 @@ def admit(service, change, owner) -> None:
             code = "stage_grant_expired"
         elif row["dispatches"] >= 2:
             code = "stage_grant_exhausted"
-        elif change.tool_target not in ("branch", "archicad") or row["binding_digest"] != binding_digest(change):
+        elif change.tool_target not in ("branch", "archicad", "revit") or row["binding_digest"] != binding_digest(change):
             pass
         elif not turn_ended_cleanly(change.authority_session_id, change.authority_turn_id, change.tenant_id):
             code = "stage_grant_turn_open"
