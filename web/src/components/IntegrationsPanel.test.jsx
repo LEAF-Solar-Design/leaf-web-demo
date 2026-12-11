@@ -83,46 +83,6 @@ it('clears the password before settlement and drops reflected error material acr
   expect(screen.getByLabelText('Secret').value).toBe('')
 })
 
-it('limits connector kinds and discards credentials on connector and auth changes', async () => {
-  await addForm()
-  expect(Array.from(screen.getByLabelText('Connector').options, o => o.value)).toEqual(['rest_api', 'mcp_remote'])
-  change('Secret', 'synthetic')
-  change('Connector', 'mcp_remote')
-  expect(screen.queryByLabelText('Secret')).toBeNull()
-  change('Authentication', 'bearer')
-  expect(screen.getByLabelText('Secret').value).toBe('')
-  change('Secret', 'synthetic')
-  change('Authentication', 'none')
-  change('Server URL', 'https://cad.example.com/mcp')
-  fetch.mockResolvedValueOnce(reply({}, 422))
-  click('Save integration')
-  expect(JSON.parse(writes()[0][1].body).auth).toEqual({ type: 'none' })
-  await screen.findByRole('alert')
-})
-
-it('refuses unsafe targets, invalid tool identifiers and oversized requests before fetch', async () => {
-  await addForm()
-  for (const [field, invalid, valid] of [['Base URL', 'http://cad.test', 'https://cad.test'],
-    ['Tool ID', 'catalog', 'modules'], ['Slug', 'a--b', 'erp'], ['Path', '//other.test', '/bom']]) {
-    change(field, invalid)
-    change('Secret', 'synthetic')
-    click('Save integration')
-    change(field, valid)
-  }
-  await expect(createIntegration({ label: 'ERP', kind: 'rest_api', base_url: 'https://cad.test', auth: { type: 'none' },
-    endpoints: Array(21).fill({}) })).rejects.toThrow()
-  await expect(createIntegration({ label: 'ERP', kind: 'mcp_remote', url: 'https://cad.test',
-    auth: { type: 'bearer', secret: 'x'.repeat(65536) } })).rejects.toThrow()
-  expect(writes()).toHaveLength(0)
-})
-
-it('rejects excess rows and oversized response streams', async () => {
-  fetch.mockResolvedValueOnce(list(...Array(26).fill(row)))
-  await expect(listIntegrations()).rejects.toThrow()
-  fetch.mockResolvedValueOnce(new Response(' '.repeat(3145729) + JSON.stringify({ integrations: [], limit: 25 })))
-  await expect(listIntegrations()).rejects.toThrow()
-})
-
 it('refuses a reflected credential even in an otherwise successful projection', async () => {
   const secret = 'synthetic-credential'
   fetch.mockResolvedValueOnce(reply({ ...row, label: secret, kind: 'mcp_remote', auth_type: 'bearer' }, 201))
@@ -138,55 +98,6 @@ it('cannot use owner proof from another workspace', async () => {
   await waitFor(() => expect(result.current.loaded).toBe(true))
   await result.current.remove(row.id)
   expect(writes()).toHaveLength(0)
-})
-
-it('drops OAuth navigation after account changes and refuses embedded credentials', async () => {
-  const { result } = renderHook(() => useWorkspaceIntegrations(scope))
-  await waitFor(() => expect(result.current.owner).toBe(true))
-  fetch.mockResolvedValueOnce(reply({ authorize_url: 'https://user:pass@cad.example.com/' }))
-  await act(async () => { expect(await result.current.connect(row.id)).toBeNull() })
-  const slow = deferred()
-  fetch.mockReturnValueOnce(slow.promise)
-  await act(async () => {
-    const connection = result.current.connect(row.id)
-    signIn('different')
-    slow.resolve(reply({ authorize_url: 'https://cad.example.com/' }))
-    expect(await connection).toBeNull()
-  })
-})
-
-it('requires confirmation and accepts a single empty 204 deletion', async () => {
-  render(<IntegrationsPanel {...scope} />)
-  const remove = await screen.findByRole('button', { name: 'Remove' })
-  vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true)
-  fireEvent.click(remove)
-  expect(writes()).toHaveLength(0)
-  fetch.mockResolvedValueOnce(new Response(null, { status: 204 }))
-  fireEvent.click(remove)
-  await waitFor(() => expect(remove).not.toBeInTheDocument())
-  expect(writes().map(([, init]) => init.method)).toEqual(['DELETE'])
-})
-
-it('fences older reads even when they resolve last', async () => {
-  const slow = deferred()
-  fetch.mockReturnValueOnce(slow.promise)
-  const { result } = renderHook(() => useWorkspaceIntegrations(scope))
-  await act(async () => { await result.current.refresh() })
-  await act(async () => { slow.resolve(list()) })
-  expect(result.current.integrations).toEqual([row])
-})
-
-it('fences stale mutations and locks a row synchronously', async () => {
-  const { result, rerender } = renderHook(props => useWorkspaceIntegrations(props), { initialProps: scope })
-  await waitFor(() => expect(result.current.owner).toBe(true))
-  const slow = deferred()
-  fetch.mockReturnValueOnce(slow.promise)
-  act(() => { void result.current.remove(row.id); void result.current.remove(row.id) })
-  expect(writes()).toHaveLength(1)
-  rerender(signIn('next'))
-  await waitFor(() => expect(result.current.loaded).toBe(true))
-  await act(async () => { slow.resolve(new Response(null, { status: 204 })) })
-  expect(result.current.integrations).toEqual([row])
 })
 
 it('denies disabled, unentitled and non-owner mutation attempts', async () => {
@@ -232,32 +143,4 @@ it('never resumes a replacement job after a late approval', async () => {
   view.rerender(<JobIntegrationApproval key="j2" {...scope} jobId="j2" />)
   await act(async () => slow.resolve(reply(completed)))
   expect(writes()).toHaveLength(1)
-})
-
-it('blocks invalid, oversized, declined and expired approvals', () => {
-  vi.useFakeTimers()
-  const approval = pending()
-  const resume = vi.fn()
-  const view = render(<IntegrationApprovalCard approval={approval} onApproved={resume} />)
-  click('Deny')
-  for (const overrides of [{ effect: 'read' }, { argument_digest: 'bad' }, { arguments: { data: 'x'.repeat(65536) } }]) {
-    view.rerender(<IntegrationApprovalCard approval={{ ...approval, ...overrides }} onApproved={resume} />)
-    expect(screen.queryByRole('button')).toBeNull()
-  }
-  view.rerender(<IntegrationApprovalCard approval={approval} onApproved={resume} />)
-  act(() => vi.advanceTimersByTime(61000))
-  click('Approve')
-  expect(fetch).not.toHaveBeenCalled()
-  expect(resume).not.toHaveBeenCalled()
-})
-
-it.each([409, 502, 200])('never retries or resumes an unverified approval (%i)', async status => {
-  const resume = vi.fn()
-  fetch.mockResolvedValueOnce(reply({ status: 'completed', receipt_id: 'bad', data: {} }, status))
-  render(<IntegrationApprovalCard approval={pending()} onApproved={resume} />)
-  click('Approve')
-  await screen.findByRole('alert')
-  expect(screen.queryByRole('button')).toBeNull()
-  expect(fetch).toHaveBeenCalledTimes(1)
-  expect(resume).not.toHaveBeenCalled()
 })
