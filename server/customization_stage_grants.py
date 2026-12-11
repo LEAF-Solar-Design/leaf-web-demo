@@ -76,13 +76,23 @@ def live_check(service, change) -> str | None:
     try:
         from customization_service import _binding, enabled
 
-        tenant_id, tier = deps.resolve_active_platform_tenant_authority(change.author_subject)
-        if tenant_id != change.tenant_id:
-            return None
-        identity = deps.TenantContext(
-            change.tenant_id, subject=change.author_subject, tier=tier,
-            backedge=True, authority_resolved=True,
-        )
+        import trial_actor
+        if trial_actor.is_guest_subject(change.author_subject):
+            tenant_id, tier, _actor = trial_actor.resolve_trial_turn_authority(
+                change.tenant_id, change.author_subject,
+                session_id=change.authority_session_id,
+            )
+            identity = trial_actor.trial_context(
+                tenant_id, change.author_subject, tier=tier, backedge=True,
+            )
+        else:
+            tenant_id, tier = deps.resolve_active_platform_tenant_authority(change.author_subject)
+            if tenant_id != change.tenant_id:
+                return None
+            identity = deps.TenantContext(
+                change.tenant_id, subject=change.author_subject, tier=tier,
+                backedge=True, authority_resolved=True,
+            )
         if not enabled(5, change.tenant_id):
             return None
         if agent_gate.recorded_author_plan_mode(

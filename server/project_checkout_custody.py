@@ -274,16 +274,16 @@ def acquire_studio_direct_turn_checkout(tenant, session_id, turn_id, *, input_bi
             or (deps.auth_live() and (not subject or subject != getattr(resolved, "subject", None)))):
         raise CustodyError("checkout_custody_required", 403)
     try:
-        if (platform_link.require_project_session_access(session, tenant, write=True) is None
-                or execution.resolve_turn_binding(session_id, turn_id, tenant) != input_binding):
+        if (platform_link.require_project_session_access(session, resolved, write=True) is None
+                or execution.resolve_turn_binding(session_id, turn_id, resolved) != input_binding):
             raise CustodyError("checkout_custody_required", 403)
-        tier = entitlements.resolve_tier(tenant)
-        roles, elevated = entitlements.resolve_roles(tenant)
+        tier = entitlements.resolve_tier(resolved)
+        roles, elevated = entitlements.resolve_roles(resolved)
         if not entitlements.entitlements_for(tier, roles, elevated).get("run_write", False):
             raise CustodyError("checkout_custody_required", 403)
         project_id = UUID(input_binding["project_id"])
         drawing_id = UUID(input_binding["drawing_id"])
-        _lease, token = project.acquire_project_checkout(tenant, project_id, drawing_id,
+        _lease, token = project.acquire_project_checkout(resolved, project_id, drawing_id,
             holder="leaf-studio-chat", ttl_s=60, takeover=False)
         return token, f"studio-direct:{session_id}:{turn_id}:{tool}"
     except project.ProjectContextError:

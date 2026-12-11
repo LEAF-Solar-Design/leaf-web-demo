@@ -1094,8 +1094,20 @@ def read_versions(cfg: TrialConfig, binding: Binding) -> Dict[str, Any]:
 
 
 def read_drawing(cfg: TrialConfig, binding: Binding) -> Any:
-    from routers import session as session_routes  # noqa: PLC0415 - same intake path
+    import platform_link  # noqa: PLC0415
+    import solar_project_context  # noqa: PLC0415
+    import trial_actor  # noqa: PLC0415
 
+    if platform_link._db_configured():
+        principal = trial_actor.trial_context(cfg.org_id, binding.guest_id)
+        trial_actor.resolve_trial_actor(principal)
+        drawing_id, version_id = ensure_trial_project_drawing(cfg, binding)
+        context = solar_project_context.resolve_context(
+            principal, uuid.UUID(binding.project_id), uuid.UUID(version_id),
+            drawing_id=uuid.UUID(drawing_id), write=False,
+        )
+        return {"drawing_id": drawing_id, "version_id": version_id, "intake": context.intake}
+    from routers import session as session_routes  # noqa: PLC0415 - legacy fallback
     return session_routes.session(dwg=binding.drawing_id, tenant=cfg.org_id)
 
 

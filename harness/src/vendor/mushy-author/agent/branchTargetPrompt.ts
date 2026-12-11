@@ -2,10 +2,11 @@ import { z } from "zod";
 import branchApiAllowlist from "../registry/api-allowlist.json" with { type: "json" };
 import type { AgentGrant, AuthorTelemetry, ReadonlyFsTenantRepoTool } from "../ports/index.js";
 import {
+  AUTHOR_BUDGET_EXHAUSTED, markAuthorBudgetExhausted, withAuthorCost, isAuthorBudgetExhausted,
   buildScrubbedEnv, resolveAuthorEffort, resolveAuthorModel,
   resolveAuthorTimeoutMs, type AuthorSdkQuery,
 } from "../ports/impl/agentSdkRunner.js";
-import { estimateStepsUsd } from "../ports/impl/usdBudget.js";
+import { UsdBudgetMeter, estimateStepsUsd } from "../ports/impl/usdBudget.js";
 import { grantSecrets, redactSecrets } from "../redact.js";
 import { carriedFailureCategory, safeErrorMessage, withFailureCategory } from "./captureGuards.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
@@ -315,6 +316,7 @@ export interface BranchAuthorInput {
   revision?: { packagePath: string; version: string };
   repoDir: string;
   grant: AgentGrant;
+  budgetUsd?: number;
   fsTenantRepo: ReadonlyFsTenantRepoTool;
   submitBranchToolProposal(proposal: unknown): BranchSubmissionResult | Promise<BranchSubmissionResult>;
 }
@@ -363,6 +365,13 @@ export async function runBranchTargetSession(
   input: BranchAuthorInput,
   options: { sdkImport?: () => Promise<BranchAuthorSdk>; acceptedGraceMs?: number; timeoutMs?: number } = {},
 ): Promise<BranchAuthorResult> {
+  if (input.budgetUsd !== undefined && (typeof input.budgetUsd !== "number"
+      || !Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0)) {
+    throw new Error("budget_usd must be a finite number > 0");
+  }
+  const effectiveModel = (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined);
+  const meter = input.budgetUsd === undefined ? null : new UsdBudgetMeter(input.budgetUsd, effectiveModel);
+  let budgetExhausted = false;
   try {
     const archicad = input.target === "archicad";
     const revit = input.target === "revit";
@@ -435,7 +444,6 @@ export async function runBranchTargetSession(
     const server = sdk.createSdkMcpServer({ name: "branch_author", version: "1.0.0", tools });
     const allowed = ["mcp__branch_author__fs_tenant_repo", "mcp__branch_author__submitBranchToolProposal"];
     const abort = new AbortController();
-    const authorModel = (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined);
     const query = sdk.query({
       prompt: branchAuthorUserPrompt({
         targetLabel, description: input.description,
@@ -448,7 +456,7 @@ export async function runBranchTargetSession(
         // byte-identical across builds turns the prefix into a cache read.
         systemPrompt,
         cwd: input.repoDir, env: buildScrubbedEnv(input.grant, process.env),
-        model: authorModel,
+        model: effectiveModel,
         effort: resolveAuthorEffort(undefined),
         maxTurns: 24, settingSources: [], permissionMode: "default", tools: [],
         abortController: abort, mcpServers: { branch_author: server }, allowedTools: allowed,
@@ -481,6 +489,7 @@ export async function runBranchTargetSession(
       for await (const raw of query) {
         if (sessionClosed) break;
         const msg = raw as Record<string, unknown>;
+        const budgetReached = meter?.observe(msg) ?? false;
         if (msg.type === "rate_limit_event") {
           const info = msg.rate_limit_info as { status?: string; resetsAt?: number } | undefined;
           if (info?.status !== "rejected") continue;
@@ -509,6 +518,12 @@ export async function runBranchTargetSession(
           if (msg.error === "rate_limit") throw withFailureCategory(new Error("Agent SDK rate limited (retry horizon unknown)"), "rate_limited");
           if (turns > 24 || costTokens > 500_000) throw withFailureCategory(new Error("Agent SDK branch author spend cap exceeded"), "quota_exhausted");
         }
+        if (budgetReached) {
+          budgetExhausted = true;
+          sessionClosed = true;
+          abort.abort();
+          break;
+        }
         if (msg.type === "result") { result = msg; finishResult(); break; }
       }
     };
@@ -527,6 +542,22 @@ export async function runBranchTargetSession(
     }
     const final = result as Record<string, unknown> | null;
     logBranchAuthorCacheUsage(targetLabel, final, messages.values(), turns);
+    // Money path: the SDK's total_cost_usd already prices cache writes and reads. When it is
+    // absent, charge the list-price estimate (stepUnits: writes 1.25x, reads 0.1x input) over
+    // every observed step, so a run with usage is never charged nothing.
+    const costUsd = typeof final?.total_cost_usd === "number" ? final.total_cost_usd
+      : messages.size > 0 ? estimateStepsUsd([...messages.values()].map(message => ({
+        usage: { input_tokens: message.input, output_tokens: message.output,
+          cache_creation_input_tokens: message.cacheCreation, cache_read_input_tokens: message.cacheRead },
+        model: message.model ?? effectiveModel,
+      }))) : undefined;
+    // A budgeted run settles at max(metered steps, SDK figure or estimate); fails closed upward.
+    const settledCost = meter !== null
+      ? (meter.hasObservedSpend() || costUsd !== undefined ? meter.settleUsd(costUsd) : 0)
+      : costUsd;
+    if (budgetExhausted && !submitted) {
+      throw markAuthorBudgetExhausted(withAuthorCost(new Error(AUTHOR_BUDGET_EXHAUSTED), settledCost ?? 0));
+    }
     if (!submitted && (!final || final.is_error || final.subtype !== "success")) {
       throw new BranchAuthorFailure("branch author session did not finish successfully", {
         code: "branch_author_unsuccessful", turns,
@@ -547,15 +578,6 @@ export async function runBranchTargetSession(
       input: sum.input + message.input, output: sum.output + message.output,
       cacheCreation: sum.cacheCreation + message.cacheCreation, cacheRead: sum.cacheRead + message.cacheRead,
     }), { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 });
-    // Money path: the SDK's total_cost_usd already prices cache writes and reads. When it is
-    // absent, charge the list-price estimate (stepUnits: writes 1.25x, reads 0.1x input) over
-    // every observed step, so a run with usage is never charged nothing.
-    const costUsd = typeof final?.total_cost_usd === "number" ? final.total_cost_usd
-      : messages.size > 0 ? estimateStepsUsd([...messages.values()].map(message => ({
-        usage: { input_tokens: message.input, output_tokens: message.output,
-          cache_creation_input_tokens: message.cacheCreation, cache_read_input_tokens: message.cacheRead },
-        model: message.model ?? authorModel,
-      }))) : undefined;
     return {
       preview: input.target === "archicad" ? "Archicad C# package authored. Awaiting server validation."
         : input.target === "revit" ? "Revit C# package authored. Awaiting server validation."
@@ -568,16 +590,22 @@ export async function runBranchTargetSession(
         cache_creation_input_tokens: usage.cache_creation_input_tokens ?? fallback.cacheCreation,
         cache_read_input_tokens: usage.cache_read_input_tokens ?? fallback.cacheRead,
         models: [...models],
-        ...(costUsd !== undefined ? { total_cost_usd: costUsd } : {}),
+        ...(settledCost !== undefined ? { total_cost_usd: settledCost } : {}),
         ...(!final ? { usage_incomplete: true as const } : {}),
       },
     };
   } catch (error) {
-    if (error instanceof BranchAuthorFailure) throw error;
+    if (isAuthorBudgetExhausted(error)) throw error;
+    if (error instanceof BranchAuthorFailure) {
+      throw meter !== null && meter.hasObservedSpend()
+        ? withAuthorCost(error, meter.settleUsd(undefined)) : error;
+    }
     const message = redactSecrets(safeErrorMessage(error), grantSecrets(input.grant));
     const wrapped = new Error(message);
     wrapped.stack = `${wrapped.name}: ${message}`;
     const category = carriedFailureCategory(error);
-    throw category ? withFailureCategory(wrapped, category) : wrapped;
+    const thrown = category ? withFailureCategory(wrapped, category) : wrapped;
+    throw meter !== null && meter.hasObservedSpend()
+      ? withAuthorCost(thrown, meter.settleUsd(undefined)) : thrown;
   }
 }

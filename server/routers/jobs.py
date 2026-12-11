@@ -516,6 +516,13 @@ def _wait_project_solar(submitted, tenant):
 def _active_binding_tenant(tenant: Any) -> Optional[str]:
     if is_demo_context(tenant):
         return str(tenant)
+    import trial_actor
+    if trial_actor.is_trial_context(tenant):
+        try:
+            actor = trial_actor.resolve_trial_actor(tenant)
+        except (trial_actor.TrialActorRefused, trial_actor.TrialActorUnavailable):
+            return None
+        return str(actor.org_id) if actor is not None else None
     if deps.auth_live() and isinstance(tenant, deps.TenantContext) and tenant.subject:
         binding = jobs.platform_link.platform_store().resolve_active_identity_binding(
             "auth0", tenant.subject)

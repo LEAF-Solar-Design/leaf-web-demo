@@ -1078,8 +1078,6 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
             CustomizationServiceError("idempotency_key_required", 422), route="author",
         )
     try:
-        if effective_budget is not None and req.target in ("branch", "archicad", "revit"):
-            raise CustomizationServiceError("budget_target_unsupported", 422)
         service = CustomizationService.configured()
         if effective_budget is None:
             enqueue = getattr(service, "enqueue_stage", service.stage)
@@ -1178,8 +1176,6 @@ def stage(
         # Never wider than the authority turn's durable budget (P4-S2c).
         effective_budget = _effective_author_budget(
             req.budget_usd, tenant_id, authority_session_id, authority_turn_id)
-        if effective_budget is not None and req.target in ("branch", "archicad", "revit"):
-            raise CustomizationServiceError("budget_target_unsupported", 422)
         service = CustomizationService.configured()
         if effective_budget is None:
             enqueue = getattr(service, "enqueue_stage", service.stage)

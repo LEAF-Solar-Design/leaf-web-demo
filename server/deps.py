@@ -1161,6 +1161,13 @@ def backedge_author_identity(tenant: Any, authority_session_id: Optional[str],
         subject = session_store.active_turn_subject(
             str(authority_session_id), str(authority_turn_id), str(tenant),
             turn_runner.turn_max_s())
+        if not subject:
+            return tenant
+        import trial_actor
+        if trial_actor.is_guest_subject(subject):
+            trial_org, guest_tier, _actor = trial_actor.resolve_trial_turn_authority(
+                str(tenant), subject, session_id=str(authority_session_id))
+            return trial_actor.trial_context(trial_org, subject, tier=guest_tier, backedge=True)
         platform_tenant_id, platform_tier = (
             resolve_active_platform_tenant_authority(subject)
         )
@@ -1228,6 +1235,11 @@ def stage_author_identity(
     if not getattr(tenant, "backedge", False):
         return None
     try:
+        import trial_actor
+        if trial_actor.is_guest_subject(subject):
+            trial_org, guest_tier, _actor = trial_actor.resolve_trial_turn_authority(
+                str(tenant), subject, session_id=str(authority_session_id))
+            return trial_actor.trial_context(trial_org, subject, tier=guest_tier, backedge=True)
         platform_tenant_id, platform_tier = (
             resolve_active_platform_tenant_authority(subject)
         )

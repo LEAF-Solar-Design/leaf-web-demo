@@ -919,6 +919,21 @@ def _binding(tenant: Any) -> TenantBinding:
     subject = getattr(tenant, "subject", None)
     if not subject:
         raise CustomizationServiceError("tenant_identity_binding_unavailable", 403)
+    import trial_actor
+    if trial_actor.is_trial_context(tenant):
+        try:
+            actor = trial_actor.resolve_trial_actor(tenant)
+        except trial_actor.TrialActorRefused as exc:
+            raise CustomizationServiceError("tenant_identity_binding_unavailable", 403) from exc
+        except trial_actor.TrialActorUnavailable as exc:
+            raise CustomizationServiceError(
+                "tenant_identity_binding_unavailable", 503,
+                diagnostic_code="binding_resolution_failed", cause=exc,
+            ) from exc
+        expected_org = str(getattr(tenant, "org_id", "") or tenant_id)
+        if actor is None or str(actor.org_id) != expected_org:
+            raise CustomizationServiceError("tenant_identity_binding_unavailable", 403)
+        return TenantBinding(tenant_id, subject, actor.member_role, True)
     if os.environ.get("DATABASE_URL", "").strip():
         try:
             platform_store = platform_link.platform_store()
@@ -1459,13 +1474,14 @@ class CustomizationService:
             if (not isinstance(budget_usd, Decimal) or not budget_usd.is_finite()
                     or budget_usd <= 0):
                 raise CustomizationServiceError("invalid_stage_request", 422)
-            if target in ("branch", "archicad", "revit"):
-                raise CustomizationServiceError("budget_target_unsupported", 422)
         if credential_grant is not None and not isinstance(credential_grant, dict):
             raise CustomizationServiceError("invalid_stage_request", 422)
         if target in ("archicad", "revit"):
-            raise CustomizationServiceError(f"{target}_target_unavailable", 422)
-        if target not in (None, "studio", "branch"):
+            if mode != "build":
+                raise CustomizationServiceError(f"{target}_target_unavailable", 422)
+            if graph_input is not None:
+                raise CustomizationServiceError("graph_input_consumer_unsupported", 422)
+        if target not in (None, "studio", "branch", "archicad", "revit"):
             raise CustomizationServiceError("invalid_target", 422)
         tenant_id = _tenant_id(tenant)
         plan_enabled = customization_flags.plan_mode_enabled(tenant_id)
@@ -1504,8 +1520,6 @@ class CustomizationService:
                             and target_tool_name != plan.get("target_tool_name"))
                         or graph_input is not None):
                     raise CustomizationServiceError("plan_binding_mismatch", 422)
-                if plan["target"] in ("branch", "archicad", "revit"):
-                    raise CustomizationServiceError("budget_target_unsupported", 422)
                 target = plan["target"]
                 plan_change_kind = plan["change_kind"]
                 target_tool_name = plan.get("target_tool_name")
@@ -1529,12 +1543,18 @@ class CustomizationService:
             elif target_tool_name is not None and isinstance(target_tool_name, str):
                 named_create_fingerprint = _stage_request_fingerprint(
                     description, target, create_name=target_tool_name)
+        elif target_tool_name is not None and target in _CAD_PACKAGE_ROOTS:
+            named_create_fingerprint = _stage_request_fingerprint(
+                description, target, create_name=target_tool_name)
         if mode != "build" or not isinstance(description, str) or not description.strip():
             raise CustomizationServiceError("invalid_stage_request", 422)
         if target_tool_name is not None:
             if (not isinstance(target_tool_name, str)
                     or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", target_tool_name)
-                    or len(target_tool_name) > 64):
+                    or len(target_tool_name) > 64
+                    or (target in ("archicad", "revit") and not _valid_cad_package_path(
+                        f"{_CAD_PACKAGE_ROOTS[target]}/{target_tool_name}", target))
+                    or (target in ("archicad", "revit") and len(target_tool_name) < 3)):
                 raise CustomizationServiceError("invalid_stage_request", 422)
         authority_required = bool(
             os.environ.get("LEAF_TENANT_MCP_BROKER_URL", "").strip()
@@ -1581,6 +1601,8 @@ class CustomizationService:
             # Same Plan-off named create as enqueue_stage: a name the tenant's
             # catalog does not hold stages as a create, never a missing revise.
             change_kind, create_name, target_tool_name = "create", target_tool_name, None
+        elif target in ("archicad", "revit") and change_kind != "create":
+            raise CustomizationServiceError(f"{target}_create_only", 422)
         if target == "branch" and target_tool_name:
             self._branch_revision_base(tenant_id, base, target_tool_name)
         change = self._reserve_stage(
@@ -1592,7 +1614,7 @@ class CustomizationService:
             target_tool_name=target_tool_name,
             **({"create_tool_name": create_name} if create_name is not None else {}),
             **plan_fields,
-            **({"tool_target": "branch"} if target == "branch" else {}),
+            **({"tool_target": target} if target in _CAD_PACKAGE_ROOTS else {}),
             authority_session_id=authority_session_id,
             authority_turn_id=authority_turn_id,
             request_description=description,

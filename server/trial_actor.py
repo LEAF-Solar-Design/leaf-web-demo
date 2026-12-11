@@ -39,6 +39,7 @@ class TrialActor:
     project_id: UUID
     member_role: str
     guest_id: str
+    session_id: str | None = None
 
     @property
     def binding_id(self):
@@ -58,7 +59,7 @@ def is_guest_subject(subject) -> bool:
     return isinstance(subject, str) and GUEST_ID_RE.fullmatch(subject) is not None
 
 
-def trial_context(org_id, guest_id, *, tier=None):
+def trial_context(org_id, guest_id, *, tier=None, backedge=False):
     """The server-side TenantContext for a guest's turn. Only callers that have
     already proven ``guest_id`` (the signed cookie, or the active turn's stored
     subject) may build one; the actor is still re-checked on every use."""
@@ -67,19 +68,18 @@ def trial_context(org_id, guest_id, *, tier=None):
     if org is None or str(org_id) != org or not is_guest_subject(guest_id):
         raise TrialActorRefused()
     context = deps.TenantContext(org, org_id=org, tier=tier, subject=guest_id,
-                                 authority_resolved=True)
+                                 backedge=bool(backedge), authority_resolved=True)
     context.verified_trial = True
     return context
 
 
 def is_trial_context(context) -> bool:
-    """True for any non-demo, non-back-edge context whose subject is a guest id.
+    """True for any non-demo context whose subject is a guest id.
 
     A guest-shaped subject is never resolved through Auth0: routing it here
     makes every such caller pass (or fail) the trial check below."""
     from deps import TenantContext
-    if (not isinstance(context, TenantContext) or context.verified_demo is True
-            or context.backedge):
+    if not isinstance(context, TenantContext) or context.verified_demo is True:
         return False
     return getattr(context, "verified_trial", False) is True or is_guest_subject(context.subject)
 
@@ -98,7 +98,7 @@ def resolve_trial_actor(context) -> "TrialActor | None":
     def lookup(conn):
         # A refreshed durable record, never a cached actor, gates every observation.
         guests = conn.execute(
-            "SELECT p.project_id FROM studio_guests g "
+            "SELECT p.project_id, p.session_id FROM studio_guests g "
             "JOIN studio_guest_projects p ON p.guest_id = g.guest_id "
             "WHERE g.guest_id = %s AND g.claimed_at IS NULL "
             "AND g.claimed_by_org_id IS NULL AND g.expires_at > now()",
@@ -129,7 +129,8 @@ def resolve_trial_actor(context) -> "TrialActor | None":
         if (len(members) != 1 or UUID(str(members[0]["project_id"])) != project_id
                 or members[0]["role"] not in PROJECT_ROLES):
             raise TrialActorRefused()
-        return TrialActor(binding, UUID(org), project_id, members[0]["role"], guest_id)
+        return TrialActor(binding, UUID(org), project_id, members[0]["role"], guest_id,
+                          str(guests[0]["session_id"]))
 
     try:
         platform_link._ensure_platform_package()
@@ -140,6 +141,25 @@ def resolve_trial_actor(context) -> "TrialActor | None":
         raise
     except Exception as exc:
         raise TrialActorUnavailable() from exc
+
+
+def guest_tier() -> str:
+    """Current server-side tier for a live trial guest."""
+    import studio_trial
+    return (studio_trial.GUEST_TIER_AUTHORING if studio_trial.guest_authoring_allowed()
+            else studio_trial.GUEST_TIER_NO_AUTHORING)
+
+
+def resolve_trial_turn_authority(tenant_id: str, guest_id: str, *,
+                                 session_id: str | None = None) -> tuple[str, str, TrialActor]:
+    org = trial_org_id()
+    if org is None or str(tenant_id) != org or not is_guest_subject(guest_id):
+        raise TrialActorRefused()
+    tier = guest_tier()
+    actor = resolve_trial_actor(trial_context(org, guest_id, tier=tier, backedge=True))
+    if actor is None or (session_id is not None and str(actor.session_id or "") != str(session_id)):
+        raise TrialActorRefused()
+    return org, tier, actor
 
 
 def require_trial_project(actor, project_id, *, write=False):
