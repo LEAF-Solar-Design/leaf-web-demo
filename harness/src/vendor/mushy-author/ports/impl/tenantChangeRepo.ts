@@ -5,7 +5,7 @@
 
 import { execFileSync } from "node:child_process";
 import { withFailureCategory } from "../../agent/captureGuards.js";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scrubSecrets } from "./envScrub.js";
