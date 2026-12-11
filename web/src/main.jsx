@@ -7,7 +7,8 @@
 import './telemetry.js'
 import React from 'react'
 import { useEffect, useState } from 'react'
-import { bootstrapServiceAuth } from './auth.js'
+import { bootstrapServiceAuth, probeLocalLogin } from './auth.js'
+import { consumeLocalLoginHash } from './localLogin.js'
 import { bootstrapInvestorLink } from './investorDemo.js'
 import { takeInvestorLink } from './lib/investorLinkCapture.js'
 import ErrorBoundary from './ErrorBoundary.jsx'
@@ -21,7 +22,9 @@ import { canonicalizeDemoEntry } from './site/authBoot.js'
 if (typeof window !== 'undefined') canonicalizeDemoEntry()
 const link = typeof window !== 'undefined' ? takeInvestorLink() : undefined
 
-const siteRootPromise = bootstrapServiceAuth()
+const siteRootPromise = consumeLocalLoginHash().catch(() => false)
+  .then(() => probeLocalLogin().catch(() => false))
+  .then(() => bootstrapServiceAuth())
   .then(() => bootstrapInvestorLink({ link, apiBase: import.meta.env?.VITE_API_BASE ?? '' }))
   .then(() => import('./site/SiteRoot.jsx'))
   .then(module => ({ Component: module.default }))

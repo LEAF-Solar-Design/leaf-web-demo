@@ -52,6 +52,37 @@ export function stepUnits(usage: Record<string, unknown>, model: string | undefi
     + n("cache_read_input_tokens") * input * 10n;
 }
 
+/** A usage counter as a non-negative whole number; anything else reads as 0. */
+function tokenCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+}
+
+/**
+ * The raw token count an author run settles against its grant account (GrantSettlement
+ * cost_tokens). Input + output + cache writes + cache reads, each counted ONCE at face
+ * value: a raw count cannot carry the 1.25x / 0.1x price weights, and counting cache
+ * tokens in full means a cached build never settles fewer tokens than it consumed.
+ */
+export function authorSettlementTokens(telemetry: {
+  input_tokens?: number; output_tokens?: number;
+  cache_creation_input_tokens?: number; cache_read_input_tokens?: number;
+} | undefined): number {
+  const total = tokenCount(telemetry?.input_tokens) + tokenCount(telemetry?.output_tokens)
+    + tokenCount(telemetry?.cache_creation_input_tokens) + tokenCount(telemetry?.cache_read_input_tokens);
+  return Number.isSafeInteger(total) ? total : Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * List-price USD for a set of assistant steps with the same pricing as stepUnits
+ * (cache writes 1.25x input, reads 0.1x), ceiled to the micro-dollar. The fallback
+ * charge when the SDK reported no total_cost_usd, so a run is never charged nothing.
+ */
+export function estimateStepsUsd(steps: Iterable<{ usage: Record<string, unknown>; model: string | undefined }>): number {
+  let units = 0n;
+  for (const step of steps) units += stepUnits(step.usage, step.model);
+  return unitsToUsd(units);
+}
+
 /**
  * One run's running USD total against its budget. Per-run, never instance state.
  * Three independent counters: `estimated` (summed SDK assistant steps), `reported`

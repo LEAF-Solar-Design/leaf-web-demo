@@ -1,5 +1,6 @@
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
+import { archicadTargetPrompt } from "../src/vendor/mushy-author/agent/archicadTargetPrompt.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
@@ -70,4 +71,26 @@ it("isolates app conversations sharing a drawing and preserves each conversation
   expect(runner.runs[1].resumeSdkSessionId).toBeUndefined();
   expect(runner.runs[2].resumeSdkSessionId).toBe("fake-sdk-session-1");
   expect(runner.runs[3].resumeSdkSessionId).toBe("fake-sdk-session-2");
+});
+
+describe("archicadTargetPrompt Tapir 2.2 parity", () => {
+  it("uses the exact PolyLine element type for queries and details", () => {
+    const prompt = archicadTargetPrompt();
+    expect(prompt).toMatch(/Ac\.GetElements\(string elementType\).*"PolyLine"/);
+    expect(prompt).toMatch(/Ac\.GetDetails\(IEnumerable<ElementId> ids\).*"PolyLine"/);
+    expect(prompt).not.toMatch(/["']Polyline["']/);
+  });
+
+  it("documents the slab detail response fields and closed outline", () => {
+    const prompt = archicadTargetPrompt();
+    expect(prompt).toMatch(/Ac\.GetDetails\(IEnumerable<ElementId> ids\).*zCoordinate.*level 0.*polygonOutline.*closing point repeated/);
+    expect(prompt).not.toContain("polygonCoordinates");
+  });
+
+  it("keeps the contract when an approved tool name is supplied", () => {
+    const base = archicadTargetPrompt();
+    const named = archicadTargetPrompt("slab-inspector");
+    expect(named).toContain(base);
+    expect(named).toContain("The approved tool name is slab-inspector. Submit the package with exactly that name.");
+  });
 });

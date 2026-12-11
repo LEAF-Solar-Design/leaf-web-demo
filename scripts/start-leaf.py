@@ -678,6 +678,14 @@ def main() -> int:
             "LEAF_AGENT_STORE", agent_store_default(base_env)
         ),
     )
+    if web_url and app_env.get("LEAF_CORS_ORIGINS"):
+        origins = [origin.strip() for origin in app_env["LEAF_CORS_ORIGINS"].split(",")]
+        origins = [origin for origin in origins if origin]
+        if origins and "*" not in origins:
+            # The web port can move when 5175 is taken.
+            app_env["LEAF_CORS_ORIGINS"] = ",".join(dict.fromkeys(
+                [*origins, web_url, f"http://localhost:{web_port}"]
+            ))
     if harness_url:
         app_env["LEAF_AUTHOR_HARNESS_URL"] = harness_url
         app_env["LEAF_CONVERSE_HARNESS_URL"] = harness_url

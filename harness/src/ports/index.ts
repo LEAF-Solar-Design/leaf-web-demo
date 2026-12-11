@@ -18,6 +18,16 @@ export const SPINE_TOOL_NAMES = [
 ] as const;
 export type SpineToolName = (typeof SPINE_TOOL_NAMES)[number];
 
+/**
+ * Host addition to ConverseRunInput (timing only, never authority): a streaming runner calls
+ * onToolUseStart with the raw tool name the moment a tool_use block first appears in the model
+ * stream, before its input is complete. It cannot run, allow or alter a tool; dispatch still goes
+ * through canUseTool and the gated executor. Optional: a runner that cannot see the stream skips it.
+ */
+export interface ToolUseStartObserver {
+  onToolUseStart?: (toolName: string) => void;
+}
+
 import { z } from "zod";
 export const CreateBlankDrawingInput = z.strictObject({
   target: z.enum(["current_project", "new_project"]).default("current_project"),

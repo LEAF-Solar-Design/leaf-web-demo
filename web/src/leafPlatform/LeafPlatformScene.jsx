@@ -80,6 +80,8 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking, ho
   const pendingAck = useRef(null)
   const ackInFlight = useRef(false)
   const lastPublishRequest = useRef(publishRequest)
+  const onPublishedRef = useRef(onPublished)
+  onPublishedRef.current = onPublished
   const hostName = hostLabel(host)
   const { drawingStoreId, cursor, pendingPull } = sync || {}
   useEffect(() => {
@@ -161,7 +163,7 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking, ho
       if (result.cursor != null && (!result.reason || (kind === 'pull' && result.applied?.length > 0))) {
         pendingAck.current = { drawingStoreId, cursorVersion: result.cursor, direction: kind }
         void flushAck()
-        if (kind === 'publish') onPublished?.()
+        if (kind === 'publish') onPublishedRef.current?.()
       }
       setSync((value) => ({ ...value, cursor: result.cursor ?? value.cursor,
         head: result.cursor != null && !result.reason ? Math.max(value.head ?? 0, result.cursor) : value.head,
@@ -177,7 +179,7 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking, ho
       }
       setWorking((current) => current === token ? false : current)
     }
-  }, [bridge, cursor, drawingStoreId, flushAck, host, hostName, onPublished, pendingPull, project, ready, setWorking, working])
+  }, [bridge, cursor, drawingStoreId, flushAck, host, hostName, pendingPull, project, ready, setWorking, working])
 
   useEffect(() => {
     if (publishRequest <= lastPublishRequest.current || !drawingStoreId || working || operation.current) return
@@ -258,6 +260,7 @@ export default function LeafPlatformScene() {
   const grantAttempt = useRef(false)
   const [working, setWorking] = useState(false)
   const [publishPrompt, setPublishPrompt] = useState(null)
+  const clearPublishPrompt = useCallback(() => setPublishPrompt(null), [])
   const [publishRequest, setPublishRequest] = useState(0)
   const [pendingPull, setPendingPull] = useState(false)
   const [sending, setSending] = useState(false)
@@ -700,7 +703,7 @@ export default function LeafPlatformScene() {
                   {pendingPull && <p>Pull the Studio changes first, then publish.</p>}
                   <button type="button" disabled={!!working || pendingPull} onClick={() => setPublishRequest((n) => n + 1)}>Publish changes to Studio</button>
                 </div>}
-                <DrawingSyncRow key={boundIdentity} project={boundDetail.project} ready={state.ready} bridge={bridge} working={working} setWorking={setWorking} host={host} publishRequest={publishRequest} onPendingPullChange={setPendingPull} onPublished={() => setPublishPrompt(null)} />
+                <DrawingSyncRow key={boundIdentity} project={boundDetail.project} ready={state.ready} bridge={bridge} working={working} setWorking={setWorking} host={host} publishRequest={publishRequest} onPendingPullChange={setPendingPull} onPublished={clearPublishPrompt} />
               </>
               : <div className="leaf-platform-summary" aria-label="Drawing sync"><h2>Drawing sync</h2><p>Sync back to {hostName} is coming soon.</p></div>)}
           {state.ready?.capabilities?.runTool === true &&
