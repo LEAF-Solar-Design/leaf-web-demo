@@ -60,8 +60,17 @@ export function allowedProviderHosts(env: NodeJS.ProcessEnv): ReadonlySet<string
   return new Set(hosts);
 }
 
+export function loopbackLlmAllowed(env: NodeJS.ProcessEnv): boolean {
+  return env.LEAF_ALLOW_LOOPBACK_LLM?.trim() === "1";
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  return ["127.0.0.1", "localhost", "[::1]", "::1"].includes(hostname.toLowerCase());
+}
+
 /** Validate an untrusted record. Returns a normalized copy or throws a value-free error. */
-export function parseTenantProviderOverride(raw: unknown, allowedHosts: ReadonlySet<string>): TenantProviderOverride {
+export function parseTenantProviderOverride(raw: unknown, allowedHosts: ReadonlySet<string>,
+  options?: { allowLoopback?: boolean }): TenantProviderOverride {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new TenantProviderConfigError("invalid record");
   const record = raw as Record<string, unknown>;
   const known = new Set(["provider", "base_url", "model", "api_key_env", "label", "turn_timeout_s", "updated_at"]);
@@ -78,10 +87,13 @@ export function parseTenantProviderOverride(raw: unknown, allowedHosts: Readonly
   } catch {
     throw new TenantProviderConfigError("invalid base_url");
   }
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.port) {
+  const local = options?.allowLoopback === true && isLoopbackHostname(url.hostname);
+  const explicitPort = /^https?:\/\/(?:\[[^\]]+\]|[^/?#:]+):[0-9]+(?:[/?#]|$)/i.test(record.base_url);
+  if ((local ? !["http:", "https:"].includes(url.protocol) || !explicitPort : url.protocol !== "https:" || !!url.port) ||
+      url.username || url.password || url.search || url.hash) {
     throw new TenantProviderConfigError("invalid base_url");
   }
-  if (!allowedHosts.has(url.hostname.toLowerCase())) throw new TenantProviderConfigError("base_url host not allowed");
+  if (!local && !allowedHosts.has(url.hostname.toLowerCase())) throw new TenantProviderConfigError("base_url host not allowed");
   if (typeof record.model !== "string" || !MODEL_RE.test(record.model)) throw new TenantProviderConfigError("invalid model");
   if (typeof record.api_key_env !== "string" || !KEY_ENV_RE.test(record.api_key_env)) {
     throw new TenantProviderConfigError("invalid api_key_env");
@@ -158,7 +170,7 @@ export async function resolveTenantProvider(store: Pick<FileTenantProviderStore,
   env: NodeJS.ProcessEnv): Promise<ResolvedTenantProvider | null> {
   const raw = await store.get(tenantId);
   if (raw === null) return null;
-  const override = parseTenantProviderOverride(raw, allowedProviderHosts(env));
+  const override = parseTenantProviderOverride(raw, allowedProviderHosts(env), { allowLoopback: loopbackLlmAllowed(env) });
   const apiKey = env[override.api_key_env]?.trim();
   if (!apiKey) throw new TenantProviderConfigError("provider key unavailable");
   return { override, apiKey };
