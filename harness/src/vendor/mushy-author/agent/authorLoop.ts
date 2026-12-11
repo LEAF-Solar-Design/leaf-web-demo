@@ -1589,7 +1589,12 @@ export class AuthorLoop {
         scrub.progress?.("refresh");
         await runFenced(() => bareRepo.refreshMain!());
       }
-      const changes = new TenantChangeRepo({ repoDir: bareRepo.dir, identity: HARNESS_IDENTITY });
+      // Timing only: splits the create_or_resume and cleanup windows into git substeps.
+      const changes = new TenantChangeRepo({
+        repoDir: bareRepo.dir, identity: HARNESS_IDENTITY,
+        onStep: (step, ms, detail = "") => console.info(
+          `[harness] author job change_set_id=${/^[0-9a-f-]{36}$/i.test(request.changeSetId) ? request.changeSetId : "invalid"} substep=${step} ms=${ms}${detail}`),
+      });
       const { observedMainSha, existingChangeSha } = await runFenced(() => ({
         observedMainSha: changes.readRef("refs/heads/main"),
         existingChangeSha: changes.readChangeRef(request.changeSetId),
@@ -1600,6 +1605,8 @@ export class AuthorLoop {
       scrub.progress?.("create_or_resume");
       const change = await runFenced(() =>
         changes.createOrResume(request.changeSetId, request.expectedBaseSha));
+      // Timing only: worktree_ready minus create_or_resume, less the git substeps, is the fence's database cost.
+      scrub.progress?.("worktree_ready");
       const compileAttempts: BranchCompileAttempt[] = [];
       try {
         const stagedSha = change.stagedSha;

@@ -260,7 +260,7 @@ Do not say an independent approver must act, and do not send the user elsewhere 
 }
 
 /**
- * Direct Studio guidance when the workspace has no build card.
+ * Direct Studio guidance: the build card carries the launch button; the header syncs the drawing.
  * Empty unless studio_direct is true, so non-direct sessions stay cache-identical.
  */
 export function studioDirectPrompt(packet: Record<string, unknown>): string {
@@ -270,6 +270,6 @@ export function studioDirectPrompt(packet: Record<string, unknown>): string {
   return `
 
 === Direct Studio session ===
-This workspace has no build card. Build progress shows inline in this conversation, and Studio finishes automatically. Never mention a build card and never tell the user to say "run it". For AutoCAD tools, tell the user to press Send to CAD in the header once the build finishes. For Archicad tools, tell the user to press Send to CAD to download the package.
+Build progress shows on the build card in this conversation, and Studio finishes automatically. Never tell the user to say "run it". To load a finished tool into the CAD app, tell the user to press the build card's launch button: Launch in AutoCAD for AutoCAD tools, Launch in Archicad for Archicad tools, Launch in Revit for Revit tools. Sync drawing with CAD in the header only syncs the drawing; never tell the user to press it to load, send or publish a tool.
 This session cannot edit platform code: customize_platform is unavailable here. Never offer to change Studio itself to test or run a tool.`;
 }
