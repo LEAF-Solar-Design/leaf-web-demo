@@ -1,0 +1,105 @@
+import React, { useState } from 'react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as drawingApi from '../../api.js'
+import { DrawingSyncRow } from '../LeafPlatformScene.jsx'
+
+vi.mock('../../api.js', async (importOriginal) => ({
+  ...await importOriginal(),
+  getDrawingVersions: vi.fn(),
+  getDrawingSyncStatus: vi.fn(),
+  getDrawingVersionPlan: vi.fn(),
+  ackDrawingSync: vi.fn(),
+  takeCheckout: vi.fn(),
+  releaseCheckout: vi.fn(),
+  saveEditedDrawingVersion: vi.fn(),
+}))
+
+const drawingStoreId = 'store-drawing'
+const drawingVersionId = 'project-drawing-version'
+const project = { drawing_versions: [
+  { version_id: drawingVersionId, provenance: { source: { drawing_id: drawingStoreId, version: 1 } } },
+] }
+const digest = 'a'.repeat(64)
+
+async function renderSyncRow(cursor) {
+  const ready = { drawingVersionId, syncCursor: cursor == null ? null : { drawingStoreId, version: cursor } }
+  const bridge = {
+    applyPlan: vi.fn().mockResolvedValue({ status: 'applied' }),
+    exportDxf: vi.fn().mockResolvedValue({ bytes: new Uint8Array([1]), sha256: digest }),
+    syncCursor: vi.fn().mockResolvedValue({ status: 'applied' }),
+  }
+  function Harness() {
+    const [working, setWorking] = useState(false)
+    return <DrawingSyncRow {...{ project, ready, bridge, working, setWorking }} />
+  }
+  await act(async () => { render(<Harness />) })
+  return bridge
+}
+
+describe('DrawingSyncRow', () => {
+  let hidden
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.useFakeTimers()
+    hidden = false
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+    drawingApi.getDrawingVersions.mockResolvedValue({ head: 2, versions: [{ v: 2, parent: 1 }] })
+    drawingApi.getDrawingSyncStatus.mockResolvedValue({ head: 2, pending_pull: true, pull_requested_version: 2 })
+    drawingApi.getDrawingVersionPlan.mockResolvedValue({
+      plan_text: 'LEAF_MUTATION_PLAN|1\n', plan_sha256: digest, result_sha256: digest,
+    })
+    drawingApi.ackDrawingSync.mockResolvedValue({})
+    drawingApi.takeCheckout.mockResolvedValue({ acquired: true, checkout_capability: 'checkout-token' })
+    drawingApi.releaseCheckout.mockResolvedValue({})
+    drawingApi.saveEditedDrawingVersion.mockResolvedValue({ new_version: { version: 3 } })
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+  })
+
+  it('applies and acknowledges the queued pull once', async () => {
+    const bridge = await renderSyncRow(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(drawingApi.getDrawingSyncStatus).toHaveBeenCalledWith(drawingStoreId)
+    expect(bridge.applyPlan).toHaveBeenCalledWith(expect.objectContaining({ parentVersion: 1, resultVersion: 2 }))
+    expect(drawingApi.ackDrawingSync).toHaveBeenCalledWith(drawingStoreId, { cursorVersion: 2, direction: 'pull' })
+    expect(screen.getByText('Up to date with version 2.')).toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(bridge.applyPlan).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks for a Publish before pulling into a drawing without a cursor', async () => {
+    const bridge = await renderSyncRow(null)
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(screen.getByText('Studio requested sync — click Publish drawing first.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Pull' })).toBeDisabled()
+    expect(bridge.applyPlan).not.toHaveBeenCalled()
+    expect(drawingApi.ackDrawingSync).not.toHaveBeenCalled()
+  })
+
+  it('suppresses automatic Pull while the palette is hidden', async () => {
+    hidden = true
+    const bridge = await renderSyncRow(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(drawingApi.getDrawingSyncStatus).not.toHaveBeenCalled()
+    expect(bridge.applyPlan).not.toHaveBeenCalled()
+  })
+
+  it('acknowledges a manual Pull after AutoCAD applies the plan', async () => {
+    await renderSyncRow(1)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Pull' })) })
+    expect(drawingApi.ackDrawingSync).toHaveBeenCalledWith(drawingStoreId, { cursorVersion: 2, direction: 'pull' })
+  })
+
+  it('acknowledges a manual Publish after AutoCAD stamps its cursor', async () => {
+    const bridge = await renderSyncRow(null)
+    drawingApi.ackDrawingSync.mockRejectedValueOnce(new Error('unreachable'))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish drawing' })) })
+    expect(bridge.syncCursor).toHaveBeenCalledWith({ drawingStoreId, version: 3, exportSha256: digest })
+    expect(drawingApi.ackDrawingSync).toHaveBeenCalledWith(drawingStoreId, { cursorVersion: 3, direction: 'publish' })
+    expect(screen.getByText('Published as version 3.')).toBeInTheDocument()
+  })
+})

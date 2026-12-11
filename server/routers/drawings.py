@@ -34,12 +34,12 @@ import threading
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
 
 import requests
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, StrictInt, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 import checkout_capability
@@ -1451,6 +1451,168 @@ def get_versions(drawing_id: str, include_deltas: bool = False,
     return with_envelope_fields(deps.tenant_echo(view, tenant_id))
 
 
+MAX_CAD_SYNC_STATE_BYTES = 4 * 1024
+
+
+class _CadSyncState(BaseModel):
+    pull_requested_version: StrictInt | None = Field(default=None, ge=1)
+    pull_requested_at: AwareDatetime | None = None
+    last_pulled_version: StrictInt | None = Field(default=None, ge=1)
+    last_pulled_at: AwareDatetime | None = None
+    last_published_version: StrictInt | None = Field(default=None, ge=1)
+    last_published_at: AwareDatetime | None = None
+
+
+class DrawingSyncAck(BaseModel):
+    cursor_version: StrictInt
+    direction: Literal["pull", "publish"]
+
+
+def _read_sync_state(backend, tenant_id: str, drawing_id: str) -> dict:
+    import store
+
+    try:
+        raw = backend.get(store.cad_sync_state_key(tenant_id, drawing_id))
+    except KeyError:
+        return {}
+    if len(raw) > MAX_CAD_SYNC_STATE_BYTES:
+        raise ValueError("drawing sync state exceeds its size limit")
+    try:
+        return _CadSyncState.model_validate_json(raw).model_dump(exclude_none=True)
+    except ValidationError:
+        raise ValueError("malformed drawing sync state") from None
+
+
+def _write_sync_state(backend, tenant_id: str, drawing_id: str, state: dict) -> None:
+    import store
+
+    raw = json.dumps(state, default=datetime.isoformat, separators=(",", ":")).encode("utf-8")
+    if len(raw) > MAX_CAD_SYNC_STATE_BYTES:
+        raise ValueError("drawing sync state exceeds its size limit")
+    backend.put(store.cad_sync_state_key(tenant_id, drawing_id), raw)
+
+
+def _drawing_sync_status(drawing_id: str, manifest: dict, sync: dict) -> dict:
+    head = int(manifest["head"])
+    entry = next((row for row in manifest["versions"] if int(row["v"]) == head), None)
+    if entry is None:
+        raise ValueError("drawing manifest has no entry for its head")
+    source = entry.get("source") or entry.get("tool")
+    requested = sync.get("pull_requested_version")
+    pulled = sync.get("last_pulled_version")
+    published = sync.get("last_published_version")
+    pulled_at = sync.get("last_pulled_at")
+    published_at = sync.get("last_published_at")
+    pending = requested is not None and (pulled or 0) < requested <= head
+    synced_at = max((stamp for stamp in (pulled_at, published_at) if stamp is not None), default=None)
+    state = "idle"
+    if pending:
+        state = "waiting_for_cad_pull"
+    elif synced_at is not None and max(pulled or 0, published or 0) >= head:
+        state = "synced"
+    return {
+        "drawing_id": drawing_id,
+        "head": head,
+        "head_created_at": entry.get("created"),
+        "head_source": "autocad_publish" if source == "autocad-palette" else source,
+        "head_has_plan": "plan_sha256" in entry,
+        "pull_requested_version": requested,
+        "pull_requested_at": sync.get("pull_requested_at"),
+        "last_pulled_version": pulled,
+        "last_pulled_at": pulled_at,
+        "last_published_version": published,
+        "last_published_at": published_at,
+        "pending_pull": pending,
+        "synced_at": synced_at,
+        "state": state,
+    }
+
+
+def _record_drawing_sync(sync: dict, version: int, direction: str) -> bool:
+    """Keep cursor receipts monotonic across duplicate or out-of-order acks."""
+    cursor = "last_pulled" if direction == "pull" else "last_published"
+    changed = False
+    if version > sync.get(f"{cursor}_version", 0):
+        sync[f"{cursor}_version"] = version
+        sync[f"{cursor}_at"] = datetime.now(timezone.utc)
+        changed = True
+    requested = sync.get("pull_requested_version")
+    if requested is not None and version >= requested:
+        sync.pop("pull_requested_version")
+        sync.pop("pull_requested_at", None)
+        changed = True
+    return changed
+
+
+def _sync_drawing_id(drawing_id: str) -> str:
+    match = re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", drawing_id)
+    if not match:
+        raise HTTPException(status_code=400, detail="malformed drawing id")
+    return match.group(0)
+
+
+@router.get("/api/drawings/{drawing_id}/sync-status")
+def get_drawing_sync_status(response: Response, drawing_id: str = Depends(_sync_drawing_id),
+                            tenant_id: str = Depends(deps.require_active_tenant)):
+    import store
+
+    backend = _backend(str(tenant_id))
+    try:
+        manifest = store.load_manifest(backend, str(tenant_id), drawing_id)
+    except KeyError:
+        return error_response(ErrorCode.BAD_PARAMS, "drawing unavailable", False, status_code=404)
+    response.headers["Cache-Control"] = "private, no-store"
+    sync = _read_sync_state(backend, str(tenant_id), drawing_id)
+    return _drawing_sync_status(drawing_id, manifest, sync)
+
+
+@router.post("/api/drawings/{drawing_id}/sync-request")
+def request_drawing_sync(drawing_id: str = Depends(_sync_drawing_id),
+                         tenant_id: str = Depends(deps.require_active_tenant)):
+    import store
+
+    tid = str(tenant_id)
+    backend = _backend(tid)
+    try:
+        with store.cad_sync_state_guard(backend, tid, drawing_id) as manifest:
+            sync = _read_sync_state(backend, tid, drawing_id)
+            status = _drawing_sync_status(drawing_id, manifest, sync)
+            head = status["head"]
+            if status["state"] == "synced":
+                return status
+            if not status["head_has_plan"]:
+                error = error_obj(ErrorCode.BAD_PARAMS, "this version has no stored mutation plan", False)
+                error["error_code"] = "no_plan"
+                return JSONResponse(status_code=409, content=with_envelope_fields({"error": error}))
+            if status["pull_requested_version"] != head:
+                sync["pull_requested_version"] = head
+                sync["pull_requested_at"] = datetime.now(timezone.utc)
+                _write_sync_state(backend, tid, drawing_id, sync)
+            return _drawing_sync_status(drawing_id, manifest, sync)
+    except KeyError:
+        return error_response(ErrorCode.BAD_PARAMS, "drawing unavailable", False, status_code=404)
+
+
+@router.post("/api/drawings/{drawing_id}/sync-ack")
+def ack_drawing_sync(ack: DrawingSyncAck, drawing_id: str = Depends(_sync_drawing_id),
+                     tenant_id: str = Depends(deps.require_active_tenant)):
+    import store
+
+    tid = str(tenant_id)
+    backend = _backend(tid)
+    try:
+        with store.cad_sync_state_guard(backend, tid, drawing_id) as manifest:
+            if not 1 <= ack.cursor_version <= int(manifest["head"]):
+                return error_response(ErrorCode.BAD_PARAMS, "cursor version must be between 1 and head",
+                                      False, status_code=400)
+            sync = _read_sync_state(backend, tid, drawing_id)
+            if _record_drawing_sync(sync, ack.cursor_version, ack.direction):
+                _write_sync_state(backend, tid, drawing_id, sync)
+            return _drawing_sync_status(drawing_id, manifest, sync)
+    except KeyError:
+        return error_response(ErrorCode.BAD_PARAMS, "drawing unavailable", False, status_code=404)
+
+
 def restore_drawing_version(tenant_id: str, drawing_id: str, target_version: int,
                             *, actor: str, holder: Optional[str] = None,
                             fence: Optional[int] = None,
@@ -1952,6 +2114,16 @@ def save_edited_version(drawing_id: str,
             backend, str(tenant_id), drawing_id, new_v, data, intake_payload)
     except Exception:  # noqa: BLE001
         source_stored = False
+
+    if autocad:
+        try:
+            tid = str(tenant_id)
+            with store.cad_sync_state_guard(backend, tid, drawing_id):
+                sync = _read_sync_state(backend, tid, drawing_id)
+                if _record_drawing_sync(sync, new_v, "publish"):
+                    _write_sync_state(backend, tid, drawing_id, sync)
+        except Exception:  # noqa: BLE001 - the drawing version has already committed
+            LOGGER.warning("Could not record drawing sync state after AutoCAD Publish")
 
     view = deps.tenant_echo({
         "drawing_id": drawing_id,
