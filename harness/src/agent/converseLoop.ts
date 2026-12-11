@@ -1850,8 +1850,13 @@ export class ConverseLoop {
           project_id: response.project_id, drawing_id: response.drawing_id,
           version: response.drawing_version,
           ...(response.project_created && response.project ? { project_created: response.project } : {}) });
+        // The new version is the project head and the canvas reloads it. drawing_state in this
+        // turn still reads the version the turn started on, so say so instead of letting the
+        // model report the older version as current.
         return ok(JSON.stringify({ ok: true, target: body.target, project_id: response.project_id,
-          drawing_id: response.drawing_id, version: response.drawing_version }));
+          drawing_id: response.drawing_id, version: response.drawing_version, is_head: true,
+          note: "This blank version is now the project's current drawing and the canvas shows it. " +
+            "drawing_state in this turn still describes the version this turn started on, so do not use it to check the new drawing." }));
       }
       case "propose_project_photo_assignments":
         return err(PHOTO_ASSIGNMENT_FAILURE); // Only the bound per-turn executor may propose.
@@ -3119,11 +3124,33 @@ function planBuildFailureText(content: string): string {
 export const STUDIO_DIRECT_STAGE_GUIDANCE =
   "Progress shows inline in this conversation. Do not mention a build card, do not tell the user to say 'run it', and do not state queue position, wait time, or build, compile or publish status.";
 
+/**
+ * What the model reads after a budgeted (synchronous) build returns its staged
+ * receipt. The staged build is testable in Studio without publishing, so the
+ * model must never tell the user it cannot run until someone publishes it.
+ */
+export const STUDIO_DIRECT_STAGED_GUIDANCE =
+  "This tool is built and staged, and it is ready to test now: the user presses Test tool on its card in the Builds panel, " +
+  "which runs the staged build in Studio without publishing. Only publishing it or launching it into AutoCAD needs a signed-in account. " +
+  "Never say the tool cannot run until it is published, and do not ask an account owner or reviewer to publish it.";
+
+/** The staged receipt of a synchronous build ({receipt: {contract, change_set_id, ...}, ...}), else null. */
+function syncStageReceipt(authored: Record<string, unknown>): Record<string, unknown> | null {
+  if (authored === null || typeof authored !== "object" || authored.contract !== undefined) return null;
+  const receipt = authored.receipt;
+  if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) return null;
+  const record = receipt as Record<string, unknown>;
+  return record.contract === "leaf.customization.v1" && typeof record.change_set_id === "string" ? record : null;
+}
+
 export function authorStageModelView(
   authored: Record<string, unknown>,
   target?: "branch" | "archicad" | "revit",
   options?: { studioDirect?: boolean },
 ): Record<string, unknown> {
+  if (options?.studioDirect === true && syncStageReceipt(authored) !== null) {
+    return { ...authored, guidance: STUDIO_DIRECT_STAGED_GUIDANCE };
+  }
   if (authored?.contract !== "leaf.customization-stage-job.v1") return authored;
   const terminal = authored.status === "staged" || authored.status === "failed";
   const keep = ["contract", "change_set_id", "plan_confirmation_id", "change_kind", "target_tool_name", "tool_name",
@@ -3157,21 +3184,27 @@ export function projectAuthorStageResult(
     return undefined;
   }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  const response = parsed as Record<string, unknown>;
+  const outer = parsed as Record<string, unknown>;
+  // A budgeted build stages synchronously and answers {receipt: {contract, change_set_id, ...},
+  // tool?, target?}; an async stage job answers the contract at the top level.
+  const receipt = syncStageReceipt(outer);
+  const response = receipt ?? outer;
   const boundedString = (value: unknown): value is string =>
     typeof value === "string" && value.length >= 1 && value.length <= 128 && value.trim() === value;
   if ((response.contract !== "leaf.customization-stage-job.v1" && response.contract !== "leaf.customization.v1")
       || !boundedString(response.change_set_id)) {
     return undefined;
   }
-  const target = [response.target, response.tool_target, requestedTarget]
+  const stagedTool = receipt && outer.tool && typeof outer.tool === "object" && !Array.isArray(outer.tool)
+    ? (outer.tool as Record<string, unknown>).name : undefined;
+  const target = [response.target, response.tool_target, receipt ? outer.target : undefined, requestedTarget]
     .find((value): value is "studio" | "branch" | "archicad" | "revit" =>
       value === "studio" || value === "branch" || value === "archicad" || value === "revit");
   const targetToolName = typeof response.target_tool_name === "string"
     && PENDING_BUILD_TOOL_NAME.test(response.target_tool_name)
     ? response.target_tool_name
     : undefined;
-  const toolName = [response.target_tool_name, response.tool_name]
+  const toolName = [response.target_tool_name, response.tool_name, stagedTool]
     .find((value): value is string => typeof value === "string" && PENDING_BUILD_TOOL_NAME.test(value));
   return {
     contract: response.contract,

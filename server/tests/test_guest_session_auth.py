@@ -323,6 +323,35 @@ def test_guest_never_gains_authority_over_non_trial_or_foreign_project(trial_tur
                 trial_actor.require_trial_project(trial_turn, project_id, write=write)
 
 
+
+def test_guest_tests_only_builds_its_own_conversation_staged(trial_turn, monkeypatch):
+    """F22: the trial Test tool reaches a staged build only when the guest's OWN bound
+    conversation authored it; another guest's or a foreign change set is a 404."""
+    from types import SimpleNamespace
+
+    import session_store
+    import studio_trial
+
+    own = "11111111-2222-4333-8444-555555555555"
+    foreign = "99999999-2222-4333-8444-555555555555"
+    scanned = []
+
+    def events(session_id, _limit):
+        scanned.append(session_id)
+        return [{"type": "tool_result", "data": {"tool": "author_tool", "ok": True,
+                                                 "result": {"change_set_id": own}}}]
+
+    monkeypatch.setattr(session_store, "recent_events", events)
+    cfg = SimpleNamespace(org_id=TRIAL_ORG)
+    binding = studio_trial.Binding(TRIAL_GUEST, str(trial_turn.project_id), "d", TRIAL_SESSION)
+    principal = studio_trial.trial_build_principal(cfg, binding, own)
+    assert (str(principal), principal.subject, principal.verified_trial) == (TRIAL_ORG, TRIAL_GUEST, True)
+    for change_set_id in (foreign, "not-a-uuid", None, own.upper() + "x"):
+        with pytest.raises(studio_trial.TrialError) as exc:
+            studio_trial.trial_build_principal(cfg, binding, change_set_id)
+        assert exc.value.status_code == 404
+    assert set(scanned) == {TRIAL_SESSION}
+
 # ---- offline one-time local sign-in (start-local): gated, loopback-only, single-use ----
 
 
