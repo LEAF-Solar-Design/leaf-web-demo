@@ -215,6 +215,7 @@ export class LeafHostBridge {
     this.negotiateSnapshotOpen = negotiateSnapshotOpen
     this.legacyHelloTimer = null
     this.bareHelloTimer = null
+    this.helloAttempt = 0
     this.snapshotReceiveQueue = null
   }
 
@@ -248,6 +249,7 @@ export class LeafHostBridge {
 
   retryHello() {
     if (!this.channel) return
+    const attempt = ++this.helloAttempt
     this.state = { ...this.state, helloSentAt: Date.now(),
       status: this.state.ready ? this.state.status : 'connecting' }
     const channel = this.channel
@@ -257,16 +259,16 @@ export class LeafHostBridge {
     if (this.negotiateSnapshotOpen) {
       this.legacyHelloTimer = setTimeout(() => {
         this.legacyHelloTimer = null
-        if (this.channel === channel && !this.state.ready) channel.postMessage({ ...hello, snapshotOpen: true })
+        if (this.channel === channel && this.helloAttempt === attempt) channel.postMessage({ ...hello, snapshotOpen: true })
       }, LEGACY_HELLO_DELAY)
       this.bareHelloTimer = setTimeout(() => {
         this.bareHelloTimer = null
-        if (this.channel === channel && !this.state.ready) channel.postMessage(hello)
+        if (this.channel === channel && this.helloAttempt === attempt) channel.postMessage(hello)
       }, 2 * LEGACY_HELLO_DELAY)
     } else {
       this.bareHelloTimer = setTimeout(() => {
         this.bareHelloTimer = null
-        if (this.channel === channel && !this.state.ready) channel.postMessage(hello)
+        if (this.channel === channel && this.helloAttempt === attempt) channel.postMessage(hello)
       }, LEGACY_HELLO_DELAY)
     }
     channel.postMessage({ ...hello, protocolVersions: [PROTOCOL_VERSION_V2, PROTOCOL_VERSION],

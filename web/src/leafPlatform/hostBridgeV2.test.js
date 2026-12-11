@@ -8,7 +8,7 @@ import { authHeaders, noteUnauthorized } from '../api.js'
 import { isSignedIn } from '../auth.js'
 import { readActiveScope } from '../auth/activeScope.js'
 import { readAccountIdentity } from '../auth/accountIdentity.js'
-import { authorityKey } from '../lib/serviceAuthSession.js'
+import { authorityKey, serviceSession, serviceState } from '../lib/serviceAuthSession.js'
 
 const id = '11111111-1111-4111-8111-111111111111'
 const versionId = '44444444-4444-4444-4444-444444444444'
@@ -58,6 +58,22 @@ it('advertises v2 then sends strict legacy hellos, cancelling fallbacks after ha
   await instance.receive(ready())
   vi.advanceTimersByTime(1000)
   expect(wire.sent).toHaveLength(4)
+  instance.stop()
+})
+
+it('sends staged v1 hellos on a retry after an earlier unbound handshake', async () => {
+  vi.useFakeTimers()
+  const wire = channel()
+  const instance = createLeafHostBridge({ channel: wire, location: { origin }, negotiateSnapshotOpen: true })
+  instance.start()
+  await instance.receive(ready('leaf.web-bridge.v1', 'host_bridge_unbound'))
+  expect(instance.state.status).toBe('unbound')
+  instance.retryHello()
+  expect(wire.sent).toHaveLength(2)
+  vi.advanceTimersByTime(350)
+  expect(wire.sent[2]).toEqual({ kind: 'host_bridge_hello', contractVersion: 'leaf.platform.v1alpha1', snapshotOpen: true })
+  vi.advanceTimersByTime(350)
+  expect(wire.sent[3]).toEqual({ kind: 'host_bridge_hello', contractVersion: 'leaf.platform.v1alpha1' })
   instance.stop()
 })
 
@@ -140,4 +156,22 @@ it('accepts only public host auth state, purges a legacy JWT and coalesces 401 r
   expect(native.sent).toEqual([{ kind: 'host_auth_reauth' }])
   hostReauth()
   expect(native.sent).toHaveLength(1)
+})
+
+it('uses host auth headers when a verified service session is also active', async () => {
+  const service = serviceSession()
+  const identity = { subject: 'machine', sub: 'machine', iss: 'issuer', org_id: null,
+    tenant_id: 'tenant', principal_type: 'service_admin' }
+  service.select(id)
+  try {
+    await service.probe({ origin, fetchImpl: async () => ({ ok: true, json: async () => ({
+      authenticated: true, identity, binding_id: id, expires_at: new Date(Date.now() + 60000).toISOString(),
+    }) }) })
+    expect(serviceState().identity).toEqual(identity)
+    expect(applyHostAuthState({ kind: 'host_auth_state', signedIn: true,
+      account: { sub: 'person', iss: 'issuer', orgId: 'org', email: null, expiresAt: null } })).toBe(true)
+    expect(authHeaders()).toEqual({})
+    noteUnauthorized({ status: 401 }, 'host', `LeafServiceSession ${id}`, { serviceAuthority: serviceState() })
+    expect(serviceState().identity).toEqual(identity)
+  } finally { service.human() }
 })

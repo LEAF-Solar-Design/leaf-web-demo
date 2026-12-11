@@ -312,8 +312,8 @@ export function isMockConversation() { return conversationMock }
 // Read the bearer token at CALL time (not module load) so a sign-in mid-session
 // is picked up. Returns {} when absent -> merging it is a no-op off-auth.
 export function authHeaders() {
-  if (serviceState().mode) return serviceHeaders(API_BASE)
   if (isHostAuthMode()) return {}
+  if (serviceState().mode) return serviceHeaders(API_BASE)
   try {
     const tok = localStorage.getItem(AUTH_KEY)
     return tok ? { Authorization: `Bearer ${tok}` } : {}
@@ -369,15 +369,6 @@ export function subscribeUnauthorized(listener) {
 export function noteUnauthorized(response, source = 'api', sentAuth = undefined, { fatal = true, serviceAuthority } = {}) {
   if (response?.status !== 401) return response
   if (!fatal) return response
-  if (typeof sentAuth === 'string' && sentAuth.startsWith('LeafServiceSession ')) {
-    if (!invalidateServiceResponse(response, sentAuth, serviceAuthority)) return response
-    notifyActiveScopeChanged()
-    for (const listener of unauthorizedListeners) {
-      try { listener(source) } catch { /* observer */ }
-    }
-    return response
-  }
-  if (serviceState().mode) return response
   if (isHostAuthMode()) {
     if (hostAuthState().signedIn) {
       hostReauth()
@@ -388,6 +379,15 @@ export function noteUnauthorized(response, source = 'api', sentAuth = undefined,
     }
     return response
   }
+  if (typeof sentAuth === 'string' && sentAuth.startsWith('LeafServiceSession ')) {
+    if (!invalidateServiceResponse(response, sentAuth, serviceAuthority)) return response
+    notifyActiveScopeChanged()
+    for (const listener of unauthorizedListeners) {
+      try { listener(source) } catch { /* observer */ }
+    }
+    return response
+  }
+  if (serviceState().mode) return response
   const sentToken = typeof sentAuth === 'string' && sentAuth.startsWith('Bearer ')
     ? sentAuth.slice('Bearer '.length)
     : null

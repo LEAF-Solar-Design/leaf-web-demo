@@ -1,5 +1,6 @@
 import { INVESTOR_LINK_PATTERN, takeInvestorLink } from './lib/investorLinkCapture.js'
 import { serviceState } from './lib/serviceAuthSession.js'
+import { isHostAuthMode } from './lib/hostAuthSession.js'
 
 export const INVESTOR_ISSUER = 'https://investor-demo.leaf.invalid/staging/'
 export const INVESTOR_NOTICE_KEY = 'leaf.investorLink.notice'
@@ -58,7 +59,7 @@ export async function bootstrapInvestorLink(options = {}) {
     if (!win) return 'none'
     const token = Object.hasOwn(options, 'link') ? options.link : takeInvestorLink(win)
     if (token === undefined) return 'none'
-    if (serviceState().mode) return 'kept-existing'
+    if (serviceState().mode || isHostAuthMode()) return 'kept-existing'
     initialJwt = win.localStorage.getItem(JWT_KEY)
     if (initialJwt && !isInvestorToken(initialJwt)) return 'kept-existing'
     if (!INVESTOR_LINK_PATTERN.test(token) || (apiBase !== '' && apiBase !== win.location.origin)) throw new Error()
@@ -75,7 +76,7 @@ export async function bootstrapInvestorLink(options = {}) {
       return response.json()
     }
     const body = await Promise.race([exchange(), deadline])
-    if (serviceState().mode || win.localStorage.getItem(JWT_KEY) !== initialJwt) return 'kept-existing'
+    if (serviceState().mode || isHostAuthMode() || win.localStorage.getItem(JWT_KEY) !== initialJwt) return 'kept-existing'
     if (!isInvestorToken(body?.session) || typeof body.org_id !== 'string' || !UUID.test(body.org_id)
       || typeof body.expires_at !== 'string' || !(Date.parse(body.expires_at) > Date.now())) throw new Error()
     win.sessionStorage.removeItem(INVESTOR_NOTICE_KEY)
@@ -86,7 +87,7 @@ export async function bootstrapInvestorLink(options = {}) {
     return 'signed-in'
   } catch {
     try {
-      if (serviceState().mode) return 'kept-existing'
+      if (serviceState().mode || isHostAuthMode()) return 'kept-existing'
       const current = win.localStorage.getItem(JWT_KEY)
       if (current && current !== initialJwt && current !== writtenJwt) return 'kept-existing'
       if (isInvestorToken(current)) {
