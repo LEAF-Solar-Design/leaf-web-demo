@@ -396,6 +396,10 @@ export class SpineTurnAdapter implements ConverseRunner {
     // one per event on the signal); it only wakes the wait — the loop below
     // observes `aborted` and returns.
     opts?.signal?.addEventListener("abort", push, { once: true });
+    // The tenant route's identity is authoritative: the compatible endpoint may echo any model name,
+    // so the harness's own record of what it called overwrites the runner's report. The default path
+    // only fills keys the runner left unset.
+    const routedTurn = grant.kind === "api_key" && !!grant.baseUrl;
     const baseStamp: Record<string, unknown> = (() => {
       if (grant.kind === "api_key" && grant.baseUrl) {
         return {
@@ -421,7 +425,7 @@ export class SpineTurnAdapter implements ConverseRunner {
         }
         const stamp: Record<string, unknown> = {};
         for (const [key, value] of Object.entries(baseStamp)) {
-          if (ev.data[key] === undefined) stamp[key] = value;
+          if (routedTurn || ev.data[key] === undefined) stamp[key] = value;
         }
         queue.push({ type: "turn_usage", data: { ...ev.data, ...stamp } });
         push();

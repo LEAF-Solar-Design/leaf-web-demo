@@ -335,7 +335,7 @@ describe("model route & offline fallback", () => {
     }).rejects.toThrow("boom");
   });
 
-  it("stamps turn_usage for both the tenant route and default Claude without overwriting runner fields", async () => {
+  it("stamps turn_usage: the tenant route is authoritative, default Claude only fills unset fields", async () => {
     const runWithGrant = async (
       grant: AgentGrant,
       usageData: Record<string, unknown>,
@@ -398,7 +398,7 @@ describe("model route & offline fallback", () => {
         model: LOCAL_MINI_PRESET.model,
         label: LOCAL_MINI_PRESET.label,
       },
-      { cost_tokens: 42 },
+      { cost_tokens: 42, models: ["claude-sonnet-5-5"] },
     );
     expect(tenantEvents.find(e => e.type === "turn_usage")?.data).toEqual({
       cost_tokens: 42,
