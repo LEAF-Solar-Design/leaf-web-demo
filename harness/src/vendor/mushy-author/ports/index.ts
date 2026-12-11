@@ -610,7 +610,10 @@ export interface ValidationResult {
 
 export interface AgentRunInput {
   description: string;
+  /** Static author system prompt (prompt-cached by the SDK runner); carries no per-request text. */
   systemPrompt: string;
+  /** Approved tool name; per-request, so a runner sends it in the user message, not the system prompt. */
+  toolName?: string;
   repoDir: string;
   grant: AgentGrant;
   toolset: AuthorToolset;

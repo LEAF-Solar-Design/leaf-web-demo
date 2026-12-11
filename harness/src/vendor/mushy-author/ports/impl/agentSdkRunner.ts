@@ -399,12 +399,20 @@ implementation. The persisted tool.py is the implementation and may use any
 descriptive snake_case engine_op.`;
 
 
-export function authorPrompt(
-  systemPrompt: string,
-  description: string,
-  registryAttached: boolean,
-): string {
-  return `${systemPrompt}\n${AUTHOR_RUNNER_GUIDE}${registryAttached ? REGISTRY_GUIDE : ""}\n\nAuthor a tool for this request:\n${description}`;
+/**
+ * The author session's SDK system prompt: static per (systemPrompt, registry) pair, so the
+ * SDK's ephemeral cache breakpoint on the system block turns repeat builds into cache reads.
+ * Per-request text (approved name, description) belongs in authorUserPrompt, never here.
+ */
+export function authorSystemPrompt(systemPrompt: string, registryAttached: boolean): string {
+  return `${systemPrompt}\n${AUTHOR_RUNNER_GUIDE}${registryAttached ? REGISTRY_GUIDE : ""}`;
+}
+
+/** The author session's user message: the trusted approved-name line first, then the untrusted description. */
+export function authorUserPrompt(description: string, toolName?: string): string {
+  const name = toolName === undefined ? ""
+    : `The approved tool name is ${toolName}. Submit the package with exactly that name.\n\n`;
+  return `${name}Author a tool for this request:\n${description}`;
 }
 
 // --------------------------------------------------------------------------- //
@@ -827,8 +835,9 @@ export class AgentSdkRunner implements AgentRunner {
     // P4-S2c: the author session's USD cap, metered in integer units like the turn.
     const meter = budgetUsd === undefined ? null : new UsdBudgetMeter(budgetUsd, effectiveModel);
     const q = withFirstAuthorResponseDeadline(sdk.query({
-      prompt: authorPrompt(input.systemPrompt, input.description, registry !== null),
+      prompt: authorUserPrompt(input.description, input.toolName),
       options: {
+        systemPrompt: authorSystemPrompt(input.systemPrompt, registry !== null),
         env: childEnv,
         model: effectiveModel,
         ...(effort ? { effort } : {}),
@@ -975,6 +984,10 @@ export class AgentSdkRunner implements AgentRunner {
       per_turn: usageLog,
       result_subtype: typeof finalResult?.subtype === "string" ? (finalResult.subtype as string) : null,
     };
+    // Prompt-cache observability: counts only, one line per author session.
+    console.info(`[harness] author usage turns=${this.lastRun.turns} input_tokens=${totals.input_tokens}`
+      + ` cache_creation_input_tokens=${totals.cache_creation_input_tokens}`
+      + ` cache_read_input_tokens=${totals.cache_read_input_tokens} output_tokens=${totals.output_tokens}`);
     // P4-S2c: every error from here on carries the settled spend (see run()).
     if (isUsdFigure(this.lastRun.total_cost_usd)) spend.costUsd = this.lastRun.total_cost_usd;
 

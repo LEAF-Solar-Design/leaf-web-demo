@@ -265,7 +265,28 @@ return new { placed = 1, at = new[] { x, y } };
 Pinned API allowlist (types, members, namespaces, denials and capability gates):
 ${JSON.stringify(allowlist, null, 2)}`;
   if (!revision) return prompt;
-  return `${prompt}\n\nThis is a revision of ${revision.packagePath} (current version ${revision.version}). Read its tool.json, main.csx and lib files with fs_tenant_repo, edit them, keep the package name, and submit the complete package with a strictly greater version.`;
+  return `${prompt}\n\n${branchRevisionNote(revision)}`;
+}
+
+/** Per-request revision instruction. The author session sends it in the user message, never the cached system prompt. */
+export function branchRevisionNote(revision: { packagePath: string; version: string }): string {
+  return `This is a revision of ${revision.packagePath} (current version ${revision.version}). Read its tool.json, main.csx and lib files with fs_tenant_repo, edit them, keep the package name, and submit the complete package with a strictly greater version.`;
+}
+
+/**
+ * The author session's user message: trusted per-request lines (approved name, revision)
+ * first, then the untrusted description. Everything per-request lives here so the system
+ * prompt stays byte-identical across builds and hits the SDK's prompt cache.
+ */
+export function branchAuthorUserPrompt(input: {
+  targetLabel: string; description: string; toolName?: string;
+  revision?: { packagePath: string; version: string };
+}): string {
+  const notes = [
+    ...(input.toolName !== undefined ? [`The approved tool name is ${input.toolName}. Submit the package with exactly that name.`] : []),
+    ...(input.revision ? [branchRevisionNote(input.revision)] : []),
+  ];
+  return `${notes.length ? `${notes.join("\n\n")}\n\n` : ""}Author this requested ${input.targetLabel} package:\n${input.description}`;
 }
 
 export interface BranchCompileFeedback { summary: BranchCompileSummary; diagnostics: BranchCompileDiagnostic[] }
@@ -284,9 +305,13 @@ export class BranchAuthorFailure extends Error {
 
 export interface BranchAuthorInput {
   description: string;
+  /** Static branch target prompt, sent as the SDK system prompt (prompt-cached). Carries no per-request text. */
   systemPrompt: string;
   target?: CadPackageTarget;
+  /** Approved tool name; sent in the user message so the system prompt stays cacheable. */
   toolName?: string;
+  /** Branch revision base; sent in the user message so the system prompt stays cacheable. */
+  revision?: { packagePath: string; version: string };
   repoDir: string;
   grant: AgentGrant;
   fsTenantRepo: ReadonlyFsTenantRepoTool;
@@ -302,6 +327,34 @@ export interface BranchAuthorSdk {
   query(input: { prompt: string; options: Record<string, unknown> }): AuthorSdkQuery;
 }
 
+/**
+ * One info line per author session with the prompt-cache counters, so staging logs show
+ * whether the static prefix hit the cache. Prefers the SDK result totals and falls back to
+ * the per-message maxima. Logs counts only; never prompt text. Never throws.
+ */
+function logBranchAuthorCacheUsage(
+  targetLabel: string,
+  final: Record<string, unknown> | null,
+  perMessage: Iterable<{ input: number; output: number; cacheCreation: number; cacheRead: number }>,
+  turns: number,
+): void {
+  try {
+    const count = (value: unknown): number | undefined =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+    const summed = { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 };
+    for (const message of perMessage) {
+      summed.input += message.input; summed.output += message.output;
+      summed.cacheCreation += message.cacheCreation; summed.cacheRead += message.cacheRead;
+    }
+    const usage = (final?.usage ?? {}) as Record<string, unknown>;
+    console.info(`[harness] branch author usage target=${targetLabel} turns=${count(final?.num_turns) ?? turns}`
+      + ` input_tokens=${count(usage.input_tokens) ?? summed.input}`
+      + ` cache_creation_input_tokens=${count(usage.cache_creation_input_tokens) ?? summed.cacheCreation}`
+      + ` cache_read_input_tokens=${count(usage.cache_read_input_tokens) ?? summed.cacheRead}`
+      + ` output_tokens=${count(usage.output_tokens) ?? summed.output} source=${final ? "result" : "messages"}`);
+  } catch { /* Observability only; never fails the author session. */ }
+}
+
 /** SDK adapter for C# authoring targets. Studio continues through its existing AgentRunner. */
 export const BRANCH_ACCEPTED_GRACE_MS = 5_000;
 
@@ -313,7 +366,8 @@ export async function runBranchTargetSession(
     const archicad = input.target === "archicad";
     const revit = input.target === "revit";
     const targetLabel = archicad ? "Archicad" : revit ? "Revit" : "branch";
-    const systemPrompt = archicad ? archicadTargetPrompt(input.toolName) : revit ? revitTargetPrompt(input.toolName) : input.systemPrompt;
+    // Static per target, so repeated builds reuse the cached prefix (tools + system).
+    const systemPrompt = archicad ? archicadTargetPrompt() : revit ? revitTargetPrompt() : input.systemPrompt;
     // Keep the SDK's heavy declaration graph out of the harness build.
     const sdk = options.sdkImport ? await options.sdkImport()
       : await import(["@anthropic-ai", "claude-agent-sdk"].join("/")) as BranchAuthorSdk;
@@ -381,8 +435,16 @@ export async function runBranchTargetSession(
     const allowed = ["mcp__branch_author__fs_tenant_repo", "mcp__branch_author__submitBranchToolProposal"];
     const abort = new AbortController();
     const query = sdk.query({
-      prompt: `${systemPrompt}\n\nAuthor this requested ${targetLabel} package:\n${input.description}`,
+      prompt: branchAuthorUserPrompt({
+        targetLabel, description: input.description,
+        ...(input.toolName !== undefined ? { toolName: input.toolName } : {}),
+        ...(!archicad && !revit && input.revision ? { revision: input.revision } : {}),
+      }),
       options: {
+        // A custom string system prompt is sent as one system block with an
+        // ephemeral cache_control breakpoint by the SDK's CLI; keeping it
+        // byte-identical across builds turns the prefix into a cache read.
+        systemPrompt,
         cwd: input.repoDir, env: buildScrubbedEnv(input.grant, process.env),
         model: (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined),
         effort: resolveAuthorEffort(undefined),
@@ -400,7 +462,7 @@ export async function runBranchTargetSession(
     let outputTokens = 0;
     let costTokens = 0;
     const models = new Set<string>();
-    const messages = new Map<string | symbol, { input: number; output: number }>();
+    const messages = new Map<string | symbol, { input: number; output: number; cacheCreation: number; cacheRead: number }>();
     let finishResult!: () => void;
     const resultSeen = new Promise<void>(resolve => { finishResult = resolve; });
     const timeoutMs = options.timeoutMs ?? resolveAuthorTimeoutMs(undefined);
@@ -429,7 +491,9 @@ export async function runBranchTargetSession(
           const id = typeof message.id === "string" ? message.id : typeof msg.id === "string" ? msg.id : Symbol();
           const previous = messages.get(id);
           messages.set(id, { input: Math.max(previous?.input ?? 0, usage.input_tokens ?? 0),
-            output: Math.max(previous?.output ?? 0, usage.output_tokens ?? 0) });
+            output: Math.max(previous?.output ?? 0, usage.output_tokens ?? 0),
+            cacheCreation: Math.max(previous?.cacheCreation ?? 0, usage.cache_creation_input_tokens ?? 0),
+            cacheRead: Math.max(previous?.cacheRead ?? 0, usage.cache_read_input_tokens ?? 0) });
           inputTokens += usage.input_tokens ?? 0;
           outputTokens += usage.output_tokens ?? 0;
           costTokens += (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
@@ -457,6 +521,7 @@ export async function runBranchTargetSession(
       abort.abort();
     }
     const final = result as Record<string, unknown> | null;
+    logBranchAuthorCacheUsage(targetLabel, final, messages.values(), turns);
     if (!submitted && (!final || final.is_error || final.subtype !== "success")) {
       throw new BranchAuthorFailure("branch author session did not finish successfully", {
         code: "branch_author_unsuccessful", turns,

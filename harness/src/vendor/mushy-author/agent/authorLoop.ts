@@ -83,10 +83,6 @@ import type {
 
 export type { StageCustomizationRequest } from "../ports/index.js";
 
-function withApprovedToolName(prompt: string, toolName?: string): string {
-  return toolName === undefined ? prompt : `${prompt}\n\nThe approved tool name is ${toolName}. Submit the package with exactly that name.`;
-}
-
 export interface BranchStageMetadata {
   target: CadPackageTarget;
   package_path: string;
@@ -625,11 +621,15 @@ export class AuthorLoop {
     let failure: unknown;
     try {
       scrub.progress?.("model");
+      // The system prompt is static per target so it hits the prompt cache across builds;
+      // the approved tool name and revision base travel in the runner's user message.
       run = await this.branchRunner({
-        description, systemPrompt: target === "archicad" ? archicadTargetPrompt(request.toolName)
-          : target === "revit" ? revitTargetPrompt(request.toolName)
-          : withApprovedToolName(branchTargetPrompt(revision), request.toolName), repoDir, grant,
-        ...(scriptHost ? { target, toolName: request.toolName } : {}),
+        description, systemPrompt: target === "archicad" ? archicadTargetPrompt()
+          : target === "revit" ? revitTargetPrompt()
+          : branchTargetPrompt(), repoDir, grant,
+        ...(scriptHost ? { target } : {}),
+        ...(request.toolName !== undefined ? { toolName: request.toolName } : {}),
+        ...(!scriptHost && revision ? { revision } : {}),
         fsTenantRepo: new FsTenantRepo(repoDir),
         submitBranchToolProposal: async proposal => {
           if (submission) throw new AuthorLoopError("V16: only one branch package may be submitted", 422);
@@ -1288,7 +1288,9 @@ export class AuthorLoop {
         scrubSink?.progress?.("model");
         run = await this.ports.agentRunner.run({
           description,
-          systemPrompt: withApprovedToolName(AUTHOR_SYSTEM_PROMPT, toolName),
+          // Static so the SDK prompt cache hits across builds; the name goes in the user message.
+          systemPrompt: AUTHOR_SYSTEM_PROMPT,
+          ...(toolName !== undefined ? { toolName } : {}),
           repoDir,
           grant,
           toolset,
