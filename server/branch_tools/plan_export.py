@@ -478,8 +478,11 @@ def emulated_deltas_to_plan(deltas: Mapping[str, Any] | Sequence[Mapping[str, An
                 lines.append(line)
             except (ValueError, TypeError, KeyError, IndexError):
                 warn(f"invalid created entity: {kind or 'unknown'}")
+        # Creation-only slice: an update, or an erase of an entity this sequence did
+        # not create, is never expressible; it is reported so the caller refuses.
         for item in delta.get("updated", []):
-            warn("updated entity not expressible as additive plan")
+            label = " ".join(str(item.get(k)) for k in ("type", "handle") if isinstance(item, Mapping) and item.get(k) is not None)
+            warn("updated entity not expressible as creation-only plan" + (f": {label[:80]}" if label else ""))
         for item in delta.get("erased", []):
             handle = item.get("handle") if isinstance(item, Mapping) else item
             if not isinstance(handle, str) or not _HANDLE.fullmatch(handle):
@@ -487,10 +490,7 @@ def emulated_deltas_to_plan(deltas: Mapping[str, Any] | Sequence[Mapping[str, An
             handle = handle.upper()
             if handle in created:
                 lines[created.pop(handle)] = None; continue
-            kind = str(item.get("type", "")).upper() if isinstance(item, Mapping) else ""
-            if kind and kind not in {"POLYLINE", "LWPOLYLINE", "LINE", "CIRCLE", "ARC"}:
-                warn(f"unsupported entity type: {item['type']}"); continue
-            lines.append(f"REMOVE|{handle}")
+            warn(f"erased existing entity not expressible as creation-only plan: {handle}")
     emitted = [line for line in lines if line is not None]
     if not emitted: return "", warnings
     if base_sha256 is not None: return build_plan_document(emitted, base_sha256=base_sha256).plan_bytes.decode("utf-8"), warnings

@@ -75,9 +75,11 @@ def test_aps_plan_export_closed_grammar_and_ephemeral_cancel():
                           {"type": "Circle", "handle": "A2", "center": [1, 2], "radius": 2}]}
     second = {"erased": ["A1", "B2"], "created": [{"type": "DBText"}]}
     text, warnings = plan_export.emulated_deltas_to_plan([first, second])
-    assert text == "ADDCIRCLE|0|1,2,0|2\nREMOVE|B2"
-    assert warnings == ["unsupported entity type: DBText"]
-    doc = plan_export.build_plan_document(text.splitlines(), base_sha256="A" * 64)
+    # Ephemeral A1 cancels out; erasing preexisting B2 is refused, never a REMOVE.
+    assert text == "ADDCIRCLE|0|1,2,0|2"
+    assert warnings == ["unsupported entity type: DBText",
+                        "erased existing entity not expressible as creation-only plan: B2"]
+    doc = plan_export.build_plan_document([text, "REMOVE|B2"], base_sha256="A" * 64)
     assert doc.plan_bytes.startswith(b"LEAF_MUTATION_PLAN|2\nBASE_SHA256|" + b"a" * 64)
     assert (doc.expected_added, doc.expected_removed) == (1, 1)
     for invalid in ([], ["LEAF_MUTATION_PLAN|2"], ["REMOVE|GG"],
@@ -232,6 +234,29 @@ def test_aps_verify_route_rejects_bad_input_before_broker(env, monkeypatch):
                  {"drawing_id": "sample", "deltas": {"created": [{"type": "DBText"}]}}):
         response = client.post(url, json=body)
         assert response.status_code == 422, response.text
+        assert response.headers["Cache-Control"] == "private, no-store"
+
+
+def test_aps_verify_refuses_partial_delta_conversion_before_broker(env, monkeypatch):
+    # A created line beside an updated (or erased) preexisting circle must never
+    # submit the line alone and report ok:true; the whole request is refused.
+    client, _, _, _ = env
+    monkeypatch.setattr(CustomizationService, "configured",
+                        lambda: FakeService(package_zip(target="branch")))
+    monkeypatch.setattr(author_router, "_aps_verify_calls", OrderedDict())
+    monkeypatch.setattr(author_router.broker_client, "aps_verify_via_broker",
+                        lambda **_: pytest.fail("broker reached"))
+    line = {"type": "Line", "points": [[0, 0], [1, 0]]}
+    for deltas in ({"created": [line], "updated": [{"type": "Circle", "handle": "C1"}]},
+                   [{"created": [line]}, {"erased": [{"handle": "C1", "type": "Circle"}]}],
+                   {"created": [line, {"type": "DBText"}]}):
+        response = client.post(f"/api/author/stages/{CHANGE}/aps-verify",
+                               json={"drawing_id": "sample", "deltas": deltas,
+                                     "plan_lines": ["ADDCIRCLE|0|0,0,0|1"]})
+        assert response.status_code == 422, response.text
+        body = response.json()
+        assert body["error"] == "unsupported_delta" and body["ok"] is False
+        assert body["elements"] and body["elements"] == body["unsupported_ops"]
         assert response.headers["Cache-Control"] == "private, no-store"
 
 

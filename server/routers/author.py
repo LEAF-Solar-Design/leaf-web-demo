@@ -1483,6 +1483,14 @@ async def stage_aps_verify(change_set_id: str, request: Request,
                 converted, unsupported_ops = plan_export.emulated_deltas_to_plan(body["deltas"])
             except (ValueError, TypeError) as exc:
                 raise CustomizationServiceError("invalid_aps_verify_request", 422) from exc
+            # Fail closed: one unconvertible element refuses the whole request, so a
+            # partial plan can never come back ok:true. Nothing reaches the broker.
+            if unsupported_ops:
+                return JSONResponse(with_envelope_fields({
+                    "ok": False, "error": "unsupported_delta", "reason_code": "unsupported_delta",
+                    "message": "Some emulator changes cannot be verified in AutoCAD; nothing was submitted.",
+                    "elements": list(unsupported_ops), "unsupported_ops": list(unsupported_ops)}),
+                    status_code=422, headers=_HOST_RUN_HEADERS)
             if converted:
                 lines.extend(converted.splitlines())
         if body.get("plan_lines") is not None:
