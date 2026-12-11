@@ -11,6 +11,11 @@ export function authoredExecutionEnabled(env: NodeJS.ProcessEnv = process.env): 
   return flagOn(env.LEAF_AUTHORED_EXECUTION);
 }
 
+export function localSubprocessSandboxAllowed(env: NodeJS.ProcessEnv): boolean {
+  return env.LEAF_OFFLINE_MODE?.trim() === "1" &&
+    env.LEAF_RUNTIME_ENV?.trim().toLowerCase() === "local";
+}
+
 /**
  * Generated source is data until the broker executes it in E2B. The author model
  * stays on the trusted harness host so its tenant Claude grant never enters the
@@ -46,7 +51,8 @@ export function authorSandboxProvider(env: NodeJS.ProcessEnv = process.env): Aut
  */
 export function assertAuthoredSandboxBoundary(env: NodeJS.ProcessEnv = process.env): void {
   if (!authoredExecutionEnabled(env)) return;
-  if ((env.LEAF_TOOL_SANDBOX_PROVIDER ?? "").trim().toLowerCase() !== "e2b") {
+  const toolProvider = (env.LEAF_TOOL_SANDBOX_PROVIDER ?? "").trim().toLowerCase();
+  if (toolProvider !== "e2b" && !(toolProvider === "local-subprocess" && localSubprocessSandboxAllowed(env))) {
     throw new Error(
       "authored execution requires LEAF_TOOL_SANDBOX_PROVIDER=e2b",
     );

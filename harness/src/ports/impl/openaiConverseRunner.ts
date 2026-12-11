@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { ConverseRunInput, SpineConverseRunner } from "../index.js";
 import { ConverseSdkRunner, type ConverseSdkRunnerOptions } from "./converseSdkRunner.js";
+import { isLoopbackHostname, loopbackLlmAllowed } from "./tenantProviderStore.js";
 
 interface OpenAiOptions {
   apiKey: string;
@@ -57,7 +58,7 @@ export function openAiTurnTimeoutSFromEnv(raw: string | undefined): number | und
 // OPENAI_BASE_URL points the runner at any OpenAI Responses-compatible server (for example a
 // self-hosted model behind a tunnel). Fails closed: only an absolute https URL with no
 // credentials, query or fragment is accepted; trailing slashes are trimmed. Unset keeps api.openai.com.
-function openAiBaseUrlFromEnv(raw: string | undefined): string | undefined {
+function openAiBaseUrlFromEnv(raw: string | undefined, env: NodeJS.ProcessEnv): string | undefined {
   const value = raw?.trim();
   if (!value) return undefined;
   let url: URL;
@@ -66,7 +67,10 @@ function openAiBaseUrlFromEnv(raw: string | undefined): string | undefined {
   } catch {
     throw new Error("Invalid OPENAI_BASE_URL");
   }
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+  const explicitPort = /^http:\/\/(?:\[[^\]]+\]|[^/?#:]+):[0-9]+(?:[/?#]|$)/i.test(value);
+  const localHttp = loopbackLlmAllowed(env) && isLoopbackHostname(url.hostname) && explicitPort;
+  if ((url.protocol !== "https:" && !(localHttp && url.protocol === "http:")) ||
+      url.username || url.password || url.search || url.hash) {
     throw new Error("Invalid OPENAI_BASE_URL");
   }
   return url.href.replace(/\/+$/, "");
@@ -83,7 +87,7 @@ export function converseProviderFromEnv(env: NodeJS.ProcessEnv):
     case "openai": {
       const apiKey = env.OPENAI_API_KEY?.trim();
       if (!apiKey) throw new Error("LEAF_CONVERSE_PROVIDER=openai needs OPENAI_API_KEY");
-      const baseUrl = openAiBaseUrlFromEnv(env.OPENAI_BASE_URL);
+      const baseUrl = openAiBaseUrlFromEnv(env.OPENAI_BASE_URL, env);
       const turnTimeoutS = openAiTurnTimeoutSFromEnv(env.LEAF_OPENAI_TURN_TIMEOUT_S);
       return {
         provider: "openai", apiKey, model: env.LEAF_OPENAI_MODEL?.trim() || "gpt-5",
