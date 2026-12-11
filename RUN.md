@@ -101,6 +101,66 @@ docker compose build && docker compose up -d   # then http://localhost:8080
 
 ---
 
+## Run everything locally (offline Studio + local LLM)
+
+The local launcher runs Pro Studio and, with a PostgreSQL database and a
+`leaf-studio` checkout, Slim Studio. It keeps drawings, grants, sessions, and
+identity under `~/leaf-local` by default. Nothing needs a cloud credential.
+
+Prerequisites:
+
+- Python 3.11+ in a virtual environment with `server/requirements.txt`,
+  `platform/requirements.txt`, and `server/requirements-auth.txt` installed.
+- Run `npm ci` and `npm run build` in `harness/`; run `npm ci` in `web/`.
+- Start a local OpenAI-compatible LLM that serves `/v1/responses` and ideally
+  `/v1/messages`. The default is LM Studio at `http://127.0.0.1:1234/v1`.
+  `llama-server -c 32768 --jinja` is another option; pass its URL with
+  `--llm-base-url`. Pass `--llm-model <name the server reports>`.
+  If the server requires an API key, export it as `LEAF_PROVIDER_KEY_LOCAL`
+  before starting the launcher; otherwise it sends a placeholder.
+- For full mode, start local PostgreSQL 16 and provide `DATABASE_URL`. In a
+  separate `leaf-studio` checkout, run `uv sync` in `api/` and `pnpm install`
+  in `web/`. Put `uv`, `npx`, and `pnpm` on `PATH`.
+
+From this repo, start Pro Studio only:
+
+```bash
+python scripts/start-local.py
+```
+
+For both Studios, set `DATABASE_URL` to your local PostgreSQL URL, then run:
+
+```bash
+python scripts/start-local.py --slim-dir /path/to/leaf-studio
+```
+
+Pro Studio opens at `http://127.0.0.1:5175`; Slim Studio at
+`http://127.0.0.1:8080`. The launcher prints the actual Pro URL if its port
+moves. Data persists in `~/leaf-local` (or `--data-dir DIR`). To inspect the
+launcher environment without starting services, use `--print-env`; secrets are
+redacted. Ctrl-C stops the stack.
+
+In full mode, Pro web needs the local identity token pasted once into the
+browser console:
+
+```js
+localStorage.setItem('leaf.jwt', '<contents of ~/leaf-local/identity/token>')
+```
+
+For AutoCAD, create a launcher `.bat` that sets these variables in that process
+only, starts AutoCAD, then run `LEAFPLATFORM` inside AutoCAD:
+
+```bat
+@echo off
+set "LEAF_PLATFORM_ORIGIN=http://127.0.0.1:5175"
+set "LEAF_SKIP_UPDATE_CHECK=1"
+start "" "C:\Program Files\Autodesk\AutoCAD 2026\acad.exe"
+```
+
+Do not set those variables at user or machine scope. The launcher skips the
+canonical worker with `--no-canonical-worker`; that worker needs the autofill
+solver checkout.
+
 ## Env-var contract
 
 Set on the app and/or broker; the local dev script fills the ones below in for
