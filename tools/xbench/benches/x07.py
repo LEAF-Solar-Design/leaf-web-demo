@@ -1,21 +1,16 @@
-"""X07 initial discovery blocker, through normal Studio routes and controls.
-
-This slice can establish a missing first-choice proposal. It cannot certify the
-remaining customer-profile workflow, and therefore cannot produce PASS.
-"""
+"""Score drawing role discovery and customer profile reuse in a zero-upload staging window."""
 
 import csv
 import json
 from pathlib import Path
 import re
-from uuid import uuid4
+from datetime import datetime, timezone
 
 from xbench_core import Step, read_health, write_json_atomic
 
 
-LIMITS = ("Initial blocker slice: observes the first drawing's visible module proposal. "
-          "Confirmation, competing-set selection, customer-profile reuse, isolation and "
-          "version retention are untested and remain UNREADABLE. This slice never PASSes.")
+LIMITS = ("Requires an OPEN zero-upload grade binding for five projects and seven pre-imported drawings. "
+          "Unavailable evidence is UNREADABLE. Stop after the first product failure or loss of admission.")
 
 
 def independent_counts(manifest):
@@ -94,6 +89,8 @@ def open_version(page, project, version):
             ('project_id', project['project_id']), ('drawing_id', version['drawing_id']),
             ('input_version_id', version['version_id']))):
         raise ValueError('selected version context mismatch')
+    if project.get('organization_id') and binding.get('organization_id') != project['organization_id']:
+        raise ValueError('selected version belongs to another organization')
     profile('solar', show_project=False)
     page.get_by_text('Select a valid project drawing version to use Solar.', exact=True).wait_for(
         state='hidden', timeout=30000)
@@ -114,47 +111,60 @@ def settled_text(page):
 
 def run(ctx):
     import xbench_session
-    from xbench_studio import StudioClient, disposable_project
+    from x07_resume_bindings import validate_bindings
+    from x07_window_walk import ProductFailure, Walk
 
-    counts = independent_counts(ctx.manifest)
-    fixture = next(f for f in ctx.manifest['fixtures'] if f.get('role') == 'drawing')
     ctx.out_dir.mkdir(parents=True, exist_ok=True)
-    evidence = ctx.out_dir / 'discovery.json'
-    steps = [Step(n, 'UNREADABLE', str(evidence), 'not reached by initial blocker slice')
-             for n in range(1, 8)]
-    observation = {'source_sha': ctx.source_sha, 'independent_counts': counts,
-                   'cleanup': {'browser': 'pending', 'project': 'pending'}}
+    evidence = ctx.out_dir / 'window-observations.json'
+    steps = {n: Step(n, 'UNREADABLE', str(evidence), 'not reached') for n in range(1, 8)}
+    observation = {'source_sha': ctx.source_sha, 'browser': 'not opened'}
+    walk = None
     try:
+        options = getattr(ctx, 'options', {})
+        if set(options) != {'window_binding'}:
+            raise ValueError('X07 requires one private --opt window_binding=<file>')
+        if ctx.base.rstrip('/') != xbench_session.STAGING_ORIGIN:
+            raise ValueError('X07 grade requires staging')
+        source = Path(options['window_binding'])
+        packet = json.loads(source.read_text(encoding='utf-8-sig'))
+        validate_bindings(packet, ctx.manifest['fixtures'], ctx.source_sha, datetime.now(timezone.utc))
+        if packet.get('manifest_sha256') != ctx.manifest['manifest_sha256']:
+            raise ValueError('window receipt does not bind the verified manifest')
+        counts = independent_counts(ctx.manifest)
+        observation['window_id'] = packet['window_id']
         with xbench_session.signed_in(Path(__file__).resolve().parents[3], ctx.source_sha,
                                       origin=ctx.base) as (page, _):
-            def transport(method, path, **kw):
-                status, _, raw = xbench_session.api(page, method, path, origin=ctx.base, **kw)
-                try:
-                    body = json.loads(raw)
-                except ValueError:
-                    body = raw
-                return status, body
-
-            client = StudioClient(transport)
-            with disposable_project(client, 'X07-discovery-' + uuid4().hex[:12]) as project:
-                drawing = client.upload_drawing('fixture.dwg', Path(fixture['path']).read_bytes())
-                client.wait_upload(drawing, timeout_s=300, poll_s=5)
-                version = client.adopt_drawing(project['project_id'], drawing, 'Discovery fixture')
-                open_version(page, project, version)
-                before_source = read_health(ctx.base)
-                text = settled_text(page)
-                (ctx.out_dir / 'workspace.txt').write_text(text, encoding='utf-8')
-                page.screenshot(path=str(ctx.out_dir / 'workspace.png'), full_page=False)
-                matches = before_source == read_health(ctx.base) == ctx.source_sha
-                observation.update(selected_version=version['version_id'], source_matches=matches,
-                                   settled_consecutive_reads=2)
-                steps[0] = first_choice_step(text, fixture, selected=True, source_matches=matches,
-                                             settled=True, evidence=str(evidence))
-            observation['cleanup']['project'] = 'deleted'
-        observation['cleanup']['browser'] = 'closed'
+            observation['browser'] = 'opened'
+            walk = Walk(ctx, source, open_version, counts, page, packet)
+            page.context.route('**/*', walk.guard)
+            page.on('response', walk.response)
+            walk.run()
+    except ProductFailure:
+        observation['stopped'] = 'observed product mismatch'
     except Exception as exc:
-        # Selector, auth, transport and cleanup failures are never product FAIL.
         observation['error_type'] = type(exc).__name__
-        steps[0] = Step(1, 'UNREADABLE', str(evidence), 'probe or cleanup unavailable')
-    write_json_atomic(evidence, observation)
-    return steps
+        if walk is not None and len(walk.steps) == 7 and all(s.verdict == 'PASS' for s in walk.steps.values()):
+            walk.steps[7] = Step(7, 'UNREADABLE', str(evidence), 'session cleanup unavailable')
+        # Do not record session exceptions containing credential-bearing URLs or headers.
+        if type(exc) is ValueError and str(exc) in (
+                'X07 requires one private --opt window_binding=<file>',
+                'deployment drift', 'grade binding or window changed',
+                'outside the admitted grading interval'):
+            observation['reason'] = str(exc)
+    finally:
+        if walk is not None:
+            observation['blocked_requests'] = dict(walk.blocked_requests)
+            if walk.trace:
+                recipe = [f"# X07 staging walk at {ctx.source_sha}", '',
+                          "Use a fresh, admitted slot and disposable setup with equivalent starting state.", '']
+                recipe.extend(f"{i}. {line}" for i, line in enumerate(walk.trace, 1))
+                (ctx.out_dir / 'replay.md').write_text('\n'.join(recipe) + '\n', encoding='utf-8')
+            steps.update(walk.steps)
+            if walk.current not in walk.steps:
+                steps[walk.current] = Step(walk.current, 'UNREADABLE', str(evidence),
+                                           observation.get('reason', 'bound operation or readback unavailable'))
+        if observation['browser'] == 'opened':
+            observation['browser'] = 'session context exited'
+        observation['steps'] = [vars(steps[n]) for n in range(1, 8)]
+        write_json_atomic(evidence, observation)
+    return list(steps.values())

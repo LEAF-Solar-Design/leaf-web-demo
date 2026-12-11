@@ -18,6 +18,7 @@ import broker  # noqa: E402
 import broker_client  # noqa: E402
 import tool_loader  # noqa: E402
 import write_loop  # noqa: E402
+from branch_tools import plan_export  # noqa: E402
 from routers import session as session_router  # noqa: E402
 
 
@@ -26,6 +27,80 @@ def _ok_env(*_a, **_k):
     tests never depend on tool-execution internals."""
     return {"ok": True, "tool": "t", "version": "1.0.0", "result": {}, "overlay": None,
             "timing_ms": 1, "cost": None, "error": None, "degraded_mode": False}
+
+
+def test_aps_verify_auth_and_reserved_public_name(monkeypatch):
+    monkeypatch.setenv("LEAF_BROKER_SECRET", "verify-secret")
+    request = {"tenant_id": "tenant-a", "drawing_id": "sample",
+               "plan_lines": ["ADDLINE|0|0,0,0|1,0,0"]}
+    client = TestClient(broker.app)
+    assert client.post("/broker/aps-verify", json=request).status_code == 401
+    public = client.post("/broker/run", json={"tenant_id": "tenant-a",
+                         "tool": broker._aps_verify_tool(), "params": {},
+                         "dwg": "sample", "aps_live": True},
+                         headers={"X-Broker-Secret": "verify-secret"})
+    assert public.status_code == 400
+
+
+def test_aps_verify_plan_rejected_before_client_lookup(monkeypatch):
+    monkeypatch.setattr(broker, "_get_da", lambda: pytest.fail("APS client reached"))
+    req = broker._ApsVerifyBrokerRunRequest(
+        tenant_id="tenant-a", tool=broker._aps_verify_tool(),
+        params={"drawing_id": "sample", "plan_lines": ["REMOVE|NOTHEX"]},
+        dwg="sample", aps_live=True)
+    body, status = broker._execute_aps_verify(req, req.tool, 0.0, {})
+    assert status == 422 and body["reason_code"] == "invalid_aps_verify_plan"
+    assert plan_export.validate_plan_lines(["REMOVE|A"])[1] == 2
+
+
+def test_aps_verify_missing_source_refuses_before_workitem(monkeypatch):
+    import store
+    class FakeDa:
+        def submit_workitem(self, *_args, **_kwargs):
+            pytest.fail("APS WorkItem reached")
+    monkeypatch.setattr(broker, "_require_supported_live_completion_mode", lambda: None)
+    monkeypatch.setattr(broker, "_get_da", lambda: FakeDa())
+    monkeypatch.setattr(write_loop, "backend_for_tenant", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(store, "load_manifest", lambda *_args, **_kwargs: (_ for _ in ()).throw(KeyError("missing")))
+    req = broker._ApsVerifyBrokerRunRequest(
+        tenant_id="tenant-a", tool=broker._aps_verify_tool(),
+        params={"drawing_id": "sample", "plan_lines": ["ADDLINE|0|0,0,0|1,0,0"]},
+        dwg="sample", aps_live=True)
+    body, status = broker._execute_aps_verify(req, req.tool, 0.0, {})
+    assert status == 422 and body["reason_code"] == "no_source_dwg"
+
+
+@pytest.mark.parametrize("read_intake", [
+    lambda *_a: (_ for _ in ()).throw(KeyError("missing")),
+    lambda *_a: (1, {"polylines": [{"layer": "0", "closed": False, "pts": []}], "inserts": []}),
+])
+def test_aps_verify_missing_base_intake_refuses_before_workitem(monkeypatch, read_intake):
+    import guest_uploads
+    import store
+
+    class FakeDa:
+        def submit_workitem(self, *_args, **_kwargs):
+            pytest.fail("APS WorkItem reached without baseline count evidence")
+
+    class FakeBackend:
+        def get(self, _key):
+            return b"AC1032" + b"source"
+
+    monkeypatch.setattr(broker, "_require_supported_live_completion_mode", lambda: None)
+    monkeypatch.setattr(broker, "_get_da", lambda: FakeDa())
+    monkeypatch.setattr(write_loop, "backend_for_tenant", lambda *_a, **_k: FakeBackend())
+    monkeypatch.setattr(write_loop, "_live_execution_source_bytes", lambda source: (source, False))
+    monkeypatch.setattr(write_loop, "read_intake", read_intake)
+    monkeypatch.setattr(store, "load_manifest", lambda *_a: {})
+    monkeypatch.setattr(store, "resolve_version", lambda *_a: (1, "source-key"))
+    monkeypatch.setattr(guest_uploads, "read_marker", lambda *_a: {"source_ext": ".dwg"})
+    monkeypatch.setattr(broker, "_plan_activity_ready", lambda **_k: pytest.fail("Activity reached without baseline"))
+    req = broker._ApsVerifyBrokerRunRequest(
+        tenant_id="tenant-a", tool=broker._aps_verify_tool(),
+        params={"drawing_id": "sample", "plan_lines": ["ADDLINE|0|0,0,0|1,0,0"]},
+        dwg="sample", aps_live=True)
+    body, status = broker._execute_aps_verify(req, req.tool, 0.0, {})
+    assert status == 503 and body["reason_code"] == "aps_base_intake_unreadable"
 
 
 class _Response:
