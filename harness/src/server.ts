@@ -71,7 +71,7 @@ import { handleLabGeneration, handleLabFence, LAB_GENERATION_MAX_BODY_BYTES, LAB
 import { handleLabOps, handleLabChanges, LAB_OPS_MAX_BODY_BYTES, LAB_CHANGES_MAX_BODY_BYTES } from "./lab/labHistory.js";
 import { classifyRoute } from "./routing.js";
 import {
-  HOST_RUN_MAX_BODY_BYTES, HOST_RUN_PATH, runArchicadHostRun, type HostRunOptions,
+  HOST_RUN_MAX_BODY_BYTES, HOST_RUN_PATH, runArchicadHostRun, closeHostRunWorkers, type HostRunOptions,
 } from "./hostRun/archicadHostRun.js";
 import {
   DEFAULT_TENANT,
@@ -1970,6 +1970,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
       // occupy a connection for a request already known to be refused. 8 MiB
       // in 120s is 70 KB/s, far below anything a real client does.
       server.requestTimeout = REQUEST_TIMEOUT_MS;
+      server.once("close", () => { closeHostRunWorkers(); });
       server.listen(port);
       return server;
     },

@@ -137,3 +137,58 @@ def test_rect_placer_compiles_against_the_real_autocad_references(tmp_path: Path
     proc = _run([checker, "--package", str(package)], env=env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert json.loads(proc.stdout.strip().splitlines()[-1])["decision"] == "accept"
+
+
+def test_server_reuses_compiled_script_and_isolates_runs(emulator_dll: Path, tmp_path: Path) -> None:
+    pkg = tmp_path / "pkg"
+    shutil.copytree(FIXTURE, pkg)
+    proc = subprocess.Popen(["dotnet", str(emulator_dll), "--server", "--max-requests", "3"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert json.loads(proc.stdout.readline()) == {"ready": True, "protocol": 1}
+        for point in ([100, 200], [200, 300], [300, 400]):
+            (pkg / "_args.json").write_text(json.dumps({"point": point}), encoding="utf-8")
+            proc.stdin.write(json.dumps({"dir": str(pkg), "argsPath": str(pkg / "_args.json")}) + "\n")
+            proc.stdin.flush()
+            doc = json.loads(proc.stdout.readline())
+            assert doc["ok"] is True and doc["mode"] == "emulate", doc
+            assert len(doc["elements"]) == 1
+            assert doc["elements"][0]["points"] == [point, [point[0] + 10, point[1]],
+                                                       [point[0] + 10, point[1] + 5], [point[0], point[1] + 5]]
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_server_survives_script_error_and_exits_on_eof(emulator_dll: Path, tmp_path: Path) -> None:
+    bad = tmp_path / "bad"
+    good = tmp_path / "good"
+    shutil.copytree(FIXTURE, bad)
+    shutil.copytree(FIXTURE, good)
+    (bad / "main.csx").write_text('throw new System.InvalidOperationException("boom");\n', encoding="utf-8")
+    proc = subprocess.Popen(["dotnet", str(emulator_dll), "--server"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert json.loads(proc.stdout.readline()) == {"ready": True, "protocol": 1}
+        for pkg, expected in ((bad, False), (good, True)):
+            (pkg / "_args.json").write_text(json.dumps({"point": [1, 2]}), encoding="utf-8")
+            proc.stdin.write(json.dumps({"dir": str(pkg), "argsPath": str(pkg / "_args.json")}) + "\n")
+            proc.stdin.flush()
+            assert json.loads(proc.stdout.readline())["ok"] is expected
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_server_idle_exit_and_bad_flags(emulator_dll: Path) -> None:
+    proc = subprocess.Popen(["dotnet", str(emulator_dll), "--server", "--idle-ms", "250"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert json.loads(proc.stdout.readline()) == {"ready": True, "protocol": 1}
+    assert proc.wait(timeout=5) == 0
+    invalid = _run(["dotnet", str(emulator_dll), "--server", "--emulate"])
+    assert invalid.returncode == 2 and json.loads(invalid.stdout)["error"] == "usage"
