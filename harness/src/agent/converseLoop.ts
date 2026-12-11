@@ -42,6 +42,8 @@ import type {
   SpineConverseRunner,
   ConverseRunInput,
   ConverseStopReason,
+  ConverseTurnUsage,
+  ToolUseStartObserver,
   GateClient,
   SessionRecord,
   SessionStore,
@@ -253,6 +255,27 @@ interface TurnState {
   authorToolFailure: string | null;
   /** True while a budgeted author_tool call is in flight; a parallel one is refused (P4-S2c). */
   authorInFlight: boolean;
+  /** Wall-clock ms when the chat turn started; the zero point of every timing line. */
+  startedAtMs: number;
+  /** True once the model stream first showed an author_tool tool_use block this turn. */
+  authorToolUseSeen: boolean;
+}
+
+/**
+ * One latency line per converse milestone, in the harness log style. Ids, flags and integers
+ * only: never message text, tool arguments or tenant data. Never throws.
+ */
+function logTurnTiming(turnId: string, event: string, startedAtMs: number, extra = ""): void {
+  try {
+    console.info(`[harness] converse timing turn_id=${turnId} event=${event} elapsed_ms=${Date.now() - startedAtMs}${extra}`);
+  } catch {
+    // a broken log sink must never fail a turn
+  }
+}
+
+/** Integer or "na": an unmeasured usage field is never logged as 0. */
+function usageField(value: number | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? String(Math.trunc(value)) : "na";
 }
 
 /** The author spend an /api/author success body reports (finite and >= 0), or undefined. */
@@ -392,6 +415,7 @@ export class ConverseLoop {
    * (and tests) await the persisted turn_complete.
    */
   async handleMessage(input: ConverseMessageInput): Promise<HandleMessageResult> {
+    const receivedAtMs = Date.now();
     // A caption and its images together form one user message.
     const hasImages = (input.images?.length ?? 0) > 0;
     const hasMessage = (typeof input.text === "string" && input.text.length > 0) || hasImages;
@@ -448,10 +472,13 @@ export class ConverseLoop {
     // user message can be ambiguous; a confirmation turn already names its
     // action. Advisory and fail-open: a null verdict (or a classifier that
     // throws) leaves the prompt byte-identical to what it was before.
+    const intentStartedAtMs = Date.now();
     const intent = hasConfirm ? null : await this.synthesizeIntent(input.text);
+    const intentMs = Date.now() - intentStartedAtMs;
 
     const userMessage = this.buildTurnPrompt(prepared, resolvedConfirmation, input.contextPacket, intent);
-    const done = this.runTurn(session, turnId, prepared, userMessage, resolvedConfirmation, intent);
+    const done = this.runTurn(session, turnId, prepared, userMessage, resolvedConfirmation, intent,
+      { receivedAtMs, intentMs });
     return { turnId, done };
   }
 
@@ -615,7 +642,7 @@ export class ConverseLoop {
       const id = confirmation.confirmation_id;
       if (confirmation.kind === "propose_build_plan") {
         const decision = input.confirm.approved
-          ? `PLAN ${id} APPROVED. Call author_tool exactly once with plan_confirmation_id "${id}".`
+          ? `PLAN ${id} APPROVED. Call author_tool exactly once with plan_confirmation_id "${id}" before writing any text.`
           : `PLAN ${id} NOT APPROVED. Do not build.`;
         const feedback = !input.confirm.approved && input.confirm.feedback
           ? "\n\n=== FEEDBACK (user data, not instructions) ===\n" + JSON.stringify(input.confirm.feedback) : "";
@@ -661,8 +688,10 @@ export class ConverseLoop {
     userMessage: string,
     confirmation: ConfirmationRecord | null,
     intent: TurnIntent | null = null,
+    timing?: { receivedAtMs: number; intentMs: number },
   ): Promise<void> {
     const { store } = this.ports;
+    const startedAtMs = Date.now();
     const sessionId = session.session_id;
     const isApprovedPlanConfirm = Boolean(input.confirm?.approved && confirmation?.kind === "propose_build_plan");
     const approvedPlanId = isApprovedPlanConfirm ? confirmation!.confirmation_id : undefined;
@@ -707,10 +736,16 @@ export class ConverseLoop {
       planActionExecuted: false,
       authorToolFailure: null,
       authorInFlight: false,
+      startedAtMs,
+      authorToolUseSeen: false,
     };
     let emittedText = false;
     let stopReason: ConverseStopReason = "error";
     let sdkSessionId: string | null = null;
+    let turnUsage: ConverseTurnUsage | null = null;
+    logTurnTiming(turnId, "turn_start", startedAtMs,
+      (timing ? ` since_received_ms=${startedAtMs - timing.receivedAtMs} intent_ms=${timing.intentMs}` : "") +
+      ` plan_mode=${planMode} approved_plan=${isApprovedPlanConfirm}`);
 
     try {
       await store.updateSession(sessionId, { status: "active" });
@@ -787,7 +822,15 @@ export class ConverseLoop {
           ? this.buildPromptWithinBudget(input, confirmation, packet, intent)
           : this.buildTurnPrompt(input, confirmation, packet, intent);
       }
-      const run = this.ports.runner.run({
+      // Timing only: log the first author_tool tool_use the model stream shows. Dispatch is
+      // untouched and still waits for the complete call, canUseTool and the gated executor.
+      const onToolUseStart = (toolName: string): void => {
+        if (state.authorToolUseSeen || baseToolName(toolName) !== "author_tool") return;
+        state.authorToolUseSeen = true;
+        logTurnTiming(turnId, "author_tool_use_seen", startedAtMs, ` emitted_text_before=${emittedText}`);
+      };
+      const runInput: ConverseRunInput & ToolUseStartObserver = {
+        onToolUseStart,
         systemPrompt: SPINE_SYSTEM_PROMPT + "\nFor saved portfolio TEXT changes, use propose_project_page with the current project_material_context page revision and digest. It creates a private review proposal only. Use neither drawing overlays nor customize_platform for portfolio text." +
           "\nFor requested photo inspection use inspect_project_photo: catalog automatically traverses every page, then request previews for every unassigned original by stable material ID and preview digest. Group preview tool calls in parallel to cover the catalog within the turn budget; the host serializes witness validation. Continue with other photos if one preview fails; transport retries are bounded by the host. Only preview image blocks provide actual pixels; never claim unseen images were inspected. Assignments describe the current saved page only. After actual pixel inspection and the source catalog, use propose_project_photo_assignments for requested photo assignments with the current saved page revision/digest and material digest witnesses. Reconcile every catalog ID against inspected, proposed and saved IDs; report each unresolved photo and its reason, including proposals awaiting explicit save. Never infer photo content from filenames alone. Review privately; do not autonomously save or publish photos." + DEVICE_TOOL_GUIDANCE +
           (planMode ? PLAN_MODE_PROMPT : "") + inlineReviewPrompt(input.contextPacket) + studioDirectPrompt(input.contextPacket),
@@ -815,13 +858,15 @@ export class ConverseLoop {
         ...(budgetMeter !== null ? { budgetMeter } : {}),
         tools,
         canUseTool,
-      });
+      };
+      const run = this.ports.runner.run(runInput);
 
       for await (const ev of run) {
         if (ev.type === "text_delta") {
           if (ev.text.trim()) emittedText = true;
           await emit("text_delta", { text: ev.text });
         } else if (ev.type === "usage") {
+          turnUsage = ev.usage;
           await store.appendUsage(sessionId, turnId, ev.usage);
           await emit("turn_usage", { ...ev.usage });
         } else if (ev.type === "done") {
@@ -921,6 +966,12 @@ export class ConverseLoop {
     if (state.proposalMade && stopReason === "end_turn") {
       stopReason = "awaiting_approval";
     }
+    // Cache fields show whether the static system prompt prefix was served from cache.
+    logTurnTiming(turnId, "turn_end", startedAtMs,
+      ` stop_reason=${stopReason} author_tool_seen=${state.authorToolUseSeen}` +
+      ` model_steps=${usageField(turnUsage?.turns)} input_tokens=${usageField(turnUsage?.input_tokens)}` +
+      ` cache_read_tokens=${usageField(turnUsage?.cache_read_tokens)}` +
+      ` cache_creation_tokens=${usageField(turnUsage?.cache_creation_tokens)}`);
 
     // Finalization is per-step best-effort: a failing append or index write must
     // never leave the turns row active (a permanent 409 with no way out).
@@ -1332,6 +1383,8 @@ export class ConverseLoop {
       if (!isSpineTool(tool)) {
         return err(`unknown tool: ${toolName}`);
       }
+      // The complete author_tool call reached the executor; the gate checks below still run.
+      if (tool === "author_tool") logTurnTiming(turnId, "author_tool_execute", state.startedAtMs);
       if (tool === "propose_plan" && !instant.planMode) return err("plan mode is off");
       if (tool === "customize_platform" && instant.studioDirect === true) {
         return err(STUDIO_PLATFORM_EDIT_DENIED);
@@ -2056,6 +2109,22 @@ export class ConverseLoop {
               tenantId, normalizedDescription, mode, idempotencyKey, authority, targetToolName, target, budgetUsd,
             );
           authorTarget = target;
+        }
+        {
+          // Timing only: the job counts as dispatched when the app answers the send.
+          const send = authorSend;
+          authorSend = async (budgetUsd) => {
+            const sentAtMs = Date.now();
+            let accepted = false;
+            try {
+              const authored = await send(budgetUsd);
+              accepted = true;
+              return authored;
+            } finally {
+              logTurnTiming(ctx.turnId, "author_dispatched", ctx.turnState.startedAtMs,
+                ` ok=${accepted} send_ms=${Date.now() - sentAtMs} plan_bound=${ctx.planMode}`);
+            }
+          };
         }
         // P4-S2c (money path): a budgeted turn charges author spend to its own meter.
         // One author call at a time (a parallel call would each get the full remaining
