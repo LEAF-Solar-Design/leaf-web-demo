@@ -1,0 +1,665 @@
+{
+  "schema": "leaf.pieces-registry.v1",
+  "registryVersion": 1,
+  "doc": "Single source of truth for the Leaf pieces verbs: one vocabulary every CAD host implements. Verbs follow IfcOpenShell's api.run(\"domain.action\", **kwargs) shape, 2D entity names follow ezdxf (lwpolyline, line, circle, arc, text, insert, layer), value records follow Speckle (Point, Polyline). scripts/pieces_gen.py validates this file and generates pieces.generated.ts (per-host prompt text, MCP tools, C# facade signatures); never edit the generated file. Design: plans/leaf-pieces-api-20261211.md.",
+  "hosts": {
+    "autocad": { "label": "AutoCAD", "units": "Lengths are drawing units (the drawing's INSUNITS); angles are degrees counterclockwise from +X.", "batch": "transactional: one run is one transaction, all or nothing." },
+    "archicad": { "label": "Archicad", "units": "Lengths are metres; angles are degrees counterclockwise from +X.", "batch": "batched, fail loudly: no transaction, so a failed call stops the run and reports what already changed." },
+    "revit": { "label": "Revit", "units": "Lengths are feet (Revit internal units); angles are degrees counterclockwise from +X.", "batch": "transactional: one run is one Revit Transaction, all or nothing." }
+  },
+  "rules": [
+    { "id": "plain_values", "text": "No host value types cross the verb boundary: verbs take and return plain records (Point, Polyline), numbers, strings and Id handles, never Point3d, ObjectId or ElementId." },
+    { "id": "one_batch", "text": "One batch per run: AutoCAD and Revit commit all-or-nothing in one transaction; Archicad is batched and fails loudly on the first error." },
+    { "id": "structured_errors", "text": "Errors are {code, message, arg}: code from the error list, arg names the offending argument (empty when none). Fix the named argument and retry." },
+    { "id": "idempotent_first", "text": "Prefer idempotent verbs (ensure, set, delete); verbs that create return the new Id so later verbs can address it." },
+    { "id": "explicit_units", "text": "Length arguments are in the host's length unit unless an argument says otherwise; never mix units inside one call." }
+  ],
+  "errors": {
+    "bad_arg": "An argument is missing, has the wrong type, or is out of range.",
+    "not_found": "An Id, layer or block name does not exist.",
+    "wrong_kind": "The entity exists but is not a kind this verb accepts.",
+    "locked": "The target layer or element is locked or not editable.",
+    "degenerate_geometry": "The geometry is zero-length, zero-area or self-intersecting.",
+    "not_available": "This verb is not implemented on the current host.",
+    "cancelled": "The user cancelled the run.",
+    "host_error": "The host API refused the call; message carries the host's text."
+  },
+  "types": {
+    "Point": {
+      "summary": "{x, y, z?} plain coordinates; z defaults to 0.",
+      "x-leaf-csharp": "Point",
+      "type": "object",
+      "properties": {
+        "x": { "type": "number", "x-leaf-unit": "drawing" },
+        "y": { "type": "number", "x-leaf-unit": "drawing" },
+        "z": { "type": "number", "x-leaf-unit": "drawing", "default": 0 }
+      },
+      "required": ["x", "y"],
+      "additionalProperties": false
+    },
+    "Polyline": {
+      "summary": "{points, closed} vertices in order; closed joins the last point to the first.",
+      "x-leaf-csharp": "Polyline",
+      "type": "object",
+      "properties": {
+        "points": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 2, "maxItems": 100000 },
+        "closed": { "type": "boolean", "default": false }
+      },
+      "required": ["points"],
+      "additionalProperties": false
+    },
+    "Id": {
+      "summary": "opaque string handle (AutoCAD handle, Archicad GUID, Revit UniqueId); never parse it.",
+      "x-leaf-csharp": "string",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "Units": {
+      "summary": "\"drawing\" | \"mm\" | \"m\" | \"in\" | \"ft\".",
+      "x-leaf-csharp": "string",
+      "type": "string",
+      "enum": ["drawing", "mm", "m", "in", "ft"]
+    },
+    "Color": {
+      "summary": "ACI integer 0..256 (0 ByBlock, 256 ByLayer), as in the control catalog.",
+      "x-leaf-csharp": "int",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 256
+    },
+    "Kind": {
+      "summary": "entity kind, ezdxf names: \"lwpolyline\" | \"line\" | \"circle\" | \"arc\" | \"text\" | \"mtext\" | \"insert\" | \"solid\" | \"hatch\".",
+      "x-leaf-csharp": "string",
+      "type": "string",
+      "enum": ["lwpolyline", "line", "circle", "arc", "text", "mtext", "insert", "solid", "hatch"]
+    }
+  },
+  "verbs": [
+    {
+      "name": "layer.ensure",
+      "summary": "Create the layer if missing (else leave it); returns whether it was created.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "color": { "$ref": "#/types/Color", "default": 7 }
+        },
+        "required": ["name"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "name": { "type": "string" }, "created": { "type": "boolean" } },
+        "required": ["name", "created"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_EnsureLayer", "notes": "LayerTable; color applies only when the layer is created." },
+        "archicad": { "status": "planned", "impl": "Tapir layer attribute commands", "notes": "Verify the Tapir layer command before implementing." },
+        "revit": { "status": "planned", "impl": "Category.NewSubcategory", "notes": "Maps to a line-style subcategory." }
+      }
+    },
+    {
+      "name": "draw.lwpolyline",
+      "csharp": "LwPolyline",
+      "summary": "Draw a 2D polyline through the points; closed joins last to first.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "points": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 2, "maxItems": 100000 },
+          "closed": { "type": "boolean", "default": false },
+          "layer": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "color": { "$ref": "#/types/Color", "default": 256 }
+        },
+        "required": ["points"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "id": { "$ref": "#/types/Id" } },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_Poly + Leaf_Add", "notes": "Layer is ensured when given; omitted layer means the current layer." },
+        "archicad": { "status": "implemented", "impl": "Archicad.CreatePolylines", "notes": "2D polyline on the current floor; z is ignored." },
+        "revit": { "status": "planned", "impl": "Document.Create.NewDetailCurve", "notes": "Detail lines in the active view." }
+      }
+    },
+    {
+      "name": "draw.line",
+      "summary": "Draw a straight line from start to end.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "start": { "$ref": "#/types/Point" },
+          "end": { "$ref": "#/types/Point" },
+          "layer": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "color": { "$ref": "#/types/Color", "default": 256 }
+        },
+        "required": ["start", "end"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "id": { "$ref": "#/types/Id" } },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_Line + Leaf_Add", "notes": "" },
+        "archicad": { "status": "implemented", "impl": "Archicad.CreatePolylines", "notes": "Two-point polyline." },
+        "revit": { "status": "planned", "impl": "Document.Create.NewDetailCurve", "notes": "" }
+      }
+    },
+    {
+      "name": "draw.circle",
+      "summary": "Draw a circle by center and radius.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "center": { "$ref": "#/types/Point" },
+          "radius": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "drawing" },
+          "layer": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "color": { "$ref": "#/types/Color", "default": 256 }
+        },
+        "required": ["center", "radius"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "id": { "$ref": "#/types/Id" } },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_Circle + Leaf_Add", "notes": "" },
+        "archicad": { "status": "planned", "impl": "Archicad.CreatePolylines", "notes": "Needs arc segments; the SDK wrapper takes straight segments only." },
+        "revit": { "status": "planned", "impl": "Arc.Create + NewDetailCurve", "notes": "" }
+      }
+    },
+    {
+      "name": "draw.arc",
+      "summary": "Draw an arc by center, radius and start/end angles (counterclockwise).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "center": { "$ref": "#/types/Point" },
+          "radius": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "drawing" },
+          "start_angle": { "type": "number", "minimum": -360, "maximum": 360, "x-leaf-unit": "deg" },
+          "end_angle": { "type": "number", "minimum": -360, "maximum": 360, "x-leaf-unit": "deg" },
+          "layer": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "color": { "$ref": "#/types/Color", "default": 256 }
+        },
+        "required": ["center", "radius", "start_angle", "end_angle"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "id": { "$ref": "#/types/Id" } },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "planned", "impl": "Arc", "notes": "No leaf-std piece yet." },
+        "archicad": { "status": "planned", "impl": "Archicad.CreatePolylines", "notes": "Needs arc segments." },
+        "revit": { "status": "planned", "impl": "Arc.Create + NewDetailCurve", "notes": "" }
+      }
+    },
+    {
+      "name": "draw.text",
+      "summary": "Place text at a point; width > 0 makes wrapped multiline text.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
+          "at": { "$ref": "#/types/Point" },
+          "height": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "drawing" },
+          "width": { "type": "number", "minimum": 0, "default": 0, "x-leaf-unit": "drawing" },
+          "rotation": { "type": "number", "minimum": -360, "maximum": 360, "default": 0, "x-leaf-unit": "deg" },
+          "layer": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "color": { "$ref": "#/types/Color", "default": 256 }
+        },
+        "required": ["text", "at", "height"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "id": { "$ref": "#/types/Id" } },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_Text / Leaf_MText + Leaf_Add", "notes": "width 0 is DBText (anchored at the baseline start); width > 0 is MText (anchored top-left)." },
+        "archicad": null,
+        "revit": { "status": "planned", "impl": "TextNote.Create", "notes": "" }
+      }
+    },
+    {
+      "name": "draw.region",
+      "summary": "Draw a closed area outline, optionally filled; returns the outline id and any fill ids.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "outline": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 3, "maxItems": 100000 },
+          "fill": { "type": "boolean", "default": false },
+          "layer": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "color": { "$ref": "#/types/Color", "default": 256 }
+        },
+        "required": ["outline"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/types/Id" },
+          "fill_ids": { "type": "array", "items": { "$ref": "#/types/Id" } }
+        },
+        "required": ["id", "fill_ids"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_Poly(closed) + Leaf_Fill + Leaf_Add", "notes": "Fill uses a 4-corner Solid, so fill needs a 4-point outline until hatch lands." },
+        "archicad": { "status": "planned", "impl": "Archicad.CreateSlabs", "notes": "Slab or zone, declared per tool; use archicad.slab.create for an explicit slab." },
+        "revit": { "status": "planned", "impl": "FilledRegion.Create", "notes": "" }
+      }
+    },
+    {
+      "name": "place.insert",
+      "summary": "Insert a named block (object) at a point with scale and rotation.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "block": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "at": { "$ref": "#/types/Point" },
+          "scale": { "type": "number", "exclusiveMinimum": 0, "default": 1 },
+          "rotation": { "type": "number", "minimum": -360, "maximum": 360, "default": 0, "x-leaf-unit": "deg" },
+          "layer": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "color": { "$ref": "#/types/Color", "default": 256 }
+        },
+        "required": ["block", "at"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "id": { "$ref": "#/types/Id" } },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "not_found", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "planned", "impl": "BlockReference", "notes": "No leaf-std piece yet." },
+        "archicad": { "status": "planned", "impl": "Tapir object placement", "notes": "" },
+        "revit": { "status": "planned", "impl": "Document.Create.NewFamilyInstance", "notes": "" }
+      }
+    },
+    {
+      "name": "select.by_layer",
+      "summary": "Ids of every model-space entity on a layer, optionally of one kind.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "layer": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "kind": { "$ref": "#/types/Kind" }
+        },
+        "required": ["layer"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "cancelled", "host_error"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_Each<T>(tr, ms, layer)", "notes": "Model-space scan; honors Ctx.Cancel. A missing layer returns no ids." },
+        "archicad": { "status": "planned", "impl": "Archicad.GetElements + Archicad.GetDetails", "notes": "Filter by layer from the details." },
+        "revit": null
+      }
+    },
+    {
+      "name": "select.by_kind",
+      "summary": "Ids of every model-space entity of a kind, optionally on one layer.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "kind": { "$ref": "#/types/Kind" },
+          "layer": { "type": "string", "minLength": 1, "maxLength": 255 }
+        },
+        "required": ["kind"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "cancelled", "host_error"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_Each<T>(tr, ms, layer)", "notes": "T is the AutoCAD class for the kind (lwpolyline -> Polyline)." },
+        "archicad": { "status": "implemented", "impl": "Archicad.GetElements", "notes": "lwpolyline and line map to PolyLine; other kinds are not_available." },
+        "revit": { "status": "planned", "impl": "FilteredElementCollector", "notes": "" }
+      }
+    },
+    {
+      "name": "select.picked",
+      "summary": "Ids the user picked (current selection), optionally only one kind.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "kind": { "$ref": "#/types/Kind" }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "cancelled", "host_error"],
+      "hosts": {
+        "autocad": { "status": "planned", "impl": "Leaf_ByHandle", "notes": "Today picks arrive as handle tool inputs resolved with Leaf_ByHandle." },
+        "archicad": { "status": "implemented", "impl": "Archicad.GetSelection", "notes": "" },
+        "revit": { "status": "planned", "impl": "UIDocument.Selection.GetElementIds", "notes": "" }
+      }
+    },
+    {
+      "name": "entity.props",
+      "summary": "Read an entity's kind, layer, color and kind-specific properties.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/types/Id" }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/types/Id" },
+          "kind": { "type": "string" },
+          "layer": { "type": "string" },
+          "color": { "$ref": "#/types/Color" },
+          "props": { "type": "object" }
+        },
+        "required": ["id", "kind", "layer", "color", "props"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "not_found", "host_error"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_ByHandle", "notes": "props carries center (Leaf_Center) and area for closed polylines (Leaf_Area)." },
+        "archicad": { "status": "implemented", "impl": "Archicad.GetDetails", "notes": "props carries the raw Tapir details." },
+        "revit": { "status": "planned", "impl": "Element.Parameters", "notes": "" }
+      }
+    },
+    {
+      "name": "entity.set",
+      "summary": "Change an entity's layer and/or color; returns whether anything changed.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/types/Id" },
+          "layer": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "color": { "$ref": "#/types/Color" }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/types/Id" },
+          "changed": { "type": "boolean" }
+        },
+        "required": ["id", "changed"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "not_found", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "planned", "impl": "Entity.Layer / Entity.ColorIndex", "notes": "UpgradeOpen inside the run's transaction; no leaf-std piece yet." },
+        "archicad": { "status": "planned", "impl": "Tapir SetDetailsOfElements", "notes": "Limited; verify which fields Tapir accepts." },
+        "revit": { "status": "planned", "impl": "Element.ChangeTypeId / GraphicsStyle", "notes": "" }
+      }
+    },
+    {
+      "name": "entity.move",
+      "summary": "Move (or copy) entities by a vector; returns the moved or new ids.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "ids": { "type": "array", "items": { "$ref": "#/types/Id" }, "minItems": 1, "maxItems": 100000 },
+          "dx": { "type": "number", "x-leaf-unit": "drawing" },
+          "dy": { "type": "number", "x-leaf-unit": "drawing" },
+          "dz": { "type": "number", "default": 0, "x-leaf-unit": "drawing" },
+          "copy": { "type": "boolean", "default": false }
+        },
+        "required": ["ids", "dx", "dy"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "not_found", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "planned", "impl": "Entity.TransformBy(Matrix3d.Displacement)", "notes": "copy uses Entity.Clone; no leaf-std piece yet." },
+        "archicad": { "status": "implemented", "impl": "Archicad.Move", "notes": "Vector in metres." },
+        "revit": { "status": "planned", "impl": "ElementTransformUtils.MoveElements", "notes": "" }
+      }
+    },
+    {
+      "name": "entity.delete",
+      "summary": "Delete entities; ids already gone are skipped; returns how many were deleted.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "ids": { "type": "array", "items": { "$ref": "#/types/Id" }, "minItems": 1, "maxItems": 100000 }
+        },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "deleted": { "type": "integer", "minimum": 0 } },
+        "required": ["deleted"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "locked", "host_error"],
+      "hosts": {
+        "autocad": { "status": "planned", "impl": "Entity.Erase", "notes": "No leaf-std piece yet." },
+        "archicad": { "status": "implemented", "impl": "Archicad.Delete", "notes": "" },
+        "revit": { "status": "planned", "impl": "Document.Delete", "notes": "" }
+      }
+    },
+    {
+      "name": "geom.grid",
+      "summary": "rows x cols points from origin with spacing dx, dy, row-major (host-free).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "origin": { "$ref": "#/types/Point" },
+          "rows": { "type": "integer", "minimum": 1, "maximum": 1000 },
+          "cols": { "type": "integer", "minimum": 1, "maximum": 1000 },
+          "dx": { "type": "number", "x-leaf-unit": "drawing" },
+          "dy": { "type": "number", "x-leaf-unit": "drawing" }
+        },
+        "required": ["origin", "rows", "cols", "dx", "dy"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "points": { "type": "array", "items": { "$ref": "#/types/Point" } } },
+        "required": ["points"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_Grid", "notes": "Pure C#; rows * cols is capped at 100000 (bad_arg above)." },
+        "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "Same code as AutoCAD once the shared library lands." },
+        "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
+      }
+    },
+    {
+      "name": "geom.offset",
+      "summary": "Offset a polyline by a signed distance (positive is outward for a closed polyline).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "polyline": { "$ref": "#/types/Polyline" },
+          "distance": { "type": "number", "x-leaf-unit": "drawing" }
+        },
+        "required": ["polyline", "distance"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "polylines": { "type": "array", "items": { "$ref": "#/types/Polyline" } } },
+        "required": ["polylines"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "degenerate_geometry"],
+      "hosts": {
+        "autocad": { "status": "planned", "impl": "Curve.GetOffsetCurves", "notes": "Host-free value form planned." },
+        "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "" },
+        "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
+      }
+    },
+    {
+      "name": "geom.area",
+      "summary": "Enclosed area of a closed polyline, always positive (host-free).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "polyline": { "$ref": "#/types/Polyline" }
+        },
+        "required": ["polyline"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "area": { "type": "number", "minimum": 0, "x-leaf-unit": "drawing^2" } },
+        "required": ["area"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "degenerate_geometry"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_Area", "notes": "Takes a host Polyline today; the value form computes the same shoelace area." },
+        "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "" },
+        "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
+      }
+    },
+    {
+      "name": "geom.center",
+      "summary": "Bounding-box center of a set of points (host-free).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "points": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 1, "maxItems": 100000 }
+        },
+        "required": ["points"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "center": { "$ref": "#/types/Point" } },
+        "required": ["center"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg"],
+      "hosts": {
+        "autocad": { "status": "implemented", "impl": "Leaf_Center", "notes": "Takes an Entity today; the value form computes the same bounding-box center." },
+        "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "" },
+        "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
+      }
+    },
+    {
+      "name": "archicad.slab.create",
+      "summary": "Create a slab from a closed outline at a level with a thickness (metres).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "outline": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 3, "maxItems": 100000 },
+          "level": { "type": "number", "default": 0, "x-leaf-unit": "m" },
+          "thickness": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "m" }
+        },
+        "required": ["outline", "thickness"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "id": { "$ref": "#/types/Id" } },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": { "status": "host_specific", "impl": "Archicad.CreateSlabs", "notes": "One slab per call; level is the Z of the reference plane." },
+        "revit": null
+      }
+    },
+    {
+      "name": "archicad.wall.create",
+      "summary": "Create a straight wall from start to end with height and thickness (metres).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "start": { "$ref": "#/types/Point" },
+          "end": { "$ref": "#/types/Point" },
+          "height": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "m" },
+          "thickness": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "m" }
+        },
+        "required": ["start", "end", "height", "thickness"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "id": { "$ref": "#/types/Id" } },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": { "status": "host_specific", "impl": "Archicad.CreateWalls", "notes": "" },
+        "revit": null
+      }
+    }
+  ]
+}
