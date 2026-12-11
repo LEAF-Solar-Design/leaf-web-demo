@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createProjectDrawingEditorTransport, getSessionIdentity, getStoredOrgId, setStoredOrgId, listProjects, openProject, requestBindingGrant } from '../api.js'
 import * as drawingApi from '../api.js'
-import { resolveDrawingStore, pull, publish } from './drawingSync.js'
+import { resolveDrawingStore, pull, publish, bindBridge } from './drawingSync.js'
 import { isSignedIn, login, subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import useSessionOrgAdoption from '../controllers/workspace/useSessionOrgAdoption.js'
 import { getLeafHostBridge } from './hostBridge.js'
@@ -103,10 +103,7 @@ function DrawingSyncRow({ project, ready, bridge, working, setWorking }) {
     setWorking(token)
     setSync((value) => ({ ...value, message: 'Syncing drawing.' }))
     // A session change invalidates subsequent host commands, including a late export/save result.
-    const boundBridge = Object.fromEntries(['applyPlan', 'exportDxf', 'syncCursor'].map((name) => [name, (...args) => {
-      if (operation.current !== token) throw new Error('connection_changed')
-      return bridge[name](...args)
-    }]))
+    const boundBridge = bindBridge(bridge, () => operation.current === token)
     try {
       const args = { api: drawingApi, bridge: boundBridge, drawingStoreId: sync.drawingStoreId, cursor: sync.cursor }
       const artifacts = Array.isArray(project.drawing_artifacts) ? project.drawing_artifacts : []
