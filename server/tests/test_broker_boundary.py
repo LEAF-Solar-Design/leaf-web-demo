@@ -70,6 +70,35 @@ def test_aps_verify_missing_source_refuses_before_workitem(monkeypatch):
     assert status == 422 and body["reason_code"] == "no_source_dwg"
 
 
+def test_aps_verify_missing_base_intake_refuses_before_workitem(monkeypatch):
+    import guest_uploads
+    import store
+
+    class FakeDa:
+        def submit_workitem(self, *_args, **_kwargs):
+            pytest.fail("APS WorkItem reached without baseline count evidence")
+
+    class FakeBackend:
+        def get(self, _key):
+            return b"AC1032" + b"source"
+
+    monkeypatch.setattr(broker, "_require_supported_live_completion_mode", lambda: None)
+    monkeypatch.setattr(broker, "_get_da", lambda: FakeDa())
+    monkeypatch.setattr(write_loop, "backend_for_tenant", lambda *_a, **_k: FakeBackend())
+    monkeypatch.setattr(write_loop, "_live_execution_source_bytes", lambda source: (source, False))
+    monkeypatch.setattr(write_loop, "read_intake", lambda *_a: (_ for _ in ()).throw(KeyError("missing")))
+    monkeypatch.setattr(store, "load_manifest", lambda *_a: {})
+    monkeypatch.setattr(store, "resolve_version", lambda *_a: (1, "source-key"))
+    monkeypatch.setattr(guest_uploads, "read_marker", lambda *_a: {"source_ext": ".dwg"})
+    monkeypatch.setattr(broker, "_plan_activity_ready", lambda **_k: pytest.fail("Activity reached without baseline"))
+    req = broker._ApsVerifyBrokerRunRequest(
+        tenant_id="tenant-a", tool=broker._aps_verify_tool(),
+        params={"drawing_id": "sample", "plan_lines": ["ADDLINE|0|0,0,0|1,0,0"]},
+        dwg="sample", aps_live=True)
+    body, status = broker._execute_aps_verify(req, req.tool, 0.0, {})
+    assert status == 503 and body["reason_code"] == "aps_base_intake_unreadable"
+
+
 class _Response:
     def __init__(self, status_code, body):
         self.status_code = status_code

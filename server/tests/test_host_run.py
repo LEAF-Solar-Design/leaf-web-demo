@@ -93,6 +93,21 @@ def test_aps_plan_export_v3_and_handle_delta():
     assert plan_export.count_intake_entity_delta(before, after) == (1, 1)
 
 
+def test_aps_plan_geometry_rejects_wrong_shape_with_same_handle_counts():
+    before = {"polylines": [{"handle": "A", "layer": "0", "closed": False,
+                             "pts": [[0, 0, 0], [1, 0, 0]]}]}
+    requested = ["ADDLINE|0|2,0,0|3,0,0"]
+    correct = {"polylines": [*before["polylines"],
+                             {"handle": "B", "layer": "0", "closed": False,
+                              "pts": [[2, 0, 0], [3, 0, 0]]}]}
+    wrong = {"polylines": [*before["polylines"],
+                           {"handle": "B", "layer": "0", "closed": False,
+                            "pts": [[2, 0, 0], [4, 0, 0]]}]}
+    assert plan_export.count_intake_entity_delta(before, wrong) == (1, 0)
+    assert plan_export.plan_added_geometry_matches(requested, before, correct)
+    assert not plan_export.plan_added_geometry_matches(requested, before, wrong)
+
+
 def test_aps_verify_route_forwards_valid_plan_and_preserves_headers(env, monkeypatch):
     client, _, _, _ = env
     monkeypatch.setattr(CustomizationService, "configured",

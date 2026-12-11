@@ -3556,8 +3556,12 @@ def _execute_aps_verify(req: BrokerRunRequest, tool: Dict[str, Any], t0: float,
     try:
         _, base_intake = write_loop.read_intake(backend, req.tenant_id, drawing_id, resolved_v)
     except (KeyError, ValueError):
-        base_intake = None
+        return refused("aps_base_intake_unreadable", "Base drawing intake is required to verify mutations", 503)
     except write_loop.ProofStateUnreadable:
+        return refused("aps_base_intake_unreadable", "Base drawing intake is unreadable", 503)
+    if (not isinstance(base_intake, dict) or base_intake.get("parseErrors")
+            or not isinstance(base_intake.get("polylines"), list)
+            or not isinstance(base_intake.get("inserts"), list)):
         return refused("aps_base_intake_unreadable", "Base drawing intake is unreadable", 503)
     try:
         plan_doc = plan_export.build_plan_document(lines, base_sha256=hashlib.sha256(execution_source).hexdigest())
@@ -3609,13 +3613,17 @@ def _execute_aps_verify(req: BrokerRunRequest, tool: Dict[str, Any], t0: float,
             return refused("aps_invalid_output_intake", "AutoCAD returned invalid inspection intake", 502)
         try:
             output_intake = intake_parse.parse_text(intake_bytes.decode("utf-8", "replace"), drawing_id)
-            if not isinstance(output_intake, dict) or output_intake.get("parseErrors"):
+            if (not isinstance(output_intake, dict) or output_intake.get("parseErrors")
+                    or not isinstance(output_intake.get("polylines"), list)
+                    or not isinstance(output_intake.get("inserts"), list)):
                 raise ValueError("malformed intake")
         except (ValueError, TypeError):
             return refused("aps_invalid_output_intake", "AutoCAD returned invalid inspection intake", 502)
         added, removed = plan_export.count_intake_entity_delta(base_intake, output_intake)
-        if base_intake is not None and (added != plan_doc.expected_added or removed != plan_doc.expected_removed):
+        if added != plan_doc.expected_added or removed != plan_doc.expected_removed:
             return refused("aps_verification_mismatch", f"expected {plan_doc.expected_added} added/{plan_doc.expected_removed} removed; verified {added} added/{removed} removed", 502)
+        if not plan_export.plan_added_geometry_matches(plan_doc.lines, base_intake, output_intake):
+            return refused("aps_verification_mismatch", "AutoCAD output geometry does not match the requested plan", 502)
         download_url = da.scratch_signed_download_url(out_key, minutes=60) if hasattr(da, "scratch_signed_download_url") else da.signed_download_url(out_key, minutes=60)
         keep_out_key = True
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -3623,6 +3631,7 @@ def _execute_aps_verify(req: BrokerRunRequest, tool: Dict[str, Any], t0: float,
                   "contract": plan_doc.contract, "elapsed_ms": elapsed_ms,
                   "drawing_id": drawing_id, "source_version": resolved_v,
                   "verified_entities_added": added, "verified_entities_removed": removed,
+                  "verification_scope": "added_geometry_and_entity_handle_counts",
                   "expected_entities_added": plan_doc.expected_added,
                   "expected_entities_removed": plan_doc.expected_removed,
                   "output_dwg_bytes": len(out_bytes), "download_url": download_url, "cost": cost}

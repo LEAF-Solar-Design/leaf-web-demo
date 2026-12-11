@@ -151,6 +151,76 @@ def count_intake_entity_delta(base_intake: Mapping[str, Any] | None, output_inta
     return len(after - before), len(before - after)
 
 
+def plan_added_geometry_matches(plan_lines: Sequence[str], base_intake: Mapping[str, Any],
+                                output_intake: Mapping[str, Any]) -> bool:
+    """Match every additive plan operation to a newly handled intake entity.
+
+    Intake coordinates are rounded to three decimals by AutoCAD extraction.
+    Matching uses that same precision and consumes each new entity only once.
+    """
+    keys = ("polylines", "circles", "arcs", "inserts", "dimensions", "mleaders", "texts")
+    before = {str(item["handle"]).upper() for key in keys
+              for item in (base_intake.get(key) or [])
+              if isinstance(item, Mapping) and item.get("handle")}
+    remaining = [(key, item) for key in keys for item in (output_intake.get(key) or [])
+                 if isinstance(item, Mapping) and item.get("handle")
+                 and str(item["handle"]).upper() not in before]
+
+    def near(actual, expected, places=3):
+        try:
+            return math.isfinite(float(actual)) and abs(float(actual) - float(expected)) <= 0.5 * 10 ** -places + 1e-9
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def point(actual, expected):
+        return (isinstance(actual, (list, tuple)) and len(actual) == len(expected)
+                and all(near(a, e) for a, e in zip(actual, expected)))
+
+    for line in plan_lines:
+        fields = line.split("|")
+        op = fields[0]
+        if op not in ADD_OPS:
+            continue
+        layer = fields[1]
+        matches = []
+        for index, (key, item) in enumerate(remaining):
+            if item.get("layer") != layer:
+                continue
+            if op in {"ADD", "ADDOPEN", "ADDLINE"} and key == "polylines":
+                if op == "ADDLINE":
+                    expected = [[float(v) for v in endpoint.split(",")] for endpoint in fields[2:4]]
+                    closed = False
+                else:
+                    elevation = float(fields[3])
+                    expected = [[float(x), float(y), elevation]
+                                for x, y in (pair.split(",") for pair in fields[4].split(";"))]
+                    closed = op == "ADD"
+                match = item.get("closed") is closed and isinstance(item.get("pts"), list) and len(item["pts"]) == len(expected) and all(
+                    point(actual, wanted) for actual, wanted in zip(item["pts"], expected))
+            elif op in {"ADDCIRCLE", "ADDARC"} and key == ("circles" if op == "ADDCIRCLE" else "arcs"):
+                match = point(item.get("c"), [float(v) for v in fields[2].split(",")]) and near(item.get("r"), fields[3])
+                if match and op == "ADDARC":
+                    match = near(item.get("start_deg"), fields[4], 6) and near(item.get("end_deg"), fields[5], 6)
+            elif op == "ADDINSERT" and key == "inserts":
+                match = (item.get("name") == fields[2]
+                         and point([item.get("x"), item.get("y"), item.get("z")], [float(v) for v in fields[3].split(",")])
+                         and near(item.get("rot"), fields[4], 6)
+                         and point(item.get("scale"), [float(v) for v in fields[5].split(",")]))
+            elif op in {"ADDDIMLINEAR", "ADDDIMALIGNED"} and key == "dimensions":
+                match = (item.get("style") == fields[2]
+                         and all(point(item.get(name), [float(v) for v in value.split(",")])
+                                 for name, value in zip(("p1", "p2", "dimline"), fields[3:6]))
+                         and (op != "ADDDIMLINEAR" or near(item.get("rotation_deg"), fields[6], 6)))
+            else:
+                match = False
+            if match:
+                matches.append(index)
+        if not matches:
+            return False
+        remaining.pop(matches[0])
+    return True
+
+
 def emulated_deltas_to_plan(deltas: Mapping[str, Any] | Sequence[Mapping[str, Any]], *, base_sha256: str | None = None) -> tuple[str, list[str]]:
     if isinstance(deltas, Mapping):
         deltas = [deltas]
