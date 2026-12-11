@@ -3003,6 +3003,8 @@ function stageTargetOf(authored: Record<string, unknown>, target?: "branch" | "a
 
 /** Bounded so server text can never inject markup or prose into the chat line. */
 const PENDING_BUILD_TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/;
+/** A staged CAD package root, the same shape the stage service accepts (_valid_cad_package_path). */
+const CAD_PACKAGE_PATH = /^(?:branch|archicad|revit)-tools\/([a-z][a-z0-9]*(?:-[a-z0-9]+)*)$/;
 
 /** A stage job that is still queued or running when author_tool returns; null otherwise. */
 function pendingBuildOf(authored: Record<string, unknown>, target?: "branch" | "archicad" | "revit"): PendingBuild | null {
@@ -3204,7 +3206,13 @@ export function projectAuthorStageResult(
     && PENDING_BUILD_TOOL_NAME.test(response.target_tool_name)
     ? response.target_tool_name
     : undefined;
-  const toolName = [response.target_tool_name, response.tool_name, stagedTool]
+  // A CAD package receipt names no tool; its package path ("branch-tools/<name>") does, so the
+  // build card shows the tool's name instead of the generic "tool".
+  const packagePath = [response.package_path, receipt ? outer.package_path : undefined]
+    .find((value): value is string => typeof value === "string");
+  const packageTool = packagePath === undefined ? undefined
+    : CAD_PACKAGE_PATH.exec(packagePath)?.[1];
+  const toolName = [response.target_tool_name, response.tool_name, stagedTool, packageTool]
     .find((value): value is string => typeof value === "string" && PENDING_BUILD_TOOL_NAME.test(value));
   return {
     contract: response.contract,
