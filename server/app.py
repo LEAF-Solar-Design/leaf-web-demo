@@ -94,6 +94,7 @@ from routers import (
     templates as templates_router,
     tenant,
     tenant_mcp,
+    workspace_integrations,
     devices,
     device_relay,
     tools,
@@ -514,6 +515,7 @@ app.include_router(__import__("routers.lab_mirror_ops", fromlist=["router"]).rou
 app.include_router(ops_metrics.router)  # APS observability read-API: fleet metrics + in-flight tail + ledger<->job drill-down (X-Ops-Secret)
 app.include_router(tenant.router)  # wave 4: per-tenant Claude grant linking (proxy to harness store)
 app.include_router(tenant_mcp.router)  # slice 8b: tenant MCP server registry (server-side OAuth connect)
+app.include_router(workspace_integrations.router)
 app.include_router(devices.router)  # Device bridge: tenant management and signed outbound agent polling
 app.include_router(device_relay.router)
 app.include_router(site.router)  # public site-facing namespace for the leaf_website Next app (/api/site/*)
@@ -782,6 +784,7 @@ app.include_router(service_browser_auth.router)
 app.include_router(integration_browser.router)
 app.include_router(local_login.router)
 app.add_middleware(ServiceBrowserSessionMiddleware)
+app.add_middleware(workspace_integrations.CallbackPrivacy)
 
 # Last-added is outermost among the application's own middleware, including
 # project_drawings.no_store_responses and CORS. Keep this registration last.
