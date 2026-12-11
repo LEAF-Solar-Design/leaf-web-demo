@@ -47,6 +47,23 @@ from customization_models import (
 
 
 NAMED_CREATE_PREFIX = "named-create:"
+
+# A synchronous stage() call owns its STAGING row for the whole harness call
+# under a lease whose owner carries this prefix. No worker_id() can produce it
+# (a hostname never contains "/"), so the worker can tell an abandoned
+# synchronous stage from an expired worker lease and never re-runs one outside
+# the turn (and turn budget) that admitted it.
+SYNC_STAGE_OWNER_PREFIX = "sync-stage/"
+SYNC_STAGE_ABANDONED = "stage_sync_abandoned"
+# Inlined as SQL literals (no bind parameters: PostgreSQL cannot type a bare
+# parameter inside substr()/CASE); both are fixed module constants.
+_SYNC_OWNER_SQL = (
+    f"substr(stage_lease_owner, 1, {len(SYNC_STAGE_OWNER_PREFIX)}) = '{SYNC_STAGE_OWNER_PREFIX}'"
+)
+
+
+def is_sync_stage_owner(owner: Any) -> bool:
+    return isinstance(owner, str) and owner.startswith(SYNC_STAGE_OWNER_PREFIX)
 _STATE_SQL = ", ".join(repr(state.value) for state in ChangeState)
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS customization_change_sets (
@@ -991,7 +1008,12 @@ class SQLiteCustomizationStore(CustomizationRepository):
                 "stage_lease_expires_at = ?, stage_heartbeat_at = ?, "
                 "stage_attempt = stage_attempt + 1, stage_phase = 'authoring', "
                 "compile_summary_json = NULL, "
-                "stage_error_code = NULL, stage_error_message = NULL, "
+                # An expired synchronous-stage lease means its caller died
+                # mid-call: mark the claim so the worker fails it rather than
+                # authoring it again (RHS reads the pre-update owner).
+                f"stage_error_code = CASE WHEN {_SYNC_OWNER_SQL} "
+                f"THEN '{SYNC_STAGE_ABANDONED}' ELSE NULL END, "
+                "stage_error_message = NULL, "
                 "stage_error_retryable = ?, "
                 "stage_started_at = COALESCE(stage_started_at, "
                 "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), "
@@ -1011,6 +1033,42 @@ class SQLiteCustomizationStore(CustomizationRepository):
             return self._find_change_set(
                 conn, candidate["tenant_id"], candidate["change_set_id"]
             )
+
+    def claim_sync_stage(
+        self, *, tenant_id: str, change_set_id: str, owner: str, lease_seconds: float,
+    ) -> ChangeSet | None:
+        """Claim one exact STAGING row for its synchronous stage() caller.
+
+        None when any live lease (a worker, or another synchronous call for the
+        same reservation) already holds it: that caller is the one author job.
+        One conditional UPDATE, so two claimants can never both win.
+        """
+        owner = require_bounded(owner, "owner", 300)
+        if not is_sync_stage_owner(owner):
+            raise ValueError("owner must carry the synchronous stage prefix")
+        if not (0 < lease_seconds <= 3600):
+            raise ValueError("lease_seconds must be in (0, 3600]")
+        now_ms = int(time.time() * 1000)
+        expires_ms = now_ms + int(lease_seconds * 1000)
+        with self._transaction() as conn:
+            updated = conn.execute(
+                "UPDATE customization_change_sets SET stage_lease_owner = ?, "
+                "stage_lease_expires_at = ?, stage_heartbeat_at = ?, "
+                "stage_attempt = stage_attempt + 1, stage_phase = 'authoring', "
+                "compile_summary_json = NULL, "
+                "stage_error_code = NULL, stage_error_message = NULL, "
+                "stage_error_retryable = ?, "
+                "stage_started_at = COALESCE(stage_started_at, "
+                "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), "
+                "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+                "WHERE tenant_id = ? AND change_set_id = ? AND state = ? "
+                "AND (stage_lease_owner IS NULL OR stage_lease_expires_at <= ?)",
+                (owner, expires_ms, now_ms, False, tenant_id, change_set_id,
+                 ChangeState.STAGING.value, now_ms),
+            )
+            if updated.rowcount != 1:
+                return None
+            return self._find_change_set(conn, tenant_id, change_set_id)
 
     def stage_queue_stats(self) -> dict[str, int]:
         self.initialize()

@@ -149,8 +149,13 @@ def eligible(change: Any) -> bool:
 
     A plan build always tries. A build without a plan tries only under a worker
     lease in a studio_direct session: a synchronous stage holds no lease and
-    runs inside its own live turn.
+    runs inside its own live turn, and so does a synchronous stage that holds
+    its own row (a sync-owned lease is never a worker lease).
     """
+    from customization_store import is_sync_stage_owner
+
+    if is_sync_stage_owner(getattr(change, "stage_lease_owner", None)):
+        return False
     if getattr(change, "plan_confirmation_id", None):
         return True
     if not (getattr(change, "stage_lease_owner", None)
@@ -205,7 +210,12 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
                 raise BuildAuthorityDenied("not_a_plan_build")
         else:
             _require_studio_direct_build(change)
-        if not change.stage_lease_owner or not isinstance(change.stage_lease_expires_at, int) \
+        from customization_store import is_sync_stage_owner
+
+        # Only a worker lease backs build authority; a synchronous stage keeps
+        # its live turn's authority and never mints a build-scoped one.
+        if not change.stage_lease_owner or is_sync_stage_owner(change.stage_lease_owner) \
+                or not isinstance(change.stage_lease_expires_at, int) \
                 or change.stage_lease_expires_at <= now:
             raise BuildAuthorityDenied("lease_not_held")
         deadline = deadline_ms(change)

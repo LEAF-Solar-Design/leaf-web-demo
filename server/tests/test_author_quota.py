@@ -1331,3 +1331,33 @@ def test_failed_budgeted_stage_is_never_zero_charged_without_pre_model_proof(
         getattr(failed.value, "author_cost_usd", None)) == charged
     wire = json.loads(author_router._customization_error(failed.value).body)
     assert wire.get("author_cost_usd") == charged
+
+
+@pytest.mark.parametrize("body", [
+    {"error": {"message": "tenant repository busy", "code": "tenant_repo_busy"}, "author_cost_usd": 0},
+    {"error": {"message": "tenant repository busy", "code": "tenant_repo_busy"}},
+])
+def test_tenant_repo_busy_is_a_zero_charge_retryable_refusal(monkeypatch, body):
+    """2026-12-11: a duplicate author job's lease-held failure (taken before any model
+    step) must settle at $0, read as busy and retryable, never as a terminal job failure."""
+    import requests
+    from customization_service import CustomizationService, CustomizationServiceError
+
+    monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", "http://harness.invalid")
+    monkeypatch.setenv("LEAF_HARNESS_SECRET", "test-secret")
+    monkeypatch.setattr(deps, "active_stage_author_subject", lambda *_a: "subject-1")
+    monkeypatch.setattr(requests, "post", lambda *_a, **_k: _HarnessFailure(409, body))
+    change = SimpleNamespace(
+        tenant_id="tenant-a", authority_session_id="sess-1", authority_turn_id="turn-1",
+        author_subject="subject-1", tool_target=None, change_kind="create", plan_json=None,
+        request_description="draw a box", request_fingerprint="fp", target_tool_name=None,
+        base_commit="a" * 40, change_set_id=str(uuid4()), desired_platform_release="r1",
+        workspace_contract_digest="d" * 64, idempotency_key="idem-1", stage_attempt=1)
+    with pytest.raises(CustomizationServiceError) as busy:
+        CustomizationService._harness_stage(
+            None, "tenant-a", "draw a box", change, budget_usd=Decimal("0.25"))
+    assert busy.value.code == "customization_tenant_repo_busy"
+    wire = json.loads(author_router._customization_error(busy.value).body)
+    assert wire["author_cost_usd"] == 0.0
+    assert wire["error"]["retryable"] is True
+    assert wire["error"]["message"].startswith("Build failed: the tool repository is busy")

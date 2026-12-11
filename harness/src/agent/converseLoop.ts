@@ -253,6 +253,8 @@ interface TurnState {
   planActionExecuted: boolean;
   /** Latest author_tool error payload in this turn, cleared if a later call succeeds. */
   authorToolFailure: string | null;
+  /** True once the model wrote text after the latest author_tool failure. */
+  authorFailureExplained: boolean;
   /** True while a budgeted author_tool call is in flight; a parallel one is refused (P4-S2c). */
   authorInFlight: boolean;
   /** Wall-clock ms when the chat turn started; the zero point of every timing line. */
@@ -735,6 +737,7 @@ export class ConverseLoop {
       pendingBuild: null,
       planActionExecuted: false,
       authorToolFailure: null,
+      authorFailureExplained: false,
       authorInFlight: false,
       startedAtMs,
       authorToolUseSeen: false,
@@ -868,7 +871,10 @@ export class ConverseLoop {
 
       for await (const ev of run) {
         if (ev.type === "text_delta") {
-          if (ev.text.trim()) emittedText = true;
+          if (ev.text.trim()) {
+            emittedText = true;
+            if (state.authorToolFailure !== null) state.authorFailureExplained = true;
+          }
           await emit("text_delta", { text: ev.text });
         } else if (ev.type === "usage") {
           lastUsage = { ...ev.usage };
@@ -961,6 +967,20 @@ export class ConverseLoop {
       ) {
         await emit("text_delta", { text: planBuildFailureText(state.authorToolFailure) });
         emittedText = true;
+      } else if (
+        !approvedPlanId &&
+        state.authorToolFailure &&
+        !state.authorFailureExplained &&
+        !state.pendingBuild &&
+        (stopReason === "end_turn" || stopReason === "cap_hit")
+      ) {
+        // A failed build always says why, even when the turn stopped (often at its
+        // spend cap) before the model explained it: never a bare "(failed)".
+        await emit("text_delta", {
+          text: (emittedText ? "\n\n" : "") + authorBuildFailureText(state.authorToolFailure),
+        });
+        emittedText = true;
+        state.authorFailureExplained = true;
       }
     } catch (e) {
       stopReason = "error";
@@ -1774,6 +1794,7 @@ export class ConverseLoop {
       });
       if (tool === "author_tool") {
         state.authorToolFailure = result.isError ? result.content : null;
+        state.authorFailureExplained = false;
       }
       return result;
     };
@@ -2208,9 +2229,14 @@ export class ConverseLoop {
               throw error;
             }
             const cost = authorCostFromResponse(authored);
+            // A duplicate dispatch the app attached to the one job already running for
+            // this change set started no authoring: that job's own caller is charged its
+            // spend once, so this call adds its explicit $0, never a second sub-budget.
+            const attached = authored.attached_to_running_stage === true && cost === 0;
             // Fail closed: an unsettled async stage job or a budgeted reply without a
             // cost may still be spending, so it is charged the whole sub-budget.
-            budgetMeter.addExternalUsd(cost === undefined || isPendingStageJob(authored) ? remainingUsd : cost);
+            budgetMeter.addExternalUsd(attached ? 0
+              : cost === undefined || isPendingStageJob(authored) ? remainingUsd : cost);
           } finally {
             ctx.turnState.authorInFlight = false;
           }
@@ -3032,6 +3058,33 @@ const PLAN_FAILURE_REASONS: Record<string, string> = {
   action_disabled: "Tool building is currently disabled for this workspace.",
   tenant_agent_disabled: "The agent is currently disabled for this workspace.",
 };
+
+/**
+ * Short user copy for a failed (not plan-bound) author_tool call. App refusals
+ * already arrive as authored, tenant-safe copy ("Build failed: ..."); anything
+ * else is bounded and stripped of URLs and long token-shaped runs.
+ */
+export function authorBuildFailureText(content: string): string {
+  try {
+    const parsed = JSON.parse(content) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && parsed.denied) {
+      return "Build failed: this build was not allowed by the workspace policy.";
+    }
+  } catch {
+    // plain-text tool error
+  }
+  if (content === "budget_exhausted" || content === "budget_in_flight") {
+    return "Build failed: this turn's spending limit was reached before the build could run.";
+  }
+  const clean = content.replace(/^tool error:\s*/i, "").trim()
+    .replace(/https?:\/\/\S+/gi, "[url]")
+    .replace(/[A-Za-z0-9_\-+/=]{32,}/g, "[redacted]");
+  if (/^Build failed:/i.test(clean)) return truncate(clean, 220);
+  if (!clean || /^app back-edge \d+ on /i.test(clean)) {
+    return "Build failed: the build service did not answer. Try again in a minute.";
+  }
+  return `Build failed: ${truncate(clean, 160)}`;
+}
 
 /** Clear, actionable user copy when an approved plan's build could not start. */
 function planBuildFailureText(content: string): string {

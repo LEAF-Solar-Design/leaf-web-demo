@@ -16,6 +16,7 @@ from customization_service import (
     CustomizationService, CustomizationServiceError, finish_stage_authority_for_change,
     refund_unstarted_build, StageBaseMismatchError, _bare_repo, _git,
 )
+from customization_store import SYNC_STAGE_ABANDONED
 
 
 _LOG = logging.getLogger(__name__)
@@ -161,7 +162,25 @@ def run_once(
             _active_tenants.remove(change.tenant_id)
 
 
+# Harness contention codes: another job holds the tenant repository. The row is
+# deferred like a transport loss, never failed, so a duplicate can never fail a build.
+_DEFER_CODES = frozenset({"customization_harness_unavailable", "customization_tenant_repo_busy"})
+
+
 def _run_claimed(service: CustomizationService, change: Any, owner: str, lease_seconds: float) -> bool:
+    if getattr(change, "stage_error_code", None) == SYNC_STAGE_ABANDONED:
+        # A synchronous stage() caller died mid-call (its lease expired). Its turn,
+        # budget and credential are gone, so authoring it here would be a second,
+        # unbudgeted job: fail the row without calling the harness.
+        _LOG.warning("customization_stage_failed: tenant=%s change_set=%s code=%s",
+                     change.tenant_id, change.change_set_id, SYNC_STAGE_ABANDONED)
+        failed = service.store.fail_stage_claim(
+            tenant_id=change.tenant_id, change_set_id=change.change_set_id,
+            owner=owner, reason_code=SYNC_STAGE_ABANDONED, retryable=True,
+        )
+        if failed is not None:
+            finish_stage_authority_for_change(failed)
+        return True
     guard = StageLeaseGuard(service.store, change, owner, lease_seconds)
     guard.start()
     try:
@@ -232,7 +251,7 @@ def _run_claimed(service: CustomizationService, change: Any, owner: str, lease_s
         )
         if durable.state is ChangeState.STAGED:
             return True
-        if exc.code == "customization_harness_unavailable":
+        if exc.code in _DEFER_CODES:
             if change.stage_attempt >= 3:
                 _LOG.warning(
                     "customization_stage_failed: tenant=%s change_set=%s "

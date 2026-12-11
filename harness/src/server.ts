@@ -1942,6 +1942,16 @@ export function createHarness(ports: HarnessPorts, opts?: {
       const authorCost = authorCostOf(err);
       const spent = authorCost !== undefined ? { author_cost_usd: authorCost }
         : authorSpendUnknown(err) ? { author_spend_unknown: true } : {};
+      // Another job holds this tenant's repository lease. The lease is taken before
+      // any model step, so this is contention that spent nothing: a typed 409 the app
+      // defers (worker) or reports as "busy, try again" (live turn), never the
+      // catch-all 500 the app files as a terminal authoring failure.
+      if ((err as Error)?.name === "TenantRepoLeaseHeldError") {
+        return send(res, 409, {
+          error: { message: "tenant repository busy", code: "tenant_repo_busy" },
+          author_cost_usd: authorCost ?? 0,
+        });
+      }
       if (err instanceof AuthorLoopError) {
         // The author USD cap carries no reason, so the app reads its message directly.
         const capped = err.status === 402 && err.message === "author_budget_exhausted";

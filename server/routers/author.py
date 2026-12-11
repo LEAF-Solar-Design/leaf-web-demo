@@ -849,7 +849,13 @@ def _customization_error(
         )
     message = _CUSTOMIZATION_ERROR_MESSAGES.get(exc.code, _APS_VERIFY_ERROR_MESSAGES.get(
         exc.code, "Protected tool authoring could not complete. The approved request was not executed."))
-    retryable = exc.code in {"customization_stage_queue_full", "customization_stage_queue_unavailable"}
+    # The harness's own reason is tenant-safe by construction (pinned patterns or
+    # shape-marked refusals only, CustomizationService._harness_job_failure).
+    harness_reason = getattr(exc, "harness_reason", None)
+    if exc.code == "customization_author_job_failed" and isinstance(harness_reason, str) and harness_reason:
+        message = f"Build failed: {harness_reason[:300]}"
+    retryable = exc.code in {"customization_stage_queue_full", "customization_stage_queue_unavailable",
+                             "customization_tenant_repo_busy"}
     # Spend the harness reported before failing, so the turn meter keeps it.
     author_cost = _finite_cost(getattr(exc, "author_cost_usd", None))
     return JSONResponse(status_code=exc.status_code,
