@@ -136,12 +136,17 @@ def test_slim_commands(tmp_path):
 def test_print_env_and_slim_requires_database(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv(local.KEY_ENV, "private-key")
+    monkeypatch.setenv("NPM_CONFIG__AUTH", "leak-me")
+    monkeypatch.delenv("LEAF_OFFLINE_MODE", raising=False)
     assert local.main(["--print-env", "--data-dir", str(tmp_path)]) == 0
     output = capsys.readouterr().out
     env = json.loads(output)
     assert env["LEAF_AUTH_LIVE"] == "0"
-    assert env[local.KEY_ENV] == "<redacted>"
+    assert env["LEAF_OFFLINE_MODE"] == "1"
+    assert local.KEY_ENV not in env
     assert "private-key" not in output
+    assert "NPM_CONFIG__AUTH" not in output
+    assert "leak-me" not in output
     assert local.main(["--slim-dir", str(tmp_path), "--data-dir", str(tmp_path)]) == 2
 
 
@@ -160,22 +165,23 @@ def test_print_env_redacts_full_mode(tmp_path, monkeypatch, capsys):
     assert local.main(["--print-env", "--data-dir", str(tmp_path)]) == 0
     output = capsys.readouterr().out
     env = json.loads(output)
-    assert env["DATABASE_URL"] == "<redacted>"
-    assert env["INHERITED_URL"] == "https://user:<redacted>@example.com/path"
+    assert "DATABASE_URL" not in env
+    assert "INHERITED_URL" not in env
     assert "leaf:pw@" not in output
     assert "user:otherpw@" not in output
-    assert env["INHERITED_TOKEN"] == "<redacted>"
+    assert "INHERITED_TOKEN" not in env
+    assert env["LEAF_BROKER_SECRET"] == "<redacted>"
     assert all(value == "<redacted>" for key, value in env.items()
                if any(word in key.upper() for word in ("SECRET", "TOKEN", "KEY")))
 
 
-def test_print_env_redacts_database_query_password(tmp_path, monkeypatch, capsys):
+def test_print_env_omits_inherited_database_query_password(tmp_path, monkeypatch, capsys):
     pytest.importorskip("cryptography")
     monkeypatch.setenv("DATABASE_URL",
                        "postgresql://leaf@127.0.0.1:5433/leaf?password=private-password")
     assert local.main(["--print-env", "--data-dir", str(tmp_path)]) == 0
     output = capsys.readouterr().out
-    assert json.loads(output)["DATABASE_URL"] == "<redacted>"
+    assert "DATABASE_URL" not in json.loads(output)
     assert "private-password" not in output
 
 

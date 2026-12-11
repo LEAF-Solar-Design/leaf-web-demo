@@ -312,7 +312,8 @@ def main(argv=None) -> int:
             seed_database(repo, database_url)
         env = build_env(os.environ, layout, database_url=database_url, identity=identity)
         if args.print_env:
-            shown = {key: _redact_env_value(key, value) for key, value in env.items()}
+            shown = {key: _redact_env_value(key, value) for key, value in env.items()
+                     if os.environ.get(key) != value}
             print(json.dumps(shown, sort_keys=True), flush=True)
             return 0
         ready = layout["state"] / "ready.json"
