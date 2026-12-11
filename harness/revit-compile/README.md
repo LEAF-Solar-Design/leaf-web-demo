@@ -2,4 +2,48 @@
 
 `revit-check check <package-dir>` compiles `main.csx` and `lib/*.csx` against `Leaf.Revit.Sdk` and emits one JSON line. `revit-check run <package-dir> [args.json] --emulate [--seed seed.json]` runs against the bounded Studio emulator and includes elements, delta, fidelity and `revit_calls` in that line. Without `--emulate`, the SDK transport requires a Revit host.
 
-The harness image builds the checker from `deploy/Dockerfile.harness` using locked NuGet restore and smoke checks both fixtures. To regenerate lock files, run `dotnet restore harness/revit-compile/Leaf.Revit.ScriptHost.csproj --use-lock-file --force-evaluate` and remove generated `obj/` and `bin/` directories afterward. Run checker tests with `python -P -m pytest harness/revit-compile/test_revit_check.py -q -p no:cacheprovider`.
+The harness image builds the checker from `deploy/Dockerfile.harness` using locked NuGet restore and smoke checks both fixtures. To regenerate lock files, run `dotnet restore harness/revit-compile/Leaf.Revit.ScriptHost.csproj --use-lock-file --force-evaluate` and remove generated `obj/` and `bin/` directories afterward.
+
+## Leaf Pieces v1 in the Revit checker
+
+Each script gets one `Ctx.Leaf` sharing the transport, log, call count and cancellation token with `Ctx.Rv`.
+Coordinates, dimensions, levels, offsets and movement use metres. Area uses square metres.
+Arc angles increase counterclockwise in degrees. Seeds and snapshots use metres too.
+Only a future native adapter should convert between metres and internal feet using
+`UnitUtils` with `UnitTypeId.Meters`.
+
+| Support | Verbs |
+| --- | --- |
+| Model lines | `draw.lwpolyline`, `draw.line`, `draw.circle`, `draw.arc`, `draw.region` (outline only) |
+| Selection and edits | `select.by_kind`, `select.picked`, `entity.props`, `entity.move`, `entity.delete` |
+| Host-free geometry | `geom.grid`, `geom.offset`, `geom.area`, `geom.center` |
+| Unavailable | `layer.ensure`, `draw.text`, `place.insert`, `select.by_layer`, `entity.set` |
+| Unavailable option | `draw.region` with fill |
+| Revit specific | `revit.floor.create` creates physical floors. `revit.family.place` is reserved. |
+
+Each chain is one logical ModelLine. A native adapter must map it to native curves.
+Circles use 64 segments. Arcs use steps of at most 5.625 degrees.
+Select by `line`, `lwpolyline`, `circle` or `arc`. The emulator has no picked elements.
+IDs are opaque strings. `Props["points"]` holds a list of LeafPoint records.
+Layer `""` and color `256` are compatibility defaults. `styleAvailable=false` means
+no style was measured. The checker rejects layer requests and nondefault colors.
+Text and fills need a view. Move rejects copy because the transport omits new IDs.
+
+`Draw.LwPolylines` and `Revit.Floor.CreateMany` batch creation. Writes take effect
+immediately. A failed move can leave other targets moved. The checker offers no
+cross-command rollback. Native transaction handling remains unverified.
+Failures include `piece_error` with code, message and argument alongside the string error.
+
+Run from the repository root with .NET 8 and an empty emulator drawing.
+
+```powershell
+$project = "harness/revit-compile/Leaf.Revit.ScriptHost.csproj"
+dotnet restore $project --locked-mode
+dotnet build $project -c Release --no-restore --no-self-contained -p:UseAppHost=false
+$dll = "harness/revit-compile/bin/Release/net8.0/linux-x64/revit-check.dll"
+dotnet $dll check harness/revit-compile/fixtures/pieces-demo
+dotnet $dll run harness/revit-compile/fixtures/pieces-demo --emulate
+```
+
+Expect six floors and five model lines. Passing `{"probe_unsupported":true}` in
+an args file before `--emulate` should fail with zero Revit calls.

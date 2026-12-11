@@ -98,6 +98,8 @@ catch (CompilationErrorException ex) { result["ok"] = false; result["error"] = s
 catch (Exception ex)
 {
     result["ok"] = false; result["error"] = ex.GetType().Name + ": " + ex.Message;
+    if (ex is LeafPieceException piece)
+        result["piece_error"] = new JObject { ["code"] = piece.Code, ["message"] = piece.Detail, ["arg"] = piece.Arg };
     if (emulator?.CapExceeded == true)
         result = new JObject { ["ok"] = false, ["mode"] = "emulate", ["tool"] = result["tool"],
             ["version"] = result["version"], ["error"] = "emulator_cap_exceeded",
@@ -122,6 +124,7 @@ void AttachEmulator()
 
 public sealed class ToolContext(Revit rv, JObject args, CancellationToken cancel)
 {
+    public global::Leaf.Revit.Leaf Leaf { get; } = new(rv, cancel);
     public Revit Rv { get; } = rv;
     public JObject Args { get; } = args;
     public CancellationToken Cancel { get; } = cancel;

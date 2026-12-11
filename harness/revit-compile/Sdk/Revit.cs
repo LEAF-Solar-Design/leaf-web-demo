@@ -61,24 +61,51 @@ public sealed class Revit : IDisposable
             ["end"] = Coord(r.End), ["diameter"] = diameter, ["level"] = level }).ToArray());
         return data.Count == 0 ? new() : Ids(Call("CreateConduits", new JsonObject { ["conduitsData"] = data }));
     }
-    public List<ElementId> CreateModelLines(IEnumerable<IReadOnlyList<Pt>> lines, double level = 0)
+    public List<ElementId> CreateModelLines(IEnumerable<IReadOnlyList<Pt>> lines, double level = 0) =>
+        CreateModelLines(lines, level, null);
+
+    internal List<ElementId> CreateModelLines(IEnumerable<IReadOnlyList<Pt>> lines, double level, string? leafKind)
     {
-        var data = new JsonArray(lines.Select(line => (JsonNode)new JsonObject { ["coordinates"] = Coords(line), ["level"] = level }).ToArray());
+        var data = new JsonArray();
+        foreach (var line in lines)
+        {
+            var entry = new JsonObject { ["coordinates"] = Coords(line), ["level"] = level };
+            if (leafKind != null) entry["leafKind"] = leafKind;
+            data.Add(entry);
+        }
         return data.Count == 0 ? new() : Ids(Call("CreateModelLines", new JsonObject { ["linesData"] = data }));
     }
     public List<ElementId> GetElements(string elementType) => Ids(Call("GetElementsByType", new JsonObject { ["elementType"] = elementType }));
     public List<ElementId> GetSelection() => Ids(Call("GetSelectedElements"));
     public JsonArray GetDetails(IEnumerable<ElementId> ids) => Call("GetDetailsOfElements", new JsonObject { ["elements"] = IdsArg(ids) })["detailsOfElements"]?.AsArray() ?? new JsonArray();
-    public void Delete(IEnumerable<ElementId> ids)
+    private IReadOnlyList<bool> ExecuteBatch(string command, string key, JsonArray data, bool check)
     {
-        var data = IdsArg(ids);
-        if (data.Count > 0) Call("DeleteElements", new JsonObject { ["elements"] = data });
+        if (data.Count == 0) return [];
+        var response = Call(command, new JsonObject { [key] = data });
+        if (!check) return [];
+        if (response["executionResults"] is not JsonArray results || results.Count != data.Count)
+            throw new RevitException($"Malformed {command} response.");
+        return results.Select(item => item?["success"]?.GetValue<bool>()
+            ?? throw new RevitException($"Missing {command} result.")).ToArray();
     }
-    public void Move(IEnumerable<ElementId> ids, double dx, double dy, double dz = 0, bool copy = false)
+
+    public void Delete(IEnumerable<ElementId> ids) =>
+        ExecuteBatch("DeleteElements", "elements", IdsArg(ids), false);
+
+    internal IReadOnlyList<bool> DeleteChecked(IEnumerable<ElementId> ids) =>
+        ExecuteBatch("DeleteElements", "elements", IdsArg(ids.Distinct()), true);
+
+    public void Move(IEnumerable<ElementId> ids, double dx, double dy, double dz = 0, bool copy = false) =>
+        MoveBatch(ids, dx, dy, dz, copy, false);
+
+    internal IReadOnlyList<bool> MoveChecked(IEnumerable<ElementId> ids, double dx, double dy, double dz = 0, bool copy = false) =>
+        MoveBatch(ids.Distinct(), dx, dy, dz, copy, true);
+
+    private IReadOnlyList<bool> MoveBatch(IEnumerable<ElementId> ids, double dx, double dy, double dz, bool copy, bool check)
     {
         var data = new JsonArray(ids.Select(id => (JsonNode)new JsonObject { ["elementId"] = Id(id)["elementId"]?.DeepClone(),
             ["moveVector"] = Coord(new Pt(dx, dy, dz)), ["copy"] = copy }).ToArray());
-        if (data.Count > 0) Call("MoveElements", new JsonObject { ["elementsWithMoveVectors"] = data });
+        return ExecuteBatch("MoveElements", "elementsWithMoveVectors", data, check);
     }
     public void ZoomToFit() => Call("ZoomToFit");
     public void Dispose() => (_transport as IDisposable)?.Dispose();
