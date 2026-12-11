@@ -16,6 +16,7 @@ from customization_authority import TenantBinding
 from customization_models import ChangeSet, ChangeState
 from customization_service import CustomizationService, CustomizationServiceError
 from routers import author as author_router
+from branch_tools import plan_export
 
 NAME = "panel-gap-check"
 TENANT = "tenant-a"
@@ -63,6 +64,69 @@ class FakeResponse:
     def iter_content(self, chunk_size):
         for start in range(0, len(self._raw), chunk_size):
             yield self._raw[start:start + chunk_size]
+
+
+def test_aps_plan_export_closed_grammar_and_ephemeral_cancel():
+    first = {"created": [{"type": "Polyline", "handle": "A1", "closed": True,
+                           "points": [[0, 0], [4, 0], [4, 3], [0, 0]]},
+                          {"type": "Circle", "handle": "A2", "center": [1, 2], "radius": 2}]}
+    second = {"erased": ["A1", "B2"], "created": [{"type": "DBText"}]}
+    text, warnings = plan_export.emulated_deltas_to_plan([first, second])
+    assert text == "ADDCIRCLE|0|1,2,0|2\nREMOVE|B2"
+    assert warnings == ["unsupported entity type: DBText"]
+    doc = plan_export.build_plan_document(text.splitlines(), base_sha256="A" * 64)
+    assert doc.plan_bytes.startswith(b"LEAF_MUTATION_PLAN|2\nBASE_SHA256|" + b"a" * 64)
+    assert (doc.expected_added, doc.expected_removed) == (1, 1)
+    for invalid in ([], ["LEAF_MUTATION_PLAN|2"], ["REMOVE|GG"],
+                    ["ADDLINE|0|0,0,0|0,0,0"], ["ADD|0|0,0,1|0|0,0;1,1"],
+                    ["REMOVE|A\nREMOVE|B"]):
+        with pytest.raises(ValueError):
+            plan_export.validate_plan_lines(invalid)
+
+
+def test_aps_plan_export_v3_and_handle_delta():
+    lines = ["ADDINSERT|0|Door|1,2,0|0|1,1,1",
+             "ADDDIMALIGNED|0|Standard|0,0,0|1,0,0|0,1,0"]
+    assert plan_export.validate_plan_lines(lines)[1:] == (3, 2, 0)
+    before = {"polylines": [{"handle": "A"}], "circles": [{"handle": "B"}]}
+    after = {"polylines": [{"handle": "a"}], "arcs": [{"handle": "C"}]}
+    assert plan_export.count_intake_entity_delta(before, after) == (1, 1)
+
+
+def test_aps_verify_route_forwards_valid_plan_and_preserves_headers(env, monkeypatch):
+    client, _, _, _ = env
+    monkeypatch.setattr(CustomizationService, "configured",
+                        lambda: FakeService(package_zip(target="branch")))
+    monkeypatch.setattr(author_router, "_aps_verify_calls", OrderedDict())
+    calls = []
+    def fake_broker(**kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "result": {"workitem_id": "wi-1", "elapsed_ms": 12,
+                "verified_entities_added": 1, "download_url": "https://example.invalid/dwg"}}, 200
+    monkeypatch.setattr(author_router.broker_client, "aps_verify_via_broker", fake_broker)
+    response = client.post(f"/api/author/stages/{CHANGE}/aps-verify",
+                           json={"drawing_id": "sample", "plan_lines": ["ADDLINE|0|0,0,0|1,0,0"]})
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.json()["workitem_id"] == "wi-1"
+    assert calls[0]["plan_lines"] == ["ADDLINE|0|0,0,0|1,0,0"]
+    assert calls[0]["tenant_id"] == TENANT
+
+
+def test_aps_verify_route_rejects_bad_input_before_broker(env, monkeypatch):
+    client, _, _, _ = env
+    monkeypatch.setattr(CustomizationService, "configured",
+                        lambda: FakeService(package_zip(target="branch")))
+    monkeypatch.setattr(author_router.broker_client, "aps_verify_via_broker",
+                        lambda **_: pytest.fail("broker reached"))
+    url = f"/api/author/stages/{CHANGE}/aps-verify"
+    for body in ({"drawing_id": "sample", "plan_lines": ["REMOVE|GG"]},
+                 {"drawing_id": "sample", "source_version_id": True, "plan_lines": ["REMOVE|A"]},
+                 {"drawing_id": "sample", "deltas": {"created": [{"type": "DBText"}]}}):
+        response = client.post(url, json=body)
+        assert response.status_code == 422, response.text
+        assert response.headers["Cache-Control"] == "private, no-store"
 
     def close(self):
         pass

@@ -47,6 +47,26 @@ class BrokerUnreachable(Exception):
         self.reason = reason
 
 
+def aps_verify_via_broker(
+    *, tenant_id: str, drawing_id: str, plan_lines: list[str],
+    source_version_id: int | str | None = None, change_set_id: str | None = None,
+    tool_name: str | None = None, ledger_event_key: str | None = None,
+    timeout_s: Optional[float] = None,
+) -> tuple[Dict[str, Any], int]:
+    try:
+        response = requests.post(
+            f"{broker_url()}/broker/aps-verify",
+            json={"tenant_id": tenant_id, "drawing_id": drawing_id,
+                  "source_version_id": source_version_id, "plan_lines": plan_lines,
+                  "change_set_id": change_set_id, "tool_name": tool_name,
+                  "ledger_event_key": ledger_event_key},
+            headers=broker_headers(), timeout=timeout_s or 600,
+        )
+        return response.json(), response.status_code
+    except (requests.ConnectionError, requests.Timeout, ValueError) as exc:
+        raise BrokerUnreachable("APS verification broker unavailable") from exc
+
+
 class BrokerHTTPRejected(BrokerUnreachable):
     """A file-only rejection carrying only a validated HTTP error status."""
 
