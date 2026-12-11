@@ -1,0 +1,287 @@
+import { types } from "node:util";
+
+/**
+ * leaf-std: the vetted Branch (AutoCAD) pieces library. Every Branch package carries it as
+ * lib/leaf-std.csx, so an authoring model composes tested pieces instead of writing raw
+ * AutoCAD .NET each time. Every piece uses only api-allowlist.json APIs and compiles for
+ * AutoCAD 2025 (.NET 8) and AutoCAD 2023 (.NET Framework 4.8): no records, ranges or newer BCL.
+ * The C# text below must never contain a template placeholder opener or a backslash escape.
+ */
+export const LEAF_STD_PATH = "lib/leaf-std.csx";
+
+export const LEAF_STD_CSX = `// leaf-std v1: vetted Leaf pieces for Branch tools. Studio overwrites this file on every
+// submission, so edits here are discarded. Never redefine a Leaf_ name in main.csx.
+using System.Collections.Generic;
+using Autodesk.AutoCAD.Colors;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+using Newtonsoft.Json.Linq;
+
+// Runs body in one transaction with model space open for write, commits, returns body's value.
+T Leaf_Write<T>(Func<Transaction, BlockTableRecord, T> body)
+{
+    using (var tr = Ctx.Db.TransactionManager.StartTransaction())
+    {
+        var bt = (BlockTable)tr.GetObject(Ctx.Db.BlockTableId, OpenMode.ForRead);
+        var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+        T result = body(tr, ms);
+        tr.Commit();
+        return result;
+    }
+}
+
+// Runs body in one transaction with model space open for read, commits, returns body's value.
+T Leaf_Read<T>(Func<Transaction, BlockTableRecord, T> body)
+{
+    using (var tr = Ctx.Db.TransactionManager.StartTransaction())
+    {
+        var bt = (BlockTable)tr.GetObject(Ctx.Db.BlockTableId, OpenMode.ForRead);
+        var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+        T result = body(tr, ms);
+        tr.Commit();
+        return result;
+    }
+}
+
+// Creates the layer with ACI color aci when it is missing; an existing layer is left as is.
+void Leaf_EnsureLayer(Transaction tr, string name, int aci = 7)
+{
+    if (string.IsNullOrEmpty(name)) throw new ArgumentException("layer name is required");
+    var layers = (LayerTable)tr.GetObject(Ctx.Db.LayerTableId, OpenMode.ForRead);
+    if (layers.Has(name)) return;
+    layers = (LayerTable)tr.GetObject(Ctx.Db.LayerTableId, OpenMode.ForWrite);
+    var rec = new LayerTableRecord();
+    rec.Name = name;
+    rec.Color = Color.FromColorIndex(ColorMethod.ByAci, (short)aci);
+    layers.Add(rec);
+    tr.AddNewlyCreatedDBObject(rec, true);
+}
+
+// Adds a new entity to model space on layer (created if missing), ACI color when aci > 0.
+ObjectId Leaf_Add(Transaction tr, BlockTableRecord ms, Entity e, string layer, int aci = 0)
+{
+    e.SetDatabaseDefaults(Ctx.Db);
+    if (!string.IsNullOrEmpty(layer))
+    {
+        Leaf_EnsureLayer(tr, layer);
+        e.Layer = layer;
+    }
+    if (aci > 0) e.Color = Color.FromColorIndex(ColorMethod.ByAci, (short)aci);
+    ObjectId id = ms.AppendEntity(e);
+    tr.AddNewlyCreatedDBObject(e, true);
+    return id;
+}
+
+// Lightweight polyline through pts; closed joins the last point to the first.
+Polyline Leaf_Poly(IList<Point2d> pts, bool closed)
+{
+    var pl = new Polyline();
+    for (int i = 0; i < pts.Count; i++) pl.AddVertexAt(i, pts[i], 0, 0, 0);
+    pl.Closed = closed;
+    return pl;
+}
+
+// Closed rectangle with lower-left corner (x, y), width w and height h.
+Polyline Leaf_Rect(double x, double y, double w, double h)
+{
+    var pts = new List<Point2d>();
+    pts.Add(new Point2d(x, y));
+    pts.Add(new Point2d(x + w, y));
+    pts.Add(new Point2d(x + w, y + h));
+    pts.Add(new Point2d(x, y + h));
+    return Leaf_Poly(pts, true);
+}
+
+// Circle centered at (x, y) with radius r.
+Circle Leaf_Circle(double x, double y, double r)
+{
+    return new Circle(new Point3d(x, y, 0), Vector3d.ZAxis, r);
+}
+
+// Straight line from (x1, y1) to (x2, y2).
+Line Leaf_Line(double x1, double y1, double x2, double y2)
+{
+    return new Line(new Point3d(x1, y1, 0), new Point3d(x2, y2, 0));
+}
+
+// Single-line text with its insertion point at (x, y) and height h.
+DBText Leaf_Text(string s, double x, double y, double h)
+{
+    var t = new DBText();
+    t.Position = new Point3d(x, y, 0);
+    t.Height = h;
+    t.TextString = s ?? "";
+    return t;
+}
+
+// Multiline text with its top-left corner at (x, y), height h; width > 0 wraps lines.
+MText Leaf_MText(string s, double x, double y, double h, double width = 0)
+{
+    var t = new MText();
+    t.Location = new Point3d(x, y, 0);
+    t.TextHeight = h;
+    if (width > 0) t.Width = width;
+    t.Contents = s ?? "";
+    return t;
+}
+
+// Solid fill of the four corners a, b, c, d given in perimeter order. AutoCAD's Solid takes
+// a Z-shaped corner order, so this passes a, b, d, c. Keep an outline: a fill alone is no shape.
+Solid Leaf_Fill(Point3d a, Point3d b, Point3d c, Point3d d)
+{
+    return new Solid(a, b, d, c);
+}
+
+// Model-space entity whose handle (hex, any case) matches, opened for read; null when absent.
+Entity Leaf_ByHandle(Transaction tr, BlockTableRecord ms, string handle)
+{
+    if (string.IsNullOrEmpty(handle)) return null;
+    foreach (ObjectId id in ms)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        if (string.Equals(id.Handle.ToString(), handle, StringComparison.OrdinalIgnoreCase))
+            return tr.GetObject(id, OpenMode.ForRead) as Entity;
+    }
+    return null;
+}
+
+// Every model-space entity of type T (opened for read), optionally only on layer.
+// Collected into a list first, so the caller may add or erase entities while looping it.
+List<T> Leaf_Each<T>(Transaction tr, BlockTableRecord ms, string layer = null) where T : Entity
+{
+    var found = new List<T>();
+    foreach (ObjectId id in ms)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        var e = tr.GetObject(id, OpenMode.ForRead) as T;
+        if (e == null) continue;
+        if (layer != null && !string.Equals(e.Layer, layer, StringComparison.OrdinalIgnoreCase)) continue;
+        found.Add(e);
+    }
+    return found;
+}
+
+// The [x, y] (or [x, y, z]) array argument name as a point; throws when it is missing.
+Point2d Leaf_PointArg(string name)
+{
+    var at = Ctx.Args[name] as JArray;
+    if (at == null || at.Count < 2) throw new ArgumentException(name + " must be an [x, y] point");
+    return new Point2d((double)at[0], (double)at[1]);
+}
+
+// Number argument name, or fallback when it is absent or null.
+double Leaf_Num(string name, double fallback)
+{
+    return Ctx.Args.Value<double?>(name) ?? fallback;
+}
+
+// Whole-number argument name, or fallback when it is absent or null.
+int Leaf_Int(string name, int fallback)
+{
+    return Ctx.Args.Value<int?>(name) ?? fallback;
+}
+
+// String argument name, or fallback when it is absent or null.
+string Leaf_Str(string name, string fallback)
+{
+    return Ctx.Args.Value<string>(name) ?? fallback;
+}
+
+// Center of the entity's bounding box in plan.
+Point2d Leaf_Center(Entity e)
+{
+    var ext = e.GeometricExtents;
+    return new Point2d((ext.MinPoint.X + ext.MaxPoint.X) / 2, (ext.MinPoint.Y + ext.MaxPoint.Y) / 2);
+}
+
+// Enclosed area of a polyline (always positive; open polylines are measured as if closed).
+double Leaf_Area(Polyline p)
+{
+    return System.Math.Abs(p.Area);
+}
+
+// rows x cols points starting at (x, y), stepping dx across and dy up; row-major order.
+List<Point2d> Leaf_Grid(double x, double y, int rows, int cols, double dx, double dy)
+{
+    var pts = new List<Point2d>();
+    for (int r = 0; r < rows; r++)
+        for (int c = 0; c < cols; c++)
+            pts.Add(new Point2d(x + c * dx, y + r * dy));
+    return pts;
+}
+`;
+
+/** One line per public piece: signature, then purpose. Static text, sent in the cached system prompt. */
+export const LEAF_STD_SIGNATURES = `T Leaf_Write<T>(Func<Transaction, BlockTableRecord, T> body): one transaction, model space ForWrite, commits, returns body's value.
+T Leaf_Read<T>(Func<Transaction, BlockTableRecord, T> body): same with model space ForRead.
+void Leaf_EnsureLayer(Transaction tr, string name, int aci = 7): creates the layer with that ACI color if missing.
+ObjectId Leaf_Add(Transaction tr, BlockTableRecord ms, Entity e, string layer, int aci = 0): SetDatabaseDefaults, ensures and sets layer, ACI color when aci > 0, appends to model space.
+Polyline Leaf_Poly(IList<Point2d> pts, bool closed): polyline through the points.
+Polyline Leaf_Rect(double x, double y, double w, double h): closed rectangle, lower-left corner (x, y).
+Circle Leaf_Circle(double x, double y, double r): circle at (x, y).
+Line Leaf_Line(double x1, double y1, double x2, double y2): straight line.
+DBText Leaf_Text(string s, double x, double y, double h): single-line text at (x, y).
+MText Leaf_MText(string s, double x, double y, double h, double width = 0): multiline text, top-left (x, y); width > 0 wraps.
+Solid Leaf_Fill(Point3d a, Point3d b, Point3d c, Point3d d): solid fill of 4 corners in perimeter order (handles the Z order); keep an outline too.
+Entity Leaf_ByHandle(Transaction tr, BlockTableRecord ms, string handle): model-space entity with that handle (e.g. a picked handle), ForRead; null if absent.
+List<T> Leaf_Each<T>(Transaction tr, BlockTableRecord ms, string layer = null) where T : Entity: every model-space T, ForRead, optionally on one layer; safe to add or erase while looping the list; honors Ctx.Cancel.
+Point2d Leaf_PointArg(string name): an [x, y] array argument (x-leaf-point input) as a point.
+double Leaf_Num(string name, double fallback): number argument or fallback.
+int Leaf_Int(string name, int fallback): whole-number argument or fallback.
+string Leaf_Str(string name, string fallback): string argument or fallback.
+Point2d Leaf_Center(Entity e): bounding-box center.
+double Leaf_Area(Polyline p): enclosed area, always positive.
+List<Point2d> Leaf_Grid(double x, double y, int rows, int cols, double dx, double dy): rows x cols points from (x, y), row-major.`;
+
+const LEAF_STD_LOAD = `#load "${LEAF_STD_PATH}"`;
+const LEAF_STD_LOAD_LINE = /^[ \t]*#load[ \t]+"lib\/leaf-std\.csx"[ \t]*\r?$/m;
+const LEAF_CALL = /\bLeaf_[A-Za-z]/;
+const LIB_NAME = /^[a-z0-9][a-z0-9-]*\.csx$/;
+
+/**
+ * Returns a copy of the package files with the vetted lib/leaf-std.csx (always overwriting a
+ * model-supplied copy) and, when main.csx uses a Leaf_ piece without loading the library,
+ * the #load line prepended as its first line. Pure; never mutates its input.
+ */
+export function withLeafStd(files: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = { ...files };
+  out[LEAF_STD_PATH] = LEAF_STD_CSX;
+  const main = out["main.csx"];
+  if (typeof main === "string" && LEAF_CALL.test(main) && !LEAF_STD_LOAD_LINE.test(main)) {
+    out["main.csx"] = `${LEAF_STD_LOAD}\n${main}`;
+  }
+  return out;
+}
+
+/**
+ * Applies withLeafStd to an untrusted Branch proposal ({ main_csx, lib, ... }). Anything that is
+ * not plain data of the expected shape (a proxy, an accessor, a non-string source, a bad lib
+ * name) is returned unchanged so the package validator refuses it with its usual diagnostic.
+ */
+export function withLeafStdProposal(proposal: unknown): unknown {
+  if (!isPlainData(proposal)) return proposal;
+  const source = proposal as Record<string, unknown>;
+  const main = source.main_csx;
+  const lib = source.lib;
+  if (typeof main !== "string" || !isPlainData(lib)) return proposal;
+  const files: Record<string, string> = { "main.csx": main };
+  for (const [name, text] of Object.entries(lib as Record<string, unknown>)) {
+    if (!LIB_NAME.test(name) || typeof text !== "string") return proposal;
+    files[`lib/${name}`] = text;
+  }
+  const injected = withLeafStd(files);
+  const nextLib: Record<string, string> = {};
+  for (const [path, text] of Object.entries(injected)) {
+    if (path.startsWith("lib/")) nextLib[path.slice(4)] = text;
+  }
+  return { ...source, main_csx: injected["main.csx"], lib: nextLib };
+}
+
+/** A non-array, non-proxy object whose own properties are all data properties (reading it runs no code). */
+function isPlainData(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value) || types.isProxy(value)) return false;
+  for (const descriptor of Object.values(Object.getOwnPropertyDescriptors(value))) {
+    if (descriptor.get !== undefined || descriptor.set !== undefined) return false;
+  }
+  return true;
+}

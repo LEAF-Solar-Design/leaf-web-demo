@@ -79,6 +79,29 @@ RUN set -eu; for name in good typo-bycli html-escaped-ops allowlist-violation; d
     rc=0; NUGET_PACKAGES=/out/refs /out/bin/tool-check-portable --package /src/parity-net48/net8-only.zip > /tmp/result || rc=$?; \
     test "$rc" = 0; grep -q '"decision":"accept"' /tmp/result
 
+# leaf-std pieces: every Branch package Studio builds carries lib/leaf-std.csx
+# (harness/src/vendor/mushy-author/agent/leafStd.ts). Build the demo package from
+# the CURRENT library source and require both checkers (AutoCAD 2025 and 2023/net48)
+# to accept it, so a broken piece fails this image build instead of every tool.
+COPY harness/src/vendor/mushy-author/agent/leafStd.ts /leafstd/leafStd.ts
+RUN set -eu; python3 - <<'PY'
+import json, pathlib, zipfile
+src = pathlib.Path("/leafstd/leafStd.ts").read_text(encoding="utf-8")
+lib = src.split("export const LEAF_STD_CSX = `", 1)[1].split("`;", 1)[0]
+assert "${" not in lib and "Leaf_Write" in lib
+fx = pathlib.Path("/src/fixtures/leaf-std-demo")
+name = json.loads((fx / "tool.json").read_text(encoding="utf-8"))["name"]
+with zipfile.ZipFile("/tmp/leaf-std-demo.zip", "w", zipfile.ZIP_STORED) as z:
+    z.writestr(f"{name}/lib/leaf-std.csx", lib)
+    z.write(fx / "main.csx", f"{name}/main.csx")
+    z.write(fx / "tool.json", f"{name}/tool.json")
+PY
+RUN set -eu; \
+    rc=0; NUGET_PACKAGES=/out/refs /out/bin/tool-check-portable --package /tmp/leaf-std-demo.zip > /tmp/result || rc=$?; \
+    cat /tmp/result; test "$rc" = 0; grep -q '"decision":"accept"' /tmp/result; \
+    rc=0; NUGET_PACKAGES=/out/refs /out/net48/bin/tool-check-net48 --package /tmp/leaf-std-demo.zip > /tmp/result || rc=$?; \
+    cat /tmp/result; test "$rc" = 0; grep -q '"decision":"accept"' /tmp/result
+
 # Archicad compile checker (harness/archicad-compile). Reuses the pinned .NET SDK
 # above; the locked restore and both fixture self-tests run at build time.
 FROM branch-compile AS archicad-compile
