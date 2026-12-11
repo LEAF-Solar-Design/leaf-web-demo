@@ -148,6 +148,7 @@ launcher. Each code works once. The launcher prints a fresh code when the
 current one is used or expires after five failed attempts.
 Full mode allows browser requests from `127.0.0.1:5175` and `localhost:5175`
 by default.
+Pass `--web-port N` (1024 to 65535, default 5175) when another stack holds 5175; it moves the Pro web server and the CORS origins, and AutoCAD's `LEAF_PLATFORM_ORIGIN` must use the same port.
 
 On Windows, run `scripts/build-local-checkers.ps1` once for Archicad tool compile checks.
 AutoCAD tool builds need the Branch compile checker: publish

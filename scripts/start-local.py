@@ -119,7 +119,7 @@ def compile_checker_hint() -> str:
 
 def build_env(base: dict, layout: dict, *, database_url: str | None,
               identity: dict | None, signer: dict | None = None,
-              compile_checker: Path | None = None) -> dict:
+              compile_checker: Path | None = None, web_port: int = 5175) -> dict:
     env = dict(base)
     env.update({
         "APS_LIVE": "0", "LEAF_OFFLINE_MODE": "1", "LEAF_RUNTIME_ENV": "local",
@@ -151,7 +151,7 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
         })
         for key, value in {
                 # Live local auth needs an allowlist that start-leaf.py can extend.
-                "LEAF_CORS_ORIGINS": "http://127.0.0.1:5175,http://localhost:5175",
+                "LEAF_CORS_ORIGINS": f"http://127.0.0.1:{web_port},http://localhost:{web_port}",
                 # Enable uploads for single-user loopback Studio. Production defaults to disabled.
                 "LEAF_UPLOAD_IMPORT_MUTATIONS_ENABLED": "1",
                 # Account-upload import (platform store) reads PostgreSQL drawing and upload rows;
@@ -366,11 +366,16 @@ def main(argv=None) -> int:
     parser.add_argument("--slim-dir", type=Path)
     parser.add_argument("--slim-api-port", type=int, default=8131)
     parser.add_argument("--slim-web-port", type=int, default=8080)
+    parser.add_argument("--web-port", type=int, default=5175,
+                        help="Pro Studio web port (default 5175; also sets the CORS origins)")
     parser.add_argument("--print-env", action="store_true")
     parser.add_argument("--no-web", action="store_true")
     parser.add_argument("--compile-checker", type=Path,
                         help="Branch compile checker dir (default <data>/bin/branch-compile)")
     args = parser.parse_args(argv)
+    if not 1024 <= args.web_port <= 65535:
+        print("--web-port must be between 1024 and 65535", file=sys.stderr, flush=True)
+        return 2
     database_url = os.environ.get("DATABASE_URL")
     try:
         llm_url = validate_llm_base_url(args.llm_base_url)
@@ -399,7 +404,7 @@ def main(argv=None) -> int:
         checker_dir = (args.compile_checker.expanduser().resolve() if args.compile_checker
                        else layout["bin"] / "branch-compile")
         env = build_env(os.environ, layout, database_url=database_url, identity=identity,
-                        signer=signer, compile_checker=checker_dir)
+                        signer=signer, compile_checker=checker_dir, web_port=args.web_port)
         if args.print_env:
             shown = {key: _redact_env_value(key, value) for key, value in env.items()
                      if os.environ.get(key) != value}
@@ -412,7 +417,7 @@ def main(argv=None) -> int:
         ready.unlink(missing_ok=True)
         command = [sys.executable, str(repo / "scripts" / "start-leaf.py"),
                    "--with-harness", "--no-canonical-worker", "--strict-ports",
-                   "--ready-file", str(ready)]
+                   "--web-port", str(args.web_port), "--ready-file", str(ready)]
         if args.no_web:
             command.append("--no-web")
         previous_term = signal.signal(signal.SIGTERM, _operator_stop)

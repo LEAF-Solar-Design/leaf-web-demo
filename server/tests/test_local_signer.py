@@ -107,6 +107,22 @@ def test_start_local_inline_review_defaults_full_mode_only_and_caller_wins(tmp_p
     assert "LEAF_CUSTOMIZATION_INTERNAL_TENANTS" not in env
 
 
+def test_start_local_cors_origins_follow_web_port_and_caller_wins(tmp_path):
+    start_local = _start_local()
+    layout = start_local.data_layout(tmp_path / "data")
+    kwargs = {"database_url": "postgresql://local/db", "identity": _LOCAL_IDENTITY}
+
+    env = start_local.build_env({}, layout, **kwargs)
+    assert env["LEAF_CORS_ORIGINS"] == "http://127.0.0.1:5175,http://localhost:5175"
+
+    env = start_local.build_env({}, layout, web_port=5375, **kwargs)
+    assert env["LEAF_CORS_ORIGINS"] == "http://127.0.0.1:5375,http://localhost:5375"
+
+    env = start_local.build_env({"LEAF_CORS_ORIGINS": "http://example.test"}, layout,
+                               web_port=5375, **kwargs)
+    assert env["LEAF_CORS_ORIGINS"] == "http://example.test"
+
+
 def test_start_local_compile_checker_needs_binary_and_refs_and_caller_wins(tmp_path):
     start_local = _start_local()
     layout = start_local.data_layout(tmp_path / "data")
