@@ -50,7 +50,7 @@ import type {DurablePrivateNextViews} from "./projectBuild/durablePrivateNextVie
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { AuthorLoop, AuthorLoopError, authorCostOf } from "./agent/authorLoop.js";
+import { AuthorLoop, AuthorLoopError, authorCostOf, authorSpendUnknown } from "./agent/authorLoop.js";
 import { PortfolioProposalError, PortfolioProposalService, type PortfolioProposalRequest } from "./agent/portfolioProposal.js";
 import { CAMPAIGN_SOURCE_BODY_LIMIT, dispatchCampaignSource, type CampaignSourceService } from "./agent/campaignSourceIntegration.js";
 import { ProjectRepositoryEditCoordinator, ProjectRepositoryEditSettlementUnavailable } from "./agent/projectRepositoryEditCoordinator.js";
@@ -1937,8 +1937,11 @@ export function createHarness(ports: HarnessPorts, opts?: {
       }
       // P4-S2c: a metered author session that failed still reports what it spent,
       // so the app can charge it against the turn's budget.
+      // F13: a call that ran the model but could not meter it says so, so the app
+      // never reads its status as a pre-model refusal worth $0.
       const authorCost = authorCostOf(err);
-      const spent = authorCost === undefined ? {} : { author_cost_usd: authorCost };
+      const spent = authorCost !== undefined ? { author_cost_usd: authorCost }
+        : authorSpendUnknown(err) ? { author_spend_unknown: true } : {};
       if (err instanceof AuthorLoopError) {
         // The author USD cap carries no reason, so the app reads its message directly.
         const capped = err.status === 402 && err.message === "author_budget_exhausted";

@@ -288,7 +288,10 @@ def _finite_cost(value: Any) -> float | None:
 
 
 # Harness /author/stage refusals that come before any model step (validation, grant,
-# disabled, authority, pool cooldown): a budgeted call spent nothing on them.
+# disabled, authority, pool cooldown): a budgeted call spent nothing on them. 422 is
+# deliberately absent: post-model tool-name and contract validation answer 422 too.
+# A body carrying author_spend_unknown (the harness ran the model but could not
+# meter it) is never zeroed, whatever its status.
 _HARNESS_PRE_MODEL_REFUSAL_STATUSES = frozenset({400, 401, 403, 404, 409, 429})
 
 
@@ -3067,14 +3070,18 @@ class CustomizationService:
                     failed_body = None
                 spent = _author_cost_usd(failed_body)
                 failed_error = failed_body.get("error") if isinstance(failed_body, dict) else None
-                # Money path (F13): a budgeted call the harness refused before any model
-                # step reports no spend; say $0 so the turn meter does not charge the
-                # whole sub-budget. Timeouts and 5xx without a figure stay unknown.
+                # Money path (F13), fails toward charging: $0 only for a refusal that is
+                # positively pre-model. The harness reports metered spend (or an explicit
+                # 0 when no model step ran) on its own failures; a figure it reported
+                # always wins. Without one, only the pre-model refusal statuses settle at
+                # $0. A 422 without a figure, a 5xx, a timeout or a body marked
+                # author_spend_unknown stays unknown, so the turn meter charges the
+                # held sub-budget exactly as before F13.
                 status_code = getattr(response, "status_code", None)
-                has_compile = isinstance(failed_error, dict) and failed_error.get("compile") is not None
-                if budget_usd is not None and spent is None and (
-                        status_code in _HARNESS_PRE_MODEL_REFUSAL_STATUSES
-                        or (status_code == 422 and not has_compile)):
+                spend_unknown = (isinstance(failed_body, dict)
+                                 and failed_body.get("author_spend_unknown") is True)
+                if (budget_usd is not None and spent is None and not spend_unknown
+                        and status_code in _HARNESS_PRE_MODEL_REFUSAL_STATUSES):
                     spent = 0.0
                 exhausted = (getattr(response, "status_code", None) == 402
                              and isinstance(failed_error, dict)

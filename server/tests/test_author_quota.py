@@ -1278,3 +1278,56 @@ def test_trial_turn_settles_its_measured_model_cost_once(monkeypatch, usage, sto
     terminal[0]("turn-1", usage, stop)
     terminal[0]("turn-1", usage, stop)  # a replayed terminal never settles twice
     assert ledger.settles == [("hold-1", charged)]
+
+
+class _HarnessFailure:
+    """A harness /author/stage error response, as requests returns it."""
+
+    def __init__(self, status_code, body):
+        self.status_code, self._body = status_code, body
+
+    def json(self):
+        return self._body
+
+    def raise_for_status(self):
+        import requests
+        raise requests.HTTPError(f"{self.status_code}", response=self)
+
+
+@pytest.mark.parametrize("status,body,charged", [
+    # Post-model tool-name / CONTRACT refusal with no figure: spend unknown, so the
+    # turn meter charges the held sub-budget (never $0).
+    (422, {"error": {"message": "V-name: tool name must be x", "diagnostics": []}}, None),
+    (500, {"error": {"message": "internal error: Error"}}, None),
+    (409, {"error": {"message": "x", "diagnostics": []}, "author_spend_unknown": True}, None),
+    # The harness's metered figure always wins, including its explicit pre-model 0.
+    (422, {"error": {"message": "authored tool failed CONTRACT section 2 validation",
+                     "diagnostics": []}, "author_cost_usd": 0.031}, 0.031),
+    (422, {"error": {"message": "budget_usd is only supported for studio authoring",
+                     "diagnostics": []}, "author_cost_usd": 0}, 0.0),
+    # A positively pre-model quota refusal settles at $0.
+    (429, {"errorCode": "llm_quota_exhausted", "message": "busy", "retry_after_s": 5}, 0.0),
+])
+def test_failed_budgeted_stage_is_never_zero_charged_without_pre_model_proof(
+        monkeypatch, status, body, charged):
+    import requests
+    import customization_service
+    from customization_service import CustomizationService, CustomizationServiceError
+
+    monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", "http://harness.invalid")
+    monkeypatch.setenv("LEAF_HARNESS_SECRET", "test-secret")
+    monkeypatch.setattr(deps, "active_stage_author_subject", lambda *_a: "subject-1")
+    monkeypatch.setattr(requests, "post", lambda *_a, **_k: _HarnessFailure(status, body))
+    change = SimpleNamespace(
+        tenant_id="tenant-a", authority_session_id="sess-1", authority_turn_id="turn-1",
+        author_subject="subject-1", tool_target=None, change_kind="revise", plan_json=None,
+        request_description="draw a box", request_fingerprint="fp", target_tool_name=None,
+        base_commit="a" * 40, change_set_id=str(uuid4()), desired_platform_release="r1",
+        workspace_contract_digest="d" * 64, idempotency_key="idem-1", stage_attempt=1)
+    with pytest.raises(CustomizationServiceError) as failed:
+        CustomizationService._harness_stage(
+            None, "tenant-a", "draw a box", change, budget_usd=Decimal("0.25"))
+    assert customization_service._finite_cost(
+        getattr(failed.value, "author_cost_usd", None)) == charged
+    wire = json.loads(author_router._customization_error(failed.value).body)
+    assert wire.get("author_cost_usd") == charged
