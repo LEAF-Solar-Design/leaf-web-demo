@@ -17,6 +17,7 @@ public sealed class RevitEmulator : ITransport
     {
         public required string UniqueId { get; init; }
         public required string Type { get; init; }
+        public string? LeafKind { get; init; }
         public Pt[] Points { get; set; } = [];
         public Pt Begin { get; set; }
         public Pt End { get; set; }
@@ -30,7 +31,7 @@ public sealed class RevitEmulator : ITransport
         public int PointCount => Type == "Wall" ? WallOutlinePoints : Points.Length;
         public Element Translated(string id, double dx, double dy, double dz) => new()
         {
-            UniqueId = id, Type = Type, Thickness = Thickness, Height = Height, Diameter = Diameter,
+            UniqueId = id, Type = Type, LeafKind = LeafKind, Thickness = Thickness, Height = Height, Diameter = Diameter,
             Closed = Closed, WasSeeded = id == UniqueId && WasSeeded,
             Begin = new Pt(Begin.X + dx, Begin.Y + dy, Begin.Z + dz),
             End = new Pt(End.X + dx, End.Y + dy, End.Z + dz),
@@ -158,7 +159,15 @@ public sealed class RevitEmulator : ITransport
             throw Bad(cmd, "insufficient distinct points");
         var t = type == "Floor" ? Num(cmd, obj, "thickness") : 0;
         if (type == "Floor" && t <= 0) throw Bad(cmd, "thickness must be positive");
-        return new Element { UniqueId = id, Type = type, Points = pts, Thickness = t, Level = level,
+        string? kind = null;
+        if (type == "ModelLine")
+        {
+            kind = obj.ContainsKey("leafKind") ? obj["leafKind"]?.ToString()
+                : pts.Length == 2 ? "line" : "lwpolyline";
+            if (kind is not ("line" or "lwpolyline" or "circle" or "arc"))
+                throw Bad(cmd, "invalid leafKind");
+        }
+        return new Element { UniqueId = id, Type = type, Points = pts, LeafKind = kind, Thickness = t, Level = level,
             Closed = type == "Floor" || pts.Length >= 3 && pts[0].X == pts[^1].X && pts[0].Y == pts[^1].Y,
             Seeded = seeded, WasSeeded = seeded };
     }
@@ -178,8 +187,10 @@ public sealed class RevitEmulator : ITransport
                 details.Add(new JsonObject { ["error"] = new JsonObject { ["code"] = -1, ["message"] = $"element not found: {id}" } });
                 continue;
             }
+            var snapshot = Snapshot(e, xyz: true);
+            if (e.LeafKind != null) snapshot["leafKind"] = e.LeafKind;
             details.Add(new JsonObject { ["elementId"] = Id(e.UniqueId), ["type"] = e.Type, ["level"] = R(e.Level),
-                ["details"] = Snapshot(e, xyz: true) });
+                ["details"] = snapshot });
         }
         return new JsonObject { ["detailsOfElements"] = details };
     }

@@ -1,0 +1,38 @@
+{
+  "name": "pieces-demo",
+  "version": "1.0.0",
+  "description": "Creates a grid of Revit floors and model-line geometry using Leaf Pieces.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "cols": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 8,
+        "default": 3,
+        "x-leaf-widget": "slider"
+      },
+      "probe_unsupported": {
+        "type": "boolean",
+        "default": false
+      }
+    }
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "floors": { "type": "integer" },
+      "lines": { "type": "integer" },
+      "polylines": { "type": "integer" },
+      "circles": { "type": "integer" },
+      "arcs": { "type": "integer" },
+      "area": { "type": "number" },
+      "deleted": { "type": "integer" }
+    }
+  },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "revit_min": 2025 },
+  "timeout_ms": 60000,
+  "idempotent": false
+}
