@@ -14,7 +14,7 @@ import { ProjectPhotoInspectionShape, photoRequest, projectPhotoResult, PHOTO_FA
 import { DEVICE_TOOL_INPUTS, DEVICE_TOOL_OPERATIONS } from "../../agent/deviceTools.js";
 import type { DeviceToolName } from "../../agent/deviceTools.js";
 import { IntegrationInspectOriginalInput, IntegrationImportOriginalInput } from "../index.js";
-import type { ConverseTurnUsage } from "../index.js";
+import type { ConverseTurnUsage, ToolUseStartObserver } from "../index.js";
 import { UsdBudgetMeter } from "../../vendor/mushy-author/ports/impl/usdBudget.js";
 
 // --------------------------------------------------------------------------- //
@@ -36,6 +36,25 @@ function settleUsage(meter: UsdBudgetMeter, usage: ConverseTurnUsage): ConverseT
     total_cost_usd: meter.settleUsd(typeof usage.total_cost_usd === "number" ? usage.total_cost_usd : undefined),
     ...(left.length ? { unmetered: left } : {}),
   };
+}
+
+/**
+ * Relays every SDK message unchanged and in order, reporting each tool_use block's name once at
+ * its content_block_start (timing only). An observer fault is swallowed so it never touches the
+ * stream; early close propagates to the SDK stream through for-await.
+ */
+async function* observeToolUseStarts(
+  stream: AsyncIterable<unknown>,
+  observe: (toolName: string) => void,
+): AsyncGenerator<unknown> {
+  for await (const message of stream) {
+    const m = message as { type?: unknown; event?: { type?: unknown; content_block?: { type?: unknown; name?: unknown } } } | null;
+    const block = m?.type === "stream_event" && m.event?.type === "content_block_start" ? m.event.content_block : undefined;
+    if (block?.type === "tool_use" && typeof block.name === "string") {
+      try { observe(block.name); } catch { /* timing must never fail a turn */ }
+    }
+    yield message;
+  }
 }
 
 /** A valid per-turn budget is a finite number > 0. */
@@ -78,6 +97,7 @@ export class ConverseSdkRunner {
       (() => import(["@anthropic-ai", "claude-agent-sdk"].join("/")));
     const zodImport = this.options.zodImport ?? (() => import(["zod"].join("/")));
     const budgetUsd = turnBudgetOf(input);
+    const onToolUseStart = (input as ConverseRunInput & ToolUseStartObserver).onToolUseStart;
     // P4-S2c: reuse the loop's turn meter so author_tool spend charged by ConverseLoop
     // counts against the same budget as this runner's own steps.
     const meter: UsdBudgetMeter | null = input.budgetMeter
@@ -149,7 +169,10 @@ export class ConverseSdkRunner {
                   return prior(name, args);
                 },
               } });
-              if (!meter) return stream;
+              const source: AsyncIterable<unknown> = onToolUseStart
+                ? observeToolUseStarts(stream as AsyncIterable<unknown>, onToolUseStart)
+                : stream as AsyncIterable<unknown>;
+              if (!meter) return source;
               // Budgeted: relay each message, then stop the SDK stream at the step that
               // reaches the budget. The vendor runner sees a clean end and reports usage;
               // run() below turns that terminal into cap_hit.
@@ -158,7 +181,7 @@ export class ConverseSdkRunner {
               return (async function* () {
                 let stopped = false;
                 try {
-                  for await (const message of stream as AsyncIterable<unknown>) {
+                  for await (const message of source) {
                     if (meter.hit) {
                       // Reached externally (author_tool spend): relay nothing further.
                       stopped = true;
