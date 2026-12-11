@@ -28,7 +28,7 @@ PLUGIN_CHECK_LIMIT = 1024
 VALID_TARGETS = tool_envelopes.VALID_TARGETS
 TARGET_FILE = "target.txt"
 TARGET_LIMIT = 32
-PIN_FILE = "pin.txt"
+PIN_FILE = "pin.txt"  # legacy single pin; read only, as the Branch pin
 PIN_LIMIT = 64  # longest pinnable version; the file holds it plus one newline
 REMOVED_FILE = ".removed.json"
 REMOVED_REASON_LIMIT = 200  # matches BranchRemoveRequest.reason max_length (code points)
@@ -183,19 +183,39 @@ def is_removed(name_dir: Path) -> bool:
     return marker.exists()
 
 
-def read_pin(root: str | Path, tenant_id: str, name: str) -> str | None:
+def _pin_file(target: str) -> str:
+    # One pin per (tool, target): pinning one CAD target never moves another target's pin.
+    return f".pin.{_validate_target(target)}"
+
+
+def _pin_paths(target: str) -> tuple[str, ...]:
+    # The legacy single pin file is the Branch pin; the per-target file wins when both exist.
+    return (_pin_file(target), PIN_FILE) if target == "branch" else (_pin_file(target),)
+
+
+def read_pin(root: str | Path, tenant_id: str, name: str, target: str) -> str | None:
+    """The version pinned for one target, or None; fails closed to None on any bad file."""
+    _validate_target(target)
     try:
-        pin_path = _tool_dir(root, tenant_id, name) / PIN_FILE
-        _safe_path(pin_path)
-        if not pin_path.exists():
-            return None
-        version = _read(pin_path, PIN_LIMIT + 1).decode("ascii").strip()
-        return version if tool_envelopes.valid_identity(name, version) else None
+        name_dir = _tool_dir(root, tenant_id, name)
+        for filename in _pin_paths(target):
+            pin_path = name_dir / filename
+            _safe_path(pin_path)
+            if not pin_path.exists():
+                continue
+            version = _read(pin_path, PIN_LIMIT + 1).decode("ascii").strip()
+            return version if tool_envelopes.valid_identity(name, version) else None
+        return None
     except (*_READ_ERRORS, TenantCatalogError):
         return None
 
 
+def read_pins(root: str | Path, tenant_id: str, name: str) -> dict[str, str | None]:
+    return {target: read_pin(root, tenant_id, name, target) for target in sorted(VALID_TARGETS)}
+
+
 def set_pin(root: str | Path, tenant_id: str, name: str, version: str) -> dict:
+    """Pin one version for the version's own target only; other targets' pins are untouched."""
     if len(version) > PIN_LIMIT or not tool_envelopes.valid_identity(name, version):
         raise TenantCatalogError("invalid_identity")
     name_dir = _tool_dir(root, tenant_id, name)
@@ -209,20 +229,26 @@ def set_pin(root: str | Path, tenant_id: str, name: str, version: str) -> dict:
     if digest in revoked:
         raise TenantCatalogError("version_revoked")
     entry_target = _entry_target(_version(root, tenant_id, name, version))
-    _atomic_replace(name_dir, PIN_FILE, (version + "\n").encode("ascii"), prefix=".pin-")
+    _atomic_replace(name_dir, _pin_file(entry_target), (version + "\n").encode("ascii"), prefix=".pin-")
     return {"name": name, "version": version, "package_digest": digest,
             "target": entry_target, "pinned": True}
 
 
-def clear_pin(root: str | Path, tenant_id: str, name: str) -> bool:
+def clear_pin(root: str | Path, tenant_id: str, name: str, target: str | None = None) -> bool:
+    """Clear one target's pin, or every target's pin when target is None; idempotent."""
+    targets = sorted(VALID_TARGETS) if target is None else (_validate_target(target),)
     name_dir = _tool_dir(root, tenant_id, name)
-    pin_path = name_dir / PIN_FILE
-    _safe_path(pin_path)
-    if pin_path.exists():
-        pin_path.unlink()
+    filenames = dict.fromkeys(filename for each in targets for filename in _pin_paths(each))
+    cleared = False
+    for filename in filenames:
+        pin_path = name_dir / filename
+        _safe_path(pin_path)
+        if pin_path.exists():
+            pin_path.unlink()
+            cleared = True
+    if cleared:
         _sync_directory(name_dir)
-        return True
-    return False
+    return cleared
 
 
 def _valid_utc_stamp(value: object) -> str | None:
@@ -254,13 +280,26 @@ def removal_marker(at_utc: datetime | str, reason: str | None = None) -> tuple[s
     return stamp, data
 
 
+def _removed_at(name_dir: Path) -> str | None:
+    try:
+        value = _json(_read(name_dir / REMOVED_FILE, REMOVED_LIMIT))
+        return _valid_utc_stamp(value.get("removed_at")) if isinstance(value, dict) else None
+    except (*_READ_ERRORS, TenantCatalogError):
+        return None
+
+
 def mark_removed(root: str | Path, tenant_id: str, name: str, at_utc: datetime | str,
                  *, reason: str | None = None) -> dict:
+    """Hide the tool first, then clear every target's pin; a repeat call keeps the first marker."""
     stamp, data = removal_marker(at_utc, reason)
     name_dir = _tool_dir(root, tenant_id, name)
     if not name_dir.is_dir():
         raise TenantCatalogError("tool_not_found")
-    _atomic_replace(name_dir, REMOVED_FILE, data, prefix=".removed-")
+    existing = _removed_at(name_dir) if is_removed(name_dir) else None
+    if existing is None:
+        _atomic_replace(name_dir, REMOVED_FILE, data, prefix=".removed-")
+    else:
+        stamp = existing
     clear_pin(root, tenant_id, name)
     return {"name": name, "removed": True, "removed_at": stamp}
 
@@ -270,6 +309,8 @@ def clear_removed(root: str | Path, tenant_id: str, name: str) -> bool:
     marker = name_dir / REMOVED_FILE
     _safe_path(marker)
     if marker.exists():
+        # A removal that stopped before clearing pins must not resurrect them on restore.
+        clear_pin(root, tenant_id, name)
         marker.unlink()
         _sync_directory(name_dir)
         return True
@@ -292,7 +333,7 @@ def list_versions(root: str | Path, tenant_id: str, *, include_revoked: bool = F
             if not tool_envelopes.valid_identity(name_dir.name, "0.0.0"):
                 continue
             _safe_path(name_dir)
-            pinned = read_pin(root, tenant_id, name_dir.name)
+            pins = read_pins(root, tenant_id, name_dir.name)
             removed = is_removed(name_dir)
             for version_dir in tool_envelopes._directories(name_dir, VERSION_SCAN_LIMIT if name is not None else 50):
                 entry = _entry(root, tenant_id, name_dir.name, version_dir.name,
@@ -306,7 +347,8 @@ def list_versions(root: str | Path, tenant_id: str, *, include_revoked: bool = F
                     result.append({"name": name_dir.name, "version": version_dir.name,
                                    "package_digest": value["package"]["package_digest"],
                                    "signed_at": value["signed_at"], "target": entry_target,
-                                   "pinned": version_dir.name == pinned and not is_rev,
+                                   "pinned": (version_dir.name == pins.get(entry_target)
+                                              and not is_rev and not removed),
                                    "removed": removed})
                     if include_revoked:
                         result[-1]["revoked"] = is_rev
@@ -342,8 +384,8 @@ def list_latest_versions(root: str | Path, tenant_id: str, *, target: str | None
             _safe_path(name)
             versions = [version.name for version in tool_envelopes._directories(name, VERSION_SCAN_LIMIT)
                         if tool_envelopes.valid_identity(name.name, version.name)]
-            pinned = read_pin(root, tenant_id, name.name)
             for selected_target in sorted(VALID_TARGETS) if target is None else (target,):
+                pinned = read_pin(root, tenant_id, name.name, selected_target)
                 if pinned is not None and pinned in versions:
                     entry = _entry(root, tenant_id, name.name, pinned, revoked)
                     if entry is not None and _entry_target(name / pinned) == selected_target:
@@ -397,10 +439,13 @@ def list_tool_versions(root: str | Path, tenant_id: str, name: str,
             items.append({"name": name, "version": version_dir.name,
                           "package_digest": value["package"]["package_digest"],
                           "signed_at": value["signed_at"], "target": entry_target})
-        pinned = read_pin(root, tenant_id, name)
-        active_pin = pinned if any(item["version"] == pinned for item in items) else None
+        pins = read_pins(root, tenant_id, name)
         for item in items:
-            item["pinned"] = item["version"] == active_pin
+            item["pinned"] = item["version"] == pins.get(item["target"])
+        # pinned_version names only the requested target's active pin; across every target it is
+        # None (each item carries its own target and pinned flag), so no pin reads as another's.
+        active_pin = (next((item["version"] for item in items if item["pinned"]), None)
+                      if target is not None else None)
         return {"name": name, "pinned_version": active_pin,
                 "versions": sorted(items, key=lambda item: _semver(item["version"]), reverse=True)}
     except (*_READ_ERRORS, TenantCatalogError):
@@ -619,9 +664,13 @@ def write_version(root: str | Path, tenant_id: str, name: str, version: str,
         _safe_path(destination)
         if destination.exists():
             raise TenantCatalogError("version_exists")
-        temporary.rename(destination)
         marker = destination.parent / REMOVED_FILE
         _safe_path(marker)
+        if marker.exists():
+            # Clear pins a stopped removal left behind before anything becomes visible again;
+            # a failure here aborts before the version lands, so a retry starts clean.
+            clear_pin(root, tenant_id, name)
+        temporary.rename(destination)
         if marker.exists():
             marker.unlink()
         _sync_directory(destination.parent)

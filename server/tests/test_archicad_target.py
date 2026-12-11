@@ -759,7 +759,7 @@ def test_pin_and_removal_inputs_accepted_by_api_round_trip(tmp_path, monkeypatch
 
     pinned = client.put(f"/api/author/branch-tools/{NAME}/pin", json={"version": longest})
     assert pinned.status_code == 200, pinned.text
-    assert tenant_catalog.read_pin(root, tenant_id, NAME) == longest
+    assert tenant_catalog.read_pin(root, tenant_id, NAME, "archicad") == longest
     served = client.get("/api/tool-envelopes/tenant?target=archicad").json()["tools"]
     assert [(item["version"], item["pinned"]) for item in served] == [(longest, True)]
     with pytest.raises(tenant_catalog.TenantCatalogError, match="invalid_identity"):
@@ -776,3 +776,113 @@ def test_pin_and_removal_inputs_accepted_by_api_round_trip(tmp_path, monkeypatch
     marker = json.loads((root / tenant_id / NAME / tenant_catalog.REMOVED_FILE).read_text())
     assert marker["reason"] == reason
     assert client.get("/api/tool-envelopes/tenant?target=archicad").json()["tools"] == []
+
+
+def _write_tenant_version(root, tenant_id, signer, name, version, target):
+    package = f"{name}:{version}".encode()
+    digest = hashlib.sha256(package).hexdigest()
+    envelope = online_signer.sign_envelope_v2(
+        signer, name=name, version=version, package_digest=digest,
+        tiers=["studio_free"], audience_tenant=tenant_id, signed_at="2026-12-10T00:00:00Z")
+    tenant_catalog.write_version(root, tenant_id, name, version, package, envelope, digest, target=target)
+    return digest
+
+
+def _branch_tools_client(monkeypatch, root, tenant_id):
+    tenant = deps.TenantContext(tenant_id, subject="auth0|owner", tier="hosted_pro")
+    monkeypatch.setenv("LEAF_PLUGIN_BUILDER", "all")
+    monkeypatch.setenv("LEAF_TENANT_TOOLS_DIR", str(root))
+    monkeypatch.setattr(author_router, "_admit_review_call", lambda _: True)
+    monkeypatch.setattr(customization_service, "_binding",
+                        lambda ctx: TenantBinding(str(ctx), ctx.subject, "owner", True))
+    app = FastAPI()
+    app.include_router(tools_router.router)
+    app.include_router(author_router.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: tenant
+    return TestClient(app)
+
+
+def test_workspace_pins_are_per_target_and_never_cross(tmp_path, monkeypatch):
+    # Invariant: pinning one target's version never moves another target's pin (rollback holds).
+    tenant_id = "55555555-5555-4555-8555-555555555555"
+    root = tmp_path / "t"
+    signer = online_signer.LocalKeySigner(ec.generate_private_key(ec.SECP256R1()))
+    for version, target in (("1.0.0", "branch"), ("1.1.0", "branch"),
+                            ("2.0.0", "archicad"), ("2.1.0", "archicad")):
+        _write_tenant_version(root, tenant_id, signer, NAME, version, target)
+    client = _branch_tools_client(monkeypatch, root, tenant_id)
+    pin_url = f"/api/author/branch-tools/{NAME}/pin"
+
+    def served(target):
+        return [(item["version"], item["pinned"]) for item in client.get(
+            f"/api/tool-envelopes/tenant?target={target}").json()["tools"]]
+
+    assert client.put(pin_url, json={"version": "1.0.0"}).json()["target"] == "branch"
+    assert client.put(pin_url, json={"version": "2.0.0"}).json()["target"] == "archicad"
+    assert served("branch") == [("1.0.0", True)]
+    assert served("archicad") == [("2.0.0", True)]
+    for target, version in (("branch", "1.0.0"), ("archicad", "2.0.0")):
+        listed = client.get(f"/api/tool-envelopes/tenant/{NAME}/versions?target={target}").json()
+        assert listed["pinned_version"] == version
+    assert client.delete(f"{pin_url}?target=bogus").status_code == 400
+    assert client.delete(f"{pin_url}?target=archicad").json()["cleared"] is True
+    assert served("archicad") == [("2.1.0", False)]
+    assert served("branch") == [("1.0.0", True)]
+
+    # The legacy single pin file is the Branch pin only; the per-target file wins and both clear together.
+    assert client.delete(pin_url).json()["cleared"] is True
+    legacy = root / tenant_id / NAME / tenant_catalog.PIN_FILE
+    legacy.write_text("1.0.0\n")
+    assert served("branch") == [("1.0.0", True)]
+    assert served("archicad") == [("2.1.0", False)]
+    assert client.put(pin_url, json={"version": "1.1.0"}).status_code == 200
+    assert served("branch") == [("1.1.0", True)]
+    assert client.delete(f"{pin_url}?target=branch").json()["cleared"] is True
+    assert not legacy.exists()
+    assert served("branch") == [("1.1.0", False)]
+
+
+def test_remove_with_revoke_hides_first_and_a_repeat_finishes(tmp_path, monkeypatch):
+    # Invariant: a removal that fails mid-way never leaves the tool visible with some versions revoked.
+    tenant_id = "66666666-6666-4666-8666-666666666666"
+    root = tmp_path / "t"
+    signer = online_signer.LocalKeySigner(ec.generate_private_key(ec.SECP256R1()))
+    for version, target in (("1.0.0", "branch"), ("2.0.0", "archicad")):
+        _write_tenant_version(root, tenant_id, signer, NAME, version, target)
+    client = _branch_tools_client(monkeypatch, root, tenant_id)
+    monkeypatch.setattr(online_signer, "configured_signer", lambda: signer)
+    assert client.put(f"/api/author/branch-tools/{NAME}/pin", json={"version": "2.0.0"}).status_code == 200
+    real_sign = online_signer.sign_revocations
+
+    def signing_down(*_args, **_kwargs):
+        raise online_signer.SignerUnavailable("signing down")
+
+    monkeypatch.setattr(online_signer, "sign_revocations", signing_down)
+    remove_url = f"/api/author/branch-tools/{NAME}/remove"
+    failed = client.post(remove_url, json={"reason": "kill", "revoke": True})
+    assert failed.status_code == 503, failed.text
+    body = failed.json()
+    assert body["reason_code"] == "signer_unavailable"
+    assert body["partial"] is True and body["removed"] is True
+    assert body["revoked_versions"] == []
+    assert body["pending_versions"] == ["1.0.0", "2.0.0"]
+    assert client.get("/api/tool-envelopes/tenant?target=all").json()["tools"] == []
+    assert tenant_catalog.revocations_bytes(root, tenant_id) is None
+    assert set(tenant_catalog.read_pins(root, tenant_id, NAME).values()) == {None}
+
+    monkeypatch.setattr(online_signer, "sign_revocations", real_sign)
+    done = client.post(remove_url, json={"reason": "kill", "revoke": True})
+    assert done.status_code == 200, done.text
+    assert done.json()["revoked_versions"] == ["1.0.0", "2.0.0"]
+    assert done.json()["removed_at"] == body["removed_at"]
+    entries = client.get("/api/tool-envelopes/tenant/revocations").json()["entries"]
+    assert {entry["version"] for entry in entries} == {"1.0.0", "2.0.0"}
+    again = client.post(remove_url, json={"reason": "kill", "revoke": True})
+    assert again.status_code == 200 and again.json()["revoked_versions"] == []
+
+    # A pin a stopped removal left behind never resurfaces when a new version restores the tool.
+    (root / tenant_id / NAME / tenant_catalog._pin_file("archicad")).write_text("2.0.0\n")
+    _write_tenant_version(root, tenant_id, signer, NAME, "2.1.0", "archicad")
+    assert tenant_catalog.read_pin(root, tenant_id, NAME, "archicad") is None
+    assert [(item["version"], item["pinned"]) for item in client.get(
+        "/api/tool-envelopes/tenant?target=archicad").json()["tools"]] == [("2.1.0", False)]
