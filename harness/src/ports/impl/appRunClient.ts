@@ -1030,6 +1030,13 @@ export class HttpAppRunClient implements AppRunClient {
           : {}),
       },
     );
+    if (response.status === 200 && response.body.ok === true && response.body.version) {
+      const producer = response.body.producer as Record<string, unknown> | undefined;
+      const version = response.body.version as Record<string, unknown>;
+      return { job_id: String(producer?.request_id ?? version.version_id ?? "sync"),
+        status: "complete", result: response.body.result as SubmitRunResponse["result"],
+        version, drawing_mutated: true };
+    }
     if (response.status !== 202) {
       throw new AppRunClientError("app run submission was not accepted", response.status);
     }
@@ -1058,6 +1065,13 @@ export class HttpAppRunClient implements AppRunClient {
       await new Promise((r) => setTimeout(r, 250));
     }
     return { job_id: jobId, status };
+  }
+
+  async createBlankDrawing(tenantId: string, body: import("../index.js").CreateBlankDrawingInput,
+    authority: { sessionId: string; turnId: string }, idempotencyKey: string): Promise<Record<string, unknown>> {
+    return (await this.requestWithStatus(tenantId, "POST", "/api/projects/blank-drawing", body,
+      { "x-authority-session-id": authority.sessionId, "x-authority-turn-id": authority.turnId,
+        "idempotency-key": idempotencyKey })).body;
   }
 
   async proposeOverlay(

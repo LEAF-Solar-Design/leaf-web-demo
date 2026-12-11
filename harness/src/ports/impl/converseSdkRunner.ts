@@ -9,7 +9,7 @@ import {
 } from "../../vendor/mushy-author/ports/impl/converseSdkRunner.js";
 import type { ConverseSdkRunnerOptions } from "../../vendor/mushy-author/ports/impl/converseSdkRunner.js";
 import type { ConverseRunInput, ConverseRunnerEvent } from "../index.js";
-import { AuthorStageStatusInput, ViewControlInput, SPINE_TOOL_NAMES, ProjectPhotoAssignmentRequest, PHOTO_ASSIGNMENT_FAILURE, PHOTO_ASSIGNMENT_SUMMARY } from "../index.js";
+import { AuthorStageStatusInput, ViewControlInput, CreateBlankDrawingInput, SPINE_TOOL_NAMES, ProjectPhotoAssignmentRequest, PHOTO_ASSIGNMENT_FAILURE, PHOTO_ASSIGNMENT_SUMMARY } from "../index.js";
 import { ProjectPhotoInspectionShape, photoRequest, projectPhotoResult, PHOTO_FAILURE, type PhotoContent } from "../../agent/projectPhotoInspection.js";
 import { DEVICE_TOOL_INPUTS, DEVICE_TOOL_OPERATIONS } from "../../agent/deviceTools.js";
 import type { DeviceToolName } from "../../agent/deviceTools.js";
@@ -141,6 +141,11 @@ export class ConverseSdkRunner {
                       return { behavior: "deny", message: "View control unavailable." };
                     }
                   }
+                  if (name === "create_blank_drawing" || name.endsWith("__create_blank_drawing")) {
+                    if (name !== "mcp__spine__create_blank_drawing" || !CreateBlankDrawingInput.safeParse(args).success) {
+                      return { behavior: "deny", message: "Blank drawing request invalid." };
+                    }
+                  }
                   return prior(name, args);
                 },
               } });
@@ -240,6 +245,24 @@ export class ConverseSdkRunner {
               if (tools.some(tool => tool?.name === "view_control")) {
                 throw new Error("Duplicate view control tool");
               }
+              if (tools.some(tool => tool?.name === "create_blank_drawing")) {
+                throw new Error("Duplicate blank drawing tool");
+              }
+              if (input.tools.list().includes("create_blank_drawing")) tools.push(target.tool(
+                "create_blank_drawing",
+                "Create a clean blank DXF in the current project or a new project. The current project's previous drawing version remains restorable.",
+                CreateBlankDrawingInput.shape,
+                async args => {
+                  const parsed = CreateBlankDrawingInput.safeParse(args);
+                  const failure: TextResult = { content: [{ type: "text", text: "Blank drawing request invalid." }], isError: true };
+                  if (!parsed.success) return failure;
+                  try {
+                    const result = await input.tools.execute("create_blank_drawing", parsed.data);
+                    return { content: [{ type: "text", text: result.content }],
+                      ...(result.isError !== undefined ? { isError: result.isError } : {}) };
+                  } catch { return failure; }
+                },
+              ));
               if (input.tools.list().includes("view_control")) tools.push(target.tool(
                 "view_control",
                 "Move the user's drawing view in the CAD workspace: fit the whole drawing, zoom in or out, or zoom to a named layer (the app computes the layer's extent). Use it when the user asks to open, show, find or zoom to something. It changes only the view, never the drawing. The app applies it; if the result says the view did not change, tell the user why.",

@@ -976,6 +976,7 @@ def _dispatch_backedge_route(method: str, path: str) -> bool:
     if method == "POST":
         if path in (
             "/api/run",
+            "/api/projects/blank-drawing",
             "/api/author",
             "/api/author/publication-requests",
             "/api/platform/customize",

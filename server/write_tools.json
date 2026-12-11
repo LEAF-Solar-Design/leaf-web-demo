@@ -2,6 +2,22 @@
   "_note": "Tracked, server-lane seed registry for drawing.write tools (M2). deps.all_tools() folds these in additively so /api/run resolves them by name. Read tools stay in engine/registry.json; authored tools stay in the gitignored authored_tools.json.",
   "tools": [
     {
+      "name": "edit-drawing-entities",
+      "version": "1.0.0",
+      "description": "Add, move, delete and relayer drawing entities in one immutable edit.",
+      "kind": "script",
+      "engine_op": "edit_drawing_entities",
+      "entry": "builtins/edit_drawing_entities.py",
+      "params": {"type": "object", "properties": {
+        "added": {"type": "array"}, "removed": {"type": "array"},
+        "remove_layers": {"type": "array"}, "moved": {"type": "array"},
+        "set_layer": {"type": "array"}, "set_color": {"type": "array"},
+        "set_linetype": {"type": "array"}, "set_lineweight": {"type": "array"}
+      }, "additionalProperties": false},
+      "returns": {"type": "object"},
+      "capabilities": ["drawing.write"]
+    },
+    {
       "name": "solar-string-tags",
       "version": "1.0.0",
       "description": "Publish visible circuit TEXT tags on a source drawing.",

@@ -4,14 +4,14 @@ from __future__ import annotations
 import logging
 import math
 import re
-from typing import Annotated, Optional
+from typing import Annotated, Optional, Literal, List
 from uuid import UUID, uuid5
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 from psycopg import Error as PostgresError
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
 
 import deps
 from demo_actor import DemoActorRefused, is_demo_context, resolve_demo_actor, require_demo_project
@@ -49,7 +49,7 @@ _FAILURES = {
 async def no_store_responses(request: Request, call_next):
     """Keep authentication and validation responses on these paths uncached too."""
     response = await call_next(request)
-    if _PROJECT_DRAWING_PATH.fullmatch(request.url.path):
+    if request.url.path == "/api/projects/blank-drawing" or _PROJECT_DRAWING_PATH.fullmatch(request.url.path):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -72,6 +72,75 @@ class CheckoutRequest(BaseModel):
             raise ValueError("TTL must be finite") from None
         return value
 
+
+class BlankDrawingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target: Literal["current_project", "new_project"] = "current_project"
+    project_id: Optional[UUID] = None
+    name: Optional[StrictStr] = Field(default=None, min_length=1, max_length=120)
+    layers: Optional[List[StrictStr]] = None
+    insunits: Optional[StrictInt] = Field(default=None, ge=0, le=24)
+
+
+@router.post("/api/projects/blank-drawing", status_code=201)
+def blank_drawing_route(req: BlankDrawingRequest,
+                        tenant=Depends(deps.require_active_tenant),
+                        authority_session_id: Optional[str] = Header(default=None, alias="X-Authority-Session-Id"),
+                        authority_turn_id: Optional[str] = Header(default=None, alias="X-Authority-Turn-Id"),
+                        idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+                        x_checkout_capability: Optional[str] = Header(default=None)):
+    import entitlements
+    import session_policy
+    import session_store
+    import project_blank_drawing as blank
+
+    resolved = deps.backedge_run_identity(tenant, authority_session_id, authority_turn_id)
+    if resolved is None:
+        raise HTTPException(status_code=403, detail="active turn authority required")
+    tier = entitlements.resolve_tier(resolved)
+    roles, elevated = entitlements.resolve_roles(resolved)
+    if not entitlements.entitlements_for(tier, roles, elevated).get("run_write", False):
+        raise HTTPException(status_code=403, detail="entitlement_required")
+    key = (idempotency_key or "").strip()
+    if not key or len(key) > 128:
+        raise HTTPException(status_code=422, detail="Idempotency-Key required")
+    request_id = uuid5(UUID(str(resolved)), "blank-drawing:" + key)
+    backedge = bool(getattr(tenant, "backedge", False))
+    auto_checkout = False
+    project_id = req.project_id
+    if backedge:
+        session = session_store.get_session(authority_session_id)
+        if (not isinstance(session, dict) or session.get("project_id") is None
+                or session_policy.get_policy(authority_session_id, str(resolved)) != "studio_direct"):
+            raise HTTPException(status_code=403, detail="checkout_custody_required")
+        try:
+            if service.platform_link.require_project_session_access(session, resolved, write=True) is None:
+                raise HTTPException(status_code=403, detail="project access denied")
+        except service.platform_link.ProjectSessionForbidden:
+            raise HTTPException(status_code=403, detail="project access denied") from None
+        if project_id is not None and str(project_id) != str(session["project_id"]):
+            raise HTTPException(status_code=409, detail="selected project mismatch")
+        project_id = UUID(str(session["project_id"]))
+        auto_checkout = True
+    if req.target == "current_project" and project_id is None:
+        raise HTTPException(status_code=422, detail="project_id required")
+
+    def operation():
+        if req.target == "new_project":
+            return blank.create_as_new_project(resolved, name=req.name or "Blank project",
+                layers=req.layers or ("0",), insunits=req.insunits, request_id=request_id)
+        return blank.create_in_current_project(resolved, project_id, name=req.name or "blank",
+            layers=req.layers or ("0",), insunits=req.insunits, request_id=request_id,
+            auto_checkout=auto_checkout, capability=x_checkout_capability)
+
+    try:
+        return JSONResponse(status_code=201, content=with_envelope_fields(operation()), headers=_NO_STORE)
+    except service.platform_link.ProjectSessionForbidden:
+        raise HTTPException(status_code=403, detail="project access denied") from None
+    except service.ProjectContextError as exc:
+        return _dispatch(lambda: (_ for _ in ()).throw(exc))
+    except ValueError as exc:
+        return JSONResponse(status_code=422, content={"detail": str(exc)}, headers=_NO_STORE)
 
 def _headers(tenant, project_id, org_header, project_header):
     try:

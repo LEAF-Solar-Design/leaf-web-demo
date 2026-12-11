@@ -18,7 +18,7 @@ import { z } from "zod";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
 import { BuildPlan, PLAN_CONFIRMATION_TTL_S, PlanBuildRequest, Questions, TurnAnswers, planDigest, planModeEnabled } from "../ports/index.js";
 import { ProjectPhotoInspection, photoRequest, PHOTO_FAILURE } from "./projectPhotoInspection.js";
-import { INTEGRATION_TOOL_INPUTS, SPINE_TOOL_NAMES as BASE_SPINE_TOOL_NAMES, ViewControlInput, ProjectPhotoAssignmentRequest, PHOTO_ASSIGNMENT_FAILURE, PHOTO_ASSIGNMENT_SUMMARY, type ProjectPhotoAssignmentInput } from "../ports/index.js";
+import { INTEGRATION_TOOL_INPUTS, SPINE_TOOL_NAMES as BASE_SPINE_TOOL_NAMES, ViewControlInput, CreateBlankDrawingInput, ProjectPhotoAssignmentRequest, PHOTO_ASSIGNMENT_FAILURE, PHOTO_ASSIGNMENT_SUMMARY, type ProjectPhotoAssignmentInput } from "../ports/index.js";
 import {
   DEVICE_TOOL_GUIDANCE, DEVICE_TOOL_INPUTS, DEVICE_TOOL_OPERATIONS,
   DeviceToolResponse, deviceToolError, isDeviceTool,
@@ -1058,6 +1058,8 @@ export class ConverseLoop {
           return { action: "read_platform_state", args: { what: "capabilities" } };
         case "job_status":
           return { action: "read_platform_state", args: { what: "jobs" } };
+        case "create_blank_drawing":
+          return { action: "create_blank_drawing", args: CreateBlankDrawingInput.parse(args) };
         case "author_stage_status":
           authorStageStatusId(args);
           return { action: "read_platform_state", args: { what: "jobs" } };
@@ -1347,6 +1349,7 @@ export class ConverseLoop {
       let result: SpineToolResult;
       let pageProposalResult: Record<string, unknown> | undefined;
       let authoredViewResult: Record<string, unknown> | undefined;
+      let drawingMutationResult: Record<string, unknown> | undefined;
       let viewRequest: ({ contract: "leaf.view-request.v1" } & ViewControlInput) | undefined;
       let ownsProposal = false;
       try {
@@ -1616,6 +1619,7 @@ export class ConverseLoop {
               ...instant,
               capturePageProposal: value => { pageProposalResult = value; },
               captureAuthoredView: value => { authoredViewResult = value; },
+              captureDrawingMutation: value => { drawingMutationResult = value; },
             },
           );
         }
@@ -1653,6 +1657,7 @@ export class ConverseLoop {
         ...(tool === "view_control" && !result.isError && viewRequest ? { result: viewRequest } : {}),
         ...(tool === "run_capability" && !result.isError && authoredViewResult
           ? { result: authoredViewResult } : {}),
+        ...(drawingMutationResult && !result.isError ? { result: drawingMutationResult, drawing_mutated: true } : {}),
         ...((tool === "propose_project_page" || tool === "propose_project_photo_assignments") && !result.isError && pageProposalResult
           ? { result: pageProposalResult } : {}),
       });
@@ -1692,6 +1697,7 @@ export class ConverseLoop {
       pageProposalSource?: PageProposalSource;
       capturePageProposal?: (value: Record<string, unknown>) => void;
       captureAuthoredView?: (value: Record<string, unknown>) => void;
+      captureDrawingMutation?: (value: Record<string, unknown>) => void;
       runInvocations?: Map<string, { ordinal: number; open: boolean }>;
     },
   ): Promise<SpineToolResult> {
@@ -1699,6 +1705,22 @@ export class ConverseLoop {
     const tenantId = ctx.session.tenant_id;
 
     switch (tool) {
+      case "create_blank_drawing": {
+        const body = CreateBlankDrawingInput.parse(args);
+        if (!ctx.authoritySessionId || !ctx.authorityTurnId || !appRun.createBlankDrawing) {
+          return err("Blank drawing creation is unavailable.");
+        }
+        const response = await appRun.createBlankDrawing(tenantId, body,
+          { sessionId: ctx.authoritySessionId, turnId: ctx.authorityTurnId },
+          `blank-drawing:${ctx.authoritySessionId}:${ctx.turnId}`);
+        if (response.ok !== true) return err("Blank drawing creation failed.");
+        ctx.captureDrawingMutation?.({ drawing_mutated: true, target: body.target,
+          project_id: response.project_id, drawing_id: response.drawing_id,
+          version: response.drawing_version,
+          ...(response.project_created && response.project ? { project_created: response.project } : {}) });
+        return ok(JSON.stringify({ ok: true, target: body.target, project_id: response.project_id,
+          drawing_id: response.drawing_id, version: response.drawing_version }));
+      }
       case "propose_project_photo_assignments":
         return err(PHOTO_ASSIGNMENT_FAILURE); // Only the bound per-turn executor may propose.
       case "inspect_project_photo":
@@ -1950,6 +1972,9 @@ export class ConverseLoop {
           return dispatchRefusal(error);
         }
         await ctx.emit("job_linked", { job_id: res.job_id, tool: target });
+        if (res.drawing_mutated === true && res.status === "complete") {
+          ctx.captureDrawingMutation?.({ drawing_mutated: true, tool: target, version: res.version });
+        }
         if (capability === "drawing.read") {
           const terminal = await this.pollReadJob(appRun, tenantId, res.job_id);
           if (terminal.status === "complete" || (!terminal.ok && terminal.status === "failed")) readRun?.settle();
@@ -2472,6 +2497,8 @@ function argsSummary(tool: SpineToolName, args: Record<string, unknown>): string
       return "import project original";
     case "integration_save_element":
       return "save dataset element";
+    case "create_blank_drawing":
+      return `new blank drawing (${String(args.target ?? "current_project")})`;
     case "catalog_search":
       return `query="${truncate(String(args.query ?? ""), 60)}"`;
     case "drawing_state":
