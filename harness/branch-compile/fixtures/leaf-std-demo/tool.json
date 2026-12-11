@@ -1,0 +1,30 @@
+{
+  "name": "leaf-std-demo",
+  "version": "1.0.0",
+  "description": "Build smoke for the vetted leaf-std pieces: draws a grid of filled, labelled cells and reports closed polyline areas.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "rows": { "type": "integer", "minimum": 1, "maximum": 50, "default": 2 },
+      "cols": { "type": "integer", "minimum": 1, "maximum": 50, "default": 3 },
+      "width": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20 },
+      "height": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 10 },
+      "label": { "type": "string", "default": "CELL" },
+      "handle": { "type": "string", "default": "" }
+    },
+    "additionalProperties": false
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "min_release": 2023, "min_host_api": 1 },
+  "timeout_ms": 30000,
+  "idempotent": false,
+  "provenance": {
+    "author": "agent",
+    "session": "pieces-std-20261211",
+    "created": "2026-12-11T00:00:00Z",
+    "modified": "2026-12-11T00:00:00Z"
+  },
+  "review": { "status": "unreviewed" }
+}
