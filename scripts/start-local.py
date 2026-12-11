@@ -149,8 +149,11 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
             "LEAF_BROKER_SECRET": identity["broker_secret"],
             "LEAF_LOCAL_LOGIN_DIR": str(layout["identity"]),
         })
-        env.setdefault("LEAF_CORS_ORIGINS", "http://127.0.0.1:5175,http://localhost:5175")
         for key, value in {
+                # Live local auth needs an allowlist that start-leaf.py can extend.
+                "LEAF_CORS_ORIGINS": "http://127.0.0.1:5175,http://localhost:5175",
+                # Enable uploads for single-user loopback Studio. Production defaults to disabled.
+                "LEAF_UPLOAD_IMPORT_MUTATIONS_ENABLED": "1",
                 "LEAF_CUSTOMIZATION_R5_MODE": "all",
                 "LEAF_CUSTOMIZATION_R6_MODE": "all",
                 "LEAF_CUSTOMIZATION_DB": str(layout["state"] / "customization.db"),
