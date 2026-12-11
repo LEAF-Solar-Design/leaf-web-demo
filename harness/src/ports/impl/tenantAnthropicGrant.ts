@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AgentGrant, GrantLease, OAuthGrantProvider } from "../index.js";
 import {
-  FileTenantProviderStore, allowedProviderHosts, isLoopbackHostname, loopbackLlmAllowed,
-  parseTenantProviderOverride, TenantProviderConfigError,
+  FileTenantProviderStore, allowedProviderHosts, parseTenantProviderOverride, TenantProviderConfigError,
 } from "./tenantProviderStore.js";
 
 /** Per-tenant SDK routing; credentials are resolved only on the trusted harness host. */
@@ -42,14 +41,10 @@ export class TenantAnthropicGrantProvider implements OAuthGrantProvider {
   private async routedGrant(tenantId: string): Promise<AgentGrant | null> {
     const raw = await this.store.get(tenantId);
     if (raw === null) return null;
-    const override = parseTenantProviderOverride(raw, allowedProviderHosts(this.env),
-      { allowLoopback: loopbackLlmAllowed(this.env) });
-    const localOpenAi = override.provider === "openai_compatible" && loopbackLlmAllowed(this.env) &&
-      isLoopbackHostname(new URL(override.base_url).hostname);
-    if (override.provider === "openai_compatible" && !localOpenAi) return null;
+    const override = parseTenantProviderOverride(raw, allowedProviderHosts(this.env));
+    if (override.provider === "openai_compatible") return null;
     const apiKey = this.env[override.api_key_env]?.trim();
     if (!apiKey) throw new TenantProviderConfigError("provider key unavailable");
-    const baseUrl = localOpenAi ? override.base_url.replace(/\/v1$/, "") : override.base_url;
-    return { kind: "api_key", apiKey, baseUrl, model: override.model };
+    return { kind: "api_key", apiKey, baseUrl: override.base_url, model: override.model };
   }
 }
