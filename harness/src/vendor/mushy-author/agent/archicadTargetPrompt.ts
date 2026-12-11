@@ -21,9 +21,9 @@ Leaf.Archicad API (the only way to touch Archicad; every call is one round trip,
 - List<ElementId> Ac.CreateSlabs(IEnumerable<IReadOnlyList<Pt>> outlines, double level, double thickness)  // one slab per closed outline (>=3 points), level = Z in m
 - List<ElementId> Ac.CreateWalls(IEnumerable<(Pt Begin, Pt End)> walls, double height, double thickness)
 - List<ElementId> Ac.CreatePolylines(IEnumerable<IReadOnlyList<Pt>> polylines)
-- List<ElementId> Ac.GetElements(string elementType)   // "Slab","Wall","Object","Zone","Polyline","Column","Beam"
+- List<ElementId> Ac.GetElements(string elementType)   // Tapir ElementType enum (exact case): "Slab","Wall","Object","Zone","PolyLine" (capital L),"Column","Beam"
 - List<ElementId> Ac.GetSelection()                    // the user's current selection
-- JsonArray Ac.GetDetails(IEnumerable<ElementId> ids)  // System.Text.Json.Nodes; raw details per element
+- JsonArray Ac.GetDetails(IEnumerable<ElementId> ids)  // System.Text.Json.Nodes; Tapir 2.2 details: polyline type is "PolyLine"; slab details return elevation in zCoordinate (with level 0), thickness, holes, and outline in polygonOutline (array of {x, y} with the closing point repeated)
 - void Ac.Delete(IEnumerable<ElementId> ids)
 - void Ac.Move(IEnumerable<ElementId> ids, double dx, double dy, double dz = 0, bool copy = false)
 - void Ac.FitInWindow()
