@@ -18,6 +18,7 @@ import { clearComposerDrafts } from './lib/composerDraft.js'
 import { clearAccountIdentity, setAccountEmail } from './auth/accountIdentity.js'
 import { clearInvestorWorkspace, INVESTOR_ORG_KEY, isInvestorSession } from './investorDemo.js'
 import { serviceSession, serviceState, serviceScope, serviceHeaders, authorityStorage } from './lib/serviceAuthSession.js'
+import { isHostAuthMode, hostAuthState, hostReauth, hostSignOut, subscribeHostAuth } from './lib/hostAuthSession.js'
 import {
   stageCheckoutAuthReturn,
   clearCheckoutAuthReturn,
@@ -65,7 +66,7 @@ function trackAuthCompleted(ok) {
 const humanAuthConfigured = !!(DOMAIN && CLIENT_ID && AUDIENCE)
 // True only after a loopback page confirmed start-local's one-time sign-in route.
 let localLoginAvailable = false
-export let authConfigured = humanAuthConfigured || serviceState().mode
+export let authConfigured = humanAuthConfigured || serviceState().mode || isHostAuthMode()
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 
@@ -96,9 +97,17 @@ const beforeLogoutListeners = new Set()
 
 serviceSession().subscribe(() => {
   const state = serviceState()
-  authConfigured = humanAuthConfigured || state.mode || localLoginAvailable
+  authConfigured = humanAuthConfigured || state.mode || isHostAuthMode() || localLoginAvailable
   for (const listener of tokenStoredListeners) {
     try { listener(state.identity ? `service:${state.selector}:${state.generation}` : null) } catch { /* observer */ }
+  }
+  if (typeof window !== 'undefined') window.dispatchEvent(new window.Event('leaf:active-scope'))
+})
+
+subscribeHostAuth(() => {
+  authConfigured = humanAuthConfigured || serviceState().mode || isHostAuthMode() || localLoginAvailable
+  for (const listener of tokenStoredListeners) {
+    try { listener(hostAuthState().signedIn ? `host:${hostAuthState().generation}` : null) } catch { /* observer */ }
   }
   if (typeof window !== 'undefined') window.dispatchEvent(new window.Event('leaf:active-scope'))
 })
@@ -228,6 +237,7 @@ export function subscribeTokenStored(listener) {
 }
 
 export function storeToken(token, win = window) {
+  if (isHostAuthMode()) return false
   try { win.localStorage.setItem(JWT_KEY, token) } catch { return false }
   serviceSession().human()
   for (const listener of tokenStoredListeners) {
@@ -290,6 +300,7 @@ export function preloadAuthClient() {
 }
 
 export async function loginWithPopupFromClick() {
+  if (isHostAuthMode()) { hostReauth(); return { ok: true } }
   if (!humanAuthConfigured) return { ok: false, reason: 'unconfigured' }
   serviceSession().human()
   let popup
@@ -316,6 +327,7 @@ export async function login() {
   // Keep the no-argument declaration used by the checkout wiring checker.
   const { isCurrent = () => true } = arguments[0] || {}
   if (!isCurrent()) return
+  if (isHostAuthMode()) { hostReauth(); return }
   serviceSession().human()
   if (!humanAuthConfigured) {
     const { promptLocalLogin } = await import('./localLogin.js')
@@ -364,7 +376,7 @@ export function safeLocalReturnTo(value, fallback = '/') {
 // and return true so the caller can reload into an authenticated session.
 export async function handleRedirectCallback() {
   const { isCurrent = () => true } = arguments[0] || {}
-  if (!humanAuthConfigured || !isCurrent()) return false
+  if (isHostAuthMode() || !humanAuthConfigured || !isCurrent()) return false
   const q = window.location.search
   if (!isAuthRedirectCallback(q)) return false
   serviceSession().human()
@@ -372,12 +384,14 @@ export async function handleRedirectCallback() {
   const clean = () => window.history.replaceState({}, document.title, safeLocalReturnTo(returnTo, '/'))
   try {
     const c = await client()
-    if (!c || !isCurrent()) return false
+    if (!c || !isCurrent() || isHostAuthMode()) return false
     const result = await c.handleRedirectCallback()
-    if (!isCurrent()) return false
+    if (!isCurrent() || isHostAuthMode()) return false
     returnTo = result?.appState?.returnTo || returnTo
-    const token = await c.getTokenSilently({ authorizationParams: { audience: await resolveAudience() } })
-    if (!isCurrent()) return false
+    const audience = await resolveAudience()
+    if (!isCurrent() || isHostAuthMode()) return false
+    const token = await c.getTokenSilently({ authorizationParams: { audience } })
+    if (!isCurrent() || isHostAuthMode()) return false
     if (token) storeToken(token)
     if (token) completeCheckoutAuthReturn()
     clean()
@@ -385,12 +399,12 @@ export async function handleRedirectCallback() {
     if (token) {
       try {
         const user = await c.getUser()
-        if (isCurrent()) setAccountEmail(user?.email)
+        if (isCurrent() && !isHostAuthMode()) setAccountEmail(user?.email)
       } catch { /* account display must not prevent authentication */ }
     }
-    return !!token
+    return !isHostAuthMode() && !!token
   } catch (error) {
-    if (!isCurrent()) return false
+    if (!isCurrent() || isHostAuthMode()) return false
     // Auth0's authentication error type carries the transaction appState. Restore
     // its exact local target and permit one clean reload so a checkout fallback
     // is not stranded when the user cancels Universal Login.
@@ -407,6 +421,7 @@ export async function handleRedirectCallback() {
 }
 
 export function isSignedIn() {
+  if (isHostAuthMode()) return hostAuthState().signedIn
   const service = serviceState()
   if (service.mode) return !!service.identity
   try { return !!localStorage.getItem(JWT_KEY) } catch { return false }
@@ -415,6 +430,12 @@ export function isSignedIn() {
 // Clear the local token and (best-effort) end the Auth0 session, returning to
 // the app origin -- which comes back up in the calm signed-out gate.
 export async function logout(hint) {
+  if (isHostAuthMode()) {
+    for (const listener of beforeLogoutListeners) { try { await listener() } catch { /* observer */ } }
+    clearAccountIdentity()
+    hostSignOut()
+    return
+  }
   clearCheckoutAuthReturn()
   const service = serviceState()
   let investor = !service.mode && (hint?.investor === true || isInvestorSession())

@@ -593,7 +593,9 @@ export default function LeafPlatformScene() {
       })
       const snapshot = await editor.readVersion(scope.input_version_id)
       if (!stillSignedIn()) return
-      const outcome = await bridge.openSnapshot(snapshot, ready, stillSignedIn)
+      const outcome = await bridge.openSnapshot(ready.protocolVersion === 'leaf.web-bridge.v2'
+        ? { versionId: snapshot.versionId, expectedSha256: snapshot.source_sha256 }
+        : snapshot, ready, stillSignedIn)
       if (stillSignedIn()) setSnapshotOutcome({ org: scope.organization_id, status: outcome.status })
     }, 'open_snapshot')
   }

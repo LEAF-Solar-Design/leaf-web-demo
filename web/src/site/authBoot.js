@@ -11,8 +11,8 @@
 // 401s later the session controller was latched into `required` holding a valid
 // token, and the user sat on a signed-out-looking surface until a manual reload.
 //
-// The gate is armed by the callback QUERY, not by the path, so the token is
-// persisted before the first authed render on every landing.
+// The gate is armed by the callback QUERY on browser routes, so the token is
+// persisted before the first authed render. The bridge route belongs to host auth.
 
 import { isAuthRedirectCallback } from '../auth.js'
 
@@ -38,6 +38,10 @@ export function shouldDeferForAuthCallback(search = window.location.search) {
   return isAuthRedirectCallback(search)
 }
 
+export function armsAuthCallback(search, path) {
+  return shouldDeferForAuthCallback(search) && path !== '/app/leaf-platform' && path !== '/app/leaf-platform/'
+}
+
 // BOOT BACK-COMPAT: any of ?fixture= ?dev= ?drawing= (or ?demo=/?ops= off /try)
 // boots straight into the console regardless of path. An auth callback also
 // boots the console, but only AFTER shouldDeferForAuthCallback clears -- the
@@ -49,6 +53,7 @@ export function shouldDeferForAuthCallback(search = window.location.search) {
 // stay on the stage as before.
 // Never throws on a malformed search: the catch falls through to path routing.
 export function bootWantsApp(search, path = window.location.pathname) {
+  if (path === '/app/leaf-platform' || path === '/app/leaf-platform/') return false
   try {
     const q = new URLSearchParams(search)
     if (APP_BOOT_PARAMS.some((k) => q.has(k))) return true

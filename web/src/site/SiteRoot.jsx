@@ -37,8 +37,9 @@ import { WorkspaceControllerProvider } from '../controllers/WorkspaceControllerP
 import { consoleWorkspaceMount } from '../controllers/workspaceMount.js'
 import { handleRedirectCallback, isSignedIn, login } from '../auth.js'
 import { humanizeError } from '../errorHumanize.js'
+import { isHostAuthMode, subscribeHostAuth } from '../lib/hostAuthSession.js'
 import { useAsyncScope } from '../lib/urlState.js'
-import { bootWantsApp, shouldDeferForAuthCallback } from './authBoot.js'
+import { armsAuthCallback, bootWantsApp, shouldDeferForAuthCallback } from './authBoot.js'
 import {
   DRAWING_MODE_CONSOLE,
   DRAWING_MODE_OPERATOR,
@@ -87,9 +88,8 @@ function ConsoleWorkspaceMount({ children }) {
 export default function SiteRoot() {
   // Evaluated once at boot — deep links into the console never see the site.
   const [bootApp] = useState(() => bootWantsApp(BOOT_SEARCH, window.location.pathname))
-  // Armed by the callback QUERY on ANY path, not just /try: the redirect_uri is
-  // the bare origin, so /try is the one landing this never sees. See authBoot.js.
-  const [authCallbackPending, setAuthCallbackPending] = useState(shouldDeferForAuthCallback)
+  // Auth0 returns to the bare origin; bridge routes use host auth instead.
+  const [authCallbackPending, setAuthCallbackPending] = useState(() => armsAuthCallback(BOOT_SEARCH, window.location.pathname))
   // The failure is bound to the path that produced it, so the error page can
   // never outlive its callback route (Back/Forward shows the destination).
   const [authFailure, setAuthFailure] = useState(null)
@@ -118,6 +118,17 @@ export default function SiteRoot() {
   const callbackPathRef = useRef(path)
 
   useEffect(() => {
+    const clearForHost = () => {
+      if (!isHostAuthMode()) return
+      setAuthCallbackPending(false)
+      setAuthFailure(null)
+    }
+    const unsubscribe = subscribeHostAuth(clearForHost)
+    clearForHost()
+    return unsubscribe
+  }, [])
+
+  useEffect(() => {
     if (callbackPathRef.current === path) return
     callbackPathRef.current = path
     setAuthCallbackPending(false)
@@ -132,6 +143,11 @@ export default function SiteRoot() {
       if (!live || !current()) return
       live = false
       clearTimeout(timer)
+      if (isHostAuthMode()) {
+        setAuthFailure(null)
+        setAuthCallbackPending(false)
+        return
+      }
       setAuthFailure({ message: humanizeError("Sign-in couldn't be completed."), path: callbackPathRef.current })
       setAuthCallbackPending(false)
     }
@@ -140,6 +156,7 @@ export default function SiteRoot() {
       if (!live || !current()) return
       clearTimeout(timer)
       if (signedIn) { live = false; setAuthFailure(null); window.location.reload() }
+      else if (isHostAuthMode()) { live = false; setAuthFailure(null); setAuthCallbackPending(false) }
       else fail()
     }).catch(fail)
     return () => {

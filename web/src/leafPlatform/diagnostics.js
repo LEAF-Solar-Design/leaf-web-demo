@@ -33,7 +33,7 @@ function headerText(value) {
   if (typeof value !== 'string') return 'unknown'
   return value.slice(0, 512)
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '[redacted]')
-    .replace(/(?:sessionKey|signature|token|objectId|objectHandles?)\s*[:=]\s*\S+/gi, '[redacted]')
+    .replace(/(?:sessionKey|sessionNonce|signature|token|objectId|objectHandles?)\s*[:=]\s*\S+/gi, '[redacted]')
     .replace(/[A-Za-z0-9+/_=-]{32,}/g, '[redacted]')
     .replace(/https?:\/\/\S+/gi, '[redacted]')
     .replace(/[^\x20-\x7e]/g, ' ').slice(0, 80)

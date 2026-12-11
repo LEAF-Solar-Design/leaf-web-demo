@@ -1,4 +1,5 @@
 // The public selector is a routing hint, never a bearer or an identity proof.
+import { isHostAuthMode, hostAuthorityKey } from './hostAuthSession.js'
 const MODE = 'leaf.service.mode'
 const SELECTOR = 'leaf.service.selector'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -202,6 +203,9 @@ export function serviceSession() {
 // Explicit foreign storage seams must never borrow the browser's identity.
 export function serviceState(storage) {
   if (storage === null) return { mode: false, identity: null }
+  try {
+    if (isHostAuthMode() && (storage === undefined || storage === globalThis.localStorage)) return { mode: false, identity: null }
+  } catch { return { mode: false, identity: null } }
   if (storage !== undefined) {
     try { if (!managedStorages.has(storage) && storage !== globalThis.localStorage && storage !== tabStorage()) return { mode: false, identity: null } }
     catch { return { mode: false, identity: null } }
@@ -227,6 +231,8 @@ export function serviceRequestAuthority() {
 export function authorityKey(storage) {
   const state = serviceState(storage)
   if (state.mode) return state.identity ? `service:${state.authority}:${state.selector}:${state.generation}` : null
+  try { if (isHostAuthMode() && (storage === undefined || storage === globalThis.localStorage)) return hostAuthorityKey(storage) }
+  catch { return null }
   try { return (storage === undefined ? globalThis.localStorage : storage)?.getItem('leaf.jwt') || null } catch { return null }
 }
 export function serviceScope(storage) {
