@@ -27,6 +27,7 @@ Use a 3..64 character lower-case kebab name, X.Y.Z version without leading zeros
 a 1..500 character description, object params JSON Schema and returns JSON Schema.
 hosts={min_release:2018..2030,min_host_api:integer>=1}; timeout_ms=1..600000;
 idempotent is boolean. Every number anywhere in the manifest must be a whole number (V15): defaults, minimum, maximum, multipleOf, enum and examples inside params and returns too. A fractional default such as 2.5 is refused. Leave it out of params and write it in main_csx: Ctx.Args.Value<double?>("x") ?? 2.5.
+Sliders: the tool palette shows a number or integer param as a slider only when it has BOTH minimum and maximum (span at most 10000); with either bound missing it shows a plain number box. When the user asks for a slider, or a value has a natural range (size, count, radius, spacing, angle), give both bounds.
 Object picks (R2-11): when the plan lists a pick input, or the user asks to pick or select an
 object, declare a "type": "string" params property with an x-leaf-pick object. AutoCAD asks the
 user to pick in the drawing before the tool runs, and Ctx.Args carries the picked entity's handle
@@ -196,7 +197,7 @@ using (var tr = Ctx.Db.TransactionManager.StartTransaction()) {
 return new { marked, blocks };
 
 Worked example corner-marks (drawing.read and drawing.write; one pick input; idempotent=false):
-params: {"type": "object", "properties": {"handle": {"type": "string", "x-leaf-pick": {"prompt": "Pick a closed polyline", "dxf": ["LWPOLYLINE"], "closed": true, "implied": true}}, "radius": {"type": "integer", "minimum": 1, "default": 6}}, "required": ["handle"], "additionalProperties": false}
+params: {"type": "object", "properties": {"handle": {"type": "string", "x-leaf-pick": {"prompt": "Pick a closed polyline", "dxf": ["LWPOLYLINE"], "closed": true, "implied": true}}, "radius": {"type": "integer", "minimum": 1, "maximum": 50, "default": 6}}, "required": ["handle"], "additionalProperties": false}
 hosts: {"min_release": 2023, "min_host_api": ${PICK_MIN_HOST_API}}
 main_csx:
 using Autodesk.AutoCAD.DatabaseServices;
@@ -241,7 +242,7 @@ button that stays on, declare a point input with x-leaf-point ({"prompt": 1..120
 as a palette, shows the action button, collects the click and runs the tool once per click with Ctx.Args carrying
 the clicked [x, y]; toggle keeps the button on between clicks. The tool never prompts or loops itself.
 Worked example rect-placer (drawing.write; idempotent=false):
-params: {"type": "object", "properties": {"width": {"type": "integer", "minimum": 1, "default": 10}, "height": {"type": "integer", "minimum": 1, "default": 5}, "layer": {"type": "string", "default": "RECTANGLES"}, "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3, "x-leaf-point": {"prompt": "Click rectangle corner"}}}, "required": ["point"], "x-leaf-ui": {"action": "Place Rectangle", "mode": "toggle", "point_param": "point"}}
+params: {"type": "object", "properties": {"width": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10}, "height": {"type": "integer", "minimum": 1, "maximum": 100, "default": 5}, "layer": {"type": "string", "default": "RECTANGLES"}, "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3, "x-leaf-point": {"prompt": "Click rectangle corner"}}}, "required": ["point"], "x-leaf-ui": {"action": "Place Rectangle", "mode": "toggle", "point_param": "point"}}
 main_csx:
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
