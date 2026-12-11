@@ -2,6 +2,19 @@
   "_note": "Tracked, server-lane seed registry for GENERAL (non-drawing.write) catalog tools whose only reachable implementation is a server/builtins/*.py file that engine/registry.json (Lane B) does not itself carry. deps.all_tools() folds these in additively (same mechanism as write_tools.json) so a tenant POST /api/run resolves them by name via deps.find_tool. Kept separate from write_tools.json (drawing.write tools) and the gitignored authored_tools.json (harness-authored tools).",
   "tools": [
     {
+      "name": "list-drawing-entities",
+      "version": "1.0.0",
+      "description": "List bounded drawing entity handles, layers and bounds for precise edits.",
+      "kind": "script",
+      "engine_op": "list_drawing_entities",
+      "entry": "builtins/list_drawing_entities.py",
+      "params": {"type": "object", "properties": {
+        "layer": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+      }, "additionalProperties": false},
+      "returns": {"type": "object"},
+      "capabilities": ["drawing.read"]
+    },
+    {
       "name": "solar-solve-proposal",
       "family_id": "stringing",
       "version": "1.0.0",

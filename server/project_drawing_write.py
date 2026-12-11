@@ -51,7 +51,8 @@ _BUILTINS = (_SERVER / "builtins").resolve()
 # Builtins whose run(intake, params) only DECLARES removed/added entities.
 # Listing a name here is the only way a write tool gains a project producer.
 PRODUCERS = {"delete-marked-panel": "builtins/delete_marked_panel.py",
-             "solar-string-tags": "builtins/solar_string_tags.py"}
+             "solar-string-tags": "builtins/solar_string_tags.py",
+             "edit-drawing-entities": "builtins/edit_drawing_entities.py"}
 _NAMESPACE = UUID("0c01d7a1-5f1e-4b6e-9a51-6f0c3b8e3c1d")
 MAX_PARAMS_BYTES = 16 * 1024
 MAX_IDEMPOTENCY_KEY = 128
@@ -403,10 +404,10 @@ def _layer_table(pairs, record, layer, next_handle, eol):
 MAX_AUTHORED_REMOVED = 256
 MAX_AUTHORED_ADDED = 64
 MAX_AUTHORED_PROPERTY_OPS = 5000
-_AUTHORED_KEYS = frozenset(("removed", "removed_kinds", "added", "set_layer",
+_AUTHORED_KEYS = frozenset(("removed", "removed_kinds", "added", "transforms", "set_layer",
                             "set_color", "set_linetype", "set_lineweight"))
 # Style op -> (DXF group, canonical value key, intake properties key).
-_AUTHORED_RAW_KEYS = frozenset(("removed", "added", "set_layer",
+_AUTHORED_RAW_KEYS = frozenset(("removed", "added", "transforms", "set_layer",
                                 "set_color", "set_linetype", "set_lineweight"))
 _STYLE_OPS = {"set_color": (62, "aci", "aci"), "set_linetype": (6, "name", "linetype"),
               "set_lineweight": (370, "weight", "lineweight")}
@@ -425,12 +426,13 @@ def _authored_plan(canonical):
     if not isinstance(canonical, dict) or set(canonical) - _AUTHORED_KEYS:
         _unsupported("plan_op_unsupported")
     lists = {key: canonical.get(key) or [] for key in
-             ("removed", "added", "set_layer", *_STYLE_OPS)}
+             ("removed", "added", "transforms", "set_layer", *_STYLE_OPS)}
     if not all(isinstance(value, list) for value in lists.values()):
         _unsupported("plan_list_invalid")
-    removed, added, set_layer = lists["removed"], lists["added"], lists["set_layer"]
+    removed, added, transforms, set_layer = (lists[key] for key in ("removed", "added", "transforms", "set_layer"))
     style = {op: lists[op] for op in _STYLE_OPS}
-    if (len(removed) > MAX_AUTHORED_REMOVED or len(added) > MAX_AUTHORED_ADDED
+    if (len(removed) > MAX_AUTHORED_REMOVED or len(transforms) > MAX_AUTHORED_REMOVED
+            or len(added) > MAX_AUTHORED_ADDED
             or len(set_layer) + sum(len(rows) for rows in style.values()) > MAX_AUTHORED_PROPERTY_OPS):
         _unsupported("plan_too_large")
     if not all(isinstance(handle, str) and handle for handle in removed):
@@ -445,19 +447,24 @@ def _authored_plan(canonical):
         if (not isinstance(row, dict) or set(row) != {"handle", "layer"}
                 or not isinstance(row["handle"], str) or not isinstance(row["layer"], str)):
             _unsupported("plan_set_layer_invalid")
+    for row in transforms:
+        if (not isinstance(row, dict) or set(row) != {"handle", "dx", "dy", "rotation_deg"}
+                or not isinstance(row["handle"], str)):
+            _unsupported("plan_transform_invalid")
     for op, (_code, key, _prop) in _STYLE_OPS.items():
         for row in style[op]:
             if not isinstance(row, dict) or set(row) != {"handle", key} or not isinstance(row["handle"], str):
                 _unsupported("plan_style_invalid")
     removed_set = {handle.upper() for handle in removed}
     targets = {row["handle"].upper() for row in set_layer}
+    targets |= {row["handle"].upper() for row in transforms}
     targets |= {row["handle"].upper() for rows in style.values() for row in rows}
     if removed_set & targets or len(removed_set) != len(removed):
         _unsupported("plan_target_conflict")
     kinds = canonical.get("removed_kinds") or {}
     if not isinstance(kinds, dict) or {str(h).upper() for h in kinds} - removed_set:
         _unsupported("plan_removed_kinds_invalid")
-    return removed, added, set_layer, style
+    return removed, added, transforms, set_layer, style
 
 
 def _authored_parse(raw, reason):
@@ -536,11 +543,12 @@ def splice_authored(source, intake, canonical):
     the supported set is refused (422); the re-parsed output must match the plan
     exactly (fidelity control) or nothing is returned.
     """
-    removed, added, set_layer, style = _authored_plan(canonical)
+    removed, added, transforms, set_layer, style = _authored_plan(canonical)
     before = _authored_parse(source, "base_parse_failed")
     if _geometry(before) != _geometry(intake):
         _refuse_source("base_geometry_mismatch")
     property_handles = {row["handle"] for row in set_layer}
+    property_handles |= {row["handle"] for row in transforms}
     property_handles |= {row["handle"] for rows in style.values() for row in rows}
     before_props = before.get("properties") or {}
     intake_props = intake.get("properties") or {}
@@ -600,6 +608,57 @@ def splice_authored(source, intake, canonical):
             sets[code] = _ascii(str(value))
             if op == "set_color":
                 deletes.update((420, 430))
+    # Transform only coordinate groups of supported model-space entities.
+    # The canonical validator has bounded offsets, angles and target handles.
+    transform_rows = {row["handle"].upper(): row for row in transforms}
+    transformed_points = {}
+    for handle, row in transform_rows.items():
+        entity_kind = kind(handle)
+        if entity_kind not in ("LWPOLYLINE", "LINE", "CIRCLE", "ARC"):
+            _unsupported("transform_kind_unsupported")
+        a, b = owners[handle][0]
+        x_codes, y_codes = ((10, 11), (20, 21)) if entity_kind == "LINE" else ((10,), (20,))
+        xs = [j for j in range(a, b) if pairs[j].code in x_codes]
+        ys = [j for j in range(a, b) if pairs[j].code in y_codes]
+        if len(xs) != len(ys) or len(xs) != (2 if entity_kind == "LINE" else 1 if entity_kind in ("CIRCLE", "ARC") else len(xs)) or not xs:
+            _refuse_source("transform_coordinates_invalid")
+        if entity_kind == "LINE" and ([pairs[j].code for j in xs] != [10, 11]
+                                       or [pairs[j].code for j in ys] != [20, 21]):
+            _refuse_source("transform_coordinates_invalid")
+        if entity_kind in ("CIRCLE", "ARC"):
+            try:
+                tilted = any(pairs[j].code in (210, 220, 230)
+                             and float(pairs[j].value) != {210: 0, 220: 0, 230: 1}[pairs[j].code]
+                             for j in range(a, b))
+            except ValueError:
+                _refuse_source("transform_normal_unsupported")
+            if tilted:
+                _refuse_source("transform_normal_unsupported")
+        try:
+            points = [(float(pairs[x].value), float(pairs[y].value)) for x, y in zip(xs, ys)]
+        except ValueError:
+            _refuse_source("transform_coordinates_invalid")
+        import math
+        cx = sum(x for x, _ in points) / len(points)
+        cy = sum(y for _, y in points) / len(points)
+        angle = math.radians(row["rotation_deg"])
+        cosine, sine = math.cos(angle), math.sin(angle)
+        moved = [(write_loop._rounded_coordinate(cx + (x-cx)*cosine - (y-cy)*sine + row["dx"]),
+                  write_loop._rounded_coordinate(cy + (x-cx)*sine + (y-cy)*cosine + row["dy"]))
+                 for x, y in points]
+        transformed_points[handle] = (xs, ys, moved)
+    coordinate_edits = {handle: {j: value for indexes, values in
+        ((xs, [p[0] for p in moved]), (ys, [p[1] for p in moved]))
+        for j, value in zip(indexes, values)}
+        for handle, (xs, ys, moved) in transformed_points.items()}
+    for handle, row in transform_rows.items():
+        if kind(handle) == "ARC" and row["rotation_deg"]:
+            a, b = owners[handle][0]
+            for code in (50, 51):
+                indexes = [j for j in range(a, b) if pairs[j].code == code]
+                if len(indexes) != 1:
+                    _refuse_source("transform_arc_angles_invalid")
+                coordinate_edits[handle][indexes[0]] = (float(pairs[indexes[0]].value) + row["rotation_deg"]) % 360
     replaced, previous_layers, relayered = {}, set(), {}
     for handle, (sets, deletes) in edits.items():
         a, b = owners[handle][0]
@@ -621,6 +680,8 @@ def splice_authored(source, intake, canonical):
             if start <= j < end and pair.code in sets:
                 out.append(_group(pair.code, sets[pair.code], eol))
                 present.add(pair.code)
+            elif j in coordinate_edits.get(handle, {}):
+                out.append(_group(pair.code, _number(coordinate_edits[handle][j]), eol))
             else:
                 out.append(pair.raw)
             if start <= j < end and pair.code == 8:
@@ -629,6 +690,13 @@ def splice_authored(source, intake, canonical):
                    if code in sets and code not in present]
         out[layer_at:layer_at] = missing
         replaced[a] = (b, b"".join(out))
+    for handle, (xs, ys, moved) in transformed_points.items():
+        a, b = owners[handle][0]
+        if a in replaced:
+            continue
+        coords = coordinate_edits[handle]
+        replaced[a] = (b, b"".join(_group(pairs[j].code, _number(coords[j]), eol)
+                                  if j in coords else pairs[j].raw for j in range(a, b)))
 
     # Fresh handles only when something new is allocated; property edits keep $HANDSEED.
     allocation = {"next": None, "seed": None}
@@ -701,10 +769,8 @@ def splice_authored(source, intake, canonical):
                              if any((p.code, p.value) == (100, "AcDbEntity") for p in pairs[a:b])
                              and any(p.code == 330 for p in pairs[a:b])
                              and not any((p.code, p.value) == (67, "1") for p in pairs[a:b])), None)
-        if owner_record is None:
-            _refuse_source("owner_missing")
         owner = _model_space_handle(pairs)
-        owner_layer = next((p.value for p in pairs[slice(*owner_record)] if p.code == 8), "0")
+        owner_layer = next((p.value for p in pairs[slice(*owner_record)] if p.code == 8), "0") if owner_record else "0"
         for row in added:
             layer = _ascii(row["layer"])
             points = row["pts"]
@@ -769,6 +835,17 @@ def splice_authored(source, intake, canonical):
                 continue
             if handle in planned_layers:
                 row = {**row, "layer": planned_layers[handle]}
+            if handle in transform_rows and isinstance(row, dict):
+                moved = transformed_points[handle][2]
+                if isinstance(row.get("pts"), list):
+                    row = {**row, "pts": [[x, y, *(point[2:] if len(point) > 2 else [])]
+                                           for point, (x, y) in zip(row["pts"], moved)]}
+                elif "c" in row:
+                    row = {**row, "c": [*moved[0], *row["c"][2:]]}
+                    if key == "arcs" and transform_rows[handle]["rotation_deg"]:
+                        rotation = transform_rows[handle]["rotation_deg"]
+                        row["start_deg"] = (row["start_deg"] + rotation) % 360
+                        row["end_deg"] = (row["end_deg"] + rotation) % 360
             expected.append(row)
         if expected != [row for row in new if handle_of(row) not in new_handles]:
             _refuse_source("post_geometry_mismatch")
@@ -1007,6 +1084,7 @@ def commit(tenant, project_id, drawing_id, parent_id, tool, params, *,
                                 request_id=request_id, parent=parent, params_json=params_json,
                                 tenant_key=str(tenant))
     annotation = tool["name"] == "solar-string-tags"
+    direct_edit = tool["name"] == "edit-drawing-entities"
     try:
         result, overlay = _builtin(entry).run(deepcopy(parent.intake), deepcopy(params))
         if not annotation:
@@ -1020,7 +1098,7 @@ def commit(tenant, project_id, drawing_id, parent_id, tool, params, *,
         raise ProducerRefused("PROJECT_WRITE_MUTATION_INVALID", 422) from None
     except Exception:
         raise ProducerRefused("PROJECT_WRITE_MUTATION_INVALID", 422) from None
-    if not annotation and (not removed or not set(removed) <= _handles(parent.intake)):
+    if not annotation and not direct_edit and (not removed or not set(removed) <= _handles(parent.intake)):
         raise ProducerRefused("PROJECT_WRITE_TARGET_NOT_FOUND", 422)
     # Mutate the version's ACTUAL source DXF; never regenerate it from the intake subset.
     source, source_sha256 = drawing_editor.read_dxf(tenant, project_id, drawing_id, parent_id)
@@ -1037,6 +1115,15 @@ def commit(tenant, project_id, drawing_id, parent_id, tool, params, *,
             restored["_restored_intake"] = tags.annotation_intake(output, parent.intake, metadata, drawing_id)
         except GraphValidationError as exc:
             raise ProducerRefused(exc.code, 422) from None
+    elif direct_edit:
+        try:
+            canonical = mutation_plan.validate_mutations(parent.intake, mutations,
+                allow_transforms=True, allow_xdata=False, reject_noop=True)
+            output = splice_authored(source, parent.intake, canonical)
+        except ProducerRefused:
+            raise
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise ProducerRefused("PROJECT_WRITE_MUTATION_INVALID", 422) from None
     else:
         output = splice_source(source, parent.intake, mutations)
     receipt = drawing_editor.save_dxf(tenant, project_id, drawing_id, parent_id, output,

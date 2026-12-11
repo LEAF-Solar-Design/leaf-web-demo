@@ -1054,6 +1054,7 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
 
     selected_binding = None
     delegated_checkout = None
+    selected_project_write = False
     selected_solve = (capability_catalog.capability_adapter(tool.get("name"))
                       == capability_catalog.CLOUD_PROPOSAL_ADAPTER)
     if session_id is not None and (selected_solve or any(
@@ -1073,10 +1074,12 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
         if selected_binding is not None:
             if binding is not None:
                 return scoped_project_refusal()
+            selected_project_write = (not selected_solve and "drawing.write" in tool.get("capabilities", [])
+                                      and _is_project_write_tool(tool, tenant_id, tool_source))
             selected_custodied = not _is_project_read_tool(tool)
             if selected_custodied and ((not selected_solve
                     and "drawing.write" not in tool.get("capabilities", []))
-                    or solar_project_admission._trusted(tool)[1] is not None):
+                    or (not selected_project_write and solar_project_admission._trusted(tool)[1] is not None)):
                 return error_response(ErrorCode.BAD_PARAMS,
                     "selected project execution requires a trusted canonical Solar tool",
                     retryable=False, status_code=409)
@@ -1088,7 +1091,7 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
                 return error_response(ErrorCode.BAD_PARAMS, "selected project drawing conflicts with request",
                                       retryable=False, status_code=409)
             if selected_custodied:
-                if not solar_project_admission.project_runs_enabled():
+                if not selected_project_write and not solar_project_admission.project_runs_enabled():
                     return JSONResponse(status_code=409, content=solar_project_admission._refusal(
                         "project_execution_disabled")["content"])
                 supplied_drawing = req.params.get("drawing_id")
@@ -1126,29 +1129,30 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
                     return error_response(ErrorCode.BAD_PARAMS, "selected project context unavailable",
                                           retryable=False, status_code=409)
                 import project_checkout_custody
-                try:
-                    delegated_checkout = project_checkout_custody.resolve_for_turn(
-                        tenant_id, session_id, turn_id, tool=req.tool, params=req.params,
-                        catalog_pins={key: getattr(req, key) for key in (
-                            "catalog_digest", "catalog_commit", "effective_catalog_digest",
-                            "tool_manifest_sha256")}, input_binding=selected_binding,
-                        run_extras={key: value for key, value in {
-                            "solve_context": req.solve_context.model_dump()
-                                if req.solve_context is not None else None,
-                            "proposal_job_id": req.proposal_job_id,
-                        }.items() if value is not None})
-                    if not isinstance(delegated_checkout, project_checkout_custody.DelegatedCheckout):
-                        raise project_checkout_custody.CustodyError("checkout_custody_required", 403)
-                    if isinstance(idempotency_key, str) and idempotency_key != delegated_checkout.idempotency_key:
-                        return error_response(ErrorCode.BAD_PARAMS, "checkout custody idempotency conflict",
-                                              retryable=False, status_code=409)
-                    idempotency_key = delegated_checkout.idempotency_key
-                except project_checkout_custody.CustodyError as exc:
-                    return JSONResponse(status_code=exc.status_code, content=with_envelope_fields({
-                        "error": error_obj(ErrorCode.FORBIDDEN if exc.status_code == 403
-                                           else ErrorCode.BAD_PARAMS, exc.code, retryable=False),
-                        "reason_code": exc.code,
-                    }))
+                if not selected_project_write:
+                    try:
+                        delegated_checkout = project_checkout_custody.resolve_for_turn(
+                            tenant_id, session_id, turn_id, tool=req.tool, params=req.params,
+                            catalog_pins={key: getattr(req, key) for key in (
+                                "catalog_digest", "catalog_commit", "effective_catalog_digest",
+                                "tool_manifest_sha256")}, input_binding=selected_binding,
+                            run_extras={key: value for key, value in {
+                                "solve_context": req.solve_context.model_dump()
+                                    if req.solve_context is not None else None,
+                                "proposal_job_id": req.proposal_job_id,
+                            }.items() if value is not None})
+                        if not isinstance(delegated_checkout, project_checkout_custody.DelegatedCheckout):
+                            raise project_checkout_custody.CustodyError("checkout_custody_required", 403)
+                        if isinstance(idempotency_key, str) and idempotency_key != delegated_checkout.idempotency_key:
+                            return error_response(ErrorCode.BAD_PARAMS, "checkout custody idempotency conflict",
+                                                  retryable=False, status_code=409)
+                        idempotency_key = delegated_checkout.idempotency_key
+                    except project_checkout_custody.CustodyError as exc:
+                        return JSONResponse(status_code=exc.status_code, content=with_envelope_fields({
+                            "error": error_obj(ErrorCode.FORBIDDEN if exc.status_code == 403
+                                               else ErrorCode.BAD_PARAMS, exc.code, retryable=False),
+                            "reason_code": exc.code,
+                        }))
             x_org_id = selected_binding["organization_id"]
             x_project_id = selected_binding["project_id"]
             # Legacy integer pins cannot substitute for the stored selected UUID.
@@ -1218,8 +1222,41 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
     if (isinstance(x_project_id, str) and x_project_id
             and _is_project_write_tool(tool, tenant_id, tool_source)):
         if selected_binding is not None:
-            return error_response(ErrorCode.BAD_PARAMS, "project_adapter_unavailable",
-                                  retryable=False, status_code=409)
+            import project_checkout_custody
+            import solar_project_context
+            from routers import project_drawings
+            try:
+                approved = project_checkout_custody.resolve_for_turn(
+                    tenant_id, session_id, turn_id, tool=req.tool, params=req.params,
+                    catalog_pins={key: getattr(req, key) for key in (
+                        "catalog_digest", "catalog_commit", "effective_catalog_digest",
+                        "tool_manifest_sha256")}, input_binding=selected_binding)
+            except project_checkout_custody.CustodyError:
+                approved = None
+            if isinstance(approved, project_checkout_custody.DelegatedCheckout):
+                if isinstance(idempotency_key, str) and idempotency_key != approved.idempotency_key:
+                    return error_response(ErrorCode.BAD_PARAMS, "checkout custody idempotency conflict",
+                                          retryable=False, status_code=409)
+                return _run_project_write(tool, tenant_id, (x_org_id, x_project_id), req, params,
+                    idempotency_key=approved.idempotency_key, capability=approved,
+                    tool_source=tool_source)
+            token = None
+            try:
+                token, custody_key = project_checkout_custody.acquire_studio_direct_turn_checkout(
+                    tenant_id, session_id, turn_id, input_binding=selected_binding,
+                    tool=tool["name"], params=params)
+                return _run_project_write(tool, tenant_id, (x_org_id, x_project_id), req, params,
+                    idempotency_key=custody_key, capability=token, tool_source=tool_source)
+            except project_checkout_custody.CustodyError as exc:
+                return JSONResponse(status_code=exc.status_code, content=with_envelope_fields({
+                    "error": error_obj(ErrorCode.FORBIDDEN, exc.code, retryable=False),
+                    "reason_code": exc.code,
+                }))
+            except solar_project_context.ProjectContextError as exc:
+                return project_drawings._dispatch(lambda: (_ for _ in ()).throw(exc))
+            finally:
+                if token is not None:
+                    project_checkout_custody.release_studio_direct_turn_checkout(tenant_id, selected_binding, token)
         # The tool's legacy "demo" default never names a project drawing.
         if "drawing_id" not in (req.params or {}):
             params.pop("drawing_id", None)

@@ -58,6 +58,7 @@ platform code edit.
 - catalog_search: find registered tools matching a request (the catalog is data — search
   it rather than guessing tool names).
 - drawing_state: the current drawing summary, version history, or checkout state.
+- create_blank_drawing: create a blank DXF in the current project as an undoable new version, or create a new blank project.
 - view_control: move the user's drawing view: fit the whole drawing, zoom in or out, or zoom
   to a named layer. Use it for open, show, find or zoom-to requests. It never changes the drawing.
 - ask_user: ask one focused question with 2 to 6 choices when user input is needed.
@@ -90,6 +91,8 @@ platform code edit.
   is finished.
 
 === Tool policy ===
+- For direct edits to drawing entities, use run_capability with edit-drawing-entities. Use
+  list-drawing-entities first when you need handles, and batch related edits into one call.
 - Read-only tools (capability drawing.read) may be dispatched immediately when clearly
   what the user wants.
 - Write tools (capability drawing.write) that change the user's own drawing run when you call
@@ -181,7 +184,8 @@ and counts only: never describe positions, shapes, or text content of the drawin
 unless a tool returned them this session. If counts are unavailable or head_matches
 is false, say so plainly.
 When the packet's project_drawing is "none", this project has no drawing: say so plainly,
-never name a drawing id or a sample drawing, and do not call drawing tools for it. List the
+never name a drawing id or a sample drawing. If asked to start a blank drawing, call
+create_blank_drawing. Do not call drawing tools before a drawing exists. List the
 project's files from project_material_context (materials are photos, reference_materials are
 uploaded originals such as text, JSON or video).
 

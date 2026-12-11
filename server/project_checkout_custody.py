@@ -23,7 +23,7 @@ _SEAL = object()
 
 class CustodyError(ValueError):
     def __init__(self, code="checkout_custody_denied", status_code=403):
-        if code not in ("checkout_custody_denied", "checkout_custody_unavailable"):
+        if code not in ("checkout_custody_denied", "checkout_custody_unavailable", "checkout_custody_required"):
             code, status_code = "checkout_custody_denied", 403
         super().__init__(code)
         self.code, self.status_code = code, status_code
@@ -251,6 +251,51 @@ def resolve_for_turn(tenant, session_id, turn_id, *, tool, params, catalog_pins,
         row = _resolve(tenant, *values)
         return DelegatedCheckout(_SEAL, row, values)
     return _protect(operation)
+
+
+def acquire_studio_direct_turn_checkout(tenant, session_id, turn_id, *, input_binding, tool, params):
+    """Acquire one turn-local checkout from verified app authority, never wire scope."""
+    import entitlements
+    import session_policy
+    if (not isinstance(session_id, str) or not isinstance(turn_id, str)
+            or not isinstance(input_binding, dict) or tool != "edit-drawing-entities"):
+        raise CustodyError("checkout_custody_required", 403)
+    resolved = deps.backedge_run_identity(tenant, session_id, turn_id)
+    session = session_store.get_session(session_id)
+    subject = (session_store.active_turn_subject(
+        session_id, turn_id, session["tenant_id"], turn_runner.turn_max_s())
+        if isinstance(session, dict) and isinstance(session.get("tenant_id"), str) else None)
+    if (resolved is None or not isinstance(session, dict)
+            or str(session.get("tenant_id")) not in {str(tenant),
+                f"project:{tenant}:{session.get('project_id')}"}
+            or str(session.get("org_id")) != input_binding.get("organization_id")
+            or str(session.get("project_id")) != input_binding.get("project_id")
+            or session_policy.get_policy(session_id, str(tenant)) != "studio_direct"
+            or (deps.auth_live() and (not subject or subject != getattr(resolved, "subject", None)))):
+        raise CustodyError("checkout_custody_required", 403)
+    try:
+        if (platform_link.require_project_session_access(session, tenant, write=True) is None
+                or execution.resolve_turn_binding(session_id, turn_id, tenant) != input_binding):
+            raise CustodyError("checkout_custody_required", 403)
+        tier = entitlements.resolve_tier(tenant)
+        roles, elevated = entitlements.resolve_roles(tenant)
+        if not entitlements.entitlements_for(tier, roles, elevated).get("run_write", False):
+            raise CustodyError("checkout_custody_required", 403)
+        project_id = UUID(input_binding["project_id"])
+        drawing_id = UUID(input_binding["drawing_id"])
+        _lease, token = project.acquire_project_checkout(tenant, project_id, drawing_id,
+            holder="leaf-studio-chat", ttl_s=60, takeover=False)
+        return token, f"studio-direct:{session_id}:{turn_id}:{tool}"
+    except project.ProjectContextError:
+        raise
+    except (execution.ContextError, platform_link.ProjectSessionForbidden, ValueError, KeyError, TypeError):
+        raise CustodyError("checkout_custody_required", 403) from None
+
+
+def release_studio_direct_turn_checkout(tenant, input_binding, token):
+    if token is not None:
+        project.release_project_checkout(tenant, UUID(input_binding["project_id"]),
+            UUID(input_binding["drawing_id"]), checkout_capability_token=token)
 
 
 class DelegatedCheckout:

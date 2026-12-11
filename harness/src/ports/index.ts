@@ -7,7 +7,7 @@ export type { PlanGateCheckContext } from "./impl/gateClient.js";
 
 // Host additions do not change the immutable vendor catalog.
 export const SPINE_TOOL_NAMES = [
-  "catalog_search", "drawing_state", "ask_user", "run_capability", "job_status",
+  "catalog_search", "drawing_state", "ask_user", "run_capability", "job_status", "create_blank_drawing",
   "author_tool", "author_stage_status", "propose_plan", "request_publication", "request_confirmation", "propose_overlay",
   "customize_platform", "finish_project", "project_completion_status", "view_control",
   "integration_datasets", "integration_action_catalog", "integration_query",
@@ -19,6 +19,13 @@ export const SPINE_TOOL_NAMES = [
 export type SpineToolName = (typeof SPINE_TOOL_NAMES)[number];
 
 import { z } from "zod";
+export const CreateBlankDrawingInput = z.strictObject({
+  target: z.enum(["current_project", "new_project"]).default("current_project"),
+  name: z.string().min(1).max(120).refine(v => !/[\u0000-\u001f\u007f]/.test(v)).optional(),
+  layers: z.array(z.string().min(1).max(255)).min(1).max(32).optional(),
+  insunits: z.number().int().min(0).max(24).optional(),
+});
+export type CreateBlankDrawingInput = z.infer<typeof CreateBlankDrawingInput>;
 import type { PlanBuildRequest, TurnAnswers } from "../agent/buildPlan.js";
 export { BuildPlan, PLAN_CONFIRMATION_TTL_S, PlanBuildRequest, Questions, TurnAnswers, planDigest, planModeEnabled } from "../agent/buildPlan.js";
 import type { ConverseTurnInput as VendorTurnInput } from "../vendor/mushy-author/ports/index.js";
@@ -69,6 +76,7 @@ export interface ProjectPageProposalInput {
 
 import type {
   AppRunClient as VendoredAppRunClient,
+  SubmitRunResponse as VendoredSubmitRunResponse,
   TenantMutationFence,
   TenantRepoProvider as VendoredTenantRepoProvider,
 } from "../vendor/mushy-author/ports/index.js";
@@ -85,7 +93,15 @@ export interface ProjectDrawingState {
 }
 
 /** Host-only overlay authority handoff; the app resolves the active turn's actor. */
+export interface SubmitRunResponse extends VendoredSubmitRunResponse {
+  version?: Record<string, unknown>;
+  drawing_mutated?: boolean;
+}
+
 export interface AppRunClient extends VendoredAppRunClient {
+  submitRun(req: import("../vendor/mushy-author/ports/index.js").SubmitRunRequest): Promise<SubmitRunResponse>;
+  createBlankDrawing?(tenantId: string, body: CreateBlankDrawingInput,
+    authority: { sessionId: string; turnId: string }, idempotencyKey: string): Promise<Record<string, unknown>>;
   authorToolFromPlan?(tenantId: string, request: PlanBuildRequest, idempotencyKey: string,
     authority: { sessionId?: string; turnId?: string }): Promise<Record<string, unknown>>;
   proposeProjectPhotoAssignments?(

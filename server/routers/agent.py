@@ -154,7 +154,8 @@ def _studio_direct_scoped(
         return False
     if session.get("project_id") is None or session.get("org_id") is None:
         return False
-    if str(session.get("tenant_id")) != str(tenant_id):
+    if str(session.get("tenant_id")) not in {str(tenant_id),
+            f"project:{tenant_id}:{session.get('project_id')}"}:
         return False
     if action in _STUDIO_DIRECT_DRAWING_ACTIONS:
         if not isinstance(args, dict):

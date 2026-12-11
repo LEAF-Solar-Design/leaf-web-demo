@@ -530,8 +530,8 @@ def validate_mutations(
             raw.get("handle"), f"transforms[{position}].handle")
         if handle not in index:
             raise ValueError(f"unknown transform handle {handle!r}")
-        if index[handle][0] != "LWPOLYLINE":
-            raise ValueError(f"transform handle {handle!r} is not a polyline")
+        if index[handle][0] not in ("LWPOLYLINE", "LINE", "CIRCLE", "ARC"):
+            raise ValueError(f"transform handle {handle!r} is not movable")
         if handle in transformed_seen:
             raise ValueError(f"duplicate transform handle {handle!r}")
         if handle in removed_seen:
@@ -576,7 +576,7 @@ def validate_mutations(
     for position, raw in enumerate(set_layer_raw):
         if not isinstance(raw, dict) or set(raw) != _SET_LAYER_FIELDS:
             raise ValueError(f"set_layer at index {position} has unknown or missing fields")
-        handle, _kind, entity = _target(raw.get("handle"), f"set_layer[{position}]", ("LWPOLYLINE", "CIRCLE", "ARC"))
+        handle, _kind, entity = _target(raw.get("handle"), f"set_layer[{position}]", ("LWPOLYLINE", "LINE", "CIRCLE", "ARC"))
         if handle in relayered_seen:
             raise ValueError(f"duplicate set_layer handle {handle!r}")
         layer = _layer(raw.get("layer"))
