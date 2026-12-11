@@ -22,6 +22,9 @@ _NAME = re.compile(r"[a-z][a-z0-9]*(-[a-z0-9]+)*")
 _VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 _ENVELOPE_KEYS = {"schema", "package", "tiers", "signed_at", "key_id", "alg", "signature"}
 _REVOCATION_KEYS = {"schema", "issued_at", "key_id", "alg", "entries", "signature"}
+VALID_TARGETS = frozenset({"branch", "archicad", "revit"})
+TARGET_FILE = "target.txt"
+TARGET_LIMIT = 32
 
 
 def valid_identity(name: str, version: str) -> bool:
@@ -134,7 +137,7 @@ def _visible(audience: frozenset[str] | str, tenant_id: str) -> bool:
 
 class Catalog:
     def __init__(self, root: Path):
-        self._entries: dict[tuple[str, str], tuple[dict, bytes, Path, frozenset[str] | str]] = {}
+        self._entries: dict[tuple[str, str], tuple[dict, bytes, Path, frozenset[str] | str, str]] = {}
         self._revocations: bytes | None = None
         for name_dir in _directories(root, 200):
             if not (3 <= len(name_dir.name) <= 64 and _NAME.fullmatch(name_dir.name)):
@@ -152,7 +155,12 @@ class Catalog:
                     if package.is_symlink() or not package.is_file() or package.stat().st_size > 8 * 1024 * 1024:
                         raise ValueError("invalid package")
                     audience = _audience(version_dir / "audience.json")
-                    self._entries[(name_dir.name, version_dir.name)] = (value, raw, package, audience)
+                    target_path = version_dir / TARGET_FILE
+                    entry_target = (_read(target_path, TARGET_LIMIT).decode("ascii").strip()
+                                    if target_path.exists() or target_path.is_symlink() else "branch")
+                    if entry_target not in VALID_TARGETS:
+                        raise ValueError("invalid target")
+                    self._entries[(name_dir.name, version_dir.name)] = (value, raw, package, audience, entry_target)
                 except (OSError, ValueError, UnicodeError, RecursionError):
                     _LOG.warning("Skipping published tool entry %s/%s", name_dir.name, version_dir.name)
         revocations = root / "revocations.json"
@@ -165,12 +173,14 @@ class Catalog:
             except (OSError, ValueError, UnicodeError, RecursionError):
                 _LOG.warning("Ignoring invalid published tool revocation list")
 
-    def list(self, tenant_id: str) -> list[dict]:
+    def list(self, tenant_id: str, *, target: str | None = "branch") -> list[dict]:
+        if target is not None and target not in VALID_TARGETS:
+            raise ValueError("invalid target")
         return [{"name": name, "version": version,
                  "package_digest": value["package"]["package_digest"],
-                 "tiers": list(value["tiers"]), "signed_at": value["signed_at"]}
-                for (name, version), (value, _, _, audience) in sorted(self._entries.items())
-                if _visible(audience, tenant_id)]
+                 "tiers": list(value["tiers"]), "signed_at": value["signed_at"], "target": entry_target}
+                for (name, version), (value, _, _, audience, entry_target) in sorted(self._entries.items())
+                if _visible(audience, tenant_id) and (target is None or entry_target == target)]
 
     def envelope_bytes(self, name: str, version: str, tenant_id: str) -> bytes | None:
         entry = self._entries.get((name, version))

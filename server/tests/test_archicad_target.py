@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
@@ -28,11 +29,13 @@ import platform_link
 import session_store
 import turn_runner
 from branch_tools.package_check import check_branch_package
+from branch_tools import online_signer, tenant_catalog
 from customization_authority import PublishRequest, TenantBinding
 from customization_models import ChangeSetNotFoundError
 from customization_service import CustomizationService, CustomizationServiceError
 from customization_store import SQLiteCustomizationStore
 from routers import author as author_router
+from routers import tools as tools_router
 from routers.author import AuthorRequest, _stage_targets
 
 
@@ -170,6 +173,17 @@ def test_archicad_package_hosts_and_nested_picks():
     assert checked.ok, checked.failures
     assert checked.allowlist_sha256 is None
     assert not check_branch_package(archicad, NAME).ok
+    for minimum in (28, 29, 30):
+        candidate = json.loads(archicad["tool.json"])
+        candidate["hosts"]["archicad_min"] = minimum
+        assert check_branch_package({**archicad, "tool.json": json.dumps(candidate).encode()},
+                                    NAME, target="archicad").ok
+    for minimum in (27, 31):
+        candidate = json.loads(archicad["tool.json"])
+        candidate["hosts"]["archicad_min"] = minimum
+        failures = check_branch_package({**archicad, "tool.json": json.dumps(candidate).encode()},
+                                        NAME, target="archicad").failures
+        assert "V10" in {failure["rule"] for failure in failures}
 
     manifest = json.loads(archicad["tool.json"])
     manifest["hosts"]["min_host_api"] = 2
@@ -424,17 +438,16 @@ def test_archicad_worker_stages_commit_bound_package(tmp_path, monkeypatch, stag
     with pytest.raises(CustomizationServiceError, match="stage_source_not_available"):
         service.stage_source(tenant=deps.TenantContext(TENANT, subject="auth0|other"), package=True, **source_args)
 
-    publish = PublishRequest(change.change_set_id, staged, receipt["catalog_digest"],
-                             change.desired_platform_release, change.workspace_contract_digest)
-    for entry in (
-        lambda: service.request_publication(tenant=tenant, change_set_id=change.change_set_id),
-        lambda: service.publish(tenant=tenant, request=publish, confirmation_id="approval", idempotency_key="publish-a"),
-        lambda: service.authorize_publish_callback(tenant_id=TENANT, receipt=receipt, expected_main_sha=base),
-    ):
-        with pytest.raises(CustomizationServiceError, match="archicad_publication_unavailable") as error:
-            entry()
-        assert error.value.status_code == 409
-    assert store.get_publication_request(tenant_id=TENANT, change_set_id=change.change_set_id) is None
+    with pytest.raises(CustomizationServiceError, match="tenant_catalog_unavailable") as error:
+        service.request_publication(tenant=tenant, change_set_id=change.change_set_id)
+    assert error.value.status_code == 503
+    monkeypatch.setenv("LEAF_PLUGIN_BUILDER", "all")
+    monkeypatch.setenv("LEAF_TENANT_TOOLS_DIR", str(tmp_path / "tenant-tools"))
+    monkeypatch.setattr(service, "_publication_policy_state", lambda _: (True, False))
+    requested = service.request_publication(tenant=tenant, change_set_id=change.change_set_id)
+    assert requested["status"] == "awaiting_approval"
+    assert requested["target"] == "archicad"
+    assert requested["name"] == NAME
 
 
 def test_branch_source_accept_header_does_not_request_package(tmp_path, monkeypatch, stage_environment):
@@ -527,3 +540,111 @@ def test_archicad_worker_refusals(monkeypatch, stage_environment, scenario, reas
         "type": "http", "query_string": b"view=package",
     }), tenant)
     assert package.status_code == 404
+
+
+def test_tenant_targets_pin_revocation_and_remove_invariants(tmp_path, monkeypatch):
+    tenant_id = "11111111-1111-4111-8111-111111111111"
+    root = tmp_path / "tenant-tools"
+    signer = online_signer.LocalKeySigner(ec.generate_private_key(ec.SECP256R1()))
+    stamp = "2026-12-10T00:00:00Z"
+    def add(name, version, target):
+        package = f"{name}:{version}".encode()
+        digest = hashlib.sha256(package).hexdigest()
+        envelope = online_signer.sign_envelope_v2(
+            signer, name=name, version=version, package_digest=digest,
+            tiers=["studio_free"], audience_tenant=tenant_id, signed_at=stamp)
+        tenant_catalog.write_version(root, tenant_id, name, version, package, envelope, digest,
+                                     target=target)
+        return digest
+
+    old_digest = add(NAME, "1.0.0", "archicad")
+    add(NAME, "1.1.0", "archicad")
+    add("branch-demo", "1.0.0", "branch")
+    legacy = root / tenant_id / "branch-demo" / "1.0.0" / "target.txt"
+    legacy.unlink()
+    assert {item["name"] for item in tenant_catalog.list_latest_versions(root, tenant_id)} == {"branch-demo"}
+    assert tenant_catalog.list_latest_versions(root, tenant_id, target="archicad")[0]["version"] == "1.1.0"
+    assert tenant_catalog.list_latest_versions(root, tenant_id, target="revit") == []
+
+    tenant = deps.TenantContext(tenant_id, subject="auth0|owner", tier="hosted_pro")
+    monkeypatch.setenv("LEAF_PLUGIN_BUILDER", "all")
+    monkeypatch.setenv("LEAF_TENANT_TOOLS_DIR", str(root))
+    monkeypatch.setattr(author_router, "_admit_review_call", lambda _: True)
+    role = {"value": "viewer"}
+    monkeypatch.setattr(customization_service, "_binding",
+                        lambda ctx: TenantBinding(str(ctx), ctx.subject, role["value"], True))
+    app = FastAPI()
+    app.include_router(tools_router.router)
+    app.include_router(author_router.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: tenant
+    client = TestClient(app)
+    pin_url = f"/api/author/branch-tools/{NAME}/pin"
+    assert client.put(pin_url, json={"version": "1.0.0"}).status_code == 403
+    role["value"] = "owner"
+    assert client.put(pin_url, json={"version": "1.0.0"}).json()["target"] == "archicad"
+    catalog_url = "/api/tool-envelopes/tenant?target=archicad"
+    assert client.get(catalog_url).json()["tools"][0]["version"] == "1.0.0"
+    assert {item["name"] for item in client.get("/api/tool-envelopes/tenant").json()["tools"]} == {"branch-demo"}
+    assert {item["name"] for item in client.get("/api/tool-envelopes/tenant?target=all").json()["tools"]} == {NAME, "branch-demo"}
+    assert client.get("/api/tool-envelopes/tenant?target=bogus").json() == {"detail": "invalid_target"}
+    versions_url = f"/api/tool-envelopes/tenant/{NAME}/versions?target=archicad"
+    role["value"] = "viewer"
+    versions = client.get(versions_url).json()
+    assert versions["pinned_version"] == "1.0.0"
+    assert [item["version"] for item in versions["versions"]] == ["1.1.0", "1.0.0"]
+
+    revocations = online_signer.sign_revocations(signer, entries=[{
+        "name": NAME, "version": "1.0.0", "package_digest": old_digest,
+        "reason": "withdrawn", "revoked_at": stamp,
+    }], issued_at=stamp)
+    tenant_catalog.write_revocations(root, tenant_id, revocations)
+    assert client.get(catalog_url).json()["tools"][0]["version"] == "1.1.0"
+    assert client.get(versions_url).json()["pinned_version"] is None
+    role["value"] = "owner"
+    assert client.put(pin_url, json={"version": "1.0.0"}).status_code == 409
+    assert client.delete(pin_url).json()["cleared"] is True
+    assert client.delete(pin_url).json()["cleared"] is False
+    assert client.post(f"/api/author/branch-tools/{NAME}/remove", json={"reason": "replaced"}).status_code == 200
+    assert client.get(versions_url).json()["versions"] == []
+    assert tenant_catalog.list_versions(root, tenant_id, target="archicad")[0]["removed"] is True
+    assert client.put(pin_url, json={"version": "1.1.0"}).status_code == 409
+    assert all(item["removed"] for item in client.get(
+        "/api/author/branch-tools?target=archicad").json()["tools"])
+    add(NAME, "1.2.0", "archicad")
+    assert client.get(catalog_url).json()["tools"][0]["version"] == "1.2.0"
+    assert all(not item["removed"] for item in client.get(
+        "/api/author/branch-tools?target=archicad").json()["tools"])
+    assert client.get("/api/author/branch-tools?target=bogus").status_code == 400
+    monkeypatch.setattr(online_signer, "configured_signer", lambda: signer)
+    removed = client.post(f"/api/author/branch-tools/{NAME}/remove",
+                          json={"reason": "kill", "revoke": True})
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["revoked_versions"] == ["1.1.0", "1.2.0"]
+    assert {item["version"] for item in client.get(
+        "/api/tool-envelopes/tenant/revocations").json()["entries"]} == {"1.0.0", "1.1.0", "1.2.0"}
+
+
+def test_tenant_target_checkins_keep_legacy_branch_stamp(tmp_path):
+    from datetime import datetime, timezone
+
+    tenant_id = "11111111-1111-4111-8111-111111111111"
+    root = tmp_path / "tenant-tools"
+    now = datetime(2026, 12, 10, 1, 0, tzinfo=timezone.utc)
+    assert tenant_catalog.record_plugin_check(root, tenant_id, now, target="archicad")
+    assert tenant_catalog.plugin_check_at(root, tenant_id, target="archicad") == "2026-12-10T01:00:00Z"
+    assert tenant_catalog.plugin_check_at(root, tenant_id, target="branch") is None
+    assert tenant_catalog.record_plugin_check(root, tenant_id, now, target="branch")
+    state = json.loads((root / tenant_id / ".plugin-check.json").read_text())
+    assert set(state["by_target"]) == {"archicad", "branch"}
+
+    other = "22222222-2222-4222-8222-222222222222"
+    directory = root / other
+    directory.mkdir()
+    legacy = "2026-12-09T23:00:00Z"
+    (directory / ".plugin-check.json").write_text(json.dumps({"last_plugin_check_at": legacy}))
+    assert tenant_catalog.plugin_check_at(root, other, target="branch") == legacy
+    assert tenant_catalog.plugin_check_at(root, other, target="archicad") is None
+    assert tenant_catalog.record_plugin_check(root, other, now, target="archicad")
+    assert tenant_catalog.plugin_check_at(root, other, target="branch") == legacy
+    with pytest.raises(tenant_catalog.TenantCatalogError, match="invalid_target"):
+        tenant_catalog.list_latest_versions(root, tenant_id, target="bogus")

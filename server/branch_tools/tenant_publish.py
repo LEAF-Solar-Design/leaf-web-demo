@@ -35,8 +35,8 @@ def timestamp(now):
     return now.astimezone(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def reviewed_package(files, name, *, timeout_cap_ms=TENANT_TIMEOUT_CAP_MS):
-    checked = check_branch_package(files, name)
+def reviewed_package(files, name, *, timeout_cap_ms=TENANT_TIMEOUT_CAP_MS, target: str = "branch"):
+    checked = check_branch_package(files, name, target=target)
     capabilities = (checked.manifest or {}).get("capabilities", [])
     if not isinstance(capabilities, list):
         capabilities = []
@@ -56,7 +56,7 @@ def reviewed_package(files, name, *, timeout_cap_ms=TENANT_TIMEOUT_CAP_MS):
         manifest["timeout_ms"] = timeout_cap_ms
     files = dict(files)
     files["tool.json"] = online_signer.canonical_json(manifest)
-    checked = check_branch_package(files, name)
+    checked = check_branch_package(files, name, target=target)
     if not checked.ok:
         raise TenantPublishError("branch_package_invalid", 422, checked.failures)
     return files, checked
@@ -95,24 +95,30 @@ def read_publication(root, tenant_id, name, version):
     return TenantPublishResult(name, version, entry[0]["package"]["package_digest"])
 
 
-def _matches_publication(result, digest, files, name) -> bool:
+def _matches_publication(result, digest, files, name, *, target: str = "branch") -> bool:
     # an existing publication matches the capped digest, or the uncapped legacy digest of the same files
     return (result.package_digest == digest or
-            reviewed_package(files, name, timeout_cap_ms=None)[1].package_digest == result.package_digest)
+            reviewed_package(files, name, timeout_cap_ms=None, target=target)[1].package_digest == result.package_digest)
 
 
-def publish_tenant_tool(files, name, tenant_id, signer, root, now):
+def publish_tenant_tool(files, name, tenant_id, signer, root, now, *, target: str = "branch"):
+    try:
+        target = tenant_catalog._validate_target(target)
+    except tenant_catalog.TenantCatalogError as exc:
+        raise TenantPublishError("invalid_target", 400) from exc
     if signer is None:
         raise TenantPublishError("signer_unavailable")
     files_in = files
-    files, checked = reviewed_package(files, name)
+    files, checked = reviewed_package(files, name, target=target)
     version, digest = checked.manifest["version"], checked.package_digest
     destination = tenant_catalog._version(root, tenant_id, name, version)
     if destination.exists():
         result = read_publication(root, tenant_id, name, version)
-        if not _matches_publication(result, digest, files_in, name):
+        if (tenant_catalog._entry_target(destination) != target or
+                not _matches_publication(result, digest, files_in, name, target=target)):
             raise TenantPublishError("branch_version_conflict", 409)
         refresh_revocations(root, tenant_id, signer, now)
+        tenant_catalog.clear_removed(root, tenant_id, name)
         return result
     if tenant_catalog.version_count(root, tenant_id, name,
                                     tenant_catalog.VERSION_SCAN_LIMIT) >= tenant_catalog.VERSION_SCAN_LIMIT:
@@ -134,13 +140,16 @@ def publish_tenant_tool(files, name, tenant_id, signer, root, now):
     # Both signatures succeed before exposing a package.
     refresh_revocations(root, tenant_id, signer, now)
     try:
-        tenant_catalog.write_version(root, tenant_id, name, version, package.getvalue(), envelope, digest)
+        tenant_catalog.write_version(root, tenant_id, name, version, package.getvalue(), envelope, digest,
+                                     target=target)
     except tenant_catalog.TenantCatalogError as exc:
         if exc.code != "version_exists":
             raise
         result = read_publication(root, tenant_id, name, version)
-        if not _matches_publication(result, digest, files_in, name):
+        if (tenant_catalog._entry_target(destination) != target or
+                not _matches_publication(result, digest, files_in, name, target=target)):
             raise TenantPublishError("branch_version_conflict", 409) from exc
+        tenant_catalog.clear_removed(root, tenant_id, name)
         return result
     return TenantPublishResult(name, version, digest)
 
