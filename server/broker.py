@@ -68,7 +68,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator, model_validator
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1525,6 +1525,44 @@ class BrokerPlanRunRequest(BaseModel):
 
 class _BlankDwgBrokerRunRequest(BrokerRunRequest):
     """Internal-only run type. The public /broker/run parser never creates it."""
+
+
+class _ApsVerifyBrokerRunRequest(BrokerRunRequest):
+    """Internal-only read-only verification run."""
+
+
+class BrokerApsVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str = Field(min_length=1, max_length=128)
+    drawing_id: str = Field(min_length=1, max_length=128)
+    source_version_id: Optional[Union[StrictInt, StrictStr]] = None
+    plan_lines: List[str] = Field(min_length=1, max_length=5_000)
+    change_set_id: Optional[str] = None
+    tool_name: Optional[str] = None
+    ledger_event_key: Optional[str] = None
+    job_id: Optional[str] = None
+
+    @field_validator("source_version_id", mode="before")
+    @classmethod
+    def reject_bool_source_version(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("source version must not be boolean")
+        return value
+
+
+def _aps_verify_tool() -> Dict[str, Any]:
+    return {"name": "aps-verify", "version": "1.0.0", "kind": "broker_operator",
+            "engine_op": "aps_verify", "capabilities": ["drawing.write"],
+            "provenance": {"source": "server/branch_tools/plan_export.py"}}
+
+
+def _is_aps_verify_tool(tool: Dict[str, Any]) -> bool:
+    return tool == _aps_verify_tool()
+
+
+def _is_aps_verify_request(req: BrokerRunRequest, tool: Dict[str, Any]) -> bool:
+    return isinstance(req, _ApsVerifyBrokerRunRequest) and _is_aps_verify_tool(tool)
 
 
 class BlankDwgFeasibilityRequest(BaseModel):
@@ -2999,13 +3037,37 @@ def _broker_run_plan(req: BrokerPlanRunRequest) -> JSONResponse:
 
 @_guard_demo_action
 def _broker_run(req: BrokerRunRequest) -> JSONResponse:
-    if (req.tool or {}).get("name") == PLAN_TOOL_NAME:
+    if (req.tool or {}).get("name") in {PLAN_TOOL_NAME, "aps-verify"}:
         return JSONResponse(
             status_code=DEFAULT_HTTP_STATUS[ErrorCode.BAD_PARAMS],
             content=err_envelope(ErrorCode.BAD_PARAMS, "reserved tool name",
                                  retryable=False, tool=PLAN_TOOL_NAME),
         )
     return _broker_run_request(req)
+
+
+@app.post("/broker/aps-verify", dependencies=[Depends(require_broker_auth)])
+@_guard_demo_action
+def broker_aps_verify(req: BrokerApsVerifyRequest) -> JSONResponse:
+    version = req.source_version_id
+    if version is None:
+        version = "head"
+    if (type(version) is int and version >= 1) or (isinstance(version, str) and
+            (version in {"head", "latest"} or re.fullmatch(r"[1-9][0-9]{0,8}", version))):
+        pass
+    else:
+        env, status = _classified_bad_params("invalid_aps_verify_request", "invalid source version", tool="aps-verify")
+        return JSONResponse(status_code=422, content=env)
+    run = _ApsVerifyBrokerRunRequest(
+        tenant_id=req.tenant_id, tool=_aps_verify_tool(),
+        params={"drawing_id": req.drawing_id, "source_version_id": version,
+                "plan_lines": req.plan_lines, "change_set_id": req.change_set_id,
+                "tool_name": req.tool_name},
+        dwg=req.drawing_id, aps_live=True,
+        ledger_event_key=req.ledger_event_key or f"aps-verify:{uuid.uuid4().hex}",
+        job_id=req.job_id,
+    )
+    return _broker_run_request(run)
 
 
 @_guard_demo_action
@@ -3450,6 +3512,134 @@ def _execute_plan(req: BrokerPlanRunRequest, tool: Dict[str, Any], engine_op: st
     )
 
 
+def _execute_aps_verify(req: BrokerRunRequest, tool: Dict[str, Any], t0: float,
+                        entry: Dict[str, Any], *, admission=None, run_token=None):
+    """Verify a plan against a scratch AutoCAD copy without publishing a version."""
+    from branch_tools import plan_export
+    import guest_uploads
+    import intake_parse
+    import mutation_apply
+    import store
+
+    def refused(reason: str, message: str, status: int):
+        code = ErrorCode.BAD_PARAMS if status == 422 else ErrorCode.APS_UNAVAILABLE if status == 503 else ErrorCode.INTERNAL
+        env = err_envelope(code, message, retryable=False, tool="aps-verify")
+        env["reason_code"] = reason
+        return env, status
+
+    params = req.params or {}
+    drawing_id = params.get("drawing_id")
+    try:
+        lines, _, _, _ = plan_export.validate_plan_lines(params.get("plan_lines"))
+    except ValueError as exc:
+        return refused("invalid_aps_verify_plan", f"invalid verification plan: {exc}", 422)
+    _require_supported_live_completion_mode()
+    da = _get_da()
+    if da is None:
+        return refused("aps_unavailable", "APS client is unavailable", 503)
+    backend = write_loop.backend_for_tenant(req.tenant_id, aps_live=True, da=da)
+    try:
+        store.load_manifest(backend, req.tenant_id, drawing_id)
+        marker = guest_uploads.read_marker(backend, req.tenant_id, drawing_id)
+        if marker is None and guest_uploads.upload_store_mode() == "legacy" and backend.exists(write_loop.upload_marker_key(req.tenant_id, drawing_id)):
+            marker = {}
+        if marker is not None:
+            source_ext = str(marker.get("source_ext") or "") or os.path.splitext(str(marker.get("filename") or ""))[1].lower()
+            if source_ext != ".dwg":
+                raise ValueError("not a DWG upload")
+        resolved_v, vkey = store.resolve_version(backend, req.tenant_id, drawing_id, params.get("source_version_id", "head"))
+        execution_source, bridged = write_loop._live_execution_source_bytes(backend.get(vkey))
+        if not isinstance(execution_source, (bytes, bytearray)) or not execution_source.startswith(b"AC10"):
+            raise ValueError("not a native DWG")
+    except (KeyError, ValueError):
+        return refused("no_source_dwg", "This drawing has no native DWG source; upload a DWG to verify in AutoCAD.", 422)
+    try:
+        _, base_intake = write_loop.read_intake(backend, req.tenant_id, drawing_id, resolved_v)
+    except (KeyError, ValueError):
+        return refused("aps_base_intake_unreadable", "Base drawing intake is required to verify mutations", 503)
+    except write_loop.ProofStateUnreadable:
+        return refused("aps_base_intake_unreadable", "Base drawing intake is unreadable", 503)
+    if not plan_export.intake_has_handle_evidence(base_intake):
+        # Without a complete handle inventory of the base drawing, no output can be
+        # proven to carry the plan, so refuse before any APS spend.
+        return refused("aps_base_intake_unreadable", "Base drawing intake lacks complete entity handle evidence", 503)
+    try:
+        plan_doc = plan_export.build_plan_document(lines, base_sha256=hashlib.sha256(execution_source).hexdigest())
+    except ValueError as exc:
+        return refused("invalid_aps_verify_plan", f"invalid verification plan: {exc}", 422)
+    ready, readiness = _plan_activity_ready(contract=plan_doc.contract)
+    if not ready:
+        return refused("aps_activity_not_ready", "mutation Activity not ready: " + "; ".join(map(str, readiness.get("mismatches", []))), 503)
+    entry["activity_version"] = (readiness.get("activity") or {}).get("version")
+    _start_admitted_execution(req, admission, aps_submission=True)
+    cleanup_keys = []
+    out_key = None
+    keep_out_key = False
+    nonce = uuid.uuid4().hex
+    try:
+        if isinstance(backend, store.OSSBackend) and not bridged:
+            in_url = da.signed_download_url(vkey)
+        else:
+            input_key = da.ephemeral_input_key(drawing_id, req.tenant_id, nonce=nonce)
+            cleanup_keys.append(input_key)
+            write_loop._scratch_upload_bytes(da, input_key, execution_source, ".dwg")
+            in_url = write_loop._scratch_download_url(da, input_key)
+        plan_key = da.ephemeral_input_key("plan", req.tenant_id, nonce=nonce)
+        cleanup_keys.append(plan_key)
+        write_loop._scratch_upload_bytes(da, plan_key, plan_doc.plan_bytes, ".txt")
+        plan_url = write_loop._scratch_download_url(da, plan_key)
+        out_key = da.ephemeral_output_key("aps-verify", req.tenant_id, suffix=".dwg", nonce=nonce)
+        out_upload_key, out_url = write_loop._scratch_upload_url(da, out_key)
+        intake_key = da.ephemeral_output_key("aps-verify-intake", req.tenant_id, suffix=".txt", nonce=nonce)
+        cleanup_keys.append(intake_key)
+        intake_upload_key, intake_url = write_loop._scratch_upload_url(da, intake_key)
+        activity_id = da.activity_qualified(mutation_apply.CONTRACTS[plan_doc.contract].activity_id)
+        kwargs = {"dry_run": False, "poll": True, "tenant_id": req.tenant_id}
+        if write_loop._accepts_on_submitted(da.submit_workitem):
+            kwargs["on_submitted"] = _submission_recorder(req, run_token)
+        status = da.submit_workitem(activity_id, {
+            "HostDwg": {"url": in_url, "verb": "get"}, "Plan": {"url": plan_url, "verb": "get"},
+            "Result": {"url": out_url, "verb": "put"}, "Intake": {"url": intake_url, "verb": "put"}}, **kwargs)
+        seconds = da._engine_seconds(status)
+        cost = {"engine_seconds": seconds, "usd_est": round(seconds * write_loop.USD_PER_HR / 3600, 4) if seconds is not None else None}
+        entry.update(cost)
+        if status.get("status") != "success":
+            return refused("aps_workitem_failed", "AutoCAD verification WorkItem failed", 502)
+        out_bytes = write_loop._scratch_download_bytes(da, out_key, out_upload_key)
+        if not out_bytes or not out_bytes.startswith(b"AC10"):
+            return refused("aps_invalid_output_dwg", "AutoCAD returned an invalid DWG", 502)
+        intake_bytes = write_loop._scratch_download_bytes(da, intake_key, intake_upload_key)
+        if not intake_bytes or len(intake_bytes) > write_loop.MAX_OUTPUT_INTAKE_BYTES:
+            return refused("aps_invalid_output_intake", "AutoCAD returned invalid inspection intake", 502)
+        try:
+            output_intake = intake_parse.parse_text(intake_bytes.decode("utf-8", "replace"), drawing_id)
+            if not plan_export.intake_has_handle_evidence(output_intake):
+                raise ValueError("malformed intake")
+        except (ValueError, TypeError):
+            return refused("aps_invalid_output_intake", "AutoCAD returned invalid inspection intake", 502)
+        added, removed = plan_export.count_intake_entity_delta(base_intake, output_intake)
+        if added != plan_doc.expected_added or removed != plan_doc.expected_removed:
+            return refused("aps_verification_mismatch", f"expected {plan_doc.expected_added} added/{plan_doc.expected_removed} removed; verified {added} added/{removed} removed", 502)
+        if not plan_export.plan_geometry_matches(plan_doc.lines, base_intake, output_intake):
+            return refused("aps_verification_mismatch", "AutoCAD output geometry does not match the requested plan", 502)
+        download_url = da.scratch_signed_download_url(out_key, minutes=60) if hasattr(da, "scratch_signed_download_url") else da.signed_download_url(out_key, minutes=60)
+        keep_out_key = True
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        result = {"workitem_id": status.get("id"), "activity_id": activity_id,
+                  "contract": plan_doc.contract, "elapsed_ms": elapsed_ms,
+                  "drawing_id": drawing_id, "source_version": resolved_v,
+                  "verified_entities_added": added, "verified_entities_removed": removed,
+                  "verification_scope": "entity_handles_and_plan_geometry",
+                  "expected_entities_added": plan_doc.expected_added,
+                  "expected_entities_removed": plan_doc.expected_removed,
+                  "output_dwg_bytes": len(out_bytes), "download_url": download_url, "cost": cost}
+        return ok_envelope("aps-verify", "1.0.0", result, overlay=None, timing_ms=elapsed_ms, cost=cost), 200
+    finally:
+        if out_key and not keep_out_key:
+            cleanup_keys.append(out_key)
+        write_loop._cleanup_scratch_objects(da, cleanup_keys)
+
+
 def _execute(req: BrokerRunRequest, tool: Dict[str, Any], engine_op: str, t0: float,
              entry: Dict[str, Any], *, quota_reserved: bool = False,
              admission: Optional[Dict[str, Any]] = None,
@@ -3464,7 +3654,7 @@ def _execute(req: BrokerRunRequest, tool: Dict[str, Any], engine_op: str, t0: fl
                            retryable=False, tool=tool.get("name"))
         return env, DEFAULT_HTTP_STATUS[ErrorCode.TENANT_DISABLED]
 
-    if write_loop.is_write_tool(tool):
+    if write_loop.is_write_tool(tool) and not _is_aps_verify_request(req, tool):
         # ONE read decides and reports (see _execute_plan).
         write_refusal = write_loop.drawing_mutations_refusal()
         if write_refusal is not None:
@@ -3552,6 +3742,7 @@ def _execute(req: BrokerRunRequest, tool: Dict[str, Any], engine_op: str, t0: fl
         and not local_graph  # The proven tracked record loads its packaged builtin by file path, never through the tenant repository.
         and not local_read
         and not _is_blank_dwg_request(req, tool)
+        and not _is_aps_verify_request(req, tool)
         and not is_trusted_builtin_tool(tool, req.tenant_id)
     ):
         engaged = _tool_sandbox_tier() in ("subprocess", "microvm")
@@ -3625,6 +3816,9 @@ def _execute(req: BrokerRunRequest, tool: Dict[str, Any], engine_op: str, t0: fl
         capped_runs = _run_quota_preflight(req.tenant_id, tier, tool)
         if capped_runs is not None:
             return capped_runs  # (quota_exceeded envelope, HTTP 429)
+
+    if _is_aps_verify_request(req, tool):
+        return _execute_aps_verify(req, tool, t0, entry, admission=admission, run_token=run_token)
 
     if _is_blank_dwg_request(req, tool):
         if not req.aps_live or req.test_source is not None:

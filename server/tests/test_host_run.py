@@ -16,6 +16,7 @@ from customization_authority import TenantBinding
 from customization_models import ChangeSet, ChangeState
 from customization_service import CustomizationService, CustomizationServiceError
 from routers import author as author_router
+from branch_tools import plan_export
 
 NAME = "panel-gap-check"
 TENANT = "tenant-a"
@@ -66,6 +67,214 @@ class FakeResponse:
 
     def close(self):
         pass
+
+
+def test_aps_plan_export_closed_grammar_and_ephemeral_cancel():
+    first = {"created": [{"type": "Polyline", "handle": "A1", "closed": True,
+                           "points": [[0, 0], [4, 0], [4, 3], [0, 0]]},
+                          {"type": "Circle", "handle": "A2", "center": [1, 2], "radius": 2}]}
+    second = {"erased": ["A1", "B2"], "created": [{"type": "DBText"}]}
+    text, warnings = plan_export.emulated_deltas_to_plan([first, second])
+    # Ephemeral A1 cancels out; erasing preexisting B2 is refused, never a REMOVE.
+    assert text == "ADDCIRCLE|0|1,2,0|2"
+    assert warnings == ["unsupported entity type: DBText",
+                        "erased existing entity not expressible as creation-only plan: B2"]
+    doc = plan_export.build_plan_document([text, "REMOVE|B2"], base_sha256="A" * 64)
+    assert doc.plan_bytes.startswith(b"LEAF_MUTATION_PLAN|2\nBASE_SHA256|" + b"a" * 64)
+    assert (doc.expected_added, doc.expected_removed) == (1, 1)
+    for invalid in ([], ["LEAF_MUTATION_PLAN|2"], ["REMOVE|GG"],
+                    ["ADDLINE|0|0,0,0|0,0,0"], ["ADD|0|0,0,1|0|0,0;1,1"],
+                    ["REMOVE|A\nREMOVE|B"]):
+        with pytest.raises(ValueError):
+            plan_export.validate_plan_lines(invalid)
+
+
+def test_aps_plan_export_v3_and_handle_delta():
+    lines = ["ADDINSERT|0|Door|1,2,0|0|1,1,1",
+             "ADDDIMALIGNED|0|Standard|0,0,0|1,0,0|0,1,0"]
+    assert plan_export.validate_plan_lines(lines)[1:] == (3, 2, 0)
+    before = {"polylines": [{"handle": "A"}], "circles": [{"handle": "B"}]}
+    after = {"polylines": [{"handle": "a"}], "arcs": [{"handle": "C"}]}
+    assert plan_export.count_intake_entity_delta(before, after) == (1, 1)
+
+
+def test_aps_plan_geometry_rejects_wrong_shape_with_same_handle_counts():
+    before = {"polylines": [{"handle": "A", "layer": "0", "closed": False,
+                             "pts": [[0, 0, 0], [1, 0, 0]]}]}
+    requested = ["ADDLINE|0|2,0,0|3,0,0"]
+    correct = {"polylines": [*before["polylines"],
+                             {"handle": "B", "layer": "0", "closed": False,
+                              "pts": [[2, 0, 0], [3, 0, 0]]}]}
+    wrong = {"polylines": [*before["polylines"],
+                           {"handle": "B", "layer": "0", "closed": False,
+                            "pts": [[2, 0, 0], [4, 0, 0]]}]}
+    assert plan_export.count_intake_entity_delta(before, wrong) == (1, 0)
+    assert plan_export.plan_geometry_matches(requested, before, correct)
+    assert not plan_export.plan_geometry_matches(requested, before, wrong)
+
+
+def test_aps_plan_geometry_rejects_changes_to_untouched_entities():
+    line = {"handle": "A", "layer": "0", "closed": False, "pts": [[0, 0, 0], [1, 0, 0]], "xdata": None}
+    circle = {"handle": "C", "layer": "0", "c": [0, 0, 0], "r": 1, "nrm": [0, 0, 1]}
+    before = {"polylines": [line], "circles": [circle], "inserts": []}
+    added = {"handle": "B", "layer": "0", "closed": False, "pts": [[2, 0, 0], [3, 0, 0]], "xdata": None}
+    plan = ["ADDLINE|0|2,0,0|3,0,0"]
+    # Intake rounding and attached xdata never count as a change.
+    same = {"polylines": [{**line, "pts": [[0, 0, 0], [1.0004, 0, 0]], "xdata": [{"app": "X", "strings": []}]}, added],
+            "circles": [circle], "inserts": []}
+    assert plan_export.plan_geometry_matches(plan, before, same)
+    for changed in ({**line, "pts": [[0, 0, 0], [5, 0, 0]]}, {**line, "layer": "OTHER"},
+                    {**line, "closed": True}, {k: v for k, v in line.items() if k != "pts"}):
+        output = {"polylines": [changed, added], "circles": [circle], "inserts": []}
+        assert plan_export.count_intake_entity_delta(before, output) == (1, 0)
+        assert not plan_export.plan_geometry_matches(plan, before, output)
+    # An entity only relayered keeps its geometry; one only reshaped keeps its layer.
+    relayer = ["RELAYER|C|NEW"]
+    assert plan_export.plan_geometry_matches(relayer, before, {**before, "circles": [{**circle, "layer": "NEW"}]})
+    assert not plan_export.plan_geometry_matches(
+        relayer, before, {**before, "circles": [{**circle, "layer": "NEW", "r": 2}]})
+    reshape = ["SETCIRCLE|C|0,0,0|2"]
+    assert plan_export.plan_geometry_matches(reshape, before, {**before, "circles": [{**circle, "r": 2}]})
+    assert not plan_export.plan_geometry_matches(
+        reshape, before, {**before, "circles": [{**circle, "r": 2, "layer": "NEW"}]})
+
+
+def test_aps_plan_geometry_uses_intake_units_and_exact_handle_identity():
+    base = {"polylines": [{"handle": "A", "layer": "0", "closed": False, "pts": [[0, 0, 0], [1, 0, 0]]}],
+            "inserts": [],
+            "circles": [{"handle": "C", "layer": "0", "c": [0, 0, 0], "r": 1, "nrm": [0, 0, 1]},
+                        {"handle": "D", "layer": "0", "c": [5, 5, 0], "r": 1, "nrm": [0, 0, 1]}]}
+    plan = ["ADDINSERT|0|Door|1,2,0|90|1,1,1", "ADDARC|0|0,0,0|2|-90|90",
+            "SETCIRCLE|C|3,3,0|2", "REMOVE|D"]
+    insert = {"handle": "E", "layer": "0", "name": "Door", "x": 1, "y": 2, "z": 0,
+              "rot": 1.5708, "scale": [1, 1, 1], "nrm": [0, 0, 1]}
+    arc = {"handle": "F", "layer": "0", "c": [0, 0, 0], "r": 2, "start_deg": 270, "end_deg": 90, "nrm": [0, 0, 1]}
+    moved = {"handle": "C", "layer": "0", "c": [3, 3, 0], "r": 2, "nrm": [0, 0, 1]}
+    good = {"polylines": base["polylines"], "inserts": [insert], "circles": [moved], "arcs": [arc]}
+    assert plan_export.intake_has_handle_evidence(base) and plan_export.intake_has_handle_evidence(good)
+    assert plan_export.plan_geometry_matches(plan, base, good)
+    # Insert rotation in degrees where intake reports radians.
+    assert not plan_export.plan_geometry_matches(plan, base, {**good, "inserts": [{**insert, "rot": 90.0}]})
+    # Right removal count, wrong handle removed.
+    wrong_removed = {**good, "polylines": [], "circles": [moved, base["circles"][1]]}
+    assert not plan_export.plan_geometry_matches(plan, base, wrong_removed)
+    # Modified entity left in place.
+    assert not plan_export.plan_geometry_matches(plan, base, {**good, "circles": [base["circles"][0]]})
+    # A base intake missing a handle is not count evidence.
+    assert not plan_export.intake_has_handle_evidence({"polylines": [{"layer": "0"}], "inserts": []})
+
+
+def test_aps_plan_export_keeps_polyline_z_and_compares_every_unset_field():
+    # Vertex Z is the polyline plane; it is never dropped to Z=0.
+    raised = {"type": "Polyline", "closed": True, "points": [[0, 0, 5], [1, 0, 5], [1, 1, 5]]}
+    text, warnings = plan_export.emulated_deltas_to_plan({"created": [raised]})
+    assert (text, warnings) == ("ADD|0|0,0,1|5|0,0;1,0;1,1", [])
+    for bad in ({**raised, "points": [[0, 0, 5], [1, 0, 6], [1, 1, 5]]},
+                {**raised, "elevation": 0},
+                {**raised, "points": [[0, 0, 5], [1, 0], [1, 1, 5]]}):
+        assert plan_export.emulated_deltas_to_plan({"created": [bad]}) == ("", ["non-planar Polyline"])
+    base = {"polylines": [], "inserts": []}
+    pts = [[0, 0, 5], [1, 0, 5], [1, 1, 5]]
+    made = {"handle": "B", "layer": "0", "closed": True, "pts": pts, "xdata": None}
+    assert plan_export.plan_geometry_matches([text], base, {**base, "polylines": [made]})
+    flat = {**made, "pts": [[x, y, 0] for x, y, _ in pts]}
+    assert not plan_export.plan_geometry_matches([text], base, {**base, "polylines": [flat]})
+    # A modify op exempts only the fields it writes; any other changed field fails.
+    circle = {"handle": "C", "layer": "0", "c": [0, 0, 0], "r": 1, "nrm": [0, 0, 1]}
+    arc = {"handle": "D", "layer": "0", "c": [0, 0, 0], "r": 1, "start_deg": 0, "end_deg": 90, "nrm": [0, 0, 1]}
+    line = {"handle": "A", "layer": "0", "closed": False, "pts": [[0, 0, 0], [1, 0, 0], [1, 1, 0]], "xdata": None}
+    before = {"polylines": [line], "circles": [circle], "arcs": [arc], "inserts": []}
+    cases = [
+        (["SETCIRCLE|C|0,0,0|2"], "circles", {**circle, "r": 2}, {"nrm": [0, 0, -1]}),
+        (["SETARC|D|0,0,0|2|10|80"], "arcs", {**arc, "r": 2, "start_deg": 10, "end_deg": 80}, {"nrm": [0, 0, -1]}),
+        (["TRANSFORM|A|0,0,1|0|0,0;2,0;2,2"], "polylines",
+         {**line, "pts": [[0, 0, 0], [2, 0, 0], [2, 2, 0]]}, {"closed": True}),
+    ]
+    for plan, key, expected, extra in cases:
+        assert plan_export.plan_geometry_matches(plan, before, {**before, key: [expected]})
+        assert not plan_export.plan_geometry_matches(plan, before, {**before, key: [{**expected, **extra}]})
+    # Added circles carry the implied world normal.
+    added = {"handle": "E", "layer": "0", "c": [3, 3, 0], "r": 1, "nrm": [0, 0, 1]}
+    grown = {**before, "circles": [circle, added]}
+    assert plan_export.plan_geometry_matches(["ADDCIRCLE|0|3,3,0|1"], before, grown)
+    tilted = {**before, "circles": [circle, {**added, "nrm": [1, 0, 0]}]}
+    assert not plan_export.plan_geometry_matches(["ADDCIRCLE|0|3,3,0|1"], before, tilted)
+
+
+def test_aps_verify_route_forwards_valid_plan_and_preserves_headers(env, monkeypatch):
+    client, _, _, _ = env
+    monkeypatch.setattr(CustomizationService, "configured",
+                        lambda: FakeService(package_zip(target="branch")))
+    monkeypatch.setattr(author_router, "_aps_verify_calls", OrderedDict())
+    calls = []
+    def fake_broker(**kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "result": {"workitem_id": "wi-1", "elapsed_ms": 12,
+                "verified_entities_added": 1, "download_url": "https://example.invalid/dwg"}}, 200
+    monkeypatch.setattr(author_router.broker_client, "aps_verify_via_broker", fake_broker)
+    response = client.post(f"/api/author/stages/{CHANGE}/aps-verify",
+                           json={"drawing_id": "sample", "plan_lines": ["ADDLINE|0|0,0,0|1,0,0"]})
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.json()["workitem_id"] == "wi-1"
+    assert calls[0]["plan_lines"] == ["ADDLINE|0|0,0,0|1,0,0"]
+    assert calls[0]["tenant_id"] == TENANT
+
+
+def test_aps_verify_route_rejects_bad_input_before_broker(env, monkeypatch):
+    client, _, _, _ = env
+    monkeypatch.setattr(CustomizationService, "configured",
+                        lambda: FakeService(package_zip(target="branch")))
+    monkeypatch.setattr(author_router.broker_client, "aps_verify_via_broker",
+                        lambda **_: pytest.fail("broker reached"))
+    url = f"/api/author/stages/{CHANGE}/aps-verify"
+    for body in ({"drawing_id": "sample", "plan_lines": ["REMOVE|GG"]},
+                 {"drawing_id": "sample", "source_version_id": True, "plan_lines": ["REMOVE|A"]},
+                 {"drawing_id": "sample", "deltas": {"created": [{"type": "DBText"}]}}):
+        response = client.post(url, json=body)
+        assert response.status_code == 422, response.text
+        assert response.headers["Cache-Control"] == "private, no-store"
+
+
+def test_aps_verify_refuses_partial_delta_conversion_before_broker(env, monkeypatch):
+    # A created line beside an updated (or erased) preexisting circle must never
+    # submit the line alone and report ok:true; the whole request is refused.
+    client, _, _, _ = env
+    monkeypatch.setattr(CustomizationService, "configured",
+                        lambda: FakeService(package_zip(target="branch")))
+    monkeypatch.setattr(author_router, "_aps_verify_calls", OrderedDict())
+    monkeypatch.setattr(author_router.broker_client, "aps_verify_via_broker",
+                        lambda **_: pytest.fail("broker reached"))
+    line = {"type": "Line", "points": [[0, 0], [1, 0]]}
+    for deltas in ({"created": [line], "updated": [{"type": "Circle", "handle": "C1"}]},
+                   [{"created": [line]}, {"erased": [{"handle": "C1", "type": "Circle"}]}],
+                   {"created": [line, {"type": "DBText"}]}):
+        response = client.post(f"/api/author/stages/{CHANGE}/aps-verify",
+                               json={"drawing_id": "sample", "deltas": deltas,
+                                     "plan_lines": ["ADDCIRCLE|0|0,0,0|1"]})
+        assert response.status_code == 422, response.text
+        body = response.json()
+        assert body["error"] == "unsupported_delta" and body["ok"] is False
+        assert body["elements"] and body["elements"] == body["unsupported_ops"]
+        assert response.headers["Cache-Control"] == "private, no-store"
+
+
+def test_aps_verify_rejects_non_list_delta_fields_as_caller_error(env, monkeypatch):
+    client, _, _, _ = env
+    monkeypatch.setattr(CustomizationService, "configured",
+                        lambda: FakeService(package_zip(target="branch")))
+    monkeypatch.setattr(author_router, "_aps_verify_calls", OrderedDict())
+    monkeypatch.setattr(author_router.broker_client, "aps_verify_via_broker",
+                        lambda **_: pytest.fail("broker reached"))
+    for deltas in ({"created": None}, {"erased": {"A": 1}}, [{"updated": "x"}]):
+        with pytest.raises(ValueError):
+            plan_export.emulated_deltas_to_plan(deltas)
+        response = client.post(f"/api/author/stages/{CHANGE}/aps-verify",
+                               json={"drawing_id": "sample", "deltas": deltas})
+        assert response.status_code == 422, response.text
+        assert response.json()["reason_code"] == "invalid_aps_verify_request"
+        assert response.headers["Cache-Control"] == "private, no-store"
 
 
 def emulated(elements, **extra):
