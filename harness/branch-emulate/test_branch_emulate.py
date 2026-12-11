@@ -26,7 +26,11 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 FIXTURE = HERE / "fixtures" / "rect-placer"
 TIMEOUT_S = 600  # bounded: a cold NuGet restore plus build; a hang fails, never blocks the run.
-_SOURCES = ("BranchEmulate.csproj", "Leaf.AutoCAD.Emulator.csproj", "Program.cs", "Emulator/AutoCadEmulator.cs")
+_SOURCES = (
+    "BranchEmulate.csproj", "Leaf.AutoCAD.Emulator.csproj", "Program.cs", "Emulator/AutoCadEmulator.cs",
+    "Vendor/PortHost.cs", "Emulator/Geometry/Tolerance.cs", "Emulator/Geometry/Geometry2d.cs",
+    "Emulator/Geometry/Geometry3d.cs", "Emulator/Geometry/GeometryBridge.cs",
+)
 RECT = [[100, 200], [110, 200], [110, 205], [100, 205]]
 RECT_PLAN = "ADD|RECTANGLES|0,0,1|0|100,200;110,200;110,205;100,205"
 
@@ -192,3 +196,53 @@ def test_server_idle_exit_and_bad_flags(emulator_dll: Path) -> None:
     assert proc.wait(timeout=5) == 0
     invalid = _run(["dotnet", str(emulator_dll), "--server", "--emulate"])
     assert invalid.returncode == 2 and json.loads(invalid.stdout)["error"] == "usage"
+
+
+def test_geometry_onramp_compiles_and_runs(emulator_dll: Path, tmp_path: Path) -> None:
+    main = """
+using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.DatabaseServices;
+var tol = Tolerance.Global;
+var rotated = Matrix2d.Rotation(System.Math.PI / 2, Point2d.Origin) * new Point2d(1, 0);
+var a = new LineSegment2d(new Point2d(0, 0), new Point2d(2, 2));
+var b = new LineSegment2d(new Point2d(0, 2), new Point2d(2, 0));
+var hit = a.IntersectWith(b);
+var ext2 = new Extents2d(new Point2d(0, 0), new Point2d(2, 2));
+var ext3 = new Extents3d(new Point3d(0, 0, 0), new Point3d(2, 2, 2));
+var matrix = Matrix3d.PlaneToWorld(Vector3d.ZAxis);
+var roundTrip = matrix.Inverse() * (matrix * new Point3d(3, 4, 5));
+return new { tolerance = tol.EqualPoint > 0, rotation = rotated.Y,
+    intersection = hit[0].X, width = ext2.MaxPoint.X - ext2.MinPoint.X,
+    depth = ext3.MaxPoint.Z - ext3.MinPoint.Z, roundTrip = roundTrip.Z };
+"""
+    rc, doc = _emulate(emulator_dll, tmp_path, {"point": [1, 2]}, main=main)
+    assert rc == 0 and doc["ok"] is True, doc
+    assert doc["returned"] == {
+        "tolerance": True, "rotation": 1.0, "intersection": 1.0,
+        "width": 2.0, "depth": 2.0, "roundTrip": 5.0,
+    }
+
+
+def test_port_serializer_tuple_and_nonfinite_result(emulator_dll: Path, tmp_path: Path) -> None:
+    (tmp_path / "tuple").mkdir()
+    (tmp_path / "nonfinite").mkdir()
+    rc, doc = _emulate(emulator_dll, tmp_path / "tuple", {"point": [1, 2]},
+                       main='return (1, "ok", new[] { 2.5, 3.5 });\n')
+    assert rc == 0 and doc["returned"] == [1, "ok", [2.5, 3.5]], doc
+    rc, doc = _emulate(emulator_dll, tmp_path / "nonfinite", {"point": [1, 2]},
+                       main="return double.NaN;\n")
+    assert rc == 0 and doc["ok"] is True and doc["returned"] is None, doc
+    assert any(note["code"] == "returned_unserializable" for note in doc["fidelity"])
+
+
+@pytest.mark.parametrize(("points_key", "position_key"), [("points", "position"), ("pts", "pt")])
+def test_seed_key_compatibility_and_blank_insert_name(
+    emulator_dll: Path, tmp_path: Path, points_key: str, position_key: str,
+) -> None:
+    seed = {
+        "polylines": [{"handle": "1F", points_key: [[0, 0], [5, 0], [5, 5]]}],
+        "inserts": [{"name": " ", position_key: [1, 2]}, {"name": "PANEL", position_key: [3, 4]}],
+    }
+    rc, doc = _emulate(emulator_dll, tmp_path, {"point": [100, 200]}, seed)
+    assert rc == 0 and doc["ok"] is True, doc
+    assert len(doc["elements"]) == 1
