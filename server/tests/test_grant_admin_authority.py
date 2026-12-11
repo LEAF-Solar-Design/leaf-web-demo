@@ -162,3 +162,108 @@ def test_every_grant_route_uses_owner_dependency():
         if not route.path.startswith("/api/tenant/claude-grant"):
             continue
         assert any(dep.call is tenant_router._require_grant_owner for dep in route.dependant.dependencies)
+
+
+# --- workspace model switch proxy (/api/tenant/model-route) -------------------
+
+
+class _HarnessResponse:
+    def __init__(self, status_code: int, body):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+def _model_route_client(monkeypatch, harness_response, calls):
+    import requests
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from envelopes import install_error_handlers
+
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "0")
+    monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", "http://harness.test/")
+
+    def _record(method):
+        def _call(url, **kwargs):
+            calls.append((method, url, kwargs.get("json")))
+            return harness_response
+        return _call
+
+    monkeypatch.setattr(requests, "get", _record("GET"))
+    monkeypatch.setattr(requests, "put", _record("PUT"))
+    app = FastAPI()
+    install_error_handlers(app)
+    app.include_router(tenant_router.router)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+_ROUTE_BODY = {
+    "choice": "claude",
+    "endpoint": "http://10.0.0.5:8080",
+    "options": [
+        {"id": "claude", "label": "Claude (API)", "available": True, "secret": "x"},
+        {"id": "local_mini", "label": "Local: Qwen4 on mini", "available": False,
+         "health": "unknown", "host": "mini.internal"},
+    ],
+}
+
+
+def test_model_route_get_forwards_and_filters_to_choice_and_options(monkeypatch):
+    calls = []
+    client = _model_route_client(monkeypatch, _HarnessResponse(200, _ROUTE_BODY), calls)
+    r = client.get("/api/tenant/model-route", headers={"X-Tenant-Id": "acme"})
+    assert r.status_code == 200
+    assert calls == [("GET", "http://harness.test/model-route/acme", None)]
+    body = r.json()
+    assert set(body) - {"error", "degraded_mode"} == {"choice", "options"}
+    assert body["choice"] == "claude"
+    assert body["options"] == [
+        {"id": "claude", "label": "Claude (API)", "available": True},
+        {"id": "local_mini", "label": "Local: Qwen4 on mini", "available": False,
+         "health": "unknown"},
+    ]
+
+
+def test_model_route_put_local_forwards_choice_only(monkeypatch):
+    calls = []
+    answer = dict(_ROUTE_BODY, choice="local_mini")
+    client = _model_route_client(monkeypatch, _HarnessResponse(200, answer), calls)
+    r = client.put("/api/tenant/model-route", json={"choice": "local_mini"},
+                   headers={"X-Tenant-Id": "acme"})
+    assert r.status_code == 200
+    assert calls == [("PUT", "http://harness.test/model-route/acme", {"choice": "local_mini"})]
+    assert r.json()["choice"] == "local_mini"
+
+
+@pytest.mark.parametrize("payload", [{"choice": "gpt"}, {"choice": "claude", "extra": 1}])
+def test_model_route_put_rejects_unknown_choice(monkeypatch, payload):
+    calls = []
+    client = _model_route_client(monkeypatch, _HarnessResponse(200, _ROUTE_BODY), calls)
+    r = client.put("/api/tenant/model-route", json=payload, headers={"X-Tenant-Id": "acme"})
+    assert r.status_code == 422
+    assert calls == []
+
+
+def test_model_route_put_harness_conflict_is_409(monkeypatch):
+    calls = []
+    client = _model_route_client(
+        monkeypatch,
+        _HarnessResponse(409, {"error": {"code": "local_model_not_available"}}),
+        calls,
+    )
+    r = client.put("/api/tenant/model-route", json={"choice": "local_mini"},
+                   headers={"X-Tenant-Id": "acme"})
+    assert r.status_code == 409
+    body = r.json()
+    assert body["error"]["error_code"] == "BAD_PARAMS"
+    assert body["error"]["message"] == "the local model is not available on this deployment"
+
+
+def test_model_route_routes_use_owner_dependency():
+    routes = [r for r in tenant_router.router.routes if r.path == "/api/tenant/model-route"]
+    assert {m for r in routes for m in r.methods} == {"GET", "PUT"}
+    for route in routes:
+        assert any(dep.call is tenant_router._require_grant_owner for dep in route.dependant.dependencies)

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import EscCap from './EscCap.jsx'
 import './popovers.css'
 import useExit from '../useExit.js'
@@ -7,8 +7,76 @@ import { absoluteWithZone, relativeTime } from '../lib/railTime.js'
 import useRelativeNow from '../lib/useRelativeNow.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
 import { humanizeError } from '../errorHumanize.js'
+import { getModelRoute, setModelRoute } from '../api.js'
 
 const ANTHROPIC_CONSOLE_KEYS_URL = 'https://platform.claude.com/settings/keys'
+
+const MODEL_CHOICES = [
+  { id: 'claude', label: 'Claude (API)' },
+  { id: 'local_mini', label: 'Local: Qwen4 on mini' },
+]
+const OFFLINE_DOT = {
+  display: 'inline-block', width: 6, height: 6, borderRadius: 1.5,
+  background: 'oklch(0.78 0.14 85)', marginRight: 4, verticalAlign: 'middle',
+}
+
+// Workspace model switch. Reads the route when the panel opens and hides the
+// whole section when that read fails, so an older server shows nothing.
+function ModelSwitch({ active }) {
+  const name = useId()
+  const [route, setRoute] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [note, setNote] = useState(null)
+  const [saveError, setSaveError] = useState(null)
+  useEffect(() => {
+    if (!active) return undefined
+    let live = true
+    setNote(null)
+    setSaveError(null)
+    getModelRoute().then(
+      (result) => { if (live) setRoute(result && typeof result.choice === 'string' && Array.isArray(result.options) ? result : null) },
+      () => { if (live) setRoute(null) },
+    )
+    return () => { live = false }
+  }, [active])
+  if (!active || !route) return null
+  const localOption = route.options.find((option) => option?.id === 'local_mini') || route.options[1] || null
+  const localAvailable = localOption?.available === true
+  const choose = async (choice) => {
+    if (saving || choice === route.choice) return
+    if (choice === 'local_mini' && !localAvailable) return
+    setSaving(true)
+    setNote(null)
+    setSaveError(null)
+    try {
+      const result = await setModelRoute(choice)
+      if (result && typeof result.choice === 'string' && Array.isArray(result.options)) setRoute(result)
+      else setRoute({ ...route, choice })
+      setNote('Takes effect on your next message.')
+    } catch (exc) {
+      setSaveError(exc?.status === 409 ? 'The local model is not available on this deployment.' : 'The model could not be changed. Try again.')
+    } finally { setSaving(false) }
+  }
+  return (
+    <div className="ca-model" role="radiogroup" aria-label="Model">
+      <div className="ca-kindline">Model</div>
+      {MODEL_CHOICES.map((option) => {
+        const isLocal = option.id === 'local_mini'
+        const disabled = saving || (isLocal && !localAvailable)
+        return (
+          <label key={option.id} className="ca-field" style={{ display: 'flex', alignItems: 'center', gap: 6, opacity: isLocal && !localAvailable ? 0.6 : undefined }}>
+            <input type="radio" name={name} value={option.id} checked={route.choice === option.id} disabled={disabled} onChange={() => choose(option.id)} />
+            <span>{option.label}</span>
+            {isLocal && !localAvailable && <span className="ca-note">Not available on this deployment</span>}
+            {isLocal && localOption?.health === 'down' && <span className="ca-note"><span style={OFFLINE_DOT} aria-hidden="true" />Offline</span>}
+          </label>
+        )
+      })}
+      {note && <p className="ca-note" role="status">{note}</p>}
+      {saveError && <p className="field-err" role="alert">{saveError}</p>}
+    </div>
+  )
+}
 
 export default function ClaudeAccountPanel({
   mock,
@@ -313,6 +381,7 @@ export default function ClaudeAccountPanel({
             </div>
           )}
           {!addFormShown && serverError}
+          <ModelSwitch active={!!open && !signedOut} />
         </div>
       )}
     </span>
