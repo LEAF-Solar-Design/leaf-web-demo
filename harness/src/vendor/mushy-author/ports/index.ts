@@ -88,7 +88,7 @@ export interface JsonSchema {
 }
 
 /** Capability effect declarations (CONTRACT section 2 / SPEC section 10.2). */
-export type Capability = "drawing.read" | "drawing.write";
+export type Capability = "drawing.read" | "drawing.write" | `integration.call:${string}`;
 
 /**
  * Tool package = CONTRACT.md section 2 (the registry entry) UNIONED with the
@@ -485,6 +485,7 @@ export interface StagedCustomizationReceipt {
  * approval, idempotency, and audit. The model is never granted this port.
  */
 export interface CustomizationCoordination {
+  integrationDefinitions?(tenantId: string, changeSetId: string): Promise<unknown>;
   recordStaged(receipt: StagedCustomizationReceipt): Promise<void>;
   authorizePublish(receipt: StagedCustomizationReceipt, expectedMainSha: string): Promise<void>;
 }

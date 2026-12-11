@@ -1,4 +1,6 @@
 /** In-loop cad-tool-package v1 feedback. The server's S1 check is authoritative. */
+import { validCapabilities } from "./toolPackageSchema.js";
+import type { Capability } from "../ports/index.js";
 import { snapshotUntrusted } from "../agent/captureGuards.js";
 
 export type CadPackageTarget = "branch" | "archicad" | "revit";
@@ -9,7 +11,7 @@ export interface BranchToolProposal {
   description: string;
   params: Record<string, unknown>;
   returns: Record<string, unknown>;
-  capabilities: Array<"drawing.read" | "drawing.write">;
+  capabilities: Capability[];
   hosts: { min_release: number; min_host_api: number } | { archicad_min: 28 } | { revit_min: 2025 | 2026 | 2027 };
   timeout_ms: number;
   idempotent: boolean;
@@ -57,6 +59,7 @@ const integer = (v: unknown): v is number => typeof v === "number" && Number.isS
  * PICK_MIN_HOST_API is the first plugin host API (HostApi.Version) that prompts for x-leaf-pick inputs.
  */
 export const PICK_MIN_HOST_API = 2;
+export const INTEGRATION_MIN_HOST_API = 3;
 export const MAX_PICK_INPUTS = 8;
 /** The DXF entity names a pick may name: PickSpec.KnownDxfNames, in the same order. */
 export const PICK_DXF_NAMES: readonly string[] = Object.freeze(["LWPOLYLINE", "POLYLINE", "LINE", "ARC", "CIRCLE",
@@ -375,7 +378,13 @@ export function validateBranchPackage(
   }
   errors.push(...interactionDiagnostics(manifest.params));
   if (!object(manifest.returns) || !schemaValid(manifest.returns)) fail("V7", "returns", "expected a JSON Schema object");
-  if (!Array.isArray(manifest.capabilities) || manifest.capabilities.some(c => c !== "drawing.read" && c !== "drawing.write")) fail("V8", "capabilities", "only drawing.read and drawing.write are permitted");
+  if (!validCapabilities(manifest.capabilities, target === "branch")) {
+    fail("V8", "capabilities", "invalid capabilities");
+  } else if (manifest.capabilities.some(c => c.startsWith("integration.call:")) &&
+      !(object(manifest.hosts) && integer(manifest.hosts.min_host_api) &&
+        manifest.hosts.min_host_api >= INTEGRATION_MIN_HOST_API)) {
+    fail("V10", "hosts", "integrations require host API 3");
+  }
   if (manifest.family !== undefined && (typeof manifest.family !== "string" || !NAME.test(manifest.family) || manifest.family.length < 3 || manifest.family.length > 64)) fail("V9", "family", "invalid family");
   const hosts = manifest.hosts;
   if (target === "archicad") {

@@ -89,6 +89,11 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
+export const PlanCapability = z.union([
+  z.enum(["drawing.read", "drawing.write"]),
+  z.string().max(61).regex(/^integration\.call:[a-z0-9]+(?:-[a-z0-9]+)*$/),
+]);
+
 export const BuildPlan = z.strictObject({
   schema: z.literal("leaf.build-plan.v1"),
   target: z.enum(["branch", "studio", "archicad", "revit"]),
@@ -100,7 +105,7 @@ export const BuildPlan = z.strictObject({
   behavior: z.array(item).min(1).max(12),
   inputs: z.array(inputField).max(12),
   output: planText(1, 300),
-  capabilities: z.array(z.enum(["drawing.read", "drawing.write"])).min(1).max(2),
+  capabilities: z.array(PlanCapability).min(1).max(8),
   undo: planText(0, 200),
   assumptions: z.array(item).max(8),
   acceptance: z.array(item).max(6),
@@ -113,6 +118,8 @@ export const BuildPlan = z.strictObject({
     { path: ["tool_name"], message: "plan_invalid_field:tool_name" })
   .refine(plan => plan.change_kind !== "revise" || plan.target_tool_name === undefined || plan.tool_name === plan.target_tool_name,
     { path: ["tool_name"], message: "plan_invalid_field:tool_name" })
+  .refine(plan => plan.capabilities.filter(c => c.startsWith("integration.call:")).length <=
+    (plan.target === "branch" || plan.target === "studio" ? 6 : 0), "invalid integration capabilities")
   .refine(plan => new Set(plan.inputs.map(field => field.name)).size === plan.inputs.length,
     "input names must be unique")
   .refine(plan => plan.inputs.filter(field => field.type === "pick").length <= (plan.target === "branch" ? MAX_PICK_INPUTS : 0),

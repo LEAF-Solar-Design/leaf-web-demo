@@ -398,6 +398,29 @@ def _viewer_may_self_approve(tenant_id: Any, viewer_subject: Optional[str]) -> b
         return False
 
 
+def _add_integrations(packet, tenant_id, subject):
+    try:
+        import integration_catalog_view
+        rows = integration_catalog_view.summaries(tenant_id, subject)
+        entries = []
+        candidate = {**packet, "integrations": entries}
+        for row in rows:
+            entries.append({**row, "tools": []})
+            if len(_serialize(candidate)) >= MAX_PACKET_CHARS:
+                entries.pop()
+                break
+        for index in range(10):
+            for entry, row in zip(entries, rows):
+                if index < len(row["tools"]):
+                    entry["tools"].append(row["tools"][index])
+                    if len(_serialize(candidate)) >= MAX_PACKET_CHARS:
+                        entry["tools"].pop()
+        if entries:
+            packet["integrations"] = entries
+    except Exception:
+        return
+
+
 def build_packet(tenant_id: Any, drawing_id: str,
                  classifier_hint: Optional[Dict[str, Any]] = None, *,
                  entitlements_override: Optional[Dict[str, bool]] = None,
@@ -512,4 +535,5 @@ def build_packet(tenant_id: Any, drawing_id: str,
             f"ContextPacket is {len(raw)} chars even with an empty catalog "
             f"(cap {MAX_PACKET_CHARS}) — a non-catalog field is oversized"
         )
+    _add_integrations(packet, tenant_id, viewer_subject)
     return packet
