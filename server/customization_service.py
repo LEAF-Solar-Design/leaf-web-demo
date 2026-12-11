@@ -98,6 +98,10 @@ CUSTOMIZATION_ERROR_MESSAGES = {
     "invalid_stage_source_request": "Invalid staged source request.",
     "stage_source_not_available": "Staged source is not available.",
     "stage_source_failed": "Staged source could not be read.",
+    "stale_base": (
+        "Another tool with the same name or files was published since this one was built. "
+        "Rebuild it on the latest catalog."
+    ),
     "archicad_target_unavailable": "Archicad builds require staged authoring in build mode.",
     "archicad_create_only": "Archicad authoring only supports creating a new tool.",
     "invalid_tool_identity": "Invalid tool name or version.",
@@ -823,6 +827,145 @@ def _base_descends_by_fixture_backfill(bare: Path, catalog_commit: str, base: st
     except (RuntimeError, OSError, ValueError,
             subprocess.SubprocessError):
         return False
+
+
+_REBASED_PIN_CACHE_MAX = 1024
+_REBASED_PIN_LOCK = threading.Lock()
+_REBASED_PIN_VERIFIED: set[tuple[str, ...]] = set()
+_ADDITION_ROOTS = frozenset({"tools", "branch-tools", "archicad-tools", "revit-tools"})
+# Bound on the files one replayed addition may carry; fails closed above it.
+_ADDITION_MAX_PATHS = 512
+_SHA1 = re.compile(r"[0-9a-f]{40}")
+
+
+class _NotAnAddition(ValueError):
+    """A change, commit or registry that is not one replayable tool addition."""
+
+
+def _registry_at(bare: Path, commit: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(registry minus tools, rows by name) at one commit; duplicate keys or names fail."""
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise _NotAnAddition("duplicate registry key")
+            result[key] = value
+        return result
+
+    def constant(_value):
+        raise _NotAnAddition("non-finite registry value")
+
+    registry = json.loads(_git_blob(bare, f"{commit}:registry.json"),
+                          object_pairs_hook=pairs, parse_constant=constant)
+    if not isinstance(registry, dict) or not isinstance(registry.get("tools"), list):
+        raise _NotAnAddition("invalid registry")
+    rows: dict[str, Any] = {}
+    for row in registry["tools"]:
+        name = row.get("name") if isinstance(row, dict) else None
+        if not isinstance(name, str) or name in rows:
+            raise _NotAnAddition("invalid registry rows")
+        rows[name] = row
+    return {key: value for key, value in registry.items() if key != "tools"}, rows
+
+
+def _addition_shape(bare: Path, before: str, after: str) -> tuple[str, tuple[str, ...], str, Any]:
+    """The create policy for before..after: (tool root, added paths, row name, row).
+
+    Files added under exactly one tool root plus a registry.json edit that adds
+    exactly that one row by name and changes nothing else; anything else raises.
+    """
+    fields = _git(bare, "diff-tree", "-r", "--no-commit-id", "--no-renames",
+                  "--name-status", "-z", before, after, strip=False).split("\0")
+    if (fields.pop() != "" or len(fields) % 2 or len(fields) < 4
+            or len(fields) > 2 * _ADDITION_MAX_PATHS):
+        raise _NotAnAddition("not a single tool addition")
+    roots: set[str] = set()
+    paths: list[str] = []
+    registry_edited = False
+    for status, path in zip(fields[0::2], fields[1::2]):
+        if path == "registry.json":
+            if status != "M":
+                raise _NotAnAddition("registry edit is not a modification")
+            registry_edited = True
+            continue
+        parts = path.split("/")
+        if status != "A" or len(parts) < 3 or parts[0] not in _ADDITION_ROOTS or not parts[1]:
+            raise _NotAnAddition("change touches files outside one added tool")
+        roots.add(f"{parts[0]}/{parts[1]}")
+        paths.append(path)
+    if not registry_edited or len(roots) != 1:
+        raise _NotAnAddition("not a single tool addition")
+    before_header, before_rows = _registry_at(bare, before)
+    after_header, after_rows = _registry_at(bare, after)
+    added = set(after_rows) - set(before_rows)
+    if (before_header != after_header or len(added) != 1
+            or set(after_rows) != set(before_rows) | added
+            or any(after_rows[name] != row for name, row in before_rows.items())):
+        raise _NotAnAddition("registry edit is not one added row")
+    name = added.pop()
+    return roots.pop(), tuple(sorted(paths)), name, after_rows[name]
+
+
+def _addition_rebase_tool(bare: Path, base: str, staged: str, onto: str) -> str | None:
+    """The added tool's name when the create base..staged can be replayed onto `onto`.
+
+    `onto` (a later catalog commit) must descend from base, must not already list
+    the tool's name, and no commit in base..onto may touch the tool's root. Reads
+    only. Fails closed (None) on anything malformed or unreadable.
+    """
+    if any(not isinstance(value, str) or not _SHA1.fullmatch(value) for value in (base, staged, onto)):
+        return None
+    if base == onto:
+        return None
+    try:
+        _git(bare, "merge-base", "--is-ancestor", base, onto)
+        _git(bare, "merge-base", "--is-ancestor", base, staged)
+        root, _paths, name, _row = _addition_shape(bare, base, staged)
+        _header, onto_rows = _registry_at(bare, onto)
+        if name in onto_rows:
+            return None
+        if _git(bare, "diff", "--name-only", "--no-renames", "-z", base, onto, "--", root, strip=False):
+            return None
+        return name
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError, RecursionError,
+            UnicodeDecodeError, subprocess.SubprocessError):
+        return None
+
+
+def _rebased_publication_digest(bare: Path, base: str, staged: str, commit: str) -> tuple[str, str] | None:
+    """(onto, registry digest) when `commit` is exactly the create base..staged replayed onto its parent.
+
+    The commit's only parent is the catalog it was built on; its diff from that
+    parent is the same added tool files with identical blobs, and its registry is
+    the parent's registry plus the staged row by name (row content identical).
+    Fails closed (None).
+    """
+    if any(not isinstance(value, str) or not _SHA1.fullmatch(value) for value in (base, staged, commit)):
+        return None
+    try:
+        parents = _git(bare, "rev-list", "--parents", "-n", "1", commit).split()
+        if len(parents) != 2 or parents[0] != commit:
+            return None
+        onto = parents[1]
+        name = _addition_rebase_tool(bare, base, staged, onto)
+        if name is None:
+            return None
+        root, paths, staged_name, staged_row = _addition_shape(bare, base, staged)
+        replayed_root, replayed_paths, replayed_name, replayed_row = _addition_shape(bare, onto, commit)
+        if ((replayed_root, replayed_paths, replayed_name) != (root, paths, staged_name)
+                or replayed_row != staged_row):
+            return None
+        onto_header, _onto_rows = _registry_at(bare, onto)
+        commit_header, _commit_rows = _registry_at(bare, commit)
+        if onto_header != commit_header:
+            return None
+        if (_git(bare, "ls-tree", "-r", "-z", commit, "--", root, strip=False)
+                != _git(bare, "ls-tree", "-r", "-z", staged, "--", root, strip=False)):
+            return None
+        return onto, hashlib.sha256(_git_blob(bare, f"{commit}:registry.json")).hexdigest()
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError, RecursionError,
+            UnicodeDecodeError, subprocess.SubprocessError):
+        return None
 
 
 def _bare_repo(tenant_id: str) -> Path:
@@ -2045,7 +2188,7 @@ class CustomizationService:
                     or predecessor.catalog_record_fields_json is not None):
                 self._verify_catalog(tenant_id, current.catalog_commit, current.catalog_digest)
                 self._verified_record_fields(predecessor, set())
-            if not self._pin_matches_change(current, predecessor):
+            if not self._pin_is_change(current, predecessor):
                 raise CustomizationServiceError("record_fields_predecessor_mismatch", 409)
             change = self.store.create_change_set(
                 tenant_id=tenant_id, idempotency_key=idempotency_key,
@@ -4451,7 +4594,7 @@ class CustomizationService:
             if change.tool_target in _CAD_PACKAGE_ROOTS:
                 return self._published_branch_result(change)
             effective = self._record_fields_pin(tenant_id)
-            if self._pin_matches_change(effective, change):
+            if self._pin_is_change(effective, change):
                 return {"contract": CONTRACT, "tenant_id": effective.tenant_id,
                         "change_set_id": effective.change_set_id, "catalog_commit": effective.catalog_commit,
                         "catalog_digest": effective.catalog_digest,
@@ -4460,6 +4603,8 @@ class CustomizationService:
             raise CustomizationServiceError("publish_not_available")
         if change.tool_target not in _CAD_PACKAGE_ROOTS:
             self._verify_record_fields_predecessor(change)
+        # The later catalog a create is replayed onto when one was published after it.
+        rebase_onto: str | None = None
         if change.state is ChangeState.PUBLISHING:
             try:
                 confirmation, signature = (
@@ -4476,6 +4621,8 @@ class CustomizationService:
                 ) from exc
             if confirmation.approver_subject != change.approver_subject:
                 raise CustomizationServiceError("publish_recovery_authority_invalid", 403)
+            if change.tool_target not in _CAD_PACKAGE_ROOTS:
+                rebase_onto = self._addition_rebase_target(change)
         else:
             confirmation, signature = self._authority().verify_publish_confirmation(
                 tenant_id=tenant_id,
@@ -4485,7 +4632,7 @@ class CustomizationService:
             # Before prepare_publish: a stale addition must leave the change
             # STAGED and its confirmation unconsumed.
             if change.tool_target not in _CAD_PACKAGE_ROOTS:
-                self._refuse_stale_addition_base(change)
+                rebase_onto = self._refuse_stale_addition_base(change)
         if (change.tool_target in _CAD_PACKAGE_ROOTS
                 and confirmation.approver_subject == "leaf:server:auto-publication-policy"):
             raise CustomizationServiceError("independent_approval_pending", 409)
@@ -4567,9 +4714,9 @@ class CustomizationService:
             tenant_id=tenant_id, change_set_id=change.change_set_id
         )
         try:
-            published_commit = self._harness_publish(change)
+            published_commit = self._harness_publish(change, expected_main_sha=rebase_onto)
         except CustomizationServiceError as exc:
-            if exc.status_code == 409 and exc.code in _HARNESS_PUBLISH_LOST:
+            if exc.status_code == 409 and (exc.code in _HARNESS_PUBLISH_LOST or exc.code == "stale_base"):
                 # A lost publish never wins on retry, so leaving it PUBLISHING
                 # would hold the tenant's only publish slot forever. End it here.
                 self.store.supersede_publish(
@@ -4583,6 +4730,19 @@ class CustomizationService:
                     change.change_set_id, exc.code,
                 )
             raise
+        if rebase_onto is not None:
+            # Only a verified replay of this staged addition onto rebase_onto may
+            # differ from the staged commit (_publish_rebased checks it).
+            effective = self._publish_rebased(
+                change=change, onto=rebase_onto, commit=published_commit,
+                expected_version=publishing.version, idempotency_key=idempotency_key,
+                approver_subject=confirmation.approver_subject,
+            )
+            return {"contract": CONTRACT, "tenant_id": effective.tenant_id,
+                    "change_set_id": effective.change_set_id,
+                    "catalog_commit": effective.catalog_commit, "catalog_digest": effective.catalog_digest,
+                    "platform_release": effective.effective_platform_release,
+                    "workspace_contract_digest": effective.workspace_contract_digest}
         if published_commit != request.staged_commit:
             raise CustomizationServiceError("published_commit_mismatch", 502)
         try:
@@ -4660,20 +4820,25 @@ class CustomizationService:
             raise CustomizationServiceError("publish_not_available", 409) from exc
         return self._branch_publish_result(change, result)
 
-    def _refuse_stale_addition_base(self, change: ChangeSet) -> None:
+    def _refuse_stale_addition_base(self, change: ChangeSet) -> str | None:
         """Refuse an addition staged on a catalog that is no longer effective.
 
         Reads only, so the change stays STAGED and its confirmation unconsumed.
         A removal binds and rechecks its own predecessor pin, and a tenant with
         no effective catalog has nothing to be stale against (the harness CAS on
         main still guards that first publish).
+
+        Returns the effective catalog commit when the addition is published by
+        replaying it onto that later catalog (see _addition_rebase_target), else
+        None. Refuses stale_base for a divergent catalog, a name already listed,
+        a path overlap, or an unreadable repository.
         """
         if change.change_kind != "create":
-            return
+            return None
         try:
             effective = self.store.get_effective_catalog(tenant_id=change.tenant_id)
         except ChangeSetNotFoundError:
-            return
+            return None
         compatible = hmac.compare_digest(change.base_commit, effective.catalog_commit)
         if not compatible:
             try:
@@ -4682,13 +4847,142 @@ class CustomizationService:
                 )
             except (CustomizationServiceError, OSError):
                 compatible = False
-        if not compatible:
-            raise CustomizationServiceError(
-                "stale_base", 409,
-                diagnostic_code="stale_base",
-            )
+        if compatible:
+            return None
+        target = self._addition_rebase_target(change, effective)
+        if target is not None:
+            return target
+        raise CustomizationServiceError(
+            "stale_base", 409,
+            diagnostic_code="stale_base",
+        )
 
-    def _harness_publish(self, change: ChangeSet) -> str:
+    def _addition_rebase_target(self, change: ChangeSet, effective: Any = None) -> str | None:
+        """The effective catalog commit a create is replayed onto at publish, else None.
+
+        Only a Studio create with no record-field lineage qualifies: its pin
+        identity is its own staged commit everywhere else. The effective catalog
+        must descend from the change's base, must not list the tool's name, and
+        no commit since the base may touch the tool's paths. Reads only; fails
+        closed (None) on an unreadable store or repository.
+        """
+        if (change.change_kind != "create" or change.tool_target in _CAD_PACKAGE_ROOTS
+                or not change.staged_commit
+                or change.request_graph_input is not None
+                or change.base_catalog_change_set_id is not None
+                or change.catalog_record_fields_json is not None):
+            return None
+        if effective is None:
+            try:
+                effective = self._record_fields_pin(change.tenant_id)
+            except CustomizationServiceError:
+                return None
+            if effective is None:
+                return None
+        commit = effective.catalog_commit
+        if not isinstance(commit, str) or hmac.compare_digest(change.base_commit, commit):
+            return None
+        try:
+            bare = _bare_repo(change.tenant_id)
+        except (CustomizationServiceError, OSError):
+            return None
+        if _addition_rebase_tool(bare, change.base_commit, change.staged_commit, commit) is None:
+            return None
+        return commit
+
+    def _pin_is_change(self, pin: Any, change: ChangeSet) -> bool:
+        """The pin names this change: its staged commit, or its verified replay onto a later catalog."""
+        return self._pin_matches_change(pin, change) or self._rebased_pin_matches(pin, change)
+
+    def _rebased_pin_matches(self, pin: Any, change: ChangeSet) -> bool:
+        """True when `pin` is this change published by replay onto a later catalog.
+
+        Git objects are immutable, so a positive verification is cached (bounded)
+        and catalog resolution pays the git reads once per pin.
+        """
+        if pin is None or (
+            pin.tenant_id, pin.change_set_id, pin.effective_platform_release,
+            pin.workspace_contract_digest,
+        ) != (
+            change.tenant_id, change.change_set_id, change.desired_platform_release,
+            change.workspace_contract_digest,
+        ) or not change.staged_commit or pin.catalog_commit == change.staged_commit:
+            return False
+        key = (change.tenant_id, change.change_set_id, change.base_commit, change.staged_commit,
+               pin.catalog_commit, pin.catalog_digest)
+        with _REBASED_PIN_LOCK:
+            if key in _REBASED_PIN_VERIFIED:
+                return True
+        try:
+            verified = _rebased_publication_digest(
+                _bare_repo(change.tenant_id), change.base_commit, change.staged_commit,
+                pin.catalog_commit,
+            )
+        except (CustomizationServiceError, OSError):
+            return False
+        if verified is None or not hmac.compare_digest(verified[1], pin.catalog_digest or ""):
+            return False
+        with _REBASED_PIN_LOCK:
+            if len(_REBASED_PIN_VERIFIED) >= _REBASED_PIN_CACHE_MAX:
+                _REBASED_PIN_VERIFIED.clear()
+            _REBASED_PIN_VERIFIED.add(key)
+        return True
+
+    def _publish_rebased(
+        self, *, change: ChangeSet, onto: str, commit: str, expected_version: int,
+        idempotency_key: str, approver_subject: str,
+    ) -> Any:
+        """PUBLISHING -> PUBLISHED with the pin on the replayed commit, in one transaction.
+
+        The change row keeps its reviewed staged commit; the effective catalog pin
+        names the commit main now holds and its registry digest. Refuses unless the
+        commit is exactly the staged addition replayed onto `onto` and `onto` is
+        still the effective catalog inside the transaction.
+        """
+        verified = _rebased_publication_digest(
+            _bare_repo(change.tenant_id), change.base_commit, change.staged_commit or "", commit,
+        )
+        if verified is None or verified[0] != onto:
+            raise CustomizationServiceError("published_commit_mismatch", 502)
+        digest = verified[1]
+        store = self.store
+        try:
+            with store._transaction() as conn:
+                row = store._find_change_set(conn, change.tenant_id, change.change_set_id)
+                if (row.change_kind != "create" or row.staged_commit != change.staged_commit
+                        or row.base_commit != change.base_commit):
+                    raise ChangeSetConflictError("rebased publication no longer matches its change")
+                current = store._effective_catalog(conn, change.tenant_id)
+                if current.catalog_commit != onto:
+                    raise ChangeSetConflictError("effective catalog moved during publication")
+                published = store._transition_row(
+                    conn, row, ChangeState.PUBLISHED, expected_version, idempotency_key,
+                    approver_subject=approver_subject,
+                )
+                conn.execute(
+                    "INSERT INTO effective_catalogs "
+                    "(tenant_id, change_set_id, catalog_commit, catalog_digest, "
+                    "effective_platform_release, workspace_contract_digest) "
+                    "VALUES (?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(tenant_id) DO UPDATE SET "
+                    "change_set_id=excluded.change_set_id, catalog_commit=excluded.catalog_commit, "
+                    "catalog_digest=excluded.catalog_digest, "
+                    "effective_platform_release=excluded.effective_platform_release, "
+                    "workspace_contract_digest=excluded.workspace_contract_digest, "
+                    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+                    (change.tenant_id, published.change_set_id, commit, digest,
+                     published.desired_platform_release, published.workspace_contract_digest),
+                )
+                return store._effective_catalog(conn, change.tenant_id)
+        except (ChangeSetConflictError, ChangeSetNotFoundError, InvalidTransitionError) as exc:
+            raise CustomizationServiceError("publish_not_available", 409) from exc
+        except CustomizationServiceError:
+            raise
+        except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
+            raise CustomizationServiceError("record_fields_write_failed", 503) from exc
+
+    def _harness_publish(self, change: ChangeSet, *, expected_main_sha: str | None = None) -> str:
+        """Publish through the harness; expected_main_sha names a later catalog to replay onto."""
         url = os.environ.get("LEAF_AUTHOR_HARNESS_URL", "").rstrip("/")
         if not url:
             raise CustomizationServiceError("customization_harness_unavailable", 503)
@@ -4700,7 +4994,7 @@ class CustomizationService:
                 timeout=120,
                 headers={"X-Harness-Secret": os.environ.get("LEAF_HARNESS_SECRET", "").strip()},
                 json={"tenant_id": change.tenant_id, "receipt": receipt,
-                      "expectedMainSha": change.base_commit},
+                      "expectedMainSha": expected_main_sha or change.base_commit},
             )
             response.raise_for_status()
             body = response.json()
@@ -4708,6 +5002,11 @@ class CustomizationService:
             response = getattr(exc, "response", None)
             status = getattr(response, "status_code", None)
             lost = _harness_publish_lost_code(response)
+            if lost == "publish_stale_base":
+                # The catalog moved again in a way this addition cannot be replayed onto.
+                raise CustomizationServiceError(
+                    "stale_base", 409, diagnostic_code="stale_base", cause=exc,
+                ) from exc
             if lost is not None:
                 raise CustomizationServiceError(
                     lost, 409,
@@ -4764,7 +5063,9 @@ class CustomizationService:
         validated = self._validate_receipt(receipt, change)
         if change.state is not ChangeState.PUBLISHING:
             raise CustomizationServiceError("publish_not_authorized", 403)
-        if expected_main_sha != change.base_commit or self._raw_receipt(change) != dict(validated):
+        if ((expected_main_sha != change.base_commit
+                and expected_main_sha != self._addition_rebase_target(change))
+                or self._raw_receipt(change) != dict(validated)):
             raise CustomizationServiceError("staged_receipt_mismatch")
         self._verify_catalog(tenant_id, change.staged_commit or "", change.catalog_digest or "")
         self._verified_record_fields(change, set())
@@ -5032,7 +5333,8 @@ def _harness_publish_lost_code(response: Any) -> str | None:
     except Exception:  # noqa: BLE001 - an unreadable body proves nothing
         return None
     code = body.get("error") if isinstance(body, Mapping) else None
-    return code if isinstance(code, str) and code in _HARNESS_PUBLISH_LOST else None
+    return (code if isinstance(code, str)
+            and (code in _HARNESS_PUBLISH_LOST or code == "publish_stale_base") else None)
 
 
 # leaf.host-run/v1 section 3 bounds. Every input and every harness answer is checked
@@ -5865,7 +6167,7 @@ def load_authoritative_tenant_tools(tenant_id: str) -> list[dict[str, Any]] | No
         try:
             root = effective_catalog_dir(tenant_id)
             change = service._record_fields_change(tenant_id, pin.change_set_id)
-            if (not service._pin_matches_change(pin, change)
+            if (not service._pin_is_change(pin, change)
                     or change.state not in {ChangeState.PUBLISHED, ChangeState.ROLLED_BACK}):
                 raise CustomizationServiceError("record_fields_invalid", 503)
             raw = (root / "registry.json").read_bytes() if root is not None else b""

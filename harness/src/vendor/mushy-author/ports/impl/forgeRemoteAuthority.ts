@@ -329,18 +329,36 @@ export class ForgeRemoteAuthority {
     tenantId: string, dir: string, sourceRef: string, request: AuthoritativePublishRequest,
   ): Promise<{ commit: string }> {
     const { receipt, expectedMainSha, stagedCommit, changeRef } = request;
+    // A rebased addition (authorLoop.publish) names the replayed commit built on
+    // expectedMainSha; the staged commit stays the private-ref witness.
+    const rebasedCommit = (request as AuthoritativePublishRequest & { rebasedCommit?: string }).rebasedCommit;
+    const rebase = rebasedCommit !== undefined;
+    const target = rebasedCommit ?? stagedCommit;
     if (request.tenantId !== tenantId || receipt.tenant_id !== tenantId
       || receipt.contract !== "leaf.customization.v1" || receipt.state !== "staged"
       || !UUID.test(receipt.change_set_id) || !SHA.test(expectedMainSha)
       || !SHA.test(stagedCommit) || !SHA.test(receipt.base_commit)
-      || receipt.staged_commit !== stagedCommit || receipt.base_commit !== expectedMainSha
+      || receipt.staged_commit !== stagedCommit
+      || (rebase ? (!SHA.test(target) || target === stagedCommit || receipt.base_commit === expectedMainSha)
+        : receipt.base_commit !== expectedMainSha)
       || changeRef !== `refs/leaf/changes/${receipt.change_set_id.toLowerCase()}`) this.refuse();
     return this.session(tenantId, dir, sourceRef, async (git, remote) => {
       const localChange = await git(["rev-parse", "--verify", changeRef], dir);
       if (localChange !== stagedCommit) this.refuse();
       if (await git(["cat-file", "-t", stagedCommit]) !== "commit") this.refuse();
-      try { await git(["merge-base", "--is-ancestor", expectedMainSha, stagedCommit]); }
-      catch { throw new GitRefConflictError(MAIN, expectedMainSha, stagedCommit); }
+      if (rebase) {
+        // Fast-forward only: the rebased commit's single parent is the expected main,
+        // which itself descends from the change's base.
+        if (await git(["cat-file", "-t", target]) !== "commit") this.refuse();
+        if (await git(["rev-parse", `${target}^@`]) !== expectedMainSha) {
+          throw new GitRefConflictError(MAIN, expectedMainSha, target);
+        }
+        try { await git(["merge-base", "--is-ancestor", receipt.base_commit, expectedMainSha]); }
+        catch { throw new GitRefConflictError(MAIN, receipt.base_commit, expectedMainSha); }
+      } else {
+        try { await git(["merge-base", "--is-ancestor", expectedMainSha, stagedCommit]); }
+        catch { throw new GitRefConflictError(MAIN, expectedMainSha, stagedCommit); }
+      }
       const privateHead = await this.head(git, remote, changeRef);
       if (privateHead !== null && privateHead !== stagedCommit) {
         throw new GitRefConflictError(changeRef, stagedCommit, privateHead);
@@ -357,18 +375,18 @@ export class ForgeRemoteAuthority {
         }
       }
       const before = await this.head(git, remote, MAIN);
-      if (before === stagedCommit) return { commit: stagedCommit };
+      if (before === target) return { commit: target };
       if (before !== expectedMainSha) throw new GitRefConflictError(MAIN, expectedMainSha, before);
       // Exact expected-old CAS is used only after proving fast-forward ancestry.
       // No '+' refspec, generic --force, worktree or branch tracking heuristic.
       try {
-        await git(["push", `--force-with-lease=${MAIN}:${expectedMainSha}`, remote, `${stagedCommit}:${MAIN}`]);
+        await git(["push", `--force-with-lease=${MAIN}:${expectedMainSha}`, remote, `${target}:${MAIN}`]);
       } catch {
         // A timeout may have happened after receive-pack committed. Readback is
         // the verdict even when push reports failure; read failure stays unknown.
       }
       const after = await this.head(git, remote, MAIN);
-      if (after === stagedCommit) return { commit: stagedCommit };
+      if (after === target) return { commit: target };
       if (after === expectedMainSha) {
         throw new ForgePublicationError("not-published", "Forge main did not accept the staged commit");
       }
