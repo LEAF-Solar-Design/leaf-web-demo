@@ -587,6 +587,15 @@ def test_tenant_targets_pin_revocation_and_remove_invariants(tmp_path, monkeypat
     assert {item["name"] for item in client.get("/api/tool-envelopes/tenant").json()["tools"]} == {"branch-demo"}
     assert {item["name"] for item in client.get("/api/tool-envelopes/tenant?target=all").json()["tools"]} == {NAME, "branch-demo"}
     assert client.get("/api/tool-envelopes/tenant?target=bogus").json() == {"detail": "invalid_target"}
+    add(NAME, "0.9.0", "branch")
+    combined = client.get("/api/tool-envelopes/tenant?target=all").json()["tools"]
+    assert {(item["name"], item["target"], item["version"]) for item in combined} == {
+        (NAME, "archicad", "1.0.0"), (NAME, "branch", "0.9.0"),
+        ("branch-demo", "branch", "1.0.0"),
+    }
+    assert [(item["name"], item["version"]) for item in client.get(
+        "/api/tool-envelopes/tenant?target=branch").json()["tools"] if item["name"] == NAME] == [
+            (NAME, "0.9.0")]
     versions_url = f"/api/tool-envelopes/tenant/{NAME}/versions?target=archicad"
     role["value"] = "viewer"
     versions = client.get(versions_url).json()
@@ -604,7 +613,13 @@ def test_tenant_targets_pin_revocation_and_remove_invariants(tmp_path, monkeypat
     assert client.put(pin_url, json={"version": "1.0.0"}).status_code == 409
     assert client.delete(pin_url).json()["cleared"] is True
     assert client.delete(pin_url).json()["cleared"] is False
+    envelope_url = f"/api/tool-envelopes/tenant/{NAME}/1.1.0/envelope"
+    package_url = f"/api/tool-envelopes/tenant/{NAME}/1.1.0/package"
+    assert client.get(envelope_url).status_code == 200
+    assert client.get(package_url).status_code == 200
     assert client.post(f"/api/author/branch-tools/{NAME}/remove", json={"reason": "replaced"}).status_code == 200
+    assert client.get(envelope_url).status_code == 404
+    assert client.get(package_url).status_code == 404
     assert client.get(versions_url).json()["versions"] == []
     assert tenant_catalog.list_versions(root, tenant_id, target="archicad")[0]["removed"] is True
     assert client.put(pin_url, json={"version": "1.1.0"}).status_code == 409
@@ -612,6 +627,8 @@ def test_tenant_targets_pin_revocation_and_remove_invariants(tmp_path, monkeypat
         "/api/author/branch-tools?target=archicad").json()["tools"])
     add(NAME, "1.2.0", "archicad")
     assert client.get(catalog_url).json()["tools"][0]["version"] == "1.2.0"
+    assert client.get(envelope_url).status_code == 200
+    assert client.get(package_url).status_code == 200
     assert all(not item["removed"] for item in client.get(
         "/api/author/branch-tools?target=archicad").json()["tools"])
     assert client.get("/api/author/branch-tools?target=bogus").status_code == 400
@@ -619,9 +636,9 @@ def test_tenant_targets_pin_revocation_and_remove_invariants(tmp_path, monkeypat
     removed = client.post(f"/api/author/branch-tools/{NAME}/remove",
                           json={"reason": "kill", "revoke": True})
     assert removed.status_code == 200, removed.text
-    assert removed.json()["revoked_versions"] == ["1.1.0", "1.2.0"]
+    assert removed.json()["revoked_versions"] == ["0.9.0", "1.1.0", "1.2.0"]
     assert {item["version"] for item in client.get(
-        "/api/tool-envelopes/tenant/revocations").json()["entries"]} == {"1.0.0", "1.1.0", "1.2.0"}
+        "/api/tool-envelopes/tenant/revocations").json()["entries"]} == {"0.9.0", "1.0.0", "1.1.0", "1.2.0"}
 
 
 def test_tenant_target_checkins_keep_legacy_branch_stamp(tmp_path):

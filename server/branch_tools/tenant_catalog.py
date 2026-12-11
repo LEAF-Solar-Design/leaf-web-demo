@@ -314,7 +314,7 @@ def _semver(version: str) -> tuple[int, int, int]:
 
 
 def list_latest_versions(root: str | Path, tenant_id: str, *, target: str | None = "branch") -> list[dict]:
-    """Newest non-revoked, verifiable version per tool; bounded scan, fails closed to []."""
+    """Newest non-revoked, verifiable version per tool and target; bounded scan, fails closed to []."""
     if target is not None:
         _validate_target(target)
     try:
@@ -328,33 +328,32 @@ def list_latest_versions(root: str | Path, tenant_id: str, *, target: str | None
             versions = [version.name for version in tool_envelopes._directories(name, VERSION_SCAN_LIMIT)
                         if tool_envelopes.valid_identity(name.name, version.name)]
             pinned = read_pin(root, tenant_id, name.name)
-            if pinned is not None and pinned in versions:
-                entry = _entry(root, tenant_id, name.name, pinned, revoked)
-                if entry is not None:
-                    entry_target = _entry_target(name / pinned)
-                    if target is None or entry_target == target:
+            for selected_target in sorted(VALID_TARGETS) if target is None else (target,):
+                if pinned is not None and pinned in versions:
+                    entry = _entry(root, tenant_id, name.name, pinned, revoked)
+                    if entry is not None and _entry_target(name / pinned) == selected_target:
                         value = entry[0]
                         result.append({"name": name.name, "version": pinned,
                                        "package_digest": value["package"]["package_digest"],
-                                       "signed_at": value["signed_at"], "target": entry_target,
+                                       "signed_at": value["signed_at"], "target": selected_target,
                                        "pinned": True})
                         continue
-            for version in sorted(versions, key=_semver, reverse=True):
-                try:
-                    entry_target = _entry_target(name / version)
-                except (*_READ_ERRORS, TenantCatalogError):
-                    continue
-                if target is not None and entry_target != target:
-                    continue
-                entry = _entry(root, tenant_id, name.name, version, revoked)
-                if entry is not None:
-                    value = entry[0]
-                    result.append({"name": name.name, "version": version,
-                                   "package_digest": value["package"]["package_digest"],
-                                   "signed_at": value["signed_at"], "target": entry_target,
-                                   "pinned": False})
-                    break
-        return sorted(result, key=lambda item: item["name"])
+                for version in sorted(versions, key=_semver, reverse=True):
+                    try:
+                        entry_target = _entry_target(name / version)
+                    except (*_READ_ERRORS, TenantCatalogError):
+                        continue
+                    if entry_target != selected_target:
+                        continue
+                    entry = _entry(root, tenant_id, name.name, version, revoked)
+                    if entry is not None:
+                        value = entry[0]
+                        result.append({"name": name.name, "version": version,
+                                       "package_digest": value["package"]["package_digest"],
+                                       "signed_at": value["signed_at"], "target": entry_target,
+                                       "pinned": False})
+                        break
+        return sorted(result, key=lambda item: (item["name"], item["target"]))
     except (*_READ_ERRORS, TenantCatalogError):
         return []
 
@@ -395,7 +394,9 @@ def list_tool_versions(root: str | Path, tenant_id: str, name: str,
 
 def _visible_entry(root: str | Path, tenant_id: str, name: str, version: str):
     try:
-        _version(root, tenant_id, name, version)
+        path = _version(root, tenant_id, name, version)
+        if is_removed(path.parent):
+            return None
         _, revoked = _revocations(_tenant(root, tenant_id))
         return _entry(root, tenant_id, name, version, revoked)
     except (*_READ_ERRORS, TenantCatalogError):
