@@ -1,32 +1,20 @@
 {
   "catalog_suite_ids": [
-    "auth0-action-drift-check",
-    "auth0-spa-client-drift-check",
-    "auth0-staging-audience-check",
-    "da-client-credentials",
-    "da-multitenant",
-    "da-store-cross-tenant",
+    "auth0-drift-checks",
+    "da-auth-tenancy",
     "harness-audit-high",
-    "harness-tsc-build",
     "harness-tsc-noemit",
     "harness-vitest",
     "migration-expand-contract",
     "platform",
-    "platform-billing-statement",
     "platform-static",
-    "platform-tenant-cost-store",
     "server-auth",
     "server-author-quota",
     "server-billing-tiers",
     "server-broker-boundary",
-    "server-broker-tenant-state",
     "server-cost-direct-use",
     "server-drawings-cross-tenant-canary",
-    "server-entity-scope-admission",
-    "server-entity-scope-containment",
-    "server-grant-admin-authority",
     "server-guest-session-auth",
-    "server-integration-turn-grants",
     "server-jobs-tenant-inflight-cap",
     "server-mcp-gateway-authority",
     "server-no-presigned-credentials-tracked",
@@ -41,7 +29,7 @@
   ],
   "enabled": true,
   "generated_from": {
-    "catalog_sha256": "7b07978b1ccb57f52925b448ae960ee9f61c576566b0fea901215c855a71dcd4",
+    "catalog_sha256": "6ecb5ad7bd2f298995436259a1af866942fc2115ae10667828c7d25d8e1d6131",
     "input_sha256s": {
       "fail30": "1d12f16a43d821eed38c6c411a1639d2e0af5241db8ae50e372bfa2c02443d4a",
       "proposal": "b7ee7af28e7da38b36ec81821a9ad977d7100b40a2047318603ac8c6b7929f87",
@@ -198,35 +186,13 @@
   },
   "prerequisites": {},
   "reasons": {
-    "auth0-action-drift-check": [
-      "hard-harm-sentinel",
-      "proposal"
+    "auth0-drift-checks": [
+      "new-catalog-suite"
     ],
-    "auth0-spa-client-drift-check": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "auth0-staging-audience-check": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "da-client-credentials": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "da-multitenant": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "da-store-cross-tenant": [
-      "hard-harm-sentinel",
-      "proposal"
+    "da-auth-tenancy": [
+      "new-catalog-suite"
     ],
     "harness-audit-high": [
-      "unknown-ownership"
-    ],
-    "harness-tsc-build": [
-      "proposal",
       "unknown-ownership"
     ],
     "harness-tsc-noemit": [
@@ -247,11 +213,11 @@
     "platform-static": [
       "proposal"
     ],
-    "platform-tenant-cost-store": [
+    "server-auth": [
       "hard-harm-sentinel",
       "proposal"
     ],
-    "server-broker-tenant-state": [
+    "server-broker-boundary": [
       "hard-harm-sentinel",
       "proposal"
     ],
@@ -259,23 +225,7 @@
       "hard-harm-sentinel",
       "proposal"
     ],
-    "server-entity-scope-admission": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "server-entity-scope-containment": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "server-grant-admin-authority": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
     "server-guest-session-auth": [
-      "hard-harm-sentinel",
-      "proposal"
-    ],
-    "server-integration-turn-grants": [
       "hard-harm-sentinel",
       "proposal"
     ],
@@ -333,27 +283,18 @@
   },
   "schema": "leaf.ci.pr-tier.v1",
   "suite_ids": [
-    "auth0-action-drift-check",
-    "auth0-spa-client-drift-check",
-    "auth0-staging-audience-check",
-    "da-client-credentials",
-    "da-multitenant",
-    "da-store-cross-tenant",
+    "auth0-drift-checks",
+    "da-auth-tenancy",
     "harness-audit-high",
-    "harness-tsc-build",
     "harness-tsc-noemit",
     "harness-vitest",
     "migration-expand-contract",
     "platform",
     "platform-static",
-    "platform-tenant-cost-store",
-    "server-broker-tenant-state",
+    "server-auth",
+    "server-broker-boundary",
     "server-drawings-cross-tenant-canary",
-    "server-entity-scope-admission",
-    "server-entity-scope-containment",
-    "server-grant-admin-authority",
     "server-guest-session-auth",
-    "server-integration-turn-grants",
     "server-jobs-tenant-inflight-cap",
     "server-no-presigned-credentials-tracked",
     "server-operator-router-authz-negative",
