@@ -6,6 +6,18 @@ const planGrammar = (plan) => {
   return header ? Number(header[1]) : 1
 }
 
+// The bridge handed to pull/publish for one operation. Commands refuse once the operation is stale, and
+// `state` reads through to the live bridge so pull sees the host's advertised capabilities (planGrammarMax);
+// without it every host read as grammar 2 and grammar-3 plans stopped at plugin_grammar_too_old (G13).
+export function bindBridge(bridge, isCurrent) {
+  const bound = Object.fromEntries(['applyPlan', 'exportDxf', 'syncCursor'].map((name) => [name, (...args) => {
+    if (!isCurrent()) throw new Error('connection_changed')
+    return bridge[name](...args)
+  }]))
+  Object.defineProperty(bound, 'state', { get: () => bridge.state, enumerable: true })
+  return bound
+}
+
 export function resolveDrawingStore(project, ready) {
   const row = Array.isArray(project?.drawing_versions)
     ? project.drawing_versions.find((item) => item?.version_id === ready?.drawingVersionId) : null
