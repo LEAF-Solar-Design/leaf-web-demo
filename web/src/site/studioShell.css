@@ -1,6 +1,45 @@
 /* One-shell shared chrome. These bands use the existing cockpit skin.
    Drafting instruments remain in cockpit.css. */
 .studio-shell .studio-drawer-tabs { display: none; }
+
+.integration-sheet, .integration-reload {
+  position: fixed; z-index: var(--leaf-layer-drawer, 90); inset: 12vh 1rem auto auto;
+  width: min(27rem, calc(100vw - 2rem)); max-height: 76dvh; overflow: auto;
+  box-sizing: border-box; padding: 1rem; overflow-wrap: anywhere; pointer-events: auto;
+  background: var(--ck-chrome, var(--background)); color: var(--ck-ink, var(--foreground));
+  border: 1px solid var(--ck-edge, var(--border)); border-radius: 12px;
+  font: 400 var(--leaf-size-body, 14px)/1.45 var(--ck-font, sans-serif);
+}
+.integration-sheet.integration-decision {
+  inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+  z-index: var(--leaf-layer-modal, 100);
+}
+.integration-sheet :is(form, fieldset, article), .integration-sheet {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px;
+}
+.integration-sheet :is(fieldset, article) {
+  margin: 0; min-width: 0; padding: 12px 0; border: 0; border-top: 1px solid var(--ck-edge, var(--border));
+}
+.integration-sheet :is(h2, p, pre) { margin: 0; }
+.integration-sheet h2 { font-size: 1.1rem; margin-right: auto; }
+.integration-sheet pre { white-space: pre-wrap; max-height: 35dvh; overflow: auto; unicode-bidi: plaintext; }
+.integration-sheet :is(input:not([type=checkbox]), select, textarea) {
+  display: block; width: 100%; box-sizing: border-box; margin-top: 4px; min-height: 40px;
+  background: var(--background); color: inherit; padding: 8px; border: 1px solid var(--border); border-radius: 6px;
+}
+.integration-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.integration-actions span { font-size: var(--leaf-size-caption); border: 1px solid var(--border); padding: 2px 8px; border-radius: 12px; }
+.integration-actions [data-state=connected] { color: var(--success, var(--foreground)); }
+.integration-sheet button, .integration-trigger {
+  min-height: 36px; max-width: 100%; padding: 6px 10px; border: 1px solid var(--border); pointer-events: auto;
+  background: var(--ck-chrome, var(--background)); border-radius: 6px; color: inherit; cursor: pointer;
+}
+.integration-sheet button:disabled { opacity: .6; cursor: wait; }
+.integration-sheet button:hover, .integration-trigger[aria-expanded=true] { border-color: currentColor; }
+@media (max-width: 599px) {
+  .integration-sheet button { min-height: 44px; }
+  .integration-sheet > * + * { margin-top: 10px; }
+}
 .studio-shell .app[data-studio-shell="cockpit"] .result-block:has(.result-panel > p.panel-sub) { display: none; }
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] {
   --ck-font: var(--leaf-font-text);
