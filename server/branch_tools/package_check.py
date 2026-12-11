@@ -117,6 +117,82 @@ def pick_failures(params, hosts=None) -> list[dict[str, str]]:
     return failures
 
 
+# Interactive Studio test inputs: twin of interactionDiagnostics in harness branchPackageSchema.ts.
+# x-leaf-point asks the host for a clicked world point; x-leaf-ui declares the palette action button.
+POINT_KEYWORD = "x-leaf-point"
+UI_KEYWORD = "x-leaf-ui"
+MAX_POINT_INPUTS = 8
+UI_MODES = ("once", "toggle")
+_POINT_KEYS = ("prompt",)
+_UI_KEYS = ("action", "mode", "point_param", "pick_param")
+
+
+def _printable_label(value, limit: int) -> bool:
+    return (isinstance(value, str) and 1 <= len(value.encode("utf-16-le", "surrogatepass")) // 2 <= limit
+            and value.strip() != ""
+            and not any(unicodedata.category(c) in _REFUSED_PROMPT_CATEGORIES for c in value))
+
+
+def interaction_failures(params) -> list[dict[str, str]]:
+    """Check x-leaf-point properties and the params-level x-leaf-ui block (rule V7)."""
+    if not isinstance(params, dict):
+        return []
+    failures: list[dict[str, str]] = []
+    properties = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    points: set[str] = set()
+    picks: set[str] = set()
+
+    def fail(path: str, message: str) -> None:
+        failures.append({"rule": "V7", "path": path, "message": f"V7: {path}: {message}"})
+
+    for name, prop in properties.items():
+        if not isinstance(prop, dict):
+            continue
+        if "x-leaf-pick" in prop:
+            picks.add(name)
+        if POINT_KEYWORD not in prop:
+            continue
+        points.add(name)
+        path = f"params.properties.{name}.{POINT_KEYWORD}"
+        if prop.get("type") not in ("array", "object"):
+            fail(path, f'{POINT_KEYWORD} is only valid on a "type": "array" or "type": "object" property')
+        if "x-leaf-pick" in prop:
+            fail(path, f"{POINT_KEYWORD} and x-leaf-pick cannot share a property")
+        point = prop[POINT_KEYWORD]
+        if not isinstance(point, dict):
+            fail(path, "expected an object with prompt")
+            continue
+        for key in point:
+            if key not in _POINT_KEYS:
+                fail(path, f"unknown key {key}; allowed: {', '.join(_POINT_KEYS)}")
+        if not _printable_prompt(point.get("prompt")):
+            fail(path, "prompt must be 1..120 printable characters")
+    if len(points) > MAX_POINT_INPUTS:
+        failures.append({"rule": "V7", "path": "params.properties",
+                         "message": f"V7: at most {MAX_POINT_INPUTS} {POINT_KEYWORD} inputs"})
+    if UI_KEYWORD not in params:
+        return failures
+    path = f"params.{UI_KEYWORD}"
+    ui = params[UI_KEYWORD]
+    if not isinstance(ui, dict):
+        fail(path, "expected an object with action and mode")
+        return failures
+    for key in ui:
+        if key not in _UI_KEYS:
+            fail(path, f"unknown key {key}; allowed: {', '.join(_UI_KEYS)}")
+    if not _printable_label(ui.get("action"), 60):
+        fail(path, "action must be 1..60 printable characters")
+    if ui.get("mode") not in UI_MODES:
+        fail(path, f"mode must be one of: {', '.join(UI_MODES)}")
+    if "point_param" in ui and (not isinstance(ui["point_param"], str) or ui["point_param"] not in points):
+        fail(path, f"point_param must name a params property that declares {POINT_KEYWORD}")
+    if "pick_param" in ui and (not isinstance(ui["pick_param"], str) or ui["pick_param"] not in picks):
+        fail(path, "pick_param must name a params property that declares x-leaf-pick")
+    if ui.get("mode") == "toggle" and "point_param" not in ui and "pick_param" not in ui:
+        fail(path, "a toggle action needs point_param or pick_param so each canvas click has an input")
+    return failures
+
+
 def _contains_pick(value) -> bool:
     if isinstance(value, dict):
         return "x-leaf-pick" in value or any(_contains_pick(item) for item in value.values())
@@ -174,6 +250,7 @@ def check_branch_package(files: Mapping[str, bytes], name: str, *, target: str =
             elif _contains_pick(manifest.get("params")):
                 failures.append({"rule": "V7", "path": "params",
                                  "message": "V7: x-leaf-pick is unavailable for Archicad"})
+            failures.extend(interaction_failures(manifest.get("params")))
         if not isinstance(manifest, dict):
             manifest = None
             if not failures:

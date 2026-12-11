@@ -1,0 +1,410 @@
+// branch-emulate: compiles an authored Branch (AutoCAD) cad-tool-package with Branch's own ScriptHost compiler
+// (V1-V18 package validation, API allowlist scan, BudgetRewriter, collectible load context) and runs the unmodified
+// main.csx against Leaf.AutoCAD.Emulator on Linux .NET 8 (Studio Test tool, contract leaf.host-run/v1, target "branch").
+//
+// Usage: check <pkgdir>  |  run <pkgdir> [args.json] [--seed <seed.json>] --emulate
+// Output: exactly one JSON line on stdout. Exit 0 = ok, 1 = the package or the tool failed, 2 = usage.
+//   run:   {"ok", "mode": "emulate", "tool", "version", "decision", "ms", "elements", "delta", "plan_lines",
+//           "fidelity", "returned", "log", "diagnostics"} (failures add "error" and keep whatever the emulator saw).
+//   check: {"ok", "mode": "check", "tool", "version", "decision", "diagnostics"}.
+//
+// Hardening contract: every input is bounded before it is read (<= 64 package files, <= 4 MiB of package text,
+// <= 1 MiB each of args and seed JSON, JSON depth <= 64); the run has the manifest's timeout_ms as both a
+// cancellation deadline and a ToolBudget step deadline; a tool that swallows the emulator's cap exception still
+// fails closed; any exception becomes a coded failure line, never a stack trace on stdout.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Threading;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.EditorInput;
+using Leaf.AutoCAD.Emulator;
+using LeafSolarDesign.ScriptHost;
+using LeafSolarDesign.ScriptHost.Compile;
+using LeafSolarDesign.ScriptHost.Package;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+namespace LeafAutomation.BranchEmulate
+{
+    public static class Program
+    {
+        private const string EmulateFlag = "--emulate";
+        private const string SeedFlag = "--seed";
+        private const string ArgsFile = "_args.json";
+        private const string SeedFile = "_seed.json";
+        private const int MaxFiles = 64;
+        private const long MaxPackageBytes = 4L * 1024 * 1024;
+        private const long MaxArgsBytes = 1L << 20;
+        private const long MaxSeedBytes = 1L << 20;
+        private const int MaxJsonDepth = 64;
+        private const int MaxReturnedChars = 64 * 1024;
+        private const int MaxDiagnostics = 50;
+        private const int DefaultTimeoutMs = 60_000;
+        // C# compiler ids that mean "the emulator lacks this allowlisted type or member" for a package that already
+        // compiled against the real AutoCAD references at authoring time.
+        private static readonly HashSet<string> MissingApiIds = new HashSet<string>(StringComparer.Ordinal)
+            { "CS0117", "CS0234", "CS0246", "CS0426", "CS0619", "CS1061", "CS1501", "CS1503", "CS1729", "CS7036" };
+        private static readonly Regex DiagnosticRx = new Regex(@"^(?<file>[^()]{1,200})\((?<line>\d{1,9}),\d{1,9}\): (?<code>[A-Za-z0-9_.-]{1,64}): (?<message>.*)$",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline);
+
+        public static int Main(string[] args)
+        {
+            var result = new JsonObject();
+            int exit;
+            try { exit = Run(args ?? Array.Empty<string>(), result); }
+            catch (UsageException ex)
+            {
+                result = new JsonObject { ["ok"] = false, ["error"] = "usage", ["message"] = ex.Message };
+                exit = 2;
+            }
+            catch (Exception ex)
+            {
+                // Last resort: a host defect still answers with one coded line, never a stack trace.
+                var failed = new JsonObject { ["ok"] = false, ["error"] = "host_error", ["message"] = Clip(ex.GetType().Name + ": " + ex.Message, 500) };
+                foreach (var key in new[] { "mode", "tool", "version" })
+                    if (result[key] is JsonNode value) failed[key] = value.DeepClone();
+                result = failed;
+                exit = 1;
+            }
+            Console.Out.WriteLine(result.ToJsonString());
+            Console.Out.Flush();
+            return exit;
+        }
+
+        private sealed class UsageException : Exception
+        {
+            internal UsageException(string message) : base(message) { }
+        }
+
+        private static int Run(string[] argv, JsonObject result)
+        {
+            const string usage = "usage: check <pkgdir> | run <pkgdir> [args.json] [--seed <seed.json>] --emulate";
+            bool emulate = false;
+            string seedPath = null;
+            var pos = new List<string>();
+            for (int i = 0; i < argv.Length; i++)
+            {
+                if (argv[i] == EmulateFlag) { if (emulate) throw new UsageException(usage); emulate = true; }
+                else if (argv[i] == SeedFlag)
+                {
+                    if (seedPath != null || i + 1 >= argv.Length) throw new UsageException(usage);
+                    seedPath = argv[++i];
+                }
+                else pos.Add(argv[i]);
+            }
+            if (pos.Count < 2 || pos.Count > 3) throw new UsageException(usage);
+            var mode = pos[0];
+            if (mode == "check" ? (emulate || seedPath != null || pos.Count != 2) : (mode != "run" || !emulate))
+                throw new UsageException(usage);
+            result["ok"] = false;
+            result["mode"] = mode == "run" ? "emulate" : "check";
+
+            // ---- package ---------------------------------------------------------------------------------------
+            ToolPackage package;
+            try { package = ReadPackage(Path.GetFullPath(pos[1])); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException
+                || ex is ArgumentException || ex is NotSupportedException || ex is DecoderFallbackException)
+            {
+                return Fail(result, "malformed", "package_unreadable", new[] { ex.Message });
+            }
+            var validation = PackageValidator.Validate(package);
+            var manifest = validation.Manifest;
+            if (manifest?["name"] is JValue name && name.Type == JTokenType.String) result["tool"] = (string)name;
+            if (manifest?["version"] is JValue version && version.Type == JTokenType.String) result["version"] = (string)version;
+            if (!validation.Ok) return Fail(result, "malformed", "malformed", validation.Failures);
+
+            var emulator = new AutoCadEmulator();
+            CompileResult compiled;
+            try
+            {
+                compiled = new ScriptCompiler().Compile(new CompileRequest(PackageIdentity.Digest(package), package.Files,
+                    manifest["capabilities"].Values<string>().ToArray(), ReferenceSet.ForCurrentProcess()));
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException))
+            {
+                return Fail(result, "compile_failed", "compile_failed", new[] { "main.csx(1,1): compile: " + ex.Message });
+            }
+            try
+            {
+                if (compiled.Decision != ToolDecision.Accept)
+                {
+                    var code = ToolDecisions.Code(compiled.Decision);
+                    var missing = compiled.Decision == ToolDecision.CompileFailed
+                        && compiled.Diagnostics.Any(d => DiagnosticRx.Match(d) is Match m && m.Success && MissingApiIds.Contains(m.Groups["code"].Value));
+                    if (missing)
+                    {
+                        foreach (var d in compiled.Diagnostics.Take(8))
+                            emulator.Note("unsupported_api", "Studio's AutoCAD emulator does not provide: " + d);
+                        result["fidelity"] = emulator.SnapshotFidelity();
+                    }
+                    return Fail(result, code, missing ? "unsupported_api" : code, compiled.Diagnostics);
+                }
+                result["decision"] = "compiled";
+                result["diagnostics"] = new JsonArray();
+                if (mode == "check") { result["ok"] = true; return 0; }
+                return Execute(compiled.Script, manifest, pos.Count > 2 ? pos[2] : null, seedPath, emulator, result);
+            }
+            finally { compiled.Script?.Dispose(); }
+        }
+
+        private static int Execute(CompiledScript script, JObject manifest, string argsPath, string seedPath,
+            AutoCadEmulator emulator, JsonObject result)
+        {
+            // ---- inputs ----------------------------------------------------------------------------------------
+            JObject args;
+            try { args = argsPath == null ? new JObject() : ReadArgs(argsPath); }
+            catch (Exception ex) when (IsInputError(ex))
+            {
+                return Fail(result, "compiled", "invalid_args", new[] { ex.Message });
+            }
+            try { if (seedPath != null) emulator.Seed(ReadSeed(seedPath)); }
+            catch (EmulatorCapExceededException)
+            {
+                return Fail(result, "compiled", "emulator_cap_exceeded", new[] { "drawing_seed exceeds the emulator caps" }, emulator);
+            }
+            catch (Exception ex) when (IsInputError(ex))
+            {
+                return Fail(result, "compiled", "invalid_drawing_seed", new[] { ex.Message });
+            }
+
+            // ---- run -------------------------------------------------------------------------------------------
+            int timeoutMs = manifest["timeout_ms"] is JValue t && t.Type == JTokenType.Integer ? (int)Math.Clamp((long)t, 1, 600_000) : DefaultTimeoutMs;
+            var log = new BoundedLog();
+            var sw = Stopwatch.StartNew();
+            string error = null;
+            object returned = null;
+            using (var cts = new CancellationTokenSource(timeoutMs))
+            {
+                var context = new EmulatedToolContext(emulator, args, log, cts.Token);
+                try
+                {
+                    using (LeafSolarDesign.ScriptHost.Run.ToolBudget.Begin(sw, TimeSpan.FromMilliseconds(timeoutMs)))
+                    {
+                        var task = script.Entry(new ToolGlobals { Ctx = context }, cts.Token);
+                        if (!task.Wait(timeoutMs + 1_000)) error = "timeout";
+                        else returned = task.Result;
+                    }
+                }
+                catch (Exception raw)
+                {
+                    var ex = raw is AggregateException agg && agg.InnerException != null ? agg.GetBaseException() : raw;
+                    switch (ex)
+                    {
+                        case EmulatorCapExceededException _:
+                            error = "emulator_cap_exceeded";
+                            break;
+                        case EmulatorUnsupportedApiException unsupported:
+                            error = "unsupported_api";
+                            emulator.Note("unsupported_api", "Studio's AutoCAD emulator does not provide " + unsupported.Member + ".");
+                            break;
+                        case OperationCanceledException _:
+                        case LeafSolarDesign.ScriptHost.Run.ToolBudgetExceededException _:
+                            error = "timeout";
+                            break;
+                        default:
+                            error = "script_error";
+                            log.Error(ex.GetType().Name + ": " + ex.Message);
+                            break;
+                    }
+                }
+            }
+            sw.Stop();
+            // A tool that swallowed the cap exception still fails closed.
+            if (emulator.CapExceeded) error = "emulator_cap_exceeded";
+            result["ms"] = sw.ElapsedMilliseconds;
+
+            // ---- report ----------------------------------------------------------------------------------------
+            var (elements, delta) = emulator.Snapshot();
+            var planLines = emulator.PlanLines();
+            if (error == "emulator_cap_exceeded")
+                return Fail(result, "compiled", error, Array.Empty<string>(), emulator, log);
+            result["elements"] = elements;
+            result["delta"] = delta;
+            result["plan_lines"] = planLines;
+            result["returned"] = Returned(returned, emulator);
+            result["log"] = log.ToJson();
+            result["fidelity"] = emulator.SnapshotFidelity();
+            if (error != null)
+            {
+                result["error"] = error;
+                return 1;
+            }
+            result["ok"] = true;
+            return 0;
+        }
+
+        // ---- helpers -------------------------------------------------------------------------------------------
+
+        private static int Fail(JsonObject result, string decision, string error, IEnumerable<string> diagnostics,
+            AutoCadEmulator emulator = null, BoundedLog log = null)
+        {
+            result["ok"] = false;
+            result["decision"] = decision;
+            result["error"] = error;
+            result["diagnostics"] = Diagnostics(diagnostics);
+            if (emulator != null) result["fidelity"] = emulator.SnapshotFidelity();
+            if (log != null) result["log"] = log.ToJson();
+            return 1;
+        }
+
+        private static JsonArray Diagnostics(IEnumerable<string> lines)
+        {
+            var arr = new JsonArray();
+            foreach (var line in lines.Take(MaxDiagnostics))
+            {
+                var m = DiagnosticRx.Match(line ?? "");
+                if (m.Success && int.TryParse(m.Groups["line"].Value, out var at))
+                    arr.Add(new JsonObject
+                    {
+                        ["code"] = m.Groups["code"].Value, ["file"] = Path.GetFileName(m.Groups["file"].Value),
+                        ["line"] = at, ["message"] = Clip(m.Groups["message"].Value, 300),
+                    });
+                else
+                {
+                    var rule = Regex.Match(line ?? "", @"^(V\d{1,2}):");
+                    arr.Add(new JsonObject
+                    {
+                        ["code"] = rule.Success ? rule.Groups[1].Value : "package", ["file"] = "tool.json", ["line"] = 0,
+                        ["message"] = Clip(line ?? "", 300),
+                    });
+                }
+            }
+            return arr;
+        }
+
+        /// The package directory the harness materialized: tool.json, main.csx, lib/*.csx (plus the harness's own
+        /// _args.json and _seed.json, which are not package files). Bounded before any file is read.
+        private static ToolPackage ReadPackage(string dir)
+        {
+            if (!Directory.Exists(dir)) throw new IOException("package directory not found");
+            var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            long total = 0;
+            var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, MaxRecursionDepth = 8 };
+            foreach (var path in Directory.EnumerateFiles(dir, "*", options))
+            {
+                var relative = Path.GetRelativePath(dir, path).Replace('\\', '/');
+                if (relative == ArgsFile || relative == SeedFile) continue;
+                var info = new FileInfo(path);
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("package files must not be links: " + relative);
+                if (files.Count >= MaxFiles) throw new IOException("V16: more than 64 files");
+                total += info.Length;
+                if (total > MaxPackageBytes) throw new IOException("V16: package exceeds 4 MiB");
+                files.Add(relative, File.ReadAllBytes(path));
+            }
+            // V3 compares the package directory name with the manifest name; the harness dir is a temp name.
+            string dirName = "package";
+            if (files.TryGetValue("tool.json", out var manifestBytes))
+            {
+                try
+                {
+                    using var reader = new JsonTextReader(new StringReader(new UTF8Encoding(false, true).GetString(manifestBytes))) { MaxDepth = MaxJsonDepth };
+                    if (JToken.ReadFrom(reader) is JObject m && m["name"] is JValue n && n.Type == JTokenType.String) dirName = (string)n;
+                }
+                catch (Exception ex) when (ex is JsonException || ex is DecoderFallbackException) { /* V1 reports it */ }
+            }
+            return PackageReader.FromFiles(dirName, files);
+        }
+
+        private static JObject ReadArgs(string path)
+        {
+            if (new FileInfo(path).Length > MaxArgsBytes) throw new InvalidOperationException("args.json exceeds 1 MiB");
+            using var reader = new JsonTextReader(new StringReader(File.ReadAllText(path, new UTF8Encoding(false, true))))
+                { MaxDepth = MaxJsonDepth, DateParseHandling = DateParseHandling.None };
+            return JToken.ReadFrom(reader) as JObject ?? throw new InvalidOperationException("args.json must be a JSON object");
+        }
+
+        private static JsonObject ReadSeed(string path)
+        {
+            if (new FileInfo(path).Length > MaxSeedBytes) throw new FormatException("drawing_seed exceeds 1 MiB");
+            var node = JsonNode.Parse(File.ReadAllText(path, new UTF8Encoding(false, true)), null,
+                new System.Text.Json.JsonDocumentOptions { MaxDepth = MaxJsonDepth });
+            return node as JsonObject ?? throw new FormatException("drawing_seed must be a JSON object");
+        }
+
+        /// The tool's return value as JSON, bounded; anything unserializable or oversize becomes null plus a note.
+        private static JsonNode Returned(object value, AutoCadEmulator emulator)
+        {
+            if (value == null) return null;
+            try
+            {
+                var json = JToken.FromObject(value, JsonSerializer.Create(new JsonSerializerSettings
+                    { ReferenceLoopHandling = ReferenceLoopHandling.Error, MaxDepth = MaxJsonDepth })).ToString(Formatting.None);
+                if (json.Length <= MaxReturnedChars) return JsonNode.Parse(json);
+                emulator.Note("returned_truncated", "The tool's return value is over 64 KiB and is not shown.");
+            }
+            catch (Exception ex) when (ex is JsonException || ex is InvalidOperationException || ex is NotSupportedException
+                || ex is System.Text.Json.JsonException || ex is ArgumentException)
+            {
+                emulator.Note("returned_unserializable", "The tool's return value could not be shown: " + Clip(ex.Message, 200));
+            }
+            return null;
+        }
+
+        private static bool IsInputError(Exception ex) => ex is IOException || ex is UnauthorizedAccessException
+            || ex is FormatException || ex is JsonException || ex is System.Text.Json.JsonException
+            || ex is InvalidOperationException || ex is ArgumentException || ex is DecoderFallbackException;
+
+        private static string Clip(string s, int max) => s.Length > max ? s.Substring(0, max) : s;
+
+        private sealed class BoundedLog : IToolLog
+        {
+            private const int MaxLines = 200;
+            private const int MaxLineChars = 500;
+            private readonly List<string> lines = new List<string>();
+            private bool dropped;
+
+            public void Info(string msg) => Add("info", msg);
+            public void Warn(string msg) => Add("warn", msg);
+            public void Error(string msg) => Add("error", msg);
+
+            private void Add(string level, string msg)
+            {
+                lock (lines)
+                {
+                    if (lines.Count >= MaxLines) { dropped = true; return; }
+                    lines.Add(Clip(level + ": " + (msg ?? ""), MaxLineChars));
+                }
+            }
+
+            internal JsonArray ToJson()
+            {
+                lock (lines)
+                {
+                    var arr = new JsonArray(lines.Select(l => (JsonNode)l).ToArray());
+                    if (dropped) arr.Add("warn: log truncated after 200 lines");
+                    return arr;
+                }
+            }
+        }
+
+        /// Branch's IToolContext over the emulator. Ed is identity-only, as in AutoCAD under the allowlist;
+        /// Service<T>() hosts nothing in Studio and says so.
+        private sealed class EmulatedToolContext : IToolContext
+        {
+            private readonly AutoCadEmulator emulator;
+
+            internal EmulatedToolContext(AutoCadEmulator emulator, JObject args, IToolLog log, CancellationToken cancel)
+            {
+                this.emulator = emulator;
+                Args = args;
+                Log = log;
+                Cancel = cancel;
+            }
+
+            public Document Doc => emulator.Document;
+            public Database Db => emulator.Database;
+            public Editor Ed => emulator.Document.Editor;
+            public JObject Args { get; }
+            public IToolLog Log { get; }
+            public CancellationToken Cancel { get; }
+            public T Service<T>() => throw new EmulatorUnsupportedApiException("IToolContext.Service<" + typeof(T).Name + ">");
+        }
+    }
+}

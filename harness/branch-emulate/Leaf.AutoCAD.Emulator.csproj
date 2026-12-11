@@ -1,0 +1,27 @@
+<Project>
+  <!-- Two projects share this directory: each keeps its own obj/ and bin/ (set before the SDK props import). -->
+  <PropertyGroup>
+    <BaseIntermediateOutputPath>obj/emulator/</BaseIntermediateOutputPath>
+    <BaseOutputPath>bin/emulator/</BaseOutputPath>
+  </PropertyGroup>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+  <!-- Clean-room managed stand-ins for the allowlisted Autodesk.AutoCAD.* types (no Autodesk binaries). -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>Leaf.AutoCAD.Emulator</AssemblyName>
+    <RootNamespace>Leaf.AutoCAD.Emulator</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
+    <EnableDefaultNoneItems>false</EnableDefaultNoneItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Emulator/AutoCadEmulator.cs" />
+  </ItemGroup>
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+</Project>

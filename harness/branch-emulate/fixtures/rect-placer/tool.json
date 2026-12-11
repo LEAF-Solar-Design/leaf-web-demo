@@ -1,0 +1,35 @@
+{
+  "name": "rect-placer",
+  "version": "1.0.0",
+  "description": "Places a closed width x height rectangle with its lower-left corner at each clicked point.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "width": { "type": "integer", "minimum": 1, "default": 10 },
+      "height": { "type": "integer", "minimum": 1, "default": 5 },
+      "layer": { "type": "string", "default": "RECTANGLES" },
+      "point": {
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 2,
+        "maxItems": 3,
+        "x-leaf-point": { "prompt": "Click rectangle corner" }
+      }
+    },
+    "required": ["point"],
+    "x-leaf-ui": { "action": "Place Rectangle", "mode": "toggle", "point_param": "point" }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "min_release": 2023, "min_host_api": 1 },
+  "timeout_ms": 10000,
+  "idempotent": false,
+  "provenance": {
+    "author": "human",
+    "session": "studio-simplify-20261209-omni-1",
+    "created": "2026-12-10T00:00:00Z",
+    "modified": "2026-12-10T00:00:00Z"
+  },
+  "review": { "status": "unreviewed" }
+}
