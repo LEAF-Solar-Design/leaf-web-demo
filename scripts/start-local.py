@@ -92,7 +92,7 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
     })
     if database_url:
         if identity is None:
-            raise ValueError("identity is required with --database-url")
+            raise ValueError("identity is required with DATABASE_URL")
         env.update({
             "DATABASE_URL": database_url, "LEAF_SESSIONS_STORE": "postgres",
             "LEAF_SESSION_ANNEX_STORE": "postgres", "LEAF_AUTH_LIVE": "1",
@@ -100,6 +100,14 @@ def build_env(base: dict, layout: dict, *, database_url: str | None,
             "LEAF_AUTH0_AUDIENCE": AUDIENCE, "LEAF_TENANT_CLAIM_NS": CLAIM_NS,
             "LEAF_BROKER_SECRET": identity["broker_secret"],
         })
+        for key, value in {
+                "LEAF_CUSTOMIZATION_R5_MODE": "all",
+                "LEAF_CUSTOMIZATION_R6_MODE": "all",
+                "LEAF_CUSTOMIZATION_DB": str(layout["state"] / "customization.db"),
+                "LEAF_CUSTOMIZATION_CONFIRMATION_SECRET": identity["customization_secret"],
+                "LEAF_HARNESS_SECRET": identity["harness_secret"],
+        }.items():
+            env.setdefault(key, value)
     else:
         env.pop("DATABASE_URL", None)
         env["LEAF_AUTH_LIVE"] = "0"
@@ -110,6 +118,21 @@ def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+def _redact_env_value(key: str, value: str) -> str:
+    if any(word in key.upper() for word in ("SECRET", "TOKEN", "PASSWORD", "KEY")):
+        return "<redacted>"
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        if parsed.password is None:
+            return value
+    except ValueError:
+        return value
+    userinfo, _, host = parsed.netloc.rpartition("@")
+    user, _, _ = userinfo.partition(":")
+    return urllib.parse.urlunsplit(parsed._replace(
+        netloc=f"{user}:<redacted>@{host}"))
+
+
 def ensure_identity(identity_dir: Path) -> dict:
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -117,7 +140,6 @@ def ensure_identity(identity_dir: Path) -> dict:
     identity_dir.mkdir(parents=True, exist_ok=True)
     key_file = identity_dir / "signing-key.pem"
     jwks_file = identity_dir / "jwks.json"
-    secret_file = identity_dir / "broker-secret"
     if key_file.exists():
         key = serialization.load_pem_private_key(key_file.read_bytes(), password=None)
     else:
@@ -130,11 +152,16 @@ def ensure_identity(identity_dir: Path) -> dict:
            "n": _b64(public.n.to_bytes((public.n.bit_length() + 7) // 8, "big")),
            "e": _b64(public.e.to_bytes((public.e.bit_length() + 7) // 8, "big"))}
     _atomic_write(jwks_file, json.dumps({"keys": [jwk]}) + "\n", 0o600)
-    if secret_file.exists():
-        broker_secret = secret_file.read_text(encoding="ascii").strip()
-    else:
-        broker_secret = secrets.token_hex(32)
-        _atomic_write(secret_file, broker_secret + "\n", 0o600)
+    identity_secrets = {}
+    for name, filename in (("broker_secret", "broker-secret"),
+                           ("customization_secret", "customization-secret"),
+                           ("harness_secret", "harness-secret")):
+        secret_file = identity_dir / filename
+        if secret_file.exists():
+            identity_secrets[name] = secret_file.read_text(encoding="ascii").strip()
+        else:
+            identity_secrets[name] = secrets.token_hex(32)
+            _atomic_write(secret_file, identity_secrets[name] + "\n", 0o600)
     now = int(time.time())
     claims = {"iss": ISSUER, "aud": AUDIENCE, "sub": LOCAL_SUBJECT,
               "iat": now, "nbf": now, "exp": now + 30 * 24 * 60 * 60,
@@ -147,7 +174,7 @@ def ensure_identity(identity_dir: Path) -> dict:
     signature = key.sign(message, padding.PKCS1v15(), hashes.SHA256())
     token = f"{head}.{body}.{_b64(signature)}"
     _atomic_write(identity_dir / "token", token + "\n", 0o600)
-    return {"jwks_file": str(jwks_file), "token": token, "broker_secret": broker_secret}
+    return {"jwks_file": str(jwks_file), "token": token, **identity_secrets}
 
 
 def seed_database(repo: Path, database_url: str) -> None:
@@ -253,20 +280,20 @@ def main(argv=None) -> int:
     parser.add_argument("--llm-base-url", default="http://127.0.0.1:1234/v1")
     parser.add_argument("--llm-model", default="local-model")
     parser.add_argument("--llm-label", default="local LLM")
-    parser.add_argument("--database-url", default=os.environ.get("DATABASE_URL"))
     parser.add_argument("--slim-dir", type=Path)
     parser.add_argument("--slim-api-port", type=int, default=8131)
     parser.add_argument("--slim-web-port", type=int, default=8080)
     parser.add_argument("--print-env", action="store_true")
     parser.add_argument("--no-web", action="store_true")
     args = parser.parse_args(argv)
+    database_url = os.environ.get("DATABASE_URL")
     try:
         llm_url = validate_llm_base_url(args.llm_base_url)
     except ValueError as exc:
         print(str(exc), file=sys.stderr, flush=True)
         return 2
-    if args.slim_dir and not args.database_url:
-        print("Slim Studio needs --database-url", file=sys.stderr, flush=True)
+    if args.slim_dir and not database_url:
+        print("Slim Studio needs DATABASE_URL in the environment", file=sys.stderr, flush=True)
         return 2
     if args.slim_dir:
         args.slim_dir = args.slim_dir.expanduser().resolve()
@@ -279,15 +306,12 @@ def main(argv=None) -> int:
     write_provider_records(layout["grants"], llm_url, args.llm_model, args.llm_label)
     repo = Path(__file__).resolve().parent.parent
     try:
-        identity = ensure_identity(layout["identity"]) if args.database_url else None
-        if args.database_url and not args.print_env:
-            seed_database(repo, args.database_url)
-        env = build_env(os.environ, layout, database_url=args.database_url, identity=identity)
+        identity = ensure_identity(layout["identity"]) if database_url else None
+        if database_url and not args.print_env:
+            seed_database(repo, database_url)
+        env = build_env(os.environ, layout, database_url=database_url, identity=identity)
         if args.print_env:
-            shown = dict(env)
-            for key in ("LEAF_BROKER_SECRET", "DEV_UPSTREAM_BEARER_TOKEN", KEY_ENV):
-                if key in shown:
-                    shown[key] = "<redacted>"
+            shown = {key: _redact_env_value(key, value) for key, value in env.items()}
             print(json.dumps(shown, sort_keys=True), flush=True)
             return 0
         ready = layout["state"] / "ready.json"

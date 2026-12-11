@@ -62,14 +62,21 @@ def test_env_without_database(tmp_path):
 
 def test_env_with_database(tmp_path):
     layout = local.data_layout(tmp_path)
-    identity = {"jwks_file": "jwks.json", "broker_secret": "secret"}
-    env = local.build_env({}, layout, database_url="postgresql://local", identity=identity)
+    identity = {"jwks_file": "jwks.json", "broker_secret": "secret",
+                "customization_secret": "custom-secret", "harness_secret": "harness-secret"}
+    env = local.build_env({"LEAF_CUSTOMIZATION_R5_MODE": "internal"}, layout,
+                          database_url="postgresql://local", identity=identity)
     assert env["LEAF_AUTH_LIVE"] == "1"
     assert env["LEAF_SESSIONS_STORE"] == "postgres"
     assert env["LEAF_SESSION_ANNEX_STORE"] == "postgres"
     assert env["LEAF_AUTH0_ISSUER"] == local.ISSUER
     assert env["LEAF_AUTH0_AUDIENCE"] == local.AUDIENCE
     assert env["LEAF_AUTH0_JWKS_FILE"] == "jwks.json"
+    assert env["LEAF_CUSTOMIZATION_R5_MODE"] == "internal"
+    assert env["LEAF_CUSTOMIZATION_R6_MODE"] == "all"
+    assert env["LEAF_CUSTOMIZATION_DB"] == str(layout["state"] / "customization.db")
+    assert env["LEAF_CUSTOMIZATION_CONFIRMATION_SECRET"] == "custom-secret"
+    assert env["LEAF_HARNESS_SECRET"] == "harness-secret"
     with pytest.raises(ValueError):
         local.build_env({}, layout, database_url="postgresql://local", identity=None)
 
@@ -84,8 +91,15 @@ def test_identity(tmp_path):
     second = local.ensure_identity(tmp_path)
     assert key == (tmp_path / "signing-key.pem").read_bytes()
     assert first["broker_secret"] == second["broker_secret"]
+    for name, filename in (("customization_secret", "customization-secret"),
+                           ("harness_secret", "harness-secret")):
+        assert first[name] == second[name]
+        assert (tmp_path / filename).read_text().strip() == first[name]
+        assert len(first[name]) == 64
+        int(first[name], 16)
     assert all((tmp_path / name).is_file() for name in
-               ("signing-key.pem", "jwks.json", "broker-secret", "token"))
+               ("signing-key.pem", "jwks.json", "broker-secret", "customization-secret",
+                "harness-secret", "token"))
     parts = second["token"].split(".")
     assert len(parts) == 3
     decode = lambda part: base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
@@ -136,3 +150,27 @@ def test_print_env_reaches_captured_stdout(tmp_path, monkeypatch, capsys):
     assert local.main(["--print-env", "--data-dir", str(tmp_path)]) == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out)["LEAF_AUTH_LIVE"] == "0"
+
+
+def test_print_env_redacts_full_mode(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("cryptography")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://leaf:pw@127.0.0.1:5433/leaf")
+    monkeypatch.setenv("INHERITED_TOKEN", "private-token")
+    monkeypatch.setenv("INHERITED_URL", "https://user:otherpw@example.com/path")
+    assert local.main(["--print-env", "--data-dir", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    env = json.loads(output)
+    assert env["DATABASE_URL"] == "postgresql://leaf:<redacted>@127.0.0.1:5433/leaf"
+    assert env["INHERITED_URL"] == "https://user:<redacted>@example.com/path"
+    assert "leaf:pw@" not in output
+    assert "user:otherpw@" not in output
+    assert env["INHERITED_TOKEN"] == "<redacted>"
+    assert all(value == "<redacted>" for key, value in env.items()
+               if any(word in key.upper() for word in ("SECRET", "TOKEN", "KEY")))
+
+
+def test_database_url_option_is_rejected(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        local.main(["--database-url", "postgresql://local"])
+    assert exc.value.code == 2
