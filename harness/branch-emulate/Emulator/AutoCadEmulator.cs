@@ -235,7 +235,10 @@ namespace Leaf.AutoCAD.Emulator
 
         private const int MaxPlanLines = 20_000;            // server-side plan cap (HOST_RUN_MAX_PLAN_LINES)
         private const int MaxPlanLineChars = 2_000;         // server-side per-line cap
-        private const string PlanLayerChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-$ ";
+        // Plan-grammar layer alphabet: A-Z, a-z, 0-9 plus "_.-$ " (built from ranges, not a literal).
+        private static readonly string PlanLayerChars = new string(
+            Enumerable.Range('A', 26).Concat(Enumerable.Range('a', 26)).Concat(Enumerable.Range('0', 10))
+                .Select(c => (char)c).ToArray()) + "_.-$ ";
 
         /// The run's model-space changes as LeafApplyMutations plan lines (da/apply_lisp.py grammar:
         /// ADD, ADDOPEN, ADDLINE, ADDCIRCLE, ADDARC, REMOVE), for the APS final check. Anything the grammar cannot
