@@ -10,5 +10,5 @@ Paths below are upstream paths. Each checksum records the corresponding local fi
 | path | sha256 |
 | --- | --- |
 | runner-linux/runner.py | 7ef8c37af22ce50bd00ef25fdf577a5a4f3dc2a6e92ec1250a946d5dbcd16792 |
-| contract/tool.schema.json | 52526bfe27cdcf52290f11f8939fcc6bb2a48c45c90541082bbb12b05721cd10 |
-| contract/api-allowlist.json | 716d548887ce792f4f9950d0ba8b0e531b3d7f9b80b7399cf3fcd59d622a3285 |
+| contract/tool.schema.json | e1f30b970e172cbcd3424b4b3933ada72ac1dbedd668baf0c12171d26a6865ef |
+| contract/api-allowlist.json | 42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5 |

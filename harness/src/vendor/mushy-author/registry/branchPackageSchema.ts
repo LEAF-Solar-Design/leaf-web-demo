@@ -9,7 +9,7 @@ export interface BranchToolProposal {
   description: string;
   params: Record<string, unknown>;
   returns: Record<string, unknown>;
-  capabilities: Array<"drawing.read" | "drawing.write">;
+  capabilities: Array<"drawing.read" | "drawing.write" | `integration.call:${string}`>;
   hosts: { min_release: number; min_host_api: number } | { archicad_min: 28 } | { revit_min: 2025 | 2026 | 2027 };
   timeout_ms: number;
   idempotent: boolean;
@@ -375,7 +375,14 @@ export function validateBranchPackage(
   }
   errors.push(...interactionDiagnostics(manifest.params));
   if (!object(manifest.returns) || !schemaValid(manifest.returns)) fail("V7", "returns", "expected a JSON Schema object");
-  if (!Array.isArray(manifest.capabilities) || manifest.capabilities.some(c => c !== "drawing.read" && c !== "drawing.write")) fail("V8", "capabilities", "only drawing.read and drawing.write are permitted");
+  if (!Array.isArray(manifest.capabilities) || manifest.capabilities.some(c =>
+    c !== "drawing.read" && c !== "drawing.write" &&
+    !(target === "branch" && typeof c === "string" && /^integration\.call:[a-z0-9][a-z0-9-]{0,47}$/.test(c))
+  )) {
+    fail("V8", "capabilities", target === "branch"
+      ? "expected drawing.read, drawing.write or integration.call:<slug>"
+      : "only drawing.read and drawing.write are permitted");
+  }
   if (manifest.family !== undefined && (typeof manifest.family !== "string" || !NAME.test(manifest.family) || manifest.family.length < 3 || manifest.family.length > 64)) fail("V9", "family", "invalid family");
   const hosts = manifest.hosts;
   if (target === "archicad") {

@@ -57,7 +57,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^(drawing\\.(read|write)|files\\.(read|write):.+|net\\.http:.+)$"
+        "pattern": "^(drawing\\.(read|write)|files\\.(read|write):.+|net\\.http:.+|integration\\.call:[a-z0-9][a-z0-9-]{0,47})$"
       }
     },
     "hosts": {

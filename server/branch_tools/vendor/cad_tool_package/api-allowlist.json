@@ -142,6 +142,7 @@
     "LeafSolarDesign.ScriptHost.HostApi",
     "LeafSolarDesign.ScriptHost.IToolFiles",
     "LeafSolarDesign.ScriptHost.IToolHttp",
+    "LeafSolarDesign.ScriptHost.IToolIntegrations",
     "LeafSolarDesign.ScriptHost.IToolLog",
     "LeafSolarDesign.ScriptHost.ToolGlobals",
     "Newtonsoft.Json.Linq.Extensions",
@@ -235,7 +236,8 @@
     "LeafSolarDesign.ScriptHost.IToolFiles.List": "files.read",
     "LeafSolarDesign.ScriptHost.IToolFiles.ReadText": "files.read",
     "LeafSolarDesign.ScriptHost.IToolFiles.WriteText": "files.write",
-    "LeafSolarDesign.ScriptHost.IToolHttp.GetStringAsync": "net.http"
+    "LeafSolarDesign.ScriptHost.IToolHttp.GetStringAsync": "net.http",
+    "LeafSolarDesign.ScriptHost.IToolIntegrations.CallAsync": "integration.call"
   },
   "denied_members": [
     "Autodesk.AutoCAD.ApplicationServices.Application.AcadApplication",

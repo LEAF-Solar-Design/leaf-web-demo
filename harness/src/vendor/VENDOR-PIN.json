@@ -91,11 +91,11 @@
     },
     "registry/api-allowlist.json": {
       "reason": "SBT (#3553/#3554): Branch package API allowlist; downstream-only file, retire when upstream includes equivalent behavior. SEC-2: TextStyleTableRecord.FileName and BigFontFileName removed (font path network beacon); matches Branch2025 upstream since #741.",
-      "sha256": "716d548887ce792f4f9950d0ba8b0e531b3d7f9b80b7399cf3fcd59d622a3285"
+      "sha256": "42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5"
     },
     "registry/branchPackageSchema.ts": {
       "reason": "SBT (#3553/#3554): Branch package schema; downstream-only file, retire when upstream includes equivalent behavior. R2-11: x-leaf-pick shape check (V7) and the pick host API constant; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "08d0681f5878a14a2cf4901e5b20b5973cb139f35f73cf5180c3e8c47c7399a8"
+      "sha256": "c35f494dc8c772c21d1304a65eba7708686d863f2cc45df84b351ac0c4285b42"
     },
     "agent/tools/branchCompileCheck.ts": {
       "reason": "SBT-A (sbt-a-compile-gate): Branch compile gate client for the vendored Branch2025 tool-check; downstream-only file, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
@@ -178,8 +178,8 @@
     "agent/branchTargetPrompt.ts": "497d10dbf007033d93260dd5f56fca277dca1b82ed098ebb1227f63342141880",
     "agent/archicadTargetPrompt.ts": "b6eeee7ef6524f175c374a1f09d92c586f9ef27ee2f41de252f4c2e2ec2e0e06",
     "agent/tools/submitBranchToolProposal.ts": "1eb7ee8e6b1e0bd15e6d9b81f85cb922cec0a85d0ab96e34d59a2491f6c37885",
-    "registry/api-allowlist.json": "716d548887ce792f4f9950d0ba8b0e531b3d7f9b80b7399cf3fcd59d622a3285",
-    "registry/branchPackageSchema.ts": "08d0681f5878a14a2cf4901e5b20b5973cb139f35f73cf5180c3e8c47c7399a8",
+    "registry/api-allowlist.json": "42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5",
+    "registry/branchPackageSchema.ts": "c35f494dc8c772c21d1304a65eba7708686d863f2cc45df84b351ac0c4285b42",
     "agent/tools/branchCompileCheck.ts": "d48194615ed42dbffde91babc334c2e1cd8e00e1c8a74d2630fe5bc73c94bd2a",
     "agent/tools/decodeHtmlEntities.ts": "b6b21d03e6a861feb93efe98c963bdbf875590a7dbc90b7b5d6b4c9d7b9690f2"
   },
