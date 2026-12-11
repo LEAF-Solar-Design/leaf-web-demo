@@ -427,7 +427,7 @@ def test_turn_path_applies_stored_model_and_effort_only_to_the_stored_key(monkey
     assert calls[-1]["effort"] is None and calls[-1]["model"] is None
 
 
-def test_start_turn_forwards_effort_and_byok_model_only_with_the_stored_grant():
+def test_byok_model_and_effort_allowlists_stay_in_lockstep():
     assert turn_runner.is_client_selectable_model("claude-sonnet-5-5")
     assert turn_runner.is_allowed_model("claude-opus-5-5")
     assert not turn_runner.is_client_selectable_model("claude-opus-5-5")
