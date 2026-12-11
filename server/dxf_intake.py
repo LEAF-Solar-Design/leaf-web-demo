@@ -33,6 +33,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 BINARY_SENTINEL = b"AutoCAD Binary DXF"
 MAX_POINTS_PER_ENTITY = 10_000
+# Bound on model-space 3DFACE rows kept in `faces3d`; faces past it are counted, not stored.
+MAX_FACES3D = 60_000
 MAX_LEAF_RECORD_ENTITIES = 100_000
 MAX_LEAF_RECORD_BYTES = 4 * 1024 * 1024
 _MAX_LEAF_STRING_CHARS = 4096
@@ -201,6 +203,8 @@ def parse_dxf_bytes(
     textstyles = {}
     text_style_catalogue = {}
     mleader_records = []
+    faces3d: List[Dict[str, Any]] = []
+    faces3d_dropped = 0
 
     i = 0
     n = len(pairs)
@@ -355,6 +359,35 @@ def parse_dxf_bytes(
             elif not layout or len(layout) > _LAYOUT_NAME_MAX_CHARS or _CONTROL_RE.search(layout):
                 # Keep paper classification without exporting an invalid name or inventing a tab.
                 space_info.pop("layout", None)
+        if section == "ENTITIES" and code == 0 and value == "3DFACE" and not space_info:
+            # Model-space 3DFACE (the APS faces3d shape plus a handle). Paper-space
+            # faces keep only the paper-entity location path. Bounded by MAX_FACES3D.
+            handle_seq += 1
+            if len(faces3d) >= MAX_FACES3D:
+                faces3d_dropped += 1
+                i = j
+                continue
+            groups = dict(record)
+            corners = []
+            for k in range(4):
+                if (10 + k) not in groups and (20 + k) not in groups and (30 + k) not in groups:
+                    break
+                corners.append([_float(groups.get(10 + k, "0")), _float(groups.get(20 + k, "0")),
+                                _float(groups.get(30 + k, "0"))])
+            if len(corners) == 3:
+                corners.append(list(corners[2]))
+            if len(corners) != 4 or not all(math.isfinite(c) for pt in corners for c in pt):
+                faces3d_dropped += 1
+                i = j
+                continue
+            layer = groups.get(8, "") or "0"
+            face_handle = groups.get(5, "") or f"F{handle_seq:X}"
+            faces3d.append({"layer": layer, "pts": corners, "handle": face_handle})
+            if layer not in seen_layers:
+                seen_layers.add(layer)
+                layers.append(layer)
+            i = j
+            continue
         if section == "ENTITIES" and code == 0 and value == "MULTILEADER":
             if not space_info:
                 mleader_records.append(record)
@@ -611,6 +644,10 @@ def parse_dxf_bytes(
         out["circles"] = circles
     if arcs:
         out["arcs"] = arcs
+    if faces3d:
+        out["faces3d"] = faces3d
+    if faces3d_dropped:
+        out["faces3d_dropped"] = faces3d_dropped
     if resolved_inserts:
         out["inserts"] = resolved_inserts
     if dimensions:
