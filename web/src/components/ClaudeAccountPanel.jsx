@@ -42,6 +42,8 @@ function ModelSwitch({ active }) {
   if (!active || !route) return null
   const localOption = route.options.find((option) => option?.id === 'local_mini') || route.options[1] || null
   const localAvailable = localOption?.available === true
+  // Inert where the local model is not offered (production): no switch to show.
+  if (!localAvailable && route.choice === 'claude') return null
   const choose = async (choice) => {
     if (saving || choice === route.choice) return
     if (choice === 'local_mini' && !localAvailable) return

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentGrant, GrantLease, OAuthGrantProvider } from "../index.js";
 import {
   FileTenantProviderStore, allowedProviderHosts, isLoopbackHostname, loopbackLlmAllowed,
-  parseTenantProviderOverride, probeProviderHealth, TenantProviderConfigError,
+  LOCAL_MINI_PRESET, parseTenantProviderOverride, probeProviderHealth, TenantProviderConfigError,
   TenantProviderUnavailableError,
 } from "./tenantProviderStore.js";
 
@@ -53,7 +53,8 @@ export class TenantAnthropicGrantProvider implements OAuthGrantProvider {
     if (override.provider === "openai_compatible" && !localOpenAi) return null;
     const apiKey = this.env[override.api_key_env]?.trim();
     if (!apiKey) throw new TenantProviderConfigError("provider key unavailable");
-    if (override.provider === "anthropic_compatible" && !isLoopbackHostname(new URL(override.base_url).hostname)) {
+    // Only the fixed local preset is probed: other allowlisted endpoints may not serve /health.
+    if (override.provider === "anthropic_compatible" && override.base_url === LOCAL_MINI_PRESET.base_url) {
       if (await this.probe(override.base_url) === "down") {
         throw new TenantProviderUnavailableError("local model provider is unavailable");
       }

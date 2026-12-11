@@ -1748,7 +1748,11 @@ export function createHarness(ports: HarnessPorts, opts?: {
           if (e instanceof LocalModelNotAvailableError) {
             return send(res, 409, { error: { code: "local_model_not_available" } });
           }
-          return send(res, 400, { error: { message: (e as Error).message } });
+          if ((e as Error)?.name === "TenantProviderConfigError") {
+            return send(res, 400, { error: { message: (e as Error).message } });
+          }
+          console.error("[harness] model-route store error:", (e as Error)?.name ?? "Error");
+          return send(res, 500, { error: { message: "model route store error" } });
         }
         return send(res, 405, { error: { message: `method ${method} not allowed on ${path}` } });
       }

@@ -77,6 +77,7 @@ const HEALTH_CACHE_TTL_MS = 10_000;
 const HEALTH_CACHE_MAX_ENTRIES = 16;
 const DEFAULT_HEALTH_TIMEOUT_MS = 2500;
 const providerHealthCache = new Map<string, { status: "up" | "down"; expiresAt: number }>();
+const providerHealthInFlight = new Map<string, Promise<"up" | "down">>();
 
 /** True only when the preset host is allowlisted and its server-side key env is non-empty. Never throws. */
 export function localMiniAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -89,6 +90,7 @@ export function localMiniAvailable(env: NodeJS.ProcessEnv = process.env): boolea
 
 export function resetProviderHealthCache(): void {
   providerHealthCache.clear();
+  providerHealthInFlight.clear();
 }
 
 /**
@@ -105,6 +107,23 @@ export async function probeProviderHealth(
   if (cached && now < cached.expiresAt) {
     return cached.status;
   }
+  // One in-flight probe per base URL: concurrent cold callers share it.
+  const pending = providerHealthInFlight.get(key);
+  if (pending) return pending;
+  const probe = runProviderHealthProbe(key, now, opts);
+  providerHealthInFlight.set(key, probe);
+  try {
+    return await probe;
+  } finally {
+    providerHealthInFlight.delete(key);
+  }
+}
+
+async function runProviderHealthProbe(
+  key: string,
+  now: number,
+  opts?: { fetchImpl?: typeof fetch; timeoutMs?: number; nowMs?: () => number },
+): Promise<"up" | "down"> {
 
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
   const fetchImpl = opts?.fetchImpl ?? fetch;
@@ -291,7 +310,8 @@ export function createModelRouteAdmin(options: {
     let choice: ModelRouteChoice = "claude";
     if (raw !== null) {
       const rec = typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
-      if (rec && rec.base_url === LOCAL_MINI_PRESET.base_url && rec.model === LOCAL_MINI_PRESET.model) {
+      if (rec && rec.provider === LOCAL_MINI_PRESET.provider && rec.base_url === LOCAL_MINI_PRESET.base_url &&
+          rec.model === LOCAL_MINI_PRESET.model && rec.api_key_env === LOCAL_MINI_PRESET.api_key_env) {
         choice = "local_mini";
       } else {
         choice = "custom";
