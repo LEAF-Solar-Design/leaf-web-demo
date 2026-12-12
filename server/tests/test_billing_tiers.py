@@ -222,7 +222,7 @@ def workspace(monkeypatch):
         return SimpleNamespace(**row) if row else None
 
     monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
-    monkeypatch.setenv("LEAF_ENTITLEMENTS_FILE", str(SERVER / "entitlements.json"))
+    monkeypatch.setenv("LEAF_ENTITLEMENTS_FILE", str(SERVER_DIR / "entitlements.json"))
     monkeypatch.setattr(platform_link, "platform_db", lambda: SimpleNamespace(cursor=cursor))
     monkeypatch.setattr(platform_link, "platform_store", lambda: SimpleNamespace(
         resolve_active_identity_binding=binding, get_org=get_org))
