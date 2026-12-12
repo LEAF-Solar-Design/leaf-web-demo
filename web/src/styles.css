@@ -3444,22 +3444,3 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
    SPECIFICITY, not stylesheet order — dev and build inject CSS in different
    orders, so an order-dependent tie is not a fix */
 .operator-console.operator-console { color: var(--leaf-ink); }
-
-.workspace-usage {
-  display: grid;
-  gap: 8px;
-  margin-block: 8px;
-  padding-block: 12px;
-  border-block: 1px solid var(--border);
-  font-size: var(--leaf-size-dense);
-  overflow-wrap: anywhere;
-}
-.workspace-usage dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 0; }
-.workspace-usage dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
-.workspace-usage p { margin: 8px 0 0; color: var(--muted-2); }
-.workspace-usage button { justify-self: start; }
-.workspace-usage nav { display: grid; gap: 4px; }
-.workspace-usage a { color: inherit; text-decoration: underline; padding-block: 5px; }
-.integration-sheet details { overflow-wrap: anywhere; min-width: 0; }
-.integration-sheet summary { cursor: pointer; padding-block: 6px; }
-.integration-sheet details li + li { margin-top: 8px; }

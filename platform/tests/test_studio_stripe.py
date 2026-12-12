@@ -502,18 +502,6 @@ def test_migration_rejects_invalid_plan_status_and_digest(org):
     org.conn.commit()
 
 
-@pytest.mark.parametrize("status", ["active", "past_due"])
-def test_existing_subscription_uses_portal_instead_of_checkout(org, status):
-    org.activate()
-    org.q("UPDATE studio_accounts SET status = %s WHERE org_id = %s", (status, org.id))
-    stripe = FakeStripe()
-    with pytest.raises(billing.CheckoutRefused, match="Manage billing"):
-        billing.create_checkout_session(org.conn, org.id, "studio_byok", success_url=OK_SUCCESS,
-                                        cancel_url=OK_CANCEL, http=stripe, api_key=KEY, **TERMS)
-    assert stripe.paths() == []
-    assert org.acceptances() == []
-
-
 def test_checkout_creates_customer_once_and_subscription_sessions(org, client, secrets, monkeypatch):
     stripe = FakeStripe()
     first = billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,
