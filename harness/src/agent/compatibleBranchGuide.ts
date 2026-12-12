@@ -28,7 +28,8 @@ double LegacyLength(Transaction tr, Polyline2d entity) {
         return path.Length;
     }
 }
-Use only for simple 2D geometry. Do not silently treat fitted curves as straight segments.`;
+Use only for simple 2D geometry. Do not silently treat fitted curves as straight segments.
+For closed polylines, two vertices can enclose a circle with two bulged arcs. Never require three vertices. Check for at least two and finite positive area and length for both types.`;
 
 export function compatibleBranchGuide(description: string): string {
   return PACKAGE_GUIDE + (/\b(?:polylines?2d|(?:legacy|2d|heavyweight)\s+polylines?|lwpolyline|polylines?)\b/i.test(description)
