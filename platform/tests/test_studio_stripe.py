@@ -514,6 +514,90 @@ def test_existing_subscription_uses_portal_instead_of_checkout(org, status):
     assert org.acceptances() == []
 
 
+def test_checkout_retries_reuse_only_the_same_attempt(org, monkeypatch):
+    stripe = FakeStripe()
+    now = time.time()
+    monkeypatch.setattr(billing.time, "time", lambda: now)
+
+    def checkout(cancel=OK_CANCEL):
+        return billing.create_checkout_session(
+            org.conn, org.id, "studio_usage", success_url=OK_SUCCESS, cancel_url=cancel,
+            http=stripe, api_key=KEY, **TERMS)
+
+    first = checkout()
+    assert checkout() == first
+    assert stripe.calls[-1][2].startswith("studio-checkout:")
+    assert len(org.acceptances()) == 2
+    assert checkout(OK_CANCEL + "?retry=1") != first
+    now += 3600
+    later = checkout()
+    assert later != first
+    org.q("UPDATE studio_accounts SET status = 'canceled', stripe_subscription_id = %s "
+          "WHERE org_id = %s", (org.subscription, org.id))
+    assert checkout() != later
+
+
+def test_simultaneous_checkout_retries_share_one_session(org, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    stripe = FakeStripe()
+    barrier = threading.Barrier(2, timeout=10)
+    now = time.time()
+    monkeypatch.setattr(billing.time, "time", lambda: now)
+
+    def simultaneous(method, url, **kwargs):
+        if url.endswith("/checkout/sessions"):
+            barrier.wait()
+        return stripe(method, url, **kwargs)
+
+    def checkout(conn):
+        return billing.create_checkout_session(
+            conn, org.id, "studio_usage", success_url=OK_SUCCESS, cancel_url=OK_CANCEL,
+            http=simultaneous, api_key=KEY, **TERMS)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(checkout, [org.conn, org.connect()])
+    assert first == second
+    assert stripe.paths().count("/v1/checkout/sessions") == 2
+    assert len(org.acceptances()) == 2
+
+
+def test_checkout_withholds_link_when_webhook_activates_account(org):
+    stripe = FakeStripe()
+
+    def activate_during_checkout(method, url, **kwargs):
+        result = stripe(method, url, **kwargs)
+        if url.endswith("/checkout/sessions"):
+            org.q("UPDATE studio_accounts SET status = 'active', stripe_subscription_id = %s, "
+                  "plan = 'studio_usage' WHERE org_id = %s", (org.subscription, org.id))
+        return result
+
+    with pytest.raises(billing.CheckoutRefused, match="Refresh billing"):
+        billing.create_checkout_session(
+            org.conn, org.id, "studio_usage", success_url=OK_SUCCESS, cancel_url=OK_CANCEL,
+            http=activate_during_checkout, api_key=KEY, **TERMS)
+    assert org.account()["status"] == "active"
+    assert not org.acceptances()
+
+
+def test_checkout_withholds_link_when_only_previous_plan_changes(org):
+    org.activate()
+    org.q("UPDATE studio_accounts SET status = 'canceled' WHERE org_id = %s", (org.id,))
+    stripe = FakeStripe()
+
+    def change_plan(method, url, **kwargs):
+        result = stripe(method, url, **kwargs)
+        if url.endswith("/checkout/sessions"):
+            org.q("UPDATE studio_accounts SET plan = 'studio_byok' WHERE org_id = %s", (org.id,))
+        return result
+
+    with pytest.raises(billing.CheckoutRefused, match="Refresh billing"):
+        billing.create_checkout_session(
+            org.conn, org.id, "studio_usage", success_url=OK_SUCCESS, cancel_url=OK_CANCEL,
+            http=change_plan, api_key=KEY, **TERMS)
+    assert not org.acceptances()
+
+
 def test_checkout_creates_customer_once_and_subscription_sessions(org, client, secrets, monkeypatch):
     stripe = FakeStripe()
     first = billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,
