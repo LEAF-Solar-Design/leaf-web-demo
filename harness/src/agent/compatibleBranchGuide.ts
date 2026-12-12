@@ -33,9 +33,21 @@ Use only for simple 2D geometry. Do not silently treat fitted curves as straight
 const AREA_GUIDE = `
 For closed polylines, two vertices can enclose a circle with two bulged arcs. Never require three vertices. Check for at least two and finite positive area and length for both types.`;
 
+const GRID_GUIDE = `
+When fitting whole rectangular cells to a single axis-aligned rectangular roof, use
+Leaf_RectGrid(tr, ms, roofLayer, inset, width, height, maxCells) inside the write
+transaction, before drawing. It checks the roof, inset, fit and limit. Skip duplicate
+roof scans, bounding box calculations and fit loops. Each point is a lower-left
+corner. Call Leaf_Add(tr, ms, Leaf_Rect(p.X, p.Y, width, height), outputLayer)
+for each panel. Check cancellation in the loop. Commit once after all writes.`;
+
 export function compatibleBranchGuide(description: string): string {
+  const grid = /\b(?:grid|rows?|layout|fit)\b/i.test(description)
+    && /\b(?:roof|rooftop)\b/i.test(description)
+    && /\b(?:panels?|cells?|modules?)\b/i.test(description)
+    && /\b(?:rectangle|rectangular|axis-aligned)\b/i.test(description);
   const polyline = /\b(?:polylines?2d|(?:legacy|2d|heavyweight)\s+polylines?|lwpolyline|polylines?)\b/i.test(description);
-  if (!polyline) return PACKAGE_GUIDE;
   const area = /\bareas?\b/i.test(description);
-  return PACKAGE_GUIDE + POLYLINE_GUIDE + (area ? AREA_GUIDE : "");
+  const geometry = polyline ? POLYLINE_GUIDE + (area ? AREA_GUIDE : "") : "";
+  return PACKAGE_GUIDE + geometry + (grid ? GRID_GUIDE : "");
 }
