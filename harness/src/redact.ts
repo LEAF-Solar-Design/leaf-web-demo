@@ -10,6 +10,7 @@ import { redactTokens } from "./vendor/mushy-author/redact.js";
 const resolverCodes = new Set([
   "standard_services_attachment_expired",
   "standard_services_attachment_identity_mismatch",
+  "standard_services_artifact_id_invalid",
   "standard_services_author_authority_missing",
   "standard_services_authority_tenant_mismatch",
   "standard_services_authorization_identity_mismatch",
@@ -33,6 +34,7 @@ const resolverCodes = new Set([
   "standard_services_human_approval_response_invalid",
   "standard_services_runner_profile_denied",
   "standard_services_resolver_setup_failed",
+  "standard_services_subscription_mount_missing",
 ]);
 
 export function redactRequestError(error: unknown): string {
