@@ -249,12 +249,17 @@ export function withLeafStd(files: Record<string, string>): Record<string, strin
   return out;
 }
 
+export function leafPiecesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.LEAF_BRANCH_PIECES !== "off";
+}
+
 /**
  * Applies withLeafStd to an untrusted Branch proposal ({ main_csx, lib, ... }). Anything that is
  * not plain data of the expected shape (a proxy, an accessor, a non-string source, a bad lib
  * name) is returned unchanged so the package validator refuses it with its usual diagnostic.
  */
 export function withLeafStdProposal(proposal: unknown): unknown {
+  if (!leafPiecesEnabled()) return proposal;
   if (!isPlainData(proposal)) return proposal;
   const source = proposal as Record<string, unknown>;
   const main = source.main_csx;
