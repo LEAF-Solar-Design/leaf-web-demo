@@ -515,7 +515,7 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
     with _Tx(conn) as cur:
         cur.execute("INSERT INTO studio_accounts (org_id) VALUES (%s) "
                     "ON CONFLICT (org_id) DO NOTHING", (org,))
-        row = cur.execute("SELECT stripe_customer, status, stripe_subscription_id "
+        row = cur.execute("SELECT stripe_customer, status, plan, stripe_subscription_id "
                           "FROM studio_accounts WHERE org_id = %s",
                           (org,)).fetchone()
         if row is None:
@@ -560,7 +560,7 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
     # lost response. A new subscription lifecycle or different terms, price,
     # plan, actor or return destination must never replay an old checkout.
     attempt = [int(time.time() // 3600), row["stripe_subscription_id"],
-               str(actor_binding_id), fields]
+               row["plan"], row["status"], str(actor_binding_id), fields]
     digest = hashlib.sha256(json.dumps(attempt, separators=(",", ":")).encode()).hexdigest()
     session = _stripe_post("/v1/checkout/sessions", fields, api_key=key,
                            idempotency_key=f"studio-checkout:{digest}", http=http)
@@ -572,11 +572,11 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
     with _Tx(conn) as cur:
         # A webhook may have changed access while Stripe was responding.
         current = cur.execute(
-            "SELECT status, stripe_customer, stripe_subscription_id FROM studio_accounts "
+            "SELECT status, plan, stripe_customer, stripe_subscription_id FROM studio_accounts "
             "WHERE org_id = %s FOR UPDATE", (org,)).fetchone()
         if (current is None or current["stripe_customer"] != customer
                 or current["stripe_subscription_id"] != row["stripe_subscription_id"]
-                or current["status"] != row["status"]):
+                or current["plan"] != row["plan"] or current["status"] != row["status"]):
             raise CheckoutRefused("Billing changed. Refresh billing before trying again.")
         studio_legal.record_acceptance(
             cur, principal_kind="org", principal_id=str(org), context="checkout",

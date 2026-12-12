@@ -580,6 +580,24 @@ def test_checkout_withholds_link_when_webhook_activates_account(org):
     assert not org.acceptances()
 
 
+def test_checkout_withholds_link_when_only_previous_plan_changes(org):
+    org.activate()
+    org.q("UPDATE studio_accounts SET status = 'canceled' WHERE org_id = %s", (org.id,))
+    stripe = FakeStripe()
+
+    def change_plan(method, url, **kwargs):
+        result = stripe(method, url, **kwargs)
+        if url.endswith("/checkout/sessions"):
+            org.q("UPDATE studio_accounts SET plan = 'studio_byok' WHERE org_id = %s", (org.id,))
+        return result
+
+    with pytest.raises(billing.CheckoutRefused, match="Refresh billing"):
+        billing.create_checkout_session(
+            org.conn, org.id, "studio_usage", success_url=OK_SUCCESS, cancel_url=OK_CANCEL,
+            http=change_plan, api_key=KEY, **TERMS)
+    assert not org.acceptances()
+
+
 def test_checkout_creates_customer_once_and_subscription_sessions(org, client, secrets, monkeypatch):
     stripe = FakeStripe()
     first = billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,
