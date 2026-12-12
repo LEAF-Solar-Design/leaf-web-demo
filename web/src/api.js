@@ -1224,7 +1224,8 @@ export async function setModelRoute(choice) {
 //   GET /api/tenant/model-route/models?preset=openrouter -> {models: GatewayModel[]}
 //   PUT /api/tenant/model-route {choice: "gateway", preset, model, effort} -> route; the server
 //   validates the full selection before replacing the previous route (400/403/409/429/503).
-export async function getGatewayModels(preset) {
+export async function getGatewayModels(preset = 'openrouter') {
+  if (preset !== 'openrouter') throw new Error('Unsupported model gateway.')
   return http(`/api/tenant/model-route/models?preset=${encodeURIComponent(preset)}`, { headers: { 'X-Tenant-Id': TENANT } })
 }
 

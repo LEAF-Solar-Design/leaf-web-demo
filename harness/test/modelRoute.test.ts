@@ -318,12 +318,9 @@ describe("model route & offline fallback", () => {
     }
   }, 60000);
 
-  it.each(["openrouter", "opencode_zen"])("isolates and settles %s workspace calls", async preset => {
-    const router = preset === "openrouter";
-    const model = router ? "vendor/chat" : "zen-chat";
-    const zenRow = { id: model, capabilities: { tools: { supported: true } }, modalities: { output: ["text"] },
-      api: { "chat-completions": {} }, limit: { context: 128000, output: 4096 },
-      cost: { text: { input: { price: 1.25 }, output: { price: 10 } } } };
+  it("isolates and settles openrouter workspace calls", async () => {
+    const preset = "openrouter";
+    const model = "vendor/chat";
     const key = "STUDIO_GATEWAY_" + preset.toUpperCase() + "_KEY_";
     const env: NodeJS.ProcessEnv = { LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1",
       LEAF_STUDIO_GATEWAY_AUTHOR: "1", LEAF_STUDIO_PROVIDER_MAX_USD: "2", [key + "61636D65"]: SECRET };
@@ -336,7 +333,7 @@ describe("model route & offline fallback", () => {
         const row = { id: model, context_length: 128000,
           architecture: { output_modalities: ["text"] }, supported_parameters: ["tools"],
           pricing: { prompt: "0.00000125", completion: "0.00001" } };
-        return Response.json({ data: router ? [
+        return Response.json({ data: [
           row, { ...row, id: "qwen/qwen3-coder", pricing: { prompt: 3e-7, completion: 1e-6 } },
           { ...row, id: "openai/gpt-5" }, { ...row, id: "vendor/chat:free" },
           { ...row, id: "missing", pricing: { prompt: 1e-6 } },
@@ -344,22 +341,13 @@ describe("model route & offline fallback", () => {
           { ...row, id: "expensive", pricing: { prompt: 1e-6, completion: 41e-6 } },
           { ...row, id: "unsupported", supported_parameters: [] },
           { ...row, id: model + ":online" },
-        ] : [zenRow,
-          { ...zenRow, id: "zen-input-overrides", cost: { text: { input: { price: 1.25, overrides: [] }, output: { price: 10 } } } },
-          { ...zenRow, id: "zen-multipliers", cost: { ...zenRow.cost, multipliers: [] } },
-          { ...zenRow, id: "zen-output-unknown", cost: { text: { input: { price: 1.25 }, output: { price: 10, unknown: 1 } } } },
         ] });
       }
-      expect(url).toBe(router ? "https://openrouter.ai/api/v1/chat/completions"
-        : "https://opencode.ai/inference/openai/v1/chat/completions");
+      expect(url).toBe("https://openrouter.ai/api/v1/chat/completions");
       expect(String(init?.body)).not.toMatch(/"(?:plugins|web_search\w*|cache_control)"\s*:|:online/i);
       const body = JSON.parse(String(init?.body));
-      if (router) expect(body.provider).toEqual({ require_parameters: true, allow_fallbacks: false,
+      expect(body.provider).toEqual({ require_parameters: true, allow_fallbacks: false,
         data_collection: "deny", max_price: { prompt: 1.375, completion: 11, request: 0 } });
-      else {
-        expect(body.provider).toBeUndefined();
-        expect(body.max_completion_tokens).toBe(4096);
-      }
       expect(body.model).toBe(model);
       const chunks = [{ choices: [{ delta: { content: "Hi" }, finish_reason: "stop" }] },
         { choices: [], usage: { prompt_tokens: 20, completion_tokens: 3, cost: 0.0001 } }];
@@ -376,11 +364,11 @@ describe("model route & offline fallback", () => {
       await expect(admin.set("acme", selection)).rejects.toThrow("provider_model_tools_required");
       expect((await admin.set("acme", selection)).choice).toBe("gateway");
       expect(await admin.models!("acme", preset)).toMatchObject({ models: [
-        ...(router ? [{ id: "openai/gpt-5", author_supported: true },
-          { id: "qwen/qwen3-coder", author_supported: true }] : []),
+        { id: "openai/gpt-5", author_supported: true },
+        { id: "qwen/qwen3-coder", author_supported: true },
         { id: model, author_supported: false },
       ] });
-      const route = { preset: router ? "openrouter" : "opencode_zen", model } as const;
+      const route = { preset, model } as const;
       const gateway = await resolveGateway("acme", route, env);
       const send = (id: string) => directStep({ gateway, apiKey: gateway.apiKey,
         spend: new ProviderSpend({ provider: "gateway", model: id }, gateway.rate, ceiling(env)) },

@@ -61,7 +61,7 @@ class ModelRouteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     choice: Literal["claude", "local_mini", "openai", "gateway"]
-    preset: Optional[Literal["openrouter", "opencode_zen"]] = None
+    preset: Optional[Literal["openrouter"]] = None
     model: Optional[str] = None
     effort: Optional[Literal["low", "medium", "high"]] = None
 
@@ -465,7 +465,7 @@ def _gateway_rejection(response):
 
 
 @router.get("/api/tenant/model-route/models")
-def gateway_models(preset: Literal["openrouter", "opencode_zen"] = "openrouter",
+def gateway_models(preset: Literal["openrouter"] = "openrouter",
                    tenant=Depends(_require_grant_owner)):
     import requests
     import broker_client

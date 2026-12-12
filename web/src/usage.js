@@ -131,7 +131,7 @@ function badgeFor(usage) {
   const label = typeof usage?.provider_label === 'string' ? usage.provider_label.trim().slice(0, BADGE_LABEL_MAX) : ''
   const local = provider === 'anthropic_compatible' || provider === 'openai_compatible'
   const where = local ? 'local' : provider === 'anthropic' ? 'API' : provider === 'openai' ? 'OpenAI'
-    : provider === 'gateway' ? (usage.gateway_preset === 'opencode_zen' ? 'OpenCode Zen' : 'OpenRouter') : null
+    : provider === 'gateway' ? (usage.gateway_preset === 'openrouter' ? 'OpenRouter' : 'Gateway') : null
   return { name, where, local, title: label || null, text: where ? `${name} · ${where}` : name }
 }
 

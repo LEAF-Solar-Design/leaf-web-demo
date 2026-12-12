@@ -14,7 +14,8 @@ type Tokens = {
 };
 export class ProviderError extends Error {
   constructor(readonly code: string, readonly status = 409, readonly retry?: number) {
-    super(code === "provider_spend_cap_unconfigured" ? "Provider spend cap not configured." : code);
+    super(code === "provider_spend_cap_unconfigured" ? "Provider spend cap not configured."
+      : code === "invalid_gateway_preset" ? "The saved gateway is unsupported. Choose a new workspace model." : code);
   }
 }
 
