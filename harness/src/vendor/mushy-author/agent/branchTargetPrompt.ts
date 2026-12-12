@@ -17,6 +17,7 @@ import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 
+import { compatibleBranchGuide } from "../../../agent/compatibleBranchGuide.js";
 import { integrationPrompt } from "../../../agent/integrationDefinitions.js";
 
 export function branchTargetPrompt(revision?: { packagePath: string; version: string }, definitions?: unknown): string {
@@ -500,8 +501,10 @@ export async function runBranchTargetSession(
     const archicad = input.target === "archicad";
     const revit = input.target === "revit";
     const targetLabel = archicad ? "Archicad" : revit ? "Revit" : "branch";
-    // Static per target, so repeated builds reuse the cached prefix (tools + system).
-    const systemPrompt = archicad ? archicadTargetPrompt() : revit ? revitTargetPrompt() : input.systemPrompt;
+    // Keep the common prefix cacheable. Only compatible Branch routes get a task-selected suffix.
+    const guide = !archicad && !revit && input.grant.kind === "api_key" && input.grant.baseUrl
+      ? compatibleBranchGuide(input.description) : "";
+    const systemPrompt = archicad ? archicadTargetPrompt() : revit ? revitTargetPrompt() : input.systemPrompt + guide;
     // Keep the SDK's heavy declaration graph out of the harness build.
     const sdk = options.sdkImport ? await options.sdkImport()
       : await import(["@anthropic-ai", "claude-agent-sdk"].join("/")) as BranchAuthorSdk;
