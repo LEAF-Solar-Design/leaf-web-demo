@@ -585,7 +585,7 @@ function Integrations({ triggerOnly = false } = {}) {
   const frame = useSlot()
   const wiring = frame?.integrations
   if (!wiring && !frame?.devices) return null
-  const trigger = wiring?.workspaceTrigger
+  const trigger = wiring?.workspaceIntegrationsEnabled === true && wiring.workspaceTrigger
   if (triggerOnly) return trigger ? <button type="button" className="integration-trigger"
     aria-expanded={trigger.open} onClick={trigger.toggle}>Integrations</button> : null
   if (frame.contract.integrations?.link !== 'standard-flow') return null

@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from integration_helpers import bounded_json, canonical, request_key
+from workspace_integrations_flag import workspace_integrations_enabled
 
 
 class IntegrationError(Exception):
@@ -85,6 +86,7 @@ def strict_pairs(items):
 
 
 async def _post(org_id, context, request):
+    require(workspace_integrations_enabled())
     origin = os.environ.get("LEAF_PLATFORM_BASE_URL", "").rstrip("/")
     url = urlsplit(origin)
     secret = os.environ.get("LEAF_APP_DISPATCH_SECRET", "").strip()
@@ -113,6 +115,7 @@ async def _post(org_id, context, request):
 
 
 def call_tool(org_id, context, request):
+    require(workspace_integrations_enabled())
     try:
         validate_context(context)
         request_key(request, [request["slug"]])
@@ -123,6 +126,8 @@ def call_tool(org_id, context, request):
 
 
 def read_allowed(org_id, slug, tool_id):
+    if not workspace_integrations_enabled():
+        return False
     try:
         from workspace_integration_executor import resolve_integration, resolve_tool
         row = resolve_integration(org_id, slug)
@@ -134,6 +139,7 @@ def read_allowed(org_id, slug, tool_id):
 @contextmanager
 def approved_result(pending, *, org_id, subject_id, job_id):
     """Commit consumption only after the paused job accepts the result."""
+    require(workspace_integrations_enabled())
     import workspace_integration_executor as ex
     approval = pending["approval_id"]
     with ex._connection() as conn:

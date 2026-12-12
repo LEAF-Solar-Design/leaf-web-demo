@@ -15,6 +15,7 @@ from fastapi.routing import APIRoute
 from starlette.datastructures import QueryParams
 
 import deps
+from workspace_integrations_flag import workspace_integrations_enabled
 import integration_providers as providers
 import platform_link
 from integration_providers import Failure, require
@@ -59,16 +60,35 @@ def _error(exc):
 
 
 class CallbackPrivacy:
-    """Remove OAuth query material before other application middleware and access logs."""
-    def __init__(self, app):
+    """Strip OAuth queries and hide disabled routes before credential middleware."""
+    def __init__(self, app, routers=()):
         self.app = app
+        self.routes = tuple(route for router in routers for route in router.routes)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and scope["path"].rstrip("/") == "/api/integrations/oauth/callback":
-            raw = scope.get("query_string", b"")
-            scope["query_string"] = b""
-            scope.setdefault("state", {})["oauth_query"] = raw if len(raw) <= 8192 else b""
+        if scope["type"] == "http":
+            path = scope["path"].rstrip("/")
+            if path == "/api/integrations/oauth/callback":
+                raw = scope.get("query_string", b"")
+                scope["query_string"] = b""
+                scope.setdefault("state", {})["oauth_query"] = raw if len(raw) <= 8192 else b""
+            # Older tool services share the internal prefix. Match only our own routes.
+            if (path.startswith(("/api/integrations", "/internal/integrations"))
+                    and not workspace_integrations_enabled()
+                    and any(route.path_regex.fullmatch(path) and scope["method"] in route.methods
+                            for route in self.routes)):
+                response = JSONResponse({"detail": "Not Found"}, 404, headers={"Cache-Control": "no-store"})
+                return await response(scope, receive, send)
         await self.app(scope, receive, send)
+
+
+class IntegrationsDisabled(HTTPException):
+    """Keep the standard 404 through the private route error filters."""
+
+
+def require_integrations():
+    if not workspace_integrations_enabled():
+        raise IntegrationsDisabled(404, headers={"Cache-Control": "no-store"})
 
 
 class _PrivateRoute(APIRoute):
@@ -81,9 +101,12 @@ class _PrivateRoute(APIRoute):
                     # Uvicorn reads the scope again when sending response.start.
                     query = request.scope.get("state", {}).pop("oauth_query", request.scope.get("query_string", b""))
                     request.scope["query_string"] = b""
+                    require_integrations()
                     require(len(query) <= 8192)
                     request.state.callback = QueryParams(query)
                 response = await handler(request)
+            except IntegrationsDisabled:
+                raise
             except Exception as exc:
                 response = _error(exc)
             response.headers["Cache-Control"] = "no-store"
@@ -92,7 +115,8 @@ class _PrivateRoute(APIRoute):
         return safe
 
 
-router = APIRouter(prefix="/api/integrations", route_class=_PrivateRoute)
+router = APIRouter(prefix="/api/integrations", route_class=_PrivateRoute,
+                   dependencies=[Depends(require_integrations)])
 
 
 def _role(org, subject):

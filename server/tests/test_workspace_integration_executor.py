@@ -45,6 +45,7 @@ class Failure(Exception):
 
 @pytest.fixture
 def env(monkeypatch, keys, client):
+    monkeypatch.setenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", "1")
     row = dict(org_id=ORG, id=str(uuid.uuid4()), kind="rest_api", slug="erp", state="connected",
                config_json={}, updated_at=1, auth_type="bearer", require_approval_for_reads=False)
     definition = dict(tool_id="lookup", effect="read", description="lookup", input_schema={"type": "object"})

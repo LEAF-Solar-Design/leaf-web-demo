@@ -4894,7 +4894,8 @@ export default function App() {
   }, [drafting, surfaceSlots.toolbar.profile])
   const studioShell = !!studioGround && surfaceSlots.chrome.shell === 'cockpit'
   const integrationAccount = React.useSyncExternalStore(subscribeActiveScope, readActiveScope, () => null)
-  const integrationsVisible = !!(studioShell && signedIn && !mock && !knownGuest && !signedOut && !investorDemo && !serviceState().mode
+  const workspaceIntegrationsEnabled = catalogState.catalog?.workspace_integrations_enabled === true
+  const integrationsVisible = !!(workspaceIntegrationsEnabled && studioShell && signedIn && !mock && !knownGuest && !signedOut && !investorDemo && !serviceState().mode
     && integrationAccount && tenant && session.status === 'active')
   const integrationsOpen = integrationsVisible && studioDrawer === 'integrations'
   useEffect(() => {
@@ -5808,6 +5809,7 @@ export default function App() {
       toast={{ toast, onDone: onToastDone }}
       integrations={{
         mock,
+        workspaceIntegrationsEnabled,
         workspaceTrigger: integrationsVisible && (!drawerViewport || browserAssetActive) ? {
           open: integrationsOpen, toggle: () => toggleStudioDrawer('integrations'),
         } : null,

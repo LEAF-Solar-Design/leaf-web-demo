@@ -6,6 +6,7 @@ import re
 from uuid import UUID
 
 import trial_actor
+from workspace_integrations_flag import workspace_integrations_enabled
 
 _ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _PRIVATE = re.compile(
@@ -122,7 +123,7 @@ def _read(org_id):
 def connected_integrations(org_id, *, definitions=False):
     """No credential-bearing lookup, including when the store lacks cached schemas."""
     try:
-        if not workspace(org_id):
+        if not workspace_integrations_enabled() or not workspace(org_id):
             return []
         out = {}
         for row in _read(org_id):

@@ -806,7 +806,8 @@ export async function getCapabilities(mock, context, options = {}) {
     const data = await http(`/api/capabilities?project_id=${encodeURIComponent(projectId)}`, {
       headers: { 'X-Org-Id': orgId, 'X-Project-Id': projectId }, signal: options.signal,
     }, STARTUP_FETCH_TIMEOUT_MS)
-    return { families: normalizeFamilies(data.families || []), source: 'endpoint' }
+    return { families: normalizeFamilies(data.families || []), source: 'endpoint',
+      workspace_integrations_enabled: data.workspace_integrations_enabled === true }
   }
   if (context && Object.hasOwn(context, 'solarBinding') && context.solarBinding !== undefined) {
     const client = options.projectClient
@@ -846,7 +847,8 @@ export async function getCapabilities(mock, context, options = {}) {
       : '/api/capabilities'
     const timeout = hasDrawing ? DRAWING_CAPABILITIES_TIMEOUT_MS : STARTUP_FETCH_TIMEOUT_MS
     const data = await http(path, undefined, timeout)
-    return { families: normalizeFamilies(data.families || []), source: 'endpoint' }
+    return { families: normalizeFamilies(data.families || []), source: 'endpoint',
+      workspace_integrations_enabled: data.workspace_integrations_enabled === true }
   } catch (error) {
     if (error?.status !== 404) throw error
     // Endpoint unavailable — fall back calmly to the flat catalog as one family.
