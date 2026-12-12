@@ -243,7 +243,7 @@
       "idempotent": false,
       "errors": ["bad_arg", "locked", "host_error"],
       "hosts": {
-        "autocad": { "status": "implemented", "impl": "Leaf_Text / Leaf_MText + Leaf_Add", "notes": "width 0 is DBText (anchored at the baseline start); width > 0 is MText (anchored top-left)." },
+        "autocad": { "status": "implemented", "impl": "Leaf_Label / Leaf_LabelCell", "notes": "Leaf_Label appends text at the exact supplied anchor and returns its handle. Width 0 uses DBText baseline start; positive width uses MText top-left. Rotation is degrees. Leaf_LabelCell places a numbered label at the cell center." },
         "archicad": null,
         "revit": { "status": "planned", "impl": "TextNote.Create", "notes": "" }
       }
@@ -471,7 +471,7 @@
       "idempotent": false,
       "errors": ["bad_arg", "not_found", "locked", "host_error"],
       "hosts": {
-        "autocad": { "status": "planned", "impl": "Entity.TransformBy(Matrix3d.Displacement)", "notes": "copy uses Entity.Clone; no leaf-std piece yet." },
+        "autocad": { "status": "implemented", "impl": "Leaf_Move / Leaf_MoveClosedByLayer", "notes": "In-place displacement only (copy=false). Leaf_Move returns the original handles. Leaf_MoveClosedByLayer moves only closed lightweight polylines on the named layer and returns the count. Never erase and redraw." },
         "archicad": { "status": "implemented", "impl": "Archicad.Move", "notes": "Vector in metres." },
         "revit": { "status": "planned", "impl": "ElementTransformUtils.MoveElements", "notes": "" }
       }

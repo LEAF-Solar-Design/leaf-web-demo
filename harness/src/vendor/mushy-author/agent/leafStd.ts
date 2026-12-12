@@ -118,6 +118,62 @@ MText Leaf_MText(string s, double x, double y, double h, double width = 0)
     return t;
 }
 
+string Leaf_Label(Transaction tr, BlockTableRecord ms, string text, double x, double y, double height, string layer = null, double rotation = 0, double width = 0, int color = 256, double z = 0)
+{
+    Ctx.Cancel.ThrowIfCancellationRequested();
+    if (string.IsNullOrEmpty(text) || text.Length > 2000)
+        throw new ArgumentException("label text must contain 1 to 2000 characters");
+    if (layer != null && (layer.Length == 0 || layer.Length > 255))
+        throw new ArgumentException("layer name must contain 1 to 255 characters");
+    if (double.IsNaN(x) || double.IsInfinity(x) || double.IsNaN(y) || double.IsInfinity(y)
+        || double.IsNaN(z) || double.IsInfinity(z))
+        throw new ArgumentException("label coordinates must be finite");
+    if (double.IsNaN(height) || double.IsInfinity(height) || height <= 0
+        || double.IsNaN(width) || double.IsInfinity(width) || width < 0)
+        throw new ArgumentException("invalid label height or width");
+    if (double.IsNaN(rotation) || double.IsInfinity(rotation) || rotation < -360 || rotation > 360)
+        throw new ArgumentException("rotation must be between -360 and 360 degrees");
+    if (color < 0 || color > 256) throw new ArgumentException("invalid ACI color");
+
+    var anchor = new Point3d(x, y, z);
+    double radians = rotation * Math.PI / 180.0;
+    Entity entity;
+    if (width == 0)
+    {
+        var t = Leaf_Text(text, x, y, height);
+        t.Position = anchor;
+        t.Rotation = radians;
+        entity = t;
+    }
+    else
+    {
+        var t = Leaf_MText(text, x, y, height, width);
+        t.Location = anchor;
+        t.Rotation = radians;
+        entity = t;
+    }
+    Leaf_Add(tr, ms, entity, layer);
+    var method = color == 0 ? ColorMethod.ByBlock : color == 256 ? ColorMethod.ByLayer : ColorMethod.ByAci;
+    entity.Color = Color.FromColorIndex(method, (short)color);
+    return entity.Handle.ToString();
+}
+
+string Leaf_LabelCell(Transaction tr, BlockTableRecord ms, string prefix, int number, double x, double y, double cellWidth, double cellHeight, double textHeight, string layer, int digits = 2, double rotation = 0)
+{
+    Ctx.Cancel.ThrowIfCancellationRequested();
+    if (double.IsNaN(cellWidth) || double.IsInfinity(cellWidth) || cellWidth <= 0
+        || double.IsNaN(cellHeight) || double.IsInfinity(cellHeight) || cellHeight <= 0)
+        throw new ArgumentException("cell dimensions must be finite and positive");
+    if (number < 1 || digits < 1 || digits > 9)
+        throw new ArgumentException("use a positive number and 1 to 9 digits");
+
+    string text = prefix + number.ToString(
+        "D" + digits.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        System.Globalization.CultureInfo.InvariantCulture);
+    return Leaf_Label(tr, ms, text, x + cellWidth / 2.0, y + cellHeight / 2.0,
+        textHeight, layer, rotation);
+}
+
 // Solid fill of the four corners a, b, c, d given in perimeter order. AutoCAD's Solid takes
 // a Z-shaped corner order, so this passes a, b, d, c. Keep an outline: a fill alone is no shape.
 Solid Leaf_Fill(Point3d a, Point3d b, Point3d c, Point3d d)
@@ -155,6 +211,66 @@ List<T> Leaf_Each<T>(Transaction tr, BlockTableRecord ms, string layer = null) w
         if (t != null) found.Add(t);
     }
     return found;
+}
+
+List<string> Leaf_Move(Transaction tr, BlockTableRecord ms, IList<string> ids, double dx, double dy, double dz = 0)
+{
+    Ctx.Cancel.ThrowIfCancellationRequested();
+    if (double.IsNaN(dx) || double.IsInfinity(dx) || double.IsNaN(dy) || double.IsInfinity(dy)
+        || double.IsNaN(dz) || double.IsInfinity(dz))
+        throw new ArgumentException("move offsets must be finite");
+    if (ids == null || ids.Count == 0 || ids.Count > 100000)
+        throw new ArgumentException("move requires 1 to 100000 handles");
+
+    var resolved = new Dictionary<string, Entity>(StringComparer.OrdinalIgnoreCase);
+    var handles = new List<string>();
+    foreach (string handle in ids)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        if (string.IsNullOrEmpty(handle)) throw new ArgumentException("missing handle");
+        if (resolved.ContainsKey(handle)) continue;
+        resolved.Add(handle, null);
+        handles.Add(handle);
+    }
+    foreach (ObjectId id in ms)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        string handle = id.Handle.ToString();
+        if (resolved.ContainsKey(handle))
+            resolved[handle] = tr.GetObject(id, OpenMode.ForRead) as Entity;
+    }
+    for (int i = 0; i < handles.Count; i++)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        var entity = resolved[handles[i]];
+        if (entity == null) throw new ArgumentException("unknown handle: " + handles[i]);
+        handles[i] = entity.Handle.ToString();
+    }
+
+    Matrix3d displacement = Matrix3d.Displacement(new Vector3d(dx, dy, dz));
+    foreach (string handle in handles)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        var entity = (Entity)tr.GetObject(resolved[handle].ObjectId, OpenMode.ForWrite);
+        entity.TransformBy(displacement);
+    }
+    return handles;
+}
+
+int Leaf_MoveClosedByLayer(Transaction tr, BlockTableRecord ms, string layer, double dx, double dy, double dz = 0)
+{
+    Ctx.Cancel.ThrowIfCancellationRequested();
+    if (double.IsNaN(dx) || double.IsInfinity(dx) || double.IsNaN(dy) || double.IsInfinity(dy)
+        || double.IsNaN(dz) || double.IsInfinity(dz))
+        throw new ArgumentException("move offsets must be finite");
+    if (string.IsNullOrEmpty(layer)) throw new ArgumentException("layer name is required");
+    var ids = new List<string>();
+    foreach (var pl in Leaf_Each<Polyline>(tr, ms, layer))
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        if (pl.Closed) ids.Add(pl.Handle.ToString());
+    }
+    return ids.Count == 0 ? 0 : Leaf_Move(tr, ms, ids, dx, dy, dz).Count;
 }
 
 // The [x, y] (or [x, y, z]) array argument name as a point; throws when it is missing.
@@ -218,9 +334,13 @@ Circle Leaf_Circle(double x, double y, double r): circle at (x, y).
 Line Leaf_Line(double x1, double y1, double x2, double y2): straight line.
 DBText Leaf_Text(string s, double x, double y, double h): single-line text at (x, y).
 MText Leaf_MText(string s, double x, double y, double h, double width = 0): multiline text, top-left (x, y); width > 0 wraps.
+string Leaf_Label(Transaction tr, BlockTableRecord ms, string text, double x, double y, double height, string layer = null, double rotation = 0, double width = 0, int color = 256, double z = 0): appends one label at the exact anchor in your transaction and returns its handle (rotation in degrees). Leaf_Text and Leaf_MText only construct entities. Caller commits and disposes.
+string Leaf_LabelCell(Transaction tr, BlockTableRecord ms, string prefix, int number, double x, double y, double cellWidth, double cellHeight, double textHeight, string layer, int digits = 2, double rotation = 0): appends one zero-padded numbered label at the cell center in your transaction and returns its handle. Caller commits and disposes.
 Solid Leaf_Fill(Point3d a, Point3d b, Point3d c, Point3d d): solid fill of 4 corners in perimeter order (handles the Z order); keep an outline too.
 Entity Leaf_ByHandle(Transaction tr, BlockTableRecord ms, string handle): model-space entity with that handle (e.g. a picked handle), ForRead; null if absent.
 List<T> Leaf_Each<T>(Transaction tr, BlockTableRecord ms, string layer = null) where T : class: every model-space entity of type T (e.g. Polyline), ForRead, optionally on one layer; safe to add or erase while looping the list; honors Ctx.Cancel.
+List<string> Leaf_Move(Transaction tr, BlockTableRecord ms, IList<string> ids, double dx, double dy, double dz = 0): moves unique handles in place in your transaction and returns their canonical handles in request order. Caller commits and disposes.
+int Leaf_MoveClosedByLayer(Transaction tr, BlockTableRecord ms, string layer, double dx, double dy, double dz = 0): moves only closed polylines on the named layer in your transaction and returns the count. Caller commits and disposes.
 Point2d Leaf_PointArg(string name): an [x, y] array argument (x-leaf-point input) as a point (a local inside a method only).
 double Leaf_Num(string name, double fallback): number argument or fallback.
 int Leaf_Int(string name, int fallback): whole-number argument or fallback.

@@ -28,6 +28,9 @@ object Run()
             Leaf_Add(tr, ms, Leaf_Fill(new Point3d(p.X, p.Y, 0), new Point3d(p.X + w, p.Y, 0),
                 new Point3d(p.X + w, p.Y + h, 0), new Point3d(p.X, p.Y + h, 0)), "LEAF-STD-DEMO", 2);
             Leaf_Add(tr, ms, Leaf_Text(label + " " + (placed + 1), p.X + 1, p.Y + 1, h / 4), "LEAF-STD-DEMO", 7);
+            Leaf_LabelCell(tr, ms, "D", placed + 1,
+                p.X, p.Y, w, h, h / 5,
+                "LEAF-STD-DEMO-LABELS");
             placed++;
         }
         var tri = new List<Point2d>();
@@ -44,11 +47,19 @@ object Run()
             Point2d c = Leaf_Center(picked);
             Leaf_Add(tr, ms, Leaf_Circle(c.X, c.Y, h / 4), "LEAF-STD-DEMO", 1);
         }
+        string labelId = Leaf_Label(
+            tr, ms, "DEMO", origin.X, origin.Y - 4 * h,
+            h / 4, "LEAF-STD-DEMO-LABELS", 15, w);
+
+        var movedIds = Leaf_Move(
+            tr, ms, new List<string> { labelId }, 1, 2);
         tr.Commit();
     }
     using (var tr = Leaf_Begin())
     {
         var ms = Leaf_ModelSpace(tr, false);
+        int moved = Leaf_MoveClosedByLayer(
+            tr, ms, "LEAF-STD-DEMO", 1, -1);
         foreach (var pl in Leaf_Each<Polyline>(tr, ms, "LEAF-STD-DEMO"))
         {
             Ctx.Cancel.ThrowIfCancellationRequested();
