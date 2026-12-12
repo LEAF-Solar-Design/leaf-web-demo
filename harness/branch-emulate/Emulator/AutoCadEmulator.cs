@@ -148,21 +148,30 @@ namespace Leaf.AutoCAD.Emulator
                     }
                     var pl = new Polyline();
                     var bulges = p["bulges"] as JsonArray;
+                    double firstZ = 0;
+                    bool horizontalLightweight = !heavy &&
+                        (type == null || string.Equals(type, "LWPOLYLINE", StringComparison.OrdinalIgnoreCase));
                     for (int i = 0; i < pts.Count; i++)
                     {
                         var pt = Pt(pts[i]);
+                        if (i == 0) firstZ = pt.Z;
+                        else if (pt.Z != firstZ) horizontalLightweight = false;
                         double bulge = bulges != null && i < bulges.Count ? Num(bulges[i]) : 0;
                         pl.AddVertexAt(i, new Point2d(pt.X, pt.Y), bulge, 0, 0);
                     }
                     pl.Closed = isClosed;
                     if (heavy)
                     {
-                        pl.Elevation = p["elevation"] == null ? Pt(pts[0]).Z : Num(p["elevation"]);
+                        pl.Elevation = p["elevation"] == null ? firstZ : Num(p["elevation"]);
                         var parent = new Polyline2d(pl);
                         Place(p, parent);
                         parent.RegisterVertices();
                     }
-                    else Place(p, pl);
+                    else
+                    {
+                        if (horizontalLightweight) pl.Elevation = firstZ;
+                        Place(p, pl);
+                    }
                 }
                 foreach (var l in Items(seed, "lines")) Place(l, new Line(Pt(l["start"]), Pt(l["end"])));
                 foreach (var c in Items(seed, "circles"))
