@@ -29,7 +29,7 @@ namespace LeafSolarDesign.ScriptHost.Compile
             Files, Http, Integrations,
             "LeafSolarDesign.ScriptHost.HostApi"
         };
-        internal const string Digest = "daf4314eedea318811a2afcba309d4aacaea06c4ce0ee00bfa7472794a885539";
+        internal const string Digest = "42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5";
         internal const string ResourceName = "LeafSolarDesign.ScriptHost.api-allowlist.v2.json";
         private static readonly Lazy<ApiPolicy> policy = new Lazy<ApiPolicy>(Load);
         internal static ApiPolicy Policy => policy.Value;

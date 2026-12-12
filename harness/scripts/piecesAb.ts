@@ -77,9 +77,11 @@ function check(f: Row, doc: Row, manifest: Row) {
       const [labelLayer, prefix, n] = g.labels;
       for (let i = 0; i < n; i++) {
         const text = prefix + String(i+1).padStart(2, "0");
+        const center: Point = [x0 + i % cols * dx + w/2, y0 + Math.floor(i / cols) * dy + h/2];
         take(text, e => ["DBText", "MText"].includes(e.type) && e.layer === labelLayer && e.text === text &&
-          (prefix === "M" ? e.attachment === "MiddleCenter" &&
-            point(e.position, [x0 + i % cols * dx + w/2, y0 + Math.floor(i / cols) * dy + h/2])
+          (prefix === "M" ? e.attachment === "MiddleCenter" ? point(e.position, center) :
+            e.type === "DBText" && e.attachment === "BaseLeft" && Array.isArray(e.estimatedCenter) &&
+            Math.hypot(e.estimatedCenter[0] - center[0], e.estimatedCenter[1] - center[1]) <= 0.25 * e.height
             : Math.abs(e.position[1] - (y0 + i * dy + h/2)) <= dy/2));
       }
     }
@@ -128,9 +130,7 @@ object Run() {
       ms.AppendEntity(p);
       tr.AddNewlyCreatedDBObject(p,true);
       var t = new DBText();
-      t.Justify = AttachmentPoint.MiddleCenter;
-      t.Position = new Point3d(x+width/2.0,y+height/2.0,0);
-      t.AlignmentPoint = t.Position;
+      t.Position = new Point3d(x+width/2.0-label.Length*0.6/2, y+height/2.0-0.5, 0);
       t.TextString = label;
       t.Height = 1;
       t.Layer = "PV-LABELS";

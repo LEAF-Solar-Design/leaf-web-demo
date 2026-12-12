@@ -306,8 +306,8 @@ fields, or variables captured by lambdas, and never constrain a generic to an Au
 the compile check loads the script and those make it fail.
 ${leafPiecesEnabled() ? `Use these exact callable C# signatures. Adapt the logical verb arguments and results to these signatures:
 ${LEAF_STD_SIGNATURES}
-Leaf_Label appends text at the requested point. Pass center: true for middle-center
-alignment on DBText or MText. Omit it for the default insertion point.
+Leaf_Label appends text at the requested point. Pass center: true for estimated
+centering on DBText or MText. Omit it for the default insertion point.
 Do not wrap it in Leaf_Add or subtract an estimated text width.
 
 For one numbered label per rectangular cell, use Leaf_LabelCell inside
