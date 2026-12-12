@@ -83,6 +83,7 @@ import broker_client
 import context_packet
 import customization_flags
 import deps
+import studio_paid_turns
 import drawing_access
 import emf_metrics
 import entitlements
@@ -985,7 +986,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     # promoted restricted-tier turn's terminal auto-confirm would consult
     # demo-tier entitlements instead of the principal's own.
     if entitlement_tier is None:
-        entitlement_tier = entitlements.resolve_tier(tenant_id)
+        entitlement_tier = entitlements.resolve_studio_tier(tenant_id)
     if entitlement_roles is None:
         entitlement_roles, entitlement_elevated = entitlements.resolve_roles(tenant_id)
     else:
@@ -1152,7 +1153,11 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         _hold_stage_authority(tenant_id, session_id, turn_id, subject, max_s)
         return turn_id
 
+    paid = None
+
     def _release_cas() -> None:
+        if paid is not None:
+            paid.finish({})
         # Synchronous rejections release the CAS HERE, not through the relay's
         # _finalize_terminal — so without this kick, a DIRECT turn that wins
         # the CAS while a kicker has the queue claimed and then rejects
@@ -1298,7 +1303,30 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     # blow a ceiling sized against the byte count the app actually accepted.
     # UTF-8 is valid JSON, is what the browser sent, and makes the forwarded
     # size track the inbound size instead of a 6x worst case.
-    body = _encode_turn_body(payload)
+    try:
+        paid = studio_paid_turns.reserve_turn(
+            project_principal, subject, sess, turn_id,
+            clamp_turn_budget(budget_usd) or turn_budget_max_usd(), credential_grant,
+        )
+        if paid is not None:
+            payload["budget_usd"] = float(paid.budget)
+            previous_terminal = on_terminal
+
+            def finish_paid(completed_id, usage, reason):
+                paid.finish(usage)
+                if previous_terminal is not None:
+                    previous_terminal(completed_id, usage, reason)
+
+            on_terminal = finish_paid
+        body = _encode_turn_body(payload)
+    except studio_paid_turns.PaymentRequired as exc:
+        _release_cas()
+        raise _rejected(402, ErrorCode.LLM_QUOTA_EXHAUSTED, str(exc),
+                        pre_harness=True) from None
+    except Exception:
+        _release_cas()
+        raise _rejected(503, ErrorCode.INTERNAL, "Studio could not verify the run budget. Try again.",
+                        pre_harness=True) from None
     harness_headers["content-type"] = "application/json"
     if len(body) > MAX_FORWARD_BYTES:
         # Nothing left to trim: the user's own message does not fit. Answer here
@@ -1532,7 +1560,7 @@ def request_cancel(tenant_id: Any, session_id: str, turn_id: str) -> str:
     # with entitlements the tenant may not hold.
     tier = getattr(tenant_id, "tier", None)
     subject = getattr(tenant_id, "subject", None)
-    entitlement_tier = entitlements.resolve_tier(tenant_id)
+    entitlement_tier = entitlements.resolve_studio_tier(tenant_id)
     entitlement_roles, entitlement_elevated = entitlements.resolve_roles(tenant_id)
     tenant_id = str(tenant_id)
     sess = _require_session(tenant_id, session_id)
@@ -1651,7 +1679,7 @@ def try_enqueue_turn(tenant_id: str, session_id: str, *, text: str,
     # ride the same snapshot: the IDENTITY is pinned at enqueue, the POLICY
     # (entitlements.json + roles.json) is re-read at kick time, so a roles.json
     # revocation during the wait gates the start too.
-    entitlement_tier = entitlements.resolve_tier(tenant_id)
+    entitlement_tier = entitlements.resolve_studio_tier(tenant_id)
     entitlement_roles, entitlement_elevated = entitlements.resolve_roles(tenant_id)
     tenant_id = str(tenant_id)
     if request_journal.enabled():
@@ -1755,7 +1783,7 @@ def drain_session_followups(tenant_id: Any, session_id: str) -> None:
     """
     tier = getattr(tenant_id, "tier", None)
     subject = getattr(tenant_id, "subject", None)
-    entitlement_tier = entitlements.resolve_tier(tenant_id)
+    entitlement_tier = entitlements.resolve_studio_tier(tenant_id)
     entitlement_roles, entitlement_elevated = entitlements.resolve_roles(tenant_id)
     _auto_confirm_reads(str(tenant_id), session_id, {}, tier, entitlement_tier,
                         entitlement_roles, entitlement_elevated, subject)
@@ -1807,7 +1835,7 @@ def _kick_durable_queued(session_id: Optional[str] = None) -> int:
                 ) is None:
                     raise PermissionError("project session is unavailable")
                 current_roles, current_elevated = entitlements.resolve_roles(live_tenant)
-                current_tier = entitlements.resolve_tier(live_tenant)
+                current_tier = entitlements.resolve_studio_tier(live_tenant)
             elif payload.get("entitlement_tier") is not None:
                 # Rolling-upgrade compatibility for queue rows admitted before
                 # identity moved from recoverable JSON to immutable columns.
@@ -1827,7 +1855,7 @@ def _kick_durable_queued(session_id: Optional[str] = None) -> int:
                     subject=subject, authority_resolved=True,
                 )
                 current_roles, current_elevated = entitlements.resolve_roles(live_tenant)
-                current_tier = entitlements.resolve_tier(live_tenant)
+                current_tier = entitlements.resolve_studio_tier(live_tenant)
             else:
                 raise PermissionError("queued principal authority is unavailable")
             allowed = entitlements.entitlements_for(

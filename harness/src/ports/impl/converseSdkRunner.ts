@@ -27,13 +27,16 @@ import { byokEffortOptions, isByokEffort } from "../../agent/byokEffort.js";
 export { usdToUnits } from "../../vendor/mushy-author/ports/impl/usdBudget.js";
 
 /** The capped turn's usage: never settle a capped turn without cost_tokens and USD. */
-function settleUsage(meter: UsdBudgetMeter, usage: ConverseTurnUsage): ConverseTurnUsage {
+function settleUsage(meter: UsdBudgetMeter, usage: ConverseTurnUsage): ConverseTurnUsage & { reported_cost_usd?: number } {
   const filled = new Set(["total_cost_usd", ...(typeof usage.cost_tokens === "number" ? [] : ["cost_tokens"])]);
   const { unmetered, ...rest } = usage;
   const left = (unmetered ?? []).filter(name => !filled.has(name));
   return {
     ...rest,
     cost_tokens: typeof usage.cost_tokens === "number" ? usage.cost_tokens : meter.costTokens,
+    // Preserve the provider figure separately. The cap also counts estimates.
+    ...(typeof usage.total_cost_usd === "number" && Number.isFinite(usage.total_cost_usd)
+      && usage.total_cost_usd >= 0 ? { reported_cost_usd: usage.total_cost_usd } : {}),
     total_cost_usd: meter.settleUsd(typeof usage.total_cost_usd === "number" ? usage.total_cost_usd : undefined),
     ...(left.length ? { unmetered: left } : {}),
   };
@@ -356,8 +359,7 @@ export class ConverseSdkRunner {
       if (meter !== null && ev.type === "usage") {
         // S2b-1: a budgeted turn that spent anything settles with a metered USD figure on
         // EVERY terminal path (timeout, rate limit, cancel, stream fault), not only on the
-        // cap. Nothing observed and no SDK figure: leave total_cost_usd unmetered (fail
-        // closed; settlement falls back to the full hold, never $0.00).
+        // cap. Nothing observed and no SDK figure: leave total_cost_usd unmetered for review.
         const sdkCost = ev.usage.total_cost_usd;
         const sdkFigure = typeof sdkCost === "number" && Number.isFinite(sdkCost) && sdkCost >= 0;
         yield meter.hit || meter.hasObservedSpend() || sdkFigure

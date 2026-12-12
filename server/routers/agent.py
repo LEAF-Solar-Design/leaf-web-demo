@@ -269,7 +269,7 @@ def internal_gate(req: GateRequest,
     # turn record with roles is scheduled with the org-role preset phase; do
     # not "fix" this by trusting a wire-asserted role list.
     try:
-        tier_caps = entitlements.entitlements_for(tier)
+        tier_caps = dict(entitlements.entitlements_for(tier))
     except entitlements.EntitlementsError:
         return entitlements.policy_unavailable_response("converse", tier)
     # Bind a confirm-once grant to the person who answered the chip. Same
@@ -278,6 +278,20 @@ def internal_gate(req: GateRequest,
     turn_subject = session_store.active_turn_subject(
         authority_session_id, authority_turn_id, req.tenant_id,
         turn_runner.turn_max_s())
+    # Only the server's active turn record can identify the Studio caller.
+    # Preserve the original tier for action policy, MCP and all other gates.
+    if turn_tier is not None and turn_subject and req.action in {
+        "run_solve_tool", "request_publication", "register_tool",
+    }:
+        actor = deps.TenantContext(req.tenant_id, org_id=req.tenant_id, tier=tier,
+                                   subject=turn_subject, authority_resolved=True)
+        studio = entitlements.resolve_studio_tier(actor)
+        if studio != tier:
+            capability = "solve" if req.action == "run_solve_tool" else "deploy"
+            try:
+                tier_caps[capability] = entitlements.entitlements_for(studio).get(capability, False)
+            except entitlements.EntitlementsError:
+                return entitlements.policy_unavailable_response(capability, studio)
     live_tenant = None
     session = session_store.get_session(authority_session_id)
     if session is not None and (

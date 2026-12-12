@@ -229,6 +229,53 @@ def resolve_tier(tenant: Any) -> str:
     return tier if tier.strip() else RESTRICTED_TIER
 
 
+def resolve_studio_tier(tenant: Any) -> str:
+    """Resolve Studio access without elevating the platform identity or other products.
+
+    Match the verified subject to this active workspace and its current base
+    tier in the same read as the subscription. A moved or revoked membership,
+    a stale turn snapshot or an unavailable ledger grants no additional rights.
+    """
+    from billing_tiers import STUDIO_BASE_TIERS, studio_tier
+
+    base = resolve_tier(tenant)
+    subject = getattr(tenant, "subject", None)
+    # A verified dispatch carries the app's active turn subject and tenant,
+    # but has no JWT org field. The same live binding check applies below.
+    org = getattr(tenant, "org_id", None)
+    bound = org == str(tenant) and getattr(tenant, "authority_resolved", False) is True
+    dispatch = getattr(tenant, "backedge", False) is True and org in (None, str(tenant))
+    if (base not in STUDIO_BASE_TIERS or not isinstance(subject, str) or not subject
+            or not (bound or dispatch)
+            or getattr(tenant, "verified_trial", False) or getattr(tenant, "verified_demo", False)):
+        return base
+
+    import platform_link
+
+    try:
+        with platform_link.platform_db().cursor() as cur:
+            cur.execute(
+                "SELECT a.plan, a.status, a.subscription_paid_count "
+                "FROM studio_accounts a JOIN orgs o ON o.org_id = a.org_id "
+                "JOIN identity_bindings b ON b.platform_tenant_id = o.org_id "
+                "WHERE o.org_id = %s AND o.tier = %s AND o.status = 'active' "
+                "AND o.account_class = 'customer' AND b.external_authority = 'auth0' "
+                "AND b.external_subject = %s AND b.status = 'active'",
+                (str(tenant), base, subject),
+            )
+            row = cur.fetchone()
+    except Exception:  # No extra access without current billing evidence.
+        return base
+    if row is None:
+        return base
+    return studio_tier(base, row["plan"], row["status"], row["subscription_paid_count"])
+
+
+def resolve_tool_tier(tenant: Any, required: str) -> str:
+    """Only solve uses Studio billing in the drawing tool policy."""
+    return resolve_studio_tier(tenant) if required == "solve" else resolve_tier(tenant)
+
+
 def resolve_roles(tenant: Any) -> tuple:
     """(roles, elevated) for a principal — the role-side twin of resolve_tier.
 
@@ -330,8 +377,9 @@ def w1_tool_availability(tool, tenant, drawing_id=None, *, project_id=None,
         return None
     roles, elevated = resolve_roles(tenant)
     try:
-        entitled = entitlements_for(resolve_tier(tenant), roles, elevated).get(
-            tool_required_capability(tool), False)
+        required = tool_required_capability(tool)
+        tier = resolve_tool_tier(tenant, required)
+        entitled = entitlements_for(tier, roles, elevated).get(required, False)
     except EntitlementsError:
         entitled = False
         policy_unavailable = True

@@ -160,9 +160,9 @@ def project_tool_admission(tool, tenant, *, org_header, project_header, authoriz
             if reason:
                 return _refusal(reason, status=403)
         else:
-            tier = entitlements.resolve_tier(tenant)
-            roles, elevated = entitlements.resolve_roles(tenant)
             required = entitlements.tool_required_capability(tool)
+            tier = entitlements.resolve_tool_tier(tenant, required)
+            roles, elevated = entitlements.resolve_roles(tenant)
             try:
                 allowed = entitlements.entitlements_for(tier, roles, elevated).get(required, False)
             except entitlements.EntitlementsError:
@@ -360,9 +360,9 @@ def project_drawing_tool_availability(tool, tenant, *, read_tool, exact_version,
     entitled = False
     entitlement_reason = None
     try:
-        tier = entitlements.resolve_tier(tenant)
-        roles, elevated = entitlements.resolve_roles(tenant)
         required = entitlements.tool_required_capability(tool)
+        tier = entitlements.resolve_tool_tier(tenant, required)
+        roles, elevated = entitlements.resolve_roles(tenant)
         entitled = bool(entitlements.entitlements_for(tier, roles, elevated).get(required, False))
         if not entitled:
             entitlement_reason = "entitlement_required"

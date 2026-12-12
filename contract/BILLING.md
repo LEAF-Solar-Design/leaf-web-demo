@@ -35,6 +35,21 @@ JS and `server/tests/test_billing_tiers.py` fails the build the moment the
 copies disagree. **Change the mapping in `billing_tiers.py` first; the failing
 parity test then names the exact JS constant the operator must re-paste.**
 
+### Full Studio workspace access
+
+Studio uses the current workspace subscription in `studio_accounts`. The server
+checks the signed-in user's active Auth0 binding, the active customer workspace
+and the subscription together. Both `studio_usage` and `studio_byok` grant the
+`hosted_pro` Studio policy when the account is active and has at least one paid
+subscription invoice. This applies to `hosted_free` and `hosted_starter` workspaces.
+A trial without a paid invoice, a missed payment or a cancellation leaves the
+base tier in effect. A restricted workspace stays restricted.
+
+`server/entitlements.py` resolves this access for Studio. It leaves the stored
+organization tier and the login claim unchanged. Project roles, approval steps,
+usage budgets, external service permissions and admin access still apply.
+The login and sync table below covers website plans only.
+
 ## 2. Plan vocabulary → tier
 
 Keys are leaf_website `app_metadata.leaf.plan` values. Today's Stripe glue

@@ -94,6 +94,18 @@ LAPSED_STATUSES: FrozenSet[str] = frozenset({
 })
 
 
+# These plans belong to the Studio ledger, never to the Auth0 Action.
+STUDIO_BASE_TIERS = frozenset({"hosted_free", "hosted_starter"})
+
+
+def studio_tier(base: str, plan: str, status: str, paid_count: int) -> str:
+    """Project a verified workspace subscription onto Studio capabilities only."""
+    if (base in STUDIO_BASE_TIERS and plan in ("studio_byok", "studio_usage")
+            and status == "active" and type(paid_count) is int and paid_count > 0):
+        return "hosted_pro"
+    return base
+
+
 def derive_tier(
     plan: Optional[str],
     subscription_active: Optional[bool] = None,
