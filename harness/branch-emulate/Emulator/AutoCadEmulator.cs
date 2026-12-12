@@ -10,8 +10,8 @@
 // - Transactions are atomic: the first write to a resident object records a copy, Abort (or Dispose without
 //   Commit) restores every copy and drops every object the transaction added. O(objects touched), never O(drawing).
 // - Fails closed: a write to an object not opened for write, an unknown layer or handle, a non-LIFO transaction
-//   end or a non-finite coordinate throws, as AutoCAD would. An allowlisted type or member this file does not
-//   implement does not compile here, and the host reports it as "unsupported_api" (never faked).
+//   end or a non-finite coordinate throws, as AutoCAD would. The host flags missing allowlisted types
+//   as fidelity limits without executing an incomplete script.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -122,10 +122,22 @@ namespace Leaf.AutoCAD.Emulator
                         finally { rec.Write = false; }
                     }
                 }
-                foreach (var p in Items(seed, "polylines"))
+                foreach (var p in Items(seed, "polylines").Concat(Items(seed, "polylines2d")))
                 {
+                    // Untagged legacy seeds represent lightweight polylines. DXF group 70 bits
+                    // 8, 16 and 64 select 3D, polygon mesh and polyface mesh respectively.
+                    var type = (string)(p["dxfType"] ?? p["dxf_type"] ?? p["type"] ?? p["kind"]);
+                    var flags = (int?)(p["flags"] ?? p["dxfFlags"] ?? p["dxf_flags"]) ?? 0;
+                    bool heavy = p.Parent == seed["polylines2d"] ||
+                        string.Equals(type, "Polyline2d", StringComparison.OrdinalIgnoreCase) ||
+                        type == "POLYLINE";
+                    if (heavy && (flags & (8 | 16 | 64)) != 0)
+                    {
+                        Note("fidelity_limited", "not emulated: 3D or mesh POLYLINE");
+                        continue;
+                    }
                     var pl = new Polyline();
-                    var pts = Arr(p, p["points"] != null ? "points" : "pts");
+                    var pts = Arr(p, p["points"] != null ? "points" : p["vertices"] != null ? "vertices" : "pts");
                     var bulges = p["bulges"] as JsonArray;
                     if (pts.Count < 2) throw new FormatException("drawing_seed: a polyline needs at least 2 points");
                     for (int i = 0; i < pts.Count; i++)
@@ -134,8 +146,15 @@ namespace Leaf.AutoCAD.Emulator
                         double bulge = bulges != null && i < bulges.Count ? Num(bulges[i]) : 0;
                         pl.AddVertexAt(i, new Point2d(pt.X, pt.Y), bulge, 0, 0);
                     }
-                    pl.Closed = p["closed"] is JsonValue c && c.TryGetValue<bool>(out var closed) && closed;
-                    Place(p, pl);
+                    pl.Closed = p["closed"] is JsonValue c && c.TryGetValue<bool>(out var closed) ? closed : (flags & 1) != 0;
+                    if (heavy)
+                    {
+                        pl.Elevation = p["elevation"] == null ? Pt(pts[0]).Z : Num(p["elevation"]);
+                        var parent = new Polyline2d(pl);
+                        Place(p, parent);
+                        parent.RegisterVertices();
+                    }
+                    else Place(p, pl);
                 }
                 foreach (var l in Items(seed, "lines")) Place(l, new Line(Pt(l["start"]), Pt(l["end"])));
                 foreach (var c in Items(seed, "circles"))
@@ -937,6 +956,60 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public virtual double Area => 0;
         internal virtual bool IsClosedCore => false;
         internal override Point3d Anchor => StartPoint;
+    }
+
+    // Heavy and lightweight polylines are sibling curves. Share the geometry implementation
+    // without letting a heavy entity match "is Polyline".
+    public class Polyline2d : Curve, IEnumerable
+    {
+        internal Polyline Shape;
+        private long[] handles = Array.Empty<long>();
+
+        public Polyline2d() : this(new Polyline()) { }
+        internal Polyline2d(Polyline shape) { Shape = shape; }
+        internal void RegisterVertices()
+        {
+            handles = new long[Shape.NumberOfVertices];
+            for (int i = 0; i < handles.Length; i++)
+            {
+                var vertex = new Vertex2d(i) { Layer = Layer };
+                Db.Register(vertex, null, H);
+                vertex.Write = false;
+                handles[i] = vertex.H;
+            }
+        }
+
+        public IEnumerator GetEnumerator() => new BlockTableRecordEnumerator(Db, handles);
+        public new bool Closed { get => Shape.Closed; set { W(); Shape.Closed = value; } }
+        public double Elevation { get => Shape.Elevation; set { W(); Shape.Elevation = value; } }
+        public override double Area => Shape.Area;
+        public override Point3d StartPoint { get => Shape.StartPoint; set { W(); Shape.StartPoint = value; } }
+        public override Point3d EndPoint { get => Shape.EndPoint; set { W(); Shape.EndPoint = value; } }
+        internal override string Kind => "Polyline2d";
+        internal override bool IsClosedCore => Closed;
+        internal override bool OutlineClosed => Closed;
+        internal override IReadOnlyList<Point3d> Outline() => Shape.Outline();
+        internal override void Transform(Matrix3d m) => Shape.Transform(m);
+        internal override DBObject Copy()
+        {
+            var copy = (Polyline2d)base.Copy();
+            copy.Shape = (Polyline)Shape.Copy();
+            return copy;
+        }
+    }
+
+    public class Vertex2d : Entity
+    {
+        private readonly int index;
+        internal Vertex2d(int index) { this.index = index; }
+        // Resolve through the database so a transaction rollback also restores the vertex view.
+        private Polyline Shape => ((Polyline2d)Db.Lookup(OwnerHandle)).Shape;
+        public Point3d Position => Shape.GetPoint3dAt(index);
+        public double Bulge => Shape.GetBulgeAt(index);
+        internal override Point3d Anchor => Position;
+        internal override string Kind => "Vertex2d";
+        internal override void Transform(Matrix3d m) =>
+            throw new Leaf.AutoCAD.Emulator.EmulatorUnsupportedApiException("Vertex2d.TransformBy");
     }
 
     public class Polyline : Curve
