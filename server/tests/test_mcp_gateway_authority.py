@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from types import SimpleNamespace
 
 import jwt
@@ -1608,3 +1609,98 @@ def test_sync_stage_owns_its_row_so_no_second_author_job_runs_or_rides_free(tmp_
         leased = conn.execute("SELECT COUNT(*) AS n FROM customization_change_sets "
                               "WHERE stage_lease_owner IS NOT NULL").fetchone()["n"]
     assert leased == 0 and posts == []
+
+
+@pytest.mark.parametrize("profile", ["spine", "author"])
+def test_chat_claims_only_connected_tenant_integrations(authority, monkeypatch, profile):
+    _, session, kms = authority
+    request = mcp_gateway.AttachmentExchangeRequest(**dict(attachment_body(session), runner_profile_id=profile))
+
+    def claims():
+        issued = mcp_gateway._mint_attachment(
+            tenant_id=TENANT, subject_id=SUBJECT, tier="hosted_starter", request=request, direction="internal",
+        )
+        return decode(issued["bearer_token"], kms.public, "urn:leaf:tenant-mcp-broker")
+
+    row = dict(org_id=TENANT, state="connected", slug="erp", label="private")
+    monkeypatch.setattr(mcp_gateway.integrations, "connected_rows", lambda org, **kwargs: [
+        row, row, dict(row, slug="bad--slug"), dict(row, slug="vm-ssh"),
+        dict(row, slug="other", org_id="tenant-b"), dict(row, state="error", slug="offline"),
+    ])
+    result = claims()
+    assert result["allowed_services"] == [*mcp_authority.PUBLIC_SERVICES, "int-erp"]
+    assert "external_write" not in result["allowed_effects"]
+
+    def unavailable(org, **kwargs):
+        raise RuntimeError("private")
+
+    monkeypatch.setattr(mcp_gateway.integrations, "connected_rows", unavailable)
+    assert claims()["allowed_services"] == list(mcp_authority.PUBLIC_SERVICES)
+
+
+def test_chat_review_binds_actor_effect_and_exact_broker_arguments(authority, monkeypatch):
+    from routers import workspace_integrations_plugin as plugin
+
+    client, session, kms = authority
+    ex = mcp_gateway.integrations
+    client.app.dependency_overrides[deps.require_tenant] = lambda: deps.TenantContext(
+        TENANT, tier="hosted_pro", subject=SUBJECT, authority_resolved=True,
+    )
+    identity = dict(tenant_id=TENANT, subject_id=SAFE_SUBJECT, session_id=session,
+                    authority_turn_id=TURN, subscription_mount_id=MOUNT, runner_profile_id="spine")
+    call = dict(service_id="int-erp", tool_id="3d-bom", arguments={"quantity": 12})
+    digest = ex.argument_digest(dict(call, identity=list(identity.values()), effect="external_write"))
+    ref = dict(approval_id="approval_12345678", argument_digest=digest)
+    binding = dict(service_id="int-erp", tool_id="3d-bom", expires_at=int(time.time()) + 90)
+    frozen = dict(call, **ref, expires_at=binding["expires_at"], private="never reflected")
+    reviewed = dict(identity=identity, status="pending", integration=binding)
+    executions = []
+    policy = dict(effect="external_write")
+
+    def host(path, payload):
+        if path == "review":
+            assert payload == dict(ref, tenant_id=TENANT, subject_id=SAFE_SUBJECT)
+            return reviewed
+        executions.append(path)
+        reviewed.update(status="completed", receipt_id="b" * 64)
+        return reviewed
+
+    async def broker(method, path, token):
+        assert (method, path) == ("GET", "/approvals/" + ref["approval_id"])
+        assert decode(token, kms.public, "urn:leaf:tenant-mcp-approval")["argument_digest"] == ref["argument_digest"]
+        return frozen
+
+    monkeypatch.setattr(plugin, "_broker_http", broker)
+    monkeypatch.setattr(mcp_gateway, "_harness_approval_call", host)
+    monkeypatch.setattr(ex, "resolve_integration", lambda org, slug, **kwargs: {"label": "ERP"})
+    monkeypatch.setattr(ex, "resolve_tool", lambda row, tool: policy)
+    monkeypatch.setattr(ex, "connected_rows", lambda org, **kwargs: [dict(org_id=org, slug="erp", state="connected")])
+
+    def project():
+        return mcp_gateway.chat_approval_event(ref, TENANT, SUBJECT, session, TURN)
+
+    assert project() == dict(ref, **policy, expires_at=binding["expires_at"], tool_id="3d-bom",
+                             integration={"slug": "erp", "label": "ERP"}, arguments={"quantity": 12})
+    for key in identity:
+        original = identity[key]
+        identity[key] = "another"
+        assert project() is None
+        identity[key] = original
+    frozen["arguments"] = {"quantity": 13}
+    assert project() is None
+    frozen["arguments"] = {"nested": [{"Authorization": "private"}]}
+    # Even a valid digest cannot authorize displaying sensitive fields.
+    ref["argument_digest"] = frozen["argument_digest"] = ex.argument_digest(dict(
+        call, arguments=frozen["arguments"], identity=list(identity.values()), effect="external_write",
+    ))
+    assert project() is None
+    frozen["arguments"] = call["arguments"]
+    ref["argument_digest"] = frozen["argument_digest"] = digest
+    policy["effect"] = "external_read"
+    route = "/api/mcp/gateway/approvals/execute"
+    assert client.post(route, json=ref, headers={"Authorization": "Bearer test-human"}).status_code == 409
+    assert not executions
+    policy["effect"] = "external_write"
+    for _ in range(2):
+        assert client.post(route, json=ref, headers={"Authorization": "Bearer test-human"}).json() == {"status": "completed", "receipt_id": "b" * 64}
+    assert executions == ["execute"]

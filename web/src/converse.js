@@ -49,8 +49,8 @@ export function projectActivityProjection(value) {
 // against the server's S18_STREAM_TYPES so the next addition cannot repeat it.
 export const STREAM_EVENT_TYPES = [
   'turn_started', 'text_delta', 'tool_call', 'tool_result', 'job_linked',
-  'proposed_run', 'confirmation_required', 'question_required', 'confirmation_resolved',
-  'questions_required', 'plan_proposed',
+  'proposed_run', 'confirmation_required', 'standard_service_approval_required', 'question_required', 'confirmation_resolved',
+  'questions_required', 'plan_proposed', 'standard_service_approval_receipt', 'standard_service_approval_status',
   'turn_usage', 'turn_complete', 'session_state', 'error',
   // Durable queue events (turn_runner appends them; composer.js reads them).
   'turn_queued', 'turn_queue_dropped',
@@ -475,7 +475,7 @@ export async function approveStandardService(approvalId, argumentDigest) {
   const { res, body } = await post('/api/mcp/gateway/approvals/execute', {
     approval_id: approvalId,
     argument_digest: argumentDigest,
-  })
+  }, { rejectRedirect: true })
   if (!res.ok) {
     throw tagged(res, body, `POST /api/mcp/gateway/approvals/execute -> ${res.status}`)
   }

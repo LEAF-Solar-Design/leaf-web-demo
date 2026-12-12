@@ -8,6 +8,7 @@ import re
 import secrets
 import threading
 import time
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -158,17 +159,27 @@ def open_credential(conn, org_id, integration_id, kms=None):
     return _store().open_credential(conn, org_id, integration_id, kms=kms)
 
 
-def connected_rows(org_id):
-    with _connection() as conn:
+@contextmanager
+def chat_metadata_connection():
+    import platform_link
+    platform_link._ensure_platform_package()
+    from leaf_platform import db
+    with db.get_pool().connection(timeout=2) as conn:
+        conn.execute("SET LOCAL statement_timeout = '2000ms'")
+        yield conn
+
+
+def connected_rows(org_id, *, connect=None):
+    with (connect or _connection)() as conn:
         rows = _store().list_integrations(conn, org_id)
     return [row for row in rows if str(row["org_id"]) == org_id and row["state"] == "connected"
             and row["slug"] not in RESERVED]
 
 
-def resolve_integration(org_id, slug):
-    for item in connected_rows(org_id):
+def resolve_integration(org_id, slug, *, connect=None):
+    for item in connected_rows(org_id, connect=connect):
         if item["slug"] == slug:
-            with _connection() as conn:
+            with (connect or _connection)() as conn:
                 store = _store()
                 try:
                     row = store.get_integration(conn, org_id, item["id"])

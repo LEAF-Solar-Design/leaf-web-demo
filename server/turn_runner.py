@@ -2709,6 +2709,11 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                 data = (ev.get("data") if isinstance(ev, dict) else None) or {}
                 if not ev_type:
                     continue
+                if ev_type == "standard_service_approval_required":
+                    from routers.mcp_gateway import chat_approval_event
+                    data = chat_approval_event(data, str(tenant_id), subject, session_id, turn_id)
+                    if data is None:
+                        continue
                 if ev_type == "confirmation_resolved":
                     # The harness mirrors its private confirmation record on the
                     # resumed turn. Public decision truth is server-owned and is

@@ -6,6 +6,17 @@ const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value)
 const name = (value, max) => typeof value === 'string' && value.length <= max && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value)
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 
+const privateText = /\/\/|www\.|\b(?:data|file|mailto|javascript):|\bx-[a-z0-9-]+:|authorization|cookie|header|password|passwd|credential|secret|api[-_ ]?key|token|private[-_ ]?key|\b(?:bearer|basic)\s+|\b(?:sk-|ghp_|AKIA|eyJ)[\w.-]{8,}|-----BEGIN|[\u202a-\u202e\u2066-\u2069]/i
+function safe(value, depth = 0) {
+  if (depth > 32) return false
+  if (typeof value === 'string') return !privateText.test(value)
+  if (typeof value === 'number') return Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER
+  if (value && typeof value === 'object') return Object.entries(value).every(([key, part]) =>
+    !/^(?:url|uri|endpoint|host|x-.*|content-type|user-agent|referer|proxy-authorization|__proto__|constructor|prototype)$/i.test(key)
+    && !privateText.test(key) && safe(part, depth + 1))
+  return value === null || typeof value === 'boolean'
+}
+
 function inspect(approval) {
   const { approval_id, argument_digest, effect, integration, tool_id, expires_at, arguments: args } = approval || {}
   if (typeof approval_id !== 'string' || !/^[a-zA-Z0-9_:-]{1,256}$/.test(approval_id) || !hex(argument_digest)
@@ -19,6 +30,8 @@ function inspect(approval) {
   try {
     const encoder = new TextEncoder()
     if (encoder.encode(JSON.stringify(args)).length > 65536) return null
+    if (!safe(args) || !safe(integration.label) || !safe(integration.slug) || !safe(tool_id)
+      || ['vm-ssh', 'desktop-control', 'browser-session', 'cadwalk-elevate', 'mcp-portal'].includes(integration.slug)) return null
     const pretty = JSON.stringify(args, null, 2)
     if (pretty.length > 262144) return null
     return { approval_id, argument_digest, integration, effect, tool_id, expiry, pretty }
@@ -89,8 +102,8 @@ function Decision({ details, approve, onApproved, onDenied, current }) {
       <button disabled={!ticking} onClick={() => decide(false)}>Deny</button>
     </div>}
     {phase === 'denied' && <p>Declined here. The request will expire.</p>}
-    {phase === 'consumed' && <p role="alert">Already consumed. Check the job for its result.</p>}
-    {phase === 'unknown' && <p role="alert">Could not verify execution. Check the job before taking further action.</p>}
+    {phase === 'consumed' && <p role="alert">Already consumed. Check the operation for its result.</p>}
+    {phase === 'unknown' && <p role="alert">Could not verify execution. Check the operation before taking further action.</p>}
     {receipt && <p role="status">Completed. Receipt <code>{receipt.receipt_id}</code></p>}
     {phase === 'retry' && <button onClick={() => {
       if (locked.current) return

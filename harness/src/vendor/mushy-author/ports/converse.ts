@@ -43,6 +43,7 @@ export interface HarnessTurnEvent {
     | "job_linked"
     | "proposed_run"
     | "confirmation_required"
+    | "standard_service_approval_required"
     | "question_required"
     | "turn_usage"
     | "turn_complete"

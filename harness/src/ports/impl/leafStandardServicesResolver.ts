@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 
+import { validApprovalDigest } from "../../vendor/mushy-author/ports/impl/standardServices.js";
+
 import type {
   AgentRunInput,
   AgentRunResult,
@@ -479,6 +481,7 @@ export class LeafStandardServicesHumanApprovalHost {
   }): Promise<{
     status: "pending" | "approved" | "completed" | "uncertain";
     identity: StandardServiceIdentity;
+    integration?: { service_id: string; tool_id: string; expires_at: number };
     receipt_id?: string;
     artifact_ids?: string[];
   } | null> {
@@ -496,6 +499,13 @@ export class LeafStandardServicesHumanApprovalHost {
     }
     if (reviewed.state === "executing" || reviewed.state === "uncertain") {
       return { status: "uncertain", identity };
+    }
+    const { call, expires_at } = reviewed.binding;
+    if (call.service_id.startsWith("int-")) {
+      if (!validApprovalDigest(reviewed.binding)) return null;
+      return { status: reviewed.state, identity, integration: {
+        service_id: call.service_id, tool_id: call.tool_id, expires_at: Date.parse(expires_at) / 1000,
+      } };
     }
     return { status: reviewed.state, identity };
   }
@@ -520,7 +530,9 @@ export class LeafStandardServicesHumanApprovalHost {
       subject_id: identity.subject_id,
       now_ms: this.now(),
     });
-    if (!reviewed) throw new Error("standard_services_human_approval_binding_invalid");
+    if (!reviewed || (reviewed.binding.call.service_id.startsWith("int-") && !validApprovalDigest(reviewed.binding))) {
+      throw new Error("standard_services_human_approval_binding_invalid");
+    }
     for (const key of [
       "tenant_id", "subject_id", "session_id", "authority_turn_id",
       "subscription_mount_id", "runner_profile_id",
@@ -596,6 +608,7 @@ export class LeafStandardServicesHumanApprovalHost {
         this.endpoint.origin,
       );
       const response = await this.fetchImpl(approvalUrl, {
+        signal: AbortSignal.timeout(15_000),
         method: "POST",
         redirect: "error",
         headers: {

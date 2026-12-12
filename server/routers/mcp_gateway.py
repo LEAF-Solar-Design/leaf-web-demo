@@ -7,6 +7,7 @@ effect, or runner-profile authority from its request body.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -28,6 +29,7 @@ import platform_link
 import session_store
 import standard_service_contract
 import turn_runner
+import workspace_integration_executor as integrations
 
 
 _LOG = logging.getLogger(__name__)
@@ -168,6 +170,7 @@ def _append_completed_receipt_once(
     turn_id: str,
     receipt_id: str,
     artifact_ids: list[str] | None,
+    approval_id: str | None = None,
 ) -> None:
     for event in session_store.recent_events(
         session_id, _RECEIPT_DEDUPE_EVENT_WINDOW
@@ -185,6 +188,7 @@ def _append_completed_receipt_once(
         {
             "status": "completed",
             "receipt_id": receipt_id,
+            **({"approval_id": approval_id} if approval_id else {}),
             **({"artifact_ids": artifact_ids} if artifact_ids else {}),
         },
     )
@@ -392,6 +396,21 @@ def _build_authority(
         ) from exc
 
 
+def _chat_services(tenant_id: str) -> tuple[str, ...]:
+    try:
+        slugs = {
+            integrations.validate_slug(row["slug"])
+            for row in integrations.connected_rows(tenant_id, connect=integrations.chat_metadata_connection)
+            if str(row["org_id"]) == tenant_id and row["state"] == "connected"
+            and row["slug"] not in integrations.RESERVED
+            and isinstance(row["slug"], str) and len(row["slug"]) <= 44
+            and integrations.ID.fullmatch(row["slug"])
+        }
+        return mcp_authority.PUBLIC_SERVICES + tuple("int-" + slug for slug in sorted(slugs)[:25])
+    except Exception:
+        return mcp_authority.PUBLIC_SERVICES
+
+
 def _mint_attachment(
     *,
     tenant_id: str,
@@ -401,15 +420,16 @@ def _mint_attachment(
     direction: str,
 ) -> dict[str, Any]:
     subject_id = mcp_authority.harness_safe_subject(subject_id)
+    profile = _runner_profile(request.runner_profile_id)
     plan, effects = mcp_authority.tier_authority(tier)
     return _sign_attachment(
         tenant_id=tenant_id, subject_id=subject_id, plan=plan, effects=effects,
-        services=mcp_authority.PUBLIC_SERVICES, direction=direction,
+        services=_chat_services(tenant_id), direction=direction,
         identity={
             "session_id": request.session_id,
             "authority_turn_id": request.authority_turn_id,
             "subscription_mount_id": request.subscription_mount_id,
-            "runner_profile_id": _runner_profile(request.runner_profile_id),
+            "runner_profile_id": profile,
         },
     )
 
@@ -470,8 +490,8 @@ def _harness_approval_call(path: str, payload: dict[str, Any]) -> dict[str, Any]
             allow_redirects=False,
             stream=True,
         )
-    except Exception as exc:  # noqa: BLE001
-        raise mcp_authority.McpAuthorityError("MCP approval host is unavailable") from exc
+    except Exception:  # noqa: BLE001
+        raise mcp_authority.McpAuthorityError("MCP approval host is unavailable") from None
     try:
         if response.status_code != 200:
             raise mcp_authority.McpAuthorityError("MCP approval is unavailable")
@@ -525,10 +545,10 @@ def _harness_approval_call(path: str, payload: dict[str, Any]) -> dict[str, Any]
         return value
     except mcp_authority.McpAuthorityError:
         raise
-    except Exception as exc:  # noqa: BLE001 - transport details are private
+    except Exception:  # noqa: BLE001 - transport details are private
         raise mcp_authority.McpAuthorityError(
             "MCP approval host returned invalid data"
-        ) from exc
+        ) from None
     finally:
         try:
             response.close()
@@ -687,6 +707,97 @@ def exchange_human_approval_token(
     }
 
 
+_PRIVATE_TEXT = re.compile(
+    r"//|www\.|\b(?:data|file|mailto|javascript):|\bx-[a-z0-9-]+:|authorization|cookie|header|password|passwd|credential|secret|api[-_ ]?key|"
+    r"token|private[-_ ]?key|\b(?:bearer|basic)\s+|\b(?:sk-|ghp_|AKIA|eyJ)[\w.-]{8,}|"
+    r"-----BEGIN|[\u202a-\u202e\u2066-\u2069]", re.I,
+)
+
+
+def _safe_card_value(value):
+    if isinstance(value, str):
+        return not _PRIVATE_TEXT.search(value)
+    if isinstance(value, dict):
+        return all(not re.fullmatch(r"url|uri|endpoint|host|x-.*|content-type|user-agent|referer|proxy-authorization|__proto__|constructor|prototype", k, re.I)
+                   and _safe_card_value(k) and _safe_card_value(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_safe_card_value(v) for v in value)
+    return type(value) not in (int, float) or abs(value) <= 2**53 - 1
+
+
+def _integration_card(reviewed, reference, token, tier):
+    # Both callers run in synchronous worker threads. Reuse the plugin transport
+    # with the chat principal, never the plugin attachment or execution route.
+    from routers.workspace_integrations_plugin import _broker_http
+    try:
+        aid, digest = reference["approval_id"], reference["argument_digest"]
+        binding = reviewed["integration"]
+        identity = reviewed["identity"]
+        service = binding["service_id"]
+        slug = integrations.service_slug(service)
+        tool = integrations.validate_tool_id(binding["tool_id"])
+        integrations.require(slug not in integrations.RESERVED)
+        frozen = asyncio.run(asyncio.wait_for(_broker_http("GET", "/approvals/" + aid, token), 20))
+        args = frozen["arguments"]
+        expires = frozen["expires_at"]
+        integrations.require(frozen["approval_id"] == aid and frozen["service_id"] == service
+                             and frozen["tool_id"] == tool and type(expires) is int
+                             and type(binding["expires_at"]) is int and expires == binding["expires_at"]
+                             and secrets.compare_digest(frozen["argument_digest"], digest)
+                             and isinstance(args, dict)
+                             and len(integrations.canonical_json(args)) <= integrations.MAX_BODY)
+        row = integrations.resolve_integration(
+            identity["tenant_id"], slug, connect=integrations.chat_metadata_connection,
+        )
+        effect = integrations.resolve_tool(row, tool)["effect"]
+        label = row["label"]
+        integrations.require(effect in ("external_read", "external_write")
+                             and effect in mcp_authority.tier_authority(tier)[1]
+                             and isinstance(label, str) and label.strip() and len(label) <= 80
+                             and _safe_card_value([label, slug, tool, args]))
+        principal = [identity[key] for key in (
+            "tenant_id", "subject_id", "session_id", "authority_turn_id",
+            "subscription_mount_id", "runner_profile_id",
+        )]
+        expected = integrations.argument_digest(dict(
+            identity=principal, service_id=service, tool_id=tool, arguments=args, effect=effect,
+        ))
+        integrations.require(secrets.compare_digest(expected, digest) and expires > time.time())
+        return dict(approval_id=aid, argument_digest=digest, expires_at=expires,
+                    integration=dict(slug=slug, label=label), tool_id=tool, effect=effect, arguments=args)
+    except Exception:
+        raise mcp_authority.McpAuthorityError("MCP approval is unavailable") from None
+
+
+def chat_approval_event(reference, tenant_id, subject, session_id, turn_id):
+    """Project a pending private binding before any transcript publication."""
+    try:
+        if not subject or not isinstance(reference, dict) or set(reference) != {"approval_id", "argument_digest"}:
+            return None
+        if not integrations.APPROVAL.fullmatch(reference["approval_id"]) or not _DIGEST.fullmatch(reference["argument_digest"]):
+            return None
+        active, tier = _active_authority(tenant_id, session_id, turn_id)
+        if active != subject:
+            return None
+        owner = dict(tenant_id=tenant_id, subject_id=mcp_authority.harness_safe_subject(subject))
+        reviewed = _harness_approval_call("review", dict(reference, **owner))
+        identity = reviewed["identity"]
+        mount = _id("subscription_mount_id", identity["subscription_mount_id"])
+        if reviewed["status"] != "pending" or identity != dict(
+            owner, session_id=session_id, authority_turn_id=turn_id,
+            subscription_mount_id=mount, runner_profile_id="spine",
+        ):
+            return None
+        mcp_authority.verify_subscription_mount(tenant_id, mount)
+        token, _ = _mint_human_approval_token(
+            tenant_id=tenant_id, subject_id=subject, **reference,
+            identity={k: v for k, v in identity.items() if k not in owner},
+        )
+        return _integration_card(reviewed, reference, token, tier)
+    except Exception:
+        return None
+
+
 @router.post("/api/mcp/gateway/approvals/execute")
 def execute_human_approval(
     request: HumanApprovalExecuteRequest,
@@ -791,6 +902,10 @@ def execute_human_approval(
                     approval_id=request.approval_id,
                     argument_digest=request.argument_digest,
                 )
+                if "integration" in reviewed:
+                    _integration_card(reviewed, {
+                        "approval_id": request.approval_id, "argument_digest": request.argument_digest,
+                    }, human_token, current_tier)
                 attachment_request = AttachmentExchangeRequest(
                     session_id=identity["session_id"],
                     authority_session_id=identity["session_id"],
@@ -863,6 +978,7 @@ def execute_human_approval(
                 identity["authority_turn_id"],
                 receipt_id,
                 artifact_ids,
+                request.approval_id if "integration" in reviewed else None,
             )
             invocation["outcome"] = "completed"
         except mcp_authority.McpMountDenied as exc:
@@ -874,7 +990,7 @@ def execute_human_approval(
             invocation["outcome"] = "error"
             raise _deny(
                 409, "MCP approval is unavailable", "approval_unavailable",
-            ) from exc
+            ) from None
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
         return {

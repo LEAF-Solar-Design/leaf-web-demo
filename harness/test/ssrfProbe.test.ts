@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { TenantBrokerStandardServiceProvider } from "../src/vendor/mushy-author/ports/impl/tenantBrokerStandardServiceProvider.js";
+import { FileTenantBrokerApprovalStore } from "../src/ports/impl/tenantBrokerApprovalStore.js";
+import { createStandardServicesFacade } from "../src/vendor/mushy-author/ports/impl/standardServicesFacade.js";
+import { describe, expect, it, vi } from "vitest";
 
 import { isAllowedMcpHost, isForbiddenMcpAddress } from "../src/ports/impl/mcpProxy.js";
 
@@ -205,4 +208,52 @@ describe("the fix route for redirects and rebinding exists in the SDK surface", 
     expect(dts).toMatch(/requestInit\?:/);
     expect(dts).toMatch(/fetch\?:\s*FetchLike/);
   });
+});
+
+it("refuses reserved integrations and private data at each model boundary", async () => {
+  const provider = new TenantBrokerStandardServiceProvider({
+    endpoint: "https://broker.example/mcp", approvalStore: new FileTenantBrokerApprovalStore("unused"),
+    authorization: async () => { throw new Error("unexpected network"); },
+  });
+  const tool = { service_id: "int-erp", tool_id: "1-read", description: "Parts", effect: "read",
+    requires_approval: false, input_schema: { type: "object", properties: { sku: { type: "string" } } } };
+  let tools: unknown[] = [tool];
+  const read = vi.fn(async (): Promise<{ structuredContent: Record<string, unknown> }> => ({ structuredContent: { status: "completed",
+    result: { nested: [{ headers: { Authorization: "private" } }] } } }));
+  Object.assign(provider, { openClient: async () => ({ close: async () => {},
+    callTool: (name: string) => name === "services_catalog"
+      ? { structuredContent: { status: "completed", tools } } : read(),
+  }) });
+  const handlers = new Map<string, (input: Record<string, unknown>) => Promise<{ isError?: boolean }>>();
+  for (const runner_profile_id of ["shell-editor", "author", "spine"] as const) {
+    createStandardServicesFacade({ provider, environment: "production",
+      identity: { tenant_id: "tenant", subject_id: "alice", session_id: "session",
+        authority_turn_id: "turn", subscription_mount_id: "mount", runner_profile_id },
+      sdk: { tool: (name, _description, _schema, handler) => handlers.set(name, handler),
+        createSdkMcpServer: () => ({}) },
+      z: { string: vi.fn(), record: vi.fn(), enum: vi.fn(), unknown: vi.fn() },
+    });
+    const catalog = JSON.stringify(await handlers.get("services_catalog")!({ query: "" }));
+    expect(catalog.includes("sku")).toBe(runner_profile_id !== "shell-editor");
+  }
+  const catalog = handlers.get("services_catalog")!;
+  for (const invalid of [
+    { service_id: "int-vm-ssh" }, { service_id: "int-a--b" }, { tool_id: "catalog" },
+    { input_schema: { type: "object", default: "https://private.example" } },
+    { input_schema: { type: "object", default: "a".repeat(2048) } },
+    { description: "Authorization: private" }, { requires_approval: true },
+  ]) {
+    tools = [{ ...tool, ...invalid }];
+    expect((await catalog({ query: "" })).isError).toBe(true);
+  }
+  tools = [tool];
+  const invoke = handlers.get("services_read")!;
+  expect((await invoke({ ...tool, arguments: { nested: { api_key: "private" } } })).isError).toBe(true);
+  expect(read).not.toHaveBeenCalled();
+  const response = await invoke({ ...tool, arguments: {} });
+  expect(response.isError).toBe(true);
+  expect(JSON.stringify(response)).not.toContain("private");
+  expect(read).toHaveBeenCalledOnce();
+  read.mockResolvedValueOnce({ structuredContent: { status: "completed", result: { quantity: 12 } } });
+  expect((await invoke({ ...tool, arguments: { sku: 1 } })).isError).toBeUndefined();
 });

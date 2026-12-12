@@ -730,6 +730,7 @@ export type ConverseEventType =
   | "job_linked"
   | "proposed_run"
   | "confirmation_required"
+  | "standard_service_approval_required"
   | "question_required"
   | "questions_required"
   | "plan_proposed"
@@ -835,6 +836,7 @@ export type ConverseRunnerEvent =
     };
 
 export interface ConverseRunInput {
+  onServiceApproval?: import("./impl/standardServicesFacade.js").StandardServicesFacadeOptions["onApproval"];
   systemPrompt: string;
   /** The fully built turn prompt (context packet + user text, or the confirm line). */
   userMessage: string;
