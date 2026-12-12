@@ -216,8 +216,9 @@ List<T> Leaf_Each<T>(Transaction tr, BlockTableRecord ms, string layer = null) w
     return found;
 }
 
-List<string> Leaf_Move(Transaction tr, BlockTableRecord ms, IList<string> ids, double dx, double dy, double dz = 0)
+List<string> Leaf_Move(Transaction tr, BlockTableRecord ms, IList<string> ids, double dx, double dy, double dz = 0, bool copy = false)
 {
+    if (copy) throw new ArgumentException("copy is not supported on AutoCAD");
     Ctx.Cancel.ThrowIfCancellationRequested();
     if (double.IsNaN(dx) || double.IsInfinity(dx) || double.IsNaN(dy) || double.IsInfinity(dy)
         || double.IsNaN(dz) || double.IsInfinity(dz))
@@ -260,8 +261,9 @@ List<string> Leaf_Move(Transaction tr, BlockTableRecord ms, IList<string> ids, d
     return handles;
 }
 
-int Leaf_MoveClosedByLayer(Transaction tr, BlockTableRecord ms, string layer, double dx, double dy, double dz = 0)
+int Leaf_MoveClosedByLayer(Transaction tr, BlockTableRecord ms, string layer, double dx, double dy, double dz = 0, bool copy = false)
 {
+    if (copy) throw new ArgumentException("copy is not supported on AutoCAD");
     Ctx.Cancel.ThrowIfCancellationRequested();
     if (double.IsNaN(dx) || double.IsInfinity(dx) || double.IsNaN(dy) || double.IsInfinity(dy)
         || double.IsNaN(dz) || double.IsInfinity(dz))
@@ -342,8 +344,8 @@ string Leaf_LabelCell(Transaction tr, BlockTableRecord ms, string prefix, int nu
 Solid Leaf_Fill(Point3d a, Point3d b, Point3d c, Point3d d): solid fill of 4 corners in perimeter order (handles the Z order); keep an outline too.
 Entity Leaf_ByHandle(Transaction tr, BlockTableRecord ms, string handle): model-space entity with that handle (e.g. a picked handle), ForRead; null if absent.
 List<T> Leaf_Each<T>(Transaction tr, BlockTableRecord ms, string layer = null) where T : class: every model-space entity of type T (e.g. Polyline), ForRead, optionally on one layer; safe to add or erase while looping the list; honors Ctx.Cancel.
-List<string> Leaf_Move(Transaction tr, BlockTableRecord ms, IList<string> ids, double dx, double dy, double dz = 0): moves unique handles in place in your transaction and returns their canonical handles in request order. Caller commits and disposes.
-int Leaf_MoveClosedByLayer(Transaction tr, BlockTableRecord ms, string layer, double dx, double dy, double dz = 0): moves only closed polylines on the named layer in your transaction and returns the count. Caller commits and disposes.
+List<string> Leaf_Move(Transaction tr, BlockTableRecord ms, IList<string> ids, double dx, double dy, double dz = 0, bool copy = false): moves unique handles in place in your transaction and returns their canonical handles in request order. AutoCAD rejects copy=true. Caller commits and disposes.
+int Leaf_MoveClosedByLayer(Transaction tr, BlockTableRecord ms, string layer, double dx, double dy, double dz = 0, bool copy = false): moves only closed polylines on the named layer in your transaction and returns the count. AutoCAD rejects copy=true. Caller commits and disposes.
 Point2d Leaf_PointArg(string name): an [x, y] array argument (x-leaf-point input) as a point (a local inside a method only).
 double Leaf_Num(string name, double fallback): number argument or fallback.
 int Leaf_Int(string name, int fallback): whole-number argument or fallback.

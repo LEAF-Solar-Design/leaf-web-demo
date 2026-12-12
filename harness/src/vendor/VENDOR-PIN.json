@@ -99,7 +99,7 @@
     },
     "registry/pieces.generated.ts": {
       "reason": "Leaf Pieces: scripts/pieces_gen.py generates the host prompts from the registry for Studio Branch authoring.",
-      "sha256": "6ade6d81967d9a3657b78f7a2f4d6a95f4352b196c8a632e8588b69c442c1e7e"
+      "sha256": "f127c09b6fd977ac6836cd4b4ef75de93ad9309d3c38574166c2af8b0e803466"
     },
     "agent/tools/branchCompileCheck.ts": {
       "reason": "SBT-A (sbt-a-compile-gate): Branch compile gate client for the vendored Branch2025 tool-check; downstream-only file, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
@@ -184,7 +184,7 @@
     "agent/tools/submitBranchToolProposal.ts": "1eb7ee8e6b1e0bd15e6d9b81f85cb922cec0a85d0ab96e34d59a2491f6c37885",
     "registry/api-allowlist.json": "daf4314eedea318811a2afcba309d4aacaea06c4ce0ee00bfa7472794a885539",
     "registry/branchPackageSchema.ts": "28b94f356caf77e7adf1c3162388b33a8dccb8762c81adf616393a598ccab097",
-    "registry/pieces.generated.ts": "6ade6d81967d9a3657b78f7a2f4d6a95f4352b196c8a632e8588b69c442c1e7e",
+    "registry/pieces.generated.ts": "f127c09b6fd977ac6836cd4b4ef75de93ad9309d3c38574166c2af8b0e803466",
     "agent/tools/branchCompileCheck.ts": "d48194615ed42dbffde91babc334c2e1cd8e00e1c8a74d2630fe5bc73c94bd2a",
     "agent/tools/decodeHtmlEntities.ts": "b6b21d03e6a861feb93efe98c963bdbf875590a7dbc90b7b5d6b4c9d7b9690f2"
   },

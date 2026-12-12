@@ -4,7 +4,7 @@
 export const PIECES_REGISTRY_VERSION = 1;
 
 /** sha256 of pieces-registry.json with CRLF normalized to LF. */
-export const PIECES_REGISTRY_SHA256 = "c5dbe2994452995ee073ccf2fc23ae267575a1103d28da12d7de0a35c8081c3a";
+export const PIECES_REGISTRY_SHA256 = "4bbdf0a9477aebafc0dc990bd1848812e995b563dadfbf8f60582f710b856cd8";
 
 export type PiecesHost = "autocad" | "archicad" | "revit";
 
@@ -37,7 +37,7 @@ const PIECES_PROMPTS: Readonly<Record<PiecesHost, string>> = {
     "- select.by_layer(layer: string, kind?: Kind) -> {ids: Id[]} : Ids of every model-space entity on a layer, optionally of one kind. [leaf-std: Leaf_Each<T>(tr, ms, layer)] Model-space scan; honors Ctx.Cancel. A missing layer returns no ids.",
     "- select.by_kind(kind: Kind, layer?: string) -> {ids: Id[]} : Ids of every model-space entity of a kind, optionally on one layer. [leaf-std: Leaf_Each<T>(tr, ms, layer)] T is the AutoCAD class for the kind (lwpolyline -> Polyline).",
     "- entity.props(id: Id) -> {id: Id, kind: string, layer: string, color: Color, props: object} : Read an entity's kind, layer, color and kind-specific properties. [leaf-std: Leaf_ByHandle] props carries center (Leaf_Center) and area for closed polylines (Leaf_Area).",
-    "- entity.move(ids: Id[], dx: number, dy: number, dz?: number = 0, copy?: boolean = false) -> {ids: Id[]} : Move (or copy) entities by a vector; returns the moved or new ids. [leaf-std: Leaf_Move / Leaf_MoveClosedByLayer] In-place displacement only (copy=false). Leaf_Move returns the original handles. Leaf_MoveClosedByLayer moves only closed lightweight polylines on the named layer and returns the count. Never erase and redraw.",
+    "- entity.move(ids: Id[], dx: number, dy: number, dz?: number = 0, copy?: boolean = false) -> {ids: Id[]} : Move (or copy) entities by a vector; returns the moved or new ids. [leaf-std: Leaf_Move / Leaf_MoveClosedByLayer] AutoCAD supports in-place moves (copy=false) only. Both helpers reject copy=true with ArgumentException before moving any entity. Leaf_Move returns the original handles. Leaf_MoveClosedByLayer moves only closed lightweight polylines on the named layer and returns the count. Never erase and redraw.",
     "- geom.grid(origin: Point, rows: integer, cols: integer, dx: number, dy: number) -> {points: Point[]} : rows x cols points from origin with spacing dx, dy, row-major (host-free). [leaf-std: Leaf_Grid] Pure C#; rows * cols is capped at 100000 (bad_arg above).",
     "- geom.area(polyline: Polyline) -> {area: number} : Enclosed area of a closed polyline, always positive (host-free). [leaf-std: Leaf_Area] Takes a host Polyline today; the value form computes the same shoelace area.",
     "- geom.center(points: Point[]) -> {center: Point} : Bounding-box center of a set of points (host-free). [leaf-std: Leaf_Center] Takes an Entity today; the value form computes the same bounding-box center.",
