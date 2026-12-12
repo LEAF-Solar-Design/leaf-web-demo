@@ -1280,6 +1280,37 @@ def test_trial_turn_settles_its_measured_model_cost_once(monkeypatch, usage, sto
     assert ledger.settles == [("hold-1", charged)]
 
 
+@pytest.mark.parametrize("stop,charged", [("end_turn", Decimal("0.05")), ("error", Decimal("0"))])
+def test_trial_local_mini_sends_no_key_and_charges_a_flat_turn(monkeypatch, stop, charged):
+    monkeypatch.setenv("LEAF_TRIAL_PROVIDER", "local_mini")
+    monkeypatch.delenv("LEAF_TRIAL_ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(studio_trial, "ensure_local_route", lambda org_id: None)
+    ledger, seen = _TrialLedger(), {}
+
+    def start_turn(*_a, on_terminal, credential_grant, **_k):
+        seen["grant"] = credential_grant
+        seen["done"] = on_terminal
+        return "turn-1"
+
+    monkeypatch.setattr(studio_trial, "_SERVICES", studio_trial.TrialServices(
+        ledger=ledger, provision_workspace=None, verify_turnstile=None, start_turn=start_turn,
+        read_versions=None, read_drawing=None, turn_context=lambda cfg, b, tier: ("org", None)))
+    cfg = studio_trial.TrialConfig(Decimal("1"), Decimal("0.05"), Decimal("20"), Decimal("0.5"),
+                                   3, "claude-haiku-5-5", str(uuid4()), "rooftop_demo")
+    studio_trial.start_trial_turn(cfg, studio_trial.Binding("guest-1", "proj-1", "draw-1", "sess-1"),
+                                  text="hi", request_id=None, ip_digest="ip")
+    assert seen["grant"] is None
+    seen["done"]("turn-1", {"total_cost_usd": 0}, stop)
+    assert ledger.settles == [("hold-1", charged)]
+
+
+def test_trial_provider_unknown_value_fails_closed(monkeypatch):
+    monkeypatch.setenv("LEAF_TRIAL_PROVIDER", "other")
+    with pytest.raises(studio_trial.TrialError) as refused:
+        studio_trial.trial_provider()
+    assert refused.value.status_code == 503
+
+
 class _HarnessFailure:
     """A harness /author/stage error response, as requests returns it."""
 
