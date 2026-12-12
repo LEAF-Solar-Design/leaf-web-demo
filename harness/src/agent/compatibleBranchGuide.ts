@@ -42,7 +42,7 @@ corner. Call Leaf_Add(tr, ms, Leaf_Rect(p.X, p.Y, width, height), outputLayer)
 for each panel. Check cancellation in the loop. Commit once after all writes.`;
 
 export function compatibleBranchGuide(description: string): string {
-  const grid = /\b(?:grid|rows?|layout|fit)\b/i.test(description)
+  const grid = /\b(?:grid|arrays?|rows?|layout|fit)\b/i.test(description)
     && /\b(?:roof|rooftop)\b/i.test(description)
     && /\b(?:panels?|cells?|modules?)\b/i.test(description)
     && /\b(?:rectangle|rectangular|axis-aligned)\b/i.test(description);
