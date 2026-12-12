@@ -11,13 +11,18 @@ import drawing_identity
 import investor_demo
 from envelopes import ErrorCode, error_response, with_envelope_fields
 
+from routers import studio_tickets
+
 router = APIRouter()
+router.include_router(studio_tickets.router)
 
 
 @router.get("/api/session/identity")
 def session_identity(tenant=Depends(deps.require_active_tenant)):
     """Prove the active account identity without reading a drawing."""
     body = {}
+    if studio_tickets.enabled() and studio_tickets.eligible(tenant):
+        body["tickets_enabled"] = True
     workspace = deps.workspace_view(tenant)
     if workspace is not None:
         body["workspace"] = workspace
