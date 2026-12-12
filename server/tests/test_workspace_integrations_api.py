@@ -325,3 +325,19 @@ def test_workspace_integrations_switch(monkeypatch, flag, runtime, enabled):
     monkeypatch.setattr(mcp_gateway.integrations, "connected_rows",
                         lambda *a, **kw: pytest.fail("disabled chat queried integration metadata"))
     assert mcp_gateway._chat_services(str(uuid4())) == mcp_gateway.mcp_authority.PUBLIC_SERVICES
+
+
+def test_member_input_fields_preserve_types_without_schema_values(env):
+    schema = dict(type="object", required=["count"], properties={
+        "count": dict(type="integer", default=17, examples=[15], description="private"),
+        "metric": dict(type="boolean")})
+    request = dict(BODY, endpoints=[dict(BODY["endpoints"][0], input_schema=schema)])
+    assert env.client.post(ROOT, json=request).is_success
+    env.role = "reviewer"
+    tool = env.client.get(ROOT).json()["integrations"][0]["tools"][0]
+    assert tool["fields"] == [dict(name="count", type="integer", required=True),
+                              dict(name="metric", type="boolean", required=False)]
+    assert "input_schema" not in tool
+    for field in ("password", "api_key", "accessToken", "clientSecret"):
+        assert api._input_fields(dict(type="object", properties={field: dict(type="string")})) == []
+    assert api._input_fields(dict(type="object", properties={"items": dict(type="array")})) == []

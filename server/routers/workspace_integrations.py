@@ -184,6 +184,29 @@ def _config(row):
     return dict(row["config_json"], require_approval_for_reads=row["require_approval_for_reads"])
 
 
+def _input_fields(schema):
+    """Offer simple fields only. Never copy defaults, examples or nested schemas."""
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        return []
+    props, required = schema.get("properties"), schema.get("required", [])
+    if not isinstance(props, dict) or len(props) > 32 or not isinstance(required, list):
+        return []
+    if any(not isinstance(key, str) or key not in props for key in required):
+        return []
+    fields = []
+    for name, field in props.items():
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", name):
+            return []
+        if re.search(r"secret|password|passwd|bearer|token|api[_-]?key|credential|authorization", name, re.I):
+            return []
+        if not isinstance(field, dict) or field.get("type") not in ("string", "integer", "number", "boolean"):
+            return []
+        if field.get("writeOnly") or field.get("format") == "password":
+            return []
+        fields.append(dict(name=name, type=field["type"], required=name in required))
+    return fields
+
+
 def _project(row):
     tools = providers.provider(row["kind"]).build_tools(_config(row))
     public = {k: row[k] for k in (
@@ -191,7 +214,8 @@ def _project(row):
         "require_approval_for_reads", "last_used_at", "created_at", "updated_at")}
     require(public["state"] in ("connected", "pending", "error"))
     public.update(last4=row["credential_last4"], tool_count=len(tools),
-                  tools=[{k: t[k] for k in ("tool_id", "description", "effect")} for t in tools])
+                  tools=[dict(tool_id=t["tool_id"], description=t["description"], effect=t["effect"],
+                              fields=_input_fields(t.get("input_schema"))) for t in tools])
     return public
 
 
