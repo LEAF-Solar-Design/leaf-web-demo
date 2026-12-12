@@ -490,7 +490,7 @@ def build_suites() -> List[Suite]:
         Suite("server-platform-postgres-startup", "server production env-shape boot",
               "pytest", SERVER, _py_pytest("tests/test_production_env_shape_boot.py"), 39),
         Suite("server-site", "server core site", "pytest",
-              SERVER, _py_pytest("tests/test_site.py"), 15),
+              SERVER, _py_pytest("tests/test_site.py"), 14),
         # --- da/ (cwd=da) --- #
         Suite("da-auth-tenancy", "da client credentials and cross-tenant isolation", "pytest", DA,
               _py_pytest("test_client_credentials.py", "test_multitenant.py",
