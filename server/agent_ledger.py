@@ -66,7 +66,7 @@ def append(record: Dict[str, Any], *, path: Optional[Path] = None) -> None:
             print(f"[leaf-agent] ledger append failed: {exc}", file=sys.stderr, flush=True)
         return
     target = path or ledger_path()
-    entry = dict(record)
+    entry = sanitize_usage(record)
     entry.setdefault("kind", "turn")
     entry.setdefault("ts", _now_iso())
     try:
@@ -182,3 +182,89 @@ def tenants_seen(
         bucket = out.setdefault(str(tid), _bucket())
         _accumulate(bucket, entry)
     return out
+
+
+USAGE_FIELDS = frozenset({
+    "kind", "ts", "tenant_id", "session_id", "turn_id", "turn", "grant_kind",
+    "model", "tokens_in", "tokens_out", "cache_creation_tokens",
+    "cache_read_tokens", "cost_tokens", "usd_est", "wall_seconds",
+    "tools_called", "stop_reason", "degraded_mode", "usage_schema", "provider",
+    "credential", "models", "sdk_total_cost_usd", "unmetered", "usage_flags",
+})
+
+
+def sanitize_usage(record):
+    from api_prices import normalize_usage
+
+    entry = {k: v for k, v in record.items() if k in USAGE_FIELDS
+             and type(v) in (str, int, float, bool, type(None))}
+    if "tools_called" in record and isinstance(record["tools_called"], list):
+        entry["tools_called"] = [t for t in record["tools_called"] if isinstance(t, str)]
+    if entry.get("grant_kind") not in ("oauth", "api_key", "leaf"):
+        entry.pop("grant_kind", None)
+    if "credential" in entry and entry["credential"] not in ("own_key", "byok", "trial"):
+        entry["credential"] = None
+    if entry.get("usage_schema") == 2 or "models" in record:
+        for key in ("tokens_in", "tokens_out", "cache_creation_tokens", "cache_read_tokens",
+                    "sdk_total_cost_usd", "provider", "model"):
+            entry.pop(key, None)
+        entry.update(normalize_usage(record))
+    return entry
+
+
+def _tail_lines(stream, remaining=16 * 1024 * 1024):
+    position = stream.seek(0, os.SEEK_END)
+    carry = b""
+    while position and remaining:
+        size = min(position, remaining, 65536)
+        position -= size
+        remaining -= size
+        stream.seek(position)
+        parts = (stream.read(size) + carry).split(b"\n")
+        carry = parts[0]
+        yield from reversed(parts[1:])
+        if len(carry) > 1024 * 1024:
+            raise ValueError("Oversized usage row")
+    if position:
+        yield None
+    elif carry:
+        yield carry
+
+
+def cost_usage_rows(tenant_id, *, start, end, limit, path=None):
+    """Read one authority. A physical scan limit cannot prove earlier coverage."""
+    from api_cost_meter import timestamp
+
+    if _using_postgres():
+        return _pg_store().cost_usage_rows(tenant_id, start=start, end=end, limit=limit)
+    try:
+        stream = (path or ledger_path()).open("rb")
+    except FileNotFoundError:
+        return [], False
+    seen = {}
+    truncated = False
+    with stream:
+        for index, line in enumerate(_tail_lines(stream)):
+            if line is None or index >= 30001:
+                truncated = True
+                break
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("kind", "turn") != "turn" or (tenant_id is not None and row["tenant_id"] != tenant_id):
+                continue
+            ts = timestamp(row["ts"])
+            if ts >= end or (start and ts < start):
+                continue
+            identity = (row["tenant_id"], row.get("session_id"), row.get("turn_id"))
+            if not all(identity):
+                identity = (index,)
+            row = sanitize_usage(row)
+            if identity in seen:
+                if seen[identity] != row:
+                    truncated = True
+                continue
+            seen[identity] = row
+    rows = sorted(seen.values(), key=lambda r: timestamp(r["ts"]), reverse=True)
+    cap = min(limit, 10000)
+    return rows[:cap], truncated or len(rows) > cap

@@ -1519,6 +1519,12 @@ def resolve_active_tenant_context(tenant: Any) -> Any:
     )
 
 
+def is_platform_admin(tenant: Any) -> bool:
+    subject = getattr(tenant, "subject", None)
+    return bool(getattr(tenant, "tier", None) == "admin" and isinstance(subject, str)
+                and subject.strip() and subject in admin_subjects())
+
+
 def require_active_tenant(tenant: Any = Depends(require_tenant)) -> Any:
     """FastAPI dependency for resources stored under platform authority."""
     return resolve_active_tenant_context(tenant)
@@ -1559,3 +1565,9 @@ def tenant_echo(body: Dict[str, Any], tenant: Any) -> Dict[str, Any]:
         out["tier"] = tenant.tier
         return out
     return body
+
+
+def require_platform_admin(tenant=Depends(require_active_tenant)):
+    if not is_platform_admin(tenant):
+        raise HTTPException(status_code=403, detail="platform_admin_required")
+    return tenant

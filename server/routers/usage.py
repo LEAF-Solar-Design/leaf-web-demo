@@ -26,11 +26,13 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import JSONResponse
 
 import agent_ledger
+import api_cost_meter
 import deps
 from envelopes import with_envelope_fields
 
@@ -122,3 +124,57 @@ def usage(tenant=Depends(deps.require_tenant)) -> Dict[str, Any]:
     }
     return with_envelope_fields(deps.tenant_echo(body, tenant),
                                 degraded_mode=agent_degraded)
+
+
+_COST_HEADERS = {"Cache-Control": "private, no-store"}
+_Period = Literal["today", "month", "all_time"]
+
+
+def _cost_response(tenant, period, limit, *, admin=False):
+    if not api_cost_meter.cost_meter_enabled():
+        return JSONResponse({"enabled": False}, status_code=404, headers=_COST_HEADERS)
+    now = datetime.now(timezone.utc)
+    tenant_id = None if admin else str(tenant)
+
+    def read(start):
+        rows, truncated = agent_ledger.cost_usage_rows(tenant_id, start=start, end=now, limit=10000)
+        if not admin:
+            rows = [r for r in rows if r.get("tenant_id") == tenant_id]
+        return api_cost_meter.summarize_cost(
+            rows, now=now, period=period, recent_limit=limit, truncated=truncated, admin=admin)
+
+    try:
+        body = read(None)
+        # Retry narrower periods only on overflow. Never rank an incomplete sample.
+        for key in ("month", "today"):
+            if body[key]["coverage"] != "truncated":
+                break
+            try:
+                narrower = read(api_cost_meter.periods(now)[key])
+            except Exception:
+                # Keep the proven observed subtotal if a narrower read fails.
+                continue
+            body[key] = narrower[key]
+            body["today"] = narrower["today"]
+            if period in (key, "today"):
+                fields = ("top_tenants", "tenant_count") if admin else (
+                    "by_model", "by_credential", "recent_turns")
+                for field in fields:
+                    body[field] = narrower[field]
+    except Exception:
+        body = api_cost_meter.unavailable_summary(admin=admin, period=period, now=now)
+    if not admin:
+        body["tenant_id"] = tenant_id
+        body = deps.tenant_echo(body, tenant)
+    return JSONResponse(with_envelope_fields(body), headers=_COST_HEADERS)
+
+
+@router.get("/api/usage/cost")
+def usage_cost(limit: int = Query(20, ge=1, le=50), period: _Period = "month",
+               tenant=Depends(deps.require_tenant)):
+    return _cost_response(tenant, period, limit)
+
+
+@router.get("/api/usage/cost/all")
+def usage_cost_all(period: _Period = "month", tenant=Depends(deps.require_platform_admin)):
+    return _cost_response(tenant, period, 0, admin=True)

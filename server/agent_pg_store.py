@@ -17,16 +17,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from psycopg.types.json import Jsonb
 
+import agent_ledger
 import tenant_id_validator
 
 _platform_modules: Optional[tuple] = None
 _counter_store = None
-_USAGE_FIELDS = frozenset({
-    "kind", "ts", "tenant_id", "session_id", "turn_id", "turn", "grant_kind",
-    "model", "tokens_in", "tokens_out", "cache_creation_tokens",
-    "cache_read_tokens", "cost_tokens", "usd_est", "wall_seconds",
-    "tools_called", "stop_reason", "degraded_mode",
-})
+_USAGE_FIELDS = agent_ledger.USAGE_FIELDS
 
 
 def _load_platform():
@@ -696,7 +692,7 @@ def append_usage(record: Dict[str, Any]) -> bool:
         raise ValueError(f"agent usage record missing {', '.join(missing)}")
     # This is a metering row, not a general event sink. The allowlist prevents
     # a caller from persisting credentials or grant material by mistake.
-    entry = {key: record[key] for key in _USAGE_FIELDS if key in record}
+    entry = agent_ledger.sanitize_usage(record)
     entry.setdefault("kind", "turn")
     timestamp_supplied = bool(entry.get("ts"))
     entry.setdefault("ts", datetime.now(timezone.utc).isoformat(
@@ -732,11 +728,8 @@ def append_usage(record: Dict[str, Any]) -> bool:
             {"key": usage_key},
         ).fetchone()
         stored = dict(existing["record"]) if existing is not None else None
-        candidate = dict(entry)
-        if not timestamp_supplied and stored is not None:
-            stored.pop("ts", None)
-            candidate.pop("ts", None)
-        if stored != candidate:
+        if stored is None or not _equivalent_usage_retry(
+                stored, entry, timestamp_supplied=timestamp_supplied):
             raise RuntimeError("agent usage idempotency key reused with different content")
         return False
 
@@ -865,3 +858,89 @@ def list_pending(tenant_id: Optional[str] = None) -> List[Dict[str, Any]]:
     with db.cursor() as cur:
         cur.execute(query, params)
         return [_approval_record(row) for row in cur.fetchall()]
+
+
+def _equivalent_usage_retry(stored, candidate, *, timestamp_supplied):
+    stored, candidate = dict(stored), dict(candidate)
+    if not timestamp_supplied:
+        stored.pop("ts", None)
+        candidate.pop("ts", None)
+    if stored.get("usage_schema", 1) == 1 and candidate.get("usage_schema") == 2:
+        # Legacy rows are immutable. Every previously present value must match.
+        candidate = {k: v for k, v in candidate.items() if k in stored}
+        if stored.get("usage_schema") == 1:
+            candidate["usage_schema"] = 1
+    return stored == candidate
+
+
+def cost_usage_rows(tenant_id, *, start, end, limit):
+    """One statement snapshot. Keep recent detail and exceptions out of flat sums."""
+    from api_prices import PRICES
+
+    cap = min(MAX_USAGE_ROWS, limit)
+    params = {"limit": cap + 1, "end": end, "cap": cap,
+              "flat": [m for m in PRICES if m != "claude-haiku-5-5"]}
+    if tenant_id is None:
+        # No global time index. An overflowing sample cannot establish rankings.
+        scope, order = "", ""
+    else:
+        tenant_id_validator.validate_tenant_id(tenant_id)
+        params["tenant_id"] = tenant_id
+        scope, order = "tenant_id = %(tenant_id)s AND ", "ORDER BY ts DESC, usage_key DESC"
+    lower = ""
+    if start is not None:
+        lower = "ts >= %(start)s AND "
+        params["start"] = start
+    # Per-turn SDK comparisons require individual rows, as do tiered prices.
+    sql = f"""
+        WITH bounded AS MATERIALIZED (
+          SELECT tenant_id, session_id, turn_id, ts, usage_key, record
+          FROM agent_usage_turns
+          WHERE {scope}{lower}ts < %(end)s AND record->>'kind' = 'turn'
+          {order} LIMIT %(limit)s
+        ), ranked AS (
+          SELECT *, count(*) OVER () AS scanned,
+                 row_number() OVER (ORDER BY ts DESC, usage_key DESC) AS pos
+          FROM bounded
+        ), classified AS (
+          SELECT *, (pos > 50 AND record->>'usage_schema' = '2'
+            AND record->>'provider' = 'anthropic'
+            AND record->>'model' = ANY(%(flat)s)
+            AND record->'models' = jsonb_build_array(record->>'model')
+            AND record->'usage_flags' = '[]'::jsonb AND record->'unmetered' = '[]'::jsonb
+            AND NOT (record ? 'sdk_total_cost_usd' OR record ? 'usd_est')
+            AND record->>'tokens_in' ~ '^[0-9]{{1,10}}$'
+            AND record->>'tokens_out' ~ '^[0-9]{{1,10}}$'
+            AND record->>'cache_creation_tokens' ~ '^[0-9]{{1,10}}$'
+            AND record->>'cache_read_tokens' ~ '^[0-9]{{1,10}}$') IS TRUE AS flat
+          FROM ranked WHERE pos <= %(cap)s
+        )
+        SELECT tenant_id, session_id, turn_id, ts, record, scanned, NULL::bigint AS grouped
+        FROM classified WHERE NOT flat
+        UNION ALL
+        SELECT tenant_id, NULL, NULL, max(ts), jsonb_build_object(
+          'model', record->>'model', 'credential', record->>'credential',
+          'tokens_in', sum((record->>'tokens_in')::numeric),
+          'tokens_out', sum((record->>'tokens_out')::numeric),
+          'cache_creation_tokens', sum((record->>'cache_creation_tokens')::numeric),
+          'cache_read_tokens', sum((record->>'cache_read_tokens')::numeric)
+        ), max(scanned), count(*)
+        FROM classified WHERE flat
+        GROUP BY tenant_id, record->>'model', record->>'credential',
+                 (ts AT TIME ZONE 'UTC')::date
+    """
+    db, _ = _load_platform()
+    with db.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    result = []
+    for row in rows[:cap]:
+        if tenant_id is not None and row["tenant_id"] != tenant_id:
+            continue
+        record = agent_ledger.sanitize_usage(row["record"])
+        record.update(tenant_id=row["tenant_id"], ts=row["ts"],
+                      session_id=row["session_id"], turn_id=row["turn_id"])
+        if row.get("grouped"):
+            record["_group_count"] = row["grouped"]
+        result.append(record)
+    return result, len(rows) > cap or any(r.get("scanned", 0) > cap for r in rows)

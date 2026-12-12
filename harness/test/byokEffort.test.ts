@@ -170,3 +170,30 @@ it("loads the mounted build schema upfront only for direct Studio authoring", as
   const check = direct!.canUseTool as (name: string, args: object) => Promise<unknown>;
   expect(await check("mcp__spine__author_tool", {})).toMatchObject({ behavior: "deny" });
 });
+
+it("reports linked grant kind without lease, account or secret material", async () => {
+  const grant: AgentGrant = { kind: "api_key", apiKey: "private-secret" };
+  const adapter = new SpineTurnAdapter({
+    oauth: {
+      async getGrant() { return grant; },
+      async acquireGrant() { return { grant, lease_id: "private-lease", account_id: "private-account" }; },
+    },
+    appRun: new FakeAppRunClient(),
+    gate: new FakeGateClient(),
+    store: new FakeSessionStore(),
+    runnerFor: () => ({
+      async *run() {
+        yield { type: "usage", usage: { cost_tokens: 9, input_tokens: 9 } };
+        yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+      },
+    }),
+  });
+  let usage;
+  for await (const ev of adapter.runTurn({ ...BASE, messages: [] } as never)) {
+    if (ev.type === "turn_usage") usage = ev.data;
+  }
+  expect(usage).toMatchObject({
+    resolved_grant_source: "tenant_linked", resolved_grant_kind: "api_key", input_tokens: 9,
+  });
+  expect(JSON.stringify(usage)).not.toContain("private-");
+});

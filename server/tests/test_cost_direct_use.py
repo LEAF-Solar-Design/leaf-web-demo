@@ -526,3 +526,146 @@ def test_agent_postgres_reader_rejects_invalid_month_before_io(monkeypatch, bad)
     monkeypatch.setattr(agent_pg_store, "_load_platform", unexpected_io)
     with pytest.raises(ValueError):
         agent_pg_store.usage_rows_for_period(A, bad)
+
+
+@pytest.mark.parametrize("models,rates", [
+    ("opus-5-5", "4 20 5 0.2"),
+    ("opus-5 opus-4-8 opus-4-7 opus-4-6", "5 25 6.25 0.5"),
+    ("sonnet-5-5", "2 10 2.5 0.1"), ("sonnet-5", "2 10 2.5 0.2"),
+    ("sonnet-4-6", "3 15 3.75 0.3"), ("haiku-5-5", "0.1 0.5 0.125 0.01"),
+    ("haiku-4-5", "1 5 1.25 0.1"), ("fable-5-2", "8 40 10 0.2"),
+    ("fable-5-1 fable-5", "10 50 12.5 1"),
+])
+def test_api_cost_rates(models, rates):
+    from decimal import Decimal
+    from api_prices import TOKEN_FIELDS, estimate_turn_cost
+
+    for model in models.split():
+        for (field, _), rate in zip(TOKEN_FIELDS.values(), rates.split()):
+            row = {"model": "claude-" + model, field: 100000}
+            assert Decimal(estimate_turn_cost(row)["cost_usd"]) * 10 == Decimal(rate)
+
+
+def test_api_cost_normalization_and_attribution():
+    from api_cost_meter import usage_record_fields, enrich_turn_usage
+    from api_prices import estimate_turn_cost
+
+    usage = dict(models=[" Claude-Sonnet-5-5-20261201[1M] "], input_tokens=1000,
+                 output_tokens=500, cache_creation_input_tokens=2000, cache_read_tokens=1000,
+                 total_cost_usd=0.012705, account_id="private", grant={"key": "private"},
+                 resolved_grant_source="tenant_linked", resolved_grant_kind="oauth",
+                 unmetered=[{"lease": "private"}])
+    row = usage_record_fields(usage, dispatch_source=None)
+    assert "private" not in json.dumps(row)
+    assert row["credential"] == "own_key" and row["grant_kind"] == "oauth"
+    price = enrich_turn_usage(usage, dispatch_source=None)["list_price"]
+    assert price["cost_usd"] == "0.012100000" and not price["flags"]
+    assert "list_price" not in usage
+    assert "sdk_cost_mismatch" in estimate_turn_cost(dict(row, sdk_total_cost_usd="0.012706"))["flags"]
+    assert usage_record_fields(usage, dispatch_source="trial")["credential"] is None
+    usage.update(cache_creation_tokens=0, models=["opus"])
+    row = usage_record_fields(usage, dispatch_source=None)
+    assert row["cache_creation_tokens"] == 0 and "estimated_alias" in row["usage_flags"]
+    assert "token_conflict" in row["usage_flags"]
+
+
+def test_api_cost_conservative_and_missing():
+    from api_prices import estimate_turn_cost as price
+
+    unknown = price(dict(model="not-sonnet", tokens_out=1000000))
+    assert unknown["cost_usd"] == "50.000000000" and "estimated_unknown_model" in unknown["flags"]
+    assert price(dict(provider="local", tokens_in=200))["cost_usd"] is None
+    assert price(dict(cost_tokens=100))["unmetered"]
+    assert price(dict(tokens_in=0))["cost_usd"] == "0.000000000"
+    row = dict(model="haiku", tokens_in=99998, cache_creation_tokens=1, cache_read_tokens=1)
+    assert price(row)["cost_usd"] == "0.009999935"
+    high = price(dict(row, tokens_out=1, cache_read_tokens=2))
+    assert high["cost_usd"] == "0.050001645" and "estimated_prompt_tier" in high["flags"]
+    mixed = price(dict(models=["claude-opus-5-5", "claude-sonnet-4-6"],
+                       tokens_out=1000000, cache_read_tokens=1000000))
+    assert mixed["cost_usd"] == "20.300000000" and "estimated_mixed_model" in mixed["flags"]
+
+
+def test_api_cost_utc_and_coverage():
+    from api_cost_meter import summarize_cost
+
+    now = datetime(2027, 1, 1, 1, tzinfo=timezone.utc)
+    rows = [dict(tenant_id=A, model="haiku", cache_read_tokens=1, tokens_in=0,
+                 tokens_out=0, cache_creation_tokens=0, ts=ts)
+            for ts in ["2026-12-31T23:59:59Z", "2027-01-01T00:00:00Z"]]
+    body = summarize_cost(rows, now=now, recent_limit=1, truncated={"all_time"})
+    assert body["today"]["total_usd"] == body["month"]["total_usd"] == "0.000000010"
+    assert body["all_time"]["total_usd"] is None
+    assert body["all_time"]["observed_usd"] == "0.000000020"
+
+
+def test_api_cost_workspace_isolation_and_failure(monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import agent_ledger
+    import deps
+    from routers import usage
+
+    app = FastAPI()
+    app.include_router(usage.router)
+    app.dependency_overrides[deps.require_tenant] = lambda: A
+    client = TestClient(app)
+    path = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("LEAF_AGENT_LEDGER", str(path))
+    monkeypatch.setenv("LEAF_AGENT_STORE", "legacy")
+    monkeypatch.delenv("LEAF_STUDIO_COST_METER", raising=False)
+    url = "/api/usage/cost?period=all_time&tenant_id=tenant_b&scope=all"
+    assert client.get(url).json()["all_time"]["total_usd"] == "0.000000000"
+    row = dict(tenant_id=A, session_id="s", turn_id="t", ts="2026-01-01T00:00:00Z",
+               model="sonnet", tokens_in=1000000, tokens_out=0, cache_creation_tokens=0,
+               cache_read_tokens=0)
+    for entry in [row, row, dict(row, tenant_id=B, turn_id="foreign")]:
+        agent_ledger.append(entry)
+    response = client.get(url)
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.json()["all_time"]["total_usd"] == "2.000000000"
+    assert "foreign" not in response.text
+    monkeypatch.setenv("LEAF_AGENT_STORE", "postgres")
+    monkeypatch.setattr(agent_ledger, "_pg_store", lambda: (_ for _ in ()).throw(OSError()))
+    assert client.get(url).json()["month"]["total_usd"] is None
+    monkeypatch.setenv("LEAF_STUDIO_COST_METER", "off")
+    assert client.get(url).status_code == 404
+
+
+def test_api_cost_retry_preserves_measurements():
+    from agent_pg_store import _equivalent_usage_retry as matches
+
+    old = dict(tokens_in=3, turn_id="one")
+    new = dict(old, usage_schema=2, credential="trial")
+    assert matches(old, new, timestamp_supplied=True)
+    assert not matches(old, dict(new, tokens_in=4), timestamp_supplied=True)
+    assert not matches(new, dict(new, credential="byok"), timestamp_supplied=True)
+
+
+def test_api_cost_store_parity(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import agent_ledger
+    import agent_pg_store
+    from api_cost_meter import summarize_cost, usage_record_fields
+
+    now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    row = dict(usage_record_fields(dict(models=["sonnet"], input_tokens=10,
+               output_tokens=30, cache_read_tokens=0, cache_creation_tokens=0),
+               dispatch_source="stored_byok"), tenant_id=A, session_id="s", turn_id="t",
+               ts="2026-12-11T12:00:00Z", kind="turn")
+    path = tmp_path / "turns"
+    monkeypatch.setenv("LEAF_AGENT_STORE", "legacy")
+    agent_ledger.append(row, path=path)
+    args = dict(start=None, end=now, limit=10)
+    legacy, overflow = agent_ledger.cost_usage_rows(A, path=path, **args)
+    assert not overflow
+    cursor = SimpleNamespace(execute=lambda sql, params: None,
+                             fetchall=lambda: [dict(row, record=row)])
+    monkeypatch.setattr(agent_pg_store, "_load_platform",
+                        lambda: (SimpleNamespace(cursor=lambda: nullcontext(cursor)), None))
+    monkeypatch.setenv("LEAF_AGENT_STORE", "postgres")
+    pg, overflow = agent_ledger.cost_usage_rows(A, **args)
+    assert not overflow
+    options = dict(now=now, recent_limit=5, truncated=False)
+    assert summarize_cost(pg, **options) == summarize_cost(legacy, **options)

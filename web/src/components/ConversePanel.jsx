@@ -218,9 +218,32 @@ const NEAR_BOTTOM_PX = 48
 
 // Per-turn spend tick (turn_usage event): cost_tokens is the metered number;
 // total_cost_usd is optional and always an estimate (no balance API exists).
-function fmtUsage(u) {
-  const label = usageCostLabel(u.cost_tokens, u.total_cost_usd)
+// With the cost meter on, the reply's dollar estimate lives in the model badge,
+// so the SDK amount is dropped here: no second, conflicting estimate beside it.
+function fmtUsage(u, costMeterEnabled = false) {
+  const label = usageCostLabel(u.cost_tokens, costMeterEnabled ? null : u.total_cost_usd)
   return label === orDash(null) ? '' : label
+}
+
+// One model badge per reply. modelBadge() runs once here; the list-price
+// estimate (when the meter is on) rides inside the same badge.
+function ReplyModelBadge({ usage, showCost }) {
+  const badge = modelBadge(usage, { showCost })
+  if (!badge) return null
+  return (
+    <span
+      className={badge.local ? 'converse-model-badge local' : 'converse-model-badge'}
+      data-testid="converse-model-badge"
+      title="The model that answered this reply"
+    >
+      {badge.text}
+      {badge.costLabel && (
+        <span data-testid="converse-reply-cost" title="Estimate from list prices, not a bill">
+          {' · '}{badge.costLabel}
+        </span>
+      )}
+    </span>
+  )
 }
 
 // Status-strip readings and expanded-chip formatting live in usage.js so they
@@ -340,6 +363,10 @@ export default function ConversePanel({
   consumeCatalogPublication = null,
   // (envelope) -> App's result state; an authored host tool's Studio test run (leaf.host-run/v1).
   onHostTestResult = null,
+  // Cost meter (server-owned flag). When on, a settled turn calls onTurnSettled(turnId)
+  // so the parent refreshes its spend total, and the reply shows its list-price estimate.
+  costMeterEnabled = false,
+  onTurnSettled = null,
 }) {
   const [events, setEvents] = useState([])
   const [input, setInput] = useState('')
@@ -493,6 +520,7 @@ export default function ConversePanel({
   }
   const onCatalogChangedRef = useRef(onCatalogChanged)
   const consumeCatalogPublicationRef = useRef(consumeCatalogPublication)
+  const onTurnSettledRef = useRef(null)
   const refreshApprovalsRef = useRef(null)
   writeLockedRef.current = writeLocked
   engineDirtyRef.current = engineDirty
@@ -502,6 +530,7 @@ export default function ConversePanel({
   sessionIdRef.current = sessionId
   onCatalogChangedRef.current = onCatalogChanged
   consumeCatalogPublicationRef.current = consumeCatalogPublication
+  onTurnSettledRef.current = costMeterEnabled ? onTurnSettled : null
   const writeHold = (isWrite) => {
     const held = isWrite && (writeLocked || engineDirty)
     return { held, label: writeLocked ? 'Editing locked' : 'Unsaved browser edits', title: writeLocked ? undefined : REASONS.unsavedEngineEdits }
@@ -1134,6 +1163,28 @@ export default function ConversePanel({
   // Durable turn text survives remounts. Current App-dispatched turns and
   // panel-sent follow-ups retain their existing precedence, keyed by turn_id.
   const allUserTurns = useMemo(() => [...userTurns, ...localTurns], [userTurns, localTurns])
+
+  // onTurnSettled(turnId) fires once per turn this panel saw go live and then
+  // settle (completed, stopped or failed). A turn sent from this panel or App is
+  // live from the send, so a fast turn whose start and end land in one render
+  // still notifies. A transcript replay that arrives already settled never
+  // qualifies, so history costs no refresh.
+  const liveTurnsRef = useRef({ sessionId: null, seen: new Set(), notified: new Set() })
+  useEffect(() => {
+    const live = liveTurnsRef.current
+    if (live.sessionId !== sessionId) {
+      live.sessionId = sessionId
+      live.seen = new Set()
+      live.notified = new Set()
+    }
+    if (model.activeTurnId) live.seen.add(model.activeTurnId)
+    for (const u of allUserTurns) if (u.turnId) live.seen.add(u.turnId)
+    for (const turnId of live.seen) {
+      if (!model.completed.has(turnId) || live.notified.has(turnId)) continue
+      live.notified.add(turnId)
+      try { onTurnSettledRef.current?.(turnId) } catch { /* the meter never breaks the transcript */ }
+    }
+  }, [sessionId, model, allUserTurns])
   const userTextByTurn = useMemo(() => {
     const m = new Map()
     for (const t of model.turns) if (t.userText) m.set(t.turnId, t.userText)
@@ -2123,16 +2174,8 @@ export default function ConversePanel({
                     {showStopNote(t) && !(t.refused && t.stopReason === 'error') && (
                       <span className="dim">{humanizeError(STOP_NOTES[t.stopReason])}</span>
                     )}
-                    {t.usage && modelBadge(t.usage) && (
-                      <span
-                        className={modelBadge(t.usage).local ? 'converse-model-badge local' : 'converse-model-badge'}
-                        data-testid="converse-model-badge"
-                        title="The model that answered this reply"
-                      >
-                        {modelBadge(t.usage).text}
-                      </span>
-                    )}
-                    {t.usage && <span className="converse-usage">{fmtUsage(t.usage)}</span>}
+                    {t.usage && <ReplyModelBadge usage={t.usage} showCost={costMeterEnabled} />}
+                    {t.usage && <span className="converse-usage">{fmtUsage(t.usage, costMeterEnabled)}</span>}
                   </div>
                 )}
               </div>

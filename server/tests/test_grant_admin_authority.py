@@ -267,3 +267,27 @@ def test_model_route_routes_use_owner_dependency():
     assert {m for r in routes for m in r.methods} == {"GET", "PUT"}
     for route in routes:
         assert any(dep.call is tenant_router._require_grant_owner for dep in route.dependant.dependencies)
+
+
+@pytest.mark.parametrize("identity,allowed,status", [
+    (_tenant, "", 403), (_tenant, "auth0|owner", 403),
+    (_admin_tenant, "", 403), (_admin_tenant, "auth0|owner", 200),
+])
+def test_api_cost_all_requires_verified_admin(monkeypatch, identity, allowed, status):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import agent_ledger
+    from routers import usage
+
+    monkeypatch.setenv("LEAF_PLATFORM_ADMIN_SUBJECTS", allowed)
+    monkeypatch.delenv("LEAF_STUDIO_COST_METER", raising=False)
+    reads = []
+    monkeypatch.setattr(agent_ledger, "cost_usage_rows",
+                        lambda tenant, **kw: (reads.append(tenant) or [], False))
+    app = FastAPI()
+    app.include_router(usage.router)
+    app.dependency_overrides[deps.require_active_tenant] = identity
+    response = TestClient(app).get("/api/usage/cost/all")
+    assert response.status_code == status
+    assert reads == ([None] if status == 200 else [])
+    assert "recent_turns" not in response.json()

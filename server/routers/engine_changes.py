@@ -45,9 +45,7 @@ def _found(value):
 def _require_admin(tenant=Depends(deps.require_active_tenant)):
     # The active tenant dependency resolves the verified token and the existing
     # two-factor admin elevation; request headers/body never grant this tier.
-    if (getattr(tenant, "tier", None) != "admin"
-            or not isinstance(getattr(tenant, "subject", None), str)
-            or not tenant.subject.strip()):
+    if not deps.is_platform_admin(tenant):
         raise HTTPException(status_code=403, detail="engine_changes_admin_required")
     return tenant
 
