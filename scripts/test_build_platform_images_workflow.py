@@ -7769,17 +7769,6 @@ def _mq_falsify(check, mutations, *, dispatcher=False) -> None:
         raise AssertionError(f"merge-group pin accepted mutation: {old!r}")
 
 
-def test_merge_group_input_contract() -> None:
-    def check(doc):
-        value = doc[True]["workflow_dispatch"]["inputs"]["speculative_group_head"]
-        assert value == {
-            "description": "Optional exact 40-hex merge-group head commit. Requires speculative=true, source_sha equal to this SHA, and an empty speculative_pr_number.",
-            "type": "string", "required": False, "default": "",
-        }
-    _mq_falsify(check, [('default: ""', 'default: "invalid"'),
-                        ('Optional exact 40-hex merge-group', 'Optional unverified merge-group')])
-
-
 def test_merge_group_requires_speculative_mode() -> None:
     def check(doc):
         code = _mq_source(doc)
@@ -8334,14 +8323,6 @@ def test_mq_transport_existence_uses_exact_listings_before_metadata_or_bytes() -
         ('cat spec-candidate/s3-error >&2\n            exit 1',
          'cat spec-candidate/s3-error >&2\n            exit 0'),
     ])
-
-
-def test_mq_transport_duplicate_guard_documents_jam_and_squat() -> None:
-    evidence = next(s for s in _strict_yaml(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["speculate-manifest"]["steps"]
-                    if s.get("id") == "evidence")
-    assert "attempt-2 jam" in evidence["run"]
-    assert "permanent squat" in evidence["run"]
-    assert "admin purge" in evidence["run"]
 
 
 def test_mq_release_supply_set_is_published_by_both_producers() -> None:

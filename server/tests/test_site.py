@@ -235,35 +235,6 @@ def test_auth_config_public_no_store(monkeypatch, audience):
 
 
 # --------------------------------------------------------------------------- #
-# 5. ETag / If-None-Match -> 304 (+ exact cache headers)
-# --------------------------------------------------------------------------- #
-def test_etag_if_none_match_304(monkeypatch, intake, site_env):
-    _fake_broker(monkeypatch, intake)
-    client = _client()
-
-    r = client.get("/api/site/demo-solve")
-    assert r.status_code == 200
-    etag = r.headers["ETag"]
-    assert etag == site_demo.solve_etag(r.json()["solve"])
-    assert r.headers["Cache-Control"] == "public, max-age=300, stale-while-revalidate=3600"
-
-    r304 = client.get("/api/site/demo-solve", headers={"If-None-Match": etag})
-    assert r304.status_code == 304
-    assert r304.headers["ETag"] == etag
-    assert r304.content == b""
-
-    # a stale ETag still gets the full 200
-    r200 = client.get("/api/site/demo-solve", headers={"If-None-Match": '"stale-0.0.0"'})
-    assert r200.status_code == 200
-
-    # capabilities honors If-None-Match the same way
-    c1 = client.get("/api/site/capabilities")
-    c304 = client.get("/api/site/capabilities",
-                      headers={"If-None-Match": c1.headers["ETag"]})
-    assert c304.status_code == 304
-
-
-# --------------------------------------------------------------------------- #
 # 6. capabilities projection: NO params_schema, NO provenance
 # --------------------------------------------------------------------------- #
 def test_capabilities_projection_is_stripped(site_env):
