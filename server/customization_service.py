@@ -3277,19 +3277,15 @@ class CustomizationService:
         budget_usd: Decimal | None = None,
         credential_grant: dict[str, Any] | None = None,
     ) -> Mapping[str, Any]:
-        # C1: an approved plan build, or a worker-leased studio_direct build,
-        # carries its own authority, scoped to this change set's leased
-        # attempt, so the harness's later service attach never races the end
-        # of the conversation turn that admitted it.
+        # Only dedicated turns outside build authority retain their original
+        # live (non-CAD) or services-disabled (ended CAD) dispatch checks.
         build_authority = None
         if self is not None and tenant_id == change.tenant_id:
             import build_stage_authority
             if build_stage_authority.eligible(change):
-                build_authority = build_stage_authority.mint(self, change)
-        active_subject = deps.active_stage_author_subject(
-            tenant_id,
-            change.authority_session_id,
-            change.authority_turn_id,
+                build_authority = build_stage_authority.mint(self, change, dispatch=True)
+        active_subject = None if build_authority else deps.active_stage_author_subject(
+            tenant_id, change.authority_session_id, change.authority_turn_id,
         )
         without_services = False
         if build_authority is None and (
