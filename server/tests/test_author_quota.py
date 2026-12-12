@@ -1325,6 +1325,27 @@ class _HarnessFailure:
         raise requests.HTTPError(f"{self.status_code}", response=self)
 
 
+def test_openai_branch_usage_survives_refusal_and_ledger_failure(monkeypatch, caplog, tmp_path):
+    import agent_ledger
+    import customization_service as service
+
+    ledger = tmp_path / "usage.jsonl"
+    append = agent_ledger.append
+    monkeypatch.setattr(agent_ledger, "append", lambda row: append(row, path=ledger))
+    change = SimpleNamespace(change_set_id=str(uuid4()))
+    body = {"openai_author_turns": [{"input_tokens": 11, "output_tokens": 3},
+                                    {"input_tokens": 17, "output_tokens": 5}]}
+    service._record_openai_author_turns("tenant-a", change, body, failed=True)
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert [(r["provider"], r["model"], r["tokens_in"], r["tokens_out"], r["stop_reason"])
+            for r in rows] == [("openai", "gpt-5", 11, 3, "error"), ("openai", "gpt-5", 17, 5, "error")]
+    assert "author_spend_unknown" not in body
+    monkeypatch.setattr(agent_ledger, "append", lambda row: append(row, path=tmp_path))
+    service._record_openai_author_turns("tenant-a", change, body, failed=False)
+    assert body["author_spend_unknown"] is True
+    assert "Branch author usage unavailable" in caplog.text
+
+
 @pytest.mark.parametrize("status,body,charged", [
     # Post-model tool-name / CONTRACT refusal with no figure: spend unknown, so the
     # turn meter charges the held sub-budget (never $0).

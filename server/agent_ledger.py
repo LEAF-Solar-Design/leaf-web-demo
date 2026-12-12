@@ -56,15 +56,16 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def append(record: Dict[str, Any], *, path: Optional[Path] = None) -> None:
-    """Append one ledger line. Fills `kind`/`ts` defaults. Never raises — a
+def append(record: Dict[str, Any], *, path: Optional[Path] = None) -> bool:
+    """Return whether one ledger line was written. Fills `kind`/`ts` defaults. Never raises — a
     metering write failure is logged to stderr, not surfaced to the tenant."""
     if path is None and _using_postgres():
         try:
             _pg_store().append_usage(record)
         except Exception as exc:  # noqa: BLE001 - preserve best-effort metering
             print(f"[leaf-agent] ledger append failed: {exc}", file=sys.stderr, flush=True)
-        return
+            return False
+        return True
     target = path or ledger_path()
     entry = sanitize_usage(record)
     entry.setdefault("kind", "turn")
@@ -75,8 +76,10 @@ def append(record: Dict[str, Any], *, path: Optional[Path] = None) -> None:
         with _write_lock:
             with target.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
+        return True
     except Exception as exc:  # noqa: BLE001 - metering is best-effort by contract
         print(f"[leaf-agent] ledger append failed: {exc}", file=sys.stderr, flush=True)
+        return False
 
 
 def _read_lines(target: Path, *, raise_on_read_error: bool) -> List[str]:

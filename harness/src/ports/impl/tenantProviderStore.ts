@@ -377,7 +377,7 @@ export function createModelRouteAdmin(options: {
     };
     const enabled = !!openAiChatKey(tenantId, env);
     if (enabled || choice === "openai") {
-      state.options[2] = { id: "openai", label: "OpenAI GPT-5 (chat only, Claude builds)", available: enabled };
+      state.options[2] = { id: "openai", label: "OpenAI GPT-5 (chat and AutoCAD builds)", available: enabled };
     }
     return state;
   };

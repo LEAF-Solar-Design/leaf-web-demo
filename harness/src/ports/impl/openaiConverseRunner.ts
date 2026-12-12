@@ -156,8 +156,8 @@ type StreamEvent = { type?: unknown; delta?: unknown; response?: unknown };
 // the terminal response.completed body is returned. Bounded: one event at most
 // MAX_SSE_EVENT_BYTES, the whole stream at most MAX_SSE_STREAM_BYTES. Fails closed on a
 // failed, incomplete, malformed or truncated stream. Errors never carry body text.
-async function readResponseStream(body: ReadableStream<Uint8Array>,
-  onText: (text: string) => void): Promise<ModelResponse> {
+export async function readResponseStream(body: ReadableStream<Uint8Array>,
+  onText: (text: string) => void, onFailure?: (code: unknown, usage?: Usage) => void): Promise<ModelResponse> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -186,6 +186,11 @@ async function readResponseStream(body: ReadableStream<Uint8Array>,
       return response;
     }
     if (event?.type === "error" || event?.type === "response.failed" || event?.type === "response.incomplete") {
+      if (onFailure) {
+        void reader.cancel().catch(() => {});
+        onFailure((event.response as { error?: { code?: unknown } })?.error?.code ?? (event as { code?: unknown }).code,
+          (event.response as ModelResponse | undefined)?.usage);
+      }
       return fail();
     }
     return undefined;

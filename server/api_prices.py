@@ -108,7 +108,7 @@ def normalize_usage(usage):
         flags.add("estimated_alias")
     provider = usage.get("provider") or "anthropic"
     result = {"models": list(models), "model": models[0] if len(models) == 1 else "mixed",
-              "provider": provider if provider in ("anthropic", "anthropic_compatible", "local") else "other"}
+              "provider": provider if provider in ("anthropic", "anthropic_compatible", "local", "openai") else "other"}
     for current, old in TOKEN_FIELDS.values():
         values = [usage[k] for k in (current, old) if type(usage.get(k)) is int
                   and 0 <= usage[k] < 10**15]

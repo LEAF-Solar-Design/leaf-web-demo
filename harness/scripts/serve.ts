@@ -93,6 +93,7 @@ import {
   type SessionStoreHandle,
 } from "../src/ports/impl/sessionStoreFactory.js";
 import { createTenantGrantStore, OAuthGrantProviderImpl, resolveGrantsDir, resolveGrantStoreBackend } from "../src/ports/impl/oauthGrantProvider.js";
+import { createBranchRoute } from "../src/ports/impl/openaiBranchRunner.js";
 import { TenantAnthropicGrantProvider } from "../src/ports/impl/tenantAnthropicGrant.js";
 import { grantKeyProviderFromEnv } from "../src/security/grantEnvelope/fromEnv.js";
 import { upstreamSinkFromEnv } from "../src/ports/impl/httpUpstreamSink.js";
@@ -333,6 +334,7 @@ function buildPorts(standardServicesResolver: StandardServicesResolver | undefin
   const basePorts = {
     oauth,
     grantAdmin: grantStore,
+    branchRoute: createBranchRoute(grantsDir),
     modelRoute: createModelRouteAdmin({ grantsDir, env: process.env }),
     tenantRepo,
     ...(labDocuments ? { labDocuments } : {}),

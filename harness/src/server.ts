@@ -61,7 +61,9 @@ import { redactRequestError, redactTokens } from "./redact.js";
 import { createFileStoreProbe, createReadinessCheck } from "./storeReadiness.js";
 import type { StoreReadiness } from "./storeReadiness.js";
 import { GrantPoolUnavailableError, GrantRequiredError } from "./ports/impl/oauthGrantProvider.js";
-import { LocalModelNotAvailableError } from "./ports/impl/tenantProviderStore.js";
+import { carriedFailureCategory } from "./vendor/mushy-author/agent/captureGuards.js";
+import { createBranchRoute, OPENAI_STAGING_ONLY } from "./ports/impl/openaiBranchRunner.js";
+import { LocalModelNotAvailableError, TenantProviderConfigError } from "./ports/impl/tenantProviderStore.js";
 import { GitRefConflictError, StaleCatalogBaseError } from "./ports/impl/tenantChangeRepo.js";
 import { ForgePublicationError } from "./vendor/mushy-author/ports/impl/forgeRemoteAuthority.js";
 import { LAB_GENERATION_CAPABILITY, type LabDocumentPort } from "./vendor/mushy-author/ports/labDocumentPort.js";
@@ -961,6 +963,8 @@ export function createHarness(ports: HarnessPorts, opts?: {
   const explicitAuth = opts?.auth ?? null;
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const authorTurns: Array<{ input_tokens: number; output_tokens: number }> = [];
+    const usageFields = () => authorTurns.length ? { openai_author_turns: authorTurns } : {};
     const requestUrl = new URL(req.url ?? "/", "http://leaf-harness.internal");
     const path = requestUrl.pathname;
     const method = req.method ?? "GET";
@@ -1855,6 +1859,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
         const authority = noServices ? undefined : authorAuthorityForRequest(req, tenant);
         // These names deliberately match AuthorLoop.stage's request exactly.
         const stage = () => loop.stage(tenant, description, {
+            onOpenAiUsage: usage => authorTurns.push(usage),
             changeSetId: requiredText(body, "changeSetId"),
             expectedBaseSha: requiredText(body, "expectedBaseSha"),
             platformRelease: requiredText(body, "platformRelease"),
@@ -1875,7 +1880,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
           : authority
           ? await withAuthorStandardServicesAuthority(authority, stage)
           : await stage();
-        return send(res, 200, out);
+        return send(res, 200, { ...out, ...usageFields() });
       }
 
       if (method === "POST" && path === "/author/repository") {
@@ -2006,8 +2011,24 @@ export function createHarness(ports: HarnessPorts, opts?: {
       // F13: a call that ran the model but could not meter it says so, so the app
       // never reads its status as a pre-model refusal worth $0.
       const authorCost = authorCostOf(err);
-      const spent = authorCost !== undefined ? { author_cost_usd: authorCost }
-        : authorSpendUnknown(err) ? { author_spend_unknown: true } : {};
+      const spent = { ...usageFields(), ...(authorCost !== undefined ? { author_cost_usd: authorCost }
+        : authorSpendUnknown(err) ? { author_spend_unknown: true } : {}) };
+      const category = carriedFailureCategory(err);
+      if (path === "/author/stage" && err instanceof TenantProviderConfigError) {
+        const message = err.message === OPENAI_STAGING_ONLY
+          ? OPENAI_STAGING_ONLY : "OpenAI tool building is unavailable for this workspace";
+        return send(res, 400, { error: { message }, ...spent });
+      }
+      if (path === "/author/stage" && !(err instanceof AuthorLoopError) &&
+          (category === "rate_limited" || category === "quota_exhausted")) {
+        const limited = category === "rate_limited";
+        const delay = /retry after ~(\d{1,6})s/.exec((err as Error).message)?.[1];
+        return send(res, 429, {
+          errorCode: limited ? "llm_rate_limited" : "llm_quota_exhausted",
+          message: limited ? "The model rate limit was reached. Try again shortly." : "The model quota is exhausted.",
+          ...(delay ? { retry_after_s: Number(delay) } : {}), ...spent,
+        });
+      }
       // Another job holds this tenant's repository lease. The lease is taken before
       // any model step, so this is contention that spent nothing: a typed 409 the app
       // defers (worker) or reports as "busy, try again" (live turn), never the
@@ -2263,6 +2284,7 @@ export async function startReal(port = 8130): Promise<Server> {
     broker: new BrokerApsClientHttp(),
     oauth,
     grantAdmin: grantStore,
+    branchRoute: createBranchRoute(grantsDir),
     modelRoute: createModelRouteAdmin({ grantsDir, env: process.env }),
     tenantRepo: new TenantRepoProviderImpl({
       locator: { async repoRef(t) { return `${tenantsDir}/${t}`; } },
