@@ -720,6 +720,16 @@ export class ConverseSdkRunner implements SpineConverseRunner {
         message: "Agent service terminal failure",
         retryable: false,
       };
+    } else if (streamFault && this.grant.kind === "api_key" && this.grant.baseUrl
+        && /API Error: 52[0-9]|API Error: 50[234]/.test(streamFault)) {
+      // A routed local model has one slot: a queued turn outlasts the edge proxy's 100 s
+      // first-byte limit. Say so, instead of the generic failure.
+      stopReason = "error";
+      error = {
+        error_code: "local_model_busy",
+        message: "The local model is busy with other requests. Wait a minute and send your message again.",
+        retryable: true,
+      };
     } else if (streamFault) {
       stopReason = "error";
       error = { error_code: "internal", message: "Agent service failed", retryable: false };
