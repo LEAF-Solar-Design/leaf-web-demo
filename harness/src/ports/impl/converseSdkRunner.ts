@@ -93,7 +93,7 @@ interface HostSdk {
 export class ConverseSdkRunner {
   constructor(private readonly options: ConverseSdkRunnerOptions) {}
 
-  async *run(input: ConverseRunInput): AsyncIterable<ConverseRunnerEvent> {
+  async *run(input: ConverseRunInput & { directStudio?: boolean }): AsyncIterable<ConverseRunnerEvent> {
     const names = input.tools.list();
     if (new Set(names).size !== names.length || typeof input.tools.execute !== "function" ||
         names.some(name => name.endsWith("__inspect_project_photo") || name.endsWith("__propose_project_photo_assignments"))) throw new Error("Invalid private tool catalog");
@@ -145,6 +145,12 @@ export class ConverseSdkRunner {
               const actualQuery = Reflect.get(target, "query") as (value: unknown) => unknown;
               const stream = actualQuery.call(target, { ...query, options: { ...query.options,
                 ...effortOptions,
+                // This runner exposes no built-in tools. Give direct Studio turns the
+                // mounted schemas up front instead of relying on tool discovery.
+                // Keep the SDK's scrubbed child environment and all permission checks.
+                ...(input.directStudio && names.includes("author_tool")
+                  ? { env: { ...(query.options.env as Record<string, string>), ENABLE_TOOL_SEARCH: "false" } }
+                  : {}),
                 canUseTool: async (name: string, args: Record<string, unknown>) => {
                   if (name === "propose_project_photo_assignments" || name.endsWith("__propose_project_photo_assignments")) {
                     if (name !== "mcp__spine__propose_project_photo_assignments" ||

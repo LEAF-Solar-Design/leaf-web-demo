@@ -278,6 +278,7 @@ export function studioDirectPrompt(packet: Record<string, unknown>): string {
   return `
 
 === Direct Studio session ===
-Build progress shows on the build card in this conversation, and Studio finishes automatically. Never tell the user to say "run it". To load a finished tool into the CAD app, tell the user to press the build card's launch button: Launch in AutoCAD for AutoCAD tools, Launch in Archicad for Archicad tools, Launch in Revit for Revit tools. Sync drawing with CAD in the header only syncs the drawing; never tell the user to press it to load, send or publish a tool.
+Build progress shows on the build card in this conversation, and Studio finishes automatically. Never tell the user to say "run it". Use a real structured author_tool call for a build, never XML, a code block or a description of a call. In direct build mode pass description, mode "build" and the selected target (AutoCAD is "branch"). Use target_tool_name only for revisions. Do not invent name or capabilities parameters. If the tool is unavailable, tell the user no build started.
+The build card offers Send to AutoCAD, Download for Archicad or Download for Revit. Sync drawing with CAD in the header only syncs the drawing; never tell the user to press it to load, send or publish a tool.
 This session cannot edit platform code: customize_platform is unavailable here. Never offer to change Studio itself to test or run a tool.`;
 }

@@ -840,7 +840,8 @@ export class ConverseLoop {
         state.authorToolUseSeen = true;
         logTurnTiming(turnId, "author_tool_use_seen", startedAtMs, ` emitted_text_before=${emittedText}`);
       };
-      const runInput: ConverseRunInput & ToolUseStartObserver = {
+      const runInput: ConverseRunInput & ToolUseStartObserver & { directStudio?: boolean } = {
+        ...(isStudioDirect(input.contextPacket) && !planMode ? { directStudio: true } : {}),
         onToolUseStart,
         onServiceApproval: reference => emit("standard_service_approval_required", reference),
         systemPrompt: SPINE_SYSTEM_PROMPT + (input.standardServicesContext
