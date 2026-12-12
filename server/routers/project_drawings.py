@@ -461,7 +461,8 @@ def project_editor_source_route(project_id: UUID, drawing_id: UUID, version_id: 
         x_project_id: Optional[UUID] = Header(default=None)):
     def operation():
         _headers(tenant, project_id, x_org_id, x_project_id)
-        raw, digest = drawing_editor.read_dxf(tenant, project_id, drawing_id, version_id)
+        raw, digest = drawing_editor.read_dxf(tenant, project_id, drawing_id, version_id,
+                                              export_sample=True)
         return Response(content=raw, media_type="application/dxf", headers={**_NO_STORE,
             "X-Content-Type-Options": "nosniff", "X-Leaf-Source-Sha256": digest,
             "Content-Disposition": 'attachment; filename="drawing.dxf"'})

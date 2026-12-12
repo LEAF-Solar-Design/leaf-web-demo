@@ -219,7 +219,7 @@ def upload_source_key(org_id, drawing_id, digest):
     return guest_uploads.original_dxf_key(str(org_id), drawing_id, digest)
 
 
-def read_dxf(tenant, project_id, drawing_id, version_id):
+def read_dxf(tenant, project_id, drawing_id, version_id, *, export_sample=False):
     context = project.resolve_context(tenant, project_id, version_id, drawing_id=drawing_id)
     key, digest, staged_drawing, imported = _source(context, with_import=True)
     backend = _backend(context.binding.organization_id)
@@ -262,6 +262,18 @@ def read_dxf(tenant, project_id, drawing_id, version_id):
         except Exception:
             _fail("PROJECT_EDITOR_SOURCE_UNAVAILABLE", 503, True)
     raw = _verified_bytes(backend, key, digest)
+    proof = context.binding.version.provenance or {}
+    if (export_sample and raw.startswith(project.write_loop.DWG_MAGIC)
+            and proof.get("schema") == project.graph_store().INITIAL_PUBLICATION_SCHEMA
+            and proof.get("source_kind") == "project_sample"):
+        # The sample publishes a DWG and its intake together. Only the download
+        # may use a derived DXF. Keep the source immutable for edits and restores.
+        from intake_dxf import IntakeDxfError, intake_to_dxf
+        try:
+            raw = intake_to_dxf(context.intake)
+        except IntakeDxfError:
+            _fail("PROJECT_EDITOR_DXF_INVALID", 422)
+        digest = _sha(raw)
     _parse(raw, drawing_id)
     return raw, digest
 
