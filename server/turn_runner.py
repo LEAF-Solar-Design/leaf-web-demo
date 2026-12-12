@@ -1464,7 +1464,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         resp.close()
         if body.get("errorCode") in ("provider_credential_grant_conflict", "provider_model_tools_required",
                                      "provider_auth_unavailable", "provider_cost_unknown", "provider_spend_cap_unconfigured",
-                                     "provider_model_author_unsupported", "provider_context_exceeded"):
+                                     "provider_model_author_unsupported", "provider_context_exceeded",
+                                     "invalid_gateway_preset"):
             raise _rejected(409, body["errorCode"], msg, approval_unredeemed=True)
         if status == 410:
             raise _rejected(410, ErrorCode.CONFIRMATION_EXPIRED, msg, approval_unredeemed=True)
