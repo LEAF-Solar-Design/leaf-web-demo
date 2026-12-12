@@ -45,7 +45,7 @@ export class TenantAnthropicGrantProvider implements OAuthGrantProvider {
   /** The tenant's anthropic_compatible grant, or null when it has none (fails closed on a bad record). */
   private async routedGrant(tenantId: string): Promise<AgentGrant | null> {
     const raw = await this.store.get(tenantId);
-    if (raw === null || isOpenAiChat(raw)) return null; // Authors still need Claude.
+    if (raw === null || isOpenAiChat(raw)) return null; // OpenAI inference resolves separately from mount authority.
     const override = deploymentProviderOverride(raw, this.env);
     const localOpenAi = override.provider === "openai_compatible" && loopbackLlmAllowed(this.env) &&
       isLoopbackHostname(new URL(override.base_url).hostname);

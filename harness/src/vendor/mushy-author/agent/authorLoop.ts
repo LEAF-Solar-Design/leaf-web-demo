@@ -643,9 +643,15 @@ export class AuthorLoop {
     const target = request.target === "archicad" || request.target === "revit" ? request.target : "branch";
     const scriptHost = target !== "branch";
     scrub.progress?.("grant");
-    const lease = request.credentialGrant === undefined && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
+    const route = !scriptHost && this.ports.branchRoute ? await this.ports.branchRoute(tenantId) : null;
+    const lease = (!route || route.requireMount) && request.credentialGrant === undefined
+      && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
       ? await this.ports.oauth.acquireGrant(tenantId) : null;
-    const grant = request.credentialGrant ?? lease?.grant ?? await this.ports.oauth.getGrant(tenantId);
+    if (route?.requireMount && !request.credentialGrant && !lease) {
+      throw new Error("standard_services_subscription_mount_missing");
+    }
+    const grant = request.credentialGrant ?? lease?.grant
+      ?? (route ? { kind: "api_key" as const, apiKey: "" } : await this.ports.oauth.getGrant(tenantId));
     scrub.grantResolved = true;
     for (const key of ["oauthToken", "apiKey"]) {
       const value = (grant as unknown as Record<string, unknown>)[key];
@@ -658,7 +664,8 @@ export class AuthorLoop {
     try {
       scrub.progress?.("model");
       // the approved tool name and revision base travel in the runner's user message.
-      run = await this.branchRunner({
+      run = await (route?.runner ?? this.branchRunner)({
+        ...(route ? { onOpenAiUsage: request.onOpenAiUsage } : {}),
         description, systemPrompt: target === "archicad" ? archicadTargetPrompt()
           : target === "revit" ? revitTargetPrompt()
           : branchTargetPrompt(undefined, definitions), repoDir, grant,
@@ -784,7 +791,8 @@ export class AuthorLoop {
     } finally {
       sessionOpen = false;
       if (lease && this.ports.oauth.settleGrant) {
-        try { await this.ports.oauth.settleGrant(tenantId, lease.lease_id, authorGrantSettlement(run, failure)); }
+        try { await this.ports.oauth.settleGrant(tenantId, lease.lease_id, route
+          ? { usage: { cost_tokens: 0 }, stop_reason: "end_turn" } : authorGrantSettlement(run, failure)); }
         catch { /* Settlement cannot replace the author result. */ }
       }
     }

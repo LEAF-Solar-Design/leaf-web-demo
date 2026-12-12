@@ -451,6 +451,7 @@ export interface TenantRepoProvider {
 }
 
 export interface StageCustomizationRequest {
+  onOpenAiUsage?: (usage: { input_tokens: number; output_tokens: number }) => void;
   changeSetId: string;
   expectedBaseSha: string;
   platformRelease: string;
@@ -1545,6 +1546,11 @@ export interface HarnessPortsBase {
    * routes return 501.
    */
   modelRoute?: ModelRouteAdmin;
+  /** Trusted workspace selection, independent of any session credential. */
+  branchRoute?: (tenantId: string) => Promise<{
+    runner: import("../agent/branchTargetPrompt.js").BranchAuthorRunner;
+    requireMount: boolean;
+  } | null>;
   /**
    * OPTIONAL converse-turn runner (sessions wire, leaf-backend-gaps.md §2.1).
    * When present, the harness serves `POST /turn` (NDJSON) for the FastAPI
