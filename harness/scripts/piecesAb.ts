@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { AuthorLoop, authorCostOf } from "../src/vendor/mushy-author/agent/authorLoop.js";
 import { branchTargetPrompt, runBranchTargetSession, type BranchAuthorRunner,
@@ -149,17 +149,61 @@ return Run();`;
     timeout_ms: 30000, idempotent: false, main_csx, lib: {} };
 }
 
-function observeSdk(sdk: BranchAuthorSdk, row: Row, endpoint: string): BranchAuthorSdk {
+function redactProvider(text: string) {
+  return text.replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-***");
+}
+
+function observeSdk(sdk: BranchAuthorSdk, row: Row, endpoint: string, apiKey: string): BranchAuthorSdk {
   return { ...sdk, query(input) {
     const env = input.options.env as NodeJS.ProcessEnv;
+    let stderr = "", diagnostic = "";
+    function capture(message = "") {
+      if (message && !diagnostic) diagnostic = redactProvider(message);
+      const detail = redactProvider(stderr).trim();
+      if (diagnostic || detail)
+        row.provider_error = [diagnostic.slice(0, detail ? 360 : 500), detail && "stderr: " + detail]
+          .filter(Boolean).join("\n").slice(0, 500);
+    }
     if ((env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com") !== endpoint ||
         input.options.model !== row.model_requested) throw Error("provider mismatch");
     row.endpoint = endpoint;
+    if (row.provider === "claude") {
+      if (env.ANTHROPIC_API_KEY !== apiKey ||
+          Object.keys(env).filter(k => k.toUpperCase() === "ANTHROPIC_API_KEY").length !== 1) {
+        row.failure_class = "credential_delivery";
+        throw Error("SDK grant mismatch");
+      }
+      row.sdk_grant_verified = true;
+      env.CLAUDE_CODE_MAX_RETRIES = "0";
+      input.options.persistSession = false;
+      input.options.stderr = (chunk: string) => {
+        // Reassemble before redaction because the pipe can split a key.
+        stderr += chunk;
+        capture();
+      };
+    }
     const query = sdk.query(input);
     return new Proxy(query, { get(target, prop) {
       if (prop === Symbol.asyncIterator) return async function* () {
         for await (const item of target) {
           const m = item as Row;
+          if (row.provider === "claude") {
+            if (m.type === "system" && m.subtype === "init")
+              row.sdk_api_key_source = m.apiKeySource === "ANTHROPIC_API_KEY" ? "ANTHROPIC_API_KEY" : "other_or_unknown";
+            if (m.message?.model === "<synthetic>" || m.error || m.message?.error || m.is_error || m.errors?.length) {
+              const content = m.message?.content;
+              const message = Array.isArray(content) ? content.map(part => part.text).filter(Boolean).join(" ") : content;
+              capture([message, m.error, m.message?.error, m.errors, m.is_error ? m.result : null]
+                .filter(Boolean).map(v => typeof v === "string" ? v : JSON.stringify(v)).join(" "));
+            }
+          }
+          if (row.provider === "claude" && (
+            (m.type === "rate_limit_event" && m.rate_limit_info?.status === "rejected") ||
+            /\b(429|529)\b|rate.limit|overload/i.test(JSON.stringify([m.error, m.errors,
+              m.is_error && m.result, m.message?.error, (m.error || m.message?.model === "<synthetic>") && m.message?.content])))) {
+            row.failure_class = "rate_limited";
+            throw Error("rate_limited");
+          }
           if (m.type === "assistant") {
             row.author_turns++;
             const model = m.message?.model;
@@ -195,7 +239,11 @@ async function trial(row: Row, f: Row, root: string) {
   const stub = row.provider === "stub", mini = row.provider === "qwen4";
   const endpoint = mini ? "http://127.0.0.1:8080" : "https://api.anthropic.com";
   const apiKey = stub ? "stub-no-network" : mini
-    ? readFileSync(process.env.PIECES_MINI_KEY_FILE!, "utf8").trim() : process.env.ANTHROPIC_API_KEY;
+    ? readFileSync(process.env.PIECES_MINI_KEY_FILE!, "utf8").trim() : readFileSync(0, "utf8").trim();
+  if (!stub && !mini && !/^sk-ant-api[\w-]+$/.test(apiKey)) {
+    row.failure_class = "credential_delivery";
+    return;
+  }
   if (!apiKey || (!stub && !mini && !(row.budget > 0))) throw Error("grant unavailable");
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
   git("init", "-q", "-b", "main");
@@ -244,7 +292,14 @@ async function trial(row: Row, f: Row, root: string) {
       }
       try { await submit({ ...valid, main_csx: "return MissingBenchmarkSymbol();" }); }
       catch (err) { if (row.refusals[0]?.rule !== "V18") throw err; }
-      await submit(valid);
+      // AuthorLoop writes new Date() and changeSetId into tool.json. Freeze only
+      // this isolated stub submission so the full staged bytes can be compared.
+      const clock = globalThis.Date;
+      globalThis.Date = new Proxy(clock, {
+        construct: (target, args) => Reflect.construct(target, args.length ? args : ["2026-12-12T00:00:00Z"]),
+      });
+      try { await submit(valid); }
+      finally { globalThis.Date = clock; }
       delete row.stub_error;
       row.author_turns = 2;
       row.model_observed = "stub";
@@ -252,7 +307,7 @@ async function trial(row: Row, f: Row, root: string) {
     }
     return runBranchTargetSession({ ...input, submitBranchToolProposal: submit }, {
       timeoutMs: row.author_timeout * 1000,
-      sdkImport: async () => observeSdk(await import(["@anthropic-ai", "claude-agent-sdk"].join("/")), row, endpoint),
+      sdkImport: async () => observeSdk(await import(["@anthropic-ai", "claude-agent-sdk"].join("/")), row, endpoint, apiKey),
     });
   };
   const loop = new AuthorLoop(ports, runner);
@@ -267,7 +322,8 @@ async function trial(row: Row, f: Row, root: string) {
     if (decision?.[1] === "net48") row.net48_decision = decision[2];
   };
   const request = {
-    changeSetId: randomUUID(), expectedBaseSha: base, platformRelease: "benchmark",
+    changeSetId: stub ? "00000000-0000-4000-8000-000000000001" : randomUUID(),
+    expectedBaseSha: base, platformRelease: "benchmark",
     workspaceContractDigest: hash("pieces-ab-v1"), idempotencyKey: randomUUID(),
     target: "branch" as const, toolName: f.tool_name,
     credentialGrant: { kind: "api_key" as const, apiKey, model: row.model_requested, ...(mini ? { baseUrl: endpoint } : {}) },
@@ -285,8 +341,13 @@ async function trial(row: Row, f: Row, root: string) {
     row.compile_history = e.compile?.compile_attempts ?? [];
     row.failure_rule = row.refusals.at(-1)?.rule ?? null;
     if (stub) row.stage_error = e.message?.slice(0, 400);
+    if (row.provider === "claude" && !row.provider_error && !row.model_observed)
+      row.provider_error = redactProvider(String(e.message ?? err)).slice(0, 500);
+    if (row.failure_class === "credential_delivery") return;
     const unavailable = row.compile_decisions.some((s: string) => s.includes("unavailable"));
-    if (e.status === 402) row.failure_class = "budget_exhausted";
+    if (row.failure_class === "rate_limited" || e.status === 429 || e.status === 529 ||
+        /rate.limit|overload|\b(429|529)\b/i.test(String(e.message))) row.failure_class = "rate_limited";
+    else if (e.status === 402) row.failure_class = "budget_exhausted";
     else if (performance.now() - start >= row.author_timeout * 1000) row.failure_class = "author_timeout";
     else if (!e.reason?.code || unavailable || row.provider_mismatch || !row.model_observed || !row.events.includes("model"))
       row.failure_class = "infrastructure";
@@ -336,9 +397,15 @@ async function trial(row: Row, f: Row, root: string) {
   if (stub && !row.semantic_ok) row.debug = { log: doc.log, returned: doc.returned, element: doc.elements?.[0], error: doc.error };
 }
 
-if (process.platform !== "darwin" || execFileSync("scutil", ["--get", "LocalHostName"], {encoding:"utf8"}).trim().toLowerCase() !== "evans-mac-mini")
-  throw Error("Mac mini only");
 const row: Row = JSON.parse(process.argv[2]);
+const laptops = new Map([["zachs-laptop", "zwlaptop"], ["kevs-laptop", "kevs-laptop"]]);
+const allowed = process.platform === "darwin"
+  ? row.host === "mac-mini" && execFileSync("scutil", ["--get", "LocalHostName"], {encoding:"utf8"}).trim().toLowerCase() === "evans-mac-mini"
+  : process.platform === "win32" && laptops.get(row.host) === hostname().toLowerCase() && row.provider !== "qwen4";
+if (!allowed || typeof row.pieces !== "boolean" ||
+    (row.provider === "claude" && (row.model_requested !== "claude-sonnet-5-5" || !(row.budget > 0 && row.budget <= 50))) ||
+    (row.provider === "stub" && (row.model_requested !== "stub" || row.request_id !== "P01" || row.rep !== 1)))
+  throw Error("trial host or selection mismatch");
 const fixture = readFileSync("scripts/piecesAb.fixtures.json");
 if (hash(fixture) !== row.fixture_sha256 || (row.pieces ? "on" : "off") !== process.env.LEAF_BRANCH_PIECES ||
     !["stub", "claude", "qwen4"].includes(row.provider) || row.dry_run !== (row.provider === "stub"))
@@ -354,5 +421,5 @@ catch (err) {
   row.total_ms = performance.now() - start;
   row.compile_retries = Math.max(0, row.compile_attempts - 1);
   rmSync(root, {recursive: true, force: true});
-  process.stdout.write(JSON.stringify(row) + "\n");
+  process.stdout.write(redactProvider(JSON.stringify(row)) + "\n");
 }
