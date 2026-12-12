@@ -130,7 +130,8 @@ function badgeFor(usage) {
   if (!name) return null
   const label = typeof usage?.provider_label === 'string' ? usage.provider_label.trim().slice(0, BADGE_LABEL_MAX) : ''
   const local = provider === 'anthropic_compatible' || provider === 'openai_compatible'
-  const where = local ? 'local' : provider === 'anthropic' ? 'API' : provider === 'openai' ? 'OpenAI' : null
+  const where = local ? 'local' : provider === 'anthropic' ? 'API' : provider === 'openai' ? 'OpenAI'
+    : provider === 'gateway' ? (usage.gateway_preset === 'opencode_zen' ? 'OpenCode Zen' : 'OpenRouter') : null
   return { name, where, local, title: label || null, text: where ? `${name} · ${where}` : name }
 }
 
@@ -170,5 +171,10 @@ export function modelBadge(usage, { showCost = false } = {}) {
   const badge = badgeFor(usage)
   if (!badge) return null
   const cost = showCost ? replyCost(usage) : null
+  if (showCost && ['openai', 'gateway'].includes(usage?.provider)) {
+    const reported = usage.list_price?.cost_source === 'provider'
+    const amount = cost === null ? null : cost.toLocaleString('en-US', { maximumFractionDigits: 9 })
+    return { ...badge, costLabel: amount === null ? 'Cost unknown' : `$${amount} ${reported ? 'reported' : 'estimated'}` }
+  }
   return { ...badge, costLabel: cost === null ? null : formatEstimatedUsd(cost, { compact: true }) }
 }

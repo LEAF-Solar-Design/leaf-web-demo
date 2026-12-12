@@ -239,7 +239,7 @@ function ReplyModelBadge({ usage, showCost }) {
     >
       {badge.text}
       {badge.costLabel && (
-        <span data-testid="converse-reply-cost" title="Estimate from list prices, not a bill">
+        <span data-testid="converse-reply-cost" title={badge.costLabel.includes('reported') ? 'Reported by the provider' : 'Estimate from list prices, not a bill'}>
           {' · '}{badge.costLabel}
         </span>
       )}

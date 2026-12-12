@@ -24,13 +24,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import urllib.parse
 from datetime import datetime
 from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 import deps
 from envelopes import DEFAULT_HTTP_STATUS, ErrorCode, err_envelope, with_envelope_fields
@@ -56,10 +57,22 @@ class GrantActivateRequest(BaseModel):
 
 
 class ModelRouteRequest(BaseModel):
-    """Workspace model switch. Only the two supported choices; unknown fields refuse."""
+    """Workspace model switch. Only server-defined providers and model IDs."""
     model_config = ConfigDict(extra="forbid")
 
-    choice: Literal["claude", "local_mini", "openai"]
+    choice: Literal["claude", "local_mini", "openai", "gateway"]
+    preset: Optional[Literal["openrouter", "opencode_zen"]] = None
+    model: Optional[str] = None
+    effort: Optional[Literal["low", "medium", "high"]] = None
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if self.choice == "gateway":
+            if not self.model or not re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", self.model):
+                raise ValueError("Invalid gateway model")
+        elif self.model_fields_set - {"choice"}:
+            raise ValueError("Unexpected model settings")
+        return self
 
 
 def _harness_url() -> str:
@@ -420,10 +433,65 @@ def _model_route_body(harness_json: Any) -> Dict[str, Any]:
             if not isinstance(option, dict):
                 continue
             options.append({k: option[k] for k in _MODEL_ROUTE_OPTION_KEYS if k in option})
+    extra = {}
+    gateway = hj.get("gateway")
+    if isinstance(gateway, dict):
+        extra["gateway"] = {k: gateway[k] for k in ("preset", "model", "effort", "author_supported")
+                            if type(gateway.get(k)) in (str, bool)}
+    if isinstance(hj.get("gateway_presets"), list):
+        extra["gateway_presets"] = [{k: p[k] for k in ("id", "label", "available")
+                                     if type(p.get(k)) in (str, bool)}
+                                    for p in hj["gateway_presets"] if isinstance(p, dict)]
     return with_envelope_fields({
+        **extra,
         "choice": choice if isinstance(choice, str) else "claude",
         "options": options,
     })
+
+
+def _gateway_rejection(response):
+    status = response.status_code if response.status_code in (400, 403, 409, 429) else 503
+    try:
+        code = response.json()["error"]["code"]
+    except (ValueError, KeyError, TypeError):
+        code = None
+    if code not in ("provider_model_tools_required", "provider_auth_unavailable", "provider_cost_unknown",
+                    "provider_model_author_unsupported", "llm_rate_limited", "llm_quota_exhausted",
+                    "invalid_effort", "invalid_gateway_route", "invalid_gateway_preset"):
+        code = "provider_temporarily_unavailable"
+    retry = getattr(response, "headers", {}).get("Retry-After", "")
+    return JSONResponse(status_code=status, content={"error": {"code": code}},
+                        headers={"Retry-After": retry} if re.fullmatch(r"[0-9]{1,6}", retry) else {})
+
+
+@router.get("/api/tenant/model-route/models")
+def gateway_models(preset: Literal["openrouter", "opencode_zen"] = "openrouter",
+                   tenant=Depends(_require_grant_owner)):
+    import requests
+    import broker_client
+    url = _model_route_url(str(tenant))
+    if not url:
+        return _unreachable("Model catalog unavailable")
+    try:
+        response = requests.get(f"{url}/models?preset={preset}", headers=broker_client.harness_headers(),
+                                timeout=30, allow_redirects=False)
+        if response.status_code != 200:
+            return _gateway_rejection(response)
+        rows = response.json()["models"]
+        if not isinstance(rows, list):
+            raise ValueError()
+    except (requests.RequestException, KeyError, TypeError, ValueError):
+        return _unreachable("Model catalog unavailable")
+    models = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("supports_tools") is not True or not isinstance(row.get("id"), str):
+            continue
+        model = {k: row[k] for k in ("id", "label", "supports_tools", "author_supported", "context_length")
+                 if type(row.get(k)) in (str, bool, int)}
+        efforts = row.get("efforts")
+        model["efforts"] = [e for e in efforts if e in ("low", "medium", "high")] if isinstance(efforts, list) else []
+        models.append(model)
+    return deps.tenant_echo(with_envelope_fields({"models": models}), tenant)
 
 
 @router.get("/api/tenant/model-route")
@@ -460,12 +528,14 @@ def set_model_route(req: ModelRouteRequest, tenant=Depends(_require_grant_owner)
         import broker_client
         r = requests.put(
             url,
-            json={"choice": req.choice},
+            json=req.model_dump(exclude_none=True),
             headers=broker_client.harness_headers(),
             timeout=30,
         )
     except Exception as exc:  # noqa: BLE001
         return _unreachable(f"harness request failed: {type(exc).__name__}")
+    if req.choice == "gateway" and r.status_code != 200:
+        return _gateway_rejection(r)
     if r.status_code >= 500:
         return _unreachable(f"harness returned HTTP {r.status_code}")
     if r.status_code == 409:

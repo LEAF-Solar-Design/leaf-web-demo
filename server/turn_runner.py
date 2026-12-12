@@ -1462,6 +1462,10 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         msg = body.get("message") or (body.get("error") or {}).get("message")             or f"harness refused the confirmation (HTTP {resp.status_code})"
         status = resp.status_code
         resp.close()
+        if body.get("errorCode") in ("provider_credential_grant_conflict", "provider_model_tools_required",
+                                     "provider_auth_unavailable", "provider_cost_unknown",
+                                     "provider_model_author_unsupported", "provider_context_exceeded"):
+            raise _rejected(409, body["errorCode"], msg, approval_unredeemed=True)
         if status == 410:
             raise _rejected(410, ErrorCode.CONFIRMATION_EXPIRED, msg, approval_unredeemed=True)
         raise _rejected(409, ErrorCode.BAD_PARAMS, msg, approval_unredeemed=True)

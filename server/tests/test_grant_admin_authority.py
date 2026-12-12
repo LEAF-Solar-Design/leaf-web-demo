@@ -239,7 +239,10 @@ def test_model_route_put_forwards_choice_only(monkeypatch, choice):
     assert r.json()["choice"] == choice
 
 
-@pytest.mark.parametrize("payload", [{"choice": "gpt"}, {"choice": "claude", "extra": 1}])
+@pytest.mark.parametrize("payload", [{"choice": "gpt"}, {"choice": "claude", "extra": 1},
+                                      {"choice": "gateway", "model": "x", "api_key": "synthetic"},
+                                      {"choice": "gateway", "model": "x", "base_url": "https://example.invalid"},
+                                      {"choice": "gateway", "model": "x", "preset": "invalid"}])
 def test_model_route_put_rejects_unknown_choice(monkeypatch, payload):
     calls = []
     client = _model_route_client(monkeypatch, _HarnessResponse(200, _ROUTE_BODY), calls)
@@ -264,7 +267,8 @@ def test_model_route_put_harness_conflict_is_409(monkeypatch):
 
 
 def test_model_route_routes_use_owner_dependency():
-    routes = [r for r in tenant_router.router.routes if r.path == "/api/tenant/model-route"]
+    routes = [r for r in tenant_router.router.routes if r.path in ("/api/tenant/model-route", "/api/tenant/model-route/models")]
+    assert len(routes) == 3
     assert {m for r in routes for m in r.methods} == {"GET", "PUT"}
     for route in routes:
         assert any(dep.call is tenant_router._require_grant_owner for dep in route.dependant.dependencies)

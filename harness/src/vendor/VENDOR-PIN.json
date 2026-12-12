@@ -3,7 +3,7 @@
   "downstream_overlays": {
     "agent/authorLoop.ts": {
       "reason": "w22-d2b2: registered-base revision checks on every submission and final result; retire when upstream includes equivalent behavior. GTA: a terminal provider auth refusal (oauth_org_not_allowed, authentication_failed) makes the refused account ineligible until relink or admin activate; upstream candidate, retire when upstream includes equivalent behavior. SBT (#3553/#3554): Branch authoring target routing; downstream only, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Bind the Studio and Branch sessions to the approved tool name. Retire when upstream includes equivalent behavior. SIA-W2-STATUS: Report bounded Branch compile attempts when staging finishes. Retire when upstream includes equivalent behavior. SCD-2: Revalidate and recompile decoded operators before binding and disclosing the accepted source; downstream only, retire when upstream includes equivalent behavior. SCD-3: report decoded-recheck diagnostics in the refusal message; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-G (#3921): with the composition flag trustRunnerAuthRefusals, a Studio build reads only the runner's exact oauth_org_not_allowed/authentication_failed refusal before the untrusted mark and settles the grant with it; upstream candidate, retire when upstream includes equivalent behavior. #4046: author job stage progress logs at info level, errors stay on stderr; upstream candidate, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. LQB: local_model_busy typed error when a routed local model times out at the edge; downstream only. Studio: add vetted C# signatures to Branch call errors until upstream provides equivalent repair hints.",
-      "sha256": "9192d018bdd1f6328a7d34a74e5bb85402d3a071631a1804fefc2ead67db105c"
+      "sha256": "0392428b43b3d734df01306443c557674f32fd1472e17b88a1bee5ff66b16de4"
     },
     "agent/leafStd.ts": {
       "reason": "Studio AutoCAD C# pieces and rectangular fit. Retire after upstream includes this library.",
@@ -39,7 +39,7 @@
     },
     "ports/impl/envScrub.ts": {
       "reason": "R-H1-ANTHROPIC-COMPATIBLE: scrub named provider credentials including LEAF_PROVIDER_KEY_MINI from subprocess environments; retire when upstream includes equivalent behavior. HARDEN-ENVSCRUB (12-02): scrub database URLs, connection strings, DSNs and libpq PG* keys from subprocess environments; retire when upstream includes equivalent behavior.",
-      "sha256": "72bee1833062f58d189ee55783156efdac564e444374055de407617d21471265"
+      "sha256": "5f2fcd87ea4a28207ce28def7da7029100222c3456077a31d62f8678874a5c05"
     },
     "ports/impl/forgeRemoteAuthority.ts": {
       "reason": "SEL-316d: initialize passes safe.directory for the bare cache when it sets the tenant origin (root-owned EFS cache under the harness uid); retire when upstream includes equivalent behavior.",
@@ -79,11 +79,11 @@
     },
     "ports/index.ts": {
       "reason": "Studio staging OpenAI chat route option. AppRunClient finishProject/projectCompletionStatus and app SDK session ports (rebased onto mushy-code ad209705 by AD4; upstream candidate); three-way adopted integration tools from 9688808ab12645c21ced9b99fd4ee0f82016a6a1; three-way adopted read-only action catalog from 5d1d63245ba8ea9f03e3a4f78fb89c1019a907f0 P-182: GrantDiagnostic.backend admits vault. BSP47: three-way adopted canonical Solar solve transport from protected merged mushy-code 0bc80de1f37530aeb4cd0456643a3acffb2d9594. BSP52: incrementally adopted bounded platform source ranges from protected merged mushy-code 3a7ad5346ca6a97e0a26ef84fed5bfdd90b9d407 using prior protected adoption 0bc80de1f37530aeb4cd0456643a3acffb2d9594. GTA: a terminal provider auth refusal (oauth_org_not_allowed, authentication_failed) makes the refused account ineligible until relink or admin activate; upstream candidate, retire when upstream includes equivalent behavior. SBT (#3553): author_tool target branch. #3560: SpineConverseRunner.promptBudgetChars for small-context runners; downstream only, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SIA-W2-HARNESS: add propose_plan to the spine tool catalog and questions_required and plan_proposed to ConverseEventType for plan-mode sessions. Retire when upstream includes equivalent behavior. SIA-W2-BIND: Carry the approved toolName on stage requests. Retire when upstream includes equivalent behavior. R-H1-ANTHROPIC-COMPATIBLE: tenant-scoped Anthropic endpoint and model grants; retire when upstream includes equivalent behavior. R2-G (#3921): HarnessPortsBase.trustRunnerAuthRefusals composition flag; upstream candidate, retire when upstream includes equivalent behavior. O02-F1: bounded project-original inspection and digest-bound material import ports; upstream candidate, retire when upstream includes equivalent behavior. O02-F1c: require a visible truncation flag on project-original inspection; retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. MSW (model-switch): ModelRouteAdmin port and api_key grant label for the staging workspace model switch; downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "f06fa2b5b255119e2d4d99d97de2bfba272646e404000186b00b44cd0d1fd8fa"
+      "sha256": "6cf350b391cf7371e784c5455bd4347330c56a3b63b47496b997483a9d9d85fb"
     },
     "agent/branchTargetPrompt.ts": {
       "reason": "SBT (#3553/#3554): Branch authoring target prompt; downstream-only file, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Report V-name when the final Branch proposal uses a different name. Retire when upstream includes equivalent behavior. R-H1-ANTHROPIC-COMPATIBLE: tenant-scoped Anthropic endpoint and model grants; retire when upstream includes equivalent behavior. SCD: allowlist trap list and area-marks example; downstream only, retire when upstream includes equivalent behavior. SCD-2: Keep accepted submissions through bounded SDK shutdown with honest usage and clarify V15 and outlined area marks; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-11: x-leaf-pick object-pick declaration, corner-marks example and the pick host API floor; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. Local Branch authoring: add model-independent submission and geometry hints on compatible endpoints. Retire when upstream includes equivalent behavior.",
-      "sha256": "3bef6e1bada0fdfc5a2518cf7c720e280a2b2ff1bbb520dfe91f3308e2413243"
+      "sha256": "278e20ad41c70b9b50553ac6b97441203669fafedb014c8822eba87f535ffc18"
     },
     "agent/archicadTargetPrompt.ts": {
       "reason": "SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
@@ -119,7 +119,7 @@
     }
   },
   "files": {
-    "agent/authorLoop.ts": "9192d018bdd1f6328a7d34a74e5bb85402d3a071631a1804fefc2ead67db105c",
+    "agent/authorLoop.ts": "0392428b43b3d734df01306443c557674f32fd1472e17b88a1bee5ff66b16de4",
     "agent/captureGuards.ts": "ae3e2e735196115235678411a942a5a99eeec0d6f8769b920e034b9d1a73e911",
     "agent/leafStd.ts": "f5b0a0de95447c016a324d39828bd5993ca2591b1afc34f27b7aff3ded6b91ec",
     "agent/systemPrompt.ts": "ada3c2609a728c252bad525d843b1d1901278407c0e1004342a7dcfa936b0813",
@@ -152,7 +152,7 @@
     "ports/impl/conversationManager.ts": "423899c87e552aef85fb8b4b14f78a25a8813284adff56fb0b32946b7032ce4e",
     "ports/impl/converseSdkRunner.ts": "a89cc22c8ba6a8b6b03817102af13c26024709625fc171abe7b84011053904df",
     "ports/impl/e2bAgentRunner.ts": "3d89898c95e45e366107a10faa4ea1396f6aaa74242c3c2bacf55cd1add53a94",
-    "ports/impl/envScrub.ts": "72bee1833062f58d189ee55783156efdac564e444374055de407617d21471265",
+    "ports/impl/envScrub.ts": "5f2fcd87ea4a28207ce28def7da7029100222c3456077a31d62f8678874a5c05",
     "ports/impl/escalationOutbox.ts": "f5b33fd43b776574d1a90fdccc4adbc9dfc2d1e3f540f4f9ae07c2ba7eb4ec5b",
     "ports/impl/forgeRemoteAuthority.ts": "e6dfbced8cd35c6398edde1482405e9e4c1d710c05010279bf723ee5f357e3ee",
     "ports/impl/gitWorker.ts": "efc5cdd3e199857fa6f40673091f6b56d1c398259c39f48270f03955867893e0",
@@ -176,7 +176,7 @@
     "ports/impl/tenantChangeRepo.ts": "58b125b5c4c4b7aecab3351031c951cbde849a38f5b263c674e9c41ef6b1d87f",
     "ports/impl/tenantDocumentRepo.ts": "6a14af5fe958159b0dbf5594d1cb020481726c8128e4c88209be22af2527308a",
     "ports/impl/tenantRepoProvider.ts": "33d306fee4e3506468b0494a2d6319a96da295c5c38563f8daf7e441fe5a8bfc",
-    "ports/index.ts": "f06fa2b5b255119e2d4d99d97de2bfba272646e404000186b00b44cd0d1fd8fa",
+    "ports/index.ts": "6cf350b391cf7371e784c5455bd4347330c56a3b63b47496b997483a9d9d85fb",
     "ports/integrationTools.ts": "5dd38008c3abeae5b84235c84fa5f2465f85a78110f8ef79814251e0b6dc7735",
     "ports/labDocumentPort.ts": "5af5dd550c66eceffa5321bf32b9525eac26ee9350642977010fafa4420b3578",
     "ports/modelAllowlist.ts": "2f99b8dabd31d82663c0553b6abbb0e1a00614e9e24f3dabeeb16247606f0ef1",
@@ -189,7 +189,7 @@
     "registry/viewChecks.ts": "3857c4fc443dc77216e013122067fd7d95c1463fe6261e897e0c08931ee3fc38",
     "testing/conformance.ts": "8cf4ee5c7433ebc281b4eb7d20a73da93845baa6d64f5402808de182e5050e0a",
     "testing/index.ts": "c2435ab88514485bded5b3422be0b10945e36a3b3e43a96bedb63a4a63c6c3c5",
-    "agent/branchTargetPrompt.ts": "3bef6e1bada0fdfc5a2518cf7c720e280a2b2ff1bbb520dfe91f3308e2413243",
+    "agent/branchTargetPrompt.ts": "278e20ad41c70b9b50553ac6b97441203669fafedb014c8822eba87f535ffc18",
     "agent/archicadTargetPrompt.ts": "b6eeee7ef6524f175c374a1f09d92c586f9ef27ee2f41de252f4c2e2ec2e0e06",
     "agent/tools/submitBranchToolProposal.ts": "1eb7ee8e6b1e0bd15e6d9b81f85cb922cec0a85d0ab96e34d59a2491f6c37885",
     "registry/api-allowlist.json": "42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5",

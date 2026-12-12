@@ -307,11 +307,16 @@ def _finite_cost(value: Any) -> float | None:
 _HARNESS_PRE_MODEL_REFUSAL_STATUSES = frozenset({400, 401, 403, 404, 409, 429})
 
 
-def _record_openai_author_turns(tenant_id: str, change: ChangeSet, body: Any, *, failed: bool) -> None:
+def _record_provider_author_turns(tenant_id: str, change: ChangeSet, body: Any, *, failed: bool) -> None:
     """Meter the paid model steps of this stage invocation, including refused proposals."""
-    turns = body.get("openai_author_turns") if isinstance(body, dict) else None
-    if not isinstance(body, dict) or "openai_author_turns" not in body:
+    if not isinstance(body, dict):
         return
+    # Older harnesses emitted token counts only for native GPT-5.
+    legacy = "provider_author_turns" not in body
+    key = "openai_author_turns" if legacy else "provider_author_turns"
+    if key not in body:
+        return
+    turns = body[key]
     try:
         if not isinstance(turns, list) or not turns or len(turns) > 24:
             raise ValueError("invalid author turns")
@@ -323,11 +328,23 @@ def _record_openai_author_turns(tenant_id: str, change: ChangeSet, body: Any, *,
             incoming, outgoing = step.get("input_tokens"), step.get("output_tokens")
             if not all(type(n) is int and 0 <= n < 10**15 for n in (incoming, outgoing)):
                 raise ValueError("invalid token counts")
-            fields = api_cost_meter.usage_record_fields({
-                "provider": "openai", "model": "gpt-5",
-                "input_tokens": incoming, "output_tokens": outgoing,
-                "cost_tokens": incoming + outgoing,
-            }, dispatch_source=None)
+            provider = step.get("provider", "openai" if legacy else None)
+            model = step.get("model", "gpt-5" if legacy else None)
+            if provider not in ("openai", "gateway") or not isinstance(model, str) or not model:
+                raise ValueError("invalid author identity")
+            if provider == "gateway" and step.get("gateway_preset") not in ("openrouter", "opencode_zen"):
+                raise ValueError("invalid gateway preset")
+            usage = {k: step[k] for k in ("gateway_preset", "provider_request_id", "cost_source",
+                                          "usage_incomplete", "total_cost_usd", "cache_read_input_tokens")
+                     if k in step}
+            usage.update(provider=provider, model=model, input_tokens=incoming,
+                         output_tokens=outgoing, cost_tokens=incoming + outgoing)
+            if "cache_read_input_tokens" not in usage and legacy:
+                usage["cache_read_input_tokens"] = 0
+            fields = api_cost_meter.usage_record_fields(usage, dispatch_source=None)
+            if api_cost_meter.estimate_turn_cost(fields)["unmetered"]:
+                fields["cost_source"] = "unknown"
+                body["author_spend_unknown"] = True
             if not agent_ledger.append({
                 "tenant_id": tenant_id, "session_id": change.change_set_id,
                 "turn_id": str(uuid4()), "tools_called": ["branch_author"],
@@ -3244,7 +3261,10 @@ class CustomizationService:
             fields["without_services"] = True
         return fields
 
+    _BUILD_TOKEN_LIMIT = "This build exceeded its token limit."
     _SAFE_HARNESS_REASONS = (
+        re.compile(r"(?:OpenAI|Gateway) tool building is staging-only"),
+        re.compile(re.escape(_BUILD_TOKEN_LIMIT)),
         re.compile(
             r"Agent SDK auth failure: "
             r"(?:authentication_failed|oauth_org_not_allowed|billing_error)"
@@ -3444,7 +3464,7 @@ class CustomizationService:
             response.raise_for_status()
             body = response.json()
             if target == "branch":
-                _record_openai_author_turns(tenant_id, change, body, failed=False)
+                _record_provider_author_turns(tenant_id, change, body, failed=False)
         except StageBaseMismatchError:
             raise
         except Exception as exc:
@@ -3458,7 +3478,7 @@ class CustomizationService:
                 except Exception:  # noqa: BLE001 - an unparseable body reports no spend
                     failed_body = None
                 if target == "branch":
-                    _record_openai_author_turns(tenant_id, change, failed_body, failed=True)
+                    _record_provider_author_turns(tenant_id, change, failed_body, failed=True)
                 spent = _author_cost_usd(failed_body)
                 failed_error = failed_body.get("error") if isinstance(failed_body, dict) else None
                 # Money path (F13), fails toward charging: $0 only for a refusal that is
@@ -3512,7 +3532,7 @@ class CustomizationService:
                 # worker fails immediately, carrying the harness's reason for
                 # stage status to surface.
                 error = CustomizationServiceError(
-                    "customization_author_job_failed", 502,
+                    "customization_author_job_failed", 422 if reason == CustomizationService._BUILD_TOKEN_LIMIT else 502,
                     diagnostic_code="harness_stage_job_failed", cause=exc,
                 )
                 if without_services:

@@ -4,6 +4,7 @@
 // server-recorded stamp on turn_usage.
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
+import { ProviderSpend, ceiling, rates } from "../src/ports/impl/providerSpend.js";
 
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { byokEffortOptions } from "../src/agent/byokEffort.js";
@@ -19,6 +20,26 @@ const BASE = { tenant_id: "acme", session_id: "s1", turn_id: "t1", drawing_id: "
 const OWN_KEY = { kind: "api_key", api_key: "sk-ant-api03-test-key-value-0000" };
 
 describe("BYOK wire allowlist", () => {
+  it("keeps the direct request reservation on missing usage and enforces cumulative cost", () => {
+    const env = { LEAF_STUDIO_PROVIDER_MAX_USD: "2", LEAF_TURN_BUDGET_MAX_USD: "1" };
+    const identity = { provider: "openai" as const, model: "gpt-5" };
+    expect(() => ceiling({})).toThrow("provider_cost_unknown");
+    const spend = new ProviderSpend(identity, rates["gpt-5"], ceiling(env, 0.51));
+    expect(spend.reserve()).toBe(1000);
+    spend.settle({ input_tokens: 1000, output_tokens: 100, input_tokens_details: { cached_tokens: 200 } });
+    expect(spend.summary().total_cost_usd).toBe(0.002025);
+    expect(spend.reserve()).toBe(797);
+    expect(() => spend.settle()).toThrow("provider_cost_unknown");
+    expect(spend.summary()).toMatchObject({ usage_incomplete: true, total_cost_usd: 0.002025 });
+    expect(() => spend.reserve()).toThrow("provider_cost_unknown");
+    const excess = new ProviderSpend(identity, rates["gpt-5"], ceiling(env));
+    excess.reserve();
+    excess.settle({ input_tokens: 10, output_tokens: 2, cost: 1.01 });
+    expect(excess.summary().total_cost_usd).toBe(1.01);
+    expect(() => excess.check()).toThrow("provider_cost_unknown");
+    expect(() => excess.reserve()).toThrow("provider_cost_unknown");
+  });
+
   it("accepts effort and the BYOK-only model only with an api_key credential_grant", () => {
     const ok = validateConverseTurnInput({
       ...BASE, credential_grant: OWN_KEY, model: "claude-opus-5-5", effort: "xhigh",

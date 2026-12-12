@@ -234,7 +234,7 @@ export function CostMeterPanel({ meter, onClose }) {
 
       <p id="cost-meter-description" className="cost-meter-disclaimer">
         Estimate from list prices, not a bill
-        <br />Studio conversation API usage only. Periods are UTC.
+        <br />Studio conversations and Branch builds. Periods are UTC.
       </p>
 
       {meter.loading && <p role="status">Loading spend...</p>}
@@ -273,6 +273,14 @@ export function CostMeterPanel({ meter, onClose }) {
           )}
 
           <section className="cost-meter-section" aria-labelledby="cost-meter-by-model">
+            {!!meter.summary?.by_provider?.length && <>
+              <h3>By provider</h3>
+              <ul className="cost-meter-list">
+                {meter.summary.by_provider.map(row => <li key={row.provider}>
+                  {row.provider} {formatEstimatedUsd(row.total_usd) ?? 'Cost unknown'}
+                </li>)}
+              </ul>
+            </>}
             <h3 id="cost-meter-by-model">By model</h3>
             {byModel === null && <p className="cost-meter-note">Unavailable for this period.</p>}
             {byModel !== null && byModel.length === 0 && <p className="cost-meter-note">No model usage in this period.</p>}
@@ -324,7 +332,7 @@ export function CostMeterPanel({ meter, onClose }) {
                       <span className="cost-meter-turn-credential">{readableCredential(turn?.credential)}</span>
                       <span className="cost-meter-turn-tokens">{tokens === null ? 'tokens unknown' : `${tokens} tokens`}</span>
                       <span className="cost-meter-turn-cost">
-                        {cost ?? 'unavailable'}
+                        {turn?.cost_source === 'provider' ? `$${turn.cost_usd} reported` : cost ?? 'unavailable'}
                         {turn?.unmetered === true ? ' (unmetered)' : ''}
                       </span>
                     </li>

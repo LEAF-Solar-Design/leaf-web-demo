@@ -1,3 +1,5 @@
+import { gatewayRecord, resolveGateway, ProviderError } from "./gatewayProvider.js";
+import { ProviderSpend, rates, ceiling } from "./providerSpend.js";
 // The one per-tenant runner factory both harness entrypoints (src/server.ts startReal and the
 // container entrypoint scripts/serve.ts) hand to SpineTurnAdapter as `tenantRunnerFor`.
 //
@@ -21,7 +23,7 @@ export const TENANT_PROVIDER_PROMPT_BUDGET_CHARS = 16_000;
 type ChatRoute = { runner: SpineConverseRunner; secrets: string[] };
 export interface TenantRunnerFor {
   (tenantId: string, grant: AgentGrant): Promise<ChatRoute | null>;
-  openAiChat?: (tenantId: string) => Promise<ChatRoute | null>;
+  directChat?: (tenantId: string, conflict?: boolean, budget?: number, operation?: string) => Promise<(ChatRoute & { spend: ProviderSpend }) | null>;
 }
 
 export interface TenantRunnerForOptions {
@@ -53,16 +55,22 @@ export function createTenantRunnerFor(options: TenantRunnerForOptions): TenantRu
       }),
     };
   };
-  compatible.openAiChat = async (tenantId) => {
-    if (!isOpenAiChat(await store.get(tenantId))) return null;
-    const apiKey = openAiChatKey(tenantId, env);
+  compatible.directChat = async (tenantId, conflict, budget, operation) => {
+    const raw = await store.get(tenantId);
+    const route = gatewayRecord(raw);
+    if (!route && !isOpenAiChat(raw)) return null;
+    if (conflict) throw new ProviderError("provider_credential_grant_conflict");
+    const gateway = route ? await resolveGateway(tenantId, route, env) : undefined;
+    const apiKey = gateway?.apiKey ?? openAiChatKey(tenantId, env);
     if (!apiKey) throw new TenantProviderConfigError("OpenAI chat unavailable");
+    const spend = new ProviderSpend(route
+      ? { provider: "gateway", gateway_preset: route.preset, model: route.model }
+      : { provider: "openai", model: "gpt-5" }, gateway?.rate ?? rates["gpt-5"], ceiling(env, budget), operation);
     return {
-      secrets: [apiKey],
+      spend, secrets: [apiKey],
       runner: new OpenAiConverseRunner({
-        // The in-process facade ignores the SDK child env. Never put the bearer there.
         grant: { kind: "api_key", apiKey: "" },
-        apiKey, model: "gpt-5",
+        apiKey, model: spend.identity.model, direct: { apiKey, spend, gateway },
         ...(standardServicesResolver ? { standardServicesResolver } : {}),
       }),
     };

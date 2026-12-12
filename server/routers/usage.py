@@ -158,7 +158,7 @@ def _cost_response(tenant, period, limit, *, admin=False):
             body["today"] = narrower["today"]
             if period in (key, "today"):
                 fields = ("top_tenants", "tenant_count") if admin else (
-                    "by_model", "by_credential", "recent_turns")
+                    "by_model", "by_credential", "by_provider", "recent_turns")
                 for field in fields:
                     body[field] = narrower[field]
     except Exception:

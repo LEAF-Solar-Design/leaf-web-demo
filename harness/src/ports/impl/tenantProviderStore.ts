@@ -1,3 +1,5 @@
+import { catalog, gatewayOptions, gatewayRecord, invalidate, preset, ProviderError,
+  resolveGateway, selection, type GatewayRecord } from "./gatewayProvider.js";
 // Per-tenant converse provider override (default OFF for every tenant).
 //
 // One small JSON record per tenant, beside that tenant's grant files in the grant directory
@@ -172,7 +174,7 @@ async function runProviderHealthProbe(
   return status;
 }
 
-function tenantBase(tenantId: string): string {
+export function tenantBase(tenantId: string): string {
   if (typeof tenantId !== "string" || !TENANT_ID_RE.test(tenantId)) {
     throw new TenantProviderConfigError("invalid tenant id");
   }
@@ -308,7 +310,11 @@ export class FileTenantProviderStore {
     await this.write(tenantId, { provider: "openai" });
   }
 
-  private async write(tenantId: string, record: TenantProviderOverride | { provider: "openai" }): Promise<void> {
+  async selectGateway(tenantId: string, route: GatewayRecord) {
+    await this.write(tenantId, gatewayRecord(route)!);
+  }
+
+  private async write(tenantId: string, record: TenantProviderOverride | GatewayRecord | { provider: "openai" }): Promise<void> {
     const target = this.path(tenantId);
     await mkdir(this.dir, { recursive: true });
     const temp = `${target}.${randomUUID()}.tmp`;
@@ -355,7 +361,9 @@ export function createModelRouteAdmin(options: {
     let choice: ModelRouteChoice = "claude";
     if (raw !== null) {
       const rec = typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
-      if (isOpenAiChat(rec)) {
+      if (gatewayRecord(rec)) {
+        choice = "gateway";
+      } else if (isOpenAiChat(rec)) {
         choice = "openai";
       } else if (rec && rec.provider === LOCAL_MINI_PRESET.provider && rec.base_url === LOCAL_MINI_PRESET.base_url &&
           rec.model === LOCAL_MINI_PRESET.model && rec.api_key_env === LOCAL_MINI_PRESET.api_key_env) {
@@ -377,13 +385,36 @@ export function createModelRouteAdmin(options: {
     };
     const enabled = !!openAiChatKey(tenantId, env);
     if (enabled || choice === "openai") {
-      state.options[2] = { id: "openai", label: "OpenAI GPT-5 (chat and AutoCAD builds)", available: enabled };
+      state.options.push({ id: "openai", label: "OpenAI GPT-5 (chat and AutoCAD builds)", available: enabled });
+    }
+    const presets = gatewayOptions(tenantId, env);
+    if (choice === "gateway" || isStagingDeployment(env) && env.LEAF_STUDIO_GATEWAY === "1") {
+      state.gateway_presets = presets;
+      state.options.push({ id: "gateway", label: "Model gateway", available: presets.some(p => p.available) });
+      const route = gatewayRecord(raw);
+      if (route) {
+        const { preset, model, effort } = route;
+        state.gateway = { preset, model, ...(effort ? { effort } : {}),
+          author_supported: env.LEAF_STUDIO_GATEWAY_AUTHOR === "1" &&
+            presets.some(p => p.id === preset && p.available) && model === (preset === "openrouter" ? "openai/gpt-5" : "gpt-5") };
+      }
     }
     return state;
   };
 
   const set = async (tenantId: string, choice: unknown): Promise<ModelRouteState> => {
     tenantBase(tenantId);
+    invalidate(tenantId);
+    if (typeof choice === "object") {
+      const parsed = selection.safeParse(choice);
+      if (!parsed.success) throw new ProviderError("invalid_gateway_route", 400);
+      const { preset, model, effort } = parsed.data;
+      await resolveGateway(tenantId, parsed.data, env, false, fetchImpl);
+      await store.selectGateway(tenantId, { provider: "gateway", preset, model,
+        ...(effort ? { effort } : {}), updated_at: new Date().toISOString() });
+      invalidate(tenantId);
+      return get(tenantId);
+    }
     if (choice === "claude") {
       await store.remove(tenantId);
       return get(tenantId);
@@ -403,5 +434,10 @@ export function createModelRouteAdmin(options: {
     throw new TenantProviderConfigError("invalid model route choice");
   };
 
-  return { get, set };
+  return { get, set, async models(tenant, value) {
+    const id = preset.safeParse(value);
+    if (!id.success) throw new ProviderError("invalid_gateway_preset", 400);
+    const models = await catalog(tenant, id.data, env, fetchImpl);
+    return { models: models.map(m => ({ ...m, author_supported: m.author_supported && env.LEAF_STUDIO_GATEWAY_AUTHOR === "1" })) };
+  } };
 }

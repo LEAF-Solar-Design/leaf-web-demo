@@ -205,7 +205,7 @@ def sanitize_usage(record):
         entry["tools_called"] = [t for t in record["tools_called"] if isinstance(t, str)]
     if entry.get("grant_kind") not in ("oauth", "api_key", "leaf"):
         entry.pop("grant_kind", None)
-    if "credential" in entry and entry["credential"] not in ("own_key", "byok", "trial"):
+    if "credential" in entry and entry["credential"] not in ("own_key", "byok", "trial", "workspace_provider"):
         entry["credential"] = None
     if entry.get("usage_schema") == 2 or "models" in record:
         for key in ("tokens_in", "tokens_out", "cache_creation_tokens", "cache_read_tokens",
