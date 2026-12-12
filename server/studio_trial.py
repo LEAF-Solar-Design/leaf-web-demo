@@ -173,6 +173,59 @@ def _required_secret(*names: str) -> str:
     raise _unavailable(f"{' or '.join(names)} is not set")
 
 
+LOCAL_MINI = "local_mini"
+LOCAL_TURN_USD_DEFAULT = Decimal("0.05")
+ROUTE_PUT_TIMEOUT_S = 10.0
+_ROUTE_OK_TTL_S = 60.0
+_route_ok_until: Dict[str, float] = {}
+_route_lock = threading.Lock()
+
+
+def trial_provider() -> str:
+    """LEAF_TRIAL_PROVIDER: "" (Leaf-paid Claude key, default) or "local_mini"
+    (the Mac mini model through the harness model route). Anything else is a
+    503, never a silent fallback to the paid key."""
+    raw = (os.environ.get("LEAF_TRIAL_PROVIDER") or "").strip().lower()
+    if raw in ("", "claude"):
+        return ""
+    if raw == LOCAL_MINI:
+        return LOCAL_MINI
+    raise _unavailable("LEAF_TRIAL_PROVIDER must be empty or local_mini")
+
+
+def local_turn_usd() -> Decimal:
+    """Flat charge per completed local-model turn (the local model reports no cost)."""
+    return _env_usd("LEAF_TRIAL_LOCAL_TURN_USD", str(LOCAL_TURN_USD_DEFAULT))
+
+
+def ensure_local_route(org_id: str) -> None:
+    """PUT the fixed local_mini preset for the Trial Service Org on the harness
+    (server-owned preset; the client never supplies a URL, model or key). Cached
+    briefly per org. 503, uncharged, when the harness cannot honour it."""
+    now = time.monotonic()
+    with _route_lock:
+        if _route_ok_until.get(org_id, 0.0) > now:
+            return
+    base = (os.environ.get("LEAF_AUTHOR_HARNESS_URL") or "").rstrip("/")
+    if not base:
+        raise _unavailable("LEAF_AUTHOR_HARNESS_URL is not set")
+    import broker_client  # noqa: PLC0415
+    import urllib.parse  # noqa: PLC0415
+
+    url = f"{base}/model-route/{urllib.parse.quote(str(org_id), safe='')}"
+    try:
+        r = requests.put(url, json={"choice": LOCAL_MINI},
+                         headers=broker_client.harness_headers(), timeout=ROUTE_PUT_TIMEOUT_S)
+        ok = r.status_code == 200 and r.json().get("choice") == LOCAL_MINI
+    except (requests.RequestException, ValueError, AttributeError):
+        ok = False
+    if not ok:
+        raise TrialError(503, "trial_unavailable",
+                         "the free trial model is unavailable; try again", retryable=True)
+    with _route_lock:
+        _route_ok_until[org_id] = now + _ROUTE_OK_TTL_S
+
+
 def trial_api_key() -> str:
     """The Leaf-paid trial key. In memory only; never logged or returned."""
     return _required_secret("LEAF_TRIAL_ANTHROPIC_API_KEY")
@@ -1208,7 +1261,8 @@ def start_trial(cfg: TrialConfig, *, turnstile_token: Any, remote_ip: str,
             or len(turnstile_token) > MAX_TURNSTILE_TOKEN_CHARS):
         raise TrialError(403, "turnstile_failed", "the challenge was not completed")
     _cookie_secret()  # fail closed before any write when the cookie cannot be signed
-    trial_api_key()   # a trial that cannot run a turn must not take a start
+    if trial_provider() != LOCAL_MINI:
+        trial_api_key()   # a trial that cannot run a turn must not take a start
     digest = ip_hash(remote_ip)
     svc = services()
     if svc.verify_turnstile(turnstile_token, remote_ip) is not True:
@@ -1299,7 +1353,8 @@ def parse_usage_usd(raw: Any) -> Optional[Decimal]:
     return value
 
 
-def terminal_settler(ledger: Any, hold_id: Any) -> Callable[[str, Dict[str, Any], str], None]:
+def terminal_settler(ledger: Any, hold_id: Any, *,
+                     flat_usd: Optional[Decimal] = None) -> Callable[[str, Dict[str, Any], str], None]:
     """The ``on_terminal`` callback: settle once from ``total_cost_usd``.
 
     Reads the usage dict directly (never the ledger record's ``usd_est``, which
@@ -1317,7 +1372,10 @@ def terminal_settler(ledger: Any, hold_id: Any) -> Callable[[str, Dict[str, Any]
                 fired[0] = True
             raw = usage.get("total_cost_usd") if isinstance(usage, dict) else None
             usage_usd = parse_usage_usd(raw)
-            if usage_usd is None:
+            if flat_usd is not None:
+                # Local model: no provider cost. A turn that ended in error is free.
+                usage_usd = Decimal("0") if stop_reason == "error" else flat_usd
+            elif usage_usd is None:
                 _alarm("trial_turn_missing_usage", turn_id=turn_id, hold_id=hold_id,
                        stop_reason=stop_reason)
             try:
@@ -1385,7 +1443,11 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
     and settle on every path. Raises ``TrialError`` on refusal."""
     import turn_runner  # noqa: PLC0415
 
-    key = trial_api_key()
+    local = trial_provider() == LOCAL_MINI
+    key = None if local else trial_api_key()
+    flat_usd = local_turn_usd() if local else None
+    if local:
+        ensure_local_route(cfg.org_id)   # before any hold: a refusal is uncharged
     svc = services()
     ledger = svc.ledger
     tier = GUEST_TIER_AUTHORING if guest_authoring_allowed() else GUEST_TIER_NO_AUTHORING
@@ -1434,14 +1496,15 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
             # (routers/author.py _server_credential_grant), and the stage
             # request names it as the author model.
             dispatch_source="trial",
-            credential_grant={"kind": "api_key", "api_key": key, "model": cfg.model},
+            credential_grant=(None if local
+                              else {"kind": "api_key", "api_key": key, "model": cfg.model}),
             budget_usd=hold.amount_usd, plan_mode=False,
             tier=tier, subject=binding.guest_id,
             entitlement_tier=tier, entitlement_roles=(), entitlement_elevated=False,
             project_execution_context=project_context,
             # The composer's selected CAD target, same hint a signed-in turn sends.
             **({"classifier_hint": {"target": target}} if target in TRIAL_BUILD_TARGETS else {}),
-            on_terminal=terminal_settler(ledger, hold.hold_id))
+            on_terminal=terminal_settler(ledger, hold.hold_id, flat_usd=flat_usd))
     except turn_runner.TurnBusy:
         _settle_sync(ledger, hold.hold_id, Decimal("0"))
         raise TrialError(409, "turn_in_progress", TURN_IN_PROGRESS_MESSAGE) from None
