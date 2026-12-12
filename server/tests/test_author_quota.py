@@ -1353,6 +1353,22 @@ def test_provider_branch_usage_survives_refusal_and_ledger_failure(monkeypatch, 
         assert priced["cost_usd"] == ("0.012300000" if cost else None)
         assert priced["unmetered"] is (cost is None)
         assert result.get("author_spend_unknown", False) is (cost is None)
+    from datetime import datetime, timezone, timedelta
+    from api_cost_meter import summarize_cost
+
+    # Both attempts start at step 1. Re-delivery of the second receipt is free.
+    attempts = [dict(provider="gateway", gateway_preset="openrouter", model="openai/gpt-5",
+                     input_tokens=19, output_tokens=4, cache_read_input_tokens=2,
+                     provider_request_id=f"{uuid4().hex}-1", total_cost_usd=cost,
+                     cost_source="provider") for cost in (0.0123, 0.0045)]
+    for receipt in (attempts[0], attempts[1], attempts[1]):
+        service._record_provider_author_turns("tenant-a", change, {"provider_author_turns": [receipt]},
+                                              failed=receipt is attempts[0])
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()[-3:]]
+    summary = summarize_cost(rows, now=datetime.now(timezone.utc) + timedelta(seconds=1),
+                             recent_limit=3, truncated=False)
+    assert summary["all_time"]["turns"] == 2
+    assert summary["all_time"]["observed_usd"] == "0.016800000"
     monkeypatch.setattr(agent_ledger, "append", lambda row: append(row, path=tmp_path))
     service._record_provider_author_turns("tenant-a", change, body, failed=False)
     assert body["author_spend_unknown"] is True
@@ -1362,6 +1378,8 @@ def test_provider_branch_usage_survives_refusal_and_ledger_failure(monkeypatch, 
 @pytest.mark.parametrize("status,body,charged", [
     (422, {"error": {"code": "author_token_limit_exceeded", "message": "This build exceeded its token limit."},
            "author_cost_usd": 0.15}, 0.15),
+    (409, {"errorCode": "provider_spend_cap_unconfigured", "message": "Provider spend cap not configured.",
+           "author_cost_usd": 0}, 0.0),
     (400, {"error": {"message": "Gateway tool building is staging-only"}, "author_cost_usd": 0}, 0.0),
     (400, {"error": {"message": "OpenAI tool building is staging-only private"}, "author_cost_usd": 0}, 0.0),
     # Post-model tool-name / CONTRACT refusal with no figure: spend unknown, so the
@@ -1400,6 +1418,8 @@ def test_failed_budgeted_stage_is_never_zero_charged_without_pre_model_proof(
         getattr(failed.value, "author_cost_usd", None)) == charged
     wire = json.loads(author_router._customization_error(failed.value).body)
     assert wire.get("author_cost_usd") == charged
+    if body.get("errorCode") == "provider_spend_cap_unconfigured":
+        assert "Provider spend cap not configured." in json.dumps(wire)
     if body.get("error", {}).get("code") == "author_token_limit_exceeded":
         assert failed.value.status_code == 422
         assert "This build exceeded its token limit." in json.dumps(wire)

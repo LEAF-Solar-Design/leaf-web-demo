@@ -3265,6 +3265,7 @@ class CustomizationService:
     _SAFE_HARNESS_REASONS = (
         re.compile(r"(?:OpenAI|Gateway) tool building is staging-only"),
         re.compile(re.escape(_BUILD_TOKEN_LIMIT)),
+        re.compile(r"Provider spend cap not configured\."),
         re.compile(
             r"Agent SDK auth failure: "
             r"(?:authentication_failed|oauth_org_not_allowed|billing_error)"

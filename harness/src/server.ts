@@ -2034,7 +2034,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
           ? "This workspace uses a separate model provider. Disconnect the Claude key for this session or switch the workspace back to Claude."
           : error.code === "provider_model_author_unsupported"
             ? 'This model cannot build Branch tools. Choose a model marked "Chat + builds" in workspace settings.'
-            : error.code;
+            : error.message;
         return send(res, error.status, { errorCode: error.code, message, retry_after_s: error.retry, ...spent });
       }
       const category = carriedFailureCategory(err);

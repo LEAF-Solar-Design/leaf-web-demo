@@ -664,7 +664,7 @@ export class AuthorLoop {
       // the approved tool name and revision base travel in the runner's user message.
       run = await (route?.runner ?? this.branchRunner)({
         ...(route ? { onOpenAiUsage: request.onOpenAiUsage,
-          providerOperation: JSON.stringify([tenantId, request.changeSetId, request.idempotencyKey]) } : {}),
+          providerOperation: JSON.stringify([tenantId, request.changeSetId, request.idempotencyKey, randomUUID()]) } : {}),
         description, systemPrompt: target === "archicad" ? archicadTargetPrompt()
           : target === "revit" ? revitTargetPrompt()
           : branchTargetPrompt(undefined, definitions), repoDir, grant,

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { isStagingDeployment, tenantBase } from "./tenantProviderStore.js";
-import { ceiling, rates, type RatedModel } from "./providerSpend.js";
+import { ProviderError, ceiling, rates, type RatedModel } from "./providerSpend.js";
 
 const presets = Object.freeze({
   openrouter: Object.freeze({ label: "OpenRouter", models: "https://openrouter.ai/api/v1/models",
@@ -22,11 +22,7 @@ export function gatewayRecord(raw: unknown) {
   return result.data;
 }
 
-export class ProviderError extends Error {
-  constructor(readonly code: string, readonly status = 409, readonly retry?: number) {
-    super(code);
-  }
-}
+export { ProviderError } from "./providerSpend.js";
 export async function upstreamError(response: Response) {
   const body = await response.json().catch(() => null) as { error?: { code?: unknown; type?: unknown } } | null;
   const code = body?.error?.code ?? body?.error?.type;
@@ -70,10 +66,11 @@ function normalize(raw: unknown, id: Preset) {
   if ((m.context_length ?? rate.window) > rate.window) return;
   if (router) {
     if (!m.supported_parameters?.includes("tools") || !m.architecture?.output_modalities.includes("text")) return;
-    if (!m.pricing?.prompt || !m.pricing.completion) return;
   } else if (!m.capabilities?.tools.supported || !(m.capabilities.output?.text || m.output_modalities?.includes("text")) ||
       !["chat_completions", "openai-chat", "openai-compatible"].includes(m.api_family ?? m.api?.type ?? "")) return;
-  if (m.pricing && !Object.entries(m.pricing).every(([key, value]) => {
+  if (!m.pricing || m.pricing.prompt === undefined || m.pricing.completion === undefined) return;
+  if (!Object.entries(m.pricing).every(([key, value]) => {
+      if (typeof value === "string" && !value.trim()) return false;
       const limit = key === "prompt" ? rate.input : key === "input_cache_read" ? rate.cached :
         key === "completion" ? rate.output : 0;
       return Number(value) >= 0 && Number(value) * 1e6 <= limit;
@@ -90,7 +87,7 @@ export function invalidate(tenant: string) {
 export async function catalog(tenant: string, id: Preset, env: NodeJS.ProcessEnv, request = fetch, fresh = false) {
   const key = binding(tenant, id, env);
   if (!key) { invalidate(tenant); throw new ProviderError("provider_auth_unavailable"); }
-  try { ceiling(env); } catch { throw new ProviderError("provider_cost_unknown"); }
+  ceiling(env);
   const hash = createHash("sha256").update(key).digest("hex");
   const slot = id + ":" + tenantBase(tenant);
   const hit = cache.get(slot);
