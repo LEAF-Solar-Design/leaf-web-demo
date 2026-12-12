@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 ATTACHMENT_TTL_SECONDS = 120
 APPROVAL_TTL_SECONDS = 120
 APPROVAL_AUDIENCE = "urn:leaf:tenant-mcp-approval"
-RUNNER_PROFILE_IDS = frozenset({"author", "spine"})
+RUNNER_PROFILE_IDS = frozenset({"author", "spine", "plugin"})
 MOUNT_AUTHORITY_MAX_RESPONSE_BYTES = 64 * 1024
 MOUNT_AUTHORITY_MAX_ACCOUNTS = 100
 
@@ -107,6 +107,13 @@ def runner_profile_id(value: str) -> str:
     if value not in RUNNER_PROFILE_IDS:
         raise McpAuthorityError("the requested MCP runner profile is not allowed")
     return value
+
+
+def plugin_tier_authority(tier: str) -> tuple[str, tuple[str, ...]]:
+    plan, effects = _TIER_AUTHORITY.get(tier, _TIER_AUTHORITY["restricted"])
+    if tier in ("hosted_starter", "hosted_pro", "self_hosted", "admin"):
+        return plan, ("read", "external_read", "external_write")
+    return plan, effects
 
 
 def tier_authority(tier: str) -> tuple[str, tuple[str, ...]]:
