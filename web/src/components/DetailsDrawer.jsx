@@ -186,7 +186,6 @@ export default function DetailsDrawer({ data, onClose }) {
           {rows.map((r, i) => (
             <div className="drawer-mono" key={i}>{r}</div>
           ))}
-          {shown.account}
           {typeof diagnostics === 'string' && <>
             <pre className="drawer-mono drawer-diag" data-testid="diagnostics-block" tabIndex={0}
               style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', userSelect: 'text', margin: '8px 0' }}>{diagnostics}</pre>
