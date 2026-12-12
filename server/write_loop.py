@@ -1912,7 +1912,7 @@ def run_write_mock(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
                    degraded: bool = False, version="head",
                    holder: Optional[str] = None,
                    fence: Optional[int] = None,
-                   entity_scope=None) -> Tuple[Dict[str, Any], int]:
+                   entity_scope=None, integration_context=None) -> Tuple[Dict[str, Any], int]:
     """APS_LIVE=0 write: run the tool file for its mutations, apply them to the
     BASE version's intake (``version``; default "head", unchanged), persist a new
     version whose parent is that base, stamp result.new_version.
@@ -1953,7 +1953,12 @@ def run_write_mock(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
 
     env = run_tool_dynamic_fn(tool, cur_intake, dict(params or {}),
                               aps_live=False, da=None, t0=t0,
-                              tenant_id=tenant_id)
+                              tenant_id=tenant_id,
+                              **({"integration_context": integration_context}
+                                 if integration_context is not None else {}))
+    from integration_runtime import Pause
+    if isinstance(env, Pause):
+        return env, 202
     if not env.get("ok"):
         return env, _status_for(env)
 
@@ -3740,7 +3745,7 @@ def run_write_live(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
                    ledger_entry: Optional[Dict[str, Any]] = None,
                    version="head", holder: Optional[str] = None,
                    fence: Optional[int] = None,
-                   on_submitted=None, entity_scope=None) -> Tuple[Dict[str, Any], int]:
+                   on_submitted=None, entity_scope=None, integration_context=None) -> Tuple[Dict[str, Any], int]:
     """Execute an authored planner, then apply its validated data plan in APS."""
     import store
     holder = _named_or_anonymous(store, holder)
@@ -3824,7 +3829,12 @@ def run_write_live(tool: Dict[str, Any], params: Dict[str, Any], tenant_id: str,
         planner_env = run_tool_dynamic_fn(
             tool, base_intake, dict(params or {}), aps_live=False, da=None,
             t0=t0, tenant_id=tenant_id,
+            **({"integration_context": integration_context}
+               if integration_context is not None else {}),
         )
+        from integration_runtime import Pause
+        if isinstance(planner_env, Pause):
+            return planner_env, 202
         planner_ms = int((time.perf_counter() - planner_started) * 1000)
         if not isinstance(planner_env, dict) or not planner_env.get("ok"):
             if isinstance(planner_env, dict):
