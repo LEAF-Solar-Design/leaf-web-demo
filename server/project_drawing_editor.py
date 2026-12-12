@@ -270,7 +270,7 @@ def read_dxf(tenant, project_id, drawing_id, version_id, *, export_sample=False)
         # may use a derived DXF. Keep the source immutable for edits and restores.
         from intake_dxf import IntakeDxfError, intake_to_dxf
         try:
-            raw = intake_to_dxf(context.intake)
+            raw = intake_to_dxf(context.intake, fit_polylines=True)
         except IntakeDxfError:
             _fail("PROJECT_EDITOR_DXF_INVALID", 422)
         digest = _sha(raw)
