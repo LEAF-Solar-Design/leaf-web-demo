@@ -38,7 +38,8 @@ function ModelSwitch({ active }) {
     return () => { live = false }
   }, [active])
   if (!active || !route) return null
-  const choices = route.options.filter(option => ['claude', 'local_mini', 'openai'].includes(option?.id))
+  const choices = route.options.filter(option => ['claude', 'openai'].includes(option?.id)
+    || (option?.id === 'local_mini' && option.available === true))
   if (route.choice === 'claude' && !choices.some(option => option.id !== 'claude' && option.available === true)) return null
   const choose = async (choice) => {
     if (saving || choice === route.choice || !choices.some(option => option.id === choice && option.available === true)) return

@@ -1405,7 +1405,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         code = body.get("errorCode") or body.get("error_code")
         if code not in (ErrorCode.LLM_QUOTA_EXHAUSTED, ErrorCode.LLM_RATE_LIMITED):
             code = ErrorCode.LLM_RATE_LIMITED
-        msg = body.get("message") or "harness reported a rate/quota limit"
+        msg = "Workspace usage limit reached. Try again later."
         # Cooldown horizon only (oauthGrantProvider.ts's GrantPoolUnavailableError
         # -> server.ts's 429 body). Decisive for telling "this mount just
         # cooled" apart from "the pool has been walled for an hour" — but this

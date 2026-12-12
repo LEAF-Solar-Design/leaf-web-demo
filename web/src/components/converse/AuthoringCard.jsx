@@ -1,3 +1,4 @@
+import ProviderLimit, { providerFailure } from '../ProviderLimit.jsx'
 import { useEffect, useRef, useState } from 'react'
 import { authHeaders, config, deleteAuthorStage, getAuthorStage, getAuthorStageSource, postReview, reviewContext, testRunAuthorStage, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
@@ -580,6 +581,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       setBusy(false)
     }
   }
+  const limit = providerFailure({ body: stage })
   const retry = async () => {
     if (busy || retried || disabled) return
     setBusy(true)
@@ -793,10 +795,12 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
           </div>
           : <button type="button" className="chip-neutral" onClick={() => setConfirmingDelete(true)}>Delete</button>)}
         {deleteMessage && <p role="alert">{deleteMessage}</p>}
-        {stage?.status === 'failed' && <p>{string(stage.error?.message) || `This build did not finish${string(stage.error?.reason_code) ? ` (${stage.error.reason_code})` : ''}.`}</p>}</dd>
+        {stage?.status === 'failed' && limit && <ProviderLimit key={changeSetId} limit={limit}
+          disabled={busy || retried || disabled || !active} onRetry={retry} />}
+        {stage?.status === 'failed' && !limit && <p>{string(stage.error?.message) || `This build did not finish${string(stage.error?.reason_code) ? ` (${stage.error.reason_code})` : ''}.`}</p>}</dd>
       <dt>Compile</dt><dd>{attempts.length > 0 && <ul>{attempts.map(row => <li key={row.attempt} title={attemptLabel(row)}>{attemptLabel(row, { limit: 3 })}</li>)}</ul>}
         {!attempts.length && (!cadBuild ? notApplicable : ['queued', 'running'].includes(stage?.status) ? 'Not yet' : notReported)}
-        {stage?.status === 'failed' && (failedCompile || stage.error?.retryable === true) && <div><p>Trying again uses one of your daily builds. Claude starts again from the same plan.</p>
+        {stage?.status === 'failed' && (limit || failedCompile || stage.error?.retryable === true) && <div><p>Trying again uses one of your daily builds. Approve the same plan again to start.</p>
           <button type="button" className="chip-neutral" disabled={busy || retried || disabled} onClick={retry}>
             {retried ? 'Retry requested' : 'Try the build again'}</button></div>}</dd>
       {!packageBuild && <>

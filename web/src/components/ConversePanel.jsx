@@ -1,3 +1,4 @@
+import ProviderLimit, { isProviderLimit, providerFailure } from './ProviderLimit.jsx'
 // The tier-2 conversational surface (agent spine, wire contract §3/§7/§11):
 // renders the active drawing's converse session over the durable event stream
 // (converse.js openStream — SSE + after_seq replay + transcript poll). The
@@ -253,11 +254,10 @@ function ReplyModelBadge({ usage, showCost }) {
 // 0% context and ~$0.000 cost for a turn that simply never sent them.
 
 // Honest, calm stop-reason notes (turn_complete). end_turn renders nothing;
-// llm_quota_exhausted is the banner's job, not a per-turn note.
+// Provider limits appear in the banner.
 const STOP_NOTES = {
   awaiting_approval: 'Waiting on your decision above.',
   cap_hit: 'The reply reached its length limit. Ask the assistant to continue.',
-  llm_rate_limited: 'The assistant is busy. Try again shortly.',
   error: 'The assistant could not finish this reply. Try again.',
   timeout: 'The reply took too long. Try again.',
 }
@@ -293,9 +293,9 @@ function expiryMs(value) {
 // Local send/approve failure -> the same calm degraded copy the App banner uses.
 function bannerFor(e) {
   const kind = classifyAgentError(e)
+  const limit = providerFailure(e)
+  if (limit) return { kind: 'quota', limit: { ...limit, observed: Date.now() } }
   const fallbacks = {
-    quota: 'AI paused. Your built tools keep working.',
-    rate_limited: 'The assistant is busy. Try again shortly.',
     grant: 'Chat needs a linked Claude account.',
     authentication: 'Your session has expired. Sign in again to continue.',
     workspace: 'Your account cannot access this workspace. Ask your workspace administrator for access.',
@@ -1024,10 +1024,11 @@ export default function ConversePanel({
             }
           }
           t.started = true
+          t.canResend = !data.confirm && !data.answers && !data.images?.length
           if (typeof data.text === 'string' && data.text.trim()) t.userText = data.text
           t.images = thumbnailImages(data.images)
           t.imageDescriptors = (data.images || []).filter((image) => !image?.data)
-        quota = false; quotaRetry = null; grant = false; grantRefused = null // a fresh turn clears the paused banners
+          quota = false; quotaRetry = null; grant = false; grantRefused = null // a fresh turn clears the paused banners
       } else if (type === 'text_delta') {
         const last = t.feed[t.feed.length - 1]
         // A marked machine summary is its own block, so its chip attributes
@@ -1108,23 +1109,20 @@ export default function ConversePanel({
       } else if (type === 'turn_complete') {
         t.stopReason = data.stop_reason || 'end_turn'
         completed.add(t.turnId)
-        if (t.stopReason === 'llm_quota_exhausted') quota = true
+        if (isProviderLimit(t.stopReason)) {
+          quota = true
+          quotaRetry ??= { ...data, observed: Date.parse(env.ts), turn: t }
+        }
       } else if (type === 'error') {
         const code = String(data.error?.error_code || '').toLowerCase()
-        if (code === 'llm_quota_exhausted') {
+        if (isProviderLimit(code)) {
           quota = true
           // A terminal provider error may be the last durable event. Finish
           // only its turn; never replay the request or its consumed approval.
           t.stopReason = code
           completed.add(t.turnId)
-          const seconds = data.error?.retry_after_s
-          const eventTime = typeof env.ts === 'string' ? Date.parse(env.ts) : NaN
-          const retryTime = eventTime + seconds * 1000
-          quotaRetry = typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0
-            ? { seconds, at: Number.isFinite(retryTime) && Math.abs(retryTime) <= 8640000000000000
-              ? new Date(retryTime).toISOString() : null }
-            : null
-        } else if (code === 'authentication_failed' || code === 'oauth_org_not_allowed' || code === 'billing_error') {
+          quotaRetry = { ...data.error, observed: Date.parse(env.ts), turn: t }
+        } else if (code === 'authentication_failed' || code === 'oauth_org_not_allowed') {
           grantRefused = { code, text: t.userText || null }
           t.refused = true
         } else if (code === 'grant_required') grant = true
@@ -1348,7 +1346,7 @@ export default function ConversePanel({
       // client-side decision). It renders as this composer's own notice.
       if (isSecretRefused(e)) setSecretNotice(e.refusal)
       else if (e.attachmentRead) setAttachmentError(humanizeError(e))
-      else setSendErr(bannerFor(e))
+      else setSendErr({ ...bannerFor(e), retryText: includeAttachments && attachments.length ? null : text })
     } finally {
       setSending(false)
     }
@@ -1596,9 +1594,14 @@ export default function ConversePanel({
     if (onDismiss) onDismiss()
   }
 
-  const showQuota = model.quota || sendErr?.kind === 'quota'
+  const showQuota = model.quota || sendErr?.kind === 'quota' || sendErr?.kind === 'rate_limited'
+  const limit = sendErr?.limit || model.quotaRetry
+  const limitedTurn = limit?.turn
+  // Never replay a consumed confirmation or silently drop attachments.
+  const retryText = sendErr?.limit ? sendErr.retryText
+    : limitedTurn?.canResend ? limitedTurn.userText : null
   const showGrant = model.grant || sendErr?.kind === 'grant'
-  const showOtherErr = sendErr && sendErr.kind !== 'quota' && sendErr.kind !== 'grant'
+  const showOtherErr = sendErr && !['quota', 'rate_limited', 'grant'].includes(sendErr.kind)
 
   const renderPendingApproval = (approval) => {
     const isWrite = approval.capability === 'drawing.write'
@@ -2024,24 +2027,17 @@ export default function ConversePanel({
         </div>
       )}
       {showQuota && (
-        <div className="banner converse-banner"><span><b>AI paused</b>. Your built tools keep working.
-          {model.quotaRetry && <>{' '}The service asked you to wait {Math.ceil(model.quotaRetry.seconds)} seconds before trying again.
-            {model.quotaRetry.at
-              ? <> You can retry at <time dateTime={model.quotaRetry.at}>{new Date(model.quotaRetry.at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short' })}</time>.</>
-              : null}
-          </>}
-        </span></div>
+        <div className="banner converse-banner">
+          <ProviderLimit key={limitedTurn?.turnId || limit?.observed} chat limit={limit} disabled={busy}
+            onRetry={retryText ? () => send(retryText, { includeAttachments: false, clearInput: false }) : null} />
+        </div>
       )}
       {model.grantRefused ? (
         <div className="banner converse-banner" role="status">
           <span>{model.grantRefused.code === 'authentication_failed'
             ? 'Claude no longer accepts the linked account. Add a working API key, then resend your message.'
-            : model.grantRefused.code === 'billing_error'
-              ? 'Your Anthropic API key has no credit. Add credit in Claude Console, then resend.'
-              : "The linked account's organization does not allow it here. Add a different API key, then resend your message."}</span>
-          {model.grantRefused.code === 'billing_error'
-            ? <a href="https://platform.claude.com/settings/billing" target="_blank" rel="noreferrer">Add credit in Claude Console</a>
-            : <button type="button" className="chip-act" onClick={onLinkClaude}>Link account</button>}
+            : "The linked account's organization does not allow it here. Add a different API key, then resend your message."}</span>
+          <button type="button" className="chip-act" onClick={onLinkClaude}>Link account</button>
           {typeof model.grantRefused.text === 'string' && model.grantRefused.text.trim() && !input && !busy && (
             <button type="button" className="chip-act" onClick={() => { setSecretNotice(null); setInput(model.grantRefused.text); composerRef.current?.focus() }}>Use my message again</button>
           )}

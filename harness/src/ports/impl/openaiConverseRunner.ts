@@ -354,12 +354,15 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions) {
           break;
         }
         turns++;
-        if (response.status === 429) {
+        if (response.status === 402 || response.status === 429) {
           const header = response.headers.get("retry-after")?.trim();
-          const seconds = header ? Number(header) : NaN;
-          const retry_delay_ms = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 60000;
-          yield { type: "system", subtype: "api_retry", retry_delay_ms, session_id };
-          yield { type: "assistant", error: "rate_limit", message: {}, session_id };
+          const delay = header && /^\d+$/.test(header) ? Number(header) * 1000
+            : header ? Date.parse(header) - Date.now() : NaN;
+          if (Number.isFinite(delay) && delay >= 0) {
+            yield { type: "system", subtype: "api_retry", retry_delay_ms: delay, session_id };
+          }
+          const error = response.status === 402 ? "billing_error" : "rate_limit";
+          yield { type: "assistant", error, message: {}, session_id };
           yield { type: "result", subtype: "error_during_execution", session_id, num_turns: turns };
           return;
         }
