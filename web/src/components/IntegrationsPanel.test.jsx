@@ -185,3 +185,17 @@ it('refuses to display private approval arguments or submit an expired chat requ
   click('Approve')
   expect(fetch).not.toHaveBeenCalled()
 })
+
+it('lists connected tools, access type and last use without another request', async () => {
+  const last = '2026-10-01T12:00:00Z'
+  fetch.mockResolvedValueOnce(list({ ...row, last_used_at: last, tool_count: 1,
+    tools: [{ tool_id: 'send-bom', effect: 'external_write', description: 'Send parts' }] }))
+  render(<IntegrationsPanel {...scope} entitled={false} />)
+  await screen.findByText(/1 of 1 connected/)
+  expect(document.querySelector('time').dateTime).toBe(last)
+  fireEvent.click(screen.getByText('1 tool · Solar ERP'))
+  screen.getByText('send-bom')
+  screen.getByText(/External write/)
+  screen.getByText('Send parts')
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
