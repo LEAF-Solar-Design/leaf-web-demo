@@ -27,6 +27,14 @@ PICK_DXF_NAMES = (
     "MULTILEADER",
 )
 CAPABILITIES = ("drawing.read", "drawing.write")
+# Workspace integrations: `integration.call:<slug>` names one connected integration the tool may
+# call at run time (the same canonical slug form as the integration store, 1..44 characters).
+INTEGRATION_CAPABILITY = re.compile(r"integration\.call:([a-z0-9]+(?:-[a-z0-9]+)*)")
+INTEGRATION_PREFIX = "integration.call:"
+MAX_INTEGRATION_SLUG = 44
+MAX_INTEGRATION_CAPABILITIES = 6
+MAX_CAPABILITIES = 8
+INTEGRATION_TARGETS = ("studio", "branch")
 _TOOL_NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 _UNSAFE_TEXT = re.compile(r"[\x00-\x09\x0b-\x1f\x7f\ud800-\udfff]")
 
@@ -112,6 +120,24 @@ def _inputs(value, target):
             _require(kind == "number" or default.is_integer(), "default")
 
 
+def _capabilities(caps, target):
+    _array(caps, "capabilities", 1, MAX_CAPABILITIES)
+    _require(all(isinstance(cap, str) and len(cap) <= len(INTEGRATION_PREFIX) + MAX_INTEGRATION_SLUG
+                 for cap in caps) and len(set(caps)) == len(caps), "capabilities")
+    slugs = [cap for cap in caps if cap not in CAPABILITIES]
+    _require(len(slugs) <= MAX_INTEGRATION_CAPABILITIES, "capabilities")
+    _require(not slugs or target in INTEGRATION_TARGETS, "capabilities")
+    for cap in slugs:
+        match = INTEGRATION_CAPABILITY.fullmatch(cap)
+        _require(match is not None and len(match.group(1)) <= MAX_INTEGRATION_SLUG, "capabilities")
+
+
+def integration_slugs(plan: dict) -> list:
+    """The integration slugs a validated plan declares, in plan order."""
+    return [cap[len(INTEGRATION_PREFIX):] for cap in plan["capabilities"]
+            if isinstance(cap, str) and cap.startswith(INTEGRATION_PREFIX)]
+
+
 def _answers(value):
     _require(isinstance(value, dict) and len(value) <= 4, "answers")
     for key, answer in value.items():
@@ -161,9 +187,7 @@ def _validated_bytes(value):
     for key, minimum, maximum in (("behavior", 1, 12), ("assumptions", 0, 8), ("acceptance", 0, 6)):
         _text_list(value[key], key, minimum, maximum, 240)
     _inputs(value["inputs"], value["target"])
-    caps = value["capabilities"]
-    _array(caps, "capabilities", 1, 2)
-    _require(all(cap in CAPABILITIES for cap in caps) and len(set(caps)) == len(caps), "capabilities")
+    _capabilities(value["capabilities"], value["target"])
     _answers(value["answers"])
     encoded = _json(value).encode("utf-8")
     if len(encoded) > MAX_PLAN_BYTES:

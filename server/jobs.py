@@ -614,7 +614,7 @@ def submit_job(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any], dwg
                aps_live: bool, org_id: Optional[str] = None,
                project_id: Optional[str] = None,
                dwg_version: Optional[int] = None, *, idempotency_key: Optional[str] = None,
-               authority_mode: str = "legacy_sqlite",
+               integration_owner=None, authority_mode: str = "legacy_sqlite",
                platform_context: Optional[Dict[str, Any]] = None,
                checkout_holder: Optional[str] = None,
                checkout_fence: Optional[int] = None,
@@ -702,7 +702,7 @@ def submit_job(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any], dwg
     return _submit_job(
         tenant_id, tool, params, dwg, aps_live, org_id, project_id, dwg_version,
         idempotency_key=idempotency_key, authority_mode=authority_mode,
-        platform_context=platform_context, checkout_holder=checkout_holder,
+        integration_owner=integration_owner, platform_context=platform_context, checkout_holder=checkout_holder,
         checkout_fence=checkout_fence, capability_provenance=capability_provenance,
         completion_provenance=completion_provenance,
         entity_scope=entity_scope,
@@ -767,7 +767,7 @@ def _submit_job(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any], dw
                 aps_live: bool, org_id: Optional[str] = None,
                 project_id: Optional[str] = None, dwg_version: Optional[int] = None, *,
                 idempotency_key: Optional[str] = None,
-                authority_mode: str = "legacy_sqlite",
+                integration_owner=None, authority_mode: str = "legacy_sqlite",
                 platform_context: Optional[Dict[str, Any]] = None,
                 checkout_holder: Optional[str] = None,
                 checkout_fence: Optional[int] = None,
@@ -911,6 +911,8 @@ def _submit_job(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any], dw
         }
     if proposal_candidate is not None:
         fingerprint_payload["proposal_candidate"] = proposal_identity(proposal_candidate)
+    if integration_owner is not None:
+        fingerprint_payload["integration_owner"] = integration_owner
     submission_fingerprint = hashlib.sha256(json.dumps(
         fingerprint_payload, sort_keys=True, separators=(",", ":"), default=str,
     ).encode("utf-8")).hexdigest()
@@ -919,6 +921,9 @@ def _submit_job(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any], dw
     now = time.time()
     execution = {"tool": tool, "aps_live": bool(aps_live), "dwg_version": dwg_version,
                  "checkout_holder": checkout_holder, "checkout_fence": checkout_fence}
+    if integration_owner is not None:
+        import integration_jobs
+        integration_jobs.initialize(execution, str(tenant_id), job_id, integration_owner)
     if solve_context is not None or proposal_candidate is not None:
         # Resolve key reuse before validating a changed (possibly stale) frame.
         # The insert's existing atomic key check still arbitrates concurrent submissions.
@@ -1171,7 +1176,7 @@ def wait_for_terminal(job_id: str, timeout_s: float, poll_s: float = 0.15) -> Op
     """Poll until the job is terminal (or timeout). Returns the final record."""
     deadline = time.time() + timeout_s
     rec = get_job(job_id)
-    while rec is not None and rec["status"] not in TERMINAL and time.time() < deadline:
+    while rec is not None and rec["status"] not in (*TERMINAL, "approval_required") and time.time() < deadline:
         time.sleep(poll_s)
         rec = get_job(job_id)
     return rec
@@ -1656,7 +1661,7 @@ def complete_callback(job_id: str, status: str, *, result_env: Optional[Dict[str
             "result_json = ?, error_json = ?, provenance_json = ?, "
             "terminal_fingerprint = ?, platform_mirror_pending = ?, "
             "lease_owner = NULL, lease_expires_at = NULL "
-            "WHERE job_id = ? AND attempt = ? AND status NOT IN ('complete', 'failed')" + owner_clause,
+            "WHERE job_id = ? AND attempt = ? AND status IN ('submitted','running')" + owner_clause,
             tuple(args))
         conn.commit()
         if cur.rowcount == 1:
@@ -2073,13 +2078,16 @@ def _run_job(job_id: str, tenant_id: str, tool: Dict[str, Any], params: Dict[str
                     **({"entity_scope": entity_scope} if entity_scope is not None else {}),
                 )
                 return
+            import integration_jobs
+            integration, generation = integration_jobs.dispatch(job_id, str(tenant_id), tool)
             holder["env"] = broker_client.run_via_broker(
                 tenant_id, tool, params, dwg, aps_live, timeout_s=max_s + 30,
                 dwg_version=dwg_version,
                 # Stable across delivery attempts. If a worker dies after APS
                 # accepts work, a later attempt must observe the existing
                 # executing admission, never buy the same run again.
-                ledger_event_key=f"{job_id}:broker-run",
+                ledger_event_key=f"{job_id}:broker-run{generation}",
+                **integration,
                 checkout_holder=checkout_holder, checkout_fence=checkout_fence,
                 # Correlates this job row with the live WorkItem inside the
                 # broker, so a tab closed mid-run has an id to cancel.
@@ -2128,6 +2136,15 @@ def _run_job(job_id: str, tenant_id: str, tool: Dict[str, Any], params: Dict[str
         return
 
     env = holder.get("env") or {}
+    if env.get("status") == "approval_required":
+        import integration_jobs
+        try:
+            integration_jobs.pause(job_id, str(tenant_id), worker_id, env)
+        except Exception:
+            _finish(job_id, "failed", started, worker_id=worker_id,
+                    error=error_obj(ErrorCode.INTERNAL, "invalid integration pause", False),
+                    provenance={"attempt": attempt, "execution_path": "local"})
+        return
     from product_capability_availability import is_cloud_proposal, is_local_graph_commit, is_local_graph_read
     if is_local_graph_commit(tool) and env.get("ok") and env.get("ok") is not True:
         _finish(job_id, "failed", started, worker_id=worker_id,
@@ -2229,6 +2246,7 @@ def _run_job(job_id: str, tenant_id: str, tool: Dict[str, Any], params: Dict[str
             and plan is None
             and err.get("error_code") != ErrorCode.TURN_IN_PROGRESS
             and not (entity_scope is not None and is_scope_refusal(err))
+            and not any(str(c).startswith("integration.") for c in (tool.get("capabilities") or []))
             and _allows_local_fallback(tool)
         ):
             _run_local_fallback(job_id, worker_id, tenant_id, tool, params, dwg, attempt, provenance,
@@ -2354,6 +2372,8 @@ def _reap_orphans_once() -> int:
     Closed browser sessions remain terminal retryable failures, preserving the
     pre-existing close contract.
     """
+    import integration_jobs
+    integration_jobs.close_paused(expired=True)
     stale_before = time.time() - heartbeat_stale_s()
     if job_store_mode() == "postgres":
         rows = _pg_store.reclaimable(stale_before, CLOSED_PROGRESS, time.time())
@@ -2674,7 +2694,7 @@ def _cancel_remote_workitem(job_id: str, tenant_id: Optional[str],
 def _redispatch_record(job_id: str) -> bool:
     """Schedule persisted work after a restart; malformed legacy context fails safely."""
     rec = get_job(job_id)
-    if rec is None or rec["status"] in TERMINAL:
+    if rec is None or rec["status"] in (*TERMINAL, "approval_required"):
         return False
     if (int(rec.get("attempt") or 0) >= max_attempts()
             and (rec.get('native_preview') or {}).get('schema') != 'leaf.native-preview-job.v2'):
@@ -2781,6 +2801,9 @@ def mark_job_closed(job_id: str) -> bool:
     """Flag ONE in-flight job's owner as gone (progress -> 'closed'). The orphan
     reaper fails it on its next sweep. No-op on terminal/unknown jobs. Returns
     True iff a live job was flagged."""
+    import integration_jobs
+    if integration_jobs.close_paused(job_id=job_id):
+        return True
     if job_store_mode() == "postgres":
         return _pg_store.mark_closed(job_id, CLOSED_PROGRESS, time.time())
     rows = _query("SELECT status FROM jobs WHERE job_id = ?", (job_id,))
@@ -2795,6 +2818,8 @@ def mark_job_closed(job_id: str) -> bool:
 
 def close_tenant_jobs(tenant_id: str) -> int:
     """Flag ALL of a tenant's in-flight jobs closed (session-end). Returns count."""
+    import integration_jobs
+    integration_jobs.close_paused(tenant_id=tenant_id)
     if job_store_mode() == "postgres":
         return _pg_store.close_tenant(tenant_id, CLOSED_PROGRESS, time.time())
     rows = _query("SELECT job_id FROM jobs WHERE tenant_id = ?"

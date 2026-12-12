@@ -8,6 +8,7 @@ provenance + preview.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -2106,6 +2107,75 @@ def _require_dispatch(tenant_id: str | None, secret: str | None) -> str:
     if not tenant_id or not deps._dispatch_secret_ok(secret):
         raise CustomizationServiceError("dispatch_authority_denied", 403)
     return tenant_id
+
+
+def _approved_definitions(tenant_id, change_id):
+    import build_plan
+    import integration_catalog_view as catalog
+
+    change = CustomizationService.configured().store.get_change_set(
+        tenant_id=tenant_id, change_set_id=change_id)
+    if (change.tenant_id != tenant_id or change.change_set_id != change_id
+            or not catalog.workspace(tenant_id, change.author_subject)
+            or change.state is not customization_service.ChangeState.STAGING
+            or not change.plan_confirmation_id or not change.plan_digest
+            or not change.plan_json or len(change.plan_json) > build_plan.MAX_PLAN_BYTES):
+        return []
+    plan = build_plan.validate_plan(json.loads(change.plan_json))
+    if (plan["target"] != (change.tool_target or "studio")
+            or build_plan.canonical_bytes(plan).decode() != change.plan_json
+            or build_plan.plan_digest(plan) != change.plan_digest):
+        return []
+    requested = set(build_plan.integration_slugs(plan))
+    if not requested:
+        return []
+    result = []
+    remaining = 65536 - 32
+    for row in catalog.connected_integrations(tenant_id, definitions=True):
+        if row["slug"] not in requested:
+            continue
+        item = {"slug": row["slug"], "tools": catalog.definition_tools(row)}
+        if not item["tools"]:
+            continue
+        cost = len(json.dumps(item, separators=(",", ":"))) + 1
+        if cost > remaining:
+            return []
+        remaining -= cost
+        result.append(item)
+    return result
+
+
+@router.post("/internal/customization/integration-definitions")
+async def integration_definitions(request: Request, x_tenant_id: str | None = Header(default=None),
+                                  x_dispatch_secret: str | None = Header(default=None)):
+    import integration_catalog_view as catalog
+
+    headers = {"Cache-Control": "no-store"}
+
+    async def read_body():
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 1024:
+                return None
+            raw.extend(chunk)
+        # Accept only the single canonical UUID field, including for duplicate keys.
+        match = re.fullmatch(rb'\s*\{\s*"change_set_id"\s*:\s*"([0-9a-f-]{36})"\s*\}\s*', raw)
+        return match[1].decode("ascii") if match else None
+
+    try:
+        tenant = _require_dispatch(x_tenant_id, x_dispatch_secret)
+        if not deps.auth_live() or not is_valid_tenant_id(tenant) or not catalog.workspace(tenant):
+            return JSONResponse({"detail": "forbidden"}, 403, headers=headers)
+    except Exception:
+        return JSONResponse({"detail": "forbidden"}, 403, headers=headers)
+    try:
+        change_id = await asyncio.wait_for(read_body(), 0.5)
+        if catalog.canonical_uuid(change_id):
+            rows = await asyncio.wait_for(asyncio.to_thread(_approved_definitions, tenant, change_id), 1.5)
+            return JSONResponse({"integrations": rows}, headers=headers)
+    except Exception:
+        pass
+    return JSONResponse({"integrations": []}, headers=headers)
 
 
 @router.get("/internal/customization/effective-catalog")

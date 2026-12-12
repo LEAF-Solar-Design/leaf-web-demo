@@ -95,6 +95,26 @@ def _record(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class PostgresJobStore:
+    def transition_integration(self, job_id, tenant, execution, worker, approval, now, cap):
+        with _db().transaction() as conn:
+            if worker:
+                return conn.execute(
+                    "UPDATE async_jobs SET status='approval_required',progress='approval_required',"
+                    "execution_json=%s::jsonb,lease_owner=NULL,lease_expires_at=NULL,heartbeat_at=NULL,"
+                    "updated_at=%s WHERE job_id=%s AND tenant_id=%s AND status='running' "
+                    "AND lease_owner=%s AND lease_expires_at>%s AND progress<>'closed'",
+                    (json.dumps(execution), now, job_id, tenant, worker, now)).rowcount == 1
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('leaf-job-inflight:' || %s))",
+                         (tenant,))
+            return conn.execute(
+                "UPDATE async_jobs SET status='submitted',progress='queued',attempt=0,"
+                "execution_json=%s::jsonb,updated_at=%s WHERE job_id=%s AND tenant_id=%s "
+                "AND status='approval_required' "
+                "AND execution_json #>> '{integration,pending,approval_id}' = %s "
+                "AND (SELECT count(*) FROM async_jobs WHERE tenant_id=%s "
+                "AND status IN ('submitted','running')) < %s",
+                (json.dumps(execution), now, job_id, tenant, approval, tenant, cap)).rowcount == 1
+
     def linked_capability_job(self, canonical_id: str, tenant_id: str):
         """Resolve mirror linkage from stored rows, never a client spine selector."""
         try:
@@ -512,7 +532,7 @@ class PostgresJobStore:
                     terminal_fingerprint = %(fingerprint)s,
                     lease_owner = NULL, lease_expires_at = NULL
                 WHERE job_id = %(job_id)s AND attempt = %(attempt)s
-                  AND status NOT IN ('complete', 'failed')
+                  AND status IN ('submitted','running')
                   AND (%(allow_closed)s OR progress <> 'closed')
                   AND (%(deadline)s::double precision IS NULL OR
                        (EXTRACT(EPOCH FROM clock_timestamp()) < %(deadline)s AND

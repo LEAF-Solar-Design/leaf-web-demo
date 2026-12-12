@@ -1363,6 +1363,17 @@ def gate(tenant_id: str, session_id: str, turn_id: str, action: str,
         return _awaiting(stored, audit=False)
 
     if action == "propose_build_plan":
+        requested = build_plan.integration_slugs(args["plan"])
+        if requested:
+            import integration_catalog_view as catalog
+            if not catalog.workspace(tenant_id, subject):
+                return _deny("plan_integration_unavailable", act=act)
+            try:
+                available = {item["slug"] for item in catalog.connected_integrations(tenant_id)}
+                if not available.issuperset(requested):
+                    return _deny("plan_integration_unavailable", act=act)
+            except Exception:
+                return _deny("plan_integration_unavailable", act=act)
         return _create_and_await()
 
     # Consent precedes ALL redemption paths, including already-granted action
