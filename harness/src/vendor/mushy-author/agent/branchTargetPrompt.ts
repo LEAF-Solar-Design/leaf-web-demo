@@ -12,6 +12,7 @@ import { carriedFailureCategory, safeErrorMessage, withFailureCategory } from ".
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
 import { revitTargetPrompt } from "./revitTargetPrompt.js";
 import { LEAF_STD_SIGNATURES } from "./leafStd.js";
+import { piecesPromptFor } from "../registry/pieces.generated.js";
 import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js";
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
@@ -289,6 +290,9 @@ using (var tr = Ctx.Db.TransactionManager.StartTransaction()) {
 return new { placed = 1, at = new[] { x, y } };
 
 === Leaf pieces ===
+${piecesPromptFor("autocad")}
+
+Branch C# execution rules:
 Studio always includes the vetted library lib/leaf-std.csx in every package (it counts toward the 64 files)
 and overwrites any copy you send, so leave it out of lib. Start main_csx with #load "lib/leaf-std.csx" (Studio
 adds the line if you call a piece without it), then your using lines. Prefer these pieces over raw transaction,
@@ -298,6 +302,7 @@ Rule for EVERY Branch tool, with or without pieces: put all logic inside methods
 then return Run();). Never hold Point2d/Point3d/ObjectId/Vector/Extents/Matrix values in top-level variables,
 fields, or variables captured by lambdas, and never constrain a generic to an AutoCAD type (where T : Entity);
 the compile check loads the script and those make it fail.
+Use these exact callable C# signatures. Adapt the logical verb arguments and results to these signatures:
 ${LEAF_STD_SIGNATURES}
 Worked example grid-rects (drawing.write; idempotent=false; width and height are sliders):
 params: {"type": "object", "properties": {"rows": {"type": "integer", "minimum": 1, "maximum": 50, "default": 3}, "cols": {"type": "integer", "minimum": 1, "maximum": 50, "default": 4}, "width": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 20}, "height": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 10}, "gap": {"type": "integer", "minimum": 0, "maximum": 500, "default": 5}}, "additionalProperties": false}

@@ -978,6 +978,11 @@ if [[ "${CODEBUILD_WEBHOOK_EVENT:-}" == PULL_REQUEST* ]] && [[ "${CI_SHARD_MODE:
   echo "LEAF_T end test-regrowth-guard $(date +%s%3N) rc=0"
 fi
 
+# Leaf Pieces: generated host prompts must match the registry.
+if [[ "${CI_SHARD_MODE:-all}" == all || "$CI_SHARD_INDEX_N" == 0 ]]; then
+  (cd "$CODEBUILD_SRC_DIR" && python scripts/pieces_gen.py --check)
+fi
+
 # Plan shard dependency needs before copying node_modules so non-web / non-harness
 # shards skip 600 MB+ node_modules seeds and avoid concurrent I/O storms on workers.
 setup_webdeps=1
