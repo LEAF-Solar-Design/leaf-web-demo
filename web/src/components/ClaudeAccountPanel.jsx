@@ -7,9 +7,11 @@ import { absoluteWithZone, relativeTime } from '../lib/railTime.js'
 import useRelativeNow from '../lib/useRelativeNow.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
 import { humanizeError } from '../errorHumanize.js'
-import { getModelRoute, setModelRoute } from '../api.js'
+import { getByokSettings, getModelRoute, saveByokSettings, setModelRoute } from '../api.js'
+import { modelDisplayName } from '../usage.js'
 
 const ANTHROPIC_CONSOLE_KEYS_URL = 'https://platform.claude.com/settings/keys'
+const OPUS_UNAVAILABLE = true // remove when the harness SDK supports claude-opus-5-5 again (PR 4279 revert)
 
 const MODEL_CHOICES = [
   { id: 'claude', label: 'Claude (API)' },
@@ -77,6 +79,70 @@ function ModelSwitch({ active }) {
       {note && <p className="ca-note" role="status">{note}</p>}
       {saveError && <p className="field-err" role="alert">{saveError}</p>}
     </div>
+  )
+}
+
+function ByokModelSettings({ active }) {
+  const [settings, setSettings] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [note, setNote] = useState(null)
+  const [saveError, setSaveError] = useState(null)
+  useEffect(() => {
+    setSettings(null)
+    if (!active) return undefined
+    let live = true
+    setNote(null)
+    setSaveError(null)
+    getByokSettings().then(
+      (result) => { if (live) setSettings(result) },
+      () => { if (live) setSettings(null) },
+    )
+    return () => { live = false }
+  }, [active])
+  if (!active || settings?.configured !== true || !Array.isArray(settings.models) ||
+      !Array.isArray(settings.efforts) || typeof settings.default_effort?.building !== 'string' ||
+      typeof settings.default_effort?.chat !== 'string') return null
+
+  const save = async (changes) => {
+    if (saving) return
+    setSaving(true)
+    setNote(null)
+    setSaveError(null)
+    try {
+      const result = await saveByokSettings(changes)
+      if (Array.isArray(result?.models)) setSettings(result)
+      setNote('Takes effect on your next message.')
+    } catch (exc) {
+      setSaveError(exc?.status === 409 ? 'Link an API key first.' : 'The setting could not be changed. Try again.')
+    } finally { setSaving(false) }
+  }
+  return (
+    <section className="ca-model">
+      <div className="ca-kindline">Your Claude key: model and effort</div>
+      <label className="ca-field">
+        Model
+        <select value={settings.model || ''} disabled={saving} onChange={(e) => save({ model: e.target.value || null })}>
+          <option value="">Default</option>
+          {settings.models.map((id) => {
+            const unavailable = OPUS_UNAVAILABLE && id === 'claude-opus-5-5'
+            return (
+              <option key={id} value={id} disabled={unavailable}>
+                {modelDisplayName(id)}{unavailable && ' (unavailable for now)'}
+              </option>
+            )
+          })}
+        </select>
+      </label>
+      <label className="ca-field">
+        Effort
+        <select value={settings.effort || ''} disabled={saving} onChange={(e) => save({ effort: e.target.value || null })}>
+          <option value="">Auto ({settings.default_effort.building} for building, {settings.default_effort.chat} for chat)</option>
+          {settings.efforts.map((level) => <option key={level} value={level}>{level}</option>)}
+        </select>
+      </label>
+      {note && <p className="ca-note" role="status">{note}</p>}
+      {saveError && <p className="field-err" role="alert">{saveError}</p>}
+    </section>
   )
 }
 
@@ -384,6 +450,7 @@ export default function ClaudeAccountPanel({
           )}
           {!addFormShown && serverError}
           <ModelSwitch active={!!open && !signedOut} />
+          <ByokModelSettings active={!!open && !signedOut} />
         </div>
       )}
     </span>

@@ -1215,6 +1215,18 @@ export async function setModelRoute(choice) {
   })
 }
 
+export async function getByokSettings() {
+  return http('/api/studio/byok/settings')
+}
+
+export async function saveByokSettings(changes) {
+  return http('/api/studio/byok/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(changes),
+  })
+}
+
 // POST the token ONCE. Callers must clear their field immediately after; this
 // layer keeps no reference to it beyond the request body and logs nothing.
 // `kind` ("api_key" = an Anthropic API key billed at API rates) is sent explicitly
