@@ -738,8 +738,8 @@ export async function runBranchTargetSession(
       },
     };
   } catch (error) {
-    if (isAuthorBudgetExhausted(error) || error instanceof BranchTokenLimitError) throw error;
-    if (error instanceof BranchAuthorFailure) {
+    if (isAuthorBudgetExhausted(error)) throw error;
+    if (error instanceof BranchTokenLimitError || error instanceof BranchAuthorFailure) {
       throw meter !== null && meter.hasObservedSpend()
         ? withAuthorCost(error, meter.settleUsd(undefined)) : error;
     }

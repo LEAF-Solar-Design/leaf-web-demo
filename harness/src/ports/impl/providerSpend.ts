@@ -10,8 +10,14 @@ export type RatedModel = keyof typeof rates;
 export type Identity = { provider: "gateway" | "openai"; gateway_preset?: string; model: string };
 type Tokens = {
   input_tokens?: number; output_tokens?: number; input_tokens_details?: { cached_tokens?: number };
-  cost?: number; cost_details?: { estimated?: boolean; is_estimated?: boolean };
+  cost?: number; cost_details?: { upstream_inference_cost?: number | null; estimated?: boolean; is_estimated?: boolean };
 };
+export class ProviderError extends Error {
+  constructor(readonly code: string, readonly status = 409, readonly retry?: number) {
+    super(code === "provider_spend_cap_unconfigured" ? "Provider spend cap not configured." : code);
+  }
+}
+
 const scale = 1e9;
 function units(value: number) {
   const n = Math.round(value * scale);
@@ -20,7 +26,9 @@ function units(value: number) {
   return n;
 }
 export function ceiling(env: NodeJS.ProcessEnv, supplied?: number) {
-  const values = [Number(env.LEAF_STUDIO_PROVIDER_MAX_USD)];
+  const cap = Number(env.LEAF_STUDIO_PROVIDER_MAX_USD);
+  if (!Number.isFinite(cap) || cap <= 0) throw new ProviderError("provider_spend_cap_unconfigured");
+  const values = [cap];
   if (env.LEAF_TURN_BUDGET_MAX_USD !== undefined) values.push(Number(env.LEAF_TURN_BUDGET_MAX_USD));
   if (supplied !== undefined) values.push(supplied);
   if (values.some(v => !Number.isFinite(v) || v <= 0)) throw new Error("provider_cost_unknown");
@@ -59,11 +67,15 @@ export class ProviderSpend {
     if (!this.reserved || this.failed || input === undefined || output === undefined ||
         ![input, output, cached].every(n => Number.isSafeInteger(n) && n >= 0) || cached > input)
       throw new Error("provider_cost_unknown");
-    const estimated = usage?.cost === undefined || usage.cost_details?.estimated === true ||
-      usage.cost_details?.is_estimated === true;
-    const cost = usage?.cost === undefined
-      ? ((input - cached) * this.rate.input + cached * this.rate.cached + output * this.rate.output) * 1000
-      : typeof usage.cost === "number" ? units(usage.cost) : NaN;
+    const catalog = ((input - cached) * this.rate.input + cached * this.rate.cached + output * this.rate.output) * 1000;
+    const upstream = usage?.cost_details?.upstream_inference_cost;
+    const reported = usage?.cost;
+    if ((reported !== undefined && typeof reported !== "number") || (upstream != null && typeof upstream !== "number"))
+      throw new Error("provider_cost_unknown");
+    const billed = units(reported ?? 0);
+    const cost = Math.max(catalog, billed, units(upstream ?? 0));
+    const estimated = reported === undefined || cost > billed ||
+      usage?.cost_details?.estimated === true || usage?.cost_details?.is_estimated === true;
     if (!Number.isSafeInteger(cost)) throw new Error("provider_cost_unknown");
     this.incoming += input;
     this.outgoing += output;

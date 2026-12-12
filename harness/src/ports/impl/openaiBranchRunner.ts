@@ -34,7 +34,12 @@ export function createBranchRoute(grantsDir: string,
       runner: async input => {
         if (input.target && input.target !== "branch") throw new Error("Unsupported author target");
         checkRoute();
-        const cap = ceiling(env, input.budgetUsd);
+        let cap: number;
+        try { cap = ceiling(env, input.budgetUsd); }
+        catch (error) {
+          if (error instanceof ProviderError) throw withAuthorCost(error, 0);
+          throw error;
+        }
         const gateway = route ? await resolveGateway(tenantId, route, env, true) : undefined;
         const apiKey = gateway?.apiKey ?? openAiChatKey(tenantId, env);
         if (!apiKey) throw new ProviderError("provider_auth_unavailable");

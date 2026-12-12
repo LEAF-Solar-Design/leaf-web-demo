@@ -271,6 +271,13 @@ describe("model route & offline fallback", () => {
       expect(await capped.json()).toMatchObject({ error: { message: "author_budget_exhausted" }, author_cost_usd: 0.25 });
       await createModelRouteAdmin({ grantsDir: dir, env, fetchImpl: makeFetch(200) }).set("acme", "openai");
       Object.assign(oauth, { acquireGrant, settleGrant: vi.fn() });
+      delete env.LEAF_STUDIO_PROVIDER_MAX_USD;
+      const unconfigured = await stage("branch", 1);
+      expect(unconfigured.status).toBe(409);
+      expect(await unconfigured.json()).toMatchObject({
+        errorCode: "provider_spend_cap_unconfigured", message: "Provider spend cap not configured.", author_cost_usd: 0,
+      });
+      env.LEAF_STUDIO_PROVIDER_MAX_USD = "5";
       const refused = await stage("branch", 0.01);
       expect(refused.status).toBe(402);
       expect(await refused.json()).toMatchObject({ error: { message: "author_budget_exhausted" }, author_cost_usd: 0 });
@@ -338,6 +345,10 @@ describe("model route & offline fallback", () => {
       await expect(admin.set("acme", { ...selection, base_url: "https://example.invalid" })).rejects.toThrow();
       await expect(admin.set("other", selection)).rejects.toThrow("provider_auth_unavailable");
       expect(request).not.toHaveBeenCalled();
+      request.mockResolvedValueOnce(Response.json({ data: [{ id: model, supported_parameters: ["tools"],
+        architecture: { output_modalities: ["text"] }, capabilities: { tools: { supported: true } },
+        output_modalities: ["text"], api_family: "chat_completions" }] }));
+      await expect(admin.set("acme", selection)).rejects.toThrow("provider_model_tools_required");
       expect((await admin.set("acme", selection)).choice).toBe("gateway");
       await expect(admin.set("acme", { ...selection, effort: "high" })).rejects.toThrow("invalid_effort");
       request.mockClear();
@@ -384,6 +395,7 @@ describe("model route & offline fallback", () => {
     const loop = new AuthorLoop({ oauth: new FakeOAuthGrantProvider(), tenantRepo: new FakeTenantRepoProvider(FIXTURE),
       broker: new FakeBrokerApsClient(), agentRunner: new FakeAgentRunner(), branchRoute: createBranchRoute(dir, env) });
     let calls = 0, compiles = 0;
+    let failFirst = true;
     const usage = vi.fn();
     const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
       if (String(url).endsWith("/models")) return Response.json({ data: [{ id: model,
@@ -391,6 +403,12 @@ describe("model route & offline fallback", () => {
         pricing: { prompt: "0.00000125", completion: "0.00001" } }] });
       const messages = JSON.parse(String(init?.body)).messages;
       calls++;
+      if (failFirst) {
+        failFirst = false;
+        calls = 0;
+        return Response.json({ choices: [{ message: { content: "No submission" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 20, completion_tokens: 4, cost: 0.001 } });
+      }
       if (calls > 1) expect(messages.at(-1).tool_call_id).toBe("call" + (calls - 1));
       if (calls === 3) expect(messages.at(-1).content).toContain("repair required");
       const args = JSON.stringify(calls === 1 ? { action: "list", path: "." }
@@ -411,11 +429,18 @@ describe("model route & offline fallback", () => {
       summary: { pass: true, decision: "accept", errors: 0 } }));
     try {
       await createModelRouteAdmin({ grantsDir: dir, env }).set("acme", { choice: "gateway", model });
-      const result = await loop["authorBranchInRepo"]("acme", "count blocks", repo,
+      const attempt = () => loop["authorBranchInRepo"]("acme", "count blocks", repo,
         { target: "branch", toolName: proposal.name, changeSetId: "test", onOpenAiUsage: usage,
           expectedBaseSha: "a".repeat(40), platformRelease: "test", workspaceContractDigest: "b".repeat(64),
           idempotencyKey: "gateway-test" },
         { held: [], captured: false, grantResolved: false, invocationId: "test" }, [], []);
+      await expect(attempt()).rejects.toThrow("without submitting a package");
+      const failedStep = usage.mock.calls[0][0].provider_request_id;
+      usage.mockClear();
+      const result = await attempt();
+      expect(failedStep).toMatch(/-1$/);
+      expect(usage.mock.calls[0][0].provider_request_id).toMatch(/-1$/);
+      expect(usage.mock.calls[0][0].provider_request_id).not.toBe(failedStep);
       expect(result.submission.package_path).toBe("branch-tools/count-blocks");
       expect(compiles).toBe(2);
       expect(calls).toBe(3);
@@ -460,6 +485,15 @@ describe("model route & offline fallback", () => {
     try {
       await expect(runner({ ...input, budgetUsd: 0.01 })).rejects.toThrow("converse_turn_budget_exhausted");
       expect(request).not.toHaveBeenCalled();
+      const claude = runBranchTargetSession({ ...input, budgetUsd: 50 }, { sdkImport: async () => ({
+        tool: name => name, createSdkMcpServer: options => options,
+        query: () => ({ close() {}, async *[Symbol.asyncIterator]() {
+          yield { type: "assistant", message: { model: "claude-sonnet-4-5", usage: { input_tokens: 500001, output_tokens: 2 } } };
+        } }),
+      }) });
+      await expect(claude).rejects.toMatchObject({
+        message: "This build exceeded its token limit.", authorCostUsd: 1.500033,
+      });
       stream("Bash", {}, "bad");
       await expect(runner(input)).rejects.toThrow("tool denied");
       stream("fs_tenant_repo", { action: "read", path: "a" }, "expensive", 500001);

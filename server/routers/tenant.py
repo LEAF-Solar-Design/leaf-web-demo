@@ -455,7 +455,7 @@ def _gateway_rejection(response):
         code = response.json()["error"]["code"]
     except (ValueError, KeyError, TypeError):
         code = None
-    if code not in ("provider_model_tools_required", "provider_auth_unavailable", "provider_cost_unknown",
+    if code not in ("provider_model_tools_required", "provider_auth_unavailable", "provider_cost_unknown", "provider_spend_cap_unconfigured",
                     "provider_model_author_unsupported", "llm_rate_limited", "llm_quota_exhausted",
                     "invalid_effort", "invalid_gateway_route", "invalid_gateway_preset"):
         code = "provider_temporarily_unavailable"
