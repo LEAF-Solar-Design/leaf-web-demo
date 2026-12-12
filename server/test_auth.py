@@ -1219,3 +1219,153 @@ def test_require_tenant_subject_fallback_uses_active_binding(monkeypatch):
     assert response.json()["tenant_id"] == PLATFORM_TENANT_ID
     assert response.json()["org_id"] == PLATFORM_TENANT_ID
     assert response.json()["tier"] == "hosted_free"
+
+
+def test_studio_ticket_account_and_roles(monkeypatch):
+    import hashlib
+    from uuid import uuid4
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import studio_ticket_store as store
+    from routers import session
+
+    app = FastAPI()
+    app.include_router(session.router)
+    client = TestClient(app)
+    monkeypatch.setattr(deps, "workspace_view", lambda _: None)
+    active = deps.TenantContext("org", subject="alice", authority_resolved=True)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: active
+    monkeypatch.delenv("STUDIO_TICKET_WORKER_SHA256", raising=False)
+    monkeypatch.delenv("STUDIO_GOAL_REVIEWER_SHA256", raising=False)
+    identity = "/api/session/identity"
+    url = "/api/studio/tickets"
+    assert "tickets_enabled" not in client.get(identity).json()
+    assert client.get(url).status_code == 403
+    worker, reviewer = uuid4().hex, uuid4().hex
+    monkeypatch.setenv(
+        "STUDIO_TICKET_WORKER_SHA256", hashlib.sha256(worker.encode()).hexdigest()
+    )
+    monkeypatch.setenv(
+        "STUDIO_GOAL_REVIEWER_SHA256", hashlib.sha256(reviewer.encode()).hexdigest()
+    )
+    assert client.get(identity).json()["tickets_enabled"]
+    owners = []
+    monkeypatch.setattr(store, "inbox", lambda owner: owners.append(owner) or [])
+    assert client.get(url).json() == []
+    active = deps.TenantContext("org", subject="ben", authority_resolved=True)
+    assert client.get(url).json() == []
+    active = deps.TenantContext("other", subject="ben", authority_resolved=True)
+    assert client.get(url).json() == []
+    assert len(set(owners)) == 3
+    active = deps.TenantContext(
+        "org", subject="alice", authority_resolved=True, verified_demo=True
+    )
+    assert client.get(url).status_code == 403
+    assert "tickets_enabled" not in client.get(identity).json()
+    monkeypatch.setattr(store, "queue", lambda: [])
+    monkeypatch.setattr(store, "goals", lambda: [])
+    for path, allowed, denied in (
+        ("work", worker, reviewer),
+        ("goals", reviewer, worker),
+    ):
+        endpoint = "/api/studio/ticket-" + path
+        assert client.get(endpoint).status_code == 403
+        assert (
+            client.get(
+                endpoint, headers={"Authorization": "Bearer " + denied}
+            ).status_code
+            == 403
+        )
+        response = client.get(endpoint, headers={"Authorization": "Bearer " + allowed})
+        assert response.json() == []
+        assert "no-store" in response.headers["Cache-Control"]
+
+
+def test_studio_ticket_durable_queue(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace as Payload
+    from uuid import uuid4
+
+    dsn = os.getenv("STUDIO_TEST_POSTGRES")
+    if not dsn:
+        pytest.skip("Requires a disposable STUDIO_TEST_POSTGRES database")
+    import psycopg
+    from psycopg.rows import dict_row
+
+    import studio_ticket_store as store
+
+    # Give this test its own schema even on a shared test instance.
+    schema = "test_tickets_" + uuid4().hex
+    with psycopg.connect(dsn, autocommit=True) as setup:
+        setup.execute("CREATE SCHEMA " + schema)
+        try:
+            setup.execute("SET search_path TO " + schema)
+            sql = (
+                Path(__file__).resolve().parents[1]
+                / "platform/migrations/0134_studio_tickets.sql"
+            )
+            setup.execute(sql.read_text())
+            setup.execute(sql.read_text())
+
+            def connect():
+                return psycopg.connect(
+                    dsn, row_factory=dict_row, options="-csearch_path=" + schema
+                )
+
+            monkeypatch.setattr(store, "transaction", connect)
+            report = Payload(report="Export fails", request_id=uuid4())
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                rows = list(pool.map(lambda _: store.create("alice", report), range(2)))
+            assert rows[0] == rows[1]
+            ticket = rows[0]["id"]
+            assert store.inbox("ben") == []
+
+            def change(version, action, **kwargs):
+                body = Payload(
+                    version=version,
+                    action=action,
+                    model_dump_json=lambda: "{}",
+                    **kwargs,
+                )
+                return store.advance(ticket, body)["status"]
+
+            def claim(_):
+                try:
+                    return change(1, "claim")
+                except HTTPException as error:
+                    return str(error.status_code)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                assert sorted(pool.map(claim, range(2))) == ["409", "working"]
+            assert (
+                change(2, "submit", candidate="a" * 40, submission="PR 1")
+                == "submitted"
+            )
+            assert (
+                change(
+                    3,
+                    "release",
+                    candidate="a" * 40,
+                    live_sha="b" * 40,
+                    evidence="run 1",
+                    instructions="Export a drawing",
+                )
+                == "ready"
+            )
+            assert store.queue() == []
+            assert store.inbox("alice")[0]["instructions"] == "Export a drawing"
+            reply = Payload(version=4, worked=False, comment="Still broken")
+            with pytest.raises(HTTPException):
+                store.feedback("ben", ticket, reply)
+            assert store.feedback("alice", ticket, reply)["status"] == "open"
+            assert store.queue()[0]["comment"] == "Still broken"
+            assert change(5, "claim") == "working"
+            assert change(6, "goal", evidence="Major feature") == "goal"
+            assert store.goals()[0]["id"] == ticket
+            decision = Payload(decision="planned", version=7, note="reviewed")
+            assert store.review(ticket, decision)["status"] == "planned"
+            assert store.queue() == []
+        finally:
+            setup.execute("DROP SCHEMA " + schema + " CASCADE")
