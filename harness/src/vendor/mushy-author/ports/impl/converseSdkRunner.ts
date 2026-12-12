@@ -403,6 +403,7 @@ export class ConverseSdkRunner implements SpineConverseRunner {
     if (this.standardServicesResolver && standardServicesContext) {
       try {
         services = createStandardServicesFacade({
+          onApproval: input.onServiceApproval,
           sdk,
           z,
           ...(await resolveStandardServicesSession(

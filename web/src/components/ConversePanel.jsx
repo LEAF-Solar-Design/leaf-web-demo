@@ -11,12 +11,14 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   openStream,
+  approveStandardService,
   postMessage,
   resolveApproval,
   listPendingApprovals,
   cancelTurn,
   classifyAgentError,
 } from '../converse.js'
+import IntegrationApprovalCard from './IntegrationApprovalCard.jsx'
 import { track } from '../telemetry.js'
 import {
   acceptQueuedTurn,
@@ -51,6 +53,7 @@ import { isCompositionKey } from '../lib/keyComposition.js'
 import { humanizeError } from '../errorHumanize.js'
 import { composerDraftAccountScope } from '../lib/composerDraft.js'
 import { BUILD_TOOL_STARTER } from '../lib/starterPrompts.js'
+import { readAuthClaims } from '../lib/hostAuthSession.js'
 import { readActiveScope, subscribeActiveScope } from '../auth/activeScope.js'
 import { subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import { deliverProjectPageProposal } from '../site/projectPageProposalDelivery.js'
@@ -551,8 +554,15 @@ export default function ConversePanel({
     let photoIdentity = null
     let photoTurn = null
     let photoScopeLive = true
+    const workspaceId = () => getStoredOrgId() || readAuthClaims()?.org_id
+    const org = workspaceId()
+    const actor = getStoredActorBindingId()
+    const serviceTurns = new Map()
     let proposalScopeLive = true
-    const invalidateProposals = () => { proposalScopeLive = false }
+    const invalidateProposals = () => {
+      proposalScopeLive = false
+      if (active) setEvents(prev => prev.filter(env => env.type !== 'standard_service_approval_required'))
+    }
     const checkProposalScope = () => {
       if (composerDraftAccountScope() !== accountScope || readActiveScope() !== activeScope) invalidateProposals()
       if (photoIdentity && (getStoredOrgId() !== photoIdentity.orgId || getStoredActorBindingId() !== photoIdentity.actorBindingId)) photoScopeLive = false
@@ -643,6 +653,17 @@ export default function ConversePanel({
         }
         notifyCatalogPublication(env, sessionId, active, sessionIdRef, onCatalogChangedRef, consumeCatalogPublicationRef)
         notifyPageProposal(env)
+        if (env.type === 'turn_started' && env.turn_id) {
+          serviceTurns.set(env.turn_id, approvalScopeRef.current)
+          if (serviceTurns.size > 64) serviceTurns.delete(serviceTurns.keys().next().value)
+        }
+        if (env.type === 'standard_service_approval_required') {
+          const lifetime = serviceTurns.get(env.turn_id)
+          const current = () => currentProposalScope() && org && workspaceId() === org
+            && getStoredActorBindingId() === actor && approvalScopeRef.current === lifetime
+          if (env.session_id !== sessionId || !current()) return
+          env = { ...env, current }
+        }
         const queued = reconcileQueuedTurn(queueStateRef.current, env)
         const queuedViewKey = `queue:${queueStateRef.current.queuedTurn?.queuedId}`
         const queuedViewLifetime = authoredViewTurns.current.get(queuedViewKey)
@@ -907,6 +928,7 @@ export default function ConversePanel({
     const approvedConfirmTurns = new Map() // confirmation_id -> approved confirm turn
     const planAuthoring = new Map() // plan confirmation_id -> change_set_id
     const changeSets = new Set()
+    const serviceCards = new Map()
     const questionCards = new Map()
     let openQuestions = []
     const completed = new Set()
@@ -1014,6 +1036,21 @@ export default function ConversePanel({
           params: data.params || {}, capability: data.capability || null,
           rationale: data.rationale || '', expiresAt: expiryMs(data.expires_at),
         })
+      } else if (type === 'standard_service_approval_required') {
+        const previous = serviceCards.get(data.approval_id)
+        if (!previous) {
+          const item = { kind: 'integration', approval: data, current: env.current, turn: env.turn_id }
+          serviceCards.set(data.approval_id, item)
+          t.feed.push(item)
+        } else if (previous.approval.argument_digest !== data.argument_digest || previous.turn !== env.turn_id) {
+          previous.invalid = true
+        }
+      } else if (type === 'standard_service_approval_receipt' || type === 'standard_service_approval_status') {
+        const card = serviceCards.get(data.approval_id)
+        if (card && card.turn === env.turn_id) {
+          if (data.status === 'completed' && typeof data.receipt_id === 'string' && /^[a-f0-9]{64}$/.test(data.receipt_id)) card.receipt = data.receipt_id
+          if (data.status === 'uncertain') card.uncertain = true
+        }
       } else if (type === 'confirmation_required') {
         t.feed.push({ kind: 'confirm', id: data.confirmation_id, confirmKind: data.kind || null, payload: data.payload || null,
           expiresAt: expiryMs(data.expires_at) })
@@ -1768,6 +1805,14 @@ export default function ConversePanel({
           </button>
         </div>
       )
+    }
+    if (item.kind === 'integration') {
+      if (item.invalid || !item.current?.()) return null
+      const key = item.approval.approval_id
+      if (item.receipt) return <p key={key} role="status">Completed. Receipt <code>{item.receipt}</code></p>
+      if (item.uncertain) return <p key={key} role="alert">Execution could not be verified. Check the integration before retrying.</p>
+      return <IntegrationApprovalCard key={key} approval={item.approval}
+        current={item.current} approve={approveStandardService} />
     }
     if (item.kind === 'proposal' || item.kind === 'confirm') {
       if (model.plans.has(item.id)) return null

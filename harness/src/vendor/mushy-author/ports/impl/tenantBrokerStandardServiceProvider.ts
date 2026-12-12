@@ -17,7 +17,11 @@ import type {
   StandardServiceVisualResult,
 } from "./standardServices.js";
 import {
+  checkIntegrationJson,
+  integrationSchema,
+  integrationService,
   sha256Schema,
+  validApprovalDigest,
   tenantBrokerApprovalDigest,
   validateStandardServiceCatalog,
 } from "./standardServices.js";
@@ -474,11 +478,18 @@ function catalogTool(value: unknown): StandardServiceTool {
     throw new Error("standard_service_broker_catalog_invalid");
   }
   const effect = mapEffect(item.effect);
+  const dynamic = item.service_id.startsWith("int-");
+  if (dynamic && (!integrationService(item.service_id) || item.effect === "write"
+    || item.requires_approval !== (item.effect !== "read"))) {
+    throw new Error("standard_service_broker_catalog_invalid");
+  }
+  const schema = dynamic ? integrationSchema(item.input_schema) : undefined;
   return {
     service_id: item.service_id,
     tool_id: item.tool_id,
-    description: item.description,
-    input_schema_digest: sha256Schema(GENERIC_INPUT),
+    description: dynamic && !item.description ? item.tool_id : item.description,
+    ...(schema ? { input_schema: schema } : {}),
+    input_schema_digest: sha256Schema(schema ?? GENERIC_INPUT),
     output_schema_digest: sha256Schema(GENERIC_OUTPUT),
     effect,
     egress: effect === "observe-contained" ? "none" : "trusted-gateway",
@@ -532,6 +543,12 @@ function snapshotCompletedResult(value: unknown): TenantBrokerCompletionReceipt 
       ? {}
       : { artifact_ids: Object.freeze([...result.artifact_ids]) as unknown as string[] }),
   });
+}
+
+function integrationReceipt(value: Record<string, unknown>): TenantBrokerCompletionReceipt {
+  const content = JSON.stringify(value.result);
+  if (content === undefined || Buffer.byteLength(content) > 256 * 1024) throw brokerApprovalError("uncertain");
+  return { content: createHash("sha256").update(content).digest("hex") };
 }
 
 function brokerCompletionReceipt(value: Record<string, unknown>, ids: string[] | undefined): TenantBrokerCompletionReceipt {
@@ -625,6 +642,10 @@ export class TenantBrokerStandardServiceProvider implements StandardServiceProvi
         tool_id: call.tool_id,
         arguments: structuredClone(call.arguments),
       }))));
+    if (integrationService(call.service_id)) {
+      checkIntegrationJson(value.result, 256 * 1024);
+      return { content: JSON.stringify(value.result) };
+    }
     const ids = artifactIds(value.result);
     return {
       content: JSON.stringify(value.result ?? null),
@@ -647,7 +668,10 @@ export class TenantBrokerStandardServiceProvider implements StandardServiceProvi
     if (!catalogTool || catalogTool.approval !== "explicit-once") {
       throw brokerApprovalError("binding_invalid");
     }
-    const expectedDigest = tenantBrokerApprovalDigest(boundIdentity, frozenCall);
+    const effect = integrationService(frozenCall.service_id)
+      ? catalogTool.effect === "observe-external" ? "external_read" : "external_write"
+      : undefined;
+    const expectedDigest = tenantBrokerApprovalDigest(boundIdentity, frozenCall, effect);
     const value = parseToolResult(await this.withClient(boundIdentity, (client) =>
       client.callTool("services_request", {
         service_id: frozenCall.service_id,
@@ -661,7 +685,8 @@ export class TenantBrokerStandardServiceProvider implements StandardServiceProvi
       || typeof value.argument_digest !== "string"
       || !ARGUMENT_DIGEST.test(value.argument_digest)
       || typeof value.expires_at !== "number"
-      || !Number.isInteger(value.expires_at)
+      || !Number.isSafeInteger(value.expires_at)
+      || value.expires_at > 8640000000000
       || value.expires_at * 1_000 <= this.now()
       || value.argument_digest !== expectedDigest
     ) {
@@ -738,7 +763,7 @@ export class TenantBrokerStandardServiceProvider implements StandardServiceProvi
       || pending.approval_id !== approvalId
       || !sameIdentity(boundIdentity, pending.identity)
       || !ARGUMENT_DIGEST.test(pending.argument_digest)
-      || tenantBrokerApprovalDigest(pending.identity, pending.call) !== pending.argument_digest
+      || !validApprovalDigest(pending)
     ) {
       throw brokerApprovalError("binding_invalid");
     }
@@ -769,7 +794,8 @@ export class TenantBrokerStandardServiceProvider implements StandardServiceProvi
         && pending.call.tool_id === "inspect-issued-target"
         ? [this.bindVisualArtifact(identity, value.result).artifact_id]
         : artifactIds(value.result);
-      const result = snapshotCompletedResult({
+      // Integration responses are private. Only journal a digest for the receipt.
+      const result = integrationService(pending.call.service_id) ? integrationReceipt(value) : snapshotCompletedResult({
         content: JSON.stringify(value.result ?? null),
         ...(ids ? { artifact_ids: ids } : {}),
         ...(value.result
@@ -830,7 +856,7 @@ export class TenantBrokerStandardServiceProvider implements StandardServiceProvi
       !APPROVAL_ID.test(binding.approval_id)
       || !sameIdentity(identity, binding.identity)
       || !ARGUMENT_DIGEST.test(binding.argument_digest)
-      || tenantBrokerApprovalDigest(binding.identity, binding.call) !== binding.argument_digest
+      || !validApprovalDigest(binding)
     ) {
       throw brokerApprovalError("binding_invalid");
     }
@@ -840,7 +866,8 @@ export class TenantBrokerStandardServiceProvider implements StandardServiceProvi
     const value = parseToolResult(await this.withClient(identity, (client) =>
       client.callTool("services_confirm", { approval_id: binding.approval_id })));
     if (value.status !== "completed") throw brokerApprovalError("uncertain");
-    return brokerCompletionReceipt(value, artifactIds(value.result));
+    return integrationService(binding.call.service_id) ? integrationReceipt(value)
+      : brokerCompletionReceipt(value, artifactIds(value.result));
   }
 
   async visualInspect(
@@ -997,7 +1024,14 @@ export class TenantBrokerStandardServiceProvider implements StandardServiceProvi
       const client = new Client({ name: "mushy-tenant-standard-services", version: "1.0.0" });
       const createdAdapter: TenantBrokerClient = {
         connect: () => client.connect(transport),
-        callTool: (name, args) => client.callTool({ name, arguments: args }) as Promise<GatewayToolResult>,
+        callTool: async (name, args) => {
+          const response = await client.callTool({ name, arguments: args }) as GatewayToolResult;
+          const serialized = JSON.stringify(response);
+          if (serialized.includes(authorization.bearer_token) || serialized.includes(authorization.channel_secret)) {
+            throw brokerClientError("call");
+          }
+          return response;
+        },
         close: () => client.close(),
       };
       adapter = createdAdapter;

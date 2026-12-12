@@ -15,6 +15,7 @@ import type {
 import {
   validStandardServiceArtifactIds,
 } from "./standardServiceArtifactContract.js";
+import { validApprovalDigest } from "../../vendor/mushy-author/ports/impl/standardServices.js";
 import { logPgPoolErrors } from "./pgSessionStore.js";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
@@ -188,7 +189,8 @@ function validBinding(value: unknown): value is TenantBrokerPendingApprovalBindi
     && ID.test(binding.call.tool_id)
     && Boolean(binding.call.arguments)
     && typeof binding.call.arguments === "object"
-    && !Array.isArray(binding.call.arguments);
+    && !Array.isArray(binding.call.arguments)
+    && (!binding.call.service_id.startsWith("int-") || validApprovalDigest(binding));
 }
 
 function validReceipt(value: unknown): value is TenantBrokerCompletionReceipt {

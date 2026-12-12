@@ -1030,7 +1030,8 @@ export function createHarness(ports: HarnessPorts, opts?: {
                 ...(reviewed.artifact_ids?.length ? { artifact_ids: [...reviewed.artifact_ids] } : {}),
               });
             }
-            return send(res, 200, { status: reviewed.status, identity });
+            return send(res, 200, { status: reviewed.status, identity,
+              ...(reviewed.integration ? { integration: reviewed.integration } : {}) });
           } catch {
             return send(res, 409, { error: { code: "approval_unavailable", message: "approval is unavailable" } });
           }

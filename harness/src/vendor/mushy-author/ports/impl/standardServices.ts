@@ -15,6 +15,7 @@ export interface StandardServiceTool {
   service_id: string;
   tool_id: string;
   description: string;
+  input_schema?: Record<string, unknown>;
   input_schema_digest: string;
   output_schema_digest: string;
   effect: StandardServiceEffect;
@@ -309,12 +310,74 @@ function brokerCanonicalJson(value: unknown): string {
   throw new Error("standard_service_arguments_not_canonical_json");
 }
 
+const integrationId = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const reserved = new Set(["vm-ssh", "desktop-control", "browser-session", "cadwalk-elevate", "mcp-portal"]);
+
+export function integrationService(id: string): boolean {
+  return typeof id === "string" && id.length <= 48 && id.startsWith("int-")
+    && integrationId.test(id.slice(4)) && !reserved.has(id.slice(4));
+}
+
+export function integrationTool(id: string): boolean {
+  return typeof id === "string" && id.length <= 64 && integrationId.test(id) && id !== "catalog";
+}
+
+// Reject the whole value. Masking part of a call would misrepresent what is approved.
+const privateText = /(?:\/\/|www\.|\b(?:data|file|mailto|javascript):|\bx-[a-z0-9-]+:|(?:authorization|cookie|headers?|password|passwd|credential|secret|api[-_ ]?key|token|private[-_ ]?key)|\b(?:bearer|basic)\s+|\b(?:sk-|ghp_|AKIA|eyJ)[\w.-]{8,}|-----BEGIN|[\u202a-\u202e\u2066-\u2069])/i;
+const privateKey = /^(?:url|uri|endpoint|host|x-.*|content-type|user-agent|referer|proxy-authorization|__proto__|constructor|prototype)$/i;
+
+export function checkIntegrationJson(value: unknown, limit: number): void {
+  const reject = (): never => { throw new Error("standard_service_integration_invalid"); };
+  let remaining = limit;
+  function visit(item: unknown, depth: number): void {
+    if (depth > 32 || --remaining < 0) reject();
+    if (typeof item === "string") {
+      remaining -= item.length;
+      if (remaining < 0 || privateText.test(item) || /[\ud800-\udfff]/u.test(item)) reject();
+    } else if (typeof item === "number") {
+      if (!Number.isFinite(item) || (Number.isInteger(item) && !Number.isSafeInteger(item))) reject();
+    } else if (Array.isArray(item)) {
+      for (const part of item) visit(part, depth + 1);
+    } else if (item && typeof item === "object") {
+      for (const [key, part] of Object.entries(item)) {
+        if (privateKey.test(key)) reject();
+        visit(key, depth + 1);
+        visit(part, depth + 1);
+      }
+    } else if (item !== null && typeof item !== "boolean") reject();
+  }
+  visit(value, 0);
+  if (brokerCanonicalJson(value).length > limit) reject();
+}
+
+export function integrationSchema(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+    || (value as Record<string, unknown>).type !== "object") {
+    throw new Error("standard_service_integration_schema_invalid");
+  }
+  checkIntegrationJson(value, 2048);
+  return structuredClone(value as Record<string, unknown>);
+}
+
+export type ApprovalEffect = "external_read" | "external_write";
+
 /** Exact digest contract used by tenant_mcp_broker.ApprovalService. */
 export function tenantBrokerApprovalDigest(
   identity: StandardServiceIdentity,
   call: StandardServiceCall,
+  effect?: ApprovalEffect,
 ): string {
+  if (call.service_id.startsWith("int-")) {
+    if (!integrationService(call.service_id) || !integrationTool(call.tool_id)
+      || !["spine", "author"].includes(identity.runner_profile_id)
+      || (effect !== "external_read" && effect !== "external_write")
+      || !call.arguments || Array.isArray(call.arguments) || typeof call.arguments !== "object") {
+      throw new Error("standard_service_broker_approval_binding_invalid");
+    }
+    checkIntegrationJson(call.arguments, 65536);
+  } else if (effect !== undefined) throw new Error("standard_service_broker_approval_binding_invalid");
   const body = {
+    ...(effect ? { effect } : {}),
     identity: [
       identity.tenant_id,
       identity.subject_id,
@@ -330,6 +393,15 @@ export function tenantBrokerApprovalDigest(
   return createHash("sha256").update(brokerCanonicalJson(body)).digest("hex");
 }
 
+export function validApprovalDigest(binding: {
+  identity: StandardServiceIdentity; call: StandardServiceCall; argument_digest: string;
+}): boolean {
+  const { identity, call, argument_digest } = binding;
+  const effects: (ApprovalEffect | undefined)[] = call.service_id.startsWith("int-")
+    ? ["external_read", "external_write"] : [undefined];
+  return effects.filter(effect => tenantBrokerApprovalDigest(identity, call, effect) === argument_digest).length === 1;
+}
+
 export function validateStandardServiceCatalog(catalog: StandardServiceCatalog): StandardServiceCatalog {
   if (!catalog || !VERSION.test(catalog.catalog_version) || !VERSION.test(catalog.policy_version)) {
     throw new Error("standard_service_catalog_invalid_version");
@@ -338,8 +410,21 @@ export function validateStandardServiceCatalog(catalog: StandardServiceCatalog):
   const seen = new Set<string>();
   for (const tool of catalog.tools) {
     const key = `${tool?.service_id ?? ""}/${tool?.tool_id ?? ""}`;
-    if (!tool || !ID.test(tool.service_id) || !ID.test(tool.tool_id) || seen.has(key)) {
-      throw new Error(`standard_service_catalog_invalid_tool:${key}`);
+    if (!tool || typeof tool.service_id !== "string" || typeof tool.tool_id !== "string"
+      || !ID.test(tool.service_id) || seen.has(key)
+      || (tool.service_id.startsWith("int-")
+        ? !integrationService(tool.service_id) || !integrationTool(tool.tool_id)
+        : !ID.test(tool.tool_id))) {
+      throw new Error("standard_service_catalog_invalid_tool");
+    }
+    if (integrationService(tool.service_id)) {
+      if (typeof tool.description !== "string" || tool.description.length > 400
+        || tool.input_schema_digest !== sha256Schema(integrationSchema(tool.input_schema))
+        || ![...CLAIMS].every(claim => tool.required_identity_claims.includes(claim))
+        || tool.approval !== (tool.effect === "observe-contained" ? "none" : "explicit-once")) {
+        throw new Error("standard_service_integration_invalid");
+      }
+      checkIntegrationJson([tool.service_id, tool.tool_id, tool.description], 4096);
     }
     seen.add(key);
     if (!tool.description || !DIGEST.test(tool.input_schema_digest) || !DIGEST.test(tool.output_schema_digest)) {

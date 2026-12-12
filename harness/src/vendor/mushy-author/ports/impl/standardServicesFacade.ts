@@ -8,7 +8,7 @@ import type {
   StandardServiceTool,
   StandardServiceEnvironment,
 } from "./standardServices.js";
-import { RUNNER_CAPABILITY_PROFILES, validateStandardServiceCatalog } from "./standardServices.js";
+import { checkIntegrationJson, integrationService, integrationTool, RUNNER_CAPABILITY_PROFILES, validateStandardServiceCatalog } from "./standardServices.js";
 
 type CallToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
 
@@ -25,7 +25,7 @@ export interface StandardServicesFacadeSdk {
 export interface StandardServicesFacadeZod {
   string(): unknown;
   enum(values: readonly string[]): unknown;
-  record(inner: unknown): unknown;
+  record(key: unknown, value: unknown): unknown;
   unknown(): unknown;
 }
 
@@ -33,6 +33,7 @@ export interface StandardServicesFacadeOptions {
   sdk: StandardServicesFacadeSdk;
   z: StandardServicesFacadeZod;
   provider: StandardServiceProvider;
+  onApproval?: (reference: { approval_id: string; argument_digest: string }) => Promise<void>;
   identity: StandardServiceIdentity;
   profile?: RunnerCapabilityProfileId | RunnerCapabilityProfile;
   environment: StandardServiceEnvironment;
@@ -101,7 +102,11 @@ function profileAllows(
   environment: StandardServiceEnvironment,
   tool: StandardServiceTool,
 ): boolean {
-  if (!profile.allowed_standard_tools.includes(toolKey(tool))) return false;
+  const dynamic = integrationService(tool.service_id);
+  if (dynamic) {
+    if (profile.id !== identity.runner_profile_id || !["author", "spine"].includes(profile.id)
+      || !integrationTool(tool.tool_id)) return false;
+  } else if (!profile.allowed_standard_tools.includes(toolKey(tool))) return false;
   if (!profile.allowed_effects.includes(tool.effect)) return false;
   if (tool.effect === "operator-privileged") return false;
   if (tool.principal !== "tenant-human") return false;
@@ -113,7 +118,7 @@ function profileAllows(
   }
   const serviceAllowed = profile.required_standard_services.includes(tool.service_id)
     || profile.optional_standard_services.includes(tool.service_id);
-  if (!serviceAllowed) return false;
+  if (!dynamic && !serviceAllowed) return false;
   const requiredApproval = profile.approval_rules[tool.effect];
   return !requiredApproval || requiredApproval === tool.approval;
 }
@@ -157,10 +162,23 @@ export function createStandardServicesFacade(options: StandardServicesFacadeOpti
     throw new Error("standard_service_environment_invalid");
   }
 
+  function parseCall(args: Record<string, unknown>): StandardServiceCall {
+    const { service_id, tool_id, arguments: input } = args;
+    if (typeof service_id !== "string" || typeof tool_id !== "string"
+      || service_id.length > 64 || tool_id.length > 64
+      || !input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("standard_service_denied");
+    }
+    if (service_id.startsWith("int-")) {
+      if (!integrationService(service_id) || !integrationTool(tool_id)) throw new Error("standard_service_denied");
+      checkIntegrationJson(input, 65536);
+    }
+    return { service_id, tool_id, arguments: structuredClone(input as Record<string, unknown>) };
+  }
   const callShape = {
     service_id: z.string(),
     tool_id: z.string(),
-    arguments: z.record(z.unknown()),
+    arguments: z.record(z.string(), z.unknown()),
   };
   const tools = [
     sdk.tool(
@@ -170,7 +188,8 @@ export function createStandardServicesFacade(options: StandardServicesFacadeOpti
       async (args) => {
         try {
           const catalog = validateStandardServiceCatalog(await provider.catalog(identity));
-          const query = String(args.query ?? "").toLowerCase();
+          if (typeof args.query !== "string" || args.query.length > 400) throw new Error("standard_service_denied");
+          const query = args.query.toLowerCase();
           return result({
             catalog_version: catalog.catalog_version,
             policy_version: catalog.policy_version,
@@ -187,12 +206,8 @@ export function createStandardServicesFacade(options: StandardServicesFacadeOpti
       "Run one callable read operation. Identity comes from the server-side session, never these arguments.",
       callShape,
       async (args) => {
-        const call = {
-          service_id: String(args.service_id ?? ""),
-          tool_id: String(args.tool_id ?? ""),
-          arguments: (args.arguments ?? {}) as Record<string, unknown>,
-        };
         try {
+          const call = parseCall(args);
           const tool = await permittedTool(provider, identity, profile, environment, call);
           if (tool.effect !== "observe-contained" && tool.effect !== "observe-external") {
             throw new Error("standard_service_read_requires_observe_effect");
@@ -200,7 +215,11 @@ export function createStandardServicesFacade(options: StandardServicesFacadeOpti
           if (tool.approval !== "none") {
             throw new Error("standard_service_read_requires_approval_request");
           }
-          return result(await provider.read(identity, call));
+          const response = await provider.read(identity, call);
+          if (!integrationService(call.service_id)) return result(response);
+          if (typeof response.content !== "string" || response.content.length > 262144) throw new Error("standard_service_denied");
+          checkIntegrationJson(JSON.parse(response.content), 262144);
+          return result({ content: response.content });
         } catch (error) { return failure(error); }
       },
     ),
@@ -209,12 +228,8 @@ export function createStandardServicesFacade(options: StandardServicesFacadeOpti
       "Request one exact effectful operation. This returns an approval id and does not execute the operation.",
       callShape,
       async (args) => {
-        const call = {
-          service_id: String(args.service_id ?? ""),
-          tool_id: String(args.tool_id ?? ""),
-          arguments: (args.arguments ?? {}) as Record<string, unknown>,
-        };
         try {
+          const call = parseCall(args);
           const tool = await permittedTool(provider, identity, profile, environment, call);
           if (tool.approval !== "explicit-once") {
             throw new Error("standard_service_request_requires_explicit_approval");
@@ -222,7 +237,15 @@ export function createStandardServicesFacade(options: StandardServicesFacadeOpti
           if (tool.effect !== "mutate-tenant" && tool.effect !== "observe-external") {
             throw new Error("standard_service_request_effect_not_supported");
           }
-          return result(await provider.request(identity, call));
+          const pending = await provider.request(identity, call);
+          if (!integrationService(call.service_id)) return result(pending);
+          const { approval_id, argument_digest } = pending;
+          if (typeof approval_id !== "string" || !ISSUED_ID.test(approval_id)
+            || typeof argument_digest !== "string" || !/^[a-f0-9]{64}$/.test(argument_digest)) {
+            throw new Error("standard_service_denied");
+          }
+          await options.onApproval?.({ approval_id, argument_digest });
+          return result({ status: "approval_required" });
         } catch (error) { return failure(error); }
       },
     ),

@@ -79,6 +79,7 @@ const WIRE_EVENT_TYPES = new Set<ConverseEvent["type"]>([
   "job_linked",
   "proposed_run",
   "confirmation_required",
+  "standard_service_approval_required",
   "question_required",
   "questions_required",
   "plan_proposed",

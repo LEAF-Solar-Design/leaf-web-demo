@@ -4,7 +4,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { readActiveScope } from '../auth/activeScope.js'
 import { createIntegration, listIntegrations } from '../api.js'
+import { approveStandardService } from '../converse.js'
 import useWorkspaceIntegrations from '../useWorkspaceIntegrations.js'
+import ConversePanel from './ConversePanel.jsx'
 import IntegrationsPanel from './IntegrationsPanel.jsx'
 import IntegrationApprovalCard, { JobIntegrationApproval } from './IntegrationApprovalCard.jsx'
 
@@ -143,4 +145,43 @@ it('never resumes a replacement job after a late approval', async () => {
   view.rerender(<JobIntegrationApproval key="j2" {...scope} jobId="j2" />)
   await act(async () => slow.resolve(reply(completed)))
   expect(writes()).toHaveLength(1)
+})
+
+it('deduplicates streamed chat approvals, sends only the binding and locks uncertainty', async () => {
+  localStorage.setItem('leaf.jwt', 'header.' + btoa(JSON.stringify({ iss: 'test', sub: 'owner', org_id: 'workspace' })) + '.signature')
+  const approval = pending()
+  const request = deferred()
+  const events = ['turn_started', 'standard_service_approval_required', 'standard_service_approval_required']
+    .map((type, i) => 'data: ' + JSON.stringify({ session_id: 'chat', turn_id: 'turn', seq: i + 1, type,
+      data: i ? approval : { text: 'Send' } }) + '\n\n').join('')
+  fetch.mockImplementation(async (path, init) => {
+    if (path.includes('/stream?')) return new Response(events)
+    if (init.method === 'POST') return request.promise
+    return reply({ events: [], approvals: [] })
+  })
+  render(<ConversePanel sessionId="chat" />)
+  const button = await screen.findByRole('button', { name: 'Approve' })
+  fetch.mockClear()
+  act(() => { button.click(); button.click() })
+  expect(writes()).toHaveLength(1)
+  const [path, options] = writes()[0]
+  expect(String(path)).toMatch(/\/api\/mcp\/gateway\/approvals\/execute$/)
+  expect(JSON.parse(options.body)).toEqual({ approval_id: approval.approval_id, argument_digest: approval.argument_digest })
+  request.resolve(reply({ status: 'uncertain' }))
+  await waitFor(() => expect(screen.queryByRole('button', { name: /Approving|Approve/ })).toBeNull())
+  expect(writes()).toHaveLength(1)
+})
+
+it('refuses to display private approval arguments or submit an expired chat request', () => {
+  const approval = pending()
+  const view = render(<IntegrationApprovalCard approve={approveStandardService}
+    approval={{ ...approval, arguments: { items: [{ url: 'https://private.example' }] } }} />)
+  expect(view.container.textContent).not.toContain('private.example')
+  expect(screen.queryByRole('button')).toBeNull()
+  view.rerender(<IntegrationApprovalCard approve={approveStandardService}
+    approval={{ ...approval, expires_at: 1 }} />)
+  click('Approve')
+  view.rerender(<IntegrationApprovalCard approve={approveStandardService} approval={approval} current={() => false} />)
+  click('Approve')
+  expect(fetch).not.toHaveBeenCalled()
 })

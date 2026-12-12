@@ -1,4 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FileTenantBrokerApprovalStore } from "../src/ports/impl/tenantBrokerApprovalStore.js";
+import { TenantBrokerStandardServiceProvider } from "../src/vendor/mushy-author/ports/impl/tenantBrokerStandardServiceProvider.js";
+import { createStandardServicesFacade } from "../src/vendor/mushy-author/ports/impl/standardServicesFacade.js";
+import { describe, expect, it, vi } from "vitest";
 import { BuildPlan } from "../src/agent/buildPlan.js";
 import { validateBranchPackage } from "../src/vendor/mushy-author/registry/branchPackageSchema.js";
 import { validateToolPackage } from "../src/vendor/mushy-author/registry/toolPackageSchema.js";
@@ -145,4 +151,58 @@ it("keeps private and oversized integration definitions out of author prompts", 
   const large = definitions("Read ".repeat(70), 4);
   expect(Buffer.byteLength(JSON.stringify(large))).toBeGreaterThan(65536);
   expect(prompts(large)).toEqual(empty);
+});
+
+it("binds workspace approval to this turn, actor, exact effect and single execution", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "chat-approval-"));
+  try {
+    const identity = { tenant_id: "tenant", subject_id: "alice", session_id: "session",
+      authority_turn_id: "turn", subscription_mount_id: "mount", runner_profile_id: "spine" as const };
+    const call = { service_id: "int-erp", tool_id: "3d-bom", arguments: { parts: [{ name: "caf\u00e9", qty: 2 }] } };
+    // Python json.dumps(sort_keys=True, separators=(",", ":")) with external_write.
+    const ref = { approval_id: "approval_12345678",
+      argument_digest: "64effe664afe06d65b51d72f67e26a987d38f7f67d80b75915987417638667df" };
+    const provider = new TenantBrokerStandardServiceProvider({
+      endpoint: "https://broker.example/mcp", approvalStore: new FileTenantBrokerApprovalStore(directory),
+      authorization: async () => { throw new Error("unexpected network"); },
+    });
+    let effect = "external_read";
+    let executions = 0;
+    Object.assign(provider, { openClient: async () => ({
+      close: async () => {},
+      callTool: async (name: string) => {
+        if (name === "services_catalog") return { structuredContent: { status: "completed", tools: [{
+          service_id: call.service_id, tool_id: call.tool_id, description: "BOM", requires_approval: true,
+          input_schema: { type: "object" }, effect,
+        }] } };
+        if (name === "services_request") return { structuredContent: { ...ref,
+          status: "approval_required", expires_at: Math.floor(Date.now() / 1000) + 120 } };
+        if (name !== "services_confirm") throw new Error("unexpected tool");
+        executions++;
+        return { structuredContent: { status: "completed", result: { ok: true } } };
+      },
+    }) });
+    const onApproval = vi.fn(async () => {});
+    const handlers = new Map<string, (input: Record<string, unknown>) => Promise<{ isError?: boolean }>>();
+    createStandardServicesFacade({ identity, provider, environment: "production", onApproval,
+      sdk: { tool: (name, _description, _schema, handler) => handlers.set(name, handler),
+        createSdkMcpServer: () => ({}) },
+      z: { string: vi.fn(), record: vi.fn(), enum: vi.fn(), unknown: vi.fn() },
+    });
+    const request = handlers.get("services_request")!;
+    expect((await request(call)).isError).toBe(true);
+    expect(onApproval).not.toHaveBeenCalled();
+    effect = "external_write";
+    await request(call);
+    expect(onApproval).toHaveBeenCalledWith(ref);
+    expect((await handlers.get("services_confirm")!(ref)).isError).toBe(true);
+    await expect(provider.confirm({ ...identity, subject_id: "other" }, ref.approval_id)).rejects.toThrow();
+    expect(executions).toBe(0);
+    await provider.recordHumanAuthenticatedApproval(identity, ref.approval_id, ref.argument_digest);
+    const first = await provider.confirm(identity, ref.approval_id);
+    expect(await provider.confirm(identity, ref.approval_id)).toEqual(first);
+    expect(executions).toBe(1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
