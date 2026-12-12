@@ -131,22 +131,30 @@ namespace Leaf.AutoCAD.Emulator
                     bool heavy = p.Parent == seed["polylines2d"] ||
                         string.Equals(type, "Polyline2d", StringComparison.OrdinalIgnoreCase) ||
                         type == "POLYLINE";
-                    if (heavy && (flags & (8 | 16 | 64)) != 0)
+                    if (heavy && (flags & (16 | 64)) != 0)
                     {
-                        Note("fidelity_limited", "not emulated: 3D or mesh POLYLINE");
+                        Note("fidelity_limited", "not emulated: mesh POLYLINE");
+                        continue;
+                    }
+                    var pts = Arr(p, p["points"] != null ? "points" : p["vertices"] != null ? "vertices" : "pts");
+                    if (pts.Count < 2) throw new FormatException("drawing_seed: a polyline needs at least 2 points");
+                    bool isClosed = p["closed"] is JsonValue c && c.TryGetValue<bool>(out var closed) ? closed : (flags & 1) != 0;
+                    if (heavy && (flags & 8) != 0)
+                    {
+                        var parent = new Polyline3d(pts.Select(Pt).ToArray()) { Closed = isClosed };
+                        Place(p, parent);
+                        parent.RegisterVertices();
                         continue;
                     }
                     var pl = new Polyline();
-                    var pts = Arr(p, p["points"] != null ? "points" : p["vertices"] != null ? "vertices" : "pts");
                     var bulges = p["bulges"] as JsonArray;
-                    if (pts.Count < 2) throw new FormatException("drawing_seed: a polyline needs at least 2 points");
                     for (int i = 0; i < pts.Count; i++)
                     {
                         var pt = Pt(pts[i]);
                         double bulge = bulges != null && i < bulges.Count ? Num(bulges[i]) : 0;
                         pl.AddVertexAt(i, new Point2d(pt.X, pt.Y), bulge, 0, 0);
                     }
-                    pl.Closed = p["closed"] is JsonValue c && c.TryGetValue<bool>(out var closed) ? closed : (flags & 1) != 0;
+                    pl.Closed = isClosed;
                     if (heavy)
                     {
                         pl.Elevation = p["elevation"] == null ? Pt(pts[0]).Z : Num(p["elevation"]);
@@ -1010,6 +1018,101 @@ namespace Autodesk.AutoCAD.DatabaseServices
         internal override string Kind => "Vertex2d";
         internal override void Transform(Matrix3d m) =>
             throw new Leaf.AutoCAD.Emulator.EmulatorUnsupportedApiException("Vertex2d.TransformBy");
+    }
+
+    public class Polyline3d : Curve, IEnumerable
+    {
+        private Point3d[] points;
+        private long[] handles = Array.Empty<long>();
+        private bool closed;
+
+        public Polyline3d() : this(Array.Empty<Point3d>()) { }
+        internal Polyline3d(Point3d[] points) { this.points = points; }
+        internal void RegisterVertices()
+        {
+            handles = new long[points.Length];
+            for (int i = 0; i < handles.Length; i++)
+            {
+                var vertex = new PolylineVertex3d(i) { Layer = Layer };
+                Db.Register(vertex, null, H);
+                vertex.Write = false;
+                handles[i] = vertex.H;
+            }
+        }
+
+        public IEnumerator GetEnumerator() => new BlockTableRecordEnumerator(Db, handles);
+        internal Point3d VertexAt(int index) => points[index];
+        public new bool Closed { get => closed; set { W(); closed = value; } }
+        public override Point3d StartPoint
+        {
+            get => points.Length == 0 ? Point3d.Origin : points[0];
+            set { W(); points[0] = value; }
+        }
+        public override Point3d EndPoint
+        {
+            get => closed || points.Length == 0 ? StartPoint : points[^1];
+            set { W(); points[^1] = value; }
+        }
+
+        public double StartParam => 0;
+        public double EndParam => closed ? points.Length : Math.Max(0, points.Length - 1);
+        public double Length => GetDistanceAtParameter(EndParam);
+        public double GetDistanceAtParameter(double value)
+        {
+            if (!double.IsFinite(value) || value < 0 || value > EndParam)
+                throw new ArgumentException("eInvalidInput: parameter outside the polyline");
+            // Each straight segment spans one parameter unit, including the closing edge.
+            double distance = 0;
+            for (int i = 0; i < value; i++)
+                distance += points[i].DistanceTo(points[(i + 1) % points.Length]) * Math.Min(1, value - i);
+            return distance;
+        }
+
+        public override double Area
+        {
+            get
+            {
+                // Sum oriented triangles in the curve's own plane. Use the largest triangle
+                // for the plane test so cancelling signed areas cannot mask a twisted loop.
+                Vector3d sum = default, normal = default;
+                for (int i = 2; i < points.Length; i++)
+                {
+                    var cross = (points[i - 1] - points[0]).CrossProduct(points[i] - points[0]);
+                    sum += cross;
+                    if (cross.Length > normal.Length) normal = cross;
+                }
+                foreach (var point in points)
+                    if (Math.Abs(normal.DotProduct(point - points[0])) > Tolerance.Global.EqualPoint * normal.Length)
+                        throw new ArgumentException("eInvalidInput: non-planar Polyline3d has no area");
+                return sum.Length / 2;
+            }
+        }
+
+        internal override string Kind => "Polyline3d";
+        internal override bool IsClosedCore => closed;
+        internal override bool OutlineClosed => closed;
+        internal override IReadOnlyList<Point3d> Outline() => points;
+        internal override void Transform(Matrix3d m)
+        {
+            for (int i = 0; i < points.Length; i++) points[i] = m * points[i];
+        }
+        internal override DBObject Copy()
+        {
+            var copy = (Polyline3d)base.Copy();
+            copy.points = (Point3d[])points.Clone();
+            return copy;
+        }
+    }
+
+    public class PolylineVertex3d : Entity
+    {
+        private readonly int index;
+        internal PolylineVertex3d(int index) { this.index = index; }
+        public Point3d Position => ((Polyline3d)Db.Lookup(OwnerHandle)).VertexAt(index);
+        internal override Point3d Anchor => Position;
+        internal override string Kind => "PolylineVertex3d";
+        internal override void Transform(Matrix3d m) =>
+            throw new Leaf.AutoCAD.Emulator.EmulatorUnsupportedApiException("PolylineVertex3d.TransformBy");
     }
 
     public class Polyline : Curve
