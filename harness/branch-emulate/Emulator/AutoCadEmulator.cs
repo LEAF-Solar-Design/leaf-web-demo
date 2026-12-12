@@ -1223,6 +1223,9 @@ namespace Autodesk.AutoCAD.DatabaseServices
         {
             record["position"] = Xy(Anchor);
             record["attachment"] = justify.ToString();
+            if (justify == AttachmentPoint.BaseLeft)
+                record["estimatedCenter"] = Xy(new Point3d(position.X + text.Length * height * 0.6 / 2,
+                    position.Y + height / 2, position.Z));
             record["text"] = Clip(text);
             record["height"] = R(height);
         }

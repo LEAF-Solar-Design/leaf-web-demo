@@ -6,8 +6,8 @@
     "decision": "accept",
     "diagnostics": [],
     "package_digest": "079bc8c277c9cba64b38d881a58fdaede524d19636d7400887fc99273bcd1f72",
-    "allowlist_sha256": "daf4314eedea318811a2afcba309d4aacaea06c4ce0ee00bfa7472794a885539",
+    "allowlist_sha256": "42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5",
     "framework": "<framework>"
   },
-  "source": "Windows tools/tool-check (net8.0-windows) on leaf-laptop, Branch2025 unmerged text alignment candidate based on 9a6a9d6c, LeafAcadRefSource=nuget, 2026-12-12"
+  "source": "Windows tools/tool-check (net8.0-windows) at Branch2025 59c81299, LeafAcadRefSource=nuget, 2026-11-20. Policy digest updated to Branch2025 #781."
 }

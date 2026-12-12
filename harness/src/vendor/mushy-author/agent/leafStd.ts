@@ -135,22 +135,26 @@ string Leaf_Label(Transaction tr, BlockTableRecord ms, string text, double x, do
         throw new ArgumentException("rotation must be between -360 and 360 degrees");
     if (color < 0 || color > 256) throw new ArgumentException("invalid ACI color");
 
+    if (center)
+    {
+        // Estimate each character's width as 0.6 times the text height.
+        double estWidth = text.Length * height * 0.6;
+        x -= estWidth / 2;
+        y -= height / 2;
+    }
     var anchor = new Point3d(x, y, z);
     double radians = rotation * Math.PI / 180.0;
     Entity entity;
     if (width == 0)
     {
         var t = Leaf_Text(text, x, y, height);
-        if (center) t.Justify = AttachmentPoint.MiddleCenter;
         t.Position = anchor;
-        if (center) t.AlignmentPoint = anchor;
         t.Rotation = radians;
         entity = t;
     }
     else
     {
         var t = Leaf_MText(text, x, y, height, width);
-        if (center) t.Attachment = AttachmentPoint.MiddleCenter;
         t.Location = anchor;
         t.Rotation = radians;
         entity = t;
@@ -504,8 +508,8 @@ Circle Leaf_Circle(double x, double y, double r): circle at (x, y).
 Line Leaf_Line(double x1, double y1, double x2, double y2): straight line.
 DBText Leaf_Text(string s, double x, double y, double h): single-line text at (x, y).
 MText Leaf_MText(string s, double x, double y, double h, double width = 0): multiline text, top-left (x, y); width > 0 wraps.
-string Leaf_Label(Transaction tr, BlockTableRecord ms, string text, double x, double y, double height, string layer = null, double rotation = 0, double width = 0, int color = 256, double z = 0, bool center = false): appends one label at the supplied anchor (center=true for middle-center) in your transaction and returns its handle (rotation in degrees). Leaf_Text and Leaf_MText only construct entities. Caller commits and disposes.
-string Leaf_LabelCell(Transaction tr, BlockTableRecord ms, string prefix, int number, double x, double y, double cellWidth, double cellHeight, double textHeight, string layer, int digits = 2, double rotation = 0): appends one zero-padded numbered label with middle-center justification at the cell center in your transaction and returns its handle. Caller commits and disposes.
+string Leaf_Label(Transaction tr, BlockTableRecord ms, string text, double x, double y, double height, string layer = null, double rotation = 0, double width = 0, int color = 256, double z = 0, bool center = false): appends one label at the supplied anchor (center=true for estimated centering) in your transaction and returns its handle (rotation in degrees). Leaf_Text and Leaf_MText only construct entities. Caller commits and disposes.
+string Leaf_LabelCell(Transaction tr, BlockTableRecord ms, string prefix, int number, double x, double y, double cellWidth, double cellHeight, double textHeight, string layer, int digits = 2, double rotation = 0): appends one zero-padded numbered label approximately centered in the cell in your transaction and returns its handle. Caller commits and disposes.
 Solid Leaf_Fill(Point3d a, Point3d b, Point3d c, Point3d d): solid fill of 4 corners in perimeter order (handles the Z order); keep an outline too.
 Entity Leaf_ByHandle(Transaction tr, BlockTableRecord ms, string handle): model-space entity with that handle (e.g. a picked handle), ForRead; null if absent.
 List<T> Leaf_Each<T>(Transaction tr, BlockTableRecord ms, string layer = null) where T : class: every model-space entity of type T (e.g. Polyline), ForRead, optionally on one layer; safe to add or erase while looping the list; honors Ctx.Cancel.

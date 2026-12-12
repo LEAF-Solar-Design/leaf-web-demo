@@ -4,7 +4,7 @@
 export const PIECES_REGISTRY_VERSION = 1;
 
 /** sha256 of pieces-registry.json with CRLF normalized to LF. */
-export const PIECES_REGISTRY_SHA256 = "274a697a6fefc9c3d2ee81063393fac800f1c0eb281fba5eb8682e258458ccd4";
+export const PIECES_REGISTRY_SHA256 = "8a2474917b1ad09f4c694163919c29dbe3e5ee6bc9f9e98359bd0cde5b54093d";
 
 export type PiecesHost = "autocad" | "archicad" | "revit";
 
@@ -32,7 +32,7 @@ const PIECES_PROMPTS: Readonly<Record<PiecesHost, string>> = {
     "- draw.lwpolyline(points: Point[], closed?: boolean = false, layer?: string, color?: Color = 256) -> {id: Id} : Draw a 2D polyline through the points; closed joins last to first. [leaf-std: Leaf_Poly + Leaf_Add] Layer is ensured when given; omitted layer means the current layer.",
     "- draw.line(start: Point, end: Point, layer?: string, color?: Color = 256) -> {id: Id} : Draw a straight line from start to end. [leaf-std: Leaf_Line + Leaf_Add]",
     "- draw.circle(center: Point, radius: number, layer?: string, color?: Color = 256) -> {id: Id} : Draw a circle by center and radius. [leaf-std: Leaf_Circle + Leaf_Add]",
-    "- draw.text(text: string, at: Point, height: number, width?: number = 0, rotation?: number = 0, layer?: string, color?: Color = 256) -> {id: Id} : Place text at a point; width > 0 makes wrapped multiline text. [leaf-std: Leaf_Label / Leaf_LabelCell] Leaf_Label appends text at the exact supplied anchor and returns its handle. Width 0 uses DBText baseline start; positive width uses MText top-left. Rotation is degrees. Set center=true for middle-center attachment on either type. Leaf_LabelCell centers numbered text horizontally and vertically.",
+    "- draw.text(text: string, at: Point, height: number, width?: number = 0, rotation?: number = 0, layer?: string, color?: Color = 256) -> {id: Id} : Place text at a point; width > 0 makes wrapped multiline text. [leaf-std: Leaf_Label / Leaf_LabelCell] Leaf_Label appends text at the exact supplied anchor and returns its handle. Width 0 uses DBText baseline start; positive width uses MText top-left. Rotation is degrees. Leaf_LabelCell and center=true estimate centering using 0.6 times height per character.",
     "- draw.region(outline: Point[], fill?: boolean = false, layer?: string, color?: Color = 256) -> {id: Id, fill_ids: Id[]} : Draw a closed area outline, optionally filled; returns the outline id and any fill ids. [leaf-std: Leaf_Poly(closed) + Leaf_Fill + Leaf_Add] Fill uses a 4-corner Solid, so fill needs a 4-point outline until hatch lands.",
     "- select.by_layer(layer: string, kind?: Kind) -> {ids: Id[]} : Ids of every model-space entity on a layer, optionally of one kind. [leaf-std: Leaf_Each<T>(tr, ms, layer)] Model-space scan; honors Ctx.Cancel. A missing layer returns no ids.",
     "- select.by_kind(kind: Kind, layer?: string) -> {ids: Id[]} : Ids of every model-space entity of a kind, optionally on one layer. [leaf-std: Leaf_Each<T>(tr, ms, layer)] T is the AutoCAD class for the kind (lwpolyline -> Polyline).",
