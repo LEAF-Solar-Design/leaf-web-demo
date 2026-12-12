@@ -284,7 +284,7 @@ def splice_source(source, intake, mutations):
         before = dxf_intake.parse_dxf_bytes(source, source_name="source")
     except (dxf_intake.DxfParseError, ValueError, TypeError, RecursionError):
         _refuse_source()
-    if _geometry(before) != _geometry(intake):
+    if _geometry(dxf_intake.for_snapshot(before, intake)) != _geometry(intake):
         _refuse_source()
     pairs, eol = _pairs(source)
     entities = _section(pairs, "ENTITIES")
@@ -545,7 +545,7 @@ def splice_authored(source, intake, canonical):
     """
     removed, added, transforms, set_layer, style = _authored_plan(canonical)
     before = _authored_parse(source, "base_parse_failed")
-    if _geometry(before) != _geometry(intake):
+    if _geometry(dxf_intake.for_snapshot(before, intake)) != _geometry(intake):
         _refuse_source("base_geometry_mismatch")
     property_handles = {row["handle"] for row in set_layer}
     property_handles |= {row["handle"] for row in transforms}
@@ -790,7 +790,7 @@ def splice_authored(source, intake, canonical):
                 groups += [_group(10, _tagged("added_number_invalid", _number, point[0]), eol),
                            _group(20, _tagged("added_number_invalid", _number, point[1]), eol)]
             new_records.append(b"".join(groups))
-            new_rows.append({"layer": layer, "closed": row["closed"],
+            new_rows.append({"layer": layer, "closed": row["closed"], "dxfType": "LWPOLYLINE",
                              "pts": [[float(v) for v in point] for point in points],
                              "xdata": None, "handle": handle})
             register(layer, owner_layer)

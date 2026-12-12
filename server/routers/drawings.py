@@ -1291,8 +1291,20 @@ def _layout_changes(parent: Dict[str, Any], child: Dict[str, Any]) -> List[Dict[
 def _version_comparison(parent_intake: Dict[str, Any], child_intake: Dict[str, Any],
                         include_layer_changes: bool, include_layout_changes: bool) -> Dict[str, Any]:
     """Compare stored intake entities by stable identity."""
+    from dxf_intake import polyline_for_snapshot
+
     parent_map = _entity_map(parent_intake or {})
     child_map = _entity_map(child_intake or {})
+    # A handle-less polyline's full hash changes when type metadata first
+    # appears. Match its legacy hash only if there is no exact match.
+    for current, other in ((child_map, parent_map), (parent_map, child_map)):
+        unmatched = [key for key in current if key[:2] == ("polylines", "hash") and key not in other]
+        for key in unmatched:
+            entity = current[key]
+            if "dxfType" in entity:
+                legacy = _entity_identity("polylines", polyline_for_snapshot(entity, {}))
+                if legacy in other and legacy not in current:
+                    current[legacy] = current.pop(key)
     added = modified = deleted = 0
     layer_changes = []
     for ident, entity in child_map.items():
@@ -1300,6 +1312,8 @@ def _version_comparison(parent_intake: Dict[str, Any], child_intake: Dict[str, A
         if prior is None:
             added += 1
         elif prior != entity:
+            if ident[0] == "polylines" and polyline_for_snapshot(entity, prior) == polyline_for_snapshot(prior, entity):
+                continue
             modified += 1
             if include_layer_changes and ident[1] == "handle":
                 from_layer = prior.get("layer")

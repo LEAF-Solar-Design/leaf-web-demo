@@ -85,7 +85,8 @@ def _edited_intake(parent, parsed):
             before = validate_graph(before_intake["solar_design_graph"])
             if before_intake["solar_design_graph_sha256"] != digest(before):
                 raise GraphValidationError("STALE_GRAPH_COMPANION")
-            if any(before_intake.get(key) != parsed.get(key) for key in _GEOMETRY):
+            comparable = dxf_intake.for_snapshot(parsed, before_intake)
+            if any(before_intake.get(key) != comparable.get(key) for key in _GEOMETRY):
                 after = deepcopy(before)
                 invalidate_project_dependents(after)
                 # A raw CAD edit has no graph-id mutation plan. Preserve its

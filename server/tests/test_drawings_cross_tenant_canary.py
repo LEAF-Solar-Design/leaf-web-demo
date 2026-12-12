@@ -274,7 +274,9 @@ def test_export_verified_sample_dwg_as_dxf(sample):
     assert response.headers["x-leaf-source-sha256"] == hashlib.sha256(response.body).hexdigest()
     parsed = dxf_intake.parse_dxf_bytes(response.body, source_name="drawing.dxf")
     expected = json.loads(blobs[binding.version.intake_ref])
-    assert parsed["polylines"] == expected["polylines"]
+    assert parsed["polylines"] == [
+        {**row, "dxfType": "LWPOLYLINE"} for row in expected["polylines"]
+    ]
     assert len(parsed["polylines"]) == 2345
 
     # Inspect the saved top view, independent of the intake parser. AutoCAD
@@ -298,6 +300,24 @@ def test_export_verified_sample_dwg_as_dxf(sample):
     with pytest.raises(editor.EditorError, match="PROJECT_EDITOR_DXF_INVALID"):
         editor.read_dxf(str(binding.organization_id), binding.project_id, binding.drawing_id,
                         binding.input_version_id)
+
+
+def test_authored_write_migrates_legacy_polyline_intake():
+    from project_blank_drawing import build_blank_dxf
+    from project_drawing_write import splice_authored
+
+    raw = build_blank_dxf()
+    row = {"layer": "0", "closed": False, "pts": [[0, 0, 0], [1, 2, 0]],
+           "handle": None, "xdata": None}
+    source = splice_authored(raw, dxf_intake.parse_dxf_bytes(raw), {"added": [row]})
+    legacy = dxf_intake.parse_dxf_bytes(source)
+    original = legacy["polylines"][0].copy()
+    del legacy["polylines"][0]["dxfType"]
+    result = splice_authored(source, legacy, {"added": [row]})
+    kept, added = dxf_intake.parse_dxf_bytes(result)["polylines"]
+    assert kept == original
+    assert added["handle"] != kept["handle"]
+    assert added == {**row, "handle": added["handle"], "dxfType": "LWPOLYLINE"}
 
 
 def test_no_sample_conversion_for_unmarked_source(sample):

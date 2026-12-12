@@ -7,7 +7,10 @@ LWPOLYLINE / POLYLINE entities and layer names â€” into the exact intake sh
 
     {"dwg": <source name>, "layers": [...],
      "polylines": [{"layer", "closed", "pts": [[x, y, z], ...],
-                    "xdata": null, "handle"}]}
+                    "xdata": null, "handle", "dxfType"}]}
+
+Classic POLYLINE rows also retain group 70 as flags so Studio's emulator
+can distinguish Polyline2d from 3D polylines and meshes.
 
 HONESTY: nothing is invented. No entities -> an intake with zero polylines
 (honest and renderable as such). A binary DXF raises â€” nothing reads it here.
@@ -135,6 +138,23 @@ def _mleader_number(value, integer=False):
         return int(value) if integer else number
     except (ValueError, TypeError, OverflowError) as exc:
         raise DxfParseError("malformed MLEADER numeric value") from exc
+
+
+def polyline_for_snapshot(row, stored):
+    """Compare a fresh row using the fields available in a legacy intake."""
+    if (isinstance(stored, dict) and "dxfType" not in stored and "flags" not in stored
+            and isinstance(row, dict) and row.get("dxfType") in ("LWPOLYLINE", "POLYLINE")):
+        return {k: v for k, v in row.items() if k not in ("dxfType", "flags")}
+    return row
+
+
+def for_snapshot(parsed, stored):
+    """Project only for comparison. Keep the parsed rows and stored bytes intact."""
+    rows, old = parsed.get("polylines"), stored.get("polylines")
+    if not isinstance(rows, list) or not isinstance(old, list) or len(rows) != len(old):
+        return parsed
+    return {**parsed, "polylines": [polyline_for_snapshot(row, prior)
+                                    for row, prior in zip(rows, old)]}
 
 
 def parse_dxf_file(
@@ -1552,6 +1572,9 @@ def _block_measurement_path(pairs, start, end, kind):
         _retain_short_segment_vectors(path, pairs[start:end], kind)
     path.pop("_properties", None)
     path.pop("xdata", None)
+    # Block beam paths retain their existing measurement schema.
+    path.pop("dxfType", None)
+    path.pop("flags", None)
     groups, _ = _entity_groups(pairs, start)
     if path.get("measurement_error"):
         return path
@@ -1969,7 +1992,7 @@ def _parse_lwpolyline(pairs: List[Tuple[int, str]], i: int, dropped=None, wcs=Tr
     else:
         identity = True
         pts = [[x, y, elevation] for x, y in zip(xs, ys)]
-    entity = {"layer": layer, "closed": closed, "pts": pts,
+    entity = {"layer": layer, "closed": closed, "pts": pts, "dxfType": "LWPOLYLINE",
               "xdata": None, "handle": handle,
               "_properties": _entity_properties(aci, linetype, lineweight, truecolor, dropped)}
     if wcs and not identity:
@@ -2059,6 +2082,7 @@ def _parse_polyline(pairs: List[Tuple[int, str]], i: int, dropped=None, *, measu
             break
         break  # any other entity start ends this POLYLINE (missing SEQEND)
     entity: Dict[str, Any] = {"layer": layer, "closed": closed, "pts": raw_pts,
+            "dxfType": "POLYLINE", "flags": flags,
             "xdata": None, "handle": handle,
             "_properties": _entity_properties(aci, linetype, lineweight, truecolor, dropped)}
     if measure:
