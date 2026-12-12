@@ -276,6 +276,22 @@ def test_export_verified_sample_dwg_as_dxf(sample):
     expected = json.loads(blobs[binding.version.intake_ref])
     assert parsed["polylines"] == expected["polylines"]
     assert len(parsed["polylines"]) == 2345
+
+    # Inspect the saved top view, independent of the intake parser. AutoCAD
+    # opens this drawing with palettes docked on both sides of the canvas.
+    lines = response.body.decode().splitlines()
+    pairs = list(zip(lines[::2], lines[1::2]))
+    start = pairs.index(("2", "*Active")) + 1
+    view = dict(pairs[start:pairs.index(("0", "ENDTAB"), start)])
+    cx, cy, height = (float(view[code]) for code in ("12", "22", "40"))
+    xs, ys, zs = zip(*(pt for poly in expected["polylines"] for pt in poly["pts"]))
+    for field, bound in (("$EXTMIN", min), ("$EXTMAX", max)):
+        i = pairs.index(("9", field)) + 1
+        assert [float(v) for _, v in pairs[i:i+3]] == [bound(xs), bound(ys), bound(zs)]
+    for coords, center in ((xs, cx), (ys, cy)):
+        assert min(coords) > center - height / 2
+        assert max(coords) < center + height / 2
+    assert height < 1.25 * max(max(xs) - min(xs), max(ys) - min(ys))
     assert blobs == original
 
     # The source path used for editing and restoring still refuses binary DWG.

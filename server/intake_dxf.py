@@ -143,7 +143,7 @@ def _text_value(value: Any, where: str) -> str:
     return " ".join(value.split())[:MAX_TEXT_CHARS]
 
 
-def intake_to_dxf(intake: Dict[str, Any]) -> bytes:
+def intake_to_dxf(intake: Dict[str, Any], *, fit_polylines: bool = False) -> bytes:
     """Emit ASCII DXF bytes for the intake subset. Raises IntakeDxfError."""
     if not isinstance(intake, dict):
         _fail("intake is not an object")
@@ -803,11 +803,30 @@ def intake_to_dxf(intake: Dict[str, Any]) -> bytes:
         out += ["0", "ENDSEC"]
     out += ["0", "EOF"]
     out = _r2000_envelope(out, fresh_handle, lambda: format(next_handle, "X"),
-                          intake, emit_dimstyle_table)
+                          intake, emit_dimstyle_table, fit_polylines)
     return ("\n".join(out) + "\n").encode("utf-8")
 
 
-def _r2000_envelope(lines, fresh_handle, handseed, intake, emit_dimstyle_table):
+def _polyline_extents(intake):
+    """Bounds of validated straight model-space polylines in world coordinates."""
+    if any(intake.get(key) for key in ("texts", "circles", "arcs", "inserts", "dimensions", "mleaders")):
+        return None
+    low = [math.inf] * 3
+    high = [-math.inf] * 3
+    for poly in intake.get("polylines", []):
+        if poly.get("bulges"):
+            return None
+        for pt in poly["pts"]:
+            for axis in range(3):
+                value = float(pt[axis]) if axis < len(pt) else 0.0
+                low[axis] = min(low[axis], value)
+                high[axis] = max(high[axis], value)
+    if high[0] > low[0] or high[1] > low[1]:
+        return low, high
+    return None
+
+
+def _r2000_envelope(lines, fresh_handle, handseed, intake, emit_dimstyle_table, fit_polylines):
     """Complete the document after ALL legacy identities have been allocated.
 
     Keep the entity and user-block records intact while merging the symbol
@@ -842,11 +861,20 @@ def _r2000_envelope(lines, fresh_handle, handseed, intake, emit_dimstyle_table):
     def body(text):
         return [tuple(line.split("|", 1)) for line in text.splitlines()]
 
+    center_x, center_y, height = 0.0, 0.0, 1000.0
+    bounds = _polyline_extents(intake) if fit_polylines else None
+    if bounds:
+        low, high = bounds
+        center_x = (low[0] + high[0]) / 2
+        center_y = (low[1] + high[1]) / 2
+        # The docked Studio palette can leave a nearly square drawing area.
+        height = 1.12 * max(high[0] - low[0], high[1] - low[1])
+
     defaults = {
         "VPORT": [("*Active", "AcDbViewportTableRecord", body(
-            "70|0\n10|0.0\n20|0.0\n11|1.0\n21|1.0\n12|0.0\n22|0.0\n"
+            f"70|0\n10|0.0\n20|0.0\n11|1.0\n21|1.0\n12|{center_x}\n22|{center_y}\n"
             "13|0.0\n23|0.0\n14|0.5\n24|0.5\n15|0.5\n25|0.5\n16|0.0\n"
-            "26|0.0\n36|1.0\n17|0.0\n27|0.0\n37|0.0\n40|1000.0\n41|1.34\n"
+            f"26|0.0\n36|1.0\n17|0.0\n27|0.0\n37|0.0\n40|{height}\n41|1.34\n"
             "42|50.0\n43|0.0\n44|0.0\n50|0.0\n51|0.0\n71|0\n72|1000\n73|1\n"
             "74|3\n75|0\n76|0\n77|0\n78|0\n281|0\n65|0\n146|0.0"))],
         "LTYPE": [(name, "AcDbLinetypeTableRecord", body("70|0\n3|\n72|65\n73|0\n40|0.0"))
@@ -979,6 +1007,9 @@ def _r2000_envelope(lines, fresh_handle, handseed, intake, emit_dimstyle_table):
         sections["TABLES"].extend([head, *records, [("0", "ENDTAB")]])
     result = ["0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1015",
               "9", "$HANDSEED", "5", handseed()]
+    if bounds:
+        for variable, point in zip(("$EXTMIN", "$EXTMAX"), bounds):
+            result.extend(["9", variable, "10", _num(point[0]), "20", _num(point[1]), "30", _num(point[2])])
     insunits = intake.get("insunits")
     if insunits is not None:
         result.extend(["9", "$INSUNITS", "70", str(insunits)])
