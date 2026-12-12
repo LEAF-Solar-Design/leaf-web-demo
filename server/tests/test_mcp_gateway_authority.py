@@ -1294,7 +1294,8 @@ def test_minted_subject_id_satisfies_the_vendored_id_contract(authority):
     assert "|" not in body["identity"]["subject_id"]
 
 
-def worker_build(authority_session_id, tmp_path, monkeypatch, *, branch=False, mismatch=False):
+def worker_build(authority_session_id, tmp_path, monkeypatch, *, branch=False, mismatch=False,
+                 panel=False, end_before_claim=False, key="revise-a"):
     """One worker-leased direct revision or confirmed Branch create, admitted by the still-open TURN.
 
     Returns (service, claimed change, session scope); mutating the scope moves
@@ -1332,10 +1333,12 @@ def worker_build(authority_session_id, tmp_path, monkeypatch, *, branch=False, m
         customization_service.CustomizationService, "configured", lambda: service
     )
 
-    session_policy.set_policy(authority_session_id, TENANT, "confirm_all" if branch else "studio_direct")
+    session_policy.set_policy(authority_session_id, TENANT, "confirm_all" if branch and not panel else "studio_direct")
     description = "Change that tool so the label text height is 3 instead of 1.5"
     started = {"text": description}
-    if branch:
+    if panel:
+        started = {"stage_authority": True}
+    elif branch:
         description = "Build a rectangle tool"
         session_store.create_approval(
             "confirm-a", authority_session_id, TENANT, "proposal", None, None, None,
@@ -1346,8 +1349,14 @@ def worker_build(authority_session_id, tmp_path, monkeypatch, *, branch=False, m
         session_store.consume_approval("confirm-a", authority_session_id, TENANT, decided_by=SUBJECT)
         started = {"confirm": {"confirmation_id": "confirm-a", "approved": True}}
     session_store.append_event(authority_session_id, TURN, "turn_started", started)
+    return service, claim_build(service, authority_session_id, description, branch, key,
+                                panel=panel, end_before_claim=end_before_claim), scope
+
+
+def claim_build(service, authority_session_id, description, branch, key, *, panel=False,
+                end_before_claim=False):
     change, _created = service.store.reserve_stage(
-        tenant_id=TENANT, idempotency_key="revise-a", base_commit="a" * 40,
+        tenant_id=TENANT, idempotency_key=key, base_commit="a" * 40,
         desired_platform_release="release-a", workspace_contract_digest="d" * 64,
         author_subject=SUBJECT, change_kind="create" if branch else "revise",
         tool_target="branch" if branch else None,
@@ -1360,14 +1369,20 @@ def worker_build(authority_session_id, tmp_path, monkeypatch, *, branch=False, m
     queued = service.store.transition(
         tenant_id=TENANT, change_set_id=change.change_set_id,
         next_state=ChangeState.STAGING, expected_version=change.version,
-        idempotency_key="stage:revise-a", expected_state=ChangeState.CREATED,
+        idempotency_key=f"stage:{key}", expected_state=ChangeState.CREATED,
     )
     # An unclaimed (synchronous) stage keeps its live-turn path.
     assert build_stage_authority.eligible(queued) is False
+    if panel and branch:
+        import customization_stage_grants
+        assert customization_stage_grants.issue(service, queued)
+        end_origin_turn(authority_session_id, "timeout")
+    elif end_before_claim:
+        end_origin_turn(authority_session_id)
     claimed = service.store.claim_stage(owner="worker-1", lease_seconds=600)
     assert claimed.change_set_id == change.change_set_id
     assert claimed.plan_confirmation_id is None
-    return service, claimed, scope
+    return claimed
 
 
 def end_origin_turn(authority_session_id, stop_reason="end_turn"):
@@ -1391,13 +1406,13 @@ def exchange_author_attachment(client, authority_session_id, authority_turn_id):
     )
 
 
-@pytest.mark.parametrize("branch", [False, True], ids=["studio_direct", "confirmed_branch"])
+@pytest.mark.parametrize("branch,early", [(False, False), (True, False), (True, True)])
 def test_internal_exchange_accepts_worker_build_authority_after_turn_end(
-    authority, tmp_path, monkeypatch, branch
+    authority, tmp_path, monkeypatch, branch, early
 ):
     client, authority_session_id, kms = authority
     service, claimed, _scope = worker_build(
-        authority_session_id, tmp_path, monkeypatch, branch=branch
+        authority_session_id, tmp_path, monkeypatch, branch=branch, end_before_claim=early
     )
     if not branch:
         end_origin_turn(authority_session_id)
@@ -1423,7 +1438,8 @@ def test_internal_exchange_accepts_worker_build_authority_after_turn_end(
     assert "X-Author-Services" not in headers
     if branch:
         assert sent["target"] == "branch"
-        end_origin_turn(authority_session_id)
+        if not early:
+            end_origin_turn(authority_session_id)
     else:
         assert sent["targetToolName"] == "module-count-per-array"
 
@@ -1443,14 +1459,65 @@ def test_internal_exchange_accepts_worker_build_authority_after_turn_end(
     assert claims["subject_id"] == SAFE_SUBJECT
 
 
-def test_branch_build_authority_mismatch_never_borrows_active_turn(authority, tmp_path, monkeypatch):
+@pytest.mark.parametrize("branch", [False, True])
+def test_panel_worker_keeps_live_or_grant_authority(authority, tmp_path, monkeypatch, branch):
     _, sid, _ = authority
-    service, claimed, _ = worker_build(sid, tmp_path, monkeypatch, branch=True, mismatch=True)
+    monkeypatch.setenv("LEAF_STAGE_GRANT_TTL_S", "600")
+    service, claimed, _ = worker_build(sid, tmp_path, monkeypatch, branch=branch, panel=True)
+    sent = []
+
+    def post(url, *, headers, json, timeout):
+        sent.append(headers)
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {})
+
+    monkeypatch.setattr(customization_service, "_harness_config", lambda: ("http://harness.invalid", "secret"))
+    monkeypatch.setattr("requests.post", post)
+    service.dispatch_stage(claimed)
+    [headers] = sent
+    if branch:
+        assert headers["X-Author-Services"] == "none"
+        assert "X-Authority-Turn-Id" not in headers
+        assert service.store.get_stage_grant(TENANT, claimed.change_set_id)["dispatches"] == 1
+    else:
+        assert headers["X-Authority-Turn-Id"] == TURN
+
+
+def test_confirmation_binds_only_first_change_set(authority, tmp_path, monkeypatch):
+    _, sid, _ = authority
+    service, first, _ = worker_build(sid, tmp_path, monkeypatch, branch=True)
+    second = claim_build(service, sid, first.request_description, True, "second")
+    with pytest.raises(build_stage_authority.BuildAuthorityDenied):
+        build_stage_authority.resolve(TENANT, sid, build_stage_authority.authority_id_for(second))
+    for _ in range(2):
+        assert build_stage_authority.mint(service, first) == build_stage_authority.authority_id_for(first)
+    assert build_stage_authority.mint(service, second) is None
+
+
+@pytest.mark.parametrize("scenario", ["description", "decided_by", "consumed", "session_id",
+                                      "tenant_id", "target_tool_name", "db"])
+def test_branch_build_authority_mismatch_never_borrows_active_turn(authority, tmp_path, monkeypatch, scenario):
+    _, sid, _ = authority
+    service, claimed, _ = worker_build(sid, tmp_path, monkeypatch, branch=True, mismatch=scenario == "description")
+    row = session_store.get_approval("confirm-a")
+    if scenario == "db":
+        import sqlite3
+
+        def unavailable(cid):
+            raise sqlite3.OperationalError("busy")
+
+        monkeypatch.setattr(session_store, "get_approval", unavailable)
+    elif scenario != "description":
+        if scenario == "target_tool_name":
+            row["payload"][scenario] = "different-tool"
+        else:
+            row[scenario] = False if scenario == "consumed" else "other"
+        monkeypatch.setattr(session_store, "get_approval", lambda cid: row)
     assert deps.active_stage_author_subject(TENANT, sid, TURN) == SUBJECT
     monkeypatch.setattr("requests.post", lambda *a, **kw: pytest.fail("harness called"))
     with pytest.raises(customization_service.CustomizationServiceError) as refused:
         service.dispatch_stage(claimed)
-    assert refused.value.code == "stage_authority_invalid"
+    assert refused.value.status_code == (503 if scenario == "db" else 409)
+    assert refused.value.code == ("stage_grant_unavailable" if scenario == "db" else "stage_authority_invalid")
     assert refused.value.harness_not_called is True
     assert "not started" in customization_service.CUSTOMIZATION_ERROR_MESSAGES[refused.value.code]
 

@@ -171,7 +171,45 @@ def eligible(change: Any) -> bool:
                 and agent_gate._studio_direct_session(change.tenant_id, change.authority_session_id))
 
 
-def _require_non_plan_build(change: Any, started: dict) -> None:
+def _bind_confirmation(change: Any, cid: str, args: dict) -> None:
+    """Each store accepts only the checked request or its identical prior claim."""
+    import session_store
+
+    mode = session_store._store_mode()
+    key = (cid, change.tenant_id, change.authority_session_id, change.author_subject)
+    request = dict(args)
+    request.pop("consumed_by_change_set", None)
+    claim = {**request, "consumed_by_change_set": change.change_set_id}
+    bound = json.dumps(claim)
+    if mode != "postgres":
+        with session_store._lock, session_store._db() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM approvals WHERE confirmation_id = ?", (cid,)
+            ).fetchone()
+            if not row or json.loads(row[0]) not in (request, claim):
+                raise BuildAuthorityDenied("confirmation_mismatch")
+            updated = conn.execute(
+                "UPDATE approvals SET payload_json = ? WHERE confirmation_id = ?"
+                " AND tenant_id = ? AND session_id = ? AND decided_by = ?"
+                " AND kind = 'author_tool' AND decided AND approved AND consumed AND payload_json IN (?, ?)",
+                (bound, *key, row[0], bound),
+            )
+            if updated.rowcount != 1:
+                raise BuildAuthorityDenied("confirmation_invalid")
+    if mode == "postgres" or mode in session_store._DUAL_WRITE_MODES:
+        with session_store._platform_db().transaction() as conn:
+            updated = conn.execute(
+                "UPDATE app_approvals SET payload_json = %s::jsonb WHERE confirmation_id = %s"
+                " AND tenant_id = %s AND session_id = %s AND decided_by = %s"
+                " AND kind = 'author_tool' AND decided AND approved AND consumed"
+                " AND payload_json IN (%s::jsonb, %s::jsonb)",
+                (bound, *key, json.dumps(request), bound),
+            )
+            if updated.rowcount != 1:
+                raise BuildAuthorityDenied("confirmation_invalid")
+
+
+def _require_non_plan_build(change: Any, started: dict) -> Optional[tuple[str, dict]]:
     import agent_gate
     import session_store
     from customization_service import _CAD_PACKAGE_ROOTS, _stage_request_details, _stage_request_matches
@@ -204,12 +242,13 @@ def _require_non_plan_build(change: Any, started: dict) -> None:
                     or args.get("mode", "build") != "build"
                     or not isinstance(args.get("description"), str)
                     or " ".join(args["description"].split()) != description
+                    or not isinstance(args.get("target_tool_name") or "", str)
                     or (args.get("target_tool_name") or "").strip()
                     != (create_name or change.target_tool_name or "")):
                 raise BuildAuthorityDenied("confirmation_mismatch")
             _LOG.info("build_stage_authority_confirmed change_set=%s attempt=%s",
                       change.change_set_id, change.stage_attempt)
-            return
+            return cid, args
     if not agent_gate._studio_direct_session(change.tenant_id, change.authority_session_id):
         _LOG.info("build_stage_authority_non_direct change_set=%s attempt=%s",
                   change.change_set_id, change.stage_attempt)
@@ -223,7 +262,8 @@ def _require_non_plan_build(change: Any, started: dict) -> None:
         raise BuildAuthorityDenied("not_a_plan_build")
 
 
-def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[str, str]:
+def check(change: Any, *, service: Any, now_ms: Optional[int] = None,
+          minting: bool = False) -> tuple[str, str]:
     """Return (author_subject, current tier) or raise BuildAuthorityDenied."""
     import agent_gate
     import build_plan
@@ -245,12 +285,13 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
             raise BuildAuthorityDenied("origin_turn_missing")
         plan_fields = (change.plan_confirmation_id, change.plan_digest, change.plan_json)
         is_plan_build = any(plan_fields)
+        confirmation = None
         if is_plan_build:
             # A half-populated plan build never falls through to studio_direct.
             if not all(plan_fields):
                 raise BuildAuthorityDenied("not_a_plan_build")
         else:
-            _require_non_plan_build(change, started)
+            confirmation = _require_non_plan_build(change, started)
         from customization_store import is_sync_stage_owner
 
         # Only a worker lease backs build authority; a synchronous stage keeps
@@ -295,6 +336,19 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
         if customization_stage_grants.live_check(service, change) != tier:
             raise BuildAuthorityDenied("entitlement_changed")
         _require_drawing_access(change)
+        if confirmation:
+            cid, args = confirmation
+            if args.get("consumed_by_change_set") != change.change_set_id and (
+                    not minting or "consumed_by_change_set" in args):
+                raise BuildAuthorityDenied("confirmation_mismatch")
+            if minting:
+                # Repeat both writes on retry if a dual write stopped halfway.
+                _bind_confirmation(change, cid, args)
+            elif session_store._store_mode() == "dual_write":
+                # Unlike dual_write_shadow, this mode normally reads only SQLite.
+                replica = session_store._pg_get_approval(cid)
+                if not replica or replica.get("payload") != args:
+                    raise BuildAuthorityDenied("confirmation_mismatch")
         return change.author_subject, tier
     except BuildAuthorityDenied:
         raise
@@ -319,13 +373,15 @@ def path_line(path: str, change: Any) -> None:
         pass
 
 
-def mint(service: Any, change: Any) -> Optional[str]:
+def mint(service: Any, change: Any, *, dispatch: bool = False) -> Optional[str]:
     """Name this exact claimed attempt's authority, or None on refusal.
 
     Re-reads the row so a stale claim snapshot (another attempt, a released
     lease) can never mint. An unreadable standalone drawing raises the existing
     stage_authority_invalid refusal rather than allowing a fallback dispatch.
     """
+    from customization_service import CustomizationServiceError
+
     try:
         fresh = service.store.get_change_set(
             tenant_id=change.tenant_id, change_set_id=change.change_set_id)
@@ -337,15 +393,15 @@ def mint(service: Any, change: Any) -> Optional[str]:
                 or fresh.authority_turn_id != change.authority_turn_id
                 or fresh.request_fingerprint != change.request_fingerprint):
             raise BuildAuthorityDenied("attempt_changed")
-        check(fresh, service=service)
+        check(fresh, service=service, minting=True)
     except BuildAuthorityDenied as exc:
         _LOG.warning("build_stage_authority_not_minted change_set=%s attempt=%s %s",
                      change.change_set_id, change.stage_attempt, refusal_detail(exc))
-        if exc.code == "drawing_unreadable":
-            # A drawing refusal must not fall back to live-turn or queued
-            # authority, either of which could still dispatch this build.
-            from customization_service import CustomizationServiceError
-
+        if exc.code == "unavailable":
+            refusal = CustomizationServiceError("stage_grant_unavailable", 503)
+            refusal.harness_not_called = True
+            raise refusal from exc
+        if exc.code == "drawing_unreadable" or (dispatch and exc.code != "origin_turn_stage_authority"):
             refusal = CustomizationServiceError("stage_authority_invalid", 409)
             refusal.harness_not_called = True
             raise refusal from exc
@@ -353,7 +409,9 @@ def mint(service: Any, change: Any) -> Optional[str]:
     except Exception as exc:  # noqa: BLE001 - fail closed
         _LOG.warning("build_stage_authority_not_minted change_set=%s attempt=%s code=unavailable cause=%s",
                      change.change_set_id, change.stage_attempt, type(exc).__name__)
-        return None
+        refusal = CustomizationServiceError("stage_grant_unavailable", 503)
+        refusal.harness_not_called = True
+        raise refusal from exc
     path_line("build", fresh)
     return authority_id_for(fresh)
 

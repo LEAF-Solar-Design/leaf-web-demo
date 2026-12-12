@@ -3277,17 +3277,13 @@ class CustomizationService:
         budget_usd: Decimal | None = None,
         credential_grant: dict[str, Any] | None = None,
     ) -> Mapping[str, Any]:
-        # A worker can outlive the admitting turn. Never retry a refused
-        # mint with that turn or with a services-disabled grant.
+        # Only dedicated turns outside build authority retain their original
+        # live (non-CAD) or services-disabled (ended CAD) dispatch checks.
         build_authority = None
         if self is not None and tenant_id == change.tenant_id:
             import build_stage_authority
             if build_stage_authority.eligible(change):
-                build_authority = build_stage_authority.mint(self, change)
-                if not build_authority:
-                    exc = CustomizationServiceError("stage_authority_invalid", 409)
-                    exc.harness_not_called = True
-                    raise exc
+                build_authority = build_stage_authority.mint(self, change, dispatch=True)
         active_subject = None if build_authority else deps.active_stage_author_subject(
             tenant_id, change.authority_session_id, change.authority_turn_id,
         )
