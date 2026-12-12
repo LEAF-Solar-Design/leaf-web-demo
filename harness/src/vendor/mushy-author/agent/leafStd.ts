@@ -486,6 +486,63 @@ double Leaf_Area(Polyline p)
     return System.Math.Abs(p.Area);
 }
 
+// Read-only fit for one axis-aligned roof. Never infer a rectangular footprint from
+// extents alone. Four alternating nonzero axis-aligned edges rule out backtracking.
+List<Point2d> Leaf_RectGrid(Transaction tr, BlockTableRecord ms, string layer, double inset, double width, double height, int maxCells = 1000)
+{
+    if (string.IsNullOrWhiteSpace(layer) || !Leaf_Finite(inset) || inset < 0 ||
+        !Leaf_Finite(width) || width <= 0 || !Leaf_Finite(height) || height <= 0 ||
+        maxCells < 1 || maxCells > 100000)
+        throw new ArgumentException("invalid rectangular grid parameters");
+
+    Polyline roof = null;
+    foreach (var curve in Leaf_Each<Curve>(tr, ms, layer))
+    {
+        if (!curve.Closed) continue;
+        if (roof != null || !(curve is Polyline))
+            throw new ArgumentException("expected one closed lightweight polyline");
+        roof = (Polyline)curve;
+    }
+    if (roof == null || roof.NumberOfVertices != 4 || roof.Elevation != 0 ||
+        roof.Normal.X != 0 || roof.Normal.Y != 0 || roof.Normal.Z != 1)
+        throw new ArgumentException("expected one rectangle in the XY plane");
+
+    bool horizontal = false;
+    for (int i = 0; i < 4; i++)
+    {
+        var a = roof.GetPoint2dAt(i);
+        var b = roof.GetPoint2dAt((i + 1) % 4);
+        bool sameX = a.X == b.X, sameY = a.Y == b.Y;
+        if (!Leaf_Finite(a.X) || !Leaf_Finite(a.Y) || roof.GetBulgeAt(i) != 0 ||
+            sameX == sameY || (i > 0 && horizontal == sameY))
+            throw new ArgumentException("expected straight alternating horizontal and vertical edges");
+        horizontal = sameY;
+    }
+    var p = roof.GetPoint2dAt(0);
+    var q = roof.GetPoint2dAt(2);
+    double x = Math.Min(p.X, q.X) + inset, y = Math.Min(p.Y, q.Y) + inset;
+    double right = Math.Max(p.X, q.X) - inset, top = Math.Max(p.Y, q.Y) - inset;
+    // Use the actual corners Leaf_Rect will draw. An epsilon can put a panel outside the inset.
+    var cells = new List<Point2d>();
+    for (int r = 0; ; r++)
+    {
+        double bottom = y + r * height;
+        if (bottom + height > top) break;
+        for (int c = 0; ; c++)
+        {
+            double left = x + c * width;
+            if (left + width > right) break;
+            Ctx.Cancel.ThrowIfCancellationRequested();
+            if (cells.Count >= maxCells || left + width <= left || bottom + height <= bottom)
+                throw new ArgumentException("grid exceeds cell limit or drawing precision");
+            cells.Add(new Point2d(left, bottom));
+        }
+        if (cells.Count == 0) break;
+    }
+    if (cells.Count == 0) throw new ArgumentException("no whole cell fits inside the inset");
+    return cells;
+}
+
 // rows x cols points starting at (x, y), stepping dx across and dy up; row-major order.
 List<Point2d> Leaf_Grid(double x, double y, int rows, int cols, double dx, double dy)
 {
@@ -523,6 +580,7 @@ Point2d Leaf_Center(Entity e): bounding-box center (a local inside a method only
 List<double[]> Leaf_Offset(IList<double[]> points, double distance): offsets one straight-edged convex closed ring of [x,y] vertices. Positive expands, negative contracts. Returns new vertices without drawing.
 double Leaf_Setback(Transaction tr, BlockTableRecord ms, string sourceLayer, double distance, string outLayer): finds one closed convex straight-edged roof on sourceLayer, draws its inward setback on outLayer, and returns the new enclosed area in square drawing units. Pass a positive distance. Leaves the roof unchanged. Caller commits and disposes.
 double Leaf_Area(Polyline p): enclosed area, always positive.
+List<Point2d> Leaf_RectGrid(Transaction tr, BlockTableRecord ms, string layer, double inset, double width, double height, int maxCells = 1000): read-only. Returns whole-cell lower-left corners in row-major order inside one closed axis-aligned rectangular lightweight polyline on layer. Inset >= 0. Rejects invalid geometry, zero fit or over maxCells (1 to 100000).
 List<Point2d> Leaf_Grid(double x, double y, int rows, int cols, double dx, double dy): rows x cols points from (x, y), row-major (a local inside a method only).`;
 
 const LEAF_STD_LOAD = `#load "${LEAF_STD_PATH}"`;

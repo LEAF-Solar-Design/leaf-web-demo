@@ -65,6 +65,8 @@ object Run()
             Leaf_Rect(origin.X, origin.Y + 100, 80, 40),
             "LEAF-STD-DEMO-ROOF");
 
+        var fit = Leaf_RectGrid(tr, ms, "LEAF-STD-DEMO-ROOF", 3, 10, 5, 100);
+        if (fit.Count != 42) throw new System.InvalidOperationException("expected a 7 by 6 grid");
         double setbackArea = Leaf_Setback(
             tr, ms, "LEAF-STD-DEMO-ROOF", 3,
             "LEAF-STD-DEMO-SETBACK");
