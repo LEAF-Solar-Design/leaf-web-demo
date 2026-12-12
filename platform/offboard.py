@@ -460,6 +460,7 @@ def _delete_identity(cur: Any, params: Dict[str, Any]) -> int:
     return sum(_delete(cur, table, where, params) for table, where in (
         ("org_invitation_receipts", "org_id = %(org_id)s"),
         ("org_invitations", "org_id = %(org_id)s"),
+        ("studio_full_access", "org_id = %(org_id)s"),  # Includes discovery events by cascade.
         ("identity_bindings", "platform_tenant_id = %(org_id)s"),
         ("tenant_authority_modes", "org_id = %(org_id)s"),
     ))
