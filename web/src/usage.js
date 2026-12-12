@@ -115,10 +115,16 @@ const BADGE_LABEL_MAX = 64
  * "local" for a self-hosted Anthropic- or OpenAI-compatible provider (its
  * reported provider_label rides along as `title`), or "OpenAI". Returns null
  * when the turn reported neither a usable model nor the Anthropic provider.
+ * Anthropic turns with a known effort show that level in place of "API".
  */
 export function modelBadge(usage) {
   const models = Array.isArray(usage?.models) ? usage.models : (usage?.model ? [usage.model] : [])
   const provider = typeof usage?.provider === 'string' ? usage.provider : null
+  if (provider === 'anthropic' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(usage.effort)) {
+    const model = typeof usage.model === 'string' && usage.model.trim() ? usage.model : null
+    const name = modelDisplayName(model || models[0]) || 'Claude'
+    return { name, where: usage.effort, local: false, title: model, text: `${name} · ${usage.effort}` }
+  }
   const reported = modelDisplayName(models.find((m) => typeof m === 'string' && m.trim()))
   const name = reported || (provider === 'anthropic' ? 'Claude' : null)
   if (!name) return null
