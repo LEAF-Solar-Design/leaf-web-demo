@@ -5,6 +5,9 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { ProviderSpend, ceiling, rates } from "../src/ports/impl/providerSpend.js";
+import { gatewayPolicy } from "../src/ports/impl/gatewayModelPolicy.js";
+import { resolveGateway } from "../src/ports/impl/gatewayProvider.js";
+import { directStep } from "../src/ports/impl/chatCompletionsTransport.js";
 
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { byokEffortOptions } from "../src/agent/byokEffort.js";
@@ -20,8 +23,32 @@ const BASE = { tenant_id: "acme", session_id: "s1", turn_id: "t1", drawing_id: "
 const OWN_KEY = { kind: "api_key", api_key: "sk-ant-api03-test-key-value-0000" };
 
 describe("BYOK wire allowlist", () => {
-  it("keeps the direct request reservation on missing usage and enforces cumulative cost", () => {
+  it("keeps the direct request reservation on missing usage and enforces cumulative cost", async () => {
     const env = { LEAF_STUDIO_PROVIDER_MAX_USD: "2", LEAF_TURN_BUDGET_MAX_USD: "1" };
+    expect(gatewayPolicy.authors.map(a => [a.id, a.context, a.prompt, a.completion])).toEqual([
+      ["openai/gpt-5", 400000, 1.25, 10], ["openai/gpt-5-mini", 400000, 0.25, 2],
+      ["anthropic/claude-sonnet-4.5", 200000, 3, 15], ["google/gemini-3.1-pro-preview", 200000, 2, 12],
+      ["qwen/qwen3-coder", 262144, 0.3, 1],
+    ]);
+    for (const pin of gatewayPolicy.authors) {
+      const gateway = await resolveGateway("acme", { preset: "openrouter", model: pin.id }, {
+        ...env, LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1",
+        LEAF_STUDIO_GATEWAY_AUTHOR: "1", STUDIO_GATEWAY_OPENROUTER_KEY_61636D65: "test",
+      }, true, async () => Response.json({ data: [{ id: pin.id, supported_parameters: ["tools"],
+        context_length: pin.context === 200000 ? 1000000 : pin.context,
+        pricing: { prompt: pin.prompt / 1e6, completion: pin.completion / 1e6,
+          input_cache_write: 3.75e-6, web_search: 0.01,
+          overrides: pin.id.startsWith("google/") ? [{ min_prompt_tokens: 200000, prompt: 4e-6,
+            completion: 18e-6, input_cache_write: 5e-6, web_search: 0.01 }] : [] },
+      }] }));
+      expect(gateway.rate).toMatchObject({ window: pin.context,
+        reservePrice: { prompt: pin.prompt, completion: pin.completion } });
+      const ledger = new ProviderSpend({ provider: "gateway", model: pin.id }, gateway.rate, ceiling(env));
+      await expect(directStep({ gateway, spend: ledger, apiKey: "test" }, "x".repeat(pin.context),
+        [], [], new AbortController().signal, () => {})).rejects.toThrow("provider_context_exceeded");
+      expect(ledger.reserve()).toBe(pin.output);
+      expect((pin.context * pin.prompt + pin.output * pin.completion) / 1e6).toBeLessThanOrEqual(1);
+    }
     const identity = { provider: "openai" as const, model: "gpt-5" };
     expect(() => ceiling({})).toThrow("Provider spend cap not configured.");
     const priced = new ProviderSpend({ provider: "gateway", model: "vendor/chat" },

@@ -1,4 +1,6 @@
 import { resolveGateway } from "../src/ports/impl/gatewayProvider.js";
+import { directStep } from "../src/ports/impl/chatCompletionsTransport.js";
+import { ceiling, ProviderSpend } from "../src/ports/impl/providerSpend.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -319,6 +321,9 @@ describe("model route & offline fallback", () => {
   it.each(["openrouter", "opencode_zen"])("isolates and settles %s workspace calls", async preset => {
     const router = preset === "openrouter";
     const model = router ? "vendor/chat" : "zen-chat";
+    const zenRow = { id: model, capabilities: { tools: { supported: true } }, modalities: { output: ["text"] },
+      api: { "chat-completions": {} }, limit: { context: 128000, output: 4096 },
+      cost: { text: { input: { price: 1.25 }, output: { price: 10 } } } };
     const key = "STUDIO_GATEWAY_" + preset.toUpperCase() + "_KEY_";
     const env: NodeJS.ProcessEnv = { LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1",
       LEAF_STUDIO_GATEWAY_AUTHOR: "1", LEAF_STUDIO_PROVIDER_MAX_USD: "2", [key + "61636D65"]: SECRET };
@@ -338,12 +343,16 @@ describe("model route & offline fallback", () => {
           { ...row, id: "zero", pricing: { prompt: 0, completion: 1e-6 } },
           { ...row, id: "expensive", pricing: { prompt: 1e-6, completion: 41e-6 } },
           { ...row, id: "unsupported", supported_parameters: [] },
-        ] : [{ id: model, capabilities: { tools: { supported: true } }, modalities: { output: ["text"] },
-          api: { "chat-completions": {} }, limit: { context: 128000, output: 4096 },
-          cost: { text: { input: { price: 1.25 }, output: { price: 10 } } } }] });
+          { ...row, id: model + ":online" },
+        ] : [zenRow,
+          { ...zenRow, id: "zen-input-overrides", cost: { text: { input: { price: 1.25, overrides: [] }, output: { price: 10 } } } },
+          { ...zenRow, id: "zen-multipliers", cost: { ...zenRow.cost, multipliers: [] } },
+          { ...zenRow, id: "zen-output-unknown", cost: { text: { input: { price: 1.25 }, output: { price: 10, unknown: 1 } } } },
+        ] });
       }
       expect(url).toBe(router ? "https://openrouter.ai/api/v1/chat/completions"
         : "https://opencode.ai/inference/openai/v1/chat/completions");
+      expect(String(init?.body)).not.toMatch(/"(?:plugins|web_search\w*|cache_control)"\s*:|:online/i);
       const body = JSON.parse(String(init?.body));
       if (router) expect(body.provider).toEqual({ require_parameters: true, allow_fallbacks: false,
         data_collection: "deny", max_price: { prompt: 1.375, completion: 11, request: 0 } });
@@ -371,7 +380,16 @@ describe("model route & offline fallback", () => {
           { id: "qwen/qwen3-coder", author_supported: true }] : []),
         { id: model, author_supported: false },
       ] });
-      await expect(resolveGateway("acme", { preset: router ? "openrouter" : "opencode_zen", model }, env, true))
+      const route = { preset: router ? "openrouter" : "opencode_zen", model } as const;
+      const gateway = await resolveGateway("acme", route, env);
+      const send = (id: string) => directStep({ gateway, apiKey: gateway.apiKey,
+        spend: new ProviderSpend({ provider: "gateway", model: id }, gateway.rate, ceiling(env)) },
+        [{ type: "text", text: "hello", cache_control: { type: "ephemeral" } }], [],
+        [{ name: "lookup", parameters: { type: "object", plugins: [{ id: "web" }],
+          web_search: true, web_search_options: {} } }], new AbortController().signal, () => {});
+      await expect(send(model + ":online")).rejects.toThrow("provider_cost_unknown");
+      await send(model);
+      await expect(resolveGateway("acme", route, env, true))
         .rejects.toThrow("provider_model_author_unsupported");
       await expect(admin.set("acme", { ...selection, effort: "high" })).rejects.toThrow("invalid_effort");
       request.mockClear();
