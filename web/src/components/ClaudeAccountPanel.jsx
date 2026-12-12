@@ -33,7 +33,7 @@ function GatewayRoutePicker({ route, onSaved }) {
   const searchId = useId()
   const listName = useId()
   const presets = Array.isArray(route.gateway_presets) && route.gateway_presets.length
-    ? route.gateway_presets : GATEWAY_FALLBACK_PRESETS
+    ? route.gateway_presets.filter(p => p?.id === 'openrouter') : GATEWAY_FALLBACK_PRESETS
   const usable = (id) => presets.some(p => p?.id === id && p.available === true)
   const firstUsable = presets.find(p => p?.available === true)?.id ?? null
   const initialPreset = usable(route.gateway?.preset) ? route.gateway.preset
@@ -185,6 +185,9 @@ function ModelSwitch({ active }) {
   return (
     <div className="ca-model" role="radiogroup" aria-label="Model">
       <div className="ca-kindline">Model</div>
+      {route.choice === 'gateway' && route.gateway?.preset !== 'openrouter' && (
+        <p className="field-err" role="alert">The saved gateway is no longer supported. Choose a new model before sending a message or starting a build.</p>
+      )}
       {choices.map((option) => {
         const isLocal = option.id === 'local_mini'
         const isGateway = option.id === 'gateway'

@@ -332,7 +332,7 @@ def _record_provider_author_turns(tenant_id: str, change: ChangeSet, body: Any, 
             model = step.get("model", "gpt-5" if legacy else None)
             if provider not in ("openai", "gateway") or not isinstance(model, str) or not model:
                 raise ValueError("invalid author identity")
-            if provider == "gateway" and step.get("gateway_preset") not in ("openrouter", "opencode_zen"):
+            if provider == "gateway" and step.get("gateway_preset") != "openrouter":
                 raise ValueError("invalid gateway preset")
             usage = {k: step[k] for k in ("gateway_preset", "provider_request_id", "cost_source",
                                           "usage_incomplete", "total_cost_usd", "cache_read_input_tokens")

@@ -359,9 +359,9 @@ export function createModelRouteAdmin(options: {
   const get = async (tenantId: string): Promise<ModelRouteState> => {
     const raw = await store.get(tenantId);
     let choice: ModelRouteChoice = "claude";
+    const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
     if (raw !== null) {
-      const rec = typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
-      if (gatewayRecord(rec)) {
+      if (rec?.provider === "gateway") {
         choice = "gateway";
       } else if (isOpenAiChat(rec)) {
         choice = "openai";
@@ -391,7 +391,9 @@ export function createModelRouteAdmin(options: {
     if (choice === "gateway" || isStagingDeployment(env) && env.LEAF_STUDIO_GATEWAY === "1") {
       state.gateway_presets = presets;
       state.options.push({ id: "gateway", label: "Model gateway", available: presets.some(p => p.available) });
-      const route = gatewayRecord(raw);
+      // Keep settings editable for retired presets. Execution still requires a valid gatewayRecord.
+      const route = choice === "gateway" && preset.safeParse(rec?.preset).success
+        ? gatewayRecord(raw) : null;
       if (route) {
         const { preset, model, effort } = route;
         state.gateway = { preset, model, ...(effort ? { effort } : {}),

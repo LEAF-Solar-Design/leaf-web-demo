@@ -1341,7 +1341,8 @@ def test_provider_branch_usage_survives_refusal_and_ledger_failure(monkeypatch, 
             for r in rows] == [("openai", "gpt-5", 11, 3, "error"), ("openai", "gpt-5", 17, 5, "error")]
     assert "author_spend_unknown" not in body
     import api_prices
-    for preset, model, cost in (("openrouter", "openai/gpt-5", 0.0123), ("opencode_zen", "gpt-5", None)):
+    preset, model = "openrouter", "openai/gpt-5"
+    for cost in (0.0123, None):
         step = dict(provider="gateway", gateway_preset=preset, model=model, input_tokens=19,
                     output_tokens=4, cache_read_input_tokens=2, total_cost_usd=cost,
                     cost_source="provider" if cost else "unknown")
