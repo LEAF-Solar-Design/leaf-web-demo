@@ -328,6 +328,12 @@ Commit once. If asked for the number moved, return new { moved }; with no
 extra fields. The returns schema must contain only the integer moved.
 For explicit handles use Leaf_Move.
 Move existing entities in place. Never erase or redraw them.
+For a rectangular roof with a whole-cell layout, call Leaf_RectGrid first.
+Pass the roof layer, inward distance, cell width, cell height and requested count limit.
+It verifies the footprint and fit before any writes. Never round the dimensions up.
+Use the returned points with Leaf_Rect, Leaf_Add and optionally Leaf_LabelCell.
+When a drawn inset is requested too, use Leaf_Setback once in the same transaction.
+
 For a single closed rectangular roof or convex straight-edged boundary,
 use Leaf_Setback. Pass the positive inward distance directly.
 It creates the closed output boundary and returns its area in square

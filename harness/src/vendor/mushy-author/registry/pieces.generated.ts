@@ -4,7 +4,7 @@
 export const PIECES_REGISTRY_VERSION = 1;
 
 /** sha256 of pieces-registry.json with CRLF normalized to LF. */
-export const PIECES_REGISTRY_SHA256 = "8a2474917b1ad09f4c694163919c29dbe3e5ee6bc9f9e98359bd0cde5b54093d";
+export const PIECES_REGISTRY_SHA256 = "a4ba6df2db925cc59bc9c79e1208fb17789df2d1bc672f7c22bed53c163f3b3d";
 
 export type PiecesHost = "autocad" | "archicad" | "revit";
 
@@ -38,7 +38,7 @@ const PIECES_PROMPTS: Readonly<Record<PiecesHost, string>> = {
     "- select.by_kind(kind: Kind, layer?: string) -> {ids: Id[]} : Ids of every model-space entity of a kind, optionally on one layer. [leaf-std: Leaf_Each<T>(tr, ms, layer)] T is the AutoCAD class for the kind (lwpolyline -> Polyline).",
     "- entity.props(id: Id) -> {id: Id, kind: string, layer: string, color: Color, props: object} : Read an entity's kind, layer, color and kind-specific properties. [leaf-std: Leaf_ByHandle] props carries center (Leaf_Center) and area for closed polylines (Leaf_Area).",
     "- entity.move(ids: Id[], dx: number, dy: number, dz?: number = 0, copy?: boolean = false) -> {ids: Id[]} : Move (or copy) entities by a vector; returns the moved or new ids. [leaf-std: Leaf_Move / Leaf_MoveClosedByLayer] AutoCAD supports in-place moves (copy=false) only. Both helpers reject copy=true with ArgumentException before moving any entity. Leaf_Move returns the original handles. Leaf_MoveClosedByLayer moves only closed lightweight polylines on the named layer and returns the count. Never erase and redraw.",
-    "- geom.grid(origin: Point, rows: integer, cols: integer, dx: number, dy: number) -> {points: Point[]} : rows x cols points from origin with spacing dx, dy, row-major (host-free). [leaf-std: Leaf_Grid] Pure C#; rows * cols is capped at 100000 (bad_arg above).",
+    "- geom.grid(origin: Point, rows: integer, cols: integer, dx: number, dy: number) -> {points: Point[]} : rows x cols points from origin with spacing dx, dy, row-major (host-free). [leaf-std: Leaf_Grid / Leaf_RectGrid] Leaf_Grid uses explicit row and column counts. Leaf_RectGrid reads one axis-aligned roof rectangle and returns whole-cell origins inside an inset, rejecting invalid or empty fits and counts above maxCells.",
     "- geom.offset(polyline: Polyline, distance: number) -> {polylines: Polyline[]} : Offset a polyline by a signed distance (positive is outward for a closed polyline). [leaf-std: Leaf_Offset / Leaf_Setback] Leaf_Offset returns one straight-edged convex closed ring. Positive expands, negative contracts. Leaf_Setback takes a positive inward distance, appends one closed boundary from one closed source on a layer, and returns its area in square drawing units. Unsupported or collapsed geometry is rejected.",
     "- geom.area(polyline: Polyline) -> {area: number} : Enclosed area of a closed polyline, always positive (host-free). [leaf-std: Leaf_Area] Takes a host Polyline today; the value form computes the same shoelace area. Leaf_Setback returns the new boundary's positive area directly.",
     "- geom.center(points: Point[]) -> {center: Point} : Bounding-box center of a set of points (host-free). [leaf-std: Leaf_Center] Takes an Entity today; the value form computes the same bounding-box center.",
@@ -192,7 +192,7 @@ export const PIECES_CSHARP_SIGNATURES_AUTOCAD = [
   "    }",
   "    public static class Geom",
   "    {",
-  "        /// geom.grid: rows x cols points from origin with spacing dx, dy, row-major (host-free). [implemented: Leaf_Grid]",
+  "        /// geom.grid: rows x cols points from origin with spacing dx, dy, row-major (host-free). [implemented: Leaf_Grid / Leaf_RectGrid]",
   "        public static IReadOnlyList<Point> Grid(Point origin, int rows, int cols, double dx, double dy);",
   "        /// geom.offset: Offset a polyline by a signed distance (positive is outward for a closed polyline). [implemented: Leaf_Offset / Leaf_Setback]",
   "        public static IReadOnlyList<Polyline> Offset(Polyline polyline, double distance);",

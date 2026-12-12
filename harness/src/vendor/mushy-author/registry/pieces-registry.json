@@ -525,7 +525,7 @@
       "idempotent": true,
       "errors": ["bad_arg"],
       "hosts": {
-        "autocad": { "status": "implemented", "impl": "Leaf_Grid", "notes": "Pure C#; rows * cols is capped at 100000 (bad_arg above)." },
+        "autocad": { "status": "implemented", "impl": "Leaf_Grid / Leaf_RectGrid", "notes": "Leaf_Grid uses explicit row and column counts. Leaf_RectGrid reads one axis-aligned roof rectangle and returns whole-cell origins inside an inset, rejecting invalid or empty fits and counts above maxCells." },
         "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "Same code as AutoCAD once the shared library lands." },
         "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
       }
