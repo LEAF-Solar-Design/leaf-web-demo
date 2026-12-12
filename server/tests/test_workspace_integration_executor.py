@@ -80,6 +80,7 @@ def env(monkeypatch, keys, client):
 
     async def exchange(method, url, headers, body, limit, timeout):
         state.fetches += 1
+        state.jwks_url = url
         jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(state.signing.public_key()))
         return getattr(state, "jwks_status", 200), {"keys": [dict(jwk, kid=getattr(state, "kid", "key"))]}
 
@@ -92,8 +93,9 @@ def env(monkeypatch, keys, client):
     monkeypatch.setattr(ex, "_providers", lambda: providers)
     monkeypatch.setattr(ex, "exchange", exchange)
     monkeypatch.setattr(ex, "_cache", (None, 0, {}))
-    monkeypatch.setenv("LEAF_INTEGRATION_BROKER_ISSUER", ISS)
-    monkeypatch.setenv("LEAF_INTEGRATION_BROKER_JWKS_URL", ISS + "/mcp/.well-known/delegation-jwks.json")
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
+    monkeypatch.delenv("LEAF_INTEGRATION_BROKER_ISSUER", raising=False)
+    monkeypatch.delenv("LEAF_INTEGRATION_BROKER_JWKS_URL", raising=False)
     now = int(time.time())
     state.claims = dict(iss=ISS, aud="urn:leaf:tenant-mcp-downstream", iat=now, nbf=now,
                         exp=now + 60, jti=uuid.uuid4().hex,
@@ -239,3 +241,26 @@ def test_oauth_refresh_must_bind_resource_and_commit_before_send(env, monkeypatc
         assert rotations == [(ORG, env.row["id"], 1, "keep-refresh")]
     assert env.calls == (["lookup"] if fault == "reflected" else [])
     assert not token and not env.secret
+
+
+@pytest.mark.parametrize("runtime", ["staging", "production", None])
+def test_broker_trust_defaults(env, monkeypatch, runtime):
+    if runtime is None:
+        monkeypatch.delenv("LEAF_RUNTIME_ENV", raising=False)
+    else:
+        monkeypatch.setenv("LEAF_RUNTIME_ENV", runtime)
+    monkeypatch.delenv("LEAF_TENANT_MCP_BROKER_URL", raising=False)
+    if runtime == "staging":
+        assert ex.https_url("LEAF_TENANT_MCP_BROKER_URL", origin=True) == ISS
+        assert env.post().status_code == 200
+        assert env.jwks_url == ISS + "/mcp/.well-known/delegation-jwks.json"
+    else:
+        assert env.post().status_code == 401
+        monkeypatch.setenv("LEAF_INTEGRATION_BROKER_ISSUER", ISS)
+        assert env.post().status_code == 401
+        assert env.fetches == 0
+    issuer = "https://broker.example"
+    monkeypatch.setenv("LEAF_INTEGRATION_BROKER_ISSUER", issuer)
+    monkeypatch.setenv("LEAF_INTEGRATION_BROKER_JWKS_URL", issuer + "/keys")
+    assert env.post(iss=issuer, jti=uuid.uuid4().hex).status_code == 200
+    assert env.jwks_url == issuer + "/keys"

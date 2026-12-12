@@ -39,7 +39,8 @@ def client():
 
 @pytest.fixture
 def env(monkeypatch, client):
-    monkeypatch.setenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", "1")
+    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
     row = dict(slug="erp", org_id=ORG, label="ERP", state="connected", id="one")
     state = SimpleNamespace(subject="auth0|alice", org=ORG, tier="hosted_starter", live=True,
                             flags={}, role="read_only", rows=[row], approvals={}, approved=False,
@@ -324,7 +325,8 @@ def test_approved_write_consumed_only_by_paused_owner(env, monkeypatch, expired)
 
 @pytest.mark.parametrize("caps", [[], ["integration.call:other"], ["integration.call:erp"]])
 def test_undeclared_or_design_write_never_calls_client(monkeypatch, tmp_path, caps):
-    monkeypatch.setenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", "1")
+    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
     import integration_runtime
     import tool_loader
 

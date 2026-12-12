@@ -22,7 +22,8 @@ BODY = dict(kind="rest_api", label="Company ERP", base_url="https://erp.example/
 
 @pytest.fixture
 def env(monkeypatch):
-    monkeypatch.setenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", "1")
+    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
     org, iid = str(uuid4()), str(uuid4())
     app = FastAPI()
     app.include_router(api.router)
@@ -244,7 +245,8 @@ def test_integration_grant_limits_and_host_api():
 
 
 def test_plan_refuses_unconnected_integration(monkeypatch, tmp_path):
-    monkeypatch.setenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", "1")
+    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
     org = str(uuid4())
     plan = dict(schema=build_plan.SCHEMA, target="studio", change_kind="create", tool_name="erp-tool",
                 title="Lookup", summary="Lookup", behavior=["Lookup"], inputs=[], output="Spec",
@@ -270,7 +272,8 @@ def test_plan_refuses_unconnected_integration(monkeypatch, tmp_path):
 
 
 def test_planning_context_bounds_and_redacts_integrations(monkeypatch):
-    monkeypatch.setenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", "1")
+    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
     org = str(uuid4())
     tools = [dict(tool_id=f"spec-{i}", effect="read", description=desc,
                   input_schema={"type": "object", "properties": {"api_key": {"type": "string"}}})
@@ -288,10 +291,25 @@ def test_planning_context_bounds_and_redacts_integrations(monkeypatch):
     assert len(packet._serialize(crowded)) < packet.MAX_PACKET_CHARS
 
 
-def test_workspace_integrations_default_off(monkeypatch):
+@pytest.mark.parametrize("flag,runtime,enabled", [
+    (None, " Staging ", True), (None, "production", False), (None, None, False),
+    ("0", "staging", False), ("", "staging", False), ("1", "production", True),
+])
+def test_workspace_integrations_switch(monkeypatch, flag, runtime, enabled):
     from routers import mcp_gateway, workspace_integrations_broker, workspace_integrations_plugin
 
-    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    for name, value in (("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", flag), ("LEAF_RUNTIME_ENV", runtime)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    assert api.workspace_integrations_enabled() is enabled
+    if enabled:
+        org = str(uuid4())
+        monkeypatch.setattr(mcp_gateway.integrations, "connected_rows",
+                            lambda *a, **kw: [dict(org_id=org, state="connected", slug="erp")])
+        assert "int-erp" in mcp_gateway._chat_services(org)
+        return
     app = FastAPI()
     routers = (api.router, workspace_integrations_plugin.router, workspace_integrations_broker.router)
     for router in routers:

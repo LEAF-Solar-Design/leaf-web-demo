@@ -14,6 +14,8 @@ from uuid import UUID
 
 import httpx
 
+from workspace_integrations_flag import is_staging
+
 MAX_BODY = 64 * 1024
 MAX_RESULT = 256 * 1024
 # Mirror StaticRouter.FORBIDDEN_SERVICES. A single such service invalidates discovery.
@@ -208,8 +210,22 @@ def resolve_tool(row, tool_id):
     return matches[0]
 
 
+_STAGING_BROKER = "https://staging-api.leafdesign.ai"
+_STAGING_DEFAULTS = {
+    "LEAF_TENANT_MCP_BROKER_URL": _STAGING_BROKER,
+    "LEAF_INTEGRATION_BROKER_ISSUER": _STAGING_BROKER,
+    "LEAF_INTEGRATION_BROKER_JWKS_URL": _STAGING_BROKER + "/mcp/.well-known/delegation-jwks.json",
+}
+
+
+def _broker_setting(name):
+    if name not in os.environ and is_staging():
+        return _STAGING_DEFAULTS[name]
+    return os.environ[name]
+
+
 def https_url(name, *, origin=False):
-    url = os.environ[name]
+    url = _broker_setting(name)
     parsed = urlsplit(url)
     require(parsed.scheme == "https" and parsed.hostname and parsed.username is None
             and not parsed.query and not parsed.fragment and "\\" not in url
@@ -277,7 +293,7 @@ def verify_delegation(bearer):
         kid = header["kid"]
         require(header["alg"] == "RS256" and isinstance(kid, str) and 0 < len(kid) <= 256
                 and "crit" not in header and "b64" not in header)
-        issuer = os.environ["LEAF_INTEGRATION_BROKER_ISSUER"]
+        issuer = _broker_setting("LEAF_INTEGRATION_BROKER_ISSUER")
         require(issuer)
         claims = jwt.decode(
             bearer, _verification_key(kid), algorithms=["RS256"], issuer=issuer,

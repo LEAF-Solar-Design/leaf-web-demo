@@ -1613,7 +1613,8 @@ def test_sync_stage_owns_its_row_so_no_second_author_job_runs_or_rides_free(tmp_
 
 @pytest.mark.parametrize("profile", ["spine", "author"])
 def test_chat_claims_only_connected_tenant_integrations(authority, monkeypatch, profile):
-    monkeypatch.setenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", "1")
+    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
     _, session, kms = authority
     request = mcp_gateway.AttachmentExchangeRequest(**dict(attachment_body(session), runner_profile_id=profile))
 
@@ -1640,7 +1641,8 @@ def test_chat_claims_only_connected_tenant_integrations(authority, monkeypatch, 
 
 
 def test_chat_review_binds_actor_effect_and_exact_broker_arguments(authority, monkeypatch):
-    monkeypatch.setenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", "1")
+    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
     from routers import workspace_integrations_plugin as plugin
 
     client, session, kms = authority
