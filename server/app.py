@@ -77,6 +77,8 @@ from routers import (
     estimator_surface,
     jobs as jobs_router,
     mcp_gateway,
+    workspace_integrations_broker,
+    workspace_integrations_plugin,
     integration_tools,
     device_tools,
     mcp_status,
@@ -486,6 +488,8 @@ app.include_router(builds_router.router)  # slice 11a: GET /api/builds, one reco
 app.include_router(capabilities.router)
 app.include_router(mcp_status.router)
 app.include_router(mcp_gateway.router)
+app.include_router(workspace_integrations_broker.router)
+app.include_router(workspace_integrations_plugin.router)
 app.include_router(integration_tools.router)
 app.include_router(device_tools.router)
 app.include_router(deployment_identity.router)

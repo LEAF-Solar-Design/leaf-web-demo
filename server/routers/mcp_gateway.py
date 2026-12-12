@@ -336,6 +336,8 @@ def _id(name: str, value: str) -> str:
 
 def _runner_profile(value: str) -> str:
     _id("runner_profile_id", value)
+    if value not in ("author", "spine"):
+        raise HTTPException(status_code=422, detail="invalid runner_profile_id")
     try:
         return mcp_authority.runner_profile_id(value)
     except mcp_authority.McpAuthorityError as exc:
@@ -400,20 +402,30 @@ def _mint_attachment(
 ) -> dict[str, Any]:
     subject_id = mcp_authority.harness_safe_subject(subject_id)
     plan, effects = mcp_authority.tier_authority(tier)
-    channel_secret = secrets.token_urlsafe(48)
-    channel_hash = hashlib.sha256(channel_secret.encode("utf-8")).hexdigest()
-    profile = _runner_profile(request.runner_profile_id)
-    token, expires_at = mcp_authority.signer().issue(
-        {
-            "sub": subject_id,
-            "tenant_id": tenant_id,
-            "subject_id": subject_id,
+    return _sign_attachment(
+        tenant_id=tenant_id, subject_id=subject_id, plan=plan, effects=effects,
+        services=mcp_authority.PUBLIC_SERVICES, direction=direction,
+        identity={
             "session_id": request.session_id,
             "authority_turn_id": request.authority_turn_id,
             "subscription_mount_id": request.subscription_mount_id,
-            "runner_profile_id": profile,
+            "runner_profile_id": _runner_profile(request.runner_profile_id),
+        },
+    )
+
+
+def _sign_attachment(*, tenant_id: str, subject_id: str, plan: str,
+                     effects: tuple[str, ...], services: tuple[str, ...],
+                     direction: str, identity: dict[str, str]) -> dict[str, Any]:
+    channel_secret = secrets.token_urlsafe(48)
+    channel_hash = hashlib.sha256(channel_secret.encode("utf-8")).hexdigest()
+    binding = {"tenant_id": tenant_id, "subject_id": subject_id, **identity}
+    token, expires_at = mcp_authority.signer().issue(
+        {
+            "sub": subject_id,
+            **binding,
             "plan": plan,
-            "allowed_services": list(mcp_authority.PUBLIC_SERVICES),
+            "allowed_services": list(services),
             "allowed_effects": list(effects),
             "channel_hash": channel_hash,
             "scope": "tenant:services",
@@ -421,19 +433,12 @@ def _mint_attachment(
         audience=mcp_authority.attachment_audience(),
         ttl_seconds=mcp_authority.ATTACHMENT_TTL_SECONDS,
     )
-    _emit_attachment_exchanged(direction, tenant_id, request.session_id)
+    _emit_attachment_exchanged(direction, tenant_id, identity["session_id"])
     return {
         "bearer_token": token,
         "channel_secret": channel_secret,
         "expires_at": mcp_authority.expires_at_iso(expires_at),
-        "identity": {
-            "tenant_id": tenant_id,
-            "subject_id": subject_id,
-            "session_id": request.session_id,
-            "authority_turn_id": request.authority_turn_id,
-            "subscription_mount_id": request.subscription_mount_id,
-            "runner_profile_id": profile,
-        },
+        "identity": binding,
     }
 
 
