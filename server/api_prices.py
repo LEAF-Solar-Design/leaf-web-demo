@@ -112,7 +112,9 @@ def normalize_usage(usage):
     if provider in ("openai", "gateway"):
         usage = dict(usage)
         usage.setdefault("cache_creation_tokens", 0)
-        if usage.get("gateway_preset") == "openrouter":
+        # opencode_zen is retired for new routes and builds, but historical
+        # ledger rows keep their preset when read back.
+        if usage.get("gateway_preset") in ("openrouter", "opencode_zen"):
             result["gateway_preset"] = usage["gateway_preset"]
         request = usage.get("provider_request_id")
         if isinstance(request, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", request):
