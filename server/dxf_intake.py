@@ -7,7 +7,10 @@ LWPOLYLINE / POLYLINE entities and layer names â€” into the exact intake sh
 
     {"dwg": <source name>, "layers": [...],
      "polylines": [{"layer", "closed", "pts": [[x, y, z], ...],
-                    "xdata": null, "handle"}]}
+                    "xdata": null, "handle", "dxfType"}]}
+
+Classic POLYLINE rows also retain group 70 as flags so Studio's emulator
+can distinguish Polyline2d from 3D polylines and meshes.
 
 HONESTY: nothing is invented. No entities -> an intake with zero polylines
 (honest and renderable as such). A binary DXF raises â€” nothing reads it here.
@@ -1969,7 +1972,7 @@ def _parse_lwpolyline(pairs: List[Tuple[int, str]], i: int, dropped=None, wcs=Tr
     else:
         identity = True
         pts = [[x, y, elevation] for x, y in zip(xs, ys)]
-    entity = {"layer": layer, "closed": closed, "pts": pts,
+    entity = {"layer": layer, "closed": closed, "pts": pts, "dxfType": "LWPOLYLINE",
               "xdata": None, "handle": handle,
               "_properties": _entity_properties(aci, linetype, lineweight, truecolor, dropped)}
     if wcs and not identity:
@@ -2059,6 +2062,7 @@ def _parse_polyline(pairs: List[Tuple[int, str]], i: int, dropped=None, *, measu
             break
         break  # any other entity start ends this POLYLINE (missing SEQEND)
     entity: Dict[str, Any] = {"layer": layer, "closed": closed, "pts": raw_pts,
+            "dxfType": "POLYLINE", "flags": flags,
             "xdata": None, "handle": handle,
             "_properties": _entity_properties(aci, linetype, lineweight, truecolor, dropped)}
     if measure:

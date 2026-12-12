@@ -274,7 +274,9 @@ def test_export_verified_sample_dwg_as_dxf(sample):
     assert response.headers["x-leaf-source-sha256"] == hashlib.sha256(response.body).hexdigest()
     parsed = dxf_intake.parse_dxf_bytes(response.body, source_name="drawing.dxf")
     expected = json.loads(blobs[binding.version.intake_ref])
-    assert parsed["polylines"] == expected["polylines"]
+    assert parsed["polylines"] == [
+        {**row, "dxfType": "LWPOLYLINE"} for row in expected["polylines"]
+    ]
     assert len(parsed["polylines"]) == 2345
 
     # Inspect the saved top view, independent of the intake parser. AutoCAD
