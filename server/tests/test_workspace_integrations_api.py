@@ -6,7 +6,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import agent_gate as gate
+import build_plan
+import context_packet as packet
 import deps
+import integration_catalog_view as catalog
+from branch_tools.package_check import integration_failures
 from routers import workspace_integrations as api
 
 KEY = "api-secret-sentinel"
@@ -218,3 +223,63 @@ def test_callback_access_log_scope_stripped():
         assert scope["query_string"] == b""
     api.asyncio.run(api.CallbackPrivacy(downstream)(
         dict(type="http", path=ROOT+"/oauth/callback", query_string=b"code=private"), None, None))
+
+
+def test_integration_grant_limits_and_host_api():
+    cap = "integration.call:erp"
+    plan = dict(schema=build_plan.SCHEMA, target="studio", change_kind="create", tool_name="erp-tool",
+                title="Lookup", summary="Lookup", behavior=["Lookup"], inputs=[], output="Spec",
+                capabilities=[cap], undo="", assumptions=[], acceptance=[], answers={})
+    build_plan.validate_plan(plan)
+
+    hosts = {"min_host_api": 3}
+    assert not integration_failures([cap], hosts, "branch")
+    for invalid in ({}, {"min_host_api": 2}):
+        assert integration_failures([cap], invalid, "branch")[0]["rule"] == "V10"
+    for caps in ([cap + "--x"], ["integration.call:" + "a" * 45], [cap + str(i) for i in range(7)]):
+        with pytest.raises(build_plan.BuildPlanError):
+            build_plan.validate_plan(dict(plan, capabilities=caps))
+        assert integration_failures(caps, hosts, "branch")[0]["rule"] == "V8"
+
+
+def test_plan_refuses_unconnected_integration(monkeypatch, tmp_path):
+    org = str(uuid4())
+    plan = dict(schema=build_plan.SCHEMA, target="studio", change_kind="create", tool_name="erp-tool",
+                title="Lookup", summary="Lookup", behavior=["Lookup"], inputs=[], output="Spec",
+                capabilities=["integration.call:erp"], undo="", assumptions=[], acceptance=[], answers={})
+    monkeypatch.setenv("LEAF_STUDIO_PLAN_MODE", "all")
+    pending = []
+    monkeypatch.setattr(gate, "_validate_args", lambda *a, **kw: None)  # Skip generic JSON Schema validation.
+    monkeypatch.setattr(gate, "_using_postgres", lambda: False)
+    monkeypatch.setattr(gate, "kill_switch_details", lambda: {})
+    monkeypatch.setattr(gate.agent_policy, "load_tenant_state", lambda *a, **kw: {"agent_disabled": False})
+    monkeypatch.setattr(gate.customization_flags, "plan_mode_enabled", lambda *_: True)
+    monkeypatch.setattr(gate, "_is_high_rate_limit_exempt", lambda *_: True)
+    monkeypatch.setattr(gate, "_audit_append", lambda *_: None)
+    monkeypatch.setattr(gate, "_approval_path", lambda key: tmp_path / key)
+    monkeypatch.setattr(gate, "_write_pending", pending.append)
+    row = dict(org_id=org, slug="erp", state="pending",
+               config_json={"tools": [dict(tool_id="spec", effect="read", description="Spec")]})
+    monkeypatch.setattr(catalog, "_read", lambda _: [row])
+    result = gate.gate(org, "session", "turn", "propose_build_plan", {"plan": plan},
+                       {"build": True}, subject="user")
+    assert result["reason"] == "plan_integration_unavailable"
+    assert not pending
+
+
+def test_planning_context_bounds_and_redacts_integrations(monkeypatch):
+    org = str(uuid4())
+    tools = [dict(tool_id=f"spec-{i}", effect="read", description=desc,
+                  input_schema={"type": "object", "properties": {"api_key": {"type": "string"}}})
+             for i, desc in enumerate([BODY["base_url"], "Bearer " + KEY, "sk-testsecret"])]
+    row = dict(org_id=org, slug="erp", label="X-API-Key: " + KEY, state="connected", config_json={"tools": tools})
+    monkeypatch.setattr(catalog, "_read", lambda _: [row])
+    data = {}
+    packet._add_integrations(data, org, None)
+    assert len(data["integrations"][0]["tools"]) == len(tools)
+    raw = packet._serialize(data).lower()
+    assert all(value not in raw for value in ("https://", "x-api-key", "api_key", "bearer", KEY, "sk-testsecret"))
+    crowded = {"x": "z" * (packet.MAX_PACKET_CHARS - 10)}
+    packet._add_integrations(crowded, org, None)
+    assert "integrations" not in crowded
+    assert len(packet._serialize(crowded)) < packet.MAX_PACKET_CHARS

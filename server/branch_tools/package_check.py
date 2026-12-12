@@ -42,6 +42,8 @@ def _load_runner():
 
 
 def _failure(message: str) -> dict[str, str]:
+    if message.startswith("V8:"):
+        return {"rule": "V8", "path": "capabilities", "message": "V8: invalid capabilities"}
     rule = re.match(r"^(V(?:[1-9]|1[0-7])):", message)
     path = re.search(r"(?:file |in |target )'([^']+)'", message)
     if path is None:
@@ -73,6 +75,25 @@ def _printable_prompt(value) -> bool:
     return (isinstance(value, str) and 1 <= len(value.encode("utf-16-le", "surrogatepass")) // 2 <= 120
             and value.strip() != ""
             and not any(unicodedata.category(c) in _REFUSED_PROMPT_CATEGORIES for c in value))
+
+
+INTEGRATION_MIN_HOST_API = 3
+
+
+def integration_failures(capabilities, hosts, target):
+    if not isinstance(capabilities, list):
+        return [{"rule": "V8", "path": "capabilities", "message": "invalid capabilities"}]
+    scoped = [c for c in capabilities if isinstance(c, str) and c.startswith("integration.")]
+    if not scoped:
+        return []
+    if (target != "branch" or len(scoped) > 6 or len(set(scoped)) != len(scoped)
+            or any(len(c) > 61 or not re.fullmatch(r"integration\.call:[a-z0-9]+(?:-[a-z0-9]+)*", c)
+                   for c in scoped)):
+        return [{"rule": "V8", "path": "capabilities", "message": "invalid integration capabilities"}]
+    api = hosts.get("min_host_api") if isinstance(hosts, dict) else None
+    if type(api) is not int or api < INTEGRATION_MIN_HOST_API:
+        return [{"rule": "V10", "path": "hosts", "message": "integrations require host API 3"}]
+    return []
 
 
 def pick_failures(params, hosts=None) -> list[dict[str, str]]:
@@ -397,9 +418,13 @@ def check_branch_package(files: Mapping[str, bytes], name: str, *, target: str =
         if target not in ("branch", "archicad", "revit"):
             raise ValueError("unsupported CAD package target")
         runner = _load_runner()
-        schema = None
+        schema = json.loads((_VENDOR / "tool.schema.json").read_text(encoding="utf-8"))
+        caps = schema["properties"]["capabilities"]
+        caps["items"] = {"anyOf": [caps["items"], {
+            "type": "string", "maxLength": 61,
+            "pattern": r"^integration\.call:[a-z0-9]+(?:-[a-z0-9]+)*$",
+        }]}
         if target in ("archicad", "revit"):
-            schema = json.loads((_VENDOR / "tool.schema.json").read_text(encoding="utf-8"))
             schema["properties"]["hosts"] = ({
                 "type": "object", "additionalProperties": False,
                 "required": ["archicad_min"],
@@ -418,6 +443,7 @@ def check_branch_package(files: Mapping[str, bytes], name: str, *, target: str =
             failures.extend(_failure(message) for message in messages)
         digest = runner.package_digest(package)
         if isinstance(manifest, dict):
+            failures.extend(integration_failures(manifest.get("capabilities"), manifest.get("hosts"), target))
             if target == "branch":
                 failures.extend(pick_failures(manifest.get("params"), manifest.get("hosts")))
                 failures.extend(widget_failures(manifest.get("params")))
@@ -429,6 +455,6 @@ def check_branch_package(files: Mapping[str, bytes], name: str, *, target: str =
             manifest = None
             if not failures:
                 failures.append(_failure("runner returned no manifest"))
-    except Exception as exc:
-        failures.append(_failure(f"internal: {type(exc).__name__}: {exc}"))
+    except Exception:
+        failures.append(_failure("internal: package validation failed"))
     return BranchCheckResult(not failures, failures, digest, manifest, allowlist_sha256)

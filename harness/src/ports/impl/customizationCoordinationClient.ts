@@ -4,6 +4,7 @@
  * cross this boundary or reach logs.
  */
 
+import { safeDefinitions } from "../../agent/integrationDefinitions.js";
 import type { CustomizationCoordination, StagedCustomizationReceipt } from "../index.js";
 
 export interface CustomizationCoordinationClientOptions {
@@ -42,6 +43,39 @@ export class CustomizationCoordinationClient implements CustomizationCoordinatio
       // Do not include a callback body in this error. It may contain internal
       // diagnostics, and the harness's request-error logger is intentionally broad.
       throw new Error(`customization coordination rejected request (${response.status})`);
+    }
+  }
+
+  async integrationDefinitions(tenantId: string, changeSetId: string) {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    if (!this.baseUrl || !this.dispatchSecret || !uuid.test(tenantId) || !uuid.test(changeSetId)) return;
+    try {
+      const response = await fetch(this.baseUrl + "/internal/customization/integration-definitions", {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(2000),
+        headers: { "content-type": "application/json", "x-tenant-id": tenantId,
+          "x-dispatch-secret": this.dispatchSecret },
+        body: JSON.stringify({ change_set_id: changeSetId }),
+      });
+      if (!response.ok || response.redirected || !response.body) {
+        await response.body?.cancel();
+        return;
+      }
+      const bytes = Buffer.alloc(65536);
+      const reader = response.body.getReader();
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (size + value.length > bytes.length) {
+          await reader.cancel();
+          return;
+        }
+        bytes.set(value, size);
+        size += value.length;
+      }
+      return safeDefinitions(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size))));
+    } catch {
+      return;
     }
   }
 

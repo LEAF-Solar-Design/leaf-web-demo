@@ -17,7 +17,9 @@ import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 
-export function branchTargetPrompt(revision?: { packagePath: string; version: string }): string {
+import { integrationPrompt } from "../../../agent/integrationDefinitions.js";
+
+export function branchTargetPrompt(revision?: { packagePath: string; version: string }, definitions?: unknown): string {
   // The explicit import also makes tsc copy the artifact into the harness dist.
   const allowlist = branchApiAllowlist;
   const prompt = `You author cad-tool-package v1 C# scripts for Branch's ScriptHost.
@@ -65,7 +67,7 @@ At most ${MAX_PICK_INPUTS} pick inputs, prompted in params.properties key order.
 must set hosts.min_host_api to at least ${PICK_MIN_HOST_API}, the first plugin API version that supports picks.
 Maximum 64 total files
 (tool.json and main.csx count) and 4 MiB total, with tool.json at most 256 KiB.
-Only drawing.read and drawing.write capabilities are allowed. No files.* or net.http.
+Use drawing.read and drawing.write plus only the scoped integrations supplied below. No files.* or net.http.
 No #r directives, BOM or bidi controls. #load must be a whole line naming an
 existing lib/<file>.csx. No other paths, subdirectories, Python files or registry edits.
 Inspect with fs_tenant_repo; it is read-only. Fix rule diagnostics before resubmitting.
@@ -330,7 +332,7 @@ return Run();
 lib: {}
 
 ` : ""}Pinned API allowlist (types, members, namespaces, denials and capability gates):
-${JSON.stringify(allowlist, null, 2)}`;
+${JSON.stringify(allowlist, null, 2)}` + integrationPrompt(definitions, "branch");
   if (!revision) return prompt;
   return `${prompt}\n\n${branchRevisionNote(revision)}`;
 }

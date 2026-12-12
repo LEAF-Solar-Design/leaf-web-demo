@@ -1,4 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { BuildPlan } from "../src/agent/buildPlan.js";
+import { validateBranchPackage } from "../src/vendor/mushy-author/registry/branchPackageSchema.js";
+import { validateToolPackage } from "../src/vendor/mushy-author/registry/toolPackageSchema.js";
+import { studioAuthorPrompt } from "../src/vendor/mushy-author/agent/systemPrompt.js";
+import { branchTargetPrompt } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { archicadTargetPrompt } from "../src/vendor/mushy-author/agent/archicadTargetPrompt.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
@@ -93,4 +98,51 @@ describe("archicadTargetPrompt Tapir 2.2 parity", () => {
     expect(named).toContain(base);
     expect(named).toContain("The approved tool name is slab-inspector. Submit the package with exactly that name.");
   });
+});
+
+it("rejects malformed or excessive integration grants in plans and packages", () => {
+  const base = {
+    name: "erp-lookup", version: "1.0.0", description: "Look up a record",
+    params: { type: "object", properties: {} }, returns: {},
+    provenance: { author: "agent", session: "test", created: "2026-12-11T00:00:00Z", modified: "2026-12-11T00:00:00Z" },
+  };
+  const branch = (capabilities: string[], min_host_api?: number) => {
+    const manifest = { ...base, capabilities, hosts: { min_release: 2025, min_host_api },
+      entry: "main.csx", timeout_ms: 500, idempotent: true, review: { status: "unreviewed" } };
+    return validateBranchPackage(manifest, { "tool.json": JSON.stringify(manifest), "main.csx": "return 1;" }, base.name, "branch");
+  };
+  const studio = (capabilities: string[]) =>
+    validateToolPackage({ ...base, kind: "script", engine_op: "lookup", source_ref: "test", capabilities });
+  const plan = (capabilities: string[]) =>
+    BuildPlan.safeParse({ schema: "leaf.build-plan.v1", target: "studio", change_kind: "create", tool_name: base.name,
+      title: "Lookup", summary: "Lookup", behavior: ["Read"], inputs: [], output: "Spec", capabilities,
+      undo: "", assumptions: [], acceptance: [], answers: {} }).success;
+  const valid = ["integration.call:erp"];
+  expect(plan(valid)).toBe(true);
+  expect(studio(valid)).toEqual([]);
+  expect(branch(valid, 3)).toEqual([]);
+  for (const slugs of [["a--b"], ["a".repeat(45)], Array.from({ length: 7 }, (_, i) => "s" + i)]) {
+    const caps = slugs.map(s => "integration.call:" + s);
+    expect(plan(caps)).toBe(false);
+    expect(studio(caps).length).toBeGreaterThan(0);
+    expect(branch(caps, 3).some(e => e.rule === "V8")).toBe(true);
+  }
+  for (const api of [undefined, 2]) expect(branch(valid, api).some(e => e.rule === "V10")).toBe(true);
+});
+
+it("keeps private and oversized integration definitions out of author prompts", () => {
+  const prompts = (data?: unknown) => [studioAuthorPrompt(data), branchTargetPrompt(undefined, data)];
+  const definitions = (description: string, count = 1) => ({
+    integrations: Array.from({ length: count }, (_, i) => ({ slug: "erp-" + i,
+      tools: Array.from({ length: 50 }, (_, j) => ({ tool_id: "spec-" + j, effect: "read",
+        description, input_schema: { type: "object" } })) })),
+  });
+  const empty = prompts();
+  for (const prompt of prompts(definitions("Read specs"))) expect(prompt).toContain('"slug":"erp-0"');
+  for (const value of ["https://erp.invalid", "X-API-Key: sentinel", "sk-testsecret"]) {
+    expect(prompts(definitions(value))).toEqual(empty);
+  }
+  const large = definitions("Read ".repeat(70), 4);
+  expect(Buffer.byteLength(JSON.stringify(large))).toBeGreaterThan(65536);
+  expect(prompts(large)).toEqual(empty);
 });

@@ -13,7 +13,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { AUTHOR_SYSTEM_PROMPT } from "./systemPrompt.js";
+import { studioAuthorPrompt } from "./systemPrompt.js";
 import {
   BranchAuthorFailure, BranchCompileRefusal, branchTargetPrompt, runBranchTargetSession, type BranchCompileFeedback,
   type BranchAuthorResult, type BranchAuthorRunner,
@@ -636,6 +636,7 @@ export class AuthorLoop {
     tenantId: string, description: string, repoDir: string,
     request: StageCustomizationRequest, scrub: ScrubState,
     compileAttempts: BranchCompileAttempt[],
+    definitions: unknown,
     revision?: { packagePath: string; version: string },
   ): Promise<{ submission: BranchSubmissionResult; run: BranchAuthorResult }> {
     const target = request.target === "archicad" || request.target === "revit" ? request.target : "branch";
@@ -655,12 +656,11 @@ export class AuthorLoop {
     let failure: unknown;
     try {
       scrub.progress?.("model");
-      // The system prompt is static per target so it hits the prompt cache across builds;
       // the approved tool name and revision base travel in the runner's user message.
       run = await this.branchRunner({
         description, systemPrompt: target === "archicad" ? archicadTargetPrompt()
           : target === "revit" ? revitTargetPrompt()
-          : branchTargetPrompt(), repoDir, grant,
+          : branchTargetPrompt(undefined, definitions), repoDir, grant,
         ...(scriptHost ? { target } : {}),
         ...(request.toolName !== undefined ? { toolName: request.toolName } : {}),
         ...(!scriptHost && revision ? { revision } : {}),
@@ -1291,6 +1291,7 @@ export class AuthorLoop {
     scrubSink?: ScrubState,
     { toolName, targetToolName, budgetUsd, credentialGrant }: Pick<
       StageCustomizationRequest, "toolName" | "targetToolName" | "budgetUsd" | "credentialGrant"> = {},
+    definitions?: unknown,
   ) {
     // Concern 2 grant ONLY (never the platform JWT). Use the same mounted-account
     // lease router as conversation turns, while retaining legacy single-grant
@@ -1338,7 +1339,7 @@ export class AuthorLoop {
         run = await this.ports.agentRunner.run({
           description,
           // Static so the SDK prompt cache hits across builds; the name goes in the user message.
-          systemPrompt: AUTHOR_SYSTEM_PROMPT,
+          systemPrompt: studioAuthorPrompt(definitions),
           ...(toolName !== undefined ? { toolName } : {}),
           repoDir,
           grant,
@@ -1681,13 +1682,19 @@ export class AuthorLoop {
           });
           return { receipt };
         }
+        let definitions: unknown;
+        if (target === "studio" || target === "branch") {
+          try {
+            definitions = await coordination.integrationDefinitions?.(tenantId, request.changeSetId);
+          } catch { /* Optional metadata. Never forward transport diagnostics. */ }
+        }
         if (target !== "studio") {
           const name = request.targetToolName;
           const revision = name
             ? await runFenced(() => this.prepareBranchRevision(change.dir, name, request.revisionBaseCommit))
             : undefined;
           const { submission, run } = await this.authorBranchInRepo(
-            tenantId, description, change.dir, request, scrub, compileAttempts, revision,
+            tenantId, description, change.dir, request, scrub, compileAttempts, definitions, revision,
           );
           scrub.progress?.("commit");
           const { stagedCommit, catalogDigest, metadata } = await runFenced(() => {
@@ -1779,7 +1786,7 @@ export class AuthorLoop {
           }
         }
         const run = await this.authorInRepo(
-          tenantId, description, change.dir, scrub, request,
+          tenantId, description, change.dir, scrub, request, definitions,
         );
         scrub.progress?.("commit");
         const { stagedCommit, catalogDigest } = await runFenced(() => {
