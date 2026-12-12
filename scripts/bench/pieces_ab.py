@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tarfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import re
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -321,9 +321,14 @@ def main():
     if a.resume:
         if len({r["run_id"] for r in rows}) != len(rows) or any(
                 r["git_sha"] != manifest["git_sha"] or r["fixture_sha256"] != manifest["fixture_sha256"]
-                or r["model_requested"] != MODELS[r["provider"]] for r in rows):
+                or r["provider"] not in manifest["models"]
+                or r["model_requested"] != manifest["models"][r["provider"]] for r in rows):
             raise SystemExit("inconsistent resume records")
-        if json.loads(manifest_path.read_text())!=manifest or digest((out/"fixtures.json").read_bytes())!=manifest["fixture_sha256"]:
+        if manifest_path.exists():
+            previous = json.loads(manifest_path.read_text())
+            if any(previous.get(k) != manifest[k] for k in ("git_sha","fixture_sha256","models")):
+                raise SystemExit("resume mismatch")
+        if (out/"fixtures.json").exists() and digest((out/"fixtures.json").read_bytes()) != manifest["fixture_sha256"]:
             raise SystemExit("resume mismatch")
     else:
         if a.dry_run and manifest_path.exists() and log.exists() and rows and all(r.get("dry_run") for r in rows):
@@ -333,47 +338,77 @@ def main():
                 if (out/name).is_file():
                     (out/name).rename(previous/name)
             print("Preserved",previous,flush=True)
+            rows = []
         if manifest_path.exists() or log.exists():
             raise SystemExit("existing results require --resume or a fresh directory")
-        (out/"evidence").mkdir(parents=True,exist_ok=True)
+    (out/"evidence").mkdir(parents=True,exist_ok=True)
+    if not manifest_path.exists():
         manifest_path.write_text(json.dumps(manifest,indent=2))
+    if not (out/"fixtures.json").exists():
         (out/"fixtures.json").write_bytes(FIXTURE.read_bytes())
-    finished = {r["run_id"]:r for r in rows if r["failure_class"]!="not_run"}
-    rows = [finished.get(r["run_id"],dict(r,failure_class="not_run")) for r in cells(a,manifest)]
+
+    # Keep the entire ledger for reporting and cumulative spend, but dispatch only selected cells.
+    by_id = {r["run_id"]:r for r in rows}
+    pending = []
+    for row in cells(a,manifest):
+        old = by_id.get(row["run_id"])
+        if old and old["failure_class"] != "not_run" and old.get("decision") != "not_run":
+            continue
+        row["failure_class"] = "not_run"
+        by_id[row["run_id"]] = row
+        pending.append(row)
+    rows = list(by_id.values())
     save(log,rows)
     deadline = time.monotonic()+a.total_timeout_sec
-    if len(finished)<len(rows):
+    if pending:
         sys.path.insert(0,str(Path.home()/".claude/scripts/mac-mini"))
         from mini_alloc_client import lease
-        with lease("pieces-ab","branch-measure",slots="build",share_llm=True,
-                   deadline_s=2700 if a.dry_run else a.total_timeout_sec) as held, workspace(archive) as folder:
+        # The private workspace and Qwen state span leases. Enter each under its first grant.
+        with ExitStack() as resources:
+            folder = None
             for model in a.models:
-                pending = [(i,r) for i,r in enumerate(rows) if r["provider"]==model and r["failure_class"]=="not_run"]
-                if not pending or time.monotonic()>=deadline or held.lost:
-                    continue
-                with model_lifecycle(model):
-                    for index,row in pending:
-                        remaining = deadline-time.monotonic()
+                starting = True
+                for row in pending:
+                    if row["provider"] != model:
+                        continue
+                    if model=="claude":
+                        costs = [r["cost_usd"] for r in rows if r["provider"]=="claude" and r["failure_class"]!="not_run"]
+                        if any(c is None or not math.isfinite(c) or c<0 for c in costs):
+                            break
+                        row["budget"] = a.claude_budget_usd-sum(costs)
+                        if row["budget"]<=0:
+                            break
+                    remaining = deadline-time.monotonic()
+                    if remaining < 1:
+                        break
+                    margin = 60 + (900 if folder is None else 0) + (900 if starting and model=="qwen4" else 0)
+                    lease_s = min(a.trial_timeout_sec + margin, 3000)
+                    with lease("pieces-ab","branch-measure",slots="build",share_llm=True,
+                               deadline_s=lease_s,queue_wait_s=int(remaining)) as held:
+                        trial_deadline = min(deadline,time.monotonic()+lease_s-30)
+                        if time.monotonic() >= trial_deadline:
+                            break
+                        if folder is None:
+                            folder = resources.enter_context(workspace(archive))
+                        if starting and time.monotonic() < trial_deadline:
+                            resources.enter_context(model_lifecycle(model))
+                            starting = False
                         if held.lost:
                             raise RuntimeError("mini lease lost")
-                        if remaining<1:
+                        limit = min(trial_deadline-time.monotonic(),a.trial_timeout_sec)
+                        if limit < 1:
                             break
-                        if model=="claude":
-                            costs = [r["cost_usd"] for r in rows if r["provider"]=="claude" and r["failure_class"]!="not_run"]
-                            if any(c is None or not math.isfinite(c) or c<0 for c in costs):
-                                break
-                            row["budget"] = a.claude_budget_usd-sum(costs)
-                            if row["budget"]<=0:
-                                break
                         # A lost controller must not rerun an in-flight paid cell with unknown cost.
                         save(log,[dict(r,failure_class="infrastructure",failure_reason="interrupted")
-                                  if j==index else r for j,r in enumerate(rows)])
+                                  if r is row else r for r in rows])
                         row["failure_class"]=None
-                        result = execute(folder,row,min(remaining,a.trial_timeout_sec))
-                        rows[index]=result
+                        result = execute(folder,row,limit)
+                        row.update(result)
                         save(log,rows)
                         (out/"evidence"/(result["run_id"]+".json")).write_text(json.dumps(result,indent=2))
                         print(json.dumps(result),flush=True)
+                        if held.lost:
+                            raise RuntimeError("mini lease lost")
                         if result.get("provider_mismatch") or result.get("failure_class") == "budget_exhausted":
                             break
     report(out,rows)
