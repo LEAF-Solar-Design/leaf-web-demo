@@ -30,7 +30,12 @@ double LegacyLength(Transaction tr, Polyline2d entity) {
 }
 Use only for simple 2D geometry. Do not silently treat fitted curves as straight segments.`;
 
+const AREA_GUIDE = `
+For closed polylines, two vertices can enclose a circle with two bulged arcs. Never require three vertices. Check for at least two and finite positive area and length for both types.`;
+
 export function compatibleBranchGuide(description: string): string {
-  return PACKAGE_GUIDE + (/\b(?:polylines?2d|(?:legacy|2d|heavyweight)\s+polylines?|lwpolyline|polylines?)\b/i.test(description)
-    ? POLYLINE_GUIDE : "");
+  const polyline = /\b(?:polylines?2d|(?:legacy|2d|heavyweight)\s+polylines?|lwpolyline|polylines?)\b/i.test(description);
+  if (!polyline) return PACKAGE_GUIDE;
+  const area = /\bareas?\b/i.test(description);
+  return PACKAGE_GUIDE + POLYLINE_GUIDE + (area ? AREA_GUIDE : "");
 }
