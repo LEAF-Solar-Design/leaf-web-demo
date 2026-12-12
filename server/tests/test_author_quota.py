@@ -1287,8 +1287,8 @@ def test_trial_local_mini_sends_no_key_and_charges_a_flat_turn(monkeypatch, stop
     monkeypatch.setattr(studio_trial, "ensure_local_route", lambda org_id: None)
     ledger, seen = _TrialLedger(), {}
 
-    def start_turn(*_a, on_terminal, credential_grant, **_k):
-        seen["grant"] = credential_grant
+    def start_turn(*_a, on_terminal, credential_grant, budget_usd, **_k):
+        seen["grant"], seen["budget"] = credential_grant, budget_usd
         seen["done"] = on_terminal
         return "turn-1"
 
@@ -1299,7 +1299,7 @@ def test_trial_local_mini_sends_no_key_and_charges_a_flat_turn(monkeypatch, stop
                                    3, "claude-haiku-5-5", str(uuid4()), "rooftop_demo")
     studio_trial.start_trial_turn(cfg, studio_trial.Binding("guest-1", "proj-1", "draw-1", "sess-1"),
                                   text="hi", request_id=None, ip_digest="ip")
-    assert seen["grant"] is None
+    assert seen["grant"] is None and seen["budget"] is None
     seen["done"]("turn-1", {"total_cost_usd": 0}, stop)
     assert ledger.settles == [("hold-1", charged)]
 

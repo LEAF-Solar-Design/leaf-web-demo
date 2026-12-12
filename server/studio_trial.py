@@ -1498,7 +1498,9 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
             dispatch_source="trial",
             credential_grant=(None if local
                               else {"kind": "api_key", "api_key": key, "model": cfg.model}),
-            budget_usd=hold.amount_usd, plan_mode=False,
+            # A local model reports no real cost: the SDK would meter it at Claude list prices and
+            # cap a turn after a few steps, so no USD budget (the flat per-turn charge is the meter).
+            budget_usd=(None if local else hold.amount_usd), plan_mode=False,
             tier=tier, subject=binding.guest_id,
             entitlement_tier=tier, entitlement_roles=(), entitlement_elevated=False,
             project_execution_context=project_context,

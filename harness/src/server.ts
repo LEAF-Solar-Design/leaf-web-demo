@@ -263,6 +263,16 @@ function canonicalJson(value: Record<string, string>): string {
     `${JSON.stringify(key)}:${JSON.stringify(value[key])}`).join(",")}}`;
 }
 
+/** True when the tenant's turns run on a per-tenant model route (e.g. the Mac mini). Such a tenant
+ *  has no subscription mount, so authoring runs without standard services, like a per-turn key. */
+async function tenantOnProviderRoute(ports: { modelRoute?: { get(t: string): Promise<{ choice: string }> } }, tenant: string): Promise<boolean> {
+  try {
+    return ports.modelRoute ? (await ports.modelRoute.get(tenant)).choice !== "claude" : false;
+  } catch {
+    return false;
+  }
+}
+
 function authorAuthorityForRequest(
   req: IncomingMessage,
   tenantId: string,
@@ -1805,7 +1815,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
         const runAuthor = async () => route === "one-off"
           ? loop.oneOff(tenant, description, spend.options)
           : loop.build(tenant, description, spend.options);
-        const out = spend.options.credentialGrant !== undefined
+        const out = (spend.options.credentialGrant !== undefined || await tenantOnProviderRoute(ports, tenant))
           ? await withoutAuthorStandardServices(runAuthor)
           : await runAuthor();
         return send(res, 200, out);
@@ -1841,6 +1851,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
         if (services !== undefined && !noServices) {
           return send(res, 400, { error: { message: "invalid author services selection" } });
         }
+        const routed = await tenantOnProviderRoute(ports, tenant);
         const authority = noServices ? undefined : authorAuthorityForRequest(req, tenant);
         // These names deliberately match AuthorLoop.stage's request exactly.
         const stage = () => loop.stage(tenant, description, {
@@ -1859,7 +1870,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
             ...(spend.options.credentialGrant === undefined
               ? {} : { credentialGrant: spend.options.credentialGrant }),
           });
-        const out = (noServices || spend.options.credentialGrant !== undefined)
+        const out = (noServices || routed || spend.options.credentialGrant !== undefined)
           ? await withoutAuthorStandardServices(stage)
           : authority
           ? await withAuthorStandardServicesAuthority(authority, stage)
