@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, Literal, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -1551,9 +1551,19 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
             )
             if is_local_graph_commit(tool) or is_local_graph_read(tool) or graph_intake:
                 aps_live_authorized = False
+            from integration_helpers import integration_slugs, CapabilityError
+            try:
+                integrated = integration_slugs(tool.get("capabilities", []))
+            except CapabilityError:
+                return JSONResponse({"detail": "invalid_capability"}, 422)
+            owner = {}
+            if integrated:
+                if not _integration_member(tenant_id):
+                    return JSONResponse({"detail": "forbidden"}, 403)
+                owner["integration_owner"] = dict(subject_id=tenant_id.subject, tier=tenant_id.tier)
             job_id = jobs.submit_job(
                 tenant_id, tool, params, req.dwg,
-                aps_live=aps_live_authorized,
+                aps_live=aps_live_authorized, **owner,
                 org_id=resolved_org, project_id=resolved_project,
                 dwg_version=dwg_version,
                 idempotency_key=idempotency_key, authority_mode=authority_mode,
@@ -1615,7 +1625,7 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
                     return denied
             else:
                 rec = _job_for_tenant(job_id, str(tenant_id))
-            while rec is not None and rec["status"] not in jobs.TERMINAL \
+            while rec is not None and rec["status"] not in (*jobs.TERMINAL, "approval_required") \
                     and time.time() < deadline:
                 time.sleep(0.1)
                 if is_demo_context(tenant_id):
@@ -1626,6 +1636,9 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
                     rec = _job_for_tenant(job_id, str(tenant_id))
         if rec is None:
             return error_response(ErrorCode.INTERNAL, "job record vanished", retryable=False)
+        if rec["status"] == "approval_required":
+            return JSONResponse(_pending_body(rec, tenant_id, _record_body(rec)), 202,
+                                headers={"Cache-Control": "no-store"})
         if rec["status"] == "complete":
             rec = _with_client_delivery(rec)
             return JSONResponse(status_code=200, content=rec["result"])
@@ -1691,6 +1704,70 @@ def _readable_job(job_id, tenant, tenant_id, *, verify_project_read=False):
     return rec, _access_error(rec, tenant, job_id, verify_project_read=verify_project_read)
 
 
+def _integration_member(tenant):
+    return (deps.auth_live() and isinstance(tenant, deps.TenantContext)
+            and tenant.authority_resolved and not tenant.verified_demo and not tenant.backedge
+            and tenant.subject and tenant.tier != "guest" and tenant.org_id == str(tenant))
+
+
+def _approval_access(rec, tenant, *, write=False):
+    import integration_jobs
+    if not _integration_member(tenant):
+        raise ValueError
+    exe = integration_jobs.owned(rec, str(tenant), tenant.subject)
+    if rec.get("project_id"):
+        org = jobs.platform_link.require_project_access(
+            tenant, uuid.UUID(str(rec["project_id"])), write=write)
+        if str(org) != str(tenant):
+            raise ValueError
+    return exe["integration"]["pending"]
+
+
+def _pending_body(rec, tenant, body):
+    if rec.get("status") == "approval_required":
+        try:
+            body["pending_approval"] = _approval_access(rec, tenant)
+        except Exception:
+            body.pop("pending_approval", None)
+    return body
+
+
+def _resume(job_id, tenant):
+    import integration_jobs
+    try:
+        rec = jobs.get_job(job_id)
+        if rec is None or rec["tenant_id"] != str(tenant) or not _integration_member(tenant):
+            return JSONResponse({"detail": "forbidden"}, 403)
+        if rec["status"] != "approval_required":
+            return JSONResponse({"detail": "not_paused"}, 409)
+        _approval_access(rec, tenant, write=True)
+        if _access_error(rec, tenant, job_id, write=True) is not None:
+            raise ValueError
+    except Exception:
+        return JSONResponse({"detail": "forbidden"}, 403)
+    if not integration_jobs.resume(rec, str(tenant), tenant.subject):
+        return JSONResponse({"detail": "approval_unavailable"}, 409)
+    return JSONResponse({"job_id": job_id, "status": "submitted"}, 202)
+
+
+@router.post("/api/jobs/{job_id}/resume")
+async def resume_job(job_id: str, request: Request, tenant=Depends(deps.require_tenant)):
+    async def empty_body():
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 64:
+                return False
+            body.extend(chunk)
+        return json.loads(body.decode()) == {}
+
+    try:
+        if len(job_id) > 128 or not await asyncio.wait_for(empty_body(), timeout=3):
+            raise ValueError
+    except Exception:
+        return JSONResponse({"detail": "invalid_request"}, 422)
+    return await asyncio.to_thread(_resume, job_id, tenant)
+
+
 @router.get("/api/jobs/{job_id}")
 def get_job(job_id: str, tenant=Depends(deps.require_tenant), *,
             assembly_input_version: Optional[uuid.UUID] = None,
@@ -1703,7 +1780,7 @@ def get_job(job_id: str, tenant=Depends(deps.require_tenant), *,
         from solar_project_solve import readonly_assembly_attribution
         return with_envelope_fields({"ok": True, "assembly_attribution":
             readonly_assembly_attribution(tenant, rec, assembly_input_version)})
-    body = _record_body(_with_client_delivery(rec))
+    body = _pending_body(rec, tenant, _record_body(_with_client_delivery(rec)))
     if include_solve_progress:
         progress = _running_split_progress(rec, tenant_id)
         if progress is not None:
@@ -1871,7 +1948,10 @@ async def stream_job(
                     "elapsed_ms": rec["elapsed_ms"],
                     "error": rec["error"],
                 }
-                if terminal and expected_count is not None:
+                if rec["status"] == "approval_required":
+                    await asyncio.to_thread(_pending_body, rec, tenant, payload)
+                    terminal = True
+                if terminal and rec["status"] in jobs.TERMINAL and expected_count is not None:
                     payload["deciding_assertion"] = _terminal_count_assertion(rec, expected_count)
                 yield "data: " + json.dumps(payload) + "\n\n"
             if terminal:
@@ -1977,7 +2057,7 @@ def list_jobs(
             row = _summary_body(rec) if summary else _trim_list_body(_record_body(rec))
             if include_count_type and rec["status"] == "complete":
                 row["count_type"] = _result_count_type(rec.get("result"))
-            rows.append(row)
+            rows.append(_pending_body(rec, tenant, row))
         return with_envelope_fields({"jobs": rows})
     except Exception:
         if actor is None:

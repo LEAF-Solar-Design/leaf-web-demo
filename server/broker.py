@@ -93,6 +93,8 @@ from envelopes import (  # noqa: E402
     ok_envelope,
     with_envelope_fields,
 )
+from integration_runtime import Pause
+from integration_call_client import validate_context
 from tool_loader import (  # noqa: E402
     _sandbox_tier as _tool_sandbox_tier,
     is_trusted_builtin_tool,
@@ -1440,6 +1442,8 @@ def _submission_recorder(req: "Union[BrokerRunRequest, BrokerPlanRunRequest]",
 
 
 class BrokerRunRequest(BaseModel):
+    integration_context: Optional[Dict[str, Any]] = None
+    integration_state: Optional[Dict[str, Any]] = None
     tenant_id: str
     tool: Dict[str, Any]
     params: Dict[str, Any] = {}
@@ -1788,6 +1792,9 @@ def _broker_request_fingerprint(req: Union[BrokerRunRequest, BrokerPlanRunReques
             "aps_live": bool(req.aps_live),
             "dwg_version": req.dwg_version,
         }
+        if req.integration_context is not None:
+            fingerprint_input["integration_context"] = req.integration_context
+            fingerprint_input["integration_state"] = req.integration_state
         if req.file_only:
             fingerprint_input["file_only"] = True
         if req.test_source is not None:
@@ -3232,6 +3239,9 @@ def _broker_run_request(req: Union[BrokerRunRequest, BrokerPlanRunRequest]) -> J
             admission=admission,
             run_token=run_token,
         )
+        if isinstance(terminal_env, Pause):
+            entry.update(status="approval_required", aps_live=False, engine_seconds=0, usd_est=0)
+            return JSONResponse(status_code=202, content=terminal_env)
         if is_plan and "activity_version" in entry:
             terminal_env = dict(terminal_env)
             terminal_env["result"] = dict(
@@ -3895,8 +3905,26 @@ def _execute(req: BrokerRunRequest, tool: Dict[str, Any], engine_op: str, t0: fl
         # omits or explicitly clears the harness's dry-run parameter.
         params["dry_run"] = True
     degraded = False
+    integration = {}
+    if req.integration_context is not None or req.integration_state is not None:
+        try:
+            context = req.integration_context
+            validate_context(context)
+            from integration_helpers import integration_slugs
+            if (not integration_slugs(tool.get("capabilities", []))
+                    or context["job_id"] != req.job_id or context["tier"] != tier
+                    or (req.test_source is not None and (req.integration_state is not None
+                                                        or context["approved_receipt_ids"]))
+                    or bool(context["approved_receipt_ids"]) != (req.integration_state is not None)):
+                raise ValueError
+            integration = {"integration_context": context}
+        except Exception:
+            return _classified_bad_params("integration_refused", "CapabilityError",
+                                          tool=tool.get("name"))
     run_dynamic = functools.partial(
-        run_tool_dynamic, test_source=req.test_source)
+        run_tool_dynamic, test_source=req.test_source,
+        **({"integration_state": req.integration_state} if req.integration_state is not None else {}),
+        **integration)
 
     # QA latency hook is NOT a tool param — pull it out before validation so it never
     # reaches the tool or the schema check. F12: it is HONORED only when QA hooks are
@@ -4096,7 +4124,7 @@ def _execute(req: BrokerRunRequest, tool: Dict[str, Any], engine_op: str, t0: fl
                 # It needs the same correlation.
                 return write_loop.run_write_live(tool, params, req.tenant_id,
                                                  backend=backend, da=da, t0=t0,
-                                                 run_tool_dynamic_fn=run_dynamic,
+                                                 run_tool_dynamic_fn=run_dynamic, **integration,
                                                  ledger_entry=entry, version=base_version,
                                                  holder=req.checkout_holder,
                                                  fence=req.checkout_fence,
@@ -4106,7 +4134,7 @@ def _execute(req: BrokerRunRequest, tool: Dict[str, Any], engine_op: str, t0: fl
             backend = write_loop.default_backend(aps_live=False)
             _start_admitted_execution(req, admission, aps_submission=False)
             return write_loop.run_write_mock(tool, params, req.tenant_id, backend=backend,
-                                             t0=t0, run_tool_dynamic_fn=run_dynamic,
+                                             t0=t0, run_tool_dynamic_fn=run_dynamic, **integration,
                                              degraded=True, version=base_version,
                                              holder=req.checkout_holder,
                                              fence=req.checkout_fence,
@@ -4114,7 +4142,7 @@ def _execute(req: BrokerRunRequest, tool: Dict[str, Any], engine_op: str, t0: fl
         backend = write_loop.default_backend(aps_live=False)
         _start_admitted_execution(req, admission, aps_submission=False)
         return write_loop.run_write_mock(tool, params, req.tenant_id, backend=backend,
-                                         t0=t0, run_tool_dynamic_fn=run_dynamic,
+                                         t0=t0, run_tool_dynamic_fn=run_dynamic, **integration,
                                          version=base_version,
                                          holder=req.checkout_holder,
                                          fence=req.checkout_fence,
@@ -4296,6 +4324,8 @@ def _execute(req: BrokerRunRequest, tool: Dict[str, Any], engine_op: str, t0: fl
     _start_admitted_execution(req, admission, aps_submission=False)
     env = run_dynamic(tool, intake, params, aps_live=False, da=None, t0=t0,
                       tenant_id=req.tenant_id)
+    if isinstance(env, Pause):
+        return env, 202
     if not env.get("ok"):
         code = (env.get("error") or {}).get("error_code", ErrorCode.INTERNAL)
         return env, DEFAULT_HTTP_STATUS.get(code, 500)

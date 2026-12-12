@@ -126,6 +126,7 @@ def run_via_broker(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any],
                    file_only: bool = False,
                    test_source: Optional[str] = None,
                    entity_scope: Optional[Dict[str, Any]] = None, *,
+                   integration_context=None, integration_state=None,
                    solve_scope: Optional[Dict[str, Any]] = None,
                    proposal_candidate: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """POST /broker/run -> extended section-3 envelope (ok true OR false).
@@ -180,6 +181,10 @@ def run_via_broker(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any],
                   "checkout_holder": checkout_holder,
                   "checkout_fence": checkout_fence,
                   "job_id": job_id}
+    if integration_context is not None:
+        payload["integration_context"] = integration_context
+        if integration_state is not None:
+            payload["integration_state"] = integration_state
     if file_only:
         payload["file_only"] = True
     if test_source is not None:
@@ -246,6 +251,9 @@ def run_via_broker(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any],
                 raise BrokerReceiptRejected()
             return body
         body = resp.json()
+        if integration_context is not None and (type(body) is not dict
+                or (body.get("status") == "approval_required") != (resp.status_code == 202)):
+            raise BrokerReceiptRejected()
         if (tool.get("name") == "count-modules"
                 and any(params.get(key) is not None for key in ("compare_selections", "rank_windows"))
                 and isinstance(body, dict) and body.get("ok") is True):
@@ -262,8 +270,12 @@ def run_via_broker(tenant_id: str, tool: Dict[str, Any], params: Dict[str, Any],
         if file_only:
             reason = "timeout" if isinstance(exc, requests.Timeout) else "connect"
             raise BrokerUnreachable("file-only broker request unavailable", reason=reason) from None
+        if integration_context is not None:
+            raise BrokerUnreachable("integration broker unavailable") from None
         raise BrokerUnreachable(f"broker at {broker_url()} unreachable: {exc}") from exc
     except ValueError as exc:  # non-JSON body
+        if integration_context is not None:
+            raise BrokerReceiptRejected() from None
         if is_local_graph_read(tool):
             raise BrokerReceiptRejected() from None
         if is_local_graph_commit(tool):

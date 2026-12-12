@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import importlib.util
 import hashlib
+
+import integration_runtime
+from integration_helpers import CapabilityError, integration_slugs
 import json
 import logging
 import math
@@ -408,7 +411,7 @@ def _microvm_cmd() -> Optional[List[str]]:
 
 # The in-sandbox program. Standard-library only. Reads the job from stdin, installs the guard,
 # runs run(intake, params), and prints a JSON-tagged return. NEVER receives the broker env.
-_SANDBOX_RUNNER = r'''
+_SANDBOX_RUNNER = Path(__file__).with_name("integration_helpers.py").read_text("utf-8") + r'''
 import sys, json, os
 
 _WIRE_OUT = sys.stdout
@@ -504,7 +507,7 @@ def main():
             return True
         return False
 
-    _NET = ("socket.connect", "socket.getaddrinfo", "socket.gethostbyname",
+    _NET = ("socket.__new__", "socket.connect", "socket.getaddrinfo", "socket.gethostbyname",
             "socket.gethostbyname_ex", "socket.gethostbyaddr", "ftplib.connect",
             "smtplib.connect", "smtplib.send")
     _PROC = ("subprocess.Popen", "os.system", "os.exec", "os.spawn", "os.posix_spawn",
@@ -535,9 +538,17 @@ def main():
     # ---- run the tenant tool body in this jailed process ----
     ns = {"__name__": "leaf_sandbox_tool", "__file__": filename}
     try:
+        ns.update(helpers(job.get("integration_caps", []), job.get("integration_cache", {})))
         code = compile(source, filename, "exec")
         exec(code, ns)
+    except IntegrationMiss as miss:
+        _emit(miss.request)
+        return
     except BaseException as exc:
+        if (isinstance(exc, CapabilityError) or
+                isinstance(exc, NameError) and exc.name in ("call_integration", "call_integrations")):
+            _emit({"error": {"type": "CapabilityError", "msg": "integration denied"}})
+            return
         _emit({"error": {"type": type(exc).__name__, "msg": "load: " + str(exc)}})
         return
     run = ns.get("run")
@@ -546,7 +557,14 @@ def main():
         return
     try:
         ret = run(intake, params)
+    except IntegrationMiss as miss:
+        _emit(miss.request)
+        return
     except BaseException as exc:
+        if (isinstance(exc, CapabilityError) or
+                isinstance(exc, NameError) and exc.name in ("call_integration", "call_integrations")):
+            _emit({"error": {"type": "CapabilityError", "msg": "integration denied"}})
+            return
         _emit({"error": {"type": type(exc).__name__, "msg": str(exc)}})
         return
     try:
@@ -689,7 +707,7 @@ def _run_in_sandbox(local: Path, intake: Dict[str, Any],
 
 
 def _run_source_in_sandbox(source: str, filename: str, intake: Dict[str, Any],
-                           params: Dict[str, Any]) -> Tuple[str, Any]:
+                           params: Dict[str, Any], *, projection=None) -> Tuple[str, Any]:
     """Execute already-validated source in the locked-down subprocess sandbox.
 
     This is the design-time staged-source seam. It never loads the source in the
@@ -699,7 +717,7 @@ def _run_source_in_sandbox(source: str, filename: str, intake: Dict[str, Any],
     if len(source.encode("utf-8")) > _SANDBOX_LIMITS["source_bytes"]:
         return ("infra_error", "tool source exceeds fixed sandbox limit")
     job = json.dumps({"source": source, "intake": intake, "params": params,
-                      "filename": filename}).encode("utf-8")
+                      "filename": filename, **(projection or {})}).encode("utf-8")
     timeout = _sandbox_timeout_s()
     try:
         with tempfile.TemporaryDirectory(prefix="leaf-sbx-") as jail:
@@ -723,6 +741,12 @@ def _run_source_in_sandbox(source: str, filename: str, intake: Dict[str, Any],
         parsed = json.loads(out)
     except Exception as exc:  # noqa: BLE001
         return ("infra_error", f"sandbox output was not JSON: {type(exc).__name__}: {exc}")
+    if type(parsed) is not dict:
+        return ("infra_error", "invalid runner response")
+    if "integration_request" in parsed or "integration_requests" in parsed:
+        if projection is None:
+            return ("tool_error", "CapabilityError")
+        return ("integration", parsed)
     if parsed.get("error"):
         e = parsed["error"]
         return ("tool_error", f"{e.get('type', 'Error')}: {e.get('msg', '')}")
@@ -752,7 +776,7 @@ def _run_in_sandbox_e2b(local: Path, intake: Dict[str, Any],
 
 def _run_source_in_sandbox_e2b(source: str, filename: str,
                                intake: Dict[str, Any], params: Dict[str, Any],
-                               tenant_id: Optional[str] = None) -> Tuple[str, Any]:
+                               tenant_id: Optional[str] = None, *, projection=None) -> Tuple[str, Any]:
     """Execute already-validated source in the broker-owned E2B micro-VM."""
     cmd = _microvm_cmd()
     if cmd is None:
@@ -771,7 +795,7 @@ def _run_source_in_sandbox_e2b(source: str, filename: str,
                    or "httpbingo.org")
     sandbox_job = {"source": source, "intake": intake, "params": params,
                    "filename": filename, "require_limits": True,
-                   "require_network_namespace": True}
+                   "require_network_namespace": True, **(projection or {})}
     blob = json.dumps({
         "schema": "leaf.e2b.tool-exec-job.v1",
         "job": sandbox_job,
@@ -930,6 +954,12 @@ def _run_source_in_sandbox_e2b(source: str, filename: str,
         return ("infra_error", "e2b-microvm result hash mismatch; result refused")
     from e2b_cost_meter import record_e2b_cost
     record_e2b_cost(tenant_id, receipt)
+    if type(result) is not dict:
+        return ("infra_error", "invalid runner response")
+    if "integration_request" in result or "integration_requests" in result:
+        if projection is None:
+            return ("tool_error", "CapabilityError")
+        return ("integration", result)
     if result.get("error"):
         e = result["error"]
         return ("tool_error", f"{e.get('type', 'Error')}: {e.get('msg', '')}")
@@ -1302,7 +1332,8 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
                      dwg_path: Optional[str] = None,
                      t0: Optional[float] = None,
                      tenant_id: Optional[str] = None,
-                     test_source: Optional[str] = None) -> Dict[str, Any]:
+                     test_source: Optional[str] = None,
+                     integration_context=None, integration_state=None) -> Dict[str, Any]:
     """Execute the tool the registry entry references. Returns an extended §3 envelope.
 
     ``tenant_id`` scopes entry resolution to the requesting tenant's repo (wave 4). A
@@ -1327,6 +1358,10 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
             env["error"]["reason_code"] = reason_code
         return env
 
+    try:
+        slugs = integration_slugs(tool.get("capabilities", []))
+    except CapabilityError:
+        return _bad_params("CapabilityError", "INTEGRATION_REFUSED")
     # 1) PRE-VALIDATE params — fail => body NEVER runs (§8.4 step 1)
     perrs = validate_params(tool, params)
     if perrs:
@@ -1372,6 +1407,8 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
     else:
         local = resolve_local_file(tool, tenant_id)
 
+    if slugs and local is None and artifact is None and test_source is None:
+        return _bad_params("CapabilityError", "INTEGRATION_REFUSED")
     # 2) APS path (kind:appbundle OR kind:script with only .lsp/engine_script)
     if artifact is None and aps_live and da is not None and hasattr(da, "run_tool") and local is None:
         try:
@@ -1428,8 +1465,36 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
     use_sandbox = tier != "off" and not trusted_read_builtin
     execution_provenance = None
     rule_reference = None
-    if use_sandbox or artifact is not None:
-        if artifact is not None:
+    if use_sandbox or artifact is not None or slugs or integration_state is not None:
+        if slugs or integration_state is not None:
+            from functools import partial
+            try:
+                if artifact is not None:
+                    source, filename = artifact.source.decode("utf-8"), definition["entry"]
+                elif test_source is not None:
+                    source, filename = test_source, test_filename
+                else:
+                    with local.open("rb") as stream:
+                        source = stream.read(_SANDBOX_LIMITS["source_bytes"] + 1).decode("utf-8")
+                    filename = local.name
+                if len(source.encode()) > _SANDBOX_LIMITS["source_bytes"]:
+                    raise CapabilityError("source limit")
+                if tier == "microvm":
+                    execute = partial(_run_source_in_sandbox_e2b, tenant_id=tenant_id)
+                elif use_sandbox or artifact is not None:
+                    execute = _run_source_in_sandbox
+                else:
+                    execute = integration_runtime.local_pass
+                kind, payload = integration_runtime.run(
+                    tool, source, filename, intake, params, tenant_id, integration_context,
+                    integration_state, test_source is not None, execute)
+                if kind == "pause":
+                    return payload
+                if kind == "denied":
+                    return _bad_params(payload, payload)
+            except Exception:
+                return _bad_params("CapabilityError", "INTEGRATION_REFUSED")
+        elif artifact is not None:
             source = artifact.source.decode("utf-8")
             if tier == "microvm":
                 kind, payload = _run_source_in_sandbox_e2b(source, definition["entry"], intake, params, tenant_id=tenant_id)
@@ -1487,6 +1552,8 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
         try:
             ret = mod.run(intake, params)
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, NameError) and exc.name in ("call_integration", "call_integrations"):
+                return _bad_params("CapabilityError", "INTEGRATION_REFUSED")
             # Only a platform-owned reader may declare a user-facing validation error.
             if trusted_read_builtin and isinstance(exc, getattr(mod, "InputValidationError", ())):
                 reason = getattr(exc, "reason_code", None)
@@ -1511,6 +1578,10 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
         # passing `leaf.tool-execution.v1` microvm receipt over any 64-hex
         # digest) and every downstream reader would take it as verified.
         # Dropped at the seam it enters; only a `_MicrovmSuccess` sets it.
+        env.pop("integration_state", None)
+        env.pop("pending_approval", None)
+        if env.get("status") == "approval_required":
+            return _bad_params("CapabilityError", "INTEGRATION_REFUSED")
         env.pop("rule_reference", None)
         env.pop("executed_code_digest", None)
         if artifact is not None:
