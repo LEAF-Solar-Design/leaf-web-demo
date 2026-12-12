@@ -870,6 +870,7 @@ describe("compatible Branch authoring", () => {
     const grid = await capture("Fit panels in a grid on one rectangular roof", url);
     expect(grid).toContain("Leaf_RectGrid");
     expect(grid).not.toContain("LegacyLength");
+    expect(await capture("Place solar modules in a rectangular rooftop array", url)).toContain("Leaf_RectGrid");
     expect(await capture("count panels on a roof", url)).not.toContain("Leaf_RectGrid");
     expect(await capture("read area of a rectangular roof", url)).not.toContain("Leaf_RectGrid");
     expect(await capture("fit panels on a rectangular roof")).toBe("shared prefix");
