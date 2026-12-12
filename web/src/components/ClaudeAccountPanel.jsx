@@ -13,10 +13,6 @@ import { modelDisplayName } from '../usage.js'
 const ANTHROPIC_CONSOLE_KEYS_URL = 'https://platform.claude.com/settings/keys'
 const OPUS_UNAVAILABLE = true // remove when the harness SDK supports claude-opus-5-5 again (PR 4279 revert)
 
-const MODEL_CHOICES = [
-  { id: 'claude', label: 'Claude (API)' },
-  { id: 'local_mini', label: 'Local: Qwen4 on mini' },
-]
 const OFFLINE_DOT = {
   display: 'inline-block', width: 6, height: 6, borderRadius: 1.5,
   background: 'oklch(0.78 0.14 85)', marginRight: 4, verticalAlign: 'middle',
@@ -42,13 +38,10 @@ function ModelSwitch({ active }) {
     return () => { live = false }
   }, [active])
   if (!active || !route) return null
-  const localOption = route.options.find((option) => option?.id === 'local_mini') || route.options[1] || null
-  const localAvailable = localOption?.available === true
-  // Inert where the local model is not offered (production): no switch to show.
-  if (!localAvailable && route.choice === 'claude') return null
+  const choices = route.options.filter(option => ['claude', 'local_mini', 'openai'].includes(option?.id))
+  if (route.choice === 'claude' && !choices.some(option => option.id !== 'claude' && option.available === true)) return null
   const choose = async (choice) => {
-    if (saving || choice === route.choice) return
-    if (choice === 'local_mini' && !localAvailable) return
+    if (saving || choice === route.choice || !choices.some(option => option.id === choice && option.available === true)) return
     setSaving(true)
     setNote(null)
     setSaveError(null)
@@ -58,21 +51,21 @@ function ModelSwitch({ active }) {
       else setRoute({ ...route, choice })
       setNote('Takes effect on your next message.')
     } catch (exc) {
-      setSaveError(exc?.status === 409 ? 'The local model is not available on this deployment.' : 'The model could not be changed. Try again.')
+      setSaveError(exc?.status === 409 ? 'This model is unavailable on this deployment.' : 'The model could not be changed. Try again.')
     } finally { setSaving(false) }
   }
   return (
     <div className="ca-model" role="radiogroup" aria-label="Model">
       <div className="ca-kindline">Model</div>
-      {MODEL_CHOICES.map((option) => {
+      {choices.map((option) => {
         const isLocal = option.id === 'local_mini'
-        const disabled = saving || (isLocal && !localAvailable)
+        const disabled = saving || option.available !== true
         return (
-          <label key={option.id} className="ca-field" style={{ display: 'flex', alignItems: 'center', gap: 6, opacity: isLocal && !localAvailable ? 0.6 : undefined }}>
+          <label key={option.id} className="ca-field" style={{ display: 'flex', alignItems: 'center', gap: 6, opacity: option.available !== true ? 0.6 : undefined }}>
             <input type="radio" name={name} value={option.id} checked={route.choice === option.id} disabled={disabled} onChange={() => choose(option.id)} />
             <span>{option.label}</span>
-            {isLocal && !localAvailable && <span className="ca-note">Not available on this deployment</span>}
-            {isLocal && localOption?.health === 'down' && <span className="ca-note"><span style={OFFLINE_DOT} aria-hidden="true" />Offline</span>}
+            {option.available !== true && <span className="ca-note">Not available on this deployment</span>}
+            {isLocal && option.health === 'down' && <span className="ca-note"><span style={OFFLINE_DOT} aria-hidden="true" />Offline</span>}
           </label>
         )
       })}

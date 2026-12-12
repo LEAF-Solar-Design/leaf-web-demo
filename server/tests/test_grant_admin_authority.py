@@ -227,15 +227,16 @@ def test_model_route_get_forwards_and_filters_to_choice_and_options(monkeypatch)
     ]
 
 
-def test_model_route_put_local_forwards_choice_only(monkeypatch):
+@pytest.mark.parametrize("choice", ["local_mini", "openai"])
+def test_model_route_put_forwards_choice_only(monkeypatch, choice):
     calls = []
-    answer = dict(_ROUTE_BODY, choice="local_mini")
+    answer = dict(_ROUTE_BODY, choice=choice)
     client = _model_route_client(monkeypatch, _HarnessResponse(200, answer), calls)
-    r = client.put("/api/tenant/model-route", json={"choice": "local_mini"},
+    r = client.put("/api/tenant/model-route", json={"choice": choice},
                    headers={"X-Tenant-Id": "acme"})
     assert r.status_code == 200
-    assert calls == [("PUT", "http://harness.test/model-route/acme", {"choice": "local_mini"})]
-    assert r.json()["choice"] == "local_mini"
+    assert calls == [("PUT", "http://harness.test/model-route/acme", {"choice": choice})]
+    assert r.json()["choice"] == choice
 
 
 @pytest.mark.parametrize("payload", [{"choice": "gpt"}, {"choice": "claude", "extra": 1}])

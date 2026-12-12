@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { AgentGrant, GrantLease, OAuthGrantProvider } from "../index.js";
 import {
-  FileTenantProviderStore, allowedProviderHosts, isLoopbackHostname, loopbackLlmAllowed,
-  LOCAL_MINI_PRESET, parseTenantProviderOverride, probeProviderHealth, TenantProviderConfigError,
+  FileTenantProviderStore, isOpenAiChat, deploymentProviderOverride, isLoopbackHostname, loopbackLlmAllowed,
+  LOCAL_MINI_PRESET, probeProviderHealth, TenantProviderConfigError,
   TenantProviderUnavailableError,
 } from "./tenantProviderStore.js";
 
@@ -45,9 +45,8 @@ export class TenantAnthropicGrantProvider implements OAuthGrantProvider {
   /** The tenant's anthropic_compatible grant, or null when it has none (fails closed on a bad record). */
   private async routedGrant(tenantId: string): Promise<AgentGrant | null> {
     const raw = await this.store.get(tenantId);
-    if (raw === null) return null;
-    const override = parseTenantProviderOverride(raw, allowedProviderHosts(this.env),
-      { allowLoopback: loopbackLlmAllowed(this.env) });
+    if (raw === null || isOpenAiChat(raw)) return null; // Authors still need Claude.
+    const override = deploymentProviderOverride(raw, this.env);
     const localOpenAi = override.provider === "openai_compatible" && loopbackLlmAllowed(this.env) &&
       isLoopbackHostname(new URL(override.base_url).hostname);
     if (override.provider === "openai_compatible" && !localOpenAi) return null;

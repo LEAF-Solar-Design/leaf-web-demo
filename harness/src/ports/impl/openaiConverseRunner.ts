@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { ConverseRunInput, SpineConverseRunner } from "../index.js";
 import { ConverseSdkRunner, type ConverseSdkRunnerOptions } from "./converseSdkRunner.js";
-import { isLoopbackHostname, loopbackLlmAllowed } from "./tenantProviderStore.js";
+import { isLoopbackHostname, loopbackLlmAllowed, miniHostPermitted } from "./tenantProviderStore.js";
 
 interface OpenAiOptions {
   apiKey: string;
@@ -69,7 +69,9 @@ function openAiBaseUrlFromEnv(raw: string | undefined, env: NodeJS.ProcessEnv): 
   }
   const explicitPort = /^http:\/\/(?:\[[^\]]+\]|[^/?#:]+):[0-9]+(?:[/?#]|$)/i.test(value);
   const localHttp = loopbackLlmAllowed(env) && isLoopbackHostname(url.hostname) && explicitPort;
-  if ((url.protocol !== "https:" && !(localHttp && url.protocol === "http:")) ||
+  if (!miniHostPermitted(url.hostname, env) ||
+      (isLoopbackHostname(url.hostname) && !loopbackLlmAllowed(env)) ||
+      (url.protocol !== "https:" && !(localHttp && url.protocol === "http:")) ||
       url.username || url.password || url.search || url.hash) {
     throw new Error("Invalid OPENAI_BASE_URL");
   }
