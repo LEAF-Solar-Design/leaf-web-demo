@@ -20,6 +20,7 @@ import {
 } from "./branchTargetPrompt.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
 import { revitTargetPrompt } from "./revitTargetPrompt.js";
+import { leafCallHint } from "../../../agent/leafCallHint.js";
 import { withLeafStdProposal } from "./leafStd.js";
 import {
   prepareBoundBranchPackage, submitBranchToolProposal, type BranchSubmissionResult,
@@ -730,7 +731,7 @@ export class AuthorLoop {
             }
             if (outcome.status === "refused") {
               const hint = !scriptHost && Object.entries(files).some(([p, src]) => p.endsWith(".csx") && /&(?:amp|lt|gt|quot);/.test(src))
-                ? " (source contains HTML entities; write C# operators such as && < > literally)" : "";
+                ? " (source contains HTML entities; write C# operators such as && < > literally)" : scriptHost ? "" : leafCallHint(outcome.diagnostics);
               let message = ("compile failed: " + outcome.diagnostics.slice(0, 10).join("; ")).slice(0, 1500 - hint.length) + hint;
               if (decodedRefusal) {
                 const suffix = `; after Studio decoded ${decodedRefusal.entities} HTML escapes the source still fails: ` +
