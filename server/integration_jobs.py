@@ -108,24 +108,19 @@ def resume(record, tenant_id, subject_id):
         key = validate_pause(pending, state, context, integration_slugs(exe["tool"]["capabilities"]))
         job_id = record["job_id"]
         approval = pending["approval_id"]
-        result = gateway.lookup_approved_result(approval, org_id=tenant_id,
-                                                subject_id=subject_id, job_id=job_id)
-        expected = dict(org_id=tenant_id, subject_id=subject_id, job_id=job_id,
-                        approval_id=approval, argument_digest=pending["argument_digest"],
-                        slug=pending["integration"]["slug"], tool_id=pending["tool_id"],
-                        effect=pending["effect"])
-        require(all(result[k] == v for k, v in expected.items()))
-        completed = {k: result[k] for k in ("data", "receipt_id", "status")}
-        gateway.validate_outcome(completed, {})
-        receipt = completed["receipt_id"]
-        require(receipt not in state["receipts"].values())
-        state["cache"][key] = completed["data"]
-        state["receipts"][key] = receipt
-        context["approved_receipt_ids"].append(receipt)
-        del private["pending"], private["expires"]
         jobs.ensure_started()
-        require(gateway.expiry(pending["expires_at"]) > time.time())
-        require(transition(job_id, tenant_id, exe, approval=approval))
+        with gateway.approved_result(pending, org_id=tenant_id, subject_id=subject_id,
+                                     job_id=job_id) as completed:
+            if completed is None:
+                return False
+            receipt = completed["receipt_id"]
+            require(receipt not in state["receipts"].values())
+            state["cache"][key] = completed["data"]
+            state["receipts"][key] = receipt
+            context["approved_receipt_ids"].append(receipt)
+            del private["pending"], private["expires"]
+            require(gateway.expiry(pending["expires_at"]) > time.time())
+            require(transition(job_id, tenant_id, exe, approval=approval))
     except Exception:
         return False
     jobs._redispatch_record(job_id)

@@ -39,7 +39,7 @@ def validate_pause(pending, state, context, slugs):
     validate_state(state, context, slugs)
     request = pending_request(pending)
     key = request_key(request, slugs)
-    gateway.validate_pending(pending, request)
+    gateway.validate_pending(pending, request, context["job_id"])
     require(len(state["cache"]) < 10 and key not in state["cache"])
     return key
 
@@ -95,7 +95,8 @@ def run(tool, source, filename, intake, params, tenant_id, context, state, desig
             return "denied", "approval_required_in_test"
         for key, request in batch.items():
             require(time.monotonic() < deadline)
-            outcome = gateway.validate_outcome(gateway.call_tool(org_id, context, request), request)
+            outcome = gateway.validate_outcome(
+                gateway.call_tool(org_id, context, request), request, context["job_id"])
             if outcome["status"] == "approval_required":
                 if design:
                     return "denied", "approval_required_in_test"

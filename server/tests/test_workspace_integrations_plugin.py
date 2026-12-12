@@ -109,6 +109,8 @@ def env(monkeypatch, client):
     monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority", lambda sub: (state.org, state.tier))
     monkeypatch.setattr(plugin, "_role", lambda *a: state.role)
     monkeypatch.setattr(ex, "_store", lambda: store)
+    state.results = ex.results_store()
+    monkeypatch.setattr(ex, "results_store", lambda: SimpleNamespace(approval_job=lambda *a: None))
     monkeypatch.setattr(ex, "_connection", lambda: nullcontext(None))
     monkeypatch.setattr(ex, "consume_jti", reserve)
     monkeypatch.setattr(ex, "_tools", lambda r: [dict(tool_id="lookup", effect="read"),
@@ -244,3 +246,102 @@ def test_transport_failure_closed(env, fault, status):
 def test_refused_broker_output(env, output):
     env.output = output
     assert env.post().status_code == 502
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_approved_write_consumed_only_by_paused_owner(env, monkeypatch, expired):
+    import sqlite3
+    import integration_jobs
+    import integration_runtime
+    import jobs
+
+    # Exercise the actual conditional delete against an in-memory SQL fake.
+    db = sqlite3.connect(":memory:", check_same_thread=False)
+    db.create_function("now", 0, time.time)
+    db.create_function("to_timestamp", 1, lambda stamp: stamp)
+    db.execute("CREATE TABLE workspace_integration_results (approval_id TEXT PRIMARY KEY, "
+               "org_id, subject_id, job_id, result_json, receipt_id, expires_at DEFAULT (now()+600))")
+    db.row_factory = lambda cur, row: {
+        col[0]: json.loads(value) if col[0] == "result_json" else value
+        for col, value in zip(cur.description, row)}
+    conn = SimpleNamespace(execute=lambda sql, args=(): db.execute(
+        sql.replace("%s", "?").replace("::jsonb", ""), args))
+    monkeypatch.setattr(ex, "_connection", lambda: nullcontext(conn))
+    monkeypatch.setattr(ex, "results_store", lambda: env.results)
+    job = "job-1"
+    reply = env.client.post(INTERNAL, headers=HEADERS, json=dict(WRITE, job_id=job))
+    assert reply.status_code == 202
+    pending = reply.json()
+    assert pending.pop("status") == "approval_required" and pending["job_id"] == job
+    body = {k: pending[k] for k in ("approval_id", "argument_digest")}
+    assert env.approve(dict(body, job_id="wrong")).status_code == 403
+    approved = env.approve(body)
+    assert approved.status_code == 200
+    assert env.approve(body).status_code == 409
+    for org, subject, target in [(OTHER, env.subject, job), (ORG, "bob", job), (ORG, env.subject, "wrong")]:
+        assert env.results.take_result(conn, org, ex.plugin_subject(subject), target, AID) is None
+
+    tool = dict(capabilities=["integration.call:erp"])
+    exe = dict(tool=tool)
+    integration_jobs.initialize(exe, ORG, job, dict(subject_id=env.subject, tier=env.tier))
+    source = 'def run(i, p): return call_integration("erp", "create", p)'
+    ctx = exe["integration"]["context"]
+    calls = []
+    monkeypatch.setattr(integration_jobs.gateway, "call_tool",
+                        lambda *a: calls.append(a) or dict(pending, status="approval_required"))
+
+    def run(context, state):
+        return integration_runtime.run(tool, source, "plugin.py", {}, WRITE["arguments"], ORG,
+                                       context, state, False, integration_runtime.local_pass)
+
+    kind, pause = run(ctx, None)
+    assert kind == "pause"
+    exe["integration"].update(pending=pause["pending_approval"], state=pause["integration_state"],
+                              expires=pending["expires_at"])
+    record = dict(job_id=job, status="approval_required", tenant_id=ORG)
+    monkeypatch.setattr(integration_jobs, "execution", lambda _: json.loads(json.dumps(exe)))
+    resumed = []
+    monkeypatch.setattr(integration_jobs, "transition",
+                        lambda j, t, updated, approval: resumed.append(updated["integration"]) or True)
+    monkeypatch.setattr(jobs, "ensure_started", lambda: None)
+    dispatched = []
+    monkeypatch.setattr(jobs, "_redispatch_record", dispatched.append)
+    if expired:
+        db.execute("UPDATE workspace_integration_results SET expires_at=0")
+    assert not integration_jobs.resume(record, OTHER, env.subject)
+    assert not integration_jobs.resume(record, ORG, "bob")
+    assert not integration_jobs.resume(dict(record, job_id="wrong"), ORG, env.subject)
+    assert integration_jobs.resume(record, ORG, env.subject) is (not expired)
+    assert not integration_jobs.resume(record, ORG, env.subject)
+    assert dispatched == ([] if expired else [job])
+    if not expired:
+        assert resumed[0]["context"]["approved_receipt_ids"] == [approved.json()["receipt_id"]]
+        assert run(resumed[0]["context"], resumed[0]["state"]) == ("ok", env.output)
+    assert len(calls) == 1 and env.executed == ["services_confirm"]
+    assert db.execute("SELECT count(*) AS n FROM workspace_integration_results").fetchone()["n"] == 0
+    db.close()
+
+
+@pytest.mark.parametrize("caps", [[], ["integration.call:other"], ["integration.call:erp"]])
+def test_undeclared_or_design_write_never_calls_client(monkeypatch, tmp_path, caps):
+    import integration_runtime
+    import tool_loader
+
+    source = 'def run(i, p): return call_integration("erp", "create")'
+    path = tmp_path / "plugin.py"
+    path.write_text(source)
+    design = caps == ["integration.call:erp"]
+    calls = []
+    monkeypatch.setattr(integration_runtime.gateway, "call_tool", lambda *a: calls.append(a))
+    monkeypatch.setattr(integration_runtime.gateway, "read_allowed", lambda *a: False)
+    monkeypatch.setattr(tool_loader, "resolve_local_file", lambda *a, **kw: path)
+    monkeypatch.setattr(tool_loader, "_sandbox_tier", lambda: "subprocess" if design else "off")
+    monkeypatch.setattr(tool_loader, "_run_source_in_sandbox", integration_runtime.local_pass)
+    tool = dict(name="erp", version="1.0.0", entry="plugin.py", capabilities=caps)
+    ctx = dict(subject_id="alice", tier="hosted_starter", job_id="job", approved_receipt_ids=[])
+    result = tool_loader.run_tool_dynamic(tool, {}, {}, False, tenant_id=ORG,
+                                          integration_context=ctx, test_source=source if design else None)
+    assert not calls and not result["ok"]
+    if design:
+        assert result["error"]["reason_code"] == "approval_required_in_test"
+    else:
+        assert "CapabilityError" in str(result["error"])

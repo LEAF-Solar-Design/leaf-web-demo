@@ -123,6 +123,23 @@ def _connection():
     return db.connection()
 
 
+def results_store():
+    import platform_link
+    platform_link._ensure_platform_package()
+    from leaf_platform import workspace_integration_results_store
+    return workspace_integration_results_store
+
+
+def plugin_subject(subject):
+    # Hash the full identity because replacement and truncation can collide.
+    return "s:" + hashlib.sha256(subject.encode()).hexdigest()
+
+
+def plugin_receipt(org, service, tool, digest, identifier):
+    return argument_digest(dict(tenant_id=org, service_id=service, tool_id=tool,
+                                argument_digest=digest, call_id=identifier))
+
+
 def _store():
     from leaf_platform import workspace_integrations_store
     return workspace_integrations_store

@@ -1,7 +1,6 @@
 """Member plugin calls and human approval through the tenant MCP broker."""
 import asyncio
 from dataclasses import dataclass
-import hashlib
 import secrets
 import time
 from uuid import UUID
@@ -72,8 +71,7 @@ def _member(org, subject):
         raise _Failure(403)
     if _role(org, subject) not in ("owner", "editor", "read_only", "reviewer"):
         raise _Failure(403)
-    # Hash the full identity because character replacement and truncation can collide.
-    return Member(org, "s:" + hashlib.sha256(subject.encode()).hexdigest(), tier)
+    return Member(org, ex.plugin_subject(subject), tier)
 
 
 def _role(org, subject):
@@ -121,9 +119,12 @@ def _mint_plugin_attachment(member, service, effect):
     )
 
 
-def _reserve_job_call(member, job):
+def _validate_job(job):
     ex.require(isinstance(job, str) and 1 <= len(job) <= 128
                and all(33 <= ord(c) <= 126 for c in job))
+
+
+def _reserve_job_call(member, job):
     prefix = "job:" + ex.argument_digest([member.org, member.subject, job])
     with ex._connection() as conn:
         for slot in range(10):
@@ -201,12 +202,15 @@ def _approval_digest(member, call, effect):
 
 def _completed(member, call, digest, identifier, result):
     _check(result["status"] == "completed")
-    receipt = ex.argument_digest(dict(tenant_id=member.org, service_id=call["service_id"],
-                                      tool_id=call["tool_id"], argument_digest=digest,
-                                      call_id=identifier))
+    receipt = ex.plugin_receipt(member.org, call["service_id"], call["tool_id"], digest, identifier)
     payload = dict(status="completed", data=result["result"], receipt_id=receipt)
     _check(len(ex.canonical_json(payload)) <= ex.MAX_RESULT)
-    return JSONResponse(payload)
+    return payload
+
+
+def _with_store(operation, member, *args):
+    with ex._connection() as conn:
+        return operation(conn, member.org, member.subject, *args)
 
 
 def _resolve(member, call):
@@ -217,7 +221,10 @@ def _resolve(member, call):
     return row, effect
 
 
-async def _tool_call(member, body, job=None):
+async def _tool_call(member, body):
+    if "job_id" in body:
+        _validate_job(body["job_id"])
+    job = body.pop("job_id", None)
     ex.require(body.keys() <= {"slug", "tool_id", "arguments"})
     slug = ex.validate_slug(body.get("slug"))
     call = dict(service_id="int-" + slug, tool_id=ex.validate_tool_id(body.get("tool_id")),
@@ -230,19 +237,25 @@ async def _tool_call(member, body, job=None):
     name = "services_read" if effect == "read" else "services_request"
     result, call_id = await _broker_rpc(attachment, name, call)
     if effect == "read":
-        return _completed(member, call, ex.argument_digest(call["arguments"]), call_id, result)
+        return JSONResponse(_completed(member, call, ex.argument_digest(call["arguments"]), call_id, result))
     digest = _approval_digest(member, call, effect)
     _check(result["status"] == "approval_required" and ex.APPROVAL.fullmatch(result["approval_id"])
            and secrets.compare_digest(digest, result["argument_digest"])
            and type(result["expires_at"]) is int and result["expires_at"] > time.time())
+    if job is not None:
+        await run_in_threadpool(_with_store, ex.results_store().bind_job, member, job,
+                                result["approval_id"], result["expires_at"])
     return JSONResponse(dict(status="approval_required", approval_id=result["approval_id"],
+                             **({"job_id": job} if job is not None else {}),
                              argument_digest=digest, expires_at=result["expires_at"],
                              integration={"slug": slug, "label": row["label"]}, effect=effect,
                              tool_id=call["tool_id"], arguments=call["arguments"]), 202)
 
 
 async def _approve_tool_call(member, body):
-    ex.require(set(body) == {"approval_id", "argument_digest"})
+    ex.require(set(body) - {"job_id"} == {"approval_id", "argument_digest"})
+    if "job_id" in body:
+        _validate_job(body["job_id"])
     aid, digest = body["approval_id"], body["argument_digest"]
     ex.require(isinstance(aid, str) and ex.APPROVAL.fullmatch(aid)
                and isinstance(digest, str) and ex.DIGEST.fullmatch(digest))
@@ -260,11 +273,23 @@ async def _approve_tool_call(member, body):
     if (effect == "read" or not secrets.compare_digest(review["argument_digest"], digest)
             or not secrets.compare_digest(_approval_digest(member, call, effect), digest)):
         raise _Failure(403)
+    store = ex.results_store()
+    job = await run_in_threadpool(_with_store, store.approval_job, member, aid)
+    for source in (review, body):
+        if "job_id" in source:
+            _validate_job(source["job_id"])
+            if job is not None and source["job_id"] != job:
+                raise _Failure(403)
+            job = source["job_id"]
     approved = await _broker_http("POST", path, token, {"argument_digest": digest})
     _check(approved.get("status") == "approved")
     attachment = await run_in_threadpool(_mint_plugin_attachment, member, call["service_id"], effect)
     result, _ = await _broker_rpc(attachment, "services_confirm", {"approval_id": aid})
-    return _completed(member, call, digest, aid, result)
+    payload = _completed(member, call, digest, aid, result)
+    if job is not None:
+        await run_in_threadpool(_with_store, store.put_result, member, job, aid,
+                                payload["data"], payload["receipt_id"])
+    return JSONResponse(payload)
 
 
 @router.post("/api/integrations/tool-call")
@@ -274,11 +299,7 @@ async def plugin_call(request: Request, member=Depends(_require_plugin_member)):
 
 @router.post("/internal/integrations/tool-call")
 async def dispatch_call(request: Request, member=Depends(_require_dispatch_member)):
-    body = await ex.read_body(request)
-    if "job_id" in body:
-        ex.require(isinstance(body["job_id"], str))
-    job = body.pop("job_id", None)
-    return await asyncio.wait_for(_tool_call(member, body, job), 20)
+    return await asyncio.wait_for(_tool_call(member, await ex.read_body(request)), 20)
 
 
 @router.post("/api/integrations/tool-call/approve")

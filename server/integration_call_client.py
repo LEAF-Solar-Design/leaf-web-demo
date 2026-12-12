@@ -1,5 +1,6 @@
 """Trusted platform transport. No integration credentials live in this process."""
 import asyncio
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -48,10 +49,10 @@ def expiry(value):
     return value
 
 
-def validate_pending(pending, request):
+def validate_pending(pending, request, job_id):
     require(type(pending) is dict and set(pending) == {
         "approval_id", "argument_digest", "expires_at", "integration",
-        "tool_id", "effect", "arguments"})
+        "tool_id", "effect", "arguments", "job_id"} and pending["job_id"] == job_id)
     integration = pending["integration"]
     require(type(integration) is dict and set(integration) == {"slug", "label"}
             and integration["slug"] == request["slug"]
@@ -66,14 +67,14 @@ def validate_pending(pending, request):
             and time.time() < expiry(pending["expires_at"]) <= time.time() + 86400)
 
 
-def validate_outcome(value, request):
+def validate_outcome(value, request, job_id):
     require(type(value) is dict)
     if value.get("status") == "completed":
         require(set(value) == {"status", "receipt_id", "data"} and digest(value["receipt_id"]))
         bounded_json(value["data"], 262144)
     else:
         require(value.get("status") == "approval_required")
-        validate_pending({k: v for k, v in value.items() if k != "status"}, request)
+        validate_pending({k: v for k, v in value.items() if k != "status"}, request, job_id)
     return value
 
 
@@ -108,7 +109,7 @@ async def _post(org_id, context, request):
             require(secret not in canonical(value))
             require(value["status"] == ("completed" if response.status_code == 200
                                         else "approval_required"))
-            return validate_outcome(value, request)
+            return validate_outcome(value, request, context["job_id"])
 
 
 def call_tool(org_id, context, request):
@@ -130,10 +131,17 @@ def read_allowed(org_id, slug, tool_id):
         return False
 
 
-def lookup_approved_result(approval_id, *, org_id, subject_id, job_id):
-    try:
-        from routers.workspace_integrations_plugin import lookup_approved_result as lookup
-        return lookup(approval_id, org_id=org_id, subject_id=subject_id, job_id=job_id)
-    except Exception:
-        pass
-    raise IntegrationError("approval unavailable") from None
+@contextmanager
+def approved_result(pending, *, org_id, subject_id, job_id):
+    """Commit consumption only after the paused job accepts the result."""
+    import workspace_integration_executor as ex
+    approval = pending["approval_id"]
+    with ex._connection() as conn:
+        result = ex.results_store().take_result(
+            conn, org_id, ex.plugin_subject(subject_id), job_id, approval)
+        if result is not None:
+            validate_outcome(result, {}, job_id)
+            require(result["receipt_id"] == ex.plugin_receipt(
+                org_id, "int-" + pending["integration"]["slug"], pending["tool_id"],
+                pending["argument_digest"], approval))
+        yield result
