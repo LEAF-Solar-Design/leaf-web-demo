@@ -831,6 +831,16 @@ describe("compatible Branch authoring", () => {
     expect(await capture("legacy polylines")).toBe("shared prefix");
   });
 
+  it("selects a grid reference only for rectangular roof layout requests", async () => {
+    const url = "http://127.0.0.1:8080";
+    const grid = await capture("Fit panels in a grid on one rectangular roof", url);
+    expect(grid).toContain("Leaf_RectGrid");
+    expect(grid).not.toContain("LegacyLength");
+    expect(await capture("count panels on a roof", url)).not.toContain("Leaf_RectGrid");
+    expect(await capture("read area of a rectangular roof", url)).not.toContain("Leaf_RectGrid");
+    expect(await capture("fit panels on a rectangular roof")).toBe("shared prefix");
+  });
+
   it.each(["archicad", "revit"] as const)("leaves %s alone", async target => {
     expect(await capture("polylines", "http://127.0.0.1:8080", target)).not.toContain("Branch submission checklist");
   });
