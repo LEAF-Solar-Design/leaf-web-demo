@@ -31,7 +31,7 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -3128,6 +3128,8 @@ class CustomizationService:
                 "retryable": bool(change.stage_error_retryable),
                 **({"message": message} if isinstance(message, str) and message else {}),
             }
+            if reason_code == "customization_author_job_failed":
+                result["error"].update(self.provider_limit(message, change.updated_at) or {})
         return result
 
     @staticmethod
@@ -3182,15 +3184,39 @@ class CustomizationService:
     # patterns pin the deliberate, authored Agent SDK terminal failures
     # (agentSdkRunner.ts); anything else surfaces as reason_code only, and the
     # full text stays in the harness's own log for operators.
+    _SDK_LIMIT = re.compile(
+        r"Agent SDK rate limited(?: \(retry after ~?([0-9]{1,9})s\)| \(retry horizon unknown\))?"
+    )
+
+    @classmethod
+    def provider_limit(cls, reason, observed_at=None):
+        """Decode only pinned SDK failures or our normalized stored refusal."""
+        if not isinstance(reason, str):
+            return None
+        primary, _, notice = reason.partition(" This build waited in line,")
+        match = cls._SDK_LIMIT.fullmatch(primary)
+        stored = re.fullmatch(r"(llm_rate_limited|llm_quota_exhausted)(?::([0-9]{1,9}))?", primary)
+        if not match and not stored and primary != "Agent SDK auth failure: billing_error":
+            return None
+        code = stored[1] if stored else "llm_rate_limited" if match else "llm_quota_exhausted"
+        seconds = stored[2] if stored else match[1] if match else None
+        fields = {"provider_limit": code, "message": "Workspace usage limit reached. Try again later."}
+        if seconds:
+            try:
+                base = datetime.fromisoformat(observed_at.replace("Z", "+00:00")) if observed_at else datetime.now(timezone.utc)
+                fields["reset_at"] = (base + timedelta(seconds=int(seconds))).isoformat()
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                pass
+        if notice:
+            fields["without_services"] = True
+        return fields
+
     _SAFE_HARNESS_REASONS = (
         re.compile(
             r"Agent SDK auth failure: "
             r"(?:authentication_failed|oauth_org_not_allowed|billing_error)"
         ),
-        re.compile(
-            r"Agent SDK rate limited"
-            r"(?: \(retry after ~?\d+s\)| \(retry horizon unknown\))?"
-        ),
+        _SDK_LIMIT,
         re.compile(
             r"Agent SDK spend cap exceeded "
             r"\(turns=\d+ > \d+ or cost-tokens=\d+ > \d+\)"
@@ -3223,6 +3249,18 @@ class CustomizationService:
         error = body.get("error")
         if isinstance(error, dict) and "reason" in error:
             return True, cls._branch_failure_message(error["reason"], target=target)
+        detail = error if isinstance(error, dict) else {}
+        code = body.get("errorCode") or body.get("error_code") or detail.get("error_code")
+        if getattr(response, "status_code", None) == 429 and code not in ("llm_quota_exhausted", "llm_rate_limited"):
+            pinned = detail.get("message", body.get("message"))
+            if isinstance(pinned, str) and cls._SDK_LIMIT.fullmatch(pinned):
+                return True, pinned
+            code = "llm_rate_limited"
+        if code in ("llm_quota_exhausted", "llm_rate_limited"):
+            seconds = body.get("retry_after_s", detail.get("retry_after_s"))
+            if type(seconds) in (float, int) and 0 <= seconds <= 999999999:
+                return True, f"{code}:{math.ceil(seconds)}"
+            return True, code
         message = None
         if isinstance(error, dict) and isinstance(error.get("message"), str):
             message = error["message"]
@@ -3236,14 +3274,10 @@ class CustomizationService:
         )[:300]
         if not cleaned:
             return True, None
-        # Shape-marked deliberate refusals: the §16 legacy lane already
-        # forwards the grant message verbatim, and the quota message is a
-        # fixed authored constant.
+        # Only an explicit grant refusal can carry authored free text.
         if body.get("grant_required") is True:
             return True, cleaned
-        if body.get("errorCode") == "llm_quota_exhausted":
-            return True, cleaned
-        if any(p.fullmatch(cleaned) for p in cls._SAFE_HARNESS_REASONS):
+        if len(message) <= 300 and any(p.fullmatch(message) for p in cls._SAFE_HARNESS_REASONS):
             return True, cleaned
         return True, None
 

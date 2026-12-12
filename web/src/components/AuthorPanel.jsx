@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { errorActorLabel, errorPresentation } from '../errorPresentation.js'
 import { authorTool } from '../api'
 import StagedSourceDownload from './StagedSourceDownload.jsx'
+import ProviderLimit, { limitMessage, providerFailure } from './ProviderLimit.jsx'
 import { authorStartFailureOf } from '../controllers/useAuthorStageController.js'
 import { isSecretRefused } from '../lib/secretGuardTransport.js'
 import { finiteOrNull, orDash, usageCostLabel } from '../usage.js'
@@ -181,14 +182,13 @@ function BuildGate() {
 // its authoring attempts for the UTC day). Like BuildGate this is a plan boundary
 // enforced server-side, not a failure — so it is stated calmly and says when it
 // lifts. The counts come from the server envelope; absent counts just drop out.
-function QuotaGate({ limit, used }) {
+function QuotaGate({ limit, used, resetAt }) {
   const counts = Number.isFinite(limit) && Number.isFinite(used) ? ` (${used}/${limit})` : ''
   return (
     <div className="author-gate" role="status">
       <div className="author-gate-body">
         <b>You’ve used your tool authoring for today{counts}.</b>{' '}
-        Your plan includes a daily limit on authoring new tools. It resets at 00:00 UTC, so
-        upgrade your plan for more.
+        {limitMessage('Studio', { reset_at: resetAt })}
       </div>
     </div>
   )
@@ -199,7 +199,7 @@ function QuotaGate({ limit, used }) {
 // infrastructure hiccup, not a user error and not a plan boundary — surface it as
 // calm "service temporarily unavailable" copy, never a raw red failure.
 function isServiceDown(e) {
-  if (!e) return false
+  if (!e || providerFailure(e)) return false
   if (e.status === 502 || e.status === 503 || e.status === 504) return true
   const code = String((e.body && e.body.error && e.body.error.error_code) || '').toUpperCase()
   if (code === 'BROKER_UNREACHABLE' || code === 'SERVICE_UNAVAILABLE' || code === 'HARNESS_UNREACHABLE') return true
@@ -320,7 +320,7 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
     if (stageActivity?.failedRequest || stageActivity?.resumable) setErr(e)
     else if (e.entitlementRequired) setBuildGate(true)
     else if (e.grantRequired || authorStartFailureOf(e)?.kind === 'grant') setGrantGate(true)
-    else if (e.quotaExceeded) setQuotaGate({ limit: e.limit, used: e.used })
+    else if (e.quotaExceeded) setQuotaGate({ limit: e.limit, used: e.used, resetAt: e.body?.reset_at })
     else if (isServiceDown(e)) setSvcGate(true)
     else setErr(e)
   }, [stageActivity?.error, stageActivity?.resumable, stageActivity?.failedRequest])
@@ -423,7 +423,7 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
       //   quotaExceeded       — the plan's daily authoring cap, lifts at 00:00 UTC.
       if (e && e.entitlementRequired) setBuildGate(true)
       else if (e && e.grantRequired) setGrantGate(true)
-      else if (e && e.quotaExceeded) setQuotaGate({ limit: e.limit, used: e.used })
+      else if (e && e.quotaExceeded) setQuotaGate({ limit: e.limit, used: e.used, resetAt: e.body?.reset_at })
       else if (isServiceDown(e)) setSvcGate(true)
       else setErr(e)
     } finally {
@@ -481,6 +481,7 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
   // The link gate already says what a grant refusal would: while it shows, the
   // failure line reads as it did before, so the panel never says it twice.
   const linkGateShown = buildEntitled && !buildGate && !quotaGate && !svcGate && (!!notLinked || grantGate)
+  const limit = providerFailure(err)
   const recordedStartFailure = err ? authorStartFailureOf(err) : null
   const startFailure = recordedStartFailure && !(recordedStartFailure.kind === 'grant' && linkGateShown)
     ? recordedStartFailure : null
@@ -566,7 +567,7 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
       {buildGate
         ? <BuildGate />
         : quotaGate
-          ? <QuotaGate limit={quotaGate.limit} used={quotaGate.used} />
+          ? <QuotaGate {...quotaGate} />
           : svcGate
             ? <ServiceGate />
             : buildEntitled && (notLinked || grantGate)
@@ -639,7 +640,9 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
       )}
       {err && (
         <div className="inline-error" role={startFailure ? 'alert' : undefined}>
-          {startFailure ? <span data-testid="author-start-failure">{startFailure.message}</span> : <>
+          {limit ? <ProviderLimit limit={limit} disabled={busyNow || publishing || !buildEntitled}
+            onRetry={() => submit(undefined, { newAttempt: true })} />
+            : startFailure ? <span data-testid="author-start-failure">{startFailure.message}</span> : <>
           <span>
             Couldn’t author the tool: {authorError.message}
             {authorError.code && <> <code className="dim">{authorError.code}</code></>}

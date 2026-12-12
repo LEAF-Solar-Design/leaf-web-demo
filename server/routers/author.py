@@ -21,7 +21,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, Literal
@@ -852,9 +852,11 @@ def _customization_error(
         exc.code, "Protected tool authoring could not complete. The approved request was not executed."))
     # The harness's own reason is tenant-safe by construction (pinned patterns or
     # shape-marked refusals only, CustomizationService._harness_job_failure).
+    limit = {}
     harness_reason = getattr(exc, "harness_reason", None)
     if exc.code == "customization_author_job_failed" and isinstance(harness_reason, str) and harness_reason:
-        message = f"Build failed: {harness_reason[:300]}"
+        limit = CustomizationService.provider_limit(harness_reason) or {}
+        message = limit.get("message") or f"Build failed: {harness_reason[:300]}"
     retryable = exc.code in {"customization_stage_queue_full", "customization_stage_queue_unavailable",
                              "customization_tenant_repo_busy"}
     # Spend the harness reported before failing, so the turn meter keeps it.
@@ -862,7 +864,7 @@ def _customization_error(
     return JSONResponse(status_code=exc.status_code,
                         headers={"Retry-After": "60"} if retryable else None,
                         content=with_envelope_fields({
-        "error": error_obj("BAD_PARAMS", message, retryable=retryable),
+        "error": {**error_obj("BAD_PARAMS", message, retryable=retryable), **limit},
         "reason_code": exc.code,
         **({"harness_not_called": True} if exc.harness_not_called else {}),
         **({"failures": exc.failures} if exc.code in {"branch_package_invalid", "capability_not_allowed"} else {}),
@@ -894,6 +896,8 @@ def _quota_exceeded_response(tenant_id: str,
     )
     usage = author_quota.usage_policy()
     body = usage.daily_author_envelope(tenant_id, exc.tier, exc.limit, exc.used)
+    tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
+    body["reset_at"] = f"{tomorrow.isoformat()}T00:00:00Z"
     body["degraded_mode"] = False  # the wire schema requires a boolean
     # Refused before any harness call: the turn meter must charge nothing for it.
     body["harness_not_called"] = True
