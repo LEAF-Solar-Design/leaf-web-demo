@@ -644,6 +644,7 @@ export class AuthorLoop {
     const scriptHost = target !== "branch";
     scrub.progress?.("grant");
     const route = !scriptHost && this.ports.branchRoute ? await this.ports.branchRoute(tenantId) : null;
+    if (route && request.credentialGrant) throw new Error("provider_credential_grant_conflict");
     const lease = !route && request.credentialGrant === undefined
       && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
       ? await this.ports.oauth.acquireGrant(tenantId) : null;
@@ -662,7 +663,8 @@ export class AuthorLoop {
       scrub.progress?.("model");
       // the approved tool name and revision base travel in the runner's user message.
       run = await (route?.runner ?? this.branchRunner)({
-        ...(route ? { onOpenAiUsage: request.onOpenAiUsage } : {}),
+        ...(route ? { onOpenAiUsage: request.onOpenAiUsage,
+          providerOperation: JSON.stringify([tenantId, request.changeSetId, request.idempotencyKey]) } : {}),
         description, systemPrompt: target === "archicad" ? archicadTargetPrompt()
           : target === "revit" ? revitTargetPrompt()
           : branchTargetPrompt(undefined, definitions), repoDir, grant,

@@ -1325,7 +1325,7 @@ class _HarnessFailure:
         raise requests.HTTPError(f"{self.status_code}", response=self)
 
 
-def test_openai_branch_usage_survives_refusal_and_ledger_failure(monkeypatch, caplog, tmp_path):
+def test_provider_branch_usage_survives_refusal_and_ledger_failure(monkeypatch, caplog, tmp_path):
     import agent_ledger
     import customization_service as service
 
@@ -1335,18 +1335,35 @@ def test_openai_branch_usage_survives_refusal_and_ledger_failure(monkeypatch, ca
     change = SimpleNamespace(change_set_id=str(uuid4()))
     body = {"openai_author_turns": [{"input_tokens": 11, "output_tokens": 3},
                                     {"input_tokens": 17, "output_tokens": 5}]}
-    service._record_openai_author_turns("tenant-a", change, body, failed=True)
+    service._record_provider_author_turns("tenant-a", change, body, failed=True)
     rows = [json.loads(line) for line in ledger.read_text().splitlines()]
     assert [(r["provider"], r["model"], r["tokens_in"], r["tokens_out"], r["stop_reason"])
             for r in rows] == [("openai", "gpt-5", 11, 3, "error"), ("openai", "gpt-5", 17, 5, "error")]
     assert "author_spend_unknown" not in body
+    import api_prices
+    for preset, model, cost in (("openrouter", "openai/gpt-5", 0.0123), ("opencode_zen", "gpt-5", None)):
+        step = dict(provider="gateway", gateway_preset=preset, model=model, input_tokens=19,
+                    output_tokens=4, cache_read_input_tokens=2, total_cost_usd=cost,
+                    cost_source="provider" if cost else "unknown")
+        result = {"provider_author_turns": [step]}
+        service._record_provider_author_turns("tenant-a", change, result, failed=False)
+        row = json.loads(ledger.read_text().splitlines()[-1])
+        assert (row["provider"], row["gateway_preset"], row["model"]) == ("gateway", preset, model)
+        priced = api_prices.estimate_turn_cost(row)
+        assert priced["cost_usd"] == ("0.012300000" if cost else None)
+        assert priced["unmetered"] is (cost is None)
+        assert result.get("author_spend_unknown", False) is (cost is None)
     monkeypatch.setattr(agent_ledger, "append", lambda row: append(row, path=tmp_path))
-    service._record_openai_author_turns("tenant-a", change, body, failed=False)
+    service._record_provider_author_turns("tenant-a", change, body, failed=False)
     assert body["author_spend_unknown"] is True
     assert "Branch author usage unavailable" in caplog.text
 
 
 @pytest.mark.parametrize("status,body,charged", [
+    (422, {"error": {"code": "author_token_limit_exceeded", "message": "This build exceeded its token limit."},
+           "author_cost_usd": 0.15}, 0.15),
+    (400, {"error": {"message": "Gateway tool building is staging-only"}, "author_cost_usd": 0}, 0.0),
+    (400, {"error": {"message": "OpenAI tool building is staging-only private"}, "author_cost_usd": 0}, 0.0),
     # Post-model tool-name / CONTRACT refusal with no figure: spend unknown, so the
     # turn meter charges the held sub-budget (never $0).
     (422, {"error": {"message": "V-name: tool name must be x", "diagnostics": []}}, None),
@@ -1383,6 +1400,12 @@ def test_failed_budgeted_stage_is_never_zero_charged_without_pre_model_proof(
         getattr(failed.value, "author_cost_usd", None)) == charged
     wire = json.loads(author_router._customization_error(failed.value).body)
     assert wire.get("author_cost_usd") == charged
+    if body.get("error", {}).get("code") == "author_token_limit_exceeded":
+        assert failed.value.status_code == 422
+        assert "This build exceeded its token limit." in json.dumps(wire)
+        assert "llm_quota_exhausted" not in json.dumps(wire)
+    if "staging-only" in body.get("error", {}).get("message", ""):
+        assert ("staging-only" in json.dumps(wire)) == ("private" not in body["error"]["message"])
 
 
 @pytest.mark.parametrize("body", [

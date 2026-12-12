@@ -5,6 +5,8 @@ import { buildScrubbedEnv } from "../src/ports/impl/agentSdkRunner.js";
 import type { AgentGrant } from "../src/ports/index.js";
 
 const databaseEnv = {
+  STUDIO_GATEWAY_OPENROUTER_KEY_61636D65: "synthetic-router",
+  STUDIO_GATEWAY_OPENCODE_ZEN_KEY_61636D65: "synthetic-zen",
   DATABASE_URL: "postgres://db.example.invalid/fake-db",
   LEAF_HARNESS_DATABASE_URL: "postgres://db.example.invalid/fake-harness",
   Database_Url: "postgres://db.example.invalid/fake-mixed",

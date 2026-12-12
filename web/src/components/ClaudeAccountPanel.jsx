@@ -7,7 +7,7 @@ import { absoluteWithZone, relativeTime } from '../lib/railTime.js'
 import useRelativeNow from '../lib/useRelativeNow.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
 import { humanizeError } from '../errorHumanize.js'
-import { getByokSettings, getModelRoute, saveByokSettings, setModelRoute } from '../api.js'
+import { getByokSettings, getModelRoute, getGatewayModels, saveByokSettings, setModelRoute } from '../api.js'
 import { modelDisplayName } from '../usage.js'
 
 const ANTHROPIC_CONSOLE_KEYS_URL = 'https://platform.claude.com/settings/keys'
@@ -18,6 +18,116 @@ const OFFLINE_DOT = {
   background: 'oklch(0.78 0.14 85)', marginRight: 4, verticalAlign: 'middle',
 }
 
+const GATEWAY_FALLBACK_PRESETS = [{ id: 'openrouter', label: 'OpenRouter', available: true }]
+const GATEWAY_SAVE_ERRORS = {
+  400: 'That selection is not valid. Choose another model.',
+  403: 'Only the workspace owner can change the model.',
+  409: 'This model is unavailable for this workspace. Choose another model.',
+  429: 'The gateway is rate limited. Try again shortly.',
+  503: 'The model catalog is unavailable. Try again.',
+}
+
+// Gateway picker: preset, searchable tool-capable models and effort. The draft
+// stays on screen until the server confirms the save; only Save sends a request.
+function GatewayRoutePicker({ route, onSaved }) {
+  const searchId = useId()
+  const listName = useId()
+  const presets = Array.isArray(route.gateway_presets) && route.gateway_presets.length
+    ? route.gateway_presets : GATEWAY_FALLBACK_PRESETS
+  const usable = (id) => presets.some(p => p?.id === id && p.available === true)
+  const firstUsable = presets.find(p => p?.available === true)?.id ?? null
+  const initialPreset = usable(route.gateway?.preset) ? route.gateway.preset
+    : usable('openrouter') ? 'openrouter' : firstUsable
+  const [preset, setPreset] = useState(initialPreset)
+  const [models, setModels] = useState(null)
+  const [loadError, setLoadError] = useState(null)
+  const [query, setQuery] = useState('')
+  const [model, setModel] = useState(initialPreset === route.gateway?.preset ? route.gateway?.model ?? null : null)
+  const [effort, setEffort] = useState(route.gateway?.effort ?? null)
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState(null)
+  const [note, setNote] = useState(null)
+  useEffect(() => {
+    if (!preset) return undefined
+    let live = true
+    setModels(null)
+    setLoadError(null)
+    getGatewayModels(preset).then(
+      (result) => { if (live) setModels(Array.isArray(result) ? result : Array.isArray(result?.models) ? result.models : []) },
+      () => { if (live) setLoadError('The model list is unavailable. Try again.') },
+    )
+    return () => { live = false }
+  }, [preset])
+  if (!preset) {
+    return <p className="field-err" role="alert">No gateway has a key bound to this workspace. Link one to use a gateway model.</p>
+  }
+  const eligible = (models || []).filter(m => m && typeof m.id === 'string' && m.supports_tools === true)
+  const q = query.trim().toLowerCase()
+  const shown = q ? eligible.filter(m => m.id.toLowerCase().includes(q) || String(m.label || '').toLowerCase().includes(q)) : eligible
+  const selected = eligible.find(m => m.id === model) || null
+  const efforts = Array.isArray(selected?.efforts) ? selected.efforts.filter(e => typeof e === 'string') : []
+  const effortValue = efforts.includes(effort) ? effort : efforts.includes('medium') ? 'medium' : (efforts[0] ?? '')
+  const presetLabel = presets.find(p => p.id === preset)?.label ?? ''
+  const unbound = presets.filter(p => p?.available !== true).map(p => p.label)
+  const save = async () => {
+    if (saving || !selected) return
+    const selection = { choice: 'gateway', preset, model: selected.id, ...(efforts.length ? { effort: effortValue } : {}) }
+    setSaving(true)
+    setNote(null)
+    setSaveError(null)
+    try {
+      const result = await setModelRoute(selection)
+      onSaved(result, selection)
+      setNote('Takes effect on your next message.')
+    } catch (exc) {
+      setSaveError(GATEWAY_SAVE_ERRORS[exc?.status] ?? 'The selection could not be saved. Try again.')
+    } finally { setSaving(false) }
+  }
+  return (
+    <div className="ca-model" style={{ display: 'grid', gap: 8, paddingLeft: 22 }}>
+      <label className="ca-field">
+        Gateway
+        <select value={preset} disabled={saving} onChange={(e) => { setPreset(e.target.value); setModel(null); setQuery('') }}>
+          {presets.map(p => (
+            <option key={p.id} value={p.id} disabled={p.available !== true}>
+              {p.label}{p.available !== true ? ' (no key bound)' : ''}
+            </option>
+          ))}
+        </select>
+      </label>
+      {unbound.length > 0 && <p className="ca-note">{unbound.join(', ')} needs a key linked to this workspace before it can be selected.</p>}
+      <label className="ca-field" htmlFor={searchId}>Model</label>
+      <input id={searchId} type="search" placeholder="Search available models..." value={query} onChange={(e) => setQuery(e.target.value)} />
+      {loadError && <p className="field-err" role="alert">{loadError}</p>}
+      {!loadError && models === null && <p className="ca-note" role="status">Loading models...</p>}
+      {!loadError && models !== null && shown.length === 0 && <p className="ca-note">No matching models.</p>}
+      {shown.length > 0 && (
+        <div role="radiogroup" aria-label="Models" style={{ display: 'grid', gap: 4, maxHeight: 220, overflowY: 'auto' }}>
+          {shown.map(m => (
+            <label key={m.id} className="ca-field" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <input type="radio" name={listName} value={m.id} checked={model === m.id} disabled={saving} onChange={() => setModel(m.id)} />
+              <span>{m.label || m.id}</span>
+              <span className="ca-note">{m.author_supported === true ? 'Chat + builds' : 'Chat only'}</span>
+            </label>
+          ))}
+        </div>
+      )}
+      {efforts.length > 0 && (
+        <label className="ca-field">
+          Reasoning effort
+          <select value={effortValue} disabled={saving} onChange={(e) => setEffort(e.target.value)}>
+            {efforts.map(level => <option key={level} value={level}>{level}</option>)}
+          </select>
+        </label>
+      )}
+      <p className="ca-note">Uses your workspace&apos;s {presetLabel} key.</p>
+      <button type="button" className="chip-neutral" onClick={save} disabled={saving || !selected}>Save selection</button>
+      {note && <p className="ca-note" role="status">{note}</p>}
+      {saveError && <p className="field-err" role="alert">{saveError}</p>}
+    </div>
+  )
+}
+
 // Workspace model switch. Reads the route when the panel opens and hides the
 // whole section when that read fails, so an older server shows nothing.
 function ModelSwitch({ active }) {
@@ -26,11 +136,13 @@ function ModelSwitch({ active }) {
   const [saving, setSaving] = useState(false)
   const [note, setNote] = useState(null)
   const [saveError, setSaveError] = useState(null)
+  const [gatewayOpen, setGatewayOpen] = useState(false)
   useEffect(() => {
     if (!active) return undefined
     let live = true
     setNote(null)
     setSaveError(null)
+    setGatewayOpen(false)
     getModelRoute().then(
       (result) => { if (live) setRoute(result && typeof result.choice === 'string' && Array.isArray(result.options) ? result : null) },
       () => { if (live) setRoute(null) },
@@ -38,11 +150,19 @@ function ModelSwitch({ active }) {
     return () => { live = false }
   }, [active])
   if (!active || !route) return null
-  const choices = route.options.filter(option => ['claude', 'openai'].includes(option?.id)
+  const choices = route.options.filter(option => ['claude', 'openai', 'gateway'].includes(option?.id)
     || (option?.id === 'local_mini' && option.available === true))
   if (route.choice === 'claude' && !choices.some(option => option.id !== 'claude' && option.available === true)) return null
+  const gatewayShown = gatewayOpen || route.choice === 'gateway'
   const choose = async (choice) => {
-    if (saving || choice === route.choice || !choices.some(option => option.id === choice && option.available === true)) return
+    if (saving || !choices.some(option => option.id === choice && option.available === true)) return
+    if (choice === 'gateway') {
+      setNote(null)
+      setSaveError(null)
+      setGatewayOpen(true)
+      return
+    }
+    if (choice === route.choice) { setGatewayOpen(false); return }
     setSaving(true)
     setNote(null)
     setSaveError(null)
@@ -50,26 +170,36 @@ function ModelSwitch({ active }) {
       const result = await setModelRoute(choice)
       if (result && typeof result.choice === 'string' && Array.isArray(result.options)) setRoute(result)
       else setRoute({ ...route, choice })
+      setGatewayOpen(false)
       setNote('Takes effect on your next message.')
     } catch (exc) {
       setSaveError(exc?.status === 409 ? 'This model is unavailable on this deployment.' : 'The model could not be changed. Try again.')
     } finally { setSaving(false) }
+  }
+  const onGatewaySaved = (result, selection) => {
+    setRoute(prev => (result && typeof result.choice === 'string' && Array.isArray(result.options)
+      ? result
+      : { ...prev, choice: 'gateway', gateway: { ...prev.gateway, ...selection } }))
+    setGatewayOpen(false)
   }
   return (
     <div className="ca-model" role="radiogroup" aria-label="Model">
       <div className="ca-kindline">Model</div>
       {choices.map((option) => {
         const isLocal = option.id === 'local_mini'
+        const isGateway = option.id === 'gateway'
         const disabled = saving || option.available !== true
+        const checked = isGateway ? gatewayShown : (!gatewayShown && route.choice === option.id)
         return (
           <label key={option.id} className="ca-field" style={{ display: 'flex', alignItems: 'center', gap: 6, opacity: option.available !== true ? 0.6 : undefined }}>
-            <input type="radio" name={name} value={option.id} checked={route.choice === option.id} disabled={disabled} onChange={() => choose(option.id)} />
+            <input type="radio" name={name} value={option.id} checked={checked} disabled={disabled} onChange={() => choose(option.id)} />
             <span>{option.label}</span>
             {option.available !== true && <span className="ca-note">Not available on this deployment</span>}
             {isLocal && option.health === 'down' && <span className="ca-note"><span style={OFFLINE_DOT} aria-hidden="true" />Offline</span>}
           </label>
         )
       })}
+      {gatewayShown && <GatewayRoutePicker route={route} onSaved={onGatewaySaved} />}
       {note && <p className="ca-note" role="status">{note}</p>}
       {saveError && <p className="field-err" role="alert">{saveError}</p>}
     </div>

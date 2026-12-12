@@ -62,8 +62,10 @@ import { createFileStoreProbe, createReadinessCheck } from "./storeReadiness.js"
 import type { StoreReadiness } from "./storeReadiness.js";
 import { GrantPoolUnavailableError, GrantRequiredError } from "./ports/impl/oauthGrantProvider.js";
 import { carriedFailureCategory } from "./vendor/mushy-author/agent/captureGuards.js";
-import { createBranchRoute, OPENAI_STAGING_ONLY } from "./ports/impl/openaiBranchRunner.js";
-import { LocalModelNotAvailableError, TenantProviderConfigError } from "./ports/impl/tenantProviderStore.js";
+import { ProviderError } from "./ports/impl/gatewayProvider.js";
+import { createBranchRoute, BranchRouteError } from "./ports/impl/openaiBranchRunner.js";
+import { LocalModelNotAvailableError } from "./ports/impl/tenantProviderStore.js";
+import { BranchTokenLimitError } from "./vendor/mushy-author/agent/branchTargetPrompt.js";
 import { GitRefConflictError, StaleCatalogBaseError } from "./ports/impl/tenantChangeRepo.js";
 import { ForgePublicationError } from "./vendor/mushy-author/ports/impl/forgeRemoteAuthority.js";
 import { LAB_GENERATION_CAPABILITY, type LabDocumentPort } from "./vendor/mushy-author/ports/labDocumentPort.js";
@@ -964,7 +966,11 @@ export function createHarness(ports: HarnessPorts, opts?: {
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const authorTurns: Array<{ input_tokens: number; output_tokens: number }> = [];
-    const usageFields = () => authorTurns.length ? { openai_author_turns: authorTurns } : {};
+    const usageFields = () => {
+      if (!authorTurns.length) return {};
+      const gateway = authorTurns.some(row => "provider" in row && row.provider === "gateway");
+      return gateway ? { provider_author_turns: authorTurns } : { openai_author_turns: authorTurns };
+    };
     const requestUrl = new URL(req.url ?? "/", "http://leaf-harness.internal");
     const path = requestUrl.pathname;
     const method = req.method ?? "GET";
@@ -1756,9 +1762,10 @@ export function createHarness(ports: HarnessPorts, opts?: {
       }
 
       if (path.startsWith("/model-route/")) {
+        const models = path.endsWith("/models");
         let tenantId: string;
         try {
-          tenantId = decodeURIComponent(path.slice("/model-route/".length));
+          tenantId = decodeURIComponent(path.slice("/model-route/".length, models ? -7 : undefined));
         } catch {
           return send(res, 400, { error: { message: "invalid tenant id" } });
         }
@@ -1768,17 +1775,25 @@ export function createHarness(ports: HarnessPorts, opts?: {
         }
         try {
           if (method === "GET") {
+            if (models && ports.modelRoute.models) {
+              const id = new URL(req.url!, "http://localhost").searchParams.get("preset") ?? "openrouter";
+              return send(res, 200, await ports.modelRoute.models(tenantId, id));
+            }
             return send(res, 200, await ports.modelRoute.get(tenantId));
           }
           if (method === "PUT") {
             const mbody = await readJsonBody(req, 16 * 1024);
-            if (!isRecord(mbody)) {
+            if (models || !isRecord(mbody) || typeof mbody.choice !== "string") {
               return send(res, 400, { error: { message: "invalid JSON body" } });
             }
-            return send(res, 200, await ports.modelRoute.set(tenantId, mbody.choice));
+            return send(res, 200, await ports.modelRoute.set(tenantId, mbody.choice === "gateway" ? mbody : mbody.choice));
           }
         } catch (e) {
           if (e instanceof AuthorLoopError && e.status === 413) throw e;
+          if (e instanceof ProviderError) {
+            if (e.retry !== undefined) res.setHeader("Retry-After", String(e.retry));
+            return send(res, e.status, { error: { code: e.code } });
+          }
           if (e instanceof LocalModelNotAvailableError) {
             return send(res, 409, { error: { code: "local_model_not_available" } });
           }
@@ -2013,11 +2028,21 @@ export function createHarness(ports: HarnessPorts, opts?: {
       const authorCost = authorCostOf(err);
       const spent = { ...usageFields(), ...(authorCost !== undefined ? { author_cost_usd: authorCost }
         : authorSpendUnknown(err) ? { author_spend_unknown: true } : {}) };
+      if (err instanceof ProviderError || (err as Error)?.message === "provider_credential_grant_conflict") {
+        const error = err instanceof ProviderError ? err : new ProviderError("provider_credential_grant_conflict");
+        const message = error.code === "provider_credential_grant_conflict"
+          ? "This workspace uses a separate model provider. Disconnect the Claude key for this session or switch the workspace back to Claude."
+          : error.code === "provider_model_author_unsupported"
+            ? 'This model cannot build Branch tools. Choose a model marked "Chat + builds" in workspace settings.'
+            : error.code;
+        return send(res, error.status, { errorCode: error.code, message, retry_after_s: error.retry, ...spent });
+      }
       const category = carriedFailureCategory(err);
-      if (path === "/author/stage" && err instanceof TenantProviderConfigError) {
-        const message = err.message === OPENAI_STAGING_ONLY
-          ? OPENAI_STAGING_ONLY : "OpenAI tool building is unavailable for this workspace";
-        return send(res, 400, { error: { message }, ...spent });
+      if (path === "/author/stage" && err instanceof BranchRouteError) {
+        return send(res, 400, { error: { message: err.message }, ...spent });
+      }
+      if (path === "/author/stage" && err instanceof BranchTokenLimitError) {
+        return send(res, 422, { error: { code: "author_token_limit_exceeded", message: err.message }, ...spent });
       }
       if (path === "/author/stage" && !(err instanceof AuthorLoopError) &&
           (category === "rate_limited" || category === "quota_exhausted")) {

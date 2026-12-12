@@ -1216,8 +1216,16 @@ export async function setModelRoute(choice) {
   return http('/api/tenant/model-route', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT },
-    body: JSON.stringify({ choice }),
+    body: JSON.stringify(typeof choice === 'string' ? { choice } : choice),
   })
+}
+
+// Gateway model route (owner only). The server returns normalized eligible models only.
+//   GET /api/tenant/model-route/models?preset=openrouter -> {models: GatewayModel[]}
+//   PUT /api/tenant/model-route {choice: "gateway", preset, model, effort} -> route; the server
+//   validates the full selection before replacing the previous route (400/403/409/429/503).
+export async function getGatewayModels(preset) {
+  return http(`/api/tenant/model-route/models?preset=${encodeURIComponent(preset)}`, { headers: { 'X-Tenant-Id': TENANT } })
 }
 
 export async function getByokSettings() {

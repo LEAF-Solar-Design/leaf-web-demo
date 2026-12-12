@@ -11,6 +11,8 @@ def cost_meter_enabled():
 
 
 def resolve_credential(*, dispatch_source, resolved_source, provider):
+    if provider in ("openai", "gateway") and not dispatch_source and not resolved_source:
+        return "workspace_provider"
     if provider not in (None, "anthropic") or (dispatch_source and resolved_source):
         return None
     if resolved_source:
@@ -102,7 +104,7 @@ def unavailable_summary(*, admin=False, period="month", now=None):
     if admin:
         data.update(top_tenants=None, tenant_count=None)
     else:
-        data.update(by_model=None, by_credential=None, recent_turns=None)
+        data.update(by_model=None, by_credential=None, by_provider=None, recent_turns=None)
     return data
 
 
@@ -111,20 +113,26 @@ def summarize_cost(rows, *, now, recent_limit, truncated, admin=False, period="m
     starts = periods(now)
     incomplete = set(starts) if truncated is True else set(truncated or ())
     totals = {key: _Bucket() for key in starts}
-    groups = {"tenant_id": {}} if admin else {"model": {}, "credential": {}}
+    groups = {"tenant_id": {}} if admin else {"model": {}, "credential": {}, "provider": {}}
     quality = dict.fromkeys(QUALITY_FLAGS, 0)
     quality.update(unmetered_turns=0, unknown_credential_turns=0, truncated=bool(incomplete))
     recent = []
+    seen = set()
     for record in sorted(rows, key=lambda r: timestamp(r["ts"]), reverse=True):
         ts = timestamp(record["ts"])
         if ts >= now:
             continue
         row = normalize_usage(record)
+        if row.get("provider_request_id"):
+            identity = (record["tenant_id"], row["provider_request_id"])
+            if identity in seen:
+                continue
+            seen.add(identity)
         price = estimate_turn_cost(row)
         count = record.get("_group_count", 1)
         tokens = {key: row.get(pair[0]) for key, pair in TOKEN_FIELDS.items()}
         credential = record.get("credential")
-        if credential not in ("own_key", "byok", "trial"):
+        if credential not in ("own_key", "byok", "trial", "workspace_provider"):
             credential = None
         quality["unknown_credential_turns"] += count if credential is None else 0
         quality["unmetered_turns"] += count if price["unmetered"] else 0
@@ -137,11 +145,12 @@ def summarize_cost(rows, *, now, recent_limit, truncated, admin=False, period="m
         if not admin and "_group_count" not in record and len(recent) < min(50, recent_limit):
             recent.append({"ts": ts.isoformat(), "session_id": record.get("session_id"),
                            "turn_id": record.get("turn_id"), "model": row["model"],
+                           "provider": row["provider"], "gateway_preset": row.get("gateway_preset"),
                            "models": row["models"], "credential": credential, "tokens": tokens,
                            "sdk_total_cost_usd": row.get("sdk_total_cost_usd"), **price})
         if starts[period] and ts < starts[period]:
             continue
-        dimensions = {"model": row["model"], "credential": credential, "tenant_id": record["tenant_id"]}
+        dimensions = {"provider": row.get("gateway_preset", row["provider"]), "model": row["model"], "credential": credential, "tenant_id": record["tenant_id"]}
         for key, buckets in groups.items():
             buckets.setdefault(dimensions[key], _Bucket()).add(tokens, price, count)
     for key, total in totals.items():

@@ -48,7 +48,6 @@ import { ConverseLoop } from "./converseLoop.js";
 import { PLAN_CONFIRMATION_TTL_S } from "../ports/index.js";
 import { wireGrantToAgentGrant } from "../ports/wireGrant.js";
 import { grantSecrets, isRedactableSecret, stripSecrets } from "../redact.js";
-import { AuthorLoopError } from "./authorLoop.js";
 import { isByokEffort, type ByokEffort } from "./byokEffort.js";
 import type {
   IntentSynthesizer,
@@ -203,12 +202,9 @@ export class SpineTurnAdapter implements ConverseRunner {
       sessionId: input.session_id, turnId: input.turn_id }) ?? this.ports.appRun;
     // Resolve chat before any Claude lease. Keep the services mount requirement
     // when configured, but never attribute Responses usage to its Claude account.
-    const openAi = await this.ports.tenantRunnerFor?.openAiChat?.(input.tenant_id);
-    if (openAi && input.credential_grant) {
-      throw new AuthorLoopError("OpenAI chat cannot use a Claude credential_grant", 400);
-    }
-    if (openAi && budgetUsd !== undefined) throw new Error("converse_turn_budget_unsupported_provider");
-    const skipClaude = openAi && !this.ports.standardServicesResolver;
+    const direct = await this.ports.tenantRunnerFor?.directChat?.(input.tenant_id, !!input.credential_grant, budgetUsd,
+      JSON.stringify([input.tenant_id, input.session_id, input.turn_id]));
+    const skipClaude = direct && !this.ports.standardServicesResolver;
     // 1. Grant FIRST, before any yield. A per-session bring-your-own credential
     //    on the wire ("mount your LLM") is used for THIS turn instead of the
     //    tenant's linked grant — mapped to the internal AgentGrant, injected into
@@ -244,20 +240,20 @@ export class SpineTurnAdapter implements ConverseRunner {
     if (this.ports.standardServicesResolver && !input.credential_grant && !lease) {
       throw new Error("standard_services_subscription_mount_missing");
     }
-    const tenantRunner = openAi ?? (this.ports.tenantRunnerFor
+    const tenantRunner = direct ?? (this.ports.tenantRunnerFor
       ? await this.ports.tenantRunnerFor(input.tenant_id, grant)
       : null);
     // BYOK effort (the org's own key): shape-checked at the HTTP boundary, re-checked here. It is
     // honoured only on the SDK runner with an api_key grant; a tenant provider runner ignores it.
     const rawEffort = (input as ConverseTurnInput & { effort?: unknown }).effort;
     if (rawEffort !== undefined && !isByokEffort(rawEffort)) throw new Error("converse_turn_effort_invalid");
-    if (!openAi && rawEffort !== undefined && grant.kind !== "api_key") throw new Error("converse_turn_effort_invalid");
+    if (!direct && rawEffort !== undefined && grant.kind !== "api_key") throw new Error("converse_turn_effort_invalid");
     const byokEffort: ByokEffort | undefined =
       isByokEffort(rawEffort) && tenantRunner === null ? rawEffort : undefined;
     const byokModel = byokEffort !== undefined ? (input.model ?? this.opts.model) : undefined;
     // A budgeted turn needs the metered SDK runner; a tenant provider runner cannot
     // enforce budget_usd, so refuse before any loop or event (fails closed, S2b-5).
-    if (budgetUsd !== undefined && tenantRunner !== null) {
+    if (budgetUsd !== undefined && !direct && tenantRunner !== null) {
       throw new Error("converse_turn_budget_unsupported_provider");
     }
 
@@ -418,9 +414,9 @@ export class SpineTurnAdapter implements ConverseRunner {
     // The tenant route's identity is authoritative: the compatible endpoint may echo any model name,
     // so the harness's own record of what it called overwrites the runner's report. The default path
     // only fills keys the runner left unset.
-    const routedTurn = !!openAi || grant.kind === "api_key" && !!grant.baseUrl;
+    const routedTurn = !!direct || grant.kind === "api_key" && !!grant.baseUrl;
     const baseStamp: Record<string, unknown> = (() => {
-      if (openAi) return { provider: "openai", model: "gpt-5", models: ["gpt-5"] };
+      if (direct) return { ...direct.spend.identity, models: [direct.spend.identity.model] };
       if (grant.kind === "api_key" && grant.baseUrl) {
         return {
           provider: "anthropic_compatible",
@@ -505,7 +501,7 @@ export class SpineTurnAdapter implements ConverseRunner {
       projectExecution: opts?.projectExecution,
       authoritySessionId: input.session_id,
       authorityTurnId: input.turn_id,
-      ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+      ...(!direct && budgetUsd !== undefined ? { budgetUsd } : {}),
       ...(byokEffort !== undefined ? { effort: byokEffort } : {}),
       ...(this.ports.standardServicesResolver && lease
         ? {
@@ -535,10 +531,10 @@ export class SpineTurnAdapter implements ConverseRunner {
         await done;
         if (lease && this.ports.oauth.settleGrant) {
           await this.ports.oauth.settleGrant(input.tenant_id, lease.lease_id, {
-            usage: openAi || input.credential_grant ? { cost_tokens: 0 } : routingUsage,
-            stop_reason: openAi || input.credential_grant ? "end_turn" : routingStopReason,
-            ...(!openAi && !input.credential_grant && routingErrorCode !== undefined ? { error_code: routingErrorCode } : {}),
-            ...(!openAi && !input.credential_grant && routingRetryAfterS !== undefined
+            usage: direct || input.credential_grant ? { cost_tokens: 0 } : routingUsage,
+            stop_reason: direct || input.credential_grant ? "end_turn" : routingStopReason,
+            ...(!direct && !input.credential_grant && routingErrorCode !== undefined ? { error_code: routingErrorCode } : {}),
+            ...(!direct && !input.credential_grant && routingRetryAfterS !== undefined
               ? { retry_after_s: routingRetryAfterS }
               : {}),
           });

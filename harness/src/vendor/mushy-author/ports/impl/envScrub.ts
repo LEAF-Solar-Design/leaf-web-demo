@@ -61,7 +61,7 @@ export function scrubSecrets(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     [...AMBIENT_CRED_KEYS, ...INTERNAL_FLAG_KEYS].map((k) => k.toUpperCase()),
   );
   for (const k of Object.keys(env)) {
-    if (knownUpper.has(k.toUpperCase()) || SECRETLIKE_KEY_RE.test(k)) delete env[k];
+    if (knownUpper.has(k.toUpperCase()) || /^STUDIO_(GATEWAY_|OPENAI_KEY_)/i.test(k) || SECRETLIKE_KEY_RE.test(k)) delete env[k];
   }
   return env;
 }
