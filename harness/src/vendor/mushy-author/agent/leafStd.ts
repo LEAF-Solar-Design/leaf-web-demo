@@ -311,6 +311,171 @@ Point2d Leaf_Center(Entity e)
     return new Point2d((ext.MinPoint.X + ext.MaxPoint.X) / 2, (ext.MinPoint.Y + ext.MaxPoint.Y) / 2);
 }
 
+bool Leaf_Finite(double value)
+{
+    return !double.IsNaN(value) && !double.IsInfinity(value);
+}
+
+// Signed offset of one strictly convex ring. Work relative to the first vertex.
+List<double[]> Leaf_Offset(IList<double[]> points, double distance)
+{
+    Ctx.Cancel.ThrowIfCancellationRequested();
+    if (points == null || points.Count < 3 || !Leaf_Finite(distance))
+        throw new ArgumentException("expected a ring and a finite offset");
+    int n = points.Count;
+    var x = new double[n];
+    var y = new double[n];
+    double minX = 0, maxX = 0, minY = 0, maxY = 0;
+    for (int i = 0; i < n; i++)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        var p = points[i];
+        if (p == null || p.Length != 2 || !Leaf_Finite(p[0]) || !Leaf_Finite(p[1]))
+            throw new ArgumentException("expected finite XY coordinates");
+        x[i] = p[0] - points[0][0];
+        y[i] = p[1] - points[0][1];
+        minX = Math.Min(minX, x[i]);
+        maxX = Math.Max(maxX, x[i]);
+        minY = Math.Min(minY, y[i]);
+        maxY = Math.Max(maxY, y[i]);
+    }
+    double width = maxX - minX, height = maxY - minY;
+    double scale = Math.Max(1, Math.Sqrt(width * width + height * height));
+    double tol = 1e-9 * scale;
+    double twiceArea = 0;
+    for (int i = 0; i < n; i++)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        int j = (i + 1) % n;
+        twiceArea += x[i] * y[j] - x[j] * y[i];
+    }
+    if (!Leaf_Finite(twiceArea) || Math.Abs(twiceArea) <= tol * scale)
+        throw new ArgumentException("degenerate ring");
+    int winding = twiceArea > 0 ? 1 : -1;
+    var nx = new double[n];
+    var ny = new double[n];
+    var line = new double[n];
+    for (int i = 0; i < n; i++)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        int j = (i + 1) % n;
+        double dx = x[j] - x[i], dy = y[j] - y[i];
+        double length = Math.Sqrt(dx * dx + dy * dy);
+        if (length <= tol) throw new ArgumentException("zero length edge");
+        nx[i] = -winding * dy / length;
+        ny[i] = winding * dx / length;
+        line[i] = nx[i] * x[i] + ny[i] * y[i] - distance;
+        // Every other vertex must be strictly inside this edge, excluding stars too.
+        for (int k = 0; k < n; k++)
+        {
+            Ctx.Cancel.ThrowIfCancellationRequested();
+            if (k == i || k == j) continue;
+            double depth = nx[i] * (x[k] - x[i]) + ny[i] * (y[k] - y[i]);
+            if (depth <= tol)
+                throw new ArgumentException("expected a simple strictly convex ring");
+        }
+    }
+
+    var result = new List<double[]>(n);
+    for (int i = 0; i < n; i++)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        int prev = (i + n - 1) % n;
+        double det = nx[prev] * ny[i] - nx[i] * ny[prev];
+        if (winding * det <= 1e-9) throw new ArgumentException("invalid corner");
+        if (distance == 0)
+        {
+            result.Add(new double[] { points[i][0], points[i][1] });
+            continue;
+        }
+        // Intersect the two shifted lines n dot p = line.
+        double u = (line[prev] * ny[i] - line[i] * ny[prev]) / det;
+        double v = (nx[prev] * line[i] - nx[i] * line[prev]) / det;
+        double px = u + points[0][0], py = v + points[0][1];
+        if (!Leaf_Finite(px) || !Leaf_Finite(py))
+            throw new ArgumentException("nonfinite offset intersection");
+        result.Add(new double[] { px, py });
+    }
+    if (distance == 0) return result;
+
+    double shiftedArea = 0;
+    for (int i = 0; i < n; i++)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        int j = (i + 1) % n;
+        double u = result[i][0] - points[0][0], v = result[i][1] - points[0][1];
+        double a = result[j][0] - points[0][0], b = result[j][1] - points[0][1];
+        shiftedArea += u * b - a * v;
+        if (winding * (ny[i] * (a - u) - nx[i] * (b - v)) <= tol)
+            throw new ArgumentException("collapsed offset edge");
+        for (int k = 0; k < n; k++)
+        {
+            Ctx.Cancel.ThrowIfCancellationRequested();
+            if (nx[k] * u + ny[k] * v < line[k] - tol ||
+                (distance > 0 && nx[k] * x[i] + ny[k] * y[i] < line[k] - tol))
+                throw new ArgumentException("offset violates boundary containment");
+        }
+    }
+    if (!Leaf_Finite(shiftedArea) || winding * shiftedArea <= tol * scale ||
+        (distance < 0 ? Math.Abs(shiftedArea) >= Math.Abs(twiceArea)
+                      : Math.Abs(shiftedArea) <= Math.Abs(twiceArea)))
+        throw new ArgumentException("invalid offset area");
+    return result;
+}
+
+// Draw one inset and return only its area. The caller owns the transaction.
+double Leaf_Setback(Transaction tr, BlockTableRecord ms, string sourceLayer, double distance, string outLayer)
+{
+    Ctx.Cancel.ThrowIfCancellationRequested();
+    foreach (string name in new string[] { sourceLayer, outLayer })
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 255 || name != name.Trim())
+            throw new ArgumentException("invalid layer name");
+        for (int i = 0; i < name.Length; i++)
+        {
+            char c = name[i];
+            if (char.IsControl(c) || "<>/:;?*|,=".IndexOf(c) >= 0 || c == 34 || c == 92)
+                throw new ArgumentException("invalid layer character");
+        }
+    }
+    if (string.Equals(sourceLayer, outLayer, StringComparison.OrdinalIgnoreCase) ||
+        !Leaf_Finite(distance) || distance <= 0)
+        throw new ArgumentException("setback requires distinct layers and a positive finite distance");
+    Polyline roof = null;
+    foreach (var pl in Leaf_Each<Polyline>(tr, ms, sourceLayer))
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        if (!pl.Closed) continue;
+        if (roof != null) throw new ArgumentException("multiple closed boundaries");
+        roof = pl;
+    }
+    if (roof == null) throw new ArgumentException("missing closed boundary");
+    var normal = roof.Normal;
+    if (roof.Elevation != 0 || normal.X != 0 || normal.Y != 0 || normal.Z != 1)
+        throw new ArgumentException("expected a boundary in the XY plane");
+    var points = new List<double[]>();
+    for (int i = 0; i < roof.NumberOfVertices; i++)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        if (roof.GetBulgeAt(i) != 0) throw new ArgumentException("curved edges are unsupported");
+        var p = roof.GetPoint2dAt(i);
+        points.Add(new double[] { p.X, p.Y });
+    }
+    var vertices = new List<Point2d>();
+    foreach (var p in Leaf_Offset(points, -distance))
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        vertices.Add(new Point2d(p[0], p[1]));
+    }
+    double original = Leaf_Area(roof);
+    var inset = Leaf_Poly(vertices, true);
+    double area = Leaf_Area(inset);
+    if (!Leaf_Finite(original) || !Leaf_Finite(area) || area <= 0 || area >= original)
+        throw new ArgumentException("invalid setback area");
+    Leaf_Add(tr, ms, inset, outLayer);
+    return area;
+}
+
 // Enclosed area of a polyline (always positive; open polylines are measured as if closed).
 double Leaf_Area(Polyline p)
 {
@@ -351,6 +516,8 @@ double Leaf_Num(string name, double fallback): number argument or fallback.
 int Leaf_Int(string name, int fallback): whole-number argument or fallback.
 string Leaf_Str(string name, string fallback): string argument or fallback.
 Point2d Leaf_Center(Entity e): bounding-box center (a local inside a method only).
+List<double[]> Leaf_Offset(IList<double[]> points, double distance): offsets one straight-edged convex closed ring of [x,y] vertices. Positive expands, negative contracts. Returns new vertices without drawing.
+double Leaf_Setback(Transaction tr, BlockTableRecord ms, string sourceLayer, double distance, string outLayer): finds one closed convex straight-edged roof on sourceLayer, draws its inward setback on outLayer, and returns the new enclosed area in square drawing units. Pass a positive distance. Leaves the roof unchanged. Caller commits and disposes.
 double Leaf_Area(Polyline p): enclosed area, always positive.
 List<Point2d> Leaf_Grid(double x, double y, int rows, int cols, double dx, double dy): rows x cols points from (x, y), row-major (a local inside a method only).`;
 

@@ -327,6 +327,42 @@ Commit once. If asked for the number moved, return new { moved }; with no
 extra fields. The returns schema must contain only the integer moved.
 For explicit handles use Leaf_Move.
 Move existing entities in place. Never erase or redraw them.
+For a single closed rectangular roof or convex straight-edged boundary,
+use Leaf_Setback. Pass the positive inward distance directly.
+It creates the closed output boundary and returns its area in square
+drawing units. Do not call Leaf_Add again.
+
+If asked only for the resulting area, declare a numeric area property
+as the only return field. Return the computed area unchanged.
+Do not include a handle, count, original area, units or status.
+Do not round or convert the area.
+
+#load "lib/leaf-std.csx"
+
+object Run()
+{
+    double setback = Leaf_Num("setback", 0);
+    using (var tr = Leaf_Begin())
+    {
+        var ms = Leaf_ModelSpace(tr, true);
+        double area = Leaf_Setback(
+            tr, ms, "ROOF", setback, "PV-SETBACK");
+        tr.Commit();
+        return new { area };
+    }
+}
+
+return Run();
+
+Returns schema for the setback-area piece (drawing.read; drawing.write; idempotent=false; required numeric setback):
+{
+  "type": "object",
+  "properties": {
+    "area": { "type": "number" }
+  },
+  "required": ["area"],
+  "additionalProperties": false
+}
 Worked example grid-rects (drawing.write; idempotent=false; width and height are sliders):
 params: {"type": "object", "properties": {"rows": {"type": "integer", "minimum": 1, "maximum": 50, "default": 3}, "cols": {"type": "integer", "minimum": 1, "maximum": 50, "default": 4}, "width": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 20}, "height": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 10}, "gap": {"type": "integer", "minimum": 0, "maximum": 500, "default": 5}}, "additionalProperties": false}
 main_csx:
