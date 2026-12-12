@@ -4,7 +4,7 @@
 // second, independent allowlist. Keep in lockstep with server/turn_runner.py BYOK_EFFORTS and
 // BYOK_ONLY_MODELS, and platform/studio_byok.py.
 //
-// SDK facts (@anthropic-ai/claude-agent-sdk 0.3.218 and 0.3.280, sdk.d.ts): `Options.effort` is
+// SDK facts (@anthropic-ai/claude-agent-sdk 0.3.218, sdk.d.ts): `Options.effort` is
 // 'low'|'medium'|'high'|'xhigh'|'max' (line 1645) and `Options.thinking` accepts
 // {type:'adaptive'} (line 1632). On these models adaptive thinking replaces a token budget,
 // so this module never produces budgetTokens or maxThinkingTokens.
