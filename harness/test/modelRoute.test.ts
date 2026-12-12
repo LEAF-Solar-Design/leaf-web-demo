@@ -459,6 +459,8 @@ describe("compatible Branch authoring", () => {
     const prompt = await capture("tenant-private Polyline2d", "https://llm-mini.leafdesign.ai");
     expect(prompt).toMatch(/^shared prefix\s+Branch submission checklist/);
     expect(prompt).toContain("LegacyLength");
+    expect(prompt).not.toContain("two bulged arcs");
+    expect(await capture("polyline area", "http://127.0.0.1:8080")).toContain("two bulged arcs");
     expect(prompt).not.toMatch(/tenant-private|fake-key/);
     expect(await capture("report legacy polylines", "http://127.0.0.1:8080")).toBe(prompt);
   });
