@@ -11,7 +11,7 @@ import { grantSecrets, redactSecrets } from "../redact.js";
 import { carriedFailureCategory, safeErrorMessage, withFailureCategory } from "./captureGuards.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
 import { revitTargetPrompt } from "./revitTargetPrompt.js";
-import { LEAF_STD_SIGNATURES } from "./leafStd.js";
+import { leafPiecesEnabled, LEAF_STD_SIGNATURES } from "./leafStd.js";
 import { piecesPromptFor } from "../registry/pieces.generated.js";
 import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js";
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
@@ -289,7 +289,7 @@ using (var tr = Ctx.Db.TransactionManager.StartTransaction()) {
 }
 return new { placed = 1, at = new[] { x, y } };
 
-=== Leaf pieces ===
+${leafPiecesEnabled() ? `=== Leaf pieces ===
 ${piecesPromptFor("autocad")}
 
 Branch C# execution rules:
@@ -298,11 +298,11 @@ and overwrites any copy you send, so leave it out of lib. Start main_csx with #l
 adds the line if you call a piece without it), then your using lines. Prefer these pieces over raw transaction,
 layer and entity code: they already pass the allowlist and both compile checks. Never declare a function whose
 name starts with Leaf_. Pieces are plain functions; call them directly from your own methods in main_csx or lib files.
-Rule for EVERY Branch tool, with or without pieces: put all logic inside methods (for example object Run() { ... }
+` : ""}Rule for EVERY Branch tool, with or without pieces: put all logic inside methods (for example object Run() { ... }
 then return Run();). Never hold Point2d/Point3d/ObjectId/Vector/Extents/Matrix values in top-level variables,
 fields, or variables captured by lambdas, and never constrain a generic to an AutoCAD type (where T : Entity);
 the compile check loads the script and those make it fail.
-Use these exact callable C# signatures. Adapt the logical verb arguments and results to these signatures:
+${leafPiecesEnabled() ? `Use these exact callable C# signatures. Adapt the logical verb arguments and results to these signatures:
 ${LEAF_STD_SIGNATURES}
 Worked example grid-rects (drawing.write; idempotent=false; width and height are sliders):
 params: {"type": "object", "properties": {"rows": {"type": "integer", "minimum": 1, "maximum": 50, "default": 3}, "cols": {"type": "integer", "minimum": 1, "maximum": 50, "default": 4}, "width": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 20}, "height": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 10}, "gap": {"type": "integer", "minimum": 0, "maximum": 500, "default": 5}}, "additionalProperties": false}
@@ -329,7 +329,7 @@ object Run() {
 return Run();
 lib: {}
 
-Pinned API allowlist (types, members, namespaces, denials and capability gates):
+` : ""}Pinned API allowlist (types, members, namespaces, denials and capability gates):
 ${JSON.stringify(allowlist, null, 2)}`;
   if (!revision) return prompt;
   return `${prompt}\n\n${branchRevisionNote(revision)}`;
