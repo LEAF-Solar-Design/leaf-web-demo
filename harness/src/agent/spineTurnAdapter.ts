@@ -437,7 +437,7 @@ export class SpineTurnAdapter implements ConverseRunner {
         for (const [key, value] of Object.entries(baseStamp)) {
           if (routedTurn || ev.data[key] === undefined) stamp[key] = value;
         }
-        if (lease && (lease.grant.kind === "oauth" || lease.grant.kind === "api_key")) {
+        if (!routedTurn && !tenantRunner && lease && (lease.grant.kind === "oauth" || lease.grant.kind === "api_key")) {
           stamp.resolved_grant_source = "tenant_linked";
           stamp.resolved_grant_kind = lease.grant.kind;
         }
