@@ -1433,6 +1433,7 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
             # app forwards this per-turn grant on every author_tool sub-call
             # (routers/author.py _server_credential_grant), and the stage
             # request names it as the author model.
+            dispatch_source="trial",
             credential_grant={"kind": "api_key", "api_key": key, "model": cfg.model},
             budget_usd=hold.amount_usd, plan_mode=False,
             tier=tier, subject=binding.guest_id,

@@ -504,13 +504,18 @@ export function isWorkspaceBootstrapRequired(error) {
 }
 
 // --- Session / intake ---------------------------------------------------
+export async function getUsageCost({ limit = 20, period = 'month', signal } = {}) {
+  const query = new URLSearchParams({ limit, period })
+  return http(`/api/usage/cost?${query}`, { cache: 'no-store', signal }, STARTUP_FETCH_TIMEOUT_MS)
+}
+
 export async function getSessionIdentity(mock) {
   conversationMock = mock === true
-  if (mock) return { tenant: null, tier: null, org: null, workspace: null }
+  if (mock) return { tenant: null, tier: null, org: null, workspace: null, costMeterEnabled: false }
   // Identity proof must be fresh, independently of any selected drawing.
   const data = await http('/api/session/identity', { cache: 'no-store' }, STARTUP_FETCH_TIMEOUT_MS)
   setAccountWorkspace(data.workspace ?? null)
-  return { tenant: data.tenant_id || null, tier: data.tier || null, org: data.org_id || null,
+  return { costMeterEnabled: data.cost_meter_enabled === true, tenant: data.tenant_id || null, tier: data.tier || null, org: data.org_id || null,
     workspace: data.workspace && typeof data.workspace === 'object' ? data.workspace : null }
 }
 

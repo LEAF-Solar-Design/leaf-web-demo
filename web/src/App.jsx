@@ -1,4 +1,6 @@
 import './structural.css'
+import { useCostMeter } from './useCostMeter.js'
+import { CostMeterChip, CostMeterPanel } from './components/CostMeter.jsx'
 import InviteAccept from './invites/InviteAccept.jsx'
 import { projectEngineObservationBinding } from './lib/projectDrawingObservation.js'
 import { planLabel } from './lib/planLabel.js'
@@ -2065,6 +2067,13 @@ export default function App() {
   const [identityFailure, setIdentityFailure] = useState(null)
   const sessionProofScope = useMemo(() => ({}), [mock, orgId, openProjectId,
     sessionAuthorization, session.tokenRevision, session.recoveries, intakeRetryKey])
+  const [meterScope, setMeterScope] = useState(null)
+  const [openMeterScope, setOpenMeterScope] = useState(null)
+  const meter = useCostMeter({
+    enabled: meterScope === sessionProofScope && session.status === 'active',
+    tenantId: tenant, sessionScope: sessionProofScope, mock, knownGuest,
+  })
+  const meterOpen = meter.enabled && openMeterScope === sessionProofScope
   const sessionProofScopeRef = useRef(sessionProofScope)
   sessionProofScopeRef.current = sessionProofScope
   const sessionProof = useMemo(() => {
@@ -2100,6 +2109,7 @@ export default function App() {
     getSessionIdentity(false)
       .then((identity) => {
         if (!current()) return
+        setMeterScope(identity.costMeterEnabled ? sessionProofScope : null)
         sessionProof.activate(identity)
       })
       .catch((e) => {
@@ -5912,6 +5922,7 @@ export default function App() {
         <ProjectWorkspaceControls {...projectLayout} active={!studioShell && projectLayout.active} />
         <div className="spacer" />
         <div className="who">
+          <CostMeterChip meter={meter} open={meterOpen} onOpen={() => setOpenMeterScope(sessionProofScope)} />
           <SurfaceFrame.Integrations triggerOnly />
           <AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} />
           {browserAssetActive && (
@@ -5981,6 +5992,7 @@ export default function App() {
           </div>
         </div>
       </header>
+      {meterOpen && <CostMeterPanel meter={meter} onClose={() => setOpenMeterScope(null)} />}
 
       {/* Slice 4a: the rail's DOM moved to site/NavRail.jsx byte-identically.
           Its three folds stay CONTROLLED from here, because App drives all
@@ -7146,6 +7158,8 @@ export default function App() {
         {paneSeats.conversationMounted && (
           <PersistentSeat destination={transcriptDestination === 'dock' ? commandTranscriptHost : paneSeats.conversationTarget}>
           <ConversePanel
+            costMeterEnabled={meter.enabled}
+            onTurnSettled={meter.onTurnSettled}
             sessionId={agentSessionId}
             projectContext={conversationProjectContext}
             userTurns={agentTurns}

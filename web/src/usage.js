@@ -117,7 +117,7 @@ const BADGE_LABEL_MAX = 64
  * when the turn reported neither a usable model nor the Anthropic provider.
  * Anthropic turns with a known effort show that level in place of "API".
  */
-export function modelBadge(usage) {
+function badgeFor(usage) {
   const models = Array.isArray(usage?.models) ? usage.models : (usage?.model ? [usage.model] : [])
   const provider = typeof usage?.provider === 'string' ? usage.provider : null
   if (provider === 'anthropic' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(usage.effort)) {
@@ -132,4 +132,43 @@ export function modelBadge(usage) {
   const local = provider === 'anthropic_compatible' || provider === 'openai_compatible'
   const where = local ? 'local' : provider === 'anthropic' ? 'API' : provider === 'openai' ? 'OpenAI' : null
   return { name, where, local, title: label || null, text: where ? `${name} · ${where}` : name }
+}
+
+/**
+ * This turn's server list-price estimate in USD, or null. Reads ONLY
+ * usage.list_price.cost_usd (a decimal string from the server). It never falls
+ * back to total_cost_usd, the SDK amount on a different schedule, and keeps
+ * the original price version for cached replies.
+ */
+export function replyCost(usage) {
+  const price = usage?.list_price
+  if (!price || typeof price !== 'object' || price.unmetered === true) return null
+  const cost = finiteOrNull(price.cost_usd)
+  return cost !== null && cost >= 0 ? cost : null
+}
+
+/**
+ * "$12.48" (2 decimals) or "$0.012" when compact (3 decimals). A positive amount
+ * that rounds to zero reads "<$0.01" or "<$0.001", never a misleading "$0.00".
+ * Returns null for absent or negative input.
+ */
+export function formatEstimatedUsd(value, { compact = false } = {}) {
+  const amount = finiteOrNull(value)
+  if (amount === null || amount < 0) return null
+  const decimals = compact ? 3 : 2
+  const floor = 10 ** -decimals
+  if (amount > 0 && amount < floor) return `<$${floor.toFixed(decimals)}`
+  const digits = { minimumFractionDigits: decimals, maximumFractionDigits: decimals }
+  return `$${amount.toLocaleString('en-US', digits)}`
+}
+
+/**
+ * The model badge (text, local, title, where, name) plus `costLabel`. When
+ * showCost is set, costLabel is the compact list-price estimate, else null.
+ */
+export function modelBadge(usage, { showCost = false } = {}) {
+  const badge = badgeFor(usage)
+  if (!badge) return null
+  const cost = showCost ? replyCost(usage) : null
+  return { ...badge, costLabel: cost === null ? null : formatEstimatedUsd(cost, { compact: true }) }
 }

@@ -1508,6 +1508,7 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
     # retryable 409 actually retryable.
     if req.model is not None and not turn_runner.is_client_selectable_model(req.model):
         return _invalid_model_response(req.model)
+    dispatch_source = None
     validated_grant: Optional[Dict[str, Any]] = None
     byok_model: Optional[str] = None  # stored-key turns only: the org's chosen model
     byok_effort: Optional[str] = None  # stored-key turns only: the SDK effort level
@@ -1526,6 +1527,7 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
                 "{kind:'oauth',oauth_token}",
                 retryable=False, status_code=400,
             )
+        dispatch_source = "ephemeral"
     elif not turn_runner.is_stage_authority_hint(req.classifier_hint):
         # 2c. A stored org BYO key (new Studio P4-S6b) becomes the same
         # ephemeral grant, decrypted in memory. It inherits every grant rule:
@@ -1540,6 +1542,7 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
                     retryable=False, status_code=400,
                 )
             validated_grant = stored_grant
+            dispatch_source = "stored_byok"
             byok_settings = _stored_byok_settings(session, tenant)
             byok_model = byok_settings["model"]
             byok_effort = _byok_turn_effort(
@@ -1793,6 +1796,7 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
         turn_id = turn_runner.start_turn(
             tenant, session_id,
             text=req.text, confirm=confirm_payload, classifier_hint=req.classifier_hint,
+            dispatch_source=dispatch_source,
             model=byok_model or req.model, credential_grant=validated_grant, images=images,
             effort=byok_effort,
             **({"budget_usd": turn_runner.clamp_turn_budget(req.budget_usd)}

@@ -417,6 +417,8 @@ describe("model route & offline fallback", () => {
       models: ["claude-sonnet-4-5"],
       provider: "anthropic",
       provider_label: "API",
+      resolved_grant_kind: "oauth",
+      resolved_grant_source: "tenant_linked",
     });
 
     const openaiEvents = await runWithGrant(

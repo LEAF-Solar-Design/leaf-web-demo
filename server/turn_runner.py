@@ -79,6 +79,7 @@ import requests
 
 import agent_gate
 import agent_ledger
+import api_cost_meter
 import broker_client
 import context_packet
 import customization_flags
@@ -923,6 +924,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                classifier_hint: Optional[Dict[str, Any]] = None,
                model: Optional[str] = None,
                credential_grant: Optional[Dict[str, Any]] = None,
+               dispatch_source: Optional[str] = None,
                effort: Optional[str] = None,
                images: Optional[List[Dict[str, str]]] = None,
                answers: Optional[Dict[str, Any]] = None,
@@ -1481,6 +1483,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                  entitlement_elevated=entitlement_elevated,
                  subject=subject,
                  request_id=request_id,
+                 **({"dispatch_source": dispatch_source} if dispatch_source else {}),
+                 **({"dispatch_kind": credential_grant.get("kind")} if dispatch_source and credential_grant else {}),
                  **({"on_terminal": on_terminal} if on_terminal is not None else {}),
                  **({"entity_scope": deepcopy(entity_scope)} if entity_scope is not None else {}),
                  **({"project_execution_context": deepcopy(project_execution_context)} if project_execution_context is not None else {}))
@@ -2523,7 +2527,8 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                  request_id: Optional[str] = None,
                  entity_scope: Optional[Dict[str, Any]] = None,
                  project_execution_context: Optional[Dict[str, Any]] = None,
-                 on_terminal: Optional[Callable[[str, Dict[str, Any], str], None]] = None) -> None:
+                 on_terminal: Optional[Callable[[str, Dict[str, Any], str], None]] = None,
+                 *, dispatch_source: Optional[str] = None, dispatch_kind: Optional[str] = None) -> None:
     entity_scope = deepcopy(entity_scope)
     project_execution_context = deepcopy(project_execution_context)
     # ONE deadline, shared by both terminal paths (see _drain_terminal). The
@@ -2587,26 +2592,19 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
             "tenant_id": tenant_id,
             "session_id": session_id,
             "turn_id": turn_id,
-            "cost_tokens": usage.get("cost_tokens", 0),
-            "usd_est": usage.get("total_cost_usd", usage.get("usd_est", 0.0)),
             "tools_called": list(tools_called),
             "stop_reason": stop_reason,
         }
-        for source, target in (
-            ("input_tokens", "tokens_in"),
-            ("output_tokens", "tokens_out"),
-            ("cache_creation_input_tokens", "cache_creation_tokens"),
-            ("cache_read_input_tokens", "cache_read_tokens"),
-            ("model", "model"),
-            ("grant_kind", "grant_kind"),
-            ("degraded_mode", "degraded_mode"),
-        ):
-            if source in usage:
-                record[target] = usage[source]
         # Best-effort by the existing agent_ledger contract. PostgreSQL mode
         # logs failures, never falls back to JSONL, and deduplicates this stable
         # tenant/session/turn identity.
         try:
+            try:
+                record.update(api_cost_meter.usage_record_fields(
+                    usage, dispatch_source=dispatch_source, dispatch_kind=dispatch_kind))
+            except Exception as exc:  # noqa: BLE001  never drop the paid turn's row
+                print(f"[leaf-agent] cost fields unavailable: {type(exc).__name__}",
+                      file=sys.stderr, flush=True)
             agent_ledger.append(record)
         except Exception as exc:  # noqa: BLE001
             # Defense in depth for injected/custom ledger implementations.
@@ -2751,6 +2749,12 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                 if ev_type == "turn_usage" and isinstance(data, dict):
                     turn_usage.clear()
                     turn_usage.update(data)
+                    if api_cost_meter.cost_meter_enabled():
+                        try:
+                            data = api_cost_meter.enrich_turn_usage(data, dispatch_source=dispatch_source)
+                        except Exception as exc:
+                            # Optional display metadata must never end a paid turn.
+                            print(f"[leaf-agent] pricing unavailable: {type(exc).__name__}", file=sys.stderr)
                 elif ev_type == "tool_call":
                     tool = data.get("tool") if isinstance(data, dict) else None
                     if isinstance(tool, str) and tool and tool not in tools_called:

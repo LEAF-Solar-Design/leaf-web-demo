@@ -5,6 +5,7 @@ import requests
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 
+import api_cost_meter
 import broker_client
 import deps
 import drawing_identity
@@ -20,7 +21,7 @@ router.include_router(studio_tickets.router)
 @router.get("/api/session/identity")
 def session_identity(tenant=Depends(deps.require_active_tenant)):
     """Prove the active account identity without reading a drawing."""
-    body = {}
+    body = {"cost_meter_enabled": api_cost_meter.cost_meter_enabled()}
     if studio_tickets.enabled() and studio_tickets.eligible(tenant):
         body["tickets_enabled"] = True
     workspace = deps.workspace_view(tenant)
