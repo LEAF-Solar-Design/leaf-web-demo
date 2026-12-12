@@ -72,10 +72,15 @@ export const LOCAL_MINI_PRESET: TenantProviderOverride = {
   turn_timeout_s: 600,
 };
 
-const LOCAL_MINI_HOST = "llm-mini.leafdesign.ai";
+const LOCAL_MINI_HOST = new URL(LOCAL_MINI_PRESET.base_url).hostname;
+
+// Runtime posture is production on both deployed tracks. Require an explicit deployment.
+export function isStagingDeployment(env: NodeJS.ProcessEnv): boolean {
+  return env.LEAF_STANDARD_SERVICES_ENV === "staging";
+}
 
 export function miniHostPermitted(host: string, env: NodeJS.ProcessEnv): boolean {
-  return host.toLowerCase().replace(/\.$/, "") !== LOCAL_MINI_HOST || env.LEAF_RUNTIME_ENV === "staging";
+  return host.toLowerCase().replace(/\.$/, "") !== LOCAL_MINI_HOST || isStagingDeployment(env);
 }
 const HEALTH_CACHE_TTL_MS = 10_000;
 const HEALTH_CACHE_MAX_ENTRIES = 16;
@@ -86,7 +91,7 @@ const providerHealthInFlight = new Map<string, Promise<"up" | "down">>();
 /** True only when the preset host is allowlisted and its server-side key env is non-empty. Never throws. */
 export function localMiniAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
   try {
-    return allowedProviderHosts(env).has(LOCAL_MINI_HOST) && Boolean(env.LEAF_PROVIDER_KEY_MINI?.trim());
+    return isStagingDeployment(env) && allowedProviderHosts(env).has(LOCAL_MINI_HOST) && Boolean(env.LEAF_PROVIDER_KEY_MINI?.trim());
   } catch {
     return false;
   }
@@ -185,11 +190,12 @@ export function allowedProviderHosts(env: NodeJS.ProcessEnv): ReadonlySet<string
 }
 
 export function loopbackLlmAllowed(env: NodeJS.ProcessEnv): boolean {
-  return env.LEAF_RUNTIME_ENV?.trim().toLowerCase() !== "production" && env.LEAF_ALLOW_LOOPBACK_LLM?.trim() === "1";
+  return isStagingDeployment(env) && env.LEAF_ALLOW_LOOPBACK_LLM?.trim() === "1";
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
-  return ["127.0.0.1", "localhost", "[::1]", "::1"].includes(hostname.toLowerCase());
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  return /^127\.\d+\.\d+\.\d+$/.test(host) || ["localhost", "[::1]", "::1"].includes(host);
 }
 
 /** Validate an untrusted record. Returns a normalized copy or throws a value-free error. */
@@ -211,7 +217,8 @@ export function parseTenantProviderOverride(raw: unknown, allowedHosts: Readonly
   } catch {
     throw new TenantProviderConfigError("invalid base_url");
   }
-  const local = options?.allowLoopback === true && isLoopbackHostname(url.hostname);
+  const local = isLoopbackHostname(url.hostname);
+  if (local && !options?.allowLoopback) throw new TenantProviderConfigError("loopback not allowed");
   const explicitPort = /^https?:\/\/(?:\[[^\]]+\]|[^/?#:]+):[0-9]+(?:[/?#]|$)/i.test(record.base_url);
   if ((local ? !["http:", "https:"].includes(url.protocol) || !explicitPort : url.protocol !== "https:" || !!url.port) ||
       url.username || url.password || url.search || url.hash) {
@@ -239,6 +246,15 @@ export function parseTenantProviderOverride(raw: unknown, allowedHosts: Readonly
   };
 }
 
+export function deploymentProviderOverride(raw: unknown, env: NodeJS.ProcessEnv): TenantProviderOverride {
+  const override = parseTenantProviderOverride(raw, allowedProviderHosts(env), { allowLoopback: loopbackLlmAllowed(env) });
+  // The preset's reserved credential identifies it even behind another allowlisted host.
+  if (override.api_key_env === LOCAL_MINI_PRESET.api_key_env && !isStagingDeployment(env)) {
+    throw new TenantProviderConfigError("local mini requires staging");
+  }
+  return override;
+}
+
 // The marker cannot name a key, model or endpoint. Keep this namespace outside
 // KEY_ENV_RE so compatible-server records cannot borrow OpenAI credentials.
 export function isOpenAiChat(raw: unknown): boolean {
@@ -246,7 +262,7 @@ export function isOpenAiChat(raw: unknown): boolean {
 }
 
 export function openAiChatKey(tenantId: string, env: NodeJS.ProcessEnv): string | undefined {
-  if (env.LEAF_RUNTIME_ENV !== "staging" || env.LEAF_STUDIO_OPENAI_CHAT !== "1") return;
+  if (!isStagingDeployment(env) || env.LEAF_STUDIO_OPENAI_CHAT !== "1") return;
   const suffix = Buffer.from(tenantBase(tenantId)).toString("hex").toUpperCase();
   return env[`STUDIO_OPENAI_KEY_${suffix}`]?.trim() || undefined;
 }
@@ -314,7 +330,7 @@ export async function resolveTenantProvider(store: Pick<FileTenantProviderStore,
   env: NodeJS.ProcessEnv): Promise<ResolvedTenantProvider | null> {
   const raw = await store.get(tenantId);
   if (raw === null) return null;
-  const override = parseTenantProviderOverride(raw, allowedProviderHosts(env), { allowLoopback: loopbackLlmAllowed(env) });
+  const override = deploymentProviderOverride(raw, env);
   const apiKey = env[override.api_key_env]?.trim();
   if (!apiKey) throw new TenantProviderConfigError("provider key unavailable");
   return { override, apiKey };

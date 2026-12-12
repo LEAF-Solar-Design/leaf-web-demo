@@ -48,6 +48,7 @@ import { ConverseLoop } from "./converseLoop.js";
 import { PLAN_CONFIRMATION_TTL_S } from "../ports/index.js";
 import { wireGrantToAgentGrant } from "../ports/wireGrant.js";
 import { grantSecrets, isRedactableSecret, stripSecrets } from "../redact.js";
+import { AuthorLoopError } from "./authorLoop.js";
 import { isByokEffort, type ByokEffort } from "./byokEffort.js";
 import type {
   IntentSynthesizer,
@@ -203,6 +204,9 @@ export class SpineTurnAdapter implements ConverseRunner {
     // Resolve chat before any Claude lease. Keep the services mount requirement
     // when configured, but never attribute Responses usage to its Claude account.
     const openAi = await this.ports.tenantRunnerFor?.openAiChat?.(input.tenant_id);
+    if (openAi && input.credential_grant) {
+      throw new AuthorLoopError("OpenAI chat cannot use a Claude credential_grant", 400);
+    }
     if (openAi && budgetUsd !== undefined) throw new Error("converse_turn_budget_unsupported_provider");
     const skipClaude = openAi && !this.ports.standardServicesResolver;
     // 1. Grant FIRST, before any yield. A per-session bring-your-own credential

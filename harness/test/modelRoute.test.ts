@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -35,7 +35,8 @@ const FIXTURE = join(HERE, "fixtures", "tenant-repo");
 const SECRET = "test-model-route-secret-123";
 
 const AVAILABLE_ENV: NodeJS.ProcessEnv = {
-  LEAF_RUNTIME_ENV: "staging",
+  LEAF_RUNTIME_ENV: "production",
+  LEAF_STANDARD_SERVICES_ENV: "staging",
   LEAF_TENANT_PROVIDER_HOSTS: "llm-mini.leafdesign.ai",
   LEAF_PROVIDER_KEY_MINI: "fake-mini-key-value",
 };
@@ -228,7 +229,7 @@ describe("model route & offline fallback", () => {
     expect((await fetch(`${uAuth}/model-route/acme`, { headers: { "x-harness-secret": SECRET } })).status).toBe(200);
   });
 
-  it("isolates staging OpenAI chat keys and refuses stale OpenAI and mini routes in production", async () => {
+  it("isolates OpenAI from Claude grants and requires explicit staging for OpenAI, mini and loopback", async () => {
     const env = { ...AVAILABLE_ENV, LEAF_STUDIO_OPENAI_CHAT: "1", STUDIO_OPENAI_KEY_61636D65: SECRET };
     const admin = createModelRouteAdmin({ grantsDir: dir, env, fetchImpl: makeFetch(200) });
     await expect(admin.set("other", "openai")).rejects.toThrow(TenantProviderConfigError);
@@ -247,11 +248,16 @@ describe("model route & offline fallback", () => {
       output: [{ type: "message", content: [{ type: "output_text", text: "Hello" }] }],
     }));
     try {
-      const events: HarnessTurnEvent[] = [];
-      for await (const event of adapter.runTurn({
+      const turn = {
         tenant_id: "acme", session_id: "sess-1", turn_id: "turn-1",
         drawing_id: "rooftop_demo", text: "hello", messages: [],
-      })) events.push(event);
+      };
+      await expect(adapter.runTurn({
+        ...turn, credential_grant: { kind: "api_key", api_key: "fake-claude-key" },
+      }).next()).rejects.toMatchObject({ status: 400, message: "OpenAI chat cannot use a Claude credential_grant" });
+      expect(request).not.toHaveBeenCalled();
+      const events: HarnessTurnEvent[] = [];
+      for await (const event of adapter.runTurn(turn)) events.push(event);
       expect(request).toHaveBeenCalledTimes(1);
       const [url, init] = request.mock.calls[0]!;
       expect(url).toBe("https://api.openai.com/v1/responses");
@@ -266,17 +272,28 @@ describe("model route & offline fallback", () => {
     env.LEAF_STUDIO_OPENAI_CHAT = "0";
     await expect(tenantRunnerFor.openAiChat!("acme")).rejects.toThrow(TenantProviderConfigError);
     env.LEAF_STUDIO_OPENAI_CHAT = "1";
-    const production = { ...env, LEAF_RUNTIME_ENV: "production" };
-    const prod = createTenantRunnerFor({ grantsDir: dir, env: production });
-    await expect(prod.openAiChat!("acme")).rejects.toThrow(TenantProviderConfigError);
-    expect(localMiniAvailable(production)).toBe(false);
-    expect(() => converseProviderFromEnv({
-      ...production, LEAF_CONVERSE_PROVIDER: "openai", OPENAI_API_KEY: SECRET,
-      OPENAI_BASE_URL: LOCAL_MINI_PRESET.base_url,
-    })).toThrow("Invalid OPENAI_BASE_URL");
-    await admin.set("acme", "local_mini");
-    const grants = new TenantAnthropicGrantProvider(new FakeOAuthGrantProvider(), dir, production);
-    await expect(grants.getGrant("acme")).rejects.toThrow(TenantProviderConfigError);
+    await admin.set("mini", "local_mini");
+    writeFileSync(join(dir, "alias.provider.json"), JSON.stringify({ ...LOCAL_MINI_PRESET, base_url: "https://alias.example" }));
+    writeFileSync(join(dir, "loop.provider.json"), JSON.stringify({ ...LOCAL_MINI_PRESET, base_url: "https://127.0.0.1" }));
+    for (const deployment of [undefined, "production", "unknown"]) {
+      const denied = {
+        ...env, LEAF_RUNTIME_ENV: "staging", LEAF_STANDARD_SERVICES_ENV: deployment,
+        LEAF_TENANT_PROVIDER_HOSTS: AVAILABLE_ENV.LEAF_TENANT_PROVIDER_HOSTS + ",alias.example,127.0.0.1",
+        LEAF_ALLOW_LOOPBACK_LLM: "1",
+      };
+      const runners = createTenantRunnerFor({ grantsDir: dir, env: denied });
+      await expect(runners.openAiChat!("acme")).rejects.toThrow(TenantProviderConfigError);
+      expect(localMiniAvailable(denied)).toBe(false);
+      for (const baseUrl of [LOCAL_MINI_PRESET.base_url, "http://localhost:8080"]) {
+        expect(() => converseProviderFromEnv({
+          ...denied, LEAF_CONVERSE_PROVIDER: "openai", OPENAI_API_KEY: SECRET, OPENAI_BASE_URL: baseUrl,
+        })).toThrow("Invalid OPENAI_BASE_URL");
+      }
+      const grants = new TenantAnthropicGrantProvider(new FakeOAuthGrantProvider(), dir, denied);
+      await expect(grants.getGrant("mini")).rejects.toThrow(TenantProviderConfigError);
+      await expect(grants.getGrant("alias")).rejects.toThrow("local mini requires staging");
+      await expect(grants.getGrant("loop")).rejects.toThrow("loopback not allowed");
+    }
   });
 
   it("probe down makes routedGrant throw TenantProviderUnavailableError; up returns labeled api_key grant", async () => {
