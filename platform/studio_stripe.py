@@ -515,7 +515,8 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
     with _Tx(conn) as cur:
         cur.execute("INSERT INTO studio_accounts (org_id) VALUES (%s) "
                     "ON CONFLICT (org_id) DO NOTHING", (org,))
-        row = cur.execute("SELECT stripe_customer, status FROM studio_accounts WHERE org_id = %s",
+        row = cur.execute("SELECT stripe_customer, status, stripe_subscription_id "
+                          "FROM studio_accounts WHERE org_id = %s",
                           (org,)).fetchone()
         if row is None:
             raise CheckoutRefused("Studio billing account unavailable")
@@ -536,7 +537,7 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
         if stored is None or stored["stripe_customer"] is None:
             raise LedgerInconsistent("studio account lost its stripe customer")
         customer = stored["stripe_customer"]
-    session = _stripe_post("/v1/checkout/sessions", [
+    fields = [
         ("mode", "subscription"),
         ("customer", customer),
         ("line_items[0][price]", price),
@@ -554,13 +555,29 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
         ("subscription_data[metadata][privacy_version]", privacy),
         ("subscription_data[metadata][auto_renew_accepted]", "true"),
         ("subscription_data[description]", _SUBSCRIPTION_DESCRIPTIONS[plan]),
-    ], api_key=key, http=http)
+    ]
+    # Reuse identical attempts within one UTC hour, including retries after a
+    # lost response. A new subscription lifecycle or different terms, price,
+    # plan, actor or return destination must never replay an old checkout.
+    attempt = [int(time.time() // 3600), row["stripe_subscription_id"],
+               str(actor_binding_id), fields]
+    digest = hashlib.sha256(json.dumps(attempt, separators=(",", ":")).encode()).hexdigest()
+    session = _stripe_post("/v1/checkout/sessions", fields, api_key=key,
+                           idempotency_key=f"studio-checkout:{digest}", http=http)
     url = session.get("url")
     session_id = _stripe_id(session.get("id"))
     if not isinstance(url, str) or not url.startswith("https://") or session_id is None:
         raise StripeUnavailable("stripe checkout response is incomplete")
     # Committed before the URL leaves this function; a failure here returns none.
     with _Tx(conn) as cur:
+        # A webhook may have changed access while Stripe was responding.
+        current = cur.execute(
+            "SELECT status, stripe_customer, stripe_subscription_id FROM studio_accounts "
+            "WHERE org_id = %s FOR UPDATE", (org,)).fetchone()
+        if (current is None or current["stripe_customer"] != customer
+                or current["stripe_subscription_id"] != row["stripe_subscription_id"]
+                or current["status"] != row["status"]):
+            raise CheckoutRefused("Billing changed. Refresh billing before trying again.")
         studio_legal.record_acceptance(
             cur, principal_kind="org", principal_id=str(org), context="checkout",
             terms_version=terms, privacy_version=privacy, auto_renew_accepted=True,
