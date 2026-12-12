@@ -431,6 +431,7 @@ export class BranchAuthorFailure extends Error {
 }
 
 export interface BranchAuthorInput {
+  onOpenAiUsage?: (usage: { input_tokens: number; output_tokens: number }) => void;
   description: string;
   /** Static branch target prompt, sent as the SDK system prompt (prompt-cached). Carries no per-request text. */
   systemPrompt: string;
@@ -488,13 +489,16 @@ export const BRANCH_ACCEPTED_GRACE_MS = 5_000;
 
 export async function runBranchTargetSession(
   input: BranchAuthorInput,
-  options: { sdkImport?: () => Promise<BranchAuthorSdk>; acceptedGraceMs?: number; timeoutMs?: number } = {},
+  options: { responses?: BranchAuthorSdk; sdkImport?: () => Promise<BranchAuthorSdk>; acceptedGraceMs?: number; timeoutMs?: number } = {},
 ): Promise<BranchAuthorResult> {
   if (input.budgetUsd !== undefined && (typeof input.budgetUsd !== "number"
       || !Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0)) {
     throw new Error("budget_usd must be a finite number > 0");
   }
-  const effectiveModel = (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined);
+  if (options.responses && input.budgetUsd !== undefined) {
+    throw markAuthorBudgetExhausted(withAuthorCost(new Error(AUTHOR_BUDGET_EXHAUSTED), 0));
+  }
+  const effectiveModel = options.responses ? "gpt-5" : (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined);
   const meter = input.budgetUsd === undefined ? null : new UsdBudgetMeter(input.budgetUsd, effectiveModel);
   let budgetExhausted = false;
   try {
@@ -502,12 +506,12 @@ export async function runBranchTargetSession(
     const revit = input.target === "revit";
     const targetLabel = archicad ? "Archicad" : revit ? "Revit" : "branch";
     // Keep the common prefix cacheable. Only compatible Branch routes get a task-selected suffix.
-    const guide = !archicad && !revit && input.grant.kind === "api_key" && input.grant.baseUrl
+    const guide = !options.responses && !archicad && !revit && input.grant.kind === "api_key" && input.grant.baseUrl
       ? compatibleBranchGuide(input.description) : "";
     const systemPrompt = archicad ? archicadTargetPrompt() : revit ? revitTargetPrompt() : input.systemPrompt + guide;
     // Keep the SDK's heavy declaration graph out of the harness build.
-    const sdk = options.sdkImport ? await options.sdkImport()
-      : await import(["@anthropic-ai", "claude-agent-sdk"].join("/")) as BranchAuthorSdk;
+    const sdk = options.responses ?? (options.sdkImport ? await options.sdkImport()
+      : await import(["@anthropic-ai", "claude-agent-sdk"].join("/")) as BranchAuthorSdk);
     const reply = (value: unknown, isError = false): ToolReply => ({
       content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }],
       ...(isError ? { isError: true } : {}),
@@ -582,15 +586,18 @@ export async function runBranchTargetSession(
         // ephemeral cache_control breakpoint by the SDK's CLI; keeping it
         // byte-identical across builds turns the prefix into a cache read.
         systemPrompt,
-        cwd: input.repoDir, env: buildScrubbedEnv(input.grant, process.env),
+        cwd: input.repoDir, env: options.responses ? {} : buildScrubbedEnv(input.grant, process.env),
         model: effectiveModel,
         effort: resolveAuthorEffort(undefined),
         maxTurns: 24, settingSources: [], permissionMode: "default", tools: [],
         abortController: abort, mcpServers: { branch_author: server }, allowedTools: allowed,
         hooks: { PostToolUse: [{ matcher: "mcp__branch_author__submitBranchToolProposal",
           hooks: [async () => submitted ? { continue: false, stopReason: `${targetLabel} package accepted` } : {}] }] },
-        // The two allowed branch_author tools are approved by allowedTools and never reach this callback; deny every other tool.
-        canUseTool: async () => ({ behavior: "deny", message: `Only ${targetLabel} package submission and read-only repository inspection are permitted.` }),
+        // Responses must consult this policy on every call. The SDK pre-approves the same names.
+        canUseTool: async (name: string, args: Record<string, unknown>) =>
+          options.responses && !sessionClosed && !submitted && allowed.includes(name)
+            ? { behavior: "allow", updatedInput: args }
+            : { behavior: "deny", message: `Only ${targetLabel} package submission and read-only repository inspection are permitted.` },
       },
     });
     let result: Record<string, unknown> | null = null;
@@ -672,7 +679,7 @@ export async function runBranchTargetSession(
     // Money path: the SDK's total_cost_usd already prices cache writes and reads. When it is
     // absent, charge the list-price estimate (stepUnits: writes 1.25x, reads 0.1x input) over
     // every observed step, so a run with usage is never charged nothing.
-    const costUsd = typeof final?.total_cost_usd === "number" ? final.total_cost_usd
+    const costUsd = options.responses ? undefined : typeof final?.total_cost_usd === "number" ? final.total_cost_usd
       : messages.size > 0 ? estimateStepsUsd([...messages.values()].map(message => ({
         usage: { input_tokens: message.input, output_tokens: message.output,
           cache_creation_input_tokens: message.cacheCreation, cache_read_input_tokens: message.cacheRead },

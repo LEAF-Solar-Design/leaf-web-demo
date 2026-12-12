@@ -6,6 +6,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { createBranchRoute } from "../src/ports/impl/openaiBranchRunner.js";
+import { carriedFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
 import { runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { createHarness } from "../src/server.js";
@@ -228,6 +230,53 @@ describe("model route & offline fallback", () => {
     servers.push(sAuth);
     expect((await fetch(`${uAuth}/model-route/acme`)).status).toBe(401);
     expect((await fetch(`${uAuth}/model-route/acme`, { headers: { "x-harness-secret": SECRET } })).status).toBe(200);
+  });
+
+  it("enforces staging, tool authority and token limits before Branch mutations", async () => {
+    const env = { ...AVAILABLE_ENV, LEAF_STUDIO_OPENAI_CHAT: "1", STUDIO_OPENAI_KEY_61636D65: SECRET };
+    await createModelRouteAdmin({ grantsDir: dir, env }).set("acme", "openai");
+    for (const runtime of ["production", "unknown", undefined]) {
+      await expect(createBranchRoute(dir, false, { ...env, LEAF_STANDARD_SERVICES_ENV: runtime })("acme"))
+        .rejects.toThrow(TenantProviderConfigError);
+    }
+    const resolve = createBranchRoute(dir, false, env);
+    expect(await resolve("other")).toBeNull();
+    const { runner } = (await resolve("acme"))!;
+    const read = vi.fn(() => "repo");
+    const submit = vi.fn<BranchAuthorInput["submitBranchToolProposal"]>();
+    const observe = vi.fn();
+    const input: BranchAuthorInput = {
+      description: "draw", systemPrompt: "shared", repoDir: dir, onOpenAiUsage: observe,
+      grant: { kind: "api_key", apiKey: "unused" },
+      fsTenantRepo: { root: dir, readFile: read, exists: () => true, listDir: () => [] },
+      submitBranchToolProposal: submit,
+    };
+    const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error(SECRET));
+    const stream = (name: string, args: unknown, id: string, tokens = 10) => {
+      const response = { status: "completed", usage: { input_tokens: tokens, output_tokens: 2 },
+        output: [{ type: "function_call", name, call_id: id, arguments: JSON.stringify(args) }] };
+      request.mockResolvedValueOnce(new Response("data: " + JSON.stringify({ type: "response.completed", response }) + "\n\n",
+        { headers: { "Content-Type": "text/event-stream" } }));
+    };
+    try {
+      await expect(runner({ ...input, budgetUsd: 1 })).rejects.toThrow("author_budget_exhausted");
+      expect(request).not.toHaveBeenCalled();
+      stream("Bash", {}, "bad");
+      await expect(runner(input)).rejects.toThrow("tool denied");
+      stream("fs_tenant_repo", { action: "read", path: "a" }, "expensive", 500001);
+      await expect(runner(input)).rejects.toThrow("spend cap");
+      expect(observe).toHaveBeenLastCalledWith({ input_tokens: 500001, output_tokens: 2 });
+      expect(read).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+      for (const [code, category] of [["rate_limit_exceeded", "rate_limited"], ["insufficient_quota", "quota_exhausted"]]) {
+        request.mockResolvedValueOnce(Response.json({ error: { code, message: SECRET } }, { status: 429 }));
+        const error = await runner(input).catch(e => e);
+        expect(carriedFailureCategory(error)).toBe(category);
+        expect(String(error)).not.toContain(SECRET);
+      }
+    } finally {
+      request.mockRestore();
+    }
   });
 
   it("isolates OpenAI from Claude grants and requires explicit staging for OpenAI, mini and loopback", async () => {

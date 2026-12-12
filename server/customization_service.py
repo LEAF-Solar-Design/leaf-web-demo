@@ -307,6 +307,35 @@ def _finite_cost(value: Any) -> float | None:
 _HARNESS_PRE_MODEL_REFUSAL_STATUSES = frozenset({400, 401, 403, 404, 409, 429})
 
 
+def _record_openai_author_turns(tenant_id: str, change: ChangeSet, body: Any, *, failed: bool) -> None:
+    """Meter the paid model steps of this stage invocation, including refused proposals."""
+    turns = body.get("openai_author_turns") if isinstance(body, dict) else None
+    if not isinstance(turns, list) or not turns or len(turns) > 24:
+        return
+    try:
+        import agent_ledger
+        import api_cost_meter
+        for step in turns:
+            if not isinstance(step, dict):
+                continue
+            incoming, outgoing = step.get("input_tokens"), step.get("output_tokens")
+            if not all(type(n) is int and 0 <= n < 10**15 for n in (incoming, outgoing)):
+                continue
+            fields = api_cost_meter.usage_record_fields({
+                "provider": "openai", "model": "gpt-5",
+                "input_tokens": incoming, "output_tokens": outgoing,
+                "cost_tokens": incoming + outgoing,
+            }, dispatch_source=None)
+            agent_ledger.append({
+                "tenant_id": tenant_id, "session_id": change.change_set_id,
+                "turn_id": str(uuid4()), "tools_called": ["branch_author"],
+                "stop_reason": "error" if failed else "end_turn", **fields,
+            })
+    except Exception:
+        # Metering is best effort. Never retry a staged mutation over a ledger failure.
+        logging.getLogger(__name__).warning("Branch author usage unavailable")
+
+
 def _author_cost_usd(body: Any) -> float | None:
     """The harness author spend: top-level author_cost_usd, else telemetry.total_cost_usd."""
     if not isinstance(body, Mapping):
@@ -3241,6 +3270,11 @@ class CustomizationService:
         # fixed authored constant.
         if body.get("grant_required") is True:
             return True, cleaned
+        if body.get("errorCode") == "llm_rate_limited":
+            delay = body.get("retry_after_s")
+            if type(delay) is int and 0 <= delay <= 999999:
+                return True, f"The model rate limit was reached. Try again in {delay} seconds."
+            return True, "The model rate limit was reached. Try again shortly."
         if body.get("errorCode") == "llm_quota_exhausted":
             return True, cleaned
         if any(p.fullmatch(cleaned) for p in cls._SAFE_HARNESS_REASONS):
@@ -3376,6 +3410,8 @@ class CustomizationService:
                     raise StageBaseMismatchError()
             response.raise_for_status()
             body = response.json()
+            if target == "branch":
+                _record_openai_author_turns(tenant_id, change, body, failed=False)
         except StageBaseMismatchError:
             raise
         except Exception as exc:
@@ -3388,6 +3424,8 @@ class CustomizationService:
                     failed_body = response.json()
                 except Exception:  # noqa: BLE001 - an unparseable body reports no spend
                     failed_body = None
+                if target == "branch":
+                    _record_openai_author_turns(tenant_id, change, failed_body, failed=True)
                 spent = _author_cost_usd(failed_body)
                 failed_error = failed_body.get("error") if isinstance(failed_body, dict) else None
                 # Money path (F13), fails toward charging: $0 only for a refusal that is
