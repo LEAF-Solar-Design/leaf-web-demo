@@ -515,9 +515,13 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
     with _Tx(conn) as cur:
         cur.execute("INSERT INTO studio_accounts (org_id) VALUES (%s) "
                     "ON CONFLICT (org_id) DO NOTHING", (org,))
-        row = cur.execute("SELECT stripe_customer FROM studio_accounts WHERE org_id = %s",
+        row = cur.execute("SELECT stripe_customer, status FROM studio_accounts WHERE org_id = %s",
                           (org,)).fetchone()
-    customer = row["stripe_customer"] if row else None
+        if row is None:
+            raise CheckoutRefused("Studio billing account unavailable")
+        if row["status"] not in ("inactive", "canceled"):
+            raise CheckoutRefused("This workspace already has a subscription. Use Manage billing.")
+    customer = row["stripe_customer"]
     if customer is None:
         created = _stripe_post("/v1/customers", [("metadata[org_id]", str(org))],
                                api_key=key, idempotency_key=f"cust:{org}", http=http)
