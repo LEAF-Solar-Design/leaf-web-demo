@@ -396,7 +396,8 @@ export function createModelRouteAdmin(options: {
         const { preset, model, effort } = route;
         state.gateway = { preset, model, ...(effort ? { effort } : {}),
           author_supported: env.LEAF_STUDIO_GATEWAY_AUTHOR === "1" &&
-            presets.some(p => p.id === preset && p.available) && model === (preset === "openrouter" ? "openai/gpt-5" : "gpt-5") };
+            presets.some(p => p.id === preset && p.available) && (await catalog(tenantId, preset, env, fetchImpl)
+              .catch(() => [])).some(m => m.id === model && m.author_supported) };
       }
     }
     return state;
@@ -412,7 +413,6 @@ export function createModelRouteAdmin(options: {
       await resolveGateway(tenantId, parsed.data, env, false, fetchImpl);
       await store.selectGateway(tenantId, { provider: "gateway", preset, model,
         ...(effort ? { effort } : {}), updated_at: new Date().toISOString() });
-      invalidate(tenantId);
       return get(tenantId);
     }
     if (choice === "claude") {
@@ -438,6 +438,6 @@ export function createModelRouteAdmin(options: {
     const id = preset.safeParse(value);
     if (!id.success) throw new ProviderError("invalid_gateway_preset", 400);
     const models = await catalog(tenant, id.data, env, fetchImpl);
-    return { models: models.map(m => ({ ...m, author_supported: m.author_supported && env.LEAF_STUDIO_GATEWAY_AUTHOR === "1" })) };
+    return { models: models.map(({ rate, author, ...m }) => ({ ...m, author_supported: m.author_supported && env.LEAF_STUDIO_GATEWAY_AUTHOR === "1" })) };
   } };
 }

@@ -24,6 +24,14 @@ describe("BYOK wire allowlist", () => {
     const env = { LEAF_STUDIO_PROVIDER_MAX_USD: "2", LEAF_TURN_BUDGET_MAX_USD: "1" };
     const identity = { provider: "openai" as const, model: "gpt-5" };
     expect(() => ceiling({})).toThrow("Provider spend cap not configured.");
+    const priced = new ProviderSpend({ provider: "gateway", model: "vendor/chat" },
+      { input: 0.3, cached: 0.1, output: 1, window: 100000,
+        tiers: [{ minPrompt: 200, input: 0.33, cached: 0.1, output: 1.1 }], reservePrice: { prompt: 0.33, completion: 1.1 } },
+      ceiling(env, 0.0341));
+    expect(priced.reserve()).toBe(1000);
+    expect(priced.settle({ input_tokens: 100, output_tokens: 50, cost: 0 }).total_cost_usd).toBe(0.00008);
+    priced.reserve();
+    expect(priced.settle({ input_tokens: 200, output_tokens: 50 }).total_cost_usd).toBe(0.000121);
     const gateway = new ProviderSpend({ provider: "gateway", model: "gpt-5" }, rates["gpt-5"], ceiling(env));
     gateway.reserve();
     expect(gateway.settle({ input_tokens: 1000, output_tokens: 100, cost: 0.0001 }))

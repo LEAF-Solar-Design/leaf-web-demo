@@ -109,13 +109,11 @@ export async function directStep({ spend, gateway, apiKey }: Direct, instruction
     input: Item[], tools: Item[], signal: AbortSignal, onText: (text: string) => void,
     observe?: (row: ReturnType<ProviderSpend["summary"]>) => void): Promise<Step> {
   signal.throwIfAborted();
-  const router = gateway?.preset === "openrouter";
   const model = spend.identity.model;
   const body = gateway ? {
     model, messages: messages(instructions, input), stream: true, stream_options: { include_usage: true },
     tools: tools.map(({ name, description, parameters }) => ({ type: "function", function: { name, description, parameters } })),
-    ...(router ? { provider: { only: ["OpenAI"], require_parameters: true, allow_fallbacks: false,
-      max_price: { prompt: gateway.rate.input, completion: gateway.rate.output, request: 0 } } } : {}),
+    provider: gateway.provider,
     ...(gateway.effort ? { reasoning: { effort: gateway.effort } } : {}), max_completion_tokens: spend.reserve(),
   } : { model, instructions, input, tools, parallel_tool_calls: false, store: false, stream: true,
     include: ["reasoning.encrypted_content"], max_output_tokens: spend.reserve() };

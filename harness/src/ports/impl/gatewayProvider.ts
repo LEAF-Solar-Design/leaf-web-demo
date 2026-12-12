@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { isStagingDeployment, tenantBase } from "./tenantProviderStore.js";
-import { ProviderError, ceiling, rates, type RatedModel } from "./providerSpend.js";
+import { ProviderError, ceiling } from "./providerSpend.js";
+import { gatewayPolicy } from "./gatewayModelPolicy.js";
 
 const presets = Object.freeze({
   openrouter: Object.freeze({ label: "OpenRouter", models: "https://openrouter.ai/api/v1/models",
@@ -47,37 +48,82 @@ function binding(tenant: string, id: Preset, env: NodeJS.ProcessEnv) {
 export function gatewayOptions(tenant: string, env: NodeJS.ProcessEnv) {
   return preset.options.map(id => ({ id, label: presets[id].label, available: !!binding(tenant, id, env) }));
 }
+const amount = z.union([z.number(), z.string().regex(/^\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/).transform(Number)])
+  .pipe(z.number().nonnegative());
+const positive = z.number().int().positive();
+const textPrices = z.object({
+  prompt: amount.optional(), completion: amount.optional(), input_cache_read: amount.optional(),
+  internal_reasoning: amount.optional(), request: amount.optional(),
+}).catchall(amount);
+const utcTime = z.number().int().min(0).max(2359).refine(t => t % 100 < 60);
+const override = textPrices.extend({
+  min_prompt_tokens: positive.optional(), utc_start: utcTime.optional(), utc_end: utcTime.optional(),
+  utc_days: z.array(z.enum(["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"])).optional(),
+});
 const metadata = z.object({
-  id: z.string(), supported_parameters: z.array(z.string()).optional(),
+  id: z.string().regex(/^[a-zA-Z0-9._:/-]{1,128}$/), supported_parameters: z.array(z.string()).optional(),
   architecture: z.object({ output_modalities: z.array(z.string()) }).optional(),
   capabilities: z.object({ tools: z.object({ supported: z.boolean() }),
     output: z.object({ text: z.boolean() }).optional() }).optional(),
-  api: z.object({ type: z.string() }).optional(), api_family: z.string().optional(),
-  output_modalities: z.array(z.string()).optional(), context_length: z.number().int().positive().optional(),
-  pricing: z.record(z.string(), z.union([z.string(), z.number()])).optional(),
+  api: z.object({ type: z.string().optional(), "chat-completions": z.object({}).optional() }).optional(),
+  api_family: z.string().optional(), output_modalities: z.array(z.string()).optional(),
+  modalities: z.object({ output: z.array(z.string()) }).optional(),
+  context_length: positive.optional(),
+  top_provider: z.object({ max_completion_tokens: positive.nullish() }).optional(),
+  limit: z.object({ context: positive, output: positive.optional() }).optional(),
+  pricing: textPrices.extend({ overrides: z.array(override).optional() }).optional(),
+  cost: z.object({ text: z.object({
+    input: z.object({ price: amount, cache: z.object({ read: amount.optional() }).optional() }),
+    output: z.object({ price: amount }),
+  }) }).optional(),
 });
+
 function normalize(raw: unknown, id: Preset) {
   const m = metadata.safeParse(raw).data;
-  if (!m) return;
+  if (!m || /(?:^|[:-])free(?:$|:)/i.test(m.id)) return;
   const router = id === "openrouter";
-  const name = router ? m.id.replace(/^openai\//, "") : m.id;
-  if ((router && m.id !== "openai/" + name) || !Object.hasOwn(rates, name)) return;
-  const rate = rates[name as RatedModel];
-  if ((m.context_length ?? rate.window) > rate.window) return;
-  if (router) {
-    if (!m.supported_parameters?.includes("tools") || !m.architecture?.output_modalities.includes("text")) return;
-  } else if (!m.capabilities?.tools.supported || !(m.capabilities.output?.text || m.output_modalities?.includes("text")) ||
-      !["chat_completions", "openai-chat", "openai-compatible"].includes(m.api_family ?? m.api?.type ?? "")) return;
-  if (!m.pricing || m.pricing.prompt === undefined || m.pricing.completion === undefined) return;
-  if (!Object.entries(m.pricing).every(([key, value]) => {
-      if (typeof value === "string" && !value.trim()) return false;
-      const limit = key === "prompt" ? rate.input : key === "input_cache_read" ? rate.cached :
-        key === "completion" ? rate.output : 0;
-      return Number(value) >= 0 && Number(value) * 1e6 <= limit;
-    })) return;
-  return { id: m.id, label: m.id, supports_tools: true, author_supported: name === "gpt-5",
-    efforts: name === "gpt-5" && router && m.supported_parameters?.includes("reasoning") ? ["low","medium","high"] : [],
-    context_length: m.context_length ?? rate.window };
+  const tools = m.supported_parameters?.some(p => p === "tools" || p === "functions");
+  const output = m.architecture?.output_modalities ?? m.output_modalities ?? m.modalities?.output;
+  if (output && !output.includes("text")) return;
+  if (router ? !tools : !(tools ?? m.capabilities?.tools.supported) ||
+      (!m.api?.["chat-completions"] &&
+       !["chat_completions", "openai-chat", "openai-compatible"].includes(m.api_family ?? m.api?.type ?? ""))) return;
+
+  // Zen native cost is already USD/Mtok. OpenRouter (and legacy Zen pricing) use USD/token.
+  const zen = !router && m.cost?.text;
+  const prices = zen ? { prompt: zen.input.price, completion: zen.output.price,
+    input_cache_read: zen.input.cache?.read, overrides: [], request: 0, internal_reasoning: 0 } : m.pricing;
+  if (!prices?.prompt || !prices.completion || prices.request) return;
+  const scale = zen ? 1 : 1e6;
+  // Price the actual prompt at settlement, but reserve for the highest possible tier.
+  const tiers = [];
+  for (const tier of prices.overrides ?? []) {
+    if (!tier.prompt || !tier.completion || tier.request) return;
+    if ((tier.utc_start === undefined) !== (tier.utc_end === undefined) ||
+        !(tier.min_prompt_tokens || tier.utc_days?.length || tier.utc_start !== undefined)) return;
+    tiers.push({ minPrompt: tier.min_prompt_tokens ?? 0, start: tier.utc_start, end: tier.utc_end,
+      days: tier.utc_days, input: tier.prompt * scale,
+      cached: (tier.input_cache_read ?? tier.prompt) * scale,
+      output: Math.max(tier.completion, tier.internal_reasoning ?? prices.internal_reasoning ?? 0) * scale });
+  }
+  tiers.sort((a, b) => b.minPrompt - a.minPrompt);
+  const base = { input: prices.prompt * scale, cached: (prices.input_cache_read ?? prices.prompt) * scale,
+    output: Math.max(prices.completion, prices.internal_reasoning ?? 0) * scale };
+  const { chat, authors } = gatewayPolicy;
+  const all = [base, ...tiers];
+  if (all.some(t => t.input > chat.prompt || t.output > chat.completion || t.cached > t.input)) return;
+  const input = Math.max(...all.map(t => t.input));
+  const completion = Math.max(...all.map(t => t.output));
+  const entry = router ? authors.find(a => a.id === m.id) : undefined;
+  const window = m.context_length ?? m.limit?.context ?? entry?.context;
+  if (!window) return;
+  const author = entry && window <= entry.context && input <= entry.prompt && completion <= entry.completion
+    ? entry : undefined;
+  return { id: m.id, label: m.id, supports_tools: true, author_supported: !!author, author,
+    efforts: router && gatewayPolicy.reasoning.some(name => name === m.id) &&
+      m.supported_parameters?.includes("reasoning") ? ["low","medium","high"] : [],
+    context_length: window, rate: { ...base, tiers, window, reservePrice: { prompt: input, completion },
+      maxOutput: Math.min(chat.output, m.top_provider?.max_completion_tokens ?? m.limit?.output ?? window, window) } };
 }
 type Model = NonNullable<ReturnType<typeof normalize>>;
 const cache = new Map<string, { expires: number; hash: string; models: Model[] }>();
@@ -99,6 +145,8 @@ export async function catalog(tenant: string, id: Preset, env: NodeJS.ProcessEnv
     if (!response.ok) await upstreamError(response);
     const list = z.object({ data: z.array(z.unknown()).max(10000) }).parse(await response.json());
     const models = list.data.map(item => normalize(item, id)).filter((item): item is Model => !!item);
+    models.sort((a, b) => (a.author ? gatewayPolicy.authors.indexOf(a.author) : gatewayPolicy.authors.length)
+      - (b.author ? gatewayPolicy.authors.indexOf(b.author) : gatewayPolicy.authors.length));
     if (cache.size >= 128) cache.delete(cache.keys().next().value!);
     cache.set(slot, { hash, expires: Date.now() + 300000, models });
     return models;
@@ -118,7 +166,17 @@ export async function resolveGateway(tenant: string, route: Pick<GatewayRecord,"
   if (author && !model.author_supported) throw new ProviderError("provider_model_author_unsupported");
   if (route.effort && !model.efforts.includes(route.effort)) throw new ProviderError("invalid_effort", 400);
   if (binding(tenant, id, env) !== key) throw new ProviderError("provider_auth_unavailable");
-  return { apiKey: key, endpoint: presets[id].endpoint, preset: id, effort: route.effort,
-    rate: rates[model.id.replace(/^openai\//, "") as RatedModel], invalidate: () => invalidate(tenant) };
+  const pin = author ? model.author : undefined;
+  const { rate } = model;
+  const { chat, routing, version } = gatewayPolicy;
+  const max_price = {
+    prompt: pin?.prompt ?? Math.min(chat.prompt, rate.reservePrice.prompt * chat.margin),
+    completion: pin?.completion ?? Math.min(chat.completion, rate.reservePrice.completion * chat.margin),
+    request: 0,
+  };
+  const provider = id === "openrouter" ? { ...routing, ...(pin ? { order: pin.order } : {}), max_price } : undefined;
+  return { apiKey: key, endpoint: presets[id].endpoint, preset: id, effort: route.effort, provider,
+    rate: { ...rate, version, reservePrice: provider?.max_price ?? rate.reservePrice,
+      maxOutput: Math.min(rate.maxOutput, pin?.output ?? chat.output) }, invalidate: () => invalidate(tenant) };
 }
 export type Gateway = Awaited<ReturnType<typeof resolveGateway>>;

@@ -1,3 +1,4 @@
+import { resolveGateway } from "../src/ports/impl/gatewayProvider.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -317,7 +318,7 @@ describe("model route & offline fallback", () => {
 
   it.each(["openrouter", "opencode_zen"])("isolates and settles %s workspace calls", async preset => {
     const router = preset === "openrouter";
-    const model = router ? "openai/gpt-5" : "gpt-5";
+    const model = router ? "vendor/chat" : "zen-chat";
     const key = "STUDIO_GATEWAY_" + preset.toUpperCase() + "_KEY_";
     const env: NodeJS.ProcessEnv = { LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1",
       LEAF_STUDIO_GATEWAY_AUTHOR: "1", LEAF_STUDIO_PROVIDER_MAX_USD: "2", [key + "61636D65"]: SECRET };
@@ -326,15 +327,30 @@ describe("model route & offline fallback", () => {
     const selection = { choice: "gateway", preset, model };
     const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
       expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + env[key + "61636D65"]);
-      if (String(url).endsWith("/models")) return Response.json({ data: [{ id: model,
-        architecture: { output_modalities: ["text"] }, supported_parameters: ["tools"],
-        pricing: { prompt: "0.00000125", completion: "0.00001" },
-        capabilities: { tools: { supported: true } }, output_modalities: ["text"], api_family: "chat_completions",
-      }, { id: "unsupported" }] });
+      if (String(url).endsWith("/models")) {
+        const row = { id: model, context_length: 128000,
+          architecture: { output_modalities: ["text"] }, supported_parameters: ["tools"],
+          pricing: { prompt: "0.00000125", completion: "0.00001" } };
+        return Response.json({ data: router ? [
+          row, { ...row, id: "qwen/qwen3-coder", pricing: { prompt: 3e-7, completion: 1e-6 } },
+          { ...row, id: "openai/gpt-5" }, { ...row, id: "vendor/chat:free" },
+          { ...row, id: "missing", pricing: { prompt: 1e-6 } },
+          { ...row, id: "zero", pricing: { prompt: 0, completion: 1e-6 } },
+          { ...row, id: "expensive", pricing: { prompt: 1e-6, completion: 41e-6 } },
+          { ...row, id: "unsupported", supported_parameters: [] },
+        ] : [{ id: model, capabilities: { tools: { supported: true } }, modalities: { output: ["text"] },
+          api: { "chat-completions": {} }, limit: { context: 128000, output: 4096 },
+          cost: { text: { input: { price: 1.25 }, output: { price: 10 } } } }] });
+      }
       expect(url).toBe(router ? "https://openrouter.ai/api/v1/chat/completions"
         : "https://opencode.ai/inference/openai/v1/chat/completions");
       const body = JSON.parse(String(init?.body));
-      if (router) expect(body.provider.require_parameters).toBe(true);
+      if (router) expect(body.provider).toEqual({ require_parameters: true, allow_fallbacks: false,
+        data_collection: "deny", max_price: { prompt: 1.375, completion: 11, request: 0 } });
+      else {
+        expect(body.provider).toBeUndefined();
+        expect(body.max_completion_tokens).toBe(4096);
+      }
       expect(body.model).toBe(model);
       const chunks = [{ choices: [{ delta: { content: "Hi" }, finish_reason: "stop" }] },
         { choices: [], usage: { prompt_tokens: 20, completion_tokens: 3, cost: 0.0001 } }];
@@ -350,6 +366,13 @@ describe("model route & offline fallback", () => {
         output_modalities: ["text"], api_family: "chat_completions" }] }));
       await expect(admin.set("acme", selection)).rejects.toThrow("provider_model_tools_required");
       expect((await admin.set("acme", selection)).choice).toBe("gateway");
+      expect(await admin.models!("acme", preset)).toMatchObject({ models: [
+        ...(router ? [{ id: "openai/gpt-5", author_supported: true },
+          { id: "qwen/qwen3-coder", author_supported: true }] : []),
+        { id: model, author_supported: false },
+      ] });
+      await expect(resolveGateway("acme", { preset: router ? "openrouter" : "opencode_zen", model }, env, true))
+        .rejects.toThrow("provider_model_author_unsupported");
       await expect(admin.set("acme", { ...selection, effort: "high" })).rejects.toThrow("invalid_effort");
       request.mockClear();
       await expect(resolve("acme", true)).rejects.toThrow("provider_credential_grant_conflict");
@@ -384,7 +407,7 @@ describe("model route & offline fallback", () => {
     const env = { LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1",
       LEAF_STUDIO_GATEWAY_AUTHOR: "1", LEAF_STUDIO_PROVIDER_MAX_USD: "1",
       STUDIO_GATEWAY_OPENROUTER_KEY_61636D65: SECRET };
-    const model = "openai/gpt-5";
+    const model = "qwen/qwen3-coder";
     const repo = join(dir, "repo");
     execFileSync("git", ["init", "-q", repo]);
     const proposal = { name: "count-blocks", version: "1.0.0", description: "Count drawing blocks.",
@@ -400,8 +423,11 @@ describe("model route & offline fallback", () => {
     const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
       if (String(url).endsWith("/models")) return Response.json({ data: [{ id: model,
         supported_parameters: ["tools"], architecture: { output_modalities: ["text"] },
-        pricing: { prompt: "0.00000125", completion: "0.00001" } }] });
-      const messages = JSON.parse(String(init?.body)).messages;
+        pricing: { prompt: "0.0000003", completion: "0.000001" } }] });
+      const { messages, provider, max_completion_tokens } = JSON.parse(String(init?.body));
+      expect(provider).toEqual({ order: ["deepinfra/turbo"], allow_fallbacks: false, data_collection: "deny",
+        require_parameters: true, max_price: { prompt: 0.3, completion: 1, request: 0 } });
+      expect(max_completion_tokens).toBe(8192);
       calls++;
       if (failFirst) {
         failFirst = false;
