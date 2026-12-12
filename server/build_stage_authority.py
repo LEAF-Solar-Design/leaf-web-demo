@@ -1,7 +1,7 @@
-"""Build-scoped stage authority for approved plan and studio_direct builds (C1).
+"""Build-scoped stage authority for worker-dispatched builds.
 
-An assistant plan build is admitted inside the conversation turn that
-consumed the plan approval, and that turn normally ends a few seconds later.
+An assistant build is admitted inside the conversation turn that
+consumed the approval, and that turn normally ends a few seconds later.
 The harness attaches standard services only when its author run starts, so
 borrowing the live turn races the turn's end and loses (409 turn_inactive,
 customization_author_job_failed).
@@ -15,12 +15,11 @@ only while all of these hold:
   live stage lease;
 - it is either a plan build whose stored plan bytes hash to its plan digest,
   and that plan's approval was granted and consumed in the change's origin
-  turn, by the change's author, with the same plan digest; or a build with no
-  plan fields at all, from a project-bound session whose policy is still
-  studio_direct, whose stored request matches its request fingerprint;
-- the origin turn is an ordinary conversation turn (a dedicated stage
-  authority turn already holds its own lifetime) that is either still active
-  for the author or ended cleanly with ``end_turn`` (a Stop refuses);
+  turn, by the change's author, with the same plan digest; or a fingerprinted
+  non-plan request backed by project-scoped studio_direct policy, an exact
+  consumed CAD confirmation, or a dedicated active CAD authority turn;
+- the origin turn is active for the author or an ordinary conversation
+  turn that ended cleanly with ``end_turn`` (a Stop refuses);
 - the absolute deadline ``created_at + turn_max_s + harness stage timeout``
   has not passed;
 - the author still resolves to the same platform tenant, and the live stage
@@ -100,7 +99,7 @@ def deadline_ms(change: Any) -> Optional[int]:
     return created + int((turn_runner.turn_max_s() + _harness_stage_timeout_s()) * 1000)
 
 
-def _origin_turn_refusal(change: Any) -> Optional[str]:
+def _origin_turn_refusal(change: Any, started: dict) -> Optional[str]:
     """None when the origin turn may back this build, else a closed code."""
     import customization_stage_grants
     import session_store
@@ -108,15 +107,19 @@ def _origin_turn_refusal(change: Any) -> Optional[str]:
 
     session_id, turn_id, tenant_id = (
         change.authority_session_id, change.authority_turn_id, change.tenant_id)
-    started = session_store.turn_started_data(session_id, turn_id, tenant_id)
-    if not isinstance(started, dict):
-        return "origin_turn_missing"
     if started.get("stage_authority") is True:
-        return "origin_turn_stage_authority"
+        from customization_service import _CAD_PACKAGE_ROOTS
+
+        if change.tool_target not in _CAD_PACKAGE_ROOTS:
+            return "origin_turn_stage_authority"
+        _LOG.info("build_stage_authority_dedicated_turn change_set=%s attempt=%s",
+                  change.change_set_id, change.stage_attempt)
     active = session_store.active_turn_subject(
         session_id, turn_id, tenant_id, turn_runner.turn_max_s())
     if active is not None:
         return None if active == change.author_subject else "origin_turn_other_subject"
+    if started.get("stage_authority") is True:
+        return "origin_turn_stage_authority"
     if customization_stage_grants.turn_ended_cleanly(session_id, turn_id, tenant_id):
         return None
     return "origin_turn_not_clean"
@@ -145,36 +148,71 @@ def _require_drawing_access(change: Any) -> None:
 
 
 def eligible(change: Any) -> bool:
-    """Whether a dispatch of this change should try to mint build authority.
-
-    A plan build always tries. A build without a plan tries only under a worker
-    lease in a studio_direct session: a synchronous stage holds no lease and
-    runs inside its own live turn, and so does a synchronous stage that holds
-    its own row (a sync-owned lease is never a worker lease).
-    """
+    """A worker CAD dispatch must mint even if its evidence is incomplete."""
+    from customization_service import _CAD_PACKAGE_ROOTS
     from customization_store import is_sync_stage_owner
 
-    if is_sync_stage_owner(getattr(change, "stage_lease_owner", None)):
+    owner = getattr(change, "stage_lease_owner", None)
+    if is_sync_stage_owner(owner):
+        _LOG.info("build_stage_authority_sync_owner change_set=%s attempt=%s",
+                  change.change_set_id, change.stage_attempt)
         return False
     if getattr(change, "plan_confirmation_id", None):
         return True
-    if not (getattr(change, "stage_lease_owner", None)
-            and getattr(change, "tenant_id", None)
-            and getattr(change, "authority_session_id", None)
-            and getattr(change, "authority_turn_id", None)):
+    if not owner:
+        _LOG.info("build_stage_authority_no_worker_lease change_set=%s attempt=%s",
+                  change.change_set_id, change.stage_attempt)
         return False
+    if getattr(change, "tool_target", None) in _CAD_PACKAGE_ROOTS:
+        return True
     import agent_gate
 
-    return agent_gate._studio_direct_session(change.tenant_id, change.authority_session_id)
+    return bool(change.tenant_id and change.authority_session_id and change.authority_turn_id
+                and agent_gate._studio_direct_session(change.tenant_id, change.authority_session_id))
 
 
-def _require_studio_direct_build(change: Any) -> None:
-    """Admit a build with no plan only from a project's studio_direct session."""
+def _require_non_plan_build(change: Any, started: dict) -> None:
     import agent_gate
     import session_store
-    from customization_service import _stage_request_matches
+    from customization_service import _CAD_PACKAGE_ROOTS, _stage_request_details, _stage_request_matches
 
+    if not _stage_request_matches(change):
+        raise BuildAuthorityDenied("request_fingerprint_mismatch")
+    if change.tool_target in _CAD_PACKAGE_ROOTS:
+        if started.get("stage_authority") is True:
+            # _origin_turn_refusal requires this held turn to remain active.
+            return
+        confirm = started.get("confirm")
+        if confirm is not None:
+            # The resume route consumes the card once and records its id on
+            # the new turn. Recheck that same decision at mint and attachment.
+            if not isinstance(confirm, dict) or confirm.get("approved") is not True:
+                raise BuildAuthorityDenied("confirmation_invalid")
+            cid = confirm.get("confirmation_id")
+            row = session_store.get_approval(cid) if isinstance(cid, str) and cid else None
+            if (not row or row.get("kind") != "author_tool"
+                    or row.get("tenant_id") != change.tenant_id
+                    or row.get("session_id") != change.authority_session_id
+                    or row.get("decided_by") != change.author_subject
+                    or row.get("decided") is not True or row.get("approved") is not True
+                    or row.get("consumed") is not True):
+                raise BuildAuthorityDenied("confirmation_invalid")
+            args = row.get("payload")
+            description, create_name = _stage_request_details(change)
+            # Match converseLoop's whitespace normalization and named creates.
+            if (not isinstance(args, dict) or args.get("target") != change.tool_target
+                    or args.get("mode", "build") != "build"
+                    or not isinstance(args.get("description"), str)
+                    or " ".join(args["description"].split()) != description
+                    or (args.get("target_tool_name") or "").strip()
+                    != (create_name or change.target_tool_name or "")):
+                raise BuildAuthorityDenied("confirmation_mismatch")
+            _LOG.info("build_stage_authority_confirmed change_set=%s attempt=%s",
+                      change.change_set_id, change.stage_attempt)
+            return
     if not agent_gate._studio_direct_session(change.tenant_id, change.authority_session_id):
+        _LOG.info("build_stage_authority_non_direct change_set=%s attempt=%s",
+                  change.change_set_id, change.stage_attempt)
         raise BuildAuthorityDenied("not_a_plan_build")
     # The policy row alone never qualifies: the session must also be bound to a
     # project of this tenant (routers/agent.py _studio_direct_scoped).
@@ -183,8 +221,6 @@ def _require_studio_direct_build(change: Any) -> None:
             or str(session.get("tenant_id")) != str(change.tenant_id)
             or session.get("project_id") is None or session.get("org_id") is None):
         raise BuildAuthorityDenied("not_a_plan_build")
-    if not _stage_request_matches(change):
-        raise BuildAuthorityDenied("request_fingerprint_mismatch")
 
 
 def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[str, str]:
@@ -193,6 +229,7 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
     import build_plan
     import customization_stage_grants
     import deps
+    import session_store
     from customization_models import ChangeState
 
     now = int(time.time() * 1000) if now_ms is None else now_ms
@@ -202,6 +239,10 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
         if not (change.author_subject and change.authority_session_id
                 and change.authority_turn_id):
             raise BuildAuthorityDenied("not_a_plan_build")
+        started = session_store.turn_started_data(
+            change.authority_session_id, change.authority_turn_id, change.tenant_id)
+        if not isinstance(started, dict):
+            raise BuildAuthorityDenied("origin_turn_missing")
         plan_fields = (change.plan_confirmation_id, change.plan_digest, change.plan_json)
         is_plan_build = any(plan_fields)
         if is_plan_build:
@@ -209,7 +250,7 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
             if not all(plan_fields):
                 raise BuildAuthorityDenied("not_a_plan_build")
         else:
-            _require_studio_direct_build(change)
+            _require_non_plan_build(change, started)
         from customization_store import is_sync_stage_owner
 
         # Only a worker lease backs build authority; a synchronous stage keeps
@@ -233,7 +274,7 @@ def check(change: Any, *, service: Any, now_ms: Optional[int] = None) -> tuple[s
             if (record.get("confirmation_id") != change.plan_confirmation_id
                     or build_plan.plan_digest(record["args"]["plan"]) != change.plan_digest):
                 raise BuildAuthorityDenied("plan_approval_mismatch")
-        origin = _origin_turn_refusal(change)
+        origin = _origin_turn_refusal(change, started)
         if origin is not None:
             raise BuildAuthorityDenied(origin)
         import trial_actor
@@ -279,7 +320,7 @@ def path_line(path: str, change: Any) -> None:
 
 
 def mint(service: Any, change: Any) -> Optional[str]:
-    """Name this exact claimed attempt's authority, or None to keep today's path.
+    """Name this exact claimed attempt's authority, or None on refusal.
 
     Re-reads the row so a stale claim snapshot (another attempt, a released
     lease) can never mint. An unreadable standalone drawing raises the existing
@@ -289,7 +330,12 @@ def mint(service: Any, change: Any) -> Optional[str]:
         fresh = service.store.get_change_set(
             tenant_id=change.tenant_id, change_set_id=change.change_set_id)
         if (fresh.stage_attempt != change.stage_attempt
-                or fresh.stage_lease_owner != change.stage_lease_owner):
+                or fresh.stage_lease_owner != change.stage_lease_owner
+                or fresh.tenant_id != change.tenant_id or fresh.change_set_id != change.change_set_id
+                or fresh.author_subject != change.author_subject
+                or fresh.authority_session_id != change.authority_session_id
+                or fresh.authority_turn_id != change.authority_turn_id
+                or fresh.request_fingerprint != change.request_fingerprint):
             raise BuildAuthorityDenied("attempt_changed")
         check(fresh, service=service)
     except BuildAuthorityDenied as exc:
@@ -304,7 +350,7 @@ def mint(service: Any, change: Any) -> Optional[str]:
             refusal.harness_not_called = True
             raise refusal from exc
         return None
-    except Exception as exc:  # noqa: BLE001 - fail closed to today's path
+    except Exception as exc:  # noqa: BLE001 - fail closed
         _LOG.warning("build_stage_authority_not_minted change_set=%s attempt=%s code=unavailable cause=%s",
                      change.change_set_id, change.stage_attempt, type(exc).__name__)
         return None

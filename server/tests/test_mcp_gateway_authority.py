@@ -1294,8 +1294,8 @@ def test_minted_subject_id_satisfies_the_vendored_id_contract(authority):
     assert "|" not in body["identity"]["subject_id"]
 
 
-def studio_direct_revision(authority_session_id, tmp_path, monkeypatch):
-    """One worker-leased studio_direct revision, admitted by the still-open TURN.
+def worker_build(authority_session_id, tmp_path, monkeypatch, *, branch=False, mismatch=False):
+    """One worker-leased direct revision or confirmed Branch create, admitted by the still-open TURN.
 
     Returns (service, claimed change, session scope); mutating the scope moves
     the session out of its project."""
@@ -1332,18 +1332,28 @@ def studio_direct_revision(authority_session_id, tmp_path, monkeypatch):
         customization_service.CustomizationService, "configured", lambda: service
     )
 
-    session_policy.set_policy(authority_session_id, TENANT, "studio_direct")
+    session_policy.set_policy(authority_session_id, TENANT, "confirm_all" if branch else "studio_direct")
     description = "Change that tool so the label text height is 3 instead of 1.5"
-    session_store.append_event(
-        authority_session_id, TURN, "turn_started", {"text": description}
-    )
+    started = {"text": description}
+    if branch:
+        description = "Build a rectangle tool"
+        session_store.create_approval(
+            "confirm-a", authority_session_id, TENANT, "proposal", None, None, None,
+            None, "author_tool", {"target": "branch", "description":
+                                 "Build another tool" if mismatch else description}, 300,
+        )
+        session_store.decide_approval("confirm-a", True, by=SUBJECT)
+        session_store.consume_approval("confirm-a", authority_session_id, TENANT, decided_by=SUBJECT)
+        started = {"confirm": {"confirmation_id": "confirm-a", "approved": True}}
+    session_store.append_event(authority_session_id, TURN, "turn_started", started)
     change, _created = service.store.reserve_stage(
         tenant_id=TENANT, idempotency_key="revise-a", base_commit="a" * 40,
         desired_platform_release="release-a", workspace_contract_digest="d" * 64,
-        author_subject=SUBJECT, change_kind="revise",
-        target_tool_name="module-count-per-array", request_description=description,
+        author_subject=SUBJECT, change_kind="create" if branch else "revise",
+        tool_target="branch" if branch else None,
+        target_tool_name=None if branch else "module-count-per-array", request_description=description,
         request_fingerprint=customization_service._stage_request_fingerprint(
-            description, None
+            description, "branch" if branch else None
         ),
         authority_session_id=authority_session_id, authority_turn_id=TURN,
     )
@@ -1381,26 +1391,17 @@ def exchange_author_attachment(client, authority_session_id, authority_turn_id):
     )
 
 
-def test_internal_exchange_accepts_studio_direct_revision_build_authority_after_turn_end(
-    authority, tmp_path, monkeypatch
+@pytest.mark.parametrize("branch", [False, True], ids=["studio_direct", "confirmed_branch"])
+def test_internal_exchange_accepts_worker_build_authority_after_turn_end(
+    authority, tmp_path, monkeypatch, branch
 ):
-    """A studio_direct revision is queued without a plan, so its worker used to
-    borrow the turn that admitted it and lose the race with that turn's end."""
     client, authority_session_id, kms = authority
-    service, claimed, _scope = studio_direct_revision(
-        authority_session_id, tmp_path, monkeypatch
+    service, claimed, _scope = worker_build(
+        authority_session_id, tmp_path, monkeypatch, branch=branch
     )
-    end_origin_turn(authority_session_id)
-
-    borrowed = exchange_author_attachment(client, authority_session_id, TURN)
-    assert borrowed.status_code == 409
-    assert borrowed.json()["detail"] == "the named tenant session and turn are not active"
-    assert kms.sign_calls == []
-
-    assert build_stage_authority.eligible(claimed) is True
-    bsa_id = build_stage_authority.mint(service, claimed)
-    assert bsa_id == f"bsa.{claimed.change_set_id}.{claimed.stage_attempt}"
-
+    if not branch:
+        end_origin_turn(authority_session_id)
+    bsa_id = f"bsa.{claimed.change_set_id}.{claimed.stage_attempt}"
     posts = []
 
     def post(url, *, headers, json, timeout):
@@ -1420,8 +1421,16 @@ def test_internal_exchange_accepts_studio_direct_revision_build_authority_after_
     assert headers["X-Authority-Session-Id"] == authority_session_id
     assert headers["X-Authority-Turn-Id"] == bsa_id
     assert "X-Author-Services" not in headers
-    assert sent["targetToolName"] == "module-count-per-array"
+    if branch:
+        assert sent["target"] == "branch"
+        end_origin_turn(authority_session_id)
+    else:
+        assert sent["targetToolName"] == "module-count-per-array"
 
+    borrowed = exchange_author_attachment(client, authority_session_id, TURN)
+    assert borrowed.status_code == 409
+    assert borrowed.json()["detail"] == "the named tenant session and turn are not active"
+    assert kms.sign_calls == []
     response = exchange_author_attachment(client, authority_session_id, bsa_id)
     assert response.status_code == 200, response.text
     claims = decode(
@@ -1432,6 +1441,18 @@ def test_internal_exchange_accepts_studio_direct_revision_build_authority_after_
     assert claims["authority_turn_id"] == bsa_id
     assert claims["runner_profile_id"] == "author"
     assert claims["subject_id"] == SAFE_SUBJECT
+
+
+def test_branch_build_authority_mismatch_never_borrows_active_turn(authority, tmp_path, monkeypatch):
+    _, sid, _ = authority
+    service, claimed, _ = worker_build(sid, tmp_path, monkeypatch, branch=True, mismatch=True)
+    assert deps.active_stage_author_subject(TENANT, sid, TURN) == SUBJECT
+    monkeypatch.setattr("requests.post", lambda *a, **kw: pytest.fail("harness called"))
+    with pytest.raises(customization_service.CustomizationServiceError) as refused:
+        service.dispatch_stage(claimed)
+    assert refused.value.code == "stage_authority_invalid"
+    assert refused.value.harness_not_called is True
+    assert "not started" in customization_service.CUSTOMIZATION_ERROR_MESSAGES[refused.value.code]
 
 
 @pytest.mark.parametrize(
@@ -1449,7 +1470,7 @@ def test_internal_exchange_rejects_studio_direct_build_authority_fail_closed(
     authority, tmp_path, monkeypatch, scenario, code
 ):
     client, authority_session_id, kms = authority
-    service, claimed, scope = studio_direct_revision(
+    service, claimed, scope = worker_build(
         authority_session_id, tmp_path, monkeypatch
     )
     bsa_id = build_stage_authority.authority_id_for(claimed)
@@ -1517,7 +1538,7 @@ def test_sync_stage_owns_its_row_so_no_second_author_job_runs_or_rides_free(tmp_
             tenant_id=TENANT, idempotency_key=key, base_commit="a" * 40,
             desired_platform_release="release-a", workspace_contract_digest="d" * 64,
             author_subject=SUBJECT, change_kind="create", target_tool_name=None,
-            request_description="a rectangle tool", request_fingerprint="f" * 64,
+            tool_target="branch", request_description="a rectangle tool", request_fingerprint="f" * 64,
             authority_session_id="sess-a", authority_turn_id=TURN,
         )
         return change
@@ -1530,6 +1551,14 @@ def test_sync_stage_owns_its_row_so_no_second_author_job_runs_or_rides_free(tmp_
     assert first.stage_lease_owner == f"{SYNC_STAGE_OWNER_PREFIX}first"
     # A sync lease is never worker build authority: the live turn backs it.
     assert build_stage_authority.eligible(first) is False
+    with monkeypatch.context() as sync:
+        sync.setattr(deps, "active_stage_author_subject", lambda *_: SUBJECT)
+        sync.setattr(customization_service, "_harness_config", lambda: ("http://harness.invalid", "secret"))
+        sync.setattr("requests.post", lambda url, **kw: posts.append(kw["headers"]) or SimpleNamespace(
+            status_code=200, raise_for_status=lambda: None, json=lambda: {},
+        ))
+        service.dispatch_stage(first)
+        assert posts.pop()["X-Authority-Turn-Id"] == TURN
     assert customization_stage_worker.run_once("worker-1", service=service) is False
     assert service._claim_sync_stage(first, f"{SYNC_STAGE_OWNER_PREFIX}second") is None
 
