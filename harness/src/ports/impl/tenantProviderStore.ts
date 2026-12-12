@@ -189,8 +189,13 @@ export function allowedProviderHosts(env: NodeJS.ProcessEnv): ReadonlySet<string
   return new Set(hosts.filter(host => miniHostPermitted(host, env)));
 }
 
+// Loopback LLMs: staging deployments, or an explicit local/test/dev run such as
+// scripts/start-local.py (LEAF_RUNTIME_ENV=local). Deployed images default to
+// LEAF_RUNTIME_ENV=production, so a deployed task cannot reach the local branch.
+const LOCAL_RUNTIME_ENVS = new Set(["local", "test", "development"]);
 export function loopbackLlmAllowed(env: NodeJS.ProcessEnv): boolean {
-  return isStagingDeployment(env) && env.LEAF_ALLOW_LOOPBACK_LLM?.trim() === "1";
+  if (env.LEAF_ALLOW_LOOPBACK_LLM?.trim() !== "1") return false;
+  return isStagingDeployment(env) || LOCAL_RUNTIME_ENVS.has(env.LEAF_RUNTIME_ENV ?? "");
 }
 
 export function isLoopbackHostname(hostname: string): boolean {

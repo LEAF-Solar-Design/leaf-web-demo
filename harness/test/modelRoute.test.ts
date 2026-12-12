@@ -26,6 +26,7 @@ import {
   TenantProviderUnavailableError,
   createModelRouteAdmin,
   localMiniAvailable,
+  loopbackLlmAllowed,
   probeProviderHealth,
   resetProviderHealthCache,
 } from "../src/ports/impl/tenantProviderStore.js";
@@ -294,6 +295,10 @@ describe("model route & offline fallback", () => {
       await expect(grants.getGrant("alias")).rejects.toThrow("local mini requires staging");
       await expect(grants.getGrant("loop")).rejects.toThrow("loopback not allowed");
     }
+    // scripts/start-local.py: LEAF_RUNTIME_ENV=local + explicit opt-in keeps its loopback model.
+    expect(loopbackLlmAllowed({ LEAF_RUNTIME_ENV: "local", LEAF_ALLOW_LOOPBACK_LLM: "1" })).toBe(true);
+    expect(loopbackLlmAllowed({ LEAF_RUNTIME_ENV: "local" })).toBe(false);
+    expect(loopbackLlmAllowed({ LEAF_RUNTIME_ENV: "production", LEAF_ALLOW_LOOPBACK_LLM: "1" })).toBe(false);
   });
 
   it("probe down makes routedGrant throw TenantProviderUnavailableError; up returns labeled api_key grant", async () => {
