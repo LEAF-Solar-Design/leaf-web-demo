@@ -57,7 +57,7 @@ import { ProjectRepositoryEditCoordinator, ProjectRepositoryEditSettlementUnavai
 import { authorProjectSource, type ProjectSourceAuthorDependencies } from "./agent/projectSourceAuthoring.js";
 import { SdkProjectVideoInspector } from "./agent/projectVideoInspection.js";
 import { SdkRepoEditor } from "./vendor/mushy-author/ports/impl/repoEditRunner.js";
-import { redactTokens } from "./redact.js";
+import { redactRequestError, redactTokens } from "./redact.js";
 import { createFileStoreProbe, createReadinessCheck } from "./storeReadiness.js";
 import type { StoreReadiness } from "./storeReadiness.js";
 import { GrantPoolUnavailableError, GrantRequiredError } from "./ports/impl/oauthGrantProvider.js";
@@ -1975,10 +1975,8 @@ export function createHarness(ports: HarnessPorts, opts?: {
 
       return send(res, 404, { error: { message: `no route for ${method} ${path}` } });
     } catch (err) {
-      // Diagnostic: full stack to stderr, token-redacted (defense in depth — no
-      // designed path puts a grant in an error message, but a thrown string is
-      // arbitrary and this line must never be the leak).
-      console.error("[harness] request error:", redactTokens((err as Error).stack ?? String(err)));
+      // Log only the fixed code for resolver failures, scrub other stacks as usual.
+      console.error("[harness] request error:", redactRequestError(err));
       // Missing per-tenant grant -> a clean 401 with a machine-detectable marker the app
       // proxy maps to GRANT_REQUIRED (frontend prompts "sign in with Claude"). No token.
       if (err instanceof BadMessageError) return send(res, 400, { error: { message: err.message } });

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AgentGrant, GrantLease, OAuthGrantProvider } from "../index.js";
+import { recordTenantModelGrant } from "./leafStandardServicesResolver.js";
 import {
   FileTenantProviderStore, isOpenAiChat, deploymentProviderOverride, isLoopbackHostname, loopbackLlmAllowed,
   LOCAL_MINI_PRESET, probeProviderHealth, TenantProviderConfigError,
@@ -26,7 +27,10 @@ export class TenantAnthropicGrantProvider implements OAuthGrantProvider {
     if (inner.acquireGrant) {
       this.acquireGrant = async (tenantId: string): Promise<GrantLease> => {
         const own = await this.routedGrant(tenantId);
-        if (own) return { grant: own, account_id: "tenant-provider", lease_id: `tenant-provider:${randomUUID()}` };
+        if (own) {
+          recordTenantModelGrant(tenantId, own);
+          return { grant: own, account_id: "tenant-provider", lease_id: `tenant-provider:${randomUUID()}` };
+        }
         return inner.acquireGrant!(tenantId);
       };
     }
