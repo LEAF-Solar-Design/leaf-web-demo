@@ -3854,7 +3854,10 @@ export default function App() {
     return authorStage.stage(description, targetToolName, opts)
   }, [authorStage.stage])
 
+  const refreshAuthorCost = useRef(null)
+  refreshAuthorCost.current = meter.enabled ? meter.refresh : null
   const onTourAuthorSettled = useCallback((signal) => {
+    refreshAuthorCost.current?.()
     if (mock && tourOn && TOUR_STEPS[tourStepRef.current]?.id === 'author' && signal === authorSignal) {
       setTourLanded(true)
     }

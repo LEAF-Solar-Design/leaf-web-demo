@@ -669,3 +669,23 @@ def test_api_cost_store_parity(monkeypatch, tmp_path):
     assert not overflow
     options = dict(now=now, recent_limit=5, truncated=False)
     assert summarize_cost(pg, **options) == summarize_cost(legacy, **options)
+
+
+def test_workspace_provider_settlement_is_not_a_claude_mount():
+    from api_cost_meter import usage_record_fields, summarize_cost
+    from api_prices import estimate_turn_cost
+    from agent_ledger import sanitize_usage
+
+    usage = dict(provider="openai", model="gpt-5", input_tokens=1000, output_tokens=100,
+                 cache_read_input_tokens=200, provider_request_id="test-request")
+    assert estimate_turn_cost(usage)["cost_usd"] == "0.002025000"
+    usage.update(provider="gateway", gateway_preset="openrouter", model="openai/gpt-5",
+                 total_cost_usd=0.002, cost_source="provider")
+    row = sanitize_usage(dict(tenant_id="test", ts="2026-12-01T01:00:00Z",
+                              **usage_record_fields(usage, dispatch_source=None)))
+    assert row["credential"] == "workspace_provider"
+    summary = summarize_cost([row, row], now=datetime(2026, 12, 2, tzinfo=timezone.utc),
+                             recent_limit=2, truncated=False)
+    assert summary["month"]["turns"] == 1
+    assert summary["by_provider"][0]["total_usd"] == "0.002000000"
+    assert estimate_turn_cost(dict(row, usage_incomplete=True))["cost_usd"] is None

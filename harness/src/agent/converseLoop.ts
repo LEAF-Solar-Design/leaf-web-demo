@@ -919,6 +919,7 @@ export class ConverseLoop {
       // never silently completes without queuing a build or explaining why not.
       if (
         approvedPlanId &&
+        !(lastUsage && "provider_request_id" in lastUsage) &&
         !state.planActionExecuted &&
         !state.proposalMade &&
         !state.questionAsked &&

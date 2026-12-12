@@ -431,6 +431,7 @@ export class BranchAuthorFailure extends Error {
 }
 
 export interface BranchAuthorInput {
+  providerOperation?: string;
   onOpenAiUsage?: (usage: { input_tokens: number; output_tokens: number }) => void;
   description: string;
   /** Static branch target prompt, sent as the SDK system prompt (prompt-cached). Carries no per-request text. */
@@ -495,11 +496,8 @@ export async function runBranchTargetSession(
       || !Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0)) {
     throw new Error("budget_usd must be a finite number > 0");
   }
-  if (options.responses && input.budgetUsd !== undefined) {
-    throw markAuthorBudgetExhausted(withAuthorCost(new Error(AUTHOR_BUDGET_EXHAUSTED), 0));
-  }
   const effectiveModel = options.responses ? "gpt-5" : (input.grant.kind === "api_key" ? input.grant.model : undefined) ?? resolveAuthorModel(undefined);
-  const meter = input.budgetUsd === undefined ? null : new UsdBudgetMeter(input.budgetUsd, effectiveModel);
+  const meter = options.responses || input.budgetUsd === undefined ? null : new UsdBudgetMeter(input.budgetUsd, effectiveModel);
   let budgetExhausted = false;
   try {
     const archicad = input.target === "archicad";
@@ -679,8 +677,8 @@ export async function runBranchTargetSession(
     // Money path: the SDK's total_cost_usd already prices cache writes and reads. When it is
     // absent, charge the list-price estimate (stepUnits: writes 1.25x, reads 0.1x input) over
     // every observed step, so a run with usage is never charged nothing.
-    const costUsd = options.responses ? undefined : typeof final?.total_cost_usd === "number" ? final.total_cost_usd
-      : messages.size > 0 ? estimateStepsUsd([...messages.values()].map(message => ({
+    const costUsd = typeof final?.total_cost_usd === "number" ? final.total_cost_usd
+      : !options.responses && messages.size > 0 ? estimateStepsUsd([...messages.values()].map(message => ({
         usage: { input_tokens: message.input, output_tokens: message.output,
           cache_creation_input_tokens: message.cacheCreation, cache_read_input_tokens: message.cacheRead },
         model: message.model ?? effectiveModel,

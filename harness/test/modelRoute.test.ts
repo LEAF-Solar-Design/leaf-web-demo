@@ -7,6 +7,9 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createBranchRoute } from "../src/ports/impl/openaiBranchRunner.js";
+import { execFileSync } from "node:child_process";
+import { AuthorLoop } from "../src/vendor/mushy-author/agent/authorLoop.js";
+import { setBranchCompileCheckForTests, setBranchCompileNet48CheckForTests } from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
 import { carriedFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
 import { runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
@@ -232,8 +235,128 @@ describe("model route & offline fallback", () => {
     expect((await fetch(`${uAuth}/model-route/acme`, { headers: { "x-harness-secret": SECRET } })).status).toBe(200);
   });
 
+  it.each(["openrouter", "opencode_zen"])("isolates and settles %s workspace calls", async preset => {
+    const router = preset === "openrouter";
+    const model = router ? "openai/gpt-5" : "gpt-5";
+    const key = "STUDIO_GATEWAY_" + preset.toUpperCase() + "_KEY_";
+    const env: NodeJS.ProcessEnv = { LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1",
+      LEAF_STUDIO_GATEWAY_AUTHOR: "1", LEAF_STUDIO_PROVIDER_MAX_USD: "2", [key + "61636D65"]: SECRET };
+    const admin = createModelRouteAdmin({ grantsDir: dir, env });
+    const resolve = createTenantRunnerFor({ grantsDir: dir, env }).directChat!;
+    const selection = { choice: "gateway", preset, model };
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + env[key + "61636D65"]);
+      if (String(url).endsWith("/models")) return Response.json({ data: [{ id: model,
+        architecture: { output_modalities: ["text"] }, supported_parameters: ["tools"],
+        pricing: { prompt: "0.00000125", completion: "0.00001" },
+        capabilities: { tools: { supported: true } }, output_modalities: ["text"], api_family: "chat_completions",
+      }, { id: "unsupported" }] });
+      expect(url).toBe(router ? "https://openrouter.ai/api/v1/chat/completions"
+        : "https://opencode.ai/inference/openai/v1/chat/completions");
+      const body = JSON.parse(String(init?.body));
+      if (router) expect(body.provider.require_parameters).toBe(true);
+      expect(body.model).toBe(model);
+      const chunks = [{ choices: [{ delta: { content: "Hi" }, finish_reason: "stop" }] },
+        { choices: [], usage: { prompt_tokens: 20, completion_tokens: 3, cost: 0.0001 } }];
+      return new Response(chunks.map(c => "data: " + JSON.stringify(c) + "\n\n").join("") + "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } });
+    });
+    try {
+      await expect(admin.set("acme", { ...selection, base_url: "https://example.invalid" })).rejects.toThrow();
+      await expect(admin.set("other", selection)).rejects.toThrow("provider_auth_unavailable");
+      expect(request).not.toHaveBeenCalled();
+      expect((await admin.set("acme", selection)).choice).toBe("gateway");
+      await expect(admin.set("acme", { ...selection, effort: "high" })).rejects.toThrow("invalid_effort");
+      request.mockClear();
+      await expect(resolve("acme", true)).rejects.toThrow("provider_credential_grant_conflict");
+      await expect(admin.set("acme", { ...selection, model: "unsupported" })).rejects.toThrow("provider_model_tools_required");
+      expect((await admin.get("acme")).gateway?.model).toBe(model);
+      request.mockClear();
+      for (const value of ["production", "unknown", undefined]) {
+        env.LEAF_STANDARD_SERVICES_ENV = value;
+        await expect(resolve("acme")).rejects.toThrow();
+      }
+      expect(request).not.toHaveBeenCalled();
+      env.LEAF_STANDARD_SERVICES_ENV = "staging";
+      env[key + "61636D65"] = "rotated-synthetic";
+      const adapter = new SpineTurnAdapter({
+        oauth: { async getGrant() { throw new Error("unexpected grant"); } },
+        appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+        runnerFor: () => { throw new Error("unexpected fallback"); }, tenantRunnerFor: createTenantRunnerFor({ grantsDir: dir, env }),
+      });
+      const events: HarnessTurnEvent[] = [];
+      for await (const event of adapter.runTurn({ tenant_id: "acme", session_id: "sess-1", turn_id: "turn-1",
+        drawing_id: "rooftop_demo", text: "hello", messages: [] })) events.push(event);
+      expect(events.find(e => e.type === "turn_usage")?.data).toMatchObject({
+        provider: "gateway", gateway_preset: preset, model, total_cost_usd: 0.0001, cost_source: "provider",
+      });
+      expect(JSON.stringify(events)).not.toContain("rotated-synthetic");
+      delete env[key + "61636D65"];
+      await expect(resolve("acme")).rejects.toThrow("provider_auth_unavailable");
+    } finally { request.mockRestore(); }
+  });
+
+  it("settles gateway reads and compile repair against one workspace cap", async () => {
+    const env = { LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1",
+      LEAF_STUDIO_GATEWAY_AUTHOR: "1", LEAF_STUDIO_PROVIDER_MAX_USD: "1",
+      STUDIO_GATEWAY_OPENROUTER_KEY_61636D65: SECRET };
+    const model = "openai/gpt-5";
+    const repo = join(dir, "repo");
+    execFileSync("git", ["init", "-q", repo]);
+    const proposal = { name: "count-blocks", version: "1.0.0", description: "Count drawing blocks.",
+      params: { type: "object", properties: {}, required: [], additionalProperties: false },
+      returns: { type: "object", properties: { count: { type: "integer" } }, required: ["count"] },
+      capabilities: ["drawing.read"], hosts: { min_release: 2023, min_host_api: 1 },
+      timeout_ms: 30000, idempotent: true, main_csx: "return new { count = 1 };", lib: {} };
+    const loop = new AuthorLoop({ oauth: new FakeOAuthGrantProvider(), tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(), agentRunner: new FakeAgentRunner(), branchRoute: createBranchRoute(dir, false, env) });
+    let calls = 0, compiles = 0;
+    const usage = vi.fn();
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [{ id: model,
+        supported_parameters: ["tools"], architecture: { output_modalities: ["text"] },
+        pricing: { prompt: "0.00000125", completion: "0.00001" } }] });
+      const messages = JSON.parse(String(init?.body)).messages;
+      calls++;
+      if (calls > 1) expect(messages.at(-1).tool_call_id).toBe("call" + (calls - 1));
+      if (calls === 3) expect(messages.at(-1).content).toContain("repair required");
+      const args = JSON.stringify(calls === 1 ? { action: "list", path: "." }
+        : { ...proposal, main_csx: calls === 2 ? "return broken;" : proposal.main_csx });
+      const name = calls === 1 ? "fs_tenant_repo" : "submitBranchToolProposal";
+      const chunks = [{ choices: [{ delta: { tool_calls: [{ index: 0, id: "call" + calls,
+        function: { name, arguments: args.slice(0, 7) } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: args.slice(7) } }] },
+          finish_reason: "tool_calls" }] }, { choices: [], usage: { prompt_tokens: 20, completion_tokens: 4, cost: 0.001 } }];
+      return new Response(chunks.map(c => "data: " + JSON.stringify(c) + "\n\n").join("") + "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } });
+    });
+    setBranchCompileCheckForTests(async () => ++compiles === 1
+      ? { status: "refused", decision: "compile_failed", diagnostics: ["repair required"], structured: [], ms: 1,
+          summary: { pass: false, decision: "compile_failed", errors: 1 } }
+      : { status: "accept", ms: 1, allowlistSha256: "a".repeat(64), summary: { pass: true, decision: "accept", errors: 0 } });
+    setBranchCompileNet48CheckForTests(async () => ({ status: "accept", ms: 1, allowlistSha256: "a".repeat(64),
+      summary: { pass: true, decision: "accept", errors: 0 } }));
+    try {
+      await createModelRouteAdmin({ grantsDir: dir, env }).set("acme", { choice: "gateway", model });
+      const result = await loop["authorBranchInRepo"]("acme", "count blocks", repo,
+        { target: "branch", toolName: proposal.name, changeSetId: "test", onOpenAiUsage: usage,
+          expectedBaseSha: "a".repeat(40), platformRelease: "test", workspaceContractDigest: "b".repeat(64),
+          idempotencyKey: "gateway-test" },
+        { held: [], captured: false, grantResolved: false, invocationId: "test" }, [], []);
+      expect(result.submission.package_path).toBe("branch-tools/count-blocks");
+      expect(compiles).toBe(2);
+      expect(calls).toBe(3);
+      expect(usage).toHaveBeenCalledTimes(3);
+      expect(result.run.telemetry?.total_cost_usd).toBe(0.003);
+    } finally {
+      request.mockRestore();
+      setBranchCompileCheckForTests(null);
+      setBranchCompileNet48CheckForTests(null);
+    }
+  });
+
   it("enforces staging, tool authority and token limits before Branch mutations", async () => {
-    const env = { ...AVAILABLE_ENV, LEAF_STUDIO_OPENAI_CHAT: "1", STUDIO_OPENAI_KEY_61636D65: SECRET };
+    const env = { ...AVAILABLE_ENV, LEAF_STUDIO_PROVIDER_MAX_USD: "5", LEAF_STUDIO_OPENAI_CHAT: "1", STUDIO_OPENAI_KEY_61636D65: SECRET };
     await createModelRouteAdmin({ grantsDir: dir, env }).set("acme", "openai");
     for (const runtime of ["production", "unknown", undefined]) {
       await expect(createBranchRoute(dir, false, { ...env, LEAF_STANDARD_SERVICES_ENV: runtime })("acme"))
@@ -259,13 +382,13 @@ describe("model route & offline fallback", () => {
         { headers: { "Content-Type": "text/event-stream" } }));
     };
     try {
-      await expect(runner({ ...input, budgetUsd: 1 })).rejects.toThrow("author_budget_exhausted");
+      await expect(runner({ ...input, budgetUsd: 0.01 })).rejects.toThrow("converse_turn_budget_exhausted");
       expect(request).not.toHaveBeenCalled();
       stream("Bash", {}, "bad");
       await expect(runner(input)).rejects.toThrow("tool denied");
       stream("fs_tenant_repo", { action: "read", path: "a" }, "expensive", 500001);
       await expect(runner(input)).rejects.toThrow("spend cap");
-      expect(observe).toHaveBeenLastCalledWith({ input_tokens: 500001, output_tokens: 2 });
+      expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ input_tokens: 500001, output_tokens: 2 }));
       expect(read).not.toHaveBeenCalled();
       expect(submit).not.toHaveBeenCalled();
       for (const [code, category] of [["rate_limit_exceeded", "rate_limited"], ["insufficient_quota", "quota_exhausted"]]) {
@@ -280,7 +403,7 @@ describe("model route & offline fallback", () => {
   });
 
   it("isolates OpenAI from Claude grants and requires explicit staging for OpenAI, mini and loopback", async () => {
-    const env = { ...AVAILABLE_ENV, LEAF_STUDIO_OPENAI_CHAT: "1", STUDIO_OPENAI_KEY_61636D65: SECRET };
+    const env = { ...AVAILABLE_ENV, LEAF_STUDIO_PROVIDER_MAX_USD: "5", LEAF_STUDIO_OPENAI_CHAT: "1", STUDIO_OPENAI_KEY_61636D65: SECRET };
     const admin = createModelRouteAdmin({ grantsDir: dir, env, fetchImpl: makeFetch(200) });
     await expect(admin.set("other", "openai")).rejects.toThrow(TenantProviderConfigError);
     const route = await admin.set("acme", "openai");
@@ -304,7 +427,7 @@ describe("model route & offline fallback", () => {
       };
       await expect(adapter.runTurn({
         ...turn, credential_grant: { kind: "api_key", api_key: "fake-claude-key" },
-      }).next()).rejects.toMatchObject({ status: 400, message: "OpenAI chat cannot use a Claude credential_grant" });
+      }).next()).rejects.toMatchObject({ status: 409, message: "provider_credential_grant_conflict" });
       expect(request).not.toHaveBeenCalled();
       const events: HarnessTurnEvent[] = [];
       for await (const event of adapter.runTurn(turn)) events.push(event);
@@ -320,7 +443,7 @@ describe("model route & offline fallback", () => {
       request.mockRestore();
     }
     env.LEAF_STUDIO_OPENAI_CHAT = "0";
-    await expect(tenantRunnerFor.openAiChat!("acme")).rejects.toThrow(TenantProviderConfigError);
+    await expect(tenantRunnerFor.directChat!("acme")).rejects.toThrow(TenantProviderConfigError);
     env.LEAF_STUDIO_OPENAI_CHAT = "1";
     await admin.set("mini", "local_mini");
     writeFileSync(join(dir, "alias.provider.json"), JSON.stringify({ ...LOCAL_MINI_PRESET, base_url: "https://alias.example" }));
@@ -332,7 +455,7 @@ describe("model route & offline fallback", () => {
         LEAF_ALLOW_LOOPBACK_LLM: "1",
       };
       const runners = createTenantRunnerFor({ grantsDir: dir, env: denied });
-      await expect(runners.openAiChat!("acme")).rejects.toThrow(TenantProviderConfigError);
+      await expect(runners.directChat!("acme")).rejects.toThrow(TenantProviderConfigError);
       expect(localMiniAvailable(denied)).toBe(false);
       for (const baseUrl of [LOCAL_MINI_PRESET.base_url, "http://localhost:8080"]) {
         expect(() => converseProviderFromEnv({

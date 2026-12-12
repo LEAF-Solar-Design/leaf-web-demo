@@ -1,0 +1,140 @@
+import { ProviderError, upstreamError, type Gateway } from "./gatewayProvider.js";
+import { ProviderSpend } from "./providerSpend.js";
+import { readResponseStream } from "./openaiConverseRunner.js";
+
+type Item = Record<string, unknown>;
+type Step = Awaited<ReturnType<typeof readResponseStream>>;
+type Call = { type: "function_call"; call_id: string; name: string; arguments: string };
+type Chunk = {
+  error?: { code?: number };
+  choices?: Array<{ index?: number; finish_reason?: string; delta?: Delta; message?: Delta }>;
+  usage?: { prompt_tokens: number; completion_tokens: number; prompt_tokens_details?: { cached_tokens?: number };
+    cost?: number; cost_details?: { estimated?: boolean } };
+};
+type Delta = { content?: string; refusal?: string; tool_calls?: Array<{ index?: number; id?: string;
+  function?: { name?: string; arguments?: string } }> };
+
+function messages(system: unknown, input: Item[]) {
+  const result: Item[] = [{ role: "system", content: system }];
+  for (const item of input) {
+    if (item.type === "function_call_output") {
+      result.push({ role: "tool", tool_call_id: item.call_id, content: item.output });
+    } else if (item.type === "function_call") {
+      const prev = result.at(-1);
+      const assistant = prev?.role === "assistant" ? prev : { role: "assistant", content: null };
+      if (assistant !== prev) result.push(assistant);
+      const calls = (assistant.tool_calls ??= []) as Item[];
+      calls.push({ id: item.call_id, type: "function", function: { name: item.name, arguments: item.arguments } });
+    } else {
+      const content = Array.isArray(item.content) ? item.content.map((part: Item) => {
+        if (part.type === "input_image") throw new ProviderError("provider_cost_unknown");
+        return part.text;
+      }).join("\n") : item.content;
+      result.push({ role: item.type === "message" ? "assistant" : "user", content });
+    }
+  }
+  return result;
+}
+
+async function decode(response: Response, text: (fragment: string) => void): Promise<Step> {
+  const calls = new Map<number, Call>();
+  let content = "", finish = "", usage: Chunk["usage"], done = false;
+  const invalid = () => new ProviderError("provider_response_incomplete");
+  function consume(chunk: Chunk) {
+    if (done || chunk.error || !Array.isArray(chunk.choices) || chunk.choices.length > 1) throw invalid();
+    if (chunk.usage) usage = chunk.usage;
+    const choice = chunk.choices[0];
+    if (!choice) return;
+    if (finish || (choice.index ?? 0) !== 0) throw invalid();
+    const delta = choice.delta ?? choice.message;
+    if (delta?.refusal) throw invalid();
+    if (delta?.content) {
+      if (typeof delta.content !== "string") throw invalid();
+      content += delta.content;
+      text(delta.content);
+    }
+    for (const [n, part] of (delta?.tool_calls ?? []).entries()) {
+      const index = part.index ?? (choice.message ? n : -1);
+      if (!Number.isSafeInteger(index) || index < 0 || index > 127) throw invalid();
+      const call: Call = calls.get(index) ?? { type: "function_call", call_id: "", name: "", arguments: "" };
+      if (part.id && call.call_id && part.id !== call.call_id) throw invalid();
+      call.call_id ||= part.id ?? "";
+      call.name += part.function?.name ?? "";
+      call.arguments += part.function?.arguments ?? "";
+      calls.set(index, call);
+    }
+    finish = choice.finish_reason ?? "";
+  }
+  if (response.headers.get("content-type")?.includes("text/event-stream")) {
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "", size = 0;
+    try {
+      while (!done) {
+        const part = await reader.read();
+        if (part.done || (size += part.value.length) > 32 * 1024 * 1024) throw invalid();
+        buffer += decoder.decode(part.value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop()!;
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (data === "[DONE]") { done = true; break; }
+          consume(JSON.parse(data));
+        }
+      }
+    } finally { void reader.cancel().catch(() => {}); }
+  } else consume(await response.json() as Chunk);
+  if (finish !== (calls.size ? "tool_calls" : "stop")) throw invalid();
+  const output: Step["output"] = [];
+  if (content) output.push({ type: "message", content: [{ type: "output_text", text: content }] });
+  for (let i = 0; i < calls.size; i++) {
+    const call = calls.get(i);
+    if (!call?.call_id || !call.name) throw invalid();
+    output.push(call);
+  }
+  const normalized = usage && { input_tokens: usage.prompt_tokens, output_tokens: usage.completion_tokens,
+    input_tokens_details: usage.prompt_tokens_details, cost: usage.cost, cost_details: usage.cost_details };
+  return { output, usage: normalized };
+}
+
+export type Direct = { failure?: ProviderError; spend: ProviderSpend; gateway?: Gateway; apiKey: string };
+export async function directStep({ spend, gateway, apiKey }: Direct, instructions: unknown,
+    input: Item[], tools: Item[], signal: AbortSignal, onText: (text: string) => void,
+    observe?: (row: ReturnType<ProviderSpend["summary"]>) => void): Promise<Step> {
+  signal.throwIfAborted();
+  const router = gateway?.preset === "openrouter";
+  const model = spend.identity.model;
+  const body = gateway ? {
+    model, messages: messages(instructions, input), stream: true, stream_options: { include_usage: true },
+    tools: tools.map(({ name, description, parameters }) => ({ type: "function", function: { name, description, parameters } })),
+    ...(router ? { provider: { only: ["OpenAI"], require_parameters: true, allow_fallbacks: false,
+      max_price: { prompt: gateway.rate.input, completion: gateway.rate.output, request: 0 } } } : {}),
+    ...(gateway.effort ? { reasoning: { effort: gateway.effort } } : {}), max_completion_tokens: spend.reserve(),
+  } : { model, instructions, input, tools, parallel_tool_calls: false, store: false, stream: true,
+    include: ["reasoning.encrypted_content"], max_output_tokens: spend.reserve() };
+  try {
+    const response = await fetch(gateway?.endpoint ?? "https://api.openai.com/v1/responses", {
+      method: "POST", redirect: "error", signal, body: JSON.stringify(body),
+      headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json", Accept: "text/event-stream" },
+    });
+    if (!response.ok) {
+      if ([401,403].includes(response.status)) gateway?.invalidate();
+      await upstreamError(response);
+    }
+    const step = gateway ? await decode(response, onText)
+      : response.headers.get("content-type")?.includes("text/event-stream")
+        ? await readResponseStream(response.body!, onText) : await response.json() as Step;
+    const row = spend.settle(step.usage);
+    observe?.(row);
+    spend.check();
+    if (!Array.isArray(step.output) || step.status && step.status !== "completed")
+      throw new ProviderError("provider_response_incomplete");
+    signal.throwIfAborted();
+    return step;
+  } catch (error) {
+    if (spend.summary().usage_incomplete) observe?.(spend.summary());
+    if (error instanceof ProviderError || error instanceof Error && error.message === "provider_cost_unknown") throw error;
+    throw new ProviderError("provider_temporarily_unavailable", 503);
+  }
+}

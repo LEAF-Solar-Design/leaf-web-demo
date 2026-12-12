@@ -82,7 +82,7 @@ def resolve_usage_models(usage):
     for raw in _reported(usage):
         name = _name(raw)
         # Keep unknown provider model names, never arbitrary grant material.
-        safe = re.fullmatch(r"(?:claude|qwen|gpt|llama|gemini|mistral)[a-z0-9._:-]{0,70}", name)
+        safe = re.fullmatch(r"(?:claude|qwen|gpt|openai/gpt|llama|gemini|mistral)[a-z0-9._:-]{0,70}", name)
         names.append(normalize_model_id(name) or (name if safe else "unknown"))
     return tuple(dict.fromkeys(names))
 
@@ -108,7 +108,18 @@ def normalize_usage(usage):
         flags.add("estimated_alias")
     provider = usage.get("provider") or "anthropic"
     result = {"models": list(models), "model": models[0] if len(models) == 1 else "mixed",
-              "provider": provider if provider in ("anthropic", "anthropic_compatible", "local") else "other"}
+              "provider": provider if provider in ("anthropic", "anthropic_compatible", "local", "openai", "gateway") else "other"}
+    if provider in ("openai", "gateway"):
+        usage = dict(usage)
+        usage.setdefault("cache_creation_tokens", 0)
+        if usage.get("gateway_preset") in ("openrouter", "opencode_zen"):
+            result["gateway_preset"] = usage["gateway_preset"]
+        request = usage.get("provider_request_id")
+        if isinstance(request, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", request):
+            result["provider_request_id"] = request
+        source = usage.get("cost_source")
+        result["cost_source"] = source if source in ("provider", "estimated", "unknown") else "estimated"
+        result["usage_incomplete"] = usage.get("usage_incomplete") is True
     for current, old in TOKEN_FIELDS.values():
         values = [usage[k] for k in (current, old) if type(usage.get(k)) is int
                   and 0 <= usage[k] < 10**15]
@@ -146,6 +157,21 @@ def estimate_turn_cost(record):
     flags = set(row["usage_flags"])
     counts = {k: row[pair[0]] for k, pair in TOKEN_FIELDS.items() if pair[0] in row}
     cost = None
+    if row["provider"] in ("openai", "gateway"):
+        source = row["cost_source"]
+        if row["usage_incomplete"] or source == "unknown":
+            flags.add("partial_tokens")
+        elif "sdk_total_cost_usd" in row:
+            cost = row["sdk_total_cost_usd"]
+        elif (row["provider"] == "openai" and row["model"] == "gpt-5"
+              and {"input", "output", "cache_read"} <= counts.keys()
+              and counts["cache_read"] <= counts["input"]):
+            cost = amount(((counts["input"] - counts["cache_read"]) * Decimal("1.25")
+                           + counts["cache_read"] * Decimal("0.125") + counts["output"] * 10) / Decimal(1000000))
+            source = "estimated"
+        return {"cost_usd": cost, "version": "studio-text-2026-12", "estimate": source != "provider",
+                "cost_source": source if cost is not None else "unknown",
+                "unmetered": cost is None, "flags": sorted(flags)}
     if row["provider"] != "anthropic":
         flags.add("unpriced_provider")
     elif counts:

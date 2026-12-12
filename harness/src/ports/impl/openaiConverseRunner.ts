@@ -1,3 +1,6 @@
+import { ProviderError } from "./gatewayProvider.js";
+import { directStep, type Direct } from "./chatCompletionsTransport.js";
+import { executeCalls, functionsFor, type ToolCatalog } from "./openAiToolContract.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { ConverseRunInput, SpineConverseRunner } from "../index.js";
@@ -5,6 +8,7 @@ import { ConverseSdkRunner, type ConverseSdkRunnerOptions } from "./converseSdkR
 import { isLoopbackHostname, loopbackLlmAllowed, miniHostPermitted } from "./tenantProviderStore.js";
 
 interface OpenAiOptions {
+  direct?: Direct;
   apiKey: string;
   model: string;
   fetchImpl?: typeof fetch;
@@ -320,6 +324,11 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions) {
         type: "function", name: tool.name, description: tool.description, strict: false,
         parameters: llamaSafeToolSchema(z.toJSONSchema(z.object(tool.shape), { io: "input" })),
       }));
+      const registry: ToolCatalog = new Map();
+      for (const [name, { tool, qualified }] of catalog) {
+        registry.set(name, { ...tool, schema: z.strictObject(tool.shape), qualified });
+      }
+      const seen = new Set<string>();
       const input = await promptItems(prompt);
       const total: Usage = {};
       let turns = 0;
@@ -330,93 +339,119 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions) {
         const deadline = AbortSignal.timeout(requestTimeoutMs);
         const signal = options.abortController
           ? AbortSignal.any([deadline, options.abortController.signal]) : deadline;
-        let response: Response;
-        const requestStart = Date.now();
-        for (let attempt = 0; ; attempt++) {
-          try {
-            response = await (opts.fetchImpl ?? fetch)(endpoint, {
-              method: "POST", redirect: "manual", signal,
-              headers: {
-                Authorization: `Bearer ${opts.apiKey}`, "Content-Type": "application/json",
-                Accept: "text/event-stream",
-              },
-              body: JSON.stringify({
-                model: opts.model, instructions: options.systemPrompt, tools, input, store: false,
-                include: ["reasoning.encrypted_content"], stream: true,
-              }),
-            });
-          } catch (error) {
-            console.error(`[openai] request transport failure (attempt ${attempt + 1}, aborted=${signal.aborted}): `
-              + describeNetworkError(error, Date.now() - requestStart, opts.apiKey));
-            if (attempt < NETWORK_RETRIES && !signal.aborted) continue;
-            throw new Error("OpenAI request failed (network)");
-          }
-          if (attempt < GATEWAY_RETRIES && RETRYABLE_GATEWAY_STATUSES.has(response.status) && !signal.aborted) {
-            void response.body?.cancel().catch(() => {});
-            continue;
-          }
-          break;
-        }
-        turns++;
-        if (response.status === 429) {
-          const header = response.headers.get("retry-after")?.trim();
-          const seconds = header ? Number(header) : NaN;
-          const retry_delay_ms = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 60000;
-          yield { type: "system", subtype: "api_retry", retry_delay_ms, session_id };
-          yield { type: "assistant", error: "rate_limit", message: {}, session_id };
-          yield { type: "result", subtype: "error_during_execution", session_id, num_turns: turns };
-          return;
-        }
-        if (!response.ok) throw new Error(`OpenAI request failed (${response.status})`);
         let data: ModelResponse;
         let streamedText = false;
-        const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-        if (contentType.includes("text/event-stream") && response.body) {
-          // The reader runs ahead and queues deltas; this generator relays them as they land, so
-          // a proxy with an idle limit (Cloudflare's 100 s) stays open while the model generates.
+        if (opts.direct) {
+          turns++;
           const pending: string[] = [];
-          const reading: {
-            wake?: () => void;
-            outcome?: { ok: true; value: ModelResponse } | { ok: false; error: unknown };
-          } = {};
-          void readResponseStream(response.body, text => {
-            pending.push(text);
-            reading.wake?.();
-          }).then(value => { reading.outcome = { ok: true, value }; },
-            error => { reading.outcome = { ok: false, error }; })
-            .finally(() => reading.wake?.());
-          let outcome: { ok: true; value: ModelResponse } | { ok: false; error: unknown };
-          for (;;) {
-            while (pending.length) {
+          let wake: (() => void) | undefined;
+          let finished = false;
+          const reading = directStep(opts.direct, options.systemPrompt, input, functionsFor(registry), signal,
+            text => { pending.push(text); wake?.(); })
+            .then(value => ({ value }), error => ({ error }))
+            .finally(() => { finished = true; wake?.(); });
+          while (!finished || pending.length) {
+            if (pending.length) {
               streamedText = true;
               yield textEvent(pending.shift()!);
-            }
-            if (reading.outcome) {
-              outcome = reading.outcome;
-              break;
-            }
-            await new Promise<void>(resolve => { reading.wake = resolve; });
-            reading.wake = undefined;
+            } else await new Promise<void>(resolve => { wake = resolve; });
           }
-          if (!outcome.ok) {
+          const outcome = await reading;
+          if ("error" in outcome) {
             const error = outcome.error;
-            console.error(`[openai] response stream failure (aborted=${signal.aborted}): `
-              + describeNetworkError(error, Date.now() - requestStart, opts.apiKey));
-            if (!signal.aborted && error instanceof Error && error.message === "OpenAI request failed (stream)") {
-              throw error;
-            }
-            throw new Error("OpenAI request failed (network)");
+            opts.direct.failure = error instanceof ProviderError ? error :
+              new ProviderError(error instanceof Error && error.message === "converse_turn_budget_exhausted"
+                ? "cap_hit" : "provider_cost_unknown");
+            throw error;
           }
           data = outcome.value;
         } else {
-          try {
-            data = await response.json() as ModelResponse;
-          } catch {
-            throw new Error("OpenAI request failed (network)");
+          let response: Response;
+          const requestStart = Date.now();
+          for (let attempt = 0; ; attempt++) {
+            try {
+              response = await (opts.fetchImpl ?? fetch)(endpoint, {
+                method: "POST", redirect: "manual", signal,
+                headers: {
+                  Authorization: `Bearer ${opts.apiKey}`, "Content-Type": "application/json",
+                  Accept: "text/event-stream",
+                },
+                body: JSON.stringify({
+                  model: opts.model, instructions: options.systemPrompt, tools, input, store: false,
+                  include: ["reasoning.encrypted_content"], stream: true,
+                }),
+              });
+            } catch (error) {
+              console.error(`[openai] request transport failure (attempt ${attempt + 1}, aborted=${signal.aborted}): `
+                + describeNetworkError(error, Date.now() - requestStart, opts.apiKey));
+              if (attempt < NETWORK_RETRIES && !signal.aborted) continue;
+              throw new Error("OpenAI request failed (network)");
+            }
+            if (attempt < GATEWAY_RETRIES && RETRYABLE_GATEWAY_STATUSES.has(response.status) && !signal.aborted) {
+              void response.body?.cancel().catch(() => {});
+              continue;
+            }
+            break;
+          }
+          turns++;
+          if (response.status === 429) {
+            const header = response.headers.get("retry-after")?.trim();
+            const seconds = header ? Number(header) : NaN;
+            const retry_delay_ms = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 60000;
+            yield { type: "system", subtype: "api_retry", retry_delay_ms, session_id };
+            yield { type: "assistant", error: "rate_limit", message: {}, session_id };
+            yield { type: "result", subtype: "error_during_execution", session_id, num_turns: turns };
+            return;
+          }
+          if (!response.ok) throw new Error(`OpenAI request failed (${response.status})`);
+          const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+          if (contentType.includes("text/event-stream") && response.body) {
+            // The reader runs ahead and queues deltas; this generator relays them as they land, so
+            // a proxy with an idle limit (Cloudflare's 100 s) stays open while the model generates.
+            const pending: string[] = [];
+            const reading: {
+              wake?: () => void;
+              outcome?: { ok: true; value: ModelResponse } | { ok: false; error: unknown };
+            } = {};
+            void readResponseStream(response.body, text => {
+              pending.push(text);
+              reading.wake?.();
+            }).then(value => { reading.outcome = { ok: true, value }; },
+              error => { reading.outcome = { ok: false, error }; })
+              .finally(() => reading.wake?.());
+            let outcome: { ok: true; value: ModelResponse } | { ok: false; error: unknown };
+            for (;;) {
+              while (pending.length) {
+                streamedText = true;
+                yield textEvent(pending.shift()!);
+              }
+              if (reading.outcome) {
+                outcome = reading.outcome;
+                break;
+              }
+              await new Promise<void>(resolve => { reading.wake = resolve; });
+              reading.wake = undefined;
+            }
+            if (!outcome.ok) {
+              const error = outcome.error;
+              console.error(`[openai] response stream failure (aborted=${signal.aborted}): `
+                + describeNetworkError(error, Date.now() - requestStart, opts.apiKey));
+              if (!signal.aborted && error instanceof Error && error.message === "OpenAI request failed (stream)") {
+                throw error;
+              }
+              throw new Error("OpenAI request failed (network)");
+            }
+            data = outcome.value;
+          } else {
+            try {
+              data = await response.json() as ModelResponse;
+            } catch {
+              throw new Error("OpenAI request failed (network)");
+            }
           }
         }
         if (!Array.isArray(data?.output) || (data.status && data.status !== "completed")) {
-          throw new Error(`OpenAI request failed (${response.status})`);
+          throw new Error("OpenAI request failed (incomplete)");
         }
         // A stream already relayed its text; a plain JSON body relays it here, once.
         const text = streamedText ? "" : data.output.flatMap(item => item.type === "message"
@@ -437,6 +472,10 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions) {
           return;
         }
         input.push(...data.output);
+        if (opts.direct) {
+          await executeCalls(calls, registry, options.canUseTool, seen, signal, input);
+          continue;
+        }
         for (const call of calls) {
           if (signal.aborted) throw new Error("OpenAI request failed (network)");
           const output = await functionOutput(call, catalog, options.canUseTool);
@@ -470,6 +509,45 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
     if ((input as ConverseRunInput & { budgetUsd?: unknown }).budgetUsd !== undefined) {
       throw new Error("converse_turn_budget_unsupported_provider");
     }
+    const direct = this.options.direct;
+    if (direct) {
+      let emitted = false;
+      const terminal = (failure: ProviderError) => {
+        const code = failure.code;
+        const stopReason = code === "llm_rate_limited" || code === "llm_quota_exhausted" || code === "cap_hit"
+          ? code : "error";
+        const messages: Record<string, string> = {
+          llm_rate_limited: "The model rate limit was reached. Try again shortly.",
+          llm_quota_exhausted: "The workspace provider quota is exhausted.",
+          provider_cost_unknown: "Studio could not verify the provider charge. Further requests stopped.",
+          cap_hit: "This request exceeds the remaining model budget.",
+          provider_context_exceeded: "The conversation exceeds the selected model context window.",
+          provider_auth_unavailable: "The workspace model credential is unavailable.",
+        };
+        return { type: "done" as const, stopReason: stopReason as import("../index.js").ConverseStopReason,
+          sdkSessionId: null, error: { error_code: code, message: messages[code] ?? "The model request failed.",
+            retryable: failure.status === 503 || code === "llm_rate_limited", retry_after_s: failure.retry } };
+      };
+      try {
+        for await (const event of this.runInner(input)) {
+          if (!emitted && (event.type === "usage" || event.type === "done")) {
+            emitted = true;
+            const { total_cost_usd, ...usage } = direct.spend.summary();
+            yield { type: "usage" as const, usage: { ...usage,
+              ...(total_cost_usd === null ? {} : { total_cost_usd }) } };
+          }
+          if (event.type === "done" && direct.failure) yield terminal(direct.failure);
+          else if (event.type !== "usage") yield event;
+        }
+      } catch (error) {
+        const { total_cost_usd, ...usage } = direct.spend.summary();
+        if (!emitted) yield { type: "usage" as const, usage: { ...usage,
+          ...(total_cost_usd === null ? {} : { total_cost_usd }) } };
+        if (!direct.failure) throw error;
+        yield terminal(direct.failure);
+      }
+      return;
+    }
     const identity = this.options.identity ?? { provider: "openai" as const };
     for await (const event of this.runInner(input)) {
       yield event.type === "usage"
@@ -480,7 +558,7 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
   }
 
   private async *runInner(input: ConverseRunInput) {
-    const { apiKey, model, fetchImpl, baseUrl, requestTimeoutMs: explicitTimeoutMs, identity: _identity,
+    const { apiKey, model, fetchImpl, baseUrl, direct, requestTimeoutMs: explicitTimeoutMs, identity: _identity,
       promptBudgetChars: _budget, ...hostOptions } = this.options;
     // A configured turn deadline also bounds each model request, so a long turn is never cut by
     // the shorter default request deadline. Unset keeps both defaults exactly.
@@ -493,7 +571,7 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
         z: { ...z, record: (value: z.ZodType) => z.record(z.string(), value) },
       })),
       sdkImport: async () => createOpenAiSdkFacade({
-        apiKey, model, fetchImpl, baseUrl, ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
+        apiKey, model, fetchImpl, baseUrl, direct, ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
       }),
     }).run(input);
   }
