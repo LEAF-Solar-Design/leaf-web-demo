@@ -21,6 +21,9 @@ import { converseProviderFromEnv } from "../src/ports/impl/openaiConverseRunner.
 import { createTenantRunnerFor } from "../src/ports/impl/tenantRunnerFor.js";
 import { TenantAnthropicGrantProvider } from "../src/ports/impl/tenantAnthropicGrant.js";
 import {
+  AuthorStandardServicesRunner, StandardServicesOAuthGrantProvider, withAuthorStandardServicesAuthority,
+} from "../src/ports/impl/leafStandardServicesResolver.js";
+import {
   LOCAL_MINI_PRESET,
   TenantProviderConfigError,
   TenantProviderUnavailableError,
@@ -319,7 +322,7 @@ describe("model route & offline fallback", () => {
     await expect(downProvider.getGrant("acme")).rejects.toBeInstanceOf(TenantProviderUnavailableError);
     await expect(downProvider.acquireGrant!("acme")).rejects.toBeInstanceOf(TenantProviderUnavailableError);
 
-    const upProvider = new TenantAnthropicGrantProvider(inner, dir, AVAILABLE_ENV, {
+    const upProvider = new TenantAnthropicGrantProvider(new StandardServicesOAuthGrantProvider(inner), dir, AVAILABLE_ENV, {
       probe: async () => "up",
     });
     expect(await upProvider.getGrant("acme")).toEqual({
@@ -329,7 +332,29 @@ describe("model route & offline fallback", () => {
       model: LOCAL_MINI_PRESET.model,
       label: LOCAL_MINI_PRESET.label,
     });
-    const lease = await upProvider.acquireGrant!("acme");
+    const lease = await withAuthorStandardServicesAuthority({
+      tenant_id: "acme", session_id: "chat", authority_session_id: "chat", authority_turn_id: "live-turn",
+    }, async () => {
+      const routed = await upProvider.acquireGrant!("acme");
+      const runner = new AuthorStandardServicesRunner({
+        async run(input) {
+          expect(input.standardServicesContext).toBeUndefined();
+          throw new Error("reached model");
+        },
+      }, true);
+      const input = {
+        description: "Build the confirmed tool", systemPrompt: "", repoDir: dir, grant: routed.grant,
+        toolset: {
+          fsTenantRepo: { root: dir, readFile: () => "", exists: () => false, listDir: () => [] },
+          submitTool(): never { throw new Error("unexpected submit"); },
+          async apsTestRun(): Promise<never> { throw new Error("unexpected test"); },
+        },
+      };
+      await expect(runner.run(input)).rejects.toThrow("reached model");
+      expect(() => runner.run({ ...input, grant: { ...routed.grant } }))
+        .toThrow("standard_services_author_authority_missing");
+      return routed;
+    });
     expect(lease.grant).toEqual({
       kind: "api_key",
       apiKey: "fake-mini-key-value",

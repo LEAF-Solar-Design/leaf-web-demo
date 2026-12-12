@@ -70,6 +70,17 @@ export interface AuthorAuthority {
 
 const authorAuthority = new AsyncLocalStorage<AuthorAuthority>();
 
+// A tenant model lease has no linked subscription. Bind its exact grant to
+// this invocation only, without treating the routing label as a mount.
+const tenantModelGrants = new WeakMap<AuthorAuthority, GrantLease["grant"]>();
+
+export function recordTenantModelGrant(tenantId: string, grant: GrantLease["grant"]): void {
+  const current = authorAuthority.getStore();
+  if (!current) return;
+  if (current.tenant_id !== tenantId) throw new Error("standard_services_authority_tenant_mismatch");
+  tenantModelGrants.set(current, grant);
+}
+
 function requiredId(name: string, value: unknown): string {
   if (typeof value !== "string" || !ID.test(value)) {
     throw new Error(`standard_services_exchange_invalid:${name}`);
@@ -698,6 +709,9 @@ export class AuthorStandardServicesRunner implements AgentRunner {
     if (!this.enabled) return this.inner.run(input);
     if (noAuthorStandardServices.getStore() === true) return this.inner.run(input);
     const current = authorAuthority.getStore();
+    if (current && tenantModelGrants.get(current) === input.grant && input.grant) {
+      return this.inner.run({ ...input, standardServicesContext: undefined });
+    }
     if (!current?.subscription_mount_id) {
       throw new Error("standard_services_author_authority_missing");
     }
