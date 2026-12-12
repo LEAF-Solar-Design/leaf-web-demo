@@ -1446,6 +1446,9 @@
     display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
     background: var(--ck-glass-dock); border-top: 1px solid var(--ck-edge);
   }
+  /* The workspace environment hides the legacy drawer tabs by default. */
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .studio-drawer-tabs.has-integrations { display: grid !important; pointer-events: auto; grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 1.5fr); }
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .studio-drawer-tabs.has-integrations > button:nth-child(5) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .studio-drawer-tabs button {
     min-width: 0; min-height: 44px; padding: 0 4px; border: 0; border-right: 1px solid var(--ck-edge);
     border-radius: 0; background: transparent; color: var(--ck-ink); font: 500 var(--leaf-size-caption) var(--ck-font);
@@ -1456,7 +1459,8 @@
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] > .rail-stack,
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .result-block,
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] main.center-scroll > section.ent-panel,
-  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .studio-profile-info {
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .studio-profile-info,
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] #workspace-integrations {
     display: none; position: fixed; top: auto; left: 0; right: 0;
     bottom: calc(var(--ck-dock) + var(--ck-drawer)); width: auto; height: auto;
     min-height: 0; max-width: none; max-height: min(45vh, calc(100dvh - var(--ck-canvas-top-live) - var(--ck-dock) - var(--ck-drawer)));
@@ -1468,7 +1472,8 @@
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface][data-drawer="jobs"] > .rail-stack,
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface][data-drawer="result"] .result-block,
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface][data-drawer="plan"] main.center-scroll > section.ent-panel,
-  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface][data-drawer="plan"] .studio-profile-info {
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface][data-drawer="plan"] .studio-profile-info,
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface][data-drawer="integrations"] #workspace-integrations {
     display: block; position: fixed; inset: auto 0 calc(var(--ck-dock) + var(--ck-drawer));
   }
   /* Keep every open drawer above the headings, including the Plan content
@@ -1483,7 +1488,7 @@
   /* Exclusive phone drawers replace the folded job strip. Keep roots mounted
      and headings visible; Plan's rail ancestor stays boxless for its content. */
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface]:not([data-drawer="nav"]) > aside.nav,
-  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface]:is([data-drawer="none"], [data-drawer="nav"], [data-drawer="result"]) > .rail-stack,
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface]:is([data-drawer="none"], [data-drawer="nav"], [data-drawer="result"], [data-drawer="integrations"]) > .rail-stack,
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface]:not([data-drawer="jobs"]) > .rail-stack > aside.rail,
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface]:not([data-drawer="result"]) .result-block,
   .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface]:not([data-drawer="plan"]) :is(.ent-panel, .studio-profile-info) { display: none !important; }

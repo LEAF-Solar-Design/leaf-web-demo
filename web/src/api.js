@@ -1295,6 +1295,216 @@ export async function unlinkTenantMcpServer(id) {
   })
 }
 
+// Keep sensitive payloads and error bodies out of http diagnostics.
+const integrationsPath = '/api/integrations'
+const uuidPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
+const canonicalName = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const safeId = /^[a-zA-Z0-9_:-]{1,256}$/
+const hexDigest = /^[a-f0-9]{64}$/i
+const textWithin = (s, max) => typeof s === 'string' && s.length <= max && !!s.trim()
+
+function requireIntegration(value) {
+  if (!value) throw new Error('Invalid integration request or response.')
+}
+
+function integrationRow(row) {
+  const { id, slug, label, kind, auth_type, host, last4, state, require_approval_for_reads,
+    tool_count, tools, last_used_at, created_at, updated_at, error_code } = row || {}
+  requireIntegration(typeof id === 'string' && uuidPattern.test(id) && textWithin(slug, 44)
+    && canonicalName.test(slug) && textWithin(label, 80) && textWithin(host, 253)
+    && /^[a-z0-9.-]+$/i.test(host) && ['pending', 'connected', 'error'].includes(state)
+    && ['rest_api', 'mcp_remote'].includes(kind) && ['bearer', 'api_key', 'none', 'oauth2'].includes(auth_type)
+    && !(kind === 'rest_api' && auth_type === 'oauth2')
+    && (last4 === null || textWithin(last4, 4)) && typeof require_approval_for_reads === 'boolean'
+    && Array.isArray(tools) && tools.length === tool_count && tool_count <= (kind === 'rest_api' ? 20 : 50)
+    && [created_at, updated_at, ...(last_used_at === null ? [] : [last_used_at])]
+      .every(t => textWithin(t, 64) && Number.isFinite(Date.parse(t))))
+  const ids = new Set()
+  return { id, slug, label, kind, auth_type, host, last4, state, require_approval_for_reads,
+    tool_count, last_used_at, created_at, updated_at,
+    error_code: typeof error_code === 'string' && /^[a-z_]{1,64}$/.test(error_code) ? error_code : null,
+    tools: tools.map(tool => {
+      const { tool_id, effect, description } = tool || {}
+      requireIntegration(textWithin(tool_id, 64) && canonicalName.test(tool_id) && tool_id !== 'catalog'
+        && !ids.has(tool_id) && ['read', 'external_read', 'external_write'].includes(effect)
+        && typeof description === 'string' && description.length <= 400)
+      ids.add(tool_id)
+      return { tool_id, effect, description }
+    }) }
+}
+
+async function integrationRequest(path, method = 'GET', payload, expected = 200) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 30000)
+  let status = 0
+  let response
+  try {
+    const url = API_BASE + path
+    const headers = { ...authHeaders(), ...orgHeaders(), 'X-Tenant-Id': TENANT }
+    const body = JSON.stringify(payload)
+    if (body) {
+      requireIntegration(new TextEncoder().encode(body).length <= 65536)
+      headers['Content-Type'] = 'application/json'
+      if (payload.auth?.secret != null || payload.secret != null) {
+        requireIntegration(window.location.protocol === 'https:' && new URL(url, window.location.href).protocol === 'https:')
+      }
+    }
+    response = await apiFetch(url, { method, headers, body, cache: 'no-store', redirect: 'error',
+      signal: controller.signal }, path)
+    if (!response.ok) {
+      status = response.status
+      throw new Error()
+    }
+    if (expected === null) return
+    requireIntegration(response.status === expected)
+    if (expected === 204) return
+    const cap = path === integrationsPath && method === 'GET' ? 3 * 1024 * 1024 : 512 * 1024
+    requireIntegration(Number(response.headers.get('content-length')) <= cap)
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder('utf-8', { fatal: true })
+    let raw = ''
+    let size = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        size += value.byteLength
+        requireIntegration(size <= cap)
+        raw += decoder.decode(value, { stream: true })
+      }
+      return JSON.parse(raw + decoder.decode())
+    } finally {
+      reader.releaseLock()
+    }
+  } catch {
+    throw Object.assign(new Error('Integration request failed.'), { status })
+  } finally {
+    clearTimeout(timer)
+    if (response?.body && !response.body.locked) void response.body.cancel().catch(() => {})
+  }
+}
+
+// Reuse the same live _require_grant_owner check as integration writes.
+// The entitlement roles alone do not prove membership in this workspace.
+export async function isIntegrationOwner(workspace) {
+  const result = await integrationRequest('/api/tenant/mcp-servers')
+  return !!workspace && result?.tenant_id === workspace && Array.isArray(result.servers)
+}
+
+export async function listIntegrations() {
+  const body = await integrationRequest(integrationsPath)
+  const rows = body?.integrations
+  requireIntegration(body?.limit === 25 && Array.isArray(rows) && rows.length <= 25
+    && new Set(rows.map(row => row?.id)).size === rows.length)
+  return { integrations: rows.map(integrationRow), limit: 25 }
+}
+
+function authorizationUrl(value) {
+  requireIntegration(textWithin(value, 8192) && /^https:\/\//i.test(value))
+  let url
+  try { url = new URL(value) } catch { throw new Error('Invalid authorization address.') }
+  requireIntegration(!url.username && !url.password && !url.hash)
+  return url.href
+}
+
+function checkIntegrationTarget(value) {
+  requireIntegration(textWithin(value, 2048) && /^https:\/\//i.test(value) && !/[\\\s?#]/.test(value))
+  let target
+  try { target = new URL(value) } catch { throw new Error('Invalid integration address.') }
+  requireIntegration(!target.username && !target.password)
+}
+
+function checkEndpoints(endpoints) {
+  requireIntegration(Array.isArray(endpoints) && endpoints.length >= 1 && endpoints.length <= 20)
+  const ids = new Set()
+  for (const endpoint of endpoints) {
+    const { tool_id, path, method, description, input_schema } = endpoint || {}
+    requireIntegration(textWithin(tool_id, 64) && canonicalName.test(tool_id) && tool_id !== 'catalog' && !ids.has(tool_id)
+      && ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'].includes(method)
+      && textWithin(path, 2048) && /^\/(?!\/)[^\\?#\s]*$/.test(path)
+      && !/(?:^|\/)\.{1,2}(?:\/|$)|%(?:2f|5c|2e)/i.test(path)
+      && typeof description === 'string' && description.length <= 400)
+    if (input_schema !== undefined) {
+      requireIntegration(input_schema?.type === 'object' && new TextEncoder().encode(JSON.stringify(input_schema)).length <= 2048)
+    }
+    ids.add(tool_id)
+  }
+}
+
+export async function createIntegration(payload) {
+  const rest = payload?.kind === 'rest_api'
+  requireIntegration((rest || payload?.kind === 'mcp_remote') && textWithin(payload.label, 80)
+    && (payload.slug === undefined || (textWithin(payload.slug, 44) && canonicalName.test(payload.slug))))
+  const auth = payload.auth
+  requireIntegration(['api_key', 'bearer', 'none', ...(rest ? [] : ['oauth2'])].includes(auth?.type))
+  if (['api_key', 'bearer'].includes(auth.type)) requireIntegration(textWithin(auth.secret, 65536))
+  else requireIntegration(!('secret' in auth))
+  checkIntegrationTarget(rest ? payload.base_url : payload.url)
+  if (rest) {
+    if (auth.type === 'api_key') requireIntegration(auth.header_name === 'X-API-Key')
+    checkEndpoints(payload.endpoints)
+  }
+  const response = await integrationRequest(integrationsPath, 'POST', payload, 201)
+  const oauth = auth.type === 'oauth2'
+  const row = integrationRow(oauth ? response?.integration : response)
+  requireIntegration(!auth.secret || auth.secret.length <= 4 || !JSON.stringify(row).includes(auth.secret))
+  requireIntegration(row.kind === payload.kind && row.auth_type === auth.type && (!oauth || row.state === 'pending'))
+  return oauth ? { integration: row, authorize_url: authorizationUrl(response.authorize_url) } : row
+}
+
+function integrationPath(id) {
+  requireIntegration(typeof id === 'string' && uuidPattern.test(id))
+  return integrationsPath + '/' + id
+}
+
+export async function connectIntegration(id) {
+  const response = await integrationRequest(integrationPath(id) + '/connect', 'POST')
+  return { authorize_url: authorizationUrl(response?.authorize_url) }
+}
+
+async function changeIntegration(id, method, suffix, patch) {
+  if (method === 'PATCH') {
+    requireIntegration(patch && Object.keys(patch).length && Object.keys(patch).every(key =>
+      ['label', 'secret', 'endpoints', 'require_approval_for_reads'].includes(key)))
+    if ('endpoints' in patch) checkEndpoints(patch.endpoints)
+    if ('secret' in patch) requireIntegration(textWithin(patch.secret, 65536))
+    if ('label' in patch) requireIntegration(textWithin(patch.label, 80))
+    if ('require_approval_for_reads' in patch) requireIntegration(typeof patch.require_approval_for_reads === 'boolean')
+  }
+  const row = integrationRow(await integrationRequest(integrationPath(id) + suffix, method, patch))
+  requireIntegration(row.id === id && (!patch?.secret || patch.secret.length <= 4 || !JSON.stringify(row).includes(patch.secret)))
+  return row
+}
+
+export const testIntegration = id => changeIntegration(id, 'POST', '/test')
+export const updateIntegration = (id, patch) => changeIntegration(id, 'PATCH', '', patch)
+export async function deleteIntegration(id) {
+  await integrationRequest(integrationPath(id), 'DELETE', undefined, 204)
+  return { deleted: true }
+}
+
+export async function approveIntegrationCall(approval_id, argument_digest) {
+  requireIntegration(typeof approval_id === 'string' && safeId.test(approval_id)
+    && typeof argument_digest === 'string' && hexDigest.test(argument_digest))
+  const result = await integrationRequest(integrationsPath + '/tool-call/approve', 'POST', { approval_id, argument_digest })
+  requireIntegration(result?.status === 'completed' && typeof result.receipt_id === 'string'
+    && hexDigest.test(result.receipt_id) && 'data' in result)
+  return { status: 'completed', receipt_id: result.receipt_id }
+}
+
+// Signal a second pause even if React never observed an intermediate running
+// status. No arguments or result data leave the job subscription.
+const approvalListeners = new Set()
+export function onJobApprovalChange(listener) {
+  approvalListeners.add(listener)
+  return () => approvalListeners.delete(listener)
+}
+
+export async function resumeJob(jobId) {
+  requireIntegration(typeof jobId === 'string' && safeId.test(jobId))
+  await integrationRequest('/api/jobs/' + encodeURIComponent(jobId) + '/resume', 'POST', {}, null)
+}
+
 // Defensive detector for the authoring "grant required" signal (Concern 2). The
 // sibling backend documents the exact field; until it lands we key on EITHER an
 // explicit `grant_required` flag OR the §10 error code/message mentioning a
@@ -1319,12 +1529,17 @@ const TERMINAL = new Set(['complete', 'failed'])
 // GET one durable job record. Body already carries `result` (§3 envelope on
 // complete), `error` ({error_code,message,retryable} on failed), `status`,
 // `progress`, `elapsed_ms`, `degraded_mode`.
-export async function getJob(jobId) {
+export async function getJob(jobId, { approvalOnly = false } = {}) {
+  if (approvalOnly) {
+    requireIntegration(typeof jobId === 'string' && safeId.test(jobId))
+    return integrationRequest('/api/jobs/' + encodeURIComponent(jobId))
+  }
   // Job reads are tenant-scoped server-side (security-audit F8) — send our tenant so
   // a non-default VITE_TENANT_ID still resolves to its own jobs. (SSE + sendBeacon
   // cannot set headers and rely on the demo-tenant default; documented follow-up.)
   return http(`/api/jobs/${encodeURIComponent(jobId)}`, { headers: { 'X-Tenant-Id': TENANT } })
 }
+
 
 // GET recent jobs for a tenant (reconnect-after-tab-close list).
 export async function listJobs(tenantId = TENANT, limit = 20) {
@@ -1440,6 +1655,9 @@ function subscribeJob(jobId, onStatus, signal = null) {
         return
       }
       emit(rec)
+      if (rec.status === 'approval_required' && typeof rec.pending_approval?.approval_id === 'string') {
+        for (const listener of approvalListeners) listener(jobId, rec.pending_approval.approval_id)
+      }
       if (TERMINAL.has(rec.status)) finish(rec)
     }
     const pollOnce = async () => {
