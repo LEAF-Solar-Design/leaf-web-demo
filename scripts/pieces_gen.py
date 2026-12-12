@@ -488,8 +488,15 @@ def returns_label(record: dict) -> str:
 
 def prompt_for(reg: dict, host: str) -> list[str]:
     info = reg["hosts"][host]
+    guidance = (
+        "Verb arguments and return records describe the intended operation. "
+        "Use the mapped leaf-std functions and their exact C# signatures below. "
+        "Verb names are not callable C# methods."
+        if host == "autocad"
+        else "Each verb takes keyword arguments and returns the record shown."
+    )
     lines = [
-        f"Leaf pieces (registry v{reg['registryVersion']}) for {info['label']}. Each verb takes keyword arguments and returns the record shown.",
+        f"Leaf pieces (registry v{reg['registryVersion']}) for {info['label']}. {guidance}",
         f"Units: {info['units']}",
         f"Batch: {info['batch']}",
         "Types:",
@@ -498,7 +505,17 @@ def prompt_for(reg: dict, host: str) -> list[str]:
     verbs = [v for v in reg["verbs"] if v["hosts"][host] is not None and v["hosts"][host]["status"] in PROMPTED_STATUSES]
     if verbs:
         lines.append(f"Verbs on {info['label']} (use only these):")
-        lines += [f"- {v['name']}({arg_list(v['args'])}) -> {returns_label(v['returns'])} : {v['summary']}" for v in verbs]
+        for v in verbs:
+            line = (
+                f"- {v['name']}({arg_list(v['args'])})"
+                f" -> {returns_label(v['returns'])} : {v['summary']}"
+            )
+            if host == "autocad":
+                entry = v["hosts"][host]
+                line += f" [leaf-std: {entry['impl']}]"
+                if entry["notes"]:
+                    line += f" {entry['notes']}"
+            lines.append(line)
     else:
         lines.append(f"Verbs on {info['label']}: none implemented yet; do not call any verb.")
     lines.append("Rules:")
