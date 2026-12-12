@@ -306,20 +306,26 @@ fields, or variables captured by lambdas, and never constrain a generic to an Au
 the compile check loads the script and those make it fail.
 ${leafPiecesEnabled() ? `Use these exact callable C# signatures. Adapt the logical verb arguments and results to these signatures:
 ${LEAF_STD_SIGNATURES}
-For a label at a requested point, use Leaf_Label. It appends the text.
+Leaf_Label appends text at the requested point. Pass center: true for middle-center
+alignment on DBText or MText. Omit it for the default insertion point.
 Do not wrap it in Leaf_Add or subtract an estimated text width.
 
 For one numbered label per rectangular cell, use Leaf_LabelCell inside
 the existing Leaf_Grid loop. Pass the lower-left corner, cell size and
-one-based row-major number. It computes the center and zero-pads the number.
+one-based row-major number. It zero-pads the number and centers the text horizontally and vertically.
 
 Leaf_Add(tr, ms, Leaf_Rect(p.X, p.Y, w, h), outlineLayer);
 Leaf_LabelCell(tr, ms, prefix, placed + 1, p.X, p.Y, w, h, textHeight, labelLayer);
 placed++;
 
+If the caller asks only for the cell count, return new { placed }; after committing.
+Count each cell once, regardless of how many entities it contains.
+
 For moving closed polylines on a layer, use:
 int moved = Leaf_MoveClosedByLayer(tr, ms, layer, dx, dy);
-Commit once and return moved. For explicit handles use Leaf_Move.
+Commit once. If asked for the number moved, return new { moved }; with no
+extra fields. The returns schema must contain only the integer moved.
+For explicit handles use Leaf_Move.
 Move existing entities in place. Never erase or redraw them.
 Worked example grid-rects (drawing.write; idempotent=false; width and height are sliders):
 params: {"type": "object", "properties": {"rows": {"type": "integer", "minimum": 1, "maximum": 50, "default": 3}, "cols": {"type": "integer", "minimum": 1, "maximum": 50, "default": 4}, "width": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 20}, "height": {"type": "integer", "x-leaf-widget": "slider", "minimum": 1, "maximum": 1000, "default": 10}, "gap": {"type": "integer", "minimum": 0, "maximum": 500, "default": 5}}, "additionalProperties": false}

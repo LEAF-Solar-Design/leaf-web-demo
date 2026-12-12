@@ -49,7 +49,7 @@ object Run()
         }
         string labelId = Leaf_Label(
             tr, ms, "DEMO", origin.X, origin.Y - 4 * h,
-            h / 4, "LEAF-STD-DEMO-LABELS", 15, w);
+            h / 4, "LEAF-STD-DEMO-LABELS", 15, w, center: true);
 
         var movedIds = Leaf_Move(
             tr, ms, new List<string> { labelId }, 1, 2);

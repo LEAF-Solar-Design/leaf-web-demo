@@ -276,6 +276,8 @@ namespace LeafSolarDesign.ScriptHost.Compile
             }
             if (name == ApiAllowlist.Files && !files) Add(findings, location, "files capability required", name);
             if (name == ApiAllowlist.Http && !http) Add(findings, location, "http capability required", name);
+            if (name == ApiAllowlist.Integrations && !capabilities.Any(c => c.StartsWith("integration.call:", StringComparison.Ordinal)))
+                Add(findings, location, "integration capability required", name);
             if (policy.CapabilityGatedMembers.TryGetValue(Canonical(symbol), out var prefix) &&
                 !capabilities.Any(c => c.StartsWith(prefix + ":", StringComparison.Ordinal)))
                 Add(findings, location, "capability required", Canonical(symbol));

@@ -243,7 +243,7 @@
       "idempotent": false,
       "errors": ["bad_arg", "locked", "host_error"],
       "hosts": {
-        "autocad": { "status": "implemented", "impl": "Leaf_Label / Leaf_LabelCell", "notes": "Leaf_Label appends text at the exact supplied anchor and returns its handle. Width 0 uses DBText baseline start; positive width uses MText top-left. Rotation is degrees. Leaf_LabelCell places a numbered label at the cell center." },
+        "autocad": { "status": "implemented", "impl": "Leaf_Label / Leaf_LabelCell", "notes": "Leaf_Label appends text at the exact supplied anchor and returns its handle. Width 0 uses DBText baseline start; positive width uses MText top-left. Rotation is degrees. Set center=true for middle-center attachment on either type. Leaf_LabelCell centers numbered text horizontally and vertically." },
         "archicad": null,
         "revit": { "status": "planned", "impl": "TextNote.Create", "notes": "" }
       }

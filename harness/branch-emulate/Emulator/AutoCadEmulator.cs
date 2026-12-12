@@ -1194,9 +1194,19 @@ namespace Autodesk.AutoCAD.DatabaseServices
         private static void Check(short index) { if (index < 0 || index > 3) throw new ArgumentOutOfRangeException(nameof(index), "eInvalidIndex"); }
     }
 
+    public enum AttachmentPoint
+    {
+        TopLeft = 1, TopCenter, TopRight,
+        MiddleLeft, MiddleCenter, MiddleRight,
+        BottomLeft, BottomCenter, BottomRight,
+        BaseLeft, BaseCenter, BaseRight
+    }
+
     public class DBText : Entity
     {
         private Point3d position, alignment;
+        private AttachmentPoint justify = AttachmentPoint.BaseLeft;
+        public AttachmentPoint Justify { get => justify; set { W(); justify = value; } }
         private double height = 2.5, rotation, widthFactor = 1, oblique;
         private string text = "";
         public DBText() { Leaf.AutoCAD.Emulator.Budget.Points(1); }
@@ -1208,8 +1218,14 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public double Oblique { get => oblique; set { W(); Finite(value, "Oblique"); oblique = value; } }
         public string TextString { get => text; set { W(); text = value ?? ""; } }
         internal override string Kind => "DBText";
-        internal override Point3d Anchor => position;
-        internal override void Describe(JsonObject record) { record["position"] = Xy(position); record["text"] = Clip(text); record["height"] = R(height); }
+        internal override Point3d Anchor => justify == AttachmentPoint.BaseLeft ? position : alignment;
+        internal override void Describe(JsonObject record)
+        {
+            record["position"] = Xy(Anchor);
+            record["attachment"] = justify.ToString();
+            record["text"] = Clip(text);
+            record["height"] = R(height);
+        }
         internal override void Transform(Matrix3d m) { position = m * (position); alignment = m * (alignment); height *= m.ScaleXY; rotation += m.RotationZ; }
         internal static string Clip(string s) => s.Length > 500 ? s.Substring(0, 500) : s;
     }
@@ -1219,6 +1235,8 @@ namespace Autodesk.AutoCAD.DatabaseServices
         private Point3d location;
         private double textHeight = 2.5, width, rotation;
         private string contents = "";
+        private AttachmentPoint attachment = AttachmentPoint.TopLeft;
+        public AttachmentPoint Attachment { get => attachment; set { W(); attachment = value; } }
         public MText() { Leaf.AutoCAD.Emulator.Budget.Points(1); }
         public Point3d Location { get => location; set { W(); Finite(value); location = value; } }
         public double TextHeight { get => textHeight; set { W(); if (!(value > 0) || !double.IsFinite(value)) throw new ArgumentException("eInvalidInput: TextHeight must be positive"); textHeight = value; } }
@@ -1229,7 +1247,13 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public string Text => contents.Replace("\\P", "\n");
         internal override string Kind => "MText";
         internal override Point3d Anchor => location;
-        internal override void Describe(JsonObject record) { record["position"] = Xy(location); record["text"] = DBText.Clip(Text); record["height"] = R(textHeight); }
+        internal override void Describe(JsonObject record)
+        {
+            record["position"] = Xy(Anchor);
+            record["attachment"] = attachment.ToString();
+            record["text"] = DBText.Clip(Text);
+            record["height"] = R(textHeight);
+        }
         internal override void Transform(Matrix3d m) { location = m * (location); textHeight *= m.ScaleXY; rotation += m.RotationZ; }
     }
 

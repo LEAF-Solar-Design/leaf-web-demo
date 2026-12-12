@@ -78,7 +78,8 @@ function check(f: Row, doc: Row, manifest: Row) {
       for (let i = 0; i < n; i++) {
         const text = prefix + String(i+1).padStart(2, "0");
         take(text, e => ["DBText", "MText"].includes(e.type) && e.layer === labelLayer && e.text === text &&
-          (prefix === "M" ? point(e.position, [x0 + i % cols * dx + w/2, y0 + Math.floor(i / cols) * dy + h/2])
+          (prefix === "M" ? e.attachment === "MiddleCenter" &&
+            point(e.position, [x0 + i % cols * dx + w/2, y0 + Math.floor(i / cols) * dy + h/2])
             : Math.abs(e.position[1] - (y0 + i * dy + h/2)) <= dy/2));
       }
     }
@@ -116,7 +117,7 @@ object Run() {
       string label = "M" + (++count).ToString("00");
       ${pieces ? `
       Leaf_Add(tr, ms, Leaf_Rect(x,y,width,height), "PV-MODULES");
-      Leaf_Add(tr, ms, Leaf_Text(label,x+width/2.0,y+height/2.0,1), "PV-LABELS");` : `
+      Leaf_LabelCell(tr, ms, "M", count, x, y, width, height, 1, "PV-LABELS");` : `
       var p = new Polyline();
       p.AddVertexAt(0,new Point2d(x,y),0,0,0);
       p.AddVertexAt(1,new Point2d(x+width,y),0,0,0);
@@ -127,7 +128,9 @@ object Run() {
       ms.AppendEntity(p);
       tr.AddNewlyCreatedDBObject(p,true);
       var t = new DBText();
+      t.Justify = AttachmentPoint.MiddleCenter;
       t.Position = new Point3d(x+width/2.0,y+height/2.0,0);
+      t.AlignmentPoint = t.Position;
       t.TextString = label;
       t.Height = 1;
       t.Layer = "PV-LABELS";
@@ -218,9 +221,11 @@ async function trial(row: Row, f: Row, root: string) {
       throw Error("prompt mismatch");
     const submit: typeof input.submitBranchToolProposal = async p => {
       row.submit_attempts++;
+      if (mini) (row.submissions ??= []).push({ main_csx: (p as Row)?.main_csx, lib: (p as Row)?.lib });
       try { return await input.submitBranchToolProposal(p); }
       catch (err) {
         const e = err as Row;
+        if (mini) row.submissions.at(-1).diagnostics = e.compile?.diagnostics ?? e.diagnostics;
         row.refusals.push({ rule: e.diagnostics?.[0]?.rule ?? null, decision: e.compile?.summary?.decision,
           codes: e.compile?.diagnostics?.map((d: Row) => d.code) });
         if (stub) row.stub_error = e.diagnostics?.[0]?.message?.slice(0, 400);
@@ -306,6 +311,7 @@ async function trial(row: Row, f: Row, root: string) {
   const tree = staged.receipt.staged_commit + ":branch-tools/" + f.tool_name;
   const names = git("-C", dir, "ls-tree", "-rz", "--name-only", tree).split("\0").filter(Boolean);
   const files = Object.fromEntries(names.map(n => [n, git("-C", dir, "show", tree + "/" + n)]));
+  if (mini) row.package_files = files;
   row.package_sha256 = hash(JSON.stringify(files));
   row.pieces_injected = Object.hasOwn(files, "lib/leaf-std.csx");
   row.pieces_load = /^\s*#load\s+"lib\/leaf-std\.csx"/m.test(files["main.csx"]);
@@ -322,6 +328,7 @@ async function trial(row: Row, f: Row, root: string) {
     return;
   }
   const doc = JSON.parse(outcome.body.toString());
+  if (mini) row.emulator_result = doc;
   row.first_run_ok = doc.mode === "emulate" && doc.ok === true;
   row.semantic_ok = false;
   if (row.first_run_ok) Object.assign(row, check(f, doc, JSON.parse(files["tool.json"])));

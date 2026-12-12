@@ -21,14 +21,15 @@ namespace LeafSolarDesign.ScriptHost.Compile
         public const string DllImport = "System.Runtime.InteropServices.DllImportAttribute";
         public const string Files = "LeafSolarDesign.ScriptHost.IToolFiles";
         public const string Http = "LeafSolarDesign.ScriptHost.IToolHttp";
+        public const string Integrations = "LeafSolarDesign.ScriptHost.IToolIntegrations";
         internal static readonly string[] ToolFacingTypes = {
             "LeafSolarDesign.ScriptHost.ToolGlobals",
             "LeafSolarDesign.ScriptHost.IToolContext",
             "LeafSolarDesign.ScriptHost.IToolLog",
-            Files, Http,
+            Files, Http, Integrations,
             "LeafSolarDesign.ScriptHost.HostApi"
         };
-        internal const string Digest = "716d548887ce792f4f9950d0ba8b0e531b3d7f9b80b7399cf3fcd59d622a3285";
+        internal const string Digest = "daf4314eedea318811a2afcba309d4aacaea06c4ce0ee00bfa7472794a885539";
         internal const string ResourceName = "LeafSolarDesign.ScriptHost.api-allowlist.v2.json";
         private static readonly Lazy<ApiPolicy> policy = new Lazy<ApiPolicy>(Load);
         internal static ApiPolicy Policy => policy.Value;
