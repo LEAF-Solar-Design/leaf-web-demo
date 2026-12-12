@@ -79,7 +79,7 @@
     },
     "agent/branchTargetPrompt.ts": {
       "reason": "SBT (#3553/#3554): Branch authoring target prompt; downstream-only file, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Report V-name when the final Branch proposal uses a different name. Retire when upstream includes equivalent behavior. R-H1-ANTHROPIC-COMPATIBLE: tenant-scoped Anthropic endpoint and model grants; retire when upstream includes equivalent behavior. SCD: allowlist trap list and area-marks example; downstream only, retire when upstream includes equivalent behavior. SCD-2: Keep accepted submissions through bounded SDK shutdown with honest usage and clarify V15 and outlined area marks; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-11: x-leaf-pick object-pick declaration, corner-marks example and the pick host API floor; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "4e469660537b6f4cb4a9b8dde5dfb595b79d3e61be391ad19ba1795c398d3761"
+      "sha256": "a06a4f914f785af75a652915a01bfbb6f0026991554f2fd0362b504aad90f246"
     },
     "agent/archicadTargetPrompt.ts": {
       "reason": "SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
@@ -90,8 +90,8 @@
       "sha256": "1eb7ee8e6b1e0bd15e6d9b81f85cb922cec0a85d0ab96e34d59a2491f6c37885"
     },
     "registry/api-allowlist.json": {
-      "reason": "SBT (#3553/#3554): Branch package API allowlist; downstream-only file, retire when upstream includes equivalent behavior. SEC-2: TextStyleTableRecord.FileName and BigFontFileName removed (font path network beacon); matches Branch2025 upstream since #741.",
-      "sha256": "42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5"
+      "reason": "Studio Branch authoring mirrors the ScriptHost policy for font path restrictions, integration.call and text alignment. Retire when mushy-code includes the same policy.",
+      "sha256": "daf4314eedea318811a2afcba309d4aacaea06c4ce0ee00bfa7472794a885539"
     },
     "registry/branchPackageSchema.ts": {
       "reason": "SBT (#3553/#3554): Branch package schema; downstream-only file, retire when upstream includes equivalent behavior. R2-11: x-leaf-pick shape check (V7) and the pick host API constant; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
@@ -99,7 +99,7 @@
     },
     "registry/pieces.generated.ts": {
       "reason": "Leaf Pieces: scripts/pieces_gen.py generates the host prompts from the registry for Studio Branch authoring.",
-      "sha256": "af5f5acba90b95f53b4092ab34afa8e92617dbb6f090bf76e2c7abf2c0be23eb"
+      "sha256": "f127c09b6fd977ac6836cd4b4ef75de93ad9309d3c38574166c2af8b0e803466"
     },
     "agent/tools/branchCompileCheck.ts": {
       "reason": "SBT-A (sbt-a-compile-gate): Branch compile gate client for the vendored Branch2025 tool-check; downstream-only file, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
@@ -179,12 +179,12 @@
     "registry/viewChecks.ts": "3857c4fc443dc77216e013122067fd7d95c1463fe6261e897e0c08931ee3fc38",
     "testing/conformance.ts": "8cf4ee5c7433ebc281b4eb7d20a73da93845baa6d64f5402808de182e5050e0a",
     "testing/index.ts": "c2435ab88514485bded5b3422be0b10945e36a3b3e43a96bedb63a4a63c6c3c5",
-    "agent/branchTargetPrompt.ts": "4e469660537b6f4cb4a9b8dde5dfb595b79d3e61be391ad19ba1795c398d3761",
+    "agent/branchTargetPrompt.ts": "a06a4f914f785af75a652915a01bfbb6f0026991554f2fd0362b504aad90f246",
     "agent/archicadTargetPrompt.ts": "b6eeee7ef6524f175c374a1f09d92c586f9ef27ee2f41de252f4c2e2ec2e0e06",
     "agent/tools/submitBranchToolProposal.ts": "1eb7ee8e6b1e0bd15e6d9b81f85cb922cec0a85d0ab96e34d59a2491f6c37885",
-    "registry/api-allowlist.json": "42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5",
+    "registry/api-allowlist.json": "daf4314eedea318811a2afcba309d4aacaea06c4ce0ee00bfa7472794a885539",
     "registry/branchPackageSchema.ts": "28b94f356caf77e7adf1c3162388b33a8dccb8762c81adf616393a598ccab097",
-    "registry/pieces.generated.ts": "af5f5acba90b95f53b4092ab34afa8e92617dbb6f090bf76e2c7abf2c0be23eb",
+    "registry/pieces.generated.ts": "f127c09b6fd977ac6836cd4b4ef75de93ad9309d3c38574166c2af8b0e803466",
     "agent/tools/branchCompileCheck.ts": "d48194615ed42dbffde91babc334c2e1cd8e00e1c8a74d2630fe5bc73c94bd2a",
     "agent/tools/decodeHtmlEntities.ts": "b6b21d03e6a861feb93efe98c963bdbf875590a7dbc90b7b5d6b4c9d7b9690f2"
   },
