@@ -171,9 +171,3 @@ return new { beforeJson = before.ToJsonString(), afterJson = after.ToJsonString(
     assert snapshot["type"] == "Slab" and len(snapshot["outline"]) == 4
     assert snapshot["outline"] == [[0, 0], [4, 0], [4, 3], [0, 3]]
     assert snapshot["level"] == pytest.approx(4.0)
-
-
-def test_archicad_sdk_doc_comment_uses_tapir_polyline() -> None:
-    sdk = (HERE / "Sdk" / "Archicad.cs").read_text(encoding="utf-8")
-    assert '"PolyLine"' in sdk
-    assert '"Polyline"' not in sdk

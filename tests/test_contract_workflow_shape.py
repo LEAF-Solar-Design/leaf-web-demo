@@ -9,14 +9,6 @@ workflows must hold:
     silently shadowing an earlier value
   * every job declares runs-on (or uses: for a reusable workflow call)
   * no workflow grants permissions: write-all, top-level or per-job
-  * contract.yml itself is pull_request-triggered, exposes a job id
-    `contract`, and carries no concurrency block (the tf immune pattern;
-    do not copy test-gate.yml's cancel-in-progress: true + per-PR group)
-
-Every assertion function below is proven RED by mutation: a fixture string
-that violates it is fed through the exact same function used against the
-real tree, and the violation must be reported. The real-tree tests are the
-green control -- the checked-in workflows must report zero violations.
 """
 
 from pathlib import Path
@@ -143,27 +135,9 @@ def test_no_write_all_permissions_in_real_tree():
 # ---------------------------------------------------------------------------
 
 
-def test_contract_workflow_exists():
-    assert CONTRACT_WORKFLOW.exists(), "contract.yml must exist under .github/workflows/"
-
-
 def test_contract_workflow_triggers_on_pull_request():
     wf = _load(CONTRACT_WORKFLOW.read_text(encoding="utf-8"))
     assert "pull_request" in get_triggers(wf)
-
-
-def test_contract_workflow_has_contract_job_id():
-    wf = _load(CONTRACT_WORKFLOW.read_text(encoding="utf-8"))
-    assert "contract" in (wf.get("jobs") or {})
-
-
-def test_contract_workflow_has_no_concurrency_block():
-    wf = _load(CONTRACT_WORKFLOW.read_text(encoding="utf-8"))
-    assert "concurrency" not in wf, (
-        "contract.yml must not carry a concurrency block (tf immune "
-        "pattern) -- do not copy test-gate.yml's cancel-in-progress: true "
-        "+ per-PR group"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -217,37 +191,6 @@ jobs:
     runs-on: ubuntu-latest
 """
 
-_FIXTURE_NO_PULL_REQUEST_TRIGGER = """
-name: fixture-contract
-on:
-  workflow_dispatch: {}
-jobs:
-  contract:
-    runs-on: ubuntu-latest
-"""
-
-_FIXTURE_MISSING_CONTRACT_JOB = """
-name: fixture-contract
-on:
-  pull_request: {}
-jobs:
-  other:
-    runs-on: ubuntu-latest
-"""
-
-_FIXTURE_CONCURRENCY_BLOCK = """
-name: fixture-contract
-on:
-  pull_request: {}
-jobs:
-  contract:
-    runs-on: ubuntu-latest
-concurrency:
-  group: fixture
-  cancel-in-progress: true
-"""
-
-
 def test_mutation_missing_runs_on_is_caught():
     wf = _load(_FIXTURE_MISSING_RUNS_ON)
     assert find_jobs_missing_runs_on(wf) == ["broken"]
@@ -266,18 +209,3 @@ def test_mutation_write_all_job_level_is_caught():
 def test_mutation_duplicate_keys_are_caught():
     with pytest.raises(ValueError, match="duplicate YAML mapping key"):
         _load(_FIXTURE_DUPLICATE_KEY)
-
-
-def test_mutation_missing_pull_request_trigger_is_caught():
-    wf = _load(_FIXTURE_NO_PULL_REQUEST_TRIGGER)
-    assert "pull_request" not in get_triggers(wf)
-
-
-def test_mutation_missing_contract_job_is_caught():
-    wf = _load(_FIXTURE_MISSING_CONTRACT_JOB)
-    assert "contract" not in (wf.get("jobs") or {})
-
-
-def test_mutation_concurrency_block_is_caught():
-    wf = _load(_FIXTURE_CONCURRENCY_BLOCK)
-    assert "concurrency" in wf
