@@ -551,7 +551,7 @@
       "idempotent": true,
       "errors": ["bad_arg", "degenerate_geometry"],
       "hosts": {
-        "autocad": { "status": "planned", "impl": "Curve.GetOffsetCurves", "notes": "Host-free value form planned." },
+        "autocad": { "status": "implemented", "impl": "Leaf_Offset / Leaf_Setback", "notes": "Leaf_Offset returns one straight-edged convex closed ring. Positive expands, negative contracts. Leaf_Setback takes a positive inward distance, appends one closed boundary from one closed source on a layer, and returns its area in square drawing units. Unsupported or collapsed geometry is rejected." },
         "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "" },
         "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
       }
@@ -576,7 +576,7 @@
       "idempotent": true,
       "errors": ["bad_arg", "degenerate_geometry"],
       "hosts": {
-        "autocad": { "status": "implemented", "impl": "Leaf_Area", "notes": "Takes a host Polyline today; the value form computes the same shoelace area." },
+        "autocad": { "status": "implemented", "impl": "Leaf_Area", "notes": "Takes a host Polyline today; the value form computes the same shoelace area. Leaf_Setback returns the new boundary's positive area directly." },
         "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "" },
         "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
       }

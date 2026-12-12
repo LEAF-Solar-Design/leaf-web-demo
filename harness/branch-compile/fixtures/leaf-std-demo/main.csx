@@ -53,6 +53,21 @@ object Run()
 
         var movedIds = Leaf_Move(
             tr, ms, new List<string> { labelId }, 1, 2);
+        var ring = new List<double[]> {
+            new double[] { 0, 0 },
+            new double[] { 0, 40 },
+            new double[] { 80, 40 },
+            new double[] { 80, 0 }
+        };
+        var insetPoints = Leaf_Offset(ring, -3);
+
+        Leaf_Add(tr, ms,
+            Leaf_Rect(origin.X, origin.Y + 100, 80, 40),
+            "LEAF-STD-DEMO-ROOF");
+
+        double setbackArea = Leaf_Setback(
+            tr, ms, "LEAF-STD-DEMO-ROOF", 3,
+            "LEAF-STD-DEMO-SETBACK");
         tr.Commit();
     }
     using (var tr = Leaf_Begin())
