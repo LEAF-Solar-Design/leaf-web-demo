@@ -1549,7 +1549,6 @@ export interface HarnessPortsBase {
   /** Trusted workspace selection, independent of any session credential. */
   branchRoute?: (tenantId: string) => Promise<{
     runner: import("../agent/branchTargetPrompt.js").BranchAuthorRunner;
-    requireMount: boolean;
   } | null>;
   /**
    * OPTIONAL converse-turn runner (sessions wire, leaf-backend-gaps.md §2.1).

@@ -644,12 +644,9 @@ export class AuthorLoop {
     const scriptHost = target !== "branch";
     scrub.progress?.("grant");
     const route = !scriptHost && this.ports.branchRoute ? await this.ports.branchRoute(tenantId) : null;
-    const lease = (!route || route.requireMount) && request.credentialGrant === undefined
+    const lease = !route && request.credentialGrant === undefined
       && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
       ? await this.ports.oauth.acquireGrant(tenantId) : null;
-    if (route?.requireMount && !request.credentialGrant && !lease) {
-      throw new Error("standard_services_subscription_mount_missing");
-    }
     const grant = request.credentialGrant ?? lease?.grant
       ?? (route ? { kind: "api_key" as const, apiKey: "" } : await this.ports.oauth.getGrant(tenantId));
     scrub.grantResolved = true;
@@ -791,8 +788,7 @@ export class AuthorLoop {
     } finally {
       sessionOpen = false;
       if (lease && this.ports.oauth.settleGrant) {
-        try { await this.ports.oauth.settleGrant(tenantId, lease.lease_id, route
-          ? { usage: { cost_tokens: 0 }, stop_reason: "end_turn" } : authorGrantSettlement(run, failure)); }
+        try { await this.ports.oauth.settleGrant(tenantId, lease.lease_id, authorGrantSettlement(run, failure)); }
         catch { /* Settlement cannot replace the author result. */ }
       }
     }

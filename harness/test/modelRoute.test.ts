@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { markAuthorBudgetExhausted, withAuthorCost } from "../src/ports/impl/agentSdkRunner.js";
 import { createBranchRoute } from "../src/ports/impl/openaiBranchRunner.js";
 import { carriedFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
 import { runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
@@ -232,14 +233,74 @@ describe("model route & offline fallback", () => {
     expect((await fetch(`${uAuth}/model-route/acme`, { headers: { "x-harness-secret": SECRET } })).status).toBe(200);
   });
 
+  it("preserves the USD refusal and accounts for failed Branch streams without a Claude seat", async () => {
+    const env: NodeJS.ProcessEnv = { ...AVAILABLE_ENV, LEAF_STUDIO_OPENAI_CHAT: "1", STUDIO_OPENAI_KEY_61636D65: SECRET };
+    vi.stubEnv("LEAF_AUTHORED_EXECUTION", "1");
+    const tenantRepo = new FakeTenantRepoProvider(FIXTURE);
+    const agentRunner = new FakeAgentRunner();
+    vi.spyOn(agentRunner, "run").mockRejectedValue(markAuthorBudgetExhausted(withAuthorCost(new Error("cap"), 0.25)));
+    const acquireGrant = vi.fn(async () => { throw new Error("empty Claude pool"); });
+    const oauth = new FakeOAuthGrantProvider();
+    const harness = createHarness({
+      tenantRepo, agentRunner, broker: new FakeBrokerApsClient(), oauth,
+      customizationCoordination: { recordStaged: vi.fn(), authorizePublish: vi.fn() },
+      branchRoute: createBranchRoute(dir, env),
+    });
+    const server = harness.listen(0);
+    servers.push(server);
+    const post = globalThis.fetch;
+    const { base_commit } = await harness.loop.ensureRepository("acme");
+    const stage = (target: string, budget_usd?: number) => post(
+      'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/author/stage', {
+        method: "POST", body: JSON.stringify({
+          tenant_id: "acme", target, description: "draw", budget_usd,
+          changeSetId: "12345678-1234-4123-8123-123456789abc", expectedBaseSha: base_commit,
+          platformRelease: "r1", workspaceContractDigest: "d".repeat(64), idempotencyKey: "stage",
+        }),
+      });
+    const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected model call"));
+    try {
+      const capped = await stage("studio", 0.25);
+      expect(capped.status).toBe(402);
+      expect(await capped.json()).toMatchObject({ error: { message: "author_budget_exhausted" }, author_cost_usd: 0.25 });
+      await createModelRouteAdmin({ grantsDir: dir, env, fetchImpl: makeFetch(200) }).set("acme", "openai");
+      Object.assign(oauth, { acquireGrant, settleGrant: vi.fn() });
+      const refused = await stage("branch", 1);
+      expect(refused.status).toBe(402);
+      expect(await refused.json()).toMatchObject({ error: { message: "author_budget_exhausted" }, author_cost_usd: 0 });
+      expect(request).not.toHaveBeenCalled();
+      const usage = { input_tokens: 11, output_tokens: 3 };
+      for (const type of ["response.failed", "response.incomplete"]) {
+        request.mockResolvedValueOnce(new Response("data: " + JSON.stringify({
+          type, response: { usage, error: { code: "insufficient_quota" } },
+        }) + "\n\n"));
+        const failed = await stage("branch");
+        expect(failed.status).toBe(429);
+        expect(await failed.json()).toMatchObject({ errorCode: "llm_quota_exhausted", openai_author_turns: [usage] });
+      }
+      request.mockResolvedValueOnce(new Response('data: {"type":"response.created"}\n\n'));
+      const cut = await stage("branch");
+      expect(await cut.json()).toMatchObject({ author_spend_unknown: true });
+      env.LEAF_STANDARD_SERVICES_ENV = "production";
+      const denied = await stage("branch");
+      expect(denied.status).toBe(400);
+      expect(await denied.json()).toMatchObject({ error: { message: "OpenAI tool building is staging-only" } });
+      expect(acquireGrant).not.toHaveBeenCalled();
+    } finally {
+      request.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(dirname((await tenantRepo.bare("acme")).dir), { recursive: true, force: true });
+    }
+  }, 60000);
+
   it("enforces staging, tool authority and token limits before Branch mutations", async () => {
     const env = { ...AVAILABLE_ENV, LEAF_STUDIO_OPENAI_CHAT: "1", STUDIO_OPENAI_KEY_61636D65: SECRET };
     await createModelRouteAdmin({ grantsDir: dir, env }).set("acme", "openai");
     for (const runtime of ["production", "unknown", undefined]) {
-      await expect(createBranchRoute(dir, false, { ...env, LEAF_STANDARD_SERVICES_ENV: runtime })("acme"))
+      await expect(createBranchRoute(dir, { ...env, LEAF_STANDARD_SERVICES_ENV: runtime })("acme"))
         .rejects.toThrow(TenantProviderConfigError);
     }
-    const resolve = createBranchRoute(dir, false, env);
+    const resolve = createBranchRoute(dir, env);
     expect(await resolve("other")).toBeNull();
     const { runner } = (await resolve("acme"))!;
     const read = vi.fn(() => "repo");
@@ -268,6 +329,19 @@ describe("model route & offline fallback", () => {
       expect(observe).toHaveBeenLastCalledWith({ input_tokens: 500001, output_tokens: 2 });
       expect(read).not.toHaveBeenCalled();
       expect(submit).not.toHaveBeenCalled();
+      submit.mockReturnValue({ manifest: {}, files: ["main.csx"], package_digest: "digest" } as
+        Awaited<ReturnType<BranchAuthorInput["submitBranchToolProposal"]>>);
+      stream("fs_tenant_repo", { action: "read", path: "a" }, "read", 11);
+      stream("submitBranchToolProposal", {
+        name: "draw", version: "1.0.0", description: "draw", params: {}, returns: {}, capabilities: [],
+        hosts: { min_release: 2025, min_host_api: 1 }, timeout_ms: 1000, idempotent: true, main_csx: "return;", lib: {},
+      }, "submit", 17);
+      const result = await runner(input);
+      expect(result.telemetry).toMatchObject({ turns: 2, input_tokens: 28, output_tokens: 4 });
+      expect(submit).toHaveBeenCalledOnce();
+      expect(JSON.parse(String(request.mock.lastCall?.[1]?.body)).input).toContainEqual({
+        type: "function_call_output", call_id: "read", output: expect.stringContaining("repo"),
+      });
       for (const [code, category] of [["rate_limit_exceeded", "rate_limited"], ["insufficient_quota", "quota_exhausted"]]) {
         request.mockResolvedValueOnce(Response.json({ error: { code, message: SECRET } }, { status: 429 }));
         const error = await runner(input).catch(e => e);

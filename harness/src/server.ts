@@ -62,8 +62,8 @@ import { createFileStoreProbe, createReadinessCheck } from "./storeReadiness.js"
 import type { StoreReadiness } from "./storeReadiness.js";
 import { GrantPoolUnavailableError, GrantRequiredError } from "./ports/impl/oauthGrantProvider.js";
 import { carriedFailureCategory } from "./vendor/mushy-author/agent/captureGuards.js";
-import { createBranchRoute } from "./ports/impl/openaiBranchRunner.js";
-import { LocalModelNotAvailableError } from "./ports/impl/tenantProviderStore.js";
+import { createBranchRoute, OPENAI_STAGING_ONLY } from "./ports/impl/openaiBranchRunner.js";
+import { LocalModelNotAvailableError, TenantProviderConfigError } from "./ports/impl/tenantProviderStore.js";
 import { GitRefConflictError, StaleCatalogBaseError } from "./ports/impl/tenantChangeRepo.js";
 import { ForgePublicationError } from "./vendor/mushy-author/ports/impl/forgeRemoteAuthority.js";
 import { LAB_GENERATION_CAPABILITY, type LabDocumentPort } from "./vendor/mushy-author/ports/labDocumentPort.js";
@@ -2016,7 +2016,13 @@ export function createHarness(ports: HarnessPorts, opts?: {
       const spent = { ...usageFields(), ...(authorCost !== undefined ? { author_cost_usd: authorCost }
         : authorSpendUnknown(err) ? { author_spend_unknown: true } : {}) };
       const category = carriedFailureCategory(err);
-      if (path === "/author/stage" && (category === "rate_limited" || category === "quota_exhausted")) {
+      if (path === "/author/stage" && err instanceof TenantProviderConfigError) {
+        const message = err.message === OPENAI_STAGING_ONLY
+          ? OPENAI_STAGING_ONLY : "OpenAI tool building is unavailable for this workspace";
+        return send(res, 400, { error: { message }, ...spent });
+      }
+      if (path === "/author/stage" && !(err instanceof AuthorLoopError) &&
+          (category === "rate_limited" || category === "quota_exhausted")) {
         const limited = category === "rate_limited";
         const delay = /retry after ~(\d{1,6})s/.exec((err as Error).message)?.[1];
         return send(res, 429, {
@@ -2280,7 +2286,7 @@ export async function startReal(port = 8130): Promise<Server> {
     broker: new BrokerApsClientHttp(),
     oauth,
     grantAdmin: grantStore,
-    branchRoute: createBranchRoute(grantsDir, Boolean(standardServicesResolver)),
+    branchRoute: createBranchRoute(grantsDir),
     modelRoute: createModelRouteAdmin({ grantsDir, env: process.env }),
     tenantRepo: new TenantRepoProviderImpl({
       locator: { async repoRef(t) { return `${tenantsDir}/${t}`; } },

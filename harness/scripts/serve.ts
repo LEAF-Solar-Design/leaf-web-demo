@@ -334,7 +334,7 @@ function buildPorts(standardServicesResolver: StandardServicesResolver | undefin
   const basePorts = {
     oauth,
     grantAdmin: grantStore,
-    branchRoute: createBranchRoute(grantsDir, Boolean(standardServicesResolver)),
+    branchRoute: createBranchRoute(grantsDir),
     modelRoute: createModelRouteAdmin({ grantsDir, env: process.env }),
     tenantRepo,
     ...(labDocuments ? { labDocuments } : {}),
