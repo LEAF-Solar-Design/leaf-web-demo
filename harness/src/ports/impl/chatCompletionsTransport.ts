@@ -1,4 +1,4 @@
-import { ProviderError, responseError, upstreamError, type Gateway } from "./gatewayProvider.js";
+import { onlineModel, ProviderError, responseError, upstreamError, type Gateway } from "./gatewayProvider.js";
 import { ProviderSpend } from "./providerSpend.js";
 import { readResponseStream } from "./openaiConverseRunner.js";
 
@@ -104,24 +104,37 @@ async function decode(response: Response, text: (fragment: string) => void,
   }
 }
 
+// Apply at serialization so nested message blocks cannot opt into unreserved fees.
+function gatewayField(key: string, value: unknown) {
+  return /^(plugins|web_search(?:_.*)?|cache_control)$/i.test(key) ? undefined : value;
+}
+
 export type Direct = { failure?: ProviderError; spend: ProviderSpend; gateway?: Gateway; apiKey: string };
 export async function directStep({ spend, gateway, apiKey }: Direct, instructions: unknown,
     input: Item[], tools: Item[], signal: AbortSignal, onText: (text: string) => void,
     observe?: (row: ReturnType<ProviderSpend["summary"]>) => void): Promise<Step> {
   signal.throwIfAborted();
-  const router = gateway?.preset === "openrouter";
   const model = spend.identity.model;
-  const body = gateway ? {
+  if (gateway && onlineModel(model)) throw new ProviderError("provider_cost_unknown");
+  const chat = gateway && {
     model, messages: messages(instructions, input), stream: true, stream_options: { include_usage: true },
     tools: tools.map(({ name, description, parameters }) => ({ type: "function", function: { name, description, parameters } })),
-    ...(router ? { provider: { only: ["OpenAI"], require_parameters: true, allow_fallbacks: false,
-      max_price: { prompt: gateway.rate.input, completion: gateway.rate.output, request: 0 } } } : {}),
-    ...(gateway.effort ? { reasoning: { effort: gateway.effort } } : {}), max_completion_tokens: spend.reserve(),
-  } : { model, instructions, input, tools, parallel_tool_calls: false, store: false, stream: true,
+    provider: gateway.provider,
+    ...(gateway.effort ? { reasoning: { effort: gateway.effort } } : {}),
+  };
+  if (chat && gateway?.authorInputLimit) {
+    // No shared tokenizer. Budget one token per UTF-8 byte including tool
+    // schemas, plus template framing. Refuse before reserving or sending.
+    const framing = 1024 + 32 * (chat.messages.length + chat.tools.length);
+    if (Buffer.byteLength(JSON.stringify(chat)) + framing >= gateway.authorInputLimit)
+      throw new ProviderError("provider_context_exceeded");
+  }
+  const body = chat ? { ...chat, max_completion_tokens: spend.reserve() }
+    : { model, instructions, input, tools, parallel_tool_calls: false, store: false, stream: true,
     include: ["reasoning.encrypted_content"], max_output_tokens: spend.reserve() };
   try {
     const response = await fetch(gateway?.endpoint ?? "https://api.openai.com/v1/responses", {
-      method: "POST", redirect: "error", signal, body: JSON.stringify(body),
+      method: "POST", redirect: "error", signal, body: JSON.stringify(body, gateway ? gatewayField : undefined),
       headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json", Accept: "text/event-stream" },
     });
     if (!response.ok) {

@@ -227,6 +227,17 @@ def test_model_route_get_forwards_and_filters_to_choice_and_options(monkeypatch)
     ]
 
 
+    rows = [{"id": "qwen/qwen3-coder", "supports_tools": True, "author_supported": True, "secret": "x"},
+            {"id": "vendor/chat", "supports_tools": True, "author_supported": False, "provider": "private"},
+            {"id": "no-tools", "supports_tools": False}]
+    client = _model_route_client(monkeypatch, _HarnessResponse(200, {"models": rows}), calls)
+    result = client.get("/api/tenant/model-route/models", headers={"X-Tenant-Id": "acme"})
+    assert result.json()["models"] == [
+        {"id": "qwen/qwen3-coder", "supports_tools": True, "author_supported": True, "efforts": []},
+        {"id": "vendor/chat", "supports_tools": True, "author_supported": False, "efforts": []},
+    ]
+
+
 @pytest.mark.parametrize("choice", ["local_mini", "openai"])
 def test_model_route_put_forwards_choice_only(monkeypatch, choice):
     calls = []

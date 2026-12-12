@@ -19,6 +19,11 @@ export class ProviderError extends Error {
 }
 
 const scale = 1e9;
+// Provider totals may have finer precision than the nanodollar ledger.
+function charge(value: number) {
+  if (!Number.isFinite(value) || value < 0) throw new Error("provider_cost_unknown");
+  return Math.ceil(value * scale);
+}
 function units(value: number) {
   const n = Math.round(value * scale);
   if (!Number.isSafeInteger(n) || n < 0 || Math.abs(n - value * scale) > 0.00001)
@@ -35,8 +40,16 @@ export function ceiling(env: NodeJS.ProcessEnv, supplied?: number) {
   return units(Math.min(...values));
 }
 
+type Rate = {
+  input: number; cached: number; output: number; window: number;
+  tiers?: { minPrompt: number; start?: number; end?: number; days?: string[];
+    input: number; cached: number; output: number }[];
+  maxOutput?: number; version?: string; reservePrice?: { prompt: number; completion: number };
+};
+
 export class ProviderSpend {
   private reserved = 0;
+  private started = new Date();
   private spent = 0;
   private incoming = 0;
   private outgoing = 0;
@@ -46,17 +59,20 @@ export class ProviderSpend {
   private request = "";
   private readonly operation: string;
   private sequence = 0;
-  constructor(readonly identity: Identity, readonly rate: typeof rates[RatedModel],
+  constructor(readonly identity: Identity, readonly rate: Rate,
     private readonly cap: number, operation?: string) {
     this.operation = operation ? createHash("sha256").update(operation).digest("hex") : randomUUID();
   }
 
   reserve() {
     if (this.reserved || this.failed) throw new Error("provider_cost_unknown");
-    const input = this.rate.input * 1000 * this.rate.window;
-    const max = Math.min(16384, Math.floor((this.cap - this.spent - input) / (this.rate.output * 1000)));
+    const price = this.rate.reservePrice;
+    const input = Math.ceil((price?.prompt ?? this.rate.input) * 1000 * this.rate.window);
+    const output = (price?.completion ?? this.rate.output) * 1000;
+    const max = Math.min(16384, this.rate.maxOutput ?? 16384, Math.floor((this.cap - this.spent - input) / output));
     if (max < 1) throw new Error("converse_turn_budget_exhausted");
-    this.reserved = input + max * this.rate.output * 1000;
+    this.started = new Date();
+    this.reserved = input + Math.ceil(max * output);
     this.request = this.operation + "-" + ++this.sequence;
     return max;
   }
@@ -67,13 +83,21 @@ export class ProviderSpend {
     if (!this.reserved || this.failed || input === undefined || output === undefined ||
         ![input, output, cached].every(n => Number.isSafeInteger(n) && n >= 0) || cached > input)
       throw new Error("provider_cost_unknown");
-    const catalog = ((input - cached) * this.rate.input + cached * this.rate.cached + output * this.rate.output) * 1000;
+    // Bind time-of-day prices to request start, including windows crossing midnight.
+    const time = this.started.getUTCHours() * 100 + this.started.getUTCMinutes();
+    const day = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"][this.started.getUTCDay()];
+    const rate = this.rate.tiers?.find(({ minPrompt, days, start, end }) => {
+      if (input < minPrompt || (days && !days.includes(day))) return false;
+      if (start === undefined || end === undefined) return true;
+      return start < end ? time >= start && time < end : time >= start || time < end;
+    }) ?? this.rate;
+    const catalog = Math.ceil(((input - cached) * rate.input + cached * rate.cached + output * rate.output) * 1000);
     const upstream = usage?.cost_details?.upstream_inference_cost;
     const reported = usage?.cost;
     if ((reported !== undefined && typeof reported !== "number") || (upstream != null && typeof upstream !== "number"))
       throw new Error("provider_cost_unknown");
-    const billed = units(reported ?? 0);
-    const cost = Math.max(catalog, billed, units(upstream ?? 0));
+    const billed = charge(reported ?? 0);
+    const cost = Math.max(catalog, billed, charge(upstream ?? 0));
     const estimated = reported === undefined || cost > billed ||
       usage?.cost_details?.estimated === true || usage?.cost_details?.is_estimated === true;
     if (!Number.isSafeInteger(cost)) throw new Error("provider_cost_unknown");
@@ -86,7 +110,7 @@ export class ProviderSpend {
     this.reserved = 0;
     return { ...this.identity, provider_request_id: this.request, cost_tokens: input + output, input_tokens: input, output_tokens: output,
       cache_read_input_tokens: cached, total_cost_usd: cost / scale, usage_incomplete: false,
-      cost_source: estimated ? "estimated" : "provider", pricing_version: "studio-text-2026-12" };
+      cost_source: estimated ? "estimated" : "provider", pricing_version: this.rate.version ?? "studio-text-2026-12" };
   }
 
   check() {

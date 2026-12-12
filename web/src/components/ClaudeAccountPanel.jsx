@@ -64,7 +64,7 @@ function GatewayRoutePicker({ route, onSaved }) {
   const eligible = (models || []).filter(m => m && typeof m.id === 'string' && m.supports_tools === true)
   const q = query.trim().toLowerCase()
   const shown = q ? eligible.filter(m => m.id.toLowerCase().includes(q) || String(m.label || '').toLowerCase().includes(q)) : eligible
-  const selected = eligible.find(m => m.id === model) || null
+  const selected = (model ? eligible.find(m => m.id === model) : eligible.find(m => m.author_supported === true)) || null
   const efforts = Array.isArray(selected?.efforts) ? selected.efforts.filter(e => typeof e === 'string') : []
   const effortValue = efforts.includes(effort) ? effort : efforts.includes('medium') ? 'medium' : (efforts[0] ?? '')
   const presetLabel = presets.find(p => p.id === preset)?.label ?? ''
@@ -105,9 +105,9 @@ function GatewayRoutePicker({ route, onSaved }) {
         <div role="radiogroup" aria-label="Models" style={{ display: 'grid', gap: 4, maxHeight: 220, overflowY: 'auto' }}>
           {shown.map(m => (
             <label key={m.id} className="ca-field" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <input type="radio" name={listName} value={m.id} checked={model === m.id} disabled={saving} onChange={() => setModel(m.id)} />
+              <input type="radio" name={listName} value={m.id} checked={selected?.id === m.id} disabled={saving} onChange={() => setModel(m.id)} />
               <span>{m.label || m.id}</span>
-              <span className="ca-note">{m.author_supported === true ? 'Chat + builds' : 'Chat only'}</span>
+              <span className="ca-note" style={{ border: '1px solid currentColor', borderRadius: 12, padding: '1px 7px', whiteSpace: 'nowrap' }}>{m.author_supported === true ? 'Chat + builds' : 'Chat only'}</span>
             </label>
           ))}
         </div>
@@ -121,7 +121,7 @@ function GatewayRoutePicker({ route, onSaved }) {
         </label>
       )}
       <p className="ca-note">Uses your workspace&apos;s {presetLabel} key.</p>
-      <button type="button" className="chip-neutral" onClick={save} disabled={saving || !selected}>Save selection</button>
+      <button type="button" className="chip-neutral" onClick={save} disabled={saving || !selected || !shown.includes(selected)}>Save selection</button>
       {note && <p className="ca-note" role="status">{note}</p>}
       {saveError && <p className="field-err" role="alert">{saveError}</p>}
     </div>
