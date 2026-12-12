@@ -114,7 +114,7 @@ def splice_tags(source, intake, plan):
             or source.startswith(b"AutoCAD Binary DXF") or b"\x00" in source):
         fail("STRING_TAGS_SOURCE_INVALID")
     before = _parse(source)
-    if writer._geometry(before) != writer._geometry(intake):
+    if writer._geometry(dxf_intake.for_snapshot(before, intake)) != writer._geometry(intake):
         fail("STRING_TAGS_SOURCE_INTAKE_MISMATCH")
     lines = source.splitlines(keepends=True)
     if (len(lines) % 2 or len(lines) > 2000000

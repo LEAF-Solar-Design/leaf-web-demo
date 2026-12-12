@@ -302,6 +302,24 @@ def test_export_verified_sample_dwg_as_dxf(sample):
                         binding.input_version_id)
 
 
+def test_authored_write_migrates_legacy_polyline_intake():
+    from project_blank_drawing import build_blank_dxf
+    from project_drawing_write import splice_authored
+
+    raw = build_blank_dxf()
+    row = {"layer": "0", "closed": False, "pts": [[0, 0, 0], [1, 2, 0]],
+           "handle": None, "xdata": None}
+    source = splice_authored(raw, dxf_intake.parse_dxf_bytes(raw), {"added": [row]})
+    legacy = dxf_intake.parse_dxf_bytes(source)
+    original = legacy["polylines"][0].copy()
+    del legacy["polylines"][0]["dxfType"]
+    result = splice_authored(source, legacy, {"added": [row]})
+    kept, added = dxf_intake.parse_dxf_bytes(result)["polylines"]
+    assert kept == original
+    assert added["handle"] != kept["handle"]
+    assert added == {**row, "handle": added["handle"], "dxfType": "LWPOLYLINE"}
+
+
 def test_no_sample_conversion_for_unmarked_source(sample):
     binding, _, _ = sample
     binding.version.provenance.pop("source_kind")

@@ -639,7 +639,8 @@ def _sidecar_bound(raw: bytes, payload: Dict[str, Any], payload_bytes: bytes,
     # retain their original bytes and must still bind without the new field.
     if payload.get("polylineWidthCovered") is True:
         intake["polylineWidthCovered"] = True
-    canonical = json.dumps(intake, separators=(",", ":")).encode("utf-8")
+    comparable = dxf_intake.for_snapshot(intake, payload)
+    canonical = json.dumps(comparable, separators=(",", ":")).encode("utf-8")
     return hmac.compare_digest(
         hashlib.sha256(canonical).hexdigest(), hashlib.sha256(payload_bytes).hexdigest())
 
