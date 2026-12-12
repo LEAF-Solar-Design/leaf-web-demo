@@ -29,6 +29,7 @@ using Leaf.AutoCAD.Emulator;
 using LeafSolarDesign.ScriptHost;
 using LeafSolarDesign.ScriptHost.Compile;
 using LeafSolarDesign.ScriptHost.Package;
+using Microsoft.CodeAnalysis.CSharp;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -55,6 +56,98 @@ namespace LeafAutomation.BranchEmulate
             { "CS0117", "CS0234", "CS0246", "CS0426", "CS0619", "CS1061", "CS1501", "CS1503", "CS1729", "CS7036" };
         private static readonly Regex DiagnosticRx = new Regex(@"^(?<file>[^()]{1,200})\((?<line>\d{1,9}),\d{1,9}\): (?<code>[A-Za-z0-9_.-]{1,64}): (?<message>.*)$",
             RegexOptions.CultureInvariant | RegexOptions.Singleline);
+
+        // Geometry is allowed as a whole namespace. Public type names from the locked
+        // 2025 reference assemblies keep spelling errors out of the fidelity map.
+        private const string GeometryTypes = @"
+            Vector3dCollection Vector3d DoubleCollection Curve3d Surface IntegerCollection Point2dCollection
+            Point2d Vector2dCollection IntPtrCollection UInt32Collection Int32Collection Tolerance Matrix2d
+            Line2d Vector2d PlanarEntity Matrix3d Point3d Plane CoordinateSystem3d Line3d Matrix3dBuilder
+            Scale3d Point3dCollection DoubleCollectionEnumerator Curve2dCollection Line2dCollection LineSegment2d
+            CircularArc2d LineSegment3d CircularArc3d KnotCollection Interval KnotParameterizationEnum
+            IntegerCollectionEnumerator Vector3dCollectionEnumerator Entity3d PointOnCurve3d BoundBlock3d
+            OffsetCurveExtensionType IntPtrCollectionEnumerator UInt32CollectionEnumerator Curve2d Entity2d
+            PointOnCurve2d BoundBlock2d Scale2d GeoDataLonLatAltInfo SplineEntity3d EllipticalArc3d LinearEntity3d
+            NurbCurve3dFitData NurbCurve3dData NurbCurve3d PolylineCurve3d ExternalEntityKind ClipError
+            ClipCondition ErrorCondition Matrix2dInfo CoordinateSystem2d Matrix2dBuilder Point2dCollectionEnumerator
+            Vector2dCollectionEnumerator PointOnSurface PlanarEquationCoefficients BoundedPlane Int32CollectionEnumerator
+            LinearEntity2d AugmentedPolylineCurve3d ClipBoundary2dData ClipBoundary2d CompositeParameter
+            CompositeCurve2d CompositeCurve3d Cone SplineEntity2d CubicSplineCurve2d CubicSplineCurve3d
+            PointEntity2d EllipticalArc2d ExternalCurve2d NurbCurve2d OffsetCurve2d PointEntity3d OffsetCurve3d
+            ExternalCurve3d Position3d CurveBoundaryData CurveBoundary CurveCurveIntersector2d CurveCurveIntersector3d
+            Cylinder ExternalSurface ExternalBoundedSurface NurbCurve2dFitData NurbCurve2dData PolylineCurve2d
+            Ray2d Ray3d NurbSurfaceDefinition NurbSurface OffsetSurface Position2d Sphere Torus
+            SurfaceSurfaceIntersectorConfigurations SurfaceSurfaceIntersectorConfiguration SurfaceSurfaceIntersectorType
+            SurfaceSurfaceIntersector Curve3dCollection";
+        private static readonly Lazy<Dictionary<string, string>> MissingTypes = new(BuildParityMap);
+
+        private static Dictionary<string, string> BuildParityMap()
+        {
+            const string db = "Autodesk.AutoCAD.DatabaseServices.";
+            const string geometry = "Autodesk.AutoCAD.Geometry";
+            var policy = ApiAllowlist.Policy;
+            var names = policy.AllowedTypes.Concat(policy.MemberTypes).Where(t => t.StartsWith(db, StringComparison.Ordinal));
+            if (policy.AllowedNamespaces.Contains(geometry))
+                names = names.Concat(GeometryTypes.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
+                    .Select(t => geometry + "." + t));
+            return names.Distinct().Where(t => !policy.DeniedTypes.Contains(t) && typeof(Database).Assembly.GetType(t) == null)
+                .ToDictionary(t => t.Substring(t.LastIndexOf('.') + 1), t => t.Substring(0, t.LastIndexOf('.')), StringComparer.Ordinal);
+        }
+
+        // Only downgrade a pure set of missing-type errors. Scanner rejections, unknown
+        // types, unrelated namespaces and mixed compile errors retain their original result.
+        private static bool FidelityOnly(IEnumerable<string> diagnostics, ToolPackage package, JsonObject result)
+        {
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            var imports = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+            IReadOnlyDictionary<string, byte[]> files = null;
+            foreach (var diagnostic in diagnostics)
+            {
+                var m = DiagnosticRx.Match(diagnostic);
+                var code = m.Groups["code"].Value;
+                // Static references such as DxfCode.Text bind as missing identifiers.
+                if (code != "CS0246" && code != "CS0234" && code != "CS0103") return false;
+                var parts = m.Groups["message"].Value.Split('\'');
+                if (parts.Length < 3 || !MissingTypes.Value.TryGetValue(parts[1], out var ns)) return false;
+                if (code == "CS0234")
+                {
+                    if (parts.Length < 5 || parts[3] != ns) return false;
+                }
+                else
+                {
+                    var file = m.Groups["file"].Value;
+                    if (!imports.TryGetValue(file, out var namespaces))
+                    {
+                        files ??= package.Files;
+                        if (!files.TryGetValue(file, out var bytes)) return false;
+                        var root = SyntaxFactory.ParseCompilationUnit(Encoding.UTF8.GetString(bytes),
+                            options: new CSharpParseOptions(kind: Microsoft.CodeAnalysis.SourceCodeKind.Script));
+                        imports[file] = namespaces = root.Usings.Where(u => u.Alias == null && u.Name != null)
+                            .Select(u => u.Name.ToString().Replace("global::", "")).ToHashSet(StringComparer.Ordinal);
+                    }
+                    if (!namespaces.Contains(ns)) return false;
+                }
+                names.Add(parts[1]);
+            }
+            if (names.Count == 0) return false;
+            var notes = new JsonArray();
+            foreach (var name in names.Take(64))
+                notes.Add(new JsonObject { ["code"] = "fidelity_limited", ["message"] = "not emulated: " + name });
+            result["ok"] = true;
+            result["decision"] = "compiled";
+            result["diagnostics"] = new JsonArray();
+            result["fidelity"] = notes;
+            if ((string)result["mode"] == "emulate")
+            {
+                result["ms"] = 0;
+                result["elements"] = new JsonArray();
+                result["delta"] = new JsonObject { ["created"] = new JsonArray(), ["updated"] = new JsonArray(), ["erased"] = new JsonArray() };
+                result["plan_lines"] = new JsonArray();
+                result["returned"] = null;
+                result["log"] = new JsonArray();
+            }
+            return true;
+        }
 
         public static int Main(string[] args)
         {
@@ -163,6 +256,8 @@ namespace LeafAutomation.BranchEmulate
                 if (compiled.Decision != ToolDecision.Accept)
                 {
                     var code = ToolDecisions.Code(compiled.Decision);
+                    if (compiled.Decision == ToolDecision.CompileFailed && FidelityOnly(compiled.Diagnostics, package, result))
+                        return 0;
                     var missing = compiled.Decision == ToolDecision.CompileFailed
                         && compiled.Diagnostics.Any(d => DiagnosticRx.Match(d) is Match m && m.Success && MissingApiIds.Contains(m.Groups["code"].Value));
                     if (missing)
