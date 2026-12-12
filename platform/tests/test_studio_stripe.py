@@ -803,6 +803,88 @@ def test_usage_gate_blocks_until_paid_caps_month_one_and_raises_after_second_inv
     assert (gate.allowed, gate.reason, gate.headroom_usd) == (False, billing.ACCOUNT_PAST_DUE, D("0"))
 
 
+def test_sync_usage_grant_offsets_previous_month_and_counts_holds_once(org):
+    from leaf_platform import studio_credits as credits
+
+    principal = ("org", str(org.id))
+    assert not billing.sync_usage_grant(org.conn, org.id).allowed
+    assert not org.q("SELECT 1 FROM studio_credit_accounts WHERE principal_id = %s", (str(org.id),))
+    org.activate()
+    assert billing.sync_usage_grant(org.conn, org.id).headroom_usd == D("50")
+    first = credits.reserve(org.conn, principal, turn_ref=uuid.uuid4().hex)
+    credits.settle(org.conn, first.hold_id, usage_usd=D("45"))
+    assert billing.sync_usage_grant(org.conn, org.id).headroom_usd == D("5")
+    org.q("UPDATE studio_usage_events SET created_at = now() - interval '40 days' "
+          "WHERE turn_ref = %s", (first.turn_ref,))
+    assert billing.sync_usage_grant(org.conn, org.id).headroom_usd == D("50")
+    second = credits.reserve(org.conn, principal, turn_ref=uuid.uuid4().hex, max_hold_usd=D("4"))
+    assert billing.sync_usage_grant(org.conn, org.id).headroom_usd == D("46")
+    credits.settle(org.conn, second.hold_id, usage_usd=D("3"))
+    assert credits.reserve(org.conn, principal, turn_ref=uuid.uuid4().hex).amount_usd == D("47")
+
+
+def test_legacy_full_hold_excluded_from_usage_and_invoice_claims(org):
+    from leaf_platform import studio_credits as credits
+
+    org.activate()
+    stripe = FakeStripe()
+    org.usage("50")
+    # Simulate a legacy estimate in the lifetime settlement and usage event.
+    org.q("UPDATE studio_usage_events SET source = 'full_hold' WHERE principal_id = %s",
+          (str(org.id),))
+    org.q("UPDATE studio_credit_accounts SET settled_usd = 50 WHERE principal_id = %s",
+          (str(org.id),))
+    org.usage("1.25")
+    summary = billing.account_summary(org.conn, org.id)
+    assert D(summary["month_spent_usd"]) == D(summary["unbilled_usd"]) == D("1.25")
+    gate = billing.sync_usage_grant(org.conn, org.id)
+    assert gate.allowed and gate.headroom_usd == D("48.75")
+    hold = credits.reserve(org.conn, ("org", str(org.id)), turn_ref=uuid.uuid4().hex)
+    assert hold.amount_usd == D("48.75")
+    credits.settle(org.conn, hold.hold_id, usage_usd=None)
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
+    assert not stripe.calls
+    org.usage("19")
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert result["amount_cents"] == 2025
+    org.usage("2")
+    org.webhook("invoice.upcoming", {"customer": org.customer, "subscription": org.subscription,
+                                    "period_end": 1893456000}, http=stripe)
+    assert stripe.calls[-1][1]["amount"] == "200"
+    rows = org.q("SELECT usd, invoiced_window_id FROM studio_usage_events "
+                 "WHERE principal_id = %s AND source = 'full_hold' ORDER BY usd", (str(org.id),))
+    assert [(row["usd"], row["invoiced_window_id"]) for row in rows] == [(0, None), (50, None)]
+
+
+@pytest.mark.parametrize("renewal", [False, True])
+def test_pending_invoice_with_legacy_estimate_waits_for_review(org, renewal, caplog):
+    org.activate()
+    stripe = FakeStripe()
+    org.usage("21")
+    if renewal:
+        upcoming = {"customer": org.customer, "subscription": org.subscription,
+                    "period_end": 1893456000}
+        event_id = f"evt_{uuid.uuid4().hex}"
+        stripe.fail["/v1/invoiceitems"] = 500
+        assert org.webhook("invoice.upcoming", upcoming, event_id=event_id, http=stripe)[0] == 503
+    else:
+        stripe.fail["/pay"] = 503
+        with pytest.raises(billing.StripeUnavailable):
+            billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+        org.q("UPDATE studio_usage_invoices SET created_at = now() - interval '10 minutes' "
+              "WHERE org_id = %s", (org.id,))
+    org.q("UPDATE studio_usage_events SET source = 'full_hold' WHERE principal_id = %s",
+          (str(org.id),))
+    stripe.fail.clear()
+    before = len(stripe.calls)
+    if renewal:
+        org.webhook("invoice.upcoming", upcoming, event_id=event_id, http=stripe)
+    else:
+        assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
+    assert len(stripe.calls) == before and org.windows()[0]["status"] == "pending"
+    assert "needs review" in caplog.text
+
+
 def test_threshold_invoice_claims_once_under_concurrency(org):
     org.activate()
     stripe = FakeStripe()
@@ -915,6 +997,10 @@ def test_interrupted_usage_invoice_resumes_with_same_keys(org):
     assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
     assert len(stripe.calls) == 3  # a fresh pending window belongs to a caller in flight
 
+    # A zero-dollar review marker must not block a fully measured window.
+    org.q("INSERT INTO studio_usage_events (event_id, principal_kind, principal_id, turn_ref, "
+          "usd, source, payer, invoiced_window_id) VALUES (%s, 'org', %s, %s, 0, 'full_hold', "
+          "'leaf_usage', %s)", (uuid.uuid4(), str(org.id), uuid.uuid4().hex, f"{org.id}:1"))
     del stripe.fail["/pay"]
     org.q("UPDATE studio_usage_invoices SET created_at = now() - interval '10 minutes' "
           "WHERE org_id = %s", (org.id,))

@@ -455,6 +455,32 @@ def _settled(conn, principal):
                (principal.kind, principal.id))["settled_usd"]
 
 
+@pytest.mark.parametrize("stale", [False, True])
+def test_unverified_paid_turn_releases_credit_and_preserves_review_evidence(ledger, stale):
+    conn = ledger.conn
+    principal = credits.Principal("org", f"o-{uuid.uuid4().hex}")
+    credits.ensure_account(conn, principal, granted_usd=D("50"))
+    hold = credits.reserve(conn, principal, turn_ref=ledger.ref("missing"),
+                           max_hold_usd=D("1"), daily_caps=[(ledger.cap("org_day"), D("5"))])
+    if stale:
+        conn.execute("UPDATE studio_credit_holds SET created_at = now() - interval '400 days' "
+                     "WHERE hold_id = %s", (hold.hold_id,))
+        conn.commit()
+        [done] = [s for s in credits.sweep(conn, 3600, limit=1000) if s.hold_id == hold.hold_id]
+    else:
+        done = credits.settle(conn, hold.hold_id, usage_usd=None)
+    assert done == credits.Settlement(hold.hold_id, hold.turn_ref, D("1"), D("0"), D("1"),
+                                      "full_hold", "leaf_usage", False)
+    assert ledger.counters() == {"org_day": 0}
+    assert _settled(conn, principal) == D("0")
+    assert one(conn, "SELECT h.amount_usd, e.source, e.usd FROM studio_credit_holds h "
+               "JOIN studio_usage_events e USING (turn_ref) WHERE hold_id = %s",
+               (hold.hold_id,)) == {"amount_usd": D("1"), "source": "full_hold", "usd": D("0")}
+    late = credits.settle(conn, hold.hold_id, usage_usd=D("0.5"))
+    assert late.replayed and late.charged_usd == D("0")
+    assert credits.reserve(conn, principal, turn_ref=ledger.ref("next")).amount_usd == D("50")
+
+
 def test_max_hold_caps_an_org_turn_hold(ledger):
     conn = ledger.conn
     caps = [(ledger.cap("org_day"), D("20"))]
@@ -465,10 +491,10 @@ def test_max_hold_caps_an_org_turn_hold(ledger):
     assert isinstance(hold, credits.Hold) and hold.amount_usd == D("1.00")
     assert hold.payer == "leaf_usage"
     assert ledger.counters() == {"org_day": 1000000}
-    # A crashed turn bills one turn budget, never the whole plan.
-    done = credits.settle(conn, hold.hold_id, usage_usd=None)
+    # A measured turn can consume the reserved amount.
+    done = credits.settle(conn, hold.hold_id, usage_usd=D("1"))
     assert (done.charged_usd, done.released_usd, done.source) == (
-        D("1.00"), D("0"), "full_hold")
+        D("1.00"), D("0"), "turn_usage")
     assert D("50.00") - _settled(conn, org) == D("49.00")
     assert ledger.counters() == {"org_day": 1000000}
 

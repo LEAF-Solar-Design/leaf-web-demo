@@ -19,18 +19,15 @@ One turn:
    caller passes ``max_hold_usd``), refuses ``insufficient_credit`` when
    ``remaining`` or ``amount`` is below ``min_usd``, charges ``amount`` to every
    daily cap through :mod:`counters` (refusing ``daily_cap``) and records a
-   hold of exactly ``amount``. Guests leave ``max_hold_usd`` unset (their whole
-   remaining trial, at most $0.25, is the hold). Org usage callers pass
-   ``max_hold_usd=LEAF_TURN_BUDGET_MAX_USD`` so a crashed or swept turn bills
-   at most one turn budget, never the whole $50 or $200 plan. ``granted`` is a
-   CUMULATIVE ceiling (a guest's trial grant is the lifetime total, never
-   refilled by spend). For org usage principals the caller sets ``granted`` to
-   the plan's cumulative ceiling (:func:`set_granted`), never to the current
-   headroom, because ``remaining`` already subtracts what was spent and held.
-2. :func:`settle` charges the turn's measured usage, or the full hold when the
-   usage is missing, releases the unused part of the daily caps, marks the
-   hold settled and writes one ``studio_usage_events`` row. A second settle of
-   the same hold returns the first result unchanged. The caller contract:
+   hold of exactly ``amount``. Guests reserve the remaining trial balance.
+   Org usage callers pass ``max_hold_usd=LEAF_TURN_BUDGET_MAX_USD`` to
+   reserve at most one turn budget. The grant is cumulative. Org callers
+   use ``studio_stripe.sync_usage_grant`` before reserving a turn because
+   ``remaining`` already subtracts what was spent and held.
+2. :func:`settle` charges the turn's measured usage, releases the unused
+   part of the daily caps, marks the hold settled and writes one
+   ``studio_usage_events`` row. Repeating settlement returns the original
+   result. The caller contract:
 
    - Measured usage (``turn_usage.total_cost_usd``): pass it as ``usage_usd``.
      Usage above the hold (overshoot) is charged in full and the overshoot is
@@ -41,9 +38,10 @@ One turn:
      and frees the principal for a new hold. The ``turn_ref`` stays consumed:
      reserving it again is refused ``turn_ref_used``.
    - Post-dispatch outcome unknown, or ``total_cost_usd`` missing: pass
-     ``usage_usd=None``. The full hold is charged (source ``full_hold``) and
-     the caller alarms.
-3. :func:`sweep` settles stale open holds at the full hold.
+     ``usage_usd=None``. Source ``full_hold`` flags the turn for review.
+     Release the entire hold for paid Leaf usage. Other payers retain
+     the full charge. The caller alarms.
+3. :func:`sweep` applies the same missing-usage rule to stale open holds.
 
 Daily caps are stored as integer micro-USD (1 USD = 1000000) in
 ``studio_credit_counters`` because the shared counter primitive is
@@ -386,9 +384,9 @@ def reserve(
 
     The hold is ``remaining`` (guests, ``max_hold_usd=None``) or
     ``min(remaining, max_hold_usd)`` (org usage callers pass
-    ``LEAF_TURN_BUDGET_MAX_USD`` so a crashed or swept turn can never bill the
-    whole plan). ``insufficient_credit`` is refused when ``remaining`` or that
-    amount is below ``min_usd``; only the held amount is charged to the daily
+    ``LEAF_TURN_BUDGET_MAX_USD`` to bound the reservation). The reservation
+    fails with ``insufficient_credit`` when the remaining balance or the hold
+    falls below ``min_usd``. Only the held amount is charged to the daily
     caps. Replaying the same ``turn_ref`` for the same principal while its hold
     is open returns that hold without charging anything again. A ``turn_ref``
     that belongs to another principal or to a settled turn is refused with
@@ -502,8 +500,9 @@ def settle(
       releases 100% of every daily cap charge and frees the principal for a new
       hold. The ``turn_ref`` stays consumed (``turn_ref_used`` on reuse).
     - Outcome unknown or ``total_cost_usd`` missing: callers MUST pass
-      ``usage_usd=None``, which charges the full hold with source
-      ``full_hold``; the caller alarms.
+      ``usage_usd=None``. Record source ``full_hold`` and preserve the reserved
+      amount on the hold for review. Charge zero for ``leaf_usage`` and the
+      full amount for other payers. The caller alarms.
 
     Settling an already settled hold returns the stored result with
     ``replayed=True`` and changes nothing.
@@ -535,7 +534,12 @@ def settle(
                     max(amount - charged, Decimal("0.000000")), event["source"],
                     hold["payer"], True)
 
-            charged, source = (amount, "full_hold") if usage is None else (usage, "turn_usage")
+            if usage is None:
+                # A reservation is not evidence of the customer's actual cost.
+                source = "full_hold"
+                charged = Decimal("0.000000") if hold["payer"] == "leaf_usage" else amount
+            else:
+                charged, source = usage, "turn_usage"
             account = cur.execute(
                 "UPDATE studio_credit_accounts SET settled_usd = settled_usd + %s "
                 "WHERE principal_kind = %s AND principal_id = %s RETURNING settled_usd",
@@ -597,7 +601,7 @@ def sweep(
     conn: Any, older_than_s: int, *, limit: int = 100,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> List[Settlement]:
-    """Settle open holds older than ``older_than_s`` seconds at the full hold.
+    """Settle stale holds using the missing-usage policy for each payer.
 
     Each hold settles in its own transaction, so one failure cannot undo the
     others. A hold that a real settle closed first is skipped. Returns the

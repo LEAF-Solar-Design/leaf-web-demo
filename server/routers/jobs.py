@@ -1189,9 +1189,9 @@ def run(req: RunRequest, wait: int = 0, persist: int = 0,
     # (run_write for a drawing.write tool, else run_read). Enforced HERE in the execution
     # chain — before job submission, on BOTH the async and ?wait=1 paths — so it cannot be
     # bypassed by the UI. Off-auth/demo tier grants everything (friction-free).
-    tier = entitlements.resolve_tier(tenant_id)
-    roles, elevated = entitlements.resolve_roles(tenant_id)
     required = entitlements.tool_required_capability(tool)
+    tier = entitlements.resolve_tool_tier(tenant_id, required)
+    roles, elevated = entitlements.resolve_roles(tenant_id)
     try:
         allowed = entitlements.entitlements_for(tier, roles, elevated).get(required, False)
     except entitlements.EntitlementsError:
@@ -2099,7 +2099,7 @@ def platform_capabilities(
         return error_response(ErrorCode.BAD_PARAMS, str(exc), retryable=False, status_code=409)
     health = jobs.platform_link.canonical_worker_health(AUTOFILL_TOOL)
     now = datetime.now(timezone.utc)
-    tier = entitlements.resolve_tier(tenant)
+    tier = entitlements.resolve_studio_tier(tenant)
     roles, elevated = entitlements.resolve_roles(tenant)
     try:
         policy = entitlements.entitlements_for(tier, roles, elevated)

@@ -328,10 +328,9 @@ def get_entitlements(tenant=Depends(deps.require_tenant)) -> Dict[str, Any]:
     """The requesting tenant's tier-driven capability policy (§17):
     §10-enveloped ``{tier, entitlements: {run_read, run_write, build}, source: "policy"}``.
 
-    Tier comes from ``require_tenant``: live auth -> the verified Auth0 claim; off-auth ->
-    "demo" (full access). This is a READ of policy — the actual enforcement lives in the
-    /api/run and /api/author execution chains and cannot be bypassed via this endpoint."""
-    tier = entitlements.resolve_tier(tenant)
+    Studio uses the verified workspace identity and its current paid plan.
+    The run and author routes still enforce policy independently."""
+    tier = entitlements.resolve_studio_tier(tenant)
     roles, elevated = entitlements.resolve_roles(tenant)
     try:
         view = entitlements.entitlements_view(tier, roles, elevated)
@@ -344,4 +343,7 @@ def get_entitlements(tenant=Depends(deps.require_tenant)) -> Dict[str, Any]:
     view["availability"] = {
         "author_stage": bool(customization_enabled(5, str(tenant).strip())),
     }
-    return deps.tenant_echo(with_envelope_fields(view), tenant)
+    result = deps.tenant_echo(with_envelope_fields(view), tenant)
+    # tenant_echo reports the base identity. This route reports Studio policy.
+    result["tier"] = tier
+    return result

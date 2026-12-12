@@ -153,3 +153,17 @@ def test_outputs_always_claim_tiers():
     ]
     for plan, active, status in cases:
         assert bt.derive_tier(plan, active, status) in bt.CLAIM_TIERS
+
+
+@pytest.mark.parametrize("plan", ["studio_byok", "studio_usage"])
+@pytest.mark.parametrize("base", ["hosted_free", "hosted_starter"])
+def test_paid_studio_access_is_separate_from_the_login_mapping(plan, base):
+    assert bt.studio_tier(base, plan, "active", 1) == "hosted_pro"
+    assert bt.derive_tier(plan) == bt.DEFAULT_TIER
+    for status in ("inactive", "past_due", "canceled", "trialing", None):
+        assert bt.studio_tier(base, plan, status, 1) == base
+    for count in (0, -1, True, "1", None):
+        assert bt.studio_tier(base, plan, "active", count) == base
+    assert bt.studio_tier(base, "none", "active", 1) == base
+    for other in bt.TIER_VOCABULARY - bt.STUDIO_BASE_TIERS:
+        assert bt.studio_tier(other, plan, "active", 1) == other

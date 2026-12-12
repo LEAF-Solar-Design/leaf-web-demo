@@ -1009,7 +1009,7 @@ def _on_subscription_changed(cur: Any, obj: Mapping[str, Any], *, deleted: bool)
 def _claim_unbilled(cur: Any, org: uuid.UUID, window_id: str,
                     accept: Callable[[Decimal, int], bool], *,
                     skip_existing: bool) -> Optional[Decimal]:
-    """Lock this org's unbilled leaf_usage rows, open a pending window, stamp them.
+    """Lock this org's measured, unbilled Leaf usage and stamp a pending window.
 
     Returns the window amount, or None when ``accept(total, rows)`` declines or
     (``skip_existing``) the window already exists. Runs inside the caller's
@@ -1017,7 +1017,8 @@ def _claim_unbilled(cur: Any, org: uuid.UUID, window_id: str,
     """
     rows = cur.execute(
         "SELECT event_id, usd FROM studio_usage_events WHERE principal_kind = 'org' "
-        "AND principal_id = %s AND payer = 'leaf_usage' AND invoiced_window_id IS NULL "
+        "AND principal_id = %s AND payer = 'leaf_usage' AND source = 'turn_usage' "
+        "AND invoiced_window_id IS NULL "
         "ORDER BY created_at, event_id LIMIT %s FOR UPDATE",
         (str(org), MAX_INVOICE_EVENTS)).fetchall()
     total = sum((row["usd"] for row in rows), Decimal("0"))
@@ -1067,6 +1068,21 @@ def _on_invoice_upcoming(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
                     _Attach(window_id, account["stripe_customer"], subscription, amount))
 
 
+def _verified_window(cur: Any, org: uuid.UUID, window_id: str, amount: Decimal) -> bool:
+    """Retry only when measured costs support the original Stripe amount."""
+    verified = cur.execute(
+        "SELECT COALESCE(SUM(usd), 0) AS total FROM studio_usage_events "
+        "WHERE principal_kind = 'org' AND principal_id = %s AND payer = 'leaf_usage' "
+        "AND source = 'turn_usage' AND invoiced_window_id = %s",
+        (str(org), window_id)).fetchone()["total"]
+    if verified != amount:
+        # A previous release could stamp an estimate. Preserve the window for
+        # review. Changing the amount would also change an idempotent request.
+        _logger.error("Studio usage invoice needs review: measured costs differ from window")
+        return False
+    return True
+
+
 def _pending_renewal_attach(conn: Any, obj: Mapping[str, Any]) -> Optional[_Attach]:
     """On a replayed invoice.upcoming, the window whose Stripe attach never landed."""
     with _Tx(conn) as cur:
@@ -1080,8 +1096,8 @@ def _pending_renewal_attach(conn: Any, obj: Mapping[str, Any]) -> Optional[_Atta
             "SELECT amount_usd FROM studio_usage_invoices WHERE invoice_window_id = %s "
             "AND org_id = %s AND status = 'pending' AND stripe_invoice_item_id IS NULL",
             (window[0], account["org_id"])).fetchone()
-    if row is None:
-        return None
+        if row is None or not _verified_window(cur, account["org_id"], window[0], row["amount_usd"]):
+            return None
     return _Attach(window[0], account["stripe_customer"], window[1], row["amount_usd"])
 
 
@@ -1191,17 +1207,31 @@ def _month_settled(cur: Any, org: uuid.UUID) -> Decimal:
     row = cur.execute(
         "SELECT COALESCE(SUM(usd), 0) AS total FROM studio_usage_events "
         "WHERE principal_kind = 'org' AND principal_id = %s AND payer = 'leaf_usage' "
-        f"AND created_at >= {_MONTH_START}", (str(org),)).fetchone()
+        f"AND source = 'turn_usage' AND created_at >= {_MONTH_START}", (str(org),)).fetchone()
     return row["total"]
 
 
 def check_usage_turn_allowed(conn: Any, org_id: Any) -> UsageGateResult:
-    """Gate one studio_usage turn; ``headroom_usd`` feeds studio_credits.set_granted."""
-    org = _org_uuid(org_id)
+    """Read the monthly balance. Headroom is not a cumulative credit grant."""
+    return _usage_gate(conn, _org_uuid(org_id), sync_grant=False)
+
+
+def sync_usage_grant(conn: Any, org_id: Any) -> UsageGateResult:
+    """Recheck the plan and rebase the cumulative grant before credits.reserve.
+
+    The account spans months. Offset the lifetime ledger by this month's
+    allowance less measured spend. Reserve subtracts lifetime settlement
+    and open holds once, so prior months and legacy estimates cancel out.
+    """
+    return _usage_gate(conn, _org_uuid(org_id), sync_grant=True)
+
+
+def _usage_gate(conn: Any, org: uuid.UUID, *, sync_grant: bool) -> UsageGateResult:
     zero = Decimal("0")
     with _Tx(conn) as cur:
+        lock = " FOR UPDATE" if sync_grant else ""
         account = cur.execute("SELECT plan, status, subscription_paid_count "
-                              "FROM studio_accounts WHERE org_id = %s", (org,)).fetchone()
+                              "FROM studio_accounts WHERE org_id = %s" + lock, (org,)).fetchone()
         if account is None:
             return UsageGateResult(False, SUBSCRIPTION_INACTIVE, zero, usage_ceiling_usd(0), zero)
         ceiling = usage_ceiling_usd(account["subscription_paid_count"])
@@ -1210,14 +1240,33 @@ def check_usage_turn_allowed(conn: Any, org_id: Any) -> UsageGateResult:
         if (account["plan"] != "studio_usage" or account["status"] != "active"
                 or account["subscription_paid_count"] < 1):
             return UsageGateResult(False, SUBSCRIPTION_INACTIVE, zero, ceiling, zero)
+        if sync_grant:
+            # Serialize grant refreshes on the subscription above. Existing
+            # accounts also serialize with reserve and settle before we read
+            # either open holds or measured events.
+            credit = cur.execute(
+                "SELECT settled_usd FROM studio_credit_accounts "
+                "WHERE principal_kind = 'org' AND principal_id = %s FOR UPDATE",
+                (str(org),)).fetchone()
         held = cur.execute(
             "SELECT COALESCE(SUM(amount_usd), 0) AS total FROM studio_credit_holds "
             "WHERE principal_kind = 'org' AND principal_id = %s AND payer = 'leaf_usage' "
             "AND settled_at IS NULL", (str(org),)).fetchone()["total"]
-        used = _month_settled(cur, org) + held
-    headroom = ceiling - used
-    if headroom < MIN_TURN_HEADROOM_USD:
-        return UsageGateResult(False, MONTHLY_CEILING_REACHED, max(headroom, zero), ceiling, used)
+        spent = _month_settled(cur, org)
+        used = spent + held
+        headroom = ceiling - used
+        if headroom < MIN_TURN_HEADROOM_USD:
+            return UsageGateResult(False, MONTHLY_CEILING_REACHED, max(headroom, zero), ceiling, used)
+        if sync_grant:
+            if credit is None:
+                cur.execute(
+                    "INSERT INTO studio_credit_accounts (principal_kind, principal_id, granted_usd) "
+                    "VALUES ('org', %s, %s)", (str(org), ceiling - spent))
+            else:
+                cur.execute(
+                    "UPDATE studio_credit_accounts SET granted_usd = %s "
+                    "WHERE principal_kind = 'org' AND principal_id = %s",
+                    (credit["settled_usd"] + ceiling - spent, str(org)))
     return UsageGateResult(True, None, headroom, ceiling, used)
 
 
@@ -1235,7 +1284,8 @@ def account_summary(conn: Any, org_id: Any) -> Dict[str, Any]:
         unbilled = cur.execute(
             "SELECT COALESCE(SUM(usd), 0) AS total FROM studio_usage_events "
             "WHERE principal_kind = 'org' AND principal_id = %s AND payer = 'leaf_usage' "
-            "AND invoiced_window_id IS NULL", (str(org),)).fetchone()["total"]
+            "AND source = 'turn_usage' AND invoiced_window_id IS NULL",
+            (str(org),)).fetchone()["total"]
     account = account or {"plan": "none", "status": "inactive", "period_end": None,
                           "subscription_paid_count": 0}
     period_end = account["period_end"]
@@ -1287,6 +1337,8 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
             if not pending["stale"]:
                 return None
             window_id, amount = pending["invoice_window_id"], pending["amount_usd"]
+            if not _verified_window(cur, org, window_id, amount):
+                return None
         else:
             window_id = f"{org}:{account['next_invoice_window_seq']}"
             amount = _claim_unbilled(
