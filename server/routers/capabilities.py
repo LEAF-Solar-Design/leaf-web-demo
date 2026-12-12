@@ -21,6 +21,7 @@ import catalog
 import converse_registry
 import customization_service
 import deps
+from workspace_integrations_flag import workspace_integrations_enabled
 import investor_demo
 import mcp_tool_projection
 import product_capability_availability as availability
@@ -363,6 +364,7 @@ def _capabilities(x_internal_role, x_ops_secret, tenant, drawing_id, project_id,
         )
     return with_envelope_fields({
         "families": families,
+        "workspace_integrations_enabled": workspace_integrations_enabled(),
         "cad_engine": cad_engine_selector(),
     })
 

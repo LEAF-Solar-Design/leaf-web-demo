@@ -15,6 +15,7 @@ import deps
 import mcp_authority
 import workspace_integration_executor as ex
 from routers import mcp_gateway
+from routers.workspace_integrations import IntegrationsDisabled, require_integrations
 
 _ERRORS = {
     401: "unauthenticated", 403: "forbidden", 404: "unknown_integration",
@@ -38,6 +39,8 @@ class _PrivateRoute(APIRoute):
                 response = await handler(request)
                 response.headers["Cache-Control"] = "no-store"
                 return response
+            except IntegrationsDisabled:
+                raise
             except HTTPException as error:
                 status = error.status_code if error.status_code in (401, 403) else 502
             except _Failure as error:
@@ -53,7 +56,7 @@ class _PrivateRoute(APIRoute):
         return call
 
 
-router = APIRouter(route_class=_PrivateRoute)
+router = APIRouter(route_class=_PrivateRoute, dependencies=[Depends(require_integrations)])
 
 
 @dataclass(frozen=True)
@@ -158,6 +161,7 @@ def _check(condition):
 
 
 async def _broker_http(method, path, token, body=None, channel=None):
+    require_integrations()
     url = ex.https_url("LEAF_TENANT_MCP_BROKER_URL", origin=True) + "/mcp" + path
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
                "Accept": "application/json, text/event-stream"}
@@ -222,6 +226,7 @@ def _resolve(member, call):
 
 
 async def _tool_call(member, body):
+    require_integrations()
     if "job_id" in body:
         _validate_job(body["job_id"])
     job = body.pop("job_id", None)
@@ -253,6 +258,7 @@ async def _tool_call(member, body):
 
 
 async def _approve_tool_call(member, body):
+    require_integrations()
     ex.require(set(body) - {"job_id"} == {"approval_id", "argument_digest"})
     if "job_id" in body:
         _validate_job(body["job_id"])

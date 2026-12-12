@@ -1,11 +1,12 @@
 """Internal integration routes accept only single-use broker delegations."""
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 import workspace_integration_executor as ex
+from routers.workspace_integrations import require_integrations
 
-router = APIRouter(prefix="/internal/integrations/broker")
+router = APIRouter(prefix="/internal/integrations/broker", dependencies=[Depends(require_integrations)])
 
 
 async def _dispatch(request, operation):

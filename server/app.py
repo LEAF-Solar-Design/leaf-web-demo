@@ -788,11 +788,13 @@ app.include_router(service_browser_auth.router)
 app.include_router(integration_browser.router)
 app.include_router(local_login.router)
 app.add_middleware(ServiceBrowserSessionMiddleware)
-app.add_middleware(workspace_integrations.CallbackPrivacy)
 
-# Last-added is outermost among the application's own middleware, including
-# project_drawings.no_store_responses and CORS. Keep this registration last.
+# Keep the demo boundary outside all credential handling and CORS. Only the
+# workspace refusal and OAuth query redaction may precede it.
 app.add_middleware(DemoSessionBoundaryMiddleware, router=app.router)
+app.add_middleware(workspace_integrations.CallbackPrivacy, routers=(
+    workspace_integrations.router, workspace_integrations_plugin.router, workspace_integrations_broker.router,
+))
 
 
 if __name__ == "__main__":

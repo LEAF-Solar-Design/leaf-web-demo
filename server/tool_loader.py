@@ -24,6 +24,7 @@ import importlib.util
 import hashlib
 
 import integration_runtime
+from workspace_integrations_flag import workspace_integrations_enabled
 from integration_helpers import CapabilityError, integration_slugs
 import json
 import logging
@@ -1360,6 +1361,8 @@ def run_tool_dynamic(tool: Dict[str, Any], intake: Dict[str, Any], params: Dict[
 
     try:
         slugs = integration_slugs(tool.get("capabilities", []))
+        if (slugs or integration_state is not None) and not workspace_integrations_enabled():
+            return _bad_params("CapabilityError", "INTEGRATION_REFUSED")
     except CapabilityError:
         return _bad_params("CapabilityError", "INTEGRATION_REFUSED")
     # 1) PRE-VALIDATE params — fail => body NEVER runs (§8.4 step 1)

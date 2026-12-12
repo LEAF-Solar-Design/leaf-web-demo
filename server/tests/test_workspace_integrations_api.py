@@ -22,6 +22,8 @@ BODY = dict(kind="rest_api", label="Company ERP", base_url="https://erp.example/
 
 @pytest.fixture
 def env(monkeypatch):
+    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
     org, iid = str(uuid4()), str(uuid4())
     app = FastAPI()
     app.include_router(api.router)
@@ -243,6 +245,8 @@ def test_integration_grant_limits_and_host_api():
 
 
 def test_plan_refuses_unconnected_integration(monkeypatch, tmp_path):
+    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
     org = str(uuid4())
     plan = dict(schema=build_plan.SCHEMA, target="studio", change_kind="create", tool_name="erp-tool",
                 title="Lookup", summary="Lookup", behavior=["Lookup"], inputs=[], output="Spec",
@@ -268,6 +272,8 @@ def test_plan_refuses_unconnected_integration(monkeypatch, tmp_path):
 
 
 def test_planning_context_bounds_and_redacts_integrations(monkeypatch):
+    monkeypatch.delenv("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
     org = str(uuid4())
     tools = [dict(tool_id=f"spec-{i}", effect="read", description=desc,
                   input_schema={"type": "object", "properties": {"api_key": {"type": "string"}}})
@@ -283,3 +289,39 @@ def test_planning_context_bounds_and_redacts_integrations(monkeypatch):
     packet._add_integrations(crowded, org, None)
     assert "integrations" not in crowded
     assert len(packet._serialize(crowded)) < packet.MAX_PACKET_CHARS
+
+
+@pytest.mark.parametrize("flag,runtime,enabled", [
+    (None, " Staging ", True), (None, "production", False), (None, None, False),
+    ("0", "staging", False), ("", "staging", False), ("1", "production", True),
+])
+def test_workspace_integrations_switch(monkeypatch, flag, runtime, enabled):
+    from routers import mcp_gateway, workspace_integrations_broker, workspace_integrations_plugin
+
+    for name, value in (("LEAF_WORKSPACE_INTEGRATIONS_ENABLED", flag), ("LEAF_RUNTIME_ENV", runtime)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    assert api.workspace_integrations_enabled() is enabled
+    if enabled:
+        org = str(uuid4())
+        monkeypatch.setattr(mcp_gateway.integrations, "connected_rows",
+                            lambda *a, **kw: [dict(org_id=org, state="connected", slug="erp")])
+        assert "int-erp" in mcp_gateway._chat_services(org)
+        return
+    app = FastAPI()
+    routers = (api.router, workspace_integrations_plugin.router, workspace_integrations_broker.router)
+    for router in routers:
+        app.include_router(router)
+    with TestClient(app) as client:
+        for router in routers:
+            for route in router.routes:
+                for method in route.methods:
+                    response = client.request(method, route.path.format(iid=uuid4()))
+                    assert response.status_code == 404, (method, route.path)
+                    assert response.json() == {"detail": "Not Found"}
+
+    monkeypatch.setattr(mcp_gateway.integrations, "connected_rows",
+                        lambda *a, **kw: pytest.fail("disabled chat queried integration metadata"))
+    assert mcp_gateway._chat_services(str(uuid4())) == mcp_gateway.mcp_authority.PUBLIC_SERVICES

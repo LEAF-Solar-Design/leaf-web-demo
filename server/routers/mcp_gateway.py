@@ -30,6 +30,7 @@ import session_store
 import standard_service_contract
 import turn_runner
 import workspace_integration_executor as integrations
+from workspace_integrations_flag import workspace_integrations_enabled
 
 
 _LOG = logging.getLogger(__name__)
@@ -397,6 +398,8 @@ def _build_authority(
 
 
 def _chat_services(tenant_id: str) -> tuple[str, ...]:
+    if not workspace_integrations_enabled():
+        return mcp_authority.PUBLIC_SERVICES
     try:
         slugs = {
             integrations.validate_slug(row["slug"])
@@ -731,6 +734,8 @@ def _integration_card(reviewed, reference, token, tier):
     from routers.workspace_integrations_plugin import _broker_http
     try:
         aid, digest = reference["approval_id"], reference["argument_digest"]
+        if not workspace_integrations_enabled():
+            raise mcp_authority.McpAuthorityError("MCP approval is unavailable")
         binding = reviewed["integration"]
         identity = reviewed["identity"]
         service = binding["service_id"]
