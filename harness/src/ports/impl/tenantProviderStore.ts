@@ -73,6 +73,10 @@ export const LOCAL_MINI_PRESET: TenantProviderOverride = {
 };
 
 const LOCAL_MINI_HOST = "llm-mini.leafdesign.ai";
+
+export function miniHostPermitted(host: string, env: NodeJS.ProcessEnv): boolean {
+  return host.toLowerCase().replace(/\.$/, "") !== LOCAL_MINI_HOST || env.LEAF_RUNTIME_ENV === "staging";
+}
 const HEALTH_CACHE_TTL_MS = 10_000;
 const HEALTH_CACHE_MAX_ENTRIES = 16;
 const DEFAULT_HEALTH_TIMEOUT_MS = 2500;
@@ -177,11 +181,11 @@ export function allowedProviderHosts(env: NodeJS.ProcessEnv): ReadonlySet<string
   for (const host of hosts) {
     if (!HOST_RE.test(host)) throw new TenantProviderConfigError("invalid LEAF_TENANT_PROVIDER_HOSTS");
   }
-  return new Set(hosts);
+  return new Set(hosts.filter(host => miniHostPermitted(host, env)));
 }
 
 export function loopbackLlmAllowed(env: NodeJS.ProcessEnv): boolean {
-  return env.LEAF_ALLOW_LOOPBACK_LLM?.trim() === "1";
+  return env.LEAF_RUNTIME_ENV?.trim().toLowerCase() !== "production" && env.LEAF_ALLOW_LOOPBACK_LLM?.trim() === "1";
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
@@ -235,6 +239,18 @@ export function parseTenantProviderOverride(raw: unknown, allowedHosts: Readonly
   };
 }
 
+// The marker cannot name a key, model or endpoint. Keep this namespace outside
+// KEY_ENV_RE so compatible-server records cannot borrow OpenAI credentials.
+export function isOpenAiChat(raw: unknown): boolean {
+  return !!raw && typeof raw === "object" && (raw as { provider?: unknown }).provider === "openai";
+}
+
+export function openAiChatKey(tenantId: string, env: NodeJS.ProcessEnv): string | undefined {
+  if (env.LEAF_RUNTIME_ENV !== "staging" || env.LEAF_STUDIO_OPENAI_CHAT !== "1") return;
+  const suffix = Buffer.from(tenantBase(tenantId)).toString("hex").toUpperCase();
+  return env[`STUDIO_OPENAI_KEY_${suffix}`]?.trim() || undefined;
+}
+
 /** File-backed store in the grant directory. Reads are uncached so an admin write applies on the next turn. */
 export class FileTenantProviderStore {
   constructor(private readonly dir: string) {}
@@ -263,13 +279,21 @@ export class FileTenantProviderStore {
   /** Validate and write atomically. Returns the stored record. */
   async put(tenantId: string, raw: unknown, allowedHosts: ReadonlySet<string>): Promise<TenantProviderOverride> {
     const record = parseTenantProviderOverride(raw, allowedHosts);
+    await this.write(tenantId, record);
+    return record;
+  }
+
+  async selectOpenAi(tenantId: string): Promise<void> {
+    await this.write(tenantId, { provider: "openai" });
+  }
+
+  private async write(tenantId: string, record: TenantProviderOverride | { provider: "openai" }): Promise<void> {
     const target = this.path(tenantId);
     await mkdir(this.dir, { recursive: true });
     const temp = `${target}.${randomUUID()}.tmp`;
     await writeFile(temp, JSON.stringify({ ...record, updated_at: new Date().toISOString() }) + "\n",
       { encoding: "utf8", mode: 0o600 });
     await rename(temp, target);
-    return record;
   }
 
   async remove(tenantId: string): Promise<void> {
@@ -310,7 +334,9 @@ export function createModelRouteAdmin(options: {
     let choice: ModelRouteChoice = "claude";
     if (raw !== null) {
       const rec = typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
-      if (rec && rec.provider === LOCAL_MINI_PRESET.provider && rec.base_url === LOCAL_MINI_PRESET.base_url &&
+      if (isOpenAiChat(rec)) {
+        choice = "openai";
+      } else if (rec && rec.provider === LOCAL_MINI_PRESET.provider && rec.base_url === LOCAL_MINI_PRESET.base_url &&
           rec.model === LOCAL_MINI_PRESET.model && rec.api_key_env === LOCAL_MINI_PRESET.api_key_env) {
         choice = "local_mini";
       } else {
@@ -321,19 +347,29 @@ export function createModelRouteAdmin(options: {
     const health: ModelRouteHealth = available
       ? await probeProviderHealth(LOCAL_MINI_PRESET.base_url, { fetchImpl })
       : "unknown";
-    return {
+    const state: ModelRouteState = {
       choice,
       options: [
         { id: "claude", label: "Claude (API)", available: true },
         { id: "local_mini", label: "Local: Qwen4 on mini", available, health },
       ],
     };
+    const enabled = !!openAiChatKey(tenantId, env);
+    if (enabled || choice === "openai") {
+      state.options[2] = { id: "openai", label: "OpenAI GPT-5 (chat only, Claude builds)", available: enabled };
+    }
+    return state;
   };
 
   const set = async (tenantId: string, choice: unknown): Promise<ModelRouteState> => {
     tenantBase(tenantId);
     if (choice === "claude") {
       await store.remove(tenantId);
+      return get(tenantId);
+    }
+    if (choice === "openai") {
+      if (!openAiChatKey(tenantId, env)) throw new TenantProviderConfigError("OpenAI chat unavailable");
+      await store.selectOpenAi(tenantId);
       return get(tenantId);
     }
     if (choice === "local_mini") {

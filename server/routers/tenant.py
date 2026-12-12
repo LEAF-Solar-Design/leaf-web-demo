@@ -59,7 +59,7 @@ class ModelRouteRequest(BaseModel):
     """Workspace model switch. Only the two supported choices; unknown fields refuse."""
     model_config = ConfigDict(extra="forbid")
 
-    choice: Literal["claude", "local_mini"]
+    choice: Literal["claude", "local_mini", "openai"]
 
 
 def _harness_url() -> str:
@@ -428,7 +428,7 @@ def _model_route_body(harness_json: Any) -> Dict[str, Any]:
 
 @router.get("/api/tenant/model-route")
 def model_route_status(tenant=Depends(_require_grant_owner)):
-    """Which model THIS workspace's authoring turns use, plus the choices."""
+    """Workspace provider selection and available choices."""
     url = _model_route_url(str(tenant))
     if url is None:
         return _unreachable("LEAF_AUTHOR_HARNESS_URL not configured")
@@ -451,7 +451,7 @@ def model_route_status(tenant=Depends(_require_grant_owner)):
 
 @router.put("/api/tenant/model-route")
 def set_model_route(req: ModelRouteRequest, tenant=Depends(_require_grant_owner)):
-    """Switch THIS workspace between Claude (API) and the local model."""
+    """Select a server-defined workspace provider preset."""
     url = _model_route_url(str(tenant))
     if url is None:
         return _unreachable("LEAF_AUTHOR_HARNESS_URL not configured")

@@ -356,7 +356,7 @@ export interface TenantGrantAdminStore {
   diagnostic?(tenantId: string): Promise<GrantDiagnostic>;
 }
 
-export type ModelRouteChoice = "claude" | "local_mini" | "custom";
+export type ModelRouteChoice = "claude" | "local_mini" | "openai" | "custom";
 export type ModelRouteHealth = "up" | "down" | "unknown";
 
 export interface ModelRouteState {
@@ -364,6 +364,7 @@ export interface ModelRouteState {
   options: [
     { id: "claude"; label: string; available: boolean },
     { id: "local_mini"; label: string; available: boolean; health: ModelRouteHealth },
+    { id: "openai"; label: string; available: boolean }?,
   ];
 }
 

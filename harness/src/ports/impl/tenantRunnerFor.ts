@@ -8,7 +8,7 @@
 import type { StandardServicesResolver } from "../../vendor/mushy-author/index.js";
 import type { AgentGrant, SpineConverseRunner } from "../index.js";
 import { OpenAiConverseRunner } from "./openaiConverseRunner.js";
-import { FileTenantProviderStore, resolveTenantProvider } from "./tenantProviderStore.js";
+import { FileTenantProviderStore, isOpenAiChat, openAiChatKey, TenantProviderConfigError, resolveTenantProvider } from "./tenantProviderStore.js";
 
 /**
  * Self-hosted tenant models run small context windows (the Mac mini's llama-server: 16,384
@@ -18,8 +18,11 @@ import { FileTenantProviderStore, resolveTenantProvider } from "./tenantProvider
  */
 export const TENANT_PROVIDER_PROMPT_BUDGET_CHARS = 16_000;
 
-export type TenantRunnerFor = (tenantId: string, grant: AgentGrant) =>
-  Promise<{ runner: SpineConverseRunner; secrets: string[] } | null>;
+type ChatRoute = { runner: SpineConverseRunner; secrets: string[] };
+export interface TenantRunnerFor {
+  (tenantId: string, grant: AgentGrant): Promise<ChatRoute | null>;
+  openAiChat?: (tenantId: string) => Promise<ChatRoute | null>;
+}
 
 export interface TenantRunnerForOptions {
   /** The grant directory; provider records live beside the tenant's grant files. */
@@ -35,7 +38,7 @@ export function createTenantRunnerFor(options: TenantRunnerForOptions): TenantRu
   if (!options.store && !options.grantsDir) throw new Error("tenant runner factory needs a grants dir");
   const env = options.env ?? process.env;
   const { standardServicesResolver } = options;
-  return async (tenantId, grant) => {
+  const compatible: TenantRunnerFor = async (tenantId, grant) => {
     const resolved = await resolveTenantProvider(store, tenantId, env);
     if (!resolved || resolved.override.provider !== "openai_compatible") return null;
     const { override, apiKey } = resolved;
@@ -50,4 +53,19 @@ export function createTenantRunnerFor(options: TenantRunnerForOptions): TenantRu
       }),
     };
   };
+  compatible.openAiChat = async (tenantId) => {
+    if (!isOpenAiChat(await store.get(tenantId))) return null;
+    const apiKey = openAiChatKey(tenantId, env);
+    if (!apiKey) throw new TenantProviderConfigError("OpenAI chat unavailable");
+    return {
+      secrets: [apiKey],
+      runner: new OpenAiConverseRunner({
+        // The in-process facade ignores the SDK child env. Never put the bearer there.
+        grant: { kind: "api_key", apiKey: "" },
+        apiKey, model: "gpt-5",
+        ...(standardServicesResolver ? { standardServicesResolver } : {}),
+      }),
+    };
+  };
+  return compatible;
 }

@@ -1206,7 +1206,7 @@ export async function getClaudeGrant() {
 
 // Workspace model switch: which model answers this workspace's turns.
 //   GET /api/tenant/model-route -> {choice, options:[{id,label,available,health?}]}
-//   PUT /api/tenant/model-route {choice: "claude"|"local_mini"} -> same; 409 when
+//   PUT /api/tenant/model-route {choice: "claude"|"local_mini"|"openai"} -> same; 409 when
 //   the local model is not available on this deployment.
 export async function getModelRoute() {
   return http('/api/tenant/model-route', { headers: { 'X-Tenant-Id': TENANT } })

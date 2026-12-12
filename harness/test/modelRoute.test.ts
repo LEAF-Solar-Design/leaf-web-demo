@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
@@ -17,6 +17,8 @@ import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
 import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
 import { FakeTenantRepoProvider } from "../src/ports/fakes/fakeTenantRepo.js";
 import type { AgentGrant, GrantLease, HarnessTurnEvent, OAuthGrantProvider } from "../src/ports/index.js";
+import { converseProviderFromEnv } from "../src/ports/impl/openaiConverseRunner.js";
+import { createTenantRunnerFor } from "../src/ports/impl/tenantRunnerFor.js";
 import { TenantAnthropicGrantProvider } from "../src/ports/impl/tenantAnthropicGrant.js";
 import {
   LOCAL_MINI_PRESET,
@@ -33,6 +35,7 @@ const FIXTURE = join(HERE, "fixtures", "tenant-repo");
 const SECRET = "test-model-route-secret-123";
 
 const AVAILABLE_ENV: NodeJS.ProcessEnv = {
+  LEAF_RUNTIME_ENV: "staging",
   LEAF_TENANT_PROVIDER_HOSTS: "llm-mini.leafdesign.ai",
   LEAF_PROVIDER_KEY_MINI: "fake-mini-key-value",
 };
@@ -223,6 +226,57 @@ describe("model route & offline fallback", () => {
     servers.push(sAuth);
     expect((await fetch(`${uAuth}/model-route/acme`)).status).toBe(401);
     expect((await fetch(`${uAuth}/model-route/acme`, { headers: { "x-harness-secret": SECRET } })).status).toBe(200);
+  });
+
+  it("isolates staging OpenAI chat keys and refuses stale OpenAI and mini routes in production", async () => {
+    const env = { ...AVAILABLE_ENV, LEAF_STUDIO_OPENAI_CHAT: "1", STUDIO_OPENAI_KEY_61636D65: SECRET };
+    const admin = createModelRouteAdmin({ grantsDir: dir, env, fetchImpl: makeFetch(200) });
+    await expect(admin.set("other", "openai")).rejects.toThrow(TenantProviderConfigError);
+    const route = await admin.set("acme", "openai");
+    expect(route.choice).toBe("openai");
+    expect(JSON.stringify(route)).not.toContain(SECRET);
+    expect(readFileSync(join(dir, "acme.provider.json"), "utf8")).not.toContain(SECRET);
+    const tenantRunnerFor = createTenantRunnerFor({ grantsDir: dir, env });
+    const adapter = new SpineTurnAdapter({
+      oauth: { async getGrant() { throw new Error("unexpected Claude grant"); } },
+      appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); }, tenantRunnerFor,
+    });
+    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      model: "gpt-5", status: "completed", usage: { input_tokens: 7, output_tokens: 2 },
+      output: [{ type: "message", content: [{ type: "output_text", text: "Hello" }] }],
+    }));
+    try {
+      const events: HarnessTurnEvent[] = [];
+      for await (const event of adapter.runTurn({
+        tenant_id: "acme", session_id: "sess-1", turn_id: "turn-1",
+        drawing_id: "rooftop_demo", text: "hello", messages: [],
+      })) events.push(event);
+      expect(request).toHaveBeenCalledTimes(1);
+      const [url, init] = request.mock.calls[0]!;
+      expect(url).toBe("https://api.openai.com/v1/responses");
+      expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${SECRET}`);
+      expect(JSON.stringify(events)).not.toContain(SECRET);
+      expect(events).toContainEqual(expect.objectContaining({
+        type: "turn_usage", data: expect.objectContaining({ provider: "openai", model: "gpt-5" }),
+      }));
+    } finally {
+      request.mockRestore();
+    }
+    env.LEAF_STUDIO_OPENAI_CHAT = "0";
+    await expect(tenantRunnerFor.openAiChat!("acme")).rejects.toThrow(TenantProviderConfigError);
+    env.LEAF_STUDIO_OPENAI_CHAT = "1";
+    const production = { ...env, LEAF_RUNTIME_ENV: "production" };
+    const prod = createTenantRunnerFor({ grantsDir: dir, env: production });
+    await expect(prod.openAiChat!("acme")).rejects.toThrow(TenantProviderConfigError);
+    expect(localMiniAvailable(production)).toBe(false);
+    expect(() => converseProviderFromEnv({
+      ...production, LEAF_CONVERSE_PROVIDER: "openai", OPENAI_API_KEY: SECRET,
+      OPENAI_BASE_URL: LOCAL_MINI_PRESET.base_url,
+    })).toThrow("Invalid OPENAI_BASE_URL");
+    await admin.set("acme", "local_mini");
+    const grants = new TenantAnthropicGrantProvider(new FakeOAuthGrantProvider(), dir, production);
+    await expect(grants.getGrant("acme")).rejects.toThrow(TenantProviderConfigError);
   });
 
   it("probe down makes routedGrant throw TenantProviderUnavailableError; up returns labeled api_key grant", async () => {
