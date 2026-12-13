@@ -126,4 +126,19 @@ export const TOUR_STEPS = [
   },
 ]
 
+// Keep the same step order and stable object identities across renders.
+const comparisonSteps = TOUR_STEPS.map(step => step.action === 'author' ? {
+  id: 'edge24',
+  title: 'Compare a 24-inch setback',
+  body: 'This demo uses the existing edge tool. Compare the highlighted panels with the earlier 60-inch result. No new tool is created.',
+  target: '.bar, .bar-dock, .workspace-card',
+  prompt: 'highlight panels within 24in of the edge',
+  action: 'run',
+  tool: 'highlight-panels-near-edge',
+} : step)
+
+export function tourStepsForBuildAccess(available) {
+  return available ? TOUR_STEPS : comparisonSteps
+}
+
 export default TOUR_STEPS
