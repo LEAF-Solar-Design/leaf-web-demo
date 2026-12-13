@@ -791,10 +791,19 @@ def _prior_messages(session_id: str, exclude_turn_id: str) -> List[Dict[str, str
                     del approval_statuses[next(iter(approval_statuses))]
         elif etype in ("turn_complete", "error"):
             slot["terminal"] = True
+            # The session records the attempted prompt before provider admission.
+            # Keep the event for audit, but do not present the rejected prompt to
+            # the next model as prior instructions, even if the retry was edited.
+            if etype == "error" and isinstance(data, dict):
+                error = data.get("error")
+                if isinstance(error, dict) and error.get("error_code") == ErrorCode.GRANT_REQUIRED:
+                    slot["grant_rejected"] = True
 
     messages: List[Dict[str, str]] = []
     for tid in order:
         slot = by_turn[tid]
+        if slot.get("grant_rejected") and not slot["parts"]:
+            continue
         if slot["user"]:
             messages.append({"role": "user", "text": slot["user"]})
         if slot["terminal"] and slot["parts"]:
