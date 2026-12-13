@@ -13,6 +13,7 @@
  * every tool execution; a deny becomes an isError result the model can relay.
  */
 
+import { operationReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { preserveSelectionRequest } from "./archicadRecipes.js";
@@ -1915,6 +1916,8 @@ export class ConverseLoop {
         return err(integrationErrorMessage("unavailable"));
       case "catalog_search": {
         const query = String(args.query ?? "");
+        const reference = operationReference(query);
+        if (reference) return ok(JSON.stringify(reference));
         const k = clampInt(args.k, 1, 20, 5);
         const ranked = rankCatalog(await ctx.catalogFor(), query).slice(0, k);
         const matches = ranked.map((entry, i) => ({
