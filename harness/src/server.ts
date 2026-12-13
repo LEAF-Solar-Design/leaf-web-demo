@@ -64,7 +64,7 @@ import { GrantPoolUnavailableError, GrantRequiredError } from "./ports/impl/oaut
 import { carriedFailureCategory } from "./vendor/mushy-author/agent/captureGuards.js";
 import { ProviderError } from "./ports/impl/gatewayProvider.js";
 import { createBranchRoute, BranchRouteError } from "./ports/impl/openaiBranchRunner.js";
-import { LocalModelNotAvailableError } from "./ports/impl/tenantProviderStore.js";
+import { LocalModelNotAvailableError, TenantProviderUnavailableError } from "./ports/impl/tenantProviderStore.js";
 import { BranchTokenLimitError } from "./vendor/mushy-author/agent/branchTargetPrompt.js";
 import { GitRefConflictError, StaleCatalogBaseError } from "./ports/impl/tenantChangeRepo.js";
 import { ForgePublicationError } from "./vendor/mushy-author/ports/impl/forgeRemoteAuthority.js";
@@ -2038,6 +2038,11 @@ export function createHarness(ports: HarnessPorts, opts?: {
         return send(res, error.status, { errorCode: error.code, message, retry_after_s: error.retry, ...spent });
       }
       const category = carriedFailureCategory(err);
+      if (path === "/author/stage" && err instanceof TenantProviderUnavailableError) {
+        return send(res, 503, {
+          errorCode: "local_model_unavailable", message: "The local model is offline.", ...spent,
+        });
+      }
       if (path === "/author/stage" && err instanceof BranchRouteError) {
         return send(res, 400, { error: { message: err.message }, ...spent });
       }

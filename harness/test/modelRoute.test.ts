@@ -274,6 +274,15 @@ describe("model route & offline fallback", () => {
       });
     const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected model call"));
     try {
+      const offlineStage = vi.spyOn(harness.loop, "stage").mockRejectedValueOnce(
+        new TenantProviderUnavailableError("private upstream details"),
+      );
+      const offline = await stage("studio");
+      offlineStage.mockRestore();
+      expect(offline.status).toBe(503);
+      const failure = await offline.json();
+      expect(failure).toMatchObject({ errorCode: "local_model_unavailable", message: "The local model is offline." });
+      expect(JSON.stringify(failure)).not.toContain("private upstream details");
       const capped = await stage("studio", 0.25);
       expect(capped.status).toBe(402);
       expect(await capped.json()).toMatchObject({ error: { message: "author_budget_exhausted" }, author_cost_usd: 0.25 });
