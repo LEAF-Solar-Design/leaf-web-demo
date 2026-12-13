@@ -554,12 +554,12 @@ export async function runBranchTargetSession(
     const inspect = repositoryReader(input.fsTenantRepo,
       input.grant.kind === "api_key" && Boolean(input.grant.baseUrl));
     const tools = [
-      sdk.tool("fs_tenant_repo", "Read-only repository inspection. For partial results pass next_cursor as cursor with the same action and path. Never treat a page as the entire file.", {
-        action: z.enum(["read", "list", "exists"]), path: z.string(), cursor: z.string().optional(),
+      sdk.tool("fs_tenant_repo", "Read-only. Prefer contains to narrow large results: list filters immediate names ignoring case, read returns numbered excerpts for literal case-sensitive matches. Omit contains for full source. For partial results repeat the same action, path and filter with next_cursor as cursor until null. Never treat excerpts or pages as complete files.", {
+        action: z.enum(["read", "list", "exists"]), path: z.string(), cursor: z.string().optional(), contains: z.string().optional(),
       }, async args => {
         try {
           const path = String(args.path);
-          if (args.action === "read" || args.action === "list") return reply(inspect(args.action, path, args.cursor));
+          if (args.action === "read" || args.action === "list") return reply(inspect(args.action, path, args.cursor, args.contains));
           if (args.action === "exists") return reply(input.fsTenantRepo.exists(path));
           return reply("unknown read action", true);
         } catch (error) {
