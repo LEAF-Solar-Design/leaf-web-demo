@@ -42,6 +42,7 @@ public sealed class RevitEmulator : ITransport
     private readonly object _gate = new();
     private readonly List<Element> _order = new();
     private readonly Dictionary<string, Element> _byId = new(StringComparer.OrdinalIgnoreCase);
+    private List<string>? _selectedIds;
     private readonly List<string> _createdIds = new(), _updatedIds = new(), _erasedIds = new();
     private readonly List<(string Code, string Message)> _fidelity = new() { ("emulated_host", "Ran against the Studio Revit emulator, not Revit.") };
     private readonly HashSet<string> _fidelityKeys = new(StringComparer.Ordinal);
@@ -93,8 +94,27 @@ public sealed class RevitEmulator : ITransport
                     pending.Add(element); points += element.PointCount;
                 }
             }
-            if (pending.Select(e => e.UniqueId).Concat(_byId.Keys).Distinct(StringComparer.OrdinalIgnoreCase).Count()
-                != pending.Count + _byId.Count) throw Bad(cmd, "duplicate element id in drawing seed");
+            var known = new HashSet<string>(_byId.Keys, _byId.Comparer);
+            foreach (var e in pending)
+                if (!known.Add(e.UniqueId)) throw Bad(cmd, "duplicate element id in drawing seed");
+
+            // Validate against the complete seed before publishing any geometry or selection.
+            if (seed.ContainsKey("selectedIds"))
+            {
+                var ids = Arr(cmd, seed, "selectedIds");
+                if (ids.Count > MaxElements) throw Cap();
+                var selected = new List<string>(ids.Count);
+                var seen = new HashSet<string>(_byId.Comparer);
+                foreach (var item in ids)
+                {
+                    var id = Text(cmd, item);
+                    if (string.IsNullOrWhiteSpace(id) || !known.TryGetValue(id, out var canonical))
+                        throw Bad(cmd, "selectedIds references an unknown element");
+                    if (!seen.Add(canonical)) throw Bad(cmd, "duplicate element in selectedIds");
+                    selected.Add(canonical);
+                }
+                _selectedIds = selected;
+            }
             foreach (var e in pending) Add(e, false);
         }
     }
@@ -174,6 +194,7 @@ public sealed class RevitEmulator : ITransport
 
     private JsonNode Selection()
     {
+        if (_selectedIds != null) return Ids(_selectedIds);
         Note("emulated_selection", "GetSelectedElements: the emulator has no user selection, so it returned none.");
         return Ids([]);
     }
@@ -205,6 +226,7 @@ public sealed class RevitEmulator : ITransport
             if (e.WasSeeded && !_erasedIds.Contains(id)) _erasedIds.Add(id);
         }
         _order.RemoveAll(e => doomed.Contains(e.UniqueId));
+        _selectedIds?.RemoveAll(doomed.Contains);
         return new JsonObject { ["executionResults"] = new JsonArray(ids.Select(id => (JsonNode)new JsonObject { ["success"] = doomed.Contains(id) }).ToArray()) };
     }
     private JsonNode Move(string cmd, JsonObject p)

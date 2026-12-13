@@ -2566,10 +2566,10 @@ function checkHostTestRunEnvelope(env) {
 // Runs a STAGED host package (e.g. an Archicad tool) inside Studio against the host
 // emulator (POST /api/author/stages/{id}/test-run, leaf.host-run/v1). Fails closed on a
 // non-object or oversized args body and on an envelope outside the contract.
-export async function testRunAuthorStage(changeSetId, args, signal) {
+export async function testRunAuthorStage(changeSetId, args, signal, drawingSeed) {
   if (typeof changeSetId !== 'string' || !changeSetId) throw invalidHostTestRun('No build to test.')
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalidHostTestRun('Tool inputs must be an object.')
-  const body = JSON.stringify({ args })
+  const body = JSON.stringify({ args, drawing_seed: drawingSeed })
   if (new TextEncoder().encode(body).length > HOST_TEST_RUN_BODY_LIMIT) {
     throw invalidHostTestRun('Tool inputs are too large to test in Studio.')
   }

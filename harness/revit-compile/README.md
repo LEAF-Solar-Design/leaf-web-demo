@@ -23,7 +23,8 @@ Only a future native adapter should convert between metres and internal feet usi
 
 Each chain is one logical ModelLine. A native adapter must map it to native curves.
 Circles use 64 segments. Arcs use steps of at most 5.625 degrees.
-Select by `line`, `lwpolyline`, `circle` or `arc`. The emulator has no picked elements.
+Select by `line`, `lwpolyline`, `circle` or `arc`. Pass an ordered array of unique seed identifiers in drawing_seed.selectedIds to simulate picked elements.
+Omit selectedIds for an empty selection. Unknown or duplicate identifiers fail before execution.
 IDs are opaque strings. `Props["points"]` holds a list of LeafPoint records.
 Layer `""` and color `256` are compatibility defaults. `styleAvailable=false` means
 no style was measured. The checker rejects layer requests and nondefault colors.
