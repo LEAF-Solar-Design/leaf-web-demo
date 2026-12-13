@@ -62,7 +62,7 @@ import { createFileStoreProbe, createReadinessCheck } from "./storeReadiness.js"
 import type { StoreReadiness } from "./storeReadiness.js";
 import { GrantPoolUnavailableError, GrantRequiredError } from "./ports/impl/oauthGrantProvider.js";
 import { carriedFailureCategory } from "./vendor/mushy-author/agent/captureGuards.js";
-import { ProviderError } from "./ports/impl/gatewayProvider.js";
+import { ProviderError, withGatewayKey } from "./ports/impl/gatewayProvider.js";
 import { createBranchRoute, BranchRouteError } from "./ports/impl/openaiBranchRunner.js";
 import { LocalModelNotAvailableError, TenantProviderUnavailableError } from "./ports/impl/tenantProviderStore.js";
 import { BranchTokenLimitError } from "./vendor/mushy-author/agent/branchTargetPrompt.js";
@@ -1761,6 +1761,11 @@ export function createHarness(ports: HarnessPorts, opts?: {
         return send(res, 405, { error: { message: `method ${method} not allowed on ${path}` } });
       }
 
+      const rawGatewayKey = req.headers["x-leaf-gateway-key"];
+      const reqGatewayKey = typeof rawGatewayKey === "string" && rawGatewayKey.trim().startsWith("sk-or-") && rawGatewayKey.trim().length <= 512
+        ? rawGatewayKey.trim()
+        : undefined;
+
       if (path.startsWith("/model-route/")) {
         const models = path.endsWith("/models");
         let tenantId: string;
@@ -1774,20 +1779,23 @@ export function createHarness(ports: HarnessPorts, opts?: {
           return send(res, 501, { error: { message: "model route store not configured" } });
         }
         try {
-          if (method === "GET") {
-            if (models && ports.modelRoute.models) {
-              const id = new URL(req.url!, "http://localhost").searchParams.get("preset") ?? "openrouter";
-              return send(res, 200, await ports.modelRoute.models(tenantId, id));
+          return await withGatewayKey(reqGatewayKey, async () => {
+            if (method === "GET") {
+              if (models && ports.modelRoute!.models) {
+                const id = new URL(req.url!, "http://localhost").searchParams.get("preset") ?? "openrouter";
+                return send(res, 200, await ports.modelRoute!.models(tenantId, id));
+              }
+              return send(res, 200, await ports.modelRoute!.get(tenantId));
             }
-            return send(res, 200, await ports.modelRoute.get(tenantId));
-          }
-          if (method === "PUT") {
-            const mbody = await readJsonBody(req, 16 * 1024);
-            if (models || !isRecord(mbody) || typeof mbody.choice !== "string") {
-              return send(res, 400, { error: { message: "invalid JSON body" } });
+            if (method === "PUT") {
+              const mbody = await readJsonBody(req, 16 * 1024);
+              if (models || !isRecord(mbody) || typeof mbody.choice !== "string") {
+                return send(res, 400, { error: { message: "invalid JSON body" } });
+              }
+              return send(res, 200, await ports.modelRoute!.set(tenantId, mbody.choice === "gateway" ? mbody : mbody.choice));
             }
-            return send(res, 200, await ports.modelRoute.set(tenantId, mbody.choice === "gateway" ? mbody : mbody.choice));
-          }
+            return send(res, 405, { error: { message: `method ${method} not allowed on ${path}` } });
+          });
         } catch (e) {
           if (e instanceof AuthorLoopError && e.status === 413) throw e;
           if (e instanceof ProviderError) {
@@ -1890,11 +1898,13 @@ export function createHarness(ports: HarnessPorts, opts?: {
             ...(spend.options.credentialGrant === undefined
               ? {} : { credentialGrant: spend.options.credentialGrant }),
           });
-        const out = (noServices || routed || spend.options.credentialGrant !== undefined)
-          ? await withoutAuthorStandardServices(stage)
-          : authority
-          ? await withAuthorStandardServicesAuthority(authority, stage)
-          : await stage();
+        const out = await withGatewayKey(reqGatewayKey, () =>
+          (noServices || routed || spend.options.credentialGrant !== undefined)
+            ? withoutAuthorStandardServices(stage)
+            : authority
+            ? withAuthorStandardServicesAuthority(authority, stage)
+            : stage(),
+        );
         return send(res, 200, { ...out, ...usageFields() });
       }
 
@@ -1974,8 +1984,10 @@ export function createHarness(ports: HarnessPorts, opts?: {
         // first event — is caught by THIS function's own try/catch below, not silently
         // dropped: async-function `return somePromise` does not route through a local
         // catch, only `await` does.
-        await streamTurn(req, res, ports.converseRunner, validated.input,
-          { ...instantTurnOptions(req, auth.enabled), ...planFirstOption(req), ...projectExecutionOption(req, auth.enabled) });
+        await withGatewayKey(reqGatewayKey, () =>
+          streamTurn(req, res, ports.converseRunner!, validated.input,
+            { ...instantTurnOptions(req, auth.enabled), ...planFirstOption(req), ...projectExecutionOption(req, auth.enabled) }),
+        );
         return;
       }
 

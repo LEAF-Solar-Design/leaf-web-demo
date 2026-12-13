@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { isStagingDeployment, tenantBase } from "./tenantProviderStore.js";
@@ -42,8 +43,19 @@ export function responseError(code: unknown, status: number, retry?: string | nu
   }
   return new ProviderError("provider_temporarily_unavailable", 503);
 }
+const gatewayKeyStore = new AsyncLocalStorage<string | undefined>();
+
+export function withGatewayKey<T>(key: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const trimmed = typeof key === "string" ? key.trim() : "";
+  if (!trimmed) return fn();
+  return gatewayKeyStore.run(trimmed, fn);
+}
+
 function binding(tenant: string, id: Preset, env: NodeJS.ProcessEnv) {
-  if (!preset.safeParse(id).success || !isStagingDeployment(env) || env.LEAF_STUDIO_GATEWAY !== "1") return;
+  if (!preset.safeParse(id).success) return;
+  const override = gatewayKeyStore.getStore();
+  if (id === "openrouter" && override) return override;
+  if (!isStagingDeployment(env) || env.LEAF_STUDIO_GATEWAY !== "1") return;
   const suffix = Buffer.from(tenantBase(tenant)).toString("hex").toUpperCase();
   return env["STUDIO_GATEWAY_" + id.toUpperCase() + "_KEY_" + suffix]?.trim();
 }
