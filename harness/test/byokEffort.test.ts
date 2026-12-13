@@ -215,6 +215,42 @@ it("keeps grid order and normalizes simple rings at large drawing offsets", () =
   expect(orientedRing({ points: [a, b, c], closed: false }).error).toMatch(/closed/);
 });
 
+it("indexes supplied bounds through read-only search and reconciles pages with exhaustive checks", async () => {
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  async function search(boxes: unknown[], offset = 0) {
+    const query = "sdk:clashes:" + JSON.stringify({ version: 1, units: "drawing", boxes, offset });
+    const result = await loop["dispatchAllowed"]("catalog_search", { query }, { session: { tenant_id: "fixture" } } as never);
+    return JSON.parse(result.content);
+  }
+  for (const dimensions of [2, 3]) {
+    const boxes = Array.from({ length: 32 }, (_, i) => {
+      const min = [i % 5 - 2, i % 7, i % 3].slice(0, dimensions);
+      return { id: "E" + i, min, max: min.map(x => x + 2) };
+    });
+    const expected = boxes.flatMap((a, i) => boxes.slice(i + 1).filter(b =>
+      a.min.every((lo, d) => Math.max(lo, b.min[d]) < Math.min(a.max[d], b.max[d])))
+      .map(b => [a.id, b.id].sort().join("/")));
+    const seen: string[] = [];
+    do {
+      const page = await search(boxes, seen.length);
+      expect(page).toMatchObject({ valid: true, preview_only: true, total: expected.length, dimensions });
+      expect(page).toEqual(await search([...boxes].reverse(), seen.length));
+      expect(page.pairs.length).toBe(Math.min(16, expected.length - seen.length));
+      seen.push(...page.pairs.map((pair: string[]) => pair.join("/")));
+      expect(page.next_offset).toBe(seen.length < expected.length ? seen.length : null);
+    } while (seen.length < expected.length);
+    expect(seen.sort()).toEqual(expected.sort());
+  }
+  const a = { id: "A", min: [0, 0], max: [2, 2] };
+  expect(await search([a, { id: "B", min: [2, 0], max: [4, 2] }])).toMatchObject({ total: 0, pairs: [] });
+  for (const invalid of [a, { ...a, id: "B", max: [0, 1] }, { id: "B", min: [0,0,0], max: [2,2,2] },
+    { ...a, id: "B", properties: "private" }]) {
+    const result = await search([a, invalid]);
+    expect(result.valid).toBe(false);
+    expect(JSON.stringify(result)).not.toContain("private");
+  }
+});
+
 it("checks operation proposals through read-only search before any CAD action", async () => {
   const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
   const grid = { id: "grid", op: "geom.grid", args: { origin: { x: 0, y: 0 }, rows: 2, cols: 3, dx: 5, dy: 4 } };
