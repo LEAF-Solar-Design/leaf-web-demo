@@ -16,7 +16,16 @@ export function checkGridInputs(params: BranchManifest["params"], files: Record<
     if (Object.hasOwn(properties, alias)) aliases.push({ rule: "V7", path: "params.properties." + alias,
       message: "Use the requested name " + key + " in both params and the C# argument read." });
   }
-  if (aliases.length) throw new BranchPackageError(aliases);
+  if (aliases.length) {
+    // A renamed input can hide an independent fit error. Give repair guidance
+    // without refusing valid custom spacing calculations on their own.
+    if (requested?.includes("gap") && Object.hasOwn(properties, "gap") &&
+        files[LEAF_STD_PATH] === LEAF_STD_CSX && /\bLeaf_RectGrid\s*\(/.test(files["main.csx"] ?? "")) {
+      aliases[0].message += " Check spacing too. Use Leaf_RectGrid(tr, ms, layer, inset, width, height, maxCells, gap)."
+        + " Pass actual module dimensions instead of pitches. Adding the gap to width or height loses the last row or column on an exact fit.";
+    }
+    throw new BranchPackageError(aliases);
+  }
   if (files[LEAF_STD_PATH] !== LEAF_STD_CSX) return;
   const source = Object.entries(files).filter(([path]) => path !== LEAF_STD_PATH && path.endsWith(".csx"))
     .map(([, text]) => text).join("\n");
