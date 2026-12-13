@@ -433,3 +433,37 @@ def test_byok_model_and_effort_allowlists_stay_in_lockstep():
     assert not turn_runner.is_client_selectable_model("claude-opus-5-5")
     assert set(byok.BYOK_EFFORTS) == set(turn_runner.BYOK_EFFORTS)
     assert set(byok.BYOK_MODELS) - set(turn_runner.ALLOWED_MODELS) == set()
+
+
+def test_grant_rejection_is_not_a_previous_instruction(monkeypatch):
+    import copy
+
+    events = []
+
+    def event(turn, kind, **data):
+        events.append({"turn_id": turn, "type": kind, "data": data})
+
+    event("first", "turn_started", text="Keep this")
+    event("first", "turn_complete")
+    event("failed", "turn_started", text="Never submitted to the provider")
+    event("failed", "error", error={"error_code": "GRANT_REQUIRED"}, stop_reason="error")
+    event("retry", "turn_started", text="Keep this")
+    event("retry", "text_delta", text="OK")
+    event("retry", "turn_complete")
+    event("partial", "turn_started", text="Partial response")
+    event("partial", "text_delta", text="Started")
+    event("partial", "error", error={"error_code": "GRANT_REQUIRED"})
+    event("other", "turn_started", text="Other error")
+    event("other", "error", error={"error_code": "OTHER"})
+    event("current", "turn_started", text="Current")
+    original = copy.deepcopy(events)
+    monkeypatch.setattr(turn_runner.session_store, "recent_events", lambda *_: events)
+    assert turn_runner._prior_messages("session", "current") == [
+        {"role": "user", "text": "Keep this"},
+        {"role": "user", "text": "Keep this"},
+        {"role": "assistant", "text": "OK"},
+        {"role": "user", "text": "Partial response"},
+        {"role": "assistant", "text": "Started"},
+        {"role": "user", "text": "Other error"},
+    ]
+    assert events == original
