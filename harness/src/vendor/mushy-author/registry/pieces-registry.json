@@ -551,7 +551,7 @@
       "idempotent": true,
       "errors": ["bad_arg", "degenerate_geometry"],
       "hosts": {
-        "autocad": { "status": "implemented", "impl": "Leaf_Offset / Leaf_Setback", "notes": "Leaf_Offset returns one straight-edged convex closed ring. Positive expands, negative contracts. Leaf_Setback takes a positive inward distance, appends one closed boundary from one closed source on a layer, and returns its area in square drawing units. Unsupported or collapsed geometry is rejected." },
+        "autocad": { "status": "implemented", "impl": "Leaf_Offset / Leaf_Setback", "notes": "Leaf_Offset returns one ring. Negative contracts, positive expands convex rings. Use Leaf_OffsetPieces for splits. Leaf_Setback insets one simple straight-edged closed roof by a positive distance, draws all closed pieces and returns total area. Optional sixth List<double> collects piece areas." },
         "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Offset", "notes": "(LeafPolyline polyline, double distance) -> List<LeafPolyline>" },
         "revit": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Offset", "notes": "(LeafPolyline polyline, double distance) -> List<LeafPolyline>" }
       }
@@ -576,7 +576,7 @@
       "idempotent": true,
       "errors": ["bad_arg", "degenerate_geometry"],
       "hosts": {
-        "autocad": { "status": "implemented", "impl": "Leaf_Area", "notes": "Takes a host Polyline today; the value form computes the same shoelace area. Leaf_Setback returns the new boundary's positive area directly." },
+        "autocad": { "status": "implemented", "impl": "Leaf_Area", "notes": "Takes a host Polyline today; the value form computes the same shoelace area. Leaf_Setback returns the sum of all inset areas." },
         "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Area", "notes": "(LeafPolyline polyline) -> double" },
         "revit": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Area", "notes": "(LeafPolyline polyline) -> double" }
       }
