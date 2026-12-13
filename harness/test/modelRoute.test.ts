@@ -968,6 +968,7 @@ describe("compatible Branch authoring", () => {
       const { files } = prepareBranchPackage(withLeafStdProposal(proposal), "test");
       const param = JSON.parse(files["tool.json"]).params.properties.gap;
       expect(param.default).toBe(Number.isInteger(gap) ? gap : undefined);
+      expect(param.description).toBe(Number.isInteger(gap) ? undefined : `Leave blank to use ${gap}.`);
       expect(proposal.main_csx).toContain('Leaf_Num("gap", ' + gap + 'd)');
       expect(proposal.main_csx).toContain('inset, width, height, 1000, gap)');
       expect(proposal.main_csx).toContain("Leaf_Rect(p.X, p.Y, width, height)");

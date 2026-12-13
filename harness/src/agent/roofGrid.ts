@@ -84,7 +84,10 @@ export function roofProposal(text: string, name: string | undefined, env: NodeJS
   const grid = roofGrid(text);
   if (!grid) return;
   const { width, height, setback, gap } = grid;
-  const number = (title: string, value: number) => Number.isSafeInteger(value) ? { type: "number", title, default: value } : { type: "number", title };
+  // Signed manifests only carry integer numeric defaults. Show the Leaf_Num fallback in the palette.
+  const number = (title: string, value: number) => Number.isSafeInteger(value)
+    ? { type: "number", title, default: value }
+    : { type: "number", title, description: `Leave blank to use ${value}.` };
   return {
     name: name ?? "roof-module-grid", version: "1.0.0",
     description: "Fit whole modules inside one rectangular ROOF outline and number them on PV in row order.",
