@@ -510,11 +510,72 @@ def test_migration_rejects_invalid_plan_status_and_digest(org):
     org.conn.commit()
 
 
+@pytest.mark.parametrize("plan", ["studio_byok", "studio_usage"])
+def test_checkout_lost_response_and_expiry_recovery(org, monkeypatch, plan):
+    stripe = FakeStripe()
+    clock = int(time.time()) // 3600 * 3600 + 3599
+    monkeypatch.setattr(billing, "time", SimpleNamespace(time=lambda: clock))
+    missing = True
+    history = []
+
+    def provider(method, url, **kwargs):
+        if method == "GET":
+            assert kwargs["allow_redirects"] is False
+            if url.endswith("/sessions"):
+                assert kwargs["params"]["customer"] == org.account()["stripe_customer"]
+                return SimpleNamespace(status_code=200, json=lambda: {
+                    "object": "list", "has_more": False, "data": history})
+            assert url.endswith("/" + history[0]["id"])
+            return SimpleNamespace(status_code=200, json=lambda: history[0])
+        response = stripe(method, url, **kwargs)
+        if url.endswith("/sessions") and missing:
+            fields = dict(kwargs["data"])
+            history.append({"object": "checkout.session", "id": response.json()["id"],
+                            "customer": fields["customer"], "mode": "subscription",
+                            "subscription": None, "payment_status": "unpaid", "status": "open",
+                            "metadata": {"org_id": str(org.id),
+                                         "checkout_attempt": fields["metadata[checkout_attempt]"]}})
+            raise TimeoutError()
+        return response
+
+    def checkout():
+        return billing.create_checkout_session(org.conn, org.id, plan, success_url=OK_SUCCESS,
+                                               cancel_url=OK_CANCEL, http=provider, api_key=KEY,
+                                               **TERMS)
+
+    with pytest.raises(billing.StripeUnavailable):
+        checkout()
+    clock += 2101
+    missing = False
+    with pytest.raises(billing.CheckoutRefused):
+        checkout()
+    history[0]["status"] = "expired"
+    recovered = checkout()
+    assert recovered["session_id"] != history[0]["id"]
+    clock += 1500
+    assert checkout() == recovered
+    assert stripe.calls[-1][2] == stripe.calls[-2][2]
+    assert stripe.calls[-1][2] != stripe.calls[-3][2]
+
+
 def test_checkout_creates_customer_once_and_subscription_sessions(org, client, secrets, monkeypatch):
     stripe = FakeStripe()
     first = billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,
                                             cancel_url=OK_CANCEL, http=stripe, api_key=KEY,
                                             **TERMS)
+    def expire(session):
+        fields = stripe.calls[-1][1]
+        code, result = org.webhook("checkout.session.expired", {
+            "id": session["session_id"], "mode": "subscription", "status": "expired",
+            "payment_status": "unpaid", "customer": fields["customer"],
+            "metadata": {"org_id": str(org.id),
+                         "checkout_attempt": fields["metadata[checkout_attempt]"]}})
+        assert code == 200 and result["released"]
+
+    with pytest.raises(billing.CheckoutRefused):
+        billing.create_checkout_session(org.conn, org.id, "studio_byok", success_url=OK_SUCCESS,
+                                        cancel_url=OK_CANCEL, http=stripe, api_key=KEY, **TERMS)
+    expire(first)
     second = billing.create_checkout_session(org.conn, org.id, "studio_byok", success_url=OK_SUCCESS,
                                              cancel_url=OK_CANCEL, http=stripe, api_key=KEY,
                                              **TERMS)
@@ -526,7 +587,11 @@ def test_checkout_creates_customer_once_and_subscription_sessions(org, client, s
     assert customer.startswith("cus_")
     for (_path, params, _key), plan, price in zip(stripe.calls[1:], ("studio_usage", "studio_byok"),
                                                   ("price_usage_test", "price_byok_test")):
+        assert _key.startswith("studio-checkout:")
+        assert int(params["expires_at"]) > time.time()
         assert params == {
+            "metadata[checkout_attempt]": _key.split(":")[1],
+            "expires_at": params["expires_at"],
             "mode": "subscription", "customer": customer, "line_items[0][price]": price,
             "line_items[0][quantity]": "1", "success_url": OK_SUCCESS, "cancel_url": OK_CANCEL,
             "metadata[org_id]": str(org.id), "metadata[plan]": plan,
@@ -548,6 +613,7 @@ def test_checkout_creates_customer_once_and_subscription_sessions(org, client, s
     assert [(r["context"], r["auto_renew_accepted"], r["stripe_checkout_session_id"])
             for r in org.acceptances()] == [("checkout", True, first["session_id"]),
                                             ("checkout", True, second["session_id"])]
+    expire(second)
 
     secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
     monkeypatch.setattr(billing, "_default_http", stripe)

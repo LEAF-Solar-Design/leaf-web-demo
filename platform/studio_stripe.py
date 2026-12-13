@@ -491,6 +491,68 @@ def checkout_terms_gate(*, auto_renew_accepted: Any, terms_version: Optional[str
     return versions
 
 
+def _recover_session_id(row, org, key, http):
+    """Discover a lost response only from a complete, customer-scoped page."""
+    customer = row["stripe_customer"]
+    if not customer:
+        return None
+    try:
+        reply = (http or _default_http)(
+            "GET", STRIPE_API_BASE + "/v1/checkout/sessions",
+            params={"customer": customer, "limit": 100,
+                    "created[gte]": max(0, row["checkout_expires"] - 2400)},
+            headers={"Authorization": f"Bearer {key}"}, timeout=HTTP_TIMEOUT_S,
+            allow_redirects=False)
+        page = reply.json() if reply.status_code == 200 else None
+    except Exception:
+        raise StripeUnavailable("checkout history unavailable") from None
+    if (not isinstance(page, dict) or page.get("object") != "list"
+            or page.get("has_more") is not False or not isinstance(page.get("data"), list)):
+        raise StripeUnavailable("checkout history incomplete")
+    matches = []
+    for item in page["data"]:
+        if (not isinstance(item, dict) or item.get("object") != "checkout.session"
+                or item.get("customer") != customer):
+            raise StripeUnavailable("checkout history inconsistent")
+        if _own_meta(item, "checkout_attempt") == row["checkout_attempt"]:
+            matches.append(item)
+    if len(matches) != 1 or _own_meta(matches[0], "org_id") != str(org):
+        return None
+    session = matches[0].get("id")
+    return session if isinstance(session, str) else None
+
+
+def _confirmed_expiry(row, org, key, http):
+    # Do not hold the workspace lock during provider I/O.
+    attempt, session = row["checkout_attempt"], row["checkout_session"]
+    if (not attempt or not row["stripe_customer"] or row["checkout_subscription"]
+            or int(time.time()) < row["checkout_expires"]):
+        return None
+    if session is None:
+        session = _recover_session_id(row, org, key, http)
+        if not session:
+            return None
+    if not re.fullmatch(r"cs_[A-Za-z0-9_]+", session):
+        raise StripeUnavailable("invalid stored checkout reference")
+    try:
+        reply = (http or _default_http)(
+            "GET", STRIPE_API_BASE + "/v1/checkout/sessions/" + session,
+            headers={"Authorization": f"Bearer {key}"}, timeout=HTTP_TIMEOUT_S,
+            allow_redirects=False)
+        obj = reply.json() if reply.status_code == 200 else None
+    except Exception:
+        raise StripeUnavailable("checkout status unavailable") from None
+    if not isinstance(obj, dict):
+        raise StripeUnavailable("checkout status unavailable")
+    if (obj.get("id") == session and obj.get("object") == "checkout.session"
+            and obj.get("mode") == "subscription" and obj.get("status") == "expired"
+            and obj.get("payment_status") == "unpaid" and obj.get("subscription", False) is None
+            and obj.get("customer") == row["stripe_customer"]
+            and _own_meta(obj, "org_id") == str(org) and _own_meta(obj, "checkout_attempt") == attempt):
+        return attempt, row["checkout_session"]
+    return None
+
+
 def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: str,
                             cancel_url: str, terms_accepted: Any, auto_renew_accepted: Any,
                             terms_version: Optional[str] = None,
@@ -515,9 +577,15 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
     with _Tx(conn) as cur:
         cur.execute("INSERT INTO studio_accounts (org_id) VALUES (%s) "
                     "ON CONFLICT (org_id) DO NOTHING", (org,))
-        row = cur.execute("SELECT stripe_customer FROM studio_accounts WHERE org_id = %s",
+        row = cur.execute("SELECT stripe_customer, status, plan, stripe_subscription_id, "
+                          "checkout_session, checkout_subscription, checkout_attempt, checkout_expires "
+                          "FROM studio_accounts WHERE org_id = %s",
                           (org,)).fetchone()
-    customer = row["stripe_customer"] if row else None
+        if row is None:
+            raise CheckoutRefused("Studio billing account unavailable")
+        if row["status"] not in ("inactive", "canceled"):
+            raise CheckoutRefused("This workspace already has a subscription. Use Manage billing.")
+    customer = row["stripe_customer"]
     if customer is None:
         created = _stripe_post("/v1/customers", [("metadata[org_id]", str(org))],
                                api_key=key, idempotency_key=f"cust:{org}", http=http)
@@ -532,7 +600,7 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
         if stored is None or stored["stripe_customer"] is None:
             raise LedgerInconsistent("studio account lost its stripe customer")
         customer = stored["stripe_customer"]
-    session = _stripe_post("/v1/checkout/sessions", [
+    fields = [
         ("mode", "subscription"),
         ("customer", customer),
         ("line_items[0][price]", price),
@@ -550,13 +618,59 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
         ("subscription_data[metadata][privacy_version]", privacy),
         ("subscription_data[metadata][auto_renew_accepted]", "true"),
         ("subscription_data[description]", _SUBSCRIPTION_DESCRIPTIONS[plan]),
-    ], api_key=key, http=http)
+    ]
+    expired = _confirmed_expiry(row, org, key, http)
+    # Commit the attempt before the provider call. A retry must recover the
+    # same key and expiration even if the first response was lost.
+    identity = [row["stripe_subscription_id"], row["plan"], row["status"],
+                str(actor_binding_id), fields]
+    digest = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    with _Tx(conn) as cur:
+        current = cur.execute(
+            "SELECT status, plan, stripe_customer, stripe_subscription_id, "
+            "checkout_attempt, checkout_digest, checkout_expires, checkout_session, checkout_subscription "
+            "FROM studio_accounts WHERE org_id = %s FOR UPDATE", (org,)).fetchone()
+        if (not current or current["stripe_customer"] != customer
+                or any(current[k] != row[k] for k in ("status", "plan", "stripe_subscription_id"))):
+            raise CheckoutRefused("Billing changed. Refresh billing before trying again.")
+        now = int(time.time())
+        attempt = current["checkout_attempt"]
+        expires = current["checkout_expires"]
+        if (expired == (attempt, current["checkout_session"])
+                and current["checkout_subscription"] is None):
+            attempt = None
+        if attempt:
+            if current["checkout_digest"] != digest or now >= expires:
+                raise CheckoutRefused("A checkout is pending. Check billing before starting another.")
+        else:
+            attempt, expires = uuid.uuid4().hex, now + 2100
+            cur.execute("UPDATE studio_accounts SET checkout_session = NULL, checkout_attempt = %s, "
+                        "checkout_digest = %s, checkout_expires = %s WHERE org_id = %s",
+                        (attempt, digest, expires, org))
+    fields.append(("metadata[checkout_attempt]", attempt))
+    fields.append(("expires_at", str(expires)))
+    session = _stripe_post("/v1/checkout/sessions", fields, api_key=key,
+                           idempotency_key=f"studio-checkout:{attempt}", http=http)
     url = session.get("url")
     session_id = _stripe_id(session.get("id"))
     if not isinstance(url, str) or not url.startswith("https://") or session_id is None:
         raise StripeUnavailable("stripe checkout response is incomplete")
     # Committed before the URL leaves this function; a failure here returns none.
     with _Tx(conn) as cur:
+        # A webhook may have changed access while Stripe was responding.
+        current = cur.execute(
+            "SELECT status, plan, stripe_customer, stripe_subscription_id, checkout_attempt FROM studio_accounts "
+            "WHERE org_id = %s FOR UPDATE", (org,)).fetchone()
+        if (current is None or current["checkout_attempt"] != attempt or int(time.time()) >= expires
+                or current["stripe_customer"] != customer
+                or current["stripe_subscription_id"] != row["stripe_subscription_id"]
+                or current["plan"] != row["plan"] or current["status"] != row["status"]):
+            raise CheckoutRefused("Billing changed. Refresh billing before trying again.")
+        cur.execute("UPDATE studio_accounts SET checkout_session=%s WHERE org_id=%s "
+                    "AND (checkout_session IS NULL OR checkout_session=%s)",
+                    (session_id, org, session_id))
+        if cur.rowcount != 1:
+            raise CheckoutRefused("Checkout changed. Refresh billing.")
         studio_legal.record_acceptance(
             cur, principal_kind="org", principal_id=str(org), context="checkout",
             terms_version=terms, privacy_version=privacy, auto_renew_accepted=True,
@@ -857,12 +971,73 @@ def _set_renewal_windows(cur: Any, org: uuid.UUID, status: str) -> None:
         (status, org))
 
 
+def _on_checkout_expired(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
+    if (obj.get("mode") != "subscription" or obj.get("status") != "expired"
+            or obj.get("payment_status") != "unpaid" or obj.get("subscription")):
+        return _ignored("not an expired unpaid subscription checkout")
+    attempt = _meta(obj, "checkout_attempt")
+    customer = _stripe_id(obj.get("customer"))
+    try:
+        org = uuid.UUID(str(_meta(obj, "org_id")))
+    except ValueError:
+        return _ignored("missing workspace")
+    session = _stripe_id(obj.get("id"))
+    if not customer or not attempt or not session:
+        return _ignored("missing checkout identity")
+    cur.execute("UPDATE studio_accounts SET checkout_session=NULL, checkout_attempt=NULL, checkout_subscription=NULL, checkout_digest=NULL, "
+                "checkout_expires=NULL WHERE org_id=%s AND stripe_customer=%s "
+                "AND checkout_attempt=%s AND (checkout_session IS NULL OR checkout_session=%s) "
+                "AND checkout_subscription IS NULL AND status IN ('inactive','canceled')",
+                (org, customer, attempt, session))
+    return _Outcome({"received": True, "released": cur.rowcount == 1})
+
+
+def _on_async_checkout_paid(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
+    if not _meta(obj, "checkout_attempt") or obj.get("payment_status") != "paid":
+        return _ignored("unmatched asynchronous payment")
+    return _on_checkout_completed(cur, obj)
+
+
 def _on_checkout_completed(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
     if obj.get("mode") != "subscription":
         return _ignored("not a subscription checkout")
-    account = _find_account(cur, obj, create_from_metadata=True)
+    attempt = _meta(obj, "checkout_attempt")
+    account = _find_account(cur, obj, create_from_metadata=not attempt)
     if account is None:
         return _ignored("unknown account")
+    pending = cur.execute(
+        "SELECT checkout_attempt, checkout_subscription, checkout_session FROM studio_accounts WHERE org_id=%s",
+        (account["org_id"],)).fetchone()
+    known_session = pending["checkout_session"]
+    if known_session and known_session != _stripe_id(obj.get("id")):
+        return _ignored("different checkout session")
+    bound = pending["checkout_subscription"]
+    pending = pending["checkout_attempt"]
+    if bound and bound != _subscription_ref(obj):
+        return _ignored("different pending subscription")
+    if pending or attempt:
+        if (not pending or pending != attempt
+                or _meta(obj, "org_id") != str(account["org_id"])
+                or not account["stripe_customer"]
+                or _stripe_id(obj.get("customer")) != account["stripe_customer"]
+                or not _subscription_ref(obj)):
+            return _ignored("checkout does not match pending attempt")
+        if (account["status"] == "canceled"
+                and account["stripe_subscription_id"] == _subscription_ref(obj)):
+            return _ignored("checkout subscription already canceled")
+        if obj.get("payment_status") == "paid":
+            cur.execute("UPDATE studio_accounts SET checkout_session=NULL, checkout_attempt=NULL, checkout_subscription=NULL, "
+                        "checkout_digest=NULL, checkout_expires=NULL "
+                        "WHERE org_id=%s AND checkout_attempt=%s",
+                        (account["org_id"], attempt))
+        else:
+            cur.execute("UPDATE studio_accounts SET checkout_subscription=%s "
+                        "WHERE org_id=%s AND checkout_attempt=%s",
+                        (_subscription_ref(obj), account["org_id"], attempt))
+    elif account["stripe_subscription_id"] and (
+            account["stripe_subscription_id"] != _subscription_ref(obj)
+            or account["status"] == "canceled"):
+        return _ignored("obsolete checkout")
     plan = _meta(obj, "plan")
     plan = plan if plan in PLANS else account["plan"]
     paid = obj.get("payment_status") == "paid"
@@ -982,6 +1157,10 @@ def _on_subscription_changed(cur: Any, obj: Mapping[str, Any], *, deleted: bool)
         "stripe_subscription_id = COALESCE(stripe_subscription_id, %s), updated_at = now() "
         "WHERE org_id = %s",
         (status, plan, period_end, subscription, org))
+    if subscription and status == "canceled" and current == subscription:
+        cur.execute("UPDATE studio_accounts SET checkout_session=NULL, checkout_attempt=NULL, checkout_digest=NULL, "
+                    "checkout_expires=NULL, checkout_subscription=NULL "
+                    "WHERE org_id=%s AND checkout_subscription=%s", (org, subscription))
     return _Outcome({"received": True, "status": status})
 
 
@@ -1107,7 +1286,9 @@ def _attach_renewal(conn: Any, attach: _Attach, *, http: Optional[Callable[..., 
 
 
 _HANDLERS: Dict[str, Callable[[Any, Mapping[str, Any]], _Outcome]] = {
+    "checkout.session.expired": _on_checkout_expired,
     "checkout.session.completed": _on_checkout_completed,
+    "checkout.session.async_payment_succeeded": _on_async_checkout_paid,
     "invoice.paid": _on_invoice_paid,
     "invoice.payment_failed": _on_invoice_payment_failed,
     "customer.subscription.updated":
