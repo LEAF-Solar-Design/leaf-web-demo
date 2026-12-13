@@ -196,6 +196,46 @@ describe("BYOK turns through the adapter and the SDK runner", () => {
   });
 });
 
+it("retains current parallel catalog results and only compacts earlier successful searches", async () => {
+  const outputs: string[][] = [];
+  const page = (name: string) => JSON.stringify({ matches: [{ name, description: "detail".repeat(1600) }] });
+  const batches = [["one", "two"], ["denied", "three"], ["one"]];
+  const executed: string[] = [];
+  const runner = new OpenAiConverseRunner({
+    grant: { kind: "api_key", apiKey: "fixture" }, apiKey: "fixture", model: "fixture",
+    identity: { provider: "openai_compatible" }, promptBudgetChars: 16000,
+    fetchImpl: async (_, init) => {
+      const items = JSON.parse(String(init?.body)).input as {type: string; output: string}[];
+      outputs.push(items.filter(i => i.type === "function_call_output").map(i => i.output));
+      const batch = batches.shift();
+      return Response.json({ status: "completed", output: batch
+        ? batch.map(query => ({ type: "function_call", name: "catalog_search",
+            call_id: query + outputs.length, arguments: JSON.stringify({ query }) }))
+        : [{ type: "message", content: [{ type: "output_text", text: "done" }] }] });
+    },
+  });
+  const input = {
+    directStudio: true, userMessage: "Find a panel", systemPrompt: "Use the catalog",
+    tools: { list: () => ["catalog_search"], execute: async (_: string, { query }: {query: string}) => {
+      executed.push(query);
+      return { content: page(query) };
+    } },
+    canUseTool: async (_: string, args: {query: string}) => args.query === "denied"
+      ? { behavior: "deny", message: page("denied") } : { behavior: "allow", updatedInput: args },
+  } as unknown as ConverseRunInput;
+  for await (const _ of runner.run(input)) { /* drain */ }
+  expect(executed).toEqual(["one", "two", "three", "one"]);
+  expect(outputs[1]).toEqual([page("one"), page("two")]);
+  expect(outputs[2]!.slice(2)).toEqual([page("denied"), page("three")]);
+  expect(outputs[3]![2]).toEqual(page("denied"));
+  expect(outputs[3]![4]).toEqual(page("one"));
+  for (const index of [0, 1, 3]) {
+    const summary = JSON.parse(outputs[3]![index]!);
+    expect(summary.ranked_names).toEqual([["one", "two", "", "three"][index]]);
+    expect(summary.omitted).toContain("catalog_search");
+  }
+});
+
 it("sends exactly the tools available to this Studio turn to a compatible model", async () => {
   const requests: Array<{ tools: Array<{name:string}> }> = [];
   const runner = new OpenAiConverseRunner({
