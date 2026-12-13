@@ -5898,7 +5898,17 @@ def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
         # Missing delta is not evidence of a clean refusal. Only report no edits
         # when the Branch emulator explicitly returned all three empty lists.
         empty_delta = {"created": [], "updated": [], "erased": []}
-        if (host == "branch" and code == "grid_no_fit" and mode == "emulate"
+        guidance = {
+            "grid_no_fit": "No whole panel fits inside the roof setback. "
+                           "Check the panel dimensions, setback and drawing units.",
+            "offset_outside_boundary": "The offset could not stay inside the boundary. "
+                                       "Try a smaller distance and check the drawing units.",
+            "invalid_setback": "Use a setback greater than zero and separate layers "
+                               "for the original boundary and the setback.",
+            "invalid_boundary": "Check the outline for crossing edges or a flat shape. "
+                                "Use a closed outline that encloses an area.",
+        }
+        if (host == "branch" and code in guidance and mode == "emulate"
                 and body.get("delta") == empty_delta):
             return {
                 "ok": False, "tool": slug, "version": version or "", "timing_ms": timing_ms,
@@ -5906,9 +5916,7 @@ def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
                            "delta": empty_delta, "fidelity": fidelity, "diagnostics": []},
                 "overlay": None,
                 "error": error_obj(ErrorCode.BAD_PARAMS,
-                                   "No whole panel fits inside the roof setback. "
-                                   "Check the panel dimensions, setback and drawing units. "
-                                   "No drawing objects changed.", retryable=False),
+                                   guidance[code] + " No drawing objects changed.", retryable=False),
             }
         return {
             "ok": False, "tool": slug, "version": version or "", "timing_ms": timing_ms,

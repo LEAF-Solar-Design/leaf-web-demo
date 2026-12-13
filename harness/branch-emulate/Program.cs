@@ -402,6 +402,15 @@ namespace LeafAutomation.BranchEmulate
                         case ArgumentException fit when fit.Message == "no whole cell fits inside the inset":
                             error = "grid_no_fit";
                             break;
+                        case ArgumentException offset when offset.Message == "offset violates boundary containment":
+                            error = "offset_outside_boundary";
+                            break;
+                        case ArgumentException setback when setback.Message == "setback requires distinct layers and a positive finite distance":
+                            error = "invalid_setback";
+                            break;
+                        case ArgumentException ring when ring.Message == "degenerate or self-intersecting ring":
+                            error = "invalid_boundary";
+                            break;
                         case OperationCanceledException _:
                         case LeafSolarDesign.ScriptHost.Run.ToolBudgetExceededException _:
                             error = "timeout";
