@@ -966,6 +966,7 @@ describe("compatible Branch authoring", () => {
     const url = "http://127.0.0.1:8080";
     const grid = await capture("Fit panels in a grid on one rectangular roof", url);
     expect(grid).toContain("Leaf_RectGrid");
+    expect(grid).toContain("width, height, maxCells, gap");
     expect(grid).toContain("Module dimensions are not row and column counts");
     expect(grid).toContain("place every returned cell");
     expect(grid).not.toContain("LegacyLength");
@@ -1026,4 +1027,14 @@ it("checks literal grid inputs across libraries and leaves indirect access to ru
   for (const read of ['Leaf_Num("width", 4)', 'Leaf_Num(name, 4)', 'Ctx.Args.Value<double>("width")', 'Read(Ctx)'])
     expect(() => check(read)).not.toThrow();
   expect(() => checkGridInputs(params, withLeafStd({ "main.csx": "return 4;" }))).not.toThrow();
+});
+
+it("returns the requested input names when a model changes the roof controls to snake case", () => {
+  const fixture = fixtures.requests.find(f => f.id === "P10")!;
+  const fields = { module_width: { type: "number" }, module_height: { type: "number" } };
+  const check = (text: string) => checkGridInputs({ properties: fields }, {}, text);
+  expect(() => check(fixture.request)).toThrow(/moduleWidth.*moduleHeight/);
+  expect(() => check("Expose module width and module height as inputs.")).not.toThrow();
+  expect(() => check("Expose module_width and module_height as inputs.")).not.toThrow();
+  expect(() => checkGridInputs({ properties: { moduleWidth: {}, moduleHeight: {} } }, {}, fixture.request)).not.toThrow();
 });

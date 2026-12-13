@@ -67,6 +67,9 @@ object Run()
             Leaf_Rect(origin.X, origin.Y + 100, 80, 40),
             "LEAF-STD-DEMO-ROOF");
 
+        // Six 10-wide modules and five gaps of 2 exactly fill 70 usable units.
+        var spaced = Leaf_RectGrid(tr, ms, "LEAF-STD-DEMO-ROOF", 5, 10, 6, 100, 2);
+        if (spaced.Count != 24) throw new System.InvalidOperationException("expected a 6 by 4 grid");
         var fit = Leaf_RectGrid(tr, ms, "LEAF-STD-DEMO-ROOF", 3, 10, 5, 100);
         if (fit.Count != 42) throw new System.InvalidOperationException("expected a 7 by 6 grid");
         setbackArea = Leaf_Setback(

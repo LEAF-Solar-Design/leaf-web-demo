@@ -330,7 +330,9 @@ extra fields. The returns schema must contain only the integer moved.
 For explicit handles use Leaf_Move.
 Move existing entities in place. Never erase or redraw them.
 For a rectangular roof with a whole-cell layout, call Leaf_RectGrid first.
-Pass the roof layer, inward distance, cell width, cell height and requested count limit.
+Pass the roof layer, inward distance, actual module width, actual module height and count limit.
+For spacing pass gap as the final argument after maxCells. Never add gap to the module dimensions.
+Use the exact input names from the request in params and argument reads, including case.
 It verifies the footprint and fit before any writes. Never round the dimensions up.
 Use the returned points with Leaf_Rect, Leaf_Add and optionally Leaf_LabelCell.
 When a drawn inset is requested too, use Leaf_Setback once in the same transaction.

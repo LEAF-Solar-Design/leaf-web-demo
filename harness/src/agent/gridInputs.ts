@@ -3,10 +3,21 @@ import { BranchPackageError, type BranchDiagnostic, type BranchManifest } from "
 
 // Only reason about the vetted grid helpers with statically named arguments.
 // Direct context reads, delegated access or computed keys need execution evidence.
-export function checkGridInputs(params: BranchManifest["params"], files: Record<string, string>) {
-  if (files[LEAF_STD_PATH] !== LEAF_STD_CSX) return;
+export function checkGridInputs(params: BranchManifest["params"], files: Record<string, string>, description = "") {
   const properties = params.properties;
   if (!properties || typeof properties !== "object" || Array.isArray(properties)) return;
+  // Only bind an explicit list of input identifiers, never infer names from prose.
+  const named = /\bexpose\s+([a-zA-Z0-9_,\s]{1,240})\s+as inputs\b/i.exec(description);
+  const requested = named?.[1].split(/(?:\s*,\s*|\s+and\s+)/i).map(k => k.replace(/^and\s+/i, ""));
+  const aliases: BranchDiagnostic[] = [];
+  for (const key of ["moduleWidth", "moduleHeight", "stringCount", "modulesPerString"]) {
+    if (!requested?.includes(key) || Object.hasOwn(properties, key)) continue;
+    const alias = key.replace(/[A-Z]/g, c => "_" + c.toLowerCase());
+    if (Object.hasOwn(properties, alias)) aliases.push({ rule: "V7", path: "params.properties." + alias,
+      message: "Use the requested name " + key + " in both params and the C# argument read." });
+  }
+  if (aliases.length) throw new BranchPackageError(aliases);
+  if (files[LEAF_STD_PATH] !== LEAF_STD_CSX) return;
   const source = Object.entries(files).filter(([path]) => path !== LEAF_STD_PATH && path.endsWith(".csx"))
     .map(([, text]) => text).join("\n");
   if (!/\bLeaf_(?:RectGrid|Grid)\s*\(/.test(source) ||
@@ -16,7 +27,7 @@ export function checkGridInputs(params: BranchManifest["params"], files: Record<
     (_, key: string) => { reads.add(key); return ""; });
   if (/\bLeaf_(?:Num|Int|Str|PointArg)\b/.test(rest)) return;
   const issues: BranchDiagnostic[] = [];
-  for (const key of ["width", "height", "setback", "rows", "cols", "gap"]) {
+  for (const key of ["width", "height", "setback", "rows", "cols", "gap", "moduleWidth", "moduleHeight", "stringCount", "modulesPerString"]) {
     if (!Object.hasOwn(properties, key) || reads.has(key)) continue;
     const property: unknown = Reflect.get(properties, key);
     if (!property || typeof property !== "object" || !("type" in property)) continue;

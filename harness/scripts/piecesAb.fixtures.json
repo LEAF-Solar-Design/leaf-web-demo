@@ -81,6 +81,10 @@
       "id": "P10",
       "tool_name": "roof-fill",
       "request": "Fill the single axis-aligned rectangular boundary on ROOF with complete solar modules. Expose moduleWidth, moduleHeight, gap and setback as inputs. Start at the lower-left usable corner and place as many complete rows and columns as fit. Draw closed outlines on PV-MODULES, preserve the roof, and return rows, cols and placed.",
+      "replays": [{
+        "args": {"moduleWidth":7,"moduleHeight":4,"gap":2,"setback":1},
+        "assertions": [{"returns":{"rows":5,"cols":5,"placed":25}},{"geometry":{"grid":["PV-MODULES",1,1,5,5,7,4,9,6]}}]
+      }],
       "args": {"moduleWidth":8,"moduleHeight":4,"gap":2,"setback":3},
       "seed": {"polylines":[{"layer":"ROOF","points":[[0,0],[50,0],[50,30],[0,30]],"closed":true}]},
       "assertions": [{"returns":{"rows":4,"cols":4,"placed":16}},{"geometry":{"grid":["PV-MODULES",3,3,4,4,8,4,10,6]}}]
