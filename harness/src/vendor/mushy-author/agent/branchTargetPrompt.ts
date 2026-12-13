@@ -17,6 +17,7 @@ import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 
+import { roofProposal } from "../../../agent/roofGrid.js";
 import { compatibleBranchGuide } from "../../../agent/compatibleBranchGuide.js";
 import { integrationPrompt } from "../../../agent/integrationDefinitions.js";
 
@@ -513,6 +514,17 @@ export async function runBranchTargetSession(
     const archicad = input.target === "archicad";
     const revit = input.target === "revit";
     const targetLabel = archicad ? "Archicad" : revit ? "Revit" : "branch";
+    // A supported new layout needs no model call. Use the same package validator,
+    // vetted library injection, compiler and stage submission as the SDK.
+    if (!archicad && !revit && !input.revision) {
+      const grid = roofProposal(input.description, input.toolName ?? "roof-module-grid", process.env);
+      if (grid) {
+        await input.submitBranchToolProposal(grid);
+        return { preview: grid.description, telemetry: {
+          turns: 0, input_tokens: 0, output_tokens: 0, models: [], total_cost_usd: 0,
+        } };
+      }
+    }
     // Keep the common prefix cacheable. Only compatible Branch routes get a task-selected suffix.
     const guide = !options.responses && !archicad && !revit && input.grant.kind === "api_key" && input.grant.baseUrl
       ? compatibleBranchGuide(input.description) : "";

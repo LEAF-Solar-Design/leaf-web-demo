@@ -15,6 +15,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { roofGrid } from "./roofGrid.js";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
 import { BuildPlan, PLAN_CONFIRMATION_TTL_S, PlanBuildRequest, Questions, TurnAnswers, planDigest, planModeEnabled } from "../ports/index.js";
 import { ProjectPhotoInspection, photoRequest, PHOTO_FAILURE } from "./projectPhotoInspection.js";
@@ -793,6 +794,7 @@ export class ConverseLoop {
         approvedPlanId,
         projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
         studioDirect: isStudioDirect(input.contextPacket),
+        roofRequest: input.text && roofGrid(input.text) ? input.text : undefined,
         instantAssignment: input.instantAssignment,
         instantDrawingContext: input.instantDrawingContext,
         projectExecution: input.projectExecution,
@@ -1120,6 +1122,7 @@ export class ConverseLoop {
       approvedPlanId?: string;
       projectWithoutDrawing: boolean;
       studioDirect?: boolean;
+      roofRequest?: string;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
       projectExecution?: "canonical-read";
@@ -1477,6 +1480,12 @@ export class ConverseLoop {
       }
       if ((tool === "finish_project" || tool === "integration_import_original") && instant.planMode && (!instant.planApproved || planProposed)) {
         return err("propose a plan first and wait for approval");
+      }
+      // Preserve unambiguous dimensions before gate consultation and idempotency hashing.
+      if (tool === "author_tool" && instant.studioDirect && !instant.planMode && instant.roofRequest &&
+          args.target === "branch" && args.mode !== "one_off" && typeof args.description === "string" &&
+          args.description.trim()) {
+        args = { ...args, description: instant.roofRequest };
       }
       await emit("tool_call", { tool, args_summary: argsSummary(tool, args) });
       if (
