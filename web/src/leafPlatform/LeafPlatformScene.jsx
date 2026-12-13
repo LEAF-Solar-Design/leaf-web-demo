@@ -228,7 +228,7 @@ export function DrawingSyncRow({ project, ready, bridge, working, setWorking, ho
       </div>
     </>}
     <p aria-live="polite">{sync?.message}</p>
-    {pendingPull && sync.cursor == null && <p role="status">Studio requested sync â€” Pull Studio's changes before publishing.</p>}
+    {pendingPull && sync.cursor == null && <p role="status">Studio requested sync — Pull Studio's changes before publishing.</p>}
   </div>
 }
 
