@@ -226,6 +226,13 @@ it("loads the mounted build schema upfront only for direct Studio authoring", as
   expect(options).toHaveLength(3);
   const [direct, other, absent] = options;
   expect(direct!.systemPrompt).not.toEqual(other!.systemPrompt);
+  const prompt = String(direct!.systemPrompt);
+  expect(prompt).toContain("Import plugin");
+  expect(prompt).toContain("Import to this project");
+  expect(prompt).toContain("Project reference materials, drawing uploads and CAD sync do not import plugin source");
+  expect(prompt).toContain("Draft a question with connections and source");
+  expect(prompt).toContain("A compiled DLL alone cannot be edited");
+  expect(String(other!.systemPrompt)).not.toContain("Import to this project");
   expect(direct!.env).toEqual({ ...(other!.env as object), ENABLE_TOOL_SEARCH: "false" });
   expect(other!.env).not.toHaveProperty("ENABLE_TOOL_SEARCH");
   expect(absent!.env).not.toHaveProperty("ENABLE_TOOL_SEARCH");
