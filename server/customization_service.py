@@ -5884,6 +5884,21 @@ def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
         code = code if isinstance(code, str) and _HOST_RUN_CODE.fullmatch(code) else (
             body.get("decision") if isinstance(body.get("decision"), str)
             and _HOST_RUN_CODE.fullmatch(body["decision"]) else "host_run_failed")
+        # Missing delta is not evidence of a clean refusal. Only report no edits
+        # when the Branch emulator explicitly returned all three empty lists.
+        empty_delta = {"created": [], "updated": [], "erased": []}
+        if (host == "branch" and code == "grid_no_fit" and mode == "emulate"
+                and body.get("delta") == empty_delta):
+            return {
+                "ok": False, "tool": slug, "version": version or "", "timing_ms": timing_ms,
+                "result": {"host": host, "emulated": True, "error_code": code,
+                           "delta": empty_delta, "fidelity": fidelity, "diagnostics": []},
+                "overlay": None,
+                "error": error_obj(ErrorCode.BAD_PARAMS,
+                                   "No whole panel fits inside the roof setback. "
+                                   "Check the panel dimensions, setback and drawing units. "
+                                   "No drawing objects changed.", retryable=False),
+            }
         return {
             "ok": False, "tool": slug, "version": version or "", "timing_ms": timing_ms,
             "result": {"host": host, "emulated": True, "error_code": code,
