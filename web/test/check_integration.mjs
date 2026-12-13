@@ -138,4 +138,79 @@ function execute(beat, onIntake) {
   versions.reset()
 }
 
+// With --revit the compiled checker is required. Verify the same delta the browser suite loads.
+if (process.argv.includes('--revit')) {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { execFileSync, spawnSync } = await import('node:child_process')
+  const { tmpdir } = await import('node:os')
+  const { default: assert } = await import('node:assert/strict')
+  const revitDir = join(ROOT, 'harness/revit-compile')
+  const checker = join(revitDir, 'bin/Release/net8.0/linux-x64/revit-check.dll')
+  function preview(selectedIds) {
+    const dir = mkdtempSync(join(tmpdir(), 'revit-selection-'))
+    try {
+      writeFileSync(join(dir, 'tool.json'), JSON.stringify({ name: 'selection-check', version: '1.0.0' }))
+      writeFileSync(join(dir, 'main.csx'), `
+        var ids = Ctx.Rv.GetSelection();
+        var footprints = Ctx.Leaf.Select.Picked("lwpolyline");
+        Ctx.Rv.Move(ids, 1, 0, 0);
+        var moved = Ctx.Leaf.Select.Picked();
+        Ctx.Rv.Delete(ids.Take(1));
+        return new { footprints, moved, remaining = Ctx.Leaf.Select.Picked() };
+      `)
+      const seed = join(dir, 'seed.json')
+      writeFileSync(seed, JSON.stringify({
+        modelLines: [{ uniqueId: 'Line-A', points: [[0, 0], [1, 1]] }],
+        polylines: [
+          { handle: 'B2', points: [[0, 0], [5, 0], [5, 4], [0, 0]] },
+          { guid: 'C3', points: [[0, 0], [1, 0], [1, 2], [0, 0]] },
+        ],
+        selectedIds,
+      }))
+      const run = spawnSync('dotnet', [checker, 'run', dir, '--emulate', '--seed', seed], { encoding: 'utf8' })
+      assert.ok(run.stdout, run.stderr)
+      const result = JSON.parse(run.stdout)
+      assert.equal(run.status, result.ok ? 0 : 1)
+      return result
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  {
+    const result = preview(['b2', 'line-a'])
+    assert.equal(result.ok, true, result.error)
+    assert.deepEqual(result.returned, { footprints: ['B2'], moved: ['B2', 'Line-A'], remaining: ['Line-A'] })
+    assert.deepEqual(result.delta.erased, ['B2'])
+    assert.equal(result.delta.updated.length, 1)
+  }
+
+  {
+    for (const selectedIds of [[], undefined]) {
+      const result = preview(selectedIds)
+      assert.equal(result.ok, true, result.error)
+      assert.deepEqual(result.returned.moved, [])
+      assert.equal(result.fidelity.some(f => f.code === 'emulated_selection'), selectedIds === undefined)
+    }
+  }
+
+  {
+    for (const ids of [null, [3], ['B2', 'b2'], ['B2', 'unknown']]) {
+      const result = preview(ids)
+      assert.equal(result.ok, false)
+      assert.match(result.error, /drawing_seed/)
+      assert.equal(result.revit_calls, undefined)
+    }
+  }
+
+  const result = JSON.parse(execFileSync('dotnet', [
+    'bin/Release/net8.0/linux-x64/revit-check.dll', 'run', 'fixtures/footprint-storeys',
+    '--emulate', '--seed', 'tests/footprint.json',
+  ], { cwd: revitDir, encoding: 'utf8' }))
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.delta.created.map(e => e.uniqueId), result.returned.elements)
+  result.delta.created.forEach((e, i) => { e.uniqueId = 'element-' + i })
+  assert.deepEqual(result.delta, readJson(join(ROOT, 'web/src/leafPlatform/__fixtures__/revit-footprint.json')))
+  console.log('  ok  Revit selection, movement, deletion, invalid seeds and footprint geometry')
+}
 console.log('INTEGRATION_OK')

@@ -1,5 +1,5 @@
 import ProviderLimit, { providerFailure } from '../ProviderLimit.jsx'
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { authHeaders, config, deleteAuthorStage, getAuthorStage, getAuthorStageSource, postReview, reviewContext, testRunAuthorStage, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
@@ -351,6 +351,8 @@ function ReviewDetails({ plan, files, source, loadingSource, compile }) {
   </div>
 }
 
+const RevitPreview = lazy(() => import('./RevitPreview.jsx'))
+
 export default function AuthoringCard({ sessionId, changeSetId, proposal, disabled, active = true, sendTurn, onRetry,
   onHostTestResult }) {
   const card = useRef(null)
@@ -382,6 +384,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   // Staged host package: tool.json params form and the Studio emulator test run.
   const [toolSpec, setToolSpec] = useState(null) // { commit, fields } | { commit, error }
   const [paramValues, setParamValues] = useState({})
+  const [footprint, setFootprint] = useState({ enabled: false, width: '10', depth: '8' })
   const [hostRunBusy, setHostRunBusy] = useState(false)
   const [hostRun, setHostRun] = useState(null)
   const [hostRunError, setHostRunError] = useState('')
@@ -465,6 +468,11 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   }, [changeSetId, visible, denied, decision, refresh])
 
   const receipt = stage?.receipt
+  useEffect(() => {
+    hostRunController.current?.abort()
+    setHostRun(null)
+    setHostRunError('')
+  }, [changeSetId, receipt?.staged_commit, paramValues, footprint])
   const reportedReview = stage?.review?.decision
   const reportedPublication = stage?.publication?.state
   const packageHost = [stage?.target, stage?.plan?.target, receipt?.target, proposal?.plan?.target]
@@ -697,6 +705,19 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const testInStudio = async event => {
     event.preventDefault()
     if (hostRunBusy || !toolFields || !hostTestable) return
+    let seed
+    if (packageHost === 'revit' && footprint.enabled) {
+      const w = Number(footprint.width)
+      const d = Number(footprint.depth)
+      if (![w, d].every(n => n >= 0.01 && n <= 10000)) {
+        setHostRunError('Enter width and depth between 0.01 and 10000 metres.')
+        return
+      }
+      seed = {
+        polylines: [{ handle: 'outline', points: [[0, 0], [w, 0], [w, d], [0, d], [0, 0]] }],
+        selectedIds: ['outline'],
+      }
+    }
     const built = paramArgs(toolFields, paramValues)
     if (built.error) {
       setHostRunError(built.error)
@@ -709,7 +730,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     setHostRunError('')
     setHostRun(null)
     try {
-      const env = await testRunAuthorStage(changeSetId, built.args, controller.signal)
+      const env = await testRunAuthorStage(changeSetId, built.args, controller.signal, seed)
       if (controller.signal.aborted) return
       setHostRun(env)
       onHostTestResult?.(env)
@@ -862,6 +883,16 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         </dd>
         <dt>Try it</dt><dd>
           {toolFields ? <form className="inline-host-run" aria-label="Tool inputs" noValidate onSubmit={testInStudio}>
+            {packageHost === 'revit' && <fieldset disabled={hostRunBusy}>
+              <legend>Test selection</legend>
+              <label><input type="checkbox" checked={footprint.enabled}
+                onChange={e => setFootprint({ ...footprint, enabled: e.target.checked })} /> Select a rectangular footprint</label>
+              {footprint.enabled && ['width', 'depth'].map(key => <label key={key}>
+                {key === 'width' ? 'Width (m)' : 'Depth (m)'}
+                <input type="number" step="any" min="0.01" max="10000" value={footprint[key]}
+                  onChange={e => setFootprint({ ...footprint, [key]: e.target.value })} />
+              </label>)}
+            </fieldset>}
             {toolFields.map(field => field.type === 'boolean'
               ? <label key={field.name} title={field.description || undefined}>
                 <input type="checkbox" name={field.name} checked={paramValues[field.name] === true} disabled={hostRunBusy}
@@ -885,6 +916,11 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
             : <p>Reading the tool's inputs…</p>}
           {hostRun?.result?.emulated === true && <p className="inline-note">Ran in Studio's {packageLabel} emulator</p>}
           {hostRun && <p role="status">{hostRunNote(hostRun)}</p>}
+          {packageHost === 'revit' && hostRun?.ok && hostRun.result?.host === 'revit' &&
+            hostRun.result.emulated === true && hostRun.result.delta &&
+            <Suspense fallback={<p>Loading 3D preview...</p>}>
+              <RevitPreview delta={hostRun.result.delta} />
+            </Suspense>}
           {hostRunError && <p className="inline-alert" role="alert">{hostRunError}</p>}
         </dd>
       </>}

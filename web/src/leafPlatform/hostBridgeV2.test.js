@@ -1,3 +1,6 @@
+import footprintDelta from './__fixtures__/revit-footprint.json'
+import assert from 'node:assert/strict'
+import { buildSolids } from '../components/converse/revitSolids.js'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { webcrypto } from 'node:crypto'
 import golden from './__fixtures__/leaf.web-bridge.v1.golden.json'
@@ -302,4 +305,29 @@ it('lets host mode outrank a retained service selector before request guards', a
     expect(isSignedIn()).toBe(false)
     expect(serviceRequestAuthority().mode).toBe(false)
   } finally { service.human() }
+})
+
+it('keeps metre elevations and identity when previewing updated Revit floors', () => {
+  const floor = { type: 'Floor', points: [[0, 0], [10, 0], [10, 8], [0, 8]], level: 3, thickness: 0.25, uniqueId: 'floor' }
+  const { solids, skipped } = buildSolids({ updated: [floor, { ...floor, thickness: -1 }] })
+  expect(skipped).toBe(1)
+  expect(solids).toHaveLength(1)
+  expect(solids[0].userData).toMatchObject({ area: 80, uniqueId: 'floor' })
+  solids[0].geometry.computeBoundingBox()
+  expect(solids[0].geometry.boundingBox.min.z).toBe(2.75)
+  expect(solids[0].geometry.boundingBox.max.z).toBe(3)
+})
+
+it('selected 10 x 8 footprint becomes two levels of measurable solids', () => {
+  const { solids, skipped } = buildSolids(footprintDelta)
+  assert.equal(skipped, 0)
+  assert.equal(solids.length, 10)
+  assert.deepEqual(solids.map(m => m.userData.uniqueId), footprintDelta.created.map(e => e.uniqueId))
+  const floors = solids.filter(m => m.userData.type === 'Floor')
+  assert.deepEqual(floors.map(m => m.userData.area), [80, 80])
+  const ranges = solids.map(({ geometry }) => {
+    geometry.computeBoundingBox()
+    return [geometry.boundingBox.min.z, geometry.boundingBox.max.z].map(v => +v.toFixed(4))
+  })
+  assert.deepEqual(ranges, [[-0.2, 0], ...Array(4).fill([0, 3.2]), [3, 3.2], ...Array(4).fill([3.2, 6.2])])
 })
