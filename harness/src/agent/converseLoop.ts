@@ -17,7 +17,7 @@ import { composeOperations } from "./composeOperations.js";
 import { operationReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { preserveSelectionRequest } from "./archicadRecipes.js";
+import { isSelectionRecipe, preserveSelectionRequest } from "./archicadRecipes.js";
 import { roofGrid, roofSetback } from "./roofGrid.js";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
 import { BuildPlan, PLAN_CONFIRMATION_TTL_S, PlanBuildRequest, Questions, TurnAnswers, planDigest, planModeEnabled } from "../ports/index.js";
@@ -216,6 +216,22 @@ export interface HandleMessageResult {
 }
 
 type PreparedInput = ConverseMessageInput & { answerLines?: string[] };
+
+// Narrow discovery only for standalone Studio builds. Permission and dispatch
+// still use the ordinary executor, including the original selection request.
+export function selectionBuild(input: PreparedInput): boolean {
+  const packet = input.contextPacket;
+  const hint = packet.classifier_hint as Record<string, unknown> | undefined;
+  return !input.images?.length && !input.confirm && !input.answers && !input.answerLines && !input.standardServicesContext
+    && !packet.active_plugin && isStudioDirect(packet) && !planModeEnabled(packet)
+    && hint?.target === "archicad" && (!input.classifierHint || input.classifierHint.target === "archicad")
+    && isSelectionRecipe(input.text);
+}
+
+const selectionTools = new Set<string>([
+  "author_tool", "ask_user", "request_confirmation", "author_stage_status", "job_status",
+]);
+
 
 // Several app conversations can share one drawing-keyed harness session.
 // Scope card lookup and revision history to the app session that presented them.
@@ -683,7 +699,10 @@ export class ConverseLoop {
         : `\n\n=== INTENT SIGNAL (advisory; a fast classifier's read, not an order) ===\n` +
           `target: ${intent.target}\n` +
           `If this disagrees with the message itself, trust the message.`;
-    return `${header}${signal}\n\n=== USER MESSAGE ===\n${input.text ?? ""}`;
+    const recipe = selectionBuild(input)
+      ? "\n\nFor this read-only selection recipe, use the original user message verbatim as author_tool.description. Empty selection means zero results. Do not add extra measurements, other sources or drawing edits."
+      : "";
+    return `${header}${signal}${recipe}\n\n=== USER MESSAGE ===\n${input.text ?? ""}`;
   }
 
   // ------------------------------------------------------------------------- //
@@ -797,6 +816,7 @@ export class ConverseLoop {
         approvedPlanId,
         projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
         studioDirect: isStudioDirect(input.contextPacket),
+        selectionBuild: !planMode && selectionBuild(input),
         selectionRequest: input.text ?? undefined,
         roofRequest: input.text && (roofGrid(input.text) || roofSetback(input.text)) ? input.text : undefined,
         instantAssignment: input.instantAssignment,
@@ -1126,6 +1146,7 @@ export class ConverseLoop {
       approvedPlanId?: string;
       projectWithoutDrawing: boolean;
       studioDirect?: boolean;
+      selectionBuild?: boolean;
       selectionRequest?: string;
       roofRequest?: string;
       instantAssignment?: InstantSessionAssignment;
@@ -1825,6 +1846,7 @@ export class ConverseLoop {
     };
 
     const names = SPINE_TOOL_NAMES.filter(name =>
+      (!instant.selectionBuild || selectionTools.has(name)) &&
       (instant.studioDirect !== true || name !== "customize_platform") &&
       (instant.planMode || name !== "propose_plan") &&
       (!instant.planMode || instant.planApproved ||

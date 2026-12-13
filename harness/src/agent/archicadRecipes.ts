@@ -38,6 +38,11 @@ function scheduleProposal(name?: string) {
   };
 }
 
+export function isSelectionRecipe(request?: string | null): boolean {
+  const text = request?.trim().replace(/\s+/g, " ");
+  return !!text && (countOnly.test(text) || scheduleOnly.test(text));
+}
+
 // Only restore an exact standalone request after the conversation model has
 // chosen an ordinary new build. Never supply missing arguments or change target.
 export function preserveSelectionRequest(
@@ -45,7 +50,7 @@ export function preserveSelectionRequest(
   turn: { studioDirect?: boolean; planMode: boolean; selectionRequest?: string },
 ) {
   const text = turn.selectionRequest?.trim().replace(/\s+/g, " ");
-  if (!turn.studioDirect || turn.planMode || !text || (!countOnly.test(text) && !scheduleOnly.test(text)) ||
+  if (!turn.studioDirect || turn.planMode || !isSelectionRecipe(text) ||
       args.target !== "archicad" || (args.mode !== undefined && args.mode !== "build") ||
       args.target_tool_name !== undefined || args.plan_confirmation_id !== undefined ||
       typeof args.description !== "string" || !args.description.trim()) return args;
