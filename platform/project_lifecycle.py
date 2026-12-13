@@ -805,11 +805,19 @@ def revoke_project_member(
     return run_transaction(operation, isolation="serializable")
 
 
+PLUGIN_SOURCE_PATH = "studio/imported-plugin-v1.json"
+
+
 def get_project_file_by_path(
     org_id: uuid.UUID, project_id: uuid.UUID, actor_binding_id: uuid.UUID, *,
-    path: str,
+    path: str, history_file: Optional[uuid.UUID] = None,
+    history_revision: Optional[int] = None,
 ) -> Dict[str, Any]:
     path = _validate_path(path)
+    if history_revision is not None or history_file is not None:
+        if (path != PLUGIN_SOURCE_PATH or history_file is None
+                or type(history_revision) is not int or history_revision < 1):
+            raise ValueError("Specify a plugin file and revision together")
 
     def operation(conn: Any) -> Dict[str, Any]:
         with conn.cursor() as cur:
@@ -817,18 +825,35 @@ def get_project_file_by_path(
             role = _require_project_role(
                 cur, org_id, project_id, actor_binding_id, write=False, lock=False,
             )
-            cur.execute(
-                "SELECT file_id, path, media_type, content, content_sha256, revision, updated_at "
-                "FROM project_files WHERE org_id = %(org_id)s "
-                "AND project_id = %(project_id)s AND path = %(path)s",
-                {"org_id": org_id, "project_id": project_id, "path": path},
-            )
+            scope = {"org_id": org_id, "project_id": project_id, "path": path}
+            if history_revision is not None:
+                cur.execute(
+                    "SELECT f.file_id, f.path, f.media_type, h->>'content' AS content, "
+                    "h->>'content_sha256' AS content_sha256, (h->>'revision')::int AS revision, "
+                    "(h->>'updated_at')::timestamptz AS updated_at "
+                    "FROM project_files f CROSS JOIN LATERAL unnest(f.plugin_history) AS t(h) "
+                    "WHERE f.org_id = %(org_id)s AND f.project_id = %(project_id)s "
+                    "AND f.path = %(path)s AND f.file_id = %(file_id)s "
+                    "AND (h->>'revision')::int = %(revision)s",
+                    {**scope, "file_id": history_file, "revision": history_revision},
+                )
+            else:
+                cur.execute(
+                    "SELECT file_id, path, media_type, content, content_sha256, revision, updated_at, "
+                    "ARRAY(SELECT (h->>'revision')::int FROM unnest(plugin_history) AS t(h)) "
+                    "AS prior_revisions FROM project_files WHERE org_id = %(org_id)s "
+                    "AND project_id = %(project_id)s AND path = %(path)s",
+                    scope,
+                )
             row = cur.fetchone()
+            item = _file_dict(row, include_content=True) if row else None
+            if item and path == PLUGIN_SOURCE_PATH and history_revision is None:
+                item["prior_revisions"] = row["prior_revisions"]
             return {
                 "organization_id": str(org_id),
                 "project_id": str(project_id),
                 "can_write": role in WRITE_ROLES,
-                "file": _file_dict(row, include_content=True) if row else None,
+                "file": item,
             }
 
     return run_transaction(
@@ -840,7 +865,10 @@ def put_project_file(
     org_id: uuid.UUID, project_id: uuid.UUID, actor_binding_id: uuid.UUID, *,
     path: str, media_type: str, content: str, idempotency_key: str,
     expected_revision: Optional[int] = None,
+    expected_file_id: Optional[uuid.UUID] = None,
 ) -> Dict[str, Any]:
+    if expected_file_id is not None and not expected_revision:
+        raise ValueError("Specify a positive revision with a file identity")
     if expected_revision is not None and (
         type(expected_revision) is not int or not 0 <= expected_revision <= 2147483646
     ):
@@ -853,6 +881,8 @@ def put_project_file(
     digest_input = {"path": path, "media_type": media_type, "content_sha256": content_sha256}
     if expected_revision is not None:
         digest_input["expected_revision"] = expected_revision
+    if expected_file_id is not None:
+        digest_input["expected_file_id"] = str(expected_file_id)
     input_digest = _canonical_digest(digest_input)
 
     def operation(conn: Any) -> Dict[str, Any]:
@@ -868,13 +898,15 @@ def put_project_file(
                 return replay
             if expected_revision is not None:
                 cur.execute(
-                    "SELECT revision FROM project_files WHERE org_id = %(org_id)s "
+                    "SELECT file_id, revision FROM project_files WHERE org_id = %(org_id)s "
                     "AND project_id = %(project_id)s AND path = %(path)s",
                     {"org_id": org_id, "project_id": project_id, "path": path},
                 )
                 existing = cur.fetchone()
                 revision = int(existing["revision"]) if existing else 0
-                if revision != expected_revision:
+                if revision != expected_revision or (
+                    expected_file_id is not None and existing["file_id"] != expected_file_id
+                ):
                     raise LifecycleConflict("project_file_revision_conflict")
             cur.execute(
                 "INSERT INTO project_files "
@@ -884,10 +916,18 @@ def put_project_file(
                 "%(media_type)s, %(content)s, %(content_sha256)s, %(actor_binding_id)s) "
                 "ON CONFLICT ON CONSTRAINT project_files_scope_path_unique DO UPDATE SET "
                 "media_type = EXCLUDED.media_type, content = EXCLUDED.content, "
+                # Keep the outgoing source on the same row. Deletion erases its history
+                # and cloning copies only the current contents, never discarded code.
+                "plugin_history = CASE WHEN project_files.path = %(plugin_path)s THEN "
+                "array_prepend(jsonb_build_object('revision', project_files.revision, "
+                "'updated_at', project_files.updated_at, 'content', project_files.content, "
+                "'content_sha256', project_files.content_sha256), project_files.plugin_history[1:9]) "
+                "ELSE project_files.plugin_history END, "
                 "content_sha256 = EXCLUDED.content_sha256, revision = project_files.revision + 1, "
                 "updated_at = NOW() "
                 "RETURNING file_id, path, media_type, content, content_sha256, revision, updated_at",
                 {
+                    "plugin_path": PLUGIN_SOURCE_PATH,
                     "file_id": new_uuid(),
                     "org_id": org_id,
                     "project_id": project_id,
@@ -899,6 +939,8 @@ def put_project_file(
                 },
             )
             result = {"file": _file_dict(cur.fetchone(), include_content=False)}
+            if path == PLUGIN_SOURCE_PATH:
+                result["history_enabled"] = True
             return _write_receipt(
                 cur, org_id, project_id, actor_binding_id, "file_put",
                 idempotency_key, input_digest, result,

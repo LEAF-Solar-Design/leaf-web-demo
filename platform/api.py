@@ -153,6 +153,7 @@ class PutProjectFileBody(BaseModel):
     media_type: str = Field(min_length=3, max_length=200)
     content: str = Field(max_length=1_048_576)
     expected_revision: Optional[int] = Field(default=None, strict=True, ge=0, le=2147483646)
+    expected_file_id: Optional[uuid.UUID] = None
 
 
 class CloneProjectBody(BaseModel):
@@ -1137,10 +1138,13 @@ def revoke_project_member(
 def get_project_file_by_path(
     project_id: uuid.UUID,
     path: str = Query(min_length=1, max_length=512),
+    history_file: Optional[uuid.UUID] = None,
+    history_revision: Optional[int] = Query(default=None, ge=1, le=2147483647),
     actor: _LifecycleActor = Depends(_get_lifecycle_actor),
 ):
     result = _lifecycle_response(lambda: project_lifecycle.get_project_file_by_path(
         actor.org_id, project_id, actor.binding_id, path=path,
+        history_file=history_file, history_revision=history_revision,
     ))
     return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
@@ -1156,6 +1160,7 @@ def put_project_file(
         actor.org_id, project_id, actor.binding_id, path=body.path,
         media_type=body.media_type, content=body.content,
         idempotency_key=idempotency_key, expected_revision=body.expected_revision,
+        expected_file_id=body.expected_file_id,
     ))
 
 
