@@ -808,6 +808,29 @@ def revoke_project_member(
 PLUGIN_SOURCE_PATH = "studio/imported-plugin-v1.json"
 
 
+def get_plugin_source_revision(
+    org_id: uuid.UUID, project_id: uuid.UUID, actor_binding_id: uuid.UUID,
+) -> Optional[int]:
+    """Only disclose the current save number to a verified project member."""
+    def operation(conn: Any) -> Optional[int]:
+        with conn.cursor() as cur:
+            _project_row(cur, org_id, project_id, lock=False)
+            _require_project_role(
+                cur, org_id, project_id, actor_binding_id, write=False, lock=False,
+            )
+            cur.execute(
+                "SELECT revision FROM project_files WHERE org_id = %s "
+                "AND project_id = %s AND path = %s",
+                (org_id, project_id, PLUGIN_SOURCE_PATH),
+            )
+            row = cur.fetchone()
+            return int(row["revision"]) if row else None
+
+    return run_transaction(
+        operation, isolation="serializable", read_only=True, deferrable=True,
+    )
+
+
 def get_project_file_by_path(
     org_id: uuid.UUID, project_id: uuid.UUID, actor_binding_id: uuid.UUID, *,
     path: str, history_file: Optional[uuid.UUID] = None,
