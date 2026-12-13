@@ -11,17 +11,20 @@ export function roofGrid(text: string) {
   if (!layout) return;
   const width = Number(layout[1]), height = Number(layout[2]);
   let setback: number | undefined;
+  let gap: number | undefined;
   let output = false, labels = false;
   for (const clause of clauses) {
     const offset = /^(?:leave |with |use )?(?:a )?setback (?:of )?(\d+(?:\.\d+)?)(?: drawing units)?(?: on every side)?$/i.exec(clause);
+    const spacing = /^(?:leave |with |use )?(?:a )?(?:uniform )?gap (?:of )?(\d+(?:\.\d+)?)(?: drawing units)?(?: between (?:modules|panels))?$/i.exec(clause);
     if (offset && setback === undefined) setback = Number(offset[1]);
+    else if (spacing && gap === undefined) gap = Number(spacing[1]);
     else if (/^(?:draw|place) (?:the )?(?:modules|panels) on PV(?: from the lower left in rows)?$/i.test(clause)) output = true;
     else if (/^(?:label|number) (?:each (?:module|panel)|the (?:modules|panels))(?: in placement order)?(?: starting at 1)?(?: and report the count)?$/i.test(clause)) labels = true;
     else if (!/^(?:leave the source outline unchanged|report the count)$/i.test(clause)) return;
   }
   if (!output || !labels || setback === undefined || !(width > 0 && height > 0)
-      || ![width, height, setback].every(Number.isFinite)) return;
-  return { width, height, setback };
+      || ![width, height, setback, gap ?? 0].every(Number.isFinite)) return;
+  return { width, height, setback, gap };
 }
 
 // A returned area is a value, not permission to annotate the drawing.
@@ -80,7 +83,7 @@ export function roofProposal(text: string, name: string | undefined, env: NodeJS
   if (distance) return setbackProposal(name ?? "roof-setback-area", distance);
   const grid = roofGrid(text);
   if (!grid) return;
-  const { width, height, setback } = grid;
+  const { width, height, setback, gap } = grid;
   const number = (title: string, value: number) => Number.isSafeInteger(value) ? { type: "number", title, default: value } : { type: "number", title };
   return {
     name: name ?? "roof-module-grid", version: "1.0.0",
@@ -88,6 +91,7 @@ export function roofProposal(text: string, name: string | undefined, env: NodeJS
     params: { type: "object", properties: {
       width: number("Module width", width), height: number("Module height", height),
       setback: number("Setback", setback),
+      ...(gap === undefined ? {} : { gap: number("Gap between modules", gap) }),
     }, required: [], additionalProperties: false },
     returns: { type: "object", properties: { placed: { type: "integer" } }, required: ["placed"] },
     capabilities: ["drawing.read", "drawing.write"],
@@ -101,9 +105,10 @@ export function roofProposal(text: string, name: string | undefined, env: NodeJS
       'var width = Leaf_Num("width", ' + width + 'd);',
       'var height = Leaf_Num("height", ' + height + 'd);',
       'var inset = Leaf_Num("setback", ' + setback + 'd);',
+      ...(gap === undefined ? [] : ['var gap = Leaf_Num("gap", ' + gap + 'd);']),
       "using (var tr = Leaf_Begin()) {",
       "    var ms = Leaf_ModelSpace(tr, true);",
-      '    var cells = Leaf_RectGrid(tr, ms, "ROOF", inset, width, height, 1000);',
+      '    var cells = Leaf_RectGrid(tr, ms, "ROOF", inset, width, height, 1000' + (gap === undefined ? "" : ", gap") + ');',
       "    for (int i = 0; i < cells.Count; i++) {",
       "        Ctx.Cancel.ThrowIfCancellationRequested();",
       "        var p = cells[i];",
