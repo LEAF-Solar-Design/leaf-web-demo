@@ -888,6 +888,36 @@ describe("compatible Branch authoring", () => {
     return prompt as string;
   }
 
+  it("returns setback area without drawing an unrequested label", async () => {
+    const description = "Build a reusable AutoCAD C# tool. Find the single closed roof outline on ROOF and draw its inward setback on PV-SETBACK without changing the original. "
+      + "Return total area. Use the vetted Leaf_Setback helper inside one transaction. Give me one editable numeric input named setback with default 5. "
+      + "Let the helper validate the distance and geometry, including zero. Support concave roofs and split results.";
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw new Error("general route"); });
+    const input: BranchAuthorInput = {
+      description, toolName: "roof-inset", systemPrompt: "", repoDir: process.cwd(),
+      grant: { kind: "api_key", apiKey: "fake-key" },
+      fsTenantRepo: {} as BranchAuthorInput["fsTenantRepo"], submitBranchToolProposal: submit,
+    };
+    const result = await runBranchTargetSession(input, { sdkImport });
+    expect(result.telemetry?.turns).toBe(0);
+    expect(sdkImport).not.toHaveBeenCalled();
+    const proposal = submit.mock.calls[0][0];
+    expect(proposal.params.properties.setback.default).toBe(5);
+    expect(proposal.main_csx).toContain("Leaf_Setback(");
+    expect(proposal.main_csx).not.toMatch(/Leaf_(Label|Add|Text)|DBText|MText/);
+    expect(proposal.returns.required).toEqual(["area"]);
+    for (const extra of [
+      { description: description + " Label each piece." },
+      { description: description.replace("PV-SETBACK", "OTHER") },
+      { description: description.replace("default 5", "default 0") },
+      { revision: { packagePath: "branch-tools/roof-inset", version: "1.0.0" } },
+    ]) {
+      await expect(runBranchTargetSession({ ...input, ...extra }, { sdkImport })).rejects.toThrow("general route");
+    }
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it("assembles fixed-size numbered roof panels before asking a model for code", async () => {
     const description = "Build a reusable AutoCAD C# tool. Place 4 by 2 solar modules in a rectangular rooftop array "
       + "inside the single closed axis-aligned ROOF outline. Leave a setback of 3 drawing units on every side. "
