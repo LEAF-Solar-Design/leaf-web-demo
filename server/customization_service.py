@@ -3140,28 +3140,26 @@ class CustomizationService:
             if change.tool_target in _CAD_PACKAGE_ROOTS:
                 self._verified_record_fields(change, set())
                 result["package_path"] = receipt["package_path"]
-                if change.tool_target in _CAD_PACKAGE_ROOTS and change.state is ChangeState.PUBLISHED:
+                manifest = self._staged_tool(change)
+                # Plugins report the reviewed package. Its digest can differ from the preview.
+                publication = result.get("publication", {})
+                digest = publication.get("package_digest")
+                if change.state is ChangeState.PUBLISHED and digest:
                     from branch_tools import run_receipts, sync_receipts
-                    from branch_tools.vendor.cad_tool_package.runner import package_digest
 
-                    files, name = self._branch_package_files(change)
-                    manifest = json.loads(files["tool.json"])
-                    digest = package_digest(files)
                     try:
                         branch = run_receipts.stage_view(
-                            self.store, change.tenant_id, name, manifest["version"], digest,
+                            self.store, change.tenant_id, publication["name"], publication["version"], digest,
                         )
                     except Exception as exc:
                         _LOG.warning("run_receipt_read_unavailable: exception=%s", type(exc).__name__)
                         branch = None
                     if branch is None:
                         branch = sync_receipts.latest(
-                            self.store, change.tenant_id, name, manifest["version"], digest,
+                            self.store, change.tenant_id, publication["name"], publication["version"], digest,
                         )
                     if branch is not None:
                         result["branch"] = branch
-                else:
-                    manifest = self._staged_tool(change)
                 branch_result: dict[str, Any] = {"branch_package": manifest}
                 if model_id is not None:
                     branch_result["model_id"] = model_id
