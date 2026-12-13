@@ -1,4 +1,4 @@
-import { selectionBuild, storeyBuild } from "../src/agent/converseLoop.js";
+import { selectionBuild, storeyBuild, clashBuild } from "../src/agent/converseLoop.js";
 import { repositoryReader } from "../src/agent/repositoryReader.js";
 import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
 import { prepareBoundBranchPackage } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
@@ -1395,4 +1395,36 @@ describe("Revit footprint storeys recipe", () => {
     expect(storeyBuild({ ...turn, contextPacket: { ...contextPacket, active_plugin: { tool_name: "existing" } } })).toBe(false);
     expect(storeyBuild({ ...turn, contextPacket: { ...contextPacket, inline_authoring: { studio_direct: true, plan_mode: true } } })).toBe(false);
   });
+});
+
+it("builds a read-only Revit XY footprint candidate report without a generation call", async () => {
+  const description = "Build a Revit plugin to report XY bounding box overlaps between selected closed footprints.";
+  const contextPacket = { classifier_hint: { target: "revit" }, inline_authoring: { studio_direct: true } };
+  const turn = { tenantId: "t", sessionId: "s", text: description, contextPacket };
+  expect(clashBuild(turn)).toBe(true);
+  expect(clashBuild({ ...turn, contextPacket: { ...contextPacket, active_plugin: { tool_name: "old" } } })).toBe(false);
+  expect(clashBuild({ ...turn, classifierHint: { target: "archicad" } })).toBe(false);
+  const submit = vi.fn();
+  const input: BranchAuthorInput = {
+    target: "revit", description, toolName: "footprint-pairs", repoDir: process.cwd(), systemPrompt: "",
+    grant: { kind: "api_key", apiKey: "unused" }, fsTenantRepo: {} as BranchAuthorInput["fsTenantRepo"],
+    submitBranchToolProposal: submit,
+  };
+  const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("general route"); });
+  const result = await runBranchTargetSession(input, { sdkImport });
+  expect(result.telemetry).toMatchObject({ turns: 0, input_tokens: 0, output_tokens: 0 });
+  expect(sdkImport).not.toHaveBeenCalled();
+  const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "clashes", new Date(), input.toolName, "revit");
+  expect(pkg.manifest).toMatchObject({ name: input.toolName, capabilities: ["drawing.read"], idempotent: true });
+  expect(pkg.files["main.csx"]).toContain("Ctx.Leaf.Select.Picked()");
+  for (const extra of [
+    { target: "archicad" as const }, { target: "branch" as const },
+    { revision: { version: "1.0.0", packagePath: "existing" } },
+    { description: description + " Delete the overlaps." },
+    { description: description.replace("XY bounding box", "solid") },
+    { description: description.replace("selected", "all") },
+  ]) {
+    await expect(runBranchTargetSession({ ...input, ...extra }, { sdkImport })).rejects.toThrow("general route");
+  }
+  expect(submit).toHaveBeenCalledTimes(1);
 });

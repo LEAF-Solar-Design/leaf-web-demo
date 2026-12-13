@@ -18,7 +18,7 @@ import { composeOperations } from "./composeOperations.js";
 import { operationReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { isRevitStoreys } from "./revitRecipes.js";
+import { isRevitStoreys, isRevitClashPreview } from "./revitRecipes.js";
 import { isSelectionRecipe, preserveSelectionRequest } from "./archicadRecipes.js";
 import { roofGrid, roofSetback } from "./roofGrid.js";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
@@ -235,6 +235,10 @@ export function selectionBuild(input: PreparedInput): boolean {
 
 export function storeyBuild(input: PreparedInput): boolean {
   return standaloneBuild(input, "revit") && isRevitStoreys(input.text);
+}
+
+export function clashBuild(input: PreparedInput): boolean {
+  return standaloneBuild(input, "revit") && isRevitClashPreview(input.text);
 }
 
 const selectionTools = new Set<string>([
@@ -708,7 +712,7 @@ export class ConverseLoop {
         : `\n\n=== INTENT SIGNAL (advisory; a fast classifier's read, not an order) ===\n` +
           `target: ${intent.target}\n` +
           `If this disagrees with the message itself, trust the message.`;
-    const recipe = selectionBuild(input)
+    const recipe = selectionBuild(input) || clashBuild(input)
       ? "\n\nFor this read-only selection recipe, use the original user message verbatim as author_tool.description. Empty selection means zero results. Do not add extra measurements, other sources or drawing edits."
       : "";
     return `${header}${signal}${recipe}\n\n=== USER MESSAGE ===\n${input.text ?? ""}`;
@@ -825,9 +829,9 @@ export class ConverseLoop {
         approvedPlanId,
         projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
         studioDirect: isStudioDirect(input.contextPacket),
-        selectionBuild: !planMode && selectionBuild(input),
+        selectionBuild: !planMode && (selectionBuild(input) || clashBuild(input)),
         selectionRequest: input.text ?? undefined,
-        storeyRequest: !planMode && storeyBuild(input) ? input.text ?? undefined : undefined,
+        revitRecipeRequest: !planMode && (storeyBuild(input) || clashBuild(input)) ? input.text ?? undefined : undefined,
         roofRequest: input.text && (roofGrid(input.text) || roofSetback(input.text)) ? input.text : undefined,
         instantAssignment: input.instantAssignment,
         instantDrawingContext: input.instantDrawingContext,
@@ -1158,7 +1162,7 @@ export class ConverseLoop {
       studioDirect?: boolean;
       selectionBuild?: boolean;
       selectionRequest?: string;
-      storeyRequest?: string;
+      revitRecipeRequest?: string;
       roofRequest?: string;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
@@ -1520,10 +1524,10 @@ export class ConverseLoop {
       }
       // Preserve unambiguous dimensions before gate consultation and idempotency hashing.
       if (tool === "author_tool") args = preserveSelectionRequest(args, instant);
-      if (tool === "author_tool" && instant.storeyRequest && args.target === "revit" &&
+      if (tool === "author_tool" && instant.revitRecipeRequest && args.target === "revit" &&
           (args.mode === undefined || args.mode === "build") && args.target_tool_name === undefined &&
           args.plan_confirmation_id === undefined && typeof args.description === "string" && args.description.trim()) {
-        args = { ...args, description: instant.storeyRequest };
+        args = { ...args, description: instant.revitRecipeRequest };
       }
       if (tool === "author_tool" && instant.studioDirect && !instant.planMode && instant.roofRequest &&
           args.target === "branch" && args.mode !== "one_off" && typeof args.description === "string" &&
