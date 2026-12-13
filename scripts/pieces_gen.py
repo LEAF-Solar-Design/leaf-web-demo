@@ -414,8 +414,8 @@ def validate(data: object) -> dict:
                 fail(f"{hpath}.status", f"must be one of {list(STATUSES)}")
             one_line(entry["impl"], f"{hpath}.impl")
             one_line(entry["notes"], f"{hpath}.notes", allow_empty=True)
-            if (entry["status"] == "host_specific") != (namespace == host):
-                fail(f"{hpath}.status", "host_specific is exactly the status of a verb in that host's namespace")
+            if entry["status"] != "planned" and (entry["status"] == "host_specific") != (namespace == host):
+                fail(f"{hpath}.status", "available namespaced verbs must use host_specific, neutral verbs implemented")
         if namespace is not None:
             if any(entries[h] is not None for h in HOSTS if h != namespace):
                 fail(f"{path}.hosts", "a host-namespaced verb is null on every other host")
@@ -493,28 +493,36 @@ def prompt_for(reg: dict, host: str) -> list[str]:
         "Use the mapped leaf-std functions and their exact C# signatures below. "
         "Verb names are not callable C# methods."
         if host == "autocad"
-        else "Each verb takes keyword arguments and returns the record shown."
+        else "Ctx.Leaf wraps the host API. Call the C# methods shown after each verb name. "
+        "Use new LeafPoint(x, y, z) and new LeafPolyline(points, closed). IDs are strings."
     )
     lines = [
         f"Leaf pieces (registry v{reg['registryVersion']}) for {info['label']}. {guidance}",
         f"Units: {info['units']}",
         f"Batch: {info['batch']}",
-        "Types:",
     ]
-    lines += [f"- {name} = {schema['summary']}" for name, schema in reg["types"].items()]
+    if host == "autocad":
+        lines.append("Types:")
+        lines += [f"- {name} = {schema['summary']}" for name, schema in reg["types"].items()]
+    elif host == "archicad":
+        lines.append("Archicad uses pens and ignores color. 2D drawing ignores Z.")
+    else:
+        lines.append("Omit layer and color. Revit uses model lines for drawing.")
     verbs = [v for v in reg["verbs"] if v["hosts"][host] is not None and v["hosts"][host]["status"] in PROMPTED_STATUSES]
     if verbs:
         lines.append(f"Verbs on {info['label']} (use only these):")
         for v in verbs:
+            entry = v["hosts"][host]
+            if host != "autocad":
+                lines.append(f"- {v['name']}: {entry['impl']}{entry['notes']}")
+                continue
             line = (
                 f"- {v['name']}({arg_list(v['args'])})"
                 f" -> {returns_label(v['returns'])} : {v['summary']}"
             )
-            if host == "autocad":
-                entry = v["hosts"][host]
-                line += f" [leaf-std: {entry['impl']}]"
-                if entry["notes"]:
-                    line += f" {entry['notes']}"
+            line += f" [leaf-std: {entry['impl']}]"
+            if entry["notes"]:
+                line += f" {entry['notes']}"
             lines.append(line)
     else:
         lines.append(f"Verbs on {info['label']}: none implemented yet; do not call any verb.")

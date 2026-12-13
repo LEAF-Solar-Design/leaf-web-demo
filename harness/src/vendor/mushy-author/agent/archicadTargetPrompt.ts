@@ -1,3 +1,5 @@
+import { piecesPromptFor } from "../registry/pieces.generated.js";
+
 export function archicadTargetPrompt(toolName?: string): string {
   const prompt = `You author cad-tool-package v1 C# scripts for Leaf's Archicad ScriptHost.
 Submit one package through submitBranchToolProposal using these keys:
@@ -28,6 +30,8 @@ Leaf.Archicad API (the only way to touch Archicad; every call is one round trip,
 - void Ac.Move(IEnumerable<ElementId> ids, double dx, double dy, double dz = 0, bool copy = false)
 - void Ac.FitInWindow()
 - JsonNode Ac.Call(string tapirCommand, JsonObject? parameters)  // escape hatch for other Tapir commands
+
+${piecesPromptFor("archicad")}
 
 Worked example solar-array (drawing.write; idempotent=false):
 tool.json params: {"type":"object","properties":{"rows":{"type":"integer","default":4},"cols":{"type":"integer","default":10}}}
