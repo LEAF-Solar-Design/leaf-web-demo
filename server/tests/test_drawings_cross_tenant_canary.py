@@ -336,6 +336,98 @@ def test_sample_export_still_verifies_original_source(sample):
     assert json.loads(response.body)["error"]["reason_code"] == "PROJECT_EDITOR_SOURCE_INVALID"
 
 
+def test_r2018_embedded_mtext_blocks_attribs_tables_colors_extents():
+    fixture = Path(__file__).parent / "fixtures" / "mtext_embedded_r2018.dxf"
+    intake = dxf_intake.parse_dxf_bytes(fixture.read_bytes(), source_name="mtext_embedded_r2018.dxf")
+
+    by_handle = {row["handle"]: row for row in intake["texts"]}
+    inv1 = by_handle["135C4"]
+    assert inv1["pt"] == pytest.approx([13377.541, 10540.273], abs=1e-3)
+    assert inv1["height"] == pytest.approx(6.5, abs=1e-3)
+    assert inv1["rot"] == pytest.approx(90.0, abs=1e-3)
+    assert inv1["width"] == pytest.approx(120.0, abs=1e-3)
+    assert inv1["attach"] == 1
+    assert "INV 1" in inv1["text"] and "\u00b0" in inv1["text"] and "^I" not in inv1["text"]
+
+    aligned = by_handle["20001"]
+    assert aligned["pt"] == pytest.approx([500.0, 600.0], abs=1e-3)
+    assert aligned["height"] == pytest.approx(8.0, abs=1e-3)
+    assert aligned["rot"] == pytest.approx(45.0, abs=1e-3)
+    assert aligned["text"] == "ALIGNED\u00b15\u00d8"
+
+    blk = intake["blocks"]["BIG_BLOCK"]
+    assert len(blk["children"]) <= 60
+    assert {"MTEXT", "SOLID", "LWPOLYLINE"} <= {c["kind"] for c in blk.get("extra_children", [])}
+    mtext_child = next(c for c in blk["extra_children"] if c["kind"] == "MTEXT")
+    assert mtext_child["pt"] == pytest.approx([5.0, 5.0], abs=1e-3)
+    assert mtext_child["text"] == "BLK LABEL\u00b0"
+
+    assert intake["inserts"][0]["attribs"][0]["tag"] == "INV_ID"
+    assert intake["inserts"][0]["attribs"][0]["text"] == "INV-A1"
+    assert intake["tables"][0]["block"] == "*T51"
+    assert intake["layer_colors"]["E-SOLAR-TEXT"] == {"aci": 3, "rgb": [0, 0, 255]}
+    assert "0" not in intake["layer_colors"]
+    assert intake["extents"] == {"min": [0.0, 0.0, 0.0], "max": [20000.0, 15000.0, 0.0]}
+    assert intake["insunits"] == 1
+    assert intake["xrefs_unresolved"] == [{"name": "XREF_TITLE", "path": ".\\xrefs\\TITBLK_24X36.dwg"}]
+
+
+def test_intake_to_dxf_round_trip_with_extra_children_and_text_height():
+    from intake_dxf import intake_to_dxf
+
+    minimal = {
+        "dwg": "min.dxf",
+        "layers": ["0"],
+        "polylines": [],
+        "texts": [
+            {"kind": "TEXT", "layer": "0", "pt": [10.0, 20.0], "text": "PLAIN", "handle": "A1"},
+            {"kind": "MTEXT", "layer": "0", "pt": [30.0, 40.0], "text": "SCALED", "height": 6.5, "rot": 90.0, "handle": "A2"},
+        ],
+        "blocks": {
+            "B1": {
+                "base": [0.0, 0.0, 0.0],
+                "count": 2,
+                "complete": False,
+                "children": [
+                    {"kind": "LINE", "layer": "0", "pts": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]},
+                    {"kind": "OTHER", "type": "SOLID", "layer": ""},
+                ],
+                "extra_children": [
+                    {"kind": "SOLID", "layer": "0", "pts": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]},
+                ],
+            }
+        },
+    }
+    dxf_out = intake_to_dxf(minimal)
+    raw = dxf_out.encode("utf-8") if isinstance(dxf_out, str) else dxf_out
+    by_text = {t["text"]: t for t in dxf_intake.parse_dxf_bytes(raw, source_name="min.dxf")["texts"]}
+    assert "height" not in by_text["PLAIN"] and "rot" not in by_text["PLAIN"]
+    assert by_text["SCALED"]["height"] == pytest.approx(6.5, abs=1e-3)
+    assert by_text["SCALED"]["rot"] == pytest.approx(90.0, abs=1e-3)
+
+
+def test_ce_es1_real_dxf_fidelity():
+    import math
+    import os
+
+    dxf_env = os.environ.get("LEAF_CE_ES1_DXF")
+    if not dxf_env or not Path(dxf_env).is_file():
+        return
+    dxf_path = Path(dxf_env)
+    intake = dxf_intake.parse_dxf_bytes(dxf_path.read_bytes(), source_name=dxf_path.name)
+    texts = intake.get("texts", [])
+    assert len(texts) >= 2084
+    assert len([t for t in texts if math.hypot(t["pt"][0], t["pt"][1]) <= 1.01]) == 0
+    inv1 = next(t for t in texts if t["handle"].upper() == "135C4")
+    assert inv1["pt"][0] == pytest.approx(13377.541, abs=1e-2)
+    assert inv1["pt"][1] == pytest.approx(10540.273, abs=1e-2)
+    assert inv1["height"] == pytest.approx(6.5, abs=1e-2)
+    z2 = intake["blocks"]["Z2"]
+    assert len([c for c in z2["children"] if c["kind"] != "OTHER"]) + len(z2.get("extra_children", [])) >= 7000
+    assert len(intake.get("hatches", [])) + intake.get("hatches_skipped", 0) == 2006
+    assert len(json.dumps(intake, separators=(",", ":")).encode("utf-8")) < 8_388_608
+
+
 def test_drawing_profile_and_inspect_bounds():
     import os
     import drawing_profile

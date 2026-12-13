@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import sys
 
 
@@ -102,6 +103,16 @@ _MTEXT_FORMAT_CODES = ("\\P", "\\p", "\\f", "\\F", "\\H", "\\W", "\\C", "\\c", "
 def _strip_mtext(s):
     """Drop MTEXT inline formatting ({\\fArial|b0;...} groups keep their text; \\P is a break).
     Mirrors server/dxf_intake._strip_mtext so both extractors emit the same label text."""
+    if "\\U+" in s or "\\u+" in s:
+        s = re.sub(r"\\[Uu]\+([0-9A-Fa-f]{4})", lambda m: chr(int(m.group(1), 16)), s)
+    if "^I" in s:
+        s = s.replace("^I", " ")
+    if "%%" in s:
+        s = re.sub(
+            r"%%([dDcCpP%])",
+            lambda m: {"d": "\u00b0", "c": "\u00d8", "p": "\u00b1", "%": "%"}[m.group(1).lower()],
+            s,
+        )
     out = []
     j = 0
     L = len(s)
@@ -109,7 +120,7 @@ def _strip_mtext(s):
         c = s[j]
         if c == "\\" and j + 1 < L:
             code = s[j:j + 2]
-            if code == "\\P":
+            if code in ("\\P", "\\~"):
                 out.append(" ")
                 j += 2
                 continue
@@ -119,7 +130,7 @@ def _strip_mtext(s):
                 continue
             if code in _MTEXT_FORMAT_CODES:
                 k = s.find(";", j)
-                j = (k + 1) if k >= 0 else L
+                j = (k + 1) if k >= 0 else (j + 2)
                 continue
             j += 2
             continue
