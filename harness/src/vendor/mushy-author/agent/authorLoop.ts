@@ -684,7 +684,7 @@ export class AuthorLoop {
           // files, and the 64-file / 4 MiB caps count the library.
           if (!scriptHost) proposal = withLeafStdProposal(proposal);
           let { manifest, files } = prepareBoundBranchPackage(proposal, session, now, request.toolName, target);
-          if (!scriptHost) checkGridInputs(manifest.params, files);
+          if (!scriptHost) checkGridInputs(manifest.params, files, revision ? "" : description);
           let sourceDecoded: BranchCompileAttempt["source_decoded"];
           let decodedRefusal: { entities: number; diagnostics: string[] } | undefined;
           if (scriptHost || !branchCompileDisabled()) {

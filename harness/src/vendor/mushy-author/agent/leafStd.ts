@@ -666,10 +666,11 @@ double Leaf_Area(Polyline p)
 
 // Read-only fit for one axis-aligned roof. Never infer a rectangular footprint from
 // extents alone. Four alternating nonzero axis-aligned edges rule out backtracking.
-List<Point2d> Leaf_RectGrid(Transaction tr, BlockTableRecord ms, string layer, double inset, double width, double height, int maxCells = 1000)
+List<Point2d> Leaf_RectGrid(Transaction tr, BlockTableRecord ms, string layer, double inset, double width, double height, int maxCells = 1000, double gap = 0)
 {
     if (string.IsNullOrWhiteSpace(layer) || !Leaf_Finite(inset) || inset < 0 ||
         !Leaf_Finite(width) || width <= 0 || !Leaf_Finite(height) || height <= 0 ||
+        !Leaf_Finite(gap) || gap < 0 || !Leaf_Finite(width + gap) || !Leaf_Finite(height + gap) ||
         maxCells < 1 || maxCells > 100000)
         throw new ArgumentException("invalid rectangular grid parameters");
 
@@ -704,11 +705,11 @@ List<Point2d> Leaf_RectGrid(Transaction tr, BlockTableRecord ms, string layer, d
     var cells = new List<Point2d>();
     for (int r = 0; ; r++)
     {
-        double bottom = y + r * height;
+        double bottom = y + r * (height + gap);
         if (bottom + height > top) break;
         for (int c = 0; ; c++)
         {
-            double left = x + c * width;
+            double left = x + c * (width + gap);
             if (left + width > right) break;
             Ctx.Cancel.ThrowIfCancellationRequested();
             if (cells.Count >= maxCells || left + width <= left || bottom + height <= bottom)
@@ -759,7 +760,7 @@ List<double[]> Leaf_Offset(IList<double[]> points, double distance): one simple 
 List<List<double[]>> Leaf_OffsetPieces(IList<double[]> points, double distance): same signed offset, returns all closed rings without drawing. Empty offsets throw.
 double Leaf_Setback(Transaction tr, BlockTableRecord ms, string sourceLayer, double distance, string outLayer): inset one simple closed straight-edged XY roof by a positive distance. Draw every closed piece on outLayer and return total area in square drawing units. Optionally pass a sixth List<double> pieceAreas to append each area in drawing order. Leaves the roof unchanged. Caller commits and disposes.
 double Leaf_Area(Polyline p): enclosed area, always positive.
-List<Point2d> Leaf_RectGrid(Transaction tr, BlockTableRecord ms, string layer, double inset, double width, double height, int maxCells = 1000): read-only. Returns whole-cell lower-left corners in row-major order inside one closed axis-aligned rectangular lightweight polyline on layer. Inset >= 0. Rejects invalid geometry, zero fit or over maxCells (1 to 100000).
+List<Point2d> Leaf_RectGrid(Transaction tr, BlockTableRecord ms, string layer, double inset, double width, double height, int maxCells = 1000, double gap = 0): read-only. Pass actual module dimensions and a nonnegative gap between neighbors only. Returns whole-cell lower-left corners in row-major order inside one closed axis-aligned rectangular lightweight polyline on layer. Inset >= 0. Rejects invalid geometry, zero fit or over maxCells (1 to 100000).
 List<Point2d> Leaf_Grid(double x, double y, int rows, int cols, double dx, double dy): rows x cols points from (x, y), row-major (a local inside a method only).`;
 
 const LEAF_STD_LOAD = `#load "${LEAF_STD_PATH}"`;
