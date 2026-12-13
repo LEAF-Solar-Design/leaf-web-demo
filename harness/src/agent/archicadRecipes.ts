@@ -4,6 +4,40 @@ import selection from "./selectionRecipe.json" with { type: "json" };
 
 const countOnly = /^(?:(?:build|create|make) (?:me )?an? (?:read-only )?(?:archicad )?(?:tool|plugin) (?:to |that )?)?count(?:s)? (?:the )?(?:(?:currently )?selected (?:elements|objects)|(?:current )?selection) by (?:element )?type[.!]?$/i;
 
+const scheduleOnly = /^(?:(?:build|create|make|generate) (?:me )?an? )?(?:read-only )?(?:archicad )?(?:validated )?quantity schedule (?:of|for) (?:the )?(?:(?:currently )?selected (?:elements|objects)|(?:current )?selection) by (?:element )?type[.!]?$/i;
+
+// Reuse the selection reader and batching policy. Only scalar type labels may
+// enter the report. Never stringify nested properties from the details response.
+function scheduleProposal(name?: string) {
+  const body = selection.source.slice(0, -1);
+  const label = body.indexOf('        var kind = row["type"]?.ToString();');
+  if (label < 0 || selection.source.at(-1) !== "return new { selected = ids.Length, skipped, counts };") {
+    throw new Error("Selection reader changed. Review the schedule projection.");
+  }
+  body.splice(label, 1,
+    '        if (row["type"] is not System.Text.Json.Nodes.JsonValue label || !label.TryGetValue<string>(out var kind)) continue;',
+    '        if (String.IsNullOrWhiteSpace(kind) || kind.Length > 128 || kind.Any(Char.IsControl)) continue;');
+  return {
+    name: name ?? "selection-schedule", version: "1.0.0",
+    description: "Read the current selection and reconcile quantities by element type. Skip unavailable or invalid details. Exclude IDs and properties.",
+    params: { type: "object", properties: {}, additionalProperties: false },
+    returns: { type: "object", additionalProperties: false, required: ["selected", "skipped", "reported", "rows"],
+      properties: { selected: { type: "integer" }, skipped: { type: "integer" }, reported: { type: "integer" },
+        rows: { type: "array", items: { type: "object", additionalProperties: false,
+          required: ["row_id", "element_type", "quantity"], properties: {
+            row_id: { type: "string" }, element_type: { type: "string" }, quantity: { type: "integer" },
+          } } } } },
+    capabilities: ["drawing.read"], hosts: { archicad_min: 28 },
+    timeout_ms: 30000, idempotent: true, lib: {},
+    main_csx: [...body,
+      'var rows = counts.Select(pair => new { row_id = "type:" + pair.Key, element_type = pair.Key, quantity = pair.Value }).ToArray();',
+      'var reported = rows.Sum(row => row.quantity);',
+      'if (reported + skipped != ids.Length) throw new InvalidOperationException("Selection totals do not reconcile.");',
+      'return new { selected = ids.Length, skipped, reported, rows };',
+    ].join("\n"),
+  };
+}
+
 // Only restore an exact standalone request after the conversation model has
 // chosen an ordinary new build. Never supply missing arguments or change target.
 export function preserveSelectionRequest(
@@ -11,7 +45,7 @@ export function preserveSelectionRequest(
   turn: { studioDirect?: boolean; planMode: boolean; selectionRequest?: string },
 ) {
   const text = turn.selectionRequest?.trim().replace(/\s+/g, " ");
-  if (!turn.studioDirect || turn.planMode || !text || !countOnly.test(text) ||
+  if (!turn.studioDirect || turn.planMode || !text || (!countOnly.test(text) && !scheduleOnly.test(text)) ||
       args.target !== "archicad" || (args.mode !== undefined && args.mode !== "build") ||
       args.target_tool_name !== undefined || args.plan_confirmation_id !== undefined ||
       typeof args.description !== "string" || !args.description.trim()) return args;
@@ -19,7 +53,9 @@ export function preserveSelectionRequest(
 }
 
 export function selectionProposal(description: string, name?: string) {
-  if (!countOnly.test(description.trim().replace(/\s+/g, " "))) return undefined;
+  const text = description.trim().replace(/\s+/g, " ");
+  if (scheduleOnly.test(text)) return scheduleProposal(name);
+  if (!countOnly.test(text)) return undefined;
   return {
     name: name ?? "selection-counts", version: selection.version,
     description: selection.description,

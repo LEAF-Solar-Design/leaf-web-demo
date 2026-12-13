@@ -1131,6 +1131,30 @@ describe("Archicad recipe selection", () => {
     expect(p.files["main.csx"]).not.toMatch(/Ctx\.Ac\.(Delete|Move|Create)/);
   });
 
+  it("builds a read-only schedule with reconciled totals and no raw properties", async () => {
+    const description = "Create a quantity schedule of selected elements by type.";
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
+    const turn = { studioDirect: true, planMode: false, selectionRequest: description };
+    const args = { mode: "build", target: "archicad", description: "Summarize selection" };
+    expect(preserveSelectionRequest(args, turn).description).toBe(description);
+    const result = await runBranchTargetSession({ ...input, description, submitBranchToolProposal: submit }, { sdkImport });
+    expect(result.telemetry).toMatchObject({ output_tokens: 0 });
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "schedule-test", new Date(), input.toolName, "archicad");
+    expect(pkg.manifest.capabilities).toEqual(["drawing.read"]);
+    const source = pkg.files["main.csx"];
+    expect(source).toContain("TryGetValue<string>");
+    expect(source).toContain("reported + skipped != ids.Length");
+    expect(source).toContain('row_id = "type:" + pair.Key');
+    expect(source).not.toContain('row["type"]?.ToString()');
+    expect(source).not.toContain('row["details"]');
+    for (const other of [description + " Include owner names.", "Do not " + description, description.replace(".", "?")]) {
+      expect(selectionProposal(other)).toBeUndefined();
+      expect(preserveSelectionRequest(args, { ...turn, selectionRequest: other })).toBe(args);
+    }
+  });
+
   it("does not report completion when the compile gate rejects", async () => {
     await expect(runBranchTargetSession({...input,submitBranchToolProposal:()=>{throw Error("compile refused");}},{})).rejects.toThrow(/compile refused/);
   });
