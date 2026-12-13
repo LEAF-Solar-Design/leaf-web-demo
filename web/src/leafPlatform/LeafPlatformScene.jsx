@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createProjectDrawingEditorTransport, getSessionIdentity, getStoredOrgId, setStoredOrgId, listProjects, openProject, requestBindingGrant } from '../api.js'
 import * as drawingApi from '../api.js'
 import { resolveDrawingStore, pull, publish, bindBridge } from './drawingSync.js'
+import { isHostAuthMode, requestHostSignIn } from '../lib/hostAuthSession.js'
 import { isSignedIn, login, subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import useSessionOrgAdoption from '../controllers/workspace/useSessionOrgAdoption.js'
 import { getLeafHostBridge } from './hostBridge.js'
@@ -560,6 +561,14 @@ export default function LeafPlatformScene() {
     }
   }
 
+  const signInHint = `Check ${hostName} for a sign-in window. If nothing opens, select Sign in again.`
+
+  function signInFromPalette() {
+    if (!isHostAuthMode()) return login()
+    requestHostSignIn()
+    setActionMessage(signInHint)
+  }
+
   async function runAction(action, name = true) {
     if (actionInFlight.current || working) return
     const operation = {}
@@ -624,7 +633,7 @@ export default function LeafPlatformScene() {
         <p className="leaf-platform-context">Studio in {hostName}</p>
         <h1 id="leaf-platform-title" ref={headingRef} tabIndex={-1}>Drawing connection</h1>
       </header>
-      <p role="status" aria-live="polite" className="leaf-platform-status">{actionMessage}</p>
+      <p role="status" aria-live="polite" className="leaf-platform-status">{signedIn && actionMessage === signInHint ? '' : actionMessage}</p>
       {signedIn && sameId(snapshotOutcome?.org, orgId) &&
         <p role="status">{snapshotMessage(snapshotOutcome.status, hostName)}</p>}
       {readyTimedOut && <section>
@@ -648,7 +657,7 @@ export default function LeafPlatformScene() {
       {state.status === 'unbound' && <section>
         {!signedIn ? <>
           <p>Sign in to open this drawing in Studio or connect it to your workspace.</p>
-          <button type="button" disabled={working} onClick={() => runAction(() => login())}>Sign in</button>
+          <button type="button" disabled={working} onClick={() => runAction(signInFromPalette)}>Sign in</button>
         </> : <>
           <OpenInStudioPanel key={state.ready?.sessionId} bridge={bridge} disabled={binding || awaitingReady} onBusyChange={setSending} />
           <h2>Or connect to a drawing version already in Studio</h2>
@@ -684,7 +693,7 @@ export default function LeafPlatformScene() {
       {state.status === 'connected' && <section>
         {!signedIn ? <>
           <p>This {drawingType} is connected. Sign in to use this connection.</p>
-          <button type="button" disabled={working} onClick={() => runAction(() => login())}>Sign in</button>
+          <button type="button" disabled={working} onClick={() => runAction(signInFromPalette)}>Sign in</button>
         </> : !isUuid(orgId) ? <><p>Choose a workspace in Studio, then reopen this palette.</p><StudioRecovery host={host} hostName={hostName} /></>
           : otherWorkspace ? <><p>This {drawingType} belongs to another workspace. Open that workspace in Studio to use this connection.</p><StudioRecovery host={host} hostName={hostName} /></> : <>
           <p>{boundProject?.name ? `Connected to ${boundProject.name}.` : 'Drawing connected; project name unavailable.'}</p>
