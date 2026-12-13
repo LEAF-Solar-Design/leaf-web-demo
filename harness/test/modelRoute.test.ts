@@ -1034,6 +1034,13 @@ it("returns the requested input names when a model changes the roof controls to 
   const fields = { module_width: { type: "number" }, module_height: { type: "number" } };
   const check = (text: string) => checkGridInputs({ properties: fields }, {}, text);
   expect(() => check(fixture.request)).toThrow(/moduleWidth.*moduleHeight/);
+  const oldGrid = withLeafStd({ "main.csx": "Leaf_RectGrid(tr, ms, layer, inset, pitchX, pitchY, limit);" });
+  const spaced = { properties: { ...fields, gap: { type: "number" } } };
+  expect(() => checkGridInputs(spaced, oldGrid, fixture.request))
+    .toThrow(/moduleWidth.*width, height, maxCells, gap.*moduleHeight/);
+  expect(() => checkGridInputs(spaced, oldGrid, fixture.request.replace("gap and ", "")))
+    .not.toThrow(/Check spacing/);
+  expect(() => checkGridInputs(spaced, {}, fixture.request)).not.toThrow(/Check spacing/);
   expect(() => check("Expose module width and module height as inputs.")).not.toThrow();
   expect(() => check("Expose module_width and module_height as inputs.")).not.toThrow();
   expect(() => checkGridInputs({ properties: { moduleWidth: {}, moduleHeight: {} } }, {}, fixture.request)).not.toThrow();
