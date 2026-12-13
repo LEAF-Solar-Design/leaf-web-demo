@@ -197,6 +197,32 @@ describe("BYOK turns through the adapter and the SDK runner", () => {
   });
 });
 
+it("finds catalog operations by task vocabulary while keeping exact names and tenant scope", async () => {
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  // Task vocabulary from server/catalog_tools.json, with competing single-term names.
+  const entries = [
+    ...Array.from({ length: 7 }, (_, i) => ({ name: "panel-" + i, description: "Panel labels" })),
+    { name: "autofill-string-targets", description: "Derive string targets from the drawing's panel polylines" },
+    { name: "list-drawing-entities", description: "List bounded drawing entity handles, layers and bounds for precise edits." },
+  ].map(entry => ({ ...entry, capabilities: ["drawing.read"], params_schema: { type: "object" } }));
+  async function search(query: string, catalog = entries) {
+    const result = await loop["dispatchAllowed"]("catalog_search", { query }, {
+      session: { tenant_id: "fixture" }, catalogFor: async () => catalog,
+    } as never);
+    return JSON.parse(result.content).matches as { name: string; params_schema?: unknown }[];
+  }
+  const matches = await search("Find a tool for panel polylines");
+  expect(matches).toHaveLength(5);
+  expect(matches[0]).toEqual(expect.objectContaining({ name: "autofill-string-targets", params_schema: { type: "object" } }));
+  expect(matches.slice(1).every(m => !m.params_schema)).toBe(true);
+  expect((await search("entity handles"))[0]?.name).toBe("list-drawing-entities");
+  expect((await search("panel-6"))[0]?.name).toBe("panel-6");
+  expect(await search("Find a tool for thermography")).toEqual([]);
+  expect(await search("entity handles", entries.slice(0, 7))).toEqual([]);
+  expect(await search("drawing.read")).toHaveLength(5);
+  expect(await search("drawing.write", [...entries, { ...entries[0]!, name: "drawing.write" }])).toEqual([]);
+});
+
 it("retains current parallel catalog results and only compacts earlier successful searches", async () => {
   const outputs: string[][] = [];
   const page = (name: string) => JSON.stringify({ matches: [{ name, description: "detail".repeat(1600) }] });
