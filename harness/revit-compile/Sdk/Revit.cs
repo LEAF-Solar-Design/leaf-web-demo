@@ -55,6 +55,18 @@ public sealed class Revit : IDisposable
             ["thickness"] = thickness, ["outline"] = Coords(o) }).ToArray());
         return data.Count == 0 ? new() : Ids(Call("CreateFloors", new JsonObject { ["floorsData"] = data }));
     }
+    public List<ElementId> CreateFlatRoofs(IEnumerable<IReadOnlyList<Pt>> outlines, double level, double thickness = 0.2)
+    {
+        var data = new JsonArray(outlines.Select(o => (JsonNode)new JsonObject { ["level"] = level,
+            ["thickness"] = thickness, ["outline"] = Coords(o) }).ToArray());
+        return data.Count == 0 ? new() : Ids(Call("CreateFlatRoofs", new JsonObject { ["roofsData"] = data }));
+    }
+    public List<ElementId> CreateWindows(IEnumerable<ElementId> walls, double width, double height, double sill)
+    {
+        var data = new JsonArray(walls.Select(w => (JsonNode)new JsonObject { ["hostId"] = w.UniqueId,
+            ["width"] = width, ["height"] = height, ["sill"] = sill }).ToArray());
+        return data.Count == 0 ? new() : Ids(Call("CreateWindows", new JsonObject { ["windowsData"] = data }));
+    }
     public List<ElementId> CreateConduits(IEnumerable<(Pt Begin, Pt End)> runs, double diameter = 0.025, double level = 0)
     {
         var data = new JsonArray(runs.Select(r => (JsonNode)new JsonObject { ["begin"] = Coord(r.Begin),

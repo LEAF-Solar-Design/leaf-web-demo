@@ -50,3 +50,22 @@ Expect six floors and five model lines. Passing `{"probe_unsupported":true}` in
 an args file before `--emulate` should fail with zero Revit calls.
 
 After a Release build, run `node test/check_integration.mjs --revit` from web/ to verify selection and compare the checker output with the 3D preview fixture.
+
+## Two-storey building preview
+
+From the repository root, use the Release checker built above.
+
+```powershell
+$dll = "harness/revit-compile/bin/Release/net8.0/linux-x64/revit-check.dll"
+dotnet $dll run harness/revit-compile/fixtures/footprint-building --emulate --seed harness/revit-compile/tests/footprint.json
+```
+
+The 10 m by 8 m seed produces two floors, eight walls, eight windows and a flat roof.
+The script accepts one closed, simple polyline of 3 to 128 sides at least 2 m long.
+Set `lowerHeight` and `upperHeight` between 2.4 and 100 m each. They default to 3.2 and 3 m.
+
+- `Ctx.Rv.CreateFlatRoofs(outlines, level, thickness)` uses the roof underside as its reference plane. The roof extends upward from that level.
+- `Ctx.Rv.CreateWindows(walls, width, height, sill)` centres one window on each host wall. The sill input is relative to the wall base. The snapshot reports the absolute sill elevation in `level`, plus `hostId`, `width`, `height` and the XY footprint.
+- The emulator requires a positive sill and clearance above each opening. It rejects missing hosts, duplicate windows and openings that do not fit the wall. Delete hosted windows before or together with their walls. Moving or copying a wall with a window or moving a window separately is unsupported.
+
+This check measures simulated geometry. It cannot verify Revit family availability or native transactions.

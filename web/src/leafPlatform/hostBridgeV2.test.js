@@ -1,5 +1,6 @@
 import footprintDelta from './__fixtures__/revit-footprint.json'
 import assert from 'node:assert/strict'
+import { Raycaster, Vector3 } from 'three'
 import { buildSolids } from '../components/converse/revitSolids.js'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { webcrypto } from 'node:crypto'
@@ -330,4 +331,41 @@ it('selected 10 x 8 footprint becomes two levels of measurable solids', () => {
     return [geometry.boundingBox.min.z, geometry.boundingBox.max.z].map(v => +v.toFixed(4))
   })
   assert.deepEqual(ranges, [[-0.2, 0], ...Array(4).fill([0, 3.2]), [3, 3.2], ...Array(4).fill([3.2, 6.2])])
+})
+
+it('cuts a hosted opening and keeps the frame and glass under one window identity', () => {
+  const wall = footprintDelta.created.find(e => e.type === 'Wall')
+  const pane = { uniqueId: 'window', type: 'Window', hostId: wall.uniqueId, level: 0.9,
+    width: 1.2, height: 1.2, points: [[4.4, -0.1], [5.6, -0.1], [5.6, 0.1], [4.4, 0.1]] }
+  const roof = { ...footprintDelta.created[0], uniqueId: 'roof', type: 'Roof', level: 6.2, thickness: 0.2 }
+  const { solids, skipped } = buildSolids({ created: [pane, roof], updated: [wall] })
+  expect(skipped).toBe(0)
+  const [windowMesh, roofMesh, wallMesh] = solids
+  expect(windowMesh.userData).toMatchObject({ uniqueId: pane.uniqueId, hostId: wall.uniqueId, width: pane.width })
+  const hits = (x, z, mesh) => new Raycaster(new Vector3(x, -2, z), new Vector3(0, 1, 0)).intersectObject(mesh)
+  expect(hits(5, 1.5, wallMesh)).toHaveLength(0)
+  expect(hits(5, 0.8, wallMesh).length).toBeGreaterThan(0)
+  expect(hits(5, 2.2, wallMesh).length).toBeGreaterThan(0)
+  expect(hits(4.42, 1.5, windowMesh)[0].object).toBe(windowMesh)
+  const glass = hits(5, 1.5, windowMesh)[0].object
+  expect(glass.parent).toBe(windowMesh)
+  expect(glass.material.transparent).toBe(true)
+  roofMesh.geometry.computeBoundingBox()
+  expect(roofMesh.geometry.boundingBox.min.z).toBeCloseTo(6.2)
+  expect(roofMesh.geometry.boundingBox.max.z).toBeCloseTo(6.4)
+  expect(roofMesh.userData.area).toBe(80)
+})
+
+it('orients window openings along an angled wall and omits unhosted or oversized windows', () => {
+  const wall = { uniqueId: 'wall', type: 'Wall', begin: [1, 2], end: [4, 6],
+    thickness: 0.2, level: 3, height: 3, points: [[0.92, 2.06], [3.92, 6.06], [4.08, 5.94], [1.08, 1.94]] }
+  const pane = { uniqueId: 'win', type: 'Window', hostId: wall.uniqueId, level: 3.9,
+    width: 1.2, height: 1.2, points: [[2.06, 3.58], [2.78, 4.54], [2.94, 4.42], [2.22, 3.46]] }
+  const { solids, skipped } = buildSolids({ created: [wall, { ...pane, hostId: 'missing' },
+    { ...pane, width: 6 }, { ...pane, level: 5.9 }, pane] })
+  expect(skipped).toBe(3)
+  expect(solids).toHaveLength(2)
+  const ray = new Raycaster(new Vector3(1.7, 4.6, 4.5), new Vector3(0.8, -0.6, 0))
+  expect(ray.intersectObject(solids[0])).toHaveLength(0)
+  expect(ray.intersectObject(solids[1])[0].object.parent).toBe(solids[1])
 })
