@@ -95,7 +95,7 @@ export function matchPrompt(text, tools = []) {
     const inches = firstMatch(/(\d+(?:\.\d+)?)\s*(?:in\b|inch|inches|")/i, raw)
     return runMatch('highlight-panels-near-edge',
       inches ? { distance_in: Number(inches) } : {}, 0.8,
-      inches ? `Highlight panels within ${inches} in of the roof edge.` : 'Highlight panels near the roof edge.', tools)
+      inches ? `Highlight panels within ${inches} in of the drawing bounds.` : 'Highlight panels near the drawing bounds.', tools)
   }
   // count per layer
   if (has('count', 'how many', 'tally', 'number of', 'per layer') && find('count-by-layer')) {

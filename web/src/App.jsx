@@ -202,7 +202,7 @@ import {
 import { matchPrompt } from './mock/mockNlPrompt.js'
 import { shouldStartTour } from './demo/tourEntry.js'
 import DemoTour from './demo/DemoTour.jsx'
-import { TOUR_STEPS } from './demo/tourScript.js'
+import { TOUR_STEPS, tourStepsForBuildAccess } from './demo/tourScript.js'
 import { editFixture, pendingEditDemo, editFixtureV2 } from './mock/editFixture.js'
 import { resumeHref } from './components/ConversationList.jsx'
 import LiveRegion, { HIDE_WITH_STYLE } from './components/LiveRegion.jsx'
@@ -1687,6 +1687,7 @@ export default function App() {
   // entitlement-AND-availability rule: a tier may hold `build` while the R5
   // authoring stage is off, and Generate must not render enabled then.
   const canBuild = entitlementAllowed(entitlements, 'build')
+  const demoSteps = tourStepsForBuildAccess(canBuild && !notYetAvailable('shared.author-tool'))
   // Agent tier gate: LIVE only (mock has no harness — behavior stays exactly
   // today's), and only when the plan doesn't explicitly exclude `converse`
   // (unknown/undeployed policy resolves permissive, like every other gate).
@@ -3858,10 +3859,10 @@ export default function App() {
   refreshAuthorCost.current = meter.enabled ? meter.refresh : null
   const onTourAuthorSettled = useCallback((signal) => {
     refreshAuthorCost.current?.()
-    if (mock && tourOn && TOUR_STEPS[tourStepRef.current]?.id === 'author' && signal === authorSignal) {
+    if (mock && tourOn && demoSteps[tourStepRef.current]?.id === 'author' && signal === authorSignal) {
       setTourLanded(true)
     }
-  }, [mock, tourOn, authorSignal])
+  }, [mock, tourOn, authorSignal, demoSteps])
 
   const onReviseAuthoredTool = useCallback((tool) => {
     if (!tool?.name || authorPendingRef.current) return
@@ -4162,24 +4163,24 @@ export default function App() {
 
   const onTourStepChange = useCallback((index) => {
     tourStepRef.current = index
-    const stepId = TOUR_STEPS[index]?.id
+    const stepId = demoSteps[index]?.id
     if (stepId === 'author') onOpenAuthor()
     setTourStep(stepId)
     track('tour.step_reached', { step_id: stepId })
-  }, [onOpenAuthor])
+  }, [onOpenAuthor, demoSteps])
 
   const onTourExit = useCallback(() => {
     // Leaving the tour keeps you exactly where you are — in mock, on the same
     // drawing, with your last real result on screen.
     track('tour.exited', {
-      at_step: TOUR_STEPS[tourStepRef.current]?.id,
-      completed: tourStepRef.current >= TOUR_STEPS.length - 1,
+      at_step: demoSteps[tourStepRef.current]?.id,
+      completed: tourStepRef.current >= demoSteps.length - 1,
     })
     setTourStep(null)
     cannedSeq.current += 1   // kills any in-flight typing / dispatch
     setTourOn(false)
     setTourLanded(true)
-  }, [])
+  }, [demoSteps])
 
   // Click a terminal job in the rail -> open its DT2 provenance drawer (over
   // the rail — the center pane's current result stays untouched; "Show in
@@ -7488,6 +7489,7 @@ export default function App() {
         <DemoTour
           // Slice 4b: the console's declared anchors for this surface (step id
           // -> data-tour id). TOUR_STEPS is untouched; the contract carries it.
+          steps={demoSteps}
           anchors={surfaceSlots.tourAnchors?.console ?? null}
           onCannedPrompt={onCannedPrompt}
           onIndexChange={onTourStepChange}

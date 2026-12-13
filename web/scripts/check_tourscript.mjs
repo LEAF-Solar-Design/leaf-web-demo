@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
-import { TOUR_STEPS } from '../src/demo/tourScript.js'
+import { TOUR_STEPS, tourStepsForBuildAccess } from '../src/demo/tourScript.js'
 import { matchPrompt } from '../src/mock/mockNlPrompt.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -47,6 +47,15 @@ const versionSteps = TOUR_STEPS.filter((s) => s.action === 'version' || s.tool =
 assert(versionSteps.length >= 1, "expected a version beat (action:'version' or tool:'delete-marked-panel')")
 assert(byAction('exit').length === 1, `expected exactly one action:'exit' step (got ${byAction('exit').length})`)
 assert(TOUR_STEPS[TOUR_STEPS.length - 1].action === 'exit', 'the last step must be the exit beat')
+
+const comparison = tourStepsForBuildAccess(false)
+assert(tourStepsForBuildAccess(true) === TOUR_STEPS, 'enabled authoring must keep the original tour')
+assert(comparison.length === TOUR_STEPS.length, 'comparison preserves tour length')
+const substitute = comparison[TOUR_STEPS.findIndex(s => s.action === 'author')]
+const routed = matchPrompt(substitute.prompt, tools)
+assert(substitute.action === 'run' && routed.lane === 'run' && routed.tool === 'highlight-panels-near-edge'
+  && routed.params.distance_in === 24, 'unavailable authoring must use the existing 24-inch check')
+assert(comparison.every((step, i) => step === substitute || step === TOUR_STEPS[i]), 'other steps must stay unchanged')
 
 // --- routing, re-derived through the real matcher --------------------------
 for (const s of TOUR_STEPS) {
