@@ -957,7 +957,25 @@ describe("compatible Branch authoring", () => {
       width: { default: 4 }, height: { default: 2 }, setback: { default: 3 },
     });
     expect(grid.main_csx).toContain("i < cells.Count");
+    expect(grid.params.properties).not.toHaveProperty("gap");
+    for (const gap of [0, 0.5, 1]) {
+      submit.mockClear();
+      const spaced = await runBranchTargetSession({
+        ...input, description: description + " Leave a uniform gap of " + gap + " drawing units between panels.",
+      }, { sdkImport });
+      expect(spaced.telemetry?.turns).toBe(0);
+      const proposal = submit.mock.calls[0][0];
+      const { files } = prepareBranchPackage(withLeafStdProposal(proposal), "test");
+      const param = JSON.parse(files["tool.json"]).params.properties.gap;
+      expect(param.default).toBe(Number.isInteger(gap) ? gap : undefined);
+      expect(proposal.main_csx).toContain('Leaf_Num("gap", ' + gap + 'd)');
+      expect(proposal.main_csx).toContain('inset, width, height, 1000, gap)');
+      expect(proposal.main_csx).toContain("Leaf_Rect(p.X, p.Y, width, height)");
+    }
     for (const extra of [
+      { description: description + " Gap of 1. Gap of 2." },
+      { description: description + " Gap of 1 between rows only." },
+      { description: description + " Gap of -1." },
       { revision: { packagePath: "branch-tools/pv-modules", version: "1.0.0" } },
       { target: "revit" as const }, { description: description + " Avoid skylights." },
       { description: description.replace("4 by 2", "4 columns and 2 rows of") },
