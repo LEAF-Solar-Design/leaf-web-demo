@@ -167,6 +167,22 @@ it('accepts only public host auth state, purges a legacy JWT and coalesces 401 r
   expect(native.sent).toHaveLength(1)
 })
 
+it('allows a user retry after silence but still coalesces background requests', () => {
+  const native = channel()
+  let onRoute = true
+  const session = createHostAuthSession({ channel: native, storage: null, isBridgeRoute: () => onRoute })
+  session.reauth(true)
+  expect(native.sent).toHaveLength(0)
+  session.applyHostAuthState({ kind: 'host_auth_state', signedIn: false, account: null })
+  session.reauth(true)
+  session.reauth()
+  session.reauth(true)
+  session.reauth()
+  onRoute = false
+  session.reauth(true)
+  expect(native.sent).toEqual([{ kind: 'host_auth_reauth' }, { kind: 'host_auth_reauth' }])
+})
+
 it('accepts host auth only on the exact bridge route, including its trailing slash', () => {
   let path = '/app/leaf-platform'
   const storage = { removeItem: vi.fn() }
