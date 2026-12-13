@@ -1,4 +1,10 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import assert from 'node:assert/strict'
+import { buildSolids } from '../components/converse/revitSolids.js'
+import { describe, afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { webcrypto } from 'node:crypto'
 import golden from './__fixtures__/leaf.web-bridge.v1.golden.json'
 import { createLeafHostBridge, PROTOCOL_VERSION_V2 } from './hostBridge.js'
@@ -214,7 +220,7 @@ it('does not read the default JWT storage for investor status in host mode', () 
 
 it('decodes UTF-8 browser JWT claims', () => {
   window.history.replaceState({}, '', '/app')
-  const claims = { sub: 'person', email: 'josé@example.com' }
+  const claims = { sub: 'person', email: 'josÃ©@example.com' }
   const payload = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(claims))))
   localStorage.setItem('leaf.jwt', `header.${payload}.signature`)
   expect(readAuthClaims()).toEqual(claims)
@@ -302,4 +308,96 @@ it('lets host mode outrank a retained service selector before request guards', a
     expect(isSignedIn()).toBe(false)
     expect(serviceRequestAuthority().mode).toBe(false)
   } finally { service.human() }
+})
+
+it('keeps metre elevations and identity when previewing updated Revit floors', () => {
+  const floor = { type: 'Floor', points: [[0, 0], [10, 0], [10, 8], [0, 8]], level: 3, thickness: 0.25, uniqueId: 'floor' }
+  const { solids, skipped } = buildSolids({ updated: [floor, { ...floor, thickness: -1 }] })
+  expect(skipped).toBe(1)
+  expect(solids).toHaveLength(1)
+  expect(solids[0].userData).toMatchObject({ area: 80, uniqueId: 'floor' })
+  solids[0].geometry.computeBoundingBox()
+  expect(solids[0].geometry.boundingBox.min.z).toBe(2.75)
+  expect(solids[0].geometry.boundingBox.max.z).toBe(3)
+})
+
+// The web-only CI image omits the .NET checker. Run this integration group after its Release build.
+const revitDir = resolve(process.cwd(), '../harness/revit-compile')
+const checker = join(revitDir, 'bin/Release/net8.0/linux-x64/revit-check.dll')
+describe.skipIf(!existsSync(checker))('Revit checker integration', () => {
+  function preview(selectedIds) {
+    const dir = mkdtempSync(join(tmpdir(), 'revit-selection-'))
+    try {
+      writeFileSync(join(dir, 'tool.json'), JSON.stringify({ name: 'selection-check', version: '1.0.0' }))
+      writeFileSync(join(dir, 'main.csx'), `
+        var ids = Ctx.Rv.GetSelection();
+        var footprints = Ctx.Leaf.Select.Picked("lwpolyline");
+        Ctx.Rv.Move(ids, 1, 0, 0);
+        var moved = Ctx.Leaf.Select.Picked();
+        Ctx.Rv.Delete(ids.Take(1));
+        return new { footprints, moved, remaining = Ctx.Leaf.Select.Picked() };
+      `)
+      const seed = join(dir, 'seed.json')
+      writeFileSync(seed, JSON.stringify({
+        modelLines: [{ uniqueId: 'Line-A', points: [[0, 0], [1, 1]] }],
+        polylines: [
+          { handle: 'B2', points: [[0, 0], [5, 0], [5, 4], [0, 0]] },
+          { guid: 'C3', points: [[0, 0], [1, 0], [1, 2], [0, 0]] },
+        ],
+        selectedIds,
+      }))
+      const run = spawnSync('dotnet', [checker, 'run', dir, '--emulate', '--seed', seed], { encoding: 'utf8' })
+      assert.ok(run.stdout, run.stderr)
+      const result = JSON.parse(run.stdout)
+      assert.equal(run.status, result.ok ? 0 : 1)
+      return result
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  it('picked footprint survives movement with canonical identity and deletion clears the pick', () => {
+    const result = preview(['b2', 'line-a'])
+    assert.equal(result.ok, true, result.error)
+    assert.deepEqual(result.returned, { footprints: ['B2'], moved: ['B2', 'Line-A'], remaining: ['Line-A'] })
+    assert.deepEqual(result.delta.erased, ['B2'])
+    assert.equal(result.delta.updated.length, 1)
+  }, 30000)
+
+  it('empty selection differs from missing user input', () => {
+    for (const selectedIds of [[], undefined]) {
+      const result = preview(selectedIds)
+      assert.equal(result.ok, true, result.error)
+      assert.deepEqual(result.returned.moved, [])
+      assert.equal(result.fidelity.some(f => f.code === 'emulated_selection'), selectedIds === undefined)
+    }
+  }, 30000)
+
+  it('malformed, duplicate or stale picks fail before the tool runs', () => {
+    for (const ids of [null, [3], ['B2', 'b2'], ['B2', 'unknown']]) {
+      const result = preview(ids)
+      assert.equal(result.ok, false)
+      assert.match(result.error, /drawing_seed/)
+      assert.equal(result.revit_calls, undefined)
+    }
+  }, 30000)
+
+  it('selected 10 x 8 footprint becomes two levels of measurable solids', () => {
+    const result = JSON.parse(execFileSync('dotnet', [
+      'bin/Release/net8.0/linux-x64/revit-check.dll', 'run', 'fixtures/footprint-storeys',
+      '--emulate', '--seed', 'tests/footprint.json',
+    ], { cwd: revitDir, encoding: 'utf8' }))
+    assert.equal(result.ok, true)
+    const { solids, skipped } = buildSolids(result.delta)
+    assert.equal(skipped, 0)
+    assert.equal(solids.length, 10)
+    assert.deepEqual(solids.map(m => m.userData.uniqueId), result.returned.elements)
+    const floors = solids.filter(m => m.userData.type === 'Floor')
+    assert.deepEqual(floors.map(m => m.userData.area), [80, 80])
+    const ranges = solids.map(({ geometry }) => {
+      geometry.computeBoundingBox()
+      return [geometry.boundingBox.min.z, geometry.boundingBox.max.z].map(v => +v.toFixed(4))
+    })
+    assert.deepEqual(ranges, [[-0.2, 0], ...Array(4).fill([0, 3.2]), [3, 3.2], ...Array(4).fill([3.2, 6.2])])
+  }, 30000)
 })
