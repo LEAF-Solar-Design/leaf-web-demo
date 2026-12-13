@@ -228,6 +228,12 @@ it("loads the mounted build schema upfront only for direct Studio authoring", as
   expect(direct!.systemPrompt).not.toEqual(other!.systemPrompt);
   const prompt = String(direct!.systemPrompt);
   expect(prompt).toContain("Import plugin");
+  expect(prompt).toContain("If you see Compare saved revisions 3 and 2 in Full Studio");
+  expect(prompt).toContain("Use the requested numbers in order");
+  expect(prompt).toContain("Never ask for uploads, pasted code or another import");
+  expect(prompt).toContain("Only describe actual differences supported by shared excerpts or tool results");
+  expect(String(other!.systemPrompt)).not.toContain("Compare saved revisions");
+  expect(String(absent!.systemPrompt)).toContain("Compare saved revisions");
   expect(prompt).toContain("Import to this project");
   expect(prompt).toContain("project_material_context.imported_plugin_revision");
   expect(prompt).toContain("do not infer that nothing was imported");
