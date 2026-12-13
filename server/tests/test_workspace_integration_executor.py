@@ -264,3 +264,15 @@ def test_broker_trust_defaults(env, monkeypatch, runtime):
     monkeypatch.setenv("LEAF_INTEGRATION_BROKER_JWKS_URL", issuer + "/keys")
     assert env.post(iss=issuer, jti=uuid.uuid4().hex).status_code == 200
     assert env.jwks_url == issuer + "/keys"
+
+
+def test_executor_failure_log_omits_provider_detail(env, caplog):
+    env.failure = RuntimeError(MARK)
+    response = env.post()
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "code": "upstream_error"}
+    assert "workspace_integration_failed stage=execute code=upstream_error" in caplog.messages
+    assert MARK not in caplog.text
+    assert CALL["service_id"] not in caplog.text
+    assert env.post(iat=1).status_code == 401
+    assert "workspace_integration_failed stage=delegation code=unauthorized" in caplog.messages
