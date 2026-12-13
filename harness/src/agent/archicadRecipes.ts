@@ -41,5 +41,13 @@ export function archicadGuide(description: string): string {
   if (/\bslabs?\b/i.test(description) && /\b(?:array|grid|pitch|spacing)\b/i.test(description)) {
     hints.push("For slab grids, validate dimensions and bound total positions before allocation. Use metres and full footprints. An opening entirely inside a slab also intersects it. Respect the requested edge-contact rule. Compute preview and totals from the same accepted outlines. Only when creation is requested, pass closed rings to Ctx.Ac.CreateSlabs in a batch.");
   }
+  const slabDetails = /\bslabs?\b/i.test(description) &&
+    /\b(?:outlines?|geometry|area|perimeter|thickness|elevation|verify|readback|read back|inspect)\b/i.test(description);
+  if (slabDetails) {
+    hints.push('For Slab rows check row["type"] and row["error"] first. Read row["details"]?["polygonOutline"] as a closed ring of x,y objects. Do not count its repeated endpoint twice. Check details.holes before reporting net area. Use details.zCoordinate for elevation and details.thickness for thickness. Skip incomplete geometry with a reason.');
+  }
+  if (slabDetails || hints.length || /\b(?:GetDetails|GetDetailsOfElements|element details)\b/i.test(description)) {
+    hints.push("Ctx.Ac.GetDetails returns System.Text.Json nodes. Project only requested, permitted fields into plain values or arrays before returning. Never return raw nodes or their Parent links. They can cause a serialization cycle. Do not repeat a write to fix a failed result. Read back existing elements first.");
+  }
   return hints.length ? "\n\nStudio recipe guidance:\n" + hints.join("\n") : "";
 }

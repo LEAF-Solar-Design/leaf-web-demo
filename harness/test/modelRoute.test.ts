@@ -1141,6 +1141,19 @@ describe("Archicad recipe selection", () => {
     }
   });
 
+  it("retrieves slab readback fields without leaking request data or suggesting a second write",()=>{
+    const guide=archicadGuide("Inspect slab thickness and area for PRIVATE_SITE");
+    expect(guide).toContain('row["details"]?["polygonOutline"]');
+    expect(guide).toContain("details.holes");
+    expect(guide).toContain("details.zCoordinate");
+    expect(guide).toContain("Do not repeat a write");
+    expect(guide).not.toMatch(/PRIVATE_SITE|CreateSlabs/);
+    for(const task of ["GetDetails", "element details", "report selected objects", "slab grid"]) {
+      expect(archicadGuide(task)).toContain("Never return raw nodes");
+    }
+    expect(archicadGuide("Inspect wall elevation")).not.toContain("polygonOutline");
+  });
+
   it("only retrieves relevant static guidance",()=>{
     expect(archicadGuide("Show walls on level 1")).toBe("");
     expect(archicadGuide("Count the selection grouped by layer MY_PRIVATE_LAYER")).not.toContain("MY_PRIVATE_LAYER");
