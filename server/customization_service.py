@@ -2903,7 +2903,10 @@ class CustomizationService:
             payload["drawing_seed"] = json.loads(encoded_seed)
         body = _host_run_post(url, secret, _tenant_id(tenant), payload)
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        return _host_run_envelope(body, slug, float(units_per_m), elapsed_ms, host=target)
+        envelope = _host_run_envelope(body, slug, float(units_per_m), elapsed_ms, host=target)
+        if target == "branch":
+            envelope["package_digest"] = _branch_preview_digest(files)
+        return envelope
 
     def stage_manifest(
         self, *, tenant: Any, change_set_id: str, admit_review_call: Callable[[str], bool],
@@ -2929,6 +2932,7 @@ class CustomizationService:
             "change_set_id": change_set_id, "name": slug,
             "target": target,
             "source_commit": headers.get("X-Leaf-Source-Commit"),
+            **({"package_digest": _branch_preview_digest(files)} if target == "branch" else {}),
             "manifest": manifest,
         }
 
@@ -5660,6 +5664,13 @@ def _host_run_package_files(data: bytes, headers: Mapping[str, str], *,
     if "tool.json" not in files or (require_entry and "main.csx" not in files):
         raise CustomizationServiceError("host_run_failed", 502)
     return slug, files
+
+
+def _branch_preview_digest(files: Mapping[str, str]) -> str:
+    """Use the registry's file digest, independent of ZIP timestamps and emulator claims."""
+    from branch_tools.vendor.cad_tool_package.runner import package_digest
+
+    return package_digest({name: text.encode("utf-8") for name, text in files.items()})
 
 
 def _host_run_post(url: str, secret: str, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
