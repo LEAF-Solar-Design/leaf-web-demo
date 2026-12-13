@@ -3432,6 +3432,24 @@ class CustomizationService:
         try:
             import requests
             author_model = author_model_from_grant(credential_grant)
+            wire_description = description
+            if change.authority_session_id and change.authority_turn_id:
+                try:
+                    import drawing_profile
+                    import project_execution_context
+
+                    state = project_execution_context.drawing_state(
+                        change.authority_session_id,
+                        build_authority or change.authority_turn_id,
+                        tenant_id,
+                    )
+                    profile = (state.get("summary") or {}).get("profile") if isinstance(state, dict) else None
+                    if isinstance(profile, dict) and profile.get("counts"):
+                        facts = drawing_profile.format_drawing_facts(profile)
+                        if facts and "Drawing facts:" not in wire_description:
+                            wire_description = f"{wire_description}\n\n{facts}"
+                except Exception:  # noqa: BLE001 - drawing facts are additive context, never block staging
+                    pass
             response = requests.post(
                 f"{url}/author/stage", timeout=_harness_stage_timeout_s(),
                 headers={
@@ -3441,7 +3459,7 @@ class CustomizationService:
                         "X-Authority-Turn-Id": build_authority or change.authority_turn_id,
                     } if change.authority_session_id and change.authority_turn_id else {}),
                 },
-                json={"tenant_id": tenant_id, "description": description, "changeSetId": change.change_set_id,
+                json={"tenant_id": tenant_id, "description": wire_description, "changeSetId": change.change_set_id,
                       "expectedBaseSha": change.base_commit, "platformRelease": change.desired_platform_release,
                       "workspaceContractDigest": change.workspace_contract_digest,
                       "idempotencyKey": change.idempotency_key,

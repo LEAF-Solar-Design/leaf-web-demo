@@ -334,3 +334,61 @@ def test_sample_export_still_verifies_original_source(sample):
     response = download_sample_dxf(binding)
     assert response.status_code == 409
     assert json.loads(response.body)["error"]["reason_code"] == "PROJECT_EDITOR_SOURCE_INVALID"
+
+
+def test_drawing_profile_and_inspect_bounds():
+    import os
+    import drawing_profile
+
+    synthetic = {
+        "insunits": 1,
+        "extents": {"min": [0.0, 0.0, 0.0], "max": [1000.0, 500.0, 0.0]},
+        "polylines": [{"layer": "ROOF", "pts": [[0, 0], [100, 0]], "closed": False, "handle": "P1"}],
+        "texts": [
+            {"kind": "MTEXT", "layer": "E-TEXT", "pt": [10, 20], "text": f"INV {k}", "height": 6.5, "handle": f"T{k}"}
+            for k in range(1, 10)
+        ],
+        "blocks": {
+            "LG_340w_10deg": {
+                "base": [0, 0, 0],
+                "count": 1,
+                "children": [
+                    {"kind": "LWPOLYLINE", "layer": "0", "pts": [[0, 0], [77.17, 0], [77.17, 39.37], [0, 39.37]], "closed": True}
+                ],
+            }
+        },
+        "inserts": [
+            {
+                "name": "LG_340w_10deg",
+                "layer": "PV",
+                "x": 100,
+                "y": 100,
+                "handle": "I1",
+                "attribs": [{"tag": "MOD_ID", "text": "M-1", "layer": "PV", "pt": [100, 100]}],
+            }
+        ],
+        "tables": [{"handle": "TB1", "layer": "0", "block": "*T51", "pt": [0, 0, 0], "rows": 4, "cols": 3}],
+    }
+    profile = drawing_profile.build_profile(synthetic)
+    assert len(json.dumps(profile, separators=(",", ":")).encode("utf-8")) <= 1500
+    assert profile["units"] == "Inches"
+    assert profile["blocks"][0]["sz"] == [77.17, 39.37]
+    assert profile["blocks"][0]["tags"] == ["MOD_ID"]
+
+    facts = drawing_profile.format_drawing_facts(profile)
+    assert "Drawing facts:" in facts and "Inches" in facts and "LG_340w_10deg" in facts
+
+    res = drawing_profile.inspect_intake(synthetic, op="texts", q="INV")
+    assert res["total_matches"] == 9
+    assert len(json.dumps(res, separators=(",", ":")).encode("utf-8")) < 8000
+    assert "INV 1" in {item["text"] for item in res["items"]}
+
+    ce_path = os.environ.get("LEAF_CE_ES1_INTAKE")
+    if ce_path and Path(ce_path).is_file():
+        ce_intake = json.loads(Path(ce_path).read_text(encoding="utf-8"))
+        ce_prof = drawing_profile.build_profile(ce_intake)
+        assert len(json.dumps(ce_prof, separators=(",", ":")).encode("utf-8")) <= 1500
+        assert ce_prof["units"] == "Inches"
+        inv_res = drawing_profile.inspect_intake(ce_intake, op="texts", q="INV")
+        assert inv_res["total_matches"] >= 9
+        assert len(json.dumps(inv_res, separators=(",", ":")).encode("utf-8")) < 8000

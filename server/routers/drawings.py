@@ -935,6 +935,8 @@ def get_summary(drawing_id: str, version: str = "head",
     if len(ranked) > SUMMARY_LAYER_CAP:
         layer_rows.append({"more": len(ranked) - SUMMARY_LAYER_CAP})
 
+    import drawing_profile
+
     summary = {
         "drawing_id": drawing_id,
         "version": view.get("version"),
@@ -942,8 +944,63 @@ def get_summary(drawing_id: str, version: str = "head",
         "latest": view.get("latest"),
         "entity_total": total,
         "layers": layer_rows,
+        "profile": drawing_profile.build_profile(intake),
     }
     return with_envelope_fields(deps.tenant_echo(summary, tenant_id))
+
+
+@router.get("/api/drawings/{drawing_id}/inspect")
+def inspect_drawing(
+    drawing_id: str,
+    op: str = "layers",
+    q: str = "",
+    layer: str = "",
+    limit: int = 50,
+    version: str = "head",
+    tenant_id: str = Depends(deps.require_active_tenant),
+) -> Dict[str, Any]:
+    """Bounded read-only inspection of layers, blocks, texts, entities, or tables (< 8 KB)."""
+    import drawing_profile
+
+    if op not in drawing_profile.VALID_INSPECT_OPS:
+        return error_response(
+            ErrorCode.BAD_PARAMS,
+            f"unsupported inspect op {op!r}; expected one of {sorted(drawing_profile.VALID_INSPECT_OPS)}",
+            retryable=False,
+            status_code=400,
+        )
+    ver: Any = version
+    if isinstance(version, str) and version not in ("head", "latest") and version.lstrip("-").isdigit():
+        ver = int(version)
+    if deps.APS_LIVE and drawing_id == CACHED_DEMO_DRAWING_ID:
+        if ver not in ("head", "latest", 1):
+            return error_response(
+                ErrorCode.BAD_PARAMS,
+                f"drawing/version unavailable: version {ver!r} does not exist",
+                retryable=False,
+                status_code=404,
+            )
+        view = {"intake": deps.load_cached_intake(), "version": 1}
+    else:
+        try:
+            view = write_loop.intake_view(
+                str(tenant_id), drawing_id, ver, backend=_backend(str(tenant_id))
+            )
+        except write_loop.ProofStateUnreadable as exc:
+            return error_response(ErrorCode.INTERNAL, str(exc), retryable=True, status_code=503)
+        except (KeyError, ValueError) as exc:
+            return error_response(
+                ErrorCode.BAD_PARAMS,
+                f"drawing/version unavailable: {exc}",
+                retryable=False,
+                status_code=404,
+            )
+
+    intake = view.get("intake") or {}
+    result = drawing_profile.inspect_intake(intake, op=op, q=q, layer=layer, limit=limit)
+    result["drawing_id"] = drawing_id
+    result["version"] = view.get("version")
+    return with_envelope_fields(deps.tenant_echo(result, tenant_id))
 
 
 @router.post("/api/drawings/{drawing_id}/undo")
