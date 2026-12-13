@@ -17,6 +17,7 @@ import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 
+import { selectionProposal, archicadGuide } from "../../../agent/archicadRecipes.js";
 import { roofProposal } from "../../../agent/roofGrid.js";
 import { compatibleBranchGuide } from "../../../agent/compatibleBranchGuide.js";
 import { integrationPrompt } from "../../../agent/integrationDefinitions.js";
@@ -516,21 +517,23 @@ export async function runBranchTargetSession(
     const archicad = input.target === "archicad";
     const revit = input.target === "revit";
     const targetLabel = archicad ? "Archicad" : revit ? "Revit" : "branch";
-    // A supported new layout needs no model call. Use the same package validator,
+    // A supported new recipe needs no model call. Use the same package validator,
     // vetted library injection, compiler and stage submission as the SDK.
-    if (!archicad && !revit && !input.revision) {
-      const grid = roofProposal(input.description, input.toolName ?? undefined, process.env);
-      if (grid) {
-        await input.submitBranchToolProposal(grid);
-        return { preview: grid.description, telemetry: {
+    if (!revit && !input.revision) {
+      const recipe = archicad
+        ? selectionProposal(input.description, input.toolName)
+        : roofProposal(input.description, input.toolName ?? undefined, process.env);
+      if (recipe) {
+        await input.submitBranchToolProposal(recipe);
+        return { preview: recipe.description, telemetry: {
           turns: 0, input_tokens: 0, output_tokens: 0, models: [], total_cost_usd: 0,
         } };
       }
     }
-    // Keep the common prefix cacheable. Only compatible Branch routes get a task-selected suffix.
+    // Keep the common prefix cacheable. Only append static, target-specific guidance.
     const guide = !options.responses && !archicad && !revit && input.grant.kind === "api_key" && input.grant.baseUrl
       ? compatibleBranchGuide(input.description) : "";
-    const systemPrompt = archicad ? archicadTargetPrompt() : revit ? revitTargetPrompt() : input.systemPrompt + guide;
+    const systemPrompt = archicad ? archicadTargetPrompt() + archicadGuide(input.description) : revit ? revitTargetPrompt() : input.systemPrompt + guide;
     // Keep the SDK's heavy declaration graph out of the harness build.
     const sdk = options.responses ?? (options.sdkImport ? await options.sdkImport()
       : await import(["@anthropic-ai", "claude-agent-sdk"].join("/")) as BranchAuthorSdk);

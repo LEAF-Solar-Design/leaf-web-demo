@@ -1,0 +1,32 @@
+{
+  "id": "R01",
+  "version": "1.0.0",
+  "host": "archicad",
+  "name": "Count selection by type",
+  "description": "Read the current selection and group distinct elements by type. Report missing details separately.",
+  "capabilities": [
+    "GetSelectedElements",
+    "GetDetailsOfElements"
+  ],
+  "source": [
+    "var ids = Ctx.Ac.GetSelection().Distinct().ToArray();",
+    "if (ids.Length > 2000) throw new InvalidOperationException(\"Select up to 2,000 elements.\");",
+    "var counts = new SortedDictionary<string,int>(StringComparer.Ordinal);",
+    "int skipped = 0;",
+    "for (int start = 0; start < ids.Length; start += 100) {",
+    "    Ctx.Cancel.ThrowIfCancellationRequested();",
+    "    var batch = ids.Skip(start).Take(100).ToArray();",
+    "    var pending = new HashSet<string>(batch.Select(i => i.Guid), StringComparer.OrdinalIgnoreCase);",
+    "    foreach (var row in Ctx.Ac.GetDetails(batch)) {",
+    "        if (row == null || row[\"error\"] != null) continue;",
+    "        var id = row[\"elementId\"]?[\"guid\"]?.ToString();",
+    "        var kind = row[\"type\"]?.ToString();",
+    "        if (String.IsNullOrWhiteSpace(kind) || String.IsNullOrWhiteSpace(id) || !pending.Remove(id)) continue;",
+    "        counts.TryGetValue(kind, out var current);",
+    "        counts[kind] = current + 1;",
+    "    }",
+    "    skipped += pending.Count;",
+    "}",
+    "return new { selected = ids.Length, skipped, counts };"
+  ]
+}
