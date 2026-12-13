@@ -558,6 +558,37 @@ def test_checkout_lost_response_and_expiry_recovery(org, monkeypatch, plan):
     assert stripe.calls[-1][2] != stripe.calls[-3][2]
 
 
+@pytest.mark.parametrize("plan", ["studio_byok", "studio_usage"])
+def test_checkout_validation_release_requires_all_requests_rejected(org, plan):
+    stripe = FakeStripe()
+    keys = []
+
+    def provider(method, url, **kwargs):
+        if url.endswith("/checkout/sessions"):
+            keys.append(kwargs["headers"]["Idempotency-Key"])
+            if len(keys) == 2:
+                raise TimeoutError()
+            if len(keys) <= 3:
+                return _Response(400, {"error": {"type": "invalid_request_error"}})
+        return stripe(method, url, **kwargs)
+
+    def start():
+        return billing.create_checkout_session(org.conn, org.id, plan, success_url=OK_SUCCESS,
+                                               cancel_url=OK_CANCEL, http=provider, api_key=KEY,
+                                               **TERMS)
+
+    with pytest.raises(billing.CheckoutValidationError):
+        start()
+    with pytest.raises(billing.StripeUnavailable):
+        start()
+    with pytest.raises(billing.CheckoutValidationError):
+        start()
+    assert start()["session_id"].startswith("cs_test_")
+    assert keys[0] != keys[1]
+    assert keys[1] == keys[2] == keys[3]
+    assert len(org.acceptances()) == 1
+
+
 def test_checkout_creates_customer_once_and_subscription_sessions(org, client, secrets, monkeypatch):
     stripe = FakeStripe()
     first = billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,

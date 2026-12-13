@@ -156,6 +156,10 @@ class StripeCardDeclined(StripeRequestError):
     """HTTP 402: the customer's payment method was declined."""
 
 
+class CheckoutValidationError(StripeRequestError):
+    """The provider explicitly rejected the checkout parameters."""
+
+
 class CheckoutRefused(ValueError):
     """The checkout request is invalid (plan or redirect origin); 422."""
 
@@ -411,6 +415,13 @@ def _stripe_post(path: str, params: Sequence[Tuple[str, str]], *, api_key: str,
         # Retryable: an in-flight idempotent twin, rate limiting or an outage.
         raise StripeUnavailable(f"stripe answered HTTP {status}")
     if not 200 <= status < 300:
+        if status == 400 and path == "/v1/checkout/sessions":
+            try:
+                error = response.json().get("error")
+            except (AttributeError, ValueError):
+                error = None
+            if isinstance(error, dict) and error.get("type") == "invalid_request_error":
+                raise CheckoutValidationError(status)
         raise StripeRequestError(status)
     try:
         body = response.json()
@@ -645,12 +656,28 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
         else:
             attempt, expires = uuid.uuid4().hex, now + 2100
             cur.execute("UPDATE studio_accounts SET checkout_session = NULL, checkout_attempt = %s, "
-                        "checkout_digest = %s, checkout_expires = %s WHERE org_id = %s",
-                        (attempt, digest, expires, org))
+                        "checkout_digest = %s, checkout_expires = %s, checkout_unresolved = 0 "
+                        "WHERE org_id = %s", (attempt, digest, expires, org))
+        # Count before sending. A timeout or crash may hide a payable session.
+        cur.execute("UPDATE studio_accounts SET checkout_unresolved = checkout_unresolved + 1 "
+                    "WHERE org_id = %s AND checkout_session IS NULL", (org,))
     fields.append(("metadata[checkout_attempt]", attempt))
     fields.append(("expires_at", str(expires)))
-    session = _stripe_post("/v1/checkout/sessions", fields, api_key=key,
-                           idempotency_key=f"studio-checkout:{attempt}", http=http)
+    try:
+        session = _stripe_post("/v1/checkout/sessions", fields, api_key=key,
+                               idempotency_key=f"studio-checkout:{attempt}", http=http)
+    except CheckoutValidationError:
+        with _Tx(conn) as cur:
+            left = cur.execute(
+                "UPDATE studio_accounts SET checkout_unresolved = checkout_unresolved - 1 "
+                "WHERE org_id = %s AND checkout_attempt = %s AND checkout_session IS NULL "
+                "AND checkout_subscription IS NULL AND checkout_unresolved > 0 "
+                "RETURNING checkout_unresolved", (org, attempt)).fetchone()
+            if left and left["checkout_unresolved"] == 0:
+                cur.execute("UPDATE studio_accounts SET checkout_attempt=NULL, checkout_digest=NULL, "
+                            "checkout_expires=NULL WHERE org_id=%s AND checkout_attempt=%s",
+                            (org, attempt))
+        raise
     url = session.get("url")
     session_id = _stripe_id(session.get("id"))
     if not isinstance(url, str) or not url.startswith("https://") or session_id is None:
@@ -666,7 +693,7 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
                 or current["stripe_subscription_id"] != row["stripe_subscription_id"]
                 or current["plan"] != row["plan"] or current["status"] != row["status"]):
             raise CheckoutRefused("Billing changed. Refresh billing before trying again.")
-        cur.execute("UPDATE studio_accounts SET checkout_session=%s WHERE org_id=%s "
+        cur.execute("UPDATE studio_accounts SET checkout_session=%s, checkout_unresolved=0 WHERE org_id=%s "
                     "AND (checkout_session IS NULL OR checkout_session=%s)",
                     (session_id, org, session_id))
         if cur.rowcount != 1:
