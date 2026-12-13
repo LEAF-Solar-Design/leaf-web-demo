@@ -1,3 +1,4 @@
+import { selectionBuild } from "../src/agent/converseLoop.js";
 import { repositoryReader } from "../src/agent/repositoryReader.js";
 import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
 import { prepareBoundBranchPackage } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
@@ -1325,4 +1326,23 @@ describe("bounded author repository tools",()=>{
     expect(results.map(t=>JSON.parse(t).data).join("")).toBe("s".repeat(12000));
     expect(submit).not.toHaveBeenCalled();
   });
+});
+
+it("narrows discovery only for explicit standalone Archicad selection builds", () => {
+  const contextPacket = { classifier_hint: { target: "archicad" }, inline_authoring: { studio_direct: true } };
+  const input = { sessionId: "s", tenantId: "t", text: "Create a quantity schedule of selected elements by type.", contextPacket };
+  expect(selectionBuild(input)).toBe(true);
+  expect(selectionBuild({ ...input, text: "Count selected elements by type." })).toBe(true);
+  for (const change of [
+    { text: input.text + " Also import a spreadsheet." },
+    { classifierHint: { target: "revit" } },
+    { images: [{ media_type: "image/png", data: "AA==" }] },
+    { confirm: { confirmationId: "id", approved: true } },
+    { answerLines: ["reply"] },
+  ]) expect(selectionBuild({ ...input, ...change })).toBe(false);
+  for (const change of [
+    { classifier_hint: null }, { classifier_hint: { target: "branch" } },
+    { active_plugin: { tool_name: "existing" } },
+    { inline_authoring: { studio_direct: true, plan_mode: true } }, { inline_authoring: {} },
+  ]) expect(selectionBuild({ ...input, contextPacket: { ...contextPacket, ...change } })).toBe(false);
 });
