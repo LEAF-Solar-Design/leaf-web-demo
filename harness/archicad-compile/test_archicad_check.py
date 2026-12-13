@@ -5,6 +5,7 @@ Copy build inputs outside the repository so restore and build leave the worktree
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -75,12 +76,35 @@ def _package(tmp_path: Path, source: str) -> Path:
     return package
 
 
+def verify_slab_preview(doc: dict, boxes: list[tuple[float, float, float, float]], *,
+                        level: float, thickness: float) -> None:
+    """Check one emulated batch against independently supplied R02 boxes, in metres.
+
+    Empty expectations require zero non-read attempts. A snapshot alone cannot
+    distinguish a clean preview from a create/delete pair.
+    """
+    assert doc["ok"] is True and doc["mode"] == "emulate"
+    assert doc["non_read_calls"] == (1 if boxes else 0), "unexpected non-read commands"
+    assert len(doc["elements"]) == len(boxes), "unexpected element count"
+    assert len(set(boxes)) == len(boxes), "duplicate expected placement"
+    for i, (slab, (x, y, right, top)) in enumerate(zip(doc["elements"], boxes)):
+        assert slab["type"] == "Slab", f"unexpected element at {i}"
+        assert x < right and y < top and thickness > 0
+        assert slab["level"] == level and slab["thickness"] == thickness, f"section at {i}"
+        points = slab["outline"]
+        corners = [[x, y], [right, y], [right, top], [x, top]]
+        assert len(points) == 4, f"outline length at {i}"
+        for point, expected in zip(points, corners):
+            assert len(point) == 2 and all(type(v) in (int, float) and math.isfinite(v) for v in point)
+            assert point == expected, f"outline at {i}"
+
+
 def test_fixtures_compile_and_emulate(checker_dll: Path, tmp_path: Path) -> None:
     rc, doc = _invoke(checker_dll, "check", FIXTURES / "good")
     assert rc == 0 and doc["ok"] is True and doc["decision"] == "compiled", doc
     rc, doc = _invoke(checker_dll, "run", FIXTURES / "good", tmp_path)
     assert rc == 0 and doc["ok"] is True and doc["returned"] == {"slabs": 1}, doc
-    assert [e["type"] for e in doc["elements"]] == ["Slab"]
+    verify_slab_preview(doc, [(0, 0, 4, 3)], level=0, thickness=0.2)
     rc, doc = _invoke(checker_dll, "check", FIXTURES / "bad")
     assert rc == 1 and doc["ok"] is False and doc["decision"] == "compile_failed", doc
     rc, doc = _invoke(checker_dll, "run", FIXTURES / "emulate-unsupported", tmp_path,
@@ -171,3 +195,45 @@ return new { beforeJson = before.ToJsonString(), afterJson = after.ToJsonString(
     assert snapshot["type"] == "Slab" and len(snapshot["outline"]) == 4
     assert snapshot["outline"] == [[0, 0], [4, 0], [4, 3], [0, 3]]
     assert snapshot["level"] == pytest.approx(4.0)
+
+
+def test_read_only_preview_excludes_seed_loading(checker_dll: Path, tmp_path: Path) -> None:
+    source = """var ids = Ctx.Ac.GetElements("PolyLine");
+return new { details = Ctx.Ac.GetDetails(ids).Count, selected = Ctx.Ac.GetSelection().Count };
+"""
+    seed = {"polylines": [{"points": [[0, 0], [1, 1]]}]}
+    rc, doc = _invoke(checker_dll, "run", _package(tmp_path, source), tmp_path, seed=seed)
+    assert rc == 0 and doc["returned"]["details"] == 1, doc
+    verify_slab_preview(doc, [], level=0, thickness=0.2)
+
+
+def test_create_then_delete_is_not_a_read_only_preview(checker_dll: Path, tmp_path: Path) -> None:
+    source = """var ids = Ctx.Ac.CreatePolylines(new[] { new[] { new Pt(2, 2), new Pt(3, 3) } });
+Ctx.Ac.Delete(ids);
+return new { remaining = Ctx.Ac.GetElements("PolyLine").Count };
+"""
+    rc, doc = _invoke(checker_dll, "run", _package(tmp_path, source), tmp_path)
+    assert rc == 0 and doc["returned"]["remaining"] == 0, doc
+    assert doc["elements"] == [] and doc["non_read_calls"] == 2
+    with pytest.raises(AssertionError, match="non-read"):
+        verify_slab_preview(doc, [], level=0, thickness=0.2)
+
+
+def test_offset_grid_requires_exact_positions(checker_dll: Path, tmp_path: Path) -> None:
+    source = """var rings = new[] { 1, 4 }.Select(x => new[] {
+    new Pt(x, 1), new Pt(x+2, 1), new Pt(x+2, 2), new Pt(x, 2), new Pt(x, 1)
+}).ToArray();
+return Ctx.Ac.CreateSlabs(rings, 1.5, 0.25).Count;
+"""
+    rc, doc = _invoke(checker_dll, "run", _package(tmp_path, source), tmp_path)
+    assert rc == 0, doc
+    boxes = [(1, 1, 3, 2), (4, 1, 6, 2)]
+    verify_slab_preview(doc, boxes, level=1.5, thickness=0.25)
+    for wrong in [[(-3, 1, -1, 2), (-6, 1, -4, 2)], [(2, 1, 4, 2), boxes[1]]]:
+        with pytest.raises(AssertionError, match="outline"):
+            verify_slab_preview(doc, wrong, level=1.5, thickness=0.25)
+    duplicate = dict(doc, elements=[doc["elements"][0]] * 2)
+    with pytest.raises(AssertionError, match="outline"):
+        verify_slab_preview(duplicate, boxes, level=1.5, thickness=0.25)
+    with pytest.raises(AssertionError, match="section"):
+        verify_slab_preview(doc, boxes, level=0, thickness=0.25)
