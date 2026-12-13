@@ -10,6 +10,7 @@ import { withHiddenLayerDefaults } from './lib/hiddenLayers.js'
 import './site/studioShell.css'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback, Suspense } from 'react'
 import { createPortal, flushSync } from 'react-dom'
+import { tourEntry } from './tourEntry.js'
 import { track, setTourStep } from './telemetry.js'
 import { useStudioGround } from './site/studioGround.js'
 import useDrawingViewport from './site/useDrawingViewport.js'
@@ -1330,7 +1331,7 @@ export default function App() {
       tourStartedRef.current = true
       tourStepRef.current = 0
       setTourStep(TOUR_STEPS[0]?.id)
-      track('tour.started', { entry: 'deeplink' })
+      track('tour.started', tourEntry(window.location, window.navigator))
       track('tour.step_reached', { step_id: TOUR_STEPS[0]?.id })
     }
   }, [tourOn, mock])
