@@ -7,7 +7,7 @@ export function roofGrid(text: string) {
   const request = text.trim().replace(/\s+/g, " ")
     .replace(/^(?:build|create|make) (?:a )?(?:reusable )?(?:AutoCAD )?(?:C# )?tool(?: to|[.:]) /i, "");
   const clauses = request.split(/[.,;]\s+/).map(s => s.replace(/\.$/, ""));
-  const layout = clauses.shift()?.match(/^(?:place|fit|lay out) (\d+(?:\.\d+)?)\s*(?:by|x|×)\s*(\d+(?:\.\d+)?) (?:solar |PV )?(?:modules|panels) (?:in a rectangular (?:rooftop )?array )?(?:inside|within|on) (?:the |a )?(?:single )?(?:closed )?(?:axis-aligned )?(?:rectangular )?ROOF (?:outline|rectangle)$/i);
+  const layout = clauses.shift()?.match(/^(?:place|fit|lay out) (\d+(?:\.\d+)?)\s*(?:by|x|Ã—)\s*(\d+(?:\.\d+)?) (?:solar |PV )?(?:modules|panels) (?:in a rectangular (?:rooftop )?array )?(?:inside|within|on) (?:the |a )?(?:single )?(?:closed )?(?:axis-aligned )?(?:rectangular )?ROOF (?:outline|rectangle)$/i);
   if (!layout) return;
   const width = Number(layout[1]), height = Number(layout[2]);
   let setback: number | undefined;
@@ -24,9 +24,62 @@ export function roofGrid(text: string) {
   return { width, height, setback };
 }
 
+// A returned area is a value, not permission to annotate the drawing.
+// Match complete clauses only. Labels, other layers and other constraints
+// need the general author rather than a lossy partial interpretation.
+export function roofSetback(text: string) {
+  if (text.length > 1200) return;
+  const clauses = text.trim().replace(/\s+/g, " ")
+    .replace(/^(?:build|create|make) (?:a )?(?:reusable )?(?:AutoCAD )?(?:C# )?tool(?: to|[.:]) /i, "")
+    .replace(/\.$/, "").split(/[.;] /);
+  const action = clauses.shift()?.match(/^(?:find (?:the )?(?:single |one )?closed roof (?:outline|boundary) on ROOF and draw its inward setback|draw (?:an |the )?inward setback (?:for|inside) (?:the |a )?(?:single |one )?closed roof (?:outline|boundary) on ROOF) on PV-SETBACK(?: without changing the original)?$/i);
+  if (!action) return;
+  let distance: number | undefined;
+  let area = false;
+  for (const clause of clauses) {
+    if (/^(?:return|report) (?:the )?(?:total )?(?:setback )?area$/i.test(clause)) {
+      area = true;
+    } else if (/^(?:use (?:the )?(?:vetted )?Leaf_Setback helper inside one transaction|let the helper validate the distance and geometry, including zero|support concave roofs and split results|leave the original unchanged)$/i.test(clause)) {
+      continue;
+    } else {
+      const input = /^(?:(?:give me|use|add) (?:one |an? )?(?:editable )?(?:numeric )?input (?:named |called )?setback with (?:a )?default(?: of)?|(?:use|set) (?:an? )?(?:editable )?setback (?:of|to)) (\d+(?:\.\d+)?)(?: drawing units)?$/i.exec(clause);
+      if (!input || distance !== undefined) return;
+      distance = Number(input[1]);
+    }
+  }
+  if (area && distance && Number.isSafeInteger(distance)) return distance;
+}
+
+function setbackProposal(name: string, distance: number) {
+  return {
+    name, version: "1.0.0",
+    description: "Draw the inward setback from one closed ROOF outline on PV-SETBACK and return the total area.",
+    params: { type: "object", properties: {
+      setback: { type: "number", title: "Setback", default: distance, description: "Inward distance in drawing units. Use a value greater than zero." },
+    }, required: [], additionalProperties: false },
+    returns: { type: "object", properties: { area: { type: "number" } }, required: ["area"] },
+    capabilities: ["drawing.read", "drawing.write"],
+    hosts: { min_release: 2023, min_host_api: 1 }, timeout_ms: 30000, idempotent: false, lib: {},
+    main_csx: [
+      "using System.Collections.Generic;",
+      "Dictionary<string, object> Run() {",
+      '    var distance = Leaf_Num("setback", ' + distance + 'd);',
+      "    using (var tr = Leaf_Begin()) {",
+      "        var ms = Leaf_ModelSpace(tr, true);",
+      '        var area = Leaf_Setback(tr, ms, "ROOF", distance, "PV-SETBACK");',
+      "        tr.Commit();",
+      '        return new Dictionary<string, object> { ["area"] = area };',
+      "    }", "}", "return Run();",
+    ].join("\n"),
+  };
+}
+
 export function roofProposal(text: string, name: string, env: NodeJS.ProcessEnv) {
+  if (!leafPiecesEnabled(env)) return;
+  const distance = roofSetback(text);
+  if (distance) return setbackProposal(name, distance);
   const grid = roofGrid(text);
-  if (!grid || !leafPiecesEnabled(env)) return;
+  if (!grid) return;
   const { width, height, setback } = grid;
   const number = (title: string, value: number) => Number.isSafeInteger(value) ? { type: "number", title, default: value } : { type: "number", title };
   return {
