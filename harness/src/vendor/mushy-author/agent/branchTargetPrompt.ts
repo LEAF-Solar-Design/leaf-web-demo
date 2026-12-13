@@ -17,6 +17,7 @@ import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 
+import { repositoryReader } from "../../../agent/repositoryReader.js";
 import { selectionProposal, archicadGuide } from "../../../agent/archicadRecipes.js";
 import { roofProposal } from "../../../agent/roofGrid.js";
 import { compatibleBranchGuide } from "../../../agent/compatibleBranchGuide.js";
@@ -550,17 +551,21 @@ export async function runBranchTargetSession(
     let lastRefusalRule: string | undefined;
     let lastCompile: BranchCompileFeedback | undefined;
     let submitCalls = 0;
+    const inspect = repositoryReader(input.fsTenantRepo,
+      input.grant.kind === "api_key" && Boolean(input.grant.baseUrl));
     const tools = [
-      sdk.tool("fs_tenant_repo", "Read-only repository inspection.", {
-        action: z.enum(["read", "list", "exists"]), path: z.string(),
+      sdk.tool("fs_tenant_repo", "Read-only repository inspection. For partial results pass next_cursor as cursor with the same action and path. Never treat a page as the entire file.", {
+        action: z.enum(["read", "list", "exists"]), path: z.string(), cursor: z.string().optional(),
       }, async args => {
         try {
           const path = String(args.path);
-          if (args.action === "read") return reply(input.fsTenantRepo.readFile(path));
-          if (args.action === "list") return reply(input.fsTenantRepo.listDir(path || "."));
+          if (args.action === "read" || args.action === "list") return reply(inspect(args.action, path, args.cursor));
           if (args.action === "exists") return reply(input.fsTenantRepo.exists(path));
           return reply("unknown read action", true);
-        } catch (error) { return reply(safeErrorMessage(error), true); }
+        } catch (error) {
+          const detail = safeErrorMessage(error);
+          return reply(detail.length <= 256 ? detail : "Repository inspection failed. Check the relative path.", true);
+        }
       }),
       // A raw shape is wrapped in a stripping object by the SDK. Preserve
       // unknown keys so the submission validator can refuse them with V2.

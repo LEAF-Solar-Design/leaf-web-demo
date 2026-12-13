@@ -1,3 +1,4 @@
+import { repositoryReader } from "../src/agent/repositoryReader.js";
 import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
 import { prepareBoundBranchPackage } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
 import { checkGridInputs } from "../src/agent/gridInputs.js";
@@ -1159,5 +1160,87 @@ describe("Archicad recipe selection", () => {
     expect(archicadGuide("Count the selection grouped by layer MY_PRIVATE_LAYER")).not.toContain("MY_PRIVATE_LAYER");
     expect(archicadGuide("Count the selection grouped by layer")).toContain("GetDetails");
     expect(archicadGuide("Build a slab grid with a service opening")).toContain("full footprints");
+  });
+});
+
+describe("bounded author repository tools",()=>{
+  const repo={root:".",readFile:()=> "abc",listDir:()=>["one","two"],exists:()=>true};
+  const bytes=(text:string)=>Buffer.byteLength(JSON.stringify(text));
+  it("preserves small replies and pages escaped source without losing Unicode",()=>{
+    const source='\u{1F333}"\\\n'.repeat(900);
+    const read=repositoryReader({...repo,readFile:path=>path==="big"?source:"abc"},true);
+    expect(read("read","a")).toBe("abc");
+    expect(read("list",".")).toBe('["one","two"]');
+    let cursor: string|null=null;
+    let combined="";
+    do {
+      const text=read("read","big",cursor);
+      expect(bytes(text)).toBeLessThanOrEqual(8192);
+      const page=JSON.parse(text);
+      expect(page.partial).toBe(true);
+      expect(page.offset).toBe(combined.length);
+      expect(page.data).not.toMatch(/[\uD800-\uDBFF]$/);
+      combined+=page.data;
+      cursor=page.next_cursor;
+    } while(cursor!==null);
+    expect(combined).toBe(source);
+  });
+
+  it("rejects changed, mismatched and unknown pages before returning data",()=>{
+    const readFile=vi.fn(()=>"a".repeat(20000));
+    const read=repositoryReader({...repo,readFile},true);
+    const page=JSON.parse(read("read","a"));
+    expect(()=>read("read","b",page.next_cursor)).toThrow(/Invalid repository page/);
+    expect(()=>read("list","a",page.next_cursor)).toThrow(/Invalid repository page/);
+    expect(()=>read("read","a","unknown")).toThrow(/Invalid repository page/);
+    expect(readFile).toHaveBeenCalledOnce();
+    readFile.mockReturnValue("private changed source");
+    expect(()=>read("read","a",page.next_cursor)).toThrow(/changed source/);
+  });
+
+  it("shares a bounded budget across large listings and files within one session only",()=>{
+    const names=Array.from({length:15000},(_,i)=>"file-"+i+".cs");
+    const files={...repo,listDir:()=>names,readFile:()=>"x".repeat(100000)};
+    const read=repositoryReader(files,true);
+    const first=read("list",".");
+    const page=JSON.parse(first);
+    expect(page.data).toEqual(names.slice(0,page.data.length));
+    const second=read("list",".",page.next_cursor);
+    expect(JSON.parse(second).data[0]).toBe(names[page.data.length]);
+    const third=read("read","script");
+    expect(bytes(first)+bytes(second)+bytes(third)).toBeLessThanOrEqual(24576);
+    expect(()=>read("read","script")).toThrow(/budget exhausted/);
+    expect(repositoryReader(files,true)("list",".")).toBe(first);
+  });
+
+  it("mounts paged reads on the author SDK without broadening file access",async()=>{
+    const results:string[]=[];
+    let inspect:Parameters<BranchAuthorSdk["tool"]>[3];
+    const sdk:BranchAuthorSdk={
+      tool(name,_description,_shape,handler){if(name==="fs_tenant_repo") inspect=handler;return name;},
+      createSdkMcpServer:options=>options,
+      query:()=>({close(){},async *[Symbol.asyncIterator](){
+        const args={action:"read",path:"test.cs"};
+        const failure=await inspect({...args,path:"bad"});
+        expect(failure.isError).toBe(true);
+        expect(failure.content[0].text).toBe("Repository inspection failed. Check the relative path.");
+        const first=(await inspect(args)).content[0].text;
+        results.push(first);
+        results.push((await inspect({...args,cursor:JSON.parse(first).next_cursor})).content[0].text);
+        yield {type:"result",subtype:"success"};
+      }}),
+    };
+    const submit=vi.fn();
+    await expect(runBranchTargetSession({
+      target:"archicad",description:"Inspect an existing sketch",repoDir:process.cwd(),systemPrompt:"",
+      grant:{kind:"api_key",apiKey:"unused",baseUrl:"http://localhost:9999"},
+      fsTenantRepo:{...repo,readFile:path=>{
+        if(path==="bad") throw Error("x".repeat(100000));
+        return "s".repeat(12000);
+      }},submitBranchToolProposal:submit,
+    },{sdkImport:async()=>sdk})).rejects.toThrow(/without submitting/);
+    expect(results).toHaveLength(2);
+    expect(results.map(t=>JSON.parse(t).data).join("")).toBe("s".repeat(12000));
+    expect(submit).not.toHaveBeenCalled();
   });
 });
