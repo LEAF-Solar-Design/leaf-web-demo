@@ -443,6 +443,26 @@ def test_stage_reports_only_reviewed_package_activity(tmp_path, monkeypatch):
         else:
             assert result["branch"]["last_event"] == "synced"
 
+    def report(user, code, kind="arrived"):
+        run_receipts.append(studio.store, "workspace", user, "roof-grid", "1.0.0", {
+            "receipt_id": uuid4().hex, "package_digest": "a" * 64, "kind": kind,
+            "plugin_version": "1.1.4", "at": datetime.now(timezone.utc).isoformat(),
+            **({"outcome": "ok", "drawing": "private"} if kind == "ran" else {}),
+        }, device_code=code)
+
+    report("user", "0123456789ab")
+    report("user", "123456789abc")
+    report("user", "0123456789ab", "ran")
+    report("other", "cccccccccccc")
+    report("user", "invalid name")
+    devices = studio.stage_status_change(change, viewer_subject="user")["branch"]["devices"]
+    assert [(d["code"], d["event"]) for d in devices] == [
+        ("0123456789ab", "ran"), ("123456789abc", "synced"),
+    ]
+    assert all(set(d) == {"code", "event", "at"} for d in devices)
+    assert "devices" not in studio.stage_status_change(change)["branch"]
+    assert "devices" not in studio.stage_status_change(change, viewer_subject="third")["branch"]
+
     def unavailable(_):
         raise OSError("unavailable")
 
