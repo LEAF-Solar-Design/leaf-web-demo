@@ -13,6 +13,7 @@
  * every tool execution; a deny becomes an isError result the model can relay.
  */
 
+import { clashPreview } from "./clashPreview.js";
 import { composeOperations } from "./composeOperations.js";
 import { operationReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -1954,6 +1955,7 @@ export class ConverseLoop {
         return err(integrationErrorMessage("unavailable"));
       case "catalog_search": {
         const query = String(args.query ?? "");
+        if (query.startsWith("sdk:clashes:")) return ok(JSON.stringify(clashPreview(query.slice(12))));
         if (query.startsWith("sdk:compose:")) return ok(JSON.stringify(composeOperations(query.slice(12))));
         const reference = operationReference(query);
         if (reference) return ok(JSON.stringify(reference));
@@ -2732,6 +2734,7 @@ function argsSummary(tool: SpineToolName, args: Record<string, unknown>): string
     case "create_blank_drawing":
       return `new blank drawing (${String(args.target ?? "current_project")})`;
     case "catalog_search":
+      if (String(args.query ?? "").startsWith("sdk:clashes:")) return "check supplied element bounds";
       if (String(args.query ?? "").startsWith("sdk:compose:")) return "check proposed CAD operations";
       return `query="${truncate(String(args.query ?? ""), 60)}"`;
     case "drawing_state":
