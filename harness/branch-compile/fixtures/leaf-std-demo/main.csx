@@ -17,6 +17,8 @@ object Run()
     Point2d origin = Ctx.Args["origin"] is JArray ? Leaf_PointArg("origin") : new Point2d(0, 0);
     int placed = 0;
     var areas = new List<double>();
+    var lAreas = new List<double>();
+    double setbackArea = 0, lArea = 0;
     using (var tr = Leaf_Begin())
     {
         var ms = Leaf_ModelSpace(tr, true);
@@ -67,9 +69,15 @@ object Run()
 
         var fit = Leaf_RectGrid(tr, ms, "LEAF-STD-DEMO-ROOF", 3, 10, 5, 100);
         if (fit.Count != 42) throw new System.InvalidOperationException("expected a 7 by 6 grid");
-        double setbackArea = Leaf_Setback(
+        setbackArea = Leaf_Setback(
             tr, ms, "LEAF-STD-DEMO-ROOF", 3,
             "LEAF-STD-DEMO-SETBACK");
+        var lRoof = new List<Point2d> {
+            new Point2d(0, 200), new Point2d(12, 200), new Point2d(12, 204),
+            new Point2d(5, 204), new Point2d(5, 210), new Point2d(0, 210)
+        };
+        Leaf_Add(tr, ms, Leaf_Poly(lRoof, true), "LEAF-STD-DEMO-L-ROOF");
+        lArea = Leaf_Setback(tr, ms, "LEAF-STD-DEMO-L-ROOF", 1, "LEAF-STD-DEMO-L-SETBACK", lAreas);
         tr.Commit();
     }
     using (var tr = Leaf_Begin())
@@ -85,7 +93,7 @@ object Run()
         tr.Commit();
     }
     Ctx.Log.Info("leaf-std-demo: placed " + placed + " cells");
-    return new { placed, areas };
+    return new { placed, areas, setbackArea, lArea, lAreas };
 }
 
 return Run();

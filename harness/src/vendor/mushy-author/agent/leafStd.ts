@@ -320,8 +320,150 @@ bool Leaf_Finite(double value)
     return !double.IsNaN(value) && !double.IsInfinity(value);
 }
 
-// Signed offset of one strictly convex ring. Work relative to the first vertex.
+// Cut AB at intersections with CD, including both ends of collinear overlaps.
+// Parameters are fractions of AB. The same predicate checks the source ring.
+void Leaf_Cuts(double[] a, double[] b, double[] c, double[] d, double tol, List<double> cuts)
+{
+    double x = b[0] - a[0], y = b[1] - a[1], u = d[0] - c[0], v = d[1] - c[1];
+    double dx = c[0] - a[0], dy = c[1] - a[1];
+    double len = Math.Sqrt(x*x + y*y), other = Math.Sqrt(u*u + v*v);
+    double det = x*v - y*u, eps = tol / len;
+    if (Math.Abs(det) > 1e-13 * len * other)
+    {
+        double t = (dx*v - dy*u) / det, s = (dx*y - dy*x) / det;
+        if (t >= -eps && t <= 1 + eps && s >= -tol/other && s <= 1 + tol/other)
+            cuts.Add(Math.Max(0, Math.Min(1, t)));
+    }
+    else if (Math.Abs(dx*y - dy*x) <= tol * len)
+    {
+        double t = (dx*x + dy*y) / (len*len), s = t + (u*x + v*y) / (len*len);
+        double lo = Math.Max(0, Math.Min(t, s)), hi = Math.Min(1, Math.Max(t, s));
+        if (lo <= hi + eps)
+        {
+            cuts.Add(Math.Min(1, lo));
+            cuts.Add(Math.Max(0, hi));
+        }
+    }
+}
+
+int Leaf_Node(List<double[]> nodes, double x, double y, double tol)
+{
+    for (int i = 0; i < nodes.Count; i++)
+        if (Math.Abs(nodes[i][0] - x) <= tol && Math.Abs(nodes[i][1] - y) <= tol) return i;
+    nodes.Add(new double[] { x, y });
+    return nodes.Count - 1;
+}
+
+// Each edge sweeps a strip of depth d. At a reflex vertex extend the two
+// strips to their common miter. At convex corners their overlap trims them.
+// Keeping only exposed fronts avoids inverted loops after a narrow arm vanishes.
+List<List<double[]>> Leaf_Inset(double[] x, double[] y, double[] nx, double[] ny,
+    int winding, double d, double tol, double ox, double oy)
+{
+    int n = x.Length;
+    var reach = new double[n];
+    var length = new double[n];
+    var a = new double[n][];
+    var b = new double[n][];
+    for (int i = 0; i < n; i++)
+    {
+        int prev = (i+n-1)%n, j = (i+1)%n;
+        double turn = winding * (nx[prev]*ny[i] - ny[prev]*nx[i]);
+        double dot = nx[prev]*nx[i] + ny[prev]*ny[i];
+        if (Math.Abs(turn) < 1e-13 && dot < 0) throw new ArgumentException("overlapping edges");
+        if (turn < 0) reach[i] = d * (dot < 0 ? (dot-1)/turn : -turn/(1+dot));
+        length[i] = winding * ((x[j]-x[i])*ny[i] - (y[j]-y[i])*nx[i]);
+    }
+    for (int i = 0; i < n; i++)
+    {
+        int j = (i+1)%n;
+        a[i] = new double[] { x[i]+d*nx[i]-winding*reach[i]*ny[i], y[i]+d*ny[i]+winding*reach[i]*nx[i] };
+        b[i] = new double[] { x[j]+d*nx[i]+winding*reach[j]*ny[i], y[j]+d*ny[i]-winding*reach[j]*nx[i] };
+    }
+
+    var nodes = new List<double[]>();
+    var edges = new List<int[]>();
+    for (int i = 0; i < n; i++)
+    {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        var cuts = new List<double> { 0, 1 };
+        for (int k = 0; k < n; k++)
+            if (k != i) Leaf_Cuts(a[i], b[i], a[k], b[k], tol, cuts);
+        cuts.Sort();
+        double dx = b[i][0]-a[i][0], dy = b[i][1]-a[i][1];
+        for (int h = 1; h < cuts.Count; h++)
+        {
+            Ctx.Cancel.ThrowIfCancellationRequested();
+            double t = cuts[h-1], s = cuts[h];
+            if ((s-t) * (length[i]+reach[i]+reach[(i+1)%n]) <= tol) continue;
+            // Probe just inside the front so opposite coincident fronts cancel.
+            double px = a[i][0]+dx*(t+s)/2 + tol*nx[i], py = a[i][1]+dy*(t+s)/2 + tol*ny[i];
+            bool inside = false, covered = false;
+            for (int k = 0; k < n; k++)
+            {
+                int j = (k+1)%n;
+                double u = px-x[k], v = py-y[k];
+                if ((y[k] > py) != (y[j] > py) && u < v*(x[j]-x[k])/(y[j]-y[k])) inside = !inside;
+                double depth = nx[k]*u + ny[k]*v;
+                if (k == i || depth < 0 || depth >= d) continue;
+                double along = winding * (ny[k]*u - nx[k]*v);
+                if (along >= -reach[k]*depth/d && along <= length[k]+reach[j]*depth/d)
+                {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!inside || covered) continue;
+            int from = Leaf_Node(nodes, a[i][0]+dx*t, a[i][1]+dy*t, tol);
+            int to = Leaf_Node(nodes, a[i][0]+dx*s, a[i][1]+dy*s, tol);
+            bool duplicate = from == to;
+            foreach (var e in edges) if (e[0] == from && e[1] == to) duplicate = true;
+            if (!duplicate) edges.Add(new int[] { from, to });
+        }
+    }
+
+    var pieces = new List<List<double[]>>();
+    while (edges.Count > 0)
+    {
+        var ring = new List<double[]>();
+        int next = 0, start = edges[0][0];
+        do
+        {
+            Ctx.Cancel.ThrowIfCancellationRequested();
+            if (next < 0) throw new ArgumentException("degenerate inset boundary");
+            var edge = edges[next];
+            edges.RemoveAt(next);
+            var p = nodes[edge[0]];
+            var q = nodes[edge[1]];
+            ring.Add(new double[] { p[0]+ox, p[1]+oy });
+            if (edge[1] == start) break;
+            // At a point contact follow the tightest turn toward the interior.
+            next = -1;
+            double best = -4;
+            for (int k = 0; k < edges.Count; k++)
+            {
+                if (edges[k][0] != edge[1]) continue;
+                var r = nodes[edges[k][1]];
+                double dx = q[0]-p[0], dy = q[1]-p[1], u = r[0]-q[0], v = r[1]-q[1];
+                double angle = Math.Atan2(winding*(dx*v-dy*u), dx*u+dy*v);
+                if (angle > best) { best = angle; next = k; }
+            }
+        } while (true);
+        if (ring.Count >= 3) pieces.Add(ring);
+    }
+    if (pieces.Count == 0) throw new ArgumentException("setback leaves no area");
+    return pieces;
+}
+
 List<double[]> Leaf_Offset(IList<double[]> points, double distance)
+{
+    var pieces = Leaf_OffsetPieces(points, distance);
+    if (pieces.Count != 1) throw new ArgumentException("split offset: use Leaf_OffsetPieces");
+    return pieces[0];
+}
+
+// Signed offset, relative to the first vertex. Preserve the convex arithmetic.
+List<List<double[]>> Leaf_OffsetPieces(IList<double[]> points, double distance)
 {
     Ctx.Cancel.ThrowIfCancellationRequested();
     if (points == null || points.Count < 3 || !Leaf_Finite(distance))
@@ -354,10 +496,11 @@ List<double[]> Leaf_Offset(IList<double[]> points, double distance)
         twiceArea += x[i] * y[j] - x[j] * y[i];
     }
     if (!Leaf_Finite(twiceArea) || Math.Abs(twiceArea) <= tol * scale)
-        throw new ArgumentException("degenerate ring");
+        throw new ArgumentException("degenerate or self-intersecting ring");
     int winding = twiceArea > 0 ? 1 : -1;
     var nx = new double[n];
     var ny = new double[n];
+    bool convex = true;
     var line = new double[n];
     for (int i = 0; i < n; i++)
     {
@@ -369,15 +512,39 @@ List<double[]> Leaf_Offset(IList<double[]> points, double distance)
         nx[i] = -winding * dy / length;
         ny[i] = winding * dx / length;
         line[i] = nx[i] * x[i] + ny[i] * y[i] - distance;
-        // Every other vertex must be strictly inside this edge, excluding stars too.
+        // Use the original fast path only for strictly convex input.
         for (int k = 0; k < n; k++)
         {
             Ctx.Cancel.ThrowIfCancellationRequested();
             if (k == i || k == j) continue;
             double depth = nx[i] * (x[k] - x[i]) + ny[i] * (y[k] - y[i]);
-            if (depth <= tol)
-                throw new ArgumentException("expected a simple strictly convex ring");
+            if (depth <= tol) convex = false;
         }
+    }
+
+    if (!convex)
+    {
+        var hits = new List<double>();
+        for (int i = 0; i < n; i++)
+        {
+            Ctx.Cancel.ThrowIfCancellationRequested();
+            int j = (i+1)%n;
+            for (int k = i+2; k < n; k++)
+            {
+                if ((k+1)%n == i) continue;
+                Leaf_Cuts(points[i], points[j], points[k], points[(k+1)%n], tol, hits);
+                if (hits.Count > 0) throw new ArgumentException("self-intersecting ring");
+            }
+        }
+        if (distance > 0) throw new ArgumentException("outward offset requires a convex ring");
+        if (distance == 0)
+        {
+            var copy = new List<double[]>();
+            foreach (var p in points) copy.Add(new double[] { p[0], p[1] });
+            return new List<List<double[]>> { copy };
+        }
+        if (-distance >= Math.Min(width, height)/2) throw new ArgumentException("setback leaves no area");
+        return Leaf_Inset(x, y, nx, ny, winding, -distance, tol, points[0][0], points[0][1]);
     }
 
     var result = new List<double[]>(n);
@@ -400,7 +567,7 @@ List<double[]> Leaf_Offset(IList<double[]> points, double distance)
             throw new ArgumentException("nonfinite offset intersection");
         result.Add(new double[] { px, py });
     }
-    if (distance == 0) return result;
+    if (distance == 0) return new List<List<double[]>> { result };
 
     double shiftedArea = 0;
     for (int i = 0; i < n; i++)
@@ -424,11 +591,16 @@ List<double[]> Leaf_Offset(IList<double[]> points, double distance)
         (distance < 0 ? Math.Abs(shiftedArea) >= Math.Abs(twiceArea)
                       : Math.Abs(shiftedArea) <= Math.Abs(twiceArea)))
         throw new ArgumentException("invalid offset area");
-    return result;
+    return new List<List<double[]>> { result };
 }
 
-// Draw one inset and return only its area. The caller owns the transaction.
+// Draw all components. The caller owns the transaction and any area list.
 double Leaf_Setback(Transaction tr, BlockTableRecord ms, string sourceLayer, double distance, string outLayer)
+{
+    return Leaf_Setback(tr, ms, sourceLayer, distance, outLayer, null);
+}
+
+double Leaf_Setback(Transaction tr, BlockTableRecord ms, string sourceLayer, double distance, string outLayer, List<double> pieceAreas)
 {
     Ctx.Cancel.ThrowIfCancellationRequested();
     foreach (string name in new string[] { sourceLayer, outLayer })
@@ -465,19 +637,25 @@ double Leaf_Setback(Transaction tr, BlockTableRecord ms, string sourceLayer, dou
         var p = roof.GetPoint2dAt(i);
         points.Add(new double[] { p.X, p.Y });
     }
-    var vertices = new List<Point2d>();
-    foreach (var p in Leaf_Offset(points, -distance))
+    var pieces = Leaf_OffsetPieces(points, -distance);
+    double original = Leaf_Area(roof), total = 0;
+    foreach (var piece in pieces)
     {
-        Ctx.Cancel.ThrowIfCancellationRequested();
-        vertices.Add(new Point2d(p[0], p[1]));
+        var vertices = new List<Point2d>();
+        foreach (var p in piece)
+        {
+            Ctx.Cancel.ThrowIfCancellationRequested();
+            vertices.Add(new Point2d(p[0], p[1]));
+        }
+        var inset = Leaf_Poly(vertices, true);
+        double area = Leaf_Area(inset);
+        total += area;
+        if (!Leaf_Finite(original) || !Leaf_Finite(total) || area <= 0 || total >= original)
+            throw new ArgumentException("invalid setback area");
+        Leaf_Add(tr, ms, inset, outLayer);
+        if (pieceAreas != null) pieceAreas.Add(area);
     }
-    double original = Leaf_Area(roof);
-    var inset = Leaf_Poly(vertices, true);
-    double area = Leaf_Area(inset);
-    if (!Leaf_Finite(original) || !Leaf_Finite(area) || area <= 0 || area >= original)
-        throw new ArgumentException("invalid setback area");
-    Leaf_Add(tr, ms, inset, outLayer);
-    return area;
+    return total;
 }
 
 // Enclosed area of a polyline (always positive; open polylines are measured as if closed).
@@ -577,8 +755,9 @@ double Leaf_Num(string name, double fallback): number argument or fallback.
 int Leaf_Int(string name, int fallback): whole-number argument or fallback.
 string Leaf_Str(string name, string fallback): string argument or fallback.
 Point2d Leaf_Center(Entity e): bounding-box center (a local inside a method only).
-List<double[]> Leaf_Offset(IList<double[]> points, double distance): offsets one straight-edged convex closed ring of [x,y] vertices. Positive expands, negative contracts. Returns new vertices without drawing.
-double Leaf_Setback(Transaction tr, BlockTableRecord ms, string sourceLayer, double distance, string outLayer): finds one closed convex straight-edged roof on sourceLayer, draws its inward setback on outLayer, and returns the new enclosed area in square drawing units. Pass a positive distance. Leaves the roof unchanged. Caller commits and disposes.
+List<double[]> Leaf_Offset(IList<double[]> points, double distance): one simple straight-edged closed ring of [x,y] vertices, without repeating the first vertex. Negative contracts, positive expands convex rings. For splits use Leaf_OffsetPieces.
+List<List<double[]>> Leaf_OffsetPieces(IList<double[]> points, double distance): same signed offset, returns all closed rings without drawing. Empty offsets throw.
+double Leaf_Setback(Transaction tr, BlockTableRecord ms, string sourceLayer, double distance, string outLayer): inset one simple closed straight-edged XY roof by a positive distance. Draw every closed piece on outLayer and return total area in square drawing units. Optionally pass a sixth List<double> pieceAreas to append each area in drawing order. Leaves the roof unchanged. Caller commits and disposes.
 double Leaf_Area(Polyline p): enclosed area, always positive.
 List<Point2d> Leaf_RectGrid(Transaction tr, BlockTableRecord ms, string layer, double inset, double width, double height, int maxCells = 1000): read-only. Returns whole-cell lower-left corners in row-major order inside one closed axis-aligned rectangular lightweight polyline on layer. Inset >= 0. Rejects invalid geometry, zero fit or over maxCells (1 to 100000).
 List<Point2d> Leaf_Grid(double x, double y, int rows, int cols, double dx, double dy): rows x cols points from (x, y), row-major (a local inside a method only).`;

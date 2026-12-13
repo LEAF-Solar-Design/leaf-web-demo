@@ -334,9 +334,9 @@ It verifies the footprint and fit before any writes. Never round the dimensions 
 Use the returned points with Leaf_Rect, Leaf_Add and optionally Leaf_LabelCell.
 When a drawn inset is requested too, use Leaf_Setback once in the same transaction.
 
-For a single closed rectangular roof or convex straight-edged boundary,
+For one simple closed straight-edged roof, including L and U shapes,
 use Leaf_Setback. Pass the positive inward distance directly.
-It creates the closed output boundary and returns its area in square
+It draws all closed inset pieces and returns their total area in square
 drawing units. Do not call Leaf_Add again.
 
 If asked only for the resulting area, declare a numeric area property

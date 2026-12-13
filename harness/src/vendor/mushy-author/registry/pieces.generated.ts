@@ -4,7 +4,7 @@
 export const PIECES_REGISTRY_VERSION = 1;
 
 /** sha256 of pieces-registry.json with CRLF normalized to LF. */
-export const PIECES_REGISTRY_SHA256 = "2f4afd031baa3eff13284e40b2b43a2b6bc1ecd8de7d7852383f9e75ba6c091d";
+export const PIECES_REGISTRY_SHA256 = "3c0752e5bf67b5c4fa6f02e70e1ef651fb73ea7bb93cf39e85fe6cb626fea96d";
 
 export type PiecesHost = "autocad" | "archicad" | "revit";
 
@@ -39,8 +39,8 @@ const PIECES_PROMPTS: Readonly<Record<PiecesHost, string>> = {
     "- entity.props(id: Id) -> {id: Id, kind: string, layer: string, color: Color, props: object} : Read an entity's kind, layer, color and kind-specific properties. [leaf-std: Leaf_ByHandle] props carries center (Leaf_Center) and area for closed polylines (Leaf_Area).",
     "- entity.move(ids: Id[], dx: number, dy: number, dz?: number = 0, copy?: boolean = false) -> {ids: Id[]} : Move (or copy) entities by a vector; returns the moved or new ids. [leaf-std: Leaf_Move / Leaf_MoveClosedByLayer] AutoCAD supports in-place moves (copy=false) only. Both helpers reject copy=true with ArgumentException before moving any entity. Leaf_Move returns the original handles. Leaf_MoveClosedByLayer moves only closed lightweight polylines on the named layer and returns the count. Never erase and redraw.",
     "- geom.grid(origin: Point, rows: integer, cols: integer, dx: number, dy: number) -> {points: Point[]} : rows x cols points from origin with spacing dx, dy, row-major (host-free). [leaf-std: Leaf_Grid / Leaf_RectGrid] Leaf_Grid uses explicit row and column counts. Leaf_RectGrid reads one axis-aligned roof rectangle and returns whole-cell origins inside an inset, rejecting invalid or empty fits and counts above maxCells.",
-    "- geom.offset(polyline: Polyline, distance: number) -> {polylines: Polyline[]} : Offset a polyline by a signed distance (positive is outward for a closed polyline). [leaf-std: Leaf_Offset / Leaf_Setback] Leaf_Offset returns one straight-edged convex closed ring. Positive expands, negative contracts. Leaf_Setback takes a positive inward distance, appends one closed boundary from one closed source on a layer, and returns its area in square drawing units. Unsupported or collapsed geometry is rejected.",
-    "- geom.area(polyline: Polyline) -> {area: number} : Enclosed area of a closed polyline, always positive (host-free). [leaf-std: Leaf_Area] Takes a host Polyline today; the value form computes the same shoelace area. Leaf_Setback returns the new boundary's positive area directly.",
+    "- geom.offset(polyline: Polyline, distance: number) -> {polylines: Polyline[]} : Offset a polyline by a signed distance (positive is outward for a closed polyline). [leaf-std: Leaf_Offset / Leaf_Setback] Leaf_Offset returns one ring. Negative contracts, positive expands convex rings. Use Leaf_OffsetPieces for splits. Leaf_Setback insets one simple straight-edged closed roof by a positive distance, draws all closed pieces and returns total area. Optional sixth List<double> collects piece areas.",
+    "- geom.area(polyline: Polyline) -> {area: number} : Enclosed area of a closed polyline, always positive (host-free). [leaf-std: Leaf_Area] Takes a host Polyline today; the value form computes the same shoelace area. Leaf_Setback returns the sum of all inset areas.",
     "- geom.center(points: Point[]) -> {center: Point} : Bounding-box center of a set of points (host-free). [leaf-std: Leaf_Center] Takes an Entity today; the value form computes the same bounding-box center.",
     "Rules:",
     "- No host value types cross the verb boundary: verbs take and return plain records (Point, Polyline), numbers, strings and Id handles, never Point3d, ObjectId or ElementId.",
