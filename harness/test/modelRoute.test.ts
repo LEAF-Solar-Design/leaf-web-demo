@@ -1213,6 +1213,42 @@ describe("bounded author repository tools",()=>{
     expect(repositoryReader(files,true)("list",".")).toBe(first);
   });
 
+  it("finds a late directory entry and a literal source symbol without dumping other data",()=>{
+    const names=Array.from({length:15000},(_,i)=>"file-"+i+".cs");
+    const listDir=vi.fn(()=>names);
+    const readFile=vi.fn(()=>"private line\r\n"+"x".repeat(50000)+"[Price.*]"+"y".repeat(50000)+"\nother");
+    const inspect=repositoryReader({...repo,listDir,readFile},true);
+    expect(inspect("list","src",undefined,"14999.CS")).toBe('["file-14999.cs"]');
+    expect(listDir).toHaveBeenCalledWith("src");
+    expect(readFile).not.toHaveBeenCalled();
+    const reply=inspect("read","src/file-14999.cs",undefined,"[Price.*]");
+    expect(JSON.parse(reply)).toEqual(["2: ..."+"x".repeat(96)+"[Price.*]"+"y".repeat(96)+"..."]);
+    expect(inspect("read","src/file-14999.cs",undefined,"[price.*]")).toBe("[]");
+    expect(readFile).toHaveBeenCalledWith("src/file-14999.cs");
+    expect(bytes(reply)).toBeLessThan(256);
+  });
+
+  it("binds filtered pages to the entire source and the literal query",()=>{
+    let source="item\n".repeat(400)+"unmatched";
+    const inspect=repositoryReader({...repo,readFile:()=>source.replaceAll("item","item "+"a".repeat(40))},true);
+    const page=JSON.parse(inspect("read","a",undefined,"item"));
+    expect(page.total).toBe(400);
+    expect(page.next_cursor).toBeTruthy();
+    expect(()=>inspect("read","a",page.next_cursor,"ite")).toThrow(/Invalid repository/);
+    expect(()=>inspect("read","a",page.next_cursor)).toThrow(/Invalid repository/);
+    source+=" edited";
+    expect(()=>inspect("read","a",page.next_cursor,"item")).toThrow(/changed source/);
+  });
+
+  it("rejects invalid or overly broad line filters explicitly",()=>{
+    const readFile=vi.fn(()=>"abc\n".repeat(513));
+    const inspect=repositoryReader({...repo,readFile},true);
+    for(const bad of [true,"","  ","x\ny","x".repeat(129)])
+      expect(()=>inspect("read","a",undefined,bad)).toThrow(/literal/);
+    expect(readFile).not.toHaveBeenCalled();
+    expect(()=>inspect("read","a",undefined,"abc")).toThrow(/more specific/);
+  });
+
   it("mounts paged reads on the author SDK without broadening file access",async()=>{
     const results:string[]=[];
     let inspect:Parameters<BranchAuthorSdk["tool"]>[3];
@@ -1221,6 +1257,8 @@ describe("bounded author repository tools",()=>{
       createSdkMcpServer:options=>options,
       query:()=>({close(){},async *[Symbol.asyncIterator](){
         const args={action:"read",path:"test.cs"};
+        const filtered=await inspect({action:"list",path:".",contains:"ONE"});
+        results.push(filtered.content[0].text);
         const failure=await inspect({...args,path:"bad"});
         expect(failure.isError).toBe(true);
         expect(failure.content[0].text).toBe("Repository inspection failed. Check the relative path.");
@@ -1239,6 +1277,7 @@ describe("bounded author repository tools",()=>{
         return "s".repeat(12000);
       }},submitBranchToolProposal:submit,
     },{sdkImport:async()=>sdk})).rejects.toThrow(/without submitting/);
+    expect(results.shift()).toBe('["one"]');
     expect(results).toHaveLength(2);
     expect(results.map(t=>JSON.parse(t).data).join("")).toBe("s".repeat(12000));
     expect(submit).not.toHaveBeenCalled();
