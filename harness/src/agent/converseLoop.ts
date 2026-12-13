@@ -3325,29 +3325,39 @@ function safeDeviceJson(content: string): unknown {
   try { return JSON.parse(content); } catch { return undefined; }
 }
 
-/** Deterministic catalog ranking: name hits weigh 3x description hits. */
+const CATALOG_FILLER = new Set([
+  "an", "and", "are", "can", "do", "find", "for", "from", "in", "is", "it", "me", "my",
+  "of", "on", "or", "please", "search", "that", "the", "this", "to", "tool", "tools", "with",
+]);
+
+/** Search only the current tenant's catalog. Prefer coverage, then stronger name matches. */
 function rankCatalog(entries: CapabilityEntry[], query: string): CapabilityEntry[] {
-  const tokens = query
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length > 1);
-  const score = (e: CapabilityEntry): { score: number; nameHits: number } => {
-    const name = String(e.name).toLowerCase();
-    const desc = String(e.description).toLowerCase();
-    let s = 0;
-    let nameHits = 0;
-    for (const t of tokens) {
-      if (name.includes(t)) {
-        s += 3;
-        nameHits += 1;
-      }
-      if (desc.includes(t)) s += 1;
+  const key = query.trim().toLowerCase();
+  if (!key) return [];
+  const words = (text: string) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u);
+  const terms = [...new Set(words(key).filter(t => t.length > 1 && !CATALOG_FILLER.has(t)))];
+  const capability = /^(drawing\.(read|write)|integration\.call:.+)$/.test(key);
+  const ranked = entries.map(entry => {
+    const name = String(entry.name).toLowerCase();
+    const exact = name === key;
+    if (capability) {
+      const tagged = Array.isArray(entry.capabilities) &&
+        entry.capabilities.some(tag => typeof tag === "string" && tag.toLowerCase() === key);
+      return { entry, exact: false, hits: Number(tagged), score: 0 };
     }
-    return { score: s, nameHits };
-  };
-  return entries
-    .map((e) => ({ e, ...score(e) }))
-    .filter(({ nameHits }) => nameHits > 0)
-    .sort((a, b) => b.score - a.score)
-    .map(({ e }) => e);
+    const description = new Set(words(String(entry.description ?? "")));
+    let hits = 0;
+    let score = 0;
+    for (const term of terms) {
+      const named = name.includes(term);
+      const described = description.has(term);
+      if (named || described) hits++;
+      if (named) score += 3;
+      if (described) score++;
+    }
+    return { entry, exact, hits, score };
+  });
+  return ranked.filter(r => r.exact || r.hits > 0)
+    .sort((a, b) => Number(b.exact) - Number(a.exact) || b.hits - a.hits || b.score - a.score)
+    .map(r => r.entry);
 }
