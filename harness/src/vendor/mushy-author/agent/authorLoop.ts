@@ -20,6 +20,7 @@ import {
 } from "./branchTargetPrompt.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
 import { revitTargetPrompt } from "./revitTargetPrompt.js";
+import { checkGridInputs } from "../../../agent/gridInputs.js";
 import { leafCallHint } from "../../../agent/leafCallHint.js";
 import { withLeafStdProposal } from "./leafStd.js";
 import {
@@ -683,6 +684,7 @@ export class AuthorLoop {
           // files, and the 64-file / 4 MiB caps count the library.
           if (!scriptHost) proposal = withLeafStdProposal(proposal);
           let { manifest, files } = prepareBoundBranchPackage(proposal, session, now, request.toolName, target);
+          if (!scriptHost) checkGridInputs(manifest.params, files);
           let sourceDecoded: BranchCompileAttempt["source_decoded"];
           let decodedRefusal: { entities: number; diagnostics: string[] } | undefined;
           if (scriptHost || !branchCompileDisabled()) {

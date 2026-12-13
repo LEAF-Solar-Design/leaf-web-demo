@@ -3,7 +3,7 @@
   "downstream_overlays": {
     "agent/authorLoop.ts": {
       "reason": "w22-d2b2: registered-base revision checks on every submission and final result; retire when upstream includes equivalent behavior. GTA: a terminal provider auth refusal (oauth_org_not_allowed, authentication_failed) makes the refused account ineligible until relink or admin activate; upstream candidate, retire when upstream includes equivalent behavior. SBT (#3553/#3554): Branch authoring target routing; downstream only, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Bind the Studio and Branch sessions to the approved tool name. Retire when upstream includes equivalent behavior. SIA-W2-STATUS: Report bounded Branch compile attempts when staging finishes. Retire when upstream includes equivalent behavior. SCD-2: Revalidate and recompile decoded operators before binding and disclosing the accepted source; downstream only, retire when upstream includes equivalent behavior. SCD-3: report decoded-recheck diagnostics in the refusal message; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-G (#3921): with the composition flag trustRunnerAuthRefusals, a Studio build reads only the runner's exact oauth_org_not_allowed/authentication_failed refusal before the untrusted mark and settles the grant with it; upstream candidate, retire when upstream includes equivalent behavior. #4046: author job stage progress logs at info level, errors stay on stderr; upstream candidate, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. LQB: local_model_busy typed error when a routed local model times out at the edge; downstream only. Studio: add vetted C# signatures to Branch call errors until upstream provides equivalent repair hints.",
-      "sha256": "cc5a5587aeb8244882a799cc4fdaa0738ab276508236c14608a30714e8502ac8"
+      "sha256": "154f5b641f79c7fb841f824d0499af18e5f65f3b981b298e4a3d0ee5846d45b9"
     },
     "agent/leafStd.ts": {
       "reason": "Studio AutoCAD C# pieces and rectangular fit. Retire after upstream includes this library.",
@@ -123,7 +123,7 @@
     }
   },
   "files": {
-    "agent/authorLoop.ts": "cc5a5587aeb8244882a799cc4fdaa0738ab276508236c14608a30714e8502ac8",
+    "agent/authorLoop.ts": "154f5b641f79c7fb841f824d0499af18e5f65f3b981b298e4a3d0ee5846d45b9",
     "agent/captureGuards.ts": "ae3e2e735196115235678411a942a5a99eeec0d6f8769b920e034b9d1a73e911",
     "agent/leafStd.ts": "772e747323750fd29451c01aa4e225f6d4688710cd5f393aa1e9fbdb45aea499",
     "agent/systemPrompt.ts": "ada3c2609a728c252bad525d843b1d1901278407c0e1004342a7dcfa936b0813",

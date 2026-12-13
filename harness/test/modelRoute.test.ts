@@ -1,3 +1,4 @@
+import { checkGridInputs } from "../src/agent/gridInputs.js";
 import { scorePackage } from "../scripts/piecesScore.js";
 import fixtures from "../scripts/piecesAb.fixtures.json";
 import { resolveGateway } from "../src/ports/impl/gatewayProvider.js";
@@ -18,7 +19,7 @@ import { AuthorLoop } from "../src/vendor/mushy-author/agent/authorLoop.js";
 import { setBranchCompileCheckForTests, setBranchCompileNet48CheckForTests } from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
 import { carriedFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
 import { runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
-import { withLeafStdProposal } from "../src/vendor/mushy-author/agent/leafStd.js";
+import { withLeafStd, withLeafStdProposal } from "../src/vendor/mushy-author/agent/leafStd.js";
 import { prepareBranchPackage } from "../src/vendor/mushy-author/registry/branchPackageSchema.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { createHarness } from "../src/server.js";
@@ -413,7 +414,7 @@ describe("model route & offline fallback", () => {
     } finally { request.mockRestore(); }
   });
 
-  it("settles gateway reads and compile repair against one workspace cap", async () => {
+  it.each([false, true])("settles gateway reads and repair against one workspace cap (ignored input: %s)", async ignored => {
     const env = { LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1",
       LEAF_STUDIO_GATEWAY_AUTHOR: "1", LEAF_STUDIO_PROVIDER_MAX_USD: "1",
       STUDIO_GATEWAY_OPENROUTER_KEY_61636D65: SECRET };
@@ -446,9 +447,12 @@ describe("model route & offline fallback", () => {
           usage: { prompt_tokens: 20, completion_tokens: 4, cost: 0.001 } });
       }
       if (calls > 1) expect(messages.at(-1).tool_call_id).toBe("call" + (calls - 1));
-      if (calls === 3) expect(messages.at(-1).content).toContain("repair required");
+      if (calls === 3) expect(messages.at(-1).content).toContain(ignored ? 'Leaf_Int("rows", fallback)' : "repair required");
+      const grid = { ...proposal, params: { ...proposal.params, properties: { rows: { type: "integer", default: 2 } } },
+        main_csx: 'var n = ' + (calls === 2 ? '2' : 'Leaf_Int("rows", 2)') +
+          '; return new { count = Leaf_Grid(0,0,n,1,1,1).Count };' };
       const args = JSON.stringify(calls === 1 ? { action: "list", path: "." }
-        : { ...proposal, main_csx: calls === 2 ? "return broken;" : proposal.main_csx });
+        : ignored ? grid : { ...proposal, main_csx: calls === 2 ? "return broken;" : proposal.main_csx });
       const name = calls === 1 ? "fs_tenant_repo" : "submitBranchToolProposal";
       const chunks = [{ choices: [{ delta: { tool_calls: [{ index: 0, id: "call" + calls,
         function: { name, arguments: args.slice(0, 7) } }] } }] },
@@ -457,7 +461,7 @@ describe("model route & offline fallback", () => {
       return new Response(chunks.map(c => "data: " + JSON.stringify(c) + "\n\n").join("") + "data: [DONE]\n\n",
         { headers: { "content-type": "text/event-stream" } });
     });
-    setBranchCompileCheckForTests(async () => ++compiles === 1
+    setBranchCompileCheckForTests(async () => ++compiles === 1 && !ignored
       ? { status: "refused", decision: "compile_failed", diagnostics: ["repair required"], structured: [], ms: 1,
           summary: { pass: false, decision: "compile_failed", errors: 1 } }
       : { status: "accept", ms: 1, allowlistSha256: "a".repeat(64), summary: { pass: true, decision: "accept", errors: 0 } });
@@ -478,7 +482,7 @@ describe("model route & offline fallback", () => {
       expect(usage.mock.calls[0][0].provider_request_id).toMatch(/-1$/);
       expect(usage.mock.calls[0][0].provider_request_id).not.toBe(failedStep);
       expect(result.submission.package_path).toBe("branch-tools/count-blocks");
-      expect(compiles).toBe(2);
+      expect(compiles).toBe(ignored ? 1 : 2);
       expect(calls).toBe(3);
       expect(usage).toHaveBeenCalledTimes(3);
       expect(usage).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -1012,4 +1016,14 @@ describe("C# pieces benchmark", () => {
     })).rejects.toThrow("offline");
     expect(row).toMatchObject({ first_run_ok: true, semantic_ok: null });
   });
+});
+
+it("checks literal grid inputs across libraries and leaves indirect access to runtime checks", () => {
+  const params = { properties: { width: { type: "number" } } };
+  const code = "var cells = Leaf_RectGrid(tr, ms, \"ROOF\", 3, 4, 2);";
+  const check = (source: string) => checkGridInputs(params, withLeafStd({ "main.csx": code, "lib/settings.csx": source }));
+  expect(() => check("var width = 4;")).toThrow('Leaf_Num("width", fallback)');
+  for (const read of ['Leaf_Num("width", 4)', 'Leaf_Num(name, 4)', 'Ctx.Args.Value<double>("width")', 'Read(Ctx)'])
+    expect(() => check(read)).not.toThrow();
+  expect(() => checkGridInputs(params, withLeafStd({ "main.csx": "return 4;" }))).not.toThrow();
 });
