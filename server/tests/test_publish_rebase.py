@@ -390,3 +390,20 @@ def test_preview_package_identity_tracks_the_exact_staged_files(monkeypatch):
     assert run["package_digest"] == expected
     files["lib/leaf-std.csx"] += b"!"
     assert CustomizationService.stage_manifest(service, **args)["package_digest"] != expected
+
+
+@pytest.mark.parametrize(("code", "hint"), [
+    ("offset_outside_boundary", "smaller distance"),
+    ("invalid_setback", "greater than zero"),
+    ("invalid_boundary", "crossing edges"),
+])
+def test_boundary_guidance_requires_confirmed_empty_branch_run(code, hint):
+    empty = {"created": [], "updated": [], "erased": []}
+    result = _grid_envelope(empty, code=code)
+    assert result["result"]["error_code"] == code
+    assert result["error"]["error_code"] == "BAD_PARAMS"
+    assert hint in result["error"]["message"]
+    assert "No drawing objects changed." in result["error"]["message"]
+    for delta in (None, {**empty, "updated": ["42"]}):
+        assert _grid_envelope(delta, code=code)["error"]["error_code"] == "WORKITEM_FAILED"
+    assert _grid_envelope(empty, host="revit", code=code)["error"]["error_code"] == "WORKITEM_FAILED"
