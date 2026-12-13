@@ -2,6 +2,7 @@
 // allowlist (nothing reaches sdk.query unless the org's own api_key grant rides with it), the
 // exact SDK options produced (effort + adaptive thinking, never a token budget), and the
 // server-recorded stamp on turn_usage.
+import { GridPoints, orientedRing } from "../src/agent/geometryPreview.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pieces from "../src/vendor/mushy-author/registry/pieces-registry.json" with { type: "json" };
@@ -200,6 +201,20 @@ describe("BYOK turns through the adapter and the SDK runner", () => {
   });
 });
 
+it("keeps grid order and normalizes simple rings at large drawing offsets", () => {
+  const grid = new GridPoints({ origin: { x: 5, y: 6, z: 2 }, rows: 2, cols: 3, dx: -2, dy: 4 });
+  expect(Array.from({ length: grid.count }, (_, i) => grid.at(i))).toEqual(
+    [[5, 6], [3, 6], [1, 6], [5, 10], [3, 10], [1, 10]].map(([x, y]) => ({ x, y, z: 2 })));
+  const [a, b, c, d] = [[0, 0], [6, 0], [6, 4], [0, 4]].map(([x, y]) => ({ x: 1e10 + x, y: 1e10 + y }));
+  const ring = (points: typeof a[]) => orientedRing({ points, closed: true });
+  expect(ring([a, d, c, b, a])).toEqual({ area: 24, points: [a, b, c, d] });
+  expect(ring([a, b, c, d])).toEqual({ area: 24, points: [a, b, c, d] });
+  expect(ring([a, c, b, d]).error).toMatch(/intersect/);
+  expect(ring([a, b, a, d]).error).toMatch(/overlap/);
+  expect(ring([a, a, b, c]).error).toMatch(/zero-length/);
+  expect(orientedRing({ points: [a, b, c], closed: false }).error).toMatch(/closed/);
+});
+
 it("checks operation proposals through read-only search before any CAD action", async () => {
   const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
   const grid = { id: "grid", op: "geom.grid", args: { origin: { x: 0, y: 0 }, rows: 2, cols: 3, dx: 5, dy: 4 } };
@@ -220,6 +235,21 @@ it("checks operation proposals through read-only search before any CAD action", 
   expect(await plan([circle, center, grid])).toMatchObject({ proposal_only: true, valid: true,
     order: ["grid", "center", "circle"], required_permissions: ["drawing.write"],
     validate_after_resolution: ["circle.center", "center.points"] });
+  expect((await plan([center, grid, area], [])).preview).toEqual([
+    { id: "grid", count: 6, first: { x: 0, y: 0, z: 0 }, last: { x: 10, y: 4, z: 0 } },
+    { id: "center", center: { x: 5, y: 2, z: 0 } },
+    { id: "area", area: 6, units: "drawing^2" },
+  ]);
+  const large = { ...grid, args: { ...grid.args, rows: 1000, cols: 1000 } };
+  expect((await plan([large], [])).preview[0].count).toBe(1_000_000);
+  expect(await plan([large, center], [])).toMatchObject({ valid: false, path: "center.points" });
+  expect(await plan([{ ...grid, args: { ...grid.args, dx: 1e308 } }], [])).toMatchObject({ valid: false, path: "grid" });
+  const region = { id: "region", op: "draw.region", args: { outline: { from: "grid.points" } } };
+  expect(await plan([grid, region])).toMatchObject({ valid: false, path: "region", error: expect.stringContaining("perimeter") });
+  const crossed = [{ x: 0, y: 0 }, { x: 4, y: 3 }, { x: 0, y: 3 }, { x: 4, y: 0 }];
+  expect(await plan([{ ...region, args: { outline: crossed } }])).toMatchObject({ valid: false, path: "region" });
+  expect(await plan([{ ...grid, args: { ...grid.args, rows: 1, cols: 2 } }, region]))
+    .toMatchObject({ valid: false, path: "region.outline" });
   expect(await plan([center, { ...grid, args: { ...grid.args, origin: { from: "center.center" } } }]))
     .toMatchObject({ valid: false, error: expect.stringContaining("Cycle") });
   expect(await plan([circle, center, grid], [])).toMatchObject({ valid: false, error: expect.stringContaining("drawing.write") });

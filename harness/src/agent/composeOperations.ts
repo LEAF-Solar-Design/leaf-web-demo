@@ -1,3 +1,4 @@
+import { GridPoints, previewGeometry } from "./geometryPreview.js";
 import { Ajv, type ValidateFunction } from "ajv";
 import { z } from "zod";
 import registry from "../vendor/mushy-author/registry/pieces-registry.json" with { type: "json" };
@@ -16,7 +17,7 @@ const graph = z.strictObject({
 });
 const connection = z.strictObject({ from: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,39}\.[A-Za-z][A-Za-z0-9_]{0,39}$/) });
 type Node = z.infer<typeof graph>["nodes"][number];
-type Port = { type?: string; $ref?: string; items?: Port; "x-leaf-unit"?: string };
+type Port = { minItems?: number; maxItems?: number; type?: string; $ref?: string; items?: Port; "x-leaf-unit"?: string };
 type Verb = typeof registry.verbs[number];
 
 function shape(port: Port): string {
@@ -116,6 +117,40 @@ export function composeOperations(raw: string) {
     dependencies.delete(id);
     for (const deps of dependencies.values()) deps.delete(id);
   }
+  // Preview only pure operations. Preserve the runtime recheck list even when
+  // a preview succeeds, since the host must validate its own actual results.
+  const values = new Map<string, unknown>();
+  const preview = [];
+  for (const id of order) {
+    const { node, verb } = known.get(id)!;
+    const args = { ...node.args };
+    const inputs = new Map<string, Port>(Object.entries(verb.args.properties));
+    let resolved = true;
+    for (const [key, arg] of Object.entries(args)) {
+      const link = connection.safeParse(arg);
+      if (!link.success) continue;
+      const source = link.data.from;
+      if (!values.has(source)) {
+        resolved = false;
+        continue;
+      }
+      const value = values.get(source);
+      const target = inputs.get(key)!;
+      if (value instanceof GridPoints) {
+        if (value.count < (target.minItems ?? 0) || value.count > (target.maxItems ?? Infinity))
+          return reject(id + "." + key, "Grid point count outside input limits from " + source);
+      } else if (!checkValue(target)(value)) {
+        return reject(id + "." + key, "Resolved input outside schema limits from " + source);
+      }
+      args[key] = value;
+    }
+    if (!resolved) continue;
+    const geometry = previewGeometry(node.op, args);
+    if (!geometry) continue;
+    if (geometry.error) return reject(id, geometry.error);
+    values.set(id + "." + geometry.field, geometry.value);
+    preview.push({ id, ...geometry.summary });
+  }
   return { ...meta, valid: true as const, host, version: result.data.version, units: result.data.units,
-    order, required_permissions: [...required], validate_after_resolution: connections };
+    order, preview, required_permissions: [...required], validate_after_resolution: connections };
 }
