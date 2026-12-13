@@ -220,7 +220,7 @@ it('does not read the default JWT storage for investor status in host mode', () 
 
 it('decodes UTF-8 browser JWT claims', () => {
   window.history.replaceState({}, '', '/app')
-  const claims = { sub: 'person', email: 'josÃ©@example.com' }
+  const claims = { sub: 'person', email: 'josé@example.com' }
   const payload = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(claims))))
   localStorage.setItem('leaf.jwt', `header.${payload}.signature`)
   expect(readAuthClaims()).toEqual(claims)
