@@ -48,3 +48,5 @@ dotnet $dll run harness/revit-compile/fixtures/pieces-demo --emulate
 
 Expect six floors and five model lines. Passing `{"probe_unsupported":true}` in
 an args file before `--emulate` should fail with zero Revit calls.
+
+After a Release build, run `node test/check_integration.mjs --revit` from web/ to verify selection and compare the checker output with the 3D preview fixture.
