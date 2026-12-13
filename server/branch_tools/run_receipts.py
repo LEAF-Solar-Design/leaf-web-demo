@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS branch_tool_run_receipts (
     kind TEXT NOT NULL CHECK (kind IN ('arrived', 'verify_failed', 'ran')),
     outcome TEXT CHECK (outcome IN ('ok', 'failed', 'cancelled')),
     plugin_version TEXT NOT NULL,
+    studio_device_code TEXT,
     duration_ms INTEGER CHECK (duration_ms BETWEEN 0 AND 600000),
     drawing_line TEXT CHECK (length(drawing_line) <= 1024),
     error_code TEXT CHECK (length(error_code) <= 64),
@@ -133,7 +134,10 @@ CREATE TABLE IF NOT EXISTS branch_tool_run_receipts (
 """
 
 
-def append(store, tenant_id, subject, name, version, receipt, *, now=None) -> bool:
+def append(store, tenant_id, subject, name, version, receipt, *, now=None, device_code=None) -> bool:
+    # Older clients omit this header. Never use it for authentication or idempotency.
+    if not isinstance(device_code, str) or not re.fullmatch("[0-9a-f]{12}", device_code):
+        device_code = None
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     occurred = datetime.fromisoformat(receipt["at"].replace("Z", "+00:00"))
     occurred = occurred if now - timedelta(days=7) <= occurred <= now + timedelta(minutes=5) else None
@@ -144,6 +148,9 @@ def append(store, tenant_id, subject, name, version, receipt, *, now=None) -> bo
         sqlite = isinstance(conn, sqlite3.Connection)
         if sqlite:
             conn.execute(_SQLITE_TABLE)
+            if not any(row[1] == "studio_device_code" for row in conn.execute(
+                    "PRAGMA table_info(branch_tool_run_receipts)")):
+                conn.execute("ALTER TABLE branch_tool_run_receipts ADD COLUMN studio_device_code TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS branch_tool_run_receipts_package_idx "
                          "ON branch_tool_run_receipts (tenant_id, name, version, receipt_id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS branch_tool_run_receipts_age_idx "
@@ -151,12 +158,13 @@ def append(store, tenant_id, subject, name, version, receipt, *, now=None) -> bo
         inserted = conn.execute(
             "INSERT INTO branch_tool_run_receipts (tenant_id, subject, idempotency_key, request_sha256, "
             "name, version, package_digest, kind, outcome, plugin_version, duration_ms, drawing_line, "
-            "error_code, error_message, occurred_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "error_code, error_message, occurred_at, received_at, studio_device_code) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (tenant_id, idempotency_key) DO NOTHING",
             (tenant_id, subject, receipt["receipt_id"], digest, name, version, receipt["package_digest"],
              receipt["kind"], receipt.get("outcome"), receipt["plugin_version"], receipt.get("duration_ms"),
              receipt.get("drawing"), error.get("code"), error.get("message"),
-             _iso(occurred) if sqlite and occurred else occurred, _stored_time(now) if sqlite else now),
+             _iso(occurred) if sqlite and occurred else occurred, _stored_time(now) if sqlite else now, device_code),
         )
         if inserted.rowcount == 0:
             row = conn.execute("SELECT request_sha256 FROM branch_tool_run_receipts "
@@ -191,7 +199,13 @@ def _error(row):
     return {"code": row["error_code"], "message": row["error_message"]} if row["error_code"] is not None else None
 
 
-def stage_view(store, tenant_id, name, version, digest) -> dict | None:
+def _event(row):
+    if row["kind"] == "ran" and row["outcome"] != "ok":
+        return "run_failed"
+    return {"arrived": "synced", "verify_failed": "verify_failed", "ran": "ran"}[row["kind"]]
+
+
+def stage_view(store, tenant_id, name, version, digest, *, viewer_subject=None) -> dict | None:
     with store._connection() as conn:
         if _missing(conn):
             return None
@@ -203,10 +217,16 @@ def stage_view(store, tenant_id, name, version, digest) -> dict | None:
     if not rows:
         return None
     newest = rows[0]
-    event = {"arrived": "synced", "verify_failed": "verify_failed", "ran": "ran"}[newest["kind"]]
-    if newest["kind"] == "ran" and newest["outcome"] != "ok":
-        event = "run_failed"
+    event = _event(newest)
     result = {"last_event": event, "at": _at(newest), "plugin_version": newest["plugin_version"]}
+    if viewer_subject and "studio_device_code" in newest.keys():
+        devices = {}
+        for row in rows:
+            code = row["studio_device_code"]
+            if row["subject"] == viewer_subject and code and code not in devices:
+                devices[code] = {"code": code, "event": _event(row), "at": _at(row)}
+        if devices:
+            result["devices"] = list(devices.values())
     arrived = next((row for row in rows if row["kind"] == "arrived"), None)
     failed = next((row for row in rows if row["kind"] == "verify_failed"), None)
     run = next((row for row in rows if row["kind"] == "ran"), None)

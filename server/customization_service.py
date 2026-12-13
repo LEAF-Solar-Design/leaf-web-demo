@@ -2712,7 +2712,7 @@ class CustomizationService:
             )
         except ToolRecordFieldError as exc:
             raise CustomizationServiceError("record_fields_invalid", 503) from exc
-        result = self.stage_status_change(change)
+        result = self.stage_status_change(change, viewer_subject=getattr(tenant, "subject", None))
         if (result["status"] == "staged" and change.state is ChangeState.STAGED
                 and change.change_kind in {"create", "revise"}):
             # Advisory UI hint only; the delete route re-checks role, tenant and state.
@@ -3013,7 +3013,7 @@ class CustomizationService:
         probe = getattr(self.store, "change_set_deleted", None)
         return bool(probe and probe(tenant_id=change.tenant_id, change_set_id=change.change_set_id))
 
-    def stage_status_change(self, change: ChangeSet) -> dict[str, Any]:
+    def stage_status_change(self, change: ChangeSet, *, viewer_subject: str | None = None) -> dict[str, Any]:
         if self._change_deleted(change):
             # A deleted built tool reports only its tombstone: no receipt, source or plan.
             return {
@@ -3150,6 +3150,7 @@ class CustomizationService:
                     try:
                         branch = run_receipts.stage_view(
                             self.store, change.tenant_id, publication["name"], publication["version"], digest,
+                            viewer_subject=viewer_subject,
                         )
                     except Exception as exc:
                         _LOG.warning("run_receipt_read_unavailable: exception=%s", type(exc).__name__)
