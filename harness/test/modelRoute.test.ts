@@ -16,6 +16,8 @@ import { AuthorLoop } from "../src/vendor/mushy-author/agent/authorLoop.js";
 import { setBranchCompileCheckForTests, setBranchCompileNet48CheckForTests } from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
 import { carriedFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
 import { runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
+import { withLeafStdProposal } from "../src/vendor/mushy-author/agent/leafStd.js";
+import { prepareBranchPackage } from "../src/vendor/mushy-author/registry/branchPackageSchema.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { createHarness } from "../src/server.js";
 import { FakeAgentRunner } from "../src/ports/fakes/fakeAgentRunner.js";
@@ -911,6 +913,30 @@ describe("compatible Branch authoring", () => {
       await expect(runBranchTargetSession({ ...input, ...extra }, { sdkImport })).rejects.toThrow("general route");
     }
     expect(submit).toHaveBeenCalledTimes(1);
+
+    // The manifest accepts only safe integers. Fractional defaults must reach Leaf_Num intact.
+    for (const [width, height, setback, defaults] of [
+      [2.5, 3, 0.75, { height: 3 }],
+      [2, 3.5, 1, { width: 2, setback: 1 }],
+      [4, 2, 0, { width: 4, height: 2, setback: 0 }],
+      [1.25, 2.75, 0.5, {}],
+    ] as const) {
+      submit.mockClear();
+      const request = description.replace("4 by 2", `${width} by ${height}`).replace("of 3", `of ${setback}`);
+      await runBranchTargetSession({ ...input, description: request }, { sdkImport });
+      expect(submit).toHaveBeenCalledTimes(1);
+      const { files } = prepareBranchPackage(withLeafStdProposal(submit.mock.calls[0][0]), "test");
+      const params = JSON.parse(files["tool.json"]).params;
+      expect(params.required).toEqual([]);
+      const visible: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries({ width, height, setback })) {
+        const property = params.properties[key];
+        expect(property.type).toBe("number");
+        if ("default" in property) visible[key] = property.default;
+        expect(files["main.csx"]).toContain(`Leaf_Num("${key}", ${value}d)`);
+      }
+      expect(visible).toEqual(defaults);
+    }
   });
 
   it("selects a static boundary example without copying tenant content", async () => {

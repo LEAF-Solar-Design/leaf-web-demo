@@ -28,7 +28,7 @@ export function roofProposal(text: string, name: string, env: NodeJS.ProcessEnv)
   const grid = roofGrid(text);
   if (!grid || !leafPiecesEnabled(env)) return;
   const { width, height, setback } = grid;
-  const number = (title: string, value: number) => ({ type: "number", title, default: value });
+  const number = (title: string, value: number) => Number.isSafeInteger(value) ? { type: "number", title, default: value } : { type: "number", title };
   return {
     name, version: "1.0.0",
     description: "Fit whole modules inside one rectangular ROOF outline and number them on PV in row order.",
