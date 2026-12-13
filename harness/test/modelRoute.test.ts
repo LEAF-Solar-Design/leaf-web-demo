@@ -903,6 +903,10 @@ describe("compatible Branch authoring", () => {
     expect(result.telemetry?.turns).toBe(0);
     expect(sdkImport).not.toHaveBeenCalled();
     const proposal = submit.mock.calls[0][0];
+    expect(proposal.name).toBe("roof-inset");
+    const unnamed = vi.fn();
+    await runBranchTargetSession({ ...input, toolName: undefined, submitBranchToolProposal: unnamed }, { sdkImport });
+    expect(unnamed.mock.calls[0][0].name).toBe("roof-setback-area");
     expect(proposal.params.properties.setback.default).toBe(5);
     expect(proposal.main_csx).toContain("Leaf_Setback(");
     expect(proposal.main_csx).not.toMatch(/Leaf_(Label|Add|Text)|DBText|MText/);

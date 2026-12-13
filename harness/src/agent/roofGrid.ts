@@ -74,16 +74,16 @@ function setbackProposal(name: string, distance: number) {
   };
 }
 
-export function roofProposal(text: string, name: string, env: NodeJS.ProcessEnv) {
+export function roofProposal(text: string, name: string | undefined, env: NodeJS.ProcessEnv) {
   if (!leafPiecesEnabled(env)) return;
   const distance = roofSetback(text);
-  if (distance) return setbackProposal(name, distance);
+  if (distance) return setbackProposal(name ?? "roof-setback-area", distance);
   const grid = roofGrid(text);
   if (!grid) return;
   const { width, height, setback } = grid;
   const number = (title: string, value: number) => Number.isSafeInteger(value) ? { type: "number", title, default: value } : { type: "number", title };
   return {
-    name, version: "1.0.0",
+    name: name ?? "roof-module-grid", version: "1.0.0",
     description: "Fit whole modules inside one rectangular ROOF outline and number them on PV in row order.",
     params: { type: "object", properties: {
       width: number("Module width", width), height: number("Module height", height),

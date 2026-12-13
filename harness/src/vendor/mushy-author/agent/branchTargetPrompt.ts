@@ -519,7 +519,7 @@ export async function runBranchTargetSession(
     // A supported new layout needs no model call. Use the same package validator,
     // vetted library injection, compiler and stage submission as the SDK.
     if (!archicad && !revit && !input.revision) {
-      const grid = roofProposal(input.description, input.toolName ?? "roof-module-grid", process.env);
+      const grid = roofProposal(input.description, input.toolName ?? undefined, process.env);
       if (grid) {
         await input.submitBranchToolProposal(grid);
         return { preview: grid.description, telemetry: {
