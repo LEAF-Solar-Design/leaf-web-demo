@@ -7,6 +7,10 @@
       "request": "Create a tool that draws a rectangular grid of solar modules starting at the origin. Use integer inputs rows, cols, width, height and gap. Draw closed module outlines on PV-MODULES and put centered labels M01, M02 and so on on PV-LABELS, numbering left to right and then upward. Return the module count.",
       "args": {"rows":3,"cols":4,"width":20,"height":10,"gap":5},
       "seed": {},
+      "replays": [{
+        "args": {"rows":2,"cols":3,"width":12,"height":8,"gap":2},
+        "assertions": [{"returns":6},{"geometry":{"grid":["PV-MODULES",0,0,3,2,12,8,14,10],"labels":["PV-LABELS","M",6]}}]
+      }],
       "assertions": [{"returns":12},{"geometry":{"grid":["PV-MODULES",0,0,4,3,20,10,25,15],"labels":["PV-LABELS","M",12]}}]
     },
     {

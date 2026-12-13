@@ -443,7 +443,7 @@ def verify(rows):
                 and all(r[k]==r["pieces"] for k in ("pieces_prompt","pieces_injected","pieces_load","pieces_used"))
                 and (not r["pieces"] or r.get("default_identical"))
                 and r["dry_run"] is True and r["cost_usd"]==0
-                and r["assertions_passed"]==r["assertions_total"]==27):
+                and r["assertions_passed"]==r["assertions_total"]==42):
             raise SystemExit("stub receipt failed for "+r["run_id"])
     print("PASS records=2 real_model_calls=0 published=0 lifecycle_changes=0 unset_equals_on=true")
 
