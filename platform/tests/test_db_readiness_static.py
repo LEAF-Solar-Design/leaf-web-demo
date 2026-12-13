@@ -704,7 +704,7 @@ def test_project_lifecycle_migration_unconditionally_declares_runtime_schema():
     assert db._REQUIRED_COLUMNS["project_files"] == {
         "file_id", "org_id", "project_id", "path", "media_type", "content",
         "content_sha256", "revision", "created_by_binding_id", "created_at",
-        "updated_at",
+        "updated_at", "plugin_history",
     }
     assert db._REQUIRED_COLUMNS["project_lifecycle_receipts"] == {
         "receipt_id", "org_id", "project_id", "action", "actor_binding_id",

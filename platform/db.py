@@ -407,7 +407,7 @@ _REQUIRED_COLUMNS = {
     "project_files": {
         "file_id", "org_id", "project_id", "path", "media_type", "content",
         "content_sha256", "revision", "created_by_binding_id", "created_at",
-        "updated_at",
+        "updated_at", "plugin_history",
     },
     "project_web_page_revisions": {
         "org_id", "project_id", "revision", "document", "digest", "actor_binding_id", "created_at",
