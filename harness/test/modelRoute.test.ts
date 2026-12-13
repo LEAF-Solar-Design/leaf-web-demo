@@ -880,6 +880,39 @@ describe("compatible Branch authoring", () => {
     return prompt as string;
   }
 
+  it("assembles fixed-size numbered roof panels before asking a model for code", async () => {
+    const description = "Build a reusable AutoCAD C# tool. Place 4 by 2 solar modules in a rectangular rooftop array "
+      + "inside the single closed axis-aligned ROOF outline. Leave a setback of 3 drawing units on every side. "
+      + "Draw the modules on PV from the lower left in rows. Label each module in placement order starting at 1 "
+      + "and report the count. Leave the source outline unchanged.";
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw new Error("general route"); });
+    const input: BranchAuthorInput = {
+      description, toolName: "pv-modules", systemPrompt: "", repoDir: process.cwd(),
+      grant: { kind: "api_key", apiKey: "fake-key" },
+      fsTenantRepo: {} as BranchAuthorInput["fsTenantRepo"], submitBranchToolProposal: submit,
+    };
+    const result = await runBranchTargetSession(input, { sdkImport });
+    expect(result.telemetry?.turns).toBe(0);
+    expect(sdkImport).not.toHaveBeenCalled();
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      name: "pv-modules", idempotent: false, main_csx: expect.stringContaining("Leaf_RectGrid("),
+    }));
+    const grid = submit.mock.calls[0][0];
+    expect(grid.params.properties).toMatchObject({
+      width: { default: 4 }, height: { default: 2 }, setback: { default: 3 },
+    });
+    expect(grid.main_csx).toContain("i < cells.Count");
+    for (const extra of [
+      { revision: { packagePath: "branch-tools/pv-modules", version: "1.0.0" } },
+      { target: "revit" as const }, { description: description + " Avoid skylights." },
+      { description: description.replace("4 by 2", "4 columns and 2 rows of") },
+    ]) {
+      await expect(runBranchTargetSession({ ...input, ...extra }, { sdkImport })).rejects.toThrow("general route");
+    }
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it("selects a static boundary example without copying tenant content", async () => {
     const prompt = await capture("tenant-private Polyline2d", "https://llm-mini.leafdesign.ai");
     expect(prompt).toMatch(/^shared prefix\s+Branch submission checklist/);
