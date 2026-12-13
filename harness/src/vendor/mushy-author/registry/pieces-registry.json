@@ -5,7 +5,7 @@
   "hosts": {
     "autocad": { "label": "AutoCAD", "units": "Lengths are drawing units (the drawing's INSUNITS); angles are degrees counterclockwise from +X.", "batch": "transactional: one run is one transaction, all or nothing." },
     "archicad": { "label": "Archicad", "units": "Lengths are metres; angles are degrees counterclockwise from +X.", "batch": "batched, fail loudly: no transaction, so a failed call stops the run and reports what already changed." },
-    "revit": { "label": "Revit", "units": "Lengths are feet (Revit internal units); angles are degrees counterclockwise from +X.", "batch": "transactional: one run is one Revit Transaction, all or nothing." }
+    "revit": { "label": "Revit", "units": "Lengths are metres; angles are degrees counterclockwise from +X.", "batch": "transactional: one run is one Revit Transaction, all or nothing." }
   },
   "rules": [
     { "id": "plain_values", "text": "No host value types cross the verb boundary: verbs take and return plain records (Point, Polyline), numbers, strings and Id handles, never Point3d, ObjectId or ElementId." },
@@ -98,8 +98,8 @@
       "errors": ["bad_arg", "locked", "host_error"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_EnsureLayer", "notes": "LayerTable; color applies only when the layer is created." },
-        "archicad": { "status": "planned", "impl": "Tapir layer attribute commands", "notes": "Verify the Tapir layer command before implementing." },
-        "revit": { "status": "planned", "impl": "Category.NewSubcategory", "notes": "Maps to a line-style subcategory." }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Layer.Ensure", "notes": "(string name, int color = 7) -> LeafLayer" },
+        "revit": null
       }
     },
     {
@@ -127,8 +127,8 @@
       "errors": ["bad_arg", "degenerate_geometry", "locked", "host_error"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Poly + Leaf_Add", "notes": "Layer is ensured when given; omitted layer means the current layer." },
-        "archicad": { "status": "implemented", "impl": "Archicad.CreatePolylines", "notes": "2D polyline on the current floor; z is ignored." },
-        "revit": { "status": "planned", "impl": "Document.Create.NewDetailCurve", "notes": "Detail lines in the active view." }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Draw.LwPolyline", "notes": "(IReadOnlyList<LeafPoint> points, bool closed = false, string? layer = null, int color = 256) -> string" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Draw.LwPolyline", "notes": "(IReadOnlyList<LeafPoint> points, bool closed = false, string? layer = null, int color = 256) -> string" }
       }
     },
     {
@@ -155,8 +155,8 @@
       "errors": ["bad_arg", "degenerate_geometry", "locked", "host_error"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Line + Leaf_Add", "notes": "" },
-        "archicad": { "status": "implemented", "impl": "Archicad.CreatePolylines", "notes": "Two-point polyline." },
-        "revit": { "status": "planned", "impl": "Document.Create.NewDetailCurve", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Draw.Line", "notes": "(LeafPoint start, LeafPoint end, string? layer = null, int color = 256) -> string" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Draw.Line", "notes": "(LeafPoint start, LeafPoint end, string? layer = null, int color = 256) -> string" }
       }
     },
     {
@@ -183,8 +183,8 @@
       "errors": ["bad_arg", "locked", "host_error"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Circle + Leaf_Add", "notes": "" },
-        "archicad": { "status": "planned", "impl": "Archicad.CreatePolylines", "notes": "Needs arc segments; the SDK wrapper takes straight segments only." },
-        "revit": { "status": "planned", "impl": "Arc.Create + NewDetailCurve", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Draw.Circle", "notes": "(LeafPoint center, double radius, string? layer = null, int color = 256) -> string" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Draw.Circle", "notes": "(LeafPoint center, double radius, string? layer = null, int color = 256) -> string" }
       }
     },
     {
@@ -213,8 +213,8 @@
       "errors": ["bad_arg", "degenerate_geometry", "locked", "host_error"],
       "hosts": {
         "autocad": { "status": "planned", "impl": "Arc", "notes": "No leaf-std piece yet." },
-        "archicad": { "status": "planned", "impl": "Archicad.CreatePolylines", "notes": "Needs arc segments." },
-        "revit": { "status": "planned", "impl": "Arc.Create + NewDetailCurve", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Draw.Arc", "notes": "(LeafPoint center, double radius, double startAngle, double endAngle, string? layer = null, int color = 256) -> string" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Draw.Arc", "notes": "(LeafPoint center, double radius, double startAngle, double endAngle, string? layer = null, int color = 256) -> string" }
       }
     },
     {
@@ -245,7 +245,7 @@
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Label / Leaf_LabelCell", "notes": "Leaf_Label appends text at the exact supplied anchor and returns its handle. Width 0 uses DBText baseline start; positive width uses MText top-left. Rotation is degrees. Leaf_LabelCell and center=true estimate centering using 0.6 times height per character." },
         "archicad": null,
-        "revit": { "status": "planned", "impl": "TextNote.Create", "notes": "" }
+        "revit": null
       }
     },
     {
@@ -275,8 +275,8 @@
       "errors": ["bad_arg", "degenerate_geometry", "locked", "host_error"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Poly(closed) + Leaf_Fill + Leaf_Add", "notes": "Fill uses a 4-corner Solid, so fill needs a 4-point outline until hatch lands." },
-        "archicad": { "status": "planned", "impl": "Archicad.CreateSlabs", "notes": "Slab or zone, declared per tool; use archicad.slab.create for an explicit slab." },
-        "revit": { "status": "planned", "impl": "FilledRegion.Create", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Draw.Region", "notes": "(IReadOnlyList<LeafPoint> outline, string @as, double thickness = 0, double level = 0, string? layer = null, string? name = null) -> string Use \"slab\" with positive thickness or \"zone\"." },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Draw.Region", "notes": "(IReadOnlyList<LeafPoint> outline, bool fill = false, string? layer = null, int color = 256) -> LeafRegion Outline only. Leave fill false." }
       }
     },
     {
@@ -305,8 +305,8 @@
       "errors": ["bad_arg", "not_found", "locked", "host_error"],
       "hosts": {
         "autocad": { "status": "planned", "impl": "BlockReference", "notes": "No leaf-std piece yet." },
-        "archicad": { "status": "planned", "impl": "Tapir object placement", "notes": "" },
-        "revit": { "status": "planned", "impl": "Document.Create.NewFamilyInstance", "notes": "" }
+        "archicad": null,
+        "revit": null
       }
     },
     {
@@ -331,7 +331,7 @@
       "errors": ["bad_arg", "cancelled", "host_error"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Each<T>(tr, ms, layer)", "notes": "Model-space scan; honors Ctx.Cancel. A missing layer returns no ids." },
-        "archicad": { "status": "planned", "impl": "Archicad.GetElements + Archicad.GetDetails", "notes": "Filter by layer from the details." },
+        "archicad": null,
         "revit": null
       }
     },
@@ -357,8 +357,8 @@
       "errors": ["bad_arg", "cancelled", "host_error"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Each<T>(tr, ms, layer)", "notes": "T is the AutoCAD class for the kind (lwpolyline -> Polyline)." },
-        "archicad": { "status": "implemented", "impl": "Archicad.GetElements", "notes": "lwpolyline and line map to PolyLine; other kinds are not_available." },
-        "revit": { "status": "planned", "impl": "FilteredElementCollector", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Select.ByKind", "notes": "(string kind, string? layer = null) -> List<string> Omit layer." },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Select.ByKind", "notes": "(string kind, string? layer = null) -> List<string> Omit layer. Supported kinds: line, lwpolyline, circle, arc." }
       }
     },
     {
@@ -382,8 +382,8 @@
       "errors": ["bad_arg", "cancelled", "host_error"],
       "hosts": {
         "autocad": { "status": "planned", "impl": "Leaf_ByHandle", "notes": "Today picks arrive as handle tool inputs resolved with Leaf_ByHandle." },
-        "archicad": { "status": "implemented", "impl": "Archicad.GetSelection", "notes": "" },
-        "revit": { "status": "planned", "impl": "UIDocument.Selection.GetElementIds", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Select.Picked", "notes": "(string? kind = null) -> List<string>" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Select.Picked", "notes": "(string? kind = null) -> List<string> Supported kinds: line, lwpolyline, circle, arc." }
       }
     },
     {
@@ -413,8 +413,8 @@
       "errors": ["bad_arg", "not_found", "host_error"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_ByHandle", "notes": "props carries center (Leaf_Center) and area for closed polylines (Leaf_Area)." },
-        "archicad": { "status": "implemented", "impl": "Archicad.GetDetails", "notes": "props carries the raw Tapir details." },
-        "revit": { "status": "planned", "impl": "Element.Parameters", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Entity.Props", "notes": "(string id) -> LeafEntity" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Entity.Props", "notes": "(string id) -> LeafEntity" }
       }
     },
     {
@@ -443,8 +443,8 @@
       "errors": ["bad_arg", "not_found", "locked", "host_error"],
       "hosts": {
         "autocad": { "status": "planned", "impl": "Entity.Layer / Entity.ColorIndex", "notes": "UpgradeOpen inside the run's transaction; no leaf-std piece yet." },
-        "archicad": { "status": "planned", "impl": "Tapir SetDetailsOfElements", "notes": "Limited; verify which fields Tapir accepts." },
-        "revit": { "status": "planned", "impl": "Element.ChangeTypeId / GraphicsStyle", "notes": "" }
+        "archicad": null,
+        "revit": null
       }
     },
     {
@@ -472,8 +472,8 @@
       "errors": ["bad_arg", "not_found", "locked", "host_error"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Move / Leaf_MoveClosedByLayer", "notes": "AutoCAD supports in-place moves (copy=false) only. Both helpers reject copy=true with ArgumentException before moving any entity. Leaf_Move returns the original handles. Leaf_MoveClosedByLayer moves only closed lightweight polylines on the named layer and returns the count. Never erase and redraw." },
-        "archicad": { "status": "implemented", "impl": "Archicad.Move", "notes": "Vector in metres." },
-        "revit": { "status": "planned", "impl": "ElementTransformUtils.MoveElements", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Entity.Move", "notes": "(IEnumerable<string> ids, double dx, double dy, double dz = 0, bool copy = false) -> List<string> Leave copy false." },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Entity.Move", "notes": "(IEnumerable<string> ids, double dx, double dy, double dz = 0, bool copy = false) -> List<string> Leave copy false." }
       }
     },
     {
@@ -497,8 +497,8 @@
       "errors": ["bad_arg", "locked", "host_error"],
       "hosts": {
         "autocad": { "status": "planned", "impl": "Entity.Erase", "notes": "No leaf-std piece yet." },
-        "archicad": { "status": "implemented", "impl": "Archicad.Delete", "notes": "" },
-        "revit": { "status": "planned", "impl": "Document.Delete", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Entity.Delete", "notes": "(IEnumerable<string> ids) -> int" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Entity.Delete", "notes": "(IEnumerable<string> ids) -> int" }
       }
     },
     {
@@ -526,8 +526,8 @@
       "errors": ["bad_arg"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Grid / Leaf_RectGrid", "notes": "Leaf_Grid uses explicit row and column counts. Leaf_RectGrid reads one axis-aligned roof rectangle and returns whole-cell origins inside an inset, rejecting invalid or empty fits and counts above maxCells." },
-        "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "Same code as AutoCAD once the shared library lands." },
-        "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Grid", "notes": "(LeafPoint origin, int rows, int cols, double dx, double dy) -> List<LeafPoint>" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Grid", "notes": "(LeafPoint origin, int rows, int cols, double dx, double dy) -> List<LeafPoint>" }
       }
     },
     {
@@ -552,8 +552,8 @@
       "errors": ["bad_arg", "degenerate_geometry"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Offset / Leaf_Setback", "notes": "Leaf_Offset returns one straight-edged convex closed ring. Positive expands, negative contracts. Leaf_Setback takes a positive inward distance, appends one closed boundary from one closed source on a layer, and returns its area in square drawing units. Unsupported or collapsed geometry is rejected." },
-        "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "" },
-        "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Offset", "notes": "(LeafPolyline polyline, double distance) -> List<LeafPolyline>" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Offset", "notes": "(LeafPolyline polyline, double distance) -> List<LeafPolyline>" }
       }
     },
     {
@@ -577,8 +577,8 @@
       "errors": ["bad_arg", "degenerate_geometry"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Area", "notes": "Takes a host Polyline today; the value form computes the same shoelace area. Leaf_Setback returns the new boundary's positive area directly." },
-        "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "" },
-        "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Area", "notes": "(LeafPolyline polyline) -> double" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Area", "notes": "(LeafPolyline polyline) -> double" }
       }
     },
     {
@@ -602,8 +602,8 @@
       "errors": ["bad_arg"],
       "hosts": {
         "autocad": { "status": "implemented", "impl": "Leaf_Center", "notes": "Takes an Entity today; the value form computes the same bounding-box center." },
-        "archicad": { "status": "planned", "impl": "shared host-free C#", "notes": "" },
-        "revit": { "status": "planned", "impl": "shared host-free C#", "notes": "" }
+        "archicad": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Center", "notes": "(IEnumerable<LeafPoint> points) -> LeafPoint" },
+        "revit": { "status": "implemented", "impl": "Ctx.Leaf.Geom.Center", "notes": "(IEnumerable<LeafPoint> points) -> LeafPoint" }
       }
     },
     {
@@ -629,7 +629,7 @@
       "errors": ["bad_arg", "degenerate_geometry", "host_error"],
       "hosts": {
         "autocad": null,
-        "archicad": { "status": "host_specific", "impl": "Archicad.CreateSlabs", "notes": "One slab per call; level is the Z of the reference plane." },
+        "archicad": { "status": "planned", "impl": "Ctx.Ac.CreateSlabs", "notes": "Available through Ctx.Ac only. No corresponding Ctx.Leaf method." },
         "revit": null
       }
     },
@@ -657,8 +657,35 @@
       "errors": ["bad_arg", "degenerate_geometry", "host_error"],
       "hosts": {
         "autocad": null,
-        "archicad": { "status": "host_specific", "impl": "Archicad.CreateWalls", "notes": "" },
+        "archicad": { "status": "planned", "impl": "Ctx.Ac.CreateWalls", "notes": "Available through Ctx.Ac only. No corresponding Ctx.Leaf method." },
         "revit": null
+      }
+    },
+    {
+      "name": "revit.floor.create",
+      "summary": "Create a floor from a closed outline at a level with a thickness (metres).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "outline": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 3, "maxItems": 100000 },
+          "thickness": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "m" },
+          "level": { "type": "number", "default": 0, "x-leaf-unit": "m" }
+        },
+        "required": ["outline", "thickness"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "id": { "$ref": "#/types/Id" } },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "host_specific", "impl": "Ctx.Leaf.Revit.Floor.Create", "notes": "(IReadOnlyList<LeafPoint> outline, double thickness, double level = 0) -> string Creates a physical floor." }
       }
     }
   ]

@@ -1,3 +1,5 @@
+import { piecesPromptFor } from "../registry/pieces.generated.js";
+
 export function revitTargetPrompt(toolName?: string): string {
   const prompt = `You author cad-tool-package v1 C# scripts for Leaf's Revit ScriptHost.
 Submit exactly one package through submitBranchToolProposal with name, version, description, params, returns,
@@ -22,6 +24,8 @@ Leaf.Revit API (batch operations where possible):
 - Ctx.Rv.GetElements(string elementType), Ctx.Rv.GetSelection(), Ctx.Rv.GetDetails(IEnumerable<ElementId> ids)
 - Ctx.Rv.Delete(IEnumerable<ElementId> ids), Ctx.Rv.Move(ids, dx, dy, dz = 0, copy = false)
 - Ctx.Rv.ZoomToFit(), Ctx.Rv.Call(string command, JsonObject? parameters = null)
+
+${piecesPromptFor("revit")}
 
 Worked example floor-bay (drawing.write, idempotent=false):
 tool.json params: {"type":"object","properties":{"width":{"type":"integer","default":5},"depth":{"type":"integer","default":2}}}
