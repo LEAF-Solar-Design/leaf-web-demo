@@ -2,6 +2,9 @@
 // allowlist (nothing reaches sdk.query unless the org's own api_key grant rides with it), the
 // exact SDK options produced (effort + adaptive thinking, never a token budget), and the
 // server-recorded stamp on turn_usage.
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import pieces from "../src/vendor/mushy-author/registry/pieces-registry.json" with { type: "json" };
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { ProviderSpend, ceiling, rates } from "../src/ports/impl/providerSpend.js";
@@ -195,6 +198,39 @@ describe("BYOK turns through the adapter and the SDK runner", () => {
     expect(queries[1]!.options).not.toHaveProperty("effort");
     expect(queries[1]!.options).not.toHaveProperty("thinking");
   });
+});
+
+it("returns versioned, host-filtered operation references without running tenant tools", async () => {
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  const source = readFileSync(new URL("../src/vendor/mushy-author/registry/pieces-registry.json", import.meta.url), "utf8");
+  const digest = createHash("sha256").update(source.replace(/\r\n/g, "\n")).digest("hex");
+  async function reference(query: string) {
+    const result = await loop["dispatchAllowed"]("catalog_search", { query }, {
+      session: { tenant_id: "fixture" },
+      catalogFor: async () => { throw new Error("unexpected tenant lookup"); },
+    } as never);
+    return JSON.parse(result.content);
+  }
+  for (const host of ["autocad", "archicad", "revit"] as const) {
+    const index = await reference("sdk:" + host);
+    const available = pieces.verbs.filter(v => v.hosts[host]?.status === "implemented");
+    expect(index.operations).toEqual(available.map(v => v.name));
+    for (const verb of available) {
+      const card = await reference("sdk:" + host + ":" + verb.name);
+      expect(card).toMatchObject({ reference_only: true, host, sha256: digest,
+        registryVersion: pieces.registryVersion, name: verb.name, binding: verb.hosts[host],
+        args: verb.args, returns: verb.returns });
+      expect(card.binding.impl).toBeTruthy();
+      expect(Object.keys(card.example_args)).toEqual(expect.arrayContaining(verb.args.required));
+      for (const [, name] of JSON.stringify(card).matchAll(/"#\/types\/(\w+)"/g)) {
+        expect(card.types[name!]).toBeDefined();
+      }
+    }
+  }
+  for (const query of ["sdk:constructor", "sdk:archicad:archicad.slab.create", "sdk:autocad:draw.arc",
+    "sdk:revit:draw.line:extra", "sdk:revit:__proto__"]) {
+    expect(await reference(query)).toEqual(expect.objectContaining({ reference_only: true, error: expect.any(String) }));
+  }
 });
 
 it("finds catalog operations by task vocabulary while keeping exact names and tenant scope", async () => {
