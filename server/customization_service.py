@@ -3307,6 +3307,8 @@ class CustomizationService:
             return True, cls._branch_failure_message(error["reason"], target=target)
         detail = error if isinstance(error, dict) else {}
         code = body.get("errorCode") or body.get("error_code") or detail.get("error_code")
+        if getattr(response, "status_code", None) == 503 and code == "local_model_unavailable":
+            return True, "The local model went offline. Retry the same request when it is back online."
         if getattr(response, "status_code", None) == 429 and code not in ("llm_quota_exhausted", "llm_rate_limited"):
             pinned = detail.get("message", body.get("message"))
             if isinstance(pinned, str) and cls._SDK_LIMIT.fullmatch(pinned):
