@@ -4,6 +4,20 @@ import selection from "./selectionRecipe.json" with { type: "json" };
 
 const countOnly = /^(?:(?:build|create|make) (?:me )?an? (?:read-only )?(?:archicad )?(?:tool|plugin) (?:to |that )?)?count(?:s)? (?:the )?(?:(?:currently )?selected (?:elements|objects)|(?:current )?selection) by (?:element )?type[.!]?$/i;
 
+// Only restore an exact standalone request after the conversation model has
+// chosen an ordinary new build. Never supply missing arguments or change target.
+export function preserveSelectionRequest(
+  args: Record<string, unknown>,
+  turn: { studioDirect?: boolean; planMode: boolean; selectionRequest?: string },
+) {
+  const text = turn.selectionRequest?.trim().replace(/\s+/g, " ");
+  if (!turn.studioDirect || turn.planMode || !text || !countOnly.test(text) ||
+      args.target !== "archicad" || (args.mode !== undefined && args.mode !== "build") ||
+      args.target_tool_name !== undefined || args.plan_confirmation_id !== undefined ||
+      typeof args.description !== "string" || !args.description.trim()) return args;
+  return { ...args, description: text };
+}
+
 export function selectionProposal(description: string, name?: string) {
   if (!countOnly.test(description.trim().replace(/\s+/g, " "))) return undefined;
   return {

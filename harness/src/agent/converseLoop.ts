@@ -15,6 +15,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { preserveSelectionRequest } from "./archicadRecipes.js";
 import { roofGrid, roofSetback } from "./roofGrid.js";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
 import { BuildPlan, PLAN_CONFIRMATION_TTL_S, PlanBuildRequest, Questions, TurnAnswers, planDigest, planModeEnabled } from "../ports/index.js";
@@ -794,6 +795,7 @@ export class ConverseLoop {
         approvedPlanId,
         projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
         studioDirect: isStudioDirect(input.contextPacket),
+        selectionRequest: input.text ?? undefined,
         roofRequest: input.text && (roofGrid(input.text) || roofSetback(input.text)) ? input.text : undefined,
         instantAssignment: input.instantAssignment,
         instantDrawingContext: input.instantDrawingContext,
@@ -1122,6 +1124,7 @@ export class ConverseLoop {
       approvedPlanId?: string;
       projectWithoutDrawing: boolean;
       studioDirect?: boolean;
+      selectionRequest?: string;
       roofRequest?: string;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
@@ -1482,6 +1485,7 @@ export class ConverseLoop {
         return err("propose a plan first and wait for approval");
       }
       // Preserve unambiguous dimensions before gate consultation and idempotency hashing.
+      if (tool === "author_tool") args = preserveSelectionRequest(args, instant);
       if (tool === "author_tool" && instant.studioDirect && !instant.planMode && instant.roofRequest &&
           args.target === "branch" && args.mode !== "one_off" && typeof args.description === "string" &&
           args.description.trim()) {
