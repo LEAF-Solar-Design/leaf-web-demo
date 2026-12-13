@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from leaf_platform import project_lifecycle as lifecycle
+from leaf_platform import db, project_lifecycle as lifecycle
 import leaf_platform.store as store
 
 
@@ -56,13 +56,13 @@ def test_api_cross_org_get_is_404_not_403(client, make_org):
     assert str(p_a.project_id) not in ids
 
 
-def test_retained_plugin_history(pg_isolated_schema, monkeypatch):
+def test_retained_plugin_history(monkeypatch):
     org, project, actor = uuid4(), uuid4(), uuid4()
     path = lifecycle.PLUGIN_SOURCE_PATH
-    with pg_isolated_schema.connect() as conn:
+    with db.connection() as conn, conn.transaction(force_rollback=True):
         # Inherit the migrated columns and defaults. The temporary copy has no
         # tenant foreign keys, so it cannot touch any existing project data.
-        conn.execute("CREATE TEMP TABLE project_files (LIKE project_files INCLUDING DEFAULTS)")
+        conn.execute("CREATE TEMP TABLE project_files (LIKE project_files INCLUDING DEFAULTS) ON COMMIT DROP")
         conn.execute(
             "ALTER TABLE pg_temp.project_files ADD CONSTRAINT project_files_scope_path_unique "
             "UNIQUE (org_id, project_id, path)"
