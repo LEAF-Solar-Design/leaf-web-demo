@@ -354,3 +354,39 @@ def test_other_host_and_unrelated_errors_stay_generic():
     empty = {"created": [], "updated": [], "erased": []}
     assert _grid_envelope(empty, host="revit")["error"]["error_code"] == "WORKITEM_FAILED"
     assert _grid_envelope(empty, code="script_error")["error"]["error_code"] == "WORKITEM_FAILED"
+
+
+def test_preview_package_identity_tracks_the_exact_staged_files(monkeypatch):
+    import io
+    import zipfile
+    from branch_tools.vendor.cad_tool_package.runner import package_digest
+
+    files = {"tool.json": b'{"name":"grid"}', "main.csx": b"return 1;",
+             "lib/leaf-std.csx": "// café".encode("utf-8")}
+
+    def source(*, package, **kwargs):
+        assert package
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            for name, data in files.items():
+                output.writestr("grid/" + name, data)
+        return archive.getvalue(), {
+            "Content-Disposition": 'attachment; filename="grid.zip"',
+            "X-Leaf-Package-Target": "branch", "X-Leaf-Source-Commit": "a" * 40,
+        }
+
+    def host(url, secret, tenant, payload):
+        assert {k: v.encode("utf-8") for k, v in payload["files"].items()} == files
+        return {"ok": False, "mode": "emulate", "error": "script_error", "package_digest": "0" * 64}
+
+    monkeypatch.setattr(customization_service, "_harness_misconfigured", lambda: False)
+    monkeypatch.setattr(customization_service, "_harness_config", lambda: ("test", ""))
+    monkeypatch.setattr(customization_service, "_host_run_post", host)
+    service = SimpleNamespace(stage_source=source)
+    args = dict(tenant=TENANT, change_set_id="stage", admit_review_call=lambda _: True)
+    expected = package_digest(files)
+    assert CustomizationService.stage_manifest(service, **args)["package_digest"] == expected
+    run = CustomizationService.host_test_run(service, args={}, units_per_m=1, **args)
+    assert run["package_digest"] == expected
+    files["lib/leaf-std.csx"] += b"!"
+    assert CustomizationService.stage_manifest(service, **args)["package_digest"] != expected
