@@ -1,4 +1,4 @@
-import { archicadGuide, selectionProposal } from "../src/agent/archicadRecipes.js";
+import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
 import { prepareBoundBranchPackage } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
 import { checkGridInputs } from "../src/agent/gridInputs.js";
 import { scorePackage } from "../scripts/piecesScore.js";
@@ -1124,6 +1124,21 @@ describe("Archicad recipe selection", () => {
       expect(sdkImport).toHaveBeenCalledOnce();
     }
     expect(selectionProposal("Do not count selected elements by type")).toBeUndefined();
+  });
+
+  it("preserves the Studio card through a paraphrased new build only",()=>{
+    const turn = { studioDirect:true, planMode:false, selectionRequest:"Count selected elements by type." };
+    const args = { target:"archicad", mode:"build", description:"Make an object summary" };
+    const restored = preserveSelectionRequest(args,turn);
+    expect(restored).toEqual({...args,description:turn.selectionRequest});
+    expect(selectionProposal(String(restored.description))?.capabilities).toEqual(["drawing.read"]);
+    for (const change of [{planMode:true},{studioDirect:false},{selectionRequest:turn.selectionRequest+" Export CSV."}])
+      expect(preserveSelectionRequest(args,{...turn,...change})).toBe(args);
+    for (const change of [{mode:"one_off"},{target:"branch"},{target:"revit"},{description:" "},
+      {target_tool_name:"existing"},{plan_confirmation_id:"approved"}]) {
+      const other = {...args,...change};
+      expect(preserveSelectionRequest(other,turn)).toBe(other);
+    }
   });
 
   it("only retrieves relevant static guidance",()=>{
