@@ -1933,6 +1933,17 @@ export class ConverseLoop {
       }
 
       case "drawing_state": {
+        if (args.what === "inspect" && typeof appRun.inspectDrawing === "function") {
+          const validOps = new Set(["layers", "blocks", "texts", "entities", "tables"]);
+          const rawOp = typeof args.op === "string" && validOps.has(args.op) ? args.op : "layers";
+          const fragment = await appRun.inspectDrawing(tenantId, ctx.session.drawing_id, {
+            op: rawOp as "layers" | "blocks" | "texts" | "entities" | "tables",
+            ...(typeof args.q === "string" && args.q ? { q: args.q } : {}),
+            ...(typeof args.layer === "string" && args.layer ? { layer: args.layer } : {}),
+            ...(typeof args.limit === "number" && Number.isFinite(args.limit) ? { limit: args.limit } : {}),
+          });
+          return ok(JSON.stringify(fragment));
+        }
         const what = args.what === "versions" || args.what === "checkout" ? args.what : "summary";
         const fragment = await appRun.getDrawingState(tenantId, ctx.session.drawing_id, what);
         return ok(JSON.stringify(fragment));
