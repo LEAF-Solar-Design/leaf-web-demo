@@ -7492,6 +7492,7 @@ export default function App() {
           onCannedPrompt={onCannedPrompt}
           onIndexChange={onTourStepChange}
           onExit={onTourExit}
+          decisionVisible={route?.tool === 'delete-marked-panel'}
           landed={tourLanded && !running && !routing}
           busy={running || routing}
           result={result}

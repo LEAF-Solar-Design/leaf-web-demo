@@ -96,10 +96,9 @@ export const TOUR_STEPS = [
   },
   {
     id: 'version',
-    title: 'Edits are versioned, your call',
-    body:
-      'Deleting a panel is a real write, so nothing auto-runs. Click Run in the ' +
-      'bar below, then confirm Run on the card to stage the next version.',
+    title: 'Remove one sample panel',
+    body: 'The sample starts with 2,345 panels. This edit creates a new version and keeps the original.',
+    confirmationHint: 'Choose Run on the delete-marked-panel card to remove one panel.',
     // The confirm strip is where the decision actually lives; fall back to the
     // dock before it mounts so the light is never on the wrong half of the screen.
     target: '.strip-decision, .bar-dock',
@@ -111,10 +110,8 @@ export const TOUR_STEPS = [
   },
   {
     id: 'undo',
-    title: 'Undo is one click',
-    body:
-      'History now lists both versions. Undo steps the drawing back and the panel ' +
-      'reappears. The write was staged, never destructive.',
+    title: 'Choose Undo in the version notice',
+    body: 'Undo restores the panel. If the notice has closed, open History to review the drawing versions.',
     target: '.bar-dock, .workspace-card',
     action: null,
   },

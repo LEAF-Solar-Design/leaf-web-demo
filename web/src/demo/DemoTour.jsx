@@ -144,6 +144,7 @@ export default function DemoTour({
   onIndexChange,
   onCannedPrompt,
   onExit,
+  decisionVisible = false,
   landed = false,
   busy = false,
   // The job controller's latest result envelope. The card reads the numbers
@@ -230,7 +231,7 @@ export default function DemoTour({
       window.removeEventListener('resize', measure)
       window.removeEventListener('scroll', measure, true)
     }
-  }, [measure, step, anchors, narrow])
+  }, [measure, step, anchors, narrow, decisionVisible])
 
   // --- fire the canned prompt once per beat --------------------------------
   const firedFor = useRef(null)
@@ -309,7 +310,7 @@ export default function DemoTour({
     if (!el) return
     const h = Math.round(Math.max(el.scrollHeight, el.getBoundingClientRect().height))
     if (h) setCardH((prev) => (prev === h ? prev : h))
-  }, [step, landed, typed, needsEffect, narrow, coachOpen, readoutKey, authorTimedOut])
+  }, [step, landed, typed, needsEffect, narrow, coachOpen, readoutKey, authorTimedOut, decisionVisible, busy])
 
   // NOTE: the tour deliberately does NOT own Escape. A capture-phase Esc listener
   // here terminated the whole walkthrough when the user only meant to dismiss the
@@ -429,7 +430,10 @@ export default function DemoTour({
         <div className="tour-card-wait" role="status" aria-live="polite">
           {needsEffect && !landed ? (step.action === 'author'
             ? authorWaitText
-            : 'Running it for real. Next unlocks when the result lands.') : ''}
+            : step.confirmationHint
+              ? (busy || typed !== step.prompt ? 'Preparing the sample edit…' : decisionVisible
+                ? step.confirmationHint : 'Look for the confirmation card. If it does not appear, go back one step and try again.')
+              : 'Running it for real. Next unlocks when the result lands.') : ''}
         </div>
 
         {readout && (!narrow || coachOpen) && (
