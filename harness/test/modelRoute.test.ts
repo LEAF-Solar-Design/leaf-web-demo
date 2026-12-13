@@ -1370,6 +1370,23 @@ describe("Revit footprint storeys recipe", () => {
     expect(pkg.files["main.csx"]).toBe(readFileSync(new URL("../revit-compile/fixtures/footprint-storeys/main.csx", import.meta.url), "utf8").replace(/\r\n/g, "\n"));
   });
 
+  it("uses the full building script for the selected footprint request, without dropping extra instructions", async () => {
+    const request = "Build me a plugin that turns a selected footprint into a two-story building with configurable floor heights, exterior walls, windows, floors and a roof.";
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("general route"); });
+    const contextPacket = { classifier_hint: { target: "revit" }, inline_authoring: { studio_direct: true } };
+    expect(storeyBuild({ sessionId: "s", tenantId: "t", text: request, contextPacket })).toBe(true);
+    await runBranchTargetSession({ ...input, description: request, submitBranchToolProposal: submit }, { sdkImport });
+    expect(sdkImport).not.toHaveBeenCalled();
+    expect(submit).toHaveBeenCalledTimes(1);
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "building-test", new Date(), input.toolName, "revit");
+    expect(pkg.files["main.csx"]).toBe(readFileSync(new URL("../revit-compile/fixtures/footprint-building/main.csx", import.meta.url), "utf8").replace(/\r\n/g, "\n"));
+    for (const extra of ["a pitched roof", "doors and a roof", "a roof with skylights", "a roof at 9 m"]) {
+      await expect(runBranchTargetSession({ ...input, description: request.replace("a roof", extra) }, { sdkImport }))
+        .rejects.toThrow("general route");
+    }
+  });
+
   it("does not use the recipe when the requested target, scope or revision differs", async () => {
     const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("general route"); });
     for (const extra of [

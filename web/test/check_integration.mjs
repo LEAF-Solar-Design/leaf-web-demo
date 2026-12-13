@@ -212,5 +212,28 @@ if (process.argv.includes('--revit')) {
   result.delta.created.forEach((e, i) => { e.uniqueId = 'element-' + i })
   assert.deepEqual(result.delta, readJson(join(ROOT, 'web/src/leafPlatform/__fixtures__/revit-footprint.json')))
   console.log('  ok  Revit selection, movement, deletion, invalid seeds and footprint geometry')
+  const building = JSON.parse(execFileSync('dotnet', [
+    checker, 'run', 'fixtures/footprint-building', '--emulate', '--seed', 'tests/footprint.json',
+  ], { cwd: revitDir, encoding: 'utf8' }))
+  const { buildSolids } = await import('../src/components/converse/revitSolids.js')
+  const { solids, skipped } = buildSolids(building.delta)
+  assert.equal(skipped, 0)
+  assert.equal(solids.length, 19)
+  assert.deepEqual(solids.map(mesh => mesh.userData.uniqueId), building.returned.elements)
+  const walls = building.delta.created.filter(e => e.type === 'Wall')
+  const windows = building.delta.created.filter(e => e.type === 'Window')
+  assert.equal(walls.length, 8)
+  assert.equal(windows.length, 8)
+  assert.deepEqual(new Set(windows.map(w => w.hostId)), new Set(walls.map(w => w.uniqueId)))
+  for (const pane of windows) {
+    const wall = walls.find(w => w.uniqueId === pane.hostId)
+    assert.deepEqual([pane.width, pane.height, pane.level], [1.2, 1.2, +(wall.level + 0.9).toFixed(6)])
+  }
+  const roof = solids.find(m => m.userData.type === 'Roof')
+  roof.geometry.computeBoundingBox()
+  const { min, max } = roof.geometry.boundingBox
+  assert.deepEqual([roof.userData.area, +min.z.toFixed(3), +max.z.toFixed(3)], [80, 6.2, 6.4])
+  console.log('  ok  Revit building, 19 visible elements, eight unique window hosts, flat roof at 6.2 m')
+
 }
 console.log('INTEGRATION_OK')
