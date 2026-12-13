@@ -200,6 +200,38 @@ describe("BYOK turns through the adapter and the SDK runner", () => {
   });
 });
 
+it("checks operation proposals through read-only search before any CAD action", async () => {
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  const grid = { id: "grid", op: "geom.grid", args: { origin: { x: 0, y: 0 }, rows: 2, cols: 3, dx: 5, dy: 4 } };
+  const center = { id: "center", op: "geom.center", args: { points: { from: "grid.points" } } };
+  const circle = { id: "circle", op: "draw.circle", args: { center: { from: "center.center" }, radius: 1 } };
+  const area = { id: "area", op: "geom.area", args: { polyline: { closed: true,
+    points: [{ x: 0, y: 0 }, { x: 3, y: 0 }, { x: 0, y: 4 }] } } };
+  async function plan(nodes: unknown[], permissions = ["drawing.write"], units = "drawing") {
+    const query = "sdk:compose:" + JSON.stringify({ version: 1, host: "archicad", units, permissions, nodes });
+    const result = await loop["dispatchAllowed"]("catalog_search", { query }, { session: { tenant_id: "fixture" } } as never);
+    return JSON.parse(result.content);
+  }
+  const overflow = await loop["dispatchAllowed"]("catalog_search", {
+    query: 'sdk:compose:{"version":1,"host":"archicad","units":"drawing","permissions":[],"nodes":' +
+      JSON.stringify([grid]).replace('"dx":5', '"dx":1e500') + '}',
+  }, { session: { tenant_id: "fixture" } } as never);
+  expect(JSON.parse(overflow.content)).toMatchObject({ valid: false, path: "graph" });
+  expect(await plan([circle, center, grid])).toMatchObject({ proposal_only: true, valid: true,
+    order: ["grid", "center", "circle"], required_permissions: ["drawing.write"],
+    validate_after_resolution: ["circle.center", "center.points"] });
+  expect(await plan([center, { ...grid, args: { ...grid.args, origin: { from: "center.center" } } }]))
+    .toMatchObject({ valid: false, error: expect.stringContaining("Cycle") });
+  expect(await plan([circle, center, grid], [])).toMatchObject({ valid: false, error: expect.stringContaining("drawing.write") });
+  expect(await plan([area, { ...circle, args: { center: { x: 0, y: 0 }, radius: { from: "area.area" } } }]))
+    .toMatchObject({ valid: false, path: "circle.radius", error: expect.stringContaining("units") });
+  expect(await plan([grid], [], "ft")).toMatchObject({ valid: false, path: "units" });
+  expect(await plan([grid, grid])).toMatchObject({ valid: false, path: "grid" });
+  expect(await plan([center])).toMatchObject({ valid: false, path: "center.points" });
+  expect(await plan([{ ...grid, args: { ...grid.args, rows: 0 } }])).toMatchObject({ valid: false, path: "grid.rows" });
+  expect(await plan([{ ...grid, op: "archicad.slab.create" }])).toMatchObject({ valid: false, path: "grid" });
+});
+
 it("returns versioned, host-filtered operation references without running tenant tools", async () => {
   const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
   const source = readFileSync(new URL("../src/vendor/mushy-author/registry/pieces-registry.json", import.meta.url), "utf8");
@@ -220,6 +252,9 @@ it("returns versioned, host-filtered operation references without running tenant
       expect(card).toMatchObject({ reference_only: true, host, sha256: digest,
         registryVersion: pieces.registryVersion, name: verb.name, binding: verb.hosts[host],
         args: verb.args, returns: verb.returns });
+      const proposal = { version: pieces.registryVersion, host, units: "drawing",
+        permissions: ["drawing.read", "drawing.write"], nodes: [{ id: "example", op: verb.name, args: card.example_args }] };
+      expect(await reference("sdk:compose:" + JSON.stringify(proposal))).toMatchObject({ valid: true, order: ["example"] });
       expect(card.binding.impl).toBeTruthy();
       expect(Object.keys(card.example_args)).toEqual(expect.arrayContaining(verb.args.required));
       for (const [, name] of JSON.stringify(card).matchAll(/"#\/types\/(\w+)"/g)) {

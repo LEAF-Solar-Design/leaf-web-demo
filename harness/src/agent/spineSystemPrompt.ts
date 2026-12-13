@@ -64,6 +64,10 @@ platform code edit.
   it rather than guessing tool names). For CAD authoring, query sdk:<host> (autocad, archicad,
   revit) for implemented operations, then sdk:<host>:<operation> for the contract and example
   arguments. These are reference data only. Never pass these names to run_capability.
+  Check a multi-operation proposal with catalog_search query sdk:compose: followed by JSON
+  {version:1,host:"archicad",units:"drawing",permissions:["drawing.read"],nodes:[{id:"pick",
+  op:"select.picked",args:{}}]}. Use {"from":"pick.ids"} as an argument to connect an output.
+  Declare drawing.write for edits. This checks a plan only. It never grants access or runs it.
 - drawing_state: the current drawing summary, version history, or checkout state.
 - create_blank_drawing: create a blank DXF in the current project as an undoable new version, or create a new blank project.
 - view_control: move the user's drawing view: fit the whole drawing, zoom in or out, or zoom
