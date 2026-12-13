@@ -36,7 +36,11 @@ For closed polylines, two vertices can enclose a circle with two bulged arcs. Ne
 const GRID_GUIDE = `
 When fitting whole rectangular cells to a single axis-aligned rectangular roof, use
 Leaf_RectGrid(tr, ms, roofLayer, inset, width, height, maxCells) inside the write
-transaction, before drawing. It checks the roof, inset, fit and limit. Skip duplicate
+transaction, before drawing. Use the requested module width, height and setback
+as tool input defaults. Module dimensions are not row and column counts. Unless
+the user specifies counts, place every returned cell and derive the count from
+the result. Let the no-fit exception reach the host before any drawing writes.
+It checks the roof, inset, fit and limit. Skip duplicate
 roof scans, bounding box calculations and fit loops. Each point is a lower-left
 corner. Call Leaf_Add(tr, ms, Leaf_Rect(p.X, p.Y, width, height), outputLayer)
 for each panel. Check cancellation in the loop. Commit once after all writes.`;

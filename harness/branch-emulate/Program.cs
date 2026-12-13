@@ -397,6 +397,11 @@ namespace LeafAutomation.BranchEmulate
                             error = "unsupported_api";
                             emulator.Note("unsupported_api", "Studio's AutoCAD emulator does not provide " + unsupported.Member + ".");
                             break;
+                        // Leaf_RectGrid rejects an empty fit before the placement loop.
+                        // Never forward arbitrary exception text to Studio.
+                        case ArgumentException fit when fit.Message == "no whole cell fits inside the inset":
+                            error = "grid_no_fit";
+                            break;
                         case OperationCanceledException _:
                         case LeafSolarDesign.ScriptHost.Run.ToolBudgetExceededException _:
                             error = "timeout";
