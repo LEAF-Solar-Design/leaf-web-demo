@@ -1825,7 +1825,8 @@ export class ConverseLoop {
     const names = SPINE_TOOL_NAMES.filter(name =>
       (instant.studioDirect !== true || name !== "customize_platform") &&
       (instant.planMode || name !== "propose_plan") &&
-      (!instant.planMode || instant.planApproved || name !== "finish_project"));
+      (!instant.planMode || instant.planApproved ||
+        (name !== "finish_project" && name !== "integration_import_original")));
     return { list: () => names, execute };
   }
 

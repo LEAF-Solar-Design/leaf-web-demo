@@ -13,6 +13,9 @@ import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { byokEffortOptions } from "../src/agent/byokEffort.js";
 import { validateConverseTurnInput } from "../src/server.js";
 import { studioDirectPrompt } from "../src/agent/spineSystemPrompt.js";
+import { OpenAiConverseRunner } from "../src/ports/impl/openaiConverseRunner.js";
+import { ConverseLoop } from "../src/agent/converseLoop.js";
+import { SPINE_TOOL_NAMES } from "../src/ports/index.js";
 import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
@@ -193,11 +196,45 @@ describe("BYOK turns through the adapter and the SDK runner", () => {
   });
 });
 
+it("sends exactly the tools available to this Studio turn to a compatible model", async () => {
+  const requests: Array<{ tools: Array<{name:string}> }> = [];
+  const runner = new OpenAiConverseRunner({
+    grant:{kind:"api_key",apiKey:"fixture"}, apiKey:"fixture", model:"fixture",
+    identity:{provider:"openai_compatible"}, promptBudgetChars:16000,
+    fetchImpl:async (_url, init)=>{
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({status:"completed",output:[{type:"message",content:[{type:"output_text",text:"done"}]}]});
+    },
+  });
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  for (const [studioDirect,planMode,planApproved] of [
+    [true,false,false],[true,true,false],[true,true,true],[false,false,false],
+  ] as const) {
+    const tools=loop["buildExecutor"]({tenant_id:"demo",session_id:"session"} as never,
+      "turn",{} as never,async()=>{}, {studioDirect,planMode,planApproved,projectWithoutDrawing:false});
+    const expected=SPINE_TOOL_NAMES.filter(name=>{
+      if (name==="customize_platform") return !studioDirect;
+      if (name==="propose_plan") return planMode;
+      if (name==="finish_project" || name==="integration_import_original") return !planMode || planApproved;
+      return true;
+    });
+    const input = {directStudio:studioDirect,systemPrompt:"Test",userMessage:"Build a counter",tools,
+      canUseTool:async()=>({behavior:"deny",message:"no"})} as unknown as ConverseRunInput;
+    for await(const _ of runner.run(input)) { /* drain */ }
+    expect(requests.at(-1)?.tools.map(t=>t.name).sort()).toEqual(expected.sort());
+  }
+  expect(requests).toHaveLength(4);
+});
+
 it("loads the mounted build schema upfront only for direct Studio authoring", async () => {
   const options: Record<string, unknown>[] = [];
+  const servers: string[][] = [];
   const sdk = {
     tool: (name: string) => ({ name }),
-    createSdkMcpServer: () => ({ type: "sdk", name: "spine", instance: {} }),
+    createSdkMcpServer: ({ tools }: { tools: { name: string }[] }) => {
+      servers.push(tools.map(tool => tool.name));
+      return { type: "sdk", name: "spine", instance: {} };
+    },
     query(args: { options: Record<string, unknown> }) {
       options.push(args.options);
       return (async function* () {
@@ -223,6 +260,7 @@ it("loads the mounted build schema upfront only for direct Studio authoring", as
     } as unknown as ConverseRunInput;
     for await (const _ of runner.run(input)) { /* drain */ }
   }
+  expect(servers).toEqual([["author_tool"], ["author_tool"], []]);
   expect(options).toHaveLength(3);
   const [direct, other, absent] = options;
   expect(direct!.systemPrompt).not.toEqual(other!.systemPrompt);
