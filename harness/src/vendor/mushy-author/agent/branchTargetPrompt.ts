@@ -19,6 +19,7 @@ import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API,
 
 import { repositoryReader } from "../../../agent/repositoryReader.js";
 import { selectionProposal, archicadGuide } from "../../../agent/archicadRecipes.js";
+import { storeyProposal } from "../../../agent/revitRecipes.js";
 import { roofProposal } from "../../../agent/roofGrid.js";
 import { compatibleBranchGuide } from "../../../agent/compatibleBranchGuide.js";
 import { integrationPrompt } from "../../../agent/integrationDefinitions.js";
@@ -520,9 +521,10 @@ export async function runBranchTargetSession(
     const targetLabel = archicad ? "Archicad" : revit ? "Revit" : "branch";
     // A supported new recipe needs no model call. Use the same package validator,
     // vetted library injection, compiler and stage submission as the SDK.
-    if (!revit && !input.revision) {
+    if (!input.revision) {
       const recipe = archicad
         ? selectionProposal(input.description, input.toolName)
+        : revit ? storeyProposal(input.description, input.toolName)
         : roofProposal(input.description, input.toolName ?? undefined, process.env);
       if (recipe) {
         await input.submitBranchToolProposal(recipe);

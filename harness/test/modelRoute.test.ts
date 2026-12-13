@@ -1,4 +1,4 @@
-import { selectionBuild } from "../src/agent/converseLoop.js";
+import { selectionBuild, storeyBuild } from "../src/agent/converseLoop.js";
 import { repositoryReader } from "../src/agent/repositoryReader.js";
 import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
 import { prepareBoundBranchPackage } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
@@ -1345,4 +1345,54 @@ it("narrows discovery only for explicit standalone Archicad selection builds", (
     { active_plugin: { tool_name: "existing" } },
     { inline_authoring: { studio_direct: true, plan_mode: true } }, { inline_authoring: {} },
   ]) expect(selectionBuild({ ...input, contextPacket: { ...contextPacket, ...change } })).toBe(false);
+});
+
+describe("Revit footprint storeys recipe", () => {
+  const description = "Build a Revit plugin that creates two storeys of floors and exterior walls from a selected footprint.";
+  const input: BranchAuthorInput = {
+    target: "revit", description, toolName: "perimeter-builder", repoDir: process.cwd(), systemPrompt: "",
+    grant: { kind: "api_key", apiKey: "unused" }, fsTenantRepo: {} as BranchAuthorInput["fsTenantRepo"],
+    submitBranchToolProposal: vi.fn(),
+  };
+
+  it("submits the exact tested script through the Revit validator with the approved name", async () => {
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
+    const result = await runBranchTargetSession({ ...input, submitBranchToolProposal: submit }, { sdkImport });
+    expect(result.telemetry).toMatchObject({ turns: 0, input_tokens: 0, output_tokens: 0 });
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "storeys-test", new Date(), input.toolName, "revit");
+    expect(pkg.manifest).toMatchObject({
+      name: input.toolName, capabilities: ["drawing.read", "drawing.write"], hosts: { revit_min: 2025 },
+      idempotent: false, params: { properties: { lowerHeight: { type: "number" }, upperHeight: { type: "number" } } },
+    });
+    expect(pkg.files["main.csx"]).toBe(readFileSync(new URL("../revit-compile/fixtures/footprint-storeys/main.csx", import.meta.url), "utf8").replace(/\r\n/g, "\n"));
+  });
+
+  it("does not use the recipe when the requested target, scope or revision differs", async () => {
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("general route"); });
+    for (const extra of [
+      { target: "archicad" as const }, { target: "branch" as const },
+      { revision: { version: "1.0.0", packagePath: "existing" } },
+      { description: description + " Add windows and a roof." },
+      { description: description.replace("two", "three") },
+      { description: description.replace("selected", "imported") },
+      { description: "Do not " + description },
+    ]) {
+      await expect(runBranchTargetSession({ ...input, ...extra }, { sdkImport })).rejects.toThrow("general route");
+    }
+  });
+
+  it("restores standalone Revit wording only for unambiguous new Studio builds", () => {
+    const contextPacket = { classifier_hint: { target: "revit" }, inline_authoring: { studio_direct: true } };
+    const turn = { sessionId: "s", tenantId: "t", text: description, contextPacket };
+    expect(storeyBuild(turn)).toBe(true);
+    expect(storeyBuild({ ...turn, text: "Build me a plugin that turns a selected footprint into two storeys of floors and walls." })).toBe(true);
+    expect(storeyBuild({ ...turn, text: "Create 2 stories of floors and walls from my selected footprint with adjustable floor heights" })).toBe(true);
+    expect(storeyBuild({ ...turn, classifierHint: { target: "archicad" } })).toBe(false);
+    expect(storeyBuild({ ...turn, images: [{ media_type: "image/png", data: "AA==" }] })).toBe(false);
+    expect(storeyBuild({ ...turn, contextPacket: { ...contextPacket, active_plugin: { tool_name: "existing" } } })).toBe(false);
+    expect(storeyBuild({ ...turn, contextPacket: { ...contextPacket, inline_authoring: { studio_direct: true, plan_mode: true } } })).toBe(false);
+  });
 });
