@@ -91,12 +91,19 @@ def test_retained_plugin_history(monkeypatch):
                 tenant, workspace, binding, path=path, **kwargs
             )["file"]
 
+        revision = lifecycle.get_plugin_source_revision
+        assert revision(org, project, actor) is None
         fid = UUID(save(0)["file_id"])
         for rev in range(1, 13):
             save(rev, expected_file_id=fid)
         with pytest.raises(lifecycle.LifecycleConflict):
             save(12)
         assert read()["prior_revisions"] == list(range(12, 2, -1))
+        assert revision(org, project, actor) == 13
+        assert revision(uuid4(), project, actor) is None
+        assert revision(org, uuid4(), actor) is None
+        with pytest.raises(lifecycle.LifecycleForbidden):
+            revision(org, project, uuid4())
         history = {"history_file": fid, "history_revision": 3}
         assert read(**history)["content"] == "3"
         assert read(history_file=fid, history_revision=2) is None

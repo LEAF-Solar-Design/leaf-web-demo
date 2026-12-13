@@ -229,6 +229,8 @@ it("loads the mounted build schema upfront only for direct Studio authoring", as
   const prompt = String(direct!.systemPrompt);
   expect(prompt).toContain("Import plugin");
   expect(prompt).toContain("Import to this project");
+  expect(prompt).toContain("project_material_context.imported_plugin_revision");
+  expect(prompt).toContain("do not infer that nothing was imported");
   expect(prompt).toContain("Project reference materials, drawing uploads and CAD sync do not import plugin source");
   expect(prompt).toContain("Draft a question with connections and source");
   expect(prompt).toContain("A compiled DLL alone cannot be edited");

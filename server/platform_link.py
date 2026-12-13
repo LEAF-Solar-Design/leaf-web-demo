@@ -289,7 +289,7 @@ def require_project_session_access(
 
 
 def read_turn_project_materials(tenant: Any, session_id: str, turn_id: str,
-                                max_age_s: float) -> Optional[Dict[str, Any]]:
+                                max_age_s: float, *, studio_direct: bool = False) -> Optional[Dict[str, Any]]:
     """Pure read projection inputs, bound to the verified active turn author.
 
     No subject argument or back-edge inference: queued callers must carry the
@@ -358,6 +358,11 @@ def read_turn_project_materials(tenant: Any, session_id: str, turn_id: str,
         "samples": reference_samples,
         "omitted_count": len(reference_rows) - len(reference_samples),
     }
+    if studio_direct:
+        from leaf_platform import project_lifecycle
+        revision = project_lifecycle.get_plugin_source_revision(*scope)
+        if revision is not None:
+            result["imported_plugin_revision"] = revision
     if authority() != scope:
         raise ProjectSessionForbidden("project context unavailable")
     return result

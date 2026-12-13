@@ -62,12 +62,12 @@ PROJECT_MATERIAL_CONTEXT_CHARS = 2400
 
 
 def _project_material_context(tenant: Any, session_id: str, turn_id: str,
-                              max_age_s: float) -> Optional[Dict[str, Any]]:
+                              max_age_s: float, *, studio_direct: bool = False) -> Optional[Dict[str, Any]]:
     import platform_link
 
     try:
         section = platform_link.read_turn_project_materials(
-            tenant, session_id, turn_id, max_age_s)
+            tenant, session_id, turn_id, max_age_s, studio_direct=studio_direct)
         if section is None:
             return None
         page = section["page"]
@@ -494,7 +494,7 @@ def build_packet(tenant_id: Any, drawing_id: str,
     if (project_principal is not None and str(project_principal) == str(tenant_id)
             and session_id and turn_id):
         section = _project_material_context(
-            project_principal, session_id, turn_id, turn_max_age_s)
+            project_principal, session_id, turn_id, turn_max_age_s, studio_direct=studio_direct)
         if section is not None:
             packet["project_material_context"] = section
 
