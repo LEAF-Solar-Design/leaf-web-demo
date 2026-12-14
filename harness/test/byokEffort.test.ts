@@ -216,6 +216,44 @@ it("keeps grid order and normalizes simple rings at large drawing offsets", () =
   expect(orientedRing({ points: [a, b, c], closed: false }).error).toMatch(/closed/);
 });
 
+it("supplies a bounded static reference before the user message without needing a catalog call", () => {
+  function turn(target: string, text: string) {
+    return { tenantId: "t", sessionId: "s", text, contextPacket: {
+      classifier_hint: { target }, inline_authoring: { studio_direct: true },
+    } };
+  }
+  const loop = (promptBudgetChars?: number) => new ConverseLoop({
+    runner: { promptBudgetChars },
+  } as unknown as ConstructorParameters<typeof ConverseLoop>[0]);
+  for (const [target, text, reference] of [
+    ["archicad", "In Archicad I need to cluster neighbouring objects even if a narrow gap separates them. What should I look up?", "sdk:groups:"],
+    ["revit", "Which operation gives me the area inside a polygon in Revit?", "sdk:revit:geom.area"],
+    ["branch", "Find a way to check for overlapping bounding boxes in AutoCAD.", "sdk:clashes:"],
+  ]) {
+    const input = turn(target, text + " PRIVATE_893");
+    const output = loop()["buildTurnPrompt"](input, null);
+    expect(output).toContain(reference);
+    expect(output.split("PRIVATE_893")).toHaveLength(2);
+    expect(output.endsWith("=== USER MESSAGE ===\n" + input.text)).toBe(true);
+    const plain = loop(1)["buildTurnPrompt"](input, null);
+    expect(plain).not.toContain(reference);
+    expect(Buffer.byteLength(output) - Buffer.byteLength(plain)).toBeLessThanOrEqual(640);
+    const priorMessages = [{ role: "user" as const, text: "Retain this prior question" }];
+    const withHistory = loop(plain.length + 125)["buildPromptWithinBudget"]({ ...input, priorMessages }, null, input.contextPacket, null);
+    expect(withHistory).toContain(priorMessages[0].text);
+    expect(withHistory).not.toContain(reference);
+  }
+  const base = turn("archicad", "Group adjacent elements");
+  for (const input of [
+    turn("archicad", "Count selected elements by type."), turn("branch", "Check adjacent boxes in Revit"),
+    turn("archicad", "Group elements " + "x".repeat(256)), turn("studio", "Group elements"),
+    turn("revit", "Render a landscape"), { ...base, classifierHint: { target: "branch" } },
+    { ...base, contextPacket: { ...base.contextPacket, active_plugin: { name: "current" } } },
+    { ...base, contextPacket: { ...base.contextPacket, inline_authoring: { studio_direct: true, plan_mode: true } } },
+    { ...base, answerLines: ["Group elements"] },
+  ]) expect(loop()["buildTurnPrompt"](input, null)).not.toContain("CAD REFERENCE");
+});
+
 it("finds host references and runnable preview examples without touching the tenant catalog", async () => {
   const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
   async function search(query: string) {
