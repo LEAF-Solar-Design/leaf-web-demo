@@ -1392,6 +1392,28 @@ describe("Revit footprint storeys recipe", () => {
     expect(pkg.files["main.csx"]).toBe(readFileSync(new URL("../revit-compile/fixtures/footprint-storeys/main.csx", import.meta.url), "utf8").replace(/\r\n/g, "\n"));
   });
 
+  it("binds just the requested building defaults and keeps extra requirements on the general route", async () => {
+    const base = "Build me a plugin that turns a selected footprint into a two-story building with configurable floor heights, exterior walls, windows, floors and a roof.";
+    const text = base + " Default the lower storey to 3.875 m and the upper storey to 4 m.";
+    const contextPacket = { classifier_hint: { target: "revit" }, inline_authoring: { studio_direct: true } };
+    const turn = { sessionId: "s", tenantId: "t", text, contextPacket };
+    expect(storeyBuild(turn)).toBe(true);
+    expect(storeyBuild({ ...turn, contextPacket: { ...contextPacket, active_plugin: { tool_name: "existing" } } })).toBe(false);
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("general route"); });
+    await runBranchTargetSession({ ...input, description: text, submitBranchToolProposal: submit }, { sdkImport });
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "building-defaults", new Date(), input.toolName, "revit");
+    const stock = readFileSync(new URL("../revit-compile/fixtures/footprint-building/main.csx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    expect(pkg.files["main.csx"]).toBe(stock.replace("?? 3.2,", "?? 3.875,").replace("?? 3.0 }", "?? 4.0 }"));
+    expect(pkg.files["tool.json"]).toContain("Defaults to 3.875.");
+    for (const other of [text + " Add doors.", text.replace("3.875", "2.399"), text.replace("4 m", "101 m"),
+      text.replace("3.875 m", "12 ft"), text.replace("3.875", "3.1234"), text.replace("a roof", "a pitched roof")]) {
+      expect(storeyBuild({ ...turn, text: other })).toBe(false);
+      await expect(runBranchTargetSession({ ...input, description: other }, { sdkImport })).rejects.toThrow("general route");
+    }
+  });
+
   it("uses the full building script for the selected footprint request, without dropping extra instructions", async () => {
     const request = "Build me a plugin that turns a selected footprint into a two-story building with configurable floor heights, exterior walls, windows, floors and a roof.";
     const submit = vi.fn();
