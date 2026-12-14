@@ -20,6 +20,7 @@ import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
 import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
 import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
+import { PIECES_MCP_TOOLS } from "../src/vendor/mushy-author/registry/pieces.generated.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import librarySchema from "../library/schema/library-entry.v1.schema.json" with { type: "json" };
 import { LIBRARY_INDEX } from "../src/agent/library/index.generated.js";
@@ -378,6 +379,25 @@ describe("library registry scope", () => {
   type Page = { readonly results: readonly { readonly ref: string }[]; readonly total: number; readonly next_cursor?: string };
   const top = (result: unknown) => (result as Page).results?.[0]?.ref;
   const UNAVAILABLE = '{"error":"unavailable","message":"No accessible library entry matches that reference."}';
+
+  it("resolves each pinned CAD contract and checks its example against the generated tool schema", () => {
+    const validator = new Ajv2020({ strict:false, allErrors:true });
+    const entries = LIBRARY_INDEX.entries.filter(e=>e.lowers_to);
+    expect(entries.map(e=>e.lowers_to!.replaceAll(".", "_")).sort())
+      .toEqual(PIECES_MCP_TOOLS.map(t=>t.name).sort());
+    for (const entry of entries) {
+      const ref = refOf(entry);
+      const tool = PIECES_MCP_TOOLS.find(t=>t.name===entry.lowers_to!.replaceAll(".", "_"))!;
+      const card = tenantA.inspect({ref, fields:["example","ports","lowers_to"]});
+      expect(card).toMatchObject({ref, digest:entry.digest, reference_only:true,
+        lowers_to:entry.lowers_to, ports:entry.ports, example:{args:expect.any(Object)}});
+      if (!("example" in card)) throw Error(ref);
+      const example = card.example as {args:Record<string,unknown>;note?:string};
+      const validate = validator.compile(tool.inputSchema);
+      expect(validate(example.args), ref+" "+validator.errorsText(validate.errors)).toBe(true);
+      if (entry.hosts.every(h=>h.status==="planned")) expect(example.note).toContain("Planned only");
+    }
+  });
 
   it("returns the required operations in the first five suggestions for known design tasks", () => {
     for (const [host,goal,ids] of [

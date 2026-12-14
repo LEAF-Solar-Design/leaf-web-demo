@@ -45,6 +45,8 @@
       "examples": [{"args": {"outline": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}]}}]
     },
     "place.insert": {
+      "version": "1.0.1",
+      "examples": [{"args": {"block": "SurveyMarker", "at": {"x": 0, "y": 0}}, "note": "Planned only. This example illustrates the schema. Do not call this operation."}],
       "drawing": "add",
       "avoid_when": ["Any current host: place.insert is planned on AutoCAD and unavailable on Archicad and Revit."]
     },
@@ -73,6 +75,8 @@
       "examples": [{"args": {"id": "<selected-id>"}, "note": "Replace <selected-id> with a verified selection ID."}]
     },
     "entity.set": {
+      "version": "1.0.1",
+      "examples": [{"args": {"id": "<selected-id>", "color": 3}, "note": "Planned only. This example illustrates the schema. Do not call this operation."}],
       "drawing": "modify",
       "avoid_when": ["Any current host: entity.set is planned on AutoCAD and unavailable on Archicad and Revit."]
     },
@@ -113,14 +117,20 @@
       "examples": [{"args": {"points": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}]}}]
     },
     "archicad.slab.create": {
+      "version": "1.0.1",
+      "examples": [{"args": {"outline": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}], "thickness": 0.2}, "note": "Planned only. This example illustrates the schema. Do not call this operation."}],
       "drawing": "add",
       "avoid_when": ["Any current host: archicad.slab.create is still planned; use the slab recipe fast path instead."]
     },
     "archicad.wall.create": {
+      "version": "1.0.1",
+      "examples": [{"args": {"start": {"x": 0, "y": 0}, "end": {"x": 6, "y": 0}, "height": 3, "thickness": 0.2}, "note": "Planned only. This example illustrates the schema. Do not call this operation."}],
       "drawing": "add",
       "avoid_when": ["Any current host: archicad.wall.create is still planned; use the wall recipe fast path instead."]
     },
     "revit.floor.create": {
+      "version": "1.0.1",
+      "examples": [{"args": {"outline": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}], "thickness": 0.2}, "note": "Use an outline without a repeated closing point. Thickness is in metres."}],
       "drawing": "add",
       "avoid_when": ["The target is not Revit; this verb exists only on Revit."]
     }
