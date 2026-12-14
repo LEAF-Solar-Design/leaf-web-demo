@@ -24,6 +24,7 @@ import { markAuthorBudgetExhausted, withAuthorCost } from "../src/ports/impl/age
 import { createBranchRoute } from "../src/ports/impl/openaiBranchRunner.js";
 import { execFileSync } from "node:child_process";
 import { AuthorLoop } from "../src/vendor/mushy-author/agent/authorLoop.js";
+import * as compilePort from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
 import { branchCompileCheck, setBranchCompileCheckForTests, setBranchCompileNet48CheckForTests } from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
 import { carriedFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
 import { BranchCompileRefusal, runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
@@ -2065,3 +2066,34 @@ describe("free grant: unbilled upstream errors and per-turn gateway keys", () =>
     expect(auth).toEqual(["Bearer " + turnKey, "Bearer " + turnKey]);
   });
 });
+
+it("records a replayable public lock on the staged project revision without adding a package file",async()=>{
+  const tenantRepo=new FakeTenantRepoProvider(FIXTURE);
+  const {dir}=await tenantRepo.bare("pin-test");
+  const loop=createHarness({
+    tenantRepo, agentRunner:new FakeAgentRunner(), broker:new FakeBrokerApsClient(), oauth:new FakeOAuthGrantProvider(),
+    customizationCoordination:{recordStaged:vi.fn(),authorizePublish:vi.fn()},
+  }).loop;
+  // Isolate the Git persistence contract from local CAD compiler availability.
+  const compiler=vi.spyOn(compilePort,"branchCompileCheck").mockResolvedValue({status:"accept",host:"archicad",ms:1,
+    summary:{pass:true,decision:"accept",errors:0}});
+  try {
+    const {base_commit}=await loop.ensureRepository("pin-test");
+    const request={target:"archicad" as const,changeSetId:"12345678-1234-4123-8123-123456789abc",
+      expectedBaseSha:base_commit,platformRelease:"r1",workspaceContractDigest:"d".repeat(64),idempotencyKey:"stage"};
+    const description="Build a read-only Archicad plugin to count selected elements by type.";
+    const {receipt}=await loop.stage("pin-test",description,request);
+    const git=(...args:string[])=>execFileSync("git",["-C",dir,...args],{encoding:"utf8"}).trim();
+    const sha=receipt.staged_commit;
+    const lock=JSON.parse(git("show","-s","--format=%(trailers:key=Studio-Library-Lock,valueonly)",sha));
+    expect(Object.keys(lock.entries)).toEqual(["leaf.recipe.archicad.selection-count"]);
+    expect(git("show","-s","--format=%(trailers:key=Studio-Package-SHA256,valueonly)",sha)).toMatch(/^[a-f0-9]{64}$/);
+    expect(git("diff","--name-only",base_commit,sha).split("\n").map(path=>path.split("/").at(-1)).sort())
+      .toEqual(["main.csx","tool.json"]);
+    expect((await loop.stage("pin-test",description,request)).receipt.staged_commit).toBe(sha);
+  } finally {
+    compiler.mockRestore();
+    if(dir.startsWith(join(tmpdir(),"leaf-tenant-bare-pin-test-")) && dir.endsWith("tenant.git"))
+      rmSync(dirname(dir),{recursive:true,force:true});
+  }
+},60000);

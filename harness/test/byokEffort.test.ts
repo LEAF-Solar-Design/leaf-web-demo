@@ -1216,3 +1216,29 @@ it("keeps explicit read-only selection builds identical to their fixed packages"
     expect(proposal).toEqual(fixedSelection(body));
   }
 });
+
+import { stagedPins } from "../src/agent/library/stagedPins.js";
+import { prepareBranchPackage } from "../src/vendor/mushy-author/registry/branchPackageSchema.js";
+import { branchPackageDigest } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
+
+it.each([
+  ["Count selected elements by type.","selection-count"],
+  ["Create a quantity schedule of selected elements by type.","selection-schedule"],
+  ["Check selected elements for possible clashes using 3D bounding boxes.","clash-report"],
+  ["Group selected glass panels by mark and actual size.","glass-schedule"],
+])("pins only the exact public package for %s",(description,suffix)=>{
+  const {manifest,files}=prepareBranchPackage(fixedSelection(description,"custom-name"),"private-session",new Date(0),"archicad");
+  const digest=branchPackageDigest(files);
+  const trailers=stagedPins("customer",{manifest,contents:files,package_digest:digest});
+  expect(trailers).toContain("Studio-Package-SHA256: "+digest);
+  expect(trailers).not.toMatch(/private-session|custom-name|customer/);
+  const {entries}=JSON.parse(trailers.split("Studio-Library-Lock: ")[1]!);
+  const id="leaf.recipe.archicad."+suffix;
+  expect(Object.keys(entries)).toEqual([id]);
+  expect(entries[id]).toEqual({version:expect.stringMatching(/^\d+\.\d+\.\d+$/),digest:expect.stringMatching(/^sha256:[a-f0-9]{64}$/),visibility:"public"});
+  expect(branchPackageDigest(files)).toBe(digest);
+  expect(stagedPins("customer",{manifest,contents:files,package_digest:"0".repeat(64)})).toBe("");
+  for(const contents of [{...files,"main.csx":files["main.csx"]+"\n"},{...files,"tool.json":files["tool.json"]+" "},{...files,"lib/extra.csx":"// custom"}]){
+    expect(stagedPins("customer",{manifest,contents,package_digest:branchPackageDigest(contents)})).toBe("");
+  }
+});
