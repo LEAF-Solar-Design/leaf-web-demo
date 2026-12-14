@@ -94,6 +94,10 @@ function storeyProposal(name: string | undefined, envelope: boolean, lower: numb
   };
 }
 
+export function matchStoreyEdit(text: string) {
+  return /^(?:change|set) (?:the )?(lower|upper) (?:storey|story|floor)(?: height)? to ([1-9]\d{0,2}(?:\.\d{1,3})?) ?m[.!]?$/i.exec(text.trim().replace(/\s+/g, " "));
+}
+
 // Narrow edits can reuse the verified building script only when the complete
 // package still matches the recipe, including any earlier height revisions.
 export function revitHeightRevision(input: {
@@ -104,7 +108,7 @@ export function revitHeightRevision(input: {
   if (input.target !== "revit" || !input.revision) return undefined;
   const { packagePath, version } = input.revision;
   const name = /^revit-tools\/([a-z0-9-]+)$/.exec(packagePath)?.[1];
-  const match = /^(?:change|set) (?:the )?(lower|upper) (?:storey|story|floor)(?: height)? to ([1-9]\d{0,2}(?:\.\d{1,3})?) ?m[.!]?$/i.exec(input.description.trim().replace(/\s+/g, " "));
+  const match = matchStoreyEdit(input.description);
   if (!name || (input.toolName !== undefined && input.toolName !== name) || !match) return undefined;
   const height = Number(match[2]);
   if (height < 2.4 || height > 100) throw new Error("Use a storey height from 2.4 to 100 m.");

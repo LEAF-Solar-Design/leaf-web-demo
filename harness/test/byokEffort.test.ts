@@ -18,7 +18,7 @@ import { byokEffortOptions } from "../src/agent/byokEffort.js";
 import { validateConverseTurnInput } from "../src/server.js";
 import { studioDirectPrompt } from "../src/agent/spineSystemPrompt.js";
 import { OpenAiConverseRunner } from "../src/ports/impl/openaiConverseRunner.js";
-import { ConverseLoop } from "../src/agent/converseLoop.js";
+import { ConverseLoop, storeyEdit } from "../src/agent/converseLoop.js";
 import { SPINE_TOOL_NAMES } from "../src/ports/index.js";
 import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
@@ -786,3 +786,31 @@ it.each(["context_length_exceeded", "local", "invalid_request", "persistent", "d
       expect(retry).toEqual(original);
     }
   });
+
+it("keeps direct Revit height edits on the active tool with the exact requested dimension", async () => {
+  const text = "Change the lower storey height to 3.8 m.";
+  const hint = { target: "revit", mode: "revise", target_tool_name: "footprint-building" };
+  const contextPacket = { inline_authoring: { studio_direct: true }, classifier_hint: hint };
+  const turn = { sessionId: "s", tenantId: "t", text, contextPacket };
+  const edit = storeyEdit(turn);
+  expect(edit).toEqual({ name: hint.target_tool_name, description: text });
+  expect(storeyEdit({ ...turn, text: "Set the upper floor to 4 m." })).toBeDefined();
+  expect(storeyEdit({ ...turn, text: text + " Add doors." })).toBeUndefined();
+  expect(storeyEdit({ ...turn, contextPacket: { ...contextPacket, classifier_hint: { target: "revit" } } })).toBeUndefined();
+  expect(storeyEdit({ ...turn, contextPacket: { ...contextPacket, inline_authoring: { studio_direct: true, plan_mode: true } } })).toBeUndefined();
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  const calls: unknown[] = [];
+  const tools = loop["buildExecutor"]({ tenant_id: "t", session_id: "s" } as never,
+    "turn", {} as never, async (type, data) => {
+      if (type === "tool_call") { calls.push(data); throw new Error("stop before gate"); }
+    }, { studioDirect: true, planMode: false, planApproved: false, projectWithoutDrawing: false,
+      selectionBuild: false, storeyEdit: edit });
+  const args = { target: "revit", target_tool_name: hint.target_tool_name, description: text };
+  for (const change of [{ target_tool_name: undefined }, { target_tool_name: "other" },
+    { target: "branch" }, { mode: "one_off" }, { description: "Change the lower storey height to 4 m." }]) {
+    expect(await tools.execute("author_tool", { ...args, ...change })).toMatchObject({ isError: true });
+  }
+  expect(calls).toHaveLength(0);
+  await expect(tools.execute("author_tool", args)).rejects.toThrow("stop before gate");
+  expect(calls).toHaveLength(1);
+});
