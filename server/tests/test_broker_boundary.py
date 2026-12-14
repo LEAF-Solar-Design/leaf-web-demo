@@ -1412,3 +1412,206 @@ def test_shipped_count_by_layer_resolves_locally():
     tool = {"name": "count-by-layer", "engine_op": "count_by_layer",
             "script": "engine/tools/count_by_layer.lsp"}
     assert str(tool_loader.resolve_local_file(tool)).endswith("count_by_layer.py")
+
+
+# --------------------------------------------------------------------------- #
+# F168 (tenancy): a turn bound to one drawing entity cannot write any other
+# record, and the broker's local subprocess tier needs both offline flags.
+# Restored from the retired test_entity_scope_containment,
+# test_entity_scope_admission and test_local_subprocess_sandbox
+# (git show 487d3726^).
+# --------------------------------------------------------------------------- #
+import hashlib  # noqa: E402
+from collections import OrderedDict  # noqa: E402
+from dataclasses import replace  # noqa: E402
+
+from fastapi import FastAPI  # noqa: E402
+
+from _drawing_provision import provision_drawing  # noqa: E402
+
+import agent_policy  # noqa: E402
+import deps  # noqa: E402
+import drawing_access  # noqa: E402
+import entity_scope  # noqa: E402
+import entity_scope_containment as scope  # noqa: E402
+import session_store  # noqa: E402
+from routers import agent as agent_router  # noqa: E402
+
+B = {"drawing_id": "demo", "base_version": 2,
+     "base_source_sha256": hashlib.sha256(b"source").hexdigest(),
+     "allowed_handles": ["2A"]}
+
+
+def panel(handle):
+    return {"handle": handle, "layer": "Panels", "closed": True,
+            "pts": [[0.0, 0.0, 7.0], [2.0, 0.0, 7.0],
+                    [2.0, 2.0, 7.0], [0.0, 2.0, 7.0]]}
+
+
+def intake():
+    return {"layers": ["Panels"], "polylines": [panel("2A"), panel("2B")]}
+
+
+def transform(handle="2A"):
+    return {"transforms": [{"handle": handle, "dx": 3, "dy": 4}]}
+
+
+def out_message(name):
+    return f"This change also affects {name}. Nothing was published."
+
+
+def wide_message(label):
+    return f"This change also affects the drawing's {label}. Nothing was published."
+
+
+def assert_exception(fn, reason, message):
+    with pytest.raises(scope.ContainmentRefusal) as caught:
+        fn()
+    assert caught.value.reason_code == reason
+    assert caught.value.message == message == str(caught.value)
+    assert not isinstance(caught.value, (ValueError, KeyError))
+
+
+def test_c1_plan_refuses_another_target():
+    assert_exception(lambda: scope.check_plan(B, transform("2B")),
+                     scope.REASON_OUT_OF_SCOPE, out_message("2B"))
+
+
+def test_c1_plan_refuses_an_addition():
+    assert_exception(lambda: scope.check_plan(B, {"added": [panel("C")]}),
+                     scope.REASON_OUT_OF_SCOPE, out_message("C"))
+
+
+def test_c1_plan_refuses_a_replacement():
+    assert_exception(lambda: scope.check_plan(B, {"removed": ["2A"], "added": [panel("C")]}),
+                     scope.REASON_OUT_OF_SCOPE, out_message("C"))
+
+
+@pytest.mark.parametrize("key,label", [("added_groups", "groups"),
+                                        ("removed_groups", "groups"),
+                                        ("block_defs", "block definitions")])
+def test_c1_plan_refuses_drawing_wide_ops(key, label):
+    assert_exception(lambda: scope.check_plan(B, {key: [{}]}),
+                     scope.REASON_DRAWING_WIDE, wide_message(label))
+
+
+def test_c1_output_refuses_another_record():
+    after = intake()
+    after["polylines"][1]["pts"][0][0] += 1
+    assert_exception(lambda: scope.check_output_exact(B, intake(), after),
+                     scope.REASON_OUT_OF_SCOPE, out_message("2B"))
+
+
+BINDING = {"drawing_id": "drawing-a", "base_version": 1,
+           "base_source_sha256": "a" * 64, "allowed_handles": ["AB"]}
+MALFORMED = [None, {}, {**BINDING, "base_version": True},
+             {**BINDING, "allowed_handles": ["AB", "CD"]}]
+
+
+def broken(*args, **kwargs):
+    raise RuntimeError("store unavailable")
+
+
+@pytest.fixture
+def drawing_store(tmp_path, monkeypatch):
+    # _drawing_provision.drawing_store, requested explicitly here: importing it
+    # would make it autouse for every other test in this file.
+    monkeypatch.setattr(drawing_access, "_readability_cache", OrderedDict())
+    monkeypatch.setenv("LEAF_STORE_DIR", str(tmp_path / "drawings"))
+    monkeypatch.setenv("LEAF_GUEST_STORE_DIR", str(tmp_path / "guest-drawings"))
+    monkeypatch.setenv("LEAF_DRAWING_STORE", "legacy")
+    monkeypatch.setenv("LEAF_UPLOAD_STORE", "legacy")
+    monkeypatch.setenv("LEAF_BLOB_STORE", "filesystem")
+    monkeypatch.setenv("LEAF_DRAWING_MUTATIONS_ENABLED", "1")
+    monkeypatch.delenv("LEAF_DRAWING_MUTATIONS_FENCE_FILE", raising=False)
+    monkeypatch.setattr(deps, "APS_LIVE", False)
+
+
+@pytest.fixture
+def session(tmp_path, monkeypatch, drawing_store):
+    monkeypatch.setattr(session_store, "DB_PATH", tmp_path / "sessions.db")
+    monkeypatch.setattr(session_store, "_conn", None)
+    monkeypatch.setattr(session_store, "_store_mode", lambda: "legacy")
+    session_store.ensure_started()
+    provision_drawing("tenant-a", "drawing-a")
+    return session_store.get_or_create_session("tenant-a", "drawing-a")["session_id"]
+
+
+def start(session, data, turn="turn-1"):
+    session_store.append_event(session, turn, "turn_started", data)
+
+
+@pytest.mark.parametrize("data,status", [({}, None), ({"entity_scope": BINDING}, None),
+    ("missing", 403), ("failure", 403),
+    *[({"entity_scope": value}, 409) for value in MALFORMED]])
+def test_resolve_turn_binding_states(session, monkeypatch, data, status):
+    if data == "failure":
+        monkeypatch.setattr(session_store, "turn_started_data", broken)
+    elif data != "missing":
+        start(session, data)
+    if status:
+        with pytest.raises(entity_scope.ScopeError) as exc:
+            entity_scope.resolve_turn_binding(session, "turn-1", "tenant-a")
+        assert exc.value.status_code == status
+    else:
+        assert entity_scope.resolve_turn_binding(session, "turn-1", "tenant-a") == data.get("entity_scope")
+
+
+@pytest.fixture
+def gate_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEAF_APP_DISPATCH_SECRET", "scope-test-secret")
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "0")
+    monkeypatch.delenv("LEAF_AGENT_POLICY_FILE", raising=False)
+    for key, name in {
+        "LEAF_AGENT_KILL_FILE": "disabled", "LEAF_AGENT_APPROVALS_DIR": "approvals",
+        "LEAF_AGENT_GRANTS_FILE": "grants.json", "LEAF_AGENT_RATE_FILE": "rate.json",
+        "LEAF_AGENT_AUDIT": "audit.jsonl", "LEAF_AGENT_LEDGER": "ledger.jsonl",
+        "LEAF_AGENT_TENANTS_FILE": "tenants.json",
+    }.items():
+        monkeypatch.setenv(key, str(tmp_path / name))
+    # Exercise scope admission for every named action, including actions the
+    # shipped catalog disables before the scope gate is reached.
+    effective_action = agent_policy.effective_action
+    def enabled_action(*args, **kwargs):
+        action = effective_action(*args, **kwargs)
+        return replace(action, enabled=True) if action is not None else None
+    monkeypatch.setattr(agent_policy, "effective_action", enabled_action)
+    app = FastAPI()
+    app.include_router(agent_router.router)
+    return TestClient(app)
+
+
+def gate(client, session, action="author_tool", turn="turn-1"):
+    response = client.post("/internal/agent/gate", headers={
+        "X-Dispatch-Secret": "scope-test-secret"}, json={
+        "tenant_id": "tenant-a", "session_id": "harness-session", "turn_id": "harness-turn",
+        "authority_session_id": session, "authority_turn_id": turn,
+        "action": action, "args": {},
+    })
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("action", sorted(entity_scope.SCOPE_REFUSED_ACTIONS))
+def test_gate_refuses_each_mutating_action_for_a_scoped_turn(session, gate_client, action):
+    start(session, {"entity_scope": BINDING})
+    result = gate(gate_client, session, action)
+    assert result["decision"] == "deny"
+    assert result["reason"] == (
+        "entity_scope_mutation_unsupported: Entity-scoped turns can only read or run supported drawing writes.")
+
+
+def test_local_subprocess_requires_both_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LEAF_TOOL_SANDBOX_PROVIDER", " local-subprocess ")
+    monkeypatch.delenv("LEAF_SANDBOX", raising=False)
+    monkeypatch.setenv("LEAF_OFFLINE_MODE", " 1 ")
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", " LOCAL ")
+    assert tool_loader._sandbox_tier() == "subprocess"
+
+    monkeypatch.delenv("LEAF_OFFLINE_MODE")
+    assert tool_loader._sandbox_tier() == "invalid"
+    monkeypatch.setenv("LEAF_OFFLINE_MODE", "1")
+    monkeypatch.delenv("LEAF_RUNTIME_ENV")
+    assert tool_loader._sandbox_tier() == "invalid"
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "production")
+    assert tool_loader._sandbox_tier() == "invalid"

@@ -3,7 +3,9 @@
 
 Runs on pull requests only (``CODEBUILD_WEBHOOK_EVENT=PULL_REQUEST*``).
 Fails if a PR adds (``A``) any new test file that leaves the total tracked
-test file count in the repository above ``MAX_TEST_FILES`` (75).
+test file count in the repository above ``MAX_TEST_FILES`` (75), or adds or
+modifies (``A``/``M``) a test file while the total tracked test bytes exceed
+``MAX_TEST_BYTES``.
 
 Policy (``rules/test-invariants-only.md``):
   - Permanent CI tests protect invariants only (auth/RBAC/tenancy/secrets,
@@ -25,6 +27,8 @@ import sys
 from typing import Mapping, Sequence
 
 MAX_TEST_FILES = 75
+# Tracked test bytes after the 12-14 invariant restore (1,921,331) plus 10 percent.
+MAX_TEST_BYTES = 2_113_465
 
 _PY_TEST_RE = re.compile(r"^(?:test_.+|.+_test)\.py$")
 _JS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:[cm]?[jt]sx?)$")
@@ -68,18 +72,33 @@ def evaluate(
     added_files: Sequence[str],
     *,
     max_files: int = MAX_TEST_FILES,
+    file_sizes: Mapping[str, int] | None = None,
+    changed_files: Sequence[str] = (),
+    max_bytes: int = MAX_TEST_BYTES,
 ) -> dict:
-    """Pure policy decision: fail iff PR adds a test file pushing total > ceiling."""
+    """Pure policy decision: fail iff PR adds a test file pushing total > file ceiling,
+    or adds/modifies a test file while total test bytes > byte ceiling."""
     all_tests = sorted(p for p in (normalize_posix_path(f) for f in tracked_files) if is_test_file(p))
     added_tests = sorted(p for p in (normalize_posix_path(f) for f in added_files) if is_test_file(p))
+    changed_tests = sorted(p for p in (normalize_posix_path(f) for f in changed_files) if is_test_file(p))
     total = len(all_tests)
     exceeded = bool(added_tests) and total > max_files
+    total_bytes = None
+    bytes_exceeded = False
+    if file_sizes is not None:
+        sizes = {normalize_posix_path(k): v for k, v in file_sizes.items()}
+        total_bytes = sum(sizes.get(p, 0) for p in all_tests)
+        bytes_exceeded = bool(changed_tests) and total_bytes > max_bytes
     return {
-        "status": "fail" if exceeded else "pass",
+        "status": "fail" if exceeded or bytes_exceeded else "pass",
         "total_test_files": total,
         "max_test_files": max_files,
         "added_test_files": added_tests,
         "over_by": max(0, total - max_files),
+        "total_test_bytes": total_bytes,
+        "max_test_bytes": max_bytes,
+        "changed_test_files": changed_tests,
+        "bytes_over_by": max(0, (total_bytes or 0) - max_bytes),
     }
 
 
@@ -118,7 +137,22 @@ def list_tracked_files(repo_root: Path) -> list[str]:
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
-def list_added_files(repo_root: Path, base_ref: str | None = None) -> tuple[str | None, list[str]]:
+def tracked_file_sizes(repo_root: Path, tracked_files: Sequence[str]) -> dict[str, int]:
+    """On-disk byte size of each tracked test file (missing files count as 0)."""
+    sizes: dict[str, int] = {}
+    for path in tracked_files:
+        posix = normalize_posix_path(path)
+        if is_test_file(posix):
+            try:
+                sizes[posix] = (repo_root / posix).stat().st_size
+            except OSError:
+                sizes[posix] = 0
+    return sizes
+
+
+def list_added_files(
+    repo_root: Path, base_ref: str | None = None, diff_filter: str = "A",
+) -> tuple[str | None, list[str]]:
     resolved = detect_base_ref(repo_root, base_ref)
     if resolved is None:
         return None, []
@@ -126,15 +160,17 @@ def list_added_files(repo_root: Path, base_ref: str | None = None) -> tuple[str 
     anchor = mb.stdout.strip() if mb is not None and mb.stdout.strip() else None
     diff = None
     if anchor:
-        diff = _git(repo_root, "diff", "--name-status", "--diff-filter=A", "--no-renames", anchor, "HEAD")
+        diff = _git(repo_root, "diff", "--name-status", f"--diff-filter={diff_filter}", "--no-renames",
+                    anchor, "HEAD")
     if diff is None:
-        diff = _git(repo_root, "diff", "--name-status", "--diff-filter=A", "--no-renames", f"{resolved}...HEAD")
+        diff = _git(repo_root, "diff", "--name-status", f"--diff-filter={diff_filter}", "--no-renames",
+                    f"{resolved}...HEAD")
     if diff is None:
         return resolved, []
     added: list[str] = []
     for line in diff.stdout.splitlines():
         parts = line.split("\t", 1)
-        if len(parts) == 2 and parts[0].startswith("A"):
+        if len(parts) == 2 and parts[0][:1] in diff_filter:
             added.append(parts[1].strip())
     return resolved, added
 
@@ -177,7 +213,17 @@ def _self_test() -> int:
     r4 = evaluate(base_75 + noise, noise, max_files=75)
     assert r4["status"] == "pass" and r4["total_test_files"] == 75 and r4["added_test_files"] == [], r4
 
-    print("test-regrowth-guard: self-test PASS (4 assertions)")
+    # 5. Touching a test file while total test bytes exceed the byte ceiling fails;
+    #    the same tree passes when the PR touches no test file or stays under it.
+    sizes = {p: 100 for p in base_75}
+    r5 = evaluate(base_75, [], file_sizes=sizes, changed_files=[base_74[0]], max_bytes=7_499)
+    assert r5["status"] == "fail" and r5["total_test_bytes"] == 7_500 and r5["bytes_over_by"] == 1, r5
+    r6 = evaluate(base_75, [], file_sizes=sizes, changed_files=["server/app.py"], max_bytes=7_499)
+    assert r6["status"] == "pass", r6
+    r7 = evaluate(base_75, [], file_sizes=sizes, changed_files=[base_74[0]], max_bytes=7_500)
+    assert r7["status"] == "pass", r7
+
+    print("test-regrowth-guard: self-test PASS (7 assertions)")
     return 0
 
 
@@ -188,6 +234,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--base", default=None, help="Git base ref to diff against (default: origin/main).")
     parser.add_argument("--repo-root", default=None, help="Repository root directory.")
     parser.add_argument("--max-files", type=int, default=MAX_TEST_FILES, help=f"Hard ceiling (default: {MAX_TEST_FILES}).")
+    parser.add_argument("--max-bytes", type=int, default=MAX_TEST_BYTES,
+                        help=f"Hard byte ceiling (default: {MAX_TEST_BYTES}).")
     parser.add_argument("--force", action="store_true", help="Run even outside PULL_REQUEST* webhook events.")
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test and exit.")
     parser.add_argument("--json", action="store_true", help="Emit JSON result.")
@@ -214,7 +262,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     repo_root = Path(args.repo_root).resolve() if args.repo_root else Path(__file__).resolve().parents[2]
     tracked = list_tracked_files(repo_root)
     resolved_base, added = list_added_files(repo_root, args.base)
-    result = evaluate(tracked, added, max_files=args.max_files)
+    _, changed = list_added_files(repo_root, args.base, diff_filter="AM")
+    result = evaluate(tracked, added, max_files=args.max_files,
+                      file_sizes=tracked_file_sizes(repo_root, tracked), changed_files=changed,
+                      max_bytes=args.max_bytes)
     result["base"] = resolved_base
 
     if args.json:
@@ -224,12 +275,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     total = result["total_test_files"]
     ceiling = result["max_test_files"]
     added_tests = result["added_test_files"]
+    total_bytes = result["total_test_bytes"]
+    byte_ceiling = result["max_test_bytes"]
     if result["status"] == "pass":
         print(
-            f"test-regrowth-guard: PASS (total={total}/{ceiling}, "
+            f"test-regrowth-guard: PASS (total={total}/{ceiling}, bytes={total_bytes}/{byte_ceiling}, "
             f"added={len(added_tests)}, base={resolved_base or 'none'})"
         )
         return 0
+
+    if result["bytes_over_by"] and result["changed_test_files"]:
+        print(
+            f"test-regrowth-guard: FAIL: PR adds or modifies {len(result['changed_test_files'])} test file(s) "
+            f"while tracked test bytes are {total_bytes} (hard ceiling: {byte_ceiling}, "
+            f"over by {result['bytes_over_by']}). Trim or delete obsolete tests in this PR "
+            "(see rules/test-invariants-only.md).",
+            file=sys.stderr,
+        )
+        if not (added_tests and total > ceiling):
+            return 1
 
     print(
         f"test-regrowth-guard: FAIL — PR added {len(added_tests)} new test file(s), "

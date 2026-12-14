@@ -669,3 +669,125 @@ def test_api_cost_store_parity(monkeypatch, tmp_path):
     assert not overflow
     options = dict(now=now, recent_limit=5, truncated=False)
     assert summarize_cost(pg, **options) == summarize_cost(legacy, **options)
+
+
+# --------------------------------------------------------------------------- #
+# F168 (money): the Free plan monthly allowance gate and the E2B sandbox cost
+# meter. Restored from the retired test_free_allowance and test_e2b_cost_meter
+# (git show 487d3726^).
+# --------------------------------------------------------------------------- #
+import uuid  # noqa: E402
+from decimal import Decimal  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+import broker  # noqa: E402
+import e2b_cost_meter as meter  # noqa: E402
+import free_allowance as allowance  # noqa: E402
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true", " 1", "1 ", "01", "1"])
+def test_enforcement_requires_exact_one(monkeypatch, value):
+    monkeypatch.delenv("LEAF_FREE_ALLOWANCE_ENFORCE", raising=False)
+    assert allowance.enforcement_enabled() is False
+    if value is not None:
+        monkeypatch.setenv("LEAF_FREE_ALLOWANCE_ENFORCE", value)
+    assert allowance.enforcement_enabled() is (value == "1")
+    assert allowance.enforcement_enabled({"LEAF_FREE_ALLOWANCE_ENFORCE": value}) is (value == "1")
+
+
+@pytest.fixture
+def admission(monkeypatch):
+    calls = []
+    state = SimpleNamespace(monthly=0, daily=0, limit=1)
+
+    def count(kind, tenant_id):
+        calls.append((kind, tenant_id))
+        return getattr(state, kind)
+
+    usage = SimpleNamespace(
+        daily_run_limit_for=lambda tier: None if tier == "hosted_pro" else 20,
+        daily_quota_envelope=broker._get_usage().daily_quota_envelope,
+        daily_run_quota_check=lambda *_args: {"ok": True},
+    )
+    store = SimpleNamespace(
+        daily_live_run_count=lambda tenant: count("daily", tenant),
+        monthly_live_run_count=lambda tenant: count("monthly", tenant),
+    )
+    monkeypatch.setenv("LEAF_FREE_ALLOWANCE_ENFORCE", "1")
+    monkeypatch.setenv("LEAF_BROKER_STORE", "postgres")
+    monkeypatch.setattr(broker, "_get_usage", lambda: usage)
+    monkeypatch.setattr(broker, "_postgres_store", lambda: store)
+    monkeypatch.setattr(allowance, "load_monthly_limit", lambda: state.limit)
+    monkeypatch.setattr(broker, "_free_allowance_config_logged", False)
+    return state, calls
+
+
+@pytest.mark.parametrize("used,limit,refused", [(0, 1, False), (1, 1, True), (0, 0, True)])
+def test_monthly_preflight(admission, used, limit, refused):
+    state, calls = admission
+    state.monthly, state.limit = used, limit
+    result = broker._run_quota_preflight("tenant-a", "hosted_free", {"name": "solve"})
+    assert calls == [("daily", "tenant-a"), ("monthly", "tenant-a")]
+    if not refused:
+        assert result is None
+        return
+    env, status = result
+    assert status == 429
+    assert env["error_code"] == env["error"]["error_code"] == "quota_exceeded"
+    assert env["window"] == "month"
+    assert env["degraded_mode"] is False
+    assert env["limit"] == limit and env["used"] == used
+    assert env["tool"] == "solve"
+    assert f"the Free plan includes {limit} managed run(s) a month" in env["message"]
+
+
+ORG = "00000000-0000-4000-8000-000000000001"
+RATE = Decimal("0.000014")
+
+
+def receipt(**changes):
+    return {
+        "sandboxId": "sandbox-1",
+        "startedAt": "2026-10-22T10:00:00.000Z",
+        "stoppedAt": "2026-10-22T10:00:02.500Z",
+        **changes,
+    }
+
+
+@pytest.fixture
+def reset(monkeypatch):
+    monkeypatch.delenv("LEAF_COST_METERING", raising=False)
+    monkeypatch.delenv("LEAF_E2B_USD_PER_SECOND", raising=False)
+    for counter in ("skipped_unresolved", "skipped_invalid", "record_failed"):
+        monkeypatch.setattr(meter, counter, 0)
+    monkeypatch.setattr(meter, "_logged_error_classes", set())
+
+
+@pytest.fixture
+def store(reset):
+    # Load the actual shared key and validation functions, without opening a DB.
+    return meter._platform()[1]
+
+
+def test_exact_event(store):
+    facts = receipt()
+    event = meter.cost_event_from_receipt(ORG.upper(), facts, RATE)
+    assert event == {
+        "org_id": uuid.UUID(ORG), "addon": "e2b_exec", "mode": "managed",
+        "vendor": "e2b", "unit": "sandbox_seconds", "quantity": Decimal("2.500"),
+        "unit_cost_usd": RATE, "cost_usd": Decimal("0.000035"),
+        "cost_basis": "estimated",
+        "occurred_at": datetime(2026, 10, 22, 10, 0, 2, 500000, tzinfo=timezone.utc),
+        "provenance": {"source": "broker-e2b", "run_ref": "sandbox-1"},
+        "event_key": store.cost_event_key(ORG, "e2b_exec", "broker-e2b", "sandbox-1"),
+    }
+    assert str(event["quantity"]) == "2.500"
+    assert str(event["cost_usd"]) == "0.000035"
+    assert store.validate_cost_event(event) == event
+    assert facts == receipt()
+    assert meter.skipped_invalid == meter.skipped_unresolved == 0
+
+
+def test_half_up_rounding(store):
+    event = meter.cost_event_from_receipt(ORG, receipt(), Decimal("0.000001"))
+    assert str(event["cost_usd"]) == "0.000003"
