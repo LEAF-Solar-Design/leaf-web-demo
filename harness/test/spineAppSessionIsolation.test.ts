@@ -765,14 +765,69 @@ describe("local relay ownership and resource limits", () => {
       const lease = (await broker.claim(owner))!;
       vi.advanceTimersByTime(1000);
       async function* stalled() {
-        if (code === "idle_timeout") yield "first";
+        if (code === "idle_timeout") yield "data: first";
         await new Promise<void>(() => {});
       }
       const upload = broker.respond(owner, lease.requestId, lease.leaseToken, stalled());
-      if (code === "idle_timeout") expect((await stream.next()).value).toBe("first");
+      if (code === "idle_timeout") expect((await stream.next()).value).toBe("data: first");
       vi.advanceTimersByTime(code === "idle_timeout" ? 30_000 : 59_000);
       await expect(stream.next()).rejects.toMatchObject({ code });
       await expect(upload).rejects.toMatchObject({ code });
+    });
+
+    it.each(["first_token_timeout", "idle_timeout"])("forwards heartbeats without delaying %s", async code => {
+      const stream = broker.enqueue(owner, {})[Symbol.asyncIterator]();
+      const lease = (await broker.claim(owner))!;
+      const idle = code === "idle_timeout";
+      const heartbeat = [": ping\n", "\n", "event: ping\n", "id: 1\n", "retry: 1000\n", "data:  \r\n", "other\n"];
+      async function* heartbeats() {
+        if (idle) yield "data: first\n";
+        while (true) {
+          await new Promise<void>(resolve => setTimeout(resolve, 10_000));
+          yield* heartbeat;
+        }
+      }
+      const upload = broker.respond(owner, lease.requestId, lease.leaseToken, heartbeats());
+      if (idle) expect((await stream.next()).value).toBe("data: first\n");
+      for (let i = 0; i < (idle ? 2 : 5); i++) {
+        await vi.advanceTimersByTimeAsync(10_000);
+        for (const line of heartbeat) expect((await stream.next()).value).toBe(line);
+      }
+      vi.advanceTimersByTime(10_000);
+      await expect(stream.next()).rejects.toMatchObject({ code });
+      await expect(upload).rejects.toMatchObject({ code });
+    });
+
+    it("caps steady model output at 15 minutes from enqueue", async () => {
+      const stream = broker.enqueue(owner, {})[Symbol.asyncIterator]();
+      vi.advanceTimersByTime(1000);
+      const lease = (await broker.claim(owner))!;
+      async function* steady() {
+        while (true) {
+          yield "data: token\n";
+          await new Promise<void>(resolve => setTimeout(resolve, 10_000));
+        }
+      }
+      const upload = broker.respond(owner, lease.requestId, lease.leaseToken, steady());
+      await vi.advanceTimersByTimeAsync(15 * 60_000 - 1001);
+      expect((await stream.next()).value).toBe("data: token\n");
+      vi.advanceTimersByTime(1);
+      await expect(stream.next()).rejects.toMatchObject({ code: "total_timeout" });
+      await expect(upload).rejects.toMatchObject({ code: "total_timeout" });
+    });
+
+    it("forwards [DONE] and completes without waiting for upload EOF", async () => {
+      const stream = broker.enqueue(owner, {})[Symbol.asyncIterator]();
+      const lease = (await broker.claim(owner))!;
+      async function* complete() {
+        yield "data: token\n";
+        yield "data: [DONE]\r\n";
+        await new Promise<void>(() => {});
+      }
+      await broker.respond(owner, lease.requestId, lease.leaseToken, complete());
+      expect((await stream.next()).value).toBe("data: token\n");
+      expect((await stream.next()).value).toBe("data: [DONE]\r\n");
+      expect((await stream.next()).done).toBe(true);
     });
 
     it("frees a cancelled slot and invalidates the lease immediately", async () => {

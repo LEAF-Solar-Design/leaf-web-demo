@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 export interface RelayPair { tenantId: string; subject: string }
 type Claim = { requestId: string; leaseToken: string; body: unknown };
 type Code = "local_model_unavailable" | "first_token_timeout" | "idle_timeout"
-  | "too_large" | "cancelled" | "refused";
+  | "total_timeout" | "too_large" | "cancelled" | "refused";
 
 export class LocalRelayError extends Error {
   constructor(readonly code: Code) { super(code); }
@@ -110,6 +110,7 @@ export class LocalRelayBroker {
     const slot = this.slot(pair);
     if (slot.requests.size >= 4) throw new LocalRelayError("local_model_unavailable");
 
+    const totalDeadline = this.clock.now() + 15 * 60_000;
     let timer: NodeJS.Timeout | undefined;
     let timeout: Code;
     const abort = () => request.finish("cancelled");
@@ -117,9 +118,10 @@ export class LocalRelayBroker {
       id: randomUUID(), body: JSON.parse(json), lines: [], ended: false, deadline: 0,
       arm: (ms, code) => {
         if (timer !== undefined) this.clock.clearTimeout(timer);
-        timeout = code;
-        request.deadline = this.clock.now() + ms;
-        timer = this.clock.setTimeout(() => request.finish(code), ms);
+        const now = this.clock.now();
+        request.deadline = Math.min(now + ms, totalDeadline);
+        timeout = request.deadline === totalDeadline ? "total_timeout" : code;
+        timer = this.clock.setTimeout(() => request.finish(timeout), Math.ceil(request.deadline - now));
       },
       expire: () => {
         if (this.clock.now() >= request.deadline) request.finish(timeout);
@@ -212,10 +214,15 @@ export class LocalRelayBroker {
           request.finish("too_large");
           return;
         }
-        request.arm(30_000, "idle_timeout");
+        const payload = line.startsWith("data:") ? line.slice(5).trim() : "";
+        if (payload && payload !== "[DONE]") request.arm(30_000, "idle_timeout");
         request.lines.push(line);
         request.wake?.();
         request.wake = undefined;
+        if (payload === "[DONE]") {
+          request.finish();
+          return;
+        }
         // Bound queue overhead for streams made of many tiny SSE lines.
         if (request.lines.length >= 1024) {
           await new Promise<void>(resolve => { request.drained = resolve; });
