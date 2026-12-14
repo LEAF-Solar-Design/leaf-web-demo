@@ -48,6 +48,7 @@ import type {DurablePrivateNextViews} from "./projectBuild/durablePrivateNextVie
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
+import { localRelayBroker, LocalRelayError, MAX_LINE, MAX_STREAM } from "./localRelay/localRelayBroker.js";
 import { createServer as createHttpServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { AuthorLoop, AuthorLoopError, authorCostOf, authorSpendUnknown } from "./agent/authorLoop.js";
@@ -520,6 +521,35 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   if (status === 413) headers.connection = "close";
   res.writeHead(status, headers);
   res.end(payload);
+}
+
+// Keep line endings (including empty SSE separators) and decode only complete
+// lines, so a split UTF-8 sequence cannot change the relayed bytes.
+async function* relayLines(req: IncomingMessage): AsyncGenerator<string> {
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let total = 0;
+  let size = 0;
+  let parts: Buffer[] = [];
+  for await (const block of req.iterator({ destroyOnReturn: false })) {
+    const bytes: Buffer = block;
+    total += bytes.length;
+    if (total > MAX_STREAM) throw new LocalRelayError("too_large");
+    let start = 0;
+    while (start < bytes.length) {
+      const newline = bytes.indexOf(10, start);
+      const end = newline < 0 ? bytes.length : newline + 1;
+      size += end - start;
+      if (size > MAX_LINE) throw new LocalRelayError("too_large");
+      parts.push(bytes.subarray(start, end));
+      if (newline >= 0) {
+        yield decoder.decode(Buffer.concat(parts, size));
+        size = 0;
+        parts = [];
+      }
+      start = end;
+    }
+  }
+  if (size) yield decoder.decode(Buffer.concat(parts, size));
 }
 
 export type PublishErrorCode =
@@ -1210,8 +1240,38 @@ export function createHarness(ports: HarnessPorts, opts?: {
       // F5 caller-auth gate: every non-health route requires the shared secret when the
       // gate is enabled. Rejected BEFORE any body read, tenant resolution, or store touch,
       // so an unauthed caller can neither author, run, nor read/overwrite/delete a grant.
-      const denial = harnessAuthDenial(req, auth);
+      const relay = path.startsWith("/internal/local-llm/relay/");
+      const denial = harnessAuthDenial(req, relay ? { ...auth, enabled: true } : auth);
       if (denial) return send(res, 401, denial);
+
+      if (relay && method === "POST") {
+        res.setHeader("cache-control", "no-store");
+        try {
+          if (path === "/internal/local-llm/relay/claim") {
+            const controller = new AbortController();
+            // IncomingMessage also closes on normal body completion. After
+            // that point the response tracks disconnects during the poll.
+            req.once("close", () => { if (!req.complete) controller.abort(); });
+            res.once("close", () => controller.abort());
+            const { tenantId, subject, waitMs } = await readJsonBody(req, 16 * 1024, true);
+            if (typeof tenantId !== "string" || typeof subject !== "string" ||
+                typeof waitMs !== "number" || !Number.isFinite(waitMs)) throw new LocalRelayError("refused");
+            const claim = await localRelayBroker.claim({ tenantId, subject }, { waitMs, signal: controller.signal });
+            if (claim) return send(res, 200, claim);
+          } else {
+            const match = /^\/internal\/local-llm\/relay\/requests\/([^/]+)\/response$/.exec(path);
+            const token = req.headers["x-relay-lease"];
+            const tenantId = requestUrl.searchParams.get("tenantId");
+            const subject = requestUrl.searchParams.get("subject");
+            if (!match || !tenantId || !subject || typeof token !== "string") throw new LocalRelayError("refused");
+            await localRelayBroker.respond({ tenantId, subject }, match[1], token, relayLines(req));
+          }
+          res.writeHead(204).end();
+        } catch {
+          res.writeHead(409, { connection: "close" }).end();
+        }
+        return;
+      }
 
       const labRoutes: Record<string, { operation: string; cap: number; handle: typeof handleLabGeneration | typeof handleLabFence | typeof handleLabOps | typeof handleLabChanges }> = {
         "/lab/generation": { operation: "generation", cap: LAB_GENERATION_MAX_BODY_BYTES, handle: handleLabGeneration },
