@@ -586,7 +586,7 @@ if os.path.isdir(p):
 sys.stdout.write(base64.b64encode(buf.getvalue()).decode())
 """, timeout=180)
     else:
-        encoded = remote(f"cd {folder} && if [ -d {OUT_DIR}/{run_id} ]; then tar czf - -C {OUT_DIR} {run_id} | base64; fi",
+        encoded = remote(f"cd {folder} && if [ -d {OUT_DIR}/{run_id} ]; then COPYFILE_DISABLE=1 tar czf - -C {OUT_DIR} {run_id} | base64; fi",
                          timeout=180, job=run_id)
     return unpack_packages(out, run_id, base64.b64decode(encoded) if encoded else b"")
 
@@ -1347,6 +1347,15 @@ def self_test():
     generated = scripts + [MKTEMP, setup_script(folder), trial_command(folder, stub_row, 600)] + [
         base64.b64decode(re.search(r"echo (\S+) \| base64 -D", mini_argv(c, "studio-bench", 60)[-1]).group(1)).decode()
         for c in (MKTEMP, "exec 2>&1\n" + setup_script(folder), trial_command(folder, stub_row, 600))]
+    # macOS bsdtar adds AppleDouble ._ entries for files with extended attributes; the shape check refuses them.
+    fetched = []
+    real_remote = remote
+    globals()["remote"] = lambda command, **kw: fetched.append(command) or ""
+    try:
+        fetch_packages(Path(tempfile.mkdtemp()), "mac-mini", "/tmp/x", "S01-stub-baseline-r01")
+    finally:
+        globals()["remote"] = real_remote
+    results.append(("mini package tar omits AppleDouble entries", len(fetched) == 1 and "COPYFILE_DISABLE=1 tar czf" in fetched[0]))
     results.append(("no hard-coded mini paths", not any("/Volumes/MiniData" in c for c in generated)
                     and all(s.startswith(STORAGE) for s in scripts) and 'leaf-storage path --pinned "${MINI_ALLOC_TICKET:?}" cache' in generated[-2]))
     refuses_value = False
