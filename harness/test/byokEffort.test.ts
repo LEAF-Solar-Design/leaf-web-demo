@@ -216,6 +216,43 @@ it("keeps grid order and normalizes simple rings at large drawing offsets", () =
   expect(orientedRing({ points: [a, b, c], closed: false }).error).toMatch(/closed/);
 });
 
+it("groups touching and nearby bounds transitively with stable IDs and bounded pages", async () => {
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  async function search(boxes: unknown[], gap = 0, offset = 0) {
+    const query = "sdk:groups:" + JSON.stringify({ version: 1, units: "drawing", boxes, gap, offset });
+    const result = await loop["dispatchAllowed"]("catalog_search", { query }, { session: { tenant_id: "fixture" } } as never);
+    return JSON.parse(result.content);
+  }
+  const box = (id: string, x: number, y = 0) => ({ id, min: [x, y], max: [x + 1, y + 1] });
+  const boxes = [box("Z", 0), box("B", 1), box("A", 2.25), box("D", 3.5, 1.25)];
+  expect((await search(boxes)).groups).toBe(3);
+  const report = await search(boxes, 0.25);
+  expect(report).toMatchObject({ valid: true, preview_only: true, groups: 2, next_offset: null,
+    members: [{ id: "A", group: "A", size: 3 }, { id: "B", group: "A", size: 3 },
+      { id: "Z", group: "A", size: 3 }, { id: "D", group: "D", size: 1 }] });
+  expect(await search([...boxes].reverse(), 0.25)).toEqual(report);
+  expect((await search(boxes, 0.36)).groups).toBe(1);
+  const many = Array.from({ length: 37 }, (_, i) => box("E" + i, i));
+  const ids: string[] = [];
+  let offset = 0;
+  for (;;) {
+    const page = await search(many.reverse(), 0, offset);
+    expect(page.groups).toBe(1);
+    expect(page.members.length).toBeLessThanOrEqual(16);
+    for (const m of page.members) { expect(m.size).toBe(37); ids.push(m.id); }
+    if (page.next_offset === null) break;
+    expect(page.next_offset).toBeGreaterThan(offset);
+    offset = page.next_offset;
+  }
+  expect(ids).toEqual(many.map(b => b.id).sort());
+  const a = { id: "a", min: [0,0,0], max: [1,1,1] };
+  const b = { id: "b", min: [0,0,2], max: [1,1,3] };
+  expect((await search([a,b], 0.99)).groups).toBe(2);
+  expect((await search([a,b], 1)).groups).toBe(1);
+  for (const invalid of [await search([a,a]), await search([a,boxes[0]]), await search([a], -1),
+    await search([a], 0, 2), await search([{ ...a, max: a.min }])]) expect(invalid.valid).toBe(false);
+});
+
 it("indexes supplied bounds through read-only search and reconciles pages with exhaustive checks", async () => {
   const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
   async function search(boxes: unknown[], offset = 0) {
