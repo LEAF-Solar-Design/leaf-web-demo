@@ -1924,7 +1924,10 @@ class CustomizationService:
             # deployment never configured — so none of those spends a slot. A retry
             # that DOES reach here re-invokes the harness and so counts again,
             # which is why the unit is an attempt and not a change-set row.
-            author_quota.enforce(tenant_id, tier)
+            author_quota.enforce(
+                tenant_id, tier, authority_session_id=change.authority_session_id,
+                tool_target=change.tool_target,
+            )
             if budget_usd is None and credential_grant is None:
                 body = self._harness_stage(tenant_id, description, change)
                 return self._reconcile_staging(change, body)
@@ -2204,7 +2207,8 @@ class CustomizationService:
         if change.state is ChangeState.CREATED:
             try:
                 author_quota.enforce(
-                    tenant_id, tier, idempotency_key=change.change_set_id
+                    tenant_id, tier, idempotency_key=change.change_set_id,
+                    authority_session_id=change.authority_session_id, tool_target=change.tool_target,
                 )
             except (author_quota.AuthorQuotaExceeded,
                     author_quota.AuthorQuotaStoreError):
@@ -2673,6 +2677,9 @@ class CustomizationService:
                 author_quota.enforce(
                     tenant_id, entitlements.resolve_tier(tenant),
                     idempotency_key=f"stage-retry:{change_set_id}:{expected_version}:{expected_attempt}",
+                    authority_session_id=(authority_session_id
+                                          if authority_session_id == failed.authority_session_id else None),
+                    tool_target=failed.tool_target,
                 )
 
             self._authority().authorize_stage(
