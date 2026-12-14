@@ -1,3 +1,4 @@
+import { drawingSeed, footprintFile, outline, parseFootprint } from '../components/converse/revitFootprint.js'
 import footprintDelta from './__fixtures__/revit-footprint.json'
 import assert from 'node:assert/strict'
 import { Raycaster, Vector3 } from 'three'
@@ -218,7 +219,7 @@ it('does not read the default JWT storage for investor status in host mode', () 
 
 it('decodes UTF-8 browser JWT claims', () => {
   window.history.replaceState({}, '', '/app')
-  const claims = { sub: 'person', email: 'josé@example.com' }
+  const claims = { sub: 'person', email: 'josÃ©@example.com' }
   const payload = btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(claims))))
   localStorage.setItem('leaf.jwt', `header.${payload}.signature`)
   expect(readAuthClaims()).toEqual(claims)
@@ -368,4 +369,17 @@ it('orients window openings along an angled wall and omits unhosted or oversized
   const ray = new Raycaster(new Vector3(1.7, 4.6, 4.5), new Vector3(0.8, -0.6, 0))
   expect(ray.intersectObject(solids[0])).toHaveLength(0)
   expect(ray.intersectObject(solids[1])[0].object.parent).toBe(solids[1])
+})
+
+it('round-trips a concave Revit footprint without changing its area, heights or selection', () => {
+  const points = [[0, 0], [10, 0], [10, 4], [6, 4], [6, 8], [0, 8]]
+  const values = { lowerHeight: '3.5', upperHeight: '3' }
+  const saved = footprintFile([...points, points[0]], values)
+  const { text, heights } = parseFootprint(saved)
+  expect(heights).toEqual(values)
+  const seed = drawingSeed({ custom: true, text })
+  expect(seed.selectedIds).toEqual(['outline'])
+  expect(seed.polylines[0]).toEqual({ handle: 'outline', points: [...points, points[0]] })
+  expect(outline(seed.polylines[0].points).area).toBe(64)
+  expect(() => parseFootprint(JSON.stringify({ ...JSON.parse(saved), units: 'ft' }))).toThrow()
 })

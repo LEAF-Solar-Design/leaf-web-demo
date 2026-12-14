@@ -1,3 +1,5 @@
+import RevitFootprint from './RevitFootprint.jsx'
+import { drawingSeed } from './revitFootprint.js'
 import ProviderLimit, { providerFailure } from '../ProviderLimit.jsx'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { authHeaders, config, deleteAuthorStage, getAuthorStage, getAuthorStageSource, postReview, reviewContext, testRunAuthorStage, withdrawAuthorStage } from '../../api.js'
@@ -384,6 +386,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   // Staged host package: tool.json params form and the Studio emulator test run.
   const [toolSpec, setToolSpec] = useState(null) // { commit, fields } | { commit, error }
   const [paramValues, setParamValues] = useState({})
+  const [readingFootprint, setReadingFootprint] = useState(false)
   const [footprint, setFootprint] = useState({ enabled: false, width: '10', depth: '8' })
   const [hostRunBusy, setHostRunBusy] = useState(false)
   const [hostRun, setHostRun] = useState(null)
@@ -675,6 +678,10 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     }
   }
   const stagedCommit = receipt?.staged_commit
+  useEffect(() => {
+    setFootprint({ enabled: false, width: '10', depth: '8' })
+    setReadingFootprint(false)
+  }, [changeSetId, stagedCommit])
   const hostTestable = packageBuild && stage?.status === 'staged' && !!stagedCommit
   useEffect(() => {
     if (!visible || !hostTestable || toolSpec?.commit === stagedCommit) return
@@ -704,18 +711,12 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const toolFields = Array.isArray(currentToolSpec?.fields) ? currentToolSpec.fields : null
   const testInStudio = async event => {
     event.preventDefault()
-    if (hostRunBusy || !toolFields || !hostTestable) return
+    if (hostRunBusy || readingFootprint || !toolFields || !hostTestable) return
     let seed
     if (packageHost === 'revit' && footprint.enabled) {
-      const w = Number(footprint.width)
-      const d = Number(footprint.depth)
-      if (![w, d].every(n => n >= 0.01 && n <= 10000)) {
-        setHostRunError('Enter width and depth between 0.01 and 10000 metres.')
+      try { seed = drawingSeed(footprint) } catch (e) {
+        setHostRunError(e.message)
         return
-      }
-      seed = {
-        polylines: [{ handle: 'outline', points: [[0, 0], [w, 0], [w, d], [0, d], [0, 0]] }],
-        selectedIds: ['outline'],
       }
     }
     const built = paramArgs(toolFields, paramValues)
@@ -883,31 +884,24 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         </dd>
         <dt>Try it</dt><dd>
           {toolFields ? <form className="inline-host-run" aria-label="Tool inputs" noValidate onSubmit={testInStudio}>
-            {packageHost === 'revit' && <fieldset disabled={hostRunBusy}>
-              <legend>Test selection</legend>
-              <label><input type="checkbox" checked={footprint.enabled}
-                onChange={e => setFootprint({ ...footprint, enabled: e.target.checked })} /> Select a rectangular footprint</label>
-              {footprint.enabled && ['width', 'depth'].map(key => <label key={key}>
-                {key === 'width' ? 'Width (m)' : 'Depth (m)'}
-                <input type="number" step="any" min="0.01" max="10000" value={footprint[key]}
-                  onChange={e => setFootprint({ ...footprint, [key]: e.target.value })} />
-              </label>)}
-            </fieldset>}
+            {packageHost === 'revit' && <RevitFootprint key={stagedCommit} footprint={footprint}
+              setFootprint={setFootprint} fields={toolFields} values={paramValues} setValues={setParamValues}
+              busy={hostRunBusy || readingFootprint} setReading={setReadingFootprint} />}
             {toolFields.map(field => field.type === 'boolean'
               ? <label key={field.name} title={field.description || undefined}>
-                <input type="checkbox" name={field.name} checked={paramValues[field.name] === true} disabled={hostRunBusy}
+                <input type="checkbox" name={field.name} checked={paramValues[field.name] === true} disabled={hostRunBusy || readingFootprint}
                   onChange={e => setParamValues(previous => ({ ...previous, [field.name]: e.target.checked }))} /> {field.name}
               </label>
               : field.type ? <label key={field.name} title={field.description || undefined}>{field.name}
                 <input type={field.type === 'string' ? 'text' : 'number'} name={field.name}
-                  step={field.type === 'integer' ? 1 : 'any'} required={field.required} disabled={hostRunBusy}
+                  step={field.type === 'integer' ? 1 : 'any'} required={field.required} disabled={hostRunBusy || readingFootprint}
                   maxLength={field.type === 'string' ? PARAM_TEXT_LIMIT : undefined}
                   value={typeof paramValues[field.name] === 'string' ? paramValues[field.name] : ''}
                   onChange={e => setParamValues(previous => ({ ...previous, [field.name]: e.target.value }))} />
               </label>
                 : <p key={field.name}>{field.name}: set in {packageLabel}{field.required ? ' (required)' : ''}</p>)}
             <div className="inline-actions">
-              <button type="submit" className="chip-act" disabled={hostRunBusy}>
+              <button type="submit" className="chip-act" disabled={hostRunBusy || readingFootprint}>
                 {hostRunBusy ? 'Testing...' : 'Test in Studio'}</button>
               <button type="button" className="chip-neutral" onClick={downloadArchicadPackage}>Run in {packageLabel}</button>
             </div>
