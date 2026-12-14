@@ -657,14 +657,15 @@ def claim_admission_email(conn: Any, org_id: Any) -> Optional[Dict[str, Any]]:
 
 
 def record_admission_email_failure(
-    conn: Any, org_id: Any, attempted_at: datetime, *,
+    conn: Any, org_id: Any, *, generation: int, attempted_at: datetime,
     http_status: Optional[int] = None,
 ) -> None:
     with conn.transaction():
         conn.execute(
             f"UPDATE {WAITLIST_TABLE} SET email_status = 'failed', email_http_status = %s "
-            "WHERE org_id = %s AND email_attempted_at = %s AND email_status = 'sending'",
-            (http_status, _org_uuid(org_id), attempted_at),
+            "WHERE org_id = %s AND email_generation = %s AND email_attempted_at = %s "
+            "AND email_status = 'sending'",
+            (http_status, _org_uuid(org_id), generation, attempted_at),
         )
 
 
@@ -692,23 +693,17 @@ def pending_admission_emails(
 
 
 def mark_emailed(
-    conn: Any, org_id: Any, *, max_attempts: int = studio_credits.DEFAULT_MAX_ATTEMPTS,
+    conn: Any, org_id: Any, *, generation: int, attempted_at: datetime,
 ) -> bool:
-    """Stamp ``emailed_at`` on an admitted row once; True when this call did."""
-    org = _org_uuid(org_id)
-    attempts = studio_credits._attempts(max_attempts)
-
-    def operation(c: Any) -> bool:
-        with c.cursor() as cur:
-            updated = cur.execute(
-                f"UPDATE {WAITLIST_TABLE} SET emailed_at = now(), email_status = 'sent' "
-                "WHERE org_id = %s "
-                "AND admitted_at IS NOT NULL AND emailed_at IS NULL",
-                (org,),
-            )
-            return updated.rowcount == 1
-
-    return studio_credits._serializable(conn, operation, max_attempts=attempts)
+    """Stamp delivery only while the claimed attempt is still sending."""
+    with conn.transaction():
+        updated = conn.execute(
+            f"UPDATE {WAITLIST_TABLE} SET emailed_at = now(), email_status = 'sent' "
+            "WHERE org_id = %s AND email_generation = %s AND email_attempted_at = %s "
+            "AND email_status = 'sending' AND admitted_at IS NOT NULL AND emailed_at IS NULL",
+            (_org_uuid(org_id), generation, attempted_at),
+        )
+        return updated.rowcount == 1
 
 
 def _usd(value: Decimal) -> float:

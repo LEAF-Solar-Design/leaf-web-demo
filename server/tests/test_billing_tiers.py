@@ -801,7 +801,7 @@ def test_trial_mail_sends_once_and_marks_only_success(trial_mail, grant_ledger, 
     assert kwargs["json"]["to"] == ["recipient@example.org"]
     assert "$1.00" in kwargs["json"]["text"] and "&amp;" in kwargs["json"]["html"]
     grants.mark_emailed.assert_called_once_with(grants.claim_admission_email.call_args.args[0],
-                                                grant_ledger.org)
+                                                grant_ledger.org, generation=0, attempted_at=RESET)
     grant_ledger.stripe.load_secret.assert_called_once_with("test/resend")
     assert PLATFORM_KEY not in caplog.text and "recipient@example.org" not in caplog.text
 
@@ -847,6 +847,7 @@ def test_trial_mail_failure_keeps_only_status(trial_mail, failure, caplog):
     grants.mark_emailed.assert_not_called()
     grants.record_admission_email_failure.assert_called_once()
     assert grants.record_admission_email_failure.call_args.kwargs == {
+        "generation": 0, "attempted_at": RESET,
         "http_status": 429 if failure == "http" else None}
     assert all(token not in caplog.text for token in sensitive.split())
 
@@ -911,6 +912,7 @@ def test_trial_mail_retry_reuses_key_and_resend_changes_it(trial_mail, grant_led
     mail.send_pending()
     keys = [call.kwargs["headers"]["Idempotency-Key"] for call in post.call_args_list]
     assert keys == [f"trial-ready:{grant_ledger.org}:{generation}" for generation in (0, 0, 1)]
+    assert grants.mark_emailed.call_args.kwargs == {"generation": 1, "attempted_at": RESET}
 
 
 def test_trial_admin_non_ascii_waitlist_cursor_returns_422(trial_admin_app, monkeypatch):
