@@ -549,3 +549,75 @@ def test_grant_turn_finish_never_raises_and_alarms_a_replayed_overshoot(grant_le
     with caplog.at_level("ERROR", logger=paid.log.name):
         turn.finish({"total_cost_usd": 0.75, "cost_source": "provider"})
     assert "free_grant_settle_replayed" in caplog.text
+
+
+def test_own_key_is_one_rule_an_unmounted_anthropic_key_spends_the_grant(grant_ledger,
+                                                                         start_grant):
+    """A stored Anthropic key is an own key only when a turn would mount it
+    (plan studio_byok, status active). On plan none it is not: the turn
+    reserves the grant and carries the platform key, and the author gate and
+    ai_budget agree (the S3 critic finding)."""
+    g = grant_ledger
+    org = uuid.UUID(g.org)
+    g.anthropic.get_key_status.return_value = {"configured": True}
+    turn = start_grant()
+    assert isinstance(turn, paid.GrantTurn)
+    assert turn.gateway_headers() == {"X-Leaf-Gateway-Key": PLATFORM_KEY}
+    g.grants.reserve_grant_turn.assert_called_once()
+    assert paid._free_grant_org(object(), org) is True
+    assert paid._own_key_connected(object(), org) is False
+    # Active studio_byok plan: the Anthropic key is mounted, so it is an own key.
+    g.stripe.account_summary.return_value.update(plan="studio_byok", status="active")
+    assert paid._own_key_connected(object(), org) is True
+    assert paid._free_grant_org(object(), org) is False
+    g.stripe.account_summary.return_value["status"] = "past_due"
+    assert paid._own_key_connected(object(), org) is False
+    # Plan none with an OpenRouter key: unchanged, its own key, no grant.
+    g.stripe.account_summary.return_value.update(plan="none", status="active")
+    g.anthropic.get_key_status.return_value = {"configured": False}
+    g.openrouter.get_key_status.return_value = {"configured": True}
+    g.grants.reserve_grant_turn.reset_mock()
+    assert start_grant() is None
+    g.grants.reserve_grant_turn.assert_not_called()
+    assert paid._own_key_connected(object(), org) is True
+    # An unreadable Anthropic precedence on a mountable plan refuses uncharged.
+    g.openrouter.get_key_status.return_value = {"configured": False}
+    g.anthropic.get_key_status.side_effect = RuntimeError("vault down")
+    g.stripe.account_summary.return_value["plan"] = "studio_byok"
+    with pytest.raises(RuntimeError):
+        paid._own_key_connected(object(), org)
+
+
+def test_every_grant_turn_pins_its_route_no_cache(monkeypatch):
+    """No route cache: two consecutive grant turns for the same org each PUT
+    the gateway route, so a turn never runs on a route the owner switched."""
+    import broker_client
+    import requests
+
+    puts = []
+
+    def fake_put(url, *, json=None, headers=None, **_kw):  # noqa: A002 - requests' name
+        puts.append((url, json, dict(headers or {})))
+        return SimpleNamespace(status_code=200, json=lambda: {"choice": "gateway"})
+
+    monkeypatch.setattr(requests, "put", fake_put)
+    monkeypatch.setattr(broker_client, "harness_headers", lambda: {})
+
+    def no_db():
+        raise RuntimeError("no ledger in this test")  # finish logs; the sweeper owns it
+
+    monkeypatch.setattr(paid.platform_link, "platform_db", no_db)
+    org = uuid4()
+    for _ in range(2):
+        turn = paid.GrantTurn(org, uuid4(), Decimal("0.4"), PLATFORM_KEY,
+                              "deepseek/deepseek-v4.1-flash")
+        paid.ensure_grant_route("http://harness.invalid", org, turn)
+        turn.finish({}, no_model=True)
+    assert len(puts) == 2
+    assert all(url == f"http://harness.invalid/model-route/{org}" for url, _, _ in puts)
+    assert all(h["X-Leaf-Gateway-Key"] == PLATFORM_KEY for _, _, h in puts)
+    # A finished turn has no key: the PUT is refused, never sent unkeyed.
+    with pytest.raises(paid.GrantRefused) as refused:
+        paid.ensure_grant_route("http://harness.invalid", org, turn)
+    assert refused.value.status_code == 503
+    assert len(puts) == 2

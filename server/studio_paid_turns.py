@@ -7,8 +7,9 @@ Money path. Precedence in :func:`reserve_turn` (operator 2026-12-14):
    path, unchanged.
 3. ``plan == "none"`` with the Studio Lite free AI grant disabled: ``None``,
    exactly as before the grant existed.
-4. ``plan == "none"`` with ``LEAF_STUDIO_FREE_GRANT_ENABLED=1``: an org with a
-   connected OpenRouter BYOK key keeps its own key (``None``); otherwise a
+4. ``plan == "none"`` with ``LEAF_STUDIO_FREE_GRANT_ENABLED=1``: an org with
+   an own key (:func:`_own_key_connected`; on plan none that is only a
+   connected OpenRouter BYOK key) keeps it (``None``); otherwise a
    signed-in member of this org draws on its one $1 lifetime grant through a
    :class:`GrantTurn`, whose hold is the only thing that ever sends Leaf's
    platform OpenRouter key to the harness.
@@ -25,7 +26,6 @@ import math
 import os
 import re
 import threading
-import time
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
@@ -53,10 +53,11 @@ GATEWAY_KEY_HEADER = "X-Leaf-Gateway-Key"
 GRANT_TURN_REF_PREFIX = "free_grant:"
 PROVIDER_UNAVAILABLE = "provider_temporarily_unavailable"
 ROUTE_PUT_TIMEOUT_S = 10.0
-_ROUTE_OK_TTL_S = 60.0
 _GATEWAY_MODEL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._:-]{0,63}")
 _PLATFORM_KEY_RE = re.compile(r"sk-or-[\x21-\x7e]{14,506}")
-_route_lock = threading.Lock()
+# No route cache: every grant turn PUTs its route. This empty dict is never read
+# or written here; it remains only because test_studio_byok_redaction.py still
+# clears it. Delete both together.
 _route_ok_until: Dict[Tuple[str, str], float] = {}
 
 FREE_CREDIT_USED_MESSAGE = (
@@ -311,19 +312,15 @@ class GrantTurn:
 
 def ensure_grant_route(harness_url: str, org: Any, turn: GrantTurn) -> None:
     """PUT the server-owned OpenRouter gateway preset for this org, carrying
-    the platform key only while ``turn`` holds its grant. Cached briefly per
-    (org, model). A failure raises a retryable 503 refusal (the caller settles
-    the turn at 0, because no model was called)."""
+    the platform key only while ``turn`` holds its grant. Never cached: a grant
+    turn always runs on the route it just pinned, never one the owner switched
+    since. A failure raises a retryable 503 refusal (the caller settles the
+    turn at 0, because no model was called)."""
     import requests  # noqa: PLC0415
     import urllib.parse  # noqa: PLC0415
     import broker_client  # noqa: PLC0415
 
-    cache_key = (str(org), turn.model)
-    now = time.monotonic()
-    with _route_lock:
-        if _route_ok_until.get(cache_key, 0.0) > now:
-            return
-    headers = {**broker_client.harness_headers(), **turn.gateway_headers()}
+    headers ={**broker_client.harness_headers(), **turn.gateway_headers()}
     if GATEWAY_KEY_HEADER not in headers:
         raise _unavailable()
     url = f"{harness_url.rstrip('/')}/model-route/{urllib.parse.quote(str(org), safe='')}"
@@ -336,8 +333,6 @@ def ensure_grant_route(harness_url: str, org: Any, turn: GrantTurn) -> None:
         ok = False
     if not ok:
         raise _unavailable()
-    with _route_lock:
-        _route_ok_until[cache_key] = now + _ROUTE_OK_TTL_S
 
 
 # --------------------------------------------------------------------------- #
@@ -372,14 +367,36 @@ def _anthropic_byok_connected(conn: Any, org: uuid.UUID) -> bool:
     return studio_byok.get_key_status(conn, org).get("configured") is True
 
 
+def _own_key_connected(conn: Any, org: uuid.UUID, *,
+                       account: Optional[Dict[str, Any]] = None) -> bool:
+    """The ONE "own key" rule for turns, author calls and ``ai_budget``.
+
+    True when the org's OpenRouter BYOK key is connected, or its stored
+    Anthropic key would actually be mounted on a turn: plan ``studio_byok`` with
+    status ``active`` (the gate ``studio_byok.decrypt_for_turn`` applies). A
+    stored Anthropic key on any other plan is NOT an own key, so that org's AI
+    comes from the free grant. ``account`` is the caller's
+    ``studio_stripe.account_summary`` row when it already holds one. Raises on
+    an unreadable vault or account; callers decide fail-closed behaviour."""
+    if _openrouter_byok_connected(conn, org):
+        return True
+    if account is None:
+        from leaf_platform import studio_stripe  # noqa: PLC0415
+        account = studio_stripe.account_summary(conn, org)
+    if account.get("plan") != "studio_byok" or account.get("status") != "active":
+        return False
+    return _anthropic_byok_connected(conn, org)
+
+
 def _reserve_free_grant(conn: Any, cfg: FreeGrantConfig, org: uuid.UUID, subject: Any,
-                        session: Dict[str, Any], turn_id: Any, budget: Decimal):
+                        session: Dict[str, Any], turn_id: Any, budget: Decimal,
+                        account: Optional[Dict[str, Any]] = None):
     from leaf_platform import studio_credits, studio_free_grants  # noqa: PLC0415
 
     if str(session.get("org_id") or org) != str(org) or not _bound_member(subject, org):
         return None
     try:
-        if _openrouter_byok_connected(conn, org):
+        if _own_key_connected(conn, org, account=account):
             return None  # its own key rides the existing header path
     except Exception as exc:  # noqa: BLE001 - unknown precedence: refuse uncharged
         log.warning("free grant precedence unreadable: %s", type(exc).__name__)
@@ -430,7 +447,8 @@ def reserve_turn(tenant, subject, session, turn_id, budget, grant):
             cfg = free_grant_config()
             if cfg is None:
                 return None
-            return _reserve_free_grant(conn, cfg, org, subject, session, turn_id, budget)
+            return _reserve_free_grant(conn, cfg, org, subject, session, turn_id, budget,
+                                       account=account)
         bound_org, _ = deps.resolve_active_platform_tenant_authority(subject)
         if bound_org != str(org) or str(session.get("org_id") or org) != str(org):
             raise PaymentRequired("Reopen this project in its billing workspace.")
@@ -492,12 +510,13 @@ def _any_open_grant_hold(conn: Any, org: uuid.UUID) -> bool:
 
 def _free_grant_org(conn: Any, org: uuid.UUID) -> bool:
     """True when the org's AI would come from the free grant: plan none and
-    no Anthropic or OpenRouter key of its own."""
+    no own key under :func:`_own_key_connected`."""
     from leaf_platform import studio_stripe  # noqa: PLC0415
 
-    if studio_stripe.account_summary(conn, org)["plan"] != "none":
+    account = studio_stripe.account_summary(conn, org)
+    if account["plan"] != "none":
         return False
-    return not (_anthropic_byok_connected(conn, org) or _openrouter_byok_connected(conn, org))
+    return not _own_key_connected(conn, org, account=account)
 
 
 @dataclass(frozen=True)
@@ -578,8 +597,8 @@ def _budget(source: str, granted: Any = 0, remaining: Any = 0, exhausted: bool =
 def ai_budget(tenant: Any) -> Dict[str, Any]:
     """``{source, granted_usd, remaining_usd, exhausted}`` for the caller.
 
-    ``own_key`` (an Anthropic or OpenRouter key is connected; the grant is
-    ignored), ``paid`` (Stripe usage plan), ``free_grant`` (the grant account
+    ``own_key`` (:func:`_own_key_connected`: an OpenRouter key, or an Anthropic
+    key on an active ``studio_byok`` plan; the grant is ignored), ``paid`` (Stripe usage plan), ``free_grant`` (the grant account
     exists or was just created for this verified subject), else ``none``
     (grant disabled, or not a signed-in member of this org). Never raises; an
     unreadable ledger answers ``none`` with ``unavailable: true``. Exhaustion
@@ -607,9 +626,10 @@ def ai_budget(tenant: Any) -> Dict[str, Any]:
         db = platform_link.platform_db()
         from leaf_platform import studio_free_grants, studio_stripe  # noqa: PLC0415
         with db.connection() as conn:
-            if _anthropic_byok_connected(conn, org) or _openrouter_byok_connected(conn, org):
+            account = studio_stripe.account_summary(conn, org)
+            if _own_key_connected(conn, org, account=account):
                 return _budget("own_key")
-            plan = studio_stripe.account_summary(conn, org)["plan"]
+            plan = account["plan"]
             if plan == "studio_usage":
                 return _budget("paid")
             if plan != "none":

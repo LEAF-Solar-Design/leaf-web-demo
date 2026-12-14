@@ -1485,6 +1485,7 @@ def test_identity_ai_budget_reports_each_source_and_fails_closed(monkeypatch):
     state = {"tenant": deps.TenantContext(org, org_id=org, subject="auth0|tester",
                                           authority_resolved=True),
              "bound": org, "anthropic": False, "openrouter": False, "plan": "none",
+             "status": "active",
              "summary": {"granted_usd": Decimal("1.000000"),
                          "remaining_usd": Decimal("0.437900"), "exhausted": False},
              "open": False, "fail": False}
@@ -1499,7 +1500,8 @@ def test_identity_ai_budget_reports_each_source_and_fails_closed(monkeypatch):
         studio_free_grants=SimpleNamespace(
             ensure_free_grant=lambda _c, o, subject: ensured.append((str(o), subject)),
             budget_summary=summary),
-        studio_stripe=SimpleNamespace(account_summary=lambda _c, _o: {"plan": state["plan"]}),
+        studio_stripe=SimpleNamespace(account_summary=lambda _c, _o: {
+            "plan": state["plan"], "status": state["status"]}),
         studio_byok=SimpleNamespace(
             get_key_status=lambda _c, _o: {"configured": state["anthropic"]}),
         studio_openrouter_byok=SimpleNamespace(
@@ -1538,8 +1540,16 @@ def test_identity_ai_budget_reports_each_source_and_fails_closed(monkeypatch):
     state["open"] = False
     assert budget() == {"source": "free_grant", "granted_usd": 1.0, "remaining_usd": 0.01,
                         "exhausted": True}
+    # One own-key rule: a stored Anthropic key counts only when it would be
+    # mounted (plan studio_byok, status active). On plan none it is not an own
+    # key, so the org reports the free grant its turns actually spend.
     state["anthropic"] = True
+    assert budget()["source"] == "free_grant"
+    state["plan"] = "studio_byok"
     assert budget() == dict(none, source="own_key")
+    state["status"] = "past_due"  # not mounted: not an own key, and not plan none
+    assert budget() == none
+    state["plan"], state["status"] = "none", "active"
     state["anthropic"], state["openrouter"] = False, True
     assert budget() == dict(none, source="own_key")
     state["openrouter"] = False
