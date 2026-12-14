@@ -528,8 +528,12 @@ def _delete_credit_state(cur: Any, org_id: uuid.UUID) -> Tuple[Dict[str, Any], D
     -> (credit_state_delete step, billing_records step).
     """
     retained_detail = "usage events and invoices kept as financial records"
+    # The org's free AI grant waitlist row (0142) holds its Auth0 subject; it goes.
+    # The anti-farming claim (0141) stays.
+    waitlist = _delete(cur, "studio_free_grant_waitlist", "org_id = %(org_id)s",
+                       {"org_id": org_id})
     if not _table_exists(cur, "studio_credit_accounts"):
-        return (_step("credit_state_delete", 0),
+        return (_step("credit_state_delete", waitlist),
                 _step("billing_records", 0, status="retained", detail=retained_detail))
     guests: List[str] = []
     if _table_exists(cur, "studio_guests"):
@@ -542,7 +546,7 @@ def _delete_credit_state(cur: Any, org_id: uuid.UUID) -> Tuple[Dict[str, Any], D
     mine = _CREDIT_PRINCIPALS
     charged = ("SELECT c.counter_key FROM studio_credit_hold_caps c "
                "JOIN studio_credit_holds h ON h.hold_id = c.hold_id WHERE ")
-    count = _delete(cur, "studio_credit_counters",
+    count = waitlist + _delete(cur, "studio_credit_counters",
                     f"namespace = %(namespace)s AND counter_key IN ({charged}{mine} "
                     f"EXCEPT {charged}NOT {mine})", params)
     own_holds = f"hold_id IN (SELECT hold_id FROM studio_credit_holds WHERE {mine})"

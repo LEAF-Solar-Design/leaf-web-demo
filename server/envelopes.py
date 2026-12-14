@@ -58,6 +58,12 @@ class ErrorCode:
     # Studio Lite $1 free AI grant used up (HTTP 402, never retryable): the user
     # must connect their own AI. Never a 429 and never a Leaf-paid fallback.
     AI_FREE_CREDIT_USED = "ai_free_credit_used"
+    # Studio Lite free AI grant daily cap (S4). A NEW account past the daily cap
+    # is waitlisted until the next 00:00 UTC reset (HTTP 402, not retryable,
+    # connect_ai_required); a started account is paused until then (HTTP 503,
+    # retryable, resumes_at).
+    AI_FREE_GRANT_WAITLISTED = "ai_free_grant_waitlisted"
+    AI_FREE_GRANT_PAUSED = "ai_free_grant_paused"
 
     ALL = (
         UNKNOWN_TOOL,
@@ -79,6 +85,8 @@ class ErrorCode:
         LLM_RATE_LIMITED,
         CONFIRMATION_EXPIRED,
         AI_FREE_CREDIT_USED,
+        AI_FREE_GRANT_WAITLISTED,
+        AI_FREE_GRANT_PAUSED,
     )
 
 
@@ -103,6 +111,8 @@ DEFAULT_HTTP_STATUS: Dict[str, int] = {
     ErrorCode.LLM_RATE_LIMITED: 429,
     ErrorCode.CONFIRMATION_EXPIRED: 410,
     ErrorCode.AI_FREE_CREDIT_USED: 402,
+    ErrorCode.AI_FREE_GRANT_WAITLISTED: 402,
+    ErrorCode.AI_FREE_GRANT_PAUSED: 503,
 }
 
 
@@ -146,6 +156,14 @@ _NON_RETRY_GUIDANCE: Dict[str, tuple[str, str, str]] = {
     ErrorCode.AI_FREE_CREDIT_USED: (
         "user", "after_action",
         "Your free AI credit is used up. Connect your own AI in Account, then retry."),
+    ErrorCode.AI_FREE_GRANT_WAITLISTED: (
+        "user", "after_action",
+        "Free AI credit is waitlisted until the daily limit resets. Connect your own AI "
+        "in Account to build now."),
+    ErrorCode.AI_FREE_GRANT_PAUSED: (
+        "user", "after_action",
+        "Free AI credit is paused until the daily limit resets. Connect your own AI "
+        "in Account to keep building now."),
 }
 
 _RETRY_GUIDANCE: Dict[str, tuple[str, str, str]] = {
@@ -157,6 +175,8 @@ _RETRY_GUIDANCE: Dict[str, tuple[str, str, str]] = {
         "workspace_admin", "after_action", "Restore assistant quota for the workspace, then retry."),
     ErrorCode.CONFIRMATION_EXPIRED: (
         "user", "after_action", "Request a new confirmation and approve it."),
+    ErrorCode.AI_FREE_GRANT_PAUSED: (
+        "user", "backoff", "Free AI credit resumes when the daily limit resets, then retry."),
 }
 
 

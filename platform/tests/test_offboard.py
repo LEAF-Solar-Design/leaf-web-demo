@@ -850,6 +850,48 @@ def test_offboard_keeps_a_used_free_grant_account_as_the_usage_ledger_parent(mak
         assert grants.ensure_free_grant(conn, uuid.uuid4(), subject) == Decimal("0")
 
 
+def test_offboard_removes_the_free_grant_waitlist_row_and_keeps_the_claim(make_org,
+                                                                          monkeypatch):
+    """Data invariant: the org's waitlist row (it holds the Auth0 subject) goes; the
+    anti-farming claim stays; another org's queued row is untouched."""
+    from decimal import Decimal
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from leaf_platform import studio_byok
+    from leaf_platform import studio_free_grants as grants
+
+    monkeypatch.setattr(studio_byok, "fingerprint_hmac_key", lambda: b"free-grant-test-key-" * 2)
+    monkeypatch.setattr(grants, "DAILY_CAP_KEY", f"offboard-{uuid.uuid4().hex}")
+    org_b, org_a = make_org(name="Purge waitlist"), make_org(name="Keep waitlist")
+    tag = uuid.uuid4().hex
+    subject = f"auth0|waitlist-{tag}"
+    ours = [org_a.org_id, org_b.org_id]
+    try:
+        with psycopg.connect(db.get_database_url(), row_factory=dict_row) as conn:
+            conn.execute("DELETE FROM studio_free_grant_waitlist WHERE admitted_at IS NULL")
+            conn.commit()
+            for org, who in ((org_b, subject), (org_a, f"auth0|waitlist-keep-{tag}")):
+                admission = grants.admit_or_queue(conn, org.org_id, who,
+                                                  daily_cap_usd=Decimal("0.5"))
+                assert admission.state == "waitlisted"
+            # FIFO: one slot of headroom admits org_b (claim + account) only.
+            assert grants.admit_waitlisted(conn, daily_cap_usd=Decimal("1.5")) == 1
+
+        steps = _steps(_offboard(org_b.org_id))
+
+        assert steps["credit_state_delete"]["status"] == "completed"
+        assert _rows("SELECT org_id FROM studio_free_grant_waitlist WHERE org_id = ANY(%s)",
+                     (ours,)) == [{"org_id": org_a.org_id}]
+        claims = _rows("SELECT org_id FROM studio_free_grant_claims WHERE identity_hmac = %s",
+                       (grants.identity_hmac(subject),))
+        assert [row["org_id"] for row in claims] == [org_b.org_id]
+    finally:
+        with db.cursor() as cur:
+            cur.execute("DELETE FROM studio_free_grant_waitlist WHERE org_id = ANY(%s)", (ours,))
+
+
 def test_offboard_route_returns_steps_and_retained_records(make_org, client, efs, monkeypatch):
     monkeypatch.setenv("PLATFORM_ADMIN_TOKEN", "offboard-test-token")
     org = make_org(name="Route org")
