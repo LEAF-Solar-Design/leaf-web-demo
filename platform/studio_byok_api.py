@@ -5,6 +5,7 @@
     DELETE /api/studio/byok/key   owner write; physical delete
     GET    /api/studio/byok/settings   org read; model and effort, no key material
     PUT    /api/studio/byok/settings   owner write; allowlisted model and effort
+    GET    /api/studio/byok/openrouter/usage   org read; OpenRouter usage numbers only
 
 Contract: every response carries ``Cache-Control: no-store`` and metadata only
 (``configured``, ``last4``, ``fingerprint_hmac``, ``updated_at``). No route
@@ -179,6 +180,15 @@ async def get_openrouter_key(org_id: uuid.UUID = Depends(get_org_id)):
     if not studio_openrouter_byok.byok_enabled():
         return _fail(404, "Not found")
     return await run_in_threadpool(_run, studio_openrouter_byok.get_key_status, org_id)
+
+
+@router.get("/studio/byok/openrouter/usage")
+async def get_openrouter_usage(org_id: uuid.UUID = Depends(get_org_id),
+                               _auth: Any = Depends(require_auth_when_live)):
+    """Usage numbers for the main screen; the key is unsealed server-side only."""
+    if not studio_openrouter_byok.byok_enabled():
+        return _fail(404, "Not found")
+    return await run_in_threadpool(_run, studio_openrouter_byok.key_usage, org_id)
 
 
 @router.post("/studio/byok/openrouter/exchange")
