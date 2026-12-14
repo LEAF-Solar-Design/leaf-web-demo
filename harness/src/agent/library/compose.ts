@@ -33,6 +33,8 @@ export interface LibraryLockPin {
 }
 
 export interface LibraryComposeOptions {
+  /** For a minimal proposal, omit optional edges unless requested as nodes or pinned. */
+  readonly requiredOnly?: boolean;
   readonly lock?: { readonly entries: Readonly<Record<string, LibraryLockPin>> };
 }
 
@@ -447,6 +449,7 @@ function compose(
 ): LibraryComposeResult | LibraryComposeFailure {
   const { host, nodes, links } = parseProposal(detach(input));
   const pins = parseLock(options);
+  const explicitIds = new Set(nodes.map(node => node.ref.split("@")[0]!));
   const cache = new Map<string, Resolved>();
 
   /** Inspect within the visible set; any Inspect error (including the uniform `unavailable`) is returned as is. */
@@ -499,6 +502,8 @@ function compose(
   /** Transitive dependencies within the visible set; depth-bounded and cycle-checked. */
   function resolveDependencies(entry: Resolved, at: string, depth: number, trail: ReadonlySet<string>): void {
     for (const dep of entry.dependencies) {
+      // Never filter a required edge or remove a node from the proposal.
+      if (options?.requiredOnly && dep.optional && !explicitIds.has(dep.id) && !pins.has(dep.id)) continue;
       const path = `${at}.dependencies.${dep.id}`;
       if (depth + 1 > MAX_DEPENDENCY_DEPTH) {
         throw new Refusal(reject(`${at}.dependencies`, `Dependencies nest deeper than ${MAX_DEPENDENCY_DEPTH}.`));

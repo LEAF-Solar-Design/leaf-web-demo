@@ -13,10 +13,12 @@ export function libraryQuery(query: string, tenantId: string): string {
     if (match[1] === "find") return JSON.stringify(handle.find(input));
     if (match[1] === "inspect") return JSON.stringify(handle.inspect(input));
     if (!input || typeof input !== "object" || Array.isArray(input)) return invalid("Expected a graph object.");
-    const {permissions, ...graph} = input as Record<string, unknown>;
+    const {permissions, required_only, ...graph} = input as Record<string, unknown>;
+    if (required_only !== undefined && typeof required_only !== "boolean")
+      return invalid("Use true or false for required_only.");
     if (!Array.isArray(permissions) || permissions.some(p => typeof p !== "string"))
       return invalid("Declare intended permissions as an array. Use [] for none.");
-    const result = composeLibrary(handle, graph);
+    const result = composeLibrary(handle, graph, {requiredOnly:required_only === true});
     if ("valid" in result && result.valid) {
       const missing = result.required_permissions.filter(p => !permissions.includes(p));
       if (missing.length) return JSON.stringify({valid:false, proposal_only:true, path:"permissions",
