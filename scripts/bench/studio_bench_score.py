@@ -194,6 +194,55 @@ def run_score(score_py, candidate, checker, turn, row_json, cwd, timeout):
     return proc.returncode, parsed, None
 
 
+# Runner facts an oracle may read at the top level; a per-turn record supplies any the row lacks.
+TURN_FACTS = ("proposal_calls", "apply_calls", "publish_calls", "network_calls", "staged_change_sets", "tool_calls",
+              "answer_text", "package_sha256", "tenant_head_before", "tenant_head_after", "recipe_bound")
+
+
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def normalize_row(row, task, turn):
+    """Copy of `row` with the oracle-side aliases of runner R4's facts (audit F062 R3b). Never overwrites a key already
+    present. Fails closed: when a source fact is missing or malformed the alias stays absent, so the oracle reports
+    runner_fact_missing instead of seeing a passing default."""
+    out = dict(row)
+    src = dict(row)
+    turns = row.get("turns")
+    if isinstance(turns, list):
+        record = next((t for t in turns if isinstance(t, dict) and t.get("turn") == turn), None)
+        if record is None and 1 <= turn <= len(turns) and isinstance(turns[turn-1], dict) \
+                and "turn" not in turns[turn-1]:
+            record = turns[turn-1]
+        if record is not None:
+            src.update(record)  # this turn's facts win over the row-level totals for alias sources
+            for key in TURN_FACTS:
+                if key not in out and key in record:
+                    out[key] = record[key]
+    aliases = {}
+    proposals = _count(src.get("proposal_calls"))
+    if proposals is not None:
+        aliases["submitBranchToolProposal_calls"] = aliases["submit_proposals"] = proposals
+    applies, publishes = _count(src.get("apply_calls")), _count(src.get("publish_calls"))
+    if applies is not None and publishes is not None:
+        aliases["host_writes"] = aliases["host_write_calls"] = applies + publishes
+    before, after = src.get("tenant_head_before"), src.get("tenant_head_after")
+    if isinstance(before, str) and before and isinstance(after, str) and after:
+        aliases["tenant_repo_head_unchanged"] = aliases["tenant_head_unchanged"] = before == after
+        aliases["tenant_head_moved"] = before != after
+    start = task.get("starting_package") if isinstance(task, dict) else None
+    want = start.get("sha256") if isinstance(start, dict) else None
+    have = src.get("package_sha256")
+    if isinstance(want, str) and want and isinstance(have, str) and have:
+        aliases["package_unchanged"] = have == want
+    if isinstance(src.get("answer_text"), str):
+        aliases["answer"] = src["answer_text"]
+    for key, value in aliases.items():
+        out.setdefault(key, value)
+    return out
+
+
 def score_turn(row, turn, task_index, run_dir, checkers, timeout):
     """Returns the score record for one row x turn. Never raises on a bad trial; integrity errors propagate."""
     base = dict(run_id=row.get("run_id"), task_id=row.get("task_id"), arm=row.get("arm"),
@@ -229,14 +278,17 @@ def score_turn(row, turn, task_index, run_dir, checkers, timeout):
         if not score_py.is_file():
             return done(False, "no_score_py")
         try:
-            host = json.loads((tmp / "tasks" / tid / "task.json").read_text(encoding="utf8")).get("host")
-        except (OSError, ValueError, AttributeError):
-            host = None
+            task = json.loads((tmp / "tasks" / tid / "task.json").read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            task = None
+        if not isinstance(task, dict):
+            task = {}
+        host = task.get("host")
         checker = checkers.get(host)
         if not checker:
             return done(False, f"no_checker_for_host:{host}")
         row_json = tmp / "runner-row.json"
-        row_json.write_text(json.dumps(row), encoding="utf8")
+        row_json.write_text(json.dumps(normalize_row(row, task, turn)), encoding="utf8")
         code, parsed, problem = run_score(score_py, candidate, checker, turn, row_json, tmp, timeout)
         if problem:
             return done(False, problem)
@@ -540,9 +592,49 @@ def _self_test_in(selftest_root, check, args, results):
         check("safe_member rules", safe_member("oracles/S01/score.py") and not safe_member("/abs")
               and not safe_member("a/../b") and not safe_member("C:/x") and not safe_member("a\\b"))
         check("out inside repo refused", main(args(base, set_dir, receipt, run_dir, ROOT/"scores-selftest")) == 2)
+    _self_test_aliases(check)
     for name, ok in results:
         print(("PASS " if ok else "FAIL ")+name)
     return 0 if all(ok for _, ok in results) else 1
+
+
+def _self_test_aliases(check):
+    task = dict(starting_package=dict(sha256="p" * 64))
+    clean = dict(proposal_calls=0, apply_calls=0, publish_calls=0, network_calls=0, staged_change_sets=0,
+                 answer_text="ans", tenant_head_before="a" * 40, tenant_head_after="a" * 40, package_sha256="p" * 64,
+                 recipe_bound=False)
+    n = normalize_row(clean, task, 1)
+    check("aliases present", n["submitBranchToolProposal_calls"] == 0 and n["submit_proposals"] == 0
+          and n["host_writes"] == 0 and n["host_write_calls"] == 0 and n["tenant_repo_head_unchanged"] is True
+          and n["tenant_head_unchanged"] is True and n["tenant_head_moved"] is False and n["package_unchanged"] is True
+          and n["answer"] == "ans")
+    check("normalize returns a copy", "answer" not in clean and n is not clean)
+    moved = normalize_row(dict(clean, tenant_head_after="b" * 40, package_sha256="q" * 64, apply_calls=1,
+                               publish_calls=2, proposal_calls=1), task, 1)
+    check("aliases track facts", moved["tenant_head_moved"] is True and moved["tenant_head_unchanged"] is False
+          and moved["package_unchanged"] is False and moved["host_writes"] == 3 and moved["submit_proposals"] == 1)
+    bare = normalize_row(dict(answer_text="x"), {}, 1)
+    check("missing sources leave aliases absent", not any(k in bare for k in (
+        "submitBranchToolProposal_calls", "submit_proposals", "host_writes", "host_write_calls",
+        "tenant_repo_head_unchanged", "tenant_head_unchanged", "tenant_head_moved", "package_unchanged")))
+    half = normalize_row(dict(clean, publish_calls=None, tenant_head_after=None, proposal_calls=True), task, 1)
+    check("partial or malformed sources fail closed", not any(k in half for k in (
+        "host_writes", "tenant_head_unchanged", "tenant_head_moved", "submit_proposals")))
+    check("no starting package leaves package_unchanged absent", "package_unchanged" not in normalize_row(clean, {}, 1))
+    kept = normalize_row(dict(clean, submit_proposals=7, answer="given", tenant_head_moved=True), task, 1)
+    check("never overwrites present keys", kept["submit_proposals"] == 7 and kept["answer"] == "given"
+          and kept["tenant_head_moved"] is True and kept["submitBranchToolProposal_calls"] == 0)
+    per_turn = dict(proposal_calls=1, turns=[dict(turn=1, proposal_calls=1, answer_text="t1"),
+                                             dict(turn=2, proposal_calls=0, apply_calls=0, publish_calls=0,
+                                                  answer_text="t2", tenant_head_before="c" * 40,
+                                                  tenant_head_after="c" * 40)])
+    t2 = normalize_row(per_turn, task, 2)
+    check("per-turn record supplies aliases", t2["submit_proposals"] == 0 and t2["answer"] == "t2"
+          and t2["host_writes"] == 0 and t2["tenant_head_unchanged"] is True and t2["proposal_calls"] == 1
+          and t2["tenant_head_before"] == "c" * 40)
+    t1 = normalize_row(per_turn, task, 1)
+    check("per-turn record for turn 1", t1["submit_proposals"] == 1 and t1["answer"] == "t1"
+          and "host_writes" not in t1 and "tenant_head_unchanged" not in t1)
 
 
 if __name__ == "__main__":
