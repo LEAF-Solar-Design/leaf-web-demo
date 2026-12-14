@@ -1941,7 +1941,10 @@ export class ConverseLoop {
           ? { target: "archicad" as const, description: instant.selectionRequest }
           : undefined
       : undefined;
-    const executor = { list: () => names, execute, boundRecipe };
+    const edit = instant.studioDirect && !instant.planMode ? instant.storeyEdit : undefined;
+    const executor = { list: () => names, execute, boundRecipe: edit
+      ? { target: "revit" as const, description: edit.description, revisionName: edit.name }
+      : boundRecipe };
     return executor;
   }
 
