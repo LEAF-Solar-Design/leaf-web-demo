@@ -365,3 +365,21 @@ test("G04 permits edge contact and rejects extra instructions and invalid geomet
     simple.replace("3 m","3000 m"),simple.replace("0 mm","0.1 mm"),simple+", stagger alternate rows by 1 m"])
     assert.equal(gridProposal(bad),undefined,bad);
 });
+import {angledProposal} from "../src/agent/archicadAngledSolar.ts";
+const angledText="Build an editable Archicad solar preview. Fixed even-odd inset rings in mm [[[1000,1000],[19000,1000],[19000,11000],[1000,11000]],[[4000,3000],[4000,7000],[9000,7000],[9000,3000]]]. Panel width, depth, column gap, row gap in mm, watts and counterclockwise millidegrees [1000,2000,50,500,450,37000]. Fit whole panels from the rotated lower left. Read only.";
+test("G07 fits complete angled panels, respects holes and recomputes after edits",()=>{
+  const pkg=angledProposal(angledText);
+  assert.deepEqual(pkg.capabilities,[]);
+  const preview=execute(pkg,[]);
+  assert.equal(preview.archicad_calls,0);
+  assert.equal(preview.returned.panels,33);
+  assert.equal(preview.returned.capacity_kw_dc,14.85);
+  assert.equal(preview.returned.area_m2,66);
+  const edited=execute(pkg,[],{angle_mdeg:0,watts:500});
+  assert.equal(edited.returned.panels,56);
+  assert.equal(edited.returned.capacity_kw_dc,28);
+  assert.equal(execute(pkg,[],{panel_width_mm:1,gap_x_mm:0},[],false).non_read_calls,0);
+  for(const bad of [angledText+" Draw them.",angledText.replace("450","-450"),
+    angledText.replace("4000,3000","0,3000"),angledText.replace("37000","37000.5")])
+    assert.equal(angledProposal(bad),undefined);
+});
