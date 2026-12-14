@@ -33,6 +33,7 @@
     "leaf.pieces.select.by-kind@1.0.0": "sha256:118a52d6eb498d8db21cb54edd284ed4287c88f77b3554f591ac300a3a0fc1b9",
     "leaf.pieces.select.by-layer@1.0.0": "sha256:d3d1594a4b803494454e2c91902b4af676190dbc69963950cac5681736ed968b",
     "leaf.pieces.select.picked@1.0.0": "sha256:a03686b2baec08c48cdf9804e1e38392ced4398fd8a25b4e0ef1f416b3854618",
+    "leaf.recipe.archicad.angled-solar@1.0.0": "sha256:a3e9e2a07ac95ea560b8727ad389a5a9f767cb68a2485df8e1095a1488417577",
     "leaf.recipe.archicad.clash-report@1.0.0": "sha256:07867785052885a17b0fd3f83749466ac105958724ab6206abbafa11ed6a70cf",
     "leaf.recipe.archicad.glass-schedule@1.0.0": "sha256:2d97a914a86324f8f0d93ab7c656cb28c88086693affa6ee56e50fb3a85c5e0e",
     "leaf.recipe.archicad.grid-takeoff@1.0.0": "sha256:6c4925b0ccc0fb0524e5c930a3764f4edca0a5aff46fc78f39b59eefaf768719",

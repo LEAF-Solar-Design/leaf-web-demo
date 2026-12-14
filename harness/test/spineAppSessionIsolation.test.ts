@@ -400,6 +400,19 @@ describe("library registry scope", () => {
       inputs, output:{type:"Number",unit:"kW"}}))).toBe("leaf.geometry.angled-panels@1.0.0");
     expect(JSON.stringify(tenantA.find({goal:"angled solar panels",host:"archicad",inputs})))
       .not.toContain("leaf.geometry.angled-panels");
+    const angled = {goal:"angled solar panels on irregular site", host:"archicad" as const,
+      inputs:[{type:"Integer",unit:"mdeg"}],output:{type:"Ring[]",unit:"m"}};
+    expect(top(tenantA.find(angled))).toBe("leaf.recipe.archicad.angled-solar@1.0.0");
+    expect(JSON.stringify(tenantA.find({...angled,host:"revit"}))).not.toContain("leaf.recipe.archicad.angled-solar");
+    expect(tenantA.find(angled)).toMatchObject({results:expect.arrayContaining([expect.objectContaining({
+      ref:"leaf.recipe.archicad.angled-solar@1.0.0", why:expect.arrayContaining(["inputs and output match"]),
+      missing_inputs:expect.not.arrayContaining(["angle_mdeg"])
+    })])});
+    const degrees = tenantA.find({...angled,inputs:[{type:"Integer",unit:"deg"}]});
+    expect(degrees).toMatchObject({results:expect.arrayContaining([expect.objectContaining({
+      ref:"leaf.recipe.archicad.angled-solar@1.0.0", why:expect.not.arrayContaining(["inputs and output match"]),
+      missing_inputs:expect.arrayContaining(["angle_mdeg"])
+    })])});
   });
 
   it("finds the inset operation when a polygon must preserve holes and split regions", () => {

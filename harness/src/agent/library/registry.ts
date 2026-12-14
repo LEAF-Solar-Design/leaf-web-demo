@@ -144,7 +144,7 @@ const ENTRY_KEYS = new Set([
 const HOSTS: ReadonlySet<string> = new Set(["autocad", "archicad", "revit", "studio"]);
 const KINDS: ReadonlySet<string> = new Set(["ui", "geometry", "host-adapter", "calc", "asset", "data", "recipe"]);
 const UNITS: ReadonlySet<string> = new Set([
-  "none", "drawing", "drawing2", "mm", "cm", "m", "in", "ft", "deg", "m2", "m3", "W", "kW", "count",
+  "none", "drawing", "drawing2", "mm", "cm", "m", "in", "ft", "deg", "mdeg", "m2", "m3", "W", "kW", "count",
 ]);
 const STATUSES: ReadonlySet<string> = new Set(["active", "deprecated", "revoked"]);
 const VERIFICATION_RANK: ReadonlyMap<string, number> = new Map([

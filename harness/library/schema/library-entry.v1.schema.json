@@ -86,7 +86,7 @@
   "file":{"type":"object","additionalProperties":false,"required":["path","sha256","bytes"],"properties":{
     "path":{"$ref":"#/$defs/path"},"sha256":{"$ref":"#/$defs/sha256"},"bytes":{"type":"integer","minimum":0},
     "store":{"enum":["git","blob"]}}},
-  "unit":{"enum":["none","drawing","drawing2","mm","cm","m","in","ft","deg","m2","m3","W","kW","count"]},
+  "unit":{"enum":["none","drawing","drawing2","mm","cm","m","in","ft","deg","mdeg","m2","m3","W","kW","count"]},
   "qty":{"type":"object","additionalProperties":false,"required":["value","unit"],"properties":{
     "value":{"type":"number","exclusiveMinimum":0},"unit":{"$ref":"#/$defs/unit"}}},
   "port":{"type":"object","additionalProperties":false,"required":["name","type","unit","frame"],"properties":{

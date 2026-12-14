@@ -751,7 +751,7 @@ def render_published(published: dict[str, str]) -> str:
 TS_TYPES = """\
 export type LibraryHost = "autocad" | "archicad" | "revit" | "studio";
 export type LibraryUnit =
-  | "none" | "drawing" | "drawing2" | "mm" | "cm" | "m" | "in" | "ft" | "deg" | "m2" | "m3" | "W" | "kW" | "count";
+  | "none" | "drawing" | "drawing2" | "mm" | "cm" | "m" | "in" | "ft" | "deg" | "mdeg" | "m2" | "m3" | "W" | "kW" | "count";
 
 export interface LibraryFileRef {
   readonly path: string;

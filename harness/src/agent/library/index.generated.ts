@@ -4,14 +4,14 @@
 import index from "./index.generated.json" with { type: "json" };
 
 /** sha256 (hex) of index.generated.json with CRLF normalized to LF. */
-export const LIBRARY_INDEX_SHA256 = "2d7c93eb30f74d437d0e3b6ef88b6ea5e2836b6694032410c7f18605b36d47b9";
+export const LIBRARY_INDEX_SHA256 = "a7e791bd9a8f3613882746cdf513373dd03a474d0a35ebc541c8d38ea441ad08";
 
 /** Number of entries in the index (public entries only). */
-export const LIBRARY_INDEX_COUNT = 46;
+export const LIBRARY_INDEX_COUNT = 47;
 
 export type LibraryHost = "autocad" | "archicad" | "revit" | "studio";
 export type LibraryUnit =
-  | "none" | "drawing" | "drawing2" | "mm" | "cm" | "m" | "in" | "ft" | "deg" | "m2" | "m3" | "W" | "kW" | "count";
+  | "none" | "drawing" | "drawing2" | "mm" | "cm" | "m" | "in" | "ft" | "deg" | "mdeg" | "m2" | "m3" | "W" | "kW" | "count";
 
 export interface LibraryFileRef {
   readonly path: string;
