@@ -1158,6 +1158,25 @@ describe("Archicad recipe selection", () => {
     expect(p.files["main.csx"]).not.toMatch(/Ctx\.Ac\.(Delete|Move|Create)/);
   });
 
+  it("builds an editable Archicad slab package only for the standalone request", async () => {
+    const description = "Build an editable Archicad slab array tool using Studio R02 v1. All dimensions are in metres. Boundary from (0,0) to (12,8). Start each slab at its lower left, beginning at (1,1). Size 2 by 1, pitch X 3, pitch Y 2, thickness 0.2, level 0. Keep full footprints inside the boundary. Enumerate rows then columns in increasing Y then X. Skip positive-area overlap with opening [left,bottom,right,top] [4.5,3.25,5.5,3.75]. Edge contact is allowed. Check the defaults against 15 slabs, 1 skipped and 30 square metres before writing. Use Leaf.Archicad.Pt and CreateSlabs(outlines, level, thickness) with closed outlines. Preview first. Require approval before changes.";
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
+    const turn = { studioDirect: true, planMode: false, selectionRequest: description };
+    const args = { mode: "build", target: "archicad", description: "Summarize selection" };
+    expect(preserveSelectionRequest(args, turn).description).toBe(description);
+    const result = await runBranchTargetSession({ ...input, description, submitBranchToolProposal: submit }, { sdkImport });
+    expect(result.telemetry).toMatchObject({ output_tokens: 0 });
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "slab-test", new Date(), input.toolName, "archicad");
+    expect(pkg.manifest.capabilities).toEqual(["drawing.read", "drawing.write"]);
+    expect(pkg.files["main.csx"]).toContain("Ctx.Ac.CreateSlabs");
+    expect(pkg.manifest.params).toMatchObject({ properties: {
+      pitchX_mm: { default: 3000 }, thickness_mm: { default: 200 }, draw_on_review_copy: { default: false },
+    } });
+    expect(preserveSelectionRequest(args, { ...turn, selectionRequest: description + " Add walls." })).toBe(args);
+  });
+
   it("builds a read-only Archicad clash package only for the standalone request", async () => {
     const description = "Check selected elements for possible clashes using 3D bounding boxes.";
     const submit = vi.fn();
