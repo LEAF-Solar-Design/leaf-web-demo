@@ -43,8 +43,11 @@
     "leaf.recipe.archicad.wall-run@1.0.0": "sha256:7505c554f360b3b04b9cdb0273e60b1ff9634528c636a2bf33176f0d2518ac60",
     "leaf.recipe.autocad.csv-placement@1.0.0": "sha256:4fafd5f66bf8c9ec9dde1005e3e835c8a4d0689ed8f0a1d65999d645af505804",
     "leaf.recipe.revit.footprint-building@1.0.0": "sha256:d4ab15380879f5dcd4c4081c0a8006d039c36fa072abc7bad01b51e2dad64ce9",
+    "leaf.recipe.revit.footprint-building@1.0.1": "sha256:33ed0ce91bdb68c8985052e4612112995cd8fc76824bea9c38ffd47eada126bc",
     "leaf.recipe.revit.footprint-clashes@1.0.0": "sha256:493cfb2f0f2044abb4df73f4bc3fd84d9350843d9df1e646e366c349d49260d4",
+    "leaf.recipe.revit.footprint-clashes@1.0.1": "sha256:01cf883f2e8005462515f51a51b6f8fab516ad354b5a5eccf81bae878087176c",
     "leaf.recipe.revit.footprint-storeys@1.0.0": "sha256:08143c6044e6f743b5e647fb511e69cd924b1034def30e17e5a73777bf784be7",
+    "leaf.recipe.revit.footprint-storeys@1.0.1": "sha256:91ec8329804197206445f94c9c749188d22f5f178fb8fdb9c8f0edbfa1104817",
     "leaf.ui.length@1.0.0": "sha256:40a523aaf993554a5824f431d5f96feab0bb812d1e04a67262efe6793faf546f"
   }
 }

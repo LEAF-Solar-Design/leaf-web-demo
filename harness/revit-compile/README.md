@@ -66,6 +66,7 @@ Set `lowerHeight` and `upperHeight` between 2.4 and 100 m each. They default to 
 
 - `Ctx.Rv.CreateFlatRoofs(outlines, level, thickness)` uses the roof underside as its reference plane. The roof extends upward from that level.
 - `Ctx.Rv.CreateWindows(walls, width, height, sill)` centres one window on each host wall. The sill input is relative to the wall base. The snapshot reports the absolute sill elevation in `level`, plus `hostId`, `width`, `height` and the XY footprint.
-- The emulator requires a positive sill and clearance above each opening. It rejects missing hosts, duplicate windows and openings that do not fit the wall. Delete hosted windows before or together with their walls. Moving or copying a wall with a window or moving a window separately is unsupported.
+- `Ctx.Rv.CreateDoors(walls, width, height)` centres one door at the base of each wall. The snapshot includes the same host and dimension fields as a window. The `footprint-entry` fixture replaces one ground-floor window with a 900 x 2100 mm door. It chooses the lowest wall midpoint by Y then X, rounded to micrometres.
+- Windows require a positive sill. All openings need clearance above and on both sides. Each wall can host one opening. Delete openings before or together with their walls. Moving or copying hosted openings or their walls is unsupported.
 
 This check measures simulated geometry. It cannot verify Revit family availability or native transactions.

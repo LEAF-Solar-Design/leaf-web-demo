@@ -61,6 +61,12 @@ public sealed class Revit : IDisposable
             ["thickness"] = thickness, ["outline"] = Coords(o) }).ToArray());
         return data.Count == 0 ? new() : Ids(Call("CreateFlatRoofs", new JsonObject { ["roofsData"] = data }));
     }
+    public List<ElementId> CreateDoors(IEnumerable<ElementId> walls, double width, double height)
+    {
+        var data = new JsonArray(walls.Select(w => (JsonNode)new JsonObject { ["hostId"] = w.UniqueId,
+            ["width"] = width, ["height"] = height }).ToArray());
+        return data.Count == 0 ? new() : Ids(Call("CreateDoors", new JsonObject { ["doorsData"] = data }));
+    }
     public List<ElementId> CreateWindows(IEnumerable<ElementId> walls, double width, double height, double sill)
     {
         var data = new JsonArray(walls.Select(w => (JsonNode)new JsonObject { ["hostId"] = w.UniqueId,
