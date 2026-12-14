@@ -49,6 +49,7 @@ import usePhoneDrawerEscape from './lib/usePhoneDrawerEscape.js'
 import useDockRise from './lib/useDockRise.js'
 import { REASONS, PROFILE_REASONS, RIBBON_RATIONALE, profileRibbonTabs, profileEntryTab, solarRouteStatus, solarRouteDisplay, solarRefusalEnvelope, routeErrorText, authorCluster, catalogClusters, catalogTabClusters, layersCluster, railCluster, versionCluster, viewCluster, referencePanels, referencePanelsForTab } from './lib/ribbonClusters.js'
 import { isWriteTool } from './lib/toolRecord.js'
+import { consumeIntegrationLink } from './lib/integrationLink.js'
 import { STUDIO_DRAWERS } from './lib/studioDrawers.js'
 import { pushOnOpen, useAsyncScope, useCameraViewParam, useViewParamSeat } from './lib/urlState.js'
 import { readNavExpanded, writeNavExpanded } from './lib/navExpandedPreference.js'
@@ -4915,6 +4916,11 @@ export default function App() {
   const integrationsVisible = !!(workspaceIntegrationsEnabled && studioShell && signedIn && !mock && !knownGuest && !signedOut && !investorDemo && !serviceState().mode
     && integrationAccount && tenant && session.status === 'active')
   const integrationsOpen = integrationsVisible && studioDrawer === 'integrations'
+  useEffect(() => {
+    const intent = consumeIntegrationLink(integrationsVisible, tenant)
+    if (intent === 'open') setStudioDrawer('integrations')
+    if (intent === 'mismatch') showToast({ text: 'This is a different workspace. Return to Studio and check which workspace you are using.' })
+  }, [integrationsVisible, tenant, showToast])
   useEffect(() => {
     if (!integrationsVisible && studioDrawer === 'integrations') setStudioDrawer('none')
   }, [integrationsVisible, studioDrawer])

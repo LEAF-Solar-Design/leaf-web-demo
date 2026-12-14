@@ -1,5 +1,6 @@
 // @vitest-environment-options {"url":"https://studio.example.test/"}
 import React from 'react'
+import { consumeIntegrationLink } from '../lib/integrationLink.js'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { readActiveScope } from '../auth/activeScope.js'
@@ -184,4 +185,28 @@ it('refuses to display private approval arguments or submit an expired chat requ
   view.rerender(<IntegrationApprovalCard approve={approveStandardService} approval={approval} current={() => false} />)
   click('Approve')
   expect(fetch).not.toHaveBeenCalled()
+})
+
+function integrationLinkWindow(hash = '#studio-integrations=abc-123') {
+  const location = { pathname: '/app', search: '?keep=1', hash }
+  const history = { state: { existing: true }, replaceState: vi.fn(() => { location.hash = '' }) }
+  return { location, history }
+}
+
+it('waits for authorized workspace visibility, consumes once and keeps history state', () => {
+  const win = integrationLinkWindow()
+  expect(consumeIntegrationLink(false, 'abc-123', win)).toBeNull()
+  expect(consumeIntegrationLink(true, null, win)).toBeNull()
+  expect(win.history.replaceState).not.toHaveBeenCalled()
+  expect(consumeIntegrationLink(true, 'abc-123', win)).toBe('open')
+  expect(win.history.replaceState).toHaveBeenCalledWith(win.history.state, '', '/app?keep=1')
+  expect(consumeIntegrationLink(true, 'abc-123', win)).toBeNull()
+})
+
+it('never follows a request into another workspace or after a switch', () => {
+  const win = integrationLinkWindow()
+  expect(consumeIntegrationLink(true, 'other', win)).toBe('mismatch')
+  expect(consumeIntegrationLink(true, 'abc-123', win)).toBeNull()
+  expect(consumeIntegrationLink(true, 'abc-123', integrationLinkWindow('#studio-integrations=abc-123&next=bad'))).toBe('mismatch')
+  expect(consumeIntegrationLink(true, 'abc-123', integrationLinkWindow('#unrelated'))).toBeNull()
 })
