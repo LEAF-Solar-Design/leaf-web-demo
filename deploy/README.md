@@ -249,6 +249,8 @@ docker compose -f docker-compose.yml -f docker-compose.canonical.yml up -d
 | `LEAF_STUDIO_GATEWAY_AUTHOR` | harness | off | Set to `1` to allow paid gateway builds on supported models. The Branch runner restricts builds to staging. |
 | `STUDIO_OPENAI_KEY_<HEX>` | harness secrets | unset | Per-tenant OpenAI key. Use the uppercase hex encoding of the UTF-8 bytes of the validated tenant ID from `tenantBase` for `<HEX>`. Never commit keys to Git. |
 | `STUDIO_GATEWAY_OPENROUTER_KEY_<HEX>` | harness secrets | unset | Platform OpenRouter key for the tenant. Use the same `<HEX>` encoding as the OpenAI slot. Never commit keys to Git. |
+| `LEAF_TRIAL_PROVIDER` | app | empty | Free-trial model provider. Empty (or `claude`) uses the Leaf-paid Claude key `LEAF_TRIAL_ANTHROPIC_API_KEY`; `local_mini` uses the Mac mini model route with a flat per-turn charge; `gateway` routes Claude through the harness OpenRouter gateway preset with no key sent from the app, metered on the turn's reported cost. Any other value fails closed with a 503. |
+| `LEAF_TRIAL_GATEWAY_MODEL` | app | unset | Required with `LEAF_TRIAL_PROVIDER=gateway`: the OpenRouter model id for trial turns, such as `anthropic/claude-haiku-5.5`. Unset or malformed refuses trial starts and turns with a 503. The Trial Service Org needs its own `STUDIO_GATEWAY_OPENROUTER_KEY_<HEX>` harness secret (its tenant ID in the same hex encoding) and `LEAF_STUDIO_PROVIDER_MAX_USD`. |
 | `LEAF_STUDIO_OPENROUTER_BYOK` | app and platform | on only when `LEAF_RUNTIME_ENV=staging` | Controls OpenRouter PKCE routes and the app-to-harness key header. Set to `0` to disable both. Only `1`, `true`, `yes` or `on` enable them explicitly, ignoring case and surrounding spaces. |
 
 ### Posture markers
