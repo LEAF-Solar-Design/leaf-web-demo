@@ -1,0 +1,19 @@
+{
+  "name": "attribute-edit",
+  "version": "1.0.0",
+  "description": "Sets the TAG attribute of the first block reference in model space to P-101 and leaves the others alone.",
+  "entry": "main.csx",
+  "params": { "type": "object", "properties": {}, "required": [] },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "min_release": 2023, "min_host_api": 1 },
+  "timeout_ms": 10000,
+  "idempotent": true,
+  "provenance": {
+    "author": "agent",
+    "session": "emulator-fixture",
+    "created": "2026-12-14T00:00:00Z",
+    "modified": "2026-12-14T00:00:00Z"
+  },
+  "review": { "status": "unreviewed" }
+}

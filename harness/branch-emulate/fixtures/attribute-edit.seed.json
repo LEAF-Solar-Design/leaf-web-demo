@@ -1,0 +1,9 @@
+{
+  "layers": [
+    { "name": "0" }
+  ],
+  "inserts": [
+    { "handle": "300", "layer": "0", "name": "PUMP", "position": [0, 0], "attribs": [ { "tag": "TAG", "text": "P-1" } ] },
+    { "handle": "301", "layer": "0", "name": "PUMP", "position": [20, 0], "attribs": [ { "tag": "TAG", "text": "P-2" } ] }
+  ]
+}
