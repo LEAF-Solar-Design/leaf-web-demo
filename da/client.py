@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 import os
 import random
@@ -84,6 +85,11 @@ HOSTDWG_LOCALNAME = "input.dwg"
 HOSTDXF_LOCALNAME = "input.dxf"
 
 _HTTP_TIMEOUT = 60
+# DXFOUT result download cap; matches dxf_extract_child's intake cap. Env
+# LEAF_DXF_OUT_MAX_BYTES overrides it (positive int; anything else is ignored).
+_DXF_OUT_MAX_BYTES = 134_217_728
+_DOWNLOAD_CHUNK_BYTES = 1_048_576
+_LOG = logging.getLogger(__name__)
 _WORKITEM_ERROR_DETAIL_MAX_BYTES = 512
 _WORKITEM_ERROR_INPUT_MAX_CHARS = 4096
 _SENSITIVE_ERROR_KEYS = {
@@ -390,17 +396,50 @@ def upload_object(local_path: str, object_key: str, tenant_id: str | None = None
     return f.json().get("objectId", _oss_rest_url(object_key))
 
 
-def download_object(object_key: str) -> bytes:
-    """Download an OSS object via signed S3 download. Returns raw bytes. LIVE call."""
+def _dxf_out_max_bytes() -> int:
+    """The DXFOUT download cap, read at call time; bad or non-positive env falls back."""
+    try:
+        value = int(os.environ.get("LEAF_DXF_OUT_MAX_BYTES", str(_DXF_OUT_MAX_BYTES)))
+    except ValueError:
+        return _DXF_OUT_MAX_BYTES
+    return value if value > 0 else _DXF_OUT_MAX_BYTES
+
+
+def download_object(object_key: str, max_bytes: int | None = None) -> bytes:
+    """Download an OSS object via signed S3 download. Returns raw bytes. LIVE call.
+
+    With ``max_bytes`` the body is streamed in bounded chunks and the call fails
+    closed (ValueError) past the cap; never buffers more than cap plus one chunk.
+    """
     H = _auth_headers()
     g = requests.get(
         f"{APS}/oss/v2/buckets/{bucket_key()}/objects/{_enc(object_key)}/signeds3download",
         headers=H, timeout=_HTTP_TIMEOUT)
     g.raise_for_status()
     url = g.json()["url"]
-    d = requests.get(url, timeout=300)
-    d.raise_for_status()
-    return d.content
+    if max_bytes is None:
+        d = requests.get(url, timeout=300)
+        d.raise_for_status()
+        return d.content
+    d = requests.get(url, timeout=300, stream=True)
+    try:
+        d.raise_for_status()
+        try:
+            declared = int((d.headers or {}).get("Content-Length", ""))
+        except (TypeError, ValueError):
+            declared = None  # absent or malformed: the running total still bounds it
+        if declared is not None and declared > max_bytes:
+            raise ValueError(f"object exceeds {max_bytes} bytes")
+        buf = bytearray()
+        for chunk in d.iter_content(chunk_size=_DOWNLOAD_CHUNK_BYTES):
+            if not chunk:
+                continue
+            buf += chunk
+            if len(buf) > max_bytes:
+                raise ValueError(f"object exceeds {max_bytes} bytes")
+        return bytes(buf)
+    finally:
+        d.close()
 
 
 def delete_object(object_key: str) -> None:
@@ -1079,22 +1118,30 @@ def dwg_to_dxf(dwg_local_path: str, dry_run: bool = False, *,
             "workitem": wi,
         }
 
-    upload_object(dwg_local_path, input_key)
-    in_url = signed_download_url(input_key)
-    up_key, out_url = signed_upload_url(output_key)
-    arguments = {
-        "HostDwg": {"url": in_url, "verb": "get"},
-        "Result": {"url": out_url, "verb": "put"},
-    }
-    status = submit_workitem(activity_id, arguments, dry_run=False, poll=True,
-                             tenant_id=tenant_id)
-    if status.get("status") != "success":
-        raise RuntimeError(
-            f"dwg_to_dxf WorkItem {status.get('id')} status={status.get('status')} "
-            f"report={redact.redact_url(status.get('reportUrl'))}"
-        )
-    finalize_upload(output_key, up_key)
-    return download_object(output_key)
+    # Both scratch objects hold the customer's drawing: delete them on every exit.
+    try:
+        upload_object(dwg_local_path, input_key)
+        in_url = signed_download_url(input_key)
+        up_key, out_url = signed_upload_url(output_key)
+        arguments = {
+            "HostDwg": {"url": in_url, "verb": "get"},
+            "Result": {"url": out_url, "verb": "put"},
+        }
+        status = submit_workitem(activity_id, arguments, dry_run=False, poll=True,
+                                 tenant_id=tenant_id)
+        if status.get("status") != "success":
+            raise RuntimeError(
+                f"dwg_to_dxf WorkItem {status.get('id')} status={status.get('status')} "
+                f"report={redact.redact_url(status.get('reportUrl'))}"
+            )
+        finalize_upload(output_key, up_key)
+        return download_object(output_key, max_bytes=_dxf_out_max_bytes())
+    finally:
+        for scratch_key in (input_key, output_key):
+            try:
+                delete_object(scratch_key)
+            except Exception as exc:  # cleanup never masks the result or the original error
+                _LOG.warning("dwg_to_dxf scratch delete failed: %s", type(exc).__name__)
 
 
 def run_tool(dwg_local_path: str, tool: dict, params: dict,

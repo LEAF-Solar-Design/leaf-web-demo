@@ -1847,13 +1847,19 @@ def _run_da_extract(da: Any, local: Path, req: BrokerExtractRequest) -> Dict[str
     if req.format == "dxf":
         if not hasattr(da, "dwg_to_dxf"):
             raise FileNotFoundError("APS dwg_to_dxf client is unavailable in the broker")
-        import dxf_intake
+        # Parse in the caged child (rlimit, timeout, intake cap), never in this
+        # APS-credentialed process; the scratch file name is fixed, not user-derived.
+        import dxf_extract_child
         dxf_bytes = da.dwg_to_dxf(str(local), tenant_id=req.tenant_id)
-        intake = dxf_intake.parse_dxf_bytes(
-            dxf_bytes,
-            source_name=local.name,
-            include_model_entity_counts=True,
-        )
+        with tempfile.TemporaryDirectory(prefix="broker-dxf-") as scratch:
+            dxf_path = Path(scratch) / "aps_dxfout.dxf"
+            dxf_path.write_bytes(dxf_bytes)
+            del dxf_bytes
+            intake = dxf_extract_child.parse_file(
+                dxf_path,
+                source_name=local.name,
+                include_model_entity_counts=True,
+            )
         intake["convert_engine"] = "aps_dxfout"
         intake["degraded"] = False
         return intake

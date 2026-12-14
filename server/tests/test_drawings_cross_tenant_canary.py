@@ -587,6 +587,182 @@ def test_aps_dxfout_activity_spec_and_guest_vs_auth_routing(monkeypatch, tmp_pat
     assert len(intake["polylines"]) == 1
 
 
+_APS_DXF_SAMPLE = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nL1\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n"
+
+
+def _import_da_client():
+    da_dir = str(Path(__file__).resolve().parents[2] / "da")
+    if da_dir not in sys.path:
+        sys.path.insert(0, da_dir)
+    import client as da_client
+    return da_client
+
+
+class _BytesDA:
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+
+    def dwg_to_dxf(self, path, *, tenant_id=None):
+        return self.payload
+
+
+def test_da_extract_aps_dxfout_parses_in_caged_child_from_a_file(monkeypatch, tmp_path):
+    # Invariant: the APS-credentialed broker never parses DXFOUT bytes in-process.
+    import broker
+    import dxf_extract_child
+
+    monkeypatch.delenv("LEAF_DWG_CONVERT_REQUIRE_CAGE", raising=False)
+    monkeypatch.delenv("LEAF_EXTRACT_INTAKE_MAX_BYTES", raising=False)
+
+    def _in_process_parse(*_a, **_k):
+        raise AssertionError("broker parsed DXFOUT bytes in-process")
+
+    monkeypatch.setattr(dxf_intake, "parse_dxf_bytes", _in_process_parse)
+    real_parse_file = dxf_extract_child.parse_file
+    seen = []
+
+    def _spy(path, **kwargs):
+        seen.append((path, Path(path).read_bytes(), kwargs))
+        return real_parse_file(path, **kwargs)
+
+    monkeypatch.setattr(dxf_extract_child, "parse_file", _spy)
+    req = broker.BrokerExtractRequest(tenant_id="org-auth-1234", dwg="d1", upload=True, format="dxf")
+    intake = broker._run_da_extract(_BytesDA(_APS_DXF_SAMPLE), tmp_path / "roof.dwg", req)
+
+    assert intake["convert_engine"] == "aps_dxfout"
+    assert intake["degraded"] is False
+    assert len(intake["polylines"]) == 1
+    assert len(seen) == 1
+    path, content, kwargs = seen[0]
+    assert isinstance(path, Path) and content == _APS_DXF_SAMPLE
+    assert kwargs == {"source_name": "roof.dwg", "include_model_entity_counts": True}
+    assert not Path(path).exists()  # scratch directory removed after the parse
+
+
+def test_da_extract_aps_dxfout_intake_is_bounded(monkeypatch, tmp_path):
+    import broker
+    import dxf_extract_child
+
+    monkeypatch.delenv("LEAF_DWG_CONVERT_REQUIRE_CAGE", raising=False)
+    monkeypatch.setenv("LEAF_EXTRACT_INTAKE_MAX_BYTES", "16")
+    req = broker.BrokerExtractRequest(tenant_id="org-auth-1234", dwg="d1", upload=True, format="dxf")
+    with pytest.raises(dxf_extract_child.ParseLimitError) as info:
+        broker._run_da_extract(_BytesDA(_APS_DXF_SAMPLE), tmp_path / "roof.dwg", req)
+    assert info.value.error_code == "BAD_PARAMS"
+
+
+def _fake_dwg_to_dxf_network(monkeypatch, da_client, *, download, delete_fails=False):
+    deleted = []
+    monkeypatch.setattr(da_client, "activity_qualified", lambda name: f"owner.{name}+prod")
+    monkeypatch.setattr(da_client, "upload_object", lambda local, key, *a, **k: key)
+    monkeypatch.setattr(da_client, "signed_download_url", lambda key, *a, **k: "https://in.invalid/x")
+    monkeypatch.setattr(da_client, "signed_upload_url", lambda key, *a, **k: ("up-key", "https://out.invalid/x"))
+    monkeypatch.setattr(da_client, "submit_workitem", lambda *a, **k: {"id": "wi-1", "status": "success"})
+    monkeypatch.setattr(da_client, "finalize_upload", lambda key, up_key: {})
+    monkeypatch.setattr(da_client, "download_object", download)
+
+    def _delete(key):
+        deleted.append(key)
+        if delete_fails:
+            raise RuntimeError("delete failed")
+
+    monkeypatch.setattr(da_client, "delete_object", _delete)
+    return deleted
+
+
+def test_dwg_to_dxf_deletes_aps_scratch_objects_on_success_and_failure(monkeypatch, tmp_path):
+    da_client = _import_da_client()
+    monkeypatch.delenv("LEAF_DXF_OUT_MAX_BYTES", raising=False)
+    caps = []
+
+    def _ok(key, max_bytes=None):
+        caps.append((key, max_bytes))
+        return b"DXF"
+
+    deleted = _fake_dwg_to_dxf_network(monkeypatch, da_client, download=_ok)
+    assert da_client.dwg_to_dxf(str(tmp_path / "roof.dwg")) == b"DXF"
+    assert len(deleted) == 2
+    in_key, out_key = deleted
+    assert in_key.startswith("in/") and in_key.endswith("_roof.dwg")
+    assert out_key.startswith("out/") and out_key.endswith("_roof.dwg.dxf")
+    assert caps == [(out_key, da_client._DXF_OUT_MAX_BYTES)]
+
+    def _boom(key, max_bytes=None):
+        raise ValueError(f"object exceeds {max_bytes} bytes")
+
+    deleted = _fake_dwg_to_dxf_network(monkeypatch, da_client, download=_boom)
+    with pytest.raises(ValueError, match="object exceeds"):
+        da_client.dwg_to_dxf(str(tmp_path / "roof.dwg"))
+    assert len(deleted) == 2
+
+    # A failing delete never masks the original error, nor the returned bytes.
+    deleted = _fake_dwg_to_dxf_network(monkeypatch, da_client, download=_boom, delete_fails=True)
+    with pytest.raises(ValueError, match="object exceeds"):
+        da_client.dwg_to_dxf(str(tmp_path / "roof.dwg"))
+    assert len(deleted) == 2
+    deleted = _fake_dwg_to_dxf_network(monkeypatch, da_client, download=_ok, delete_fails=True)
+    assert da_client.dwg_to_dxf(str(tmp_path / "roof.dwg")) == b"DXF"
+    assert len(deleted) == 2
+
+
+def test_download_object_max_bytes_fails_closed_without_overbuffering(monkeypatch):
+    da_client = _import_da_client()
+    chunk = da_client._DOWNLOAD_CHUNK_BYTES
+    cap = 10
+    pulled = []
+
+    class _Signed:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"url": "https://s3.invalid/obj"}
+
+    class _Stream:
+        headers = {}
+        closed = False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size):
+            assert chunk_size == chunk
+            for _ in range(1000):
+                pulled.append(8)
+                yield b"x" * 8
+
+        def close(self):
+            _Stream.closed = True
+
+        @property
+        def content(self):
+            raise AssertionError("bounded download buffered the whole body")
+
+    def _get(url, **kwargs):
+        if url.endswith("/signeds3download"):
+            return _Signed()
+        assert kwargs.get("stream") is True
+        return _Stream()
+
+    monkeypatch.setattr(da_client, "_auth_headers", lambda: {})
+    monkeypatch.setattr(da_client, "bucket_key", lambda: "bucket")
+    monkeypatch.setattr(da_client.requests, "get", _get)
+    with pytest.raises(ValueError, match=f"object exceeds {cap} bytes"):
+        da_client.download_object("out/k.dxf", max_bytes=cap)
+    assert sum(pulled) <= cap + chunk
+    assert len(pulled) == 2  # stopped at the first chunk past the cap
+    assert _Stream.closed is True
+
+    # A declared Content-Length over the cap is refused before any body read.
+    pulled.clear()
+    _Stream.closed = False
+    _Stream.headers = {"Content-Length": str(cap + 1)}
+    with pytest.raises(ValueError, match="object exceeds"):
+        da_client.download_object("out/k.dxf", max_bytes=cap)
+    assert pulled == []
+    assert _Stream.closed is True
+
+
 def test_dxf_intake_tessellates_ellipse_spline_and_2d_solid():
     import dxf_intake
 
