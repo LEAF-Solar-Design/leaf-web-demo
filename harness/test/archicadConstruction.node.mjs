@@ -19,7 +19,7 @@ function execute(request, selection, args = {}, others = [], ok = true) {
   if (typeof request === "string") assert.deepEqual(lib, {});
   const elements = [...selection, ...others];
   const seed = { archicad: { version: 1, elements, selectedIds: selection.map(e => e.elementId.guid).reverse(),
-    coveredTypes: [...new Set(["PolyLine", ...(request?.name === "slab-array" ? ["Slab"] : []), ...elements.map(e => e.type)])] } };
+    coveredTypes: [...new Set(["PolyLine", ...(request?.name === "slab-array" ? ["Slab"] : []), ...(request?.name === "wall-run" ? ["Wall"] : []), ...elements.map(e => e.type)])] } };
   const dir = mkdtempSync(join(tmpdir(), "studio-construction-"));
   try {
     const put = (file, value) => {
@@ -235,4 +235,31 @@ test("R02 verifies the full brief and binds approval to the preview dimensions",
   assert.equal(execute(pkg, [], {...draw,pitchX_mm:4000}, [], false).non_read_calls, 0);
   assert.equal(execute(pkg, [], draw, [row(1,"Slab",{})], false).non_read_calls, 0);
   assert.equal(execute(pkg, [], draw).returned.created, 15);
+});
+
+import { wallProposal } from "../src/agent/archicadWalls.ts";
+const wallText = "Build an editable Archicad wall run using Studio R04 v1. All dimensions are in metres. Open path. Leave the ends separate. Ordered XY points [[0,0],[3,0],[3,4],[0,4]]. Height 3, thickness 0.2. Preview 3 straight walls. Require explicit approval before calling CreateWalls on a review copy.";
+test("R04 validates path topology and the full request", () => {
+  for (const bad of [wallText+" Also add windows.",wallText.replace("3 straight","4 straight"),
+      wallText.replace("[3,0],[3,4]", "[3,4],[3,0]"),wallText.replace("[3,4]", "[1,0]"),
+      wallText.replace("0.2.", "0."),wallText.replace("[3,4]","[3,4.0001]")])
+    assert.equal(wallProposal(bad), undefined);
+});
+test("R04 binds review to the exact path and metric edits", () => {
+  const pkg = wallProposal(wallText);
+  const preview = execute(pkg, []);
+  assert.equal(preview.non_read_calls, 0);
+  const plan = preview.returned.plan;
+  assert.deepEqual(preview.returned, {walls:3,length_m:10,created:0,plan});
+  const draw = {draw_on_review_copy:true,approved_plan:plan};
+  assert.equal(execute(pkg, [], draw).returned.created, 3);
+  const mirror = wallProposal(wallText.replaceAll("[3,", "[-3,"));
+  assert.equal(execute(mirror, [], draw, [], false).non_read_calls,0);
+  assert.equal(execute(pkg, [], {...draw,height_mm:3200}, [], false).non_read_calls,0);
+  assert.equal(execute(pkg, [], draw, [row(1,"Wall",{})], false).non_read_calls,0);
+  const closed = wallProposal(wallText.replace("Open path. Leave the ends separate.",
+    "Closed outline. Join the last point to the first.").replace("3 straight","4 straight"));
+  const edited = execute(closed, [], {thickness_mm:250}).returned;
+  assert.equal(edited.length_m,14);
+  assert.equal(execute(closed, [], {...draw,thickness_mm:250,approved_plan:edited.plan}).returned.created,4);
 });
