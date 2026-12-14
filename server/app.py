@@ -431,29 +431,8 @@ def start_trial_sweeper() -> None:
         stop = threading.Event()
         if studio_trial.start_sweeper(stop) is not None:
             _trial_sweeper_stop = stop
-            _start_free_grant_waitlist_sweeper(stop)
     except Exception as exc:
         print(f"[studio-trial] sweeper unavailable: {type(exc).__name__}", file=sys.stderr)
-
-
-def _start_free_grant_waitlist_sweeper(stop: threading.Event) -> None:
-    """Free AI grant daily-cap waitlist admission (S4), on the trial sweep's
-    interval and stop event: admits queued accounts FIFO once the cap refreshes
-    or is raised. A no-op tick while the grant is disabled; a failure is logged
-    (class name only) and never stops the loop."""
-    interval = studio_trial.sweep_interval_s()
-
-    def loop() -> None:
-        while not stop.wait(interval):
-            try:
-                import studio_paid_turns  # noqa: PLC0415
-
-                studio_paid_turns.admit_waitlisted_tick()
-            except Exception as exc:  # noqa: BLE001 - next tick retries
-                print(f"[free-grant] waitlist sweep failed: {type(exc).__name__}",
-                      file=sys.stderr)
-
-    threading.Thread(target=loop, name="studio-free-grant-waitlist", daemon=True).start()
 
 
 @app.on_event("shutdown")
@@ -462,6 +441,64 @@ def stop_trial_sweeper() -> None:
     if _trial_sweeper_stop is not None:
         _trial_sweeper_stop.set()
         _trial_sweeper_stop = None
+
+
+FREE_GRANT_ADMIT_INTERVAL_ENV = "LEAF_STUDIO_FREE_GRANT_ADMIT_INTERVAL_S"
+DEFAULT_FREE_GRANT_ADMIT_INTERVAL_S = 120
+MIN_FREE_GRANT_ADMIT_INTERVAL_S = 30
+MAX_FREE_GRANT_ADMIT_INTERVAL_S = 86400
+_free_grant_admit_stop: threading.Event | None = None
+
+
+def free_grant_admit_interval_s() -> int:
+    """LEAF_STUDIO_FREE_GRANT_ADMIT_INTERVAL_S: default 120, floor 30; only an
+    explicit "0" turns the admission loop off. An unparseable or out-of-range
+    value falls back to the default (fails toward admitting the queue)."""
+    raw = (os.environ.get(FREE_GRANT_ADMIT_INTERVAL_ENV) or "").strip()
+    if raw.isdigit() and int(raw) <= MAX_FREE_GRANT_ADMIT_INTERVAL_S:
+        value = int(raw)
+        return 0 if value == 0 else max(value, MIN_FREE_GRANT_ADMIT_INTERVAL_S)
+    return DEFAULT_FREE_GRANT_ADMIT_INTERVAL_S
+
+
+@app.on_event("startup")
+def start_free_grant_admission() -> None:
+    """Free AI grant daily-cap waitlist admission (S4) on its own loop and stop
+    event, independent of the guest trial sweep: admits queued accounts FIFO
+    once the cap refreshes or is raised. Started only while the grant is
+    enabled; LEAF_STUDIO_FREE_GRANT_ADMIT_INTERVAL_S=0 disables only this loop.
+    A tick failure is logged (class name only) and never stops the loop."""
+    global _free_grant_admit_stop
+    try:
+        import studio_paid_turns  # noqa: PLC0415
+
+        if _free_grant_admit_stop is not None or not studio_paid_turns.free_grant_enabled():
+            return
+        interval = free_grant_admit_interval_s()
+        if interval <= 0:
+            return
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.wait(interval):
+                try:
+                    studio_paid_turns.admit_waitlisted_tick()
+                except Exception as exc:  # noqa: BLE001 - next tick retries
+                    print(f"[free-grant] waitlist admission failed: {type(exc).__name__}",
+                          file=sys.stderr)
+
+        threading.Thread(target=loop, name="studio-free-grant-admission", daemon=True).start()
+        _free_grant_admit_stop = stop
+    except Exception as exc:
+        print(f"[free-grant] admission loop unavailable: {type(exc).__name__}", file=sys.stderr)
+
+
+@app.on_event("shutdown")
+def stop_free_grant_admission() -> None:
+    global _free_grant_admit_stop
+    if _free_grant_admit_stop is not None:
+        _free_grant_admit_stop.set()
+        _free_grant_admit_stop = None
 
 
 # §19: byte-counting wall on the upload route — bounds multipart pre-parse

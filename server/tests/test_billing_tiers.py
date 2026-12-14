@@ -707,3 +707,46 @@ def test_every_grant_turn_pins_its_route_no_cache(monkeypatch):
         paid.ensure_grant_route("http://harness.invalid", org, turn)
     assert refused.value.status_code == 503
     assert len(puts) == 2
+
+
+def test_free_grant_admission_loop_is_independent_of_the_trial_sweep(monkeypatch):
+    """The waitlist admission loop starts whenever the grant is enabled, even
+    with the guest trial sweep off (LEAF_TRIAL_SWEEP_INTERVAL_S=0), so the
+    queue is always admitted; it never starts while the grant is disabled."""
+    import threading
+
+    import app as app_module
+
+    for name, value in GRANT_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LEAF_TRIAL_SWEEP_INTERVAL_S", "0")
+    monkeypatch.delenv("LEAF_STUDIO_FREE_GRANT_ADMIT_INTERVAL_S", raising=False)
+    monkeypatch.setattr(paid, "admit_waitlisted_tick", Mock(return_value=0))
+    monkeypatch.setattr(app_module, "_trial_sweeper_stop", None)
+    monkeypatch.setattr(app_module, "_free_grant_admit_stop", None)
+
+    app_module.start_trial_sweeper()
+    assert app_module._trial_sweeper_stop is None
+    app_module.start_free_grant_admission()
+    stop = app_module._free_grant_admit_stop
+    try:
+        assert stop is not None and not stop.is_set()
+        assert any(t.name == "studio-free-grant-admission" and t.is_alive()
+                   for t in threading.enumerate())
+    finally:
+        app_module.stop_free_grant_admission()
+    assert stop.is_set() and app_module._free_grant_admit_stop is None
+
+    for raw, expected in (("", 120), ("5", 30), ("600", 600), ("0", 0), ("x", 120),
+                          ("-5", 120), ("999999", 120)):
+        monkeypatch.setenv("LEAF_STUDIO_FREE_GRANT_ADMIT_INTERVAL_S", raw)
+        assert app_module.free_grant_admit_interval_s() == expected
+
+    # An explicit 0 turns off only this loop; a disabled grant never starts it.
+    monkeypatch.setenv("LEAF_STUDIO_FREE_GRANT_ADMIT_INTERVAL_S", "0")
+    app_module.start_free_grant_admission()
+    assert app_module._free_grant_admit_stop is None
+    monkeypatch.setenv("LEAF_STUDIO_FREE_GRANT_ADMIT_INTERVAL_S", "120")
+    monkeypatch.delenv("LEAF_STUDIO_FREE_GRANT_ENABLED")
+    app_module.start_free_grant_admission()
+    assert app_module._free_grant_admit_stop is None

@@ -26,10 +26,12 @@ cap, pause new signups and waitlist them until the cap refreshes or grows):
   org whose grant account exists is always ``granted``; a new org is granted
   only when nobody queued ahead of it and today's ``free_grant_day`` headroom
   covers one ``GRANT_USD``, else it is queued (``waitlisted``).
-- :func:`admit_waitlisted` (the app's sweep) admits queued orgs FIFO while the
-  headroom covers one grant each, under one advisory lock.
-- The first waitlisting or daily-cap refusal of a UTC day writes one
+- :func:`admit_waitlisted` (the app's own admission loop) admits queued orgs
+  FIFO while the headroom covers one grant each, under one advisory lock.
+- The first cap hit of a UTC day (a waitlisting because headroom is below
+  ``GRANT_USD``, or a started account's daily-cap refusal) writes one
   ``studio_free_grant_cap_days`` row and returns a notice the app alarms once.
+  Queueing behind an earlier org while headroom remains records nothing.
 - :func:`pending_admission_emails` and :func:`mark_emailed` are S5's hooks.
 
 Key rotation: identities are HMACs under ``studio_byok.fingerprint_hmac_key()``
@@ -504,11 +506,15 @@ def admit_or_queue(
                 if own is None:
                     raise studio_credits.LedgerInconsistent(
                         "free grant waitlist row vanished after insert")
+            # Only a real cap hit records the day and alarms: queueing behind
+            # an earlier org while headroom still covers a grant is not one,
+            # and recording it would suppress the real alarm later today.
+            notice = _note_cap_day(cur, day, spent) if headroom < GRANT_USD else None
             return Admission(
                 "waitlisted", _ZERO, headroom, resets_at,
                 position=_position(cur, org, own["queued_at"]),
                 queued_at=own["queued_at"], admits_at=resets_at,
-                notice=_note_cap_day(cur, day, spent))
+                notice=notice)
 
     return studio_credits._serializable(conn, operation, max_attempts=attempts,
                                         retry_unique=True)

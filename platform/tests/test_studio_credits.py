@@ -955,3 +955,26 @@ def test_free_grant_daily_cap_notice_fires_once_per_day(waitlist, ledger):
     assert g.note_daily_cap_reached(conn) == {"day": day, "spent_usd": D("0"),
                                               "waitlist_count": 2}
     assert g.note_daily_cap_reached(conn) is None
+
+
+def test_free_grant_queueing_behind_others_with_headroom_records_no_cap_day(waitlist, ledger):
+    """Queueing only because an earlier org is ahead (headroom still >= one
+    grant) is not a cap hit: no cap-day row and no alarm, so the day's real
+    cap alarm is not suppressed. A queueing for headroom < 1 records one."""
+    g, conn, tag = waitlist.grants, waitlist.conn, ledger.tag
+    day = one(conn, "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day")["day"]
+
+    def cap_days():
+        return one(conn, "SELECT count(*) AS n FROM studio_free_grant_cap_days WHERE day = %s",
+                   (day,))["n"]
+
+    earlier = g.admit_or_queue(conn, waitlist.org(), f"auth0|{tag}-e", daily_cap_usd=D("0.5"))
+    assert earlier.state == "waitlisted"
+    conn.execute("DELETE FROM studio_free_grant_cap_days WHERE day = %s", (day,))
+    conn.commit()
+    behind = g.admit_or_queue(conn, waitlist.org(), f"auth0|{tag}-b", daily_cap_usd=D("25"))
+    assert (behind.state, behind.position, behind.headroom_usd) == ("waitlisted", 2, D("25"))
+    assert behind.notice is None and cap_days() == 0
+    capped = g.admit_or_queue(conn, waitlist.org(), f"auth0|{tag}-c", daily_cap_usd=D("0.5"))
+    assert capped.notice == {"day": day, "spent_usd": D("0"), "waitlist_count": 3}
+    assert cap_days() == 1
