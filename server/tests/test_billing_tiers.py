@@ -342,3 +342,210 @@ def test_workspace_and_payer(ledger):
     stripe.account_summary.return_value["plan"] = "none"
     assert start() is None
     credits.reserve.assert_not_called()
+
+
+# --------------------------------------------------------------------------- #
+# Studio Lite $1 free AI grant (money path): precedence, reserve, settle
+# --------------------------------------------------------------------------- #
+GRANT_ENV = {
+    "LEAF_STUDIO_FREE_GRANT_ENABLED": "1",
+    "LEAF_STUDIO_FREE_GRANT_DAILY_USD": "25",
+    "LEAF_STUDIO_PROVIDER_MAX_USD": "0.5",
+    "LEAF_STUDIO_FREE_GRANT_OPENROUTER_SECRET_ID": "leaf-staging/studio-openrouter-key",
+}
+PLATFORM_KEY = "sk-or-v1-" + "p" * 48
+SUBJECT = "auth0|grant-member"
+
+
+def _refusal(credits, reason):
+    refusal = credits.Refusal()
+    refusal.reason = reason
+    return refusal
+
+
+@pytest.fixture
+def grant_ledger(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    for name, value in GRANT_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("LEAF_STUDIO_FREE_GRANT_MODEL", raising=False)
+    stripe.account_summary.return_value["plan"] = "none"
+    stripe.load_secret.return_value = PLATFORM_KEY
+    grants = Mock()
+    grants.ensure_free_grant.return_value = Decimal("1.000000")
+    grants.reserve_grant_turn.return_value = SimpleNamespace(
+        hold_id=uuid4(), amount_usd=Decimal("0.5"))
+    grants.settle_grant_turn.return_value = SimpleNamespace(
+        replayed=False, charged_usd=Decimal("0.1"))
+    openrouter = Mock()
+    openrouter.byok_enabled.return_value = True
+    openrouter.get_key_status.return_value = {"configured": False}
+    anthropic = Mock()
+    anthropic.get_key_status.return_value = {"configured": False}
+    monkeypatch.setitem(sys.modules, "leaf_platform", SimpleNamespace(
+        studio_stripe=stripe, studio_credits=credits, studio_free_grants=grants,
+        studio_openrouter_byok=openrouter, studio_byok=anthropic))
+    return SimpleNamespace(org=org, credits=credits, stripe=stripe, grants=grants,
+                           openrouter=openrouter, anthropic=anthropic)
+
+
+@pytest.fixture
+def start_grant(grant_ledger):
+    def start(budget="2", subject=SUBJECT, grant=None, session=None):
+        return paid.reserve_turn(grant_ledger.org, subject, session or {}, "turn-1",
+                                 Decimal(budget), grant)
+    return start
+
+
+def test_free_grant_precedence_never_reserves_for_byok_or_paid(grant_ledger, start_grant):
+    g = grant_ledger
+    # Anthropic BYOK grant: no Leaf money, nothing read.
+    assert start_grant(grant=object()) is None
+    # OpenRouter BYOK connected: its own key rides the header path.
+    g.openrouter.get_key_status.return_value = {"configured": True}
+    assert start_grant() is None
+    g.grants.reserve_grant_turn.assert_not_called()
+    g.grants.ensure_free_grant.assert_not_called()
+    g.openrouter.get_key_status.return_value = {"configured": False}
+    # Stripe usage plan: the existing paid path, unchanged.
+    g.stripe.account_summary.return_value["plan"] = "studio_usage"
+    turn = start_grant()
+    assert isinstance(turn, paid.PaidTurn)
+    g.grants.reserve_grant_turn.assert_not_called()
+    g.stripe.account_summary.return_value["plan"] = "none"
+    # Not a signed-in member of this org, or a guest: no Leaf money.
+    assert start_grant(session={"org_id": str(uuid4())}) is None
+    assert start_grant(subject="guest-0123456789abcdef") is None
+    g.grants.reserve_grant_turn.assert_not_called()
+
+
+def test_free_grant_disabled_keeps_plan_none_unmetered(grant_ledger, start_grant, monkeypatch):
+    for value in (None, "0", "true", ""):
+        if value is None:
+            monkeypatch.delenv("LEAF_STUDIO_FREE_GRANT_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("LEAF_STUDIO_FREE_GRANT_ENABLED", value)
+        assert start_grant() is None
+    grant_ledger.grants.ensure_free_grant.assert_not_called()
+    grant_ledger.credits.reserve.assert_not_called()
+
+
+def test_free_grant_reserve_caps_and_carries_the_key_only_while_held(grant_ledger, start_grant):
+    g = grant_ledger
+    turn = start_grant("2")
+    assert isinstance(turn, paid.GrantTurn)
+    kwargs = g.grants.reserve_grant_turn.call_args.kwargs
+    assert kwargs["cap_usd"] == Decimal("0.5")  # min(budget, provider max)
+    assert kwargs["daily_cap_usd"] == Decimal("25")
+    assert kwargs["turn_ref"] == f"free_grant:{g.org}:turn-1"
+    # The grant is created for the VERIFIED subject of this org only.
+    args = g.grants.ensure_free_grant.call_args.args
+    assert args[1] == uuid.UUID(g.org) and args[2] == SUBJECT
+    assert turn.model == "deepseek/deepseek-v4.1-flash"
+    assert turn.gateway_headers() == {"X-Leaf-Gateway-Key": PLATFORM_KEY}
+    assert PLATFORM_KEY not in repr(turn)
+    g.credits.reserve.assert_not_called()
+    start_grant("0.2")
+    assert g.grants.reserve_grant_turn.call_args.kwargs["cap_usd"] == Decimal("0.2")
+    turn.finish({"total_cost_usd": 0.1, "cost_source": "provider"})
+    assert turn.gateway_headers() == {}
+
+
+@pytest.mark.parametrize("reason,status,code,retryable", [
+    ("insufficient_credit", 402, "ai_free_credit_used", False),
+    ("turn_in_progress", 409, "turn_in_progress", True),
+    ("daily_cap", 503, "INTERNAL", True),
+])
+def test_free_grant_refusals_map_to_402_409_503(grant_ledger, start_grant,
+                                                 reason, status, code, retryable):
+    grant_ledger.grants.reserve_grant_turn.return_value = _refusal(grant_ledger.credits, reason)
+    with pytest.raises(paid.GrantRefused) as refused:
+        start_grant()
+    assert (refused.value.status_code, refused.value.error_code,
+            refused.value.retryable) == (status, code, retryable)
+    if status == 402:
+        assert refused.value.extra == {"granted_usd": 1.0, "connect_ai_required": True}
+
+
+def test_free_grant_failures_refuse_uncharged_and_never_402(grant_ledger, start_grant,
+                                                            monkeypatch):
+    g = grant_ledger
+    g.grants.reserve_grant_turn.side_effect = RuntimeError("serialization retries exhausted")
+    with pytest.raises(paid.GrantRefused) as refused:
+        start_grant()
+    assert (refused.value.status_code, refused.value.retryable) == (503, True)  # R2
+    g.grants.reserve_grant_turn.side_effect = None
+    g.grants.reserve_grant_turn.reset_mock()
+
+    def refused_status(**env):
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        with pytest.raises(paid.GrantRefused) as exc:
+            start_grant()
+        for name in env:
+            monkeypatch.setenv(name, GRANT_ENV.get(name, ""))
+        return exc.value.status_code
+
+    g.stripe.load_secret.return_value = ""  # secret load failure
+    assert refused_status() == 503
+    g.stripe.load_secret.return_value = "not-an-openrouter-key"
+    assert refused_status() == 503
+    g.stripe.load_secret.return_value = PLATFORM_KEY
+    assert refused_status(LEAF_STUDIO_PROVIDER_MAX_USD="0.04") == 503  # R4
+    assert refused_status(LEAF_STUDIO_FREE_GRANT_DAILY_USD="") == 503
+    assert refused_status(LEAF_STUDIO_FREE_GRANT_OPENROUTER_SECRET_ID="") == 503
+    assert refused_status(LEAF_STUDIO_FREE_GRANT_MODEL="Not A Model") == 503
+    g.openrouter.get_key_status.side_effect = RuntimeError("vault down")
+    assert refused_status() == 503
+    g.openrouter.get_key_status.side_effect = None
+    with pytest.raises(paid.GrantRefused) as small:
+        start_grant("0.01")
+    assert small.value.status_code == 422
+    g.grants.reserve_grant_turn.assert_not_called()
+
+
+@pytest.mark.parametrize("usage,error_code,no_model,outcome,cost", [
+    ({"total_cost_usd": 0.12, "cost_source": "provider"}, None, False, "metered", 0.12),
+    ({"total_cost_usd": 0.07, "cost_source": "estimated"}, None, False, "metered", 0.07),
+    ({"total_cost_usd": 0, "cost_source": "provider"}, None, False, "metered", 0),
+    ({"total_cost_usd": 0.12, "cost_source": "provider", "usage_incomplete": True},
+     None, False, "unknown", None),
+    ({"total_cost_usd": 0.12, "cost_source": "budget"}, None, False, "unknown", None),
+    ({"total_cost_usd": float("nan"), "cost_source": "provider"}, None, False, "unknown", None),
+    ({"total_cost_usd": True, "cost_source": "provider"}, None, False, "unknown", None),
+    ({}, None, False, "unknown", None),
+    ({"total_cost_usd": 0}, "provider_temporarily_unavailable", False, "no_model", 0),
+    ({"total_cost_usd": 0.02, "cost_source": "provider"}, "provider_temporarily_unavailable",
+     False, "metered", 0.02),
+    ({}, None, True, "no_model", 0),
+])
+def test_grant_turn_finish_settles_by_outcome(grant_ledger, start_grant, caplog,
+                                              usage, error_code, no_model, outcome, cost):
+    turn = start_grant()
+    with caplog.at_level("ERROR", logger=paid.log.name):
+        turn.finish(usage, error_code, no_model=no_model)
+        turn.finish({"total_cost_usd": 9, "cost_source": "provider"})  # settles once
+    settle = grant_ledger.grants.settle_grant_turn
+    assert settle.call_count == 1
+    assert settle.call_args.args[1] == turn.hold_id
+    assert settle.call_args.kwargs["outcome"] == outcome
+    assert settle.call_args.kwargs["cost_usd"] == cost  # never a default of 0 when missing
+    assert turn.gateway_headers() == {}
+    assert ("free_grant_usage_unknown" in caplog.text) == (outcome == "unknown")
+    assert PLATFORM_KEY not in caplog.text
+
+
+def test_grant_turn_finish_never_raises_and_alarms_a_replayed_overshoot(grant_ledger,
+                                                                       start_grant, caplog):
+    g = grant_ledger
+    turn = start_grant()
+    g.grants.settle_grant_turn.side_effect = RuntimeError("ledger down")
+    turn.finish({"total_cost_usd": 0.1, "cost_source": "provider"})  # logged, left to the sweeper
+    assert turn.gateway_headers() == {}
+    g.grants.settle_grant_turn.side_effect = None
+    g.grants.settle_grant_turn.return_value = SimpleNamespace(
+        replayed=True, charged_usd=Decimal("0.5"))
+    turn = start_grant()
+    with caplog.at_level("ERROR", logger=paid.log.name):
+        turn.finish({"total_cost_usd": 0.75, "cost_source": "provider"})
+    assert "free_grant_settle_replayed" in caplog.text

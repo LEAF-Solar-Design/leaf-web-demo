@@ -524,6 +524,7 @@ _RETRYABLE_BY_CODE = {
     ErrorCode.LLM_RATE_LIMITED: True,
     ErrorCode.BROKER_UNREACHABLE: True,
     ErrorCode.SESSION_NOT_FOUND: False,
+    ErrorCode.AI_FREE_CREDIT_USED: False,
 }
 
 
@@ -1013,6 +1014,7 @@ _WALL_KIND_BY_CODE = {
     "turn_in_progress": "busy",
     "ENTITLEMENT_REQUIRED": "entitlement",
     "BROKER_UNREACHABLE": "unreachable",
+    "ai_free_credit_used": "free_credit",
 }
 
 
@@ -1063,6 +1065,9 @@ def _turn_rejected_response(exc: "turn_runner.TurnRejected",
     can then only fail `already_consumed` — see `_busy_response`."""
     _emit_agent_wall(exc, tenant, session_id)
     retryable = _RETRYABLE_BY_CODE.get(exc.error_code, False)
+    explicit = getattr(exc, "retryable", None)
+    if isinstance(explicit, bool):
+        retryable = explicit  # free AI grant refusals state their own answer
     if approval_lost:
         retryable = False
     body = with_envelope_fields({

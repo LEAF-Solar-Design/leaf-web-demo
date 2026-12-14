@@ -517,3 +517,170 @@ def test_grant_rejection_is_not_a_previous_instruction(monkeypatch):
         {"role": "user", "text": "Other error"},
     ]
     assert events == original
+
+
+# --------------------------------------------------------------------------- #
+# Studio Lite free AI grant: Leaf's platform OpenRouter key rides ONLY the
+# harness calls of a turn holding an open grant hold (SECRET + money path)
+# --------------------------------------------------------------------------- #
+GRANT_KEY = "sk-or-v1-PLATFORM-SENTINEL-" + "g" * 32
+OWN_KEY = "sk-or-v1-OWN-" + "o" * 32
+
+
+class _HarnessResp:
+    def __init__(self, status: int, body: Dict[str, Any]):
+        self.status_code = status
+        self._body = body
+
+    def json(self):
+        return self._body
+
+    def close(self):
+        pass
+
+
+def _grant_turn_env(monkeypatch, *, reserved, status=200, body=None):
+    """start_turn with every collaborator faked; returns the wire record."""
+    from contextlib import nullcontext
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    import studio_paid_turns
+    from leaf_platform import studio_free_grants
+
+    record: Dict[str, Any] = {"events": [], "put": [], "post": [], "settles": [], "relay": {}}
+
+    def record_event(*args, **kwargs):
+        record["events"].append((args, kwargs))
+        return len(record["events"])
+
+    monkeypatch.setattr(turn_runner.context_packet, "build_packet", lambda *_a, **_kw: {})
+    monkeypatch.setattr(turn_runner.broker_client, "harness_headers", lambda: {})
+    monkeypatch.setattr(turn_runner.broker_client, "openrouter_gateway_headers",
+                        lambda _org: {"X-Leaf-Gateway-Key": OWN_KEY})
+    monkeypatch.setattr(turn_runner, "_harness_url", lambda: "http://harness.invalid")
+    monkeypatch.setattr(turn_runner, "_prior_messages", lambda *_a, **_kw: [])
+    monkeypatch.setattr(turn_runner.instant_execution, "assignment_for_session",
+                        lambda *_a, **_kw: None)
+    monkeypatch.setattr(turn_runner.entitlements, "entitlements_for",
+                        lambda *_a, **_kw: {"converse": True})
+    monkeypatch.setattr(turn_runner.session_store, "try_begin_turn", lambda *_a, **_kw: True)
+    monkeypatch.setattr(turn_runner.session_store, "append_event", record_event)
+    monkeypatch.setattr(turn_runner.session_store, "end_turn", lambda *_a, **_kw: None)
+    monkeypatch.setattr(turn_runner, "_auto_confirm_reads", lambda *_a, **_kw: None)
+    monkeypatch.setattr(turn_runner, "_kick_queued", lambda *_a, **_kw: None)
+    monkeypatch.setattr(turn_runner.session_policy, "get_policy", lambda *_a, **_kw: "confirm_all")
+    monkeypatch.setattr(turn_runner.drawing_access, "standalone_drawing_readable",
+                        lambda *_a, **_kw: True)
+    monkeypatch.setattr(turn_runner.session_store, "get_session",
+                        lambda sid: {"session_id": sid, "tenant_id": "t1",
+                                     "drawing_id": "dwg-1", "model": None})
+    monkeypatch.setattr(turn_runner.studio_paid_turns, "reserve_turn",
+                        lambda *_a, **_kw: reserved)
+    monkeypatch.setattr(platform_link, "platform_db",
+                        lambda: SimpleNamespace(connection=lambda: nullcontext(object())))
+
+    def settle(_conn, hold_id, **kwargs):
+        record["settles"].append(kwargs)
+        return SimpleNamespace(replayed=False, charged_usd=Decimal("0"))
+
+    monkeypatch.setattr(studio_free_grants, "settle_grant_turn", settle)
+    studio_paid_turns._route_ok_until.clear()
+
+    def fake_put(url, *, json=None, headers=None, **_kw):  # noqa: A002 - requests' name
+        record["put"].append((url, json, dict(headers or {})))
+        return _HarnessResp(200, {"choice": "gateway"})
+
+    def fake_post(url, *, data=None, headers=None, **_kw):
+        record["post"].append((url, data, dict(headers or {})))
+        return _HarnessResp(status, body or {})
+
+    monkeypatch.setattr(turn_runner.requests, "put", fake_put)
+    monkeypatch.setattr(turn_runner.requests, "post", fake_post)
+    monkeypatch.setattr(turn_runner, "_spawn_relay",
+                        lambda *_a, **kwargs: record["relay"].update(kwargs))
+    return record
+
+
+def _grant(budget="0.4"):
+    from decimal import Decimal
+
+    import studio_paid_turns
+
+    return studio_paid_turns.GrantTurn(uuid.uuid4(), uuid.uuid4(), Decimal(budget), GRANT_KEY,
+                                       "deepseek/deepseek-v4.1-flash")
+
+
+def test_free_grant_key_rides_only_the_held_turn_and_is_gone_after_settle(monkeypatch, caplog):
+    grant = _grant()
+    record = _grant_turn_env(monkeypatch, reserved=grant)
+    with caplog.at_level(logging.DEBUG):
+        turn_runner.start_turn("t1", "s-grant", text="draw a fence", entitlement_tier="hosted_pro")
+    # The model route pins the server-owned model with the key, then the turn.
+    url, route, put_headers = record["put"][-1]
+    assert url == "http://harness.invalid/model-route/t1"
+    assert route == {"choice": "gateway", "preset": "openrouter",
+                     "model": "deepseek/deepseek-v4.1-flash"}
+    assert put_headers["X-Leaf-Gateway-Key"] == GRANT_KEY
+    post_url, data, post_headers = record["post"][-1]
+    assert post_url.endswith("/turn")
+    assert post_headers["X-Leaf-Gateway-Key"] == GRANT_KEY  # never the BYOK lookup
+    raw = data.decode("utf-8") if isinstance(data, bytes) else data
+    assert json.loads(raw)["budget_usd"] == 0.4  # R1: the hold is the harness ceiling
+    assert "PLATFORM-SENTINEL" not in raw  # header only, never the body
+    on_terminal = record["relay"]["on_terminal"]
+    on_terminal("turn", {"total_cost_usd": 0.05, "cost_source": "provider"}, "end_turn", None)
+    assert record["settles"] == [{"outcome": "metered", "cost_usd": 0.05}]
+    assert grant.gateway_headers() == {}
+    assert "PLATFORM-SENTINEL" not in json.dumps(record["events"], default=repr)
+    assert "PLATFORM-SENTINEL" not in caplog.text
+    assert "PLATFORM-SENTINEL" not in repr(grant)
+
+
+def test_byok_turn_keeps_its_own_key_and_never_pins_the_grant_route(monkeypatch):
+    record = _grant_turn_env(monkeypatch, reserved=None)
+    turn_runner.start_turn("t1", "s-own", text="hi", entitlement_tier="hosted_pro")
+    assert record["put"] == []
+    assert record["post"][-1][2]["X-Leaf-Gateway-Key"] == OWN_KEY
+    assert record["settles"] == []
+
+
+@pytest.mark.parametrize("held,status,body,expect_status,outcome", [
+    # The 503 fold: a pre-model provider refusal on a grant turn settles 0.
+    (True, 503, {"errorCode": "provider_temporarily_unavailable"}, 503, "no_model"),
+    # Spend reported, or any other 5xx: the generic 502 and the full hold.
+    (True, 503, {"errorCode": "provider_temporarily_unavailable", "author_cost_usd": 0.3},
+     502, "unknown"),
+    (True, 500, {"message": "boom"}, 502, "unknown"),
+    # A pre-model harness refusal settles 0.
+    (True, 400, {"message": "bad body"}, 400, "no_model"),
+    # Other callers keep the 502.
+    (False, 503, {"errorCode": "provider_temporarily_unavailable"}, 502, None),
+])
+def test_harness_503_fold_settles_zero_only_for_grant_turns(monkeypatch, held, status, body,
+                                                             expect_status, outcome):
+    grant = _grant() if held else None
+    record = _grant_turn_env(monkeypatch, reserved=grant, status=status, body=body)
+    with pytest.raises(turn_runner.TurnRejected) as rejected:
+        turn_runner.start_turn("t1", "s-fold", text="hi", entitlement_tier="hosted_pro")
+    assert rejected.value.status_code == expect_status
+    if expect_status == 503:
+        assert rejected.value.retryable is True
+    if outcome is None:
+        assert record["settles"] == []
+    else:
+        assert [s["outcome"] for s in record["settles"]] == [outcome]
+        assert record["settles"][0]["cost_usd"] == (None if outcome == "unknown" else 0)
+        assert grant.gateway_headers() == {}
+
+
+def test_terminal_provider_outage_with_zero_cost_settles_zero(monkeypatch):
+    grant = _grant()
+    record = _grant_turn_env(monkeypatch, reserved=grant)
+    turn_runner.start_turn("t1", "s-term", text="hi", entitlement_tier="hosted_pro")
+    on_terminal = record["relay"]["on_terminal"]
+    assert getattr(on_terminal, "accepts_error_code", False) is True
+    code = turn_runner._terminal_error_code(
+        {"error": {"error_code": "provider_temporarily_unavailable"}, "stop_reason": "error"})
+    on_terminal("turn", {"total_cost_usd": 0}, "error", code)
+    assert record["settles"] == [{"outcome": "no_model", "cost_usd": 0}]

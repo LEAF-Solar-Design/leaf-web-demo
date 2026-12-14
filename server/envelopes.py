@@ -55,6 +55,9 @@ class ErrorCode:
     LLM_QUOTA_EXHAUSTED = "llm_quota_exhausted"    # harness-reported hard quota (HTTP 429)
     LLM_RATE_LIMITED = "llm_rate_limited"          # harness-reported rate limit (HTTP 429)
     CONFIRMATION_EXPIRED = "confirmation_expired"  # approval TTL lapsed (HTTP 410)
+    # Studio Lite $1 free AI grant used up (HTTP 402, never retryable): the user
+    # must connect their own AI. Never a 429 and never a Leaf-paid fallback.
+    AI_FREE_CREDIT_USED = "ai_free_credit_used"
 
     ALL = (
         UNKNOWN_TOOL,
@@ -75,6 +78,7 @@ class ErrorCode:
         LLM_QUOTA_EXHAUSTED,
         LLM_RATE_LIMITED,
         CONFIRMATION_EXPIRED,
+        AI_FREE_CREDIT_USED,
     )
 
 
@@ -98,6 +102,7 @@ DEFAULT_HTTP_STATUS: Dict[str, int] = {
     ErrorCode.LLM_QUOTA_EXHAUSTED: 429,
     ErrorCode.LLM_RATE_LIMITED: 429,
     ErrorCode.CONFIRMATION_EXPIRED: 410,
+    ErrorCode.AI_FREE_CREDIT_USED: 402,
 }
 
 
@@ -138,6 +143,9 @@ _NON_RETRY_GUIDANCE: Dict[str, tuple[str, str, str]] = {
         "service", "after_action", "Wait a short time, then retry the request."),
     ErrorCode.CONFIRMATION_EXPIRED: (
         "user", "after_action", "Request a new confirmation and approve it."),
+    ErrorCode.AI_FREE_CREDIT_USED: (
+        "user", "after_action",
+        "Your free AI credit is used up. Connect your own AI in Account, then retry."),
 }
 
 _RETRY_GUIDANCE: Dict[str, tuple[str, str, str]] = {

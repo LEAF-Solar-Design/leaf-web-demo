@@ -30,7 +30,21 @@ def session_identity(tenant=Depends(deps.require_active_tenant)):
     terms = _terms_status(tenant)
     if terms is not None:
         body["terms"] = terms
+    body["ai_budget"] = _ai_budget(tenant)
     return deps.tenant_echo(body, tenant)
+
+
+def _ai_budget(tenant) -> dict:
+    """Studio Lite AI budget ({source, granted_usd, remaining_usd, exhausted});
+    never fails the identity. The grant subject is the VERIFIED session
+    subject inside studio_paid_turns, never request input."""
+    import studio_paid_turns  # noqa: PLC0415 - lazy money-path import
+
+    try:
+        return studio_paid_turns.ai_budget(tenant)
+    except Exception:  # noqa: BLE001 - ai_budget never raises; belt and braces
+        return {"source": "none", "granted_usd": 0.0, "remaining_usd": 0.0,
+                "exhausted": False, "unavailable": True}
 
 
 _TERMS_KEYS = ("current_terms_version", "current_privacy_version", "accepted_terms_version",
