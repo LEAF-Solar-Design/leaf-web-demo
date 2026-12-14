@@ -19,12 +19,7 @@ import { operationReference, taskReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { isRevitStoreys, isRevitClashPreview, matchStoreyEdit } from "./revitRecipes.js";
-import { gridDefaults } from "./archicadGrid.js";
-import { routeDefaults } from "./archicadRoute.js";
-import { solarDefaults } from "./archicadSolar.js";
-import { wallDefaults } from "./archicadWalls.js";
-import { slabDefaults } from "./archicadSlabs.js";
-import { isSelectionRecipe, preserveSelectionRequest } from "./archicadRecipes.js";
+import { isArchicadGeometry, isSelectionRecipe, preserveSelectionRequest } from "./archicadRecipes.js";
 import { isDuctRequest } from "./ductConstruction.js";
 import { roofGrid, roofSetback } from "./roofGrid.js";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
@@ -783,7 +778,7 @@ export class ConverseLoop {
           `If this disagrees with the message itself, trust the message.`;
     const recipe = storeyBuild(input)
       ? "\n\nFor this Revit building recipe, use the original user message verbatim as author_tool.description. Do not add dimensions, levels, materials or extra work."
-      : selectionBuild(input) && [gridDefaults, routeDefaults, solarDefaults, wallDefaults, slabDefaults].some(parse => parse((input.text ?? "").trim().replace(/\s+/g, " ")))
+      : selectionBuild(input) && isArchicadGeometry(input.text)
       ? "\n\nFor this geometry recipe use the original message verbatim as author_tool.description. Build the preview tool only. Do not run or approve drawing."
       : selectionBuild(input) || clashBuild(input)
       ? "\n\nFor this read-only selection recipe, use the original user message verbatim as author_tool.description. Empty selection means zero results. Do not add extra measurements, other sources or drawing edits."

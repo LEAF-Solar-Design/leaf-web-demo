@@ -1,3 +1,4 @@
+import { metricDescription } from "./metricDescription.js";
 import { gridDefaults, gridProposal } from "./archicadGrid.js";
 // Studio R01 v1.0.0, leaf-studio c72b327a. The source is a fixed package input.
 // Never interpolate a customer's request, drawing data or tool name into C#.
@@ -44,9 +45,17 @@ function scheduleProposal(name?: string) {
   };
 }
 
+export function isArchicadGeometry(request?:string|null) {
+  const text=request?.trim().replace(/\s+/g, " ");
+  if(!text) return false;
+  const metric=metricDescription(text) ?? text;
+  return !!gridDefaults(metric) || !!routeDefaults(metric) || !!solarDefaults(text) ||
+    !!wallDefaults(text) || !!slabDefaults(text);
+}
+
 export function isSelectionRecipe(request?: string | null): boolean {
   const text = request?.trim().replace(/\s+/g, " ");
-  return !!text && (!!gridDefaults(text) || !!routeDefaults(text) || !!solarDefaults(text) || !!wallDefaults(text) || !!slabDefaults(text) || countOnly.test(text) || scheduleOnly.test(text) ||
+  return !!text && (isArchicadGeometry(text) || countOnly.test(text) || scheduleOnly.test(text) ||
     [CLASH_REQUEST, GLASS_REQUEST, SLEEVE_REQUEST].some(request => text.toLowerCase() === request.toLowerCase()));
 }
 
@@ -64,10 +73,15 @@ export function preserveSelectionRequest(
   return { ...args, description: text };
 }
 
+function takeoffProposal(text:string, name?:string) {
+  const metric=metricDescription(text) ?? text;
+  return gridProposal(metric, name) ?? routeProposal(metric, name);
+}
+
 export function selectionProposal(description: string, name?: string) {
   const text = description.trim().replace(/\s+/g, " ");
   if (scheduleOnly.test(text)) return scheduleProposal(name);
-  if (!countOnly.test(text)) return gridProposal(text, name) ?? routeProposal(text, name) ?? solarProposal(text, name) ?? wallProposal(text, name) ?? slabProposal(text, name) ?? constructionProposal(text, name);
+  if (!countOnly.test(text)) return takeoffProposal(text, name) ?? solarProposal(text, name) ?? wallProposal(text, name) ?? slabProposal(text, name) ?? constructionProposal(text, name);
   return {
     name: name ?? "selection-counts", version: selection.version,
     description: selection.description,
