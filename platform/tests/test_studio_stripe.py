@@ -550,6 +550,45 @@ def test_checkout_rechecks_status_after_customer_creation(org, client, secrets, 
     assert org.acceptances() == []
 
 
+@pytest.mark.parametrize("pause_at", ["/v1/customers", "/v1/checkout/sessions"])
+def test_overlapping_checkout_creates_one_session_and_allows_later_retry(org, pause_at):
+    stripe = FakeStripe()
+    paused, resume = threading.Event(), threading.Event()
+    other = org.connect()
+
+    def delayed(method, url, **kwargs):
+        if url.endswith(pause_at):
+            paused.set()
+            assert resume.wait(10)
+        return stripe(method, url, **kwargs)
+
+    def checkout(conn, plan, http):
+        return billing.create_checkout_session(
+            conn, org.id, plan, success_url=OK_SUCCESS, cancel_url=OK_CANCEL,
+            http=http, api_key=KEY, **TERMS)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(checkout, other, "studio_usage", delayed)
+        try:
+            assert paused.wait(10)
+            if pause_at == "/v1/customers":
+                checkout(org.conn, "studio_byok", stripe)
+            else:
+                with pytest.raises(billing.SubscriptionConflict):
+                    checkout(org.conn, "studio_byok", stripe)
+        finally:
+            resume.set()
+        if pause_at == "/v1/customers":
+            with pytest.raises(billing.SubscriptionConflict):
+                first.result()
+        else:
+            first.result()
+    assert stripe.paths().count("/v1/checkout/sessions") == 1
+    assert len(org.acceptances()) == 1
+    checkout(org.conn, "studio_usage", stripe)
+    assert len(org.acceptances()) == 2
+
+
 def test_checkout_creates_customer_once_and_subscription_sessions(org, client, secrets, monkeypatch):
     stripe = FakeStripe()
     first = billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,
