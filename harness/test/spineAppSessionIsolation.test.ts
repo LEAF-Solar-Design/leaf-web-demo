@@ -390,6 +390,13 @@ describe("library registry scope", () => {
     }
   });
 
+  it("finds a pure exterior validator for polygon points in metres", () => {
+    const result = tenantA.find({host:"studio", goal:"validate polygon winding and area",
+      inputs:[{type:"Point[]", unit:"m"}], output:{type:"Number", unit:"m2"}});
+    expect(top(result)).toBe("leaf.geometry.simple-polygon@1.0.0");
+    expect(result).toMatchObject({reference_only:true});
+  });
+
   it("finds D01 for material takeoffs in either scope with the grid output port", () => {
     const grid = LIBRARY_INDEX.entries.find(e => e.id === "leaf.geometry.rect-grid")!;
     const {type, unit} = grid.ports.outputs.find(port => port.name === "boxes")!;
