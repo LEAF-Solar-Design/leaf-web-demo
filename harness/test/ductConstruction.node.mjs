@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ductProposal, DUCT_REQUEST } from "../src/agent/ductConstruction.ts";
+import { ductProposal, ductUpgradeProposal, DUCT_REQUEST, DUCT_UPGRADE_REQUEST } from "../src/agent/ductConstruction.ts";
 
 const review = { width_mm: 400, review_copy: true };
 const centerline = points => ({ layer: "A-CL", closed: false, points });
@@ -274,5 +274,40 @@ test("room number inserts protect fitting frames and leaders on a translated flo
       assert.ok(points.every(([a]) => a < x) || points.every(([a]) => a > x + 0.88) ||
         points.every(([,b]) => b < y) || points.every(([,b]) => b > y + 0.34));
     }
+  }
+});
+
+test("stock upgrade is bound to the Branch recipe and refuses customized source or files", () => {
+  const revision = { packagePath: "branch-tools/supply-duct-review", version: "3.1.0" };
+  const fsTenantRepo = {
+    listDir() { assert.fail("Unrelated revisions must not read a tenant package"); },
+    readFile() { assert.fail("Unrelated revisions must not read a tenant package"); },
+  };
+  const request = {
+    target: "branch", toolName: "supply-duct-review", description: DUCT_UPGRADE_REQUEST,
+    revision, fsTenantRepo,
+  };
+  for (const override of [
+    { target: "archicad" }, { target: "revit" }, { toolName: "other" },
+    { revision: undefined }, { revision: { ...revision, version: "3.1.1" } },
+    { revision: { ...revision, packagePath: "branch-tools/other" } },
+    { description: DUCT_REQUEST }, { description: DUCT_UPGRADE_REQUEST + " Change the labels." },
+  ]) assert.equal(ductUpgradeProposal({ ...request, ...override }), undefined);
+
+  for (const extra of ["custom.csx", undefined]) {
+    const repo = {
+      listDir(path) {
+        if (path === revision.packagePath) return ["tool.json", "lib", "main.csx"];
+        assert.equal(path, revision.packagePath + "/lib");
+        return extra ? [extra, "leaf-std.csx"] : ["leaf-std.csx"];
+      },
+      readFile(path) {
+        assert.equal(extra, undefined);
+        assert.equal(path, revision.packagePath + "/main.csx");
+        return "// user-edited main";
+      },
+    };
+    assert.throws(() => ductUpgradeProposal({ ...request, fsTenantRepo: repo }), /custom revision/);
+    assert.throws(() => ductUpgradeProposal({ ...request, toolName: undefined, fsTenantRepo: repo }), /custom revision/);
   }
 });
