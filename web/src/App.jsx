@@ -4804,7 +4804,7 @@ export default function App() {
     Promise.resolve().then(() => {
       if (cancelled || localCadStartedRef.current) return
       try {
-        if (localStorage.getItem('leaf.localCad.connect') === '1') connectLocalCad()
+        if (localStorage.getItem('leaf.localCad.connect') === '1' && notYetAvailable('cad.connect-autocad') === null) connectLocalCad()
       } catch { /* reconnect is optional when storage is unavailable */ }
     })
     return () => { cancelled = true }

@@ -238,10 +238,9 @@ export const STUDIO_AVAILABILITY = freezeDeep({
   'cad.connect-autocad': {
     workspace: 'cad',
     label: 'Connect AutoCAD',
-    status: 'enabled',
-    disclaimer: null,
-    note: 'Needs desktop AutoCAD and the Leaf Automation bridge running on this computer.',
-    evidence: 'audit:before/clickwalk/cad.desktop1440.json',
+    status: 'unavailable',
+    disclaimer: 'Coming soon: a live view of the drawing open in your desktop AutoCAD.',
+    evidence: 'source:AutoCAD live view button; no Branch build serves 127.0.0.1:8126/api/live/intake (audit F050, 2026-12-14)',
   },
   'cad.print': {
     workspace: 'cad',
