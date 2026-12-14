@@ -517,3 +517,33 @@ it("reports linked grant kind without lease, account or secret material", async 
   });
   expect(JSON.stringify(usage)).not.toContain("private-");
 });
+
+it("binds standalone Revit recipes before permission and rejects invented fields", async () => {
+  const checked: unknown[] = [];
+  const requests: any[] = [];
+  const runner = new OpenAiConverseRunner({
+    grant:{kind:"api_key",apiKey:"fixture"}, apiKey:"fixture", model:"fixture",
+    identity:{provider:"openai_compatible"},
+    fetchImpl:async (_, init)=>{
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({status:"completed",output:requests.length===1
+        ? [{confirmation_id:"invented"},{target:"archicad"},{target_tool_name:"edit"},{}].map((args,i)=>({
+          type:"function_call",name:"author_tool",call_id:String(i),arguments:JSON.stringify(args)}))
+        : [{type:"message",content:[{type:"output_text",text:"done"}]}]});
+    },
+  });
+  const description="Build a Revit plugin to report XY bounding box overlaps between selected closed footprints.";
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  for(const selectionBuild of [true,false]){
+    const tools=loop["buildExecutor"]({tenant_id:"demo",session_id:"session"} as never,
+      "turn",{} as never,async()=>{}, {studioDirect:true,planMode:false,planApproved:false,
+        projectWithoutDrawing:false,selectionBuild,revitRecipeRequest:description});
+    const input={directStudio:true,systemPrompt:"Test",userMessage:description,tools,
+      canUseTool:async(_:string,args:unknown)=>{checked.push(args);return {behavior:"deny",message:"no"};}} as unknown as ConverseRunInput;
+    for await(const _ of runner.run(input)) { /* drain */ }
+  }
+  expect(checked).toEqual([{description,target:"revit",mode:"build"}]);
+  const props=(i:number)=>requests[i].tools.find((t:{name:string})=>t.name==="author_tool").parameters.properties;
+  expect(props(0)).toEqual({});
+  expect(props(requests.length-1)).toHaveProperty("description");
+});
