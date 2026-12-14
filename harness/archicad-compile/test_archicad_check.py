@@ -118,7 +118,10 @@ def test_v18_gate_permits_normal_scripts(gate_host: tuple[Path, Path], tmp_path:
     dll, fixtures = gate_host
     source = """var numbers = new List<int> { 1, -2 };
 foreach (var n in numbers) Ctx.Log($"value {Math.Abs(n)}");
-return numbers.Select(n => Math.Abs(n)).Sum();"""
+var slot = new Slot { X = Kind.Wide.GetHashCode() };
+return numbers.Select(n => Math.Abs(n)).Sum() + slot.X;
+class Slot { public int X; }
+enum Kind { Wide }"""
     for package in (fixtures / "good", _package(tmp_path, source, fixtures)):
         rc, doc = _invoke(dll, "check", package)
         assert rc == 0 and doc["ok"] is True and doc["decision"] == "compiled", doc

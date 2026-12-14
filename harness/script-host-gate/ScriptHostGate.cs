@@ -237,8 +237,8 @@ public static class ScriptHostGate
     {
         if (type.TypeKind == TypeKind.Error) return false;
         if (type.IsAnonymousType || type.IsTupleType || type.IsScriptClass) return true;
-        // The riser recipe declares a record inside the scanned script submission.
-        if (type.IsRecord && type.ContainingType?.IsScriptClass == true && type.Locations.Any(l => l.IsInSource)) return true;
+        // Types declared in the scanned scripts are tenant code; every member of them is scanned itself.
+        if (type.OriginalDefinition.DeclaringSyntaxReferences.Length > 0) return true;
         var definition = type.OriginalDefinition;
         if (definition.ContainingNamespace.IsGlobalNamespace)
             return definition.ContainingType == null && definition.Name is "ToolContext" or "ToolGlobals";
