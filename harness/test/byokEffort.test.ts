@@ -706,6 +706,43 @@ it("keeps the full tool list but binds an exact Revit building request before pe
   expect(checked).toEqual([{ description, target: "revit", mode: "build" }]);
 });
 
+it("runs a bound recipe once after success across parallel and later calls, independently per turn", async () => {
+  const description = "Count selected elements by type.";
+  const requests: any[] = [];
+  const runner = new OpenAiConverseRunner({
+    grant: { kind: "api_key", apiKey: "fixture" }, apiKey: "fixture", model: "fixture",
+    identity: { provider: "openai_compatible" },
+    fetchImpl: async (_, init) => {
+      const step = requests.length % 3;
+      requests.push(JSON.parse(String(init?.body)));
+      const calls = step === 0 ? ["denied", "failed", "accepted", "parallel"] : ["later"];
+      return Response.json({ status: "completed", output: step === 2
+        ? [{ type: "message", content: [{ type: "output_text", text: "done" }] }]
+        : calls.map(call_id => ({ type: "function_call", name: "author_tool", call_id, arguments: "{}" })) });
+    },
+  });
+  const boundRecipe = { target: "archicad", description };
+  const tools = { boundRecipe, list: () => ["author_tool"], execute: async () => {
+    executions++;
+    return executions === 1 ? { content: "failed", isError: true } : { content: "staged" };
+  } };
+  let executions = 0;
+  for (let turn = 0; turn < 2; turn++) {
+    executions = 0;
+    let checks = 0;
+    const input = { directStudio: true, systemPrompt: "Test", userMessage: description, tools,
+      canUseTool: async (_: string, args: unknown) => ++checks === 1
+        ? { behavior: "deny", message: "denied" } : { behavior: "allow", updatedInput: args },
+    } as unknown as ConverseRunInput;
+    for await (const _ of runner.run(input)) { /* drain */ }
+    expect(executions).toBe(2);
+    const results = requests.at(-1).input.filter((r: any) => r.type === "function_call_output");
+    expect(results.map((r: any) => r.call_id)).toEqual(["denied", "failed", "accepted", "parallel", "later"]);
+    expect(results.slice(0, 3).map((r: any) => r.output)).toEqual(["denied", "failed", "staged"]);
+    for (const r of results.slice(3)) expect(r.output).toContain("No additional build");
+  }
+});
+
 it("bounds oversized current catalog batches without truncating a retained schema or replaying calls", async () => {
   const schema = { type:"object", properties:{ height:{ type:"number", minimum:0.1 } } };
   const pages = [
