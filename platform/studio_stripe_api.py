@@ -107,6 +107,8 @@ def studio_billing_checkout(
         return _terms_required(exc)
     except studio_legal.LegalConfigError:
         raise HTTPException(status_code=503, detail="studio legal acceptance unavailable") from None
+    except studio_stripe.SubscriptionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except studio_stripe.CheckoutRefused as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     except studio_stripe.StripeUnavailable:
