@@ -614,3 +614,22 @@ def test_revit_revision_requires_current_published_tree(tmp_path, monkeypatch):
         with pytest.raises(customization_service.CustomizationServiceError):
             monkeypatch.setattr(customization_service.tenant_catalog, "list_tool_versions", lambda *a, **kw: {**catalog, **overrides})
             api._revit_revision_base("tenant", name, allow_missing=True)
+
+
+def test_host_run_diagnostic_preserves_only_valid_columns_and_severity():
+    good = {"code": "CS0103", "file": "Commands.cs", "line": 17, "column": 9,
+            "severity": "Error", "message": "Unknown name"}
+    body = {
+        "ok": False, "mode": "emulate", "tool": "label-panels", "version": "1.0.0",
+        "error": "compile_failed", "log": [], "fidelity": [],
+        "diagnostics": [good, dict(good, line=0, severity="Warning"),
+                        dict(good, column=True, severity=["error"]),
+                        dict(good, column=10_000_001, severity="private")] + [good] * 60,
+    }
+    env = customization_service._host_run_envelope(body, "label-panels", 1.0, 9, host="branch")
+    rows = env["result"]["diagnostics"]
+    assert len(rows) == customization_service.HOST_RUN_MAX_DIAGNOSTICS
+    assert rows[0] == dict(good, severity="error")
+    assert "column" not in rows[1] and rows[1]["severity"] == "warning"
+    for row in rows[2:4]:
+        assert "column" not in row and "severity" not in row
