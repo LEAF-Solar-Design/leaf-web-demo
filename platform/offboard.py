@@ -466,6 +466,21 @@ def _delete_identity(cur: Any, params: Dict[str, Any]) -> int:
     ))
 
 
+def _delete_workspace_credentials(cur: Any, params: Dict[str, Any]) -> int:
+    """Org-keyed third-party credentials (0133, 0134, 0140), children first.
+
+    The orgs row is only tombstoned, so their ON DELETE CASCADE never fires.
+    Deleting the sealed credential makes it unrecoverable here; provider-side
+    OAuth token revocation (server/, needs KMS decrypt) is a follow-up.
+    """
+    return sum(_delete(cur, table, "org_id = %(org_id)s", params) for table in (
+        "workspace_integration_oauth_pending",
+        "workspace_integration_results",
+        "workspace_integrations",
+        "studio_openrouter_keys",
+    ))
+
+
 def _delete_studio_account(cur: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     """Remove the org's Stripe customer and subscription ids with its studio_accounts row.
 
@@ -561,7 +576,8 @@ def offboard_org(org_id: uuid.UUID, *,
        the result is partial and retryable, naming the failed steps.
     4. In one transaction, delete the studio account (its Stripe ids), the credit
        state of the org and its claimed guests (usage events and invoices retained),
-       the BYO key, the claimed trial workspaces, sessions, projects (ON DELETE
+       the BYO key, workspace integration and OpenRouter credentials, the claimed
+       trial workspaces, sessions, projects (ON DELETE
        CASCADE wipes versions/jobs/built_tools), the drawing store, change sets and
        identity rows, then scrub the org row to a tombstone: status='deleted', name
        NULL, ``purge_completed_at``=NOW() — closes the window.
@@ -613,7 +629,8 @@ def offboard_org(org_id: uuid.UUID, *,
             purge_requested_at=requested_at, purge_completed_at=None,
             retryable=True, failed_steps=failed,
             steps=[stripe_step, _not_started("studio_account_delete"),
-                   _not_started("byok_key_delete"), secret_step, blob_step]
+                   _not_started("byok_key_delete"),
+                   _not_started("workspace_credentials_delete"), secret_step, blob_step]
                   + [_not_started(name) for name in (
                       "projects_delete", "drawing_store_delete",
                       "customization_change_sets_delete", "sessions_delete",
@@ -629,6 +646,7 @@ def offboard_org(org_id: uuid.UUID, *,
             # before _delete_linked_trial removes the claimed guest rows it keys on
             credit_step, billing_step = _delete_credit_state(cur, org_id)
             byok = _delete(cur, "studio_byok_keys", "org_id = %(org_id)s", params)
+            workspace_credentials = _delete_workspace_credentials(cur, params)
             trial = _delete_linked_trial(cur, org_id)
             sessions = _delete_sessions(
                 cur, "tenant_id = %(tenant)s OR org_id = %(org_id)s", params,
@@ -657,6 +675,7 @@ def offboard_org(org_id: uuid.UUID, *,
             stripe_step,
             account_step,
             _step("byok_key_delete", byok),
+            _step("workspace_credentials_delete", workspace_credentials),
             secret_step,
             blob_step,
             _step("projects_delete", deleted_projects),
