@@ -20,6 +20,12 @@ import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
 import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
 import { FakeSessionStore } from "../src/ports/fakes/fakeSessionStore.js";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import librarySchema from "../library/schema/library-entry.v1.schema.json" with { type: "json" };
+import { LIBRARY_INDEX } from "../src/agent/library/index.generated.js";
+import {
+  canonicalDigest, forScope, LibraryScopeError, type LibraryAdmissionCounts,
+} from "../src/agent/library/registry.js";
 
 it("clears only the current app mapping when its SDK transcript is lost", async () => {
   const store = new FakeSessionStore();
@@ -336,5 +342,130 @@ describe("per-turn USD budget", () => {
       tenantRunnerFor: async () => ({ runner: { run }, secrets: [] }) });
     await expect(adapter.runTurn(turn(0.25)).next()).rejects.toThrow("converse_turn_budget_unsupported_provider");
     expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe("library registry scope", () => {
+  const P1 = "0b5f6e2a-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+  const template = LIBRARY_INDEX.entries[0]!;
+  const fixture = (id: string, visibility: string, title: string, aliases: string[]) => {
+    const base = JSON.parse(JSON.stringify(template)) as Record<string, unknown>;
+    const files = (base.sources as { files: unknown }[])[0]!.files;
+    const entry: Record<string, unknown> = { ...base, id, visibility, title, aliases,
+      purpose: `${title} for one fixture tenant.`, owner: "team:fixture",
+      sources: [{ repo: "tenant", revision: "0".repeat(40), target: "studio", files }] };
+    entry.digest = canonicalDigest(entry);
+    return entry;
+  };
+  const P = template;
+  const A = fixture("acme-a.quokka-planner", "firm:a", "Zephyrine Quokka Planner", ["quokka-zephyr-plan"]);
+  const B = fixture("acme-b.heron-layout", "firm:b", "Borealis Heron Layout", ["heron-borealis"]);
+  const X = fixture("acme-a.project-ledger", `project:${P1}`, "Xanthic Project Ledger", ["xanthic-ledger"]);
+  const batch = [1, 2, 3, 4, 5, 6].map(n => fixture(`acme-a.batch-${n}`, "firm:a", `Zephyrine Batch ${n}`, []));
+  // Each tenant gets only the private set the server loaded for it.
+  const setA = { ownerTenantId: "a", entries: [A, X, ...batch] };
+  const setB = { ownerTenantId: "b", entries: [B] };
+  const tenantA = forScope({ tenantId: "a", projectIds: [] }, setA);
+  const tenantB = forScope({ tenantId: "b", projectIds: [] }, setB);
+  const counted = (scope: { tenantId: string; projectIds: string[] }, set: { ownerTenantId: string; entries: unknown[] }) => {
+    const audit: { counts?: LibraryAdmissionCounts } = {};
+    const handle = forScope(scope, set, value => { audit.counts = value; });
+    return { handle, counts: audit.counts! };
+  };
+  const refOf = (entry: Record<string, unknown> | typeof P) => `${String(entry.id)}@${String(entry.version)}`;
+  type Page = { readonly results: readonly { readonly ref: string }[]; readonly total: number; readonly next_cursor?: string };
+  const top = (result: unknown) => (result as Page).results?.[0]?.ref;
+  const UNAVAILABLE = '{"error":"unavailable","message":"No accessible library entry matches that reference."}';
+
+  it("(a) never shows another firm's id, title or aliases in Find", () => {
+    const secrets = [A.id, A.title, ...(A.aliases as string[])].map(value => String(value).toLowerCase());
+    for (const goal of [String(A.title), "quokka-zephyr-plan", String(A.id)]) {
+      const serialized = JSON.stringify(tenantB.find({ goal })).toLowerCase();
+      for (const secret of secrets) expect(serialized).not.toContain(secret);
+      expect(serialized).not.toContain("acme-a");
+    }
+    expect(top(tenantA.find({ goal: "quokka-zephyr-plan" }))).toBe(refOf(A));
+    expect(JSON.stringify(tenantA.find({ goal: String(B.title) }))).not.toContain("acme-b");
+    expect(top(tenantA.find({ goal: String(P.id) }))).toBe(refOf(P));
+    expect(top(tenantB.find({ goal: String(P.id) }))).toBe(refOf(P));
+    expect(tenantA.find({ goal: "zephyrine", tenant: "a" })).toMatchObject({ error: "scope_not_allowed" });
+    expect(tenantA.inspect({ ref: String(A.id), scope: { tenantId: "b" } })).toMatchObject({ error: "scope_not_allowed" });
+    expect(Object.keys(tenantA.stats)).toEqual(["visible"]);
+  });
+
+  it("refuses a private set owned by another tenant and drops a foreign firm entry from a tenant's own set", () => {
+    expect(() => forScope({ tenantId: "a", projectIds: [] }, setB)).toThrow(LibraryScopeError);
+    expect(() => forScope({ tenantId: "a", projectIds: [] }, setB)).toThrow("library_owner_mismatch");
+    const smuggled = counted({ tenantId: "a", projectIds: [] }, { ownerTenantId: "a", entries: [A, B] });
+    expect(smuggled.counts).toEqual({ excluded_integrity: 0, excluded_scope: 1 });
+    expect(JSON.stringify(smuggled.handle.inspect({ ref: String(B.id) }))).toBe(UNAVAILABLE);
+    expect(JSON.stringify(smuggled.handle.find({ goal: String(B.title) }))).not.toContain("acme-b");
+    expect(smuggled.handle.inspect({ ref: String(A.id) })).toMatchObject({ ref: refOf(A) });
+  });
+
+  it("(b) answers another firm's id with the same bytes as an unknown id", () => {
+    const foreign = JSON.stringify(tenantB.inspect({ ref: String(A.id) }));
+    expect(foreign).toBe(JSON.stringify(tenantB.inspect({ ref: "nobody.invented-this" })));
+    expect(foreign).toBe(UNAVAILABLE);
+    expect(JSON.stringify(tenantB.inspect({ ref: refOf(A) }))).toBe(UNAVAILABLE);
+    expect(tenantA.inspect({ ref: String(A.id) })).toMatchObject({ ref: refOf(A), digest: A.digest });
+  });
+
+  it("(c) rejects a cursor minted for another scope", () => {
+    const first = tenantA.find({ goal: "zephyrine" }) as Page;
+    expect(first.results).toHaveLength(5);
+    expect(first.total).toBe(7);
+    const cursor = first.next_cursor!;
+    expect(typeof cursor).toBe("string");
+    expect(tenantA.find({ goal: "zephyrine", cursor })).toMatchObject({ total: 7, results: [{}, {}] });
+    expect(tenantB.find({ goal: "zephyrine", cursor })).toMatchObject({ error: "stale_cursor" });
+    expect(tenantA.find({ goal: "zephyrine batch", cursor })).toMatchObject({ error: "stale_cursor" });
+    // Same tenant, same set, one unused project grant: the visible sets are identical, only the scope digest differs.
+    const wider = forScope({ tenantId: "a", projectIds: ["7d3c2b1a-0f9e-4d8c-b7a6-5f4e3d2c1b0a"] }, setA);
+    expect(wider.stats).toEqual(tenantA.stats);
+    const widerFirst = wider.find({ goal: "zephyrine" }) as Page;
+    expect(widerFirst.results).toEqual(first.results);
+    expect(widerFirst.total).toBe(first.total);
+    expect(wider.find({ goal: "zephyrine", cursor })).toMatchObject({ error: "stale_cursor" });
+  });
+
+  it("(d) matches the Python digest and validates every index record against the schema", () => {
+    const validate = new Ajv2020({ strict: false, allErrors: true }).compile(librarySchema);
+    expect(LIBRARY_INDEX.entries.length).toBeGreaterThan(0);
+    for (const entry of LIBRARY_INDEX.entries) {
+      expect(canonicalDigest(entry)).toBe(entry.digest);
+      expect(validate(entry), JSON.stringify(validate.errors)).toBe(true);
+    }
+    expect(counted({ tenantId: "a", projectIds: [] }, setA).counts).toEqual({ excluded_integrity: 0, excluded_scope: 1 });
+  });
+
+  it("(e) excludes a private entry tampered after its digest was computed", () => {
+    const target = fixture("acme-a.tamper-target", "firm:a", "Tamper Target", []);
+    const tampered = { ...target, title: "Tamper Targes" };
+    const clean = forScope({ tenantId: "a", projectIds: [] }, { ownerTenantId: "a", entries: [target] });
+    expect(clean.inspect({ ref: String(target.id) })).toMatchObject({ ref: refOf(target) });
+    const dirty = counted({ tenantId: "a", projectIds: [] }, { ownerTenantId: "a", entries: [tampered] });
+    expect(dirty.counts).toEqual({ excluded_integrity: 1, excluded_scope: 0 });
+    expect(JSON.stringify(dirty.handle.inspect({ ref: String(target.id) }))).toBe(UNAVAILABLE);
+    // Digest-valid but out of schema bounds: a 50,000-char host status, or a semver longer than 32 characters.
+    const hosts = (target.hosts as Record<string, unknown>[]).map(host => ({ ...host }));
+    hosts[0]!.status = "x".repeat(50_000);
+    const longStatus: Record<string, unknown> = { ...target, hosts };
+    longStatus.digest = canonicalDigest(longStatus);
+    const longVersion: Record<string, unknown> = { ...target, version: `1.0.${"1".repeat(40)}` };
+    longVersion.digest = canonicalDigest(longVersion);
+    const bounded = counted({ tenantId: "a", projectIds: [] }, { ownerTenantId: "a", entries: [longStatus, longVersion] });
+    expect(bounded.counts).toEqual({ excluded_integrity: 2, excluded_scope: 0 });
+    expect(JSON.stringify(bounded.handle.inspect({ ref: String(target.id) }))).toBe(UNAVAILABLE);
+  });
+
+  it("(f) shows a project entry only when its project is granted", () => {
+    expect(JSON.stringify(tenantA.inspect({ ref: String(X.id) }))).toBe(UNAVAILABLE);
+    expect(JSON.stringify(tenantA.find({ goal: "xanthic-ledger" }))).not.toContain("acme-a.project-ledger");
+    const granted = forScope({ tenantId: "a", projectIds: [P1] }, setA);
+    expect(granted.inspect({ ref: String(X.id) })).toMatchObject({ ref: refOf(X) });
+    expect(top(granted.find({ goal: "xanthic-ledger" }))).toBe(refOf(X));
+    expect(JSON.stringify(forScope({ tenantId: "b", projectIds: [P1] }, setB).inspect({ ref: String(X.id) })))
+      .toBe(UNAVAILABLE);
   });
 });
