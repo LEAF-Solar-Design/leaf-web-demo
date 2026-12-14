@@ -284,7 +284,7 @@ async function contextRejection(response: Response): Promise<boolean> {
   finally { void reader.cancel().catch(() => {}); }
 }
 
-type CatalogPage = { item: { output: string }; summary: string; bytes: number };
+type CatalogPage = { library?: true; item: { output: string }; summary: string; bytes: number };
 
 // Keep the original call and ranked names. Repeating it goes through authorization
 // again. Never summarize errors, permission responses or unrelated tool outputs.
@@ -292,6 +292,19 @@ function catalogPage(item: { output: string }): CatalogPage | undefined {
   const bytes = Buffer.byteLength(JSON.stringify(item.output));
   try {
     const data = JSON.parse(item.output);
+    // Keep the versioned references. Never replay partial schemas or trim a
+    // failed lookup, permission decision, or graph proposal as a search hit.
+    if (data?.reference_only === true && typeof data.library_index === "string" &&
+        !("error" in data) && !("gap" in data) && !("proposal_only" in data)) {
+      const refs = Array.isArray(data.results) ? data.results.map((hit: unknown) =>
+        hit && typeof hit === "object" && "ref" in hit ? hit.ref : null) :
+        typeof data.digest === "string" ? [data.ref] : [];
+      if (!refs.length || !refs.every((ref: unknown) => typeof ref === "string")) return;
+      const summary = JSON.stringify({ reference_only: true, ranked_refs: refs,
+        omitted: "Repeat catalog_search with library:inspect: and a ref for the full contract." });
+      return { library: true, item, bytes,
+        summary: Buffer.byteLength(JSON.stringify(summary)) < bytes ? summary : item.output };
+    }
     if (!Array.isArray(data?.matches) || Object.keys(data).length !== 1 ||
         !data.matches.every((m: unknown) => m && typeof m === "object" && "name" in m && typeof m.name === "string")) return;
     const summary = JSON.stringify({
@@ -312,6 +325,12 @@ function boundFreshCatalog(pages: CatalogPage[], budget: number) {
   const size = (value: string) => Buffer.byteLength(JSON.stringify(value));
   for (const page of pages) {
     if (page.bytes <= share) continue;
+    if (page.library) {
+      const marker = '{"reference_only":true,"omitted":"Narrow the library query or inspect fewer fields."}';
+      page.item.output = page.summary = size(page.summary) <= share ? page.summary : marker;
+      page.bytes = size(page.summary);
+      continue;
+    }
     // catalogPage has already checked the successful result shape. Keep only
     // whole entries, in ranked order. A partial schema is unsafe to use.
     const { matches } = JSON.parse(page.item.output) as { matches: {name:string; params_schema?: unknown; capabilities?: unknown}[] };

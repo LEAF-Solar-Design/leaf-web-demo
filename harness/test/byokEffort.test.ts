@@ -515,6 +515,41 @@ it("finds catalog operations by task vocabulary while keeping exact names and te
   expect(await search("drawing.write", [...entries, { ...entries[0]!, name: "drawing.write" }])).toEqual([]);
 });
 
+it("routes library requests through the model tool and compacts past references without losing a denial", async () => {
+  const find = 'library:find:{"host":"studio","goal":"group nearby elements"}';
+  const inspect = 'library:inspect:{"ref":"leaf.geometry.adjacent-selection"}';
+  const queries = [find,"denied",inspect,inspect,inspect,inspect];
+  const sent:string[][] = [];
+  const runner = new OpenAiConverseRunner({
+    grant:{kind:"api_key",apiKey:"fixture"},apiKey:"fixture",model:"fixture",
+    identity:{provider:"openai_compatible"},promptBudgetChars:3000,
+    fetchImpl:async(_,init)=>{
+      const body=JSON.parse(String(init?.body));
+      expect(body.tools.some((t:{name:string})=>t.name==="catalog_search")).toBe(true);
+      sent.push(body.input.filter((i:{type:string})=>i.type==="function_call_output").map((i:{output:string})=>i.output));
+      const query=queries.shift();
+      return Response.json({status:"completed",output:query ?
+        [{type:"function_call",name:"catalog_search",call_id:String(sent.length),arguments:JSON.stringify({query})}] :
+        [{type:"message",content:[{type:"output_text",text:"done"}]}]});
+    },
+  });
+  const loop = new ConverseLoop({gate:new FakeGateClient(),appRun:new FakeAppRunClient(),store:new FakeSessionStore(),runner});
+  const tools = loop["buildExecutor"]({tenant_id:"demo",session_id:"session"} as never,
+    "turn",{} as never,async()=>{}, {studioDirect:true,planMode:false,planApproved:false,
+      projectWithoutDrawing:false,selectionBuild:false});
+  const input={directStudio:true,userMessage:"Group nearby elements",systemPrompt:"Use the catalog",tools,
+    canUseTool:async(_:string,args:{query:string})=>args.query==="denied" ?
+      {behavior:"deny",message:"denied by policy"} : {behavior:"allow",updatedInput:args}} as unknown as ConverseRunInput;
+  for await(const _ of runner.run(input)) { /* drain */ }
+  const ref="leaf.geometry.adjacent-selection@1.0.0";
+  expect(sent[1]![0]).not.toContain("tool error:");
+  expect(JSON.parse(sent[1]![0]!).results[0].ref).toBe(ref);
+  const last=sent.at(-1)!;
+  expect(JSON.parse(last[0]!)).toMatchObject({ranked_refs:expect.arrayContaining([ref]),reference_only:true});
+  expect(last[1]).toBe("denied by policy");
+  expect(JSON.parse(last.at(-1)!)).toMatchObject({ref,ports:{inputs:expect.any(Array)}});
+});
+
 it("retains current parallel catalog results and only compacts earlier successful searches", async () => {
   const outputs: string[][] = [];
   const page = (name: string) => JSON.stringify({ matches: [{ name, description: "detail".repeat(1600) }] });
