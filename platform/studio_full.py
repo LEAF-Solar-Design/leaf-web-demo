@@ -1,5 +1,6 @@
 """Full Studio discovery and personal access. No billing or project mutations."""
 
+import os
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Literal, NamedTuple
@@ -17,7 +18,30 @@ class Actor(NamedTuple):
     subject_digest: str
 
 
-def _actor(request: Request, authorization: str | None = Header(default=None)) -> Actor:
+_OPEN_RUNTIME_ENVS = frozenset({"staging", "development", "test", "local"})
+
+
+def full_studio_enabled() -> bool:
+    """LEAF_STUDIO_FULL_ENABLED: '1' or 'true' is on, any other set value is off.
+
+    Unset is on only where LEAF_RUNTIME_ENV is staging, development, test or local
+    (the platform/api.py allowlist) and off everywhere else, including production
+    and an unset LEAF_RUNTIME_ENV (fails closed; waitlist at launch). Read per call.
+    """
+    raw = os.environ.get("LEAF_STUDIO_FULL_ENABLED")
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true")
+    return os.environ.get("LEAF_RUNTIME_ENV", "").strip().lower() in _OPEN_RUNTIME_ENVS
+
+
+def _require_enabled() -> None:
+    # Runs before identity verification, so a closed gate never touches the database.
+    if not full_studio_enabled():
+        raise HTTPException(404, "Not Found")
+
+
+def _actor(request: Request, authorization: str | None = Header(default=None),
+           _enabled: None = Depends(_require_enabled)) -> Actor:
     # Unlike project APIs, this grant cannot accept a dev/test header identity.
     if not deps.auth_live() or not authorization or "x-guest-session" in request.headers:
         raise HTTPException(401, "Sign in to use Full Studio")
@@ -33,7 +57,8 @@ def _private(response: Response) -> None:
     response.headers["Cache-Control"] = "private, no-store"
 
 
-router = APIRouter(prefix="/studio/full", tags=["studio"], dependencies=[Depends(_private)])
+router = APIRouter(prefix="/studio/full", tags=["studio"],
+                   dependencies=[Depends(_require_enabled), Depends(_private)])
 
 
 class Activation(BaseModel):
@@ -135,6 +160,7 @@ def activate(body: Activation, actor: Actor = Depends(_actor)) -> Access:
 
 def require_full_studio(actor: Actor = Depends(_actor)) -> Actor:
     """Additional gate only. Callers must still enforce project roles and provider limits."""
+    _require_enabled()
     if access(actor).status not in ("paid", "trial"):
         raise HTTPException(403, "Full Studio access required")
     return actor
