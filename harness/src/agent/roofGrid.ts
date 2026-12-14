@@ -7,7 +7,7 @@ export function roofGrid(text: string) {
   const request = text.trim().replace(/\s+/g, " ")
     .replace(/^(?:build|create|make) (?:a )?(?:reusable )?(?:AutoCAD )?(?:C# )?tool(?: to|[.:]) /i, "");
   const clauses = request.split(/[.,;]\s+/).map(s => s.replace(/\.$/, ""));
-  const layout = clauses.shift()?.match(/^(?:place|fit|lay out) (\d+(?:\.\d+)?)\s*(?:by|x|Ã—)\s*(\d+(?:\.\d+)?) (?:solar |PV )?(?:modules|panels) (?:in a rectangular (?:rooftop )?array )?(?:inside|within|on) (?:the |a )?(?:single )?(?:closed )?(?:axis-aligned )?(?:rectangular )?ROOF (?:outline|rectangle)$/i);
+  const layout = clauses.shift()?.match(/^(?:place|fit|lay out) (\d+(?:\.\d+)?)\s*(?:by|x|\u00d7)\s*(\d+(?:\.\d+)?) (?:solar |PV )?(?:modules|panels) (?:in a rectangular (?:rooftop )?array )?(?:inside|within|on) (?:the |a )?(?:single )?(?:closed )?(?:axis-aligned )?(?:rectangular )?ROOF (?:outline|rectangle)$/i);
   if (!layout) return;
   const width = Number(layout[1]), height = Number(layout[2]);
   let setback: number | undefined;
@@ -85,14 +85,16 @@ export function roofProposal(text: string, name: string | undefined, env: NodeJS
   if (!grid) return;
   const { width, height, setback, gap } = grid;
   // Signed manifests only carry integer numeric defaults. Show the Leaf_Num fallback in the palette.
-  const number = (title: string, value: number) => Number.isSafeInteger(value)
-    ? { type: "number", title, default: value }
-    : { type: "number", title, description: `Leave blank to use ${value}.` };
+  const number = (title: string, value: number, positive = false) => ({
+    type: "number", title, minimum: 0,
+    ...(positive ? { exclusiveMinimum: 0 } : {}),
+    ...(Number.isSafeInteger(value) ? { default: value } : { description: `Leave blank to use ${value}.` }),
+  });
   return {
     name: name ?? "roof-module-grid", version: "1.0.0",
     description: "Fit whole modules inside one rectangular ROOF outline and number them on PV in row order.",
     params: { type: "object", properties: {
-      width: number("Module width", width), height: number("Module height", height),
+      width: number("Module width", width, true), height: number("Module height", height, true),
       setback: number("Setback", setback),
       ...(gap === undefined ? {} : { gap: number("Gap between modules", gap) }),
     }, required: [], additionalProperties: false },

@@ -956,19 +956,23 @@ describe("compatible Branch authoring", () => {
     }));
     const grid = submit.mock.calls[0][0];
     expect(grid.params.properties).toMatchObject({
-      width: { default: 4 }, height: { default: 2 }, setback: { default: 3 },
+      width: { default: 4, minimum: 0, exclusiveMinimum: 0 },
+      height: { default: 2, minimum: 0, exclusiveMinimum: 0 },
+      setback: { default: 3, minimum: 0 },
     });
     expect(grid.main_csx).toContain("i < cells.Count");
     expect(grid.params.properties).not.toHaveProperty("gap");
     for (const gap of [0, 0.5, 1]) {
       submit.mockClear();
       const spaced = await runBranchTargetSession({
-        ...input, description: description + " Leave a uniform gap of " + gap + " drawing units between panels.",
+        ...input, description: description.replace("4 by 2", "4\u00d72") + " Leave a uniform gap of " + gap + " drawing units between panels.",
       }, { sdkImport });
       expect(spaced.telemetry?.turns).toBe(0);
       const proposal = submit.mock.calls[0][0];
       const { files } = prepareBranchPackage(withLeafStdProposal(proposal), "test");
       const param = JSON.parse(files["tool.json"]).params.properties.gap;
+      expect(param.minimum).toBe(0);
+      expect(param).not.toHaveProperty("exclusiveMinimum");
       expect(param.default).toBe(Number.isInteger(gap) ? gap : undefined);
       expect(param.description).toBe(Number.isInteger(gap) ? undefined : `Leave blank to use ${gap}.`);
       expect(proposal.main_csx).toContain('Leaf_Num("gap", ' + gap + 'd)');
