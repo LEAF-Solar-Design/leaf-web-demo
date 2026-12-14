@@ -140,7 +140,8 @@ def test_offboard_purges_authority_identity_ledger_and_outbox(make_org):
 # --------------------------------------------------------------------------- #
 STEP_NAMES = [
     "stripe_subscription_cancel", "studio_account_delete", "byok_key_delete",
-    "secret_refs_purge", "blob_refs_purge", "projects_delete", "drawing_store_delete",
+    "workspace_credentials_delete", "secret_refs_purge", "blob_refs_purge", "projects_delete",
+    "drawing_store_delete",
     "customization_change_sets_delete", "sessions_delete", "identity_and_authority_delete",
     "linked_trial_data_delete", "credit_state_delete", "billing_records",
     "org_tombstone_scrub",
@@ -218,6 +219,102 @@ def test_offboard_deletes_byok_key_and_scrubs_tombstone(make_org):
     assert store.get_org(org_b.org_id).name is None
     kept = _rows("SELECT name, tier FROM orgs WHERE org_id = %s", (org_a.org_id,))[0]
     assert (kept["name"], kept["tier"]) == ("Keep BYOK", "hosted_starter")
+
+
+WORKSPACE_CREDENTIAL_TABLES = ("workspace_integration_oauth_pending",
+                               "workspace_integration_results", "workspace_integrations",
+                               "studio_openrouter_keys")
+
+
+def _seed_workspace_credentials(org_id):
+    """Two integrations (one sealed bearer, one pending OAuth), its pending OAuth
+    state, a cached result and an OpenRouter key: 5 rows."""
+    sealed = (b"c" * 32, b"n" * 12, b"d" * 16, "k")
+    _exec("INSERT INTO workspace_integrations (org_id, slug, label, kind, auth_type, host, "
+          "credential_ciphertext, credential_nonce, credential_encrypted_data_key, "
+          "credential_kms_key_id, credential_last4, state, created_by) VALUES "
+          "(%s, 'bearer-api', 'Bearer API', 'rest_api', 'bearer', 'api.example.com', "
+          "%s, %s, %s, %s, 'abcd', 'connected', 'tester')", (org_id, *sealed))
+    pending = _rows("INSERT INTO workspace_integrations (org_id, slug, label, kind, auth_type, "
+                    "host, state, created_by) VALUES (%s, 'oauth-mcp', 'OAuth MCP', "
+                    "'mcp_remote', 'oauth2', 'mcp.example.com', 'pending', 'tester') "
+                    "RETURNING id", (org_id,))[0]["id"]
+    _exec("INSERT INTO workspace_integration_oauth_pending (state, org_id, integration_id, "
+          "payload_ciphertext, payload_nonce, payload_encrypted_data_key, payload_kms_key_id) "
+          "VALUES (%s, %s, %s, %s, %s, %s, %s)", (uuid.uuid4().hex, org_id, pending, *sealed))
+    _exec("INSERT INTO workspace_integration_results (approval_id, org_id, subject_id, job_id, "
+          "result_json, receipt_id) VALUES (%s, %s, 's', 'j', '{}', 'r')",
+          (uuid.uuid4().hex, org_id))
+    _exec("INSERT INTO studio_openrouter_keys (org_id, ciphertext, nonce, encrypted_data_key, "
+          "kms_key_id, fingerprint_hmac, last4) VALUES (%s, %s, %s, %s, %s, %s, 'abcd')",
+          (org_id, *sealed, "a" * 64))
+    return 5
+
+
+def test_offboard_deletes_workspace_integration_and_openrouter_credentials(make_org):
+    """Secrets invariant: an erased org keeps no sealed third-party credential."""
+    org_a, org_b = make_org(name="Keep integrations"), make_org(name="Purge integrations")
+    _seed_workspace_credentials(org_a.org_id)
+    seeded = _seed_workspace_credentials(org_b.org_id)
+    before = {table: _count(table, org_a.org_id) for table in WORKSPACE_CREDENTIAL_TABLES}
+    assert all(before.values()), before
+
+    steps = _steps(_offboard(org_b.org_id))
+
+    for table in WORKSPACE_CREDENTIAL_TABLES:
+        assert _count(table, org_b.org_id) == 0, table
+        assert _count(table, org_a.org_id) == before[table], table
+    assert steps["workspace_credentials_delete"] == {
+        "step": "workspace_credentials_delete", "status": "completed", "count": seeded,
+        "detail": None}
+
+
+# Every table with a foreign key to orgs, and what offboard_org does with its rows.
+# "purged": deleted by offboard_org directly or by cascade from a row it deletes.
+ORG_FK_TABLES = {
+    "projects": "purged",
+    "drawing_versions": "purged",  # cascade from projects
+    "jobs": "purged",  # cascade from projects
+    "built_tools": "purged",  # cascade from projects
+    "drawing_artifacts": "purged",  # cascade from projects
+    "annotation_targets": "purged",  # cascade from projects
+    "annotation_batches": "purged",  # cascade from projects
+    "project_repository_authorities": "purged",  # cascade from projects
+    "tenant_authority_modes": "purged",
+    "identity_bindings": "purged",
+    "org_invitations": "purged",
+    "org_invitation_receipts": "purged",
+    "studio_full_access": "purged",
+    "studio_byok_keys": "purged",
+    "studio_accounts": "purged",  # Stripe ids scrubbed when kept as the invoices' parent
+    "workspace_integrations": "purged",
+    "workspace_integration_results": "purged",
+    "studio_openrouter_keys": "purged",
+    "tenant_cost_events": "retained: billing usage ledger (RETAINED_RECORDS)",
+    "tenant_addon_settings": "retained: add-on mode and byo_ref name, no secret value; "
+                             "not purged yet (follow-up)",
+    "x07_customers": "retained: customer profile key only; not purged yet (follow-up)",
+    "overlay_proposals": "retained: overlay proposal history; not purged yet (follow-up)",
+    "overlay_documents": "retained: live overlay tokens; not purged yet (follow-up)",
+    "ios_ship_grants": "retained: iOS ship grant status rows; not purged yet (follow-up)",
+}
+
+
+def test_every_org_foreign_key_table_has_an_offboarding_decision(make_org):  # make_org skips without a DB
+    """Data-loss/tenancy invariant: a new table keyed to orgs cannot ship without a
+    purge or retention decision here (and in offboard_org)."""
+    found = {row["t"] for row in _rows(
+        "SELECT DISTINCT cl.relname AS t FROM pg_constraint c "
+        "JOIN pg_class cl ON cl.oid = c.conrelid "
+        "WHERE c.contype = 'f' AND c.confrelid = 'orgs'::regclass AND c.conparentid = 0")}
+    unclassified = sorted(found - set(ORG_FK_TABLES))
+    assert not unclassified, (
+        f"tables with a foreign key to orgs but no offboarding decision: {unclassified}; "
+        "purge them in platform/offboard.py or record why they are retained")
+    stale = sorted(set(ORG_FK_TABLES) - found)
+    assert not stale, f"classified tables with no foreign key to orgs: {stale}"
+    for table, decision in ORG_FK_TABLES.items():
+        assert decision == "purged" or decision.startswith("retained: "), table
 
 
 def test_offboard_removes_only_this_tenants_efs_bytes(make_org, efs):
