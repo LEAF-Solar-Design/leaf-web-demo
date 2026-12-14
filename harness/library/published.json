@@ -2,6 +2,8 @@
   "schema": "leaf.library-published.v1",
   "doc": "Append-only: id@version -> entry digest for every library entry ever generated. scripts/library_gen.py --check fails when a published version's content changes; bump the version instead.",
   "entries": {
+    "leaf.data.placement-csv@1.0.0": "sha256:056e420567553e34f9bb684f543001f3398d4da0d69963e63de6035072912546",
+    "leaf.geometry.rect-grid@1.0.0": "sha256:a42dcfa1a962eeb86bbf27f1999f00f3e0325466750d09812d0ebc5e45b2ceb5",
     "leaf.pieces.archicad.slab.create@1.0.0": "sha256:26e20f08cd1ecd3d29bde4c0cb9f738b230b1b8d1c96ded8e1f99811803e4a44",
     "leaf.pieces.archicad.wall.create@1.0.0": "sha256:987da7f0dbcace4911b71523f47d5270ebb4336e8ca6538bc6d27ef5f85ac2f8",
     "leaf.pieces.draw.arc@1.0.0": "sha256:6f3b66fc6a17ecfb9e46a7f3e6ee88e0d24c9371e47e6dc1e4b4de30ed2164ce",
@@ -23,6 +25,17 @@
     "leaf.pieces.revit.floor.create@1.0.0": "sha256:7c87ff3c0a5bf527aa443f63c4919370ad575d9a5808c9cf3d656742d58b6352",
     "leaf.pieces.select.by-kind@1.0.0": "sha256:118a52d6eb498d8db21cb54edd284ed4287c88f77b3554f591ac300a3a0fc1b9",
     "leaf.pieces.select.by-layer@1.0.0": "sha256:d3d1594a4b803494454e2c91902b4af676190dbc69963950cac5681736ed968b",
-    "leaf.pieces.select.picked@1.0.0": "sha256:a03686b2baec08c48cdf9804e1e38392ced4398fd8a25b4e0ef1f416b3854618"
+    "leaf.pieces.select.picked@1.0.0": "sha256:a03686b2baec08c48cdf9804e1e38392ced4398fd8a25b4e0ef1f416b3854618",
+    "leaf.recipe.archicad.clash-report@1.0.0": "sha256:07867785052885a17b0fd3f83749466ac105958724ab6206abbafa11ed6a70cf",
+    "leaf.recipe.archicad.glass-schedule@1.0.0": "sha256:2d97a914a86324f8f0d93ab7c656cb28c88086693affa6ee56e50fb3a85c5e0e",
+    "leaf.recipe.archicad.selection-count@1.0.0": "sha256:52ab3922235e96e5666ca647e9600d2fbfc3d4c026d2272e53d1dda7154ee238",
+    "leaf.recipe.archicad.slab-array@1.0.0": "sha256:2d521c20319f9fd9001583899ba3bc7d25d9392bb56cdf7f1d053022b2c61059",
+    "leaf.recipe.archicad.sleeve-check@1.0.0": "sha256:53aaefc5f89eedd49a821bf292a8f77bc6cf242e2bdd3c680ec54458b383dda1",
+    "leaf.recipe.archicad.wall-run@1.0.0": "sha256:7505c554f360b3b04b9cdb0273e60b1ff9634528c636a2bf33176f0d2518ac60",
+    "leaf.recipe.autocad.csv-placement@1.0.0": "sha256:4fafd5f66bf8c9ec9dde1005e3e835c8a4d0689ed8f0a1d65999d645af505804",
+    "leaf.recipe.revit.footprint-building@1.0.0": "sha256:d4ab15380879f5dcd4c4081c0a8006d039c36fa072abc7bad01b51e2dad64ce9",
+    "leaf.recipe.revit.footprint-clashes@1.0.0": "sha256:493cfb2f0f2044abb4df73f4bc3fd84d9350843d9df1e646e366c349d49260d4",
+    "leaf.recipe.revit.footprint-storeys@1.0.0": "sha256:08143c6044e6f743b5e647fb511e69cd924b1034def30e17e5a73777bf784be7",
+    "leaf.ui.length@1.0.0": "sha256:40a523aaf993554a5824f431d5f96feab0bb812d1e04a67262efe6793faf546f"
   }
 }

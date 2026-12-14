@@ -6,11 +6,19 @@
                                                        is stale, or a published id@version changed digest
     python scripts/library_gen.py --stdout index.json  validate, then print one generated file; writes nothing
     python scripts/library_gen.py --root <dir>         run against another tree (default: this checkout)
+    --source-root <repo>=<path>                        (repeatable) a local clone of leaf-studio or Branch2025; the
+                                                       digests of that repo's sources are checked with
+                                                       `git -C <path> show <revision>:<file>`
+    --strict-roots                                     fail, instead of warning, when a source's repo has no
+                                                       --source-root (local verification passes roots and this flag)
+    --allow-missing-roots                              accepted no-op alias of the default (warn on missing roots)
 
 Inputs: harness/src/vendor/mushy-author/registry/pieces-registry.json plus harness/library/pieces-overlay.json
 give one public leaf.pieces.<verb> entry per pieces verb; harness/library/entries/<id>@<version>.json holds
-hand-written public entries (none yet). Outputs: harness/src/agent/library/index.generated.json, its typed
+hand-written public entries. Outputs: harness/src/agent/library/index.generated.json, its typed
 wrapper index.generated.ts (LIBRARY_INDEX_SHA256) and the append-only harness/library/published.json.
+Integers outside +/-(2^53 - 1) are refused anywhere in an input: JavaScript would round them, the digest
+would no longer match and the registry would silently drop the entry.
 
 Contract: stdlib only; deterministic (the same input bytes always give the same output bytes); fails closed
 with one line naming the file, the JSON path and the rule it broke. Inputs are bounded (1 MiB, nesting 64).
@@ -46,6 +54,9 @@ OUTPUTS = {"index.json": INDEX_JSON_REL, "index.ts": INDEX_TS_REL, "published.js
 MAX_BYTES = 1 << 20  # bounded read per input file
 MAX_DEPTH = 64  # bounded JSON nesting per input file
 MAX_ENTRY_FILES = 4096  # bounded directory scan
+MAX_SAFE_INTEGER = 2 ** 53 - 1  # JavaScript Number.MAX_SAFE_INTEGER; larger integers round in the registry
+GIT_TIMEOUT_S = 30  # bounded per `git show` of a cross-repo source
+CROSS_REPOS = ("leaf-studio", "Branch2025")  # repos whose sources are read through --source-root
 
 ENTRY_SCHEMA = "leaf.library-entry.v1"
 INDEX_SCHEMA = "leaf.library-index.v1"
@@ -141,8 +152,15 @@ def load_json(root: Path, rel: str, *, strict_numbers: bool) -> object:
             fail(rel, f"number {literal} uses an exponent; write it in plain decimal")
         return float(literal)
 
+    def parse_int(literal: str) -> int:
+        # Fails closed before Python builds an unbounded int; JavaScript cannot represent it exactly.
+        if len(literal.lstrip("-")) > 16 or abs(int(literal)) > MAX_SAFE_INTEGER:
+            fail(rel, f"integer {literal[:24]} is outside +/-(2^53 - 1); JavaScript would round it")
+        return int(literal)
+
     try:
-        return json.loads(text, object_pairs_hook=pairs, parse_constant=constant, parse_float=parse_float)
+        return json.loads(text, object_pairs_hook=pairs, parse_constant=constant, parse_float=parse_float,
+                          parse_int=parse_int)
     except json.JSONDecodeError as exc:
         fail(rel, f"not JSON: {exc}")
     except RecursionError:
@@ -300,6 +318,9 @@ def check_canonical(value: object, path: str, where: str) -> None:
     elif isinstance(value, str):
         if CONTROL.search(value):
             fail(where, f"{path}: control characters are not allowed")
+    elif isinstance(value, int) and not isinstance(value, bool):
+        if abs(value) > MAX_SAFE_INTEGER:
+            fail(where, f"{path}: integer {value} is outside +/-(2^53 - 1); JavaScript would round it")
     elif isinstance(value, float):
         if not math.isfinite(value) or value.is_integer() or "e" in repr(value):
             fail(where, f"{path}: number {value!r} must be a finite non-integral plain decimal (write integers without .0)")
@@ -498,6 +519,75 @@ def hand_written_entries(root: Path) -> list[tuple[str, dict]]:
                                       f"({actual['bytes']} bytes); bump the version and re-record it")
         out.append((rel, entry))
     return out
+
+
+def parse_source_roots(values: list[str]) -> dict[str, Path]:
+    """`<repo>=<path>` pairs -> {repo: clone path}; refuses unknown repos, duplicates and missing directories."""
+    roots: dict[str, Path] = {}
+    for value in values:
+        repo, sep, raw = value.partition("=")
+        if not sep or repo not in CROSS_REPOS or not raw:
+            fail("--source-root", f"{value!r} must be <repo>=<path> with repo one of {list(CROSS_REPOS)}")
+        if repo in roots:
+            fail("--source-root", f"{repo} given twice")
+        path = Path(raw).resolve()
+        if not path.is_dir():
+            fail("--source-root", f"{repo}: {raw} is not a directory")
+        roots[repo] = path
+    return roots
+
+
+def git_show(clone: Path, revision: str, path: str, where: str) -> bytes:
+    """LF-normalized bytes of <revision>:<path> in a local clone; bounded in time and size, fails closed."""
+    # revision and path already passed the schema patterns (40 hex; no leading "-"), so neither is an option.
+    try:
+        out = subprocess.run(["git", "-C", str(clone), "show", f"{revision}:{path}"], capture_output=True,
+                             timeout=GIT_TIMEOUT_S, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        fail(where, f"git show {revision[:12]}:{path} failed ({exc})")
+    if out.returncode != 0:
+        fail(where, f"{path} is not readable at {revision} in {clone} (fetch that commit?)")
+    if len(out.stdout) > MAX_BYTES:
+        fail(where, f"{path} at {revision[:12]} is larger than {MAX_BYTES} bytes")
+    return out.stdout.replace(b"\r\n", b"\n")
+
+
+def check_cross_repo_sources(entries: list[tuple[str, dict]], roots: dict[str, Path],
+                             strict: bool) -> list[str]:
+    """Checks every leaf-studio and Branch2025 source digest at its pinned revision through --source-root.
+
+    Returns one note per source whose repo has no root; fails closed on them only when strict."""
+    missing: list[str] = []
+    rootless: set[str] = set()
+    for where, entry in entries:
+        if where == OVERLAY_REL:
+            continue
+        label = f"{entry['id']}@{entry['version']}"
+        for i, src in enumerate(entry["sources"]):
+            repo = src["repo"]
+            if repo == "leaf-web-demo":
+                continue  # checked against this checkout in hand_written_entries
+            if repo not in CROSS_REPOS:
+                fail(f"{where} [{label}]", f"$.sources[{i}]: {repo} sources never enter the public index")
+            clone = roots.get(repo)
+            if clone is None:
+                rootless.add(repo)
+                missing.append(f"{where} [{label}] $.sources[{i}]: {len(src['files'])} {repo} file digest(s) "
+                               f"at {src['revision'][:12]} not checked (no --source-root {repo}=<path>)")
+                continue
+            for j, ref in enumerate(src["files"]):
+                if ref.get("store", "git") != "git":
+                    continue
+                data = git_show(clone, src["revision"], ref["path"], f"{where} [{label}] $.sources[{i}].files[{j}]")
+                actual = "sha256:" + hashlib.sha256(data).hexdigest()
+                if (ref["sha256"], ref["bytes"]) != (actual, len(data)):
+                    fail(f"{where} [{label}]", f"$.sources[{i}].files[{j}]: {repo} {ref['path']} at "
+                                               f"{src['revision'][:12]} is {actual} ({len(data)} bytes); "
+                                               "re-record it and bump the version")
+    if missing and strict:
+        fail("--source-root", f"{len(missing)} cross-repo source(s) unchecked; pass --source-root for "
+                              f"{sorted(rootless)} (--strict-roots). First: {missing[0]}")
+    return missing
 
 
 def validate_all(schema: Schema, entries: list[tuple[str, dict]]) -> None:
@@ -775,8 +865,10 @@ def render_ts(index_text: str, count: int) -> str:
     )
 
 
-def generate(root: Path, explicit_revision: str | None) -> tuple[dict[str, str], int]:
-    """rel path -> expected LF text for every generated file; raises LibraryError on any invalid input."""
+def generate(root: Path, explicit_revision: str | None, source_roots: dict[str, Path] | None = None,
+             strict_roots: bool = False) -> tuple[dict[str, str], int, list[str]]:
+    """(rel path -> expected LF text for every generated file, entry count, unchecked cross-repo sources);
+    raises LibraryError on any invalid input."""
     schema = Schema(load_json(root, SCHEMA_REL, strict_numbers=False))
     registry = load_json(root, REGISTRY_REL, strict_numbers=False)
     overlay = load_json(root, OVERLAY_REL, strict_numbers=True)
@@ -784,13 +876,14 @@ def generate(root: Path, explicit_revision: str | None) -> tuple[dict[str, str],
     published = check_published(read_published(root), entries)
     stamp_revisions(root, entries, explicit_revision)
     validate_all(schema, entries)
+    unchecked = check_cross_repo_sources(entries, source_roots or {}, strict_roots)
     ordered = sorted((e for _, e in entries), key=lambda e: (e["id"], version_key(e["version"])))
     index_text = render_index(ordered)
     return {
         INDEX_JSON_REL: index_text,
         INDEX_TS_REL: render_ts(index_text, len(ordered)),
         PUBLISHED_REL: render_published(published),
-    }, len(ordered)
+    }, len(ordered), unchecked
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -813,16 +906,28 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--stdout", choices=sorted(OUTPUTS), help="print one generated file; write nothing")
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="repository root to read and write")
     ap.add_argument("--source-revision", help="40-hex commit recorded for new or changed entries (default: HEAD)")
+    ap.add_argument("--source-root", action="append", default=[], metavar="REPO=PATH",
+                    help=f"local clone used to check that repo's source digests ({', '.join(CROSS_REPOS)}); repeatable")
+    ap.add_argument("--strict-roots", action="store_true",
+                    help="fail, rather than warn, when a cross-repo source's repo has no --source-root")
+    ap.add_argument("--allow-missing-roots", action="store_true",
+                    help="no-op alias of the default: missing --source-root repos only warn")
     args = ap.parse_args(argv)
     root = args.root.resolve()
     if args.source_revision is not None and not REVISION.match(args.source_revision):
         print("library_gen: --source-revision must be a 40-hex commit", file=sys.stderr)
         return 1
     try:
-        outputs, count = generate(root, args.source_revision)
+        roots = parse_source_roots(args.source_root)
+        outputs, count, unchecked = generate(root, args.source_revision, roots, args.strict_roots)
     except LibraryError as exc:
         print(f"library_gen: INVALID {exc}", file=sys.stderr)
         return 1
+    for repo in CROSS_REPOS:
+        notes = [n for n in unchecked if f"(no --source-root {repo}=<path>)" in n]
+        if notes:
+            print(f"library_gen: WARNING {len(notes)} {repo} source(s) unchecked (no --source-root {repo}=<path>); "
+                  f"first: {notes[0]}", file=sys.stderr)
     if args.stdout:
         sys.stdout.flush()
         sys.stdout.buffer.write(outputs[OUTPUTS[args.stdout]].encode("utf-8"))
