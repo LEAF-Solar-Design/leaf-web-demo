@@ -302,6 +302,7 @@ it("finds host references and runnable preview examples without touching the ten
   }
   for (const [task, name, output] of [
     ["staggered grid with exclusions", "grid-takeoff", "area_m2"],
+    ["solar panels with aisle and setbacks", "solar-field", "capacity_kw_dc"],
     ["route markers and stock", "route-takeoff", "stock_lengths"],
   ]) {
     const page = await search("sdk:find:archicad:" + task + " PRIVATE_893");
@@ -309,7 +310,7 @@ it("finds host references and runnable preview examples without touching the ten
     const query = "sdk:recipe:archicad:" + name;
     expect(page.results[0]).toMatchObject({ kind: "recipe", query });
     const card = await search(query);
-    expect(card).toMatchObject({ reference_only: true, host: "archicad", version: "1.0.2" });
+    expect(card).toMatchObject({ reference_only: true, host: "archicad", version: name === "solar-field" ? "1.0.0" : "1.0.2" });
     expect(card.guidance[0]).toContain("Build an Archicad plugin");
     expect(card.ports.outputs.some((port: {name:string}) => port.name === output)).toBe(true);
     expect(JSON.stringify(card)).not.toMatch(/selected elements|type counts only|main_csx|sources/);
@@ -988,6 +989,10 @@ it("limits direct takeoffs to complete standalone Archicad requests",()=>{
   const hint={target:"archicad"};
   const packet={inline_authoring:{studio_direct:true},classifier_hint:hint};
   const turn={sessionId:"s",tenantId:"t",text,contextPacket:packet};
+  const solar="Build an Archicad plugin to preview a solar panel layout on a 20 m by 12 m site with 1 m setbacks, 1 m by 2 m panels rated at 450 W, 50 mm column gaps and 500 mm row gaps, and a 2 m wide full-depth aisle starting at X=9 m.";
+  expect(taskReference("archicad","solar panel layout")).toContain("sdk:recipe:archicad:solar-field");
+  for (const invalid of [solar+" Draw them.",solar.replace("450 W","450"),solar.replace("X=9 m","X=19 m"),"Do not "+solar])
+    expect(explicitTakeoff({...turn,text:invalid})).toBeUndefined();
   expect(explicitTakeoff(turn)).toEqual({description:text});
   for(const change of [
     {text:"Quantity schedule of selected elements by type."},
@@ -1007,6 +1012,8 @@ it("limits direct takeoffs to complete standalone Archicad requests",()=>{
 });
 
 it.each([
+  "Build an Archicad plugin to preview a solar panel layout on a 20 m by 12 m site with 1 m setbacks, 1 m by 2 m panels rated at 450 W, 50 mm column gaps and 500 mm row gaps, and a 2 m wide full-depth aisle starting at X=9 m.",
+  "Build an editable Archicad solar panel layout tool using Studio R06 v1. Metres, origin at lower left. Site 8 by 6, all edge setbacks 1. Panel footprint 1 by 2, clear gaps X 0 and Y 0, 425 W DC each. Start at the inset lower left. Fill rows in increasing Y, then columns in increasing X. Keep full panels inside the inset. Skip positive-area overlap with any [left,bottom,right,top] exclusion [[2,0,3,6],[2,1,4,3],[3.1,1.1,3.2,1.2]]. Allow edge contact. Check 9 panels, 3 skipped, 3.825 kW DC. Preview only. Do not change the drawing.",
   "Create a quantity schedule of selected elements by type.",
   "Build a read-only Archicad validated quantity schedule for the current selection by element type.",
   "Make an Archicad route tool. From (1,2) to (3,5) in metres. Markers every 75 cm.",

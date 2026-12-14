@@ -50,7 +50,7 @@ const previews = [
 // Only curated, public, read-only authoring templates. A search can suggest
 // a format, never construct an invocation or supply project dimensions.
 const takeoffs = LIBRARY_INDEX.entries.filter(e =>
-  ["leaf.recipe.archicad.grid-takeoff", "leaf.recipe.archicad.route-takeoff"].includes(e.id) &&
+  ["leaf.recipe.archicad.grid-takeoff", "leaf.recipe.archicad.route-takeoff", "leaf.recipe.archicad.solar-field"].includes(e.id) &&
   e.visibility === "public" && e.status === "active" && e.guidance?.length &&
   e.hosts.some(h => h.host === "archicad" && h.status === "implemented") &&
   !e.permissions.length && Object.values(e.side_effects).every(v => v === "none"));
@@ -74,7 +74,8 @@ function findReferences(host: "archicad" | "autocad" | "revit", task: string) {
   })).filter(p => p.hits);
   const recipes = host !== "archicad" || /\b(?:revit|autocad|draw|place|delete|move|modify|install)\b/.test(task)
     ? [] : takeoffs.flatMap(e => {
-      const anchor = e.id.endsWith("grid-takeoff")
+      const anchor = e.id.endsWith("solar-field")
+        ? /\b(?:solar|pv)\b/ : e.id.endsWith("grid-takeoff")
         ? /\b(?:grid|tiles?|staggered|stagger)\b/ : /\b(?:route|stationing|polyline|path)\b/;
       const hits = score((e.keywords ?? []).filter(k => k !== host).join(" "));
       if (!anchor.test(task) || hits < 2) return [];
