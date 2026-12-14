@@ -633,3 +633,50 @@ def test_host_run_diagnostic_preserves_only_valid_columns_and_severity():
     assert "column" not in rows[1] and rows[1]["severity"] == "warning"
     for row in rows[2:4]:
         assert "column" not in row and "severity" not in row
+
+
+def test_staged_library_is_bound_to_authorized_package_and_commit(tmp_path, monkeypatch):
+    import io
+    import zipfile
+    from branch_tools.vendor.cad_tool_package.runner import package_digest
+
+    _git(tmp_path, "init", "-q")
+    files = {"tool.json": b'{"name":"grid","capabilities":["drawing.read"]}', "main.csx": b"return 1;"}
+    script = hashlib.sha256(files["main.csx"]).hexdigest()
+    ref = "leaf.recipe.archicad.selection-count"
+    pin = {"version": "1.0.5", "digest": "sha256:" + "a" * 64, "visibility": "public"}
+    lock = {"entries": {ref: pin}}
+    monkeypatch.setitem(customization_service._STAGED_LIBRARY, script, (ref, pin["version"], pin["digest"]))
+    monkeypatch.setattr(customization_service, "_bare_repo", lambda tenant: tmp_path / ".git" if tenant == TENANT else None)
+    digest = package_digest(files)
+    message = ("stage archicad tool: grid\n\nStudio-Package-SHA256: " + digest
+               + "\nStudio-Library-Lock: " + json.dumps(lock, separators=(",", ":")))
+
+    def source(*, package, **kwargs):
+        assert package
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            for name, data in files.items():
+                output.writestr("grid/" + name, data)
+        return archive.getvalue(), {
+            "Content-Disposition": 'attachment; filename="grid.zip"',
+            "X-Leaf-Package-Target": "archicad", "X-Leaf-Source-Commit": commit,
+        }
+
+    service = SimpleNamespace(stage_source=source)
+
+    def read():
+        return CustomizationService.stage_manifest(
+            service, tenant=TENANT, change_set_id="stage", admit_review_call=lambda _: True,
+        )
+
+    for text in ["legacy", message + "\nStudio-Library-Lock: private", message.replace("public", "private"), message]:
+        _git(tmp_path, "commit", "--allow-empty", "-m", text)
+        commit = _git(tmp_path, "rev-parse", "HEAD")
+        if text != message:
+            assert "library_record" not in read()
+    assert read()["library_record"] == {"package_sha256": digest, "lock": lock}
+    files["tool.json"] += b" "
+    assert "library_record" not in read()
+    files["main.csx"] += b" "
+    assert "library_record" not in read()
