@@ -615,43 +615,56 @@ def set_admission_emails_paused(conn: Any, paused: bool) -> None:
 _NEW_EMAIL_DAY = "(email_attempted_at AT TIME ZONE 'UTC')::date < (now() AT TIME ZONE 'UTC')::date"
 _EMAIL_DUE = (
     "admitted_at IS NOT NULL AND emailed_at IS NULL "
+    "AND (email IS NOT NULL OR admitted_at < now() - interval '7 days') "
     "AND email_status IS DISTINCT FROM 'no_address' "
     "AND (email_status IS DISTINCT FROM 'sending' OR email_attempted_at < now() - interval '5 minutes') "
     f"AND (email_attempts < 3 OR {_NEW_EMAIL_DAY})"
 )
 
 
-# Like project_lifecycle, support bindings predating the optional email field.
-_BINDING_EMAIL = (
-    "(SELECT NULLIF(btrim(to_jsonb(b)->>'email'), '') FROM identity_bindings b "
-    "WHERE b.platform_tenant_id = w.org_id AND b.external_authority = 'auth0' "
-    "AND b.external_subject = w.subject_ref AND b.status = 'active')"
-)
+def needs_waitlist_email(conn: Any, org_id: Any, subject: str) -> bool:
+    with conn.transaction():
+        return conn.execute(
+            f"SELECT 1 FROM {WAITLIST_TABLE} WHERE org_id = %s AND subject_ref = %s "
+            "AND email IS NULL",
+            (_org_uuid(org_id), _subject(subject)),
+        ).fetchone() is not None
+
+
+def record_waitlist_email(conn: Any, org_id: Any, email: str, *, subject: Optional[str] = None) -> None:
+    """Keep the first verified address, even when concurrent requests finish out of order."""
+    with conn.transaction():
+        conn.execute(
+            f"UPDATE {WAITLIST_TABLE} SET email = %s, email_verified_at = now() "
+            "WHERE org_id = %s AND email IS NULL AND subject_ref = coalesce(%s, subject_ref)",
+            (email, _org_uuid(org_id), subject),
+        )
 
 
 def claim_admission_email(conn: Any, org_id: Any) -> Optional[Dict[str, Any]]:
     """Commit one attempt before network I/O. Only the winning worker gets a row."""
     with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
         return cur.execute(
-            f"UPDATE {WAITLIST_TABLE} AS w SET email_status = 'sending', "
+            f"UPDATE {WAITLIST_TABLE} SET email_status = "
+            "CASE WHEN email IS NULL THEN 'no_address' ELSE 'sending' END, "
             f"email_attempts = CASE WHEN {_NEW_EMAIL_DAY} THEN 1 ELSE email_attempts + 1 END, "
             "email_attempted_at = now(), email_http_status = NULL "
             f"WHERE org_id = %s AND {_EMAIL_DUE} AND EXISTS ("
             "SELECT 1 FROM studio_free_grant_email_settings WHERE id AND NOT admission_emails_paused) "
-            f"RETURNING email_attempted_at, email_generation, {_BINDING_EMAIL} AS email",
+            "RETURNING email_attempted_at, email_generation, email",
             (_org_uuid(org_id),),
         ).fetchone()
 
 
 def record_admission_email_failure(
-    conn: Any, org_id: Any, attempted_at: datetime, *, no_address: bool = False,
+    conn: Any, org_id: Any, attempted_at: datetime, *,
     http_status: Optional[int] = None,
 ) -> None:
     with conn.transaction():
         conn.execute(
-            f"UPDATE {WAITLIST_TABLE} SET email_status = %s, email_http_status = %s "
+            f"UPDATE {WAITLIST_TABLE} SET email_status = 'failed', email_http_status = %s "
             "WHERE org_id = %s AND email_attempted_at = %s AND email_status = 'sending'",
-            ("no_address" if no_address else "failed", http_status, _org_uuid(org_id), attempted_at),
+            (http_status, _org_uuid(org_id), attempted_at),
         )
 
 
@@ -660,8 +673,8 @@ def pending_admission_emails(
 ) -> List[Dict[str, Any]]:
     """Admitted rows not yet emailed, oldest admission first (S5 sends them).
 
-    Each item is ``{org_id, subject_ref, admitted_at}``. ``subject_ref`` is for
-    the sender's address lookup only: never log it or return it from an API."""
+    Each item is ``{org_id, subject_ref, admitted_at}``. Never log the subject
+    or return it from an API."""
     batch = _batch_limit(limit)
     attempts = studio_credits._attempts(max_attempts)
 
@@ -769,7 +782,7 @@ def admin_waitlist(conn: Any, limit: int = 50, cursor: str = "") -> Dict[str, An
                 params.extend(key[1:])
             page = cur.execute(
                 f"SELECT org_id, queued_at, admitted_at, emailed_at, email_status, "
-                f"{_BINDING_EMAIL} AS email FROM {WAITLIST_TABLE} w WHERE {predicate} "
+                f"email FROM {WAITLIST_TABLE} w WHERE {predicate} "
                 f"ORDER BY {stamp} {direction}, org_id {direction} LIMIT %s",
                 (*params, limit + 1 - len(rows)),
             ).fetchall()

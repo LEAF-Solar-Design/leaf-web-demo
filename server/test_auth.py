@@ -1464,6 +1464,80 @@ def test_identity_terms_binding_comes_from_the_verified_subject_not_a_header(mon
     assert lookups == [("auth0", "auth0|alice"), ("auth0", "auth0|bob")]
 
 
+@pytest.mark.parametrize("case", [
+    "verified", "admitted", "stored", "unverified", "mismatch", "timeout", "401", "missing",
+])
+def test_trial_email_uses_verified_request_bearer(monkeypatch, caplog, case):
+    from contextlib import nullcontext
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from uuid import UUID
+
+    import requests
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import investor_demo
+    import studio_paid_turns as paid
+    from routers import session
+
+    address = "verified@example.org"
+    authorization = bearer(mint(tenant_id=PLATFORM_TENANT_ID))
+    profile = {"email_verified": case != "unverified",
+               "sub": "auth0|other" if case == "mismatch" else "auth0|tester"}
+    if case != "missing":
+        profile["email"] = address
+    get = Mock()
+    get.return_value.status_code = 401 if case == "401" else 200
+    get.return_value.json.return_value = profile
+    if case == "timeout":
+        get.side_effect = requests.Timeout(address + authorization)
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(paid, "_userinfo_until", {})
+    monkeypatch.setattr(paid, "free_grant_enabled", lambda: True)
+    monkeypatch.setattr(paid, "free_grant_config", lambda: SimpleNamespace(daily_usd=Decimal("25")))
+    monkeypatch.setattr(paid, "_own_key_connected", lambda *args, **kwargs: False)
+    monkeypatch.setattr(session, "_terms_status", lambda _: None)
+    monkeypatch.setattr(deps, "workspace_view", lambda _: None)
+    conn = object()
+    monkeypatch.setattr(paid.platform_link, "platform_db",
+                        lambda: SimpleNamespace(connection=lambda: nullcontext(conn)))
+    grants = Mock()
+    grants.needs_waitlist_email.return_value = case != "stored"
+    grants.admit_or_queue.return_value = SimpleNamespace(
+        state="granted" if case == "admitted" else "waitlisted", position=1,
+        headroom_usd=Decimal("1"), queued_at=None, admits_at=None)
+    grants.budget_summary.return_value = {"exhausted": False, "granted_usd": Decimal("1"),
+                                          "remaining_usd": Decimal("1")}
+    stripe = Mock()
+    stripe.account_summary.return_value = {"plan": "none"}
+    monkeypatch.setitem(sys.modules, "leaf_platform", SimpleNamespace(
+        studio_free_grants=grants, studio_stripe=stripe))
+    app = FastAPI()
+    app.add_middleware(investor_demo.RequestContextMiddleware)
+    app.include_router(session.router)
+    app.dependency_overrides[deps.require_active_tenant] = deps.require_tenant
+    client = TestClient(app)
+    for _ in range(2):
+        response = client.get("/api/session/identity", headers={
+            "Authorization": authorization, "X-Email": "spoof@example.org"})
+        assert response.status_code == 200
+        assert response.json()["ai_budget"]["source"] == (
+            "free_grant" if case == "admitted" else "waitlisted")
+        assert address not in response.text
+    if case == "stored":
+        get.assert_not_called()
+    else:
+        get.assert_called_once_with(ISS + "userinfo", headers={"Authorization": authorization},
+                                    timeout=3, allow_redirects=False)
+    if case in ("verified", "admitted"):
+        grants.record_waitlist_email.assert_called_once_with(
+            conn, UUID(PLATFORM_TENANT_ID), address, subject="auth0|tester")
+    else:
+        grants.record_waitlist_email.assert_not_called()
+    assert address not in caplog.text and authorization not in caplog.text
+
+
 def test_identity_ai_budget_reports_each_source_and_fails_closed(monkeypatch):
     """Studio Lite $1 free AI grant (money + tenancy): /api/session/identity
     reports ai_budget {source, granted_usd, remaining_usd, exhausted}. Own

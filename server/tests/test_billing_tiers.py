@@ -492,11 +492,14 @@ def test_free_grant_refusals_map_to_402_409_503(grant_ledger, start_grant,
 
 
 def test_free_grant_waitlisted_turn_answers_402_and_never_loads_the_key(grant_ledger,
-                                                                       start_grant, caplog):
+                                                                       start_grant, caplog,
+                                                                       monkeypatch):
     """Money invariant (S4): a new account past the daily cap is queued, gets 402
     ai_free_grant_waitlisted with its waitlist object, and nothing reserves or
     loads Leaf's platform key. The day's first queueing alarms once."""
     g = grant_ledger
+    capture = Mock()
+    monkeypatch.setattr(paid, "_capture_waitlist_email", capture)
     g.grants.admit_or_queue.return_value = _admission(
         "waitlisted", headroom_usd=Decimal("0.4"),
         notice={"day": "2026-12-14", "spent_usd": Decimal("24.6"), "waitlist_count": 3})
@@ -504,6 +507,8 @@ def test_free_grant_waitlisted_turn_answers_402_and_never_loads_the_key(grant_le
         with pytest.raises(paid.GrantRefused) as refused:
             start_grant()
     value = refused.value
+    capture.assert_called_once()
+    assert capture.call_args.args[1:] == (uuid.UUID(str(g.org)), SUBJECT)
     assert (value.status_code, value.error_code, value.retryable) == (
         402, "ai_free_grant_waitlisted", False)
     assert value.extra == {"connect_ai_required": True, "waitlist": {
@@ -801,22 +806,48 @@ def test_trial_mail_sends_once_and_marks_only_success(trial_mail, grant_ledger, 
     assert PLATFORM_KEY not in caplog.text and "recipient@example.org" not in caplog.text
 
 
-@pytest.mark.parametrize("failure", ["no_address", "http", "transport"])
+@pytest.mark.parametrize("subject", ["guest-0123456789abcdef", "leaf-investor-demo|staging"])
+def test_trial_email_never_queries_userinfo_for_guest_or_demo(grant_ledger, monkeypatch, subject):
+    import investor_demo
+    import requests
+
+    get = Mock()
+    monkeypatch.setattr(requests, "get", get)
+    scope = {"headers": [(b"authorization", b"Bearer test")],
+             "state": {"_integration_verified_expiry": paid.deps._VerifiedPlatformExpiry(
+                 subject, float("inf"))}}
+    token = investor_demo._SCOPE.set(scope)
+    try:
+        paid._capture_waitlist_email(object(), grant_ledger.org, subject)
+    finally:
+        investor_demo._SCOPE.reset(token)
+    get.assert_not_called()
+    grant_ledger.grants.needs_waitlist_email.assert_not_called()
+
+
+def test_trial_mail_skips_missing_address(trial_mail):
+    mail, post, grants = trial_mail
+    grants.claim_admission_email.return_value["email"] = None
+    mail.send_pending()
+    post.assert_not_called()
+    grants.mark_emailed.assert_not_called()
+    grants.record_admission_email_failure.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["http", "transport"])
 def test_trial_mail_failure_keeps_only_status(trial_mail, failure, caplog):
     mail, post, grants = trial_mail
     sensitive = f"{PLATFORM_KEY} recipient@example.org response-body"
-    if failure == "no_address":
-        grants.claim_admission_email.return_value["email"] = None
-    elif failure == "http":
+    if failure == "http":
         post.return_value = nullcontext(SimpleNamespace(status_code=429, text=sensitive))
     else:
         post.side_effect = mail.requests.RequestException(sensitive)
     mail.send_pending()
-    assert post.call_count == (0 if failure == "no_address" else 1)
+    post.assert_called_once()
     grants.mark_emailed.assert_not_called()
     grants.record_admission_email_failure.assert_called_once()
     assert grants.record_admission_email_failure.call_args.kwargs == {
-        "no_address": failure == "no_address", "http_status": 429 if failure == "http" else None}
+        "http_status": 429 if failure == "http" else None}
     assert all(token not in caplog.text for token in sensitive.split())
 
 

@@ -71,15 +71,14 @@ def send_pending():
         org = row["org_id"]
         with db.connection() as conn:
             attempt = grants.claim_admission_email(conn, org)
-        if not attempt:
+        if not attempt or not attempt["email"]:
             continue
-        address = attempt["email"]
-        status = _send(org, attempt["email_generation"], address, sender, link, key) if address else None
+        status = _send(org, attempt["email_generation"], attempt["email"], sender, link, key)
         with db.connection() as conn:
             if status is not None and 200 <= status < 300:
                 grants.mark_emailed(conn, org)
             else:
                 grants.record_admission_email_failure(
                     conn, org, attempt["email_attempted_at"],
-                    no_address=not address, http_status=status,
+                    http_status=status,
                 )

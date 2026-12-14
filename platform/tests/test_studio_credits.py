@@ -925,6 +925,8 @@ def test_free_grant_waitlist_admits_queues_fifo_and_sweeps(waitlist, ledger):
 
     # S5 hooks: admitted, not yet emailed, with the stored subject.
     ours = {first: f"auth0|{tag}-1", second: f"auth0|{tag}-2", late: f"auth0|{tag}-late"}
+    for org in ours:
+        g.record_waitlist_email(conn, org, "ready@example.org")
     pending = {row["org_id"]: row["subject_ref"]
                for row in g.pending_admission_emails(conn, 1000) if row["org_id"] in ours}
     assert pending == ours
@@ -990,9 +992,11 @@ def test_admission_email_pause_claim_and_daily_retry_limit(waitlist, ledger):
     # Never commit an unpause in the shared test database.
     with conn.transaction(force_rollback=True):
         g.set_admission_emails_paused(conn, False)
+        assert g.claim_admission_email(conn, org) is None
+        g.record_waitlist_email(conn, org, "verified@example.org")
         for _ in range(3):
             attempt = g.claim_admission_email(conn, org)
-            assert attempt["email"] is None
+            assert attempt["email"] == "verified@example.org"
             assert attempt["email_generation"] == 0
             assert g.claim_admission_email(conn, org) is None
             g.record_admission_email_failure(conn, org, attempt["email_attempted_at"],
@@ -1004,7 +1008,25 @@ def test_admission_email_pause_claim_and_daily_retry_limit(waitlist, ledger):
         conn.execute("UPDATE studio_free_grant_waitlist SET email_attempted_at = now() - "
                      "interval '24 hours' WHERE org_id = %s", (org,))
         attempt = g.claim_admission_email(conn, org)
-        g.record_admission_email_failure(conn, org, attempt["email_attempted_at"], no_address=True)
+        g.record_admission_email_failure(conn, org, attempt["email_attempted_at"])
+        row = conn.execute("SELECT email_attempts, email_status FROM studio_free_grant_waitlist "
+                           "WHERE org_id = %s", (org,)).fetchone()
+        assert row == {"email_attempts": 1, "email_status": "failed"}
+
+
+def test_waitlist_email_missing_expires_only_after_seven_days(waitlist, ledger):
+    g, conn, org = waitlist.grants, waitlist.conn, waitlist.org()
+    g.admit_or_queue(conn, org, f"auth0|{ledger.tag}-missing", daily_cap_usd=D("0.5"))
+    g.admit_waitlisted(conn, daily_cap_usd=D("2"))
+    assert org not in {r["org_id"] for r in g.pending_admission_emails(conn, 1000)}
+    with conn.transaction(force_rollback=True):
+        g.set_admission_emails_paused(conn, False)
+        conn.execute("UPDATE studio_free_grant_waitlist SET admitted_at = now() - "
+                     "interval '7 days' WHERE org_id = %s", (org,))
+        assert g.claim_admission_email(conn, org) is None
+        conn.execute("UPDATE studio_free_grant_waitlist SET admitted_at = now() - "
+                     "interval '8 days' WHERE org_id = %s", (org,))
+        assert g.claim_admission_email(conn, org)["email"] is None
         assert g.claim_admission_email(conn, org) is None
         row = conn.execute("SELECT email_attempts, email_status FROM studio_free_grant_waitlist "
                            "WHERE org_id = %s", (org,)).fetchone()
@@ -1028,12 +1050,14 @@ def test_trial_admin_waitlist_redacts_identity_and_pages_by_position(waitlist, l
     g.admit_or_queue(conn, first, subject, daily_cap_usd=D("0.5"))
     g.admit_or_queue(conn, second, subject + "-2", daily_cap_usd=D("0.5"))
     with conn.transaction(force_rollback=True):
-        # Shadow the binding source only in this transaction, without real identities.
-        conn.execute("CREATE TEMP TABLE identity_bindings (platform_tenant_id uuid, "
-                     "external_authority text, external_subject text, status text, email text) "
-                     "ON COMMIT DROP")
-        conn.execute("INSERT INTO identity_bindings VALUES (%s, 'auth0', %s, 'active', %s)",
-                     (first, subject, "private@example.org"))
+        assert g.needs_waitlist_email(conn, first, subject)
+        assert not g.needs_waitlist_email(conn, first, subject + "-2")
+        g.record_waitlist_email(conn, first, "private@example.org", subject=subject)
+        g.record_waitlist_email(conn, first, "other@example.org")
+        assert not g.needs_waitlist_email(conn, first, subject)
+        stored = conn.execute("SELECT email, email_verified_at FROM studio_free_grant_waitlist "
+                              "WHERE org_id = %s", (first,)).fetchone()
+        assert stored["email"] == "private@example.org" and stored["email_verified_at"] is not None
         page = g.admin_waitlist(conn, limit=1)
         row, = page["rows"]
         assert set(row) == {"org_id", "position", "email_masked", "queued_at", "admitted_at",
@@ -1051,6 +1075,7 @@ def test_trial_admin_resend_once_per_utc_day_even_after_delivery(waitlist, ledge
     g.admit_or_queue(conn, org, f"auth0|{ledger.tag}-resend", daily_cap_usd=D("0.5"))
     assert g.resend_admission_email(conn, org) is None
     assert g.admit_waitlisted(conn, daily_cap_usd=D("2")) == 1
+    g.record_waitlist_email(conn, org, "resend@example.org")
     assert g.mark_emailed(conn, org)
     with conn.transaction(force_rollback=True):
         assert g.resend_admission_email(conn, org) is True

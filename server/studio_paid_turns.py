@@ -32,7 +32,9 @@ import math
 import os
 import re
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
@@ -426,6 +428,78 @@ def _bound_member(subject: Any, org: uuid.UUID) -> bool:
     return bound_org == str(org)
 
 
+_userinfo_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="trial-userinfo")
+_userinfo_lock = threading.Lock()
+_userinfo_until: Dict[uuid.UUID, float] = {}
+
+
+def _userinfo_email(issuer: str, authorization: str, subject: str) -> Optional[str]:
+    import requests
+
+    response = requests.get(issuer.rstrip("/") + "/userinfo",
+                            headers={"Authorization": authorization},
+                            timeout=3, allow_redirects=False)
+    if response.status_code != 200:
+        return None
+    profile = response.json()
+    address = profile.get("email")
+    if (profile.get("email_verified") is True and profile.get("sub") == subject
+            and isinstance(address, str) and re.fullmatch(r"[^@\s,<>]+@[^@\s,<>]+", address)):
+        return address
+    return None
+
+
+def _capture_waitlist_email(conn: Any, org: uuid.UUID, subject: Any) -> None:
+    """Best effort only. Never log bearer, profile, or exception details."""
+    try:
+        import auth
+        import investor_demo
+        import trial_actor
+        from leaf_platform import studio_free_grants as grants
+
+        if (not isinstance(subject, str) or not subject or trial_actor.is_guest_subject(subject)
+                or subject.startswith((investor_demo.SUBJECT_PREFIX, auth.SUBJECT_PREFIX))
+                or subject.endswith("@clients")):
+            return
+        # RequestContextMiddleware wraps all requests. require_tenant stamps
+        # this state only on the verified bearer path, never a dispatch or guest.
+        scope = investor_demo._SCOPE.get() or {}
+        verified = scope.get("state", {}).get("_integration_verified_expiry")
+        if (not isinstance(verified, deps._VerifiedPlatformExpiry)
+                or verified.subject != subject or verified.expires_at <= time.time()):
+            return
+        headers = [v for k, v in scope.get("headers", ()) if k.lower() == b"authorization"]
+        if len(headers) != 1:
+            return
+        authorization = headers[0].decode("ascii")
+        issuer = auth.issuer()
+        if not issuer.startswith("https://") or not authorization.lower().startswith("bearer "):
+            return
+        if not grants.needs_waitlist_email(conn, org, subject):
+            return
+        with _userinfo_lock:
+            now = time.monotonic()
+            # Equal TTLs keep insertion order identical to expiry order.
+            while _userinfo_until:
+                oldest = next(iter(_userinfo_until))
+                if _userinfo_until[oldest] > now:
+                    break
+                del _userinfo_until[oldest]
+            if org in _userinfo_until:
+                return
+            _userinfo_until[org] = now + 600
+        # Bound total waiting even if a peer trickles bytes past the read timeout.
+        lookup = _userinfo_pool.submit(_userinfo_email, issuer, authorization, subject)
+        try:
+            email = lookup.result(timeout=3)
+        finally:
+            lookup.cancel()
+        if email:
+            grants.record_waitlist_email(conn, org, email, subject=subject)
+    except Exception:  # noqa: BLE001 - optional notification must never affect admission
+        return
+
+
 def _openrouter_byok_connected(conn: Any, org: uuid.UUID) -> bool:
     from leaf_platform import studio_openrouter_byok  # noqa: PLC0415
 
@@ -488,6 +562,7 @@ def _reserve_free_grant(conn: Any, cfg: FreeGrantConfig, org: uuid.UUID, subject
         raise _unavailable() from None
     _cap_notice(getattr(admission, "notice", None))
     if admission.state == "waitlisted":
+        _capture_waitlist_email(conn, org, subject)
         # Before the key load: a waitlisted turn never touches the platform key.
         raise free_grant_waitlisted(waitlist_object(
             admission.position, admission.queued_at, admission.admits_at))
@@ -653,6 +728,7 @@ def author_grant(tenant: Any, session_id: Optional[str],
             if summary["exhausted"] and not _any_open_grant_hold(conn, org):
                 waiting = summary.get("waitlist")
                 if waiting:  # S4: a queued new account, not a used-up grant
+                    _capture_waitlist_email(conn, org, getattr(tenant, "subject", None))
                     raise free_grant_waitlisted(waitlist_object(
                         waiting["position"], waiting["queued_at"], waiting["admits_at"]))
                 raise free_credit_used(summary["granted_usd"])
@@ -737,6 +813,7 @@ def ai_budget(tenant: Any) -> Dict[str, Any]:
             admission = studio_free_grants.admit_or_queue(conn, org, subject,
                                                           daily_cap_usd=cfg.daily_usd)
             _cap_notice(getattr(admission, "notice", None))
+            _capture_waitlist_email(conn, org, subject)
             if admission.state == "waitlisted":
                 return _budget("waitlisted", waitlist=waitlist_object(
                     admission.position, admission.queued_at, admission.admits_at))
