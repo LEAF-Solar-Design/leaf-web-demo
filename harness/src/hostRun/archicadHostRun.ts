@@ -450,7 +450,8 @@ export async function runHostRun(body: unknown, opts: HostRunOptions = {}): Prom
       }
       argv.push("--emulate");
       const command = opts.command ?? [resolve(bin)];
-      return await (opts.warm === false || process.env.LEAF_HOST_RUN_WARM === "0"
+      // revit-check supports check and run only. Its --server usage error is not a worker handshake.
+      return await (host === "revit" || opts.warm === false || process.env.LEAF_HOST_RUN_WARM === "0"
         ? runEmulator(command, argv, dir, deadline, opts.signal)
         : runWarm(host, command, argv, dir, argsPath, seedPath, deadline, opts.signal));
     } finally {
