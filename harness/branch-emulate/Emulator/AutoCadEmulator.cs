@@ -307,6 +307,12 @@ namespace Leaf.AutoCAD.Emulator
             var erased = new JsonArray();
             int points = 0, chars = 0;
             bool pointsCapped = false, truncated = false;
+            // An attribute is owned by its block, so a created, modified or erased attribute marks the block updated.
+            var attributeOwners = new HashSet<long>();
+            foreach (var set in new[] { db.Created, db.Modified, db.Erased })
+                foreach (var ah in set)
+                    if (db.Lookup(ah) is AttributeReference changedAttribute && changedAttribute.OwnerHandle != 0)
+                        attributeOwners.Add(changedAttribute.OwnerHandle);
             foreach (var h in db.Model().EntityHandles())
             {
                 if (!(db.Lookup(h) is Entity e)) continue;
@@ -316,7 +322,7 @@ namespace Leaf.AutoCAD.Emulator
                     if (!isNew) erased.Add(e.Handle.ToString());
                     continue;
                 }
-                if (!isNew && !db.Modified.Contains(h)) continue;
+                if (!isNew && !db.Modified.Contains(h) && !attributeOwners.Contains(h)) continue;
                 (isNew ? created : updated).Add(e.Handle.ToString());
                 if (truncated) continue;
                 var record = new JsonObject { ["handle"] = e.Handle.ToString(), ["type"] = e.Kind, ["layer"] = e.Layer };
@@ -344,7 +350,8 @@ namespace Leaf.AutoCAD.Emulator
                 e.Describe(record);
                 if (record["position"] is JsonArray pos && !(pos.All(n => n != null)))
                     record.Remove("position");
-                chars += record.ToJsonString().Length;
+                if (e is BlockReference attributedBlock) record["attributes"] = DescribeAttributes(db, attributedBlock);
+                chars +=record.ToJsonString().Length;
                 if (chars > MaxOutputChars) { truncated = true; continue; }
                 elements.Add(record);
             }
@@ -356,7 +363,23 @@ namespace Leaf.AutoCAD.Emulator
             return (elements, new JsonObject { ["created"] = created, ["updated"] = updated, ["erased"] = erased });
         }
 
-        private const int MaxPlanLines = 20_000;            // server-side plan cap (HOST_RUN_MAX_PLAN_LINES)
+        private const int MaxAttributesPerBlock = 64;       // attribute records listed per reported block
+        private const int MaxAttributeTextChars = 256;      // attribute text is cut at this length
+
+        /// Live attributes of a block as [{tag, text, handle}], sorted by tag: at most 64, text cut at 256 chars.
+        private static JsonArray DescribeAttributes(Database db, BlockReference block)
+        {
+            var list = new List<(string Tag, string Text, string Handle)>();
+            foreach (ObjectId id in block.AttributeCollection)
+                if (db.Lookup(id.H) is AttributeReference att && !att.IsErased)
+                    list.Add((att.Tag, att.TextString.Length > MaxAttributeTextChars ? att.TextString.Substring(0, MaxAttributeTextChars) : att.TextString, att.Handle.ToString()));
+            var result = new JsonArray();
+            foreach (var a in list.OrderBy(x => x.Tag, StringComparer.Ordinal).ThenBy(x => x.Handle, StringComparer.Ordinal).Take(MaxAttributesPerBlock))
+                result.Add(new JsonObject { ["tag"] = a.Tag, ["text"] = a.Text, ["handle"] = a.Handle });
+            return result;
+        }
+
+        private const int MaxPlanLines = 20_000;           // server-side plan cap (HOST_RUN_MAX_PLAN_LINES)
         private const int MaxPlanLineChars = 2_000;         // server-side per-line cap
         // Plan-grammar layer alphabet: A-Z, a-z, 0-9 plus "_.-$ " (built from ranges, not a literal).
         private static readonly string PlanLayerChars = new string(
