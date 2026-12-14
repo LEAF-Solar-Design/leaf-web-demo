@@ -115,6 +115,13 @@ namespace Leaf.AutoCAD.Emulator
             db.Seeding = true;
             try
             {
+                // "linetypes": ["DASHED", ...] or [{"name"}] or the intake's {"DASHED": [dash pattern]} map.
+                var lts = seed["linetypes"];
+                if (lts is JsonObject ltMap)
+                    foreach (var kv in ltMap) db.SeedLinetype(kv.Key);
+                else if (lts is JsonArray ltArr)
+                    foreach (var lt in ltArr)
+                        db.SeedLinetype(lt is JsonObject o ? Str(o, "name") : (string)lt);
                 foreach (var layer in Items(seed, "layers"))
                 {
                     var name = Str(layer, "name");
@@ -125,6 +132,14 @@ namespace Leaf.AutoCAD.Emulator
                     {
                         rec.Write = true;
                         try { rec.Color = SeedColor(color); }
+                        finally { rec.Write = false; }
+                    }
+                    if (layer["linetype"] is JsonValue ltv && ltv.TryGetValue<string>(out var ltName) && !string.IsNullOrWhiteSpace(ltName)
+                        && !string.Equals(ltName, "ByLayer", StringComparison.OrdinalIgnoreCase) && !string.Equals(ltName, "ByBlock", StringComparison.OrdinalIgnoreCase))
+                    {
+                        db.SeedLinetype(ltName);
+                        rec.Write = true;
+                        try { rec.LinetypeObjectId = db.Linetypes()[ltName]; }
                         finally { rec.Write = false; }
                     }
                 }
@@ -662,15 +677,24 @@ namespace Autodesk.AutoCAD.DatabaseServices
         internal HashSet<long> Modified = new HashSet<long>();
         internal HashSet<long> Erased = new HashSet<long>();
         internal bool Seeding;
-        internal readonly long BlockTableHandle, LayerTableHandle, ModelHandle;
+        internal readonly long BlockTableHandle, LayerTableHandle, LinetypeTableHandle, ModelHandle;
 
         internal Database()
         {
             TransactionManager = new TransactionManager(this);
             var blocks = new BlockTable();
             var layers = new LayerTable();
+            var linetypes = new LinetypeTable();
             BlockTableHandle = Reserve(blocks);
             LayerTableHandle = Reserve(layers);
+            LinetypeTableHandle = Reserve(linetypes);
+            // Every AutoCAD drawing carries these three; the rest load from acad.lin or the drawing.
+            foreach (var name in new[] { "ByBlock", "ByLayer", "Continuous" })
+            {
+                var rec = new LinetypeTableRecord { Name = name };
+                Reserve(rec);
+                linetypes.Link(rec);
+            }
             var model = new BlockTableRecord { Name = BlockTableRecord.ModelSpace };
             var paper = new BlockTableRecord { Name = BlockTableRecord.PaperSpace };
             var zero = new LayerTableRecord { Name = "0" };
@@ -686,7 +710,9 @@ namespace Autodesk.AutoCAD.DatabaseServices
 
         public ObjectId BlockTableId => new ObjectId(this, BlockTableHandle);
         public ObjectId LayerTableId => new ObjectId(this, LayerTableHandle);
+        public ObjectId LinetypeTableId => new ObjectId(this, LinetypeTableHandle);
         public TransactionManager TransactionManager { get; }
+
         public ObjectId Clayer
         {
             get => new ObjectId(this, clayer);
@@ -700,6 +726,13 @@ namespace Autodesk.AutoCAD.DatabaseServices
 
         internal BlockTable Blocks() => (BlockTable)objects[BlockTableHandle];
         internal LayerTable Layers() => (LayerTable)objects[LayerTableHandle];
+        internal LinetypeTable Linetypes() => (LinetypeTable)objects[LinetypeTableHandle];
+        /// Seeding only: make sure the drawing defines a linetype it already uses.
+        internal void SeedLinetype(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name) || Linetypes().Has(name)) return;
+            SeedObject(Linetypes(), new LinetypeTableRecord { Name = name, AsciiDescription = name }, null);
+        }
         internal BlockTableRecord Model() => (BlockTableRecord)objects[ModelHandle];
         internal DBObject Lookup(long handle) => objects.TryGetValue(handle, out var o) ? o : null;
         internal bool HasLayer(string name) => Layers().Has(name);
@@ -1680,6 +1713,31 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public bool IsLocked { get => locked; set { W(); locked = value; } }
         public bool IsPlottable { get => plottable; set { W(); plottable = value; } }
         public string Description { get => description; set { W(); description = value ?? ""; } }
+        private long linetype;
+        /// The layer's linetype; defaults to Continuous. Must be a linetype of the same drawing.
+        public ObjectId LinetypeObjectId
+        {
+            get => Db == null ? ObjectId.Null : new ObjectId(Db, linetype != 0 ? linetype : Db.Linetypes()["Continuous"].H);
+            set
+            {
+                W();
+                if (value.IsNull || value.Db != Db || !(Db.Lookup(value.H) is LinetypeTableRecord rec) || rec.IsErased)
+                    throw new ArgumentException("eInvalidInput: LinetypeObjectId must be a linetype of this drawing");
+                linetype = value.H;
+            }
+        }
+    }
+
+    public class LinetypeTableRecord : SymbolTableRecord
+    {
+        private string description = "";
+        private double patternLength;
+        private int numDashes;
+        public string AsciiDescription { get => description; set { W(); description = value ?? ""; } }
+        public string Comments { get => description; set { W(); description = value ?? ""; } }
+        public double PatternLength { get => patternLength; set { W(); patternLength = value; } }
+        public int NumDashes { get => numDashes; set { W(); numDashes = value; } }
+        public bool IsScaledToFit { get; set; }
     }
 
     public sealed class BlockTableRecordEnumerator : IEnumerator
@@ -1811,4 +1869,6 @@ namespace Autodesk.AutoCAD.DatabaseServices
     public sealed class BlockTable : SymbolTable { }
 
     public sealed class LayerTable : SymbolTable { }
+
+    public sealed class LinetypeTable : SymbolTable { }
 }
