@@ -39,8 +39,9 @@ One turn:
      reserving it again is refused ``turn_ref_used``.
    - Post-dispatch outcome unknown, or ``total_cost_usd`` missing: pass
      ``usage_usd=None``. Source ``full_hold`` flags the turn for review.
-     Release the entire hold for paid Leaf usage. Other payers retain
-     the full charge. The caller alarms.
+     Release the entire hold for paid Leaf usage. Other payers, and the
+     free AI grant principals ``('org', 'trial:<org_id>')``, retain the
+     full charge. The caller alarms.
 3. :func:`sweep` applies the same missing-usage rule to stale open holds.
 
 Daily caps are stored as integer micro-USD (1 USD = 1000000) in
@@ -81,6 +82,9 @@ COUNTER_NAMESPACE = "studio_daily_usd_micro"
 MAX_TEXT = 200
 MAX_CAP_KEY = 150
 MAX_SWEEP_LIMIT = 1000
+# Free AI grant principals are ('org', 'trial:<org_id>') (studio_free_grants.py).
+# Org ids are bare UUIDs, so the prefix never matches a paid org principal.
+FREE_GRANT_PRINCIPAL_PREFIX = "trial:"
 
 _COUNTERS = SharedCounterStore(COUNTER_TABLE)
 
@@ -239,6 +243,12 @@ def _hold_uuid(value: Any) -> uuid.UUID:
         except ValueError:
             pass
     raise ValueError("hold_id must be a UUID")
+
+
+def _is_free_grant(principal_kind: Any, principal_id: Any) -> bool:
+    """True for a free AI grant principal ``('org', 'trial:...')``."""
+    return (principal_kind == "org" and isinstance(principal_id, str)
+            and principal_id.startswith(FREE_GRANT_PRINCIPAL_PREFIX))
 
 
 def _attempts(value: Any) -> int:
@@ -502,7 +512,10 @@ def settle(
     - Outcome unknown or ``total_cost_usd`` missing: callers MUST pass
       ``usage_usd=None``. Record source ``full_hold`` and preserve the reserved
       amount on the hold for review. Charge zero for ``leaf_usage`` and the
-      full amount for other payers. The caller alarms.
+      full amount for other payers. A free AI grant hold (principal
+      ``('org', 'trial:...')``, payer ``leaf_usage``) is charged the full
+      amount and keeps its daily cap charge, so a stale or interrupted grant
+      turn swept by :func:`sweep` is never free. The caller alarms.
 
     Settling an already settled hold returns the stored result with
     ``replayed=True`` and changes nothing.
@@ -536,8 +549,13 @@ def settle(
 
             if usage is None:
                 # A reservation is not evidence of the customer's actual cost.
+                # Paid org usage releases it; a free AI grant (and every other
+                # payer) keeps the full hold, so an interrupted or swept grant
+                # turn is never free and keeps its daily cap charge.
                 source = "full_hold"
-                charged = Decimal("0.000000") if hold["payer"] == "leaf_usage" else amount
+                releases = (hold["payer"] == "leaf_usage"
+                            and not _is_free_grant(hold["principal_kind"], hold["principal_id"]))
+                charged = Decimal("0.000000") if releases else amount
             else:
                 charged, source = usage, "turn_usage"
             account = cur.execute(

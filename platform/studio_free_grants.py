@@ -13,9 +13,17 @@ settlement rule. No network calls; no logging of subjects, identities or org ids
   re-provisioned identity never receives a second grant.
 - :func:`reserve_grant_turn` holds ``min(remaining, cap_usd)`` for one turn
   and charges the hold to the global ``free_grant_day`` daily cap.
-- :func:`settle_grant_turn` settles with :func:`settle_amount`, which never
-  yields ``None``: payer ``leaf_usage`` charges zero for ``usage_usd=None``,
-  which would hand out free tokens, so an unknown outcome charges the full hold.
+- :func:`settle_grant_turn` settles with :func:`settle_amount`. The full-hold
+  case passes ``usage_usd=None``, which ``studio_credits.settle`` charges as
+  the ledger's own locked hold amount for a free-grant principal (never zero),
+  so a caller can never under-report the hold and the stale-hold sweeper
+  charges the same.
+
+Key rotation: identities are HMACs under ``studio_byok.fingerprint_hmac_key()``
+and every claim records the key's ``key_id``. The fingerprint key MUST NOT
+rotate without first migrating the claims to the new key: while any claim
+carries another ``key_id``, :func:`ensure_free_grant` fails closed and grants
+0 to every new org, so a rotation can never reopen a spent identity's grant.
 """
 from __future__ import annotations
 
@@ -23,18 +31,20 @@ import hashlib
 import hmac
 import uuid
 from decimal import ROUND_CEILING, Decimal
-from typing import Any, Dict, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 from psycopg.rows import dict_row
 
 from . import studio_byok, studio_credits
 
 GRANT_USD = Decimal("1.000000")
-PRINCIPAL_PREFIX = "trial:"
+PRINCIPAL_PREFIX = studio_credits.FREE_GRANT_PRINCIPAL_PREFIX
 DAILY_CAP_KEY = "free_grant_day"
 PAYER = "leaf_usage"
 MAX_SUBJECT_CHARS = 256
 _IDENTITY_DOMAIN = "studio-free-grant:v1:auth0:"
+_KEY_ID_DOMAIN = b"studio-free-grant:key-id:v1"
+_KEY_ID_HEX = 16
 _ZERO = Decimal("0.000000")
 
 
@@ -55,17 +65,41 @@ def principal(org_id: Any) -> studio_credits.Principal:
     return studio_credits.Principal("org", f"{PRINCIPAL_PREFIX}{_org_uuid(org_id)}")
 
 
+def _subject(subject: Any) -> str:
+    if not isinstance(subject, str) or not 1 <= len(subject) <= MAX_SUBJECT_CHARS:
+        raise ValueError(f"subject must be a string of 1 to {MAX_SUBJECT_CHARS} characters")
+    return subject
+
+
+def _identity_with_key(subject: str, key: bytes) -> str:
+    message = f"{_IDENTITY_DOMAIN}{subject}".encode("utf-8")
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def _key_id_with_key(key: bytes) -> str:
+    return hmac.new(key, _KEY_ID_DOMAIN, hashlib.sha256).hexdigest()[:_KEY_ID_HEX]
+
+
 def identity_hmac(subject: str) -> str:
     """Lowercase hex HMAC-SHA256 of the Auth0 subject; the subject is never kept.
 
     Fails closed: a non-string, empty or over-long subject raises ``ValueError``
     and an unreadable HMAC key raises ``studio_byok.ByokUnavailableError``.
     """
-    if not isinstance(subject, str) or not 1 <= len(subject) <= MAX_SUBJECT_CHARS:
-        raise ValueError(f"subject must be a string of 1 to {MAX_SUBJECT_CHARS} characters")
-    key = studio_byok.fingerprint_hmac_key()
-    message = f"{_IDENTITY_DOMAIN}{subject}".encode("utf-8")
-    return hmac.new(bytes(key), message, hashlib.sha256).hexdigest()
+    subject = _subject(subject)
+    return _identity_with_key(subject, bytes(studio_byok.fingerprint_hmac_key()))
+
+
+def key_id() -> str:
+    """16 lowercase hex naming the current fingerprint HMAC key (never the key)."""
+    return _key_id_with_key(bytes(studio_byok.fingerprint_hmac_key()))
+
+
+def _identity_and_key_id(subject: str) -> Tuple[str, str]:
+    """Validate the subject first, then fetch the key once for both values."""
+    subject = _subject(subject)
+    key = bytes(studio_byok.fingerprint_hmac_key())
+    return _identity_with_key(subject, key), _key_id_with_key(key)
 
 
 def _positive_decimal(value: Any, field: str) -> Decimal:
@@ -74,43 +108,48 @@ def _positive_decimal(value: Any, field: str) -> Decimal:
     return value
 
 
-def _metered_cost(cost_usd: Any) -> Union[Decimal, None]:
-    """A finite, non-negative ledger-sized cost as a Decimal, else ``None``."""
+def _metered_cost(cost_usd: Any) -> Optional[Decimal]:
+    """A finite, non-negative ledger-sized cost as a Decimal, else ``None``.
+
+    Never raises: any conversion error reads as an invalid cost (full hold).
+    """
     if isinstance(cost_usd, bool):
         return None
-    if isinstance(cost_usd, Decimal):
-        cost = cost_usd
-    elif isinstance(cost_usd, int):
-        cost = Decimal(cost_usd)
-    elif isinstance(cost_usd, float):
-        # repr() keeps the shortest exact decimal (0.1 -> "0.1"), so binary
-        # float noise can never round an extra micro-dollar up.
-        cost = Decimal(repr(cost_usd))
-    else:
+    try:
+        if isinstance(cost_usd, Decimal):
+            cost = cost_usd
+        elif isinstance(cost_usd, int):
+            cost = Decimal(cost_usd)
+        elif isinstance(cost_usd, float):
+            # repr() of a plain float keeps the shortest exact decimal
+            # (0.1 -> "0.1"), so binary float noise can never round an extra
+            # micro-dollar up; float() first so a subclass repr cannot interfere.
+            cost = Decimal(repr(float(cost_usd)))
+        else:
+            return None
+        if not cost.is_finite() or cost < 0 or cost > studio_credits.MAX_USD:
+            return None
+        return abs(cost.quantize(studio_credits.MICRO_USD, rounding=ROUND_CEILING))
+    except Exception:  # noqa: BLE001 - fail closed to the full hold, never raise
         return None
-    if not cost.is_finite() or cost < 0 or cost > studio_credits.MAX_USD:
-        return None
-    return cost
 
 
-def settle_amount(outcome: str, cost_usd: Any, hold_usd: Decimal) -> Decimal:
-    """The money rule for one free-grant turn. Never returns ``None``.
+def settle_amount(outcome: Any, cost_usd: Any) -> Optional[Decimal]:
+    """The money rule for one free-grant turn.
 
     - ``"metered"`` with a finite cost >= 0: the cost rounded UP to the
       micro-dollar (it may exceed the hold; the ledger charges overshoot).
     - ``"no_model"``: zero (a confirmed pre-model refusal or provider 5xx).
     - ``"unknown"``, any other outcome, or ``"metered"`` with a missing,
-      negative, NaN, infinite or non-numeric cost: the full hold.
+      negative, NaN, infinite or non-numeric cost: ``None``, meaning the full
+      hold, which ``studio_credits.settle`` reads from the locked hold row
+      (a free-grant hold is never charged zero for ``None``).
     """
-    if not isinstance(hold_usd, Decimal) or not hold_usd.is_finite() or hold_usd < 0:
-        raise ValueError("hold_usd must be a finite non-negative Decimal")
     if outcome == "metered":
-        cost = _metered_cost(cost_usd)
-        if cost is not None:
-            return abs(cost.quantize(studio_credits.MICRO_USD, rounding=ROUND_CEILING))
-    elif outcome == "no_model":
+        return _metered_cost(cost_usd)
+    if outcome == "no_model":
         return Decimal("0")
-    return hold_usd
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -122,16 +161,19 @@ def ensure_free_grant(
 ) -> Decimal:
     """Create the org's grant account once; return its granted amount.
 
-    One SERIALIZABLE transaction: an existing grant account wins; otherwise the
-    identity's claim is inserted (``ON CONFLICT DO NOTHING``) and read back, and
-    the account is created with ``GRANT_USD`` only when that claim belongs to
-    this org, else with 0 (the identity already spent its grant elsewhere).
-    Idempotent under retries and concurrent calls: every decision input is
-    re-read on a serialization or unique-violation retry.
+    One SERIALIZABLE transaction: an existing grant account wins; otherwise,
+    when every stored claim carries the current ``key_id``, the identity's
+    claim is inserted (``ON CONFLICT DO NOTHING``) and read back, and the
+    account is created with ``GRANT_USD`` only when that claim belongs to this
+    org, else with 0 (the identity already spent its grant elsewhere, or
+    another identity claimed this org first). A claim under another key fails
+    closed: the account is created with 0 and no claim is written. Idempotent
+    under retries and concurrent calls: every decision input is re-read on a
+    serialization or unique-violation retry.
     """
     grant = principal(org_id)
     org = _org_uuid(org_id)
-    identity = identity_hmac(subject)
+    identity, current_key = _identity_and_key_id(subject)
     attempts = studio_credits._attempts(max_attempts)
 
     def operation(c: Any) -> Decimal:
@@ -143,16 +185,27 @@ def ensure_free_grant(
             ).fetchone()
             if account is not None:
                 return account["granted_usd"]
-            cur.execute(
-                "INSERT INTO studio_free_grant_claims (identity_hmac, org_id, granted_usd) "
-                "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                (identity, org, GRANT_USD),
-            )
-            claim = cur.execute(
-                "SELECT org_id FROM studio_free_grant_claims WHERE identity_hmac = %s",
-                (identity,),
+            # min/max read the key_id index in O(log n); any other key in the
+            # table means the claims were not migrated after a key rotation.
+            keys = cur.execute(
+                "SELECT min(key_id) AS low, max(key_id) AS high FROM studio_free_grant_claims"
             ).fetchone()
-            granted = GRANT_USD if claim is not None and claim["org_id"] == org else _ZERO
+            rotated = keys["low"] is not None and (
+                keys["low"] != current_key or keys["high"] != current_key)
+            granted = _ZERO
+            if not rotated:
+                cur.execute(
+                    "INSERT INTO studio_free_grant_claims "
+                    "(identity_hmac, org_id, granted_usd, key_id) "
+                    "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                    (identity, org, GRANT_USD, current_key),
+                )
+                claim = cur.execute(
+                    "SELECT org_id FROM studio_free_grant_claims WHERE identity_hmac = %s",
+                    (identity,),
+                ).fetchone()
+                if claim is not None and claim["org_id"] == org:
+                    granted = GRANT_USD
             cur.execute(
                 "INSERT INTO studio_credit_accounts (principal_kind, principal_id, granted_usd) "
                 "VALUES (%s, %s, %s) ON CONFLICT (principal_kind, principal_id) DO NOTHING",
@@ -179,6 +232,11 @@ def budget_summary(
     ``remaining = granted - settled - open holds``, never below 0; exhausted
     when remaining is below ``studio_credits.DEFAULT_MIN_USD``. A missing
     account reads granted 0, remaining 0, exhausted.
+
+    ``exhausted`` is computed NET OF OPEN HOLDS: while a turn's hold is open
+    the grant can read exhausted and recover when the turn settles below its
+    hold. Callers must not send a user to connect their own key while a hold
+    is open; decide after the turn settles.
     """
     grant = principal(org_id)
     attempts = studio_credits._attempts(max_attempts)
@@ -223,9 +281,15 @@ def reserve_grant_turn(
 
 
 def settle_grant_turn(
-    conn: Any, hold_id: Any, *, outcome: str, cost_usd: Any, hold_usd: Decimal,
+    conn: Any, hold_id: Any, *, outcome: str, cost_usd: Any,
     max_attempts: int = studio_credits.DEFAULT_MAX_ATTEMPTS,
 ) -> studio_credits.Settlement:
-    """Settle one grant hold with :func:`settle_amount`; never ``usage_usd=None``."""
-    usage = settle_amount(outcome, cost_usd, hold_usd)
-    return studio_credits.settle(conn, hold_id, usage_usd=usage, max_attempts=max_attempts)
+    """Settle one grant hold by :func:`settle_amount`.
+
+    The hold amount is never taken from the caller: the full-hold case passes
+    ``usage_usd=None`` and the ledger charges its own locked hold amount (a
+    free-grant principal is never charged zero for ``None``). Only pass hold
+    ids returned by :func:`reserve_grant_turn`.
+    """
+    return studio_credits.settle(conn, hold_id, usage_usd=settle_amount(outcome, cost_usd),
+                                 max_attempts=max_attempts)

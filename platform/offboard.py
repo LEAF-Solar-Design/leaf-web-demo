@@ -50,6 +50,9 @@ RETAINED_RECORDS = (
     "terms_acceptance_records",
     "encrypted_db_backups_35d",
     "encrypted_efs_backups_104d",
+    # Free AI grant claims (0141): identity HMAC and org id only, kept so one
+    # identity can never receive a second lifetime grant after offboarding.
+    "studio_free_grant_claims",
 )
 
 _CREDENTIAL_REF = re.compile(r"leaf/[0-9a-f-]{36}/credentials")
