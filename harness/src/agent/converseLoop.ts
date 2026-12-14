@@ -15,7 +15,7 @@
 
 import { clashPreview, groupPreview } from "./clashPreview.js";
 import { composeOperations } from "./composeOperations.js";
-import { operationReference } from "./operationReference.js";
+import { operationReference, taskReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { isRevitStoreys, isRevitClashPreview } from "./revitRecipes.js";
@@ -222,7 +222,7 @@ type PreparedInput = ConverseMessageInput & { answerLines?: string[] };
 
 // Narrow discovery only for standalone Studio builds. Permission and dispatch
 // still use the ordinary executor, including the original selection request.
-function standaloneBuild(input: PreparedInput, target: "archicad" | "revit"): boolean {
+function standaloneBuild(input: PreparedInput, target: "archicad" | "revit" | "branch"): boolean {
   const packet = input.contextPacket;
   const hint = packet.classifier_hint as Record<string, unknown> | undefined;
   return !input.images?.length && !input.confirm && !input.answers && !input.answerLines
@@ -724,7 +724,20 @@ export class ConverseLoop {
       : selectionBuild(input) || clashBuild(input)
       ? "\n\nFor this read-only selection recipe, use the original user message verbatim as author_tool.description. Empty selection means zero results. Do not add extra measurements, other sources or drawing edits."
       : "";
-    return `${header}${signal}${recipe}\n\n=== USER MESSAGE ===\n${input.text ?? ""}`;
+    const before = header + signal + recipe;
+    const message = "\n\n=== USER MESSAGE ===\n" + (input.text ?? "");
+    // Optional hints may use only spare budget. Thus the same history still
+    // fits on both initial and resumed turns, even during the binary search.
+    if (!recipe && !confirmation && !input.standardServicesContext && input.text) {
+      const target = (input.contextPacket.classifier_hint as Record<string, unknown> | undefined)?.target;
+      if ((target === "branch" || target === "archicad" || target === "revit") && standaloneBuild(input, target)) {
+        const hint = taskReference(target === "branch" ? "autocad" : target, input.text);
+        const budget = this.ports.runner?.promptBudgetChars;
+        if (hint && (budget === undefined || before.length + message.length + Buffer.byteLength(hint) <= budget))
+          return before + hint + message;
+      }
+    }
+    return before + message;
   }
 
   // ------------------------------------------------------------------------- //

@@ -92,6 +92,22 @@ function findReferences(host: "archicad" | "autocad" | "revit", task: string) {
   return [...tools, ...cards].sort((a, b) => b.hits - a.hits).slice(0, 5).map(p => p.card);
 }
 
+// Match only against public SDK metadata. Do not put the search text, tenant
+// tools, or any customer arguments into the reference block.
+export function taskReference(host: "archicad" | "autocad" | "revit", text: string): string {
+  if (!text || text.length > 256) return "";
+  const task = text.trim().toLowerCase();
+  if (task.match(/\b(?:archicad|autocad|revit)\b/g)?.some(name => name !== host)) return "";
+  const card = findReferences(host, task)[0];
+  if (!card) return "";
+  const example = "query" in card
+    ? { ...card, example_args: examples.get(card.query.split(":")[2]) } : card;
+  const hint = "\n\n=== CAD REFERENCE (optional, synthetic example only) ===\n" +
+    "For " + host + ". Use catalog_search for lookup. No execution or permission is implied.\n" +
+    JSON.stringify(example);
+  return Buffer.byteLength(hint) <= 640 ? hint : "";
+}
+
 /** Static authoring documentation only. Never register these verbs as executable tools. */
 export function operationReference(query: string) {
   const key = query.trim().toLowerCase();
