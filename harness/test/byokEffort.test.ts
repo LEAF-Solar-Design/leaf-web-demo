@@ -2,6 +2,7 @@
 // allowlist (nothing reaches sdk.query unless the org's own api_key grant rides with it), the
 // exact SDK options produced (effort + adaptive thinking, never a token budget), and the
 // server-recorded stamp on turn_usage.
+import { taskReference } from "../src/agent/operationReference.js";
 import { GridPoints, orientedRing } from "../src/agent/geometryPreview.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -237,7 +238,10 @@ it("supplies a bounded static reference before the user message without needing 
     expect(output.endsWith("=== USER MESSAGE ===\n" + input.text)).toBe(true);
     const plain = loop(1)["buildTurnPrompt"](input, null);
     expect(plain).not.toContain(reference);
-    expect(Buffer.byteLength(output) - Buffer.byteLength(plain)).toBeLessThanOrEqual(640);
+    expect(Buffer.byteLength(output) - Buffer.byteLength(plain)).toBeLessThanOrEqual(256);
+    expect(output).not.toMatch(/example_args|example_query|"boxes"|"polyline"/);
+    expect(output).toContain("advisory only");
+    expect(output).toContain("catalog_search " + reference);
     const priorMessages = [{ role: "user" as const, text: "Retain this prior question" }];
     const withHistory = loop(plain.length + 125)["buildPromptWithinBudget"]({ ...input, priorMessages }, null, input.contextPacket, null);
     expect(withHistory).toContain(priorMessages[0].text);
@@ -287,6 +291,10 @@ it("finds host references and runnable preview examples without touching the ten
   for (const host of ["autocad", "archicad", "revit"] as const) {
     for (const v of pieces.verbs.filter(v => v.hosts[host]?.status === "implemented")) {
       const answer = await search("sdk:find:" + host + ":" + v.name);
+      const hint = taskReference(host, v.name);
+      expect(hint).toContain("catalog_search sdk:" + host + ":" + v.name);
+      expect(hint).toContain(v.summary);
+      expect(Buffer.byteLength(hint)).toBeLessThanOrEqual(256);
       expect(answer.results[0].query).toBe("sdk:" + host + ":" + v.name);
     }
   }
