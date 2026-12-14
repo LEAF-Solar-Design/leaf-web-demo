@@ -3969,8 +3969,15 @@ class CustomizationService:
                 raise ValueError("seed must introduce only the revision package")
             tree = _git(bare, "rev-parse", f"{seed}:{package_path}")
             if change.tool_target == "revit":
-                _, commit = self._revit_revision_base(change.tenant_id, change.target_tool_name)
-                if tree != _git(bare, "rev-parse", f"{commit}:{package_path}"):
+                current = self._revit_revision_base(change.tenant_id, change.target_tool_name)
+                # After publication the catalog identifies this revision, while its
+                # seed still identifies the predecessor. Bind author reads to the
+                # exact visible, digest-verified publication. Keep the original
+                # seed for the provenance and version checks below.
+                if change.state is ChangeState.PUBLISHED:
+                    if current != (change.change_set_id, change.staged_commit):
+                        raise CustomizationServiceError("stale_base", 409)
+                elif tree != _git(bare, "rev-parse", f"{current[1]}:{package_path}"):
                     raise CustomizationServiceError("stale_base", 409)
                 return seed
             published = self.store.list_published_branch_change_sets(
