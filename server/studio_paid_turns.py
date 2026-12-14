@@ -433,11 +433,11 @@ _userinfo_lock = threading.Lock()
 _userinfo_until: Dict[uuid.UUID, float] = {}
 
 
-def _userinfo_email(issuer: str, authorization: str, subject: str) -> Optional[str]:
+def _userinfo_email(issuer: str, bearer_value: str, subject: str) -> Optional[str]:
     import requests
 
     response = requests.get(issuer.rstrip("/") + "/userinfo",
-                            headers={"Authorization": authorization},
+                            headers={"Authorization": bearer_value},
                             timeout=3, allow_redirects=False)
     if response.status_code != 200:
         return None
@@ -471,9 +471,9 @@ def _capture_waitlist_email(conn: Any, org: uuid.UUID, subject: Any) -> None:
         headers = [v for k, v in scope.get("headers", ()) if k.lower() == b"authorization"]
         if len(headers) != 1:
             return
-        authorization = headers[0].decode("ascii")
+        bearer_value = headers[0].decode("ascii")
         issuer = auth.issuer()
-        if not issuer.startswith("https://") or not authorization.lower().startswith("bearer "):
+        if not issuer.startswith("https://") or not bearer_value.lower().startswith("bearer "):
             return
         if not grants.needs_waitlist_email(conn, org, subject):
             return
@@ -489,7 +489,7 @@ def _capture_waitlist_email(conn: Any, org: uuid.UUID, subject: Any) -> None:
                 return
             _userinfo_until[org] = now + 600
         # Bound total waiting even if a peer trickles bytes past the read timeout.
-        lookup = _userinfo_pool.submit(_userinfo_email, issuer, authorization, subject)
+        lookup = _userinfo_pool.submit(_userinfo_email, issuer, bearer_value, subject)
         try:
             email = lookup.result(timeout=3)
         finally:

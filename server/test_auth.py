@@ -1482,7 +1482,7 @@ def test_trial_email_uses_verified_request_bearer(monkeypatch, caplog, case):
     from routers import session
 
     address = "verified@example.org"
-    authorization = bearer(mint(tenant_id=PLATFORM_TENANT_ID))
+    bearer_value = bearer(mint(tenant_id=PLATFORM_TENANT_ID))
     profile = {"email_verified": case != "unverified",
                "sub": "auth0|other" if case == "mismatch" else "auth0|tester"}
     if case != "missing":
@@ -1491,7 +1491,7 @@ def test_trial_email_uses_verified_request_bearer(monkeypatch, caplog, case):
     get.return_value.status_code = 401 if case == "401" else 200
     get.return_value.json.return_value = profile
     if case == "timeout":
-        get.side_effect = requests.Timeout(address + authorization)
+        get.side_effect = requests.Timeout(address + bearer_value)
     monkeypatch.setattr(requests, "get", get)
     monkeypatch.setattr(paid, "_userinfo_until", {})
     monkeypatch.setattr(paid, "free_grant_enabled", lambda: True)
@@ -1520,7 +1520,7 @@ def test_trial_email_uses_verified_request_bearer(monkeypatch, caplog, case):
     client = TestClient(app)
     for _ in range(2):
         response = client.get("/api/session/identity", headers={
-            "Authorization": authorization, "X-Email": "spoof@example.org"})
+            "Authorization": bearer_value, "X-Email": "spoof@example.org"})
         assert response.status_code == 200
         assert response.json()["ai_budget"]["source"] == (
             "free_grant" if case == "admitted" else "waitlisted")
