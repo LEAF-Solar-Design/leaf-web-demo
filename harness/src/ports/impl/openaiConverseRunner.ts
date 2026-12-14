@@ -644,6 +644,11 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
   constructor(private readonly options: OpenAiOptions & Omit<ConverseSdkRunnerOptions, "sdkImport">
     & { identity?: ConverseProviderIdentity; promptBudgetChars?: number }) {}
 
+  /** The conversation hint must match the tool shape exposed by this adapter. */
+  get bindsStudioRecipes(): boolean {
+    return !this.options.direct && this.options.identity?.provider === "openai_compatible";
+  }
+
   /** See SpineConverseRunner.promptBudgetChars: set for small-context self-hosted models. */
   get promptBudgetChars(): number | undefined {
     return this.options.promptBudgetChars;
@@ -710,7 +715,7 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
     const requestTimeoutMs = explicitTimeoutMs
       ?? (hostOptions.turnTimeoutS !== undefined ? hostOptions.turnTimeoutS * 1000 : undefined);
     const binding = input.tools as typeof input.tools & { boundRecipe?: BoundRecipe };
-    const request = !direct && input.directStudio && _identity?.provider === "openai_compatible"
+    const request = input.directStudio && this.bindsStudioRecipes
       ? binding.boundRecipe : undefined;
     yield* new ConverseSdkRunner({
       ...hostOptions,
