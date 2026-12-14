@@ -668,6 +668,7 @@ it("reports linked grant kind without lease, account or secret material", async 
 it.each([
   ["revit", "Build a Revit plugin to report XY bounding box overlaps between selected closed footprints."],
   ["archicad", "Count selected elements by type."],
+  ["archicad", "Build a read-only Archicad path tool. Markers every 70 cm. From (1,2) via (3,2) to (4,6) in metres."],
 ])("binds standalone %s recipes before permission and rejects invented fields", async (target,description) => {
   const checked: unknown[] = [];
   const requests: any[] = [];
@@ -682,13 +683,24 @@ it.each([
         : [{type:"message",content:[{type:"output_text",text:"done"}]}]});
     },
   });
-  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  const loop = new ConverseLoop({runner} as unknown as ConstructorParameters<typeof ConverseLoop>[0]);
+  const turn={tenantId:"demo",sessionId:"session",text:description,contextPacket:{
+    classifier_hint:{target},inline_authoring:{studio_direct:true},
+  }};
+  const prompt=loop["buildTurnPrompt"](turn,null);
+  expect(prompt).toContain("Call author_tool with {}");
+  expect(prompt).not.toContain("author_tool.description");
+  expect(prompt.split(description)).toHaveLength(2);
+  const full = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  expect(full["buildTurnPrompt"](turn,null)).toContain("author_tool.description");
+  expect(loop["buildTurnPrompt"]({...turn,contextPacket:{...turn.contextPacket,
+    inline_authoring:{studio_direct:true,plan_mode:true}}},null)).not.toContain("Call author_tool with {}");
   for(const selectionBuild of [true,false]){
     const tools=loop["buildExecutor"]({tenant_id:"demo",session_id:"session"} as never,
       "turn",{} as never,async()=>{}, {studioDirect:true,planMode:false,planApproved:false,
         projectWithoutDrawing:false,selectionBuild,selectionRequest:description,
         revitRecipeRequest:target==="revit"?description:undefined});
-    const input={directStudio:true,systemPrompt:"Test",userMessage:description,tools,
+    const input={directStudio:true,systemPrompt:"Test",userMessage:selectionBuild?prompt:description,tools,
       canUseTool:async(_:string,args:unknown)=>{checked.push(args);return {behavior:"deny",message:"no"};}} as unknown as ConverseRunInput;
     for await(const _ of runner.run(input)) { /* drain */ }
   }

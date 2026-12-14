@@ -147,7 +147,7 @@ export class ConfirmationInvalidError extends Error {
 // --------------------------------------------------------------------------- //
 
 export interface ConversePorts {
-  runner: SpineConverseRunner;
+  runner: SpineConverseRunner & { readonly bindsStudioRecipes?: boolean };
   appRun: AppRunClient;
   gate: GateClient;
   store: SessionStore;
@@ -776,13 +776,21 @@ export class ConverseLoop {
         : `\n\n=== INTENT SIGNAL (advisory; a fast classifier's read, not an order) ===\n` +
           `target: ${intent.target}\n` +
           `If this disagrees with the message itself, trust the message.`;
-    const recipe = storeyBuild(input)
-      ? "\n\nFor this Revit building recipe, use the original user message verbatim as author_tool.description. Do not add dimensions, levels, materials or extra work."
-      : selectionBuild(input) && isArchicadGeometry(input.text)
-      ? "\n\nFor this geometry recipe use the original message verbatim as author_tool.description. Build the preview tool only. Do not run or approve drawing."
-      : selectionBuild(input) || clashBuild(input)
-      ? "\n\nFor this read-only selection recipe, use the original user message verbatim as author_tool.description. Empty selection means zero results. Do not add extra measurements, other sources or drawing edits."
-      : "";
+    // The compatible runner binds a standalone recipe before permission.
+    // Asking that model for a description would invalidate its empty schema.
+    const building = storeyBuild(input);
+    const selection = selectionBuild(input);
+    const build = building || selection || clashBuild(input);
+    const bound = this.ports.runner?.bindsStudioRecipes &&
+      (building || (!input.standardServicesContext && build));
+    const instruction = bound
+      ? "Call author_tool with {}. Studio supplies the original request."
+      : "Use the original user message verbatim as author_tool.description.";
+    const recipe = !build ? "" : "\n\n" + instruction + (building
+      ? " Do not add dimensions, levels, materials or extra work."
+      : selection && isArchicadGeometry(input.text)
+      ? " Build the preview tool only. Do not run or approve drawing."
+      : " Empty selection means zero results. Do not add extra measurements, other sources or drawing edits.");
     const before = header + signal + recipe;
     const message = "\n\n=== USER MESSAGE ===\n" + (input.text ?? "");
     // Optional hints may use only spare budget. Thus the same history still
