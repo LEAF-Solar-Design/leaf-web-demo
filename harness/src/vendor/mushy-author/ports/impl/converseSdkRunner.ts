@@ -184,7 +184,7 @@ const TOOL_DESCRIPTIONS: Record<SpineToolName, string> = {
   catalog_search:
     "Search the platform's registered tool catalog. Args {query, k?}. Returns matching tools; the top match includes its params_schema.",
   drawing_state:
-    "Read the current drawing's state. Args {what: 'summary'|'versions'|'checkout'}.",
+    "Read or inspect the current drawing. Args {what: 'summary'|'versions'|'checkout'|'inspect', op?: 'layers'|'blocks'|'texts'|'entities'|'tables', q?: string, layer?: string, limit?: number}.",
   ask_user:
     "Ask the user one focused question with 2 to 6 choices. After the question is presented, end your turn and wait for the reply.",
   run_capability:
@@ -296,7 +296,13 @@ export class ConverseSdkRunner implements SpineConverseRunner {
       integration_query: INTEGRATION_TOOL_INPUTS.integration_query.shape,
       integration_save_element: INTEGRATION_TOOL_INPUTS.integration_save_element.shape,
       catalog_search: { query: z.string(), k: z.number().optional() },
-      drawing_state: { what: z.enum(["summary", "versions", "checkout"]) },
+      drawing_state: {
+        what: z.enum(["summary", "versions", "checkout", "inspect"]),
+        op: z.enum(["layers", "blocks", "texts", "entities", "tables"]).optional(),
+        q: z.string().optional(),
+        layer: z.string().optional(),
+        limit: z.number().optional(),
+      },
       ask_user: planMode ? {
         question: z.string().optional(),
         options: z.array(z.object({ label: z.string(), description: z.string().optional() })).optional(),

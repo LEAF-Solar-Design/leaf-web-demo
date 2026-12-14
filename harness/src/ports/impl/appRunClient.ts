@@ -837,6 +837,17 @@ export class HttpAppRunClient implements AppRunClient {
         return { ...state.summary, ...state.binding, revision: state.revision,
           graph_revision: state.graph_revision, head_version_id: state.head_version_id, is_head: state.is_head, view: what };
       };
+      if (key === "inspectDrawing") return async (
+        tenant: string,
+        drawing: string,
+        opts: { op: "layers" | "blocks" | "texts" | "entities" | "tables"; q?: string; layer?: string; limit?: number },
+      ) => {
+        if (tenant !== tenantId) throw new AppRunClientError("Project drawing tenant mismatch.", 403);
+        const state = await resolve();
+        if (!state) return client.inspectDrawing(tenant, drawing, opts);
+        if (drawing !== state.binding.drawing_id) throw new AppRunClientError("Project drawing mismatch.", 409);
+        return client.inspectDrawing(tenant, state.binding.drawing_id, opts);
+      };
       const value = Reflect.get(target, key);
       return typeof value === "function" ? value.bind(target) : value;
     } });
@@ -856,6 +867,24 @@ export class HttpAppRunClient implements AppRunClient {
     if (what === "versions") return versions;
     // checkout rides the versions view ({checkout: {...}|null}).
     return { drawing_id: drawingId, checkout: versions.checkout ?? null };
+  }
+
+  async inspectDrawing(
+    tenantId: string,
+    drawingId: string,
+    opts: {
+      op: "layers" | "blocks" | "texts" | "entities" | "tables";
+      q?: string;
+      layer?: string;
+      limit?: number;
+    },
+  ): Promise<Record<string, unknown>> {
+    const id = encodeURIComponent(drawingId);
+    const params = new URLSearchParams({ op: opts.op });
+    if (opts.q) params.set("q", opts.q);
+    if (opts.layer) params.set("layer", opts.layer);
+    if (typeof opts.limit === "number") params.set("limit", String(opts.limit));
+    return this.request(tenantId, "GET", `/api/drawings/${id}/inspect?${params.toString()}`);
   }
 
   async authorTool(

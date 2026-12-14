@@ -27,7 +27,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import db, studio_byok
+from . import db, studio_byok, studio_openrouter_byok
 from .deps import get_org_id, get_owner_write_org_id, require_auth_when_live
 
 router = APIRouter()
@@ -156,3 +156,45 @@ async def put_byok_settings(request: Request,
     if changes is None:
         return _fail(422, 'body must be {"model"?: <id|null>, "effort"?: <level|null>}')
     return await run_in_threadpool(_run, studio_byok.save_settings, org_id, changes)
+
+
+async def _read_openrouter_exchange(request: Request) -> Any:
+    """Hand-parsed ``{code, code_verifier}`` under a byte cap so 422 never echoes secrets."""
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_BODY_BYTES:
+            return None
+        raw.extend(chunk)
+    try:
+        body = json.loads(bytes(raw).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(body, dict) or set(body) != {"code", "code_verifier"}:
+        return None
+    return body["code"], body["code_verifier"]
+
+
+@router.get("/studio/byok/openrouter")
+async def get_openrouter_key(org_id: uuid.UUID = Depends(get_org_id)):
+    return await run_in_threadpool(_run, studio_openrouter_byok.get_key_status, org_id)
+
+
+@router.post("/studio/byok/openrouter/exchange")
+async def exchange_openrouter_pkce(request: Request,
+                                   org_id: uuid.UUID = Depends(get_owner_write_org_id),
+                                   _auth: Any = Depends(require_auth_when_live)):
+    if _insecure_transport(request):
+        return _fail(400, "OpenRouter authorization may only be sent over TLS (https)")
+    parsed = await _read_openrouter_exchange(request)
+    if parsed is None:
+        return _fail(422, 'body must be exactly {"code": "...", "code_verifier": "..."}')
+    code, code_verifier = parsed
+    return await run_in_threadpool(
+        _run, studio_openrouter_byok.connect_pkce, org_id, code, code_verifier
+    )
+
+
+@router.delete("/studio/byok/openrouter")
+async def delete_openrouter_key(org_id: uuid.UUID = Depends(get_owner_write_org_id),
+                                _auth: Any = Depends(require_auth_when_live)):
+    return await run_in_threadpool(_run, studio_openrouter_byok.delete_key, org_id)

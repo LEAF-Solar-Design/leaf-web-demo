@@ -407,3 +407,64 @@ def test_boundary_guidance_requires_confirmed_empty_branch_run(code, hint):
     for delta in (None, {**empty, "updated": ["42"]}):
         assert _grid_envelope(delta, code=code)["error"]["error_code"] == "WORKITEM_FAILED"
     assert _grid_envelope(empty, host="revit", code=code)["error"]["error_code"] == "WORKITEM_FAILED"
+
+
+def test_stage_reports_only_reviewed_package_activity(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from branch_tools import run_receipts
+
+    change = SimpleNamespace(
+        tenant_id="workspace", state=ChangeState.PUBLISHED, change_set_id="stage",
+        staged_commit="commit", catalog_digest="catalog", target_tool_name="roof-grid",
+        tool_target="branch", change_kind="create", stage_attempt=1, updated_at="now",
+        stage_started_at=None, plan_json=None, compile_summary_json=None,
+    )
+    monkeypatch.setattr(customization_service, "_stage_request_details", lambda _: (None, None))
+    studio = CustomizationService(SQLiteCustomizationStore(tmp_path / "customization.db"))
+    monkeypatch.setattr(studio, "_change_deleted", lambda _: False)
+    monkeypatch.setattr(studio, "_stage_model", lambda _: None)
+    monkeypatch.setattr(studio, "_raw_receipt", lambda _: {"package_path": "branch/roof-grid"})
+    monkeypatch.setattr(studio, "_staged_tool", lambda _: {"version": "1.0.0"})
+    monkeypatch.setattr(studio, "_verified_record_fields", lambda *_: None)
+
+    def publication(_):
+        return {"name": "roof-grid", "version": "1.0.0", "package_digest": "a" * 64}
+
+    monkeypatch.setattr(studio, "_published_branch_result", publication)
+    for digest in ("b", "a"):
+        run_receipts.append(studio.store, "workspace", "user", "roof-grid", "1.0.0", {
+            "receipt_id": digest * 32, "package_digest": digest * 64,
+            "kind": "arrived", "plugin_version": "1.1.4",
+            "at": datetime.now(timezone.utc).isoformat(),
+        })
+        result = studio.stage_status_change(change)
+        if digest == "b":
+            assert "branch" not in result
+        else:
+            assert result["branch"]["last_event"] == "synced"
+
+    def report(user, code, kind="arrived"):
+        run_receipts.append(studio.store, "workspace", user, "roof-grid", "1.0.0", {
+            "receipt_id": uuid4().hex, "package_digest": "a" * 64, "kind": kind,
+            "plugin_version": "1.1.4", "at": datetime.now(timezone.utc).isoformat(),
+            **({"outcome": "ok", "drawing": "private"} if kind == "ran" else {}),
+        }, device_code=code)
+
+    report("user", "0123456789ab")
+    report("user", "123456789abc")
+    report("user", "0123456789ab", "ran")
+    report("other", "cccccccccccc")
+    report("user", "invalid name")
+    devices = studio.stage_status_change(change, viewer_subject="user")["branch"]["devices"]
+    assert [(d["code"], d["event"]) for d in devices] == [
+        ("0123456789ab", "ran"), ("123456789abc", "synced"),
+    ]
+    assert all(set(d) == {"code", "event", "at"} for d in devices)
+    assert "devices" not in studio.stage_status_change(change)["branch"]
+    assert "devices" not in studio.stage_status_change(change, viewer_subject="third")["branch"]
+
+    def unavailable(_):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(studio, "_published_branch_result", unavailable)
+    assert "branch" not in studio.stage_status_change(change)

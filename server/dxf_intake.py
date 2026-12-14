@@ -241,6 +241,19 @@ def parse_dxf_bytes(
     faces3d_bytes = 2  # the enclosing [] of the compact JSON list
     faces3d_truncated = 0
     faces3d_invalid = 0
+    layer_colors: Dict[str, Any] = {}
+    layer_linetypes: Dict[str, str] = {}
+    layer_lineweights: Dict[str, int] = {}
+    linetypes: Dict[str, List[float]] = {}
+    ltscale: Optional[float] = None
+    tables: List[Dict[str, Any]] = []
+    hatches: List[Dict[str, Any]] = []
+    hatches_skipped = 0
+    xrefs_unresolved: List[Dict[str, str]] = []
+    extmin: Optional[List[float]] = None
+    extmax: Optional[List[float]] = None
+    extra_budget = [50_000]
+    extra_truncated = [False]
 
     i = 0
     n = len(pairs)
@@ -282,6 +295,34 @@ def parse_dxf_bytes(
                 declared_units.add(insunits)
             else:
                 declared_units.add(None)
+        if section == "HEADER" and code == 9 and value == "$LTSCALE":
+            if i + 1 < n and pairs[i + 1][0] == 40:
+                try:
+                    v = float(pairs[i + 1][1])
+                    if math.isfinite(v) and v > 0:
+                        ltscale = v
+                except ValueError:
+                    pass
+        if section == "HEADER" and code == 9 and value in ("$EXTMIN", "$EXTMAX"):
+            j = i + 1
+            ext_pt = {}
+            while j < n and pairs[j][0] not in (0, 9):
+                if pairs[j][0] in (10, 20, 30):
+                    try:
+                        v = float(pairs[j][1])
+                        if math.isfinite(v):
+                            ext_pt[pairs[j][0]] = v
+                    except ValueError:
+                        pass
+                j += 1
+            if 10 in ext_pt and 20 in ext_pt:
+                pt3 = [round(ext_pt[10], 3), round(ext_pt[20], 3), round(ext_pt.get(30, 0.0), 3)]
+                if value == "$EXTMIN":
+                    extmin = pt3
+                else:
+                    extmax = pt3
+            i = j
+            continue
         if section == "OBJECTS" and code == 0:
             j = i + 1
             while j < n and pairs[j][0] != 0:
@@ -309,10 +350,37 @@ def parse_dxf_bytes(
                     **{field: groups[code] for code, field, _ in _TEXT_STYLE_FIELDS if code in groups},
                 })
             continue
+        if section == "TABLES" and code == 0 and value == "LTYPE":
+            j = i + 1
+            lt_name = None
+            dashes: List[float] = []
+            while j < n and pairs[j][0] != 0:
+                code_j, value_j = pairs[j]
+                if code_j == 2 and lt_name is None:
+                    lt_name = value_j.strip()
+                elif code_j == 49:
+                    try:
+                        dv = float(value_j.strip())
+                        if math.isfinite(dv):
+                            dashes.append(round(dv, 5))
+                    except ValueError:
+                        pass
+                j += 1
+            if lt_name and lt_name.casefold() not in ("continuous", "bylayer", "byblock"):
+                if not dashes:
+                    dashes = list(_STANDARD_LTYPE_FALLBACKS.get(lt_name.upper(), ()))
+                if dashes:
+                    linetypes[lt_name] = dashes
+            i = j
+            continue
         if section == "TABLES" and code == 0 and value == "LAYER":
             # the next code-2 before the next code-0 names the layer
             j = i + 1
             name, hidden = None, False
+            layer_aci = None
+            layer_rgb = None
+            layer_ltype = None
+            layer_lw = None
             while j < n and pairs[j][0] != 0:
                 code_j, value_j = pairs[j]
                 if code_j == 2 and name is None:
@@ -320,6 +388,17 @@ def parse_dxf_bytes(
                     if value_j not in seen_layers:
                         seen_layers.add(value_j)
                         layers.append(value_j)
+                elif code_j == 6 and layer_ltype is None:
+                    lt_v = value_j.strip()
+                    if lt_v and lt_v.casefold() not in ("continuous", "bylayer", "byblock"):
+                        layer_ltype = lt_v
+                elif code_j == 370:
+                    try:
+                        lw_v = int(value_j.strip())
+                        if lw_v > 0:
+                            layer_lw = lw_v
+                    except ValueError:
+                        pass
                 elif code_j == 70:
                     try:
                         hidden = hidden or bool(int(value_j.strip()) & 1)
@@ -327,13 +406,32 @@ def parse_dxf_bytes(
                         pass
                 elif code_j == 62:
                     try:
-                        hidden = hidden or int(value_j.strip()) < 0
+                        raw_aci = int(value_j.strip())
+                        hidden = hidden or raw_aci < 0
+                        abs_aci = abs(raw_aci)
+                        if 1 <= abs_aci <= 255:
+                            layer_aci = abs_aci
+                    except ValueError:
+                        pass
+                elif code_j == 420:
+                    try:
+                        packed = int(value_j.strip()) & 0xFFFFFF
+                        layer_rgb = [(packed >> 16) & 0xFF, (packed >> 8) & 0xFF, packed & 0xFF]
                     except ValueError:
                         pass
                 j += 1
             if hidden and name is not None and name not in hidden_seen:
                 hidden_seen.add(name)
                 hidden_layers.append(name)
+            if name is not None and (layer_rgb is not None or (layer_aci is not None and layer_aci != 7)):
+                color_entry: Dict[str, Any] = {"aci": layer_aci if layer_aci is not None else 7}
+                if layer_rgb is not None:
+                    color_entry["rgb"] = layer_rgb
+                layer_colors[name] = color_entry
+            if name is not None and layer_ltype is not None:
+                layer_linetypes[name] = layer_ltype
+            if name is not None and layer_lw is not None:
+                layer_lineweights[name] = layer_lw
             i = j
             continue
         if section == "TABLES" and code == 0 and value == "DIMSTYLE":
@@ -347,7 +445,11 @@ def parse_dxf_bytes(
             i = j
             continue
         if section == "BLOCKS" and code == 0 and value == "BLOCK":
-            name, block, i = _parse_block(pairs, i + 1, parse_errors, include_measurement_evidence)
+            name, block, i = _parse_block(
+                pairs, i + 1, parse_errors, include_measurement_evidence,
+                extra_budget=extra_budget, extra_truncated=extra_truncated,
+                xrefs_unresolved=xrefs_unresolved,
+            )
             if name and not _layout_block_name(name):
                 # Use the same case-insensitive identity as INSERT resolution.
                 key = name.casefold()
@@ -453,11 +555,58 @@ def parse_dxf_bytes(
                 mleader_records.append(record)
             i = j
             continue
+        if section == "ENTITIES" and code == 0 and value == "HATCH":
+            if not space_info:
+                if len(hatches) >= 5000:
+                    hatches_skipped += 1
+                else:
+                    hatch_row = _parse_hatch(record)
+                    if hatch_row is not None:
+                        handle_seq += 1
+                        if not hatch_row["handle"]:
+                            hatch_row["handle"] = f"L{handle_seq:X}"
+                        if hatch_row["layer"] not in seen_layers:
+                            seen_layers.add(hatch_row["layer"])
+                            layers.append(hatch_row["layer"])
+                        hatches.append(hatch_row)
+                    else:
+                        hatches_skipped += 1
+            i = j
+            continue
+        if section == "ENTITIES" and code == 0 and value == "ACAD_TABLE":
+            if not space_info:
+                groups = dict(record)
+                tbl_block = groups.get(2, "")
+                if tbl_block:
+                    tbl_layer = groups.get(8, "0") or "0"
+                    tbl_handle = groups.get(5, "")
+                    handle_seq += 1
+                    if not tbl_handle:
+                        tbl_handle = f"L{handle_seq:X}"
+                    if tbl_layer not in seen_layers:
+                        seen_layers.add(tbl_layer)
+                        layers.append(tbl_layer)
+                    tbl_pt = [round(v, 3) for v in _group_point(groups)]
+                    tables.append({
+                        "handle": tbl_handle,
+                        "layer": tbl_layer,
+                        "block": tbl_block,
+                        "pt": tbl_pt,
+                        "rows": _int(groups.get(91, "0")),
+                        "cols": _int(groups.get(92, "0")),
+                    })
+            i = j
+            continue
         if section == "ENTITIES" and code == 0 and value == "INSERT":
             entity, i = _parse_insert(pairs, i + 1, dropped_count, include_measurement_evidence)
             if entity is not None:
                 entity.update(space_info)
             props = entity.pop("_properties", None)
+            has_attribs = entity.pop("_has_attribs", False)
+            if has_attribs:
+                attribs, i = _parse_insert_attribs(pairs, i)
+                if attribs:
+                    entity["attribs"] = attribs
             if entity["layer"] not in seen_layers:
                 seen_layers.add(entity["layer"])
                 layers.append(entity["layer"])
@@ -465,17 +614,36 @@ def parse_dxf_bytes(
             if props is not None and entity.get("handle"):
                 insert_properties[entity["handle"]] = props
             continue
-        if include_measurement_evidence and section == "ENTITIES" and code == 0 and value in ("SPLINE", "ELLIPSE"):
-            if value == "SPLINE":
-                entity = _spline_measurement_path(record)
-                splines.append(entity)
-            else:
-                entity = _ellipse_measurement_path(record)
-                beam_ellipses.append(entity)
-            entity.update(space_info)
-            if entity["layer"] not in seen_layers:
-                seen_layers.add(entity["layer"])
-                layers.append(entity["layer"])
+        if section == "ENTITIES" and code == 0 and value == "SOLID":
+            if not space_info and len(hatches) < 5000:
+                solid_row = _parse_model_solid_2d(record)
+                if solid_row is not None:
+                    handle_seq += 1
+                    if not solid_row["handle"]:
+                        solid_row["handle"] = f"L{handle_seq:X}"
+                    if solid_row["layer"] not in seen_layers:
+                        seen_layers.add(solid_row["layer"])
+                        layers.append(solid_row["layer"])
+                    hatches.append(solid_row)
+            i = j
+            continue
+        if section == "ENTITIES" and code == 0 and value in ("SPLINE", "ELLIPSE"):
+            if include_measurement_evidence:
+                if value == "SPLINE":
+                    entity = _spline_measurement_path(record)
+                    splines.append(entity)
+                else:
+                    entity = _ellipse_measurement_path(record)
+                    beam_ellipses.append(entity)
+                entity.update(space_info)
+                if entity["layer"] not in seen_layers:
+                    seen_layers.add(entity["layer"])
+                    layers.append(entity["layer"])
+            if not space_info:
+                tess = _tessellate_model_spline(record) if value == "SPLINE" else _tessellate_model_ellipse(record)
+                if tess is not None:
+                    handle_seq += 1
+                    _finish_entity(tess, handle_seq, layers, seen_layers, polylines, properties)
             i = j
             continue
         if section == "ENTITIES" and code == 0 and value == "LWPOLYLINE":
@@ -598,6 +766,28 @@ def parse_dxf_bytes(
         out["active_layer"] = active_layer
     if hidden_layers:
         out["hidden_layers"] = hidden_layers
+    if layer_colors:
+        out["layer_colors"] = layer_colors
+    if layer_linetypes:
+        out["layer_linetypes"] = layer_linetypes
+    if layer_lineweights:
+        out["layer_lineweights"] = layer_lineweights
+    if linetypes:
+        out["linetypes"] = linetypes
+    if ltscale is not None and abs(ltscale - 1.0) > 1e-6:
+        out["ltscale"] = round(ltscale, 5)
+    if extmin is not None and extmax is not None and extmin[0] <= extmax[0] and extmin[1] <= extmax[1]:
+        out["extents"] = {"min": extmin, "max": extmax}
+    if xrefs_unresolved:
+        out["xrefs_unresolved"] = xrefs_unresolved
+    if tables:
+        out["tables"] = tables
+    if hatches:
+        out["hatches"] = hatches
+    if hatches_skipped:
+        out["hatches_skipped"] = hatches_skipped
+    if extra_truncated[0]:
+        out["extra_truncated"] = True
     def dictionary_entries(record):
         key = None
         for code, value in record:
@@ -1286,9 +1476,81 @@ def _parse_insert(pairs, i, dropped=None, include_measurement_evidence=False):
             "scale": [_float(groups.get(code, "1")) for code in (41, 42, 43)],
             "handle": groups.get(5, ""),
             **({"invisible": True} if groups.get(60) == "1" else {}),
+            **({"_has_attribs": True} if groups.get(66) == "1" else {}),
             **array,
             "_properties": _entity_properties(
                 groups.get(62), groups.get(6), groups.get(370), groups.get(420), dropped)}, i
+
+
+def _parse_hatch(record: List[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
+    """Extract polyline-boundary loops from a modelspace HATCH entity (S3)."""
+    layer = "0"
+    handle = ""
+    loops: List[List[List[float]]] = []
+    idx = 0
+    n = len(record)
+    while idx < n:
+        code, value = record[idx]
+        if code == 8:
+            layer = value or "0"
+            idx += 1
+        elif code == 5:
+            handle = value
+            idx += 1
+        elif code == 92:
+            path_flags = _int(value)
+            idx += 1
+            if path_flags & 2:
+                # Polyline boundary loop: read vertex count (93) and (10, 20) pairs.
+                vcount = 0
+                pts: List[List[float]] = []
+                cur_x: Optional[float] = None
+                while idx < n:
+                    c2, v2 = record[idx]
+                    if c2 in (92, 97, 75, 76, 98):
+                        break
+                    if c2 == 93:
+                        vcount = _int(v2)
+                    elif c2 == 10:
+                        cur_x = _float(v2)
+                    elif c2 == 20 and cur_x is not None:
+                        y = _float(v2)
+                        if math.isfinite(cur_x) and math.isfinite(y):
+                            pts.append([round(cur_x, 3), round(y, 3)])
+                        cur_x = None
+                        if vcount > 0 and len(pts) >= vcount:
+                            idx += 1
+                            break
+                    idx += 1
+                if len(pts) >= 3:
+                    loops.append(pts)
+            else:
+                # Skip non-polyline boundary loop until next loop (92) or post-loop codes.
+                while idx < n and record[idx][0] not in (92, 75, 76, 98):
+                    idx += 1
+        else:
+            idx += 1
+    if not loops:
+        return None
+    return {"handle": handle, "layer": layer, "loops": loops}
+
+
+def _parse_insert_attribs(pairs, i, max_attribs=64):
+    """Consume ATTRIB entities following an INSERT (66=1) up to SEQEND."""
+    attribs: List[Dict[str, Any]] = []
+    n = len(pairs)
+    while i < n:
+        code, value = pairs[i]
+        if code == 0 and value == "ATTRIB":
+            entity, i = _parse_text(pairs, i + 1, "ATTRIB")
+            if len(attribs) < max_attribs and (entity.get("text") or entity.get("tag")):
+                attribs.append(entity)
+            continue
+        if code == 0 and value == "SEQEND":
+            _, i = _entity_groups(pairs, i + 1)
+            break
+        break
+    return attribs, i
 
 
 class _DroppedBlockGeometry(ValueError):
@@ -1590,10 +1852,225 @@ def _block_measurement_path(pairs, start, end, kind):
     return path
 
 
-def _parse_block(pairs, i, parse_errors, include_measurement_evidence):
+def _tessellate_ellipse(record, segments=24):
+    """Tessellate a DXF ELLIPSE record into a 2D/3D polyline for block extra_children."""
+    path = _ellipse_measurement_path(record)
+    if "measurement_error" in path or "c" not in path:
+        return None
+    cx, cy, cz = path["c"]
+    mx, my, mz = path["major"]
+    ratio = path["ratio"]
+    if not (math.isfinite(ratio) and ratio > 0):
+        return None
+    nx, ny, nz = path["nrm"]
+    nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if nlen <= 1e-12:
+        nx, ny, nz = 0.0, 0.0, 1.0
+    else:
+        nx, ny, nz = nx / nlen, ny / nlen, nz / nlen
+    # minor axis = ratio * (nrm x major)
+    bx = ratio * (ny * mz - nz * my)
+    by = ratio * (nz * mx - nx * mz)
+    start_p = path["start_param"]
+    end_p = path["end_param"]
+    if end_p <= start_p:
+        end_p += math.tau
+    span = end_p - start_p
+    full = abs(span - math.tau) < 1e-3
+    steps = max(8, min(segments, int(math.ceil(segments * span / math.tau))))
+    pts = []
+    count = steps if full else steps + 1
+    for k in range(count):
+        t = start_p + span * (k / steps)
+        ct, st = math.cos(t), math.sin(t)
+        pts.append([round(cx + mx * ct + bx * st, 3), round(cy + my * ct + by * st, 3)])
+    if len(pts) < 2:
+        return None
+    return {
+        "kind": "LWPOLYLINE",
+        "layer": path["layer"],
+        "closed": full,
+        "nrm": [0.0, 0.0, 1.0],
+        "elev": round(cz, 3),
+        "pts": pts,
+    }
+
+
+def _eval_bspline(control_pts, knots, weights, degree, u):
+    """Evaluate a rational/non-rational B-spline at parameter u via Cox-de Boor."""
+    n_ctrl = len(control_pts)
+    # Find knot span
+    if u >= knots[n_ctrl]:
+        p = control_pts[-1]
+        return [p[0], p[1]]
+    if u <= knots[degree]:
+        p = control_pts[0]
+        return [p[0], p[1]]
+    # Basis functions
+    basis = [1.0 if (knots[i] <= u < knots[i + 1]) else 0.0 for i in range(n_ctrl + degree)]
+    for d in range(1, degree + 1):
+        nxt = [0.0] * (n_ctrl + degree - d)
+        for i in range(len(nxt)):
+            d1 = knots[i + d] - knots[i]
+            d2 = knots[i + d + 1] - knots[i + 1]
+            t1 = ((u - knots[i]) / d1) * basis[i] if d1 > 1e-12 else 0.0
+            t2 = ((knots[i + d + 1] - u) / d2) * basis[i + 1] if d2 > 1e-12 else 0.0
+            nxt[i] = t1 + t2
+        basis = nxt
+    wx = wy = wsum = 0.0
+    for i in range(n_ctrl):
+        bw = basis[i] * weights[i]
+        wx += bw * control_pts[i][0]
+        wy += bw * control_pts[i][1]
+        wsum += bw
+    if wsum <= 1e-12:
+        p = control_pts[0]
+        return [p[0], p[1]]
+    return [wx / wsum, wy / wsum]
+
+
+def _tessellate_spline(record, max_segments=24):
+    """Tessellate a DXF SPLINE record into a compact polyline for block extra_children."""
+    path = _spline_measurement_path(record)
+    layer = path.get("layer") or "0"
+    if "control_points" in path and "knots" in path:
+        ctrl = path["control_points"]
+        knots = path["knots"]
+        weights = path.get("weights") or [1.0] * len(ctrl)
+        degree = path["degree"]
+        u0, u1 = knots[degree], knots[len(ctrl)]
+        steps = max(8, min(max_segments, len(ctrl) * 2))
+        pts = []
+        for k in range(steps + 1):
+            u = u0 + (u1 - u0) * (k / steps)
+            p = _eval_bspline(ctrl, knots, weights, degree, u)
+            pts.append([round(p[0], 3), round(p[1], 3)])
+        if len(pts) >= 2:
+            return {
+                "kind": "LWPOLYLINE",
+                "layer": layer,
+                "closed": bool(path.get("closed")),
+                "nrm": [0.0, 0.0, 1.0],
+                "elev": 0.0,
+                "pts": pts,
+            }
+    # Fallback: fit points (11/21) or raw control points (10/20)
+    raw = []
+    cur = None
+    for code, value in record:
+        if code in (10, 11):
+            try:
+                cur = [float(value)]
+            except ValueError:
+                cur = None
+        elif code in (20, 21) and cur is not None and len(cur) == 1:
+            try:
+                y = float(value)
+                if math.isfinite(cur[0]) and math.isfinite(y):
+                    raw.append([round(cur[0], 3), round(y, 3)])
+            except ValueError:
+                pass
+            cur = None
+    if len(raw) >= 2:
+        if len(raw) > max_segments + 1:
+            step = max(1, len(raw) // max_segments)
+            raw = raw[::step] + ([raw[-1]] if raw[-1] != raw[::step][-1] else [])
+        return {
+            "kind": "LWPOLYLINE",
+            "layer": layer,
+            "closed": bool(path.get("closed")),
+            "nrm": [0.0, 0.0, 1.0],
+            "elev": 0.0,
+            "pts": raw,
+        }
+    return None
+
+
+def _parse_extra_block_child(pairs, start, end, kind):
+    """Parse rich block child kinds (MTEXT, ATTDEF, SOLID, ELLIPSE, SPLINE, POLYLINE)
+    for additive `extra_children` without touching the frozen `children` schema."""
+    record = pairs[start:end]
+    groups = dict(record)
+    layer = groups.get(8, "0") or "0"
+    if kind == "MTEXT":
+        entity, _ = _parse_text(pairs, start, "MTEXT")
+        if not entity.get("text"):
+            return None
+        row: Dict[str, Any] = {
+            "kind": "MTEXT",
+            "layer": entity["layer"],
+            "pt": [round(v, 3) for v in entity["pt"]],
+            "text": entity["text"],
+        }
+        if "height" in entity:
+            row["height"] = entity["height"]
+        if "rot" in entity:
+            row["rot"] = entity["rot"]
+        return row
+    if kind == "ATTDEF":
+        entity, _ = _parse_text(pairs, start, "ATTDEF")
+        if not (entity.get("text") or entity.get("tag")):
+            return None
+        row = {
+            "kind": "ATTDEF",
+            "layer": entity["layer"],
+            "pt": [round(v, 3) for v in entity["pt"]],
+            "text": entity.get("text", ""),
+        }
+        if "tag" in entity:
+            row["tag"] = entity["tag"]
+        if "height" in entity:
+            row["height"] = entity["height"]
+        if "rot" in entity:
+            row["rot"] = entity["rot"]
+        if entity.get("invisible"):
+            row["invisible"] = True
+        return row
+    if kind == "SOLID":
+        pts = []
+        for idx in range(4):
+            if (10 + idx) in groups and (20 + idx) in groups:
+                pt = _group_point(groups, 10 + idx)
+                if all(math.isfinite(v) for v in pt):
+                    pts.append([round(v, 3) for v in pt])
+        if len(pts) < 3:
+            return None
+        # DXF SOLID orders corners 0, 1, 2, 3 as a bowtie; swap 2 and 3 for perimeter order.
+        if len(pts) == 4:
+            if pts[3] == pts[2]:
+                pts = pts[:3]
+            else:
+                pts = [pts[0], pts[1], pts[3], pts[2]]
+        return {"kind": "SOLID", "layer": layer, "pts": pts}
+    if kind == "ELLIPSE":
+        return _tessellate_ellipse(record)
+    if kind == "SPLINE":
+        return _tessellate_spline(record)
+    if kind == "POLYLINE":
+        entity, _ = _parse_polyline(pairs, start)
+        if len(entity["pts"]) < 2:
+            return None
+        return {
+            "kind": "LWPOLYLINE",
+            "layer": entity["layer"],
+            "closed": entity["closed"],
+            "nrm": entity.get("normal", [0.0, 0.0, 1.0]),
+            "elev": round(entity["pts"][0][2], 3) if len(entity["pts"][0]) >= 3 else 0.0,
+            "pts": [[round(p[0], 3), round(p[1], 3)] for p in entity["pts"]],
+        }
+    return None
+
+
+def _parse_block(pairs, i, parse_errors, include_measurement_evidence,
+                 extra_budget=None, extra_truncated=None, xrefs_unresolved=None):
     groups, i = _entity_groups(pairs, i)
     name = groups.get(2, "")
     base = _group_point(groups)
+    flags = _int(groups.get(70, "0"))
+    if xrefs_unresolved is not None and (flags & (4 | 8)):
+        xref_path = groups.get(1) or groups.get(3) or ""
+        if name and xref_path:
+            xrefs_unresolved.append({"name": name, "path": xref_path})
     block = {"base": [round(v, 3) for v in base],
              "count": 0, "complete": True, "children": []}
     if include_measurement_evidence and base != block["base"]:
@@ -1613,23 +2090,25 @@ def _parse_block(pairs, i, parse_errors, include_measurement_evidence):
             i += 1
             continue
         block["count"] += 1
+        child_start = i + 1
         try:
             path = None
-            child, end = _parse_block_child(pairs, i + 1, kind)
+            child, end = _parse_block_child(pairs, child_start, kind)
             # The inverse writer still treats nested INSERTs as unsupported.
             # Preserve their identities separately for read-only instance traversal.
             if include_measurement_evidence and kind in ("LINE", "LWPOLYLINE", "POLYLINE", "SPLINE", "ARC", "ELLIPSE"):
                 paths = block.setdefault("beam_paths", [])
                 if len(paths) < 10000:
-                    path = _block_measurement_path(pairs, i + 1, end, kind)
+                    path = _block_measurement_path(pairs, child_start, end, kind)
                     if path is not None and (not path.get("closed") or path.get("periodic") or path.get("bulges")
                                              or path.get("polyline3d") or path.get("measurement_error")):
                         paths.append(path)
                 else:
                     block["beam_paths_incomplete"] = True
             if kind == "INSERT":
-                insert, _ = _parse_insert(pairs, i + 1, include_measurement_evidence=include_measurement_evidence)
+                insert, _ = _parse_insert(pairs, child_start, include_measurement_evidence=include_measurement_evidence)
                 insert.pop("_properties", None)
+                insert.pop("_has_attribs", None)
                 refs = block.setdefault("nested_inserts", [])
                 if len(refs) < 10000:
                     refs.append(insert)
@@ -1637,7 +2116,7 @@ def _parse_block(pairs, i, parse_errors, include_measurement_evidence):
                     block["nested_inserts_incomplete"] = True
             if include_measurement_evidence and block["count"] <= 60 and kind in ("HELIX", "SPLINE"):
                 if kind == "HELIX":
-                    record = pairs[i + 1:end]
+                    record = pairs[child_start:end]
                     # The helix subclass reuses spline group codes for its own
                     # parameters. The saved spline subclass is the curve.
                     try:
@@ -1658,13 +2137,30 @@ def _parse_block(pairs, i, parse_errors, include_measurement_evidence):
             if kind == "INSERT":
                 block["nested_inserts_incomplete"] = True
             parse_errors.append(f"BKE {name} ({kind}): {exc}")
-            _, i = _entity_groups(pairs, i + 1)
+            _, i = _entity_groups(pairs, child_start)
             continue
         i = end
         if child["kind"] == "OTHER" or block["count"] > 60:
             block["complete"] = False
         if block["count"] <= 60:
             block["children"].append(child)
+        # Additive extra_children: preserves geometry past the 60-child writer cap and
+        # visual kinds (MTEXT, ATTDEF, SOLID, ELLIPSE, SPLINE, POLYLINE) without
+        # mutating the frozen `children` list read by server/intake_dxf.py.
+        if extra_budget is not None:
+            extra_row = None
+            if kind in ("MTEXT", "ATTDEF", "SOLID", "ELLIPSE", "SPLINE", "POLYLINE"):
+                extra_row = _parse_extra_block_child(pairs, child_start, end, kind)
+            elif block["count"] > 60 and child["kind"] != "OTHER":
+                extra_row = child
+            if extra_row is not None:
+                if extra_budget[0] > 0:
+                    extra_budget[0] -= 1
+                    block.setdefault("extra_children", []).append(extra_row)
+                else:
+                    block["extra_truncated"] = True
+                    if extra_truncated is not None:
+                        extra_truncated[0] = True
     if include_measurement_evidence:
         block["beam_paths_incomplete"] = True
     block["nested_inserts_incomplete"] = True
@@ -1776,11 +2272,14 @@ def _parse_dimension(pairs: List[Tuple[int, str]], i: int):
     style = "Standard"
     normal = [0.0, 0.0, 1.0]
     measurement = None
+    dim_block = ""
     n = len(pairs)
     while i < n and pairs[i][0] != 0:
         code, value = pairs[i]
         if code == 5:
             handle = value
+        elif code == 2:
+            dim_block = value
         elif code == 8:
             layer = value or "0"
         elif code == 70:
@@ -1837,6 +2336,8 @@ def _parse_dimension(pairs: List[Tuple[int, str]], i: int):
         "style": style, "nrm": [round(v, 6) for v in normal],
         "measurement": round(measurement, 3), "handle": handle,
     }
+    if dim_block:
+        entity["block"] = dim_block
     return entity, i
 
 
@@ -2159,26 +2660,68 @@ _TEXT_STYLE_FIELDS = (
 )
 
 
+def _decode_dxf_escapes(s: str) -> str:
+    """Decode AutoCAD %%d/c/p/%%, \\U+XXXX, and ^I tab escapes."""
+    if "\\U+" in s or "\\u+" in s:
+        s = re.sub(
+            r"\\[Uu]\+([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)),
+            s,
+        )
+    if "^I" in s:
+        s = s.replace("^I", " ")
+    if "%%" in s:
+        s = re.sub(
+            r"%%([dDcCpP%])",
+            lambda m: {"d": "\u00b0", "c": "\u00d8", "p": "\u00b1", "%": "%"}[m.group(1).lower()],
+            s,
+        )
+    return s
+
+
 def _parse_text(pairs: List[Tuple[int, str]], i: int, kind: str):
-    """TEXT / MTEXT: layer=8, handle=5, insertion (10, 20, 30), value=1 (MTEXT may continue
-    in 3-codes). The insertion is OCS relative to the entity's own extrusion normal
-    (210/220/230, default +z), lifted to WCS through the same `_ocs_to_wcs` the polyline
-    paths use; the raw normal survives on the row as `normal` (omitted for a +z normal,
-    matching the LWPOLYLINE/POLYLINE convention) for server/intake_dxf.py's exact inverse.
-    `pt` stays the 2-element [x, y] of today when the insertion z is zero and the normal
-    is +Z; either a nonzero z or a non-identity normal makes it 3-element [x, y, z], so a
-    plain drawing's row is byte-identical. A zero or non-finite 210 is refused naming the
-    handle, exactly like the polyline paths. MTEXT inline formatting codes are stripped to
-    plain words; the value is capped so a hostile file cannot inflate the intake."""
+    """TEXT / MTEXT / ATTRIB / ATTDEF: layer=8, handle=5, insertion (10, 20, 30),
+    value=1 (MTEXT may continue in 3-codes). Stops primary capture at code 101
+    (`Embedded Object`) so R2018+ MTEXT embedded direction vectors and column widths
+    do not overwrite the real insertion point or text height. Additive fields
+    (`height`, `rot`, `width`, `attach`) are omitted at writer defaults (height 2.5,
+    rot 0) so writer-emitted rows remain byte-identical."""
     layer = "0"
     handle = ""
     x = y = z = 0.0
+    ax = ay = az = 0.0
+    has_align_pt = False
+    halign = 0
+    valign = 0
     normal = [0.0, 0.0, 1.0]
     parts: List[str] = []
     style = ""
+    height: Optional[float] = None
+    rot: Optional[float] = None
+    width: Optional[float] = None
+    attach: Optional[int] = None
+    tag = ""
+    attr_flags = 0
+    bg_flags = 0
+    bg_offset: Optional[float] = None
+    in_embedded = False
+    in_xrecord = False
     n = len(pairs)
     while i < n and pairs[i][0] != 0:
         code, value = pairs[i]
+        if code == 101:
+            in_embedded = True
+            i += 1
+            continue
+        if code == 100 and value == "AcDbXrecord":
+            # LibreDWG appends an AcDbXrecord trailer with (70, 1) to ATTRIBs;
+            # never let it overwrite AcDbAttribute's visibility flag (70).
+            in_xrecord = True
+            i += 1
+            continue
+        if in_embedded or in_xrecord:
+            i += 1
+            continue
         if code == 8:
             layer = value or "0"
         elif code == 5:
@@ -2189,6 +2732,34 @@ def _parse_text(pairs: List[Tuple[int, str]], i: int, kind: str):
             y = _float(value)
         elif code == 30:
             z = _float(value)
+        elif code == 11:
+            ax = _float(value)
+            has_align_pt = True
+        elif code == 21:
+            ay = _float(value)
+            has_align_pt = True
+        elif code == 31:
+            az = _float(value)
+        elif code == 40:
+            height = _float(value)
+        elif code == 41:
+            width = _float(value)
+        elif code == 45:
+            bg_offset = _float(value)
+        elif code == 50:
+            rot = _float(value)
+        elif code == 70:
+            attr_flags = _int(value)
+        elif code == 71:
+            attach = _int(value)
+        elif code == 72:
+            halign = _int(value)
+        elif code == 73:
+            valign = _int(value)
+        elif code == 90:
+            bg_flags = _int(value)
+        elif code == 2:
+            tag = value
         elif code == 210:
             normal[0] = _float(value)
         elif code == 220:
@@ -2206,25 +2777,81 @@ def _parse_text(pairs: List[Tuple[int, str]], i: int, kind: str):
         raise DxfParseError(f"{kind} {handle} normal must be finite")
     if not any(normal):
         raise DxfParseError(f"{kind} {handle} normal must not be the zero vector")
+    # For aligned TEXT / ATTRIB / ATTDEF (72 != 0 or 73 != 0), AutoCAD places the
+    # alignment anchor in 11/21/31 while 10/20/30 may be (0, 0, 0).
+    if kind in ("TEXT", "ATTRIB", "ATTDEF") and has_align_pt and (halign != 0 or valign != 0):
+        px, py, pz = ax, ay, az
+    else:
+        px, py, pz = x, y, z
+    # For MTEXT, if explicit rotation (50) is absent/0 and X-axis direction vector
+    # (11/21) is present and non-zero, derive rotation in degrees.
+    if kind == "MTEXT" and (rot is None or abs(rot) <= 1e-6) and has_align_pt:
+        if abs(ax) > 1e-9 or abs(ay) > 1e-9:
+            rot = math.degrees(math.atan2(ay, ax))
     identity = all(abs(a - b) <= 1e-6 for a, b in zip(normal, (0.0, 0.0, 1.0)))
     if identity:
-        pt = [x, y] if z == 0.0 else [x, y, z]
+        pt = [px, py] if pz == 0.0 else [px, py, pz]
     else:
-        pt = _ocs_to_wcs([x, y, z], normal)
+        pt = _ocs_to_wcs([px, py, pz], normal)
     text = "".join(parts)
+    mtext_lines: Optional[List[str]] = None
     if kind == "MTEXT":
-        text = _strip_mtext(text)
-    text = " ".join(text.split())[:_TEXT_MAX_CHARS]
+        raw_stripped = _strip_mtext(text, preserve_newlines=True)
+        if "\n" in raw_stripped:
+            split_lines = [" ".join(ln.split()) for ln in raw_stripped.split("\n")]
+            split_lines = [ln for ln in split_lines if ln]
+            if len(split_lines) > 1:
+                mtext_lines = split_lines
+        text = " ".join(raw_stripped.split())[:_TEXT_MAX_CHARS]
+    else:
+        text = _decode_dxf_escapes(text)
+        text = " ".join(text.split())[:_TEXT_MAX_CHARS]
     entity: Dict[str, Any] = {"kind": kind, "layer": layer, "pt": pt, "text": text, "handle": handle}
     if not identity:
         entity["normal"] = [round(v, 6) for v in normal]
     if style and style.casefold() != "standard":
         entity["style"] = style
+    if height is not None and math.isfinite(height) and height > 0 and abs(height - 2.5) > 1e-6:
+        entity["height"] = round(height, 3)
+    if rot is not None and math.isfinite(rot) and abs(rot) > 1e-6:
+        entity["rot"] = round(rot, 6)
+    if kind == "MTEXT" and width is not None and math.isfinite(width) and width > 0:
+        entity["width"] = round(width, 3)
+    if kind == "MTEXT" and attach is not None and attach > 0:
+        entity["attach"] = attach
+    if kind == "MTEXT" and (bg_flags & 3):
+        entity["bg_mask"] = True
+        if bg_offset is not None and math.isfinite(bg_offset) and bg_offset > 0:
+            entity["bg_offset"] = round(bg_offset, 3)
+    if mtext_lines:
+        entity["lines"] = mtext_lines
+    if kind in ("ATTRIB", "ATTDEF"):
+        if tag:
+            entity["tag"] = tag
+        if attr_flags & 1:
+            entity["invisible"] = True
     return entity, i
 
 
-def _strip_mtext(s: str) -> str:
+_STANDARD_LTYPE_FALLBACKS: Dict[str, Tuple[float, ...]] = {
+    "DASHED": (0.5, -0.25),
+    "DASHED2": (0.25, -0.125),
+    "DASHEDX2": (1.0, -0.5),
+    "HIDDEN": (0.25, -0.125),
+    "HIDDEN2": (0.125, -0.0625),
+    "CENTER": (1.25, -0.25, 0.25, -0.25),
+    "CENTER2": (0.75, -0.125, 0.125, -0.125),
+    "PHANTOM": (1.25, -0.25, 0.25, -0.25, 0.25, -0.25),
+    "PHANTOM2": (0.625, -0.125, 0.125, -0.125, 0.125, -0.125),
+    "DOT": (0.0, -0.25),
+    "DOT2": (0.0, -0.125),
+    "DASHDOT": (0.5, -0.25, 0.0, -0.25),
+}
+
+
+def _strip_mtext(s: str, *, preserve_newlines: bool = False) -> str:
     """Drop MTEXT formatting: {\\fArial|b0;...} groups keep their text, \\P is a line break."""
+    s = _decode_dxf_escapes(s)
     out: List[str] = []
     j = 0
     L = len(s)
@@ -2232,7 +2859,11 @@ def _strip_mtext(s: str) -> str:
         c = s[j]
         if c == "\\" and j + 1 < L:
             code = s[j:j + 2]
-            if code in ("\\P", "\\~"):
+            if code == "\\P":
+                out.append("\n" if preserve_newlines else " ")
+                j += 2
+                continue
+            if code == "\\~":
                 out.append(" ")
                 j += 2
                 continue
@@ -2245,7 +2876,7 @@ def _strip_mtext(s: str) -> str:
                 continue
             if code in _MTEXT_FORMAT_CODES:
                 k = s.find(";", j)
-                j = (k + 1) if k >= 0 else L
+                j = (k + 1) if k >= 0 else (j + 2)
                 continue
             j += 2
             continue
@@ -2255,6 +2886,177 @@ def _strip_mtext(s: str) -> str:
         out.append(c)
         j += 1
     return "".join(out)
+
+
+def _parse_model_solid_2d(record: List[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
+    """Parse a 2D DXF SOLID entity (filled triangle or bow-tie quad) into a hatch loop."""
+    groups = dict(record)
+    layer = groups.get(8, "0") or "0"
+    handle = groups.get(5, "")
+    corners: List[List[float]] = []
+    for k in range(4):
+        if (10 + k) not in groups or (20 + k) not in groups:
+            break
+        x = _float(groups[10 + k])
+        y = _float(groups[20 + k])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        corners.append([round(x, 3), round(y, 3)])
+    if len(corners) < 3:
+        return None
+    if len(corners) == 4:
+        # DXF SOLID stores quad vertices in bow-tie order (0, 1, 2, 3 -> perimeter 0, 1, 3, 2).
+        if corners[2] == corners[3]:
+            loop = [corners[0], corners[1], corners[2]]
+        else:
+            loop = [corners[0], corners[1], corners[3], corners[2]]
+    else:
+        loop = corners
+    return {"handle": handle, "layer": layer, "loops": [loop]}
+
+
+def _tessellate_model_ellipse(record: List[Tuple[int, str]], segments: int = 32) -> Optional[Dict[str, Any]]:
+    """Tessellate a DXF ELLIPSE into a viewer polyline."""
+    groups = dict(record)
+    if 10 not in groups or 20 not in groups or 11 not in groups or 21 not in groups:
+        return None
+    cx, cy, cz = _float(groups[10]), _float(groups[20]), _float(groups.get(30, "0"))
+    mx, my, mz = _float(groups[11]), _float(groups[21]), _float(groups.get(31, "0"))
+    ratio = _float(groups.get(40, "1"))
+    t0 = _float(groups.get(41, "0"))
+    t1 = _float(groups.get(42, str(2.0 * math.pi)))
+    nx, ny, nz = _float(groups.get(210, "0")), _float(groups.get(220, "0")), _float(groups.get(230, "1"))
+    if not all(math.isfinite(v) for v in (cx, cy, cz, mx, my, mz, ratio, t0, t1, nx, ny, nz)):
+        return None
+    if ratio <= 0 or (abs(mx) < 1e-12 and abs(my) < 1e-12 and abs(mz) < 1e-12):
+        return None
+    nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if nlen < 1e-12:
+        nx, ny, nz = 0.0, 0.0, 1.0
+    else:
+        nx, ny, nz = nx / nlen, ny / nlen, nz / nlen
+    # minor = ratio * (normal x major)
+    bx = ratio * (ny * mz - nz * my)
+    by = ratio * (nz * mx - nx * mz)
+    bz = ratio * (nx * my - ny * mx)
+    span = t1 - t0
+    if span <= 0:
+        span += 2.0 * math.pi
+    closed = abs(span - 2.0 * math.pi) < 1e-4
+    steps = max(8, min(segments, int(math.ceil(abs(span) / (2.0 * math.pi) * segments))))
+    pts: List[List[float]] = []
+    count = steps if closed else steps + 1
+    for k in range(count):
+        ang = t0 + (span * k / steps)
+        ca, sa = math.cos(ang), math.sin(ang)
+        px = cx + ca * mx + sa * bx
+        py = cy + ca * my + sa * by
+        pz = cz + ca * mz + sa * bz
+        pts.append([round(px, 3), round(py, 3)] if abs(pz) < 1e-6 else [round(px, 3), round(py, 3), round(pz, 3)])
+    if len(pts) < 2:
+        return None
+    layer = groups.get(8, "0") or "0"
+    handle = groups.get(5, "")
+    ent: Dict[str, Any] = {"layer": layer, "closed": closed, "pts": pts, "handle": handle}
+    if not closed:
+        ent["strokeOnly"] = True
+    return ent
+
+
+def _de_boor(degree: int, knots: List[float], ctrl: List[Tuple[float, float, float]], u: float) -> Tuple[float, float, float]:
+    n_ctrl = len(ctrl)
+    # Find knot span k such that knots[k] <= u < knots[k+1]
+    k = degree
+    for idx in range(degree, n_ctrl):
+        if knots[idx] <= u < knots[idx + 1]:
+            k = idx
+            break
+    else:
+        k = n_ctrl - 1
+    d = [ctrl[j + k - degree] for j in range(degree + 1)]
+    for r in range(1, degree + 1):
+        for j in range(degree, r - 1, -1):
+            denom = knots[j + 1 + k - r] - knots[j + k - degree]
+            alpha = (u - knots[j + k - degree]) / denom if abs(denom) > 1e-12 else 0.0
+            p0, p1 = d[j - 1], d[j]
+            d[j] = (
+                (1.0 - alpha) * p0[0] + alpha * p1[0],
+                (1.0 - alpha) * p0[1] + alpha * p1[1],
+                (1.0 - alpha) * p0[2] + alpha * p1[2],
+            )
+    return d[degree]
+
+
+def _tessellate_model_spline(record: List[Tuple[int, str]], samples: int = 32) -> Optional[Dict[str, Any]]:
+    """Tessellate a DXF SPLINE into a viewer polyline using De Boor B-spline evaluation."""
+    layer = "0"
+    handle = ""
+    flags = 0
+    degree = 3
+    knots: List[float] = []
+    ctrl: List[Tuple[float, float, float]] = []
+    fit: List[Tuple[float, float, float]] = []
+    cx = cy = cz = None
+    fx = fy = fz = None
+    for code, value in record:
+        if code == 8:
+            layer = value or "0"
+        elif code == 5:
+            handle = value
+        elif code == 70:
+            flags = _int(value)
+        elif code == 71:
+            degree = max(1, _int(value))
+        elif code == 40:
+            kv = _float(value)
+            if math.isfinite(kv):
+                knots.append(kv)
+        elif code == 10:
+            if cx is not None and cy is not None:
+                ctrl.append((cx, cy, cz or 0.0))
+            cx, cy, cz = _float(value), None, 0.0
+        elif code == 20:
+            cy = _float(value)
+        elif code == 30:
+            cz = _float(value)
+        elif code == 11:
+            if fx is not None and fy is not None:
+                fit.append((fx, fy, fz or 0.0))
+            fx, fy, fz = _float(value), None, 0.0
+        elif code == 21:
+            fy = _float(value)
+        elif code == 31:
+            fz = _float(value)
+    if cx is not None and cy is not None:
+        ctrl.append((cx, cy, cz or 0.0))
+    if fx is not None and fy is not None:
+        fit.append((fx, fy, fz or 0.0))
+
+    raw_pts: List[Tuple[float, float, float]] = []
+    if len(ctrl) >= degree + 1 and len(knots) == len(ctrl) + degree + 1:
+        u_min = knots[degree]
+        u_max = knots[len(ctrl)]
+        if u_max > u_min:
+            steps = max(8, min(samples, len(ctrl) * 6))
+            for k in range(steps + 1):
+                u = u_min + (u_max - u_min) * (k / steps)
+                raw_pts.append(_de_boor(degree, knots, ctrl, u))
+    if not raw_pts:
+        raw_pts = fit if len(fit) >= 2 else ctrl
+    if len(raw_pts) < 2:
+        return None
+    pts = [
+        [round(x, 3), round(y, 3)] if abs(z) < 1e-6 else [round(x, 3), round(y, 3), round(z, 3)]
+        for x, y, z in raw_pts
+        if math.isfinite(x) and math.isfinite(y) and math.isfinite(z)
+    ]
+    if len(pts) < 2:
+        return None
+    closed = bool(flags & 1)
+    ent: Dict[str, Any] = {"layer": layer, "closed": closed, "pts": pts, "handle": handle}
+    if not closed:
+        ent["strokeOnly"] = True
+    return ent
 
 
 def _int(value: str) -> int:

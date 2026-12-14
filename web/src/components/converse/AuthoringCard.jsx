@@ -1,5 +1,7 @@
+import RevitFootprint from './RevitFootprint.jsx'
+import { drawingSeed } from './revitFootprint.js'
 import ProviderLimit, { providerFailure } from '../ProviderLimit.jsx'
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { authHeaders, config, deleteAuthorStage, getAuthorStage, getAuthorStageSource, postReview, reviewContext, testRunAuthorStage, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
@@ -351,6 +353,8 @@ function ReviewDetails({ plan, files, source, loadingSource, compile }) {
   </div>
 }
 
+const RevitPreview = lazy(() => import('./RevitPreview.jsx'))
+
 export default function AuthoringCard({ sessionId, changeSetId, proposal, disabled, active = true, sendTurn, onRetry,
   onHostTestResult }) {
   const card = useRef(null)
@@ -382,6 +386,8 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   // Staged host package: tool.json params form and the Studio emulator test run.
   const [toolSpec, setToolSpec] = useState(null) // { commit, fields } | { commit, error }
   const [paramValues, setParamValues] = useState({})
+  const [readingFootprint, setReadingFootprint] = useState(false)
+  const [footprint, setFootprint] = useState({ enabled: false, width: '10', depth: '8' })
   const [hostRunBusy, setHostRunBusy] = useState(false)
   const [hostRun, setHostRun] = useState(null)
   const [hostRunError, setHostRunError] = useState('')
@@ -465,6 +471,11 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   }, [changeSetId, visible, denied, decision, refresh])
 
   const receipt = stage?.receipt
+  useEffect(() => {
+    hostRunController.current?.abort()
+    setHostRun(null)
+    setHostRunError('')
+  }, [changeSetId, receipt?.staged_commit, paramValues, footprint])
   const reportedReview = stage?.review?.decision
   const reportedPublication = stage?.publication?.state
   const packageHost = [stage?.target, stage?.plan?.target, receipt?.target, proposal?.plan?.target]
@@ -667,6 +678,10 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     }
   }
   const stagedCommit = receipt?.staged_commit
+  useEffect(() => {
+    setFootprint({ enabled: false, width: '10', depth: '8' })
+    setReadingFootprint(false)
+  }, [changeSetId, stagedCommit])
   const hostTestable = packageBuild && stage?.status === 'staged' && !!stagedCommit
   useEffect(() => {
     if (!visible || !hostTestable || toolSpec?.commit === stagedCommit) return
@@ -696,7 +711,14 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const toolFields = Array.isArray(currentToolSpec?.fields) ? currentToolSpec.fields : null
   const testInStudio = async event => {
     event.preventDefault()
-    if (hostRunBusy || !toolFields || !hostTestable) return
+    if (hostRunBusy || readingFootprint || !toolFields || !hostTestable) return
+    let seed
+    if (packageHost === 'revit' && footprint.enabled) {
+      try { seed = drawingSeed(footprint) } catch (e) {
+        setHostRunError(e.message)
+        return
+      }
+    }
     const built = paramArgs(toolFields, paramValues)
     if (built.error) {
       setHostRunError(built.error)
@@ -709,7 +731,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     setHostRunError('')
     setHostRun(null)
     try {
-      const env = await testRunAuthorStage(changeSetId, built.args, controller.signal)
+      const env = await testRunAuthorStage(changeSetId, built.args, controller.signal, seed)
       if (controller.signal.aborted) return
       setHostRun(env)
       onHostTestResult?.(env)
@@ -862,21 +884,24 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         </dd>
         <dt>Try it</dt><dd>
           {toolFields ? <form className="inline-host-run" aria-label="Tool inputs" noValidate onSubmit={testInStudio}>
+            {packageHost === 'revit' && <RevitFootprint key={stagedCommit} footprint={footprint}
+              setFootprint={setFootprint} fields={toolFields} values={paramValues} setValues={setParamValues}
+              busy={hostRunBusy || readingFootprint} setReading={setReadingFootprint} />}
             {toolFields.map(field => field.type === 'boolean'
               ? <label key={field.name} title={field.description || undefined}>
-                <input type="checkbox" name={field.name} checked={paramValues[field.name] === true} disabled={hostRunBusy}
+                <input type="checkbox" name={field.name} checked={paramValues[field.name] === true} disabled={hostRunBusy || readingFootprint}
                   onChange={e => setParamValues(previous => ({ ...previous, [field.name]: e.target.checked }))} /> {field.name}
               </label>
               : field.type ? <label key={field.name} title={field.description || undefined}>{field.name}
                 <input type={field.type === 'string' ? 'text' : 'number'} name={field.name}
-                  step={field.type === 'integer' ? 1 : 'any'} required={field.required} disabled={hostRunBusy}
+                  step={field.type === 'integer' ? 1 : 'any'} required={field.required} disabled={hostRunBusy || readingFootprint}
                   maxLength={field.type === 'string' ? PARAM_TEXT_LIMIT : undefined}
                   value={typeof paramValues[field.name] === 'string' ? paramValues[field.name] : ''}
                   onChange={e => setParamValues(previous => ({ ...previous, [field.name]: e.target.value }))} />
               </label>
                 : <p key={field.name}>{field.name}: set in {packageLabel}{field.required ? ' (required)' : ''}</p>)}
             <div className="inline-actions">
-              <button type="submit" className="chip-act" disabled={hostRunBusy}>
+              <button type="submit" className="chip-act" disabled={hostRunBusy || readingFootprint}>
                 {hostRunBusy ? 'Testing...' : 'Test in Studio'}</button>
               <button type="button" className="chip-neutral" onClick={downloadArchicadPackage}>Run in {packageLabel}</button>
             </div>
@@ -885,6 +910,11 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
             : <p>Reading the tool's inputs…</p>}
           {hostRun?.result?.emulated === true && <p className="inline-note">Ran in Studio's {packageLabel} emulator</p>}
           {hostRun && <p role="status">{hostRunNote(hostRun)}</p>}
+          {packageHost === 'revit' && hostRun?.ok && hostRun.result?.host === 'revit' &&
+            hostRun.result.emulated === true && hostRun.result.delta &&
+            <Suspense fallback={<p>Loading 3D preview...</p>}>
+              <RevitPreview delta={hostRun.result.delta} />
+            </Suspense>}
           {hostRunError && <p className="inline-alert" role="alert">{hostRunError}</p>}
         </dd>
       </>}

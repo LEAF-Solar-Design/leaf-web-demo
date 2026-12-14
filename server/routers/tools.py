@@ -232,7 +232,10 @@ async def tenant_receipt(name: str, version: str, request: Request,
         return refused(429, "rate_limited")
     try:
         store = customization_service.CustomizationService.configured().store
-        await run_in_threadpool(run_receipts.append, store, str(tenant), subject, name, version, receipt)
+        await run_in_threadpool(
+            run_receipts.append, store, str(tenant), subject, name, version, receipt,
+            device_code=request.headers.get("X-Leaf-Studio-Device") if getattr(tenant, "subject", None) else None,
+        )
     except run_receipts.RunReceiptError as exc:
         return refused(exc.status, exc.code)
     except Exception:

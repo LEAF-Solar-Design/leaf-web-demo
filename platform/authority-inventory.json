@@ -139,7 +139,9 @@
       "0136",
       "0137",
       "0138",
-      "0139"
+      "0139",
+      "0140",
+      "0141"
     ],
     "migration_files": [
       "0001_project_job.sql",
@@ -280,7 +282,9 @@
       "0136_studio_tickets.sql",
       "0137_studio_full.sql",
       "0138_plugin_history.sql",
-      "0139_studio_checkout_attempt.sql"
+      "0139_studio_device_code.sql",
+      "0140_studio_openrouter_keys.sql",
+      "0141_studio_checkout_attempt.sql"
     ],
     "completeness": "partial",
     "reason": "Historical backfill commands are not present in this repository, and most live staging and production selector values are still unrecorded. A recorded value names the task-definition revision, and where the value is the shipped image default, the image digest it was read from. Status measured_no_override means no deployment-layer override was set and the value is the repository default the image bakes; it is not an operator selection for that environment. Every named revision and digest ages."
@@ -1312,78 +1316,227 @@
     },
     {
       "id": "lab_graphs",
-      "coverage": ["lab_graph_ledger"],
-      "selectors": [{
-        "name": "LEAF_LAB_STORE",
-        "allowed_modes": ["sqlite", "postgres"],
-        "repository_default": "sqlite"
-      }],
-      "postgres_tables": ["lab_documents", "lab_blobs", "lab_revisions", "lab_publish_receipts", "lab_git_tenants", "lab_git_mirror", "lab_git_generations", "lab_git_authority", "lab_git_pending", "lab_git_commits", "lab_git_outbox", "lab_git_quarantine", "lab_git_transitions"],
-      "legacy_source": ["LEAF_LAB_DB local SQLite; forbidden in deployed runtimes and under /data/state."],
-      "backfill": {"command": null, "status": "not_applicable", "note": "New graph-only authority. Local SQLite is not a deployed migration source."},
-      "parity": {"command": null, "status": "not_run", "note": "Canonical digest vectors and the DATABASE_URL two-writer proof are in server/tests/test_lab_artifacts.py; planner verification is required."},
-      "cutover_modes": ["postgres"],
+      "coverage": [
+        "lab_graph_ledger"
+      ],
+      "selectors": [
+        {
+          "name": "LEAF_LAB_STORE",
+          "allowed_modes": [
+            "sqlite",
+            "postgres"
+          ],
+          "repository_default": "sqlite"
+        }
+      ],
+      "postgres_tables": [
+        "lab_documents",
+        "lab_blobs",
+        "lab_revisions",
+        "lab_publish_receipts",
+        "lab_git_tenants",
+        "lab_git_mirror",
+        "lab_git_generations",
+        "lab_git_authority",
+        "lab_git_pending",
+        "lab_git_commits",
+        "lab_git_outbox",
+        "lab_git_quarantine",
+        "lab_git_transitions"
+      ],
+      "legacy_source": [
+        "LEAF_LAB_DB local SQLite; forbidden in deployed runtimes and under /data/state."
+      ],
+      "backfill": {
+        "command": null,
+        "status": "not_applicable",
+        "note": "New graph-only authority. Local SQLite is not a deployed migration source."
+      },
+      "parity": {
+        "command": null,
+        "status": "not_run",
+        "note": "Canonical digest vectors and the DATABASE_URL two-writer proof are in server/tests/test_lab_artifacts.py; planner verification is required."
+      },
+      "cutover_modes": [
+        "postgres"
+      ],
       "rollback_mode": "Disable LEAF_LAB_SURFACE_ENABLED; retain all PostgreSQL ledger tables and immutable bytes. Never fall back to SQLite in deployment.",
       "current_selection": {
-        "staging": {"value": null, "status": "unknown", "evidence": "No live deployment selection recorded by SEL-101."},
-        "production": {"value": null, "status": "unknown", "evidence": "No live deployment selection recorded by SEL-101."}
+        "staging": {
+          "value": null,
+          "status": "unknown",
+          "evidence": "No live deployment selection recorded by SEL-101."
+        },
+        "production": {
+          "value": null,
+          "status": "unknown",
+          "evidence": "No live deployment selection recorded by SEL-101."
+        }
       }
     },
     {
       "id": "lab_runs",
-      "coverage": ["lab_runs"],
-      "selectors": [{
-        "name": "LEAF_LAB_RUN_STORE",
-        "allowed_modes": ["sqlite", "postgres", "postgres_required"],
-        "repository_default": "sqlite"
-      }],
-      "postgres_tables": ["lab_runs", "lab_run_events", "lab_worker_status", "lab_worker_control", "lab_stream_leases", "lab_activations", "lab_activation_transitions"],
-      "legacy_source": ["LEAF_LAB_DB local SQLite; forbidden in deployed runtimes and under /data/state."],
-      "backfill": {"command": null, "status": "not_applicable", "note": "New Lab run authority; local SQLite is not a deployed migration source."},
-      "parity": {"command": null, "status": "not_run", "note": "Shared SQLite/PostgreSQL lease, event and retention proofs are in server/tests/test_lab_run_store.py and server/tests/test_lab_activation.py; execution is required before enablement."},
-      "cutover_modes": ["postgres", "postgres_required"],
+      "coverage": [
+        "lab_runs"
+      ],
+      "selectors": [
+        {
+          "name": "LEAF_LAB_RUN_STORE",
+          "allowed_modes": [
+            "sqlite",
+            "postgres",
+            "postgres_required"
+          ],
+          "repository_default": "sqlite"
+        }
+      ],
+      "postgres_tables": [
+        "lab_runs",
+        "lab_run_events",
+        "lab_worker_status",
+        "lab_worker_control",
+        "lab_stream_leases",
+        "lab_activations",
+        "lab_activation_transitions"
+      ],
+      "legacy_source": [
+        "LEAF_LAB_DB local SQLite; forbidden in deployed runtimes and under /data/state."
+      ],
+      "backfill": {
+        "command": null,
+        "status": "not_applicable",
+        "note": "New Lab run authority; local SQLite is not a deployed migration source."
+      },
+      "parity": {
+        "command": null,
+        "status": "not_run",
+        "note": "Shared SQLite/PostgreSQL lease, event and retention proofs are in server/tests/test_lab_run_store.py and server/tests/test_lab_activation.py; execution is required before enablement."
+      },
+      "cutover_modes": [
+        "postgres",
+        "postgres_required"
+      ],
       "rollback_mode": "Disable LEAF_LAB_SURFACE_ENABLED and retain PostgreSQL runs and events. Never fall back to SQLite in deployment.",
       "current_selection": {
-        "staging": {"value": null, "status": "unknown", "evidence": "SEL-202 adds migration 0084 only; no schema or runtime selection applied."},
-        "production": {"value": null, "status": "unknown", "evidence": "SEL-202 adds migration 0084 only; no schema or runtime selection applied."}
+        "staging": {
+          "value": null,
+          "status": "unknown",
+          "evidence": "SEL-202 adds migration 0084 only; no schema or runtime selection applied."
+        },
+        "production": {
+          "value": null,
+          "status": "unknown",
+          "evidence": "SEL-202 adds migration 0084 only; no schema or runtime selection applied."
+        }
       }
     },
     {
       "id": "device_bridge",
-      "coverage": ["device_bridge"],
-      "selectors": [{
-        "name": "LEAF_DEVICE_STORE",
-        "allowed_modes": ["sqlite", "postgres", "postgres_required"],
-        "repository_default": "sqlite"
-      }],
-      "postgres_tables": ["device_enrollments", "devices", "device_commands", "device_nonces", "device_relay_tokens", "device_audit"],
-      "legacy_source": ["LEAF_DEVICE_DB local SQLite; forbidden in deployed runtimes and under /data/state."],
-      "backfill": {"command": null, "status": "not_applicable", "note": "New device bridge authority; local SQLite is not a deployed migration source."},
-      "parity": {"command": null, "status": "not_run", "note": "Shared SQLite/PostgreSQL enrollment, tenant boundary, replay, lease, revocation and retention proofs are in server/tests/test_device_store.py; execution is required before enablement."},
-      "cutover_modes": ["postgres", "postgres_required"],
+      "coverage": [
+        "device_bridge"
+      ],
+      "selectors": [
+        {
+          "name": "LEAF_DEVICE_STORE",
+          "allowed_modes": [
+            "sqlite",
+            "postgres",
+            "postgres_required"
+          ],
+          "repository_default": "sqlite"
+        }
+      ],
+      "postgres_tables": [
+        "device_enrollments",
+        "devices",
+        "device_commands",
+        "device_nonces",
+        "device_relay_tokens",
+        "device_audit"
+      ],
+      "legacy_source": [
+        "LEAF_DEVICE_DB local SQLite; forbidden in deployed runtimes and under /data/state."
+      ],
+      "backfill": {
+        "command": null,
+        "status": "not_applicable",
+        "note": "New device bridge authority; local SQLite is not a deployed migration source."
+      },
+      "parity": {
+        "command": null,
+        "status": "not_run",
+        "note": "Shared SQLite/PostgreSQL enrollment, tenant boundary, replay, lease, revocation and retention proofs are in server/tests/test_device_store.py; execution is required before enablement."
+      },
+      "cutover_modes": [
+        "postgres",
+        "postgres_required"
+      ],
       "rollback_mode": "Disable device bridge entry points and retain PostgreSQL credentials, revocations, nonces, commands and audit. Never fall back to SQLite in deployment.",
       "current_selection": {
-        "staging": {"value": null, "status": "unknown", "evidence": "P1 adds migration 0096 only; no schema or runtime selection applied."},
-        "production": {"value": null, "status": "unknown", "evidence": "P1 adds migration 0096 only; no schema or runtime selection applied."}
+        "staging": {
+          "value": null,
+          "status": "unknown",
+          "evidence": "P1 adds migration 0096 only; no schema or runtime selection applied."
+        },
+        "production": {
+          "value": null,
+          "status": "unknown",
+          "evidence": "P1 adds migration 0096 only; no schema or runtime selection applied."
+        }
       }
     },
     {
       "id": "demo_sessions",
-      "coverage": ["demo_identity"],
-      "selectors": [{
-        "name": "LEAF_DEMO_LIVE_ENABLED",
-        "allowed_modes": ["0", "1"],
-        "repository_default": "0"
-      }],
-      "postgres_tables": ["demo_sessions", "demo_mint_counters", "identity_bindings", "orgs", "projects", "project_member_bindings"],
-      "legacy_source": ["None: new PostgreSQL-only demo identity registry."],
-      "backfill": {"command": null, "status": "not_applicable", "note": "New authority; no legacy sessions exist."},
-      "parity": {"command": null, "status": "not_run", "note": "PostgreSQL proofs are in server/tests/test_demo_sessions_postgres.py; execution is required before enablement."},
-      "cutover_modes": ["0", "1"],
+      "coverage": [
+        "demo_identity"
+      ],
+      "selectors": [
+        {
+          "name": "LEAF_DEMO_LIVE_ENABLED",
+          "allowed_modes": [
+            "0",
+            "1"
+          ],
+          "repository_default": "0"
+        }
+      ],
+      "postgres_tables": [
+        "demo_sessions",
+        "demo_mint_counters",
+        "identity_bindings",
+        "orgs",
+        "projects",
+        "project_member_bindings"
+      ],
+      "legacy_source": [
+        "None: new PostgreSQL-only demo identity registry."
+      ],
+      "backfill": {
+        "command": null,
+        "status": "not_applicable",
+        "note": "New authority; no legacy sessions exist."
+      },
+      "parity": {
+        "command": null,
+        "status": "not_run",
+        "note": "PostgreSQL proofs are in server/tests/test_demo_sessions_postgres.py; execution is required before enablement."
+      },
+      "cutover_modes": [
+        "0",
+        "1"
+      ],
       "rollback_mode": "Unset LEAF_DEMO_LIVE_ENABLED or set it to 0; credentials and issuer refuse without PostgreSQL access. Retain registry and counters.",
       "current_selection": {
-        "staging": {"value": null, "status": "unknown", "evidence": "No deployment configuration changed by LD1a."},
-        "production": {"value": null, "status": "unknown", "evidence": "No deployment configuration changed by LD1a."}
+        "staging": {
+          "value": null,
+          "status": "unknown",
+          "evidence": "No deployment configuration changed by LD1a."
+        },
+        "production": {
+          "value": null,
+          "status": "unknown",
+          "evidence": "No deployment configuration changed by LD1a."
+        }
       }
     }
   ]

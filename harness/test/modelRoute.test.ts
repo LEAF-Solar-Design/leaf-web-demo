@@ -1,3 +1,8 @@
+import { runHostRun } from "../src/hostRun/archicadHostRun.js";
+import { selectionBuild, storeyBuild, clashBuild, compactRecipeBuild } from "../src/agent/converseLoop.js";
+import { repositoryReader } from "../src/agent/repositoryReader.js";
+import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
+import { prepareBoundBranchPackage } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
 import { checkGridInputs } from "../src/agent/gridInputs.js";
 import { scorePackage } from "../scripts/piecesScore.js";
 import fixtures from "../scripts/piecesAb.fixtures.json";
@@ -274,6 +279,15 @@ describe("model route & offline fallback", () => {
       });
     const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected model call"));
     try {
+      const offlineStage = vi.spyOn(harness.loop, "stage").mockRejectedValueOnce(
+        new TenantProviderUnavailableError("private upstream details"),
+      );
+      const offline = await stage("studio");
+      offlineStage.mockRestore();
+      expect(offline.status).toBe(503);
+      const failure = await offline.json();
+      expect(failure).toMatchObject({ errorCode: "local_model_unavailable", message: "The local model is offline." });
+      expect(JSON.stringify(failure)).not.toContain("private upstream details");
       const capped = await stage("studio", 0.25);
       expect(capped.status).toBe(402);
       expect(await capped.json()).toMatchObject({ error: { message: "author_budget_exhausted" }, author_cost_usd: 0.25 });
@@ -888,6 +902,40 @@ describe("compatible Branch authoring", () => {
     return prompt as string;
   }
 
+  it("returns setback area without drawing an unrequested label", async () => {
+    const description = "Build a reusable AutoCAD C# tool. Find the single closed roof outline on ROOF and draw its inward setback on PV-SETBACK without changing the original. "
+      + "Return total area. Use the vetted Leaf_Setback helper inside one transaction. Give me one editable numeric input named setback with default 5. "
+      + "Let the helper validate the distance and geometry, including zero. Support concave roofs and split results.";
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw new Error("general route"); });
+    const input: BranchAuthorInput = {
+      description, toolName: "roof-inset", systemPrompt: "", repoDir: process.cwd(),
+      grant: { kind: "api_key", apiKey: "fake-key" },
+      fsTenantRepo: {} as BranchAuthorInput["fsTenantRepo"], submitBranchToolProposal: submit,
+    };
+    const result = await runBranchTargetSession(input, { sdkImport });
+    expect(result.telemetry?.turns).toBe(0);
+    expect(sdkImport).not.toHaveBeenCalled();
+    const proposal = submit.mock.calls[0][0];
+    expect(proposal.name).toBe("roof-inset");
+    const unnamed = vi.fn();
+    await runBranchTargetSession({ ...input, toolName: undefined, submitBranchToolProposal: unnamed }, { sdkImport });
+    expect(unnamed.mock.calls[0][0].name).toBe("roof-setback-area");
+    expect(proposal.params.properties.setback.default).toBe(5);
+    expect(proposal.main_csx).toContain("Leaf_Setback(");
+    expect(proposal.main_csx).not.toMatch(/Leaf_(Label|Add|Text)|DBText|MText/);
+    expect(proposal.returns.required).toEqual(["area"]);
+    for (const extra of [
+      { description: description + " Label each piece." },
+      { description: description.replace("PV-SETBACK", "OTHER") },
+      { description: description.replace("default 5", "default 0") },
+      { revision: { packagePath: "branch-tools/roof-inset", version: "1.0.0" } },
+    ]) {
+      await expect(runBranchTargetSession({ ...input, ...extra }, { sdkImport })).rejects.toThrow("general route");
+    }
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it("assembles fixed-size numbered roof panels before asking a model for code", async () => {
     const description = "Build a reusable AutoCAD C# tool. Place 4 by 2 solar modules in a rectangular rooftop array "
       + "inside the single closed axis-aligned ROOF outline. Leave a setback of 3 drawing units on every side. "
@@ -911,7 +959,26 @@ describe("compatible Branch authoring", () => {
       width: { default: 4 }, height: { default: 2 }, setback: { default: 3 },
     });
     expect(grid.main_csx).toContain("i < cells.Count");
+    expect(grid.params.properties).not.toHaveProperty("gap");
+    for (const gap of [0, 0.5, 1]) {
+      submit.mockClear();
+      const spaced = await runBranchTargetSession({
+        ...input, description: description + " Leave a uniform gap of " + gap + " drawing units between panels.",
+      }, { sdkImport });
+      expect(spaced.telemetry?.turns).toBe(0);
+      const proposal = submit.mock.calls[0][0];
+      const { files } = prepareBranchPackage(withLeafStdProposal(proposal), "test");
+      const param = JSON.parse(files["tool.json"]).params.properties.gap;
+      expect(param.default).toBe(Number.isInteger(gap) ? gap : undefined);
+      expect(param.description).toBe(Number.isInteger(gap) ? undefined : `Leave blank to use ${gap}.`);
+      expect(proposal.main_csx).toContain('Leaf_Num("gap", ' + gap + 'd)');
+      expect(proposal.main_csx).toContain('inset, width, height, 1000, gap)');
+      expect(proposal.main_csx).toContain("Leaf_Rect(p.X, p.Y, width, height)");
+    }
     for (const extra of [
+      { description: description + " Gap of 1. Gap of 2." },
+      { description: description + " Gap of 1 between rows only." },
+      { description: description + " Gap of -1." },
       { revision: { packagePath: "branch-tools/pv-modules", version: "1.0.0" } },
       { target: "revit" as const }, { description: description + " Avoid skylights." },
       { description: description.replace("4 by 2", "4 columns and 2 rows of") },
@@ -1024,6 +1091,21 @@ it("checks literal grid inputs across libraries and leaves indirect access to ru
   const code = "var cells = Leaf_RectGrid(tr, ms, \"ROOF\", 3, 4, 2);";
   const check = (source: string) => checkGridInputs(params, withLeafStd({ "main.csx": code, "lib/settings.csx": source }));
   expect(() => check("var width = 4;")).toThrow('Leaf_Num("width", fallback)');
+  for (const ignored of [
+    '// Leaf_Num("width", 4)\nvar width = 4;',
+    '/* Ctx.Args and Leaf_Num(name, 4) */ var width = 4;',
+    'var note = "Use Ctx.Args"; var width = 4;',
+    'var note = "Args"; var width = 4;',
+    'var note = @"See // Leaf_Num(""width"", 4)";',
+  ]) expect(() => check(ignored)).toThrow('Leaf_Num("width", fallback)');
+  for (const valid of [
+    'var url = "https://leafdesign.ai"; var width = Leaf_Num("width", 4);',
+    'var width = Leaf_Num(/* setting */ "width", 4);',
+    'var width = Leaf_Num(@"width", 4);',
+    'var width = Leaf_Num("width", 4); // Ctx.Args',
+  ]) expect(() => check(valid)).not.toThrow();
+  for (const prose of ['// Leaf_Grid(1, 2)', 'return "Leaf_RectGrid(";'])
+    expect(() => checkGridInputs(params, withLeafStd({ "main.csx": prose }))).not.toThrow();
   for (const read of ['Leaf_Num("width", 4)', 'Leaf_Num(name, 4)', 'Ctx.Args.Value<double>("width")', 'Read(Ctx)'])
     expect(() => check(read)).not.toThrow();
   expect(() => checkGridInputs(params, withLeafStd({ "main.csx": "return 4;" }))).not.toThrow();
@@ -1044,4 +1126,380 @@ it("returns the requested input names when a model changes the roof controls to 
   expect(() => check("Expose module width and module height as inputs.")).not.toThrow();
   expect(() => check("Expose module_width and module_height as inputs.")).not.toThrow();
   expect(() => checkGridInputs({ properties: { moduleWidth: {}, moduleHeight: {} } }, {}, fixture.request)).not.toThrow();
+});
+
+describe("Archicad recipe selection", () => {
+  const description = "Build an Archicad tool that counts selected elements by type.";
+  const input: BranchAuthorInput = {
+    target: "archicad", description, toolName: "selected-types", repoDir: process.cwd(), systemPrompt: "",
+    grant: {kind:"api_key", apiKey:"unused"}, fsTenantRepo: {} as BranchAuthorInput["fsTenantRepo"],
+    submitBranchToolProposal: vi.fn(),
+  };
+
+  it("uses the normal Archicad package validator and honors the approved name without calling a model", async () => {
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
+    const r = await runBranchTargetSession({...input,submitBranchToolProposal:submit},{sdkImport});
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(sdkImport).not.toHaveBeenCalled();
+    expect(r.telemetry).toMatchObject({turns:0,output_tokens:0,input_tokens:0});
+    const p=prepareBoundBranchPackage(submit.mock.calls[0][0],"selection-test",new Date(),input.toolName,"archicad");
+    expect(p.manifest.capabilities).toEqual(["drawing.read"]);
+    expect(p.files["main.csx"]).toContain("Ctx.Ac.GetSelection()");
+    expect(p.files["main.csx"]).not.toMatch(/Ctx\.Ac\.(Delete|Move|Create)/);
+  });
+
+  it("builds a read-only schedule with reconciled totals and no raw properties", async () => {
+    const description = "Create a quantity schedule of selected elements by type.";
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
+    const turn = { studioDirect: true, planMode: false, selectionRequest: description };
+    const args = { mode: "build", target: "archicad", description: "Summarize selection" };
+    expect(preserveSelectionRequest(args, turn).description).toBe(description);
+    const result = await runBranchTargetSession({ ...input, description, submitBranchToolProposal: submit }, { sdkImport });
+    expect(result.telemetry).toMatchObject({ output_tokens: 0 });
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "schedule-test", new Date(), input.toolName, "archicad");
+    expect(pkg.manifest.capabilities).toEqual(["drawing.read"]);
+    const source = pkg.files["main.csx"];
+    expect(source).toContain("TryGetValue<string>");
+    expect(source).toContain("reported + skipped != ids.Length");
+    expect(source).toContain('row_id = "type:" + pair.Key');
+    expect(source).not.toContain('row["type"]?.ToString()');
+    expect(source).not.toContain('row["details"]');
+    for (const other of [description + " Include owner names.", "Do not " + description, description.replace(".", "?")]) {
+      expect(selectionProposal(other)).toBeUndefined();
+      expect(preserveSelectionRequest(args, { ...turn, selectionRequest: other })).toBe(args);
+    }
+  });
+
+  it("does not report completion when the compile gate rejects", async () => {
+    await expect(runBranchTargetSession({...input,submitBranchToolProposal:()=>{throw Error("compile refused");}},{})).rejects.toThrow(/compile refused/);
+  });
+
+  it("leaves edits, unsupported hosts, extra requirements and questions to the normal author",async()=>{
+    for(const extra of [{target:"branch" as const},{target:"revit" as const},{revision:{version:"1.0.0",packagePath:"old"}},
+      {description:"Count selected elements by type and export CSV"},{description:"Can you count selected elements by type?"}]){
+      const sdkImport=vi.fn(async ():Promise<BranchAuthorSdk>=>{throw Error("general route");});
+      await expect(runBranchTargetSession({...input,...extra},{sdkImport})).rejects.toThrow();
+      expect(sdkImport).toHaveBeenCalledOnce();
+    }
+    expect(selectionProposal("Do not count selected elements by type")).toBeUndefined();
+  });
+
+  it("preserves the Studio card through a paraphrased new build only",()=>{
+    const turn = { studioDirect:true, planMode:false, selectionRequest:"Count selected elements by type." };
+    const args = { target:"archicad", mode:"build", description:"Make an object summary" };
+    const restored = preserveSelectionRequest(args,turn);
+    expect(restored).toEqual({...args,description:turn.selectionRequest});
+    expect(selectionProposal(String(restored.description))?.capabilities).toEqual(["drawing.read"]);
+    for (const change of [{planMode:true},{studioDirect:false},{selectionRequest:turn.selectionRequest+" Export CSV."}])
+      expect(preserveSelectionRequest(args,{...turn,...change})).toBe(args);
+    for (const change of [{mode:"one_off"},{target:"branch"},{target:"revit"},{description:" "},
+      {target_tool_name:"existing"},{plan_confirmation_id:"approved"}]) {
+      const other = {...args,...change};
+      expect(preserveSelectionRequest(other,turn)).toBe(other);
+    }
+  });
+
+  it("retrieves slab readback fields without leaking request data or suggesting a second write",()=>{
+    const guide=archicadGuide("Inspect slab thickness and area for PRIVATE_SITE");
+    expect(guide).toContain('row["details"]?["polygonOutline"]');
+    expect(guide).toContain("details.holes");
+    expect(guide).toContain("details.zCoordinate");
+    expect(guide).toContain("Do not repeat a write");
+    expect(guide).not.toMatch(/PRIVATE_SITE|CreateSlabs/);
+    for(const task of ["GetDetails", "element details", "report selected objects", "slab grid"]) {
+      expect(archicadGuide(task)).toContain("Never return raw nodes");
+    }
+    expect(archicadGuide("Inspect wall elevation")).not.toContain("polygonOutline");
+  });
+
+  it("only retrieves relevant static guidance",()=>{
+    expect(archicadGuide("Show walls on level 1")).toBe("");
+    expect(archicadGuide("Count the selection grouped by layer MY_PRIVATE_LAYER")).not.toContain("MY_PRIVATE_LAYER");
+    expect(archicadGuide("Count the selection grouped by layer")).toContain("GetDetails");
+    expect(archicadGuide("Build a slab grid with a service opening")).toContain("full footprints");
+  });
+});
+
+describe("bounded author repository tools",()=>{
+  const repo={root:".",readFile:()=> "abc",listDir:()=>["one","two"],exists:()=>true};
+  const bytes=(text:string)=>Buffer.byteLength(JSON.stringify(text));
+  it("preserves small replies and pages escaped source without losing Unicode",()=>{
+    const source='\u{1F333}"\\\n'.repeat(900);
+    const read=repositoryReader({...repo,readFile:path=>path==="big"?source:"abc"},true);
+    expect(read("read","a")).toBe("abc");
+    expect(read("list",".")).toBe('["one","two"]');
+    let cursor: string|null=null;
+    let combined="";
+    do {
+      const text=read("read","big",cursor);
+      expect(bytes(text)).toBeLessThanOrEqual(8192);
+      const page=JSON.parse(text);
+      expect(page.partial).toBe(true);
+      expect(page.offset).toBe(combined.length);
+      expect(page.data).not.toMatch(/[\uD800-\uDBFF]$/);
+      combined+=page.data;
+      cursor=page.next_cursor;
+    } while(cursor!==null);
+    expect(combined).toBe(source);
+  });
+
+  it("rejects changed, mismatched and unknown pages before returning data",()=>{
+    const readFile=vi.fn(()=>"a".repeat(20000));
+    const read=repositoryReader({...repo,readFile},true);
+    const page=JSON.parse(read("read","a"));
+    expect(()=>read("read","b",page.next_cursor)).toThrow(/Invalid repository page/);
+    expect(()=>read("list","a",page.next_cursor)).toThrow(/Invalid repository page/);
+    expect(()=>read("read","a","unknown")).toThrow(/Invalid repository page/);
+    expect(readFile).toHaveBeenCalledOnce();
+    readFile.mockReturnValue("private changed source");
+    expect(()=>read("read","a",page.next_cursor)).toThrow(/changed source/);
+  });
+
+  it("shares a bounded budget across large listings and files within one session only",()=>{
+    const names=Array.from({length:15000},(_,i)=>"file-"+i+".cs");
+    const files={...repo,listDir:()=>names,readFile:()=>"x".repeat(100000)};
+    const read=repositoryReader(files,true);
+    const first=read("list",".");
+    const page=JSON.parse(first);
+    expect(page.data).toEqual(names.slice(0,page.data.length));
+    const second=read("list",".",page.next_cursor);
+    expect(JSON.parse(second).data[0]).toBe(names[page.data.length]);
+    const third=read("read","script");
+    expect(bytes(first)+bytes(second)+bytes(third)).toBeLessThanOrEqual(24576);
+    expect(()=>read("read","script")).toThrow(/budget exhausted/);
+    expect(repositoryReader(files,true)("list",".")).toBe(first);
+  });
+
+  it("finds a late directory entry and a literal source symbol without dumping other data",()=>{
+    const names=Array.from({length:15000},(_,i)=>"file-"+i+".cs");
+    const listDir=vi.fn(()=>names);
+    const readFile=vi.fn(()=>"private line\r\n"+"x".repeat(50000)+"[Price.*]"+"y".repeat(50000)+"\nother");
+    const inspect=repositoryReader({...repo,listDir,readFile},true);
+    expect(inspect("list","src",undefined,"14999.CS")).toBe('["file-14999.cs"]');
+    expect(listDir).toHaveBeenCalledWith("src");
+    expect(readFile).not.toHaveBeenCalled();
+    const reply=inspect("read","src/file-14999.cs",undefined,"[Price.*]");
+    expect(JSON.parse(reply)).toEqual(["2: ..."+"x".repeat(96)+"[Price.*]"+"y".repeat(96)+"..."]);
+    expect(inspect("read","src/file-14999.cs",undefined,"[price.*]")).toBe("[]");
+    expect(readFile).toHaveBeenCalledWith("src/file-14999.cs");
+    expect(bytes(reply)).toBeLessThan(256);
+  });
+
+  it("binds filtered pages to the entire source and the literal query",()=>{
+    let source="item\n".repeat(400)+"unmatched";
+    const inspect=repositoryReader({...repo,readFile:()=>source.replaceAll("item","item "+"a".repeat(40))},true);
+    const page=JSON.parse(inspect("read","a",undefined,"item"));
+    expect(page.total).toBe(400);
+    expect(page.next_cursor).toBeTruthy();
+    expect(()=>inspect("read","a",page.next_cursor,"ite")).toThrow(/Invalid repository/);
+    expect(()=>inspect("read","a",page.next_cursor)).toThrow(/Invalid repository/);
+    source+=" edited";
+    expect(()=>inspect("read","a",page.next_cursor,"item")).toThrow(/changed source/);
+  });
+
+  it("rejects invalid or overly broad line filters explicitly",()=>{
+    const readFile=vi.fn(()=>"abc\n".repeat(513));
+    const inspect=repositoryReader({...repo,readFile},true);
+    for(const bad of [true,"","  ","x\ny","x".repeat(129)])
+      expect(()=>inspect("read","a",undefined,bad)).toThrow(/literal/);
+    expect(readFile).not.toHaveBeenCalled();
+    expect(()=>inspect("read","a",undefined,"abc")).toThrow(/more specific/);
+  });
+
+  it("mounts paged reads on the author SDK without broadening file access",async()=>{
+    const results:string[]=[];
+    let inspect:Parameters<BranchAuthorSdk["tool"]>[3];
+    const sdk:BranchAuthorSdk={
+      tool(name,_description,_shape,handler){if(name==="fs_tenant_repo") inspect=handler;return name;},
+      createSdkMcpServer:options=>options,
+      query:()=>({close(){},async *[Symbol.asyncIterator](){
+        const args={action:"read",path:"test.cs"};
+        const filtered=await inspect({action:"list",path:".",contains:"ONE"});
+        results.push(filtered.content[0].text);
+        const failure=await inspect({...args,path:"bad"});
+        expect(failure.isError).toBe(true);
+        expect(failure.content[0].text).toBe("Repository inspection failed. Check the relative path.");
+        const first=(await inspect(args)).content[0].text;
+        results.push(first);
+        results.push((await inspect({...args,cursor:JSON.parse(first).next_cursor})).content[0].text);
+        yield {type:"result",subtype:"success"};
+      }}),
+    };
+    const submit=vi.fn();
+    await expect(runBranchTargetSession({
+      target:"archicad",description:"Inspect an existing sketch",repoDir:process.cwd(),systemPrompt:"",
+      grant:{kind:"api_key",apiKey:"unused",baseUrl:"http://localhost:9999"},
+      fsTenantRepo:{...repo,readFile:path=>{
+        if(path==="bad") throw Error("x".repeat(100000));
+        return "s".repeat(12000);
+      }},submitBranchToolProposal:submit,
+    },{sdkImport:async()=>sdk})).rejects.toThrow(/without submitting/);
+    expect(results.shift()).toBe('["one"]');
+    expect(results).toHaveLength(2);
+    expect(results.map(t=>JSON.parse(t).data).join("")).toBe("s".repeat(12000));
+    expect(submit).not.toHaveBeenCalled();
+  });
+});
+
+it("narrows discovery only for explicit standalone Archicad selection builds", () => {
+  const contextPacket = { classifier_hint: { target: "archicad" }, inline_authoring: { studio_direct: true } };
+  const input = { sessionId: "s", tenantId: "t", text: "Create a quantity schedule of selected elements by type.", contextPacket };
+  expect(selectionBuild(input)).toBe(true);
+  expect(selectionBuild({ ...input, text: "Count selected elements by type." })).toBe(true);
+  for (const change of [
+    { text: input.text + " Also import a spreadsheet." },
+    { classifierHint: { target: "revit" } },
+    { images: [{ media_type: "image/png", data: "AA==" }] },
+    { confirm: { confirmationId: "id", approved: true } },
+    { answerLines: ["reply"] },
+  ]) expect(selectionBuild({ ...input, ...change })).toBe(false);
+  for (const change of [
+    { classifier_hint: null }, { classifier_hint: { target: "branch" } },
+    { active_plugin: { tool_name: "existing" } },
+    { inline_authoring: { studio_direct: true, plan_mode: true } }, { inline_authoring: {} },
+  ]) expect(selectionBuild({ ...input, contextPacket: { ...contextPacket, ...change } })).toBe(false);
+});
+
+describe("Revit footprint storeys recipe", () => {
+  const description = "Build a Revit plugin that creates two storeys of floors and exterior walls from a selected footprint.";
+  const input: BranchAuthorInput = {
+    target: "revit", description, toolName: "perimeter-builder", repoDir: process.cwd(), systemPrompt: "",
+    grant: { kind: "api_key", apiKey: "unused" }, fsTenantRepo: {} as BranchAuthorInput["fsTenantRepo"],
+    submitBranchToolProposal: vi.fn(),
+  };
+
+  it("submits the exact tested script through the Revit validator with the approved name", async () => {
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
+    const result = await runBranchTargetSession({ ...input, submitBranchToolProposal: submit }, { sdkImport });
+    expect(result.telemetry).toMatchObject({ turns: 0, input_tokens: 0, output_tokens: 0 });
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "storeys-test", new Date(), input.toolName, "revit");
+    expect(pkg.manifest).toMatchObject({
+      name: input.toolName, capabilities: ["drawing.read", "drawing.write"], hosts: { revit_min: 2025 },
+      idempotent: false, params: { properties: { lowerHeight: { type: "number" }, upperHeight: { type: "number" } } },
+    });
+    expect(pkg.files["main.csx"]).toBe(readFileSync(new URL("../revit-compile/fixtures/footprint-storeys/main.csx", import.meta.url), "utf8").replace(/\r\n/g, "\n"));
+  });
+
+  it("uses the full building script for the selected footprint request, without dropping extra instructions", async () => {
+    const request = "Build me a plugin that turns a selected footprint into a two-story building with configurable floor heights, exterior walls, windows, floors and a roof.";
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("general route"); });
+    const contextPacket = { classifier_hint: { target: "revit" }, inline_authoring: { studio_direct: true } };
+    expect(storeyBuild({ sessionId: "s", tenantId: "t", text: request, contextPacket })).toBe(true);
+    const connected = { sessionId: "s", tenantId: "t", text: request, contextPacket,
+      standardServicesContext: { tenant_id: "t", session_id: "s", subscription_mount_id: "mount",
+        authority_session_id: "chat", authority_turn_id: "turn" } };
+    expect(storeyBuild(connected)).toBe(true);
+    expect(compactRecipeBuild(connected)).toBe(false);
+    expect(compactRecipeBuild({ ...connected, standardServicesContext: undefined })).toBe(true);
+    const overlaps = { ...connected, text: "Report XY bounding box overlaps between selected closed footprints." };
+    expect(clashBuild(overlaps)).toBe(true);
+    expect(compactRecipeBuild(overlaps)).toBe(false);
+    expect(compactRecipeBuild({ ...overlaps, standardServicesContext: undefined })).toBe(true);
+    expect(compactRecipeBuild({ ...overlaps, standardServicesContext: undefined, text: overlaps.text + " Export a CSV." })).toBe(false);
+    expect(storeyBuild({ ...connected, text: request + " Use my project schedule." })).toBe(false);
+    expect(storeyBuild({ ...connected, contextPacket: { ...contextPacket, active_plugin: { tool_name: "previous" } } })).toBe(false);
+    await runBranchTargetSession({ ...input, description: request, submitBranchToolProposal: submit }, { sdkImport });
+    expect(sdkImport).not.toHaveBeenCalled();
+    expect(submit).toHaveBeenCalledTimes(1);
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "building-test", new Date(), input.toolName, "revit");
+    expect(pkg.files["main.csx"]).toBe(readFileSync(new URL("../revit-compile/fixtures/footprint-building/main.csx", import.meta.url), "utf8").replace(/\r\n/g, "\n"));
+    for (const extra of ["a pitched roof", "doors and a roof", "a roof with skylights", "a roof at 9 m"]) {
+      await expect(runBranchTargetSession({ ...input, description: request.replace("a roof", extra) }, { sdkImport }))
+        .rejects.toThrow("general route");
+    }
+  });
+
+  it("does not use the recipe when the requested target, scope or revision differs", async () => {
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("general route"); });
+    for (const extra of [
+      { target: "archicad" as const }, { target: "branch" as const },
+      { revision: { version: "1.0.0", packagePath: "existing" } },
+      { description: description + " Add windows and a roof." },
+      { description: description.replace("two", "three") },
+      { description: description.replace("selected", "imported") },
+      { description: "Do not " + description },
+    ]) {
+      await expect(runBranchTargetSession({ ...input, ...extra }, { sdkImport })).rejects.toThrow("general route");
+    }
+  });
+
+  it("restores standalone Revit wording only for unambiguous new Studio builds", () => {
+    const contextPacket = { classifier_hint: { target: "revit" }, inline_authoring: { studio_direct: true } };
+    const turn = { sessionId: "s", tenantId: "t", text: description, contextPacket };
+    expect(storeyBuild(turn)).toBe(true);
+    expect(storeyBuild({ ...turn, text: "Build me a plugin that turns a selected footprint into two storeys of floors and walls." })).toBe(true);
+    expect(storeyBuild({ ...turn, text: "Create 2 stories of floors and walls from my selected footprint with adjustable floor heights" })).toBe(true);
+    expect(storeyBuild({ ...turn, classifierHint: { target: "archicad" } })).toBe(false);
+    expect(storeyBuild({ ...turn, images: [{ media_type: "image/png", data: "AA==" }] })).toBe(false);
+    expect(storeyBuild({ ...turn, contextPacket: { ...contextPacket, active_plugin: { tool_name: "existing" } } })).toBe(false);
+    expect(storeyBuild({ ...turn, contextPacket: { ...contextPacket, inline_authoring: { studio_direct: true, plan_mode: true } } })).toBe(false);
+  });
+});
+
+it("builds a read-only Revit XY footprint candidate report without a generation call", async () => {
+  const description = "Build a Revit plugin to report XY bounding box overlaps between selected closed footprints.";
+  const contextPacket = { classifier_hint: { target: "revit" }, inline_authoring: { studio_direct: true } };
+  const turn = { tenantId: "t", sessionId: "s", text: description, contextPacket };
+  expect(clashBuild(turn)).toBe(true);
+  expect(clashBuild({ ...turn, contextPacket: { ...contextPacket, active_plugin: { tool_name: "old" } } })).toBe(false);
+  expect(clashBuild({ ...turn, classifierHint: { target: "archicad" } })).toBe(false);
+  const submit = vi.fn();
+  const input: BranchAuthorInput = {
+    target: "revit", description, toolName: "footprint-pairs", repoDir: process.cwd(), systemPrompt: "",
+    grant: { kind: "api_key", apiKey: "unused" }, fsTenantRepo: {} as BranchAuthorInput["fsTenantRepo"],
+    submitBranchToolProposal: submit,
+  };
+  const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("general route"); });
+  const result = await runBranchTargetSession(input, { sdkImport });
+  expect(result.telemetry).toMatchObject({ turns: 0, input_tokens: 0, output_tokens: 0 });
+  expect(sdkImport).not.toHaveBeenCalled();
+  const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "clashes", new Date(), input.toolName, "revit");
+  expect(pkg.manifest).toMatchObject({ name: input.toolName, capabilities: ["drawing.read"], idempotent: true });
+  expect(pkg.files["main.csx"]).toContain("Ctx.Leaf.Select.Picked()");
+  for (const extra of [
+    { target: "archicad" as const }, { target: "branch" as const },
+    { revision: { version: "1.0.0", packagePath: "existing" } },
+    { description: description + " Delete the overlaps." },
+    { description: description.replace("XY bounding box", "solid") },
+    { description: description.replace("selected", "all") },
+  ]) {
+    await expect(runBranchTargetSession({ ...input, ...extra }, { sdkImport })).rejects.toThrow("general route");
+  }
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it("runs the single-use Revit checker with the selected drawing even when workers are enabled", async () => {
+  // revit-check rejects --server with a JSON usage message and exit code 2.
+  const checker = `
+    const [verb, dir, args, seedFlag, seed, emulate] = process.argv.slice(1);
+    if (verb !== "run") {
+      console.log(JSON.stringify({ok: false, error: "usage: check | run"}));
+      process.exit(2);
+    }
+    const read = file => JSON.parse(require("node:fs").readFileSync(file, "utf8"));
+    console.log(JSON.stringify({
+      ok: seedFlag === "--seed" && emulate === "--emulate",
+      mode: "emulate", height: read(args).lowerHeight, ids: read(seed).selectedIds
+    }));
+  `;
+  vi.stubEnv("LEAF_HOST_RUN_WARM", "1");
+  try {
+    const result = await runHostRun({
+      target: "revit", files: { "main.csx": "return 1;", "tool.json": "{}" },
+      args: { lowerHeight: 3.8 }, drawing_seed: { selectedIds: ["A"] },
+    }, { bin: process.execPath, command: [process.execPath, "-e", checker, "--"] });
+    expect(result.status).toBe(200);
+    if (result.status === 200) {
+      expect(JSON.parse(result.body.toString())).toEqual({ ok: true, mode: "emulate", height: 3.8, ids: ["A"] });
+    }
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

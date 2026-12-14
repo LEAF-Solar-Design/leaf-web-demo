@@ -2,6 +2,10 @@
 // allowlist (nothing reaches sdk.query unless the org's own api_key grant rides with it), the
 // exact SDK options produced (effort + adaptive thinking, never a token budget), and the
 // server-recorded stamp on turn_usage.
+import { GridPoints, orientedRing } from "../src/agent/geometryPreview.js";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import pieces from "../src/vendor/mushy-author/registry/pieces-registry.json" with { type: "json" };
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { ProviderSpend, ceiling, rates } from "../src/ports/impl/providerSpend.js";
@@ -13,6 +17,9 @@ import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { byokEffortOptions } from "../src/agent/byokEffort.js";
 import { validateConverseTurnInput } from "../src/server.js";
 import { studioDirectPrompt } from "../src/agent/spineSystemPrompt.js";
+import { OpenAiConverseRunner } from "../src/ports/impl/openaiConverseRunner.js";
+import { ConverseLoop } from "../src/agent/converseLoop.js";
+import { SPINE_TOOL_NAMES } from "../src/ports/index.js";
 import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
@@ -28,7 +35,8 @@ describe("BYOK wire allowlist", () => {
     expect(gatewayPolicy.authors.map(a => [a.id, a.context, a.prompt, a.completion])).toEqual([
       ["openai/gpt-5", 400000, 1.25, 10], ["openai/gpt-5-mini", 400000, 0.25, 2],
       ["anthropic/claude-sonnet-4.5", 200000, 3, 15], ["google/gemini-3.1-pro-preview", 200000, 2, 12],
-      ["qwen/qwen3-coder", 262144, 0.3, 1],
+      ["deepseek/deepseek-v4-pro", 262144, 1.3, 2.6], ["deepseek/deepseek-v4.1-flash", 262144, 0.14, 0.42],
+      ["z-ai/glm-5.3", 262144, 0.56, 1.76], ["qwen/qwen3-coder", 262144, 0.3, 1],
     ]);
     for (const pin of gatewayPolicy.authors) {
       const gateway = await resolveGateway("acme", { preset: "openrouter", model: pin.id }, {
@@ -193,11 +201,244 @@ describe("BYOK turns through the adapter and the SDK runner", () => {
   });
 });
 
+it("keeps grid order and normalizes simple rings at large drawing offsets", () => {
+  const grid = new GridPoints({ origin: { x: 5, y: 6, z: 2 }, rows: 2, cols: 3, dx: -2, dy: 4 });
+  expect(Array.from({ length: grid.count }, (_, i) => grid.at(i))).toEqual(
+    [[5, 6], [3, 6], [1, 6], [5, 10], [3, 10], [1, 10]].map(([x, y]) => ({ x, y, z: 2 })));
+  const [a, b, c, d] = [[0, 0], [6, 0], [6, 4], [0, 4]].map(([x, y]) => ({ x: 1e10 + x, y: 1e10 + y }));
+  const ring = (points: typeof a[]) => orientedRing({ points, closed: true });
+  expect(ring([a, d, c, b, a])).toEqual({ area: 24, points: [a, b, c, d] });
+  expect(ring([a, b, c, d])).toEqual({ area: 24, points: [a, b, c, d] });
+  expect(ring([a, c, b, d]).error).toMatch(/intersect/);
+  expect(ring([a, b, a, d]).error).toMatch(/overlap/);
+  expect(ring([a, a, b, c]).error).toMatch(/zero-length/);
+  expect(orientedRing({ points: [a, b, c], closed: false }).error).toMatch(/closed/);
+});
+
+it("indexes supplied bounds through read-only search and reconciles pages with exhaustive checks", async () => {
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  async function search(boxes: unknown[], offset = 0) {
+    const query = "sdk:clashes:" + JSON.stringify({ version: 1, units: "drawing", boxes, offset });
+    const result = await loop["dispatchAllowed"]("catalog_search", { query }, { session: { tenant_id: "fixture" } } as never);
+    return JSON.parse(result.content);
+  }
+  for (const dimensions of [2, 3]) {
+    const boxes = Array.from({ length: 32 }, (_, i) => {
+      const min = [i % 5 - 2, i % 7, i % 3].slice(0, dimensions);
+      return { id: "E" + i, min, max: min.map(x => x + 2) };
+    });
+    const expected = boxes.flatMap((a, i) => boxes.slice(i + 1).filter(b =>
+      a.min.every((lo, d) => Math.max(lo, b.min[d]) < Math.min(a.max[d], b.max[d])))
+      .map(b => [a.id, b.id].sort().join("/")));
+    const seen: string[] = [];
+    do {
+      const page = await search(boxes, seen.length);
+      expect(page).toMatchObject({ valid: true, preview_only: true, total: expected.length, dimensions });
+      expect(page).toEqual(await search([...boxes].reverse(), seen.length));
+      expect(page.pairs.length).toBe(Math.min(16, expected.length - seen.length));
+      seen.push(...page.pairs.map((pair: string[]) => pair.join("/")));
+      expect(page.next_offset).toBe(seen.length < expected.length ? seen.length : null);
+    } while (seen.length < expected.length);
+    expect(seen.sort()).toEqual(expected.sort());
+  }
+  const a = { id: "A", min: [0, 0], max: [2, 2] };
+  expect(await search([a, { id: "B", min: [2, 0], max: [4, 2] }])).toMatchObject({ total: 0, pairs: [] });
+  for (const invalid of [a, { ...a, id: "B", max: [0, 1] }, { id: "B", min: [0,0,0], max: [2,2,2] },
+    { ...a, id: "B", properties: "private" }]) {
+    const result = await search([a, invalid]);
+    expect(result.valid).toBe(false);
+    expect(JSON.stringify(result)).not.toContain("private");
+  }
+});
+
+it("checks operation proposals through read-only search before any CAD action", async () => {
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  const grid = { id: "grid", op: "geom.grid", args: { origin: { x: 0, y: 0 }, rows: 2, cols: 3, dx: 5, dy: 4 } };
+  const center = { id: "center", op: "geom.center", args: { points: { from: "grid.points" } } };
+  const circle = { id: "circle", op: "draw.circle", args: { center: { from: "center.center" }, radius: 1 } };
+  const area = { id: "area", op: "geom.area", args: { polyline: { closed: true,
+    points: [{ x: 0, y: 0 }, { x: 3, y: 0 }, { x: 0, y: 4 }] } } };
+  async function plan(nodes: unknown[], permissions = ["drawing.write"], units = "drawing") {
+    const query = "sdk:compose:" + JSON.stringify({ version: 1, host: "archicad", units, permissions, nodes });
+    const result = await loop["dispatchAllowed"]("catalog_search", { query }, { session: { tenant_id: "fixture" } } as never);
+    return JSON.parse(result.content);
+  }
+  const overflow = await loop["dispatchAllowed"]("catalog_search", {
+    query: 'sdk:compose:{"version":1,"host":"archicad","units":"drawing","permissions":[],"nodes":' +
+      JSON.stringify([grid]).replace('"dx":5', '"dx":1e500') + '}',
+  }, { session: { tenant_id: "fixture" } } as never);
+  expect(JSON.parse(overflow.content)).toMatchObject({ valid: false, path: "graph" });
+  expect(await plan([circle, center, grid])).toMatchObject({ proposal_only: true, valid: true,
+    order: ["grid", "center", "circle"], required_permissions: ["drawing.write"],
+    validate_after_resolution: ["circle.center", "center.points"] });
+  expect((await plan([center, grid, area], [])).preview).toEqual([
+    { id: "grid", count: 6, first: { x: 0, y: 0, z: 0 }, last: { x: 10, y: 4, z: 0 } },
+    { id: "center", center: { x: 5, y: 2, z: 0 } },
+    { id: "area", area: 6, units: "drawing^2" },
+  ]);
+  const large = { ...grid, args: { ...grid.args, rows: 1000, cols: 1000 } };
+  expect((await plan([large], [])).preview[0].count).toBe(1_000_000);
+  expect(await plan([large, center], [])).toMatchObject({ valid: false, path: "center.points" });
+  expect(await plan([{ ...grid, args: { ...grid.args, dx: 1e308 } }], [])).toMatchObject({ valid: false, path: "grid" });
+  const region = { id: "region", op: "draw.region", args: { outline: { from: "grid.points" } } };
+  expect(await plan([grid, region])).toMatchObject({ valid: false, path: "region", error: expect.stringContaining("perimeter") });
+  const crossed = [{ x: 0, y: 0 }, { x: 4, y: 3 }, { x: 0, y: 3 }, { x: 4, y: 0 }];
+  expect(await plan([{ ...region, args: { outline: crossed } }])).toMatchObject({ valid: false, path: "region" });
+  expect(await plan([{ ...grid, args: { ...grid.args, rows: 1, cols: 2 } }, region]))
+    .toMatchObject({ valid: false, path: "region.outline" });
+  expect(await plan([center, { ...grid, args: { ...grid.args, origin: { from: "center.center" } } }]))
+    .toMatchObject({ valid: false, error: expect.stringContaining("Cycle") });
+  expect(await plan([circle, center, grid], [])).toMatchObject({ valid: false, error: expect.stringContaining("drawing.write") });
+  expect(await plan([area, { ...circle, args: { center: { x: 0, y: 0 }, radius: { from: "area.area" } } }]))
+    .toMatchObject({ valid: false, path: "circle.radius", error: expect.stringContaining("units") });
+  expect(await plan([grid], [], "ft")).toMatchObject({ valid: false, path: "units" });
+  expect(await plan([grid, grid])).toMatchObject({ valid: false, path: "grid" });
+  expect(await plan([center])).toMatchObject({ valid: false, path: "center.points" });
+  expect(await plan([{ ...grid, args: { ...grid.args, rows: 0 } }])).toMatchObject({ valid: false, path: "grid.rows" });
+  expect(await plan([{ ...grid, op: "archicad.slab.create" }])).toMatchObject({ valid: false, path: "grid" });
+});
+
+it("returns versioned, host-filtered operation references without running tenant tools", async () => {
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  const source = readFileSync(new URL("../src/vendor/mushy-author/registry/pieces-registry.json", import.meta.url), "utf8");
+  const digest = createHash("sha256").update(source.replace(/\r\n/g, "\n")).digest("hex");
+  async function reference(query: string) {
+    const result = await loop["dispatchAllowed"]("catalog_search", { query }, {
+      session: { tenant_id: "fixture" },
+      catalogFor: async () => { throw new Error("unexpected tenant lookup"); },
+    } as never);
+    return JSON.parse(result.content);
+  }
+  for (const host of ["autocad", "archicad", "revit"] as const) {
+    const index = await reference("sdk:" + host);
+    const available = pieces.verbs.filter(v => v.hosts[host]?.status === "implemented");
+    expect(index.operations).toEqual(available.map(v => v.name));
+    for (const verb of available) {
+      const card = await reference("sdk:" + host + ":" + verb.name);
+      expect(card).toMatchObject({ reference_only: true, host, sha256: digest,
+        registryVersion: pieces.registryVersion, name: verb.name, binding: verb.hosts[host],
+        args: verb.args, returns: verb.returns });
+      const proposal = { version: pieces.registryVersion, host, units: "drawing",
+        permissions: ["drawing.read", "drawing.write"], nodes: [{ id: "example", op: verb.name, args: card.example_args }] };
+      expect(await reference("sdk:compose:" + JSON.stringify(proposal))).toMatchObject({ valid: true, order: ["example"] });
+      expect(card.binding.impl).toBeTruthy();
+      expect(Object.keys(card.example_args)).toEqual(expect.arrayContaining(verb.args.required));
+      for (const [, name] of JSON.stringify(card).matchAll(/"#\/types\/(\w+)"/g)) {
+        expect(card.types[name!]).toBeDefined();
+      }
+    }
+  }
+  for (const query of ["sdk:constructor", "sdk:archicad:archicad.slab.create", "sdk:autocad:draw.arc",
+    "sdk:revit:draw.line:extra", "sdk:revit:__proto__"]) {
+    expect(await reference(query)).toEqual(expect.objectContaining({ reference_only: true, error: expect.any(String) }));
+  }
+});
+
+it("finds catalog operations by task vocabulary while keeping exact names and tenant scope", async () => {
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  // Task vocabulary from server/catalog_tools.json, with competing single-term names.
+  const entries = [
+    ...Array.from({ length: 7 }, (_, i) => ({ name: "panel-" + i, description: "Panel labels" })),
+    { name: "autofill-string-targets", description: "Derive string targets from the drawing's panel polylines" },
+    { name: "list-drawing-entities", description: "List bounded drawing entity handles, layers and bounds for precise edits." },
+  ].map(entry => ({ ...entry, capabilities: ["drawing.read"], params_schema: { type: "object" } }));
+  async function search(query: string, catalog = entries) {
+    const result = await loop["dispatchAllowed"]("catalog_search", { query }, {
+      session: { tenant_id: "fixture" }, catalogFor: async () => catalog,
+    } as never);
+    return JSON.parse(result.content).matches as { name: string; params_schema?: unknown }[];
+  }
+  const matches = await search("Find a tool for panel polylines");
+  expect(matches).toHaveLength(5);
+  expect(matches[0]).toEqual(expect.objectContaining({ name: "autofill-string-targets", params_schema: { type: "object" } }));
+  expect(matches.slice(1).every(m => !m.params_schema)).toBe(true);
+  expect((await search("entity handles"))[0]?.name).toBe("list-drawing-entities");
+  expect((await search("panel-6"))[0]?.name).toBe("panel-6");
+  expect(await search("Find a tool for thermography")).toEqual([]);
+  expect(await search("entity handles", entries.slice(0, 7))).toEqual([]);
+  expect(await search("drawing.read")).toHaveLength(5);
+  expect(await search("drawing.write", [...entries, { ...entries[0]!, name: "drawing.write" }])).toEqual([]);
+});
+
+it("retains current parallel catalog results and only compacts earlier successful searches", async () => {
+  const outputs: string[][] = [];
+  const page = (name: string) => JSON.stringify({ matches: [{ name, description: "detail".repeat(1600) }] });
+  const batches = [["one", "two"], ["denied", "three"], ["one"]];
+  const executed: string[] = [];
+  const runner = new OpenAiConverseRunner({
+    grant: { kind: "api_key", apiKey: "fixture" }, apiKey: "fixture", model: "fixture",
+    identity: { provider: "openai_compatible" }, promptBudgetChars: 16000,
+    fetchImpl: async (_, init) => {
+      const items = JSON.parse(String(init?.body)).input as {type: string; output: string}[];
+      outputs.push(items.filter(i => i.type === "function_call_output").map(i => i.output));
+      const batch = batches.shift();
+      return Response.json({ status: "completed", output: batch
+        ? batch.map(query => ({ type: "function_call", name: "catalog_search",
+            call_id: query + outputs.length, arguments: JSON.stringify({ query }) }))
+        : [{ type: "message", content: [{ type: "output_text", text: "done" }] }] });
+    },
+  });
+  const input = {
+    directStudio: true, userMessage: "Find a panel", systemPrompt: "Use the catalog",
+    tools: { list: () => ["catalog_search"], execute: async (_: string, { query }: {query: string}) => {
+      executed.push(query);
+      return { content: page(query) };
+    } },
+    canUseTool: async (_: string, args: {query: string}) => args.query === "denied"
+      ? { behavior: "deny", message: page("denied") } : { behavior: "allow", updatedInput: args },
+  } as unknown as ConverseRunInput;
+  for await (const _ of runner.run(input)) { /* drain */ }
+  expect(executed).toEqual(["one", "two", "three", "one"]);
+  expect(outputs[1]).toEqual([page("one"), page("two")]);
+  expect(outputs[2]!.slice(2)).toEqual([page("denied"), page("three")]);
+  expect(outputs[3]![2]).toEqual(page("denied"));
+  expect(outputs[3]![4]).toEqual(page("one"));
+  for (const index of [0, 1, 3]) {
+    const summary = JSON.parse(outputs[3]![index]!);
+    expect(summary.ranked_names).toEqual([["one", "two", "", "three"][index]]);
+    expect(summary.omitted).toContain("catalog_search");
+  }
+});
+
+it("sends exactly the tools available to this Studio turn to a compatible model", async () => {
+  const requests: Array<{ tools: Array<{name:string}> }> = [];
+  const runner = new OpenAiConverseRunner({
+    grant:{kind:"api_key",apiKey:"fixture"}, apiKey:"fixture", model:"fixture",
+    identity:{provider:"openai_compatible"}, promptBudgetChars:16000,
+    fetchImpl:async (_url, init)=>{
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({status:"completed",output:[{type:"message",content:[{type:"output_text",text:"done"}]}]});
+    },
+  });
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  for (const [studioDirect,planMode,planApproved] of [
+    [true,false,false],[true,true,false],[true,true,true],[false,false,false],
+  ] as const) {
+    const tools=loop["buildExecutor"]({tenant_id:"demo",session_id:"session"} as never,
+      "turn",{} as never,async()=>{}, {studioDirect,planMode,planApproved,projectWithoutDrawing:false});
+    const expected=SPINE_TOOL_NAMES.filter(name=>{
+      if (name==="customize_platform") return !studioDirect;
+      if (name==="propose_plan") return planMode;
+      if (name==="finish_project" || name==="integration_import_original") return !planMode || planApproved;
+      return true;
+    });
+    const input = {directStudio:studioDirect,systemPrompt:"Test",userMessage:"Build a counter",tools,
+      canUseTool:async()=>({behavior:"deny",message:"no"})} as unknown as ConverseRunInput;
+    for await(const _ of runner.run(input)) { /* drain */ }
+    expect(requests.at(-1)?.tools.map(t=>t.name).sort()).toEqual(expected.sort());
+  }
+  expect(requests).toHaveLength(4);
+});
+
 it("loads the mounted build schema upfront only for direct Studio authoring", async () => {
   const options: Record<string, unknown>[] = [];
+  const servers: string[][] = [];
   const sdk = {
     tool: (name: string) => ({ name }),
-    createSdkMcpServer: () => ({ type: "sdk", name: "spine", instance: {} }),
+    createSdkMcpServer: ({ tools }: { tools: { name: string }[] }) => {
+      servers.push(tools.map(tool => tool.name));
+      return { type: "sdk", name: "spine", instance: {} };
+    },
     query(args: { options: Record<string, unknown> }) {
       options.push(args.options);
       return (async function* () {
@@ -223,11 +464,18 @@ it("loads the mounted build schema upfront only for direct Studio authoring", as
     } as unknown as ConverseRunInput;
     for await (const _ of runner.run(input)) { /* drain */ }
   }
+  expect(servers).toEqual([["author_tool"], ["author_tool"], []]);
   expect(options).toHaveLength(3);
   const [direct, other, absent] = options;
   expect(direct!.systemPrompt).not.toEqual(other!.systemPrompt);
   const prompt = String(direct!.systemPrompt);
   expect(prompt).toContain("Import plugin");
+  expect(prompt).toContain("If you see Compare saved revisions 3 and 2 in Full Studio");
+  expect(prompt).toContain("Use the requested numbers in order");
+  expect(prompt).toContain("Never ask for uploads, pasted code or another import");
+  expect(prompt).toContain("Only describe actual differences supported by shared excerpts or tool results");
+  expect(String(other!.systemPrompt)).not.toContain("Compare saved revisions");
+  expect(String(absent!.systemPrompt)).toContain("Compare saved revisions");
   expect(prompt).toContain("Import to this project");
   expect(prompt).toContain("project_material_context.imported_plugin_revision");
   expect(prompt).toContain("do not infer that nothing was imported");
@@ -268,4 +516,34 @@ it("reports linked grant kind without lease, account or secret material", async 
     resolved_grant_source: "tenant_linked", resolved_grant_kind: "api_key", input_tokens: 9,
   });
   expect(JSON.stringify(usage)).not.toContain("private-");
+});
+
+it("binds standalone Revit recipes before permission and rejects invented fields", async () => {
+  const checked: unknown[] = [];
+  const requests: any[] = [];
+  const runner = new OpenAiConverseRunner({
+    grant:{kind:"api_key",apiKey:"fixture"}, apiKey:"fixture", model:"fixture",
+    identity:{provider:"openai_compatible"},
+    fetchImpl:async (_, init)=>{
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({status:"completed",output:requests.length===1
+        ? [{confirmation_id:"invented"},{target:"archicad"},{target_tool_name:"edit"},{}].map((args,i)=>({
+          type:"function_call",name:"author_tool",call_id:String(i),arguments:JSON.stringify(args)}))
+        : [{type:"message",content:[{type:"output_text",text:"done"}]}]});
+    },
+  });
+  const description="Build a Revit plugin to report XY bounding box overlaps between selected closed footprints.";
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  for(const selectionBuild of [true,false]){
+    const tools=loop["buildExecutor"]({tenant_id:"demo",session_id:"session"} as never,
+      "turn",{} as never,async()=>{}, {studioDirect:true,planMode:false,planApproved:false,
+        projectWithoutDrawing:false,selectionBuild,revitRecipeRequest:description});
+    const input={directStudio:true,systemPrompt:"Test",userMessage:description,tools,
+      canUseTool:async(_:string,args:unknown)=>{checked.push(args);return {behavior:"deny",message:"no"};}} as unknown as ConverseRunInput;
+    for await(const _ of runner.run(input)) { /* drain */ }
+  }
+  expect(checked).toEqual([{description,target:"revit",mode:"build"}]);
+  const props=(i:number)=>requests[i].tools.find((t:{name:string})=>t.name==="author_tool").parameters.properties;
+  expect(props(0)).toEqual({});
+  expect(props(requests.length-1)).toHaveProperty("description");
 });

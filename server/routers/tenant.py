@@ -371,7 +371,8 @@ def grant_status(tenant=Depends(_require_grant_owner)):
     try:
         import requests
         import broker_client
-        r = requests.get(url, headers=broker_client.harness_headers(), timeout=30)
+        hdrs = {**broker_client.harness_headers(), **broker_client.openrouter_gateway_headers(str(tenant))}
+        r = requests.get(url, headers=hdrs, timeout=30)
     except Exception as exc:  # noqa: BLE001
         return _unreachable(f"harness request failed: {type(exc).__name__}")
     if r.status_code >= 500:
@@ -473,7 +474,8 @@ def gateway_models(preset: Literal["openrouter"] = "openrouter",
     if not url:
         return _unreachable("Model catalog unavailable")
     try:
-        response = requests.get(f"{url}/models?preset={preset}", headers=broker_client.harness_headers(),
+        hdrs = {**broker_client.harness_headers(), **broker_client.openrouter_gateway_headers(str(tenant))}
+        response = requests.get(f"{url}/models?preset={preset}", headers=hdrs,
                                 timeout=30, allow_redirects=False)
         if response.status_code != 200:
             return _gateway_rejection(response)
@@ -503,7 +505,8 @@ def model_route_status(tenant=Depends(_require_grant_owner)):
     try:
         import requests
         import broker_client
-        r = requests.get(url, headers=broker_client.harness_headers(), timeout=30)
+        hdrs = {**broker_client.harness_headers(), **broker_client.openrouter_gateway_headers(str(tenant))}
+        r = requests.get(url, headers=hdrs, timeout=30)
     except Exception as exc:  # noqa: BLE001
         return _unreachable(f"harness request failed: {type(exc).__name__}")
     if r.status_code >= 500:
@@ -526,10 +529,11 @@ def set_model_route(req: ModelRouteRequest, tenant=Depends(_require_grant_owner)
     try:
         import requests
         import broker_client
+        hdrs = {**broker_client.harness_headers(), **broker_client.openrouter_gateway_headers(str(tenant))}
         r = requests.put(
             url,
             json=req.model_dump(exclude_none=True),
-            headers=broker_client.harness_headers(),
+            headers=hdrs,
             timeout=30,
         )
     except Exception as exc:  # noqa: BLE001

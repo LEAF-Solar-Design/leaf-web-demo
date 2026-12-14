@@ -1823,18 +1823,41 @@ class BrokerExtractRequest(BaseModel):
     # curated library — via _resolve_upload_dwg, which applies the IDENTICAL
     # strictness. The two namespaces never cross-resolve.
     upload: bool = False
+    # Optional extraction format: None/"families" (legacy LISP families.txt) or
+    # "dxf" (AutoCAD DXFOUT -> shared dxf_intake.py for full G1+G2 fidelity).
+    format: Optional[str] = None
     # Required for live extraction under the PostgreSQL broker authority.
     ledger_event_key: Optional[str] = None
 
 
 def _broker_extract_fingerprint(req: BrokerExtractRequest) -> str:
-    canonical = json.dumps({
+    payload: Dict[str, Any] = {
         "tenant_id": req.tenant_id,
         "dwg": req.dwg,
         "upload": bool(req.upload),
         "operation": "extract",
-    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    }
+    if req.format:
+        payload["format"] = req.format
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _run_da_extract(da: Any, local: Path, req: BrokerExtractRequest) -> Dict[str, Any]:
+    if req.format == "dxf":
+        if not hasattr(da, "dwg_to_dxf"):
+            raise FileNotFoundError("APS dwg_to_dxf client is unavailable in the broker")
+        import dxf_intake
+        dxf_bytes = da.dwg_to_dxf(str(local), tenant_id=req.tenant_id)
+        intake = dxf_intake.parse_dxf_bytes(
+            dxf_bytes,
+            source_name=local.name,
+            include_model_entity_counts=True,
+        )
+        intake["convert_engine"] = "aps_dxfout"
+        intake["degraded"] = False
+        return intake
+    return da.extract(str(local))
 
 
 _DWG_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
@@ -2718,7 +2741,7 @@ def _broker_extract(req: BrokerExtractRequest) -> JSONResponse:
         )
     if _broker_store_mode() != "postgres":
         try:
-            intake = da.extract(str(local))
+            intake = _run_da_extract(da, local, req)
             commit_refusal = write_loop.fence_refusal() if req.upload else None
             if commit_refusal is not None:
                 env, status = _mutation_refused(
@@ -2868,7 +2891,7 @@ def _broker_extract(req: BrokerExtractRequest) -> JSONResponse:
                 )
                 terminal_status = DEFAULT_HTTP_STATUS[ErrorCode.APS_UNAVAILABLE]
             else:
-                intake = da.extract(str(local))
+                intake = _run_da_extract(da, local, req)
                 entry["usd_est"] = estimate
                 commit_refusal = (
                     write_loop.fence_refusal() if req.upload else None)

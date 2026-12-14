@@ -8,6 +8,7 @@ import { ConverseSdkRunner, type ConverseSdkRunnerOptions } from "./converseSdkR
 import { isLoopbackHostname, loopbackLlmAllowed, miniHostPermitted } from "./tenantProviderStore.js";
 
 interface OpenAiOptions {
+  catalogHistoryBytes?: number;
   direct?: Direct;
   apiKey: string;
   model: string;
@@ -108,10 +109,11 @@ export function converseProviderFromEnv(env: NodeJS.ProcessEnv):
 
 type Args = Record<string, unknown>;
 interface Tool {
+  boundRevitRequest?: string;
   name: string;
   description: string;
   shape: z.ZodRawShape;
-  handler(args: Args): Promise<{ content: { type: string; text?: string }[] }>;
+  handler(args: Args): Promise<{ isError?: boolean; content: { type: string; text?: string }[] }>;
 }
 interface Server {
   name: string;
@@ -224,20 +226,45 @@ export async function readResponseStream(body: ReadableStream<Uint8Array>,
 }
 
 async function functionOutput(call: FunctionCall, catalog: Map<string, { tool: Tool; qualified: string }>,
-  canUseTool: QueryOptions["canUseTool"]): Promise<string> {
+  canUseTool: QueryOptions["canUseTool"]): Promise<{ output: string; catalogSearch?: boolean }> {
   const entry = catalog.get(call.name);
-  if (!entry || !canUseTool) return "Tool unavailable";
+  if (!entry || !canUseTool) return { output: "Tool unavailable" };
   let args: Args;
   try {
     args = JSON.parse(call.arguments);
-    if (!args || typeof args !== "object" || Array.isArray(args)) return "Invalid tool arguments";
+    if (!args || typeof args !== "object" || Array.isArray(args)) return { output: "Invalid tool arguments" };
   } catch {
-    return "Invalid tool arguments";
+    return { output: "Invalid tool arguments" };
+  }
+  if (entry.tool.boundRevitRequest) {
+    // Never take revision, confirmation or host authority from a recipe call.
+    if (Object.keys(args).length) return { output: "This recipe takes no arguments. Call author_tool with {}." };
+    args = { description: entry.tool.boundRevitRequest, target: "revit", mode: "build" };
   }
   const permission = await canUseTool(entry.qualified, args);
-  if (permission.behavior !== "allow") return permission.message;
+  if (permission.behavior !== "allow") return { output: permission.message };
   const result = await entry.tool.handler(permission.updatedInput ?? args);
-  return result.content.filter(block => block.type === "text").map(block => block.text).join("\n");
+  const text = result.content.filter(block => block.type === "text").map(block => block.text).join("\n");
+  return { output: text, catalogSearch: !result.isError && entry.qualified === "mcp__spine__catalog_search" };
+}
+
+type CatalogPage = { item: { output: string }; summary: string; bytes: number };
+
+// Keep the original call and ranked names. Repeating it goes through authorization
+// again. Never summarize errors, permission responses or unrelated tool outputs.
+function catalogPage(item: { output: string }): CatalogPage | undefined {
+  const bytes = Buffer.byteLength(JSON.stringify(item.output));
+  if (bytes < 256) return;
+  try {
+    const data = JSON.parse(item.output);
+    if (!Array.isArray(data?.matches) || Object.keys(data).length !== 1 ||
+        !data.matches.every((m: unknown) => m && typeof m === "object" && "name" in m && typeof m.name === "string")) return;
+    const summary = JSON.stringify({
+      ranked_names: data.matches.map((m: { name: string }) => m.name),
+      omitted: "Repeat this catalog_search with the original arguments for current details and schema.",
+    });
+    if (Buffer.byteLength(JSON.stringify(summary)) < bytes) return { item, summary, bytes };
+  } catch { /* Unknown response format. Preserve it verbatim. */ }
 }
 
 const LLAMA_SCHEMA_MAX_DEPTH = 64;
@@ -301,7 +328,7 @@ function sanitizeSchemaNode(node: unknown, depth: number): unknown {
   return out;
 }
 
-export function createOpenAiSdkFacade(opts: OpenAiOptions) {
+export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRevitRequest?: string) {
   const endpoint = (opts.baseUrl ?? "https://api.openai.com/v1").replace(/\/$/, "") + "/responses";
   return {
     tool(name: string, description: string, shape: Tool["shape"], handler: Tool["handler"]): Tool {
@@ -318,7 +345,12 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions) {
         for (const tool of server.tools) {
           if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name)) continue;
           if (catalog.has(tool.name)) throw new Error("Duplicate OpenAI function name");
-          catalog.set(tool.name, { tool, qualified: `mcp__${server.name}__${tool.name}` });
+          const qualified = `mcp__${server.name}__${tool.name}`;
+          const bind = boundRevitRequest && !opts.direct && qualified === "mcp__spine__author_tool";
+          catalog.set(tool.name, { qualified, tool: bind ? {
+            ...tool, shape: {}, boundRevitRequest,
+            description: "Build the requested Revit recipe. Call with {}. Studio supplies the original request and host.",
+          } : tool });
         }
       }
       const tools = Array.from(catalog.values(), ({ tool }) => ({
@@ -331,6 +363,7 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions) {
       }
       const seen = new Set<string>();
       const input = await promptItems(prompt);
+      const pages: CatalogPage[] = [];
       const total: Usage = {};
       let turns = 0;
       const requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_OPENAI_REQUEST_TIMEOUT_MS;
@@ -477,10 +510,27 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions) {
           await executeCalls(calls, registry, options.canUseTool, seen, signal, input);
           continue;
         }
+        const priorPages = pages.length;
         for (const call of calls) {
           if (signal.aborted) throw new Error("OpenAI request failed (network)");
-          const output = await functionOutput(call, catalog, options.canUseTool);
-          input.push({ type: "function_call_output", call_id: call.call_id, output });
+          const { output, catalogSearch } = await functionOutput(call, catalog, options.canUseTool);
+          const item = { type: "function_call_output" as const, call_id: call.call_id, output };
+          if (opts.catalogHistoryBytes && catalogSearch) {
+            const page = catalogPage(item);
+            if (page) pages.push(page);
+          }
+          input.push(item);
+        }
+        // Every result in the newest parallel batch must be visible at least once.
+        if (opts.catalogHistoryBytes && pages.length > priorPages) {
+          let bytes = pages.reduce((sum, page) => sum + page.bytes, 0);
+          for (let i = 0; i < priorPages && bytes > opts.catalogHistoryBytes; i++) {
+            const page = pages[i]!;
+            page.item.output = page.summary;
+            const reduced = Buffer.byteLength(JSON.stringify(page.summary));
+            bytes -= page.bytes - reduced;
+            page.bytes = reduced;
+          }
         }
       }
       yield { type: "result", subtype: "error_max_turns", session_id, usage: total, num_turns: turns };
@@ -558,13 +608,16 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
     }
   }
 
-  private async *runInner(input: ConverseRunInput) {
+  private async *runInner(input: ConverseRunInput & { directStudio?: boolean }) {
     const { apiKey, model, fetchImpl, baseUrl, direct, requestTimeoutMs: explicitTimeoutMs, identity: _identity,
-      promptBudgetChars: _budget, ...hostOptions } = this.options;
+      promptBudgetChars: budget, ...hostOptions } = this.options;
     // A configured turn deadline also bounds each model request, so a long turn is never cut by
     // the shorter default request deadline. Unset keeps both defaults exactly.
     const requestTimeoutMs = explicitTimeoutMs
       ?? (hostOptions.turnTimeoutS !== undefined ? hostOptions.turnTimeoutS * 1000 : undefined);
+    const binding = input.tools as typeof input.tools & { boundRevitRequest?: string };
+    const request = !direct && input.directStudio && _identity?.provider === "openai_compatible"
+      ? binding.boundRevitRequest : undefined;
     yield* new ConverseSdkRunner({
       ...hostOptions,
       // The vendor's schema factory uses the one-argument record(value) signature.
@@ -572,8 +625,12 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
         z: { ...z, record: (value: z.ZodType) => z.record(z.string(), value) },
       })),
       sdkImport: async () => createOpenAiSdkFacade({
-        apiKey, model, fetchImpl, baseUrl, direct, ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
-      }),
-    }).run(input);
+        apiKey, model, fetchImpl, baseUrl, direct,
+        // Use the small-context history allowance as a conservative UTF-8 byte target for catalog replay.
+        ...(budget ? { catalogHistoryBytes: budget } : {}),
+        ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
+      }, request),
+    }).run(request ? { ...input, systemPrompt: input.systemPrompt +
+      "\nFor this standalone Revit recipe only, author_tool takes {}. Studio supplies all arguments, including the exact user message. Omit all fields." } : input);
   }
 }

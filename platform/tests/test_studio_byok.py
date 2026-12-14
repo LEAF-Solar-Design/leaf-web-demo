@@ -321,3 +321,192 @@ def test_hmac_key_loader_fails_closed(monkeypatch):
     monkeypatch.setattr(byok, "_hmac_cache", None)
     monkeypatch.setattr(byok, "_secrets_client_factory", lambda: Secrets("k" * 40))
     assert byok.fingerprint_hmac_key() == b"k" * 40
+
+
+class _OrbFakeKms:
+    def __init__(self) -> None:
+        self._blobs: dict[bytes, tuple[bytes, dict[str, str]]] = {}
+
+    def generate_data_key(self, *, KeyId: str, KeySpec: str, EncryptionContext: dict[str, str]):
+        assert KeySpec == "AES_256"
+        dk = os.urandom(32)
+        blob = os.urandom(24)
+        self._blobs[blob] = (dk, dict(EncryptionContext))
+        return {"Plaintext": dk, "CiphertextBlob": blob, "KeyId": KeyId}
+
+    def decrypt(self, *, CiphertextBlob: bytes, KeyId: str, EncryptionContext: dict[str, str]):
+        if CiphertextBlob not in self._blobs:
+            raise RuntimeError("unknown blob")
+        dk, ctx = self._blobs[CiphertextBlob]
+        if ctx != EncryptionContext:
+            raise RuntimeError("context mismatch")
+        return {"Plaintext": dk}
+
+
+class _OrbFakeResult:
+    def __init__(self, row):
+        self._row = row
+
+    def fetchone(self):
+        return self._row
+
+
+class _OrbFakeConn:
+    def __init__(self) -> None:
+        from psycopg import pq
+
+        class _Info:
+            transaction_status = pq.TransactionStatus.IDLE
+
+        self.info = _Info()
+        self.rows: dict[uuid.UUID, dict] = {}
+
+    def transaction(self):
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+    def execute(self, sql: str, params: tuple):
+        from datetime import datetime, timezone
+
+        text = " ".join(sql.split())
+        if text.startswith("INSERT INTO studio_openrouter_keys"):
+            org_id, ct, nonce, edk, kms_id, fp, last4 = params
+            now = datetime(2026, 12, 13, 22, 30, tzinfo=timezone.utc)
+            self.rows[org_id] = {
+                "ciphertext": ct,
+                "nonce": nonce,
+                "encrypted_data_key": edk,
+                "kms_key_id": kms_id,
+                "fingerprint_hmac": fp,
+                "last4": last4,
+                "updated_at": now,
+            }
+            return _OrbFakeResult({"last4": last4, "fingerprint_hmac": fp, "updated_at": now})
+        if text.startswith("SELECT last4, fingerprint_hmac, updated_at FROM studio_openrouter_keys"):
+            row = self.rows.get(params[0])
+            return _OrbFakeResult(None if row is None else {k: row[k] for k in ("last4", "fingerprint_hmac", "updated_at")})
+        if text.startswith("SELECT ciphertext, nonce, encrypted_data_key, kms_key_id FROM studio_openrouter_keys"):
+            return _OrbFakeResult(self.rows.get(params[0]))
+        if text.startswith("DELETE FROM studio_openrouter_keys"):
+            self.rows.pop(params[0], None)
+            return _OrbFakeResult(None)
+        raise AssertionError(f"unexpected SQL: {text}")
+
+
+class _OrbFakeResp:
+    def __init__(self, status_code: int, body) -> None:
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        if isinstance(self._body, Exception):
+            raise self._body
+        return self._body
+
+
+class _OrbFakeHttp:
+    def __init__(self, response) -> None:
+        self._response = response
+        self.calls: list[dict] = []
+
+    def post(self, url: str, **kwargs):
+        self.calls.append({"url": url, **kwargs})
+        if isinstance(self._response, Exception):
+            raise self._response
+        return self._response
+
+
+def test_openrouter_pkce_exchange_seal_decrypt_and_cross_org_isolation():
+    from leaf_platform import studio_byok, studio_openrouter_byok as orb
+
+    conn = _OrbFakeConn()
+    kms = _OrbFakeKms()
+    valid_verifier = "a" * 64
+    valid_key = "sk-or-v1-" + "9" * 40
+    http = _OrbFakeHttp(_OrbFakeResp(200, {"key": valid_key}))
+    org_a, org_b = uuid.uuid4(), uuid.uuid4()
+
+    status = orb.connect_pkce(conn, org_a, "auth_code_123", valid_verifier, kms=kms, hmac_key=b"k" * 32, http=http)
+    assert status["configured"] is True and status["last4"] == "9999"
+    assert valid_key not in str(status)
+    assert http.calls[0]["url"] == orb.OPENROUTER_EXCHANGE_URL
+    assert http.calls[0]["allow_redirects"] is False
+    assert orb.decrypt_for_turn(conn, org_a, kms=kms) == valid_key
+    assert orb.decrypt_for_turn(conn, org_b, kms=kms) is None
+
+    conn.rows[org_b] = dict(conn.rows[org_a])
+    with pytest.raises(studio_byok.ByokDecryptError):
+        orb.decrypt_for_turn(conn, org_b, kms=kms)
+
+    assert orb.delete_key(conn, org_a) == studio_byok.EMPTY_STATUS
+    assert orb.get_key_status(conn, org_a) == studio_byok.EMPTY_STATUS
+
+
+def test_openrouter_pkce_rejects_bad_inputs_and_upstream_errors_without_leaking():
+    from leaf_platform import studio_openrouter_byok as orb
+
+    valid_verifier = "a" * 64
+    with pytest.raises(orb.OpenRouterExchangeFormatError):
+        orb.exchange_pkce_code("code", "short")
+    with pytest.raises(orb.OpenRouterExchangeRejectedError) as exc_info:
+        orb.exchange_pkce_code(
+            "secret_code_xyz",
+            valid_verifier,
+            http=_OrbFakeHttp(_OrbFakeResp(401, {"error": "secret_code_xyz invalid"})),
+        )
+    assert "secret_code_xyz" not in str(exc_info.value)
+    with pytest.raises(orb.OpenRouterExchangeUnavailableError):
+        orb.exchange_pkce_code(
+            "code_123",
+            valid_verifier,
+            http=_OrbFakeHttp(_OrbFakeResp(200, {"key": "sk-ant-wrong-prefix-1234567890"})),
+        )
+
+
+def test_openrouter_pkce_http_routes_enforce_tls_no_store_and_metadata_only(monkeypatch):
+    from contextlib import contextmanager
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from leaf_platform import studio_byok, studio_byok_api
+
+    conn = _OrbFakeConn()
+    kms = _OrbFakeKms()
+    org_id = uuid.uuid4()
+    valid_verifier = "a" * 64
+    valid_key = "sk-or-v1-" + "9" * 40
+
+    @contextmanager
+    def _fake_connect():
+        yield conn
+
+    monkeypatch.setattr(studio_byok_api, "_connect", _fake_connect)
+    monkeypatch.setattr(studio_byok, "_default_kms", lambda: kms)
+    monkeypatch.setattr(studio_byok, "fingerprint_hmac_key", lambda: b"h" * 32)
+    monkeypatch.setattr(studio_byok, "_default_http", lambda: _OrbFakeHttp(_OrbFakeResp(200, {"key": valid_key})))
+
+    app = FastAPI()
+    app.include_router(studio_byok_api.router, prefix="/api")
+    app.dependency_overrides[studio_byok_api.get_org_id] = lambda: org_id
+    app.dependency_overrides[studio_byok_api.get_owner_write_org_id] = lambda: org_id
+    app.dependency_overrides[studio_byok_api.require_auth_when_live] = lambda: None
+
+    monkeypatch.delenv("LEAF_ALLOW_INSECURE_CREDENTIAL", raising=False)
+    res_http = TestClient(app, base_url="http://testserver").post(
+        "/api/studio/byok/openrouter/exchange", json={"code": "abc", "code_verifier": valid_verifier}
+    )
+    assert res_http.status_code == 400 and res_http.headers["cache-control"] == "no-store"
+
+    tls_client = TestClient(app, base_url="https://testserver")
+    res_get0 = tls_client.get("/api/studio/byok/openrouter")
+    assert res_get0.status_code == 200 and res_get0.json()["configured"] is False
+    assert tls_client.post("/api/studio/byok/openrouter/exchange", json={"code": "only"}).status_code == 422
+
+    res_ok = tls_client.post(
+        "/api/studio/byok/openrouter/exchange", json={"code": "auth_code_ok", "code_verifier": valid_verifier}
+    )
+    assert res_ok.status_code == 200 and res_ok.json()["configured"] is True and res_ok.json()["last4"] == "9999"
+    assert valid_key not in res_ok.text and res_ok.headers["cache-control"] == "no-store"
+
+    res_del = tls_client.delete("/api/studio/byok/openrouter")
+    assert res_del.status_code == 200 and res_del.json()["configured"] is False

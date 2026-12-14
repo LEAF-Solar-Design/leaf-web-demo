@@ -66,6 +66,7 @@ import { setCredentialMountAvailable } from '../lib/secretGuardTransport.js'
 import { useToastBus } from '../lib/notifications.js'
 import { CAM_FOCUS, pushOnOpen, useViewParamSeat } from '../lib/urlState.js'
 import { resolvePublishedCatalogTool } from './publishedCatalogTool.js'
+import { tourEntry } from '../tourEntry.js'
 import { track, setTourStep } from '../telemetry.js'
 import useBuildQueue from '../controllers/useBuildQueue.js'
 import useJobController from '../controllers/useJobController.js'
@@ -499,7 +500,7 @@ export default function ToolCast({
       if (!tourStartedRef.current) {
         tourStartedRef.current = true
         setTourStep(UNIFIED_TOUR_STEPS[0]?.id)
-        track('tour.started', { entry: 'deeplink' })
+        track('tour.started', tourEntry(window.location, window.navigator))
         track('tour.step_reached', { step_id: UNIFIED_TOUR_STEPS[0]?.id })
       }
       setTourOn(true)

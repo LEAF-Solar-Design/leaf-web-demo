@@ -1358,6 +1358,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     # Ephemeral, for author sub-calls during THIS turn only; every exit below
     # drops it (_release_cas, or the relay's _finalize_terminal).
     _register_turn_grant(tenant_id, session_id, turn_id, credential_grant)
+    harness_headers.update(broker_client.openrouter_gateway_headers(sess.get("org_id") or tenant_id))
     try:
         resp = requests.post(f"{harness_url}/turn", data=body,
                              headers=harness_headers,

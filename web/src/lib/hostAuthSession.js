@@ -55,8 +55,8 @@ export function createHostAuthSession({ channel, storage = browserStorage(), now
     snapshot() { attach(); return isBridgeRoute() ? current : Object.freeze({ mode: false, signedIn: false, account: null, generation: current.generation }) },
     subscribe(listener) { attach(); listeners.add(listener); return () => listeners.delete(listener) },
     signOut() { post('host_auth_signout') },
-    reauth() {
-      if (!isBridgeRoute() || !current.mode || reauthGeneration === current.generation) return
+    reauth(explicit = false) {
+      if (!isBridgeRoute() || !current.mode || (!explicit && reauthGeneration === current.generation)) return
       reauthGeneration = current.generation
       post('host_auth_reauth')
     },
@@ -70,6 +70,8 @@ export const isHostAuthMode = () => hostAuthState().mode
 export const subscribeHostAuth = (listener) => session.subscribe(listener)
 export const hostSignOut = () => session.signOut()
 export const hostReauth = () => session.reauth()
+// Only a deliberate palette click can repeat a request without a host reply.
+export const requestHostSignIn = () => session.reauth(true)
 
 export function readAuthClaims(storage) {
   if (defaultStorage(storage) && isHostAuthMode()) {

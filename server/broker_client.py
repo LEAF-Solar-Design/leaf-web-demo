@@ -39,6 +39,30 @@ def harness_headers() -> Dict[str, str]:
     return {"X-Harness-Secret": secret} if secret else {}
 
 
+def openrouter_gateway_headers(org_id: Optional[str]) -> Dict[str, str]:
+    """Resolve an org's PKCE-connected OpenRouter key into an ephemeral app->harness header.
+
+    Returns ``{}`` when no DB is configured, org_id is not a UUID, or no key is stored.
+    The key is never logged, persisted, or echoed."""
+    if not org_id:
+        return {}
+    try:
+        from uuid import UUID
+        parsed = UUID(str(org_id).strip())
+    except (ValueError, TypeError):
+        return {}
+    try:
+        import platform_link
+        if not platform_link._db_configured():
+            return {}
+        from leaf_platform import studio_openrouter_byok
+        with platform_link.platform_db().connection() as conn:
+            key = studio_openrouter_byok.decrypt_for_turn(conn, parsed)
+    except Exception:  # noqa: BLE001 - never leak key or block non-gateway turns
+        return {}
+    return {"X-Leaf-Gateway-Key": key} if key else {}
+
+
 class BrokerUnreachable(Exception):
     """The broker process could not be reached (connection/timeout)."""
 

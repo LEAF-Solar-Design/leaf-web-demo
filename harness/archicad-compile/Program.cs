@@ -91,6 +91,7 @@ static async Task<JObject> RunOnceAsync(string mode, string dir, string? argsPat
 var result = new JObject { ["mode"] = emulate ? "emulate" : mode };
 Archicad? ac = null;
 ArchicadEmulator? emulator = null;
+PreviewTransport? preview = null;
 try
 {
     var manifest = JObject.Parse(File.ReadAllText(Path.Combine(dir, "tool.json")));
@@ -145,7 +146,8 @@ try
                     ?? throw new InvalidOperationException("drawing seed must be a JSON object");
                 emulator.Seed(seed);
             }
-            ac = new Archicad(emulator);
+            preview = new PreviewTransport(emulator);
+            ac = new Archicad(preview);
         }
         else ac = new Archicad();
         var timeout = manifest["timeout_ms"]?.Value<int?>() ?? 60000;
@@ -188,6 +190,7 @@ return result;
 void AttachEmulator()
 {
     if (emulator == null) return;
+    if (preview != null) result["non_read_calls"] = preview.NonReadCalls;
     result["elements"] = JToken.Parse(emulator.SnapshotElements().ToJsonString());
     result["fidelity"] = JToken.Parse(emulator.SnapshotFidelity().ToJsonString());
 }
@@ -250,4 +253,19 @@ public sealed class ToolContext(Archicad ac, JObject args, CancellationToken can
     public CancellationToken Cancel { get; } = cancel;
     public void Log(string line) => Ac.Log(line);
 }
+// Count attempts before dispatch. A create followed by a delete leaves an empty
+// snapshot. Unknown commands and viewport changes are not proven reads.
+internal sealed class PreviewTransport(ArchicadEmulator inner) : ITransport
+{
+    private long _nonReadCalls;
+    public long NonReadCalls => System.Threading.Interlocked.Read(ref _nonReadCalls);
+
+    public System.Text.Json.Nodes.JsonNode Execute(string command, System.Text.Json.Nodes.JsonObject parameters)
+    {
+        if (command is not ("GetAttributesByType" or "GetElementsByType" or "GetSelectedElements" or "GetDetailsOfElements"))
+            System.Threading.Interlocked.Increment(ref _nonReadCalls);
+        return inner.Execute(command, parameters);
+    }
+}
+
 public sealed class ToolGlobals { public ToolContext Ctx { get; init; } = null!; }

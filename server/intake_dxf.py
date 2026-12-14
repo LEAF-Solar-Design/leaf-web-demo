@@ -388,8 +388,16 @@ def intake_to_dxf(intake: Dict[str, Any], *, fit_polylines: bool = False) -> byt
         h = _real_handle(tx.get("handle"), where, real)
         if h is not None:
             highest = max(highest, int(h, 16))
+        height = None
+        if "height" in tx and tx["height"] is not None:
+            height = _number(tx["height"], f"{where}.height")
+            if height <= 0:
+                _fail(f"{where}: height must be positive")
+        rot = None
+        if "rot" in tx and tx["rot"] is not None:
+            rot = _number(tx["rot"], f"{where}.rot")
         note_layer(layer)
-        kinds.append(("text", layer, kind, (x, y, z), value, normal, h))
+        kinds.append(("text", layer, kind, (x, y, z), value, normal, height, rot, h))
         kind_sources.append(tx)
         kind_properties.append([])  # TEXT carries no colour/linetype/lineweight round trip
     # W4g-3: circles and arcs (ADDITIVE fields, the browser engine's kinds).
@@ -727,19 +735,21 @@ def intake_to_dxf(intake: Dict[str, Any], *, fit_polylines: bool = False) -> byt
             if dimtype == "LINEAR":
                 out += ["50", _num(rotation), "100", "AcDbRotatedDimension"]
         else:
-            _, layer, kind, (x, y, z), value, normal, _ = row
+            _, layer, kind, (x, y, z), value, normal, height, rot, _ = row
             if normal is not None:
                 x, y, z = _wcs_to_ocs([x, y, z], normal)
             style = kind_sources[idx].get("style")
             style_groups = ["7", style] if style is not None else []
+            height_str = _num(height) if height is not None else TEXT_HEIGHT
+            rot_groups = ["50", _num(rot)] if (rot is not None and abs(rot) > 1e-6) else []
             if kind == "TEXT":
                 out += ["0", "TEXT", "5", h, "100", "AcDbEntity", "8", layer,
                         "100", "AcDbText", "10", _num(x), "20", _num(y), "30", _num(z),
-                        "40", TEXT_HEIGHT, "1", value, *style_groups, "100", "AcDbText"]
+                        "40", height_str, "1", value, *rot_groups, *style_groups, "100", "AcDbText"]
             else:
                 out += ["0", "MTEXT", "5", h, "100", "AcDbEntity", "8", layer,
                         "100", "AcDbMText", "10", _num(x), "20", _num(y), "30", _num(z),
-                        "40", TEXT_HEIGHT, "1", value, *style_groups]
+                        "40", height_str, "1", value, *rot_groups, *style_groups]
             if normal is not None:
                 out += _point_groups(normal, 210)
         source = kind_sources[idx]

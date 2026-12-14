@@ -1457,3 +1457,14 @@ def test_tenant_repo_busy_is_a_zero_charge_retryable_refusal(monkeypatch, body):
     assert wire["author_cost_usd"] == 0.0
     assert wire["error"]["retryable"] is True
     assert wire["error"]["message"].startswith("Build failed: the tool repository is busy")
+
+
+def test_local_model_offline_reports_safe_reason_only_for_typed_failure():
+    from customization_service import CustomizationService
+
+    failure = CustomizationService._harness_job_failure
+    body = {"errorCode": "local_model_unavailable", "message": "private upstream details"}
+    assert failure(_HarnessFailure(503, body)) == (
+        True, "The local model went offline. Retry the same request when it is back online.")
+    assert failure(_HarnessFailure(500, body)) == (True, None)
+    assert failure(_HarnessFailure(503, {"message": body["message"]})) == (True, None)

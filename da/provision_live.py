@@ -252,6 +252,7 @@ def main():
 
     ensure_bucket()
     ensure_activity(client.extract_activity_spec())
+    ensure_activity(client.dxfout_activity_spec())
     if with_dxf:
         ensure_activity(client.extract_dxf_activity_spec())
     if tools_path:

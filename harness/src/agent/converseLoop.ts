@@ -13,9 +13,14 @@
  * every tool execution; a deny becomes an isError result the model can relay.
  */
 
+import { clashPreview } from "./clashPreview.js";
+import { composeOperations } from "./composeOperations.js";
+import { operationReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { roofGrid } from "./roofGrid.js";
+import { isRevitStoreys, isRevitClashPreview } from "./revitRecipes.js";
+import { isSelectionRecipe, preserveSelectionRequest } from "./archicadRecipes.js";
+import { roofGrid, roofSetback } from "./roofGrid.js";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
 import { BuildPlan, PLAN_CONFIRMATION_TTL_S, PlanBuildRequest, Questions, TurnAnswers, planDigest, planModeEnabled } from "../ports/index.js";
 import { ProjectPhotoInspection, photoRequest, PHOTO_FAILURE } from "./projectPhotoInspection.js";
@@ -213,6 +218,39 @@ export interface HandleMessageResult {
 }
 
 type PreparedInput = ConverseMessageInput & { answerLines?: string[] };
+
+// Narrow discovery only for standalone Studio builds. Permission and dispatch
+// still use the ordinary executor, including the original selection request.
+function standaloneBuild(input: PreparedInput, target: "archicad" | "revit"): boolean {
+  const packet = input.contextPacket;
+  const hint = packet.classifier_hint as Record<string, unknown> | undefined;
+  return !input.images?.length && !input.confirm && !input.answers && !input.answerLines
+    && !packet.active_plugin && isStudioDirect(packet) && !planModeEnabled(packet)
+    && hint?.target === target && (!input.classifierHint || input.classifierHint.target === target);
+}
+
+export function selectionBuild(input: PreparedInput): boolean {
+  return !input.standardServicesContext && standaloneBuild(input, "archicad") && isSelectionRecipe(input.text);
+}
+
+export function storeyBuild(input: PreparedInput): boolean {
+  return standaloneBuild(input, "revit") && isRevitStoreys(input.text);
+}
+
+export function clashBuild(input: PreparedInput): boolean {
+  return standaloneBuild(input, "revit") && isRevitClashPreview(input.text);
+}
+
+// Keep service discovery intact on mounted turns while preserving exact recipe
+// descriptions for the normal permission check.
+export function compactRecipeBuild(input: PreparedInput): boolean {
+  return !input.standardServicesContext && (selectionBuild(input) || clashBuild(input) || storeyBuild(input));
+}
+
+const selectionTools = new Set<string>([
+  "author_tool", "ask_user", "request_confirmation", "author_stage_status", "job_status",
+]);
+
 
 // Several app conversations can share one drawing-keyed harness session.
 // Scope card lookup and revision history to the app session that presented them.
@@ -680,7 +718,12 @@ export class ConverseLoop {
         : `\n\n=== INTENT SIGNAL (advisory; a fast classifier's read, not an order) ===\n` +
           `target: ${intent.target}\n` +
           `If this disagrees with the message itself, trust the message.`;
-    return `${header}${signal}\n\n=== USER MESSAGE ===\n${input.text ?? ""}`;
+    const recipe = storeyBuild(input)
+      ? "\n\nFor this Revit building recipe, use the original user message verbatim as author_tool.description. Do not add dimensions, levels, materials or extra work."
+      : selectionBuild(input) || clashBuild(input)
+      ? "\n\nFor this read-only selection recipe, use the original user message verbatim as author_tool.description. Empty selection means zero results. Do not add extra measurements, other sources or drawing edits."
+      : "";
+    return `${header}${signal}${recipe}\n\n=== USER MESSAGE ===\n${input.text ?? ""}`;
   }
 
   // ------------------------------------------------------------------------- //
@@ -794,7 +837,10 @@ export class ConverseLoop {
         approvedPlanId,
         projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
         studioDirect: isStudioDirect(input.contextPacket),
-        roofRequest: input.text && roofGrid(input.text) ? input.text : undefined,
+        selectionBuild: !planMode && compactRecipeBuild(input),
+        selectionRequest: input.text ?? undefined,
+        revitRecipeRequest: !planMode && (storeyBuild(input) || clashBuild(input)) ? input.text ?? undefined : undefined,
+        roofRequest: input.text && (roofGrid(input.text) || roofSetback(input.text)) ? input.text : undefined,
         instantAssignment: input.instantAssignment,
         instantDrawingContext: input.instantDrawingContext,
         projectExecution: input.projectExecution,
@@ -1122,6 +1168,9 @@ export class ConverseLoop {
       approvedPlanId?: string;
       projectWithoutDrawing: boolean;
       studioDirect?: boolean;
+      selectionBuild?: boolean;
+      selectionRequest?: string;
+      revitRecipeRequest?: string;
       roofRequest?: string;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
@@ -1482,6 +1531,12 @@ export class ConverseLoop {
         return err("propose a plan first and wait for approval");
       }
       // Preserve unambiguous dimensions before gate consultation and idempotency hashing.
+      if (tool === "author_tool") args = preserveSelectionRequest(args, instant);
+      if (tool === "author_tool" && instant.revitRecipeRequest && args.target === "revit" &&
+          (args.mode === undefined || args.mode === "build") && args.target_tool_name === undefined &&
+          args.plan_confirmation_id === undefined && typeof args.description === "string" && args.description.trim()) {
+        args = { ...args, description: instant.revitRecipeRequest };
+      }
       if (tool === "author_tool" && instant.studioDirect && !instant.planMode && instant.roofRequest &&
           args.target === "branch" && args.mode !== "one_off" && typeof args.description === "string" &&
           args.description.trim()) {
@@ -1819,10 +1874,15 @@ export class ConverseLoop {
     };
 
     const names = SPINE_TOOL_NAMES.filter(name =>
+      (!instant.selectionBuild || selectionTools.has(name)) &&
       (instant.studioDirect !== true || name !== "customize_platform") &&
       (instant.planMode || name !== "propose_plan") &&
-      (!instant.planMode || instant.planApproved || name !== "finish_project"));
-    return { list: () => names, execute };
+      (!instant.planMode || instant.planApproved ||
+        (name !== "finish_project" && name !== "integration_import_original")));
+    const executor = { list: () => names, execute,
+      boundRevitRequest: instant.selectionBuild && instant.studioDirect && !instant.planMode
+        ? instant.revitRecipeRequest : undefined };
+    return executor;
   }
 
   /** Gate said allow — perform the tool's read/dispatch behavior. */
@@ -1910,6 +1970,10 @@ export class ConverseLoop {
         return err(integrationErrorMessage("unavailable"));
       case "catalog_search": {
         const query = String(args.query ?? "");
+        if (query.startsWith("sdk:clashes:")) return ok(JSON.stringify(clashPreview(query.slice(12))));
+        if (query.startsWith("sdk:compose:")) return ok(JSON.stringify(composeOperations(query.slice(12))));
+        const reference = operationReference(query);
+        if (reference) return ok(JSON.stringify(reference));
         const k = clampInt(args.k, 1, 20, 5);
         const ranked = rankCatalog(await ctx.catalogFor(), query).slice(0, k);
         const matches = ranked.map((entry, i) => ({
@@ -1923,6 +1987,17 @@ export class ConverseLoop {
       }
 
       case "drawing_state": {
+        if (args.what === "inspect" && typeof appRun.inspectDrawing === "function") {
+          const validOps = new Set(["layers", "blocks", "texts", "entities", "tables"]);
+          const rawOp = typeof args.op === "string" && validOps.has(args.op) ? args.op : "layers";
+          const fragment = await appRun.inspectDrawing(tenantId, ctx.session.drawing_id, {
+            op: rawOp as "layers" | "blocks" | "texts" | "entities" | "tables",
+            ...(typeof args.q === "string" && args.q ? { q: args.q } : {}),
+            ...(typeof args.layer === "string" && args.layer ? { layer: args.layer } : {}),
+            ...(typeof args.limit === "number" && Number.isFinite(args.limit) ? { limit: args.limit } : {}),
+          });
+          return ok(JSON.stringify(fragment));
+        }
         const what = args.what === "versions" || args.what === "checkout" ? args.what : "summary";
         const fragment = await appRun.getDrawingState(tenantId, ctx.session.drawing_id, what);
         return ok(JSON.stringify(fragment));
@@ -2674,6 +2749,8 @@ function argsSummary(tool: SpineToolName, args: Record<string, unknown>): string
     case "create_blank_drawing":
       return `new blank drawing (${String(args.target ?? "current_project")})`;
     case "catalog_search":
+      if (String(args.query ?? "").startsWith("sdk:clashes:")) return "check supplied element bounds";
+      if (String(args.query ?? "").startsWith("sdk:compose:")) return "check proposed CAD operations";
       return `query="${truncate(String(args.query ?? ""), 60)}"`;
     case "drawing_state":
       return `what=${String(args.what ?? "summary")}`;
@@ -3320,29 +3397,39 @@ function safeDeviceJson(content: string): unknown {
   try { return JSON.parse(content); } catch { return undefined; }
 }
 
-/** Deterministic catalog ranking: name hits weigh 3x description hits. */
+const CATALOG_FILLER = new Set([
+  "an", "and", "are", "can", "do", "find", "for", "from", "in", "is", "it", "me", "my",
+  "of", "on", "or", "please", "search", "that", "the", "this", "to", "tool", "tools", "with",
+]);
+
+/** Search only the current tenant's catalog. Prefer coverage, then stronger name matches. */
 function rankCatalog(entries: CapabilityEntry[], query: string): CapabilityEntry[] {
-  const tokens = query
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length > 1);
-  const score = (e: CapabilityEntry): { score: number; nameHits: number } => {
-    const name = String(e.name).toLowerCase();
-    const desc = String(e.description).toLowerCase();
-    let s = 0;
-    let nameHits = 0;
-    for (const t of tokens) {
-      if (name.includes(t)) {
-        s += 3;
-        nameHits += 1;
-      }
-      if (desc.includes(t)) s += 1;
+  const key = query.trim().toLowerCase();
+  if (!key) return [];
+  const words = (text: string) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u);
+  const terms = [...new Set(words(key).filter(t => t.length > 1 && !CATALOG_FILLER.has(t)))];
+  const capability = /^(drawing\.(read|write)|integration\.call:.+)$/.test(key);
+  const ranked = entries.map(entry => {
+    const name = String(entry.name).toLowerCase();
+    const exact = name === key;
+    if (capability) {
+      const tagged = Array.isArray(entry.capabilities) &&
+        entry.capabilities.some(tag => typeof tag === "string" && tag.toLowerCase() === key);
+      return { entry, exact: false, hits: Number(tagged), score: 0 };
     }
-    return { score: s, nameHits };
-  };
-  return entries
-    .map((e) => ({ e, ...score(e) }))
-    .filter(({ nameHits }) => nameHits > 0)
-    .sort((a, b) => b.score - a.score)
-    .map(({ e }) => e);
+    const description = new Set(words(String(entry.description ?? "")));
+    let hits = 0;
+    let score = 0;
+    for (const term of terms) {
+      const named = name.includes(term);
+      const described = description.has(term);
+      if (named || described) hits++;
+      if (named) score += 3;
+      if (described) score++;
+    }
+    return { entry, exact, hits, score };
+  });
+  return ranked.filter(r => r.exact || r.hits > 0)
+    .sort((a, b) => Number(b.exact) - Number(a.exact) || b.hits - a.hits || b.score - a.score)
+    .map(r => r.entry);
 }

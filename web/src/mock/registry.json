@@ -16,7 +16,7 @@
       "name": "highlight-panels-near-edge",
       "icon": "bulb",
       "version": "1.0.0",
-      "description": "Highlights panels whose centroid is within a given distance of the roof edge.",
+      "description": "Highlights panels whose centroid is within a given distance of the drawing bounds.",
       "kind": "script",
       "engine_op": "highlight_near_edge",
       "params": {

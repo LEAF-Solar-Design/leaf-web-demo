@@ -23,12 +23,14 @@ public sealed class RevitEmulator : ITransport
         public Pt End { get; set; }
         public double Thickness { get; init; }
         public double Height { get; init; }
+        public string? HostId { get; init; }
+        public double Width { get; init; }
         public double Diameter { get; init; }
         public double Level { get; set; }
         public bool Closed { get; init; }
         public bool Seeded { get; set; }
         public bool WasSeeded { get; init; }
-        public int PointCount => Type == "Wall" ? WallOutlinePoints : Points.Length;
+        public int PointCount => Type is "Wall" or "Window" ? WallOutlinePoints : Points.Length;
         public Element Translated(string id, double dx, double dy, double dz) => new()
         {
             UniqueId = id, Type = Type, LeafKind = LeafKind, Thickness = Thickness, Height = Height, Diameter = Diameter,
@@ -42,6 +44,8 @@ public sealed class RevitEmulator : ITransport
     private readonly object _gate = new();
     private readonly List<Element> _order = new();
     private readonly Dictionary<string, Element> _byId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _windowHosts = new(StringComparer.OrdinalIgnoreCase);
+    private List<string>? _selectedIds;
     private readonly List<string> _createdIds = new(), _updatedIds = new(), _erasedIds = new();
     private readonly List<(string Code, string Message)> _fidelity = new() { ("emulated_host", "Ran against the Studio Revit emulator, not Revit.") };
     private readonly HashSet<string> _fidelityKeys = new(StringComparer.Ordinal);
@@ -58,6 +62,8 @@ public sealed class RevitEmulator : ITransport
             {
                 "CreateWalls" => Create(command, parameters, "wallsData", "Wall"),
                 "CreateFloors" => Create(command, parameters, "floorsData", "Floor"),
+                "CreateFlatRoofs" => Create(command, parameters, "roofsData", "Roof"),
+                "CreateWindows" => Create(command, parameters, "windowsData", "Window"),
                 "CreateConduits" => Create(command, parameters, "conduitsData", "Conduit"),
                 "CreateModelLines" => Create(command, parameters, "linesData", "ModelLine"),
                 "GetElementsByType" => Ids(_order.Where(e => e.Type == Str(command, parameters, "elementType")).Select(e => e.UniqueId)),
@@ -93,8 +99,27 @@ public sealed class RevitEmulator : ITransport
                     pending.Add(element); points += element.PointCount;
                 }
             }
-            if (pending.Select(e => e.UniqueId).Concat(_byId.Keys).Distinct(StringComparer.OrdinalIgnoreCase).Count()
-                != pending.Count + _byId.Count) throw Bad(cmd, "duplicate element id in drawing seed");
+            var known = new HashSet<string>(_byId.Keys, _byId.Comparer);
+            foreach (var e in pending)
+                if (!known.Add(e.UniqueId)) throw Bad(cmd, "duplicate element id in drawing seed");
+
+            // Validate against the complete seed before publishing any geometry or selection.
+            if (seed.ContainsKey("selectedIds"))
+            {
+                var ids = Arr(cmd, seed, "selectedIds");
+                if (ids.Count > MaxElements) throw Cap();
+                var selected = new List<string>(ids.Count);
+                var seen = new HashSet<string>(_byId.Comparer);
+                foreach (var item in ids)
+                {
+                    var id = Text(cmd, item);
+                    if (string.IsNullOrWhiteSpace(id) || !known.TryGetValue(id, out var canonical))
+                        throw Bad(cmd, "selectedIds references an unknown element");
+                    if (!seen.Add(canonical)) throw Bad(cmd, "duplicate element in selectedIds");
+                    selected.Add(canonical);
+                }
+                _selectedIds = selected;
+            }
             foreach (var e in pending) Add(e, false);
         }
     }
@@ -120,17 +145,43 @@ public sealed class RevitEmulator : ITransport
     private JsonNode Create(string cmd, JsonObject p, string key, string type)
     {
         var data = Arr(cmd, p, key);
+        var newHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pending = new List<Element>();
         long points = 0;
         foreach (var item in data)
         {
             if (item is not JsonObject obj) throw Bad(cmd, "data entries must be objects");
-            var e = ParseElement(cmd, obj, type, NewId(), false);
+            var e = type == "Window" ? ParseWindow(cmd, obj) : ParseElement(cmd, obj, type, NewId(), false);
+            if (e.HostId is { } host && (_windowHosts.Contains(host) || !newHosts.Add(host)))
+                throw Bad(cmd, "only one centred window per wall is supported");
             if (_order.Count + pending.Count + 1 > MaxElements || _points + points + e.PointCount > MaxPoints) throw Cap();
             pending.Add(e); points += e.PointCount;
         }
         foreach (var e in pending) Add(e, true);
         return Ids(pending.Select(e => e.UniqueId));
+    }
+
+    private Element ParseWindow(string cmd, JsonObject obj)
+    {
+        if (!_byId.TryGetValue(Str(cmd, obj, "hostId"), out var wall) || wall.Type != "Wall")
+            throw Bad(cmd, "window host must be an existing wall");
+        var width = Num(cmd, obj, "width");
+        var height = Num(cmd, obj, "height");
+        var sill = Num(cmd, obj, "sill");
+        var level = wall.Level + sill;
+        var dx = wall.End.X - wall.Begin.X;
+        var dy = wall.End.Y - wall.Begin.Y;
+        var length = double.Hypot(dx, dy);
+        if (width <= 0 || height <= 0 || sill <= 0 || !double.IsFinite(length) || !double.IsFinite(level) ||
+            width >= length || sill + height >= wall.Height)
+            throw Bad(cmd, "window must fit inside the host wall");
+        var midX = wall.Begin.X + dx / 2;
+        var midY = wall.Begin.Y + dy / 2;
+        var halfX = dx / length * (width / 2);
+        var halfY = dy / length * (width / 2);
+        return new Element { UniqueId = NewId(), Type = "Window", HostId = wall.UniqueId,
+            Width = width, Height = height, Thickness = wall.Thickness, Level = level, Closed = true,
+            Begin = new Pt(midX - halfX, midY - halfY, level), End = new Pt(midX + halfX, midY + halfY, level) };
     }
 
     private Element ParseElement(string cmd, JsonObject obj, string type, string id, bool seeded)
@@ -151,14 +202,15 @@ public sealed class RevitEmulator : ITransport
                 Points = type == "Conduit" ? [begin, end] : [], Thickness = thickness, Height = height,
                 Diameter = diameter, Level = level, Seeded = seeded, WasSeeded = seeded };
         }
-        var raw = Arr(cmd, obj, type == "Floor" ? "outline" : obj.ContainsKey("coordinates") ? "coordinates" : "points");
+        var slab = type is "Floor" or "Roof";
+        var raw = Arr(cmd, obj, slab ? "outline" : obj.ContainsKey("coordinates") ? "coordinates" : "points");
         if (raw.Count > MaxPoints) throw Cap();
         var pts = raw.Select(node => Coord(cmd, node)).ToArray();
-        if (type == "Floor" && pts.Length > 1 && pts[0] == pts[^1]) pts = pts[..^1];
-        if (pts.Length < (type == "Floor" ? 3 : 2) || type == "Floor" && pts.Distinct().Count() < 3)
+        if (slab && pts.Length > 1 && pts[0] == pts[^1]) pts = pts[..^1];
+        if (pts.Length < (slab ? 3 : 2) || slab && pts.Distinct().Count() < 3)
             throw Bad(cmd, "insufficient distinct points");
-        var t = type == "Floor" ? Num(cmd, obj, "thickness") : 0;
-        if (type == "Floor" && t <= 0) throw Bad(cmd, "thickness must be positive");
+        var t = slab ? Num(cmd, obj, "thickness") : 0;
+        if (slab && t <= 0) throw Bad(cmd, "thickness must be positive");
         string? kind = null;
         if (type == "ModelLine")
         {
@@ -168,12 +220,13 @@ public sealed class RevitEmulator : ITransport
                 throw Bad(cmd, "invalid leafKind");
         }
         return new Element { UniqueId = id, Type = type, Points = pts, LeafKind = kind, Thickness = t, Level = level,
-            Closed = type == "Floor" || pts.Length >= 3 && pts[0].X == pts[^1].X && pts[0].Y == pts[^1].Y,
+            Closed = slab || pts.Length >= 3 && pts[0].X == pts[^1].X && pts[0].Y == pts[^1].Y,
             Seeded = seeded, WasSeeded = seeded };
     }
 
     private JsonNode Selection()
     {
+        if (_selectedIds != null) return Ids(_selectedIds);
         Note("emulated_selection", "GetSelectedElements: the emulator has no user selection, so it returned none.");
         return Ids([]);
     }
@@ -198,13 +251,17 @@ public sealed class RevitEmulator : ITransport
     {
         var ids = ReadIds(cmd, Arr(cmd, p, "elements"));
         var doomed = ids.Where(_byId.ContainsKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (_order.Any(e => e.HostId is { } host && doomed.Contains(host) && !doomed.Contains(e.UniqueId)))
+            throw Bad(cmd, "delete hosted windows together with their walls");
         foreach (var id in doomed)
         {
             var e = _byId[id]; _points -= e.PointCount; _byId.Remove(id);
-            _createdIds.Remove(id); _updatedIds.Remove(id);
+            if (e.HostId != null) _windowHosts.Remove(e.HostId);
+            _createdIds.Remove(e.UniqueId); _updatedIds.Remove(e.UniqueId);
             if (e.WasSeeded && !_erasedIds.Contains(id)) _erasedIds.Add(id);
         }
         _order.RemoveAll(e => doomed.Contains(e.UniqueId));
+        _selectedIds?.RemoveAll(doomed.Contains);
         return new JsonObject { ["executionResults"] = new JsonArray(ids.Select(id => (JsonNode)new JsonObject { ["success"] = doomed.Contains(id) }).ToArray()) };
     }
     private JsonNode Move(string cmd, JsonObject p)
@@ -220,6 +277,8 @@ public sealed class RevitEmulator : ITransport
             bool copy = copyNode is null ? false : copyNode is JsonValue cv && cv.TryGetValue<bool>(out var b)
                 ? b : throw Bad(cmd, "copy must be boolean");
             _byId.TryGetValue(id, out var target);
+            if (target?.HostId != null || _windowHosts.Contains(id))
+                throw Bad(cmd, "moving or copying hosted windows and their walls is not supported");
             if (copy && target is not null)
             {
                 newElements++; newPoints += target.PointCount;
@@ -253,19 +312,24 @@ public sealed class RevitEmulator : ITransport
     // Overlay snapshots project to XY [x,y]; element details (xyz) keep elevation as [x,y,z].
     private JsonObject Snapshot(Element e, bool xyz = false)
     {
-        Pt[] pts = e.Type == "Wall" ? WallOutline(e) : e.Points;
+        Pt[] pts = e.Type is "Wall" or "Window" ? WallOutline(e) : e.Points;
         Func<Pt, JsonArray> coord = xyz ? Triple : Pair;
         var obj = new JsonObject { ["uniqueId"] = e.UniqueId, ["type"] = e.Type,
             ["points"] = new JsonArray(pts.Select(p => (JsonNode)coord(p)).ToArray()),
             ["closed"] = e.Type is "Wall" or "Floor" || e.Closed, ["level"] = R(e.Level) };
         if (e.Type == "Wall") { obj["begin"] = coord(e.Begin); obj["end"] = coord(e.End); obj["thickness"] = R(e.Thickness); obj["height"] = R(e.Height); }
-        if (e.Type == "Floor") obj["thickness"] = R(e.Thickness);
+        if (e.Type == "Window")
+        {
+            obj["hostId"] = e.HostId; obj["width"] = R(e.Width); obj["height"] = R(e.Height);
+        }
+        if (e.Type is "Floor" or "Roof") obj["thickness"] = R(e.Thickness);
         if (e.Type == "Conduit") obj["diameter"] = R(e.Diameter);
         return obj;
     }
     private void Add(Element e, bool created)
     {
         _order.Add(e); _byId.Add(e.UniqueId, e); _points += e.PointCount;
+        if (e.HostId != null) _windowHosts.Add(e.HostId);
         if (created) _createdIds.Add(e.UniqueId);
     }
     private void Note(string code, string message)

@@ -341,7 +341,7 @@ C-2 (this change):
 | `run.interrupted` | the Esc ladder's running rung (the one interrupt gesture) | tool, elapsed_ms |
 | `run.reattached` | `useJobController` boot re-attach, ONLY for a still-running job (the only reattach:true site) | from (boot), job_age_s (from the inflight pointer's own ts) |
 | `agent.job_linked` | `App.onAttachAgentJob` | tool |
-| `tour.started` / `tour.step_reached` / `tour.exited` | tour deep-link mount effect + the entry button / DemoTour index changes / `App.onTourExit` | entry (deeplink/button) / step_id / at_step, completed |
+| `tour.started` / `tour.step_reached` / `tour.exited` | tour deep-link mount effect + the entry button / DemoTour index changes / `App.onTourExit` | entry (deeplink/button), optional studio_first_week (fixed public post code on /try deep links only, omitted for DNT and GPC) / step_id / at_step, completed |
 | `site.demo_viewed` | `site/intakeCache.loadDemoSolve` resolve (memoized: one per session; pre-auth allowlisted) | live_or_fallback (the loader's own degraded flag) |
 | `degraded.shown` | DegradedBanner mount | source (workspace/toolcast), never the free-text reason |
 | `drawing.version_navigated` | undo/redo success, History open, preview click | action (undo/redo/history/preview) |

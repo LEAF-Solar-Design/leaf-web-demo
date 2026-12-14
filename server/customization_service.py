@@ -2712,7 +2712,7 @@ class CustomizationService:
             )
         except ToolRecordFieldError as exc:
             raise CustomizationServiceError("record_fields_invalid", 503) from exc
-        result = self.stage_status_change(change)
+        result = self.stage_status_change(change, viewer_subject=getattr(tenant, "subject", None))
         if (result["status"] == "staged" and change.state is ChangeState.STAGED
                 and change.change_kind in {"create", "revise"}):
             # Advisory UI hint only; the delete route re-checks role, tenant and state.
@@ -3013,7 +3013,7 @@ class CustomizationService:
         probe = getattr(self.store, "change_set_deleted", None)
         return bool(probe and probe(tenant_id=change.tenant_id, change_set_id=change.change_set_id))
 
-    def stage_status_change(self, change: ChangeSet) -> dict[str, Any]:
+    def stage_status_change(self, change: ChangeSet, *, viewer_subject: str | None = None) -> dict[str, Any]:
         if self._change_deleted(change):
             # A deleted built tool reports only its tombstone: no receipt, source or plan.
             return {
@@ -3140,28 +3140,27 @@ class CustomizationService:
             if change.tool_target in _CAD_PACKAGE_ROOTS:
                 self._verified_record_fields(change, set())
                 result["package_path"] = receipt["package_path"]
-                if change.tool_target in _CAD_PACKAGE_ROOTS and change.state is ChangeState.PUBLISHED:
+                manifest = self._staged_tool(change)
+                # Plugins report the reviewed package. Its digest can differ from the preview.
+                publication = result.get("publication", {})
+                digest = publication.get("package_digest")
+                if change.state is ChangeState.PUBLISHED and digest:
                     from branch_tools import run_receipts, sync_receipts
-                    from branch_tools.vendor.cad_tool_package.runner import package_digest
 
-                    files, name = self._branch_package_files(change)
-                    manifest = json.loads(files["tool.json"])
-                    digest = package_digest(files)
                     try:
                         branch = run_receipts.stage_view(
-                            self.store, change.tenant_id, name, manifest["version"], digest,
+                            self.store, change.tenant_id, publication["name"], publication["version"], digest,
+                            viewer_subject=viewer_subject,
                         )
                     except Exception as exc:
                         _LOG.warning("run_receipt_read_unavailable: exception=%s", type(exc).__name__)
                         branch = None
                     if branch is None:
                         branch = sync_receipts.latest(
-                            self.store, change.tenant_id, name, manifest["version"], digest,
+                            self.store, change.tenant_id, publication["name"], publication["version"], digest,
                         )
                     if branch is not None:
                         result["branch"] = branch
-                else:
-                    manifest = self._staged_tool(change)
                 branch_result: dict[str, Any] = {"branch_package": manifest}
                 if model_id is not None:
                     branch_result["model_id"] = model_id
@@ -3309,6 +3308,8 @@ class CustomizationService:
             return True, cls._branch_failure_message(error["reason"], target=target)
         detail = error if isinstance(error, dict) else {}
         code = body.get("errorCode") or body.get("error_code") or detail.get("error_code")
+        if getattr(response, "status_code", None) == 503 and code == "local_model_unavailable":
+            return True, "The local model went offline. Retry the same request when it is back online."
         if getattr(response, "status_code", None) == 429 and code not in ("llm_quota_exhausted", "llm_rate_limited"):
             pinned = detail.get("message", body.get("message"))
             if isinstance(pinned, str) and cls._SDK_LIMIT.fullmatch(pinned):
@@ -3431,16 +3432,36 @@ class CustomizationService:
         try:
             import requests
             author_model = author_model_from_grant(credential_grant)
+            wire_description = description
+            if change.authority_session_id and change.authority_turn_id:
+                try:
+                    import drawing_profile
+                    import project_execution_context
+
+                    state = project_execution_context.drawing_state(
+                        change.authority_session_id,
+                        build_authority or change.authority_turn_id,
+                        tenant_id,
+                    )
+                    profile = (state.get("summary") or {}).get("profile") if isinstance(state, dict) else None
+                    if isinstance(profile, dict) and profile.get("counts"):
+                        facts = drawing_profile.format_drawing_facts(profile)
+                        if facts and "Drawing facts:" not in wire_description:
+                            wire_description = f"{wire_description}\n\n{facts}"
+                except Exception:  # noqa: BLE001 - drawing facts are additive context, never block staging
+                    pass
+            import broker_client
             response = requests.post(
                 f"{url}/author/stage", timeout=_harness_stage_timeout_s(),
                 headers={
                     "X-Harness-Secret": secret,
+                    **broker_client.openrouter_gateway_headers(tenant_id),
                     **({"X-Author-Services": "none"} if without_services else {
                         "X-Authority-Session-Id": change.authority_session_id,
                         "X-Authority-Turn-Id": build_authority or change.authority_turn_id,
                     } if change.authority_session_id and change.authority_turn_id else {}),
                 },
-                json={"tenant_id": tenant_id, "description": description, "changeSetId": change.change_set_id,
+                json={"tenant_id": tenant_id, "description": wire_description, "changeSetId": change.change_set_id,
                       "expectedBaseSha": change.base_commit, "platformRelease": change.desired_platform_release,
                       "workspaceContractDigest": change.workspace_contract_digest,
                       "idempotencyKey": change.idempotency_key,

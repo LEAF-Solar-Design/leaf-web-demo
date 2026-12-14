@@ -353,7 +353,10 @@ export class ConverseSdkRunner {
                   },
                 ));
               }
-              return target.createSdkMcpServer({ ...options, tools });
+              // The vendor builds its base catalog before applying Studio's per-turn
+              // restrictions. Keep the executor and permission checks authoritative.
+              const advertised = tools.filter(tool => names.includes(tool.name));
+              return target.createSdkMcpServer({ ...options, tools: advertised });
             };
             const value: unknown = Reflect.get(target, property);
             return typeof value === "function" ? value.bind(target) : value;

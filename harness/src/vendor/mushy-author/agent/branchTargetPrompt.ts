@@ -17,6 +17,9 @@ import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js
 import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 
+import { repositoryReader } from "../../../agent/repositoryReader.js";
+import { selectionProposal, archicadGuide } from "../../../agent/archicadRecipes.js";
+import { revitProposal } from "../../../agent/revitRecipes.js";
 import { roofProposal } from "../../../agent/roofGrid.js";
 import { compatibleBranchGuide } from "../../../agent/compatibleBranchGuide.js";
 import { integrationPrompt } from "../../../agent/integrationDefinitions.js";
@@ -516,21 +519,24 @@ export async function runBranchTargetSession(
     const archicad = input.target === "archicad";
     const revit = input.target === "revit";
     const targetLabel = archicad ? "Archicad" : revit ? "Revit" : "branch";
-    // A supported new layout needs no model call. Use the same package validator,
+    // A supported new recipe needs no model call. Use the same package validator,
     // vetted library injection, compiler and stage submission as the SDK.
-    if (!archicad && !revit && !input.revision) {
-      const grid = roofProposal(input.description, input.toolName ?? "roof-module-grid", process.env);
-      if (grid) {
-        await input.submitBranchToolProposal(grid);
-        return { preview: grid.description, telemetry: {
+    if (!input.revision) {
+      const recipe = archicad
+        ? selectionProposal(input.description, input.toolName)
+        : revit ? revitProposal(input.description, input.toolName)
+        : roofProposal(input.description, input.toolName ?? undefined, process.env);
+      if (recipe) {
+        await input.submitBranchToolProposal(recipe);
+        return { preview: recipe.description, telemetry: {
           turns: 0, input_tokens: 0, output_tokens: 0, models: [], total_cost_usd: 0,
         } };
       }
     }
-    // Keep the common prefix cacheable. Only compatible Branch routes get a task-selected suffix.
+    // Keep the common prefix cacheable. Only append static, target-specific guidance.
     const guide = !options.responses && !archicad && !revit && input.grant.kind === "api_key" && input.grant.baseUrl
       ? compatibleBranchGuide(input.description) : "";
-    const systemPrompt = archicad ? archicadTargetPrompt() : revit ? revitTargetPrompt() : input.systemPrompt + guide;
+    const systemPrompt = archicad ? archicadTargetPrompt() + archicadGuide(input.description) : revit ? revitTargetPrompt() : input.systemPrompt + guide;
     // Keep the SDK's heavy declaration graph out of the harness build.
     const sdk = options.responses ?? (options.sdkImport ? await options.sdkImport()
       : await import(["@anthropic-ai", "claude-agent-sdk"].join("/")) as BranchAuthorSdk);
@@ -547,17 +553,21 @@ export async function runBranchTargetSession(
     let lastRefusalRule: string | undefined;
     let lastCompile: BranchCompileFeedback | undefined;
     let submitCalls = 0;
+    const inspect = repositoryReader(input.fsTenantRepo,
+      input.grant.kind === "api_key" && Boolean(input.grant.baseUrl));
     const tools = [
-      sdk.tool("fs_tenant_repo", "Read-only repository inspection.", {
-        action: z.enum(["read", "list", "exists"]), path: z.string(),
+      sdk.tool("fs_tenant_repo", "Read-only. Prefer contains to narrow large results: list filters immediate names ignoring case, read returns numbered excerpts for literal case-sensitive matches. Omit contains for full source. For partial results repeat the same action, path and filter with next_cursor as cursor until null. Never treat excerpts or pages as complete files.", {
+        action: z.enum(["read", "list", "exists"]), path: z.string(), cursor: z.string().optional(), contains: z.string().optional(),
       }, async args => {
         try {
           const path = String(args.path);
-          if (args.action === "read") return reply(input.fsTenantRepo.readFile(path));
-          if (args.action === "list") return reply(input.fsTenantRepo.listDir(path || "."));
+          if (args.action === "read" || args.action === "list") return reply(inspect(args.action, path, args.cursor, args.contains));
           if (args.action === "exists") return reply(input.fsTenantRepo.exists(path));
           return reply("unknown read action", true);
-        } catch (error) { return reply(safeErrorMessage(error), true); }
+        } catch (error) {
+          const detail = safeErrorMessage(error);
+          return reply(detail.length <= 256 ? detail : "Repository inspection failed. Check the relative path.", true);
+        }
       }),
       // A raw shape is wrapped in a stripping object by the SDK. Preserve
       // unknown keys so the submission validator can refuse them with V2.

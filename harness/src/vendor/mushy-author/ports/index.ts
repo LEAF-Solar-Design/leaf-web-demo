@@ -1030,6 +1030,17 @@ export interface AppRunClient {
     drawingId: string,
     what: "summary" | "versions" | "checkout",
   ): Promise<Record<string, unknown>>;
+  /** GET /api/drawings/{id}/inspect — bounded read-only query across layers/blocks/texts/entities/tables. */
+  inspectDrawing?(
+    tenantId: string,
+    drawingId: string,
+    opts: {
+      op: "layers" | "blocks" | "texts" | "entities" | "tables";
+      q?: string;
+      layer?: string;
+      limit?: number;
+    },
+  ): Promise<Record<string, unknown>>;
   /** POST /api/author after the author_tool gate grants an approved request. */
   authorTool(
     tenantId: string,
