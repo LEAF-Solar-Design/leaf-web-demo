@@ -3,6 +3,7 @@
 // recast the ui-kit homepage copy (ui_kits/website/index.html) into the same
 // frame, sentence case, mono only for refs/revs/codes.
 import SheetFrame, { Dot, TrialCta, Chip, go } from './SheetFrame.jsx';
+import { PricingContact } from '../PricingContact.jsx';
 import { DemandCaptureCard } from '../../components/SessionGate.jsx';
 
 export const SHEET_CODES = ['l-000', 'g-000', 'a-101', 'a-102', 'e-401', 'c-201', 's-501'];
@@ -112,7 +113,7 @@ export function L000Sheet() {
           <div className="sheet-cta-row">
             <TrialCta />
             <Chip target="#g-000">See Branch for solar stringing ↓</Chip>
-            <span className="sheet-cta-note"><a href="/pricing">View current pricing</a></span>
+            <PricingContact compact />
           </div>
           <DeployedRow />
         </>
@@ -235,7 +236,7 @@ export function G000Sheet({ solve } = {}) {
           <div className="sheet-cta-row">
             <TrialCta />
             <Chip target="/try">Try it on this drawing</Chip>
-            <span className="sheet-cta-note"><a href="/pricing">View current pricing</a></span>
+            <PricingContact compact />
           </div>
           <DeployedRow />
         </>
@@ -311,7 +312,7 @@ export function A101Sheet() {
           <div className="sheet-cta-row">
             <TrialCta />
             <Chip target="#a-102">How Branch works ↓</Chip>
-            <span className="sheet-cta-note"><a href="/pricing">View current pricing</a></span>
+            <PricingContact compact />
           </div>
         </>
       }
@@ -383,7 +384,7 @@ export function A102Sheet() {
           <div className="sheet-cta-row">
             <TrialCta />
             <Chip target="#e-401">See the evidence ↓</Chip>
-            <span className="sheet-cta-note"><a href="/pricing">View current pricing</a></span>
+            <PricingContact compact />
           </div>
         </>
       }
@@ -470,7 +471,7 @@ export function E401Sheet({ stats, receipt } = {}) {
           <div className="sheet-cta-row">
             <TrialCta />
             <Chip target="#c-201">Pricing ↓</Chip>
-            <span className="sheet-cta-note"><a href="/pricing">View current pricing</a></span>
+            <PricingContact compact />
           </div>
         </>
       }
@@ -497,12 +498,11 @@ export function C201Sheet() {
         <>
           <div className="sheet-lede">
             <h1 className="sheet-headline">
-              Stop drafting what you should be <em>generating.</em>
+              Studio pricing and <em>team access</em>
             </h1>
-            <p className="sheet-sub">One number. It covers the tool, the evidence bundles, and
-              every rerun.</p>
+            <p className="sheet-sub">For a quote, include your CAD software, the number of people on your team and what you want to automate.</p>
           </div>
-          <p>Current pricing and trial terms are on the pricing page. <a href="/pricing">View current pricing</a></p>
+          <PricingContact />
           <div className="sheet-cta-row">
             <TrialCta />
             <DemandCaptureCard compact />
@@ -560,7 +560,7 @@ export function S501Sheet({ capabilities } = {}) {
           <div className="sheet-cta-row">
             <TrialCta />
             <Chip target="/try">Try it on this drawing</Chip>
-            <span className="sheet-cta-note"><a href="/pricing">View current pricing</a></span>
+            <PricingContact compact />
           </div>
         </>
       }
