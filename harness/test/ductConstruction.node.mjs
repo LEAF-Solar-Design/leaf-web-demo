@@ -111,11 +111,11 @@ test("400 mm review draws a connected perimeter, reuses exact output and protect
   assert.equal(first.returned.width_source, "explicit");
   assert.equal(first.returned.width_mm, 400);
   assert.equal(first.returned.reused_existing, false);
-  const edges = first.elements.filter(e => e.type === "Polyline" && e.layer === "A-DUCT-DRAFT");
-  const tags = first.elements.filter(e => e.type === "DBText" && e.layer === "A-TAG-DRAFT");
+  const edges = first.elements.filter(e => e.type === "Polyline" && e.layer === "A-DUCT");
+  const tags = first.elements.filter(e => e.type === "DBText" && e.layer === "A-TAG");
   assert.equal(edges.length, 24);
   assert.equal(tags.length, 8);
-  assert.equal(first.returned.added, edges.length + tags.length);
+  assert.equal(first.returned.added, edges.length + tags.length + 14);
   assert.equal(first.elements.length, first.returned.added);
   assert.deepEqual(first.delta.created.toSorted(), first.elements.map(e => e.handle).sort());
   perimeter(edges);
@@ -125,8 +125,8 @@ test("400 mm review draws a connected perimeter, reuses exact output and protect
   assert.ok(tags.every(t => t.height > 0 && Number.isFinite(t.height)));
 
   // Use actual host output, including text heights. Invented or default heights invalidate reuse.
-  seed.layers.push({ name: "A-DUCT-DRAFT" }, { name: "A-TAG-DRAFT" });
-  seed.polylines.push(...edges.map(({ layer, points }) => ({ layer, points, closed: false })));
+  seed.layers.push({ name: "A-TAG" });
+  seed.polylines.push(...first.elements.filter(e => e.type === "Polyline").map(({ layer, points, closed }) => ({ layer, points, closed: !!closed })));
   seed.texts = tags.map(({ layer, position, text, height }) => ({ layer, position, text, height }));
   const repeat = execute(seed, review);
   unchanged(repeat);
@@ -150,7 +150,29 @@ test("adjacent duplicate vertices do not make extra fittings or zero-length edge
   seed.polylines[3].points.unshift([14,5]);
   const doc = execute(seed, review);
   fittings(doc.returned);
-  const edges = doc.elements.filter(e => e.type === "Polyline");
+  const edges = doc.elements.filter(e => e.type === "Polyline" && e.layer === "A-DUCT");
   assert.equal(edges.length, 24);
   perimeter(edges);
+});
+
+test("reads the drawing width and draws seven boxed labels with leaders", () => {
+  const seed = drawing();
+  seed.layers.push({ name: "A-SIZE" });
+  const note = width => ({ layer: "A-SIZE", position: [0.8, 5.58], height: 0.2, text: width + " mm" });
+  for (const width of [400, 600]) {
+    seed.texts = [note(width)];
+    const doc = execute(seed, { review_copy: true });
+    assert.equal(doc.returned.width_source, "inferred");
+    assert.equal(doc.returned.width_mm, width);
+    assert.equal(doc.returned.added, 45);
+    const tags = doc.elements.filter(e => e.layer === "A-TAG");
+    assert.equal(tags.filter(t => t.type === "DBText").length, 7);
+    assert.equal(tags.filter(t => t.closed && t.points.length === 4).length, 7);
+    assert.equal(tags.filter(t => !t.closed && t.points?.length === 2).length, 7);
+    const half = width / 2000;
+    assert.ok(doc.elements.some(e => e.layer === "A-DUCT" && e.points.every(([x,y]) =>
+      x === 0 && Math.abs(Math.abs(y - 5) - half) < 0.000001)));
+  }
+  seed.texts = [note(400), { ...note(600), position: [1.9, 5.58] }];
+  unchanged(execute(seed, { review_copy: true }, false));
 });

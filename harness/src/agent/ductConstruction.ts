@@ -9,8 +9,8 @@ export function isDuctRequest(text: string) {
 export function ductProposal(description: string, name?: string) {
   if (!isDuctRequest(description)) return undefined;
   return {
-    name: name ?? "duct-draft", version: "1.1.0",
-    description: "Use open orthogonal supply polylines in metres. Confirm width in mm. Preview first, then enable review_copy to create outlines and tags on dedicated layers. If outputs changed, choose new layers.",
+    name: name ?? "supply-duct-review", version: "3.0.0",
+    description: "Use open orthogonal supply polylines in metres. Leave width blank to read size notes or supply mm. Preview first, then enable review_copy to create outlines and boxed tags on dedicated layers. If outputs changed, choose new layers.",
     params: recipe.params,
     returns: { type: "object" },
     capabilities: ["drawing.read", "drawing.write"],
