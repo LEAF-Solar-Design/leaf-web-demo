@@ -252,3 +252,28 @@ def test_require_operator_arms_the_egress_boundary(monkeypatch):
 
     asyncio.run(exercise_dependency())
     assert not guard.is_armed()
+
+
+# === Broker egress: the harness and broker URLs add only their configured host ===
+# Restored from the retired test_broker_egress_harness (git show 487d3726^, F168).
+import broker  # noqa: E402
+
+HARNESS_HOST = "harness.leaf-platform-staging.local"
+
+
+@pytest.fixture
+def _isolate_allowlist(monkeypatch):
+    monkeypatch.delenv("LEAF_AUTHOR_HARNESS_URL", raising=False)
+    monkeypatch.delenv("BROKER_URL", raising=False)
+    monkeypatch.setattr(broker, "ALLOWED_SUFFIXES", [".amazonaws.com"])
+
+
+@pytest.mark.usefixtures("_isolate_allowlist")
+@pytest.mark.parametrize("env_name", ["LEAF_AUTHOR_HARNESS_URL", "BROKER_URL"])
+def test_other_url_parts_do_not_allow_hosts(monkeypatch, env_name):
+    monkeypatch.setenv(
+        env_name,
+        f"https://user:password@{HARNESS_HOST}:8150/evil.example.com?next=evil.example.com#evil.example.com",
+    )
+    assert broker._egress_allowed(HARNESS_HOST)
+    assert not broker._egress_allowed("evil.example.com")

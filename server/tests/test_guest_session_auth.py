@@ -430,3 +430,500 @@ def test_local_login_non_loopback_cannot_spend_code(local_login_dir, local_login
     assert response.status_code == 403
     assert (local_login_dir / "login-code.sha256").is_file()
     assert not (local_login_dir / "login-code.failures").exists()
+
+
+# --------------------------------------------------------------------------- #
+# F168 (auth, tenancy, money): the free-trial start/claim HTTP surface and the
+# platform auth envelope. Restored from the retired test_studio_trial,
+# test_studio_trial_claim and test_auth_envelope (git show 487d3726^). The
+# in-memory ledger stands in for studio_credits; the routes and studio_trial run
+# for real.
+# --------------------------------------------------------------------------- #
+import uuid  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+from decimal import ROUND_CEILING, Decimal  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+from typing import Any, Dict, List, Optional  # noqa: E402
+
+from fastapi import HTTPException  # noqa: E402
+
+import platform_link  # noqa: E402
+import studio_trial  # noqa: E402
+import tenancy  # noqa: E402
+from envelopes import ErrorCode  # noqa: E402
+from test_auth import _ENV, _client, bearer, mint  # noqa: E402
+
+ORG_ID = "4f1c2d3e-0000-4000-8000-00000000a11e"
+ORG_A = "0a0a0a0a-0000-4000-8000-00000000000a"
+ORG_B = "0b0b0b0b-0000-4000-8000-00000000000b"
+DRAWING = "rooftop_demo"
+TRIAL_KEY = "sk-ant-trial-test-0123456789abcdefghijklmnop"
+GOOD_TOKEN = "turnstile-ok"
+MICRO = Decimal("0.000001")
+
+
+def _day() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _micro(value: Decimal) -> int:
+    return int(value.scaleb(6))
+
+
+@dataclass
+class FakeHold:
+    hold_id: str
+    guest_id: str
+    turn_ref: str
+    amount_usd: Decimal
+    created: float
+    caps: Dict[str, int]
+    settled_usd: Optional[Decimal] = None
+
+
+@dataclass(frozen=True)
+class FakeRefusal:
+    reason: str
+
+
+@dataclass
+class MemoryLedger:
+    guests: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    workspaces: Dict[str, studio_trial.Workspace] = field(default_factory=dict)
+    accounts: Dict[str, Dict[str, Decimal]] = field(default_factory=dict)
+    holds: Dict[str, FakeHold] = field(default_factory=dict)
+    counters: Dict[tuple, int] = field(default_factory=dict)
+    acceptances: List[Dict[str, Any]] = field(default_factory=list)
+
+    def consume_start(self, digest, limit):
+        assert len(digest) == 64
+        key = f"{_day()}:{digest}"
+        value = self.counters.get(("start", key), 0)
+        if value + 1 > limit:
+            return None
+        self.counters[("start", key)] = value + 1
+        return key
+
+    def refund_start(self, key):
+        if self.counters.get(("start", key), 0) >= 1:
+            self.counters[("start", key)] -= 1
+
+    def create_guest(self, guest_id, digest, ttl_s, granted_usd, *, terms=None):
+        assert isinstance(granted_usd, Decimal) and len(digest) == 64
+        self.guests[guest_id] = {"ip_hash": digest, "expires": time.time() + ttl_s,
+                                 "claimed": None}
+        if terms is not None:
+            self.acceptances.append({
+                "principal_kind": "guest", "principal_id": guest_id,
+                "context": "trial_start", "auto_renew_accepted": False,
+                "ip_hash": digest, "terms_version": terms.terms_version,
+                "privacy_version": terms.privacy_version})
+        self.accounts.setdefault(guest_id, {"granted": granted_usd, "settled": Decimal("0")})
+
+    def bind_workspace(self, guest_id, workspace):
+        self.workspaces[guest_id] = workspace
+
+    def lookup(self, guest_id):
+        guest, ws = self.guests.get(guest_id), self.workspaces.get(guest_id)
+        if guest is None or ws is None or guest["claimed"] or guest["expires"] <= time.time():
+            return None
+        return studio_trial.Binding(guest_id, ws.project_id, ws.drawing_id, ws.session_id)
+
+    def credit(self, guest_id, min_turn_usd):
+        account = self.accounts.get(guest_id)
+        if account is None:
+            zero = Decimal("0")
+            return studio_trial.CreditState(zero, zero, zero, min_turn_usd)
+        held = sum((h.amount_usd for h in self.holds.values()
+                    if h.guest_id == guest_id and h.settled_usd is None), Decimal("0"))
+        return studio_trial.CreditState(account["granted"], account["settled"], held,
+                                        min_turn_usd)
+
+    def reserve(self, guest_id, *, turn_ref, daily_caps, min_usd):
+        account = self.accounts.get(guest_id)
+        if account is None:
+            return FakeRefusal("insufficient_credit")
+        if any(h.turn_ref == turn_ref for h in self.holds.values()):
+            return FakeRefusal("turn_ref_used")
+        open_holds = [h for h in self.holds.values()
+                      if h.guest_id == guest_id and h.settled_usd is None]
+        if open_holds:
+            return FakeRefusal("turn_in_progress")
+        remaining = account["granted"] - account["settled"]
+        if remaining < min_usd:
+            return FakeRefusal("insufficient_credit")
+        amount = _micro(remaining)
+        keys = {f"{_day()}:{key}": _micro(limit) for key, limit in sorted(daily_caps)}
+        if any(self.counters.get(("usd", key), 0) + amount > limit
+               for key, limit in keys.items()):
+            return FakeRefusal("daily_cap")
+        for key in keys:
+            self.counters[("usd", key)] = self.counters.get(("usd", key), 0) + amount
+        hold = FakeHold(str(uuid.uuid4()), guest_id, turn_ref, remaining, time.monotonic(),
+                        {key: amount for key in keys})
+        self.holds[hold.hold_id] = hold
+        return hold
+
+    def settle(self, hold_id, usage_usd):
+        hold = self.holds[str(hold_id)]
+        if hold.settled_usd is not None:
+            return hold
+        charged = (hold.amount_usd if usage_usd is None
+                   else usage_usd.quantize(MICRO, rounding=ROUND_CEILING))
+        self.accounts[hold.guest_id]["settled"] += charged
+        for key, charged_micro in hold.caps.items():
+            self.counters[("usd", key)] += _micro(charged) - charged_micro
+        hold.settled_usd = charged
+        return hold
+
+    def sweep(self, older_than_s):
+        cutoff = time.monotonic() - older_than_s
+        stale = [h for h in self.holds.values() if h.settled_usd is None and h.created < cutoff]
+        return [self.settle(h.hold_id, None) for h in stale]
+
+
+class MemoryBackend:
+    name = "memory"
+
+    def __init__(self):
+        self.ledger = MemoryLedger()
+
+    def guest_count(self):
+        return len(self.ledger.guests)
+
+    def start_count(self, ip):
+        return self.ledger.counters.get(("start", f"{_day()}:{studio_trial.ip_hash(ip)}"), 0)
+
+
+class Fakes:
+    def __init__(self):
+        self.turnstile_calls: List[tuple] = []
+        self.provisioned: List[str] = []
+        self.workspaces: Dict[str, studio_trial.Workspace] = {}
+        self.turns: List[Dict[str, Any]] = []
+        self.turn_error: Optional[BaseException] = None
+        self.provision_error: Optional[BaseException] = None
+
+    def verify_turnstile(self, token, remote_ip):
+        self.turnstile_calls.append((token, remote_ip))
+        return token == GOOD_TOKEN
+
+    def provision(self, cfg, guest_id):
+        if self.provision_error is not None:
+            raise self.provision_error
+        self.provisioned.append(guest_id)
+        ws = studio_trial.Workspace(str(uuid.uuid4()), studio_trial.TRIAL_PROJECT_NAME,
+                                    cfg.sample_drawing_id, f"sess-{uuid.uuid4().hex}")
+        self.workspaces[ws.session_id] = ws
+        return ws
+
+    def start_turn(self, tenant_id, session_id, **kwargs):
+        self.turns.append({"tenant_id": tenant_id, "session_id": session_id, **kwargs})
+        if self.turn_error is not None:
+            raise self.turn_error
+        return f"turn-{len(self.turns)}"
+
+
+@pytest.fixture
+def env(monkeypatch):
+    for name in ("LEAF_TRIAL_CREDIT_USD", "LEAF_TRIAL_MIN_TURN_USD",
+                 "LEAF_TRIAL_GLOBAL_DAILY_USD", "LEAF_TRIAL_IP_DAILY_USD",
+                 "LEAF_TRIAL_STARTS_PER_IP_DAY", "LEAF_TRIAL_MODEL",
+                 "LEAF_TRIAL_SAMPLE_DRAWING_ID", "LEAF_TOOL_SANDBOX_PROVIDER",
+                 "LEAF_TRIAL_ALLOW_LOCAL_AUTHORING", "LEAF_TRIAL_SWEEP_INTERVAL_S",
+                 "LEAF_STUDIO_TERMS_VERSION", "LEAF_STUDIO_PRIVACY_VERSION"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    monkeypatch.setenv("LEAF_TRUST_FORWARDED_FOR", "1")
+    monkeypatch.setenv("LEAF_TRIAL_COOKIE_SECRET", "trial-cookie-secret-for-tests")
+    monkeypatch.setenv("LEAF_GUEST_SECRET", "guest-upload-secret-for-tests")
+    monkeypatch.setenv("LEAF_GUEST_CAP_HMAC_SECRET", "guest-cap-hmac-for-tests")
+    monkeypatch.setenv("LEAF_TURNSTILE_SECRET_KEY", "turnstile-secret-for-tests")
+    monkeypatch.setenv("LEAF_TRIAL_ANTHROPIC_API_KEY", TRIAL_KEY)
+    monkeypatch.setenv("LEAF_TRIAL_ORG_ID", ORG_ID)
+
+
+def _install(backend_obj) -> Fakes:
+    fakes = Fakes()
+    studio_trial.set_services(studio_trial.TrialServices(
+        ledger=backend_obj.ledger,
+        provision_workspace=fakes.provision,
+        verify_turnstile=fakes.verify_turnstile,
+        start_turn=fakes.start_turn,
+        read_versions=lambda cfg, b: {"active_tool_id": None, "built_tools": [],
+                                      "seen_project": b.project_id},
+        read_drawing=lambda cfg, b: {"intake": {"drawing": b.drawing_id}},
+        turn_context=lambda cfg, b, tier: (cfg.org_id, {"project_id": b.project_id}),
+    ))
+    return fakes
+
+
+@pytest.fixture
+def trial(env):
+    backend = MemoryBackend()
+    fakes = _install(backend)
+    yield backend, fakes, TestClient(app_module.app)
+    studio_trial.set_services(None)
+
+
+_ACCEPT = {"terms_accepted": True}
+
+
+def _start(client, ip="198.51.100.7", token=GOOD_TOKEN, cookie=None, terms=_ACCEPT):
+    headers = {"x-forwarded-for": ip}
+    if cookie:
+        headers["cookie"] = f"leaf_trial={cookie}"
+    return client.post("/api/trial/start", json={"turnstile_token": token, **terms},
+                       headers=headers)
+
+
+def test_rejected_turnstile_creates_nothing(trial):
+    backend, fakes, client = trial
+    for token in ("wrong-token", "   "):
+        response = _start(client, token=token)
+        assert response.status_code == 403
+        assert response.json()["code"] == "turnstile_failed"
+        assert "set-cookie" not in response.headers
+    assert [call[0] for call in fakes.turnstile_calls] == ["wrong-token"]  # blank never verified
+    assert backend.guest_count() == 0
+    assert backend.start_count("198.51.100.7") == 0
+    assert fakes.provisioned == []
+
+
+def test_fourth_start_from_one_ip_in_a_day_is_429(trial):
+    backend, fakes, client = trial
+    for _ in range(3):
+        assert _start(client, ip="203.0.113.9").status_code == 201
+    fourth = _start(client, ip="203.0.113.9")
+    assert fourth.status_code == 429
+    assert "set-cookie" not in fourth.headers
+    assert _start(client, ip="203.0.113.10").status_code == 201
+    assert len(fakes.provisioned) == 4
+    assert backend.start_count("203.0.113.9") == 3
+
+
+def test_trial_and_guest_upload_tokens_never_cross(monkeypatch, env):
+    # Same secret on both sides: only the signing domain keeps them apart.
+    monkeypatch.delenv("LEAF_TRIAL_COOKIE_SECRET")
+    guest_id = studio_trial.new_guest_id()
+    exp = int(time.time()) + 600
+    trial_token = studio_trial.sign_cookie(guest_id, exp)
+    assert studio_trial.verify_cookie(trial_token) == guest_id
+    assert studio_trial.verify_cookie(guest_uploads.mint_guest_session(guest_id, exp)) is None
+    assert guest_uploads.verify_guest_session(trial_token) is None
+    swapped = trial_token.replace(guest_id, studio_trial.new_guest_id())
+    assert studio_trial.verify_cookie(swapped) is None
+
+
+# POST /api/trial/claim: dual-credential gating (signed trial cookie + verified account).
+def _platform():
+    platform_link.platform_db()
+    from leaf_platform import deps as platform_deps  # noqa: PLC0415
+    from leaf_platform import store as platform_store  # noqa: PLC0415
+
+    return platform_deps, platform_store
+
+
+@dataclass
+class World:
+    bindings: Dict[tuple, str] = field(default_factory=dict)       # (org, binding) -> role
+    projects: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    sessions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+
+class ClaimMemoryBackend(MemoryBackend):
+    def __init__(self):
+        self.world = World()
+        self.ledger = MemoryLedger()
+
+    def seed_org(self, org_id):
+        pass
+
+    def seed_binding(self, org_id, role):
+        binding_id = str(uuid.uuid4())
+        self.world.bindings[(org_id, binding_id)] = role
+        return binding_id
+
+    def seed_trial_project(self):
+        pid = str(uuid.uuid4())
+        self.world.projects[pid] = {"org_id": ORG_ID, "name": f"trial {pid[:8]}", "active": None}
+        return pid
+
+    def seed_session(self, project_id, events):
+        sid = f"sess-{uuid.uuid4().hex}"
+        self.world.sessions[sid] = {"org_id": ORG_ID, "project_id": project_id,
+                                    "events": events}
+        return sid
+
+    def projects(self, org_id):
+        return [{"project_id": pid, "name": p["name"], "active": p["active"]}
+                for pid, p in self.world.projects.items() if p["org_id"] == org_id]
+
+
+def _install_identities(monkeypatch, backend_obj) -> Dict[str, str]:
+    """Bearer token -> verified binding, through the real get_write_actor."""
+    platform_deps, platform_store = _platform()
+    for org in (ORG_ID, ORG_A, ORG_B):
+        backend_obj.seed_org(org)
+    tokens: Dict[str, tuple] = {}
+    roles: Dict[str, str] = {}
+    ids: Dict[str, str] = {}
+    for token, org, role in (("tok-a", ORG_A, "owner"), ("tok-a-editor", ORG_A, "editor"),
+                             ("tok-b", ORG_B, "owner"), ("tok-viewer", ORG_A, "read_only"),
+                             ("tok-trial", ORG_ID, "owner")):
+        binding_id = backend_obj.seed_binding(org, role)
+        tokens[token] = (org, binding_id)
+        roles[binding_id] = role
+        ids[token] = binding_id
+
+    def verified_identity(authorization):
+        if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="missing bearer token")
+        token = authorization[len("Bearer "):]
+        if token == "tok-unbound":
+            raise HTTPException(status_code=403, detail="no active platform identity binding")
+        if token not in tokens:
+            raise HTTPException(status_code=401, detail="invalid token")
+        org, binding_id = tokens[token]
+        return SimpleNamespace(platform_tenant_id=uuid.UUID(org),
+                               binding_id=uuid.UUID(binding_id))
+
+    monkeypatch.setattr(platform_deps, "_verified_identity", verified_identity)
+    monkeypatch.setattr(platform_store, "active_identity_role",
+                        lambda org, binding_id: roles.get(str(binding_id)))
+    return ids
+
+
+def _install_services(backend_obj) -> List[tuple]:
+    calls: List[tuple] = []
+
+    def start_turn(tenant_id, session_id, **kwargs):
+        calls.append(("turn", tenant_id, session_id))
+        return "turn-x"
+
+    studio_trial.set_services(studio_trial.TrialServices(
+        ledger=backend_obj.ledger,
+        provision_workspace=lambda cfg, guest_id: pytest.fail("claim tests never provision"),
+        verify_turnstile=lambda token, ip: False,
+        start_turn=start_turn,
+        read_versions=lambda cfg, b: {"active_tool_id": None, "built_tools": []},
+        read_drawing=lambda cfg, b: {"intake": {"drawing": b.drawing_id}},
+        ensure_drawing=lambda org_id, drawing_id: calls.append(("drawing", org_id, drawing_id)),
+        turn_context=lambda cfg, b, tier: (cfg.org_id, {"project_id": b.project_id}),
+    ))
+    return calls
+
+
+@pytest.fixture
+def mclaim(env, monkeypatch):
+    memory_backend = ClaimMemoryBackend()
+    ids = _install_identities(monkeypatch, memory_backend)
+    calls = _install_services(memory_backend)
+    yield SimpleNamespace(backend=memory_backend, ids=ids, calls=calls,
+                          client=TestClient(app_module.app))
+    studio_trial.set_services(None)
+
+
+def _guest(backend, *, tools=(), active=None, change_sets=(), events=3):
+    """A live guest whose trial project holds ``tools`` and whose session has a
+    non-empty transcript; -> ids, cookie and the trial tool ids by version."""
+    guest_id = studio_trial.new_guest_id()
+    project_id = backend.seed_trial_project()
+    session_id = backend.seed_session(project_id, events)
+    backend.ledger.create_guest(guest_id, "a" * 64, 600, Decimal("0.25"))
+    backend.ledger.bind_workspace(guest_id, studio_trial.Workspace(
+        project_id, studio_trial.TRIAL_PROJECT_NAME, DRAWING, session_id))
+    cookie = studio_trial.sign_cookie(guest_id, int(time.time()) + 600)
+    return SimpleNamespace(guest_id=guest_id, project_id=project_id, session_id=session_id,
+                           cookie=cookie)
+
+
+def _claim(client, cookie=None, token: Optional[str] = "tok-a", body: Any = None,
+           headers: Optional[Dict[str, str]] = None):
+    sent = {"x-forwarded-for": "198.51.100.7"}
+    if cookie:
+        sent["cookie"] = f"leaf_trial={cookie}"
+    if token:
+        sent["authorization"] = f"Bearer {token}"
+    sent.update(headers or {})
+    if body is None:
+        return client.post("/api/trial/claim", headers=sent)
+    return client.post("/api/trial/claim", json=body, headers=sent)
+
+
+@pytest.mark.parametrize("kind", ["missing", "tampered", "expired", "guest_upload_token"])
+def test_claim_needs_a_valid_trial_cookie(mclaim, kind):
+    guest = _guest(mclaim.backend)
+    if kind == "missing":
+        token = None
+    elif kind == "tampered":
+        token = guest.cookie[:-4] + ("0000" if not guest.cookie.endswith("0000") else "1111")
+    elif kind == "expired":
+        token = studio_trial.sign_cookie(guest.guest_id, int(time.time()) - 1)
+    else:
+        token = guest_uploads.mint_guest_session(guest.guest_id, int(time.time()) + 600)
+    response = _claim(mclaim.client, token)
+    assert response.status_code == 401
+    assert response.json()["code"] == "trial_session_required"
+    assert mclaim.backend.projects(ORG_A) == []
+
+
+@pytest.mark.parametrize("token,status", [
+    (None, 401), ("tok-forged", 401), ("tok-unbound", 403), ("tok-viewer", 403)])
+def test_claim_needs_a_verified_owner_or_editor(mclaim, token, status):
+    guest = _guest(mclaim.backend)
+    response = _claim(mclaim.client, guest.cookie, token=token,
+                      headers={"x-org-id": ORG_B})  # ignored under live auth
+    assert response.status_code == status
+    assert mclaim.backend.projects(ORG_A) == [] and mclaim.backend.projects(ORG_B) == []
+    me = mclaim.client.get("/api/trial/me", headers={"cookie": f"leaf_trial={guest.cookie}"})
+    assert me.status_code == 200  # the guest is still unclaimed
+
+
+# Frozen HTTP status and envelope vocabulary for platform authentication.
+@pytest.fixture
+def live_auth(monkeypatch):
+    for name, value in _ENV.items():
+        monkeypatch.setenv(name, value)
+    tenancy.reset_store()
+    yield
+    tenancy.reset_store()
+
+
+def _auth_header(case: str):
+    if case == "missing":
+        return None, None
+    if case == "malformed":
+        value = "Basic sensitive-malformed-header"
+        return value, value
+    if case == "expired":
+        token = mint(exp_delta=-30)
+    elif case == "wrong_issuer":
+        token = mint(iss="https://wrong-issuer.example/")
+    elif case == "wrong_audience":
+        token = mint(aud="https://wrong-audience.example")
+    else:  # pragma: no cover
+        raise AssertionError(case)
+    return bearer(token), token
+
+
+@pytest.mark.usefixtures("live_auth")
+@pytest.mark.parametrize(
+    "case", ["missing", "malformed", "expired", "wrong_issuer", "wrong_audience"])
+def test_unauthenticated_matrix_has_exact_status_code_and_no_echo(case, capsys, caplog):
+    header, sensitive = _auth_header(case)
+    headers = {"Authorization": header} if header is not None else {}
+    response = _client().get("/api/session", headers=headers)
+    body = response.json()
+    assert response.status_code == 401
+    assert body["error"]["error_code"] == ErrorCode.UNAUTHENTICATED
+    assert body["error"]["retryable"] is False
+    assert body["degraded_mode"] is False
+    captured = capsys.readouterr()
+    observable = (
+        json.dumps(body) + captured.out + captured.err
+        + "".join(record.getMessage() for record in caplog.records)
+    )
+    if sensitive:
+        assert sensitive not in observable
