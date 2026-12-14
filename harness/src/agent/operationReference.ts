@@ -1,29 +1,21 @@
 import registry from "../vendor/mushy-author/registry/pieces-registry.json" with { type: "json" };
 import { PIECES_REGISTRY_SHA256, type PiecesHost } from "../vendor/mushy-author/registry/pieces.generated.js";
+import { LIBRARY_INDEX } from "./library/index.generated.js";
 
-const origin = { x: 0, y: 0 };
-const points = [origin, { x: 6, y: 0 }, { x: 6, y: 4 }, { x: 0, y: 4 }];
-const polyline = { points, closed: true };
-const id = "<selected-id>";
-const examples = new Map<string, object>([
-  ["layer.ensure", { name: "Survey" }],
-  ["draw.lwpolyline", { points, closed: true }],
-  ["draw.line", { start: origin, end: points[1] }],
-  ["draw.circle", { center: origin, radius: 3 }],
-  ["draw.arc", { center: origin, radius: 3, start_angle: 0, end_angle: 90 }],
-  ["draw.text", { text: "North", at: origin, height: 1 }],
-  ["draw.region", { outline: points }],
-  ["select.by_layer", { layer: "Survey" }],
-  ["select.by_kind", { kind: "line" }],
-  ["select.picked", {}],
-  ["entity.props", { id }],
-  ["entity.move", { ids: [id], dx: 2, dy: 0 }],
-  ["entity.delete", { ids: [id] }],
-  ["geom.grid", { origin, rows: 2, cols: 3, dx: 6, dy: 4 }],
-  ["geom.offset", { polyline, distance: 1 }],
-  ["geom.area", { polyline }],
-  ["geom.center", { points }],
-]);
+// The library index is the single source for example arguments and search keywords.
+// Built once at module load, keyed by SDK verb name (the entry's first alias); only
+// leaf.pieces.* entries that carry an example are referenceable.
+const examples = new Map<string, object>();
+const placeholders = new Map<string, string>();
+const keywords = new Map<string, string>();
+for (const entry of LIBRARY_INDEX.entries) {
+  const verb = entry.aliases?.[0];
+  const example = entry.examples?.[0];
+  if (!entry.id.startsWith("leaf.pieces.") || !verb || !example) continue;
+  examples.set(verb, example.args);
+  if (example.note) placeholders.set(verb, example.note);
+  if (entry.keywords?.length) keywords.set(verb, entry.keywords.join(" "));
+}
 
 // Include only the transitive types used by this contract. References stay relative
 // to the returned card, as they are in the source registry.
@@ -45,27 +37,9 @@ function referencedTypes(...schemas: unknown[]) {
   return Object.fromEntries(types);
 }
 
-// Static search hints only. The registry still determines which operations
-// exist on each host. Preview routes use supplied coordinates, never a drawing.
-const keywords = new Map<string, string>([
-  ["layer.ensure", "ensure layer layers missing create"],
-  ["select.by_layer", "select filter find layer layers"],
-  ["select.by_kind", "select filter find kind type types"],
-  ["select.picked", "selection selected picked current"],
-  ["entity.props", "inspect read properties property attributes colour color"],
-  ["entity.move", "translate translation move shift copy duplicate copies displacement vector"],
-  ["entity.delete", "remove erase delete"],
-  ["draw.lwpolyline", "polyline polylines path paths connected vertices"],
-  ["draw.line", "line lines segment segments straight"],
-  ["draw.circle", "circle circles circular radius diameter"],
-  ["draw.arc", "arc arcs sweep angles"],
-  ["draw.region", "region hatch filled fill outline polygon"],
-  ["draw.text", "text label labels annotation annotate"],
-  ["geom.grid", "grid array rows columns spacing lattice points"],
-  ["geom.center", "center centre midpoint bounding extents"],
-  ["geom.area", "area measure enclosed polygon footprint"],
-  ["geom.offset", "offset parallel buffer"],
-]);
+// Search hints come from the library index (above). The registry still determines
+// which operations exist on each host. Preview routes use supplied coordinates,
+// never a drawing.
 const previews = [
   { prefix: "sdk:groups:", terms: "group groups cluster clusters touching adjacent adjacency nearby connected gap neighbors neighbours",
     summary: "Group supplied boxes transitively by inclusive Euclidean gap. Includes touching." },
@@ -130,5 +104,5 @@ export function operationReference(query: string) {
   const { name, summary, args, returns, errors, idempotent } = entry;
   return { ...meta, host, name, summary, binding: entry.hosts[host], args, returns,
     types: referencedTypes(args, returns), errors, idempotent, example_args: example,
-    ...(name.startsWith("entity.") ? { placeholder: "Replace <selected-id> with a verified selection ID." } : {}) };
+    ...(placeholders.has(name) ? { placeholder: placeholders.get(name) } : {}) };
 }
