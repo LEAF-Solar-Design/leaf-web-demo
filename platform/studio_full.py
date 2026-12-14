@@ -55,6 +55,8 @@ class Access(BaseModel):
 
 
 _DURATION = timedelta(days=14)
+# Bounds studio_full_events growth per subject per UTC day.
+_EVENTS_PER_DAY = 100
 
 
 def _access(cur, actor: Actor, *, activate: bool = False) -> Access:
@@ -144,6 +146,22 @@ def record_event(body: Event, actor: Actor = Depends(_actor)) -> dict[str, bool]
     with db.cursor() as cur:
         _active_workspace(cur, actor)
         _ensure_row(cur, actor)
+        # Serialize concurrent posts for one subject on its grant row.
+        cur.execute(
+            "SELECT 1 FROM studio_full_access WHERE subject_digest=%s AND org_id=%s FOR UPDATE",
+            (actor.subject_digest, actor.org_id),
+        )
+        today = cur.execute(
+            "SELECT count(*) AS n FROM studio_full_events WHERE subject_digest=%s "
+            "AND occurred_at >= date_trunc('day', statement_timestamp() AT TIME ZONE 'UTC') "
+            "AT TIME ZONE 'UTC'",
+            (actor.subject_digest,),
+        ).fetchone()["n"]
+        if today >= _EVENTS_PER_DAY and not cur.execute(
+            "SELECT 1 FROM studio_full_events WHERE subject_digest=%s AND request_digest=%s",
+            (actor.subject_digest, digest),
+        ).fetchone():
+            raise HTTPException(429, "Too many Full Studio events")
         saved = cur.execute(
             "INSERT INTO studio_full_events(subject_digest,request_digest,event,reason) "
             "VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING occurred_at",
