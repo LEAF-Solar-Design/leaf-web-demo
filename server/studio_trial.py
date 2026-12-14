@@ -174,23 +174,42 @@ def _required_secret(*names: str) -> str:
 
 
 LOCAL_MINI = "local_mini"
+GATEWAY = "gateway"
 LOCAL_TURN_USD_DEFAULT = Decimal("0.05")
 ROUTE_PUT_TIMEOUT_S = 10.0
 _ROUTE_OK_TTL_S = 60.0
 _route_ok_until: Dict[str, float] = {}
+_gateway_route_ok_until: Dict[Tuple[str, str], float] = {}
 _route_lock = threading.Lock()
+_GATEWAY_MODEL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._:-]{0,63}")
+_GATEWAY_MODEL_MAX_CHARS = 128
 
 
 def trial_provider() -> str:
-    """LEAF_TRIAL_PROVIDER: "" (Leaf-paid Claude key, default) or "local_mini"
-    (the Mac mini model through the harness model route). Anything else is a
-    503, never a silent fallback to the paid key."""
+    """LEAF_TRIAL_PROVIDER: "" (Leaf-paid Claude key, default), "local_mini"
+    (the Mac mini model through the harness model route) or "gateway" (Claude
+    through the harness's OpenRouter gateway preset, metered per turn).
+    Anything else is a 503, never a silent fallback to the paid key."""
     raw = (os.environ.get("LEAF_TRIAL_PROVIDER") or "").strip().lower()
     if raw in ("", "claude"):
         return ""
     if raw == LOCAL_MINI:
         return LOCAL_MINI
-    raise _unavailable("LEAF_TRIAL_PROVIDER must be empty or local_mini")
+    if raw == GATEWAY:
+        return GATEWAY
+    raise _unavailable("LEAF_TRIAL_PROVIDER must be empty, local_mini or gateway")
+
+
+def trial_gateway_model() -> str:
+    """LEAF_TRIAL_GATEWAY_MODEL: the server-owned OpenRouter model id for the
+    gateway provider (the client never supplies it). Fails closed (503) when
+    unset or not shaped like an OpenRouter id."""
+    model = (os.environ.get("LEAF_TRIAL_GATEWAY_MODEL") or "").strip()
+    if not model:
+        raise _unavailable("LEAF_TRIAL_GATEWAY_MODEL is not set")
+    if len(model) > _GATEWAY_MODEL_MAX_CHARS or not _GATEWAY_MODEL_RE.fullmatch(model):
+        raise _unavailable("LEAF_TRIAL_GATEWAY_MODEL is not an OpenRouter model id")
+    return model
 
 
 def local_turn_usd() -> Decimal:
@@ -226,6 +245,37 @@ def ensure_local_route(org_id: str) -> None:
         _route_ok_until[org_id] = now + _ROUTE_OK_TTL_S
 
 
+def ensure_gateway_route(org_id: str, model: str) -> None:
+    """PUT the fixed OpenRouter gateway preset with the server-owned model for the
+    Trial Service Org on the harness (the client never supplies a URL, model or
+    key; the per-tenant OpenRouter key lives in the harness). Cached briefly per
+    (org, model). 503, uncharged, when the harness cannot honour it."""
+    cache_key = (org_id, model)
+    now = time.monotonic()
+    with _route_lock:
+        if _gateway_route_ok_until.get(cache_key, 0.0) > now:
+            return
+    base = (os.environ.get("LEAF_AUTHOR_HARNESS_URL") or "").rstrip("/")
+    if not base:
+        raise _unavailable("LEAF_AUTHOR_HARNESS_URL is not set")
+    import broker_client  # noqa: PLC0415
+    import urllib.parse  # noqa: PLC0415
+
+    url = f"{base}/model-route/{urllib.parse.quote(str(org_id), safe='')}"
+    try:
+        # The harness reads a flat body: ``choice`` must be a string (server.ts).
+        r = requests.put(url, json={"choice": GATEWAY, "preset": "openrouter", "model": model},
+                         headers=broker_client.harness_headers(), timeout=ROUTE_PUT_TIMEOUT_S)
+        ok = r.status_code == 200 and r.json().get("choice") == GATEWAY
+    except (requests.RequestException, ValueError, AttributeError):
+        ok = False
+    if not ok:
+        raise TrialError(503, "trial_unavailable",
+                         "the free trial model is unavailable; try again", retryable=True)
+    with _route_lock:
+        _gateway_route_ok_until[cache_key] = now + _ROUTE_OK_TTL_S
+
+
 def trial_api_key() -> str:
     """The Leaf-paid trial key. In memory only; never logged or returned."""
     return _required_secret("LEAF_TRIAL_ANTHROPIC_API_KEY")
@@ -235,7 +285,14 @@ def guest_authoring_allowed() -> bool:
     """Authored execution stays blocked for guests without a real sandbox.
 
     Tools run in the harness and broker, not in this app container, so the app
-    may attest the harness sandbox with LEAF_TRIAL_AUTHORING_SANDBOX=e2b."""
+    may attest the harness sandbox with LEAF_TRIAL_AUTHORING_SANDBOX=e2b.
+    Off on the gateway provider: its author policy does not cover the trial model,
+    so a guest build would fail mid-turn."""
+    try:
+        if trial_provider() == GATEWAY:
+            return False
+    except TrialError:
+        return False   # a misconfigured provider never widens the tier
     for name in ("LEAF_TOOL_SANDBOX_PROVIDER", "LEAF_TRIAL_AUTHORING_SANDBOX"):
         if (os.environ.get(name) or "").strip().lower() == "e2b":
             return True
@@ -1261,8 +1318,12 @@ def start_trial(cfg: TrialConfig, *, turnstile_token: Any, remote_ip: str,
             or len(turnstile_token) > MAX_TURNSTILE_TOKEN_CHARS):
         raise TrialError(403, "turnstile_failed", "the challenge was not completed")
     _cookie_secret()  # fail closed before any write when the cookie cannot be signed
-    if trial_provider() != LOCAL_MINI:
-        trial_api_key()   # a trial that cannot run a turn must not take a start
+    provider = trial_provider()
+    # A trial that cannot run a turn must not take a start.
+    if provider == GATEWAY:
+        trial_gateway_model()
+    elif provider != LOCAL_MINI:
+        trial_api_key()
     digest = ip_hash(remote_ip)
     svc = services()
     if svc.verify_turnstile(turnstile_token, remote_ip) is not True:
@@ -1354,12 +1415,16 @@ def parse_usage_usd(raw: Any) -> Optional[Decimal]:
 
 
 def terminal_settler(ledger: Any, hold_id: Any, *,
-                     flat_usd: Optional[Decimal] = None) -> Callable[[str, Dict[str, Any], str], None]:
+                     flat_usd: Optional[Decimal] = None,
+                     metered_strict: bool = False) -> Callable[[str, Dict[str, Any], str], None]:
     """The ``on_terminal`` callback: settle once from ``total_cost_usd``.
 
     Reads the usage dict directly (never the ledger record's ``usd_est``, which
     defaults to 0.0). Missing or malformed usage settles the full hold and
-    alarms. Never raises: the session CAS release must always follow.
+    alarms. With ``metered_strict`` (gateway turns) a partial meter, reported as
+    ``usage_incomplete`` or ``cost_source == "unknown"``, also settles the full
+    hold, so lost step usage never under-charges. Never raises: the session CAS
+    release must always follow.
     """
     lock = threading.Lock()
     fired = [False]
@@ -1375,6 +1440,11 @@ def terminal_settler(ledger: Any, hold_id: Any, *,
             if flat_usd is not None:
                 # Local model: no provider cost. A turn that ended in error is free.
                 usage_usd = Decimal("0") if stop_reason == "error" else flat_usd
+            elif metered_strict and isinstance(usage, dict) and (
+                    usage.get("usage_incomplete") is True or usage.get("cost_source") == "unknown"):
+                _alarm("trial_turn_usage_incomplete", turn_id=turn_id, hold_id=hold_id,
+                       stop_reason=stop_reason)
+                usage_usd = None
             elif usage_usd is None:
                 _alarm("trial_turn_missing_usage", turn_id=turn_id, hold_id=hold_id,
                        stop_reason=stop_reason)
@@ -1443,11 +1513,17 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
     and settle on every path. Raises ``TrialError`` on refusal."""
     import turn_runner  # noqa: PLC0415
 
-    local = trial_provider() == LOCAL_MINI
-    key = None if local else trial_api_key()
+    provider = trial_provider()
+    local = provider == LOCAL_MINI
+    gateway = provider == GATEWAY
+    # Gateway turns carry no key: the harness holds the org's OpenRouter key.
+    key = None if (local or gateway) else trial_api_key()
     flat_usd = local_turn_usd() if local else None
     if local:
         ensure_local_route(cfg.org_id)   # before any hold: a refusal is uncharged
+    elif gateway:
+        # Before any hold: a refusal is uncharged. Metered like the Claude path.
+        ensure_gateway_route(cfg.org_id, trial_gateway_model())
     svc = services()
     ledger = svc.ledger
     tier = GUEST_TIER_AUTHORING if guest_authoring_allowed() else GUEST_TIER_NO_AUTHORING
@@ -1496,7 +1572,7 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
             # (routers/author.py _server_credential_grant), and the stage
             # request names it as the author model.
             dispatch_source="trial",
-            credential_grant=(None if local
+            credential_grant=(None if (local or gateway)
                               else {"kind": "api_key", "api_key": key, "model": cfg.model}),
             # A local model reports no real cost: the SDK would meter it at Claude list prices and
             # cap a turn after a few steps, so no USD budget (the flat per-turn charge is the meter).
@@ -1506,7 +1582,8 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
             project_execution_context=project_context,
             # The composer's selected CAD target, same hint a signed-in turn sends.
             **({"classifier_hint": {"target": target}} if target in TRIAL_BUILD_TARGETS else {}),
-            on_terminal=terminal_settler(ledger, hold.hold_id, flat_usd=flat_usd))
+            on_terminal=terminal_settler(ledger, hold.hold_id, flat_usd=flat_usd,
+                                         metered_strict=gateway))
     except turn_runner.TurnBusy:
         _settle_sync(ledger, hold.hold_id, Decimal("0"))
         raise TrialError(409, "turn_in_progress", TURN_IN_PROGRESS_MESSAGE) from None

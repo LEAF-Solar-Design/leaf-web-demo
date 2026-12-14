@@ -1355,6 +1355,126 @@ def test_trial_local_mini_sends_no_key_and_charges_a_flat_turn(monkeypatch, stop
     assert ledger.settles == [("hold-1", charged)]
 
 
+_GATEWAY_MODEL = "anthropic/claude-haiku-5.5"
+
+
+def _gateway_turn(monkeypatch, ledger, start_turn, ensure):
+    monkeypatch.setenv("LEAF_TRIAL_PROVIDER", " Gateway ")
+    monkeypatch.setenv("LEAF_TRIAL_GATEWAY_MODEL", _GATEWAY_MODEL)
+    monkeypatch.delenv("LEAF_TRIAL_ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(studio_trial, "ensure_gateway_route", ensure)
+    monkeypatch.setattr(studio_trial, "_SERVICES", studio_trial.TrialServices(
+        ledger=ledger, provision_workspace=None, verify_turnstile=None, start_turn=start_turn,
+        read_versions=None, read_drawing=None, turn_context=lambda cfg, b, tier: ("org", None)))
+    cfg = studio_trial.TrialConfig(Decimal("1"), Decimal("0.05"), Decimal("20"), Decimal("0.5"),
+                                   3, "claude-haiku-5-5", str(uuid4()), "rooftop_demo")
+    studio_trial.start_trial_turn(cfg, studio_trial.Binding("guest-1", "proj-1", "draw-1", "sess-1"),
+                                  text="hi", request_id=None, ip_digest="ip")
+    return cfg
+
+
+@pytest.mark.parametrize("usage,charged", [
+    ({"total_cost_usd": 0.031}, Decimal("0.031")),
+    ({}, None),                                     # unknown spend: full hold
+])
+def test_trial_gateway_sends_no_key_and_settles_metered_cost(monkeypatch, usage, charged):
+    ledger, seen, routes = _TrialLedger(), {}, []
+
+    def start_turn(*_a, on_terminal, credential_grant, budget_usd, **_k):
+        seen["grant"], seen["budget"], seen["done"] = credential_grant, budget_usd, on_terminal
+        return "turn-1"
+
+    cfg = _gateway_turn(monkeypatch, ledger, start_turn,
+                        lambda org_id, model: routes.append((org_id, model)))
+    assert seen["grant"] is None and seen["budget"] == Decimal("0.25")
+    assert routes == [(cfg.org_id, _GATEWAY_MODEL)]
+    seen["done"]("turn-1", usage, "end_turn")
+    seen["done"]("turn-1", usage, "end_turn")  # a replayed terminal never settles twice
+    assert ledger.settles == [("hold-1", charged)]
+
+
+@pytest.mark.parametrize("usage,charged", [
+    ({"total_cost_usd": 0.02, "usage_incomplete": True}, None),    # partial meter: full hold
+    ({"total_cost_usd": 0.02, "cost_source": "unknown"}, None),
+    ({"total_cost_usd": 0.02, "cost_source": "provider", "usage_incomplete": False}, Decimal("0.02")),
+])
+def test_trial_gateway_partial_metering_settles_the_full_hold(monkeypatch, usage, charged):
+    ledger, seen = _TrialLedger(), {}
+
+    def start_turn(*_a, on_terminal, **_k):
+        seen["done"] = on_terminal
+        return "turn-1"
+
+    _gateway_turn(monkeypatch, ledger, start_turn, lambda org_id, model: None)
+    seen["done"]("turn-1", usage, "end_turn")
+    assert ledger.settles == [("hold-1", charged)]
+
+
+def test_trial_gateway_turns_off_guest_authoring(monkeypatch):
+    monkeypatch.setenv("LEAF_TRIAL_AUTHORING_SANDBOX", "e2b")
+    monkeypatch.setenv("LEAF_TRIAL_PROVIDER", "gateway")
+    assert studio_trial.guest_authoring_allowed() is False
+    monkeypatch.setenv("LEAF_TRIAL_PROVIDER", "")
+    assert studio_trial.guest_authoring_allowed() is True
+
+
+def test_trial_gateway_route_refusal_is_uncharged(monkeypatch):
+    ledger, calls = _TrialLedger(), []
+
+    def refuse(org_id, model):
+        raise studio_trial.TrialError(503, "trial_unavailable",
+                                      "the free trial model is unavailable; try again",
+                                      retryable=True)
+
+    def start_turn(*_a, **_k):
+        calls.append(1)
+        return "turn-1"
+
+    with pytest.raises(studio_trial.TrialError) as refused:
+        _gateway_turn(monkeypatch, ledger, start_turn, refuse)
+    assert refused.value.status_code == 503
+    assert calls == [] and ledger.caps is None and ledger.settles == []
+
+
+@pytest.mark.parametrize("model", ["", "claude-haiku-5-5", "anthropic/../x", "a/" + "b" * 198])
+def test_trial_gateway_model_must_be_set_and_valid(monkeypatch, model):
+    monkeypatch.setenv("LEAF_TRIAL_GATEWAY_MODEL", model)
+    with pytest.raises(studio_trial.TrialError) as refused:
+        studio_trial.trial_gateway_model()
+    assert refused.value.status_code == 503
+
+
+def test_ensure_gateway_route_puts_the_server_preset(monkeypatch):
+    import requests
+
+    org, calls = str(uuid4()), []
+    reply = {"choice": "gateway"}
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return reply
+
+    def put(url, *, json, headers, timeout):
+        calls.append((url, json))
+        return _Resp()
+
+    monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", "http://harness.test/")
+    monkeypatch.setattr(requests, "put", put)
+    monkeypatch.setattr(studio_trial, "_gateway_route_ok_until", {})
+    studio_trial.ensure_gateway_route(org, _GATEWAY_MODEL)
+    assert len(calls) == 1
+    assert calls[0][0] == f"http://harness.test/model-route/{org}"
+    assert calls[0][1] == {"choice": "gateway", "preset": "openrouter", "model": _GATEWAY_MODEL}
+
+    monkeypatch.setattr(studio_trial, "_gateway_route_ok_until", {})
+    reply = {"choice": "claude"}
+    with pytest.raises(studio_trial.TrialError) as refused:
+        studio_trial.ensure_gateway_route(org, _GATEWAY_MODEL)
+    assert refused.value.status_code == 503
+
+
 def test_trial_provider_unknown_value_fails_closed(monkeypatch):
     monkeypatch.setenv("LEAF_TRIAL_PROVIDER", "other")
     with pytest.raises(studio_trial.TrialError) as refused:
