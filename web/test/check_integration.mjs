@@ -139,13 +139,16 @@ function execute(beat, onIntake) {
 }
 
 // With --revit the compiled checker is required. Verify the same delta the browser suite loads.
+// Each dotnet call is bounded to 60 s.
 if (process.argv.includes('--revit')) {
+  const DOTNET_TIMEOUT_MS = 60000
   const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
   const { execFileSync, spawnSync } = await import('node:child_process')
   const { tmpdir } = await import('node:os')
   const { default: assert } = await import('node:assert/strict')
   const revitDir = join(ROOT, 'harness/revit-compile')
   const checker = join(revitDir, 'bin/Release/net8.0/linux-x64/revit-check.dll')
+  if (!existsSync(checker)) fail('--revit needs the Release checker: ' + checker + ' (build it per harness/revit-compile/README.md)')
   function preview(selectedIds) {
     const dir = mkdtempSync(join(tmpdir(), 'revit-selection-'))
     try {
@@ -167,7 +170,8 @@ if (process.argv.includes('--revit')) {
         ],
         selectedIds,
       }))
-      const run = spawnSync('dotnet', [checker, 'run', dir, '--emulate', '--seed', seed], { encoding: 'utf8' })
+      const run = spawnSync('dotnet', [checker, 'run', dir, '--emulate', '--seed', seed], { encoding: 'utf8', timeout: DOTNET_TIMEOUT_MS })
+      if (run.error) fail('revit-check preview failed to run: ' + run.error.message)
       assert.ok(run.stdout, run.stderr)
       const result = JSON.parse(run.stdout)
       assert.equal(run.status, result.ok ? 0 : 1)
@@ -206,7 +210,7 @@ if (process.argv.includes('--revit')) {
   const result = JSON.parse(execFileSync('dotnet', [
     'bin/Release/net8.0/linux-x64/revit-check.dll', 'run', 'fixtures/footprint-storeys',
     '--emulate', '--seed', 'tests/footprint.json',
-  ], { cwd: revitDir, encoding: 'utf8' }))
+  ], { cwd: revitDir, encoding: 'utf8', timeout: DOTNET_TIMEOUT_MS }))
   assert.equal(result.ok, true)
   assert.deepEqual(result.delta.created.map(e => e.uniqueId), result.returned.elements)
   result.delta.created.forEach((e, i) => { e.uniqueId = 'element-' + i })
@@ -214,7 +218,7 @@ if (process.argv.includes('--revit')) {
   console.log('  ok  Revit selection, movement, deletion, invalid seeds and footprint geometry')
   const building = JSON.parse(execFileSync('dotnet', [
     checker, 'run', 'fixtures/footprint-building', '--emulate', '--seed', 'tests/footprint.json',
-  ], { cwd: revitDir, encoding: 'utf8' }))
+  ], { cwd: revitDir, encoding: 'utf8', timeout: DOTNET_TIMEOUT_MS }))
   const { buildSolids } = await import('../src/components/converse/revitSolids.js')
   const { solids, skipped } = buildSolids(building.delta)
   assert.equal(skipped, 0)
