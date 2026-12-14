@@ -390,6 +390,13 @@ describe("library registry scope", () => {
     }
   });
 
+  it("finds the inset operation when a polygon must preserve holes and split regions", () => {
+    const result = tenantB.find({host:"studio", goal:"inset a polygon boundary with holes",
+      inputs:[{type:"Point[]", unit:"m"},{type:"Ring[]", unit:"m"}], output:{type:"Region[]", unit:"m"}});
+    expect(top(result)).toBe("leaf.geometry.inset-boundary@1.0.0");
+    expect(result).toMatchObject({reference_only:true});
+  });
+
   it("finds a pure exterior validator for polygon points in metres", () => {
     const result = tenantA.find({host:"studio", goal:"validate polygon winding and area",
       inputs:[{type:"Point[]", unit:"m"}], output:{type:"Number", unit:"m2"}});
