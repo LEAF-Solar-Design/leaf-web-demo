@@ -12,7 +12,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
 from leaf_platform import db, deps, studio_full as full
 from decimal import Decimal
@@ -1393,3 +1394,75 @@ def test_advanced_gate_only_admits_current_entitlements(monkeypatch):
             with pytest.raises(HTTPException) as error:
                 full.require_full_studio(actor)
             assert error.value.status_code == 403
+
+
+# Launch gate (leaf-web-demo #4476): Full Studio is closed in production without a database
+# touch. These cases need no DATABASE_URL; the connection factory and identity lookup are
+# replaced so any database use while the gate is closed fails the test. Each case sets
+# LEAF_STUDIO_FULL_ENABLED and LEAF_RUNTIME_ENV itself, overriding the module autouse fixture.
+_GATE_EVENT = {"event": "shown", "reason": "manual", "request_id": str(uuid4())}
+
+
+class _GateReached(Exception):
+    """Raised by the patched connection factory when a route reaches the database."""
+
+
+@pytest.fixture
+def gate_app():
+    app = FastAPI()
+    app.include_router(full.router)
+    return app
+
+
+@pytest.fixture
+def gate_no_db(monkeypatch):
+    calls = []
+
+    def _pool():
+        calls.append(1)
+        raise _GateReached("database connection opened")
+
+    def _identity(_authorization):
+        calls.append(1)
+        raise _GateReached("identity lookup reached the database")
+
+    monkeypatch.setattr(db, "get_pool", _pool)
+    monkeypatch.setattr(deps, "_verified_identity", _identity)
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    return calls
+
+
+@pytest.mark.parametrize("env", [
+    {},  # LEAF_RUNTIME_ENV unset: closed (fails closed)
+    {"LEAF_RUNTIME_ENV": "production"},
+    {"LEAF_RUNTIME_ENV": "staging", "LEAF_STUDIO_FULL_ENABLED": "0"},
+    {"LEAF_RUNTIME_ENV": "production", "LEAF_STUDIO_FULL_ENABLED": "yes"},
+])
+def test_closed_gate_answers_404_without_database(gate_app, gate_no_db, monkeypatch, env):
+    monkeypatch.delenv("LEAF_STUDIO_FULL_ENABLED", raising=False)
+    monkeypatch.delenv("LEAF_RUNTIME_ENV", raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    client = TestClient(gate_app)
+    auth = {"Authorization": "Bearer t"}
+    assert client.post("/studio/full/activate", json={}, headers=auth).status_code == 404
+    assert client.post("/studio/full/events", json=_GATE_EVENT, headers=auth).status_code == 404
+    assert client.get("/studio/full/access", headers=auth).status_code == 404
+    actor = full.Actor(uuid4(), uuid4(), "digest")
+    with pytest.raises(HTTPException) as closed:
+        full.require_full_studio(actor)
+    assert closed.value.status_code == 404
+    assert gate_no_db == []
+
+
+@pytest.mark.parametrize("flag", ["1", "true"])
+def test_enabled_gate_reaches_actor_and_database(gate_app, gate_no_db, monkeypatch, flag):
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "production")
+    monkeypatch.setenv("LEAF_STUDIO_FULL_ENABLED", flag)
+    client = TestClient(gate_app)
+    with pytest.raises(_GateReached, match="identity"):
+        client.post("/studio/full/activate", json={}, headers={"Authorization": "Bearer t"})
+    gate_app.dependency_overrides[full._actor] = lambda: full.Actor(uuid4(), uuid4(), "digest")
+    with pytest.raises(_GateReached, match="database"):
+        client.post("/studio/full/activate", json={})
+    assert len(gate_no_db) == 2
