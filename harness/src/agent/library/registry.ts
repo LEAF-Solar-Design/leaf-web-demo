@@ -415,6 +415,31 @@ function publicEntries(): { readonly entries: readonly LibraryEntry[]; readonly 
   return publicCache;
 }
 
+// Automatic suggestions are static documentation, never user text or private entries.
+export function libraryHint(host: LibraryHost, task: string): string {
+  if (!task || task.length > 256) return "";
+  const terms = new Set(words(task));
+  const cad = ["archicad", "autocad", "revit"];
+  if (cad.some(name => terms.has(name) && name !== host)) return "";
+  let contenders = 0;
+  let best = 1;
+  let winner: LibraryEntry | undefined;
+  for (const entry of publicEntries().entries) {
+    if (entry.status !== "active" ||
+        !entry.hosts.some(h => h.host === host && h.status === "implemented")) continue;
+    const hits = new Set(entry.keywords?.filter(k => terms.has(k) && !cad.includes(k) && !FILLER.has(k))).size;
+    if (hits >= 2 && ++contenders > 1 && terms.has("or")) return "";
+    if (hits > best) { best = hits; winner = entry; }
+    else if (hits === best) winner = undefined;
+  }
+  if (!winner) return "";
+  const ref = winner.id + "@" + winner.version;
+  const prefix = "\n\nSTUDIO LIBRARY (advisory only, " + host + ")\ncatalog_search library:inspect:" +
+    JSON.stringify({ ref }) + "\n" + winner.title;
+  const detail = prefix + "\n" + winner.purpose;
+  return Buffer.byteLength(detail) <= 256 ? detail : Buffer.byteLength(prefix) <= 256 ? prefix : "";
+}
+
 function checkScope(scope: LibraryScope): { tenantId: string; projectIds: readonly string[] } {
   if (!isPlain(scope as unknown) || !text(scope.tenantId, 128) || !Array.isArray(scope.projectIds)
     || scope.projectIds.length > MAX_PROJECTS || !scope.projectIds.every(id => text(id, 64))) {
