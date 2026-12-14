@@ -2,11 +2,11 @@
 // node --experimental-strip-types --test test/archicadConstruction.node.mjs
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { constructionProposal, CLASH_REQUEST, GLASS_REQUEST, SLEEVE_REQUEST } from "../src/agent/archicadConstruction.ts";
+import { constructionProposal, CLASH_REQUEST, GLASS_REQUEST, SLEEVE_REQUEST, PANEL_PIECE, RISER_PIECE } from "../src/agent/archicadConstruction.ts";
 
 const guid = i => "aa123456-7890-4000-8000-" + String(i).padStart(12, "0");
 const row = (i, type, fields) => ({ elementId: { guid: guid(i) }, type, details: {}, ...fields });
@@ -15,8 +15,8 @@ const opening = (i, x) => row(i, "Opening", { mark: "S-" + i, floorIndex: 0, bou
 const pipe = (i, x) => row(i, "Object", { mark: "P-" + i, floorIndex: 0, bounds3D: bounds(x) });
 
 function execute(request, selection, args = {}, others = [], ok = true) {
-  const { main_csx, lib, ...manifest } = constructionProposal(request);
-  assert.deepEqual(lib, {});
+  const { main_csx, lib, ...manifest } = typeof request === "string" ? constructionProposal(request) : request;
+  if (typeof request === "string") assert.deepEqual(lib, {});
   const elements = [...selection, ...others];
   const seed = { archicad: { version: 1, elements, selectedIds: selection.map(e => e.elementId.guid).reverse(),
     coveredTypes: [...new Set(["PolyLine", ...elements.map(e => e.type)])] } };
@@ -28,6 +28,10 @@ function execute(request, selection, args = {}, others = [], ok = true) {
       return path;
     };
     put("main.csx", main_csx);
+    if (Object.keys(lib).length) {
+      mkdirSync(join(dir, "lib"));
+      for (const [file, source] of Object.entries(lib)) put(join("lib", file), source);
+    }
     put("tool.json", manifest);
     const run = spawnSync(process.env.LEAF_ARCHICAD_COMPILE_BIN ?? "archicad-check",
       ["run", dir, put("args.json", args), "--seed", put("seed.json", seed), "--emulate"],
@@ -56,6 +60,60 @@ test("only the complete requests use these packages", () => {
   }
   assert.deepEqual(constructionProposal(GLASS_REQUEST).capabilities, ["drawing.read"]);
   assert.equal(constructionProposal(SLEEVE_REQUEST).params.properties.draw_on_review_copy.default, false);
+});
+
+function withPiece(request, source, call, properties = {}) {
+  return {
+    ...constructionProposal(request, "selection-probe"),
+    params: { type: "object", properties, additionalProperties: false },
+    returns: { type: "object" },
+    lib: { "review.csx": source },
+    main_csx: '#load "lib/review.csx"\n' + call,
+  };
+}
+
+test("a custom panel report can measure rotated visible glass and retain missing marks", () => {
+  const tool = withPiece(GLASS_REQUEST, PANEL_PIECE, `
+    var items = Leaf_PanelFaces("Glass").Select(f => new { f.guid, f.mark, f.width_mm, f.height_mm });
+    return new { rows = items.ToArray() };`);
+  const ring = [{ x: 0, y: 0, z: 1 }, { x: 0, y: 0, z: 3 },
+    { x: 3, y: 4, z: 3 }, { x: 3, y: 4, z: 1 }];
+  const panel = (i, patch, mark) => row(i, "CurtainWallPanel", { mark, details: {
+    className: "Glass", isHidden: false, polygonCoordinates: ring, ...patch,
+  } });
+  const result = execute(tool, [
+    panel(1, {}, "G-42"), panel(2, { isHidden: true }), panel(3, { className: "Blind" }),
+    panel(4, { polygonCoordinates: [...ring, {}] }), panel(5, {}), panel(6, { isHidden: undefined }),
+    panel(7, { polygonCoordinates: [ring[0], ring[2], ring[0]] }),
+  ]);
+  assert.equal(result.non_read_calls, 0);
+  assert.deepEqual(result.returned.rows, [
+    { guid: guid(1), mark: "G-42", width_mm: 5000, height_mm: 2000 },
+    { guid: guid(5), mark: "", width_mm: 5000, height_mm: 2000 },
+  ]);
+});
+
+test("the riser helper checks exact numbers and user opt-in even when the caller requests a write", () => {
+  const tool = withPiece(SLEEVE_REQUEST, RISER_PIECE, "return Leaf_RiserReview(2, 0, true);",
+    { review_copy: { type: "boolean" } });
+  const selected = [opening(1, 1), { ...pipe(2, 1.04), mark: "P-1" }, pipe(3, 1.02)];
+  const result = execute(tool, [...selected,
+    { ...opening(4, 2), mark: "S-A" }, { ...pipe(5, 2.08), mark: "P-A" },
+    { ...opening(6, 3), mark: "S-" }, { ...pipe(7, 3.08), mark: "P-" },
+    opening(8, 4), { ...pipe(9, 4.04), mark: "P-8", floorIndex: 1 },
+  ]);
+  assert.equal(result.non_read_calls, 0);
+  assert.equal(result.returned.matched, 1);
+  assert.equal(result.returned.rows[0].offset_mm, 40);
+  assert.equal(result.returned.preview, true);
+  const drawn = execute(tool, selected.slice(0, 2), { review_copy: true });
+  assert.equal(drawn.returned.created, 1);
+  assert.equal(drawn.elements[0].closed, true);
+  const prior = row(10, "PolyLine", { floorIndex: 0,
+    details: { coordinates: drawn.elements[0].points.map(([x, y]) => ({ x, y })) } });
+  const repeat = execute(tool, selected.slice(0, 2), { review_copy: true }, [prior]);
+  assert.equal(repeat.non_read_calls, 0);
+  assert.equal(repeat.returned.rows[0].cloud_id, guid(10));
 });
 
 

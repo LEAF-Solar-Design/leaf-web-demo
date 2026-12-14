@@ -3,28 +3,33 @@ export const CLASH_REQUEST = "Check selected elements for possible clashes using
 export const GLASS_REQUEST = "Group selected glass panels by mark and actual size.";
 export const SLEEVE_REQUEST = "Compare selected sleeves and risers and preview review clouds.";
 
-const selection = String.raw`using System.Text.Json.Nodes;
+const imports = "using System.Text.Json.Nodes;\n\n";
 
-string Text(JsonNode node) =>
+const scalars = String.raw`string Text(JsonNode node) =>
     node is JsonValue value && value.TryGetValue<string>(out var s)
     && !String.IsNullOrWhiteSpace(s) && s.Length <= 128 && !s.Any(Char.IsControl) ? s.Trim() : null;
 double Number(JsonNode node) =>
     node is JsonValue value && value.TryGetValue<double>(out var n) && Double.IsFinite(n) ? n : Double.NaN;
-int? Story(JsonObject row) =>
+`;
+const story = String.raw`int? Story(JsonObject row) =>
     row["floorIndex"] is JsonValue value && value.TryGetValue<int>(out var i) ? i : null;
-string Field(string key, string fallback) {
+`;
+const fields = String.raw`string Field(string key, string fallback) {
     if (Ctx.Args[key] == null) return fallback;
     var text = Ctx.Args[key].Type == JTokenType.String ? Ctx.Args.Value<string>(key)?.Trim() : null;
     if (String.IsNullOrEmpty(text) || text.Length > 128 || text.Any(Char.IsControl))
         throw new ArgumentException("Invalid field or prefix: " + key);
     return text;
 }
-JsonNode Property(JsonObject row, string name) =>
+`;
+const property = String.raw`JsonNode Property(JsonObject row, string name) =>
     (row["properties"] as JsonObject)?[name] ?? (row["details"] as JsonObject)?[name];
-var markField = Field("mark_property", "mark");
+`;
+const mappedMark = String.raw`var markField = Field("mark_property", "mark");
 string Mark(JsonObject row) => Text((markField == "mark" ? row["mark"] : null) ?? Property(row, markField));
 
-// Detail responses can arrive out of order. Join by ID within each requested batch.
+`;
+const reader = String.raw`// Detail responses can arrive out of order. Join by ID within each requested batch.
 IEnumerable<(string id, JsonObject row)> Read(ElementId[] requested, bool selectionDetails = true) {
     if (requested.Length > 2000) throw new InvalidOperationException("Use up to 2,000 elements per read.");
     foreach (var batch in requested.Chunk(100)) {
@@ -53,8 +58,56 @@ IEnumerable<(string id, JsonObject row)> Read(ElementId[] requested, bool select
 }
 var ids = Ctx.Ac.GetReviewSelection().DistinctBy(i => i.Guid, StringComparer.OrdinalIgnoreCase)
     .OrderBy(i => i.Guid, StringComparer.OrdinalIgnoreCase).ToArray();
-var issues = new List<object>();
+`;
+const issues = String.raw`var issues = new List<object>();
 void Skip(string id, string reason) => issues.Add(new { id, reason });
+`;
+
+const selection = imports + scalars + story + fields + property + mappedMark + reader + issues;
+
+// Libraries read the current selection only when called. Keep the full precision
+// of each visible vertical face so the author chooses grouping and rounding.
+export const PANEL_PIECE = imports + String.raw`
+IReadOnlyList<(string guid, string mark, double width_mm, double height_mm)> Leaf_PanelFaces(string className) {
+    if (String.IsNullOrWhiteSpace(className) || className.Length > 128)
+        throw new ArgumentException("Supply a panel class name.");
+${scalars + reader}
+    var faces = new List<(string, string, double, double)>();
+    foreach (var (id, row) in Read(ids)) {
+        Ctx.Cancel.ThrowIfCancellationRequested();
+        if (Text(row?["type"]) != "CurtainWallPanel" || row["details"] is not JsonObject d
+            || Text(d["className"]) != className
+            || d["isHidden"] is not JsonValue v || !v.TryGetValue<bool>(out var hidden) || hidden
+            || d["polygonCoordinates"] is not JsonArray points || points.Count < 3 || points.Count > 128)
+            continue;
+        var vertices = new List<(double x, double y, double z)>();
+        double span2 = 0, minZ = double.PositiveInfinity, maxZ = double.NegativeInfinity;
+        double xz = 0, yz = 0;
+        foreach (var point in points) {
+            if (point is not JsonObject p) break;
+            double x = Number(p["x"]), y = Number(p["y"]), z = Number(p["z"]);
+            if (!Double.IsFinite(x) || !Double.IsFinite(y) || !Double.IsFinite(z)) break;
+            foreach (var a in vertices)
+                span2 = Math.Max(span2, (x-a.x)*(x-a.x) + (y-a.y)*(y-a.y));
+            // A slanted line can have both width and height. Require a face
+            // with nonzero projected area on at least one vertical plane.
+            if (vertices.Count >= 2) {
+                var origin = vertices[0];
+                var prior = vertices[^1];
+                xz += (prior.x-origin.x)*(z-origin.z) - (x-origin.x)*(prior.z-origin.z);
+                yz += (prior.y-origin.y)*(z-origin.z) - (y-origin.y)*(prior.z-origin.z);
+            }
+            vertices.Add((x, y, z));
+            minZ = Math.Min(minZ, z);
+            maxZ = Math.Max(maxZ, z);
+        }
+        double width = Math.Sqrt(span2)*1000, height = (maxZ-minZ)*1000;
+        double area = Math.Abs(xz) + Math.Abs(yz);
+        if (vertices.Count == points.Count && area > 0 && width > 0 && height > 0 && Double.IsFinite(area + width + height))
+            faces.Add((id, Text(row["mark"]) ?? "", width, height));
+    }
+    return faces;
+}
 `;
 
 const glass = String.raw`
@@ -87,7 +140,7 @@ return new { selected = ids.Length, reported = panels.Count, skipped = issues.Co
         issues.Count > 0 ? "partial" : "complete", rows, issues };
 `;
 
-const sleeves = String.raw`
+const sleeveOptions = String.raw`
 int Millimetres(string key, int fallback, int minimum) {
     var token = Ctx.Args[key];
     if (token == null) return fallback;
@@ -105,11 +158,21 @@ if (sleevePrefix.StartsWith(pipePrefix, StringComparison.OrdinalIgnoreCase)
 var draw = Ctx.Args["draw_on_review_copy"]?.Type == JTokenType.Boolean && (bool)Ctx.Args["draw_on_review_copy"];
 int? reviewFloor = Ctx.Args["review_floor"]?.Type == JTokenType.Integer ? (int)Ctx.Args["review_floor"] : null;
 
-// A single selection supplies project coordinates in metres. Explicit frame labels
+`;
+const sleeveItem = String.raw`// A single selection supplies project coordinates in metres. Explicit frame labels
 // must agree. Bounds give plan centres for the selected vertical objects only.
 record Item(string Id, string Mark, bool Sleeve, int Floor, string Frame,
     double X, double Y, double Z0, double Z1, double Radius);
-var items = new List<Item>();
+`;
+function sleeveReview(byNumber: boolean) {
+  const requireNumber = byNumber ? String.raw`
+    if (mark == null || mark.Length <= 2 || !(mark.StartsWith("S-", StringComparison.Ordinal)
+        || mark.StartsWith("P-", StringComparison.Ordinal)) || !mark.Skip(2).All(c => c >= '0' && c <= '9')) {
+        Skip(id, "Use S- or P- followed by a number"); incomplete = true; continue;
+    }` : "";
+  const matchNumber = byNumber ? "        if (s.Mark.Substring(2) != p.Mark.Substring(2)) continue;\n" : "";
+  const checkFloor = byNumber ? "" : "!reviewFloor.HasValue || ";
+  return String.raw`var items = new List<Item>();
 bool incomplete = false;
 foreach (var (id, row) in Read(ids)) {
     if (row == null) { Skip(id, "Missing or ambiguous details"); incomplete = true; continue; }
@@ -120,7 +183,7 @@ foreach (var (id, row) in Read(ids)) {
     if ((type == "Opening" && pipe) || (type == "Object" && !sleeve && !pipe)) {
         Skip(id, "Missing or conflicting sleeve or riser mark"); incomplete = true; continue;
     }
-    if (Story(row) is not int floor) { Skip(id, "Missing story"); incomplete = true; continue; }
+    if (Story(row) is not int floor) { Skip(id, "Missing story"); incomplete = true; continue; }${requireNumber}
     var frame = row["coordinateFrame"] ?? Property(row, "coordinateFrame");
     if (frame != null && Text(frame) == null) { Skip(id, "Invalid coordinate frame"); incomplete = true; continue; }
     var b = row["bounds3D"] as JsonObject;
@@ -141,7 +204,7 @@ foreach (var s in openings) {
     Ctx.Cancel.ThrowIfCancellationRequested();
     foreach (var p in risers) {
         if (s.Floor != p.Floor || s.Frame != p.Frame || s.Z1 <= p.Z0 || p.Z1 <= s.Z0 || Offset(s,p) > search) continue;
-        candidates[s].Add(p);
+${matchNumber}        candidates[s].Add(p);
         candidates[p].Add(s);
     }
 }
@@ -171,7 +234,7 @@ var cloudIds = new Dictionary<string, string>();
 int created = 0;
 if (draw && flagged.Length > 0) {
     if (incomplete) throw new InvalidOperationException("Resolve incomplete selection data before drawing.");
-    if (!reviewFloor.HasValue || flagged.Any(pair => pair.s.Floor != reviewFloor))
+    if (${checkFloor}flagged.Any(pair => pair.s.Floor != reviewFloor))
         throw new InvalidOperationException("Confirm the active review copy story and select offsets on that story only.");
     // Do not duplicate an identical existing cloud on the confirmed story.
     var existing = new List<(string id, Pt[] points)>();
@@ -217,6 +280,23 @@ return new { selected = ids.Length, sleeves = openings.Length, risers = risers.L
         issues.Count > 0 ? "partial" : "complete",
     tolerance_mm = tolerance, search_mm = search, matched = rows.Length, flagged = flagged.Length,
     preview = !draw, created, rows, issues };
+`;
+}
+
+const sleeves = sleeveOptions + sleeveItem + sleeveReview(false);
+
+// Match by the exact numeric mark suffix in addition to the usual spatial
+// constraints. A request to write is inert without the user's explicit opt-in.
+export const RISER_PIECE = imports + sleeveItem + String.raw`
+object Leaf_RiserReview(int toleranceMm, int reviewFloor, bool draw) {
+    if (toleranceMm < 0 || toleranceMm > 10000) throw new ArgumentOutOfRangeException("toleranceMm");
+    int tolerance = toleranceMm, search = 500;
+    string sleevePrefix = "S-", pipePrefix = "P-";
+    draw = draw && Ctx.Args["review_copy"]?.Type == JTokenType.Boolean && (bool)Ctx.Args["review_copy"];
+${scalars + story + property + reader + issues}
+    string Mark(JsonObject row) => Text(row["mark"]);
+${sleeveReview(true)}
+}
 `;
 
 const clashes = String.raw`
