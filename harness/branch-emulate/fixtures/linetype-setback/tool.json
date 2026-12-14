@@ -1,0 +1,24 @@
+{
+  "name": "linetype-setback",
+  "version": "1.0.0",
+  "description": "Draws a closed setback outline with a linetype the drawing defines.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "linetype": { "type": "string", "default": "DASHED" }
+    }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "min_release": 2023, "min_host_api": 1 },
+  "timeout_ms": 10000,
+  "idempotent": false,
+  "provenance": {
+    "author": "human",
+    "session": "studio-lite-walk-20261213",
+    "created": "2026-12-14T00:00:00Z",
+    "modified": "2026-12-14T00:00:00Z"
+  },
+  "review": { "status": "unreviewed" }
+}
