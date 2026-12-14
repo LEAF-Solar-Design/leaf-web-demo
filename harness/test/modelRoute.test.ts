@@ -1,4 +1,4 @@
-import { selectionBuild, storeyBuild, clashBuild } from "../src/agent/converseLoop.js";
+import { selectionBuild, storeyBuild, clashBuild, compactRecipeBuild } from "../src/agent/converseLoop.js";
 import { repositoryReader } from "../src/agent/repositoryReader.js";
 import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
 import { prepareBoundBranchPackage } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
@@ -1380,6 +1380,13 @@ describe("Revit footprint storeys recipe", () => {
       standardServicesContext: { tenant_id: "t", session_id: "s", subscription_mount_id: "mount",
         authority_session_id: "chat", authority_turn_id: "turn" } };
     expect(storeyBuild(connected)).toBe(true);
+    expect(compactRecipeBuild(connected)).toBe(false);
+    expect(compactRecipeBuild({ ...connected, standardServicesContext: undefined })).toBe(true);
+    const overlaps = { ...connected, text: "Report XY bounding box overlaps between selected closed footprints." };
+    expect(clashBuild(overlaps)).toBe(true);
+    expect(compactRecipeBuild(overlaps)).toBe(false);
+    expect(compactRecipeBuild({ ...overlaps, standardServicesContext: undefined })).toBe(true);
+    expect(compactRecipeBuild({ ...overlaps, standardServicesContext: undefined, text: overlaps.text + " Export a CSV." })).toBe(false);
     expect(storeyBuild({ ...connected, text: request + " Use my project schedule." })).toBe(false);
     expect(storeyBuild({ ...connected, contextPacket: { ...contextPacket, active_plugin: { tool_name: "previous" } } })).toBe(false);
     await runBranchTargetSession({ ...input, description: request, submitBranchToolProposal: submit }, { sdkImport });
