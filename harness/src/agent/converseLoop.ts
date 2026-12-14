@@ -234,13 +234,17 @@ export function selectionBuild(input: PreparedInput): boolean {
 }
 
 export function storeyBuild(input: PreparedInput): boolean {
-  // A service mount is available on ordinary Studio turns too. Unlike selection
-  // discovery, this match only preserves the exact description for the gated tool.
   return standaloneBuild(input, "revit") && isRevitStoreys(input.text);
 }
 
 export function clashBuild(input: PreparedInput): boolean {
-  return !input.standardServicesContext && standaloneBuild(input, "revit") && isRevitClashPreview(input.text);
+  return standaloneBuild(input, "revit") && isRevitClashPreview(input.text);
+}
+
+// Keep service discovery intact on mounted turns while preserving exact recipe
+// descriptions for the normal permission check.
+export function compactRecipeBuild(input: PreparedInput): boolean {
+  return !input.standardServicesContext && (selectionBuild(input) || clashBuild(input) || storeyBuild(input));
 }
 
 const selectionTools = new Set<string>([
@@ -714,7 +718,9 @@ export class ConverseLoop {
         : `\n\n=== INTENT SIGNAL (advisory; a fast classifier's read, not an order) ===\n` +
           `target: ${intent.target}\n` +
           `If this disagrees with the message itself, trust the message.`;
-    const recipe = selectionBuild(input) || clashBuild(input)
+    const recipe = storeyBuild(input)
+      ? "\n\nFor this Revit building recipe, use the original user message verbatim as author_tool.description. Do not add dimensions, levels, materials or extra work."
+      : selectionBuild(input) || clashBuild(input)
       ? "\n\nFor this read-only selection recipe, use the original user message verbatim as author_tool.description. Empty selection means zero results. Do not add extra measurements, other sources or drawing edits."
       : "";
     return `${header}${signal}${recipe}\n\n=== USER MESSAGE ===\n${input.text ?? ""}`;
@@ -831,7 +837,7 @@ export class ConverseLoop {
         approvedPlanId,
         projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
         studioDirect: isStudioDirect(input.contextPacket),
-        selectionBuild: !planMode && (selectionBuild(input) || clashBuild(input)),
+        selectionBuild: !planMode && compactRecipeBuild(input),
         selectionRequest: input.text ?? undefined,
         revitRecipeRequest: !planMode && (storeyBuild(input) || clashBuild(input)) ? input.text ?? undefined : undefined,
         roofRequest: input.text && (roofGrid(input.text) || roofSetback(input.text)) ? input.text : undefined,
