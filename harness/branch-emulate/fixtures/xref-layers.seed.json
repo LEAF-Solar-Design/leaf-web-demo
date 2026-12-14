@@ -1,0 +1,11 @@
+{
+  "layers": [
+    { "name": "0" },
+    { "name": "A-WALL", "color": 3 },
+    { "name": "SITE-BASE|A-WALL", "color": 5 },
+    { "name": "SITE-BASE|S-COLS", "color": 1 }
+  ],
+  "polylines": [
+    { "handle": "2A0", "layer": "SITE-BASE|A-WALL", "points": [[0, 0], [10, 0], [10, 5], [0, 5]], "closed": true }
+  ]
+}
