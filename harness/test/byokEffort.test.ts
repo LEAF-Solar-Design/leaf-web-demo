@@ -1012,6 +1012,7 @@ it("limits direct takeoffs to complete standalone Archicad requests",()=>{
 });
 
 it.each([
+  "Build an editable Archicad solar preview. Fixed even-odd inset rings in mm [[[1000,1000],[19000,1000],[19000,11000],[1000,11000]],[[4000,3000],[4000,7000],[9000,7000],[9000,3000]]]. Panel width, depth, column gap, row gap in mm, watts and counterclockwise millidegrees [1000,2000,50,500,450,37000]. Fit whole panels from the rotated lower left. Read only.",
   "Build an Archicad plugin to preview a solar panel layout on a 20 m by 12 m site with 1 m setbacks, 1 m by 2 m panels rated at 450 W, 50 mm column gaps and 500 mm row gaps, and a 2 m wide full-depth aisle starting at X=9 m.",
   "Build an editable Archicad solar panel layout tool using Studio R06 v1. Metres, origin at lower left. Site 8 by 6, all edge setbacks 1. Panel footprint 1 by 2, clear gaps X 0 and Y 0, 425 W DC each. Start at the inset lower left. Fill rows in increasing Y, then columns in increasing X. Keep full panels inside the inset. Skip positive-area overlap with any [left,bottom,right,top] exclusion [[2,0,3,6],[2,1,4,3],[3.1,1.1,3.2,1.2]]. Allow edge contact. Check 9 panels, 3 skipped, 3.825 kW DC. Preview only. Do not change the drawing.",
   "Create a quantity schedule of selected elements by type.",

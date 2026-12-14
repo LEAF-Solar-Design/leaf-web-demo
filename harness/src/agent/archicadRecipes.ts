@@ -1,3 +1,4 @@
+import { angledDefaults, angledProposal } from "./archicadAngledSolar.js";
 import { metricDescription } from "./metricDescription.js";
 import { gridDefaults, gridProposal } from "./archicadGrid.js";
 // Studio R01 v1.0.0, leaf-studio c72b327a. The source is a fixed package input.
@@ -49,7 +50,7 @@ export function isArchicadGeometry(request?:string|null) {
   const text=request?.trim().replace(/\s+/g, " ");
   if(!text) return false;
   const metric=metricDescription(text) ?? text;
-  return !!gridDefaults(metric) || !!routeDefaults(metric) || !!solarDefaults(text) ||
+  return !!gridDefaults(metric) || !!routeDefaults(metric) || !!solarDefaults(text) || !!angledDefaults(text) ||
     !!wallDefaults(text) || !!slabDefaults(text);
 }
 
@@ -81,7 +82,7 @@ function takeoffProposal(text:string, name?:string) {
 export function selectionProposal(description: string, name?: string) {
   const text = description.trim().replace(/\s+/g, " ");
   if (scheduleOnly.test(text)) return scheduleProposal(name);
-  if (!countOnly.test(text)) return takeoffProposal(text, name) ?? solarProposal(text, name) ?? wallProposal(text, name) ?? slabProposal(text, name) ?? constructionProposal(text, name);
+  if (!countOnly.test(text)) return takeoffProposal(text, name) ?? solarProposal(text, name) ?? angledProposal(text, name) ?? wallProposal(text, name) ?? slabProposal(text, name) ?? constructionProposal(text, name);
   return {
     name: name ?? "selection-counts", version: selection.version,
     description: selection.description,
