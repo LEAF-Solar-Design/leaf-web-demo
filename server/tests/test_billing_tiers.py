@@ -17,7 +17,9 @@ Run:  cd server && python -m pytest tests/test_billing_tiers.py -q
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 from decimal import Decimal
+import json
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -363,6 +365,20 @@ def _refusal(credits, reason):
     return refusal
 
 
+RESET = datetime(2026, 12, 15, tzinfo=timezone.utc)
+QUEUED = datetime(2026, 12, 14, 20, 25, 7, 123456, tzinfo=timezone.utc)
+
+
+def _admission(state="granted", **fields):
+    values = dict(state=state, granted_usd=Decimal("1.000000") if state == "granted"
+                  else Decimal("0"), headroom_usd=Decimal("25"), resets_at=RESET,
+                  position=None, queued_at=None, admits_at=None, notice=None)
+    if state == "waitlisted":
+        values.update(position=3, queued_at=QUEUED, admits_at=RESET)
+    values.update(fields)
+    return SimpleNamespace(**values)
+
+
 @pytest.fixture
 def grant_ledger(ledger, monkeypatch):
     org, credits, stripe = ledger
@@ -373,6 +389,8 @@ def grant_ledger(ledger, monkeypatch):
     stripe.load_secret.return_value = PLATFORM_KEY
     grants = Mock()
     grants.ensure_free_grant.return_value = Decimal("1.000000")
+    grants.admit_or_queue.return_value = _admission()
+    grants.note_daily_cap_reached.return_value = None
     grants.reserve_grant_turn.return_value = SimpleNamespace(
         hold_id=uuid4(), amount_usd=Decimal("0.5"))
     grants.settle_grant_turn.return_value = SimpleNamespace(
@@ -405,7 +423,7 @@ def test_free_grant_precedence_never_reserves_for_byok_or_paid(grant_ledger, sta
     g.openrouter.get_key_status.return_value = {"configured": True}
     assert start_grant() is None
     g.grants.reserve_grant_turn.assert_not_called()
-    g.grants.ensure_free_grant.assert_not_called()
+    g.grants.admit_or_queue.assert_not_called()  # own key: admission is never touched
     g.openrouter.get_key_status.return_value = {"configured": False}
     # Stripe usage plan: the existing paid path, unchanged.
     g.stripe.account_summary.return_value["plan"] = "studio_usage"
@@ -426,7 +444,7 @@ def test_free_grant_disabled_keeps_plan_none_unmetered(grant_ledger, start_grant
         else:
             monkeypatch.setenv("LEAF_STUDIO_FREE_GRANT_ENABLED", value)
         assert start_grant() is None
-    grant_ledger.grants.ensure_free_grant.assert_not_called()
+    grant_ledger.grants.admit_or_queue.assert_not_called()
     grant_ledger.credits.reserve.assert_not_called()
 
 
@@ -438,9 +456,10 @@ def test_free_grant_reserve_caps_and_carries_the_key_only_while_held(grant_ledge
     assert kwargs["cap_usd"] == Decimal("0.5")  # min(budget, provider max)
     assert kwargs["daily_cap_usd"] == Decimal("25")
     assert kwargs["turn_ref"] == f"free_grant:{g.org}:turn-1"
-    # The grant is created for the VERIFIED subject of this org only.
-    args = g.grants.ensure_free_grant.call_args.args
-    assert args[1] == uuid.UUID(g.org) and args[2] == SUBJECT
+    # The grant is admitted for the VERIFIED subject of this org only.
+    admitted = g.grants.admit_or_queue.call_args
+    assert admitted.args[1] == uuid.UUID(g.org) and admitted.args[2] == SUBJECT
+    assert admitted.kwargs["daily_cap_usd"] == Decimal("25")
     assert turn.model == "deepseek/deepseek-v4.1-flash"
     assert turn.gateway_headers() == {"X-Leaf-Gateway-Key": PLATFORM_KEY}
     assert PLATFORM_KEY not in repr(turn)
@@ -454,7 +473,8 @@ def test_free_grant_reserve_caps_and_carries_the_key_only_while_held(grant_ledge
 @pytest.mark.parametrize("reason,status,code,retryable", [
     ("insufficient_credit", 402, "ai_free_credit_used", False),
     ("turn_in_progress", 409, "turn_in_progress", True),
-    ("daily_cap", 503, "INTERNAL", True),
+    ("daily_cap", 503, "ai_free_grant_paused", True),
+    ("something_new", 503, "INTERNAL", True),
 ])
 def test_free_grant_refusals_map_to_402_409_503(grant_ledger, start_grant,
                                                  reason, status, code, retryable):
@@ -465,6 +485,61 @@ def test_free_grant_refusals_map_to_402_409_503(grant_ledger, start_grant,
             refused.value.retryable) == (status, code, retryable)
     if status == 402:
         assert refused.value.extra == {"granted_usd": 1.0, "connect_ai_required": True}
+    if reason == "daily_cap":
+        # A started account on a spent day: paused until the next 00:00 UTC reset.
+        assert refused.value.extra == {"resumes_at": "2026-12-15T00:00:00Z"}
+        grant_ledger.grants.note_daily_cap_reached.assert_called_once()
+
+
+def test_free_grant_waitlisted_turn_answers_402_and_never_loads_the_key(grant_ledger,
+                                                                       start_grant, caplog):
+    """Money invariant (S4): a new account past the daily cap is queued, gets 402
+    ai_free_grant_waitlisted with its waitlist object, and nothing reserves or
+    loads Leaf's platform key. The day's first queueing alarms once."""
+    g = grant_ledger
+    g.grants.admit_or_queue.return_value = _admission(
+        "waitlisted", headroom_usd=Decimal("0.4"),
+        notice={"day": "2026-12-14", "spent_usd": Decimal("24.6"), "waitlist_count": 3})
+    with caplog.at_level("ERROR", logger=paid.log.name):
+        with pytest.raises(paid.GrantRefused) as refused:
+            start_grant()
+    value = refused.value
+    assert (value.status_code, value.error_code, value.retryable) == (
+        402, "ai_free_grant_waitlisted", False)
+    assert value.extra == {"connect_ai_required": True, "waitlist": {
+        "position": 3, "queued_at": "2026-12-14T20:25:07Z", "admits_at": "2026-12-15T00:00:00Z"}}
+    g.grants.reserve_grant_turn.assert_not_called()
+    g.stripe.load_secret.assert_not_called()
+    assert "free_grant_daily_cap_reached" in caplog.text and SUBJECT not in caplog.text
+    body = json.loads(paid.free_credit_used_response(value).body)
+    assert body["error"]["error_code"] == "ai_free_grant_waitlisted"
+    assert body["waitlist"]["position"] == 3 and body["connect_ai_required"] is True
+    # Admission contention is a retryable 503, never a 402.
+    g.grants.admit_or_queue.side_effect = RuntimeError("serialization retries exhausted")
+    with pytest.raises(paid.GrantRefused) as busy:
+        start_grant()
+    assert (busy.value.status_code, busy.value.retryable) == (503, True)
+
+
+def test_free_grant_waitlisted_author_call_answers_402(grant_ledger, monkeypatch):
+    g = grant_ledger
+    monkeypatch.setattr(paid, "_free_grant_org", lambda _c, _o: True)
+    monkeypatch.setattr(paid, "_any_open_grant_hold", lambda _c, _o: False)
+    g.grants.budget_summary.return_value = {
+        "granted_usd": Decimal("0"), "remaining_usd": Decimal("0"), "exhausted": True,
+        "waitlist": {"position": 2, "queued_at": QUEUED, "admits_at": RESET}}
+    with pytest.raises(paid.GrantRefused) as refused:
+        paid.author_grant(g.org, None, None)
+    assert (refused.value.status_code, refused.value.error_code) == (
+        402, "ai_free_grant_waitlisted")
+    assert refused.value.extra["waitlist"] == {
+        "position": 2, "queued_at": "2026-12-14T20:25:07Z", "admits_at": "2026-12-15T00:00:00Z"}
+    # Not queued: the used-up grant answer is unchanged.
+    g.grants.budget_summary.return_value = {
+        "granted_usd": Decimal("1"), "remaining_usd": Decimal("0"), "exhausted": True}
+    with pytest.raises(paid.GrantRefused) as used:
+        paid.author_grant(g.org, None, None)
+    assert used.value.error_code == "ai_free_credit_used"
 
 
 def test_free_grant_failures_refuse_uncharged_and_never_402(grant_ledger, start_grant,

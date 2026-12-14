@@ -19,6 +19,19 @@ settlement rule. No network calls; no logging of subjects, identities or org ids
   so a caller can never under-report the hold and the stale-hold sweeper
   charges the same.
 
+Daily-cap waitlist (S4, migration 0142; operator 2026-12-14: past the daily
+cap, pause new signups and waitlist them until the cap refreshes or grows):
+
+- :func:`admit_or_queue` replaces the bare :func:`ensure_free_grant` call. An
+  org whose grant account exists is always ``granted``; a new org is granted
+  only when nobody queued ahead of it and today's ``free_grant_day`` headroom
+  covers one ``GRANT_USD``, else it is queued (``waitlisted``).
+- :func:`admit_waitlisted` (the app's sweep) admits queued orgs FIFO while the
+  headroom covers one grant each, under one advisory lock.
+- The first waitlisting or daily-cap refusal of a UTC day writes one
+  ``studio_free_grant_cap_days`` row and returns a notice the app alarms once.
+- :func:`pending_admission_emails` and :func:`mark_emailed` are S5's hooks.
+
 Key rotation: identities are HMACs under ``studio_byok.fingerprint_hmac_key()``
 and every claim records the key's ``key_id``. The fingerprint key MUST NOT
 rotate without first migrating the claims to the new key: while any claim
@@ -30,8 +43,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import uuid
+from dataclasses import dataclass
+from datetime import datetime
 from decimal import ROUND_CEILING, Decimal
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from psycopg.rows import dict_row
 
@@ -171,57 +186,63 @@ def ensure_free_grant(
     under retries and concurrent calls: every decision input is re-read on a
     serialization or unique-violation retry.
     """
-    grant = principal(org_id)
     org = _org_uuid(org_id)
     identity, current_key = _identity_and_key_id(subject)
     attempts = studio_credits._attempts(max_attempts)
 
     def operation(c: Any) -> Decimal:
         with c.cursor(row_factory=dict_row) as cur:
-            account = cur.execute(
-                "SELECT granted_usd FROM studio_credit_accounts "
-                "WHERE principal_kind = %s AND principal_id = %s",
-                (grant.kind, grant.id),
-            ).fetchone()
-            if account is not None:
-                return account["granted_usd"]
-            # min/max read the key_id index in O(log n); any other key in the
-            # table means the claims were not migrated after a key rotation.
-            keys = cur.execute(
-                "SELECT min(key_id) AS low, max(key_id) AS high FROM studio_free_grant_claims"
-            ).fetchone()
-            rotated = keys["low"] is not None and (
-                keys["low"] != current_key or keys["high"] != current_key)
-            granted = _ZERO
-            if not rotated:
-                cur.execute(
-                    "INSERT INTO studio_free_grant_claims "
-                    "(identity_hmac, org_id, granted_usd, key_id) "
-                    "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
-                    (identity, org, GRANT_USD, current_key),
-                )
-                claim = cur.execute(
-                    "SELECT org_id FROM studio_free_grant_claims WHERE identity_hmac = %s",
-                    (identity,),
-                ).fetchone()
-                if claim is not None and claim["org_id"] == org:
-                    granted = GRANT_USD
-            cur.execute(
-                "INSERT INTO studio_credit_accounts (principal_kind, principal_id, granted_usd) "
-                "VALUES (%s, %s, %s) ON CONFLICT (principal_kind, principal_id) DO NOTHING",
-                (grant.kind, grant.id, granted),
-            )
-            row = cur.execute(
-                "SELECT granted_usd FROM studio_credit_accounts "
-                "WHERE principal_kind = %s AND principal_id = %s",
-                (grant.kind, grant.id),
-            ).fetchone()
-        if row is None:
-            raise studio_credits.LedgerInconsistent("free grant account vanished after insert")
-        return row["granted_usd"]
+            return _grant_in_tx(cur, org, identity, current_key)
 
     return studio_credits._serializable(conn, operation, max_attempts=attempts,
                                         retry_unique=True)
+
+
+def _grant_in_tx(cur: Any, org: uuid.UUID, identity: str, current_key: str) -> Decimal:
+    """The body of :func:`ensure_free_grant`, inside the caller's SERIALIZABLE
+    transaction (``cur`` is a ``dict_row`` cursor). Returns the granted amount."""
+    grant = principal(org)
+    account = cur.execute(
+        "SELECT granted_usd FROM studio_credit_accounts "
+        "WHERE principal_kind = %s AND principal_id = %s",
+        (grant.kind, grant.id),
+    ).fetchone()
+    if account is not None:
+        return account["granted_usd"]
+    # min/max read the key_id index in O(log n); any other key in the
+    # table means the claims were not migrated after a key rotation.
+    keys = cur.execute(
+        "SELECT min(key_id) AS low, max(key_id) AS high FROM studio_free_grant_claims"
+    ).fetchone()
+    rotated = keys["low"] is not None and (
+        keys["low"] != current_key or keys["high"] != current_key)
+    granted = _ZERO
+    if not rotated:
+        cur.execute(
+            "INSERT INTO studio_free_grant_claims "
+            "(identity_hmac, org_id, granted_usd, key_id) "
+            "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (identity, org, GRANT_USD, current_key),
+        )
+        claim = cur.execute(
+            "SELECT org_id FROM studio_free_grant_claims WHERE identity_hmac = %s",
+            (identity,),
+        ).fetchone()
+        if claim is not None and claim["org_id"] == org:
+            granted = GRANT_USD
+    cur.execute(
+        "INSERT INTO studio_credit_accounts (principal_kind, principal_id, granted_usd) "
+        "VALUES (%s, %s, %s) ON CONFLICT (principal_kind, principal_id) DO NOTHING",
+        (grant.kind, grant.id, granted),
+    )
+    row = cur.execute(
+        "SELECT granted_usd FROM studio_credit_accounts "
+        "WHERE principal_kind = %s AND principal_id = %s",
+        (grant.kind, grant.id),
+    ).fetchone()
+    if row is None:
+        raise studio_credits.LedgerInconsistent("free grant account vanished after insert")
+    return row["granted_usd"]
 
 
 def budget_summary(
@@ -232,6 +253,9 @@ def budget_summary(
     ``remaining = granted - settled - open holds``, never below 0; exhausted
     when remaining is below ``studio_credits.DEFAULT_MIN_USD``. A missing
     account reads granted 0, remaining 0, exhausted.
+
+    A missing account whose org is on the daily-cap waitlist (un-admitted)
+    also carries ``waitlist: {position, queued_at, admits_at}``.
 
     ``exhausted`` is computed NET OF OPEN HOLDS: while a turn's hold is open
     the grant can read exhausted and recover when the turn settles below its
@@ -252,8 +276,13 @@ def budget_summary(
                 "WHERE a.principal_kind = %s AND a.principal_id = %s",
                 (grant.kind, grant.id),
             ).fetchone()
-        if row is None:
-            return {"granted_usd": _ZERO, "remaining_usd": _ZERO, "exhausted": True}
+            if row is None:
+                missing: Dict[str, Any] = {
+                    "granted_usd": _ZERO, "remaining_usd": _ZERO, "exhausted": True}
+                waiting = _waitlist_entry(cur, _org_uuid(org_id))
+                if waiting is not None:
+                    missing["waitlist"] = waiting
+                return missing
         remaining = studio_credits._public_remaining(
             row["granted_usd"] - row["settled_usd"] - row["held"])
         return {"granted_usd": row["granted_usd"], "remaining_usd": remaining,
@@ -293,3 +322,307 @@ def settle_grant_turn(
     """
     return studio_credits.settle(conn, hold_id, usage_usd=settle_amount(outcome, cost_usd),
                                  max_attempts=max_attempts)
+
+
+# --------------------------------------------------------------------------- #
+# Daily-cap waitlist (0142)
+# --------------------------------------------------------------------------- #
+WAITLIST_TABLE = "studio_free_grant_waitlist"
+CAP_DAYS_TABLE = "studio_free_grant_cap_days"
+MAX_WAITLIST_BATCH = 1000
+# One sweep at a time across app instances (transaction-scoped advisory lock).
+_SWEEP_LOCK_NAME = "studio_free_grants.admit_waitlisted"
+
+
+@dataclass(frozen=True)
+class Admission:
+    """The outcome of :func:`admit_or_queue`.
+
+    ``state`` is ``"granted"`` (``granted_usd`` is the account's grant, 0 when
+    the identity already spent its grant elsewhere) or ``"waitlisted"``
+    (``position`` is the 1-based FIFO rank, ``admits_at`` the next 00:00 UTC
+    reset). ``headroom_usd`` and ``resets_at`` describe today's
+    ``free_grant_day`` cap for every state. ``notice`` is set only on the
+    first cap-reached event of the UTC day: ``{day, spent_usd,
+    waitlist_count}`` for the caller to alarm once.
+    """
+
+    state: str
+    granted_usd: Decimal
+    headroom_usd: Decimal
+    resets_at: datetime
+    position: Optional[int] = None
+    queued_at: Optional[datetime] = None
+    admits_at: Optional[datetime] = None
+    notice: Optional[Dict[str, Any]] = None
+
+
+def _batch_limit(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_WAITLIST_BATCH:
+        raise ValueError(f"limit must be an integer from 1 to {MAX_WAITLIST_BATCH}")
+    return value
+
+
+def _today(cur: Any) -> Tuple[str, datetime, Decimal]:
+    """``(day, resets_at, spent_usd)`` for the ``free_grant_day`` cap.
+
+    ``day`` is the UTC day ``studio_credits.reserve`` keys its counters by,
+    ``resets_at`` the next 00:00 UTC, and ``spent_usd`` today's counter
+    (settled plus held, exactly as ``reserve`` counts it)."""
+    row = cur.execute(
+        "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, "
+        "(date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day') "
+        "AT TIME ZONE 'UTC' AS resets_at"
+    ).fetchone()
+    counter = cur.execute(
+        f"SELECT value FROM {studio_credits.COUNTER_TABLE} "
+        "WHERE namespace = %s AND counter_key = %s",
+        (studio_credits.COUNTER_NAMESPACE, f"{row['day']}:{DAILY_CAP_KEY}"),
+    ).fetchone()
+    micro = 0 if counter is None else int(counter["value"])
+    spent = Decimal(max(micro, 0)).scaleb(-6).quantize(studio_credits.MICRO_USD)
+    return row["day"], row["resets_at"], spent
+
+
+def _headroom(daily_cap: Decimal, spent: Decimal) -> Decimal:
+    headroom = (daily_cap - spent).quantize(studio_credits.MICRO_USD)
+    return headroom if headroom > 0 else _ZERO
+
+
+def _waitlist_count(cur: Any) -> int:
+    return int(cur.execute(
+        f"SELECT count(*) AS n FROM {WAITLIST_TABLE} WHERE admitted_at IS NULL"
+    ).fetchone()["n"])
+
+
+def _position(cur: Any, org: uuid.UUID, queued_at: datetime) -> int:
+    return int(cur.execute(
+        f"SELECT count(*) AS n FROM {WAITLIST_TABLE} "
+        "WHERE admitted_at IS NULL AND (queued_at, org_id) <= (%s, %s)",
+        (queued_at, org),
+    ).fetchone()["n"])
+
+
+def _waitlist_entry(cur: Any, org: uuid.UUID) -> Optional[Dict[str, Any]]:
+    """``{position, queued_at, admits_at}`` for an un-admitted org, else None."""
+    own = cur.execute(
+        f"SELECT queued_at FROM {WAITLIST_TABLE} WHERE org_id = %s AND admitted_at IS NULL",
+        (org,),
+    ).fetchone()
+    if own is None:
+        return None
+    _, resets_at, _ = _today(cur)
+    return {"position": _position(cur, org, own["queued_at"]),
+            "queued_at": own["queued_at"], "admits_at": resets_at}
+
+
+def _note_cap_day(cur: Any, day: str, spent: Decimal) -> Optional[Dict[str, Any]]:
+    """Insert today's cap-reached row; the notice only when this call inserted it."""
+    inserted = cur.execute(
+        f"INSERT INTO {CAP_DAYS_TABLE} (day) VALUES (%s) ON CONFLICT (day) DO NOTHING "
+        "RETURNING day",
+        (day,),
+    ).fetchone()
+    if inserted is None:
+        return None
+    return {"day": day, "spent_usd": spent, "waitlist_count": _waitlist_count(cur)}
+
+
+def admit_or_queue(
+    conn: Any, org_id: Any, subject: str, *, daily_cap_usd: Decimal,
+    max_attempts: int = studio_credits.DEFAULT_MAX_ATTEMPTS,
+) -> Admission:
+    """Grant the org its free AI grant, or queue it for the next cap reset.
+
+    One SERIALIZABLE transaction. An existing grant account is ``granted``
+    with no queue check (started accounts keep their balance). Otherwise the
+    org is granted (:func:`ensure_free_grant` semantics, same claim rules)
+    only when no OTHER org's un-admitted row is queued ahead of it and today's
+    headroom (``daily_cap_usd`` minus the ``free_grant_day`` counter) is at
+    least ``GRANT_USD``; else its waitlist row is inserted (idempotent, the
+    original ``queued_at`` kept) and the result is ``waitlisted``. Inputs are
+    validated before any database access; exhausting the retry budget
+    re-raises (callers answer a retryable 503, never a 402).
+    """
+    daily = _positive_decimal(daily_cap_usd, "daily_cap_usd")
+    org = _org_uuid(org_id)
+    identity, current_key = _identity_and_key_id(subject)
+    subject_ref = _subject(subject)
+    attempts = studio_credits._attempts(max_attempts)
+    grant = principal(org)
+
+    def operation(c: Any) -> Admission:
+        with c.cursor(row_factory=dict_row) as cur:
+            day, resets_at, spent = _today(cur)
+            headroom = _headroom(daily, spent)
+            account = cur.execute(
+                "SELECT granted_usd FROM studio_credit_accounts "
+                "WHERE principal_kind = %s AND principal_id = %s",
+                (grant.kind, grant.id),
+            ).fetchone()
+            if account is not None:
+                return Admission("granted", account["granted_usd"], headroom, resets_at)
+            own = cur.execute(
+                f"SELECT queued_at, admitted_at FROM {WAITLIST_TABLE} WHERE org_id = %s",
+                (org,),
+            ).fetchone()
+            if own is not None and own["admitted_at"] is not None:
+                # Admitted earlier; the grant account is (re)created idempotently.
+                return Admission("granted", _grant_in_tx(cur, org, identity, current_key),
+                                 headroom, resets_at)
+            if own is None:
+                ahead = cur.execute(
+                    f"SELECT 1 AS ahead FROM {WAITLIST_TABLE} "
+                    "WHERE admitted_at IS NULL AND org_id <> %s LIMIT 1",
+                    (org,),
+                ).fetchone()
+            else:
+                ahead = cur.execute(
+                    f"SELECT 1 AS ahead FROM {WAITLIST_TABLE} WHERE admitted_at IS NULL "
+                    "AND org_id <> %s AND (queued_at, org_id) < (%s, %s) LIMIT 1",
+                    (org, own["queued_at"], org),
+                ).fetchone()
+            if ahead is None and headroom >= GRANT_USD:
+                granted = _grant_in_tx(cur, org, identity, current_key)
+                if own is not None:
+                    cur.execute(
+                        f"UPDATE {WAITLIST_TABLE} SET admitted_at = now() "
+                        "WHERE org_id = %s AND admitted_at IS NULL",
+                        (org,),
+                    )
+                return Admission("granted", granted, headroom, resets_at)
+            if own is None:
+                cur.execute(
+                    f"INSERT INTO {WAITLIST_TABLE} (org_id, identity_hmac, subject_ref) "
+                    "VALUES (%s, %s, %s) ON CONFLICT (org_id) DO NOTHING",
+                    (org, identity, subject_ref),
+                )
+                own = cur.execute(
+                    f"SELECT queued_at, admitted_at FROM {WAITLIST_TABLE} WHERE org_id = %s",
+                    (org,),
+                ).fetchone()
+                if own is None:
+                    raise studio_credits.LedgerInconsistent(
+                        "free grant waitlist row vanished after insert")
+            return Admission(
+                "waitlisted", _ZERO, headroom, resets_at,
+                position=_position(cur, org, own["queued_at"]),
+                queued_at=own["queued_at"], admits_at=resets_at,
+                notice=_note_cap_day(cur, day, spent))
+
+    return studio_credits._serializable(conn, operation, max_attempts=attempts,
+                                        retry_unique=True)
+
+
+def note_daily_cap_reached(
+    conn: Any, *, max_attempts: int = studio_credits.DEFAULT_MAX_ATTEMPTS,
+) -> Optional[Dict[str, Any]]:
+    """Record that a started account was refused for the daily cap.
+
+    Returns ``{day, spent_usd, waitlist_count}`` only for the first cap-reached
+    event of the UTC day (shared with :func:`admit_or_queue`), else None."""
+    attempts = studio_credits._attempts(max_attempts)
+
+    def operation(c: Any) -> Optional[Dict[str, Any]]:
+        with c.cursor(row_factory=dict_row) as cur:
+            day, _, spent = _today(cur)
+            return _note_cap_day(cur, day, spent)
+
+    return studio_credits._serializable(conn, operation, max_attempts=attempts,
+                                        retry_unique=True)
+
+
+def admit_waitlisted(
+    conn: Any, *, daily_cap_usd: Decimal, limit: int = 50,
+    max_attempts: int = studio_credits.DEFAULT_MAX_ATTEMPTS,
+) -> int:
+    """Admit queued orgs FIFO while today's headroom covers one grant each.
+
+    One SERIALIZABLE transaction under a transaction-scoped advisory lock, so
+    two app instances never admit against the same headroom (the loser admits
+    0 this tick). Admits at most ``min(limit, floor(headroom / GRANT_USD))``
+    rows by ``(queued_at, org_id)``, granting each with its stored subject
+    (same claim rules as :func:`ensure_free_grant`) and stamping
+    ``admitted_at``. Idempotent: an admitted row is never admitted again.
+    Returns the number admitted."""
+    daily = _positive_decimal(daily_cap_usd, "daily_cap_usd")
+    batch = _batch_limit(limit)
+    attempts = studio_credits._attempts(max_attempts)
+
+    def operation(c: Any) -> int:
+        with c.cursor(row_factory=dict_row) as cur:
+            locked = cur.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS locked",
+                (_SWEEP_LOCK_NAME,),
+            ).fetchone()
+            if not locked["locked"]:
+                return 0
+            _, _, spent = _today(cur)
+            slots = min(batch, int(_headroom(daily, spent) // GRANT_USD))
+            if slots <= 0:
+                return 0
+            rows = cur.execute(
+                f"SELECT org_id, subject_ref FROM {WAITLIST_TABLE} WHERE admitted_at IS NULL "
+                "ORDER BY queued_at, org_id LIMIT %s FOR UPDATE",
+                (slots,),
+            ).fetchall()
+            if not rows:
+                return 0
+            key = bytes(studio_byok.fingerprint_hmac_key())
+            current_key = _key_id_with_key(key)
+            admitted = 0
+            for row in rows:
+                identity = _identity_with_key(_subject(row["subject_ref"]), key)
+                _grant_in_tx(cur, _org_uuid(row["org_id"]), identity, current_key)
+                updated = cur.execute(
+                    f"UPDATE {WAITLIST_TABLE} SET admitted_at = now() "
+                    "WHERE org_id = %s AND admitted_at IS NULL",
+                    (row["org_id"],),
+                )
+                admitted += updated.rowcount
+            return admitted
+
+    return studio_credits._serializable(conn, operation, max_attempts=attempts,
+                                        retry_unique=True)
+
+
+def pending_admission_emails(
+    conn: Any, limit: int = 50, *, max_attempts: int = studio_credits.DEFAULT_MAX_ATTEMPTS,
+) -> List[Dict[str, Any]]:
+    """Admitted rows not yet emailed, oldest admission first (S5 sends them).
+
+    Each item is ``{org_id, subject_ref, admitted_at}``. ``subject_ref`` is for
+    the sender's address lookup only: never log it or return it from an API."""
+    batch = _batch_limit(limit)
+    attempts = studio_credits._attempts(max_attempts)
+
+    def operation(c: Any) -> List[Dict[str, Any]]:
+        with c.cursor(row_factory=dict_row) as cur:
+            rows = cur.execute(
+                f"SELECT org_id, subject_ref, admitted_at FROM {WAITLIST_TABLE} "
+                "WHERE admitted_at IS NOT NULL AND emailed_at IS NULL "
+                "ORDER BY admitted_at, org_id LIMIT %s",
+                (batch,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    return studio_credits._serializable(conn, operation, max_attempts=attempts)
+
+
+def mark_emailed(
+    conn: Any, org_id: Any, *, max_attempts: int = studio_credits.DEFAULT_MAX_ATTEMPTS,
+) -> bool:
+    """Stamp ``emailed_at`` on an admitted row once; True when this call did."""
+    org = _org_uuid(org_id)
+    attempts = studio_credits._attempts(max_attempts)
+
+    def operation(c: Any) -> bool:
+        with c.cursor() as cur:
+            updated = cur.execute(
+                f"UPDATE {WAITLIST_TABLE} SET emailed_at = now() WHERE org_id = %s "
+                "AND admitted_at IS NOT NULL AND emailed_at IS NULL",
+                (org,),
+            )
+            return updated.rowcount == 1
+
+    return studio_credits._serializable(conn, operation, max_attempts=attempts)

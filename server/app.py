@@ -430,8 +430,29 @@ def start_trial_sweeper() -> None:
         stop = threading.Event()
         if studio_trial.start_sweeper(stop) is not None:
             _trial_sweeper_stop = stop
+            _start_free_grant_waitlist_sweeper(stop)
     except Exception as exc:
         print(f"[studio-trial] sweeper unavailable: {type(exc).__name__}", file=sys.stderr)
+
+
+def _start_free_grant_waitlist_sweeper(stop: threading.Event) -> None:
+    """Free AI grant daily-cap waitlist admission (S4), on the trial sweep's
+    interval and stop event: admits queued accounts FIFO once the cap refreshes
+    or is raised. A no-op tick while the grant is disabled; a failure is logged
+    (class name only) and never stops the loop."""
+    interval = studio_trial.sweep_interval_s()
+
+    def loop() -> None:
+        while not stop.wait(interval):
+            try:
+                import studio_paid_turns  # noqa: PLC0415
+
+                studio_paid_turns.admit_waitlisted_tick()
+            except Exception as exc:  # noqa: BLE001 - next tick retries
+                print(f"[free-grant] waitlist sweep failed: {type(exc).__name__}",
+                      file=sys.stderr)
+
+    threading.Thread(target=loop, name="studio-free-grant-waitlist", daemon=True).start()
 
 
 @app.on_event("shutdown")

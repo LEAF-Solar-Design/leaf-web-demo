@@ -819,3 +819,139 @@ def test_free_grant_claim_under_another_key_fails_closed(ledger, grant_key):
         conn.commit()
     # With the claims consistent again, a new org for the same identity is granted.
     assert grants.ensure_free_grant(conn, uuid.uuid4(), subject) == D("1")
+
+
+# --------------------------------------------------------------------------- #
+# Free AI grant daily-cap waitlist (0142, S4). Money invariants: past the daily
+# cap a new account is queued, never granted; the queue is FIFO and admits at
+# most floor(headroom / GRANT_USD) per sweep; a started account is never queued.
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def waitlist(ledger, grant_key, monkeypatch):
+    """A per-test free_grant_day counter and an empty queue; queued rows cleaned up."""
+    from leaf_platform import studio_free_grants as grants
+
+    monkeypatch.setattr(grants, "DAILY_CAP_KEY", ledger.cap("free_grant_day"))
+    conn, orgs = ledger.conn, []
+    conn.execute("DELETE FROM studio_free_grant_waitlist WHERE admitted_at IS NULL")
+    conn.commit()
+
+    def org():
+        orgs.append(uuid.uuid4())
+        return orgs[-1]
+
+    try:
+        yield SimpleNamespace(grants=grants, conn=conn, org=org)
+    finally:
+        conn.rollback()
+        conn.execute("DELETE FROM studio_free_grant_waitlist WHERE org_id = ANY(%s)", (orgs,))
+        conn.commit()
+
+
+def test_free_grant_waitlist_inputs_fail_closed_before_the_database(grant_key):
+    from leaf_platform import studio_free_grants as grants
+
+    org = uuid.uuid4()
+    for bad in (None, 25, 0.5, True, D("0"), D("-1"), D("NaN")):
+        with pytest.raises(ValueError, match="daily_cap_usd"):
+            grants.admit_or_queue(None, org, "auth0|alice", daily_cap_usd=bad)
+        with pytest.raises(ValueError, match="daily_cap_usd"):
+            grants.admit_waitlisted(None, daily_cap_usd=bad)
+    with pytest.raises(ValueError, match="subject"):
+        grants.admit_or_queue(None, org, "", daily_cap_usd=D("25"))
+    with pytest.raises(ValueError, match="org_id"):
+        grants.admit_or_queue(None, "not-a-uuid", "auth0|alice", daily_cap_usd=D("25"))
+    for bad in (0, 1001, True, "5"):
+        with pytest.raises(ValueError, match="limit"):
+            grants.admit_waitlisted(None, daily_cap_usd=D("25"), limit=bad)
+        with pytest.raises(ValueError, match="limit"):
+            grants.pending_admission_emails(None, bad)
+
+
+def test_free_grant_waitlist_admits_queues_fifo_and_sweeps(waitlist, ledger):
+    from datetime import timedelta, timezone
+
+    g, conn, tag = waitlist.grants, waitlist.conn, ledger.tag
+    roomy, tight = D("25"), D("0.5")
+
+    def admit(org, who, cap):
+        return g.admit_or_queue(conn, org, f"auth0|{tag}-{who}", daily_cap_usd=cap)
+
+    # A started account (grant account exists) is never queued, even with no headroom.
+    started = waitlist.org()
+    assert g.ensure_free_grant(conn, started, f"auth0|{tag}-started") == D("1")
+    a = admit(started, "started", tight)
+    assert (a.state, a.granted_usd, a.position, a.headroom_usd) == ("granted", D("1"), None,
+                                                                    D("0.5"))
+    # Empty queue and headroom >= one grant: granted.
+    fresh = waitlist.org()
+    a = admit(fresh, "fresh", roomy)
+    assert (a.state, a.granted_usd, a.headroom_usd) == ("granted", D("1"), D("25"))
+    assert g.budget_summary(conn, fresh)["granted_usd"] == D("1")
+
+    # Headroom below one grant: queued, with no grant account and no claim.
+    first, second, late = waitlist.org(), waitlist.org(), waitlist.org()
+    q1 = admit(first, "1", tight)
+    assert (q1.state, q1.granted_usd, q1.position) == ("waitlisted", D("0"), 1)
+    reset = q1.admits_at.astimezone(timezone.utc)
+    assert q1.admits_at == q1.resets_at and (reset.hour, reset.minute, reset.second) == (0, 0, 0)
+    assert timedelta(0) < q1.admits_at - q1.queued_at <= timedelta(days=1)
+    assert g.budget_summary(conn, first) == {
+        "granted_usd": D("0"), "remaining_usd": D("0"), "exhausted": True,
+        "waitlist": {"position": 1, "queued_at": q1.queued_at, "admits_at": q1.admits_at}}
+    assert one(conn, "SELECT count(*) AS n FROM studio_free_grant_claims WHERE org_id = %s",
+               (first,))["n"] == 0
+    assert admit(second, "2", tight).position == 2
+    again = admit(first, "1", tight)  # idempotent: the original queued_at is kept
+    assert (again.state, again.position, again.queued_at) == ("waitlisted", 1, q1.queued_at)
+    # Headroom is back, but a new account still queues behind the earlier ones.
+    q3 = admit(late, "late", roomy)
+    assert (q3.state, q3.position) == ("waitlisted", 3)
+    assert g.reserve_grant_turn(conn, late, turn_ref=ledger.ref("late"), cap_usd=D("0.50"),
+                                daily_cap_usd=roomy) == credits.Refusal("insufficient_credit",
+                                                                        D("0"))
+
+    # The sweep admits FIFO, at most floor(headroom / 1) per call, and is idempotent.
+    assert g.admit_waitlisted(conn, daily_cap_usd=tight) == 0
+    assert g.admit_waitlisted(conn, daily_cap_usd=D("2.5")) == 2
+    for org in (first, second):
+        assert g.budget_summary(conn, org)["granted_usd"] == D("1")
+        assert admit(org, "x", tight).state == "granted"
+    assert g.budget_summary(conn, late)["waitlist"]["position"] == 1
+    # The head of the queue admits itself once headroom is back.
+    a = admit(late, "late", roomy)
+    assert (a.state, a.granted_usd) == ("granted", D("1"))
+    assert g.admit_waitlisted(conn, daily_cap_usd=roomy) == 0
+
+    # S5 hooks: admitted, not yet emailed, with the stored subject.
+    ours = {first: f"auth0|{tag}-1", second: f"auth0|{tag}-2", late: f"auth0|{tag}-late"}
+    pending = {row["org_id"]: row["subject_ref"]
+               for row in g.pending_admission_emails(conn, 1000) if row["org_id"] in ours}
+    assert pending == ours
+    assert g.mark_emailed(conn, first) is True and g.mark_emailed(conn, first) is False
+    assert first not in {row["org_id"] for row in g.pending_admission_emails(conn, 1000)}
+
+    # Headroom is the daily counter, settled plus held: a 0.5 hold leaves 0.4 of 0.9.
+    hold = g.reserve_grant_turn(conn, started, turn_ref=ledger.ref("hold"), cap_usd=D("0.50"),
+                                daily_cap_usd=roomy)
+    assert isinstance(hold, credits.Hold)
+    a = admit(waitlist.org(), "held", D("0.9"))
+    assert (a.state, a.headroom_usd, a.position) == ("waitlisted", D("0.4"), 1)
+
+
+def test_free_grant_daily_cap_notice_fires_once_per_day(waitlist, ledger):
+    g, conn, tag = waitlist.grants, waitlist.conn, ledger.tag
+    day = one(conn, "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day")["day"]
+    conn.execute("DELETE FROM studio_free_grant_cap_days WHERE day = %s", (day,))
+    conn.commit()
+    first = g.admit_or_queue(conn, waitlist.org(), f"auth0|{tag}-n1", daily_cap_usd=D("0.5"))
+    assert first.notice == {"day": day, "spent_usd": D("0"), "waitlist_count": 1}
+    second = g.admit_or_queue(conn, waitlist.org(), f"auth0|{tag}-n2", daily_cap_usd=D("0.5"))
+    assert (second.state, second.notice) == ("waitlisted", None)
+    assert g.note_daily_cap_reached(conn) is None
+    # A started account refused for the daily cap is the day's first event too.
+    conn.execute("DELETE FROM studio_free_grant_cap_days WHERE day = %s", (day,))
+    conn.commit()
+    assert g.note_daily_cap_reached(conn) == {"day": day, "spent_usd": D("0"),
+                                              "waitlist_count": 2}
+    assert g.note_daily_cap_reached(conn) is None

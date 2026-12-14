@@ -19,6 +19,12 @@ caches it at most 300 s), kept in memory only, never logged, returned or
 persisted. A key, config or ledger failure refuses the turn uncharged with a
 retryable 503; only a ledger ``insufficient_credit`` refusal answers 402
 ``ai_free_credit_used``.
+
+Daily cap (S4): a new account admitted past the global daily cap is
+waitlisted (402 ``ai_free_grant_waitlisted`` with its ``waitlist`` object, no
+platform key loaded); a started account refused ``daily_cap`` answers 503
+``ai_free_grant_paused`` with ``resumes_at``. :func:`admit_waitlisted_tick`
+is the app sweep that admits the queue when the cap refreshes or grows.
 """
 import json
 import logging
@@ -28,6 +34,7 @@ import re
 import threading
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from typing import Any, Dict, Optional, Tuple
 
@@ -63,6 +70,12 @@ _route_ok_until: Dict[Tuple[str, str], float] = {}
 FREE_CREDIT_USED_MESSAGE = (
     "Your free AI credit is used up. Connect your own AI in Account to keep building.")
 FREE_GRANT_UNAVAILABLE_MESSAGE = "The free AI credit is unavailable right now. Try again."
+FREE_GRANT_WAITLISTED_MESSAGE = (
+    "Free AI credit has reached today's limit. You're on the waitlist and get your credit "
+    "when the limit resets. Connect your own AI in Account to build now.")
+FREE_GRANT_PAUSED_MESSAGE = (
+    "Free AI credit has reached today's limit. It resumes when the limit resets. Connect "
+    "your own AI in Account to keep building now.")
 
 
 class PaymentRequired(Exception):
@@ -95,6 +108,41 @@ def free_credit_used(granted_usd: Any) -> GrantRefused:
                         retryable=False,
                         extra={"granted_usd": _usd_number(granted_usd),
                                "connect_ai_required": True})
+
+
+def iso_utc(value: Any) -> Optional[str]:
+    """A datetime as ISO-8601 UTC with a ``Z`` suffix (seconds), else None."""
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def waitlist_object(position: Any, queued_at: Any, admits_at: Any) -> Dict[str, Any]:
+    """The frozen web ``waitlist`` object: ``{position, queued_at, admits_at}``."""
+    return {"position": int(position), "queued_at": iso_utc(queued_at),
+            "admits_at": iso_utc(admits_at)}
+
+
+def free_grant_waitlisted(waitlist: Dict[str, Any]) -> GrantRefused:
+    """The 402 ``ai_free_grant_waitlisted`` refusal: never retryable."""
+    return GrantRefused(402, ErrorCode.AI_FREE_GRANT_WAITLISTED, FREE_GRANT_WAITLISTED_MESSAGE,
+                        retryable=False,
+                        extra={"connect_ai_required": True, "waitlist": dict(waitlist)})
+
+
+def free_grant_paused(resets_at: Any) -> GrantRefused:
+    """The 503 ``ai_free_grant_paused`` refusal for a started account on a spent day."""
+    return GrantRefused(503, ErrorCode.AI_FREE_GRANT_PAUSED, FREE_GRANT_PAUSED_MESSAGE,
+                        retryable=True, extra={"resumes_at": iso_utc(resets_at)})
+
+
+def _cap_notice(notice: Any) -> None:
+    """Alarm the day's first cap-reached notice (one per UTC day per database)."""
+    if isinstance(notice, dict):
+        _alarm("free_grant_daily_cap_reached", day=notice.get("day"),
+               spent_usd=notice.get("spent_usd"), waitlist_count=notice.get("waitlist_count"))
 
 
 def free_credit_used_response(refusal: GrantRefused):
@@ -431,10 +479,24 @@ def _reserve_free_grant(conn: Any, cfg: FreeGrantConfig, org: uuid.UUID, subject
         raise GrantRefused(422, ErrorCode.BAD_PARAMS,
                            "budget_usd must be at least 0.05 for a free AI credit turn",
                            retryable=False)
+    try:
+        # S4 admission: a new account past the daily cap is queued, never granted.
+        admission = studio_free_grants.admit_or_queue(conn, org, subject,
+                                                      daily_cap_usd=cfg.daily_usd)
+    except Exception as exc:  # noqa: BLE001 - R2: contention is a 503, never a 402
+        log.warning("free grant admission unavailable: %s", type(exc).__name__)
+        raise _unavailable() from None
+    _cap_notice(getattr(admission, "notice", None))
+    if admission.state == "waitlisted":
+        # Before the key load: a waitlisted turn never touches the platform key.
+        raise free_grant_waitlisted(waitlist_object(
+            admission.position, admission.queued_at, admission.admits_at))
+    if admission.state != "granted":
+        raise _unavailable()
+    granted = admission.granted_usd
     key = platform_gateway_key(cfg)  # before the hold: a key failure is uncharged
     turn_ref = grant_turn_ref(org, turn_id)
     try:
-        granted = studio_free_grants.ensure_free_grant(conn, org, subject)
         hold = studio_free_grants.reserve_grant_turn(
             conn, org, turn_ref=turn_ref, cap_usd=cap, daily_cap_usd=cfg.daily_usd)
     except Exception as exc:  # noqa: BLE001 - R2: contention is a 503, never a 402
@@ -444,6 +506,12 @@ def _reserve_free_grant(conn: Any, cfg: FreeGrantConfig, org: uuid.UUID, subject
         reason = getattr(hold, "reason", None)
         if reason == "insufficient_credit":
             raise free_credit_used(granted)
+        if reason == "daily_cap":
+            try:
+                _cap_notice(studio_free_grants.note_daily_cap_reached(conn))
+            except Exception as exc:  # noqa: BLE001 - the notice never changes the answer
+                log.warning("free grant cap notice unavailable: %s", type(exc).__name__)
+            raise free_grant_paused(admission.resets_at)
         if reason == "turn_in_progress":
             raise GrantRefused(409, ErrorCode.TURN_IN_PROGRESS,
                                "Wait for the current workspace run to finish and try again.",
@@ -452,7 +520,7 @@ def _reserve_free_grant(conn: Any, cfg: FreeGrantConfig, org: uuid.UUID, subject
             raise GrantRefused(409, ErrorCode.BAD_PARAMS,
                                "This run was already settled. Send a new message.",
                                retryable=False)
-        raise _unavailable()  # daily_cap and anything unexpected: retry later
+        raise _unavailable()  # anything unexpected: retry later
     return GrantTurn(org, hold.hold_id, hold.amount_usd, key, cfg.model)
 
 
@@ -560,8 +628,9 @@ def author_grant(tenant: Any, session_id: Optional[str],
     exactly as before and never receives the platform key). An
     :class:`AuthorGrant` when the authority turn holds an open grant hold (the
     author spend is part of that turn). Raises 402 ``ai_free_credit_used``
-    when a free-grant org with no open hold has used its grant, and a
-    retryable 503 when the ledger cannot be read."""
+    when a free-grant org with no open hold has used its grant, 402
+    ``ai_free_grant_waitlisted`` when it is still on the daily-cap waitlist,
+    and a retryable 503 when the ledger cannot be read."""
     cfg_enabled = free_grant_enabled()
     if (not cfg_enabled or not deps.auth_live() or getattr(tenant, "verified_demo", False)
             or getattr(tenant, "verified_trial", False)):
@@ -582,6 +651,10 @@ def author_grant(tenant: Any, session_id: Optional[str],
             from leaf_platform import studio_free_grants  # noqa: PLC0415
             summary = studio_free_grants.budget_summary(conn, org)
             if summary["exhausted"] and not _any_open_grant_hold(conn, org):
+                waiting = summary.get("waitlist")
+                if waiting:  # S4: a queued new account, not a used-up grant
+                    raise free_grant_waitlisted(waitlist_object(
+                        waiting["position"], waiting["queued_at"], waiting["admits_at"]))
                 raise free_credit_used(summary["granted_usd"])
     except GrantRefused:
         raise
@@ -624,7 +697,9 @@ def ai_budget(tenant: Any) -> Dict[str, Any]:
 
     ``own_key`` (:func:`_own_key_connected`: an OpenRouter key, or an Anthropic
     key on an active ``studio_byok`` plan; the grant is ignored), ``paid`` (Stripe usage plan), ``free_grant`` (the grant account
-    exists or was just created for this verified subject), else ``none``
+    exists or was just admitted for this verified subject; ``paused_until`` is
+    added on a spent day), ``waitlisted`` (a new account queued past the daily
+    cap, with its ``waitlist`` object), else ``none``
     (grant disabled, or not a signed-in member of this org). Never raises; an
     unreadable ledger answers ``none`` with ``unavailable: true``. Exhaustion
     is never reported while a grant hold is open."""
@@ -659,11 +734,37 @@ def ai_budget(tenant: Any) -> Dict[str, Any]:
                 return _budget("paid")
             if plan != "none":
                 return none
-            studio_free_grants.ensure_free_grant(conn, org, subject)
+            admission = studio_free_grants.admit_or_queue(conn, org, subject,
+                                                          daily_cap_usd=cfg.daily_usd)
+            _cap_notice(getattr(admission, "notice", None))
+            if admission.state == "waitlisted":
+                return _budget("waitlisted", waitlist=waitlist_object(
+                    admission.position, admission.queued_at, admission.admits_at))
             summary = studio_free_grants.budget_summary(conn, org)
             exhausted = bool(summary["exhausted"]) and not _any_open_grant_hold(conn, org)
+            extra: Dict[str, Any] = {}
+            if not exhausted and admission.headroom_usd < MIN_GRANT_CAP_USD:
+                # A started account on a spent day: no turn can reserve the minimum
+                # hold against the daily cap until the next 00:00 UTC reset.
+                extra["paused_until"] = iso_utc(admission.resets_at)
             return _budget("free_grant", summary["granted_usd"], summary["remaining_usd"],
-                           exhausted)
+                           exhausted, **extra)
     except Exception as exc:  # noqa: BLE001 - identity must never fail on the budget
         log.warning("free grant budget unreadable: %s", type(exc).__name__)
         return _budget("none", unavailable=True)
+
+
+# --------------------------------------------------------------------------- #
+# Waitlist admission sweep (server/app.py runs it beside the trial sweep)
+# --------------------------------------------------------------------------- #
+def admit_waitlisted_tick() -> int:
+    """Admit queued accounts while today's daily cap has headroom; 0 when the
+    grant is disabled. Raises on a misconfigured grant or a ledger failure;
+    the sweep loop logs it and retries next tick."""
+    cfg = free_grant_config()
+    if cfg is None:
+        return 0
+    db = platform_link.platform_db()
+    from leaf_platform import studio_free_grants  # noqa: PLC0415
+    with db.connection() as conn:
+        return studio_free_grants.admit_waitlisted(conn, daily_cap_usd=cfg.daily_usd)
